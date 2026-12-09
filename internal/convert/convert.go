@@ -72,15 +72,30 @@ func Load(format string, source session.Session) (Conversation, error) {
 		return c, err
 	}
 	dec := json.NewDecoder(f)
+	var multiline *multilineJSONReader
 	var records []nativeRecord
 	for line := 1; ; line++ {
 		var r nativeRecord
-		if err := dec.Decode(&r); err == io.EOF {
+		offset := dec.InputOffset()
+		err := dec.Decode(&r)
+		syntax, badJSON := err.(*json.SyntaxError)
+		if multiline == nil && badJSON && (syntax.Error() == "invalid character '\\n' in string literal" || syntax.Error() == "invalid character '\\r' in string literal") {
+			if _, err := f.Seek(offset, io.SeekStart); err != nil {
+				return c, err
+			}
+			multiline = newMultilineJSONReader(f)
+			dec = json.NewDecoder(multiline)
+			err = dec.Decode(&r)
+		}
+		if err == io.EOF {
 			break
 		} else if err != nil {
 			return c, fmt.Errorf("record %d: %w", line, err)
 		}
 		records = append(records, r)
+	}
+	if multiline != nil && multiline.Newlines > 0 {
+		c.Notes["literal newlines preserved from source"] = multiline.Newlines
 	}
 	{
 		count := len(records)

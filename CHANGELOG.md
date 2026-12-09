@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.1 - 2026-12-09
+
+### Fixed
+
+- Session conversion accepts literal LF and CR characters inside quoted JSON
+  strings, preserving multiline messages and tool results. Recovery happens in
+  memory and is reported in the conversion notes; source transcripts stay intact.
+- Regression coverage includes CRLF records, Unicode, large messages, escaped
+  quotes and backslashes, and rejection of other malformed or truncated records.
+
 ## 0.2.0 - 2026-12-09
 
 ### Changed
