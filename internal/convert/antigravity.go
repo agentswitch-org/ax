@@ -29,7 +29,7 @@ func database(path, mode string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), OmitHost: true}
 	q := url.Values{"mode": {mode}, "_pragma": {"busy_timeout(5000)"}}
 	u.RawQuery = q.Encode()
 	return sql.Open("sqlite", u.String())
@@ -292,7 +292,7 @@ CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);`)
 	if err != nil {
 		return result, err
 	}
-	uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(c.Source.Dir)}).String()
+	uri := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(c.Source.Dir), "/")}).String()
 	meta := protoJoin(protoBytes(1, protoText(1, uri)), protoBytes(2, protoTimestamp(now)), protoText(6, result.ID), protoText(7, uri), protoText(18, "default-cli-project"))
 	if _, err := tx.Exec("INSERT INTO trajectory_meta VALUES(?,?,4,17)", trajectory.String(), result.ID); err != nil {
 		return result, err
