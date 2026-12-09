@@ -217,7 +217,7 @@ func captureNewExec(t *testing.T) (held *[]string, adopt *[]string, remoteNew *[
 	var h, a, r []string
 	origNative, origRemoteNew := execNativeFn, execRemoteNewFn
 	execNativeFn = func(id string, plan nativeCommand) error {
-		h = append(h, id+"\x00"+strings.Join(plan.Argv, " "))
+		h = append(h, id+"\x00"+nativeCommandText(t, plan.Argv))
 		if err := os.Chdir(plan.Dir); err != nil {
 			t.Fatal(err)
 		}
@@ -416,7 +416,7 @@ func TestNewFailuresExitWithoutLaunching(t *testing.T) {
 				}
 				a.find = subdirPromptFinder{dir: dir, text: "file/child"}
 			case "shell":
-				body += "shell=\"'\"\n"
+				body += "shell='\"\"'\n"
 			case "window":
 				mx.openErr = failure
 			case "native":
@@ -480,7 +480,7 @@ func TestNewSelectionCancellationAndTargetErrors(t *testing.T) {
 				default:
 					a.act(finder.Choice{
 						New: true, Hosts: []view.HostStatus{{Name: "local", State: view.HostLocal}, {Name: "fixture", State: view.HostOnline}},
-						Config: config.Config{Hosts: []config.Host{{Name: "fixture", Transport: "'"}}},
+						Config: config.Config{Hosts: []config.Host{{Name: "fixture", Transport: `""`}}},
 					})
 				}
 			})

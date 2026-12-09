@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,11 @@ func conversionFixture(t *testing.T) Conversation {
 {"type":"response_item","timestamp":"2026-01-02T03:04:07Z","payload":{"type":"function_call","name":"read_fixture","call_id":"call_123","arguments":"{\"path\":\"a'b; $(literal)\",\"exact\":9007199254740991}"}}
 {"type":"response_item","timestamp":"2026-01-02T03:04:08Z","payload":{"type":"function_call_output","call_id":"call_123","output":"Line one\nLine two ✓"}}
 `
+	cwd, err := json.Marshal(filepath.Join(root, "project 界"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = strings.Replace(data, `"/fictional/project"`, string(cwd), 1)
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +52,9 @@ func targetHarness(format, root string) config.Harness {
 
 func assertHistory(t *testing.T, got, want Conversation) {
 	t.Helper()
+	if got.Source.Dir != want.Source.Dir {
+		t.Fatalf("working directory = %q, want %q", got.Source.Dir, want.Source.Dir)
+	}
 	if len(got.Messages) != len(want.Messages) {
 		t.Fatalf("message count = %d, want %d", len(got.Messages), len(want.Messages))
 	}
@@ -91,7 +100,7 @@ func TestNativeJSONRoundTrips(t *testing.T) {
 						t.Fatalf("%s did not mark incomplete imported accounting: %+v", to, indexed)
 					}
 					info, err := os.Stat(result.Path)
-					if err != nil || info.Mode().Perm()&0077 != 0 {
+					if err != nil || !info.Mode().IsRegular() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
 						t.Fatalf("conversion permissions: %v, %v", info, err)
 					}
 				})

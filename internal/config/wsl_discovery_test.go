@@ -48,15 +48,19 @@ func TestWSLWindowsEnvironmentHomes(t *testing.T) {
 					continue
 				}
 				st := h.EffectiveStores()[0]
-				if st.Glob != tc.want || st.Label != tc.label || TranslateCwd(st, `C:\work\project`) != "/windows/c/work/project" {
+				if st.Glob != filepath.FromSlash(tc.want) || st.Label != tc.label || TranslateCwd(st, `C:\work\project`) != "/windows/c/work/project" {
 					t.Fatalf("Windows-backed primary store: %+v", st)
 				}
-				if name, root := h.TranscriptEnv(strings.ReplaceAll(st.Glob, "*", "fixture")); name != tc.env || root != winToUnixWSL(tc.value, "/windows/") {
+				wantRoot, err := filepath.Abs(winToUnixWSL(tc.value, "/windows/"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name, root := h.TranscriptEnv(strings.ReplaceAll(st.Glob, "*", "fixture")); name != tc.env || root != wantRoot {
 					t.Fatalf("explicit owning environment changed: %q %q", name, root)
 				}
 				matches := 0
 				for _, candidate := range h.Stores {
-					if candidate.Glob == tc.want {
+					if candidate.Glob == filepath.FromSlash(tc.want) {
 						matches++
 					}
 				}
@@ -80,7 +84,7 @@ func TestAntigravityWSLStores(t *testing.T) {
 		if h.Name != "antigravity" {
 			continue
 		}
-		if len(h.Stores) != 2 || !h.Stores[0].Primary || h.Stores[1].Label != "win" || h.Stores[1].DB != "/windows/c/Users/example/.gemini/antigravity-cli/conversation_summaries.db" {
+		if len(h.Stores) != 2 || !h.Stores[0].Primary || h.Stores[1].Label != "win" || h.Stores[1].DB != filepath.FromSlash("/windows/c/Users/example/.gemini/antigravity-cli/conversation_summaries.db") {
 			t.Fatalf("stores = %+v", h.Stores)
 		}
 		if got := TranslateCwd(h.Stores[1], "C:/work/project with spaces"); got != "/windows/c/work/project with spaces" {

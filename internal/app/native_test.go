@@ -1,12 +1,15 @@
 package app
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -69,7 +72,7 @@ func TestNativeCustomShellTemplateStillWorks(t *testing.T) {
 	if err != nil || len(p.Argv) < 3 {
 		t.Fatalf("plan = %+v: %v", p, err)
 	}
-	if !strings.Contains(strings.Join(p.Argv, " "), "literal ; value") {
+	if !strings.Contains(nativeCommandText(t, p.Argv), "literal ; value") {
 		t.Fatalf("lost session ID: %q", p.Argv)
 	}
 }
@@ -171,4 +174,24 @@ func TestOpenCodeResumeUsesSelectedDatabase(t *testing.T) {
 			t.Fatalf("shell command=%q", command)
 		}
 	}
+}
+
+func nativeCommandText(t *testing.T, argv []string) string {
+	t.Helper()
+	i := slices.Index(argv, "-EncodedCommand")
+	if i < 0 {
+		return strings.Join(argv, " ")
+	}
+	if i != len(argv)-2 {
+		t.Fatalf("invalid encoded command arguments: %q", argv)
+	}
+	data, err := base64.StdEncoding.DecodeString(argv[i+1])
+	if err != nil || len(data)%2 != 0 {
+		t.Fatalf("invalid UTF-16 command: %v", err)
+	}
+	units := make([]uint16, len(data)/2)
+	for j := range units {
+		units[j] = binary.LittleEndian.Uint16(data[j*2:])
+	}
+	return string(utf16.Decode(units))
 }
