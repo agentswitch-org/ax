@@ -23,12 +23,11 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w -X github.com/agentswitch-org/ax/internal/build.Version={{.Version}}
+      - -s -w -X github.com/agentswitch-org/ax/internal/build.Version={{.Version}} -X github.com/agentswitch-org/ax/internal/build.Commit={{.Commit}} -X github.com/agentswitch-org/ax/internal/build.Date={{.Date}}
 
 archives:
   - formats:
       - tar.gz
-    # Windows users expect a .zip, not a .tar.gz.
     format_overrides:
       - goos: windows
         formats:
@@ -38,6 +37,7 @@ archives:
       - README.md
       - CHANGELOG.md
       - config.example.toml
+      - tmux/ax.tmux
       - LICENSE
       - THIRD-PARTY-NOTICES
 
@@ -59,6 +59,8 @@ nfpms:
         dst: /usr/share/doc/ax/README.md
       - src: LICENSE
         dst: /usr/share/doc/ax/LICENSE
+      - src: tmux/ax.tmux
+        dst: /usr/share/doc/ax/ax.tmux
 
 checksum:
   name_template: checksums.txt
@@ -82,12 +84,6 @@ release:
 
     ax manages command-line coding-agent sessions.
 
-# Homebrew cask tap publishing.
-# Prerequisites:
-#   - a public GitHub repo: agentswitch-org/ax-homebrew
-#   - a fine-grained PAT scoped to that repo stored as the TAP_GITHUB_TOKEN secret
-# When TAP_GITHUB_TOKEN is empty, keep generating the cask in dist/ but skip
-# pushing to the tap so the rest of the release can complete.
 homebrew_casks:
   - name: "{{ if .Prerelease }}ax-rc{{ else }}ax{{ end }}"
     repository:

@@ -1,17 +1,10 @@
 package config
 
-// WSL crosses a filesystem boundary that ax has to reach across: a `claude` on
-// the WSL PATH resolves to the Windows install through interop and files
-// sessions in the Windows home under /mnt/c/Users/<you>/.claude, so ax running
-// in WSL must index the Windows stores too, and translate a recorded Windows cwd
-// (C:\Users\you\src) into its WSL mount form (/mnt/c/Users/you/src). The reverse
-// direction (native Windows reaching a running distro's home over \\wsl.localhost)
-// is handled best-effort.
-
 import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,44 +14,16 @@ import (
 	"unicode/utf16"
 )
 
-// Discovery results are constant for the life of a process (which OS this is,
-// where WSL mounts Windows drives, which Windows homes exist, which distros are
-// running), and they are not free: the Windows side spawns wsl.exe, the WSL side
-// walks /mnt/*/Users on a slow drvfs mount. buildStores calls them once PER
-// HARNESS, and config.Load runs on every command and on the picker's ~1s
-// reindex tick, so uncached they cost several process spawns or directory walks
-// per second. Memoize them once per process. A distro started after ax launched
-// is picked up on the next ax start, which is the right trade for a poller.
 var (
-	inWSLOnce     sync.Once
-	inWSLVal      bool
-	mountRootOnce sync.Once
-	mountRootVal  string
-	winHomesOnce  sync.Once
-	winHomesVal   []string
-	wslHomesOnce  sync.Once
-	wslHomesVal   []string
+	inWSL               = sync.OnceValue(detectWSL)
+	wslMountRoot        = sync.OnceValue(readWSLMountRoot)
+	windowsHomesFromWSL = sync.OnceValue(func() []string { return enumWindowsHomes(wslMountRoot()) })
+	wslHomesFromWindows = sync.OnceValue(enumWSLHomes)
+	enumWindowsHomes    = windowsHomesUnder
+	listWSLDistros      = func() ([]byte, error) { return exec.Command("wsl.exe", "--list", "--running", "--quiet").Output() }
 )
 
-// The enumerators are package vars so a test can count invocations and prove
-// the memoization without a real WSL or Windows host.
-var (
-	enumWindowsHomes = windowsHomesUnder
-	listWSLDistros   = func() ([]byte, error) { return exec.Command("wsl.exe", "--list", "--running", "--quiet").Output() }
-)
-
-// resetStoreCaches drops every memoized discovery result. Test-only: production
-// code never needs a rescan within one process.
-func resetStoreCaches() {
-	inWSLOnce, mountRootOnce, winHomesOnce, wslHomesOnce = sync.Once{}, sync.Once{}, sync.Once{}, sync.Once{}
-	inWSLVal, mountRootVal, winHomesVal, wslHomesVal = false, "", nil, nil
-}
-
-// InWSL reports whether this process runs inside a WSL distribution. Memoized.
-func InWSL() bool {
-	inWSLOnce.Do(func() { inWSLVal = detectWSL() })
-	return inWSLVal
-}
+func InWSL() bool { return inWSL() }
 
 func detectWSL() bool {
 	if runtime.GOOS != "linux" {
@@ -78,51 +43,53 @@ func detectWSL() bool {
 	return false
 }
 
-// wslMountRoot is where WSL automounts the Windows drives, "/mnt/" by default,
-// overridable by [automount] root in /etc/wsl.conf. Always ends in "/". Memoized.
-func wslMountRoot() string {
-	mountRootOnce.Do(func() { mountRootVal = readWSLMountRoot() })
-	return mountRootVal
+func readWSLMountRoot() string {
+	f, err := os.Open("/etc/wsl.conf")
+	if err != nil {
+		return "/mnt/"
+	}
+	defer f.Close()
+	return parseWSLMountRoot(f)
 }
 
-func readWSLMountRoot() string {
-	root := "/mnt/"
-	if f, err := os.Open("/etc/wsl.conf"); err == nil {
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		section := ""
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-				section = strings.ToLower(strings.Trim(line, "[]"))
-				continue
-			}
-			if section == "automount" && strings.HasPrefix(line, "root") {
-				if i := strings.IndexByte(line, '='); i >= 0 {
-					if v := strings.TrimSpace(line[i+1:]); v != "" {
-						root = v
-					}
+func parseWSLMountRoot(r io.Reader) string {
+	root, section := "/mnt/", ""
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		quote := rune(0)
+		for i, char := range line {
+			if char == '\'' || char == '"' {
+				if quote == char {
+					quote = 0
+				} else if quote == 0 {
+					quote = char
 				}
 			}
+			if quote == 0 && (char == '#' || char == ';') {
+				line = strings.TrimSpace(line[:i])
+				break
+			}
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || section != "automount" || !strings.EqualFold(strings.TrimSpace(key), "root") {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && (value[0] == '\'' || value[0] == '"') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		if strings.HasPrefix(value, "/") {
+			root = value
 		}
 	}
-	if !strings.HasSuffix(root, "/") {
-		root += "/"
-	}
-	return root
+	return strings.TrimRight(root, "/") + "/"
 }
 
-// windowsHomesFromWSL returns the Windows user home directories visible from
-// inside WSL, e.g. /mnt/c/Users/alice. Service accounts are skipped. Memoized:
-// the walk crosses a slow drvfs mount and would otherwise run per harness per
-// config load.
-func windowsHomesFromWSL() []string {
-	winHomesOnce.Do(func() { winHomesVal = enumWindowsHomes(wslMountRoot()) })
-	return winHomesVal
-}
-
-// windowsHomesUnder enumerates <root><drive>/Users/* home directories, split out
-// from wslMountRoot for testing against a fake mount tree.
 func windowsHomesUnder(root string) []string {
 	var homes []string
 	drives, _ := filepath.Glob(root + "*")
@@ -133,27 +100,17 @@ func windowsHomesUnder(root string) []string {
 		}
 		ents, _ := os.ReadDir(users)
 		for _, e := range ents {
-			if !e.IsDir() {
-				continue
-			}
 			switch strings.ToLower(e.Name()) {
 			case "public", "default", "default user", "all users":
 				continue
 			}
-			homes = append(homes, filepath.Join(users, e.Name()))
+			home := filepath.Join(users, e.Name())
+			if info, err := os.Stat(home); err == nil && info.IsDir() {
+				homes = append(homes, home)
+			}
 		}
 	}
 	return homes
-}
-
-// wslHomesFromWindows returns the per-user home directories of the running WSL
-// distributions, reached over the \\wsl.localhost UNC path, best-effort. Empty
-// unless this is native Windows with `wsl.exe` available. Memoized: it spawns
-// wsl.exe, which uncached ran four times per config load and, on the picker's
-// reindex tick, several times a second.
-func wslHomesFromWindows() []string {
-	wslHomesOnce.Do(func() { wslHomesVal = enumWSLHomes() })
-	return wslHomesVal
 }
 
 func enumWSLHomes() []string {
@@ -168,7 +125,6 @@ func enumWSLHomes() []string {
 	for _, distro := range parseWSLList(out) {
 		root := `\\wsl.localhost\` + distro
 		if _, err := os.Stat(root); err != nil {
-			// Older builds expose the share as \\wsl$\<distro>.
 			root = `\\wsl$\` + distro
 		}
 		homes = append(homes, wslHomesUnder(root)...)
@@ -185,7 +141,7 @@ func wslHomesUnder(root string) []string {
 			homes = append(homes, filepath.Join(usersRoot, entry.Name()))
 		}
 	}
-	// Root is common in imported/container-derived distros and lives outside /home.
+
 	rootHome := filepath.Join(root, "root")
 	if info, err := os.Stat(rootHome); err == nil && info.IsDir() {
 		homes = append(homes, rootHome)
@@ -193,8 +149,6 @@ func wslHomesUnder(root string) []string {
 	return homes
 }
 
-// wsl.exe emits UTF-16LE, optionally with a BOM. Decode full code points so
-// non-ASCII distro names remain usable in UNC paths. Also accept UTF-8 output.
 func parseWSLList(raw []byte) []string {
 	text := string(raw)
 	if bytes.HasPrefix(raw, []byte{0xff, 0xfe}) || bytes.HasPrefix(raw, []byte{0xfe, 0xff}) || bytes.IndexByte(raw, 0) >= 0 {
@@ -218,9 +172,6 @@ func parseWSLList(raw []byte) []string {
 	return names
 }
 
-// winToUnixWSL maps a Windows path to its WSL mount form: C:\Users\a\src becomes
-// <root>c/Users/a/src (root is "/mnt/" by default). A path that is not a
-// drive-letter path is returned unchanged.
 func winToUnixWSL(p, root string) string {
 	p = strings.TrimSpace(p)
 	if root == "" {

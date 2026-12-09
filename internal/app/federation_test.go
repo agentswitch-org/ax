@@ -1,7 +1,11 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -9,13 +13,10 @@ import (
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-// The federation roster starts every configured host as pending (its fetch is
-// in flight) and flips each to its fetched state as results are recorded,
-// keeping config order regardless of completion order.
 func TestFederationRosterPendingThenResolved(t *testing.T) {
 	fed := newFederation([]config.Host{{Name: "one"}, {Name: "two"}})
 
-	r := fed.roster(3)
+	_, _, r := fed.snapshot(3)
 	if len(r) != 3 || r[0].Name != "local" || r[0].State != view.HostLocal || r[0].Sessions != 3 {
 		t.Fatalf("roster should lead with local, got %+v", r)
 	}
@@ -23,9 +24,8 @@ func TestFederationRosterPendingThenResolved(t *testing.T) {
 		t.Fatalf("unfetched hosts should be pending, got %+v", r)
 	}
 
-	// two answers first; the roster keeps config order anyway.
-	fed.record("two", hostResult{sessions: []session.Session{{ID: "x", Host: "two"}}, state: view.HostOnline})
-	r = fed.roster(3)
+	fed.record("two", hostResult{sessions: []session.Session{{Details: session.Details{ID: "x"}, Host: "two"}}, state: view.HostOnline})
+	_, _, r = fed.snapshot(3)
 	if r[1].Name != "one" || r[1].State != view.HostPending {
 		t.Fatalf("one should still be pending, got %+v", r[1])
 	}
@@ -34,38 +34,157 @@ func TestFederationRosterPendingThenResolved(t *testing.T) {
 	}
 
 	fed.record("one", hostResult{state: view.HostOffline})
-	r = fed.roster(3)
+	_, _, r = fed.snapshot(3)
 	if r[1].State != view.HostOffline {
 		t.Fatalf("one should flip to offline, got %+v", r[1])
 	}
 }
 
-// merged folds in only hosts that answered online: a pending host isn't in
-// the set yet, an offline one never contributes, and runtime state merges
-// across hosts.
 func TestFederationMergedSkipsPendingAndOffline(t *testing.T) {
 	fed := newFederation([]config.Host{{Name: "one"}, {Name: "two"}, {Name: "dead"}})
 
 	fed.record("two", hostResult{
-		sessions: []session.Session{{ID: "b", Host: "two"}},
-		rt:       map[string]state.Runtime{"two/b": {State: view.StateLive}},
+		sessions: []session.Session{{Details: session.Details{ID: "b"}, Host: "two"}},
+		rt:       map[string]state.Runtime{"two/b": {State: state.Live}},
 		state:    view.HostOnline,
 	})
-	ss, rt := fed.merged()
+	ss, rt, _ := fed.snapshot(0)
 	if len(ss) != 1 || ss[0].ID != "b" {
 		t.Fatalf("only two's sessions should merge while one is pending, got %+v", ss)
 	}
-	if rt["two/b"].State != view.StateLive {
+	if rt["two/b"].State != state.Live {
 		t.Fatalf("two's runtime state should merge, got %+v", rt)
 	}
 
 	fed.record("one", hostResult{
-		sessions: []session.Session{{ID: "a", Host: "one"}},
+		sessions: []session.Session{{Details: session.Details{ID: "a"}, Host: "one"}},
 		state:    view.HostOnline,
 	})
 	fed.record("dead", hostResult{state: view.HostOffline})
-	ss, _ = fed.merged()
+	ss, _, _ = fed.snapshot(0)
 	if len(ss) != 2 || ss[0].ID != "a" || ss[1].ID != "b" {
 		t.Fatalf("merged sessions should follow config order (one then two), got %+v", ss)
+	}
+}
+
+func TestPickerRejectsInvalidInitialAndReloadedConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("AX_CONFIG", path)
+	if err := os.WriteFile(path, []byte("layout='invalid'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if v := (App{}).loadPickView(); v.Err == nil {
+		t.Fatal("initial invalid config was ignored")
+	}
+	if v := (App{}).fedSnapshot(nil); v.Err == nil {
+		t.Fatal("invalid reload was ignored")
+	}
+}
+
+func TestFederationRefreshRetainsRowsWithoutOverlappingRequests(t *testing.T) {
+	fed := newFederation([]config.Host{{Name: "remote"}})
+	old := session.Session{Details: session.Details{ID: "old"}, Host: "remote"}
+	fed.record("remote", hostResult{sessions: []session.Session{old}, state: view.HostOnline})
+	entered := make(chan struct{}, 4)
+	replies := make(chan hostResult, 4)
+	var calls atomic.Int32
+	stubFetchHost(t, func(config.Host) ([]session.Session, map[string]state.Runtime, string) {
+		calls.Add(1)
+		entered <- struct{}{}
+		r := <-replies
+		return r.sessions, r.rt, r.state
+	})
+	now := time.Now()
+	fed.refresh(now, nil).Wait()
+	if calls.Load() != 0 {
+		t.Fatal("refetched before the cooldown elapsed")
+	}
+	pending := fed.refresh(now.Add(2*remoteRefreshInterval), nil)
+	defer pending.Wait()
+	defer close(replies)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("due refresh did not start")
+	}
+	fed.refresh(now.Add(3*remoteRefreshInterval), nil).Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("overlapping host fetches: %d", calls.Load())
+	}
+	ss, _, roster := fed.snapshot(2)
+	if len(ss) != 1 || ss[0].ID != "old" || roster[1].State != view.HostOnline {
+		t.Fatalf("refresh erased the existing snapshot: %+v / %+v", ss, roster)
+	}
+	next := session.Session{Details: session.Details{ID: "new"}, Host: "remote"}
+	replies <- hostResult{sessions: []session.Session{next}, rt: map[string]state.Runtime{"remote/new": {State: state.Live}}, state: view.HostOnline}
+	pending.Wait()
+	ss, rt, roster := fed.snapshot(2)
+	if len(ss) != 1 || ss[0].ID != "new" || rt["remote/new"].State != state.Live || roster[1].Sessions != 1 {
+		t.Fatalf("completed refresh was not applied: %+v / %+v / %+v", ss, rt, roster)
+	}
+	replies <- hostResult{state: view.HostOffline}
+	fed.refresh(time.Now().Add(2*remoteRefreshInterval), nil).Wait()
+	ss, rt, roster = fed.snapshot(2)
+	if len(ss) != 0 || len(rt) != 0 || roster[1].State != view.HostOffline {
+		t.Fatalf("failed refresh reported stale rows as online: %+v / %+v / %+v", ss, rt, roster)
+	}
+	replies <- hostResult{sessions: []session.Session{next}, state: view.HostOnline}
+	fed.refresh(time.Now().Add(2*remoteRefreshInterval), nil).Wait()
+	ss, _, roster = fed.snapshot(2)
+	if len(ss) != 1 || roster[1].State != view.HostOnline {
+		t.Fatalf("offline host did not recover: %+v / %+v", ss, roster)
+	}
+}
+
+func TestPickerReindexStartsRemoteRefreshWithoutWaitingForTransport(t *testing.T) {
+	localID := isolatedIndex(t, "remote")
+	fed := newFederation([]config.Host{{Name: "remote"}})
+	entered, release := make(chan struct{}), make(chan struct{})
+	stubFetchHost(t, func(config.Host) ([]session.Session, map[string]state.Runtime, string) {
+		close(entered)
+		<-release
+		return nil, nil, view.HostOnline
+	})
+	defer close(release)
+	result := make(chan bool, 1)
+	go func() {
+		snapshot := (App{}).fedSnapshot(fed)
+		result <- len(snapshot.Sessions) == 1 && snapshot.Sessions[0].ID == localID
+	}()
+	select {
+	case ok := <-result:
+		if !ok {
+			t.Fatal("reindex lost the local session")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reindex waited for the blocked remote transport")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("picker reindex never requested fresh remote sessions")
+	}
+}
+
+func TestPickerFilteringPreservesFederationAndLocalSnapshots(t *testing.T) {
+	local := []session.Session{{Details: session.Details{ID: "recipe", Mode: "recipe"}}, {Details: session.Details{ID: "local", Harness: "custom"}}}
+	remote := []session.Session{{Details: session.Details{ID: "recipe", Harness: "recipe"}, Host: "remote"}, {Details: session.Details{ID: "remote", Harness: "custom"}, Host: "remote"}}
+	fed := newFederation([]config.Host{{Name: "remote"}})
+	fed.record("remote", hostResult{sessions: remote, state: view.HostOnline})
+	for range 2 {
+		got := pickSnapshot(config.Config{}, local, fed).Sessions
+		if len(got) != 2 || got[0].ID != "local" || got[1].ID != "remote" {
+			t.Fatalf("picker sessions = %+v", got)
+		}
+	}
+	stored, _, _ := fed.snapshot(len(local))
+	if len(local) != 2 || local[0].ID != "recipe" || len(stored) != 2 || stored[0].ID != "recipe" {
+		t.Fatal("picker filtering mutated its source snapshot")
+	}
+	for _, input := range [][]session.Session{nil, {}, {{Details: session.Details{ID: "recipe", Mode: "recipe"}}}} {
+		got := pickSnapshot(config.Config{}, input, nil).Sessions
+		if got == nil || len(got) != 0 {
+			t.Fatalf("empty picker snapshot must be present and empty: %+v", got)
+		}
 	}
 }

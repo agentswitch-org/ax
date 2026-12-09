@@ -11,25 +11,19 @@ LDFLAGS := -X $(PKG).Version=$(VERSION) -X $(PKG).Commit=$(COMMIT)$(DIRTY) -X $(
 .PHONY: build install clean models linux deploy check
 
 build:
-	go build -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/ax
+	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/ax
 
 install: build
 	install -d $(PREFIX)/bin
 	install -m 0755 $(BIN) $(PREFIX)/bin/$(BIN)
 
-# Cross-compile a static Linux binary for a remote host. Set ARCH=arm64 for ARM.
-# CGO is off so the binary carries no libc dependency.
 ARCH ?= amd64
 linux:
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -ldflags "$(LDFLAGS)" -o $(BIN)-linux-$(ARCH) ./cmd/ax
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)-linux-$(ARCH) ./cmd/ax
 
-# Copy the Linux binary to a host's PATH, e.g.
-#   make deploy HOST=remote-code DEST=.local/bin/ax
 deploy: linux
 	scp $(BIN)-linux-$(ARCH) $(HOST):$(DEST)
 
-# Refresh the checked-in model snapshot from models.dev, then rebuild so it is
-# re-embedded into the binary.
 models:
 	./$(BIN) models update
 	cp $${XDG_STATE_HOME:-$$HOME/.local/state}/ax/models.json internal/models/models.json

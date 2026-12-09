@@ -1,18 +1,37 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/agentswitch-org/ax/internal/notify"
 )
 
-// An args-only override for a built-in must keep the built-in's glob/resume/
-// launch, so a user can add flags without restating (and drifting from) the whole
-// harness.
+func TestLoadRejectsInvalidStringLists(t *testing.T) {
+	for _, field := range []string{"glob", "db", "quit"} {
+		for _, value := range []string{"false", "42", `['valid', 42]`, `['valid', ['nested']]`} {
+			t.Run(field+"/"+value, func(t *testing.T) {
+				section := "[[harness]]\nname = 'fixture'"
+				if field == "quit" {
+					section = "[keys]"
+				}
+				path := filepath.Join(t.TempDir(), "config.toml")
+				data := fmt.Sprintf("auto_stores=false\n%s\n%s = %s\n", section, field, value)
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("AX_CONFIG", path)
+				if _, err := Load(); err == nil || !strings.Contains(err.Error(), "string") {
+					t.Fatalf("invalid %s=%s: want string-type error, got %v", field, value, err)
+				}
+			})
+		}
+	}
+}
+
 func TestLoadArgsOnlyOverrideKeepsBuiltin(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte(`
@@ -45,108 +64,24 @@ args = "--dangerously-skip-permissions"
 	}
 }
 
-func TestRetentionConfigDefaultsAndOverrides(t *testing.T) {
-	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "missing.toml"))
-	cfg, err := Load()
-	if err != nil {
-		t.Fatal(err)
+func TestHarnessNamesResolveConfiguredExecutables(t *testing.T) {
+	cfg := Config{Harnesses: []Harness{
+		{Name: "custom", Resume: `cd {dir} && '/tools/custom harness' --session {id}`},
+		{Name: "wrapped", LaunchArgv: []string{"sh", "-c", `exec /tools/native-cli "$@"`}},
+	}}
+	names := cfg.HarnessNames()
+	for _, name := range []string{"custom", "wrapped", "custom harness", "native-cli"} {
+		if !names[name] {
+			t.Errorf("configured executable %q missing: %v", name, names)
+		}
 	}
-	if !cfg.Retention.AutoRetire || cfg.Retention.RetainAfter != "10m" || !cfg.Retention.PruneCrashed ||
-		!cfg.Retention.ReapConcludedWorkers || cfg.Retention.ReapAfter != "60s" || cfg.Retention.ReapDelay() != time.Minute {
-		t.Fatalf("default retention = %+v", cfg.Retention)
-	}
-
-	path := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(path, []byte(`
-[retention]
-auto_retire = false
-retain_after = "30m"
-prune_crashed = false
-reap_concluded_workers = false
-reap_after = "2m"
-	`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AX_CONFIG", path)
-	cfg, err = Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Retention.AutoRetire || cfg.Retention.RetainAfter != "30m" || cfg.Retention.PruneCrashed ||
-		cfg.Retention.ReapConcludedWorkers || cfg.Retention.ReapAfter != "2m" || cfg.Retention.ReapDelay() != 2*time.Minute {
-		t.Fatalf("overridden retention = %+v", cfg.Retention)
+	for _, name := range []string{"cd", "sh", "exec"} {
+		if names[name] {
+			t.Errorf("shell command %q identified as a harness", name)
+		}
 	}
 }
 
-func TestLocalComposeDirsLoadRawPaths(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(path, []byte(`
-behaviors_dir = "~/ax/behaviors"
-recipes_dir = "C:\\Users\\noah\\ax\\recipes"
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AX_CONFIG", path)
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.BehaviorsDir != "~/ax/behaviors" {
-		t.Fatalf("BehaviorsDir = %q, want raw ~/ax/behaviors", cfg.BehaviorsDir)
-	}
-	if cfg.RecipesDir != `C:\Users\noah\ax\recipes` {
-		t.Fatalf("RecipesDir = %q, want raw Windows path", cfg.RecipesDir)
-	}
-}
-
-// With no explicit path set, behaviors_dir/recipes_dir default to a sibling of
-// the config file, so content dropped next to the config is picked up with no
-// config edit. This holds whether the config file is present-but-silent or
-// absent entirely.
-func TestContentDirsDefaultToConfigSibling(t *testing.T) {
-	wantBehaviors := func() string { return filepath.Join(filepath.Dir(Path()), "behaviors") }
-	wantRecipes := func() string { return filepath.Join(filepath.Dir(Path()), "recipes") }
-
-	// Config file present but with no behaviors_dir/recipes_dir keys.
-	path := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(path, []byte(`
-[[harness]]
-name = "claude"
-args = "--foo"
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AX_CONFIG", path)
-	cfg, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.BehaviorsDir != wantBehaviors() {
-		t.Fatalf("empty-config BehaviorsDir = %q, want sibling %q", cfg.BehaviorsDir, wantBehaviors())
-	}
-	if cfg.RecipesDir != wantRecipes() {
-		t.Fatalf("empty-config RecipesDir = %q, want sibling %q", cfg.RecipesDir, wantRecipes())
-	}
-
-	// Config file absent entirely.
-	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "missing.toml"))
-	cfg, err = Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.BehaviorsDir != wantBehaviors() {
-		t.Fatalf("absent-config BehaviorsDir = %q, want sibling %q", cfg.BehaviorsDir, wantBehaviors())
-	}
-	if cfg.RecipesDir != wantRecipes() {
-		t.Fatalf("absent-config RecipesDir = %q, want sibling %q", cfg.RecipesDir, wantRecipes())
-	}
-}
-
-// The built-in codex and pi templates must carry the flags their current CLIs
-// (codex 0.142.x, pi 0.80.x) need to launch, resume, and run drivably. A drift
-// here (a renamed/dropped flag, or losing the approval bypass) silently breaks
-// the ax-driven interactive loop, so pin the load-bearing pieces.
 func TestCodexAndPiBuiltinTemplates(t *testing.T) {
 	byName := map[string]Harness{}
 	for _, h := range Default().Harnesses {
@@ -154,57 +89,47 @@ func TestCodexAndPiBuiltinTemplates(t *testing.T) {
 	}
 
 	codex := byName["codex"]
-	// The interactive launch AND resume must both bypass per-command approval so
-	// an `ax send` can drive the session to completion without a human.
-	for _, tmpl := range []string{codex.Launch, codex.Resume} {
-		if !strings.Contains(tmpl, "--sandbox danger-full-access") || !strings.Contains(tmpl, `approval_policy="never"`) {
-			t.Fatalf("codex template missing sandbox/approval bypass: %q", tmpl)
+	for _, h := range Default().Harnesses {
+		for _, cmd := range []string{h.Resume, h.Launch, strings.Join(h.ResumeArgv, " "), strings.Join(h.LaunchArgv, " ")} {
+			for _, flag := range []string{"--approve", "approval_policy", "danger-full-access", "--dangerously"} {
+				if strings.Contains(cmd, flag) {
+					t.Fatalf("interactive default changes native policy: %s", cmd)
+				}
+			}
+		}
+		if len(h.ResumeArgv) == 0 || len(h.LaunchArgv) == 0 {
+			t.Fatalf("missing native argv for %s", h.Name)
 		}
 	}
 	if !strings.Contains(codex.Resume, "codex resume {id}") {
 		t.Fatalf("codex resume must address the session by id: %q", codex.Resume)
 	}
-	if !strings.Contains(codex.LaunchHeadless, "codex exec") || !strings.Contains(codex.LaunchHeadless, "--skip-git-repo-check") {
-		t.Fatalf("codex headless must use `codex exec --skip-git-repo-check`: %q", codex.LaunchHeadless)
-	}
 
 	pi := byName["pi"]
-	// pi mints an exact id from --session-id (so ax can hold/heartbeat it from the
-	// start), resumes by --session, and carries the system prompt for {behavior}.
-	if !strings.Contains(pi.Launch, "--session-id {newid}") || !strings.Contains(pi.Launch, "--append-system-prompt {behavior}") {
-		t.Fatalf("pi launch drifted: %q", pi.Launch)
-	}
-	if !strings.Contains(pi.Resume, "pi --approve --session {id}") {
-		t.Fatalf("pi resume drifted: %q", pi.Resume)
-	}
-	// --approve defuses pi's "Trust project folder?" modal, which otherwise
-	// freezes an ax-driven session in any dir carrying `.pi/` resources. Every pi
-	// invocation ax makes (interactive launch, headless, resume) must carry it.
-	for _, tmpl := range []string{pi.Launch, pi.LaunchHeadless, pi.Resume} {
-		if !strings.Contains(tmpl, "--approve") {
-			t.Fatalf("pi template missing --approve project-trust bypass: %q", tmpl)
-		}
+	if !strings.Contains(pi.Launch, "--session-id {newid}") || !strings.Contains(pi.Resume, "--session {transcript}") {
+		t.Fatalf("pi native session addressing drifted: %+v", pi)
 	}
 	if len(pi.Glob) != 1 || pi.Glob[0] != "~/.pi/agent/sessions/*/*.jsonl" {
 		t.Fatalf("pi glob drifted from the on-disk flat layout: %q", pi.Glob)
 	}
-	// The id-extracting regexes are load-bearing for indexing sessions off disk;
-	// a drift here silently drops every session from the picker.
+
 	if !strings.Contains(pi.IDRe, "?P<id>") {
 		t.Fatalf("pi IDRe lost its id capture group: %q", pi.IDRe)
 	}
 	if len(codex.Glob) != 1 || codex.Glob[0] != "~/.codex/sessions/*/*/*/rollout-*.jsonl" || !strings.Contains(codex.IDRe, "?P<id>") {
 		t.Fatalf("codex glob/IDRe drifted: glob=%q idre=%q", codex.Glob, codex.IDRe)
 	}
-	// claude stays a plain human path: no sandbox/approval/trust flags leak into
-	// its interactive templates.
+
 	claude := byName["claude"]
 	if strings.Contains(claude.Launch, "danger-full-access") || strings.Contains(claude.Launch, "--approve") {
 		t.Fatalf("claude launch must stay unchanged: %q", claude.Launch)
 	}
+	agy := byName["antigravity"]
+	if strings.Join(agy.ResumeArgv, " ") != "agy --conversation {id}" || strings.Join(agy.LaunchArgv, " ") != "agy" || len(agy.DB) != 1 || agy.DB[0] != "~/.gemini/antigravity-cli/conversation_summaries.db" {
+		t.Fatalf("Antigravity native defaults = %+v", agy)
+	}
 }
 
-// notify = "bell" (string form) parses into Notify.Attention with Events nil.
 func TestNotifyStringFormParse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte(`notify = "bell"`+"\n"), 0o600); err != nil {
@@ -223,7 +148,6 @@ func TestNotifyStringFormParse(t *testing.T) {
 	}
 }
 
-// [notify] table form parses into Notify.Events with Attention empty.
 func TestNotifyTableFormParse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte(`
@@ -252,37 +176,6 @@ needs-you   = "bell"
 	}
 }
 
-// metrics.textfile is off by default (empty string) and parses when set, so
-// the run-conclusion textfile write stays opt-in.
-func TestMetricsTextfileGate(t *testing.T) {
-	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "missing.toml"))
-	cfg, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Metrics.Textfile != "" {
-		t.Fatalf("default Metrics.Textfile should be empty, got %q", cfg.Metrics.Textfile)
-	}
-
-	path := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(path, []byte(`
-[metrics]
-textfile = "/var/lib/node_exporter/textfile_collector/ax.prom"
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AX_CONFIG", path)
-	cfg, err = Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Metrics.Textfile != "/var/lib/node_exporter/textfile_collector/ax.prom" {
-		t.Fatalf("Metrics.Textfile = %q", cfg.Metrics.Textfile)
-	}
-}
-
-// [[bind]] entries are user-defined (no built-in defaults) and parse through
-// Load like [[host]].
 func TestBindTableParse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte(`
@@ -313,9 +206,6 @@ file = "~/notes/backlog.md"
 	}
 }
 
-// MuxPrefix is empty by default (mux backends resolve that to "ax:") and reads
-// through from user config, including the "off" sentinel that disables
-// namespacing entirely.
 func TestMuxPrefixLoad(t *testing.T) {
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "missing.toml"))
 	cfg, err := Load()
@@ -340,9 +230,6 @@ func TestMuxPrefixLoad(t *testing.T) {
 	}
 }
 
-// MuxGroup is empty by default (grouping off) and must read through from user
-// config; before this it was silently dropped on load, so mux_group had no
-// effect for anyone who set it.
 func TestMuxGroupLoad(t *testing.T) {
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "missing.toml"))
 	cfg, err := Load()
@@ -429,8 +316,6 @@ visible = false
 	}
 }
 
-// A list-valued glob and auto_stores=false decode through Load and resolve to
-// exactly the named stores (the *StringList pointer-decode path).
 func TestLoadGlobListAndAutoStores(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte(`
@@ -442,7 +327,7 @@ glob = ["/one/*.jsonl", "/two/*.jsonl"]
 		t.Fatal(err)
 	}
 	t.Setenv("AX_CONFIG", path)
-	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir()) // must be ignored: auto off
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -465,5 +350,43 @@ glob = ["/one/*.jsonl", "/two/*.jsonl"]
 	st := claude.EffectiveStores()
 	if len(st) != 2 || st[0].Glob != "/one/*.jsonl" || !st[0].Primary {
 		t.Fatalf("stores wrong (env leaked or list dropped): %+v", st)
+	}
+}
+
+func TestHarnessCommandOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		body     string
+		wantArgv bool
+	}{
+		{"resume='custom --resume {id}'", false},
+		{"resume_argv=['custom','--resume','{id}']", true},
+		{"args='--custom'", true},
+	} {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		if err := os.WriteFile(path, []byte("auto_stores=false\n[[harness]]\nname='codex'\n"+tc.body+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", path)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var h Harness
+		for _, candidate := range cfg.Harnesses {
+			if candidate.Name == "codex" {
+				h = candidate
+			}
+		}
+		if (len(h.ResumeArgv) > 0) != tc.wantArgv {
+			t.Fatalf("%s: %+v", tc.body, h)
+		}
+
+	}
+}
+
+func TestHarnessNamesIncludeNativeExecutables(t *testing.T) {
+	names := Default().HarnessNames()
+	if !names["antigravity"] || !names["agy"] || !names["codex"] {
+		t.Fatalf("native harness names = %v", names)
 	}
 }

@@ -4,18 +4,21 @@ go 1.26.4
 
 require (
 	github.com/BurntSushi/toml v1.6.0
-	github.com/Microsoft/go-winio v0.6.2
+	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/creack/pty v1.1.24
-	github.com/mattn/go-runewidth v0.0.24
-	golang.org/x/sys v0.46.0
-	golang.org/x/term v0.44.0
+	github.com/google/uuid v1.6.0
+	github.com/mattn/go-runewidth v0.0.27
+	golang.org/x/sys v0.47.0
+	golang.org/x/term v0.45.0
 	modernc.org/sqlite v1.53.0
+	mvdan.cc/sh/v3 v3.14.1
 )
 
 require (
-	github.com/clipperhouse/uax29/v2 v2.2.0 // indirect
+	github.com/clipperhouse/displaywidth v0.11.0 // indirect
+	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
-	github.com/google/uuid v1.6.0 // indirect
+	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect

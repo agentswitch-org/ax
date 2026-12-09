@@ -7,11 +7,8 @@ import (
 	"github.com/agentswitch-org/ax/internal/keys"
 )
 
-// newPreviewPicker builds a headless picker (sc nil => previewViewH is 24) whose
-// preview holds n lines, so the viewport math is exercised without a screen or a
-// transcript on disk.
 func newPreviewPicker(n int) *picker {
-	p := &picker{km: keys.Build(nil)}
+	p := &picker{km: keys.Build[[]string](nil)}
 	lines := make([]string, n)
 	for i := range lines {
 		lines[i] = "line " + strconv.Itoa(i)
@@ -20,8 +17,6 @@ func newPreviewPicker(n int) *picker {
 	return p
 }
 
-// A freshly built preview lands at the newest turn (the bottom of the pane),
-// not scrolled to the oldest line at the top.
 func TestPlacePreviewSticksToBottom(t *testing.T) {
 	p := newPreviewPicker(100)
 	p.previewStick = true
@@ -34,8 +29,6 @@ func TestPlacePreviewSticksToBottom(t *testing.T) {
 	}
 }
 
-// Scrolling up detaches from the bottom (history holds still); returning to the
-// last screen re-attaches the auto-stick.
 func TestScrollPreviewDetachAndReattach(t *testing.T) {
 	p := newPreviewPicker(100)
 	p.previewStick = true
@@ -50,7 +43,7 @@ func TestScrollPreviewDetachAndReattach(t *testing.T) {
 		t.Fatalf("after one line up previewTop = %d, want %d", p.previewTop, bottom-1)
 	}
 
-	p.scrollPreview(1) // back to the bottom
+	p.scrollPreview(1)
 	if !p.previewStick {
 		t.Fatal("scrolling back to the last screen should re-attach the auto-stick")
 	}
@@ -59,10 +52,7 @@ func TestScrollPreviewDetachAndReattach(t *testing.T) {
 	}
 }
 
-// While detached (scrolled into history), new streamed turns must not yank the
-// viewport; while attached, they keep it pinned to the newest.
 func TestPlacePreviewStreamingRespectsDetach(t *testing.T) {
-	// Detached at the top: growing the transcript leaves the view put.
 	p := newPreviewPicker(100)
 	p.previewStick = false
 	p.previewTop = 0
@@ -72,7 +62,6 @@ func TestPlacePreviewStreamingRespectsDetach(t *testing.T) {
 		t.Fatalf("detached view moved on stream: previewTop = %d, want 0", p.previewTop)
 	}
 
-	// Attached: growing the transcript follows the newest turn.
 	p.previewStick = true
 	p.placePreview()
 	if want := p.previewMaxTop(); p.previewTop != want {
@@ -80,8 +69,6 @@ func TestPlacePreviewStreamingRespectsDetach(t *testing.T) {
 	}
 }
 
-// The preview go-to-top / go-to-bottom actions move the preview viewport (not
-// the row cursor) and toggle the stick accordingly.
 func TestPreviewTopBottomActions(t *testing.T) {
 	p := newPreviewPicker(100)
 	p.previewStick = true

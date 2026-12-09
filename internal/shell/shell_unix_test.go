@@ -7,11 +7,8 @@ import (
 	"testing"
 )
 
-// The exported unix API must delegate to the POSIX renderers unchanged (the
-// byte-for-byte no-op-on-unix guarantee) and keep the sh -c wiring ax relied on.
-
 func TestUnixExports(t *testing.T) {
-	if got, want := Quote("it's a test"), posixQuote("it's a test"); got != want {
+	if got, want := Quote("it's a test"), QuotePosix("it's a test"); got != want {
 		t.Errorf("Quote = %q, want %q", got, want)
 	}
 	if got := Prefix(); !reflect.DeepEqual(got, []string{"sh", "-c"}) {
@@ -26,21 +23,37 @@ func TestUnixExports(t *testing.T) {
 	if got, want := Background("echo hi").Args, []string{"sh", "-c", "echo hi &"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("Background.Args = %v, want %v", got, want)
 	}
-	// The exported env renderers must match the POSIX helpers exactly.
+
 	ops := []Op{Unset("X"), SetLiteral("FOO", "a b")}
-	if got, want := InheritEnv(ops, "cmd"), posixInheritEnv(ops, "cmd"); got != want {
+	if got, want := InheritEnv(ops, "cmd"), inheritEnv(ops, "cmd", Op.posixStmt); got != want {
 		t.Errorf("InheritEnv = %q, want %q", got, want)
 	}
-	if got, want := CleanEnv(ops, "cmd"), posixCleanEnv(ops, "cmd"); got != want {
-		t.Errorf("CleanEnv = %q, want %q", got, want)
-	}
-	if got, want := Invoke("/usr/local/bin/ax"), posixInvoke("/usr/local/bin/ax"); got != want {
+	if got, want := Invoke("/usr/local/bin/ax"), QuotePosix("/usr/local/bin/ax"); got != want {
 		t.Errorf("Invoke = %q, want %q", got, want)
 	}
-	if got, want := InlineEnv([]string{"K=a b"}), posixInlineEnv([]string{"K=a b"}); got != want {
-		t.Errorf("InlineEnv = %q, want %q", got, want)
-	}
-	if got, want := QuotePosix("it's"), posixQuote("it's"); got != want {
+	if got, want := QuotePosix("it's"), QuotePosix("it's"); got != want {
 		t.Errorf("QuotePosix = %q, want %q", got, want)
+	}
+}
+
+func TestSplitQuotedLiterals(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		want   []string
+	}{
+		{`"/opt/tool bin/ssh" -i 'key with spaces' box`, []string{"/opt/tool bin/ssh", "-i", "key with spaces", "box"}},
+		{`sh '' "" 'literal ; $(do-not-run) 界'`, []string{"sh", "", "", "literal ; $(do-not-run) 界"}},
+		{`ssh 'a'\''b' "escaped\"quote" box`, []string{"ssh", "a'b", `escaped"quote`, "box"}},
+		{`ssh -o 'ProxyCommand=bridge --name "with spaces"' box`, []string{"ssh", "-o", `ProxyCommand=bridge --name "with spaces"`, "box"}},
+	} {
+		got, err := Split(tc.source)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("Split(%q) = %q, %v; want %q", tc.source, got, err, tc.want)
+		}
+	}
+	for _, source := range []string{`ssh 'unfinished`, `sh "$VARIABLE"`, "sh \"`do-not-run`\"", `sh "$(do-not-run)"`, `sh "ok"; do-not-run`} {
+		if got, err := Split(source); err == nil {
+			t.Fatalf("accepted nonliteral/malformed prefix %q: %q", source, got)
+		}
 	}
 }

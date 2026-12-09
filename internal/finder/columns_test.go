@@ -1,6 +1,7 @@
 package finder
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,11 +10,93 @@ import (
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/models"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
+func runColumnKeys(t *testing.T, p *picker, input ...ev) string {
+	t.Helper()
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc = &screen{rows: 24, cols: 80, out: out, events: make(chan ev, len(input)+1)}
+	for _, e := range input {
+		p.sc.events <- e
+	}
+	p.sc.events <- ev{t: evCtrlC}
+	p.handle(ev{t: evRune, r: '|'})
+	data, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view.StripANSI(string(data))
+}
+
+func TestColumnPopupSearchToggleOrderAndCancel(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	p.Config = view.WithDefaultColumns(config.Config{})
+	p.sortCol, p.selCol = view.ColumnIndex(p.Config, "opened"), view.ColumnIndex(p.Config, "dir")
+	input := decodeString(t, "cost "+strings.Repeat("\x1b[D", 30)+"\x15\r")
+	frame := runColumnKeys(t, p, input...)
+	if p.Config.Columns[0] != "cost" || !strings.Contains(frame, "search ❯ cost") {
+		t.Fatalf("search and reorder failed: %v\n%s", p.Config.Columns, frame)
+	}
+	if view.ColumnKey(p.Config, p.sortCol) != "opened" || view.ColumnKey(p.Config, p.selCol) != "dir" {
+		t.Fatal("reordering changed the active sort or selected column")
+	}
+	saved := loadPrefs()
+	if len(saved.Columns) == 0 || saved.Columns[0].Key != "cost" || !saved.Columns[0].Visible {
+		t.Fatalf("column changes not persisted: %+v", saved.Columns)
+	}
+	want := append([]string(nil), p.Config.Columns...)
+	runColumnKeys(t, p, append(decodeString(t, "cost \x1b[C"), ev{t: evEsc})...)
+	if !reflect.DeepEqual(want, p.Config.Columns) || !reflect.DeepEqual(saved, loadPrefs()) {
+		t.Fatal("cancel applied changes")
+	}
+	reopened := colTestPicker(nil)
+	reopened.colPrefs = loadPrefs().Columns
+	reopened.applySavedColLayout()
+	if !reflect.DeepEqual(reopened.Config.Columns, want) {
+		t.Fatalf("reopened columns = %v, want %v", reopened.Config.Columns, want)
+	}
+}
+
+func TestColumnPopupEmptySearchAndReset(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	p.Config.Columns = []string{"cost", "id"}
+	frame := runColumnKeys(t, p, decodeString(t, "zzzzzz \x1b[D\x1b[C+-\x12\r")...)
+	if !strings.Contains(frame, "no matching columns") {
+		t.Fatal("missing empty search state")
+	}
+	if want := view.WithDefaultColumns(config.Config{}).Columns; !reflect.DeepEqual(p.Config.Columns, want) {
+		t.Fatalf("reset = %v, want %v", p.Config.Columns, want)
+	}
+}
+
+func TestCostSummariesRequireVisibleColumn(t *testing.T) {
+	p := pivotPicker()
+	p.groupBy = "dir"
+	p.Sessions[0].Cost, p.Sessions[0].HasCost = 12, true
+	for _, show := range []bool{false, true, false} {
+		p.Config = view.WithDefaultColumns(config.Config{})
+		if show {
+			p.Config.Columns = append(p.Config.Columns, "cost")
+		}
+		p.recompute()
+		bar := view.StripANSI(view.Navbar("NORMAL", p.summary, "", 120))
+		header := view.StripANSI(p.headerLine(p.groupRows[0], -1, 120))
+		if strings.Contains(bar, "$12") != show || strings.Contains(header, "$12") != show {
+			t.Fatalf("show=%v: navbar=%q header=%q", show, bar, header)
+		}
+	}
+}
+
 func colTestPicker(cols []string) *picker {
-	return &picker{cfg: config.Config{Columns: cols}, km: keys.Build(nil)}
+	return &picker{View: View{Config: config.Config{Columns: cols}}, km: keys.Build[[]string](nil)}
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -27,13 +110,11 @@ func colRowKey(rows []colRow, key string) (colRow, bool) {
 	return colRow{}, false
 }
 
-// The modal lists every registry column, marking the ones currently in the layout
-// visible and the rest hidden.
 func TestCurrentColRowsCoversEveryColumn(t *testing.T) {
 	p := colTestPicker([]string{"harness", "model", "title"})
 	rows := p.currentColRows()
-	if len(rows) < len(view.AllColumns(p.cfg)) {
-		t.Fatalf("rows = %d, want >= %d", len(rows), len(view.AllColumns(p.cfg)))
+	if len(rows) < len(view.AllColumns(p.Config)) {
+		t.Fatalf("rows = %d, want >= %d", len(rows), len(view.AllColumns(p.Config)))
 	}
 	for _, k := range []string{"harness", "model", "title"} {
 		r, ok := colRowKey(rows, k)
@@ -47,7 +128,6 @@ func TestCurrentColRowsCoversEveryColumn(t *testing.T) {
 	}
 }
 
-// Toggling a column off drops its header/row cell; toggling it back on restores it.
 func TestColumnToggleHidesColumn(t *testing.T) {
 	p := colTestPicker([]string{"harness", "model", "title"})
 	rows := p.currentColRows()
@@ -58,7 +138,7 @@ func TestColumnToggleHidesColumn(t *testing.T) {
 	}
 	p.setColLayout(rows)
 
-	header := view.StripANSI(view.Columns(p.cfg, 0, 0, false))
+	header := view.StripANSI(view.Columns(p.Config, 0, 0, false))
 	if strings.Contains(header, "MODEL") {
 		t.Fatalf("MODEL still shown after hide: %q", header)
 	}
@@ -72,38 +152,35 @@ func TestColumnToggleHidesColumn(t *testing.T) {
 		}
 	}
 	p.setColLayout(rows)
-	if header = view.StripANSI(view.Columns(p.cfg, 0, 0, false)); !strings.Contains(header, "MODEL") {
+	if header = view.StripANSI(view.Columns(p.Config, 0, 0, false)); !strings.Contains(header, "MODEL") {
 		t.Fatalf("MODEL not restored after re-enable: %q", header)
 	}
 }
 
-// Reordering rows changes the horizontal order the header renders in.
 func TestColumnReorderChangesOrder(t *testing.T) {
 	p := colTestPicker([]string{"harness", "model", "title"})
 	rows := p.currentColRows()
-	rows[0], rows[1] = rows[1], rows[0] // model now precedes harness
+	rows[0], rows[1] = rows[1], rows[0]
 	p.setColLayout(rows)
 
-	if p.cfg.Columns[0] != "model" || p.cfg.Columns[1] != "harness" {
-		t.Fatalf("order not applied: %v", p.cfg.Columns[:2])
+	if p.Config.Columns[0] != "model" || p.Config.Columns[1] != "harness" {
+		t.Fatalf("order not applied: %v", p.Config.Columns[:2])
 	}
-	header := view.StripANSI(view.Columns(p.cfg, 0, 0, false))
+	header := view.StripANSI(view.Columns(p.Config, 0, 0, false))
 	mi, hi := strings.Index(header, "MODEL"), strings.Index(header, "HARNESS")
 	if mi < 0 || hi < 0 || mi > hi {
 		t.Fatalf("MODEL should precede HARNESS: %q", header)
 	}
 }
 
-// Widening a (non-last) column grows the rendered header by exactly the delta;
-// widths are clamped to the sane bounds.
 func TestColumnWidthAdjustsRenderAndClamps(t *testing.T) {
 	p := colTestPicker([]string{"model", "harness", "title"})
-	base := view.StripANSI(view.Columns(p.cfg, 0, 0, false))
+	base := view.StripANSI(view.Columns(p.Config, 0, 0, false))
 
 	rows := p.currentColRows()
-	rows[0].width = clampColW(rows[0].width + colWidthStep) // widen model
+	rows[0].width = clampColW(rows[0].width + colWidthStep)
 	p.setColLayout(rows)
-	wide := view.StripANSI(view.Columns(p.cfg, 0, 0, false))
+	wide := view.StripANSI(view.Columns(p.Config, 0, 0, false))
 	if len(wide) != len(base)+colWidthStep {
 		t.Fatalf("header width delta = %d, want %d", len(wide)-len(base), colWidthStep)
 	}
@@ -116,20 +193,17 @@ func TestColumnWidthAdjustsRenderAndClamps(t *testing.T) {
 	}
 }
 
-// The saved layout round-trips through savePrefs/loadPrefs, and an unrelated
-// prefs write (a scope/group-by toggle) does not drop it.
 func TestColumnLayoutRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 
 	want := []colPref{{"harness", true, 10}, {"model", false, 14}, {"title", true, 40}}
-	savePrefs(uiPrefs{Scope: int(scopeLive), GroupBy: "dir", Columns: want})
+	savePrefs(uiPrefs{GroupBy: "dir", Columns: want})
 	got := loadPrefs()
 	if !reflect.DeepEqual(got.Columns, want) {
 		t.Fatalf("columns round-trip: got %+v, want %+v", got.Columns, want)
 	}
 
-	// A scope toggle re-saves via saveCurrentPrefs; the column layout must survive.
 	p := &picker{colPrefs: got.Columns, collapsed: map[string]bool{}, scope: scopeWorking}
 	p.saveCurrentPrefs()
 	if reloaded := loadPrefs(); !reflect.DeepEqual(reloaded.Columns, want) {
@@ -137,14 +211,11 @@ func TestColumnLayoutRoundTrip(t *testing.T) {
 	}
 }
 
-// applyColRows persists the modal layout and re-applies it to the live cfg.
 func TestApplyColRowsPersistsAndApplies(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 
-	p := &picker{
-		cfg:       config.Config{Columns: []string{"harness", "model", "title"}},
-		km:        keys.Build(nil),
+	p := &picker{View: View{Config: config.Config{Columns: []string{"harness", "model", "title"}}}, km: keys.Build[[]string](nil),
 		collapsed: map[string]bool{},
 		marks:     map[string]bool{},
 		visual:    -1,
@@ -158,8 +229,8 @@ func TestApplyColRowsPersistsAndApplies(t *testing.T) {
 	}
 	p.applyColRows(rows)
 
-	if strings.Contains(view.StripANSI(view.Columns(p.cfg, 0, 0, false)), "HARNESS") {
-		t.Fatalf("harness not hidden after apply: %v", p.cfg.Columns)
+	if strings.Contains(view.StripANSI(view.Columns(p.Config, 0, 0, false)), "HARNESS") {
+		t.Fatalf("harness not hidden after apply: %v", p.Config.Columns)
 	}
 	saved := loadPrefs()
 	h, ok := colRowKey(prefsToRows(saved.Columns), "harness")
@@ -176,19 +247,15 @@ func prefsToRows(ps []colPref) []colRow {
 	return out
 }
 
-// Config [[column]] defaults set default width/visibility/order, and reset
-// (defaultColRows) reverts to exactly them.
 func TestColumnConfigDefaultsAndReset(t *testing.T) {
-	p := &picker{
-		cfg: config.Config{
-			Columns: []string{"harness", "model", "title"},
-			ColumnDefaults: []config.ColumnDefault{
-				{Key: "title", Width: 40},
-				{Key: "id", Visible: boolPtr(true)},     // id is not default-visible; config shows it
-				{Key: "model", Visible: boolPtr(false)}, // hide an otherwise-default column
-			},
+	p := &picker{View: View{Config: config.Config{
+		Columns: []string{"harness", "model", "title"},
+		ColumnDefaults: []config.ColumnDefault{
+			{Key: "title", Width: 40, Visible: boolPtr(true)},
+			{Key: "id", Visible: boolPtr(true)},
+			{Key: "model", Visible: boolPtr(false)},
 		},
-		km: keys.Build(nil),
+	}}, km: keys.Build[[]string](nil),
 	}
 	rows := p.defaultColRows()
 
@@ -202,11 +269,11 @@ func TestColumnConfigDefaultsAndReset(t *testing.T) {
 		t.Fatalf("model should be config-hidden, got %+v (ok=%v)", m, ok)
 	}
 
-	p.setColLayout(rows) // simulate reset
-	if p.cfg.Columns[0] != "title" {
-		t.Fatalf("reset order not applied: %v", p.cfg.Columns)
+	p.setColLayout(rows)
+	if p.Config.Columns[0] != "title" {
+		t.Fatalf("reset order not applied: %v", p.Config.Columns)
 	}
-	header := view.StripANSI(view.Columns(p.cfg, 0, 0, false))
+	header := view.StripANSI(view.Columns(p.Config, 0, 0, false))
 	if !strings.Contains(header, "ID") {
 		t.Fatalf("config-visible id missing after reset: %q", header)
 	}
@@ -215,17 +282,11 @@ func TestColumnConfigDefaultsAndReset(t *testing.T) {
 	}
 }
 
-// The persisted layout is re-applied over a freshly loaded, auto-augmented cfg,
-// so a reindex/relaunch keeps the user's chosen visible set and widths.
 func TestApplySavedColLayoutReappliesOverReload(t *testing.T) {
-	p := &picker{
-		cfg: config.Config{Columns: []string{"harness", "model", "title"}},
-		km:  keys.Build(nil),
-	}
-	// A full snapshot, exactly as the modal's OK writes it: title, harness visible;
-	// everything else (including model) hidden.
+	p := &picker{View: View{Config: config.Config{Columns: []string{"harness", "model", "title"}}}, km: keys.Build[[]string](nil)}
+
 	full := p.currentColRows()
-	full[0], full[1] = full[1], full[0] // model, harness, title, ...
+	full[0], full[1] = full[1], full[0]
 	var saved []colPref
 	for _, r := range full {
 		vis := r.key == "harness" || r.key == "title"
@@ -235,7 +296,7 @@ func TestApplySavedColLayoutReappliesOverReload(t *testing.T) {
 		}
 		saved = append(saved, colPref{Key: r.key, Visible: vis, Width: w})
 	}
-	// Put title first in the saved order.
+
 	for i, sp := range saved {
 		if sp.Key == "title" {
 			saved = append([]colPref{sp}, append(saved[:i:i], saved[i+1:]...)...)
@@ -244,34 +305,49 @@ func TestApplySavedColLayoutReappliesOverReload(t *testing.T) {
 	}
 	p.colPrefs = saved
 	p.applySavedColLayout()
-	if got := p.cfg.Columns; len(got) != 2 || got[0] != "title" || got[1] != "harness" {
+	if got := p.Config.Columns; len(got) != 2 || got[0] != "title" || got[1] != "harness" {
 		t.Fatalf("saved layout not re-applied: %v", got)
 	}
-	if p.cfg.ColWidths["title"] != 40 {
-		t.Fatalf("saved width not applied: %d", p.cfg.ColWidths["title"])
+	if p.Config.ColWidths["title"] != 40 {
+		t.Fatalf("saved width not applied: %d", p.Config.ColWidths["title"])
 	}
-	header := view.StripANSI(view.Columns(p.cfg, 0, 0, false))
+	header := view.StripANSI(view.Columns(p.Config, 0, 0, false))
 	if strings.Contains(header, "MODEL") {
 		t.Fatalf("model should stay hidden after reload: %q", header)
 	}
 
-	// A row still renders cleanly under the re-applied layout.
-	row := view.StripANSI(view.Row(p.cfg, models.DB{},
-		session.Session{Harness: "claude", Title: "hello"}, view.RowMeta{State: view.StateLive}, 0))
+	row := view.StripANSI(view.Row(p.Config, models.DB{},
+		session.Session{Details: session.Details{Harness: "claude", Title: "hello"}}, view.RowMeta{Runtime: state.Runtime{State: state.Live}}, 0))
 	if !strings.Contains(row, "hello") {
 		t.Fatalf("row missing title cell: %q", row)
 	}
 }
 
-// With neither a saved layout nor config defaults, applySavedColLayout leaves the
-// cfg untouched (default behavior is preserved).
 func TestApplySavedColLayoutNoopWithoutPrefs(t *testing.T) {
 	p := colTestPicker([]string{"harness", "model", "title"})
 	p.applySavedColLayout()
-	if !reflect.DeepEqual(p.cfg.Columns, []string{"harness", "model", "title"}) {
-		t.Fatalf("cfg.Columns mutated by no-op: %v", p.cfg.Columns)
+	if !reflect.DeepEqual(p.Config.Columns, []string{"harness", "model", "title"}) {
+		t.Fatalf("cfg.Columns mutated by no-op: %v", p.Config.Columns)
 	}
-	if p.cfg.ColWidths != nil {
-		t.Fatalf("ColWidths set by no-op: %v", p.cfg.ColWidths)
+	if p.Config.ColWidths != nil {
+		t.Fatalf("ColWidths set by no-op: %v", p.Config.ColWidths)
+	}
+}
+
+func TestSavedLayoutAddsOpenedBeforeAge(t *testing.T) {
+	p := &picker{colPrefs: []colPref{
+		{Key: "model", Visible: true, Width: 16},
+		{Key: "age", Visible: true, Width: 4},
+		{Key: "title", Visible: true, Width: 40},
+	}}
+	rows := p.savedColRows()
+	if rows[1].key != "opened" || !rows[1].visible || rows[2].key != "age" {
+		t.Fatalf("new column not beside recency: %+v", rows[:4])
+	}
+	p.colPrefs = append(p.colPrefs, colPref{Key: "opened", Visible: false, Width: 11})
+	for _, row := range p.savedColRows() {
+		if row.key == "opened" && row.visible {
+			t.Fatal("explicitly hidden opened column was restored")
+		}
 	}
 }

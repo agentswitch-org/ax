@@ -4,16 +4,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
-// writeText drops a plain-text transcript sidecar and returns its path. The test
-// harness uses Format "opencode" so view.TextFile returns the file verbatim (no
-// textcache rebuild), letting the search engine grep exactly this content.
 func writeText(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
@@ -27,9 +26,6 @@ func searchHarness() config.Config {
 	return config.Config{Harnesses: []config.Harness{{Name: "test", Format: "opencode"}}}
 }
 
-// Ranked search orders matches by hit count (most first) and carries each
-// session's metadata plus matched-line snippets, so one call is the whole
-// reuse-vs-spawn evidence set.
 func TestSearchResultsRankedByHits(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dir := t.TempDir()
@@ -40,9 +36,9 @@ func TestSearchResultsRankedByHits(t *testing.T) {
 	none := writeText(t, dir, "none.txt", "nothing relevant here\njust prose\n")
 
 	sessions := []session.Session{
-		{ID: "s-fewer", Harness: "test", File: fewer, Task: "study caching", Labels: []string{"project=blog"}, CtxTok: 100, CtxWindow: 200000, Last: time.Unix(1000, 0)},
-		{ID: "s-most", Harness: "test", File: most, Task: "warm the cache", Labels: []string{"project=blog"}, CtxTok: 50, CtxWindow: 200000, Last: time.Unix(2000, 0)},
-		{ID: "s-none", Harness: "test", File: none, Task: "something else", Last: time.Unix(3000, 0)},
+		{Details: session.Details{ID: "s-fewer", Harness: "test", Name: "study caching", Labels: []string{"project=blog"}, CtxTok: 100, CtxWindow: 200000, Last: time.Unix(1000, 0)}, File: fewer},
+		{Details: session.Details{ID: "s-most", Harness: "test", Name: "warm the cache", Labels: []string{"project=blog"}, CtxTok: 50, CtxWindow: 200000, Last: time.Unix(2000, 0)}, File: most},
+		{Details: session.Details{ID: "s-none", Harness: "test", Name: "something else", Last: time.Unix(3000, 0)}, File: none},
 	}
 
 	var a App
@@ -57,8 +53,8 @@ func TestSearchResultsRankedByHits(t *testing.T) {
 	if got[0].Hits <= got[1].Hits {
 		t.Fatalf("top result must have the most hits: %d vs %d", got[0].Hits, got[1].Hits)
 	}
-	// Metadata rides along, no second `ax list --json` needed.
-	if got[0].Task != "warm the cache" || got[0].Project != "blog" || got[0].CtxWindow != 200000 {
+
+	if got[0].Name != "warm the cache" || got[0].Project != "blog" || got[0].CtxWindow != 200000 {
 		t.Fatalf("result missing session metadata: %+v", got[0])
 	}
 	if len(got[0].Snippets) == 0 {
@@ -66,7 +62,6 @@ func TestSearchResultsRankedByHits(t *testing.T) {
 	}
 }
 
-// Recency breaks a hit-count tie, so equally-relevant sessions rank freshest-first.
 func TestSearchResultsRecencyTiebreak(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dir := t.TempDir()
@@ -76,8 +71,8 @@ func TestSearchResultsRecencyTiebreak(t *testing.T) {
 	newer := writeText(t, dir, "newer.txt", "token budget\n")
 
 	sessions := []session.Session{
-		{ID: "older", Harness: "test", File: older, Last: time.Unix(1000, 0)},
-		{ID: "newer", Harness: "test", File: newer, Last: time.Unix(9000, 0)},
+		{Details: session.Details{ID: "older", Harness: "test", Last: time.Unix(1000, 0)}, File: older},
+		{Details: session.Details{ID: "newer", Harness: "test", Last: time.Unix(9000, 0)}, File: newer},
 	}
 	var a App
 	got := a.searchResults(cfg, sessions, "token budget")
@@ -89,14 +84,12 @@ func TestSearchResultsRecencyTiebreak(t *testing.T) {
 	}
 }
 
-// A remote row is not searched locally (its sidecar lives on its owner), and an
-// empty query matches nothing.
 func TestSearchResultsSkipsRemoteAndEmpty(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dir := t.TempDir()
 	cfg := searchHarness()
 	f := writeText(t, dir, "r.txt", "cache cache\n")
-	sessions := []session.Session{{ID: "r", Host: "box", Harness: "test", File: f}}
+	sessions := []session.Session{{Details: session.Details{ID: "r", Harness: "test"}, Host: "box", File: f}}
 
 	var a App
 	if got := a.searchResults(cfg, sessions, "cache"); len(got) != 0 {
@@ -107,16 +100,13 @@ func TestSearchResultsSkipsRemoteAndEmpty(t *testing.T) {
 	}
 }
 
-// The --json envelope is documented and stable: a "results" array of rich
-// objects plus a ranked "ids" list for older/id-only consumers, with the
-// documented field names present.
 func TestSearchJSONShape(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dir := t.TempDir()
 	cfg := searchHarness()
 	f := writeText(t, dir, "a.txt", "cache cache cache\n")
 	sessions := []session.Session{
-		{ID: "a", Harness: "test", File: f, Task: "t", Last: time.Unix(1, 0), CtxTok: 1, CtxWindow: 2},
+		{Details: session.Details{ID: "a", Harness: "test", Name: "t", Last: time.Unix(1, 0), CtxTok: 1, CtxWindow: 2}, File: f},
 	}
 
 	var a App
@@ -142,12 +132,24 @@ func TestSearchJSONShape(t *testing.T) {
 	if _, ok := back["ids"]; !ok {
 		t.Fatal("json envelope missing backward-compatible ids list")
 	}
-	// The documented per-result fields survive a round-trip.
+
 	var one []map[string]json.RawMessage
 	json.Unmarshal(back["results"], &one)
-	for _, field := range []string{"id", "task", "state", "ctx_tok", "ctx_window", "last", "hits", "snippets"} {
+	for _, field := range []string{"id", "name", "state", "ctx_tok", "ctx_window", "last", "hits", "snippets"} {
 		if _, ok := one[0][field]; !ok {
 			t.Fatalf("result object missing documented field %q", field)
 		}
+	}
+}
+
+func TestSearchSnippetPreservesUTF8AtLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.txt")
+	prefix := strings.Repeat("a", 199)
+	if err := os.WriteFile(path, []byte(prefix+"界 tail"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := snippetLines(path, []int{1}, 1)
+	if len(got) != 1 || !utf8.ValidString(got[0]) || got[0] != prefix {
+		t.Fatalf("search snippet = %q, want %q", got, prefix)
 	}
 }

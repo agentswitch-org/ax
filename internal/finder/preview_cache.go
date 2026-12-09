@@ -1,33 +1,231 @@
 package finder
 
-// Cached previews are an optimization, not an ever-growing copy of the user's
-// history. Keep a small working set. One oversized preview may exceed the byte
-// budget while displayed, but it evicts the other cached bodies.
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/models"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/view"
+)
+
 const maxCachedPreviews = 32
 const maxPreviewCacheBytes = 8 << 20
 
-func (p *picker) cachePreview(key string, lines []string) {
+type previewID struct{ key, query string }
+type previewRevision struct {
+	file        string
+	last, mtime time.Time
+	mtimeOK     bool
+}
+type previewResult struct {
+	previewID
+	rev     previewRevision
+	lines   []string
+	matches []int
+}
+
+func (p *picker) cachePreview(result previewResult) {
 	if p.previewCache == nil {
-		p.previewCache = make(map[string][]string)
+		p.previewCache = make(map[previewID]previewResult)
 	}
-	p.previewCache[key] = lines
+	p.previewCache[result.previewID] = result
 	bytes := 0
-	for _, body := range p.previewCache {
-		for _, line := range body {
+	for _, cached := range p.previewCache {
+		for _, line := range cached.lines {
 			bytes += len(line)
 		}
 	}
-	for old, body := range p.previewCache {
+	for id, cached := range p.previewCache {
 		if len(p.previewCache) <= maxCachedPreviews && bytes <= maxPreviewCacheBytes {
 			break
 		}
-		if old == key {
+		if id == result.previewID {
 			continue
 		}
-		for _, line := range body {
+		for _, line := range cached.lines {
 			bytes -= len(line)
 		}
-		delete(p.previewCache, old)
-		delete(p.previewRev, old)
+		delete(p.previewCache, id)
 	}
+}
+
+func (p *picker) previewQuery() string {
+	if p.contentMode() {
+		return strings.TrimSpace(p.query)
+	}
+	return ""
+}
+
+func (p *picker) usePreview(result previewResult) {
+	p.preview, p.matchLines = result.lines, result.matches
+	if p.shownPreview != result.previewID {
+		p.matchIdx = 0
+		p.previewStick = result.query == ""
+		if len(p.matchLines) > 0 {
+			p.previewTop = max(p.matchLines[0]-2, 0)
+		}
+	}
+	p.shownPreview = result.previewID
+	p.matchIdx = clamp(p.matchIdx, 0, max(len(p.matchLines)-1, 0))
+	p.previewKey = result.key
+	p.placePreview()
+}
+
+func (p *picker) applyPreview(result previewResult) {
+	delete(p.fetching, result.previewID)
+	if result.query != "" {
+		p.contentInFlight = false
+		p.previewDirty = true
+	}
+	p.cachePreview(result)
+	if cur, ok := p.cur(); ok && session.Key(cur) == result.key && p.previewQuery() == result.query {
+		p.usePreview(result)
+	}
+}
+
+func (p *picker) buildPreview() {
+	p.previewDirty = false
+	s, ok := p.cur()
+	if !ok {
+		p.preview, p.matchLines = nil, nil
+		p.previewTop, p.previewKey = 0, ""
+		p.shownPreview = previewID{}
+		return
+	}
+	key, query := session.Key(s), p.previewQuery()
+	delete(p.newKeys, key)
+	if key != p.previewKey {
+		p.previewStick = true
+		p.previewLeft, p.previewTop, p.previewKey = 0, 0, key
+	}
+	if cached, ok := p.previewCache[previewID{key, query}]; ok {
+		p.usePreview(cached)
+		if !cached.rev.same(s) {
+			p.kickPreviewFetch(s, query)
+		}
+		return
+	}
+	if p.previewReady == nil {
+		result := previewLines(p.Config, p.Models, s, p.RemotePreview, query)
+		p.cachePreview(result)
+		p.usePreview(result)
+		return
+	}
+	label := "  loading preview"
+	if query != "" {
+		label = "  loading search preview"
+	}
+	if s.Host != "" && p.RemotePreview != nil {
+		label += " from " + s.Host
+	}
+	p.preview, p.matchLines = []string{"", label + " …"}, nil
+	p.previewTop = 0
+	p.kickPreviewFetch(s, query)
+}
+
+func (p *picker) kickPreviewFetch(s session.Session, query string) {
+	id := previewID{session.Key(s), query}
+	if p.fetching[id] || p.previewReady == nil || query != "" && p.contentInFlight {
+		return
+	}
+	if p.fetching == nil {
+		p.fetching = map[previewID]bool{}
+	}
+	p.fetching[id] = true
+	if query != "" {
+		p.contentInFlight = true
+	}
+	cfg, db, remote, ready, done := p.Config, p.Models, p.RemotePreview, p.previewReady, p.done
+	go func() {
+		result := previewLines(cfg, db, s, remote, query)
+		select {
+		case ready <- result:
+		case <-done:
+		}
+	}()
+}
+
+func previewLines(cfg config.Config, db models.DB, s session.Session, remote func(session.Session) []string, query string) previewResult {
+	result := previewResult{previewID: previewID{session.Key(s), query}, rev: previewRevisionFor(s)}
+	switch {
+	case s.Host != "" && remote != nil:
+		result.lines = remote(s)
+	case query != "":
+		data, err := os.ReadFile(view.TextFile(cfg, s))
+		if err != nil {
+			result.lines, result.rev = []string{fmt.Sprintf("Cannot read transcript: %v", err)}, previewRevision{}
+			return result
+		}
+		result.lines = strings.Split(string(data), "\n")
+	default:
+		result.lines = strings.Split(view.Preview(cfg, db, s), "\n")
+	}
+	lowerQuery := strings.ToLower(query)
+	for i, line := range result.lines {
+		line = expandTabs(line)
+		result.lines[i] = line
+		if query != "" {
+			result.lines[i] = view.Highlight(line, query)
+			if strings.Contains(strings.ToLower(line), lowerQuery) {
+				result.matches = append(result.matches, i)
+			}
+		}
+	}
+	return result
+}
+
+func previewRevisionFor(s session.Session) previewRevision {
+	rev := previewRevision{file: s.File, last: s.Last}
+	if s.File != "" && s.Host == "" {
+		if st, err := os.Stat(s.File); err == nil {
+			rev.mtime, rev.mtimeOK = st.ModTime(), true
+		}
+	}
+	return rev
+}
+
+func (r previewRevision) same(s session.Session) bool {
+	other := previewRevisionFor(s)
+	return r.file == other.file && r.last.Equal(other.last) && r.mtimeOK == other.mtimeOK && (!r.mtimeOK || r.mtime.Equal(other.mtime))
+}
+
+func expandTabs(s string) string { return strings.ReplaceAll(s, "\t", "    ") }
+
+func (p *picker) stepMatch(d int) {
+	if len(p.matchLines) == 0 {
+		return
+	}
+	p.matchIdx = clamp(p.matchIdx+d, 0, len(p.matchLines)-1)
+	p.previewTop = max(p.matchLines[p.matchIdx]-2, 0)
+	p.previewStick = false
+}
+
+func (p *picker) previewViewH() int {
+	if p.sc == nil {
+		return 24
+	}
+	return max(p.previewHeight()-1, 0)
+}
+
+func (p *picker) previewMaxTop() int {
+	return max(len(p.preview)-p.previewViewH(), 0)
+}
+
+func (p *picker) placePreview() {
+	maxTop := p.previewMaxTop()
+	if p.previewStick {
+		p.previewTop = maxTop
+		return
+	}
+	p.previewTop = clamp(p.previewTop, 0, maxTop)
+}
+
+func (p *picker) scrollPreview(d int) {
+	maxTop := p.previewMaxTop()
+	p.previewTop = clamp(p.previewTop+d, 0, maxTop)
+	p.previewStick = p.previewTop >= maxTop
 }

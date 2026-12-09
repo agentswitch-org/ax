@@ -2,18 +2,13 @@ package app
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-// App tests exercise discovery as well as commands. A temporary state directory
-// alone still leaves default transcript stores pointing at the developer's home.
-// Start the whole suite in an empty fixture home; tests can override individual
-// paths without ever making the developer's history a prerequisite for passing.
 func TestMain(m *testing.M) {
-	// Helper subprocesses must inherit the calling test's more specific fixture
-	// paths, rather than replacing them with a second empty home.
 	if os.Getenv("AX_APP_TEST_ISOLATED") == "1" {
 		os.Exit(m.Run())
 	}
@@ -53,4 +48,60 @@ func TestMain(m *testing.M) {
 		return m.Run()
 	}()
 	os.Exit(code)
+}
+
+func isolate(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "cfg"))
+
+	t.Setenv("AX_CONFIG", "")
+	configDir := filepath.Join(home, "cfg", "ax")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.toml"), []byte("auto_stores = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+func writeClaudeTranscript(t *testing.T, home, id, report string) {
+	t.Helper()
+	dir := filepath.Join(home, ".claude", "projects", "proj")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := `{"type":"user","message":{"content":"go"},"timestamp":"2026-07-02T00:00:00Z"}` + "\n" +
+		`{"type":"assistant","message":{"id":"a","model":"claude-opus-4-8","content":` +
+		mustJSON(report) + `,"usage":{"output_tokens":6}},"timestamp":"2026-07-02T00:00:01Z"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	fn()
+	w.Close()
+	os.Stderr = orig
+
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func mustJSON(s string) string {
+	return `"` + s + `"`
 }

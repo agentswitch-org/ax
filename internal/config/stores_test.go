@@ -33,7 +33,7 @@ func TestLoadCopiedDefaultStoreKeepsDiscovery(t *testing.T) {
 				if h.Name != "codex" {
 					continue
 				}
-				got := h.PrimaryStore()
+				got := h.EffectiveStores()[0]
 				if (got.Source == "env:CODEX_HOME") != tc.auto {
 					t.Fatalf("primary store = %+v, want automatic discovery %v", got, tc.auto)
 				}
@@ -46,8 +46,6 @@ func TestLoadCopiedDefaultStoreKeepsDiscovery(t *testing.T) {
 
 func boolp(b bool) *bool { return &b }
 
-// A built-in harness with no env override and no WSL boundary resolves to a
-// single primary store from its default glob.
 func TestResolveStoresDefaultSingle(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	cfg := Config{Harnesses: []Harness{{Name: "claude", Format: "claude", Glob: StringList{"~/.claude/projects/*/*.jsonl"}}}}
@@ -64,8 +62,6 @@ func TestResolveStoresDefaultSingle(t *testing.T) {
 	}
 }
 
-// CLAUDE_CONFIG_DIR set to a non-default location makes that the primary store,
-// with the built-in default kept as a secondary.
 func TestResolveStoresEnvOverrideBecomesPrimary(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
@@ -81,7 +77,6 @@ func TestResolveStoresEnvOverrideBecomesPrimary(t *testing.T) {
 	}
 }
 
-// A user who names glob explicitly opts out of the env override entirely.
 func TestResolveStoresUserGlobSkipsEnv(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	cfg := Config{Harnesses: []Harness{{Name: "claude", Format: "claude", Glob: StringList{"/explicit/*.jsonl"}}}}
@@ -92,7 +87,6 @@ func TestResolveStoresUserGlobSkipsEnv(t *testing.T) {
 	}
 }
 
-// auto_stores = false disables env and cross-boundary discovery.
 func TestResolveStoresAutoOff(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	cfg := Config{AutoStores: boolp(false), Harnesses: []Harness{{Name: "claude", Format: "claude", Glob: StringList{"~/.claude/projects/*/*.jsonl"}}}}
@@ -103,7 +97,6 @@ func TestResolveStoresAutoOff(t *testing.T) {
 	}
 }
 
-// A list-valued glob yields one store per entry, first = primary.
 func TestResolveStoresGlobList(t *testing.T) {
 	cfg := Config{AutoStores: boolp(false), Harnesses: []Harness{{Name: "claude", Format: "claude", Glob: StringList{"/a/*.jsonl", "/b/*.jsonl"}}}}
 	ResolveStores(&cfg, nil)
@@ -115,10 +108,10 @@ func TestResolveStoresGlobList(t *testing.T) {
 
 func TestWinToUnixWSL(t *testing.T) {
 	cases := map[string]string{
-		`C:\Users\noahi\src`: "/mnt/c/Users/noahi/src",
-		`D:\work`:            "/mnt/d/work",
-		`/home/agent/x`:      "/home/agent/x", // already POSIX: unchanged
-		`relative\path`:      `relative\path`, // no drive letter: unchanged
+		`C:\Users\example\src`: "/mnt/c/Users/example/src",
+		`D:\work`:              "/mnt/d/work",
+		`/home/agent/x`:        "/home/agent/x",
+		`relative\path`:        `relative\path`,
 	}
 	for in, want := range cases {
 		if got := winToUnixWSL(in, "/mnt/"); got != want {
@@ -134,7 +127,6 @@ func TestWinToUnixWSLCustomRoot(t *testing.T) {
 }
 
 func TestParseWSLList(t *testing.T) {
-	// UTF-16LE "Ubuntu\nDebian\n" as the ASCII-with-NUL bytes wsl.exe emits.
 	raw := []byte{}
 	for _, r := range "Ubuntu\r\nDebian\r\n" {
 		raw = append(raw, byte(r), 0)
@@ -146,7 +138,6 @@ func TestParseWSLList(t *testing.T) {
 }
 
 func TestWslMountRootDefault(t *testing.T) {
-	// No /etc/wsl.conf on the test host (macOS/Linux CI): the default is /mnt/.
 	if _, err := os.Stat("/etc/wsl.conf"); os.IsNotExist(err) {
 		if got := wslMountRoot(); got != "/mnt/" {
 			t.Fatalf("default mount root = %q, want /mnt/", got)
@@ -154,8 +145,6 @@ func TestWslMountRootDefault(t *testing.T) {
 	}
 }
 
-// windowsHomesUnder enumerates real user homes under a fake mount tree and skips
-// service accounts, the discovery the WSL path relies on.
 func TestWindowsHomesUnder(t *testing.T) {
 	root := t.TempDir() + "/"
 	for _, d := range []string{"c/Users/alice", "c/Users/Public", "c/Users/bob", "d/Users/carol"} {
@@ -175,15 +164,12 @@ func TestWindowsHomesUnder(t *testing.T) {
 	}
 }
 
-// Store discovery is memoized once per process: buildStores runs it per harness
-// and config.Load runs on every command and picker reindex tick, so an uncached
-// walk/spawn would repeat several times a second. The enumerator must run once
-// across repeated calls, and only resetStoreCaches re-enables it.
 func TestWindowsHomesDiscoveryMemoized(t *testing.T) {
 	saved := enumWindowsHomes
 	t.Cleanup(func() { enumWindowsHomes = saved; resetStoreCaches() })
 	resetStoreCaches()
 
+	wantHome := wslMountRoot() + "c/Users/alice"
 	calls := 0
 	enumWindowsHomes = func(root string) []string {
 		calls++
@@ -191,7 +177,7 @@ func TestWindowsHomesDiscoveryMemoized(t *testing.T) {
 	}
 	for i := 0; i < 5; i++ {
 		got := windowsHomesFromWSL()
-		if len(got) != 1 || got[0] != "/mnt/c/Users/alice" {
+		if len(got) != 1 || got[0] != wantHome {
 			t.Fatalf("call %d returned %v", i, got)
 		}
 	}
@@ -199,7 +185,6 @@ func TestWindowsHomesDiscoveryMemoized(t *testing.T) {
 		t.Fatalf("enumerator ran %d times across 5 calls, want 1 (memoization broken)", calls)
 	}
 
-	// Simulate four harnesses resolving stores in one Load: still one enumeration.
 	for range 4 {
 		windowsHomesFromWSL()
 	}
@@ -214,7 +199,6 @@ func TestWindowsHomesDiscoveryMemoized(t *testing.T) {
 	}
 }
 
-// The wsl.exe distro lister is memoized the same way (Windows side).
 func TestWSLDistroListMemoized(t *testing.T) {
 	saved := listWSLDistros
 	t.Cleanup(func() { listWSLDistros = saved; resetStoreCaches() })
@@ -225,9 +209,30 @@ func TestWSLDistroListMemoized(t *testing.T) {
 	for range 4 {
 		wslHomesFromWindows()
 	}
-	// On a non-Windows host enumWSLHomes returns before listing, so calls stays 0
-	// there; on Windows it must be exactly 1. Either way it is never > 1.
+
 	if calls > 1 {
 		t.Fatalf("wsl.exe lister ran %d times across 4 calls, want at most 1", calls)
+	}
+}
+
+func TestOpenCodeDatabaseEnvironment(t *testing.T) {
+	data := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", data)
+	for _, value := range []string{"work.db", filepath.Join(data, "separate", "work.db")} {
+		t.Setenv("OPENCODE_DB", value)
+		cfg := Default()
+		ResolveStores(&cfg, nil)
+		for _, h := range cfg.Harnesses {
+			if h.Format != "opencode" {
+				continue
+			}
+			want := value
+			if !filepath.IsAbs(want) {
+				want = filepath.Join(data, "opencode", want)
+			}
+			if got := h.Stores[0]; got.DB != want || got.Source != "env:OPENCODE_DB" {
+				t.Fatalf("store=%+v, want %s", got, want)
+			}
+		}
 	}
 }

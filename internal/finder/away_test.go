@@ -1,46 +1,43 @@
 package finder
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
 func awayPicker(sessions []session.Session, meta map[string]view.RowMeta) *picker {
-	return &picker{
-		cfg:          config.Config{Columns: []string{"status", "name", "title"}},
-		all:          sessions,
-		meta:         meta,
-		collapsed:    map[string]bool{},
+	return &picker{View: View{Config: config.Config{Columns: []string{"status", "name", "title"}},
+		Sessions: sessions,
+		Meta:     meta}, collapsed: map[string]bool{},
 		marks:        map[string]bool{},
 		visual:       -1,
-		km:           keys.Build(nil),
-		previewCache: map[string][]string{},
-		previewRev:   map[string]previewRevision{},
-		fetching:     map[string]bool{},
-		rowText:      map[string]string{},
+		km:           keys.Build[[]string](nil),
+		previewCache: map[previewID]previewResult{},
+		fetching:     map[previewID]bool{},
+		rowText:      map[columnTextKey]string{},
 	}
 }
 
-// Sessions that concluded or started needing you since the previous open get
-// the ● mark and the digest notice; previewing a row clears its mark.
 func TestComputeAway(t *testing.T) {
 	now := time.Now()
 	sessions := []session.Session{
-		{ID: "fresh-done", Last: now},
-		{ID: "old-done", Last: now.Add(-3 * time.Hour)},
-		{ID: "needs", Last: now},
-		{ID: "quiet", Last: now},
+		{Details: session.Details{ID: "fresh-done", Last: now}},
+		{Details: session.Details{ID: "old-done", Last: now.Add(-3 * time.Hour)}},
+		{Details: session.Details{ID: "needs", Last: now}},
+		{Details: session.Details{ID: "quiet", Last: now}},
 	}
 	meta := map[string]view.RowMeta{
-		"fresh-done": {Done: true, TerminalAt: now.Add(-time.Minute)},
-		"old-done":   {Done: true, TerminalAt: now.Add(-3 * time.Hour)},
-		"needs":      {State: view.StateLive, Waiting: "input"},
-		"quiet":      {State: view.StateLive},
+		"fresh-done": {Runtime: state.Runtime{Done: true, TerminalAt: now.Add(-time.Minute)}},
+		"old-done":   {Runtime: state.Runtime{Done: true, TerminalAt: now.Add(-3 * time.Hour)}},
+		"needs":      {Runtime: state.Runtime{State: state.Live, Waiting: "input"}},
+		"quiet":      {Runtime: state.Runtime{State: state.Live}},
 	}
 	p := awayPicker(sessions, meta)
 	p.prevOpen = now.Add(-time.Hour)
@@ -56,7 +53,6 @@ func TestComputeAway(t *testing.T) {
 		t.Fatal("no while-you-were-away digest")
 	}
 
-	// Previewing the row clears its dot.
 	p.recompute()
 	p.cursor = p.matchIndexOf("fresh-done")
 	p.buildPreview()
@@ -65,16 +61,14 @@ func TestComputeAway(t *testing.T) {
 	}
 }
 
-// Rows waiting on a human pin to the top of the plain browse view, above the
-// sort order; ranked (filter) and grouped views are left alone.
 func TestPinAttention(t *testing.T) {
 	sessions := []session.Session{
-		{ID: "a"}, {ID: "b"}, {ID: "c"},
+		{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}, {Details: session.Details{ID: "c"}},
 	}
 	meta := map[string]view.RowMeta{
-		"a": {State: view.StateLive},
-		"b": {State: view.StateLive, Waiting: "input"},
-		"c": {Done: true},
+		"a": {Runtime: state.Runtime{State: state.Live}},
+		"b": {Runtime: state.Runtime{State: state.Live, Waiting: "input"}},
+		"c": {Runtime: state.Runtime{Done: true}},
 	}
 	p := awayPicker(sessions, meta)
 	p.recompute()
@@ -84,15 +78,14 @@ func TestPinAttention(t *testing.T) {
 	}
 }
 
-// The all-columns filter matches text from ANY column without selecting it.
 func TestGlobalFilter(t *testing.T) {
 	sessions := []session.Session{
-		{ID: "x", Title: "fix the flaky test", Dir: "/src/blog"},
-		{ID: "y", Title: "write docs", Dir: "/src/site"},
+		{Details: session.Details{ID: "x", Title: "fix the flaky test", Dir: "/src/blog"}},
+		{Details: session.Details{ID: "y", Title: "write docs", Dir: "/src/site"}},
 	}
 	meta := map[string]view.RowMeta{"x": {}, "y": {}}
 	p := awayPicker(sessions, meta)
-	p.rowText = map[string]string{}
+	p.rowText = map[columnTextKey]string{}
 	p.enterAllFilter()
 	p.query = "blog"
 	p.recompute()
@@ -102,5 +95,27 @@ func TestGlobalFilter(t *testing.T) {
 	}
 	if p.filterColumnLabel() != "all" {
 		t.Fatalf("filter label = %q, want all", p.filterColumnLabel())
+	}
+}
+
+func TestPinAttentionKeepsStableRowsAndInput(t *testing.T) {
+	p := awayPicker([]session.Session{
+		{Details: session.Details{ID: "quiet"}},
+		{Details: session.Details{ID: "input"}},
+		{Details: session.Details{ID: "auth"}},
+	}, map[string]view.RowMeta{
+		"input": {Runtime: state.Runtime{Waiting: "input"}},
+		"auth":  {Runtime: state.Runtime{Waiting: "auth"}},
+	})
+	for _, tc := range []struct{ input, want []int }{
+		{nil, nil}, {[]int{}, []int{}}, {[]int{-1, 0, -2}, []int{-1, 0, -2}},
+		{[]int{0, 2, -1, 1, 2, -2, 0}, []int{2, 1, 2, 0, -1, -2, 0}},
+		{[]int{2, 1, 2}, []int{2, 1, 2}},
+	} {
+		original := slices.Clone(tc.input)
+		got := p.pinAttention(tc.input)
+		if !slices.Equal(got, tc.want) || !slices.Equal(tc.input, original) || (got == nil) != (tc.want == nil) {
+			t.Fatalf("input=%v result=%v want=%v", tc.input, got, tc.want)
+		}
 	}
 }

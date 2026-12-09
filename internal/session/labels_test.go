@@ -23,8 +23,8 @@ func TestLabelValue(t *testing.T) {
 
 func TestLabelKeys(t *testing.T) {
 	ss := []Session{
-		{Labels: []string{"workstream=a", "pinned"}},
-		{Labels: []string{"area=x", "workstream=b"}},
+		{Details: Details{Labels: []string{"workstream=a", "pinned"}}},
+		{Details: Details{Labels: []string{"area=x", "workstream=b"}}},
 	}
 	got := LabelKeys(ss)
 	want := []string{"workstream", "area"}
@@ -39,14 +39,14 @@ func TestEditLabels(t *testing.T) {
 		edit string
 		want []string
 	}{
-		{nil, "workstream=hd", []string{"workstream=hd"}},                             // set
-		{[]string{"workstream=hd"}, "workstream=video", []string{"workstream=video"}}, // replace (one value per key)
-		{[]string{"workstream=hd", "pinned"}, "-workstream", []string{"pinned"}},      // remove by key
-		{[]string{"workstream=hd", "pinned"}, "-pinned", []string{"workstream=hd"}},   // remove bare
-		{[]string{"workstream=hd"}, "workstream=", nil},                               // "key=" clears
-		{[]string{"pinned"}, "pinned", []string{"pinned"}},                            // add flag is idempotent
-		{[]string{"a=1"}, "  b = 2 ", []string{"a=1", "b=2"}},                         // whitespace trimmed
-		{[]string{"a=1"}, "", []string{"a=1"}},                                        // empty edit no-op
+		{nil, "workstream=hd", []string{"workstream=hd"}},
+		{[]string{"workstream=hd"}, "workstream=video", []string{"workstream=video"}},
+		{[]string{"workstream=hd", "pinned"}, "-workstream", []string{"pinned"}},
+		{[]string{"workstream=hd", "pinned"}, "-pinned", []string{"workstream=hd"}},
+		{[]string{"workstream=hd"}, "workstream=", nil},
+		{[]string{"pinned"}, "pinned", []string{"pinned"}},
+		{[]string{"a=1"}, "  b = 2 ", []string{"a=1", "b=2"}},
+		{[]string{"a=1"}, "", []string{"a=1"}},
 	}
 	for _, c := range cases {
 		got := EditLabels(c.in, c.edit)
@@ -73,11 +73,33 @@ func TestHasLabel(t *testing.T) {
 	}
 }
 
-// Re-tagging a key via the CLI fold must replace, not accumulate (the bug the
-// old app.mergeLabels had).
 func TestEditLabelsReplacesOnAdd(t *testing.T) {
 	got := EditLabels([]string{"ws=a"}, "ws=b")
 	if len(got) != 1 || got[0] != "ws=b" {
 		t.Fatalf("re-tag = %v, want [ws=b]", got)
+	}
+}
+
+func TestLabelEditsPreserveSharedLabels(t *testing.T) {
+	original := []string{"phase", "phase=old", "phase=other", "phaseful", "=emptykey", "blank=", "pair=a=b"}
+	for _, tc := range []struct {
+		edit string
+		want []string
+	}{
+		{"phase=new", []string{"phase", "phaseful", "=emptykey", "blank=", "pair=a=b", "phase=new"}},
+		{"-phase", []string{"phaseful", "=emptykey", "blank=", "pair=a=b"}},
+		{"-phase=old", []string{"phase", "phase=other", "phaseful", "=emptykey", "blank=", "pair=a=b"}},
+		{"blank=", []string{"phase", "phase=old", "phase=other", "phaseful", "=emptykey", "pair=a=b"}},
+	} {
+		t.Run(tc.edit, func(t *testing.T) {
+			shared := append([]string(nil), original...)
+			got := EditLabels(shared, tc.edit)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("labels = %v, want %v", got, tc.want)
+			}
+			if !reflect.DeepEqual(shared, original) {
+				t.Fatalf("edit changed a shared session's labels: %v", shared)
+			}
+		})
 	}
 }

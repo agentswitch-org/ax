@@ -9,10 +9,6 @@ import (
 	"time"
 )
 
-// waitFor polls for a file to appear (the detached notify command writes it),
-// returning its contents or failing after the deadline. The deadline is
-// generous for Windows, where the detached command rides two PowerShell
-// startups (Start-Process inside the backgrounding shell).
 func waitFor(t *testing.T, path string) string {
 	t.Helper()
 	for i := 0; i < 1000; i++ {
@@ -25,10 +21,6 @@ func waitFor(t *testing.T, path string) string {
 	return ""
 }
 
-// writeTmpl builds a notify command template that writes the placeholders
-// joined by "|" to path, in the platform shell Fire's command runs under:
-// printf under POSIX sh, a Set-Content pipeline under PowerShell (Fire fills
-// each placeholder as one quoted shell literal on either platform).
 func writeTmpl(path string, placeholders ...string) string {
 	if runtime.GOOS == "windows" {
 		return "(" + strings.Join(placeholders, " + '|' + ") + ") | Set-Content -NoNewline -Path '" + path + "'"
@@ -37,7 +29,6 @@ func writeTmpl(path string, placeholders ...string) string {
 		strings.Join(placeholders, " ") + " > " + path
 }
 
-// writeLiteral builds a template that writes the literal text to path.
 func writeLiteral(path, text string) string {
 	if runtime.GOOS == "windows" {
 		return "Set-Content -NoNewline -Path '" + path + "' -Value '" + text + "'"
@@ -45,7 +36,6 @@ func writeLiteral(path, text string) string {
 	return "printf '" + text + "' > " + path
 }
 
-// touchTmpl builds a template that creates path.
 func touchTmpl(path string) string {
 	if runtime.GOOS == "windows" {
 		return "New-Item -ItemType File -Path '" + path + "'"
@@ -53,7 +43,6 @@ func touchTmpl(path string) string {
 	return "touch " + path
 }
 
-// A custom command in the string-shorthand form runs with template values filled.
 func TestFireRunsCommand(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
@@ -65,7 +54,6 @@ func TestFireRunsCommand(t *testing.T) {
 	}
 }
 
-// {group} is a deprecated alias for {run}; both carry the same value.
 func TestFireGroupIsDeprecatedAliasForRun(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
@@ -77,8 +65,6 @@ func TestFireGroupIsDeprecatedAliasForRun(t *testing.T) {
 	}
 }
 
-// The summary is agent-authored text; a shell metacharacter payload in it must
-// be passed as data, never executed.
 func TestFireDoesNotInjectSummary(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
@@ -96,13 +82,11 @@ func TestFireDoesNotInjectSummary(t *testing.T) {
 	}
 }
 
-// An empty notify config is a no-op (does not panic or spawn anything).
 func TestFireEmptyIsNoop(t *testing.T) {
 	Fire(Config{}, Event{State: NeedsYou})
 	Fire(Config{}, Event{State: DoneReview})
 }
 
-// The [notify] table form fires for a named event when its key is present.
 func TestFireRunSuccessFromTable(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
@@ -115,15 +99,11 @@ func TestFireRunSuccessFromTable(t *testing.T) {
 	}
 }
 
-// The string shorthand (notify = "bell" / custom) must NOT fire for run-success;
-// it is sugar for attention states only, so adding run-success to a table form
-// is the only way to hook it.
 func TestFireStringFormDoesNotFireRunSuccess(t *testing.T) {
 	dir := t.TempDir()
 	pwned := filepath.Join(dir, "pwned")
 	Fire(Config{Attention: touchTmpl(pwned)}, Event{State: RunSuccess})
-	// Give the (non-)command time to run if the guard is missing; the Windows
-	// detached path rides two PowerShell startups, so it gets a longer window.
+
 	wait := 60 * time.Millisecond
 	if runtime.GOOS == "windows" {
 		wait = 2 * time.Second
@@ -134,7 +114,6 @@ func TestFireStringFormDoesNotFireRunSuccess(t *testing.T) {
 	}
 }
 
-// The string-form shorthand remains valid for attention states (back-compat).
 func TestFireStringFormBackCompat(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
@@ -144,7 +123,6 @@ func TestFireStringFormBackCompat(t *testing.T) {
 	}
 }
 
-// {event} and {state} carry the same value so existing templates keep working.
 func TestFireEventAndStatePlaceholdersMatch(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")

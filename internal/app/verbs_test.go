@@ -1,10 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,21 +17,24 @@ import (
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 )
 
-// GroupArg parses the current --run flag and the deprecated --group alias
-// identically (see the group->run rename).
-func TestGroupArgAcceptsRunAndDeprecatedGroup(t *testing.T) {
+func TestGroupFlagsAcceptRunAndDeprecatedGroup(t *testing.T) {
 	cases := []struct {
 		args []string
 		want string
 	}{
 		{[]string{"--run", "myrun", "x"}, "myrun"},
-		{[]string{"--group", "myrun", "x"}, "myrun"}, // deprecated alias
+		{[]string{"--group", "myrun", "x"}, "myrun"},
 		{[]string{"x"}, ""},
 	}
 	for _, c := range cases {
-		got, rest := GroupArg(c.args)
+		var got string
+		rest, err := parseFlags(c.args, map[string]any{"--run": &got, "--group": &got}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got != c.want {
 			t.Fatalf("GroupArg(%v) = %q, want %q", c.args, got, c.want)
 		}
@@ -38,7 +44,6 @@ func TestGroupArgAcceptsRunAndDeprecatedGroup(t *testing.T) {
 	}
 }
 
-// ax tag --run (and the deprecated --group alias) both set the same metadata field.
 func TestTagAcceptsRunAndDeprecatedGroup(t *testing.T) {
 	var a App
 	for _, flag := range []string{"--run", "--group"} {
@@ -53,45 +58,34 @@ func TestTagAcceptsRunAndDeprecatedGroup(t *testing.T) {
 	}
 }
 
-// `ax read <id>` resolves a full id exactly and an unambiguous short prefix to
-// the one live local session it abbreviates; an ambiguous prefix reports the
-// collision (caller errors, never fans out) and a non-matching prefix resolves
-// to nothing (caller prints "no matching session"). Federated sessions
-// (Host != "") never prefix-resolve.
 func TestReadPrefixResolution(t *testing.T) {
 	sessions := []session.Session{
-		{ID: "abc123ff-0000-4000-8000-000000000001"},
-		{ID: "abc9zz00-0000-4000-8000-000000000002"},
-		{ID: "def45600-0000-4000-8000-000000000003"},
-		{ID: "beef0000-0000-4000-8000-000000000004", Host: "win01"}, // federated
+		{Details: session.Details{ID: "abc123ff-0000-4000-8000-000000000001"}},
+		{Details: session.Details{ID: "abc9zz00-0000-4000-8000-000000000002"}},
+		{Details: session.Details{ID: "def45600-0000-4000-8000-000000000003"}},
+		{Details: session.Details{ID: "beef0000-0000-4000-8000-000000000004"}, Host: "box01"},
 	}
 
-	// exact full-id match still wins and is unambiguous by identity.
-	if got := selectSessions(sessions, "def45600-0000-4000-8000-000000000003", ""); len(got) != 1 || got[0].ID != sessions[2].ID {
-		t.Fatalf("exact match = %v, want the def session", got)
+	if got, err := readTarget(config.Config{}, sessions, "def45600-0000-4000-8000-000000000003", readOpts{}); err != nil || got.ID != sessions[2].ID {
+		t.Fatalf("exact match = %v / %v, want the def session", got, err)
 	}
 
-	// unique short prefix resolves to exactly one session.
 	if got := prefixMatches(sessions, "def456"); len(got) != 1 || got[0].ID != sessions[2].ID {
 		t.Fatalf("unique prefix %q = %v, want the def session", "def456", got)
 	}
 
-	// ambiguous prefix reports every collision so the caller can error clearly.
 	if got := prefixMatches(sessions, "abc"); len(got) != 2 {
 		t.Fatalf("ambiguous prefix %q matched %d sessions, want 2", "abc", len(got))
 	}
 
-	// non-matching prefix resolves to nothing.
 	if got := prefixMatches(sessions, "zzz"); len(got) != 0 {
 		t.Fatalf("non-matching prefix %q matched %d sessions, want 0", "zzz", len(got))
 	}
 
-	// an empty id never prefix-resolves (a whole-index fan-out would be wrong).
 	if got := prefixMatches(sessions, ""); got != nil {
 		t.Fatalf("empty prefix matched %v, want nil", got)
 	}
 
-	// a federated session is not reachable by a bare-id prefix.
 	if got := prefixMatches(sessions, "beef"); len(got) != 0 {
 		t.Fatalf("prefix %q matched a federated session %v, want 0", "beef", got)
 	}
@@ -100,10 +94,10 @@ func TestReadPrefixResolution(t *testing.T) {
 func TestResolveIDFromSessionsAcceptsUniqueLocalPrefix(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	sessions := []session.Session{
-		{ID: "abc123ff-0000-4000-8000-000000000001"},
-		{ID: "abc9zz00-0000-4000-8000-000000000002"},
-		{ID: "def45600-0000-4000-8000-000000000003"},
-		{ID: "beef0000-0000-4000-8000-000000000004", Host: "win01"},
+		{Details: session.Details{ID: "abc123ff-0000-4000-8000-000000000001"}},
+		{Details: session.Details{ID: "abc9zz00-0000-4000-8000-000000000002"}},
+		{Details: session.Details{ID: "def45600-0000-4000-8000-000000000003"}},
+		{Details: session.Details{ID: "beef0000-0000-4000-8000-000000000004"}, Host: "box01"},
 	}
 	if got := resolveIDFromSessions("def456", sessions); got != sessions[2].ID {
 		t.Fatalf("unique prefix resolved to %q, want %q", got, sessions[2].ID)
@@ -120,10 +114,10 @@ func TestResolveIDFromSessionsExactSessionBeatsStaleAlias(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	const id = "00000000-0000-4000-8000-000000000101"
 	const other = "00000000-0000-4000-8000-000000000202"
-	if err := meta.SaveAlias(id, other); err != nil {
+	if err := writeAliasFixture(id, other); err != nil {
 		t.Fatal(err)
 	}
-	got := resolveIDFromSessions(id, []session.Session{{ID: id}, {ID: other}})
+	got := resolveIDFromSessions(id, []session.Session{{Details: session.Details{ID: id}}, {Details: session.Details{ID: other}}})
 	if got != id {
 		t.Fatalf("exact local session resolved to %q, want %q", got, id)
 	}
@@ -131,14 +125,16 @@ func TestResolveIDFromSessionsExactSessionBeatsStaleAlias(t *testing.T) {
 
 func TestReadActiveFiltersDormantAndConcludedSessions(t *testing.T) {
 	sessions := []session.Session{
-		{ID: "live", Group: "run-1"},
-		{ID: "stale", Group: "run-1"},
-		{ID: "dormant", Group: "run-1"},
+		{Details: session.Details{ID: "live", Group: "run-1"}},
+		{Details: session.Details{ID: "stale", Group: "run-1"}},
+		{Details: session.Details{ID: "dormant", Group: "run-1"}},
 	}
-	snap := map[string]live.Entry{
-		"live":  {Age: live.Fresh},
-		"stale": {Age: live.Fresh + time.Second},
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := live.StartDirect("live", os.Getpid(), "fixture"); err != nil {
+		t.Fatal(err)
 	}
+	snap := live.Snapshot()
+	snap["stale"] = live.Entry{PID: os.Getpid(), StartToken: "direct:wrong-start"}
 
 	got := filterActive(filterGroup(sessions, "run-1"), snap)
 	if len(got) != 1 || got[0].ID != "live" {
@@ -146,78 +142,51 @@ func TestReadActiveFiltersDormantAndConcludedSessions(t *testing.T) {
 	}
 }
 
-func TestReadTargetsFromNowSeedsCursorAndWorkerName(t *testing.T) {
+func TestReadTargetPreservesIdentityAndTranscriptCursor(t *testing.T) {
 	path := t.TempDir() + "/worker.jsonl"
 	line := `{"type":"assistant","timestamp":"2026-07-02T00:00:00Z","message":{"role":"assistant","content":"historical","usage":{"output_tokens":1}}}` + "\n"
 	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
 		t.Fatalf("write transcript: %v", err)
 	}
 	cfg := config.Config{Harnesses: []config.Harness{{Name: "claude", Format: "claude"}}}
-	s := session.Session{ID: "worker-1", Name: "builder", Group: "run-1", Harness: "claude", File: path}
-	base := startCursors(cfg, []session.Session{s})
-
-	got := readTargets(cfg, []session.Session{s}, readOpts{fromNow: true}, base, time.Now())
-	if len(got) != 1 {
-		t.Fatalf("readTargets returned %d targets, want 1", len(got))
+	s := session.Session{Details: session.Details{ID: "worker-1", Harness: "claude", Name: "builder", Group: "run-1"}, File: path}
+	got, err := readTarget(cfg, []session.Session{s}, "worker", readOpts{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got[0].Name != "builder" || got[0].Group != "run-1" {
-		t.Fatalf("target identity = %+v, want worker name and run", got[0])
+	if got.Name != "builder" || got.Group != "run-1" || got.File != path || got.Format != "claude" {
+		t.Fatalf("target identity = %+v, want session name, group and transcript", got)
 	}
-	if !got[0].UseStartCursor || got[0].StartCursor != 1 {
-		t.Fatalf("start cursor = %+v, want explicit cursor 1 to skip history", got[0])
+	if cursor := cursorFor(got.Format, got.File); cursor != 1 {
+		t.Fatalf("transcript cursor = %d, want 1", cursor)
 	}
 }
 
-func TestRunReadExcludeSkipsSelfButKeepsWorkerText(t *testing.T) {
-	home := isolate(t)
-	selfID := "00000000-0000-0000-0000-00000000c0de"
-	workerID := "00000000-0000-0000-0000-00000000feed"
-	writeClaudeTranscript(t, home, selfID, "self progress update")
-	writeClaudeTranscript(t, home, workerID, "worker final result")
-	if err := meta.Save(selfID, meta.Meta{Group: "run-1", Harness: "claude"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := meta.Save(workerID, meta.Meta{Group: "run-1", Harness: "claude", Name: "worker"}); err != nil {
-		t.Fatal(err)
-	}
-
-	out := captureStdout(t, func() {
-		App{mux: inactiveMux{}}.Read([]string{"--run", "run-1", "--exclude", selfID, "--format", "text"})
-	})
-	if strings.Contains(out, "self progress update") {
-		t.Fatalf("excluded self turn leaked into text output:\n%s", out)
-	}
-	if !strings.Contains(out, "worker final result") {
-		t.Fatalf("worker final turn missing from text output:\n%s", out)
-	}
-}
-
-func TestRunReadFollowExcludeFromNowSkipsSelfAndEmitsWorker(t *testing.T) {
+func TestReadFollowFromNowEmitsSelectedSession(t *testing.T) {
 	home := isolate(t)
 	selfID := "00000000-0000-0000-0000-00000000c0de"
 	workerID := "00000000-0000-0000-0000-00000000feed"
 	writeClaudeTranscript(t, home, selfID, "old self turn")
 	writeClaudeTranscript(t, home, workerID, "old worker turn")
-	if err := meta.Save(selfID, meta.Meta{Group: "run-1", Harness: "claude"}); err != nil {
+	if err := meta.Save(selfID, meta.Meta{Group: "run-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := meta.Save(workerID, meta.Meta{Group: "run-1", Harness: "claude", Name: "worker"}); err != nil {
+	if err := meta.Save(workerID, meta.Meta{Group: "run-1", Name: "worker"}); err != nil {
 		t.Fatal(err)
 	}
-	writeLegacyLive(t, selfID, "ax run "+selfID)
-	writeLegacyLive(t, workerID, "ax run "+workerID)
+	writeNativeLive(t, selfID, "ax run "+selfID)
+	writeNativeLive(t, workerID, "ax run "+workerID)
 
 	done := make(chan string, 1)
 	go func() {
 		done <- captureStdout(t, func() {
 			App{mux: readTestMux{}}.Read([]string{
-				"--run", "run-1",
+				workerID,
 				"--follow",
 				"--active",
 				"--from-now",
 				"--limit", "1",
 				"--timeout", "4s",
-				"--exclude", selfID,
 			})
 		})
 	}()
@@ -247,19 +216,84 @@ type readTestMux struct{ inactiveMux }
 
 func (readTestMux) PaneTail(string, int) string { return "" }
 
-func TestDirectReadIgnoresRunExcludeFilter(t *testing.T) {
+func TestDirectReadText(t *testing.T) {
 	home := isolate(t)
 	id := "00000000-0000-0000-0000-00000000c0de"
 	writeClaudeTranscript(t, home, id, "direct read remains visible")
-	if err := meta.Save(id, meta.Meta{Group: "run-1", Harness: "claude"}); err != nil {
+	if err := meta.Save(id, meta.Meta{Group: "run-1"}); err != nil {
 		t.Fatal(err)
 	}
 
 	out := captureStdout(t, func() {
-		App{mux: inactiveMux{}}.Read([]string{id, "--exclude", id, "--format", "text"})
+		App{mux: inactiveMux{}}.Read([]string{id, "--format", "text"})
 	})
 	if !strings.Contains(out, "direct read remains visible") {
 		t.Fatalf("direct read should ignore run exclusion filter, got:\n%s", out)
+	}
+}
+
+func TestReadFollowFromNowWaitsForTranscript(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(map[bool]string{false: "new session", true: "empty transcript"}[known], func(t *testing.T) {
+			home := isolate(t)
+			id := "00000000-1111-4222-8333-444444444444"
+			path := claudeTranscriptPath(home, id)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if known {
+				if err := os.WriteFile(path, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan string, 1)
+			go func() {
+				done <- captureStdout(t, func() {
+					App{mux: readTestMux{}}.Read([]string{id, "--follow", "--from-now", "--events", "output", "--limit", "1", "--timeout", "4s"})
+				})
+			}()
+			time.Sleep(200 * time.Millisecond)
+			stamp := time.Now().UTC().Format(time.RFC3339Nano)
+			if known {
+				stamp = "2026-07-02T00:00:00Z"
+			}
+			line := `{"type":"assistant","timestamp":` + mustJSON(stamp) + `,"message":{"role":"assistant","content":"first newly discovered response"}}` + "\n"
+			if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case output := <-done:
+				var event follow.Event
+				if err := json.Unmarshal([]byte(output), &event); err != nil || event.Event != "output" || event.ID != id || event.Preview != "first newly discovered response" {
+					t.Fatalf("discovery output = %q / %v", output, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("follow did not discover transcript")
+			}
+		})
+	}
+}
+
+func TestReadTargetRejectsAmbiguityAndRemoteMatches(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	sessions := []session.Session{
+		{Details: session.Details{ID: "chat"}},
+		{Details: session.Details{ID: "chat-second"}},
+		{Details: session.Details{ID: "remote"}, Host: "fixture"},
+	}
+	for _, tc := range []struct{ id, want string }{{"chat", "chat"}, {"chat-s", "chat-second"}} {
+		if got, err := readTarget(config.Config{}, sessions, tc.id, readOpts{}); err != nil || got.ID != tc.want {
+			t.Fatalf("read %s = %+v / %v", tc.id, got, err)
+		}
+	}
+	var ambiguous errReadAmbiguous
+	if _, err := readTarget(config.Config{}, sessions, "cha", readOpts{}); !errors.As(err, &ambiguous) || ambiguous.n != 2 {
+		t.Fatalf("ambiguous selection = %v", err)
+	}
+	for _, id := range []string{"", "remote", "missing"} {
+		if _, err := readTarget(config.Config{}, sessions, id, readOpts{}); !errors.Is(err, errReadNoMatch) {
+			t.Fatalf("read %q = %v", id, err)
+		}
 	}
 }
 
@@ -288,25 +322,6 @@ func appendClaudeAssistantTurn(t *testing.T, path, text string) {
 	}
 }
 
-func TestCascadeKillOrdersRecipeRootLast(t *testing.T) {
-	root := session.Session{ID: "recipe-root", Harness: "recipe", Mode: "recipe", Group: "run-1"}
-	child := session.Session{ID: "child-1", Parent: root.ID, Group: "run-1"}
-	grandchild := session.Session{ID: "grandchild-1", Parent: child.ID, Group: "run-1"}
-	members := []session.Session{root, child, grandchild}
-	byID := map[string]session.Session{root.ID: root, child.ID: child, grandchild.ID: grandchild}
-
-	sortSessionsDeepestFirst(members, byID)
-
-	got := []string{members[0].ID, members[1].ID, members[2].ID}
-	want := []string{"grandchild-1", "child-1", "recipe-root"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("kill order = %#v, want %#v", got, want)
-	}
-}
-
-// --yolo appends the harness's permission-bypass flag to the resume args
-// exactly once, respects an explicit --args base, and degrades with a notice
-// for a harness with no bypass flag.
 func TestYoloOverride(t *testing.T) {
 	claude := config.Harness{Name: "claude", Args: "--verbose", SkipPermissions: "--dangerously-skip-permissions"}
 	if got := *yoloOverride(claude, nil); got != "--verbose --dangerously-skip-permissions" {
@@ -319,5 +334,138 @@ func TestYoloOverride(t *testing.T) {
 	pi := config.Harness{Name: "pi"}
 	if got := *yoloOverride(pi, nil); got != "" {
 		t.Errorf("yoloOverride without a bypass flag = %q, want the base args unchanged", got)
+	}
+}
+
+type killMux struct {
+	recordingWindowMux
+	closed []string
+	err    error
+}
+
+func (m *killMux) CloseWindow(id string) error {
+	m.closed = append(m.closed, id)
+	return m.err
+}
+
+func TestKillNativePaneWithoutProcessRecord(t *testing.T) {
+	isolate(t)
+	m := &killMux{}
+	if err := state.WriteHook("native", "working"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (App{mux: m}).killLocal("native"); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(m.closed, []string{"native"}) {
+		t.Fatalf("closed %v", m.closed)
+	}
+	if got := state.ComputeAll([]session.Session{{Details: session.Details{ID: "native"}}}, map[string]string{"native": "fixture-pane"})["native"].Activity; got == state.Working {
+		t.Fatal("stale activity remains after successful stop")
+	}
+}
+
+func TestKillFailureKeepsActivityAndReturnsNonzero(t *testing.T) {
+	isolate(t)
+	m := &killMux{err: errors.New("pane disappeared")}
+	if err := state.WriteHook("native", "working"); err != nil {
+		t.Fatal(err)
+	}
+	old := exitFn
+	t.Cleanup(func() { exitFn = old })
+	code := 0
+	exitFn = func(c int) { code = c }
+	output := captureStderr(t, func() { App{mux: m}.Kill([]string{"native"}) })
+	if code != 1 || !strings.Contains(output, "pane disappeared") {
+		t.Fatalf("failed stop: status=%d output=%q", code, output)
+	}
+	if got := state.ComputeAll([]session.Session{{Details: session.Details{ID: "native"}}}, map[string]string{"native": "fixture-pane"})["native"].Activity; got != state.Working {
+		t.Fatal("failed stop cleared activity")
+	}
+	if err := (App{mux: inactiveMux{}}).killLocal("unknown"); err == nil {
+		t.Fatal("unknown process reported as stopped")
+	}
+}
+
+func TestReadRejectsRetiredGroupFlagsBeforeRouting(t *testing.T) {
+	old := exitFn
+	t.Cleanup(func() { exitFn = old })
+	for _, flag := range []string{"--run", "--group", "--hosts", "--federated", "--exclude", "--exclude-self", "--identity"} {
+		t.Run(flag, func(t *testing.T) {
+			code := 0
+			exitFn = func(c int) { code = c }
+			out := captureStderr(t, func() { App{}.Read([]string{"unknown-host/session", flag, "example"}) })
+			if code != 2 || !strings.Contains(out, "retired") {
+				t.Fatalf("code=%d, error=%q", code, out)
+			}
+		})
+	}
+}
+
+func TestFollowEncodingPreservesOrderAndLimit(t *testing.T) {
+	events := []follow.Event{{ID: "fixture", Event: "output", Cursor: 1}, {ID: "fixture", Event: "turn", Cursor: 2}, {ID: "fixture", Event: "exit", Cursor: 2}}
+	for _, limit := range []int{-1, 0, 1, 2, 3, 4} {
+		var output bytes.Buffer
+		consumed, stopped := 0, false
+		sequence := func(yield func(follow.Event) bool) {
+			defer func() { stopped = true }()
+			for _, event := range events {
+				consumed++
+				if !yield(event) {
+					return
+				}
+			}
+		}
+		if err := encodeFollowEvents(&output, sequence, limit); err != nil {
+			t.Fatal(err)
+		}
+		want := events
+		if limit > 0 {
+			want = want[:min(limit, len(want))]
+		}
+		var got []follow.Event
+		decoder := json.NewDecoder(&output)
+		for decoder.More() {
+			var event follow.Event
+			if err := decoder.Decode(&event); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, event)
+		}
+		if !reflect.DeepEqual(got, want) || consumed != len(want) || !stopped {
+			t.Fatalf("limit=%d: events=%+v consumed=%d stopped=%t", limit, got, consumed, stopped)
+		}
+	}
+}
+
+type failedFollowWriter struct{ err error }
+
+func (w failedFollowWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestFollowEncodingReturnsWriteFailure(t *testing.T) {
+	failure := errors.New("fixture output unavailable")
+	consumed := 0
+	events := func(yield func(follow.Event) bool) {
+		for _, event := range []follow.Event{{Event: "output"}, {Event: "turn"}, {Event: "exit"}} {
+			consumed++
+			if !yield(event) {
+				return
+			}
+		}
+	}
+	if err := encodeFollowEvents(failedFollowWriter{failure}, events, 0); !errors.Is(err, failure) || consumed != 1 {
+		t.Fatalf("error=%v consumed=%d", err, consumed)
+	}
+}
+
+func BenchmarkFollowEncoding(b *testing.B) {
+	events := []follow.Event{{ID: "fixture", Event: "output", Cursor: 1}, {ID: "fixture", Event: "turn", Cursor: 2}, {ID: "fixture", Event: "exit", Cursor: 2}}
+	var output bytes.Buffer
+	b.ReportAllocs()
+	for b.Loop() {
+		output.Reset()
+		if err := encodeFollowEvents(&output, slices.Values(events), 0); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

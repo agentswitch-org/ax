@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -41,43 +42,56 @@ func waitEvent(t *testing.T, ch <-chan Event) Event {
 	}
 }
 
-func freshSnap(id string) func() map[string]live.Entry {
-	return func() map[string]live.Entry {
-		return map[string]live.Entry{id: {Age: 0}}
+func freshSnap(t *testing.T, id string) func() map[string]live.Entry {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := live.StartDirect(id, os.Getpid(), "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	snap := live.Snapshot()
+	return func() map[string]live.Entry { return snap }
+}
+
+func streamTo(ctx context.Context, target Target, opts Options, out chan<- Event) {
+	for event := range Stream(ctx, target, opts) {
+		select {
+		case out <- event:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
-// --- emit ---
-
-func TestEmitSendsToChannel(t *testing.T) {
-	ctx := context.Background()
-	ch := make(chan Event, 1)
-	e := Event{ID: "s1", Event: "turn"}
-	if !emit(ctx, ch, e) {
-		t.Fatal("emit should return true on success")
-	}
-	got := <-ch
-	if got.ID != "s1" || got.Event != "turn" {
-		t.Errorf("unexpected event: %+v", got)
-	}
-}
-
-func TestEmitCancelledContextReturnsFalse(t *testing.T) {
+func TestStreamCancelledContextStopsBeforePolling(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	ch := make(chan Event) // unbuffered: would block without ctx guard
-	if emit(ctx, ch, Event{Event: "turn"}) {
-		t.Fatal("emit should return false when context is already cancelled")
+	for event := range Stream(ctx, Target{}, Options{Snap: func() map[string]live.Entry {
+		t.Fatal("cancelled stream polled live sessions")
+		return nil
+	}}) {
+		t.Fatalf("cancelled stream emitted %+v", event)
 	}
 }
 
-func TestEmitFullChannelCancelledContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	ch := make(chan Event, 1)
-	ch <- Event{Event: "existing"} // fill the buffer
-	if emit(ctx, ch, Event{Event: "new"}) {
-		t.Fatal("emit should return false when channel is full and context is cancelled")
+func TestStreamStopsWhenConsumerReturns(t *testing.T) {
+	path := t.TempDir() + "/session.jsonl"
+	appendClaudeTurn(t, path, "assistant", "final output")
+	polls, events := 0, 0
+	for event := range Stream(context.Background(), Target{ID: "session", Format: "claude", File: path}, Options{
+		Events: map[string]bool{"output": true, "turn": true, "exit": true},
+		Snap: func() map[string]live.Entry {
+			polls++
+			return map[string]live.Entry{"session": {PID: 99999999, StartToken: "direct:missing-process"}}
+		},
+	}) {
+		events++
+		if event.Event != "output" || event.Preview != "final output" {
+			t.Fatalf("first event = %+v", event)
+		}
+		break
+	}
+	if polls != 1 || events != 1 {
+		t.Fatalf("polls=%d events=%d", polls, events)
 	}
 }
 
@@ -89,10 +103,9 @@ func TestStreamStartCursorSkipsHistoricalAndNamesWorker(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	out := make(chan Event, 4)
-	go Stream(ctx, Target{
+	go streamTo(ctx, Target{
 		ID: "worker-1", Name: "builder", Group: "run-1", Format: "claude", File: path,
-		StartCursor: cursor, UseStartCursor: true,
-	}, Options{Snap: freshSnap("worker-1")}, out)
+	}, Options{Since: cursor, Snap: freshSnap(t, "worker-1")}, out)
 
 	appendClaudeTurn(t, path, "assistant", "fresh progress")
 	ev := waitEvent(t, out)
@@ -114,11 +127,11 @@ func TestStreamWaitingEventIncludesWorkerName(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	out := make(chan Event, 4)
-	go Stream(ctx, Target{
+	go streamTo(ctx, Target{
 		ID: "worker-2", Name: "reviewer", Group: "run-1", Format: "claude", File: path,
 		WaitingRe: "selection",
 	}, Options{
-		Snap:     freshSnap("worker-2"),
+		Snap:     freshSnap(t, "worker-2"),
 		PaneTail: func(string) string { return "Enter your selection:\n> " },
 	}, out)
 
@@ -132,10 +145,11 @@ func TestStreamWaitingEventIncludesWorkerName(t *testing.T) {
 }
 
 func TestStreamExitEventIncludesWorkerName(t *testing.T) {
+	liveSnap := freshSnap(t, "worker-3")
 	var calls int32
 	snap := func() map[string]live.Entry {
 		if atomic.AddInt32(&calls, 1) == 1 {
-			return map[string]live.Entry{"worker-3": {Age: 0}}
+			return liveSnap()
 		}
 		return map[string]live.Entry{}
 	}
@@ -143,7 +157,7 @@ func TestStreamExitEventIncludesWorkerName(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	out := make(chan Event, 4)
-	go Stream(ctx, Target{ID: "worker-3", Name: "finisher", Group: "run-1"}, Options{Snap: snap}, out)
+	go streamTo(ctx, Target{ID: "worker-3", Name: "finisher", Group: "run-1"}, Options{Snap: snap}, out)
 
 	ev := waitEvent(t, out)
 	if ev.Event != "exit" || ev.ID != "worker-3" || ev.Name != "finisher" || ev.Group != "run-1" {
@@ -151,7 +165,25 @@ func TestStreamExitEventIncludesWorkerName(t *testing.T) {
 	}
 }
 
-// --- Options.wants ---
+func TestStreamFlushesFinalTurnBeforeNativeExit(t *testing.T) {
+	path := t.TempDir() + "/session.jsonl"
+	appendClaudeTurn(t, path, "assistant", "final response before exit")
+	if err := os.Chtimes(path, time.Now(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := make(chan Event, 4)
+	go streamTo(ctx, Target{ID: "session", Format: "claude", File: path}, Options{Snap: func() map[string]live.Entry {
+		return map[string]live.Entry{"session": {PID: 99999999, StartToken: "direct:missing-process"}}
+	}}, out)
+	if got := waitEvent(t, out); got.Event != "turn" || got.Preview != "final response before exit" || got.Cursor != 1 {
+		t.Fatalf("final turn lost: %+v", got)
+	}
+	if got := waitEvent(t, out); got.Event != "exit" || got.Cursor != 1 {
+		t.Fatalf("terminal event = %+v", got)
+	}
+}
 
 func TestWantsNilEventsExcludesOutput(t *testing.T) {
 	o := Options{Events: nil}
@@ -188,8 +220,6 @@ func TestWantsExplicitSetExcludes(t *testing.T) {
 		t.Error("'output' should not be wanted when not in explicit set")
 	}
 }
-
-// --- waiting ---
 
 func TestWaitingEmptyWaitingRe(t *testing.T) {
 	tgt := Target{WaitingRe: ""}
@@ -252,8 +282,6 @@ func TestWaitingInputPrompt(t *testing.T) {
 		t.Error("hint should be the last non-empty line of the tail")
 	}
 }
-
-// --- preview ---
 
 func TestPreviewEmptyTurns(t *testing.T) {
 	got := preview(nil, false)
@@ -321,8 +349,6 @@ func TestPreviewExactly200RunesNotTruncated(t *testing.T) {
 	}
 }
 
-// --- firstURL ---
-
 func TestFirstURLExtractsHTTPS(t *testing.T) {
 	got := firstURL("Go to https://auth.example.com/login to sign in")
 	if got != "https://auth.example.com/login" {
@@ -343,8 +369,6 @@ func TestFirstURLFallsBackToLastLine(t *testing.T) {
 		t.Errorf("no URL: should fall back to last line, got %q", got)
 	}
 }
-
-// --- lastLine ---
 
 func TestLastLineSingleLine(t *testing.T) {
 	got := lastLine("hello")
@@ -385,5 +409,17 @@ func TestLastLineEmpty(t *testing.T) {
 	got := lastLine("")
 	if got != "" {
 		t.Errorf("empty input should return empty string, got %q", got)
+	}
+}
+
+func TestPreviewPreservesUTF8AtLimit(t *testing.T) {
+	text := strings.Repeat("界", 201)
+	got := preview([]session.NormTurn{{Text: text}}, false)
+	want := strings.Repeat("界", 99) + "…"
+	if !utf8.ValidString(got) || got != want {
+		t.Fatalf("preview = %q, want %q", got, want)
+	}
+	if got := preview([]session.NormTurn{{Text: text}}, true); got != text {
+		t.Fatal("full content was truncated")
 	}
 }

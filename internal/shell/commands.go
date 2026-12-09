@@ -1,0 +1,102 @@
+package shell
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"mvdan.cc/sh/v3/expand"
+	"mvdan.cc/sh/v3/syntax"
+)
+
+func Commands(source string) ([][]string, error) { return commands(source, 0) }
+
+func ArgvCommands(argv []string) ([][]string, error) { return argvCommands(argv, 0, nil) }
+
+func commands(source string, depth int) ([][]string, error) {
+	if depth > 8 {
+		return nil, fmt.Errorf("shell command nesting exceeds 8")
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
+	if err != nil {
+		return nil, err
+	}
+	var result [][]string
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if err != nil {
+			return false
+		}
+		switch node := node.(type) {
+		case *syntax.File, *syntax.Stmt, *syntax.BinaryCmd, *syntax.Block, *syntax.Subshell:
+			return true
+		case *syntax.CallExpr:
+			argv := make([]string, len(node.Args))
+			for i, word := range node.Args {
+				argv[i] = literalWord(word)
+			}
+			result, err = argvCommands(argv, depth, result)
+		}
+		return false
+	})
+	return result, err
+}
+
+func argvCommands(argv []string, depth int, result [][]string) ([][]string, error) {
+	for len(argv) > 0 {
+		switch filepath.Base(argv[0]) {
+		case "exec", "command", "nohup", "env":
+			argv = argv[1:]
+			for len(argv) > 0 && (argv[0] == "--" || strings.Contains(argv[0], "=")) {
+				argv = argv[1:]
+			}
+		case "sh", "bash", "zsh", "dash", "ksh":
+			for i := 1; i+1 < len(argv); i++ {
+				if !strings.HasPrefix(argv[i], "-") || argv[i] == "--" {
+					break
+				}
+				if !strings.HasPrefix(argv[i], "--") && strings.Contains(argv[i], "c") {
+					nested, err := commands(argv[i+1], depth+1)
+					return append(result, nested...), err
+				}
+			}
+			return result, nil
+		default:
+			return append(result, argv), nil
+		}
+	}
+	return result, nil
+}
+
+func literalWord(word *syntax.Word) string {
+	value, _ := staticWord(word)
+	return value
+}
+
+func staticWord(word *syntax.Word) (string, bool) {
+	literal := true
+	syntax.Walk(word, func(node syntax.Node) bool {
+		switch node.(type) {
+		case nil, *syntax.Word, *syntax.Lit, *syntax.SglQuoted, *syntax.DblQuoted:
+			return true
+		default:
+			literal = false
+			return false
+		}
+	})
+	if !literal {
+		return "", false
+	}
+	parts := append([]syntax.WordPart{&syntax.SglQuoted{}}, word.Parts...)
+	values, err := expand.Fields(&expand.Config{}, &syntax.Word{Parts: parts})
+	if err != nil || len(values) != 1 {
+		return "", false
+	}
+	return values[0], true
+}
+
+func Split(source string) ([]string, error) {
+	if !strings.ContainsAny(source, `"'`) {
+		return strings.Fields(source), nil
+	}
+	return splitQuoted(source)
+}

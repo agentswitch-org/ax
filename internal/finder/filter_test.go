@@ -9,29 +9,24 @@ import (
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-// labelFilter builds a picker with sessions whose TAGS cell would be truncated,
-// then returns the match IDs for the given key=value query.
 func labelFilter(t *testing.T, query string, sessions []session.Session) []string {
 	t.Helper()
-	// TAGS column width is 18; a label like "project=agentswitch" (20 chars)
-	// would be clipped in the rendered cell but must still match.
-	p := &picker{
-		cfg:       config.Config{Columns: []string{"tags", "title"}},
-		all:       sessions,
-		meta:      map[string]view.RowMeta{},
-		collapsed: map[string]bool{},
-		marks:     map[string]bool{},
-		visual:    -1,
-		km:        keys.Build(nil),
+
+	p := &picker{View: View{Config: config.Config{Columns: []string{"tags", "title"}},
+		Sessions: sessions,
+		Meta:     map[string]view.RowMeta{}}, collapsed: map[string]bool{},
+		marks:  map[string]bool{},
+		visual: -1,
+		km:     keys.Build[[]string](nil),
 	}
 	p.recompute()
 	p.query = query
 	p.mode = mFilter
 	p.filterCol = 0
-	p.filterKey = view.ColumnKey(p.cfg, 0)
+	p.filterKey = view.ColumnKey(p.Config, 0)
 	p.recompute()
 	var ids []string
-	for mi := range p.matches { // range by index, not value; rowSession expects a match-list index
+	for mi := range p.matches {
 		if s, ok := p.rowSession(mi); ok {
 			ids = append(ids, s.ID)
 		}
@@ -52,24 +47,22 @@ func filterMatchIDs(p *picker) []string {
 func typeFilter(p *picker, q string) {
 	p.enter(mFilter)
 	for _, r := range q {
-		p.handleInsert(ev{t: evRune, r: r})
+		p.handle(ev{t: evRune, r: r})
 	}
 }
 
 func TestInsertFilterUsesSelectedNameColumn(t *testing.T) {
-	p := &picker{
-		cfg: config.Config{Columns: []string{"status", "name", "run", "title"}},
-		all: []session.Session{
-			{ID: "relay-5", Name: "Relay 5", Group: "alpha", Title: "status report"},
-			{ID: "relay-6", Name: "Relay 6", Group: "beta", Title: "handoff note"},
-			{ID: "title-only", Name: "Archive", Group: "gamma", Title: "Relay mentioned here"},
+	p := &picker{View: View{Config: config.Config{Columns: []string{"status", "name", "run", "title"}},
+		Sessions: []session.Session{
+			{Details: session.Details{ID: "relay-5", Name: "Relay 5", Group: "alpha", Title: "status report"}},
+			{Details: session.Details{ID: "relay-6", Name: "Relay 6", Group: "beta", Title: "handoff note"}},
+			{Details: session.Details{ID: "title-only", Name: "Archive", Group: "gamma", Title: "Relay mentioned here"}},
 		},
-		meta:      map[string]view.RowMeta{},
-		collapsed: map[string]bool{},
-		marks:     map[string]bool{},
-		visual:    -1,
-		km:        keys.Build(nil),
-		selCol:    1, // NAME
+		Meta: map[string]view.RowMeta{}}, collapsed: map[string]bool{},
+		marks:  map[string]bool{},
+		visual: -1,
+		km:     keys.Build[[]string](nil),
+		selCol: 1,
 	}
 	p.recompute()
 	typeFilter(p, "Relay")
@@ -81,19 +74,17 @@ func TestInsertFilterUsesSelectedNameColumn(t *testing.T) {
 }
 
 func TestInsertFilterUsesSelectedNonNameColumn(t *testing.T) {
-	p := &picker{
-		cfg: config.Config{Columns: []string{"name", "run", "title"}},
-		all: []session.Session{
-			{ID: "run-hit", Name: "Damar", Group: "gamma", Title: "ordinary"},
-			{ID: "name-only", Name: "Gamma Ray", Group: "alpha", Title: "ordinary"},
-			{ID: "title-only", Name: "Kira", Group: "beta", Title: "gamma analysis"},
+	p := &picker{View: View{Config: config.Config{Columns: []string{"name", "run", "title"}},
+		Sessions: []session.Session{
+			{Details: session.Details{ID: "run-hit", Name: "Damar", Group: "gamma", Title: "ordinary"}},
+			{Details: session.Details{ID: "name-only", Name: "Gamma Ray", Group: "alpha", Title: "ordinary"}},
+			{Details: session.Details{ID: "title-only", Name: "Kira", Group: "beta", Title: "gamma analysis"}},
 		},
-		meta:      map[string]view.RowMeta{},
-		collapsed: map[string]bool{},
-		marks:     map[string]bool{},
-		visual:    -1,
-		km:        keys.Build(nil),
-		selCol:    1, // RUN
+		Meta: map[string]view.RowMeta{}}, collapsed: map[string]bool{},
+		marks:  map[string]bool{},
+		visual: -1,
+		km:     keys.Build[[]string](nil),
+		selCol: 1,
 	}
 	p.recompute()
 	typeFilter(p, "gamma")
@@ -105,23 +96,21 @@ func TestInsertFilterUsesSelectedNonNameColumn(t *testing.T) {
 }
 
 func TestInsertFilterCapturesSelectedColumn(t *testing.T) {
-	p := &picker{
-		cfg: config.Config{Columns: []string{"name", "run", "title"}},
-		all: []session.Session{
-			{ID: "name-hit", Name: "Relay", Group: "alpha", Title: "ordinary"},
-			{ID: "run-hit", Name: "Archive", Group: "Relay", Title: "ordinary"},
+	p := &picker{View: View{Config: config.Config{Columns: []string{"name", "run", "title"}},
+		Sessions: []session.Session{
+			{Details: session.Details{ID: "name-hit", Name: "Relay", Group: "alpha", Title: "ordinary"}},
+			{Details: session.Details{ID: "run-hit", Name: "Archive", Group: "Relay", Title: "ordinary"}},
 		},
-		meta:      map[string]view.RowMeta{},
-		collapsed: map[string]bool{},
-		marks:     map[string]bool{},
-		visual:    -1,
-		km:        keys.Build(nil),
-		selCol:    0, // NAME
+		Meta: map[string]view.RowMeta{}}, collapsed: map[string]bool{},
+		marks:  map[string]bool{},
+		visual: -1,
+		km:     keys.Build[[]string](nil),
+		selCol: 0,
 	}
 	p.recompute()
 	typeFilter(p, "Relay")
-	p.handleInsert(ev{t: evEnter})
-	p.dispatch(keys.ColNext) // selected header moves to RUN after commit
+	p.handle(ev{t: evEnter})
+	p.dispatch(keys.ColNext)
 	p.recompute()
 
 	got := filterMatchIDs(p)
@@ -130,22 +119,18 @@ func TestInsertFilterCapturesSelectedColumn(t *testing.T) {
 	}
 }
 
-// Label filter must return 100% of sessions carrying a label even when the
-// TAGS cell clips the label mid-value. A label "project=agentswitch" is 20
-// chars and gets clipped in the 18-wide TAGS column; filtering must use the full
-// column value, not the clipped render text.
 func TestLabelFilterReturnsAll(t *testing.T) {
 	sessions := []session.Session{
-		// label fits in 18-char cell
-		{ID: "short", Title: "s", Labels: []string{"project=ax"}},
-		// "project=agentswitch" is 20 chars, overflows the 18-wide TAGS cell
-		{ID: "long", Title: "l", Labels: []string{"project=agentswitch"}},
-		// has the label plus a second one that pushes it even further out
-		{ID: "extra", Title: "e", Labels: []string{"env=prod", "project=agentswitch"}},
-		// different project: must NOT appear
-		{ID: "other", Title: "o", Labels: []string{"project=blogwork"}},
-		// no labels: must NOT appear
-		{ID: "none", Title: "n"},
+
+		{Details: session.Details{ID: "short", Title: "s", Labels: []string{"project=ax"}}},
+
+		{Details: session.Details{ID: "long", Title: "l", Labels: []string{"project=agentswitch"}}},
+
+		{Details: session.Details{ID: "extra", Title: "e", Labels: []string{"env=prod", "project=agentswitch"}}},
+
+		{Details: session.Details{ID: "other", Title: "o", Labels: []string{"project=blogwork"}}},
+
+		{Details: session.Details{ID: "none", Title: "n"}},
 	}
 
 	got := labelFilter(t, "project=agentswitch", sessions)
@@ -160,38 +145,82 @@ func TestLabelFilterReturnsAll(t *testing.T) {
 	}
 }
 
-// A committed key=value filter must be an exact subset in the current sort
-// order: no fuzzy-subsequence leakage, no rank order clobbering the sort.
 func TestCommittedFilterExactAndSorted(t *testing.T) {
-	p := &picker{
-		cfg: config.Config{Columns: []string{"tags", "cost", "title"}},
-		all: []session.Session{
-			{ID: "cheap", Title: "blog work", Labels: []string{"project=blog"}, Cost: 1, HasCost: true},
-			{ID: "leak", Title: "project=dotfiles gpt engineer", Labels: []string{"project=dotfiles"}, Cost: 99, HasCost: true},
-			{ID: "rich", Title: "blog hd", Labels: []string{"project=blog"}, Cost: 300, HasCost: true},
+	p := &picker{View: View{Config: config.Config{Columns: []string{"tags", "cost", "title"}},
+		Sessions: []session.Session{
+			{Details: session.Details{ID: "cheap", Title: "blog work", Labels: []string{"project=blog"}, Cost: 1, HasCost: true}},
+			{Details: session.Details{ID: "leak", Title: "project=dotfiles gpt engineer", Labels: []string{"project=dotfiles"}, Cost: 99, HasCost: true}},
+			{Details: session.Details{ID: "rich", Title: "blog hd", Labels: []string{"project=blog"}, Cost: 300, HasCost: true}},
 		},
-		meta:      map[string]view.RowMeta{},
-		collapsed: map[string]bool{},
-		marks:     map[string]bool{},
-		visual:    -1,
-		km:        keys.Build(nil),
+		Meta: map[string]view.RowMeta{}}, collapsed: map[string]bool{},
+		marks:  map[string]bool{},
+		visual: -1,
+		km:     keys.Build[[]string](nil),
 	}
 	p.enter(mFilter)
 	for _, r := range "project=blog" {
-		p.handleInsert(ev{t: evRune, r: r})
+		p.handle(ev{t: evRune, r: r})
 	}
-	p.handleInsert(ev{t: evEnter}) // commit
+	p.handle(ev{t: evEnter})
 	if len(p.matches) != 2 {
 		t.Fatalf("exact filter should keep 2 blog rows, got %v", p.matches)
 	}
 	for _, mi := range p.matches {
-		if p.all[mi].ID == "leak" {
+		if p.Sessions[mi].ID == "leak" {
 			t.Fatal("fuzzy leak: project=dotfiles matched project=blog")
 		}
 	}
-	// rows must follow p.all order (the sort), not fuzzy rank
-	if p.all[p.matches[0]].ID != "cheap" || p.all[p.matches[1]].ID != "rich" {
+
+	if p.Sessions[p.matches[0]].ID != "cheap" || p.Sessions[p.matches[1]].ID != "rich" {
 		t.Fatalf("committed filter broke sort order: %v %v",
-			p.all[p.matches[0]].ID, p.all[p.matches[1]].ID)
+			p.Sessions[p.matches[0]].ID, p.Sessions[p.matches[1]].ID)
+	}
+}
+
+func TestEditingFilterSelectsBestMatchWithoutChangingRefreshSelection(t *testing.T) {
+	p := &picker{View: View{Config: config.Config{Columns: []string{"name"}},
+		Sessions: []session.Session{{Details: session.Details{ID: "exact", Name: "alpha"}}, {Details: session.Details{ID: "previous", Name: "alphabet soup"}}},
+		Meta:     map[string]view.RowMeta{}}, collapsed: map[string]bool{}, marks: map[string]bool{}, visual: -1,
+		km: keys.Build[[]string](nil), mode: mFilter, query: "alph", filterKey: "name",
+	}
+	p.recompute()
+	p.cursor, p.top = 1, 1
+	p.handle(ev{t: evRune, r: 'a'})
+	if s, ok := p.cur(); !ok || s.ID != "exact" || p.top != 0 {
+		t.Fatalf("query kept stale selection or viewport: current=%+v cursor=%d top=%d", s, p.cursor, p.top)
+	}
+	p.move(1)
+	p.recompute()
+	if s, ok := p.cur(); !ok || s.ID != "previous" {
+		t.Fatalf("refresh replaced explicit selection: %+v", s)
+	}
+	p.handle(ev{t: evEnter})
+	if s, ok := p.cur(); !ok || s.ID != "previous" {
+		t.Fatalf("committing filter replaced explicit selection: %+v", s)
+	}
+}
+
+func TestQueuedFilterInputCommitsLatestMatch(t *testing.T) {
+	p := &picker{View: View{Config: config.Config{Columns: []string{"name"}},
+		Sessions: []session.Session{{Details: session.Details{ID: "first", Name: "alpha"}}, {Details: session.Details{ID: "second", Name: "beta"}}},
+		Meta:     map[string]view.RowMeta{}}, collapsed: map[string]bool{}, marks: map[string]bool{}, visual: -1,
+		km: keys.Build[[]string](nil), mode: mFilter, filterKey: "name",
+		sc: &screen{events: make(chan ev, 8)},
+	}
+	p.recompute()
+	for _, r := range "eta" {
+		p.sc.events <- ev{t: evRune, r: r}
+	}
+	p.sc.events <- ev{t: evBack}
+	p.sc.events <- ev{t: evRune, r: 'a'}
+	p.sc.events <- ev{t: evEnter}
+	if p.handleInputBatch(ev{t: evRune, r: 'b'}) {
+		t.Fatal("committing a filter exited the picker")
+	}
+	if p.query != "beta" || p.mode != mNormal || p.committed != mFilter || p.filterDirty || p.batchInput {
+		t.Fatalf("queued filter was not committed: query=%q mode=%d dirty=%v", p.query, p.mode, p.filterDirty)
+	}
+	if s, ok := p.cur(); !ok || s.ID != "second" {
+		t.Fatalf("Enter kept a stale match: %+v", s)
 	}
 }

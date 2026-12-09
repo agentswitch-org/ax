@@ -1,92 +1,86 @@
 package session
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
-
 	_ "modernc.org/sqlite"
 )
-
-// opencode stores sessions in a SQLite database, not per-session files. The
-// session table already holds the metadata ax needs (model, cost, tokens,
-// title, directory); conversation text lives in the part table. To reuse the
-// file-based content search and preview, each session's text is written to a
-// sidecar file under the state dir, and Session.File points at it.
 
 func opencodeSidecarDir() string {
 	return axdir.StatePath("opencode")
 }
 
-func indexOpencode(dbPath string, persist bool) []Session {
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
+func openDatabase(path string) (*sql.DB, error) {
+	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro", OmitHost: true}
+	return sql.Open("sqlite", uri.String())
+}
+
+func indexOpencode(dbPath string) []Session {
+	db, err := openDatabase(dbPath)
 	if err != nil {
 		return nil
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT id, directory, title, model, cost,
-		tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, time_updated
-		FROM session ORDER BY time_updated DESC`)
-	if err != nil {
-		return nil
-	}
 	var out []Session
-	byID := map[string]int{}
-	for rows.Next() {
-		var id, dir, title, modelJSON string
-		var cost float64
-		var tin, tout, tcr, tcw, tupd int64
-		if rows.Scan(&id, &dir, &title, &modelJSON, &cost, &tin, &tout, &tcr, &tcw, &tupd) != nil {
+	seen := map[string]bool{}
+	for _, table := range []struct{ session, message string }{{"session_v2", "session_message"}, {"session", "message"}} {
+		rows, err := db.Query(`SELECT id, COALESCE(directory,''), COALESCE(title,''), COALESCE(model,''), cost,
+			COALESCE(tokens_input,0), COALESCE(tokens_output,0), COALESCE(tokens_cache_read,0), COALESCE(tokens_cache_write,0), time_updated
+			FROM ` + table.session + ` ORDER BY time_updated DESC`)
+		if err != nil {
 			continue
 		}
-		byID[id] = len(out)
-		out = append(out, Session{
-			ID:          id,
-			Dir:         dir,
-			Title:       title,
-			Model:       opencodeModel(modelJSON),
-			HasCost:     true,
-			Cost:        cost,
-			InTok:       int(tin),
-			OutTok:      int(tout),
-			CacheReadT:  int(tcr),
-			CacheWriteT: int(tcw),
-			Last:        time.UnixMilli(tupd),
-		})
-	}
-	rows.Close()
-
-	// context fill: the most recent message's input + cached tokens.
-	if mrows, err := db.Query(`SELECT session_id,
-		json_extract(data,'$.tokens.input'), json_extract(data,'$.tokens.cache.read'), MAX(time_created)
-		FROM message GROUP BY session_id`); err == nil {
-		for mrows.Next() {
-			var sid string
-			var in, cr sql.NullInt64
-			var t int64
-			if mrows.Scan(&sid, &in, &cr, &t) == nil {
-				if i, ok := byID[sid]; ok {
-					out[i].CtxTok = int(in.Int64 + cr.Int64)
+		start := len(out)
+		byID := map[string]int{}
+		for rows.Next() {
+			s := Session{Database: dbPath, Isolated: table.session == "session_v2"}
+			var model string
+			var cost sql.NullFloat64
+			var updated sql.NullInt64
+			if rows.Scan(&s.ID, &s.Dir, &s.Title, &model, &cost, &s.InTok, &s.OutTok, &s.CacheReadT, &s.CacheWriteT, &updated) != nil || seen[s.ID] {
+				continue
+			}
+			s.Model, s.Cost, s.HasCost, s.Last = opencodeModel(model), cost.Float64, cost.Valid, opencodeTime(updated)
+			seen[s.ID], byID[s.ID] = true, len(out)
+			out = append(out, s)
+		}
+		rows.Close()
+		if rows, err := db.Query(`SELECT session_id, json_extract(data,'$.tokens.input'),
+			json_extract(data,'$.tokens.cache.read'), MAX(time_created) FROM ` + table.message + `
+			WHERE json_extract(data,'$.tokens') IS NOT NULL GROUP BY session_id`); err == nil {
+			for rows.Next() {
+				var id string
+				var input, cache, created sql.NullInt64
+				if rows.Scan(&id, &input, &cache, &created) == nil {
+					if i, ok := byID[id]; ok {
+						out[i].CtxTok = int(input.Int64 + cache.Int64)
+					}
 				}
 			}
+			rows.Close()
 		}
-		mrows.Close()
-	}
-
-	for i := range out {
-		if persist {
+		for i := start; i < len(out); i++ {
 			out[i].File = ensureOpencodeSidecar(db, out[i])
-		} else {
-			out[i].File = existingOpencodeSidecar(out[i])
 		}
 	}
 	return out
+}
+
+func opencodeTime(value sql.NullInt64) time.Time {
+	if !value.Valid {
+		return time.Time{}
+	}
+	return time.UnixMilli(value.Int64)
 }
 
 func opencodeModel(j string) string {
@@ -97,47 +91,37 @@ func opencodeModel(j string) string {
 	return m.ID
 }
 
-// ensureOpencodeSidecar writes the session's text parts to a file when it is
-// missing or older than the session, then returns the path.
 func ensureOpencodeSidecar(db *sql.DB, s Session) string {
-	path := filepath.Join(opencodeSidecarDir(), s.ID+".txt")
+	key := sha256.Sum256([]byte(s.Database + "\x00" + s.ID))
+	path := filepath.Join(opencodeSidecarDir(), fmt.Sprintf("%x.txt", key))
 	if st, err := os.Stat(path); err == nil && !s.Last.After(st.ModTime()) {
 		return path
 	}
-	rows, err := db.Query(`SELECT data FROM part WHERE session_id=?
-		AND data LIKE '%"type":"text"%' ORDER BY time_created`, s.ID)
+	query := `SELECT json_extract(data,'$.text') FROM part WHERE session_id=? AND json_extract(data,'$.type')='text' ORDER BY time_created`
+	if s.Isolated {
+		query = `SELECT text FROM (
+			SELECT json_extract(data,'$.text') AS text, seq, -1 AS ordinal FROM session_message WHERE session_id=?1 AND type='user'
+			UNION ALL SELECT json_extract(p.data,'$.text'), m.seq, p.ordinal FROM session_part p JOIN session_message m ON m.id=p.message_id
+			WHERE p.session_id=?1 AND p.type='text') ORDER BY seq, ordinal`
+	}
+	rows, err := db.Query(query, s.ID)
 	if err != nil {
 		return ""
 	}
+	defer rows.Close()
 	var b strings.Builder
 	for rows.Next() {
-		var data string
-		if rows.Scan(&data) != nil {
-			continue
-		}
-		var p struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if json.Unmarshal([]byte(data), &p) == nil && p.Type == "text" && strings.TrimSpace(p.Text) != "" {
-			b.WriteString(strings.TrimSpace(p.Text))
+		var text sql.NullString
+		if rows.Scan(&text) == nil && strings.TrimSpace(text.String) != "" {
+			b.WriteString(strings.TrimSpace(text.String))
 			b.WriteString("\n\n")
 		}
 	}
-	rows.Close()
-	if os.MkdirAll(opencodeSidecarDir(), 0o700) != nil {
+	if rows.Err() != nil || os.MkdirAll(opencodeSidecarDir(), 0o700) != nil {
 		return ""
 	}
-	if os.WriteFile(path, []byte(b.String()), 0o600) != nil {
+	if axdir.WriteFileAtomic(path, []byte(b.String()), 0o600) != nil {
 		return ""
 	}
 	return path
-}
-
-func existingOpencodeSidecar(s Session) string {
-	path := filepath.Join(opencodeSidecarDir(), s.ID+".txt")
-	if _, err := os.Stat(path); err == nil {
-		return path
-	}
-	return ""
 }

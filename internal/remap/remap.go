@@ -1,14 +1,8 @@
-// Package remap persists user-confirmed directory relinks so sessions whose
-// recorded project folder was renamed or moved still resolve to the live path.
-// A single JSON file under ~/.local/state/ax maps an old directory to its new
-// location; the index applies it so every session in a moved folder relinks at
-// once.
 package remap
 
 import (
-	"encoding/json"
+	"errors"
 	"os"
-	"path/filepath"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
@@ -17,38 +11,39 @@ func path() string {
 	return axdir.StatePath("dirmap.json")
 }
 
-// Load returns the old->new directory map (empty if none recorded).
-func Load() map[string]string {
+func Load() (map[string]string, error) {
 	m := map[string]string{}
-	if data, err := os.ReadFile(path()); err == nil {
-		json.Unmarshal(data, &m)
+	if err := axdir.ReadJSON(path(), &m); err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
-	return m
+	if m == nil {
+		return nil, errors.New("directory map must be a JSON object")
+	}
+	return m, nil
 }
 
-// Add records old->new and persists it. Any existing mapping that pointed at
-// old is repointed to new, so a folder moved twice resolves straight to its
-// final location instead of forming a chain.
-func Add(old, new string) {
+func Add(old, new string) error {
 	if old == "" || old == new {
-		return
+		return nil
 	}
-	m := Load()
+	axdir.State()
+	lock, err := os.OpenFile(path()+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := axdir.Lock(lock, true); err != nil {
+		return err
+	}
+	m, err := Load()
+	if err != nil {
+		return err
+	}
 	for k, v := range m {
 		if v == old {
 			m[k] = new
 		}
 	}
 	m[old] = new
-	save(m)
-}
-
-func save(m map[string]string) {
-	p := path()
-	if os.MkdirAll(filepath.Dir(p), 0o700) != nil {
-		return
-	}
-	if data, err := json.MarshalIndent(m, "", "  "); err == nil {
-		os.WriteFile(p, data, 0o600)
-	}
+	return axdir.WriteJSON(path(), m)
 }

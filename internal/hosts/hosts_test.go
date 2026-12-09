@@ -10,14 +10,10 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
-// redirectState sets XDG_STATE_HOME to a temp dir so all axdir.State calls
-// land in an isolated directory for this test.
 func redirectState(t *testing.T) {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 }
-
-// --- Register / Deregister ---
 
 func TestRegisterWritesRecord(t *testing.T) {
 	redirectState(t)
@@ -51,7 +47,7 @@ func TestRegisterRefreshesTimestamp(t *testing.T) {
 	if err := Register(r); err != nil {
 		t.Fatalf("first Register: %v", err)
 	}
-	// Brief pause so the two stamps are distinguishable.
+
 	time.Sleep(2 * time.Millisecond)
 	if err := Register(r); err != nil {
 		t.Fatalf("second Register: %v", err)
@@ -79,11 +75,9 @@ func TestDeregisterRemovesFile(t *testing.T) {
 
 func TestDeregisterNonexistentIsNoOp(t *testing.T) {
 	redirectState(t)
-	// Should not panic or error.
+
 	Deregister("does-not-exist")
 }
-
-// --- List ---
 
 func TestListReturnsFreshRecord(t *testing.T) {
 	redirectState(t)
@@ -108,7 +102,7 @@ func TestListReturnsFreshRecord(t *testing.T) {
 
 func TestListDropsStaleRecord(t *testing.T) {
 	redirectState(t)
-	// Write a stale record manually (Updated well past Fresh=5m).
+
 	stale := Record{Name: "stale", Transport: "ssh://stale", Updated: time.Now().Add(-10 * time.Minute)}
 	data, _ := json.Marshal(stale)
 	p := path("stale")
@@ -119,7 +113,7 @@ func TestListDropsStaleRecord(t *testing.T) {
 	if len(hosts) != 0 {
 		t.Errorf("stale record should be dropped, got %v", hosts)
 	}
-	// File should also be removed.
+
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Error("stale record file should be deleted by List")
 	}
@@ -178,8 +172,6 @@ func TestListMultipleRecords(t *testing.T) {
 	}
 }
 
-// --- Merge ---
-
 func TestMergeStaticOnly(t *testing.T) {
 	redirectState(t)
 	static := []config.Host{
@@ -216,7 +208,7 @@ func TestMergeDynamicAdded(t *testing.T) {
 func TestMergeStaticWinsOnNameClash(t *testing.T) {
 	redirectState(t)
 	static := []config.Host{{Name: "prod", Transport: "ssh://static-prod"}}
-	// Dynamic record with same name but different transport.
+
 	Register(Record{Name: "prod", Transport: "ssh://dynamic-prod"})
 
 	got := Merge(static)

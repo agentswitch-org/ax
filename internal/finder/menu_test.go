@@ -1,0 +1,125 @@
+package finder
+
+import (
+	"os"
+	"reflect"
+	"testing"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/view"
+)
+
+func popupPointer(action mouseAction, x, y int) ev {
+	return ev{t: evMouse, m: mouseEvent{action: action, x: x, y: y}}
+}
+
+func TestMenuMouseGestures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []ev
+		cursor int
+		accept bool
+	}{
+		{"click", []ev{popupPointer(mouseDown, 12, 6), popupPointer(mouseUp, 12, 6)}, 1, true},
+		{"release only", []ev{popupPointer(mouseUp, 12, 6)}, 0, false},
+		{"drag away", []ev{popupPointer(mouseDown, 12, 6), popupPointer(mouseDrag, 12, 7), popupPointer(mouseUp, 12, 7)}, 1, false},
+		{"outside release", []ev{popupPointer(mouseDown, 12, 6), popupPointer(mouseUp, 0, 0)}, 1, false},
+		{"wheel", []ev{{t: evMouse, m: mouseEvent{action: mouseWheel, x: 12, y: 5, button: 1}}}, 3, false},
+		{"outside wheel", []ev{{t: evMouse, m: mouseEvent{action: mouseWheel, x: 0, y: 0, button: 1}}}, 0, false},
+		{"keyboard cancels click", []ev{popupPointer(mouseDown, 12, 6), {t: evDown}, popupPointer(mouseUp, 12, 6)}, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			menu := &menuState{area: paneRect{10, 5, 20, 4}}
+			accepted := false
+			for _, event := range tc.events {
+				e, handled := menu.input(event, 10, false, ev{t: evEnter})
+				accepted = accepted || !handled && e.t == evEnter
+			}
+			if menu.cursor != tc.cursor || accepted != tc.accept {
+				t.Fatalf("cursor=%d accepted=%t", menu.cursor, accepted)
+			}
+		})
+	}
+}
+
+func TestMenuEmptyBodyDoesNotActivateControls(t *testing.T) {
+	menu := &menuState{
+		area: paneRect{10, 5, 20, 1}, controlArea: paneRect{10, 8, 20, 1},
+		controls: []menuControl{{"Apply", ev{t: evEnter}}},
+	}
+	for _, e := range []ev{popupPointer(mouseDown, 12, 5), popupPointer(mouseUp, 12, 5)} {
+		if _, handled := menu.input(e, 0, false, ev{t: evEnter}); !handled {
+			t.Fatal("empty placeholder activated a control")
+		}
+	}
+	menu.input(popupPointer(mouseDown, 12, 8), 0, false, ev{})
+	if e, handled := menu.input(popupPointer(mouseUp, 12, 8), 0, false, ev{}); handled || e.t != evEnter {
+		t.Fatal("control click did not activate")
+	}
+}
+
+func TestStatePopupMouseSelection(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p := newTestPicker(nil, nil)
+	p.sc = &screen{out: out, rows: 24, cols: 80, events: make(chan ev, 3)}
+	menu := &menuState{}
+	var labels []string
+	for _, choice := range stateChoices {
+		labels = append(labels, choice.label)
+	}
+	chooseBox(p.sc, "State", "", "", labels, menu)
+	for _, action := range []mouseAction{mouseDown, mouseUp} {
+		p.sc.events <- popupPointer(action, menu.area.x+2, menu.area.y+1)
+	}
+	p.sc.events <- ev{t: evEsc}
+	p.chooseState()
+	if p.stateLabel() != "Running" {
+		t.Fatalf("state=%s", p.stateLabel())
+	}
+}
+
+func TestColumnPopupMouseToggleAndApply(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	p.Config = view.WithDefaultColumns(config.Config{})
+	want := append([]string(nil), p.Config.Columns[1:]...)
+	runColumnKeys(t, p,
+		popupPointer(mouseDown, 12, 5), popupPointer(mouseUp, 12, 5),
+		popupPointer(mouseDown, 37, 21), popupPointer(mouseUp, 37, 21),
+	)
+	if !reflect.DeepEqual(p.Config.Columns, want) {
+		t.Fatalf("mouse edit=%v, want %v", p.Config.Columns, want)
+	}
+	if len(loadPrefs().Columns) == 0 {
+		t.Fatal("mouse apply was not saved")
+	}
+}
+
+func TestConfirmPopupMouseButtons(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	for _, yes := range []bool{false, true} {
+		p := newTestPicker(nil, nil)
+		p.sc = &screen{out: out, rows: 24, cols: 80, events: make(chan ev, 3)}
+		menu := &menuState{}
+		p.confirmBox("Stop session?", false, menu)
+		x := menu.controlArea.x + 1
+		if yes {
+			x += 9
+		}
+		for _, action := range []mouseAction{mouseDown, mouseUp} {
+			p.sc.events <- popupPointer(action, x, menu.controlArea.y)
+		}
+		p.sc.events <- ev{t: evEsc}
+		if got := p.confirm("Stop session?"); got != yes {
+			t.Fatalf("accepted=%t, want %t", got, yes)
+		}
+	}
+}

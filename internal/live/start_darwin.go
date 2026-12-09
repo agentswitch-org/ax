@@ -9,8 +9,9 @@ import (
 )
 
 func kernelProcessStartToken(pid int) string {
+	const zombie = 5
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	if err != nil || kp == nil || kp.Proc.P_pid != int32(pid) {
+	if err != nil || kp == nil || kp.Proc.P_pid != int32(pid) || kp.Proc.P_stat == zombie {
 		return ""
 	}
 	tv := kp.Proc.P_starttime

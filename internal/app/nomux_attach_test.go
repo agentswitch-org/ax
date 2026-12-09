@@ -2,6 +2,8 @@ package app
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,24 +12,17 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
+	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-// inactiveMux is a multiplexer that is never active, standing in for "no tmux".
-// It embeds the interface so only Active needs an implementation; the no-mux
-// routing paths never call the others.
 type inactiveMux struct{ mux.Multiplexer }
 
 func (inactiveMux) Active() bool     { return false }
 func (inactiveMux) HasWindows() bool { return false }
 
-// activeMux reports Active() like a real multiplexer or the process backend, so
-// a routing test can reach the mux-active branches. Only Active is implemented:
-// the process-backend single-pick path must attach in-terminal and never touch a
-// window method, and the embedded nil interface makes any stray call panic loudly
-// if that regresses.
 type activeMux struct{ mux.Multiplexer }
 
 func (activeMux) Active() bool     { return true }
@@ -55,6 +50,7 @@ type scriptedFinder struct {
 	finder.Finder
 	chooseItem string
 	dir        string
+	dirErr     error
 }
 
 func (f scriptedFinder) Choose(string, string, []string, []string) (string, string, error) {
@@ -62,16 +58,13 @@ func (f scriptedFinder) Choose(string, string, []string, []string) (string, stri
 }
 
 func (f scriptedFinder) ChooseDir(string, string, func(string) []string, []string) (string, string, error) {
-	return f.dir, "", nil
+	return f.dir, "", f.dirErr
 }
 
 type staticDirs []string
 
 func (d staticDirs) Candidates() []string { return append([]string(nil), d...) }
 
-// writeProcessMuxCfg writes a config selecting the process backend and points
-// AX_CONFIG at it, so mux.IsProcess() (which reads the on-disk config) reports
-// true for the duration of the test.
 func writeProcessMuxCfg(t *testing.T) {
 	t.Helper()
 	writeAppCfg(t, "mux = \"process\"\n")
@@ -91,16 +84,12 @@ func writeAppCfg(t *testing.T, body string) {
 	t.Setenv("AX_CONFIG", path)
 }
 
-// A single local pick on the process backend (Windows' default) reports Active()
-// but has no window to focus: routing it through mux.Open would only spawn the
-// holder detached and leave the terminal at a blank prompt. It must attach in
-// this terminal via execHeld instead, exactly as the no-multiplexer path does.
 func TestProcessBackendSingleLocalExecsIntoHarness(t *testing.T) {
 	writeProcessMuxCfg(t)
 	local, remote := captureExec(t)
 	a := App{mux: activeMux{}}
 
-	a.act(nomuxChoice(session.Session{ID: "abc", Harness: "claude", Dir: ""}))
+	a.act(nomuxChoice(session.Session{Details: session.Details{ID: "abc", Harness: "claude", Dir: ""}}))
 
 	if len(*remote) != 0 {
 		t.Fatalf("local session must not route to the remote attach path, got %v", *remote)
@@ -117,9 +106,6 @@ func TestProcessBackendSingleLocalExecsIntoHarness(t *testing.T) {
 	}
 }
 
-// The process backend reports Active(), but for picker `c`/`C` there is no
-// window to focus. A new local session must therefore use the same in-terminal
-// held exec path as no-mux attach, not process.Open's detached holder path.
 func TestProcessBackendPickerNewExecsIntoHarness(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -156,7 +142,7 @@ func TestProcessBackendPickerNewExecsIntoHarness(t *testing.T) {
 			if id == "" {
 				t.Errorf("%s execHeld got empty id", tc.name)
 			}
-			if !strings.Contains(cmd, "claude --session-id") {
+			if !strings.Contains(cmd, "--session-id") || !strings.Contains(cmd, "claude") {
 				t.Errorf("%s execHeld got launch cmd %q, want a claude new-session launch", tc.name, cmd)
 			}
 			if gotArgs := strings.Contains(cmd, "--dangerously-skip-permissions"); gotArgs != tc.wantArgs {
@@ -169,9 +155,6 @@ func TestProcessBackendPickerNewExecsIntoHarness(t *testing.T) {
 	}
 }
 
-// A remote picker `c`/`C` under the process backend must exec the transport in
-// this terminal. Routing through mux.Open would spawn it detached, while the
-// none backend still prints the command for the user to run.
 func TestProcessBackendRemoteNewExecsTransport(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -206,7 +189,7 @@ func TestProcessBackendRemoteNewExecsTransport(t *testing.T) {
 				t.Fatalf("process-backend remote %s must exec remote new exactly once, got %d", tc.name, len(*remoteNew))
 			}
 			cmd := (*remoteNew)[0]
-			if !strings.Contains(cmd, "ssh -t box") || !strings.Contains(cmd, "ax new") {
+			if !shellCommandHasArg(cmd, "ssh") || !strings.Contains(cmd, "new") || !strings.Contains(cmd, "box") {
 				t.Errorf("remote %s cmd %q, want an ssh transport running `ax new`", tc.name, cmd)
 			}
 			if gotArgs := strings.Contains(cmd, "--with-args"); gotArgs != tc.wantArgs {
@@ -216,28 +199,33 @@ func TestProcessBackendRemoteNewExecsTransport(t *testing.T) {
 	}
 }
 
-// captureExec swaps the exec-into-harness actions for recorders so a routing
-// test can observe which path fired without exec-replacing the test process,
-// restoring the originals on cleanup.
 func captureExec(t *testing.T) (local *[]string, remote *[]string) {
 	t.Helper()
 	var l, r []string
-	origHeld, origRemote := execHeldFn, execRemoteAttachFn
-	execHeldFn = func(id, cmd string) { l = append(l, id+"\x00"+cmd) }
+	origHeld, origRemote := execSessionFn, execRemoteAttachFn
+	execSessionFn = func(h config.Harness, s session.Session, override *string) error {
+		l = append(l, s.ID+"\x00"+resumeCmd(h, s, override))
+		return nil
+	}
 	execRemoteAttachFn = func(cmd string) { r = append(r, cmd) }
-	t.Cleanup(func() { execHeldFn, execRemoteAttachFn = origHeld, origRemote })
+	t.Cleanup(func() { execSessionFn, execRemoteAttachFn = origHeld, origRemote })
 	return &l, &r
 }
 
 func captureNewExec(t *testing.T) (held *[]string, adopt *[]string, remoteNew *[]string) {
 	t.Helper()
 	var h, a, r []string
-	origHeld, origAdopt, origRemoteNew := execHeldFn, execHeldAdoptFn, execRemoteNewFn
-	execHeldFn = func(id, cmd string) { h = append(h, id+"\x00"+cmd) }
-	execHeldAdoptFn = func(id, harness, cmd string) { a = append(a, id+"\x00"+harness+"\x00"+cmd) }
+	origNative, origRemoteNew := execNativeFn, execRemoteNewFn
+	execNativeFn = func(id string, plan nativeCommand) error {
+		h = append(h, id+"\x00"+strings.Join(plan.Argv, " "))
+		if err := os.Chdir(plan.Dir); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}
 	execRemoteNewFn = func(cmd string) { r = append(r, cmd) }
 	t.Cleanup(func() {
-		execHeldFn, execHeldAdoptFn, execRemoteNewFn = origHeld, origAdopt, origRemoteNew
+		execNativeFn, execRemoteNewFn = origNative, origRemoteNew
 	})
 	return &h, &a, &r
 }
@@ -262,13 +250,11 @@ func sameDir(t *testing.T, got, want string) bool {
 	return g == w
 }
 
-// A single pick with no multiplexer must drop the user into the live local
-// harness (the execHeld/attach path), not print the resume command.
 func TestNoMuxSingleLocalExecsIntoHarness(t *testing.T) {
 	local, remote := captureExec(t)
 	a := App{mux: inactiveMux{}}
 
-	a.act(nomuxChoice(session.Session{ID: "abc", Harness: "claude", Dir: ""}))
+	a.act(nomuxChoice(session.Session{Details: session.Details{ID: "abc", Harness: "claude", Dir: ""}}))
 
 	if len(*remote) != 0 {
 		t.Fatalf("local session must not route to the remote attach path, got %v", *remote)
@@ -285,15 +271,17 @@ func TestNoMuxSingleLocalExecsIntoHarness(t *testing.T) {
 	}
 }
 
-// A single pick of a remote session with no multiplexer must exec the remote
-// attach command over its host's transport.
 func TestNoMuxSingleRemoteExecsRemoteAttach(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	local, remote := captureExec(t)
 	a := App{mux: inactiveMux{}}
 
-	c := nomuxChoice(session.Session{ID: "r1", Harness: "claude", Host: "box"})
+	c := nomuxChoice(session.Session{Details: session.Details{ID: "r1", Harness: "claude"}, Host: "box"})
 	c.Config.Hosts = []config.Host{{Name: "box", Transport: "ssh -t box", Ax: "ax"}}
 	a.act(c)
+	if meta.OpenedAt("box/r1").IsZero() || !meta.OpenedAt("r1").IsZero() {
+		t.Fatal("remote opening not recorded under its host-qualified identity")
+	}
 
 	if len(*local) != 0 {
 		t.Fatalf("remote session must not route to the local exec path, got %v", *local)
@@ -301,21 +289,19 @@ func TestNoMuxSingleRemoteExecsRemoteAttach(t *testing.T) {
 	if len(*remote) != 1 {
 		t.Fatalf("single remote no-mux pick must exec the remote attach exactly once, got %d", len(*remote))
 	}
-	if got := (*remote)[0]; !strings.Contains(got, "ssh -t box") || !strings.Contains(got, "ax attach") {
+	if got := (*remote)[0]; !shellCommandHasArg(got, "ssh") || !strings.Contains(got, "attach") || !strings.Contains(got, "box") {
 		t.Errorf("remote attach cmd %q, want an ssh transport running `ax attach`", got)
 	}
 }
 
-// Multiple picks with no multiplexer cannot exec into several terminals at once,
-// so they keep the old behavior: print each resume command, exec nothing.
 func TestNoMuxMultiStillPrints(t *testing.T) {
 	local, remote := captureExec(t)
 	a := App{mux: inactiveMux{}}
 
 	out := captureStdout(t, func() {
 		a.act(nomuxChoice(
-			session.Session{ID: "one", Harness: "claude"},
-			session.Session{ID: "two", Harness: "claude"},
+			session.Session{Details: session.Details{ID: "one", Harness: "claude"}},
+			session.Session{Details: session.Details{ID: "two", Harness: "claude"}},
 		))
 	})
 
@@ -327,8 +313,6 @@ func TestNoMuxMultiStillPrints(t *testing.T) {
 	}
 }
 
-// captureStdout runs fn with os.Stdout redirected to a pipe and returns what it
-// wrote, so a print-path test can assert on the emitted commands.
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -347,4 +331,162 @@ func captureStdout(t *testing.T, fn func()) string {
 	w.Close()
 	os.Stdout = orig
 	return <-done
+}
+
+type subdirPromptFinder struct {
+	finder.Finder
+	dir, text string
+	err       error
+}
+
+func (f subdirPromptFinder) ChooseDir(string, string, func(string) []string, []string) (string, string, error) {
+	return f.dir, "tab", nil
+}
+
+func (f subdirPromptFinder) Prompt(string, string) (string, error) { return f.text, f.err }
+
+func TestNewSubdirectoryPromptControlsLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, child string
+		err               error
+		exit, launches    int
+	}{
+		{name: "cancel", err: context.Canceled},
+		{name: "terminal failure", err: errors.New("fixture terminal unavailable"), exit: 1},
+		{name: "blank accepted", launches: 1},
+		{name: "new directory", text: "  project 界  ", child: "project 界", launches: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			writeAppCfg(t, "offline=true\nauto_stores=false\nmux=\"none\"\n")
+			dir := t.TempDir()
+			var plans []nativeCommand
+			exited := 0
+			oldNative, oldExit := execNativeFn, exitFn
+			execNativeFn = func(_ string, plan nativeCommand) error { plans = append(plans, plan); return nil }
+			exitFn = func(code int) { exited = code }
+			t.Cleanup(func() { execNativeFn, exitFn = oldNative, oldExit })
+			a := App{mux: inactiveMux{}, dirs: staticDirs{dir}, find: subdirPromptFinder{dir: dir, text: tc.text, err: tc.err}}
+			stderr := captureStderr(t, func() { a.New("claude", false, nil) })
+			if len(plans) != tc.launches || exited != tc.exit {
+				t.Fatalf("launches=%d exit=%d stderr=%q", len(plans), exited, stderr)
+			}
+			if tc.exit == 1 && !strings.Contains(stderr, tc.err.Error()) || tc.exit == 0 && stderr != "" {
+				t.Fatalf("stderr=%q", stderr)
+			}
+			if len(plans) > 0 && plans[0].Dir != filepath.Join(dir, tc.child) {
+				t.Fatalf("launch directory=%q", plans[0].Dir)
+			}
+		})
+	}
+}
+
+type failedChooser struct {
+	finder.Finder
+	err error
+}
+
+func (f failedChooser) Choose(string, string, []string, []string) (string, string, error) {
+	return "", "", f.err
+}
+
+func (f failedChooser) ChooseDir(string, string, func(string) []string, []string) (string, string, error) {
+	return "", "", f.err
+}
+
+func TestNewFailuresExitWithoutLaunching(t *testing.T) {
+	for _, stage := range []string{"harness", "choose harness", "choose directory", "make directory", "launch", "shell", "window", "native"} {
+		t.Run(stage, func(t *testing.T) {
+			isolate(t)
+			dir := t.TempDir()
+			name, body := "fixture", "offline=true\nauto_stores=false\nmux='none'\n"
+			failure := errors.New("fixture unavailable")
+			mx := &recordingWindowMux{}
+			a := App{mux: mx, dirs: staticDirs{dir}, find: scriptedFinder{dir: dir}}
+			switch stage {
+			case "harness":
+				name = "missing"
+			case "choose harness":
+				name, a.find = "", failedChooser{err: failure}
+			case "choose directory":
+				a.find = failedChooser{err: failure}
+			case "make directory":
+				if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				a.find = subdirPromptFinder{dir: dir, text: "file/child"}
+			case "shell":
+				body += "shell=\"'\"\n"
+			case "window":
+				mx.openErr = failure
+			case "native":
+				a.mux = inactiveMux{}
+			}
+			body += "[[harness]]\nname='fixture'\n"
+			if stage != "launch" {
+				body += "launch_argv=['fixture-cli']\n"
+			}
+			writeAppCfg(t, body)
+			oldNative, oldExit := execNativeFn, exitFn
+			calls, exit := 0, 0
+			execNativeFn = func(string, nativeCommand) error { calls++; return failure }
+			exitFn = func(code int) { exit = code }
+			t.Cleanup(func() { execNativeFn, exitFn = oldNative, oldExit })
+			stderr := captureStderr(t, func() { a.New(name, false, nil) })
+			wantCalls, wantWindows := 0, 0
+			if stage == "native" {
+				wantCalls = 1
+			}
+			if stage == "window" {
+				wantWindows = 1
+			}
+			if exit != 1 || calls != wantCalls || len(mx.opens) != wantWindows || !strings.Contains(stderr, "ax:") {
+				t.Fatalf("exit=%d native calls=%d windows=%d stderr=%q", exit, calls, len(mx.opens), stderr)
+			}
+		})
+	}
+}
+
+func TestNewSelectionCancellationAndTargetErrors(t *testing.T) {
+	for _, stage := range []string{"harness", "directory", "target", "target canceled", "target unavailable", "transport"} {
+		t.Run(stage, func(t *testing.T) {
+			isolate(t)
+			writeAppCfg(t, "offline=true\nauto_stores=false\nmux='none'\n")
+			mx := &recordingWindowMux{}
+			a := App{mux: mx, dirs: staticDirs{}, find: failedChooser{}}
+			wantExit := 0
+			switch stage {
+			case "target canceled":
+				a.find = failedChooser{err: context.Canceled}
+			case "target unavailable":
+				a.find = failedChooser{err: errors.New("fixture terminal unavailable")}
+				wantExit = 1
+			case "transport":
+				a.find = scriptedFinder{chooseItem: "fixture"}
+				wantExit = 1
+			}
+			oldNative, oldRemote, oldExit := execNativeFn, execRemoteNewFn, exitFn
+			calls, exit := 0, 0
+			execNativeFn = func(string, nativeCommand) error { calls++; return nil }
+			execRemoteNewFn = func(string) { calls++ }
+			exitFn = func(code int) { exit = code }
+			t.Cleanup(func() { execNativeFn, execRemoteNewFn, exitFn = oldNative, oldRemote, oldExit })
+			stderr := captureStderr(t, func() {
+				switch stage {
+				case "harness":
+					a.New("", false, nil)
+				case "directory":
+					a.New("claude", false, nil)
+				default:
+					a.act(finder.Choice{
+						New: true, Hosts: []view.HostStatus{{Name: "local", State: view.HostLocal}, {Name: "fixture", State: view.HostOnline}},
+						Config: config.Config{Hosts: []config.Host{{Name: "fixture", Transport: "'"}}},
+					})
+				}
+			})
+			if calls != 0 || len(mx.opens) != 0 || exit != wantExit || (stderr != "") != (wantExit != 0) {
+				t.Fatalf("exit=%d native calls=%d windows=%d stderr=%q", exit, calls, len(mx.opens), stderr)
+			}
+		})
+	}
 }

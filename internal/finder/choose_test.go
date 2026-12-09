@@ -1,0 +1,61 @@
+package finder
+
+import (
+	"os"
+	"reflect"
+	"testing"
+)
+
+func TestChooseInteractions(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		events          []ev
+		vim, reset, tab bool
+		want, key       string
+		accepted        bool
+		queries         []string
+	}{
+		{name: "retain cursor after filter", events: []ev{{t: evDown}, {t: evRune, r: 'x'}, {t: evEnter}}, want: "xb", accepted: true, queries: []string{"", "x"}},
+		{name: "jump resets cursor", events: []ev{{t: evDown}, {t: evRune, r: 'x'}, {t: evEnter}}, reset: true, want: "xa", accepted: true, queries: []string{"", "x"}},
+		{name: "vim navigation", events: []ev{{t: evRune, r: 'G'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'j'}, {t: evEnter}}, vim: true, want: "b", accepted: true, queries: []string{""}},
+		{name: "directory query", events: []ev{{t: evRune, r: 'j'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'G'}, {t: evEnter}}, want: "jkgGa", accepted: true, queries: []string{"", "j", "jk", "jkg", "jkgG"}},
+		{name: "unicode backspace", events: []ev{{t: evRune, r: 'é'}, {t: evBack}, {t: evEnter}}, want: "a", accepted: true, queries: []string{"", "é", ""}},
+		{name: "tab accepted", events: []ev{{t: evTab}}, tab: true, want: "a", key: "tab", accepted: true, queries: []string{""}},
+		{name: "tab ignored", events: []ev{{t: evTab}, {t: evDown}, {t: evEnter}}, want: "b", accepted: true, queries: []string{""}},
+		{name: "empty selection ignored", events: []ev{{t: evRune, r: '?'}, {t: evDown}, {t: evEnter}, {t: evEsc}}, queries: []string{"", "?"}},
+		{name: "cancel", events: []ev{{t: evCtrlC}}, queries: []string{""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := os.CreateTemp(t.TempDir(), "terminal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer out.Close()
+			sc := &screen{out: out, rows: 24, cols: 80, events: make(chan ev, len(tc.events)+1)}
+			sc.events <- ev{t: evResize}
+			for _, e := range tc.events {
+				sc.events <- e
+			}
+			var queries []string
+			got, key, accepted := chooseItems(sc, func(q string) []string {
+				queries = append(queries, q)
+				if q == "?" {
+					return nil
+				}
+				return []string{q + "a", q + "b", q + "c"}
+			}, func(q string, items []string, menu *menuState) []string {
+				cursor := menu.cursor
+				if cursor < 0 || cursor >= max(1, len(items)) {
+					t.Fatalf("cursor %d, items %v", cursor, items)
+				}
+				return chooseBox(sc, "", "", q, items, menu)
+			}, tc.vim, tc.reset, tc.tab)
+			if got != tc.want || key != tc.key || accepted != tc.accepted {
+				t.Fatalf("got (%q, %q, %t), want (%q, %q, %t)", got, key, accepted, tc.want, tc.key, tc.accepted)
+			}
+			if !reflect.DeepEqual(queries, tc.queries) {
+				t.Fatalf("queries %v, want %v", queries, tc.queries)
+			}
+		})
+	}
+}

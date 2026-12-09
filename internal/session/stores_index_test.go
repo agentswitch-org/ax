@@ -45,7 +45,7 @@ func TestCopiedCodexDefaultDiscoversRelocatedSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Keep discovery's relocated store, but never scan the test runner's history.
+
 	var harnesses []config.Harness
 	for _, h := range cfg.Harnesses {
 		if h.Name == "codex" {
@@ -81,7 +81,7 @@ func TestIndexRefreshesChangedSizeAndStoreConfig(t *testing.T) {
 	if got := Index(cfg); len(got) != 1 || got[0].Dir != "/mnt/c/Users/alice/src" {
 		t.Fatalf("first scan: %+v", got)
 	}
-	// A timestamp alone is insufficient on coarse-grained filesystems.
+
 	writeClaude(t, proj, "chat", `C:\Users\alice\src`, "a longer updated title")
 	if err := os.Chtimes(path, stamp, stamp); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestIndexRefreshesChangedSizeAndStoreConfig(t *testing.T) {
 	if got := Index(cfg); len(got) != 1 || got[0].Title != "a longer updated title" {
 		t.Fatalf("stale size: %+v", got)
 	}
-	// Reusing the parsed file must not reuse old labels or cwd translation.
+
 	cfg.Harnesses[0].Name = "work-claude"
 	cfg.Harnesses[0].Stores[0].Label = ""
 	cfg.Harnesses[0].Stores[0].Xlate = ""
@@ -128,8 +128,6 @@ func TestIndexPrunesMissingFilesAndKeepsUnchangedRows(t *testing.T) {
 	}
 }
 
-// A harness with two file stores indexes sessions from both, and tags the
-// non-primary store's sessions with its label.
 func TestIndexWalksSecondaryStore(t *testing.T) {
 	resetIndexCache()
 	root := t.TempDir()
@@ -163,8 +161,6 @@ func TestIndexWalksSecondaryStore(t *testing.T) {
 	}
 }
 
-// The same id present in both a primary and a foreign store resolves to the
-// primary copy; the foreign one never shadows it.
 func TestIndexPrimaryWinsOverForeign(t *testing.T) {
 	resetIndexCache()
 	root := t.TempDir()
@@ -189,13 +185,13 @@ func TestIndexPrimaryWinsOverForeign(t *testing.T) {
 	if got[0].Store != "" || got[0].Title != "primary copy" {
 		t.Fatalf("primary copy must win: %+v", got[0])
 	}
-	// A copied local store must also deduplicate, including on the cached scan.
+
 	h.Stores[1].Label = ""
 	got = Index(config.Config{Harnesses: []config.Harness{h}})
 	if len(got) != 1 || got[0].Title != "primary copy" {
 		t.Fatalf("copied local store duplicated the session: %+v", got)
 	}
-	// Identical IDs in two different harnesses are still distinct sessions.
+
 	other := h
 	other.Name = "work-claude"
 	got = Index(config.Config{Harnesses: []config.Harness{h, other}})
@@ -204,14 +200,12 @@ func TestIndexPrimaryWinsOverForeign(t *testing.T) {
 	}
 }
 
-// A win-labeled store translates a recorded Windows cwd into its WSL mount form
-// at index time, so DirExists and preview work.
 func TestIndexTranslatesForeignCwd(t *testing.T) {
 	resetIndexCache()
 	root := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
 	foreign := filepath.Join(root, "win")
-	writeClaude(t, filepath.Join(foreign, "-w"), "id-x", `C:\Users\noahi\src`, "windows")
+	writeClaude(t, filepath.Join(foreign, "-w"), "id-x", `C:\Users\example\src`, "windows")
 
 	h := config.Harness{
 		Name: "claude", Format: "claude",
@@ -224,7 +218,7 @@ func TestIndexTranslatesForeignCwd(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("indexed %d, want 1", len(got))
 	}
-	if got[0].Dir != "/mnt/c/Users/noahi/src" {
+	if got[0].Dir != "/mnt/c/Users/example/src" {
 		t.Fatalf("cwd not translated: %q", got[0].Dir)
 	}
 }

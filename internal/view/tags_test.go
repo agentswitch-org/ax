@@ -10,25 +10,23 @@ import (
 
 func TestTagColumns(t *testing.T) {
 	cfg := config.Config{Columns: []string{"tags", "tag:workstream", "title"}}
-	s := session.Session{
-		Title:  "fix the stream",
-		Labels: []string{"pinned", "workstream=blog"},
+	s := session.Session{Details: session.Details{Title: "fix the stream",
+		Labels: []string{"pinned", "workstream=blog"}},
 	}
-	// Too wide for the 18-cell column: the overflowing label truncates with an
-	// ellipsis, keys intact and unabbreviated.
+
 	row := StripANSI(Row(cfg, nil, s, RowMeta{}, 0))
 	if !strings.Contains(row, "pinned workstream…") {
 		t.Fatalf("tags column should ellipsize, got: %q", row)
 	}
-	// A long single kv label keeps its key and clips the value.
+
 	if got := StripANSI(tagsCell([]string{"workstream=a-very-long-value"}, 14)); got != "workstream=a-…" {
 		t.Fatalf("clipped kv = %q", got)
 	}
-	// Fits: the key renders (dimmed) alongside the value.
+
 	if got := StripANSI(tagsCell([]string{"ws=hd"}, 18)); got != "ws=hd" {
 		t.Fatalf("tags cell (fits) = %q", got)
 	}
-	// the per-key column shows just the value
+
 	if !strings.Contains(row, "blog  ") && !strings.HasSuffix(row, "blog") {
 		t.Fatalf("tag:workstream column missing value: %q", row)
 	}
@@ -41,8 +39,8 @@ func TestTagColumns(t *testing.T) {
 func TestTagColumnSort(t *testing.T) {
 	cfg := config.Config{Columns: []string{"tag:ws"}}
 	ss := []session.Session{
-		{ID: "b", Labels: []string{"ws=beta"}},
-		{ID: "a", Labels: []string{"ws=alpha"}},
+		{Details: session.Details{ID: "b", Labels: []string{"ws=beta"}}},
+		{Details: session.Details{ID: "a", Labels: []string{"ws=alpha"}}},
 	}
 	Sort(cfg, ss, nil, 0, false, map[string]RowMeta{})
 	if ss[0].ID != "a" {

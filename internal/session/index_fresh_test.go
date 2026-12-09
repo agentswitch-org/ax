@@ -11,18 +11,14 @@ import (
 	"github.com/agentswitch-org/ax/internal/meta"
 )
 
-// TestIndexReflectsChanges proves the in-process caches (transcript index +
-// meta) stay correct: a transcript rewritten with a newer mtime is reparsed,
-// and a re-tag is merged in, even though a prior Index warmed both caches.
 func TestIndexReflectsChanges(t *testing.T) {
-	// Reset package-level index cache so a prior test can't leak in.
 	loaded.Lock()
 	loaded.entries, loaded.mtime = nil, 0
 	loaded.Unlock()
 
 	root := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
-	proj := filepath.Join(root, "projects", "-Users-noah-src-proj")
+	proj := filepath.Join(root, "projects", "-Users-example-src-proj")
 	if err := os.MkdirAll(proj, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +26,7 @@ func TestIndexReflectsChanges(t *testing.T) {
 	fp := filepath.Join(proj, id+".jsonl")
 
 	write := func(title string, mt time.Time) {
-		rec := fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":"/Users/noah/src/proj","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":%q}}`+"\n", id, title)
+		rec := fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":"/Users/example/src/proj","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":%q}}`+"\n", id, title)
 		if err := os.WriteFile(fp, []byte(rec), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -48,14 +44,11 @@ func TestIndexReflectsChanges(t *testing.T) {
 		t.Fatalf("first Index title = %v, want original title", got)
 	}
 
-	// Rewrite the transcript with a newer mtime: must be reparsed, not served
-	// from the warm index cache.
 	write("edited title", base.Add(time.Hour))
 	if got := findByID(Index(cfg), id); got == nil || got.Title != "edited title" {
 		t.Fatalf("after edit, Index title = %v, want edited title (stale index cache)", got)
 	}
 
-	// A re-tag via the meta sidecar must merge in without touching the transcript.
 	archivedAt := base.Add(2 * time.Hour)
 	if err := meta.Save(id, meta.Meta{Name: "renamed-worker", Archived: true, ArchivedAt: archivedAt}); err != nil {
 		t.Fatal(err)

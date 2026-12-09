@@ -1,6 +1,3 @@
-// Package models resolves a model id to its context window and prices, using a
-// snapshot from models.dev. A refreshed copy in the state dir is preferred over
-// the binary's embedded fallback.
 package models
 
 import (
@@ -8,10 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -20,8 +16,6 @@ import (
 //go:embed models.json
 var embedded []byte
 
-// Info holds the per-model facts the transcripts don't carry: context size and
-// prices (USD per million tokens).
 type Info struct {
 	Context    int     `json:"context"`
 	OutputLim  int     `json:"output_limit"`
@@ -31,19 +25,14 @@ type Info struct {
 	CacheWrite float64 `json:"cache_write"`
 }
 
-// DB is a flat model-id -> Info map.
 type DB map[string]Info
 
-// Load prefers a refreshed snapshot in the state dir, falling back to the
-// snapshot embedded in the binary.
 func Load() DB {
-	if data, err := os.ReadFile(statePath()); err == nil {
-		var db DB
-		if json.Unmarshal(data, &db) == nil && len(db) > 0 {
-			return db
-		}
-	}
 	var db DB
+	if axdir.ReadJSON(statePath(), &db) == nil && len(db) > 0 {
+		return db
+	}
+	db = nil
 	json.Unmarshal(embedded, &db)
 	if db == nil {
 		db = DB{}
@@ -51,18 +40,10 @@ func Load() DB {
 	return db
 }
 
-// Lookup returns the Info for a model id.
-func (db DB) Lookup(model string) (Info, bool) {
-	i, ok := db[model]
-	return i, ok
-}
-
 func statePath() string {
 	return axdir.StatePath("models.json")
 }
 
-// Update fetches the latest models.dev catalog, slims it to the fields ax needs
-// (first-party providers win over resellers), and writes it to the state dir.
 func Update() (int, error) {
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Get("https://models.dev/api.json")
@@ -77,8 +58,7 @@ func Update() (int, error) {
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("models.dev returned HTTP %d instead of the catalog", resp.StatusCode)
 	}
-	// A corporate proxy or captive portal answers with an HTML block page here;
-	// name that instead of leaking the JSON parser's "invalid character '<'".
+
 	if !json.Valid(body) {
 		ct := resp.Header.Get("Content-Type")
 		return 0, fmt.Errorf("models.dev returned a non-JSON response (Content-Type %q); a proxy or captive portal may be intercepting the request", ct)
@@ -104,28 +84,12 @@ func Update() (int, error) {
 	priority := []string{"anthropic", "openai", "google", "xai", "mistral",
 		"deepseek", "cohere", "llama", "moonshotai", "minimax", "zhipuai",
 		"zai", "stepfun", "alibaba", "perplexity", "nvidia"}
-	seen := map[string]bool{}
-	order := append([]string{}, priority...)
-	rest := make([]string, 0, len(raw))
-	for p := range raw {
-		if !contains(priority, p) {
-			rest = append(rest, p)
-		}
-	}
-	sort.Strings(rest)
-	order = append(order, rest...)
-
 	db := DB{}
-	for _, prov := range order {
-		pv, ok := raw[prov]
-		if !ok {
-			continue
-		}
-		for mid, mv := range pv.Models {
-			if seen[mid] {
+	for _, prov := range append(priority, slices.Sorted(maps.Keys(raw))...) {
+		for mid, mv := range raw[prov].Models {
+			if _, seen := db[mid]; seen {
 				continue
 			}
-			seen[mid] = true
 			db[mid] = Info{
 				Context:    mv.Limit.Context,
 				OutputLim:  mv.Limit.Output,
@@ -137,25 +101,8 @@ func Update() (int, error) {
 		}
 	}
 
-	out, err := json.Marshal(db)
-	if err != nil {
-		return 0, err
-	}
-	p := statePath()
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return 0, err
-	}
-	if err := os.WriteFile(p, out, 0o600); err != nil {
+	if err := axdir.WriteJSON(statePath(), db); err != nil {
 		return 0, err
 	}
 	return len(db), nil
-}
-
-func contains(ss []string, s string) bool {
-	for _, x := range ss {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }

@@ -1,9 +1,35 @@
 package keys
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
-// The run filter's config key is "runs" (formerly "groups"); a config still
-// using the deprecated "groups" key must keep rebinding it.
+func TestBuildKeepsSharedOverrideSlicesUnchanged(t *testing.T) {
+	bindings := []string{"space", "ctrl-y"}
+	m := Build(map[string][]string{"new": bindings, "quit": bindings})
+	if !slices.Equal(bindings, []string{"space", "ctrl-y"}) {
+		t.Fatalf("binding conflict mutated configuration: %q", bindings)
+	}
+	if len(m.Keys(New)) != 0 || m.Key(New) != "" || !slices.Equal(m.Keys(Quit), bindings) {
+		t.Fatalf("conflicting explicit bindings: new=%q quit=%q", m.Keys(New), m.Keys(Quit))
+	}
+	if m.Lookup(" ") != Quit || m.Lookup("ctrl-y") != Quit {
+		t.Fatal("displayed bindings do not execute their action")
+	}
+}
+
+func TestLayoutKeysAndOverride(t *testing.T) {
+	m := Build[[]string](nil)
+	if m.Key(Layout) != "\\" || m.Lookup("\\") != Layout || m.Lookup("ctrl-l") != Layout {
+		t.Fatal("layout requires a plain-key default and Ctrl-L alias")
+	}
+	m = Build(map[string][]string{"layout": {"ctrl-y"}})
+	if m.Key(Layout) != "ctrl-y" || m.Lookup("ctrl-y") != Layout || m.Lookup("\\") == Layout || m.Lookup("ctrl-l") == Layout {
+		t.Fatal("layout override did not replace the defaults")
+	}
+}
+
 func TestBuildAcceptsDeprecatedGroupsKeyAlias(t *testing.T) {
 	m := Build(map[string][]string{"groups": {"z"}})
 	if got := m.Key(Groups); got != "z" {
@@ -14,61 +40,36 @@ func TestBuildAcceptsDeprecatedGroupsKeyAlias(t *testing.T) {
 	}
 }
 
-// The current "runs" key takes precedence over the deprecated "groups" alias
-// when both are set.
 func TestBuildPrefersRunsOverDeprecatedGroupsKey(t *testing.T) {
-	m := Build(map[string][]string{"groups": {"z"}, "runs": {"y"}})
-	if got := m.Key(Groups); got != "y" {
-		t.Fatalf("Key(Groups) = %q, want %q (current key wins)", got, "y")
+	m := Build(map[string][]string{"groups": {"z"}, "runs": {"ctrl-y"}})
+	if got := m.Key(Groups); got != "ctrl-y" || m.Lookup("ctrl-y") != Groups {
+		t.Fatalf("Key(Groups) = %q, want %q (current key wins)", got, "ctrl-y")
 	}
 }
 
-// c, C, AND ctrl-n all resolve to the single Compose entry by default, and the
-// old quick-new actions (New/NewArgs) carry no default key: the compose flow's
-// first choice is plain-new, so c/C/ctrl-n are the one "launch an ax-managed
-// harness" verb. ctrl-n matters because it is the only Compose key that fires in
-// filter/insert mode (where plain runes type into the query), preserving the old
-// ctrl-n muscle memory.
-func TestComposeIsDefaultForCandCUpper(t *testing.T) {
-	m := Build(nil)
-	if a := m.Lookup("c"); a != Compose {
-		t.Fatalf(`Lookup("c") = %q, want Compose`, a)
+func TestNativeNewDefaults(t *testing.T) {
+	m := Build[[]string](nil)
+	for key, want := range map[string]Action{"c": New, "C": NewArgs, "ctrl-n": New} {
+		if got := m.Lookup(key); got != want {
+			t.Fatalf("%s = %s, want %s", key, got, want)
+		}
 	}
-	if a := m.Lookup("C"); a != Compose {
-		t.Fatalf(`Lookup("C") = %q, want Compose`, a)
-	}
-	if a := m.Lookup("ctrl-n"); a != Compose {
-		t.Fatalf(`Lookup("ctrl-n") = %q, want Compose (filter-mode launch shortcut)`, a)
-	}
-	if k := m.Key(New); k != "" {
-		t.Fatalf("New default key = %q, want none", k)
-	}
-	if k := m.Key(NewArgs); k != "" {
-		t.Fatalf("NewArgs default key = %q, want none", k)
+	for _, action := range []Action{Groups} {
+		if got := m.Key(action); got != "" {
+			t.Fatalf("advanced action %s remains a default: %s", action, got)
+		}
 	}
 }
 
-// An explicit `[keys] new = "c"` override still binds quick-new to c (not
-// compose): a user who intentionally rebinds new must keep it, so the compose
-// default never silently reinterprets their config.
-func TestExplicitNewOverrideWinsOverComposeDefault(t *testing.T) {
-	m := Build(map[string][]string{"new": {"c"}})
-	if a := m.Lookup("c"); a != New {
-		t.Fatalf(`Lookup("c") with new=c override = %q, want New`, a)
-	}
-	if a := m.Lookup("C"); a != Compose {
-		t.Fatalf(`Lookup("C") = %q, want Compose (still the default)`, a)
-	}
-	if a := m.Lookup("ctrl-n"); a != Compose {
-		t.Fatalf(`Lookup("ctrl-n") = %q, want Compose (unaffected by the new=c override)`, a)
+func TestExplicitSessionKeyOverride(t *testing.T) {
+	m := Build(map[string][]string{"bottom": {"c"}})
+	if m.Lookup("c") != Bottom || m.Lookup("ctrl-n") != New || m.Lookup("C") != NewArgs {
+		t.Fatal("explicit key override changed other native new keys")
 	}
 }
 
-// The preview navigation keys must not shadow the session-list go-to-top /
-// go-to-bottom row shortcuts: g still jumps the row cursor to the top and G to
-// the bottom, while the preview scroll/jump keys resolve to their own actions.
 func TestPreviewKeysDoNotShadowListTopBottom(t *testing.T) {
-	m := Build(nil)
+	m := Build[[]string](nil)
 	if a := m.Lookup("g"); a != Top {
 		t.Fatalf(`Lookup("g") = %q, want Top (list go-to-top must stay intact)`, a)
 	}
@@ -91,8 +92,7 @@ func TestPreviewKeysDoNotShadowListTopBottom(t *testing.T) {
 			t.Fatalf("preview key %q resolves to a list row action %q", key, got)
 		}
 	}
-	// The list half-page keys (plain d/u) are distinct from the preview
-	// half-page keys (ctrl-d/ctrl-u).
+
 	if a := m.Lookup("d"); a != HalfDown {
 		t.Fatalf(`Lookup("d") = %q, want HalfDown (list half-page)`, a)
 	}
@@ -102,11 +102,28 @@ func TestPreviewKeysDoNotShadowListTopBottom(t *testing.T) {
 }
 
 func TestToggleArchivedDefaultKey(t *testing.T) {
-	m := Build(nil)
+	m := Build[[]string](nil)
 	if a := m.Lookup("D"); a != ToggleArchived {
 		t.Fatalf(`Lookup("D") = %q, want ToggleArchived`, a)
 	}
 	if k := m.Key(ToggleArchived); k != "D" {
 		t.Fatalf("Key(ToggleArchived) = %q, want D", k)
+	}
+}
+
+func TestDisplayedKeysExcludeShadowedDefaults(t *testing.T) {
+	m := Build(map[string][]string{"quit": {"ctrl-r"}, "bottom": {"c"}})
+	if m.Key(ResetView) != "" || len(m.Keys(ResetView)) != 0 {
+		t.Fatal("help advertises ctrl-r for reset when it actually quits")
+	}
+	if m.Key(New) != "ctrl-n" {
+		t.Fatalf("new hint should use its first effective key, got %q", m.Key(New))
+	}
+	for _, d := range Defs {
+		for _, key := range m.Keys(d.Action) {
+			if m.Lookup(NormKey(key)) != d.Action {
+				t.Fatalf("help advertises %q for %q but it runs %q", key, d.Action, m.Lookup(NormKey(key)))
+			}
+		}
 	}
 }

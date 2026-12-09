@@ -1,14 +1,7 @@
 package app
 
-// configstores.go implements `ax config stores`: a read-only, local view of
-// every transcript store ax indexes per harness, so "why don't my sessions show
-// up?" has a direct answer. It lists each store's role (primary / a foreign
-// win/wsl store), where it came from (config, an env override, WSL auto-
-// discovery), its path, and how many transcripts currently match. It also warns
-// when a harness binary resolves across the WSL interop boundary, the exact case
-// where hand-started sessions land in the Windows store instead of the WSL one.
-
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,15 +11,12 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/view"
 )
 
-// configStores prints the resolved store list for every configured harness.
 func (a App) configStores(_ []string) {
 	cfg, err := config.Load()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ax config stores: %v\n", err)
-		os.Exit(1)
-	}
+	exitOnError(err, 1, "ax config stores:")
 
 	if config.InWSL() {
 		fmt.Printf("running in WSL; Windows stores are auto-indexed under %s\n", config.MountRoot())
@@ -45,14 +35,9 @@ func (a App) configStores(_ []string) {
 			if st.Primary {
 				role = "primary"
 			}
-			if st.Label != "" {
-				role = st.Label // "win" / "wsl": a foreign store, never primary
-			}
+			role = cmp.Or(st.Label, role)
 			n, newest := countStore(st)
-			path := st.Glob
-			if path == "" {
-				path = st.DB
-			}
+			path := cmp.Or(st.Glob, st.DB)
 			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", h.Name, role, st.Source, n, ageOrDash(newest), path)
 		}
 	}
@@ -61,9 +46,6 @@ func (a App) configStores(_ []string) {
 	warnInteropHarnesses(cfg)
 }
 
-// countStore returns how many transcripts a store currently matches and the
-// newest modification time among them. For a db store it is 1/mtime when the
-// file exists, 0 otherwise.
 func countStore(st config.Store) (int, time.Time) {
 	if st.DB != "" {
 		if fi, err := os.Stat(st.DB); err == nil {
@@ -81,11 +63,6 @@ func countStore(st config.Store) (int, time.Time) {
 	return len(matches), newest
 }
 
-// warnInteropHarnesses prints a warning for each harness whose binary resolves
-// under the WSL mount root: the harness is the Windows install reached through
-// interop, so sessions the user starts "in WSL" are filed in the Windows store.
-// ax indexes those stores, so the sessions still show; the note explains the
-// win badge and points at the native-Linux install for same-store resume.
 func warnInteropHarnesses(cfg config.Config) {
 	root := config.MountRoot()
 	if root == "" {
@@ -105,20 +82,12 @@ func warnInteropHarnesses(cfg config.Config) {
 	}
 }
 
-// ageOrDash renders a store's newest-transcript age, or "-" when it has none.
 func ageOrDash(t time.Time) string {
 	if t.IsZero() {
 		return "-"
 	}
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh", int(d.Hours()))
-	default:
-		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	if age := view.Age(t); age != "now" {
+		return age
 	}
+	return "just now"
 }

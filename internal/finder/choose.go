@@ -1,188 +1,236 @@
 package finder
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 
-	"github.com/mattn/go-runewidth"
-
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/fuzzy"
+	"github.com/agentswitch-org/ax/internal/view"
+	"github.com/mattn/go-runewidth"
 )
 
-// runChoose is a filterable single-select list (harness, directory, and relink
-// pickers), rendered as a centered modal box sized to its content rather than a
-// full-screen takeover. Ranking is in-process (see fuzzy). browse, when non-nil,
-// supplies candidates fresh from the query on each edit (filesystem browsing).
-// expect lists extra accept keys; the pressed one is returned (empty for Enter).
-// item is "" on abort.
 func runChoose(prompt, header string, items []string, browse func(string) []string, expect []string, backdrop []string) (string, string, error) {
 	sc, err := openScreen()
 	if err != nil {
 		return "", "", err
 	}
 	defer sc.close()
+	cfg, err := config.Load()
+	if err != nil {
+		return "", "", err
+	}
+	sc.setMouse(cfg.Mouse == nil || *cfg.Mouse)
 
-	query := ""
-	var matches []string
-	cursor, top := 0, 0
-
-	// browse (when set) regenerates the candidate set from the current query on
-	// every edit, e.g. the subdirs of a typed path, so the list can follow you
-	// into the filesystem instead of being a fixed set.
-	refilter := func() {
+	itemsFor := func(query string) []string {
 		base := items
 		if browse != nil {
 			base = browse(query)
 		}
 		if strings.TrimSpace(query) == "" {
-			matches = base
-		} else {
-			matches = nil
-			for _, k := range fuzzy.Rank(query, base) {
-				matches = append(matches, base[k])
-			}
+			return base
 		}
-		cursor = clamp(cursor, 0, max(len(matches)-1, 0))
+		return fuzzy.Rank(query, base, 0, func(i int) string { return base[i] })
 	}
-	refilter()
-
-	wantTab := false
-	for _, e := range expect {
-		if e == "tab" {
-			wantTab = true
-		}
-	}
-
-	// vimNav enables j/k/g/G navigation on an empty query. It is on for plain
-	// selection lists (harness, machine, relink) so vim keys move the cursor like
-	// in the main picker; it stays off for the filesystem-browse dir picker, where
-	// typing a path is the primary interaction. Arrow keys always navigate.
-	vimNav := browse == nil
-
-	for {
-		base := backdrop
+	item, key, _ := chooseItems(sc, itemsFor, func(query string, matches []string, menu *menuState) []string {
+		base := append([]string(nil), backdrop...)
 		if len(base) == 0 {
 			base = make([]string, sc.rows)
-		} else {
-			base = append([]string(nil), base...) // composite mutates its base
 		}
-		sc.render(composite(base, chooseBox(sc, header, prompt, query, matches, cursor, &top), sc.rows, sc.cols))
-		e := <-sc.events
-		switch e.t {
-		case evRune:
-			if vimNav && query == "" {
-				switch e.r {
-				case 'j':
-					if cursor < len(matches)-1 {
-						cursor++
-					}
-					continue
-				case 'k':
-					if cursor > 0 {
-						cursor--
-					}
-					continue
-				case 'g':
-					cursor = 0
-					continue
-				case 'G':
-					cursor = max(len(matches)-1, 0)
-					continue
+		return composite(base, chooseBox(sc, header, prompt, query, matches, menu), sc.rows, sc.cols)
+	}, browse == nil, false, slices.Contains(expect, "tab"))
+	return item, key, nil
+}
+
+type menuControl struct {
+	text  string
+	event ev
+}
+
+type menuState struct {
+	cursor, top int
+	area        paneRect
+	pressed     int
+	held        bool
+	controls    []menuControl
+	controlArea paneRect
+}
+
+func (m *menuState) viewport(count, height int) int {
+	m.cursor = clamp(m.cursor, 0, max(count-1, 0))
+	height = max(1, min(count, height))
+	m.top = scrollTop(m.cursor, m.top, height)
+	return height
+}
+
+func (m *menuState) box(sc *screen, width int, heading, body []string, footer ...[]string) []string {
+	if len(m.controls) > 0 {
+		text := make([]string, len(m.controls))
+		for i, control := range m.controls {
+			text[i] = control.text
+		}
+		if len(footer) == 0 {
+			footer = [][]string{{}}
+		}
+		last := len(footer) - 1
+		footer[last] = append(footer[last], strings.Join(text, " · "))
+	}
+	box := frameBox(width, append([][]string{heading, body}, footer...)...)
+	bounds := centeredBox(box, sc.rows, sc.cols)
+	m.controlArea = paneRect{bounds.x + 2, bounds.y + len(box) - 2, width, 1}
+	area := bounds
+	area.x++
+	area.w -= 2
+	area.y += 1 + len(heading)
+	if len(heading) > 0 {
+		area.y++
+	}
+	area.h = len(body)
+	if area != m.area {
+		m.held = false
+	}
+	m.area = area
+	return box
+}
+
+func (m *menuState) next(sc *screen, count int, vim bool, activate ev) (ev, bool) {
+	e := <-sc.events
+	if sc.acceptResize(e) {
+		m.held = false
+		return e, true
+	}
+	return m.input(e, count, vim, activate)
+}
+
+func (m *menuState) input(e ev, count int, vim bool, activate ev) (ev, bool) {
+	if e.t != evMouse {
+		m.held = false
+	}
+	switch {
+	case count > 0 && (e.t == evUp || vim && e.t == evRune && e.r == 'k'):
+		m.cursor--
+	case count > 0 && (e.t == evDown || vim && e.t == evRune && e.r == 'j'):
+		m.cursor++
+	case vim && e.t == evRune && e.r == 'g':
+		m.cursor = 0
+	case vim && e.t == evRune && e.r == 'G':
+		m.cursor = count - 1
+	case e.t == evMouse:
+		row := m.top + e.m.y - m.area.y
+		inside := m.area.contains(e.m.x, e.m.y) && row < count
+		if m.controlArea.contains(e.m.x, e.m.y) {
+			x := m.controlArea.x
+			for i, control := range m.controls {
+				width := view.Width(control.text)
+				if e.m.x >= x && e.m.x < x+width {
+					inside, row = true, count+i
+					break
+				}
+				x += width + 3
+			}
+		}
+		switch e.m.action {
+		case mouseWheel:
+			m.held = false
+			if m.area.contains(e.m.x, e.m.y) && e.m.button < 2 {
+				m.cursor += 6*e.m.button - 3
+			}
+		case mouseDown:
+			m.held = inside && row < count+len(m.controls) && e.m.button == 0
+			if m.held {
+				m.pressed = row
+				if row < count {
+					m.cursor = row
 				}
 			}
+		case mouseUp:
+			accept := m.held && inside && row == m.pressed && (e.m.button == 0 || e.m.button == 3)
+			m.held = false
+			if accept {
+				if row >= count {
+					return m.controls[row-count].event, false
+				}
+				return activate, false
+			}
+		}
+	default:
+		return e, false
+	}
+	m.cursor = clamp(m.cursor, 0, max(count-1, 0))
+	return e, true
+}
+
+func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(string, []T, *menuState) []string, vim, resetOnQuery, tab bool) (T, string, bool) {
+	query := ""
+	menu := &menuState{}
+	items := itemsFor(query)
+	for {
+		sc.render(render(query, items, menu))
+		e, handled := menu.next(sc, len(items), vim && query == "", ev{t: evEnter})
+		if handled {
+			continue
+		}
+		before := query
+		switch e.t {
+		case evRune:
 			query += string(e.r)
-			refilter()
 		case evBack:
-			if query != "" {
-				query = dropLastRune(query)
-				refilter()
-			}
-		case evUp:
-			if cursor > 0 {
-				cursor--
-			}
-		case evDown:
-			if cursor < len(matches)-1 {
-				cursor++
-			}
+			query = dropLastRune(query)
 		case evEsc, evCtrlC:
-			return "", "", nil
-		case evEnter:
-			if cursor >= 0 && cursor < len(matches) {
-				return matches[cursor], "", nil
+			var zero T
+			return zero, "", false
+		case evEnter, evTab:
+			if len(items) > 0 && (e.t == evEnter || tab) {
+				key := ""
+				if e.t == evTab {
+					key = "tab"
+				}
+				return items[menu.cursor], key, true
 			}
-		case evTab:
-			if wantTab && cursor >= 0 && cursor < len(matches) {
-				return matches[cursor], "tab", nil
+		}
+		if query != before {
+			items = itemsFor(query)
+			if resetOnQuery {
+				menu.cursor = 0
 			}
+			menu.cursor = clamp(menu.cursor, 0, max(len(items)-1, 0))
 		}
 	}
 }
 
-// chooseBox renders the chooser as a centered, rounded box: an optional header,
-// the query prompt, a divider, and the scrollable item list, sized to the widest
-// content instead of the whole screen. It updates *top to keep the cursor visible.
-func chooseBox(sc *screen, header, prompt, query string, matches []string, cursor int, top *int) []string {
-	pr := prompt
-	if pr == "" {
-		pr = "❯ "
-	}
+func chooseBox(sc *screen, header, prompt, query string, matches []string, menu *menuState) []string {
+	pr := cmp.Or(prompt, "❯ ")
 
-	innerW := vwidth(pr) + vwidth(query) + 1 // +1 for the cursor block
-	if header != "" && vwidth(header) > innerW {
-		innerW = vwidth(header)
-	}
+	innerW := max(24, view.Width(pr)+view.Width(query)+1, view.Width(header))
 	for _, m := range matches {
-		if w := vwidth(m) + 2; w > innerW { // 2 for the row indent
-			innerW = w
-		}
+		innerW = max(innerW, view.Width(m)+2)
 	}
-	if innerW < 24 {
-		innerW = 24
+	if sc.cols > 6 {
+		innerW = min(innerW, sc.cols-6)
 	}
-	if m := sc.cols - 6; m > 0 && innerW > m {
-		innerW = m
-	}
+	listH := menu.viewport(len(matches), min(sc.rows-6, 12))
 
-	listH := len(matches)
-	if m := min(sc.rows-6, 12); listH > m {
-		listH = m
-	}
-	if listH < 1 {
-		listH = 1
-	}
-	if cursor < *top {
-		*top = cursor
-	}
-	if cursor >= *top+listH {
-		*top = cursor - listH + 1
-	}
-	if *top < 0 {
-		*top = 0
-	}
-
-	bar := strings.Repeat("─", innerW+2)
-	row := func(inner string) string { return dim("│") + " " + inner + " " + dim("│") }
-	cell := func(s string) string { return padCells(runewidth.Truncate(s, innerW, ""), innerW) }
-
-	var box []string
-	box = append(box, dim("╭"+bar+"╮"))
+	cell := func(s string) string { return view.Pad(runewidth.Truncate(s, innerW, ""), innerW) }
+	var heading, rows []string
 	if header != "" {
-		box = append(box, row(ansi("2", cell(header))))
+		heading = append(heading, view.ANSI("2", cell(header)))
 	}
-	box = append(box, row(padCells(ansi("1;36", pr)+query+"\x1b[7m \x1b[0m", innerW)))
-	box = append(box, dim("├"+bar+"┤"))
+	heading = append(heading, view.ANSI("1;36", pr)+query+"\x1b[7m \x1b[0m")
 	for r := 0; r < listH; r++ {
-		mi := *top + r
-		if mi >= len(matches) {
-			box = append(box, row(strings.Repeat(" ", innerW)))
-			continue
+		mi := menu.top + r
+		text := ""
+		if mi < len(matches) {
+			text = cell("  " + matches[mi])
+			if mi == menu.cursor {
+				text = "\x1b[7m" + text + "\x1b[0m"
+			}
 		}
-		text := cell("  " + matches[mi])
-		if mi == cursor {
-			text = "\x1b[7m" + text + "\x1b[0m"
-		}
-		box = append(box, row(text))
+		rows = append(rows, text)
 	}
-	box = append(box, dim("╰"+bar+"╯"))
-	return box
+	return menu.box(sc, innerW, heading, rows)
+}
+
+func scrollTop(cursor, top, height int) int {
+	return max(0, min(top, cursor), cursor-height+1)
 }

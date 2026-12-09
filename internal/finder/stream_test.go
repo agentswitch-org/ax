@@ -9,14 +9,9 @@ import (
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-// A streamed host update merges the host's rows into the already-interactive
-// picker like a live reindex: the cursor stays on its session, the roster
-// entry flips from pending to online, and the owner-reported remote state
-// swaps in. This is the local-first open: keys unblocked on the local set,
-// federation filling in late.
 func TestHostUpdateMergesIntoOpenPicker(t *testing.T) {
-	p := newTestPicker([]session.Session{{ID: "a", Title: "alpha"}}, map[string]view.RowMeta{})
-	p.hosts = []view.HostStatus{
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a", Title: "alpha"}}}, map[string]view.RowMeta{})
+	p.Hosts = []view.HostStatus{
 		{Name: "local", State: view.HostLocal, Sessions: 1},
 		{Name: "box", State: view.HostPending},
 	}
@@ -24,12 +19,12 @@ func TestHostUpdateMergesIntoOpenPicker(t *testing.T) {
 		t.Fatalf("cursor should start on a")
 	}
 
-	remote := session.Session{ID: "r1", Host: "box", Title: "remote"}
+	remote := session.Session{Details: session.Details{ID: "r1", Title: "remote"}, Host: "box"}
 	p.applyHostUpdate(HostUpdate{
-		Sessions: []session.Session{{ID: "a", Title: "alpha"}, remote},
-		Config:   p.cfg,
+		Sessions: []session.Session{{Details: session.Details{ID: "a", Title: "alpha"}}, remote},
+		Config:   p.Config,
 		RemoteState: map[string]state.Runtime{
-			session.Key(remote): {State: view.StateLive},
+			session.Key(remote): {State: state.Live},
 		},
 		Hosts: []view.HostStatus{
 			{Name: "local", State: view.HostLocal, Sessions: 1},
@@ -49,24 +44,20 @@ func TestHostUpdateMergesIntoOpenPicker(t *testing.T) {
 	if s, ok := p.cur(); !ok || s.ID != "a" {
 		t.Fatalf("cursor should stay on session a after a host update, got %v", s.ID)
 	}
-	if p.hosts[1].State != view.HostOnline {
-		t.Fatalf("roster should flip box to online, got %q", p.hosts[1].State)
+	if p.Hosts[1].State != view.HostOnline {
+		t.Fatalf("roster should flip box to online, got %q", p.Hosts[1].State)
 	}
-	if p.remoteState[session.Key(remote)].State != view.StateLive {
+	if p.RemoteState[session.Key(remote)].State != state.Live {
 		t.Fatalf("owner-reported remote state should swap in")
 	}
 }
 
-// With no local sessions and hosts still fetching, the picker stays on the
-// loading skeleton; the first host update that brings rows clears it, so an
-// all-remote setup still ends up interactive without a local session.
 func TestHostUpdateClearsSkeletonWhenLocalIsEmpty(t *testing.T) {
 	p := newTestPicker(nil, map[string]view.RowMeta{})
-	p.loading = true // run() re-arms the skeleton when the local load is empty
+	p.loading = true
 
-	// A dead host reports first: roster flips, but nothing to show yet.
 	p.applyHostUpdate(HostUpdate{
-		Config: p.cfg,
+		Config: p.Config,
 		Hosts: []view.HostStatus{
 			{Name: "local", State: view.HostLocal},
 			{Name: "dead", State: view.HostOffline},
@@ -76,15 +67,14 @@ func TestHostUpdateClearsSkeletonWhenLocalIsEmpty(t *testing.T) {
 	if !p.loading {
 		t.Fatalf("an empty host update must not clear the skeleton")
 	}
-	if p.hosts[1].State != view.HostOffline {
+	if p.Hosts[1].State != view.HostOffline {
 		t.Fatalf("roster should still flip the dead host to offline")
 	}
 
-	// The live host answers with rows: skeleton clears, picker is usable.
-	remote := session.Session{ID: "r1", Host: "box"}
+	remote := session.Session{Details: session.Details{ID: "r1"}, Host: "box"}
 	p.applyHostUpdate(HostUpdate{
 		Sessions: []session.Session{remote},
-		Config:   p.cfg,
+		Config:   p.Config,
 		Hosts: []view.HostStatus{
 			{Name: "local", State: view.HostLocal},
 			{Name: "dead", State: view.HostOffline},
@@ -99,12 +89,9 @@ func TestHostUpdateClearsSkeletonWhenLocalIsEmpty(t *testing.T) {
 	}
 }
 
-// Keys must be live while remote hosts are still pending: once the local load
-// has applied, the loading gate in dispatch is off, so navigation and actions
-// work even though a configured host has not answered (or never will).
 func TestKeysAcceptedWhileHostsPending(t *testing.T) {
-	p := newTestPicker([]session.Session{{ID: "a"}, {ID: "b"}}, map[string]view.RowMeta{})
-	p.hosts = []view.HostStatus{
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}}, map[string]view.RowMeta{})
+	p.Hosts = []view.HostStatus{
 		{Name: "local", State: view.HostLocal, Sessions: 2},
 		{Name: "box", State: view.HostPending},
 	}
@@ -114,5 +101,38 @@ func TestKeysAcceptedWhileHostsPending(t *testing.T) {
 	p.dispatch(keys.Down)
 	if s, ok := p.cur(); !ok || s.ID != "b" {
 		t.Fatalf("navigation should work while a host is pending, cursor on %v", s.ID)
+	}
+}
+
+func TestSlowHostUpdatePreservesLatestLocalDiscovery(t *testing.T) {
+	fresh := session.Session{Details: session.Details{ID: "existing", Title: "updated locally"}}
+	created := session.Session{Details: session.Details{ID: "new", Title: "created while remote was loading"}}
+	p := newTestPicker([]session.Session{fresh, created}, nil)
+	p.cursor = 1
+	p.applyHostUpdate(HostUpdate{Config: p.Config, Sessions: []session.Session{
+		{Details: session.Details{ID: "existing", Title: "old local snapshot"}},
+		{Details: session.Details{ID: "remote"}, Host: "remote"},
+	}})
+	if len(p.Sessions) != 3 {
+		t.Fatalf("host result discarded local discovery: %+v", p.Sessions)
+	}
+	if s, ok := sessionByKey("existing", p.Sessions); !ok || s.Title != fresh.Title {
+		t.Fatalf("host result restored stale local contents: %+v", s)
+	}
+	if s, ok := p.cur(); !ok || s.ID != created.ID {
+		t.Fatalf("host result moved selection away from new local session: %+v", s)
+	}
+}
+
+func TestConfirmedEmptyRefreshRemovesUnavailableRemoteSessions(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "remote"}, Host: "remote"}}, nil)
+	p.preview = []string{"stale transcript"}
+	p.applyReindex(HostUpdate{Config: p.Config, Sessions: []session.Session{}, Meta: map[string]view.RowMeta{}, Hosts: []view.HostStatus{{Name: "remote", State: view.HostOffline}}})
+	p.buildPreview()
+	if len(p.Sessions) != 0 || len(p.matches) != 0 || len(p.preview) != 0 || p.open() {
+		t.Fatalf("confirmed empty report left a stale session selectable: %+v / %v / %v", p.Sessions, p.matches, p.preview)
+	}
+	if p.Hosts[0].State != view.HostOffline {
+		t.Fatal("lost offline host state")
 	}
 }

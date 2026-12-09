@@ -12,9 +12,17 @@ github.com/BurntSushi/toml v1.6.0
 License: MIT
 Source:  https://github.com/BurntSushi/toml/blob/v1.6.0/COPYING
 
-github.com/clipperhouse/uax29/v2 v2.2.0
+github.com/charmbracelet/x/ansi v0.12.0
 License: MIT
-Source:  https://github.com/clipperhouse/uax29/blob/v2.2.0/LICENSE
+Source:  https://github.com/charmbracelet/x/blob/ansi/v0.12.0/ansi/LICENSE
+
+github.com/clipperhouse/displaywidth v0.11.0
+License: MIT
+Source:  https://github.com/clipperhouse/displaywidth/blob/v0.11.0/LICENSE
+
+github.com/clipperhouse/uax29/v2 v2.7.0
+License: MIT
+Source:  https://github.com/clipperhouse/uax29/blob/v2.7.0/LICENSE
 
 github.com/creack/pty v1.1.24
 License: MIT
@@ -28,17 +36,17 @@ github.com/google/uuid v1.6.0
 License: BSD-3-Clause
 Source:  https://github.com/google/uuid/blob/v1.6.0/LICENSE
 
+github.com/lucasb-eyer/go-colorful v1.4.1
+License: MIT
+Source:  https://github.com/lucasb-eyer/go-colorful/blob/v1.4.1/LICENSE
+
 github.com/mattn/go-isatty v0.0.20
 License: MIT
 Source:  https://github.com/mattn/go-isatty/blob/v0.0.20/LICENSE
 
-github.com/mattn/go-runewidth v0.0.24
+github.com/mattn/go-runewidth v0.0.27
 License: MIT
-Source:  https://github.com/mattn/go-runewidth/blob/v0.0.24/LICENSE
-
-github.com/Microsoft/go-winio v0.6.2
-License: MIT
-Source:  https://github.com/microsoft/go-winio/blob/v0.6.2/LICENSE
+Source:  https://github.com/mattn/go-runewidth/blob/v0.0.27/LICENSE
 
 github.com/ncruces/go-strftime v1.0.0
 License: MIT
@@ -48,13 +56,13 @@ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec
 License: BSD-3-Clause
 Source:  https://github.com/remyoudompheng/bigfft/blob/24d4a6f8daec/LICENSE
 
-golang.org/x/sys v0.46.0
+golang.org/x/sys v0.47.0
 License: BSD-3-Clause
-Source:  https://cs.opensource.google/go/x/sys/+/v0.46.0:LICENSE
+Source:  https://cs.opensource.google/go/x/sys/+/v0.47.0:LICENSE
 
-golang.org/x/term v0.44.0
+golang.org/x/term v0.45.0
 License: BSD-3-Clause
-Source:  https://cs.opensource.google/go/x/term/+/v0.44.0:LICENSE
+Source:  https://cs.opensource.google/go/x/term/+/v0.45.0:LICENSE
 
 modernc.org/libc v1.73.4
 License: MIT
@@ -71,3 +79,7 @@ Source:  https://gitlab.com/cznic/memory/blob/v1.11.0/LICENSE-GO
 modernc.org/sqlite v1.53.0
 License: BSD-3-Clause
 Source:  https://gitlab.com/cznic/sqlite/blob/v1.53.0/LICENSE
+
+mvdan.cc/sh/v3 v3.14.1
+License: BSD-3-Clause
+Source:  https://github.com/mvdan/sh/blob/v3.14.1/LICENSE

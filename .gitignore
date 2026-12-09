@@ -4,11 +4,12 @@
 /main
 /dist/
 
-# Coordinator / LLM internal artifacts — never publish to the OSS repo.
-# Enforced by guard_test.go (TestNoInternalArtifactsTracked), runs under go test ./...
 .coordinator/
 CLAUDE.md
 **/CLAUDE.md
 *.claude.md
 .claude/
+.codex/
+.agents/
+AGENTS.md
 docs/

@@ -8,9 +8,6 @@ import (
 	"testing"
 )
 
-// writeExtension drops a fake ax-<verb> executable into dir and returns its
-// path: a shebang script on unix, a .bat on Windows (exec.LookPath resolves
-// the bare "ax-<verb>" name through PATHEXT).
 func writeExtension(t *testing.T, dir, name string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -28,7 +25,6 @@ func writeExtension(t *testing.T, dir, name string) string {
 }
 
 func TestExtensionEnv(t *testing.T) {
-	// AX is appended when absent.
 	got := extensionEnv([]string{"PATH=/bin", "HOME=/h"}, "/usr/local/bin/ax")
 	if last := got[len(got)-1]; last != "AX=/usr/local/bin/ax" {
 		t.Fatalf("want AX appended, got %q", last)
@@ -37,8 +33,6 @@ func TestExtensionEnv(t *testing.T) {
 		t.Fatalf("want 3 entries, got %d: %v", len(got), got)
 	}
 
-	// An inherited AX is replaced, not duplicated, so a nested `ax foo` whose
-	// extension runs `ax bar` does not accumulate stale AX entries.
 	got = extensionEnv([]string{"AX=/old/ax", "PATH=/bin"}, "/new/ax")
 	n := 0
 	for _, kv := range got {
@@ -54,15 +48,10 @@ func TestExtensionEnv(t *testing.T) {
 	}
 }
 
-// TestExtensionLookup checks the PATH lookup ax uses to resolve `ax-<verb>`:
-// an executable ax-foo on PATH is found, a non-executable file is not, and an
-// unknown verb misses (so the caller falls through to the unknown-command
-// error). This exercises the same exec.LookPath("ax-"+cmd) tryExtension uses,
-// without the process-replacing exec itself.
 func TestExtensionLookup(t *testing.T) {
 	dir := t.TempDir()
 	exe := writeExtension(t, dir, "ax-foo")
-	// Not runnable: no exec bit on unix, no PATHEXT extension on Windows.
+
 	plain := filepath.Join(dir, "ax-bar")
 	if err := os.WriteFile(plain, []byte("not executable"), 0o644); err != nil {
 		t.Fatal(err)

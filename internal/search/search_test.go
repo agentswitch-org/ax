@@ -9,7 +9,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
-// writeFile creates a temp file with the given content and returns its path.
 func writeFile(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
@@ -18,8 +17,6 @@ func writeFile(t *testing.T, dir, name, content string) string {
 	}
 	return p
 }
-
-// --- inproc tests ---
 
 func TestInprocEmptyQuery(t *testing.T) {
 	got := inproc{}.Matches("", []string{"anyfile"}, 0)
@@ -121,15 +118,13 @@ func TestInprocNoMatchInFile(t *testing.T) {
 
 func TestInprocLineNumbers1Based(t *testing.T) {
 	dir := t.TempDir()
-	// match is on first line -> line number 1
+
 	f := writeFile(t, dir, "g.txt", "match\nno\n")
 	got := inproc{}.Matches("match", []string{f}, 0)
 	if lines := got[f]; len(lines) == 0 || lines[0] != 1 {
 		t.Errorf("want line 1 (1-based), got %v", lines)
 	}
 }
-
-// --- splitMatch tests ---
 
 func TestInprocLongLineWithoutTrailingNewline(t *testing.T) {
 	f := writeFile(t, t.TempDir(), "long.txt", "header\n"+strings.Repeat("x", 128*1024)+"NEEDLE")
@@ -199,14 +194,12 @@ func TestSplitMatchLineOne(t *testing.T) {
 	}
 }
 
-// --- New() smoke test ---
-
 func TestNewReturnsSearcher(t *testing.T) {
 	s := New(config.Config{})
 	if s == nil {
 		t.Fatal("New should return a non-nil Searcher")
 	}
-	// Verify the returned searcher actually works.
+
 	dir := t.TempDir()
 	f := writeFile(t, dir, "smoke.txt", "hello world\n")
 	got := s.Matches("hello", []string{f}, 0)

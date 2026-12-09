@@ -3,38 +3,63 @@
 package finder
 
 import (
+	"bufio"
+	"errors"
 	"os"
+	"time"
 
 	"golang.org/x/term"
 )
 
-// termState is the tty's saved input mode: on unix, x/term's opaque termios
-// snapshot.
 type termState = term.State
 
-// makeRawInput arms raw mode on the input tty and returns its original mode
-// for restoreInput.
-func makeRawInput(tty *os.File) (*termState, error) {
-	return term.MakeRaw(int(tty.Fd()))
-}
+func makeRawInput(tty *os.File) (*termState, error) { return changeInputMode(tty, nil) }
 
-// reRawInput re-arms raw mode without capturing a new original (the first
-// capture from makeRawInput stays the restore point; re-capturing here would
-// snapshot the already-raw mode and leave the terminal raw on exit).
 func reRawInput(tty *os.File) error {
-	_, err := term.MakeRaw(int(tty.Fd()))
+	_, err := makeRawInput(tty)
 	return err
 }
 
-// restoreInput puts the tty back into the mode makeRawInput captured.
 func restoreInput(tty *os.File, st *termState) {
 	if st != nil {
-		term.Restore(int(tty.Fd()), st)
+		changeInputMode(tty, st)
 	}
 }
 
-// startInputReader starts the platform key reader: on unix the tty delivers a
-// VT byte stream, decoded by the shared parser in term.go.
-func startInputReader(tty *os.File, out chan ev, stop chan struct{}, done chan struct{}) {
-	go decodeLoop(tty, out, stop, done)
+func changeInputMode(tty *os.File, old *termState) (next *termState, err error) {
+	raw, err := tty.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	controlErr := raw.Control(func(fd uintptr) {
+		if old == nil {
+			next, err = term.MakeRaw(int(fd))
+		} else {
+			err = term.Restore(int(fd), old)
+		}
+	})
+	return next, errors.Join(err, controlErr)
+}
+
+func startInputReader(tty *os.File, out chan ev, stop chan struct{}, done chan struct{}) (func(), error) {
+	if err := tty.SetReadDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	go func() {
+		defer close(done)
+		reader := bufio.NewReaderSize(tty, 256)
+		decodeInput(func(timeout time.Duration) (byte, error) {
+			if reader.Buffered() == 0 {
+				deadline := time.Time{}
+				if timeout > 0 {
+					deadline = time.Now().Add(timeout)
+				}
+				if err := tty.SetReadDeadline(deadline); err != nil {
+					return 0, err
+				}
+			}
+			return reader.ReadByte()
+		}, out, stop)
+	}()
+	return func() { tty.Close(); <-done }, nil
 }

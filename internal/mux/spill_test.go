@@ -11,9 +11,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/shell"
 )
 
-// A short command passes through untouched: no temp file, no-op cleanup, exact
-// bytes preserved (the package's rendering must be byte-for-byte on the common
-// path).
 func TestSpillLongCmdInlineShort(t *testing.T) {
 	const cmd = "ax attach abc --cmd 'claude --model sonnet'"
 	out, cleanup, err := spillLongCmd(cmd)
@@ -26,10 +23,6 @@ func TestSpillLongCmdInlineShort(t *testing.T) {
 	}
 }
 
-// The regression: a launch carrying a large --behavior builds a command far over
-// tmux's ~16 KB new-window cap. spillLongCmd must move the body off the command
-// line so the window opens on a tiny `sh <file>`, with the full command preserved
-// in the script and the script self-deleting after it runs.
 func TestSpillLongCmdSpillsAndPreserves(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("spill script runs under POSIX sh")
@@ -38,8 +31,7 @@ func TestSpillLongCmdSpillsAndPreserves(t *testing.T) {
 	t.Setenv("TMPDIR", tmp)
 
 	proof := filepath.Join(tmp, "proof.txt")
-	// A >=23 KB payload (the coordinator.md scale that broke the holder), carried
-	// as the single-quoted argument of a marker command that records it.
+
 	behavior := strings.Repeat("behavior line with 'quotes' and $vars and `ticks`\n", 500)
 	if len(behavior) < 23*1024 {
 		t.Fatalf("test payload too small: %d bytes", len(behavior))
@@ -52,7 +44,6 @@ func TestSpillLongCmdSpillsAndPreserves(t *testing.T) {
 	}
 	defer cleanup()
 
-	// The window command tmux sees must be short enough to clear the ~16 KB cap.
 	if len(out) > spillCmdThreshold {
 		t.Fatalf("spilled window command still too long: %d bytes", len(out))
 	}
@@ -60,7 +51,6 @@ func TestSpillLongCmdSpillsAndPreserves(t *testing.T) {
 		t.Fatalf("spilled command is not an sh invocation: %q", out)
 	}
 
-	// The spill script exists and holds the whole command plus the self-delete.
 	file := strings.TrimSpace(strings.TrimPrefix(out, "sh "))
 	file = strings.Trim(file, "'")
 	data, err := os.ReadFile(file)
@@ -74,8 +64,6 @@ func TestSpillLongCmdSpillsAndPreserves(t *testing.T) {
 		t.Fatal("spill script does not contain the full command")
 	}
 
-	// Running the window command delivers the full payload intact, and the script
-	// removes itself (Unix keeps the open fd valid past the unlink).
 	if err := exec.Command("sh", "-c", out).Run(); err != nil {
 		t.Fatalf("run spilled command: %v", err)
 	}

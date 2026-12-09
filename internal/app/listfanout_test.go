@@ -10,6 +10,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
@@ -17,7 +18,28 @@ import (
 	"github.com/agentswitch-org/ax/internal/wire"
 )
 
-// stubFetchHost swaps the fan-out seam for the duration of a test.
+type reportMux struct {
+	recordingWindowMux
+	panes []mux.Pane
+}
+
+func (m reportMux) Panes() []mux.Pane { return m.panes }
+
+func TestLocalReportIncludesNativePaneState(t *testing.T) {
+	id := isolatedIndex(t, "box01")
+	if err := state.WriteHook(id, "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	a := App{mux: &reportMux{panes: []mux.Pane{{Tag: id, SessionID: id, Locator: "%1"}}}}
+	rep := listReport(a.listView("", retention.All, false))
+	if len(rep.Sessions) != 1 {
+		t.Fatalf("sessions = %+v", rep.Sessions)
+	}
+	if s := rep.Sessions[0]; s.State != state.Live || s.Waiting != "input" || s.Activity != state.Idle {
+		t.Fatalf("native blocked pane state = %+v", s)
+	}
+}
+
 func stubFetchHost(t *testing.T, fn func(config.Host) ([]session.Session, map[string]state.Runtime, string)) {
 	t.Helper()
 	orig := fetchHostFn
@@ -25,18 +47,13 @@ func stubFetchHost(t *testing.T, fn func(config.Host) ([]session.Session, map[st
 	t.Cleanup(func() { fetchHostFn = orig })
 }
 
-// isolatedIndex points HOME/XDG at a temp tree so session.Index scans an empty
-// substrate (no real transcripts leak in), then drops one empty claude
-// transcript so there is exactly one local session to preserve. It returns that
-// session's bare id. It also writes a config with a single [[host]] and points
-// AX_CONFIG at it, so the fan-out sees one configured host.
 func isolatedIndex(t *testing.T, host string) (localID string) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)           // os.UserHomeDir reads USERPROFILE on Windows
-	t.Setenv("XDG_STATE_HOME", t.TempDir()) // fresh index cache, no stale real entries
-	t.Setenv("XDG_CONFIG_HOME", home)       // isolate: no user notify config fires
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", home)
 
 	localID = "00000000-0000-0000-0000-0000000000ab"
 	proj := filepath.Join(home, ".claude", "projects", "proj")
@@ -56,10 +73,8 @@ func isolatedIndex(t *testing.T, host string) (localID string) {
 	return localID
 }
 
-// The default `ax list` (no --federated) never touches a host, even when one is
-// configured: the CLI default stays local-only and fast.
 func TestListDefaultDoesNotFanOut(t *testing.T) {
-	isolatedIndex(t, "win01")
+	isolatedIndex(t, "box01")
 	calls := 0
 	stubFetchHost(t, func(config.Host) ([]session.Session, map[string]state.Runtime, string) {
 		calls++
@@ -74,38 +89,32 @@ func TestListDefaultDoesNotFanOut(t *testing.T) {
 	}
 }
 
-// federatedHosts merges every online host's sessions, host-qualified by
-// session.Key, and an offline host degrades to nothing (no hang, no dropped
-// rows from the hosts that did answer).
 func TestFederatedHostsMergeAndOfflineDegrade(t *testing.T) {
 	stubFetchHost(t, func(h config.Host) ([]session.Session, map[string]state.Runtime, string) {
-		if h.Name == "win01" {
-			return []session.Session{{ID: "abc", Host: "win01"}},
-				map[string]state.Runtime{"win01/abc": {State: view.StateLive}}, view.HostOnline
+		if h.Name == "box01" {
+			return []session.Session{{Details: session.Details{ID: "abc"}, Host: "box01"}},
+				map[string]state.Runtime{"box01/abc": {State: state.Live}}, view.HostOnline
 		}
-		return nil, nil, view.HostOffline // "dead"
+		return nil, nil, view.HostOffline
 	})
 
-	remote, rt := federatedHostsWithFilter([]config.Host{{Name: "win01"}, {Name: "dead"}}, retention.ActiveOnly)
+	remote, rt := federatedHostsWithFilter([]config.Host{{Name: "box01"}, {Name: "dead"}}, retention.ActiveOnly)
 	if len(remote) != 1 {
 		t.Fatalf("only the online host should contribute sessions, got %d", len(remote))
 	}
-	if got := session.Key(remote[0]); got != "win01/abc" {
+	if got := session.Key(remote[0]); got != "box01/abc" {
 		t.Fatalf("remote row not host-qualified, key = %q", got)
 	}
-	if rt["win01/abc"].State != view.StateLive {
+	if rt["box01/abc"].State != state.Live {
 		t.Fatalf("online host runtime state should merge, got %+v", rt)
 	}
 }
 
-// `ax list --federated --json` emits one wire.Report with the local row keyed
-// bare and the remote row host-qualified. The local session is preserved
-// alongside the merged remote one.
 func TestListFederatedJSONMerges(t *testing.T) {
-	localID := isolatedIndex(t, "win01")
+	localID := isolatedIndex(t, "box01")
 	stubFetchHost(t, func(config.Host) ([]session.Session, map[string]state.Runtime, string) {
-		return []session.Session{{ID: "abc", Host: "win01", Harness: "claude"}},
-			map[string]state.Runtime{"win01/abc": {State: view.StateLive}}, view.HostOnline
+		return []session.Session{{Details: session.Details{ID: "abc", Harness: "claude"}, Host: "box01"}},
+			map[string]state.Runtime{"box01/abc": {State: state.Live}}, view.HostOnline
 	})
 
 	out := captureStdout(t, func() {
@@ -122,7 +131,7 @@ func TestListFederatedJSONMerges(t *testing.T) {
 	if !ids[localID] {
 		t.Fatalf("local session %q dropped from federated report, got ids %v", localID, ids)
 	}
-	if !ids["win01/abc"] {
+	if !ids["box01/abc"] {
 		t.Fatalf("remote row not present host-qualified, got ids %v", ids)
 	}
 	if len(rep.Sessions) != 2 {
@@ -130,11 +139,8 @@ func TestListFederatedJSONMerges(t *testing.T) {
 	}
 }
 
-// An offline host degrades gracefully: `ax list --federated --json` still emits
-// the local report (no hang, local row kept), the remote just contributes
-// nothing.
 func TestListFederatedJSONOfflineHostKeepsLocal(t *testing.T) {
-	localID := isolatedIndex(t, "win01")
+	localID := isolatedIndex(t, "box01")
 	stubFetchHost(t, func(config.Host) ([]session.Session, map[string]state.Runtime, string) {
 		return nil, nil, view.HostOffline
 	})
@@ -151,11 +157,8 @@ func TestListFederatedJSONOfflineHostKeepsLocal(t *testing.T) {
 	}
 }
 
-// list --json (the self-report a remote serves) is local-only: it must never reach
-// a host, even with one configured, so a federating caller's fetch can never
-// trigger a second-level fan-out.
 func TestListJSONStaysNonRecursive(t *testing.T) {
-	isolatedIndex(t, "win01")
+	isolatedIndex(t, "box01")
 	calls := 0
 	stubFetchHost(t, func(config.Host) ([]session.Session, map[string]state.Runtime, string) {
 		calls++
@@ -172,9 +175,9 @@ func TestListJSONStaysNonRecursive(t *testing.T) {
 }
 
 func TestListJSONCarriesRetentionFields(t *testing.T) {
-	localID := isolatedIndex(t, "win01")
+	localID := isolatedIndex(t, "box01")
 	archivedAt := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
-	if err := meta.Save(localID, meta.Meta{Parent: "root", Archived: true, ArchivedAt: archivedAt}); err != nil {
+	if err := meta.Save(localID, meta.Meta{Archived: true, ArchivedAt: archivedAt}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -196,7 +199,7 @@ func TestListJSONCarriesRetentionFields(t *testing.T) {
 		t.Fatalf("report shape = v%d/%d sessions", rep.SchemaVersion, len(rep.Sessions))
 	}
 	got := rep.Sessions[0]
-	if got.Lifecycle != state.LifecycleDormant || !got.Archived || !got.Ephemeral || !got.ArchivedAt.Equal(archivedAt) {
+	if got.Lifecycle != state.LifecycleDormant || !got.Archived || got.Ephemeral || !got.ArchivedAt.Equal(archivedAt) {
 		t.Fatalf("retention fields not carried: %+v", got)
 	}
 }
@@ -204,8 +207,8 @@ func TestListJSONCarriesRetentionFields(t *testing.T) {
 func TestFederatedHostsHideArchivedByDefault(t *testing.T) {
 	stubFetchHost(t, func(h config.Host) ([]session.Session, map[string]state.Runtime, string) {
 		ss := []session.Session{
-			{ID: "active", Host: h.Name},
-			{ID: "archived", Host: h.Name, Archived: true},
+			{Details: session.Details{ID: "active"}, Host: h.Name},
+			{Details: session.Details{ID: "archived", Archived: true}, Host: h.Name},
 		}
 		rt := map[string]state.Runtime{
 			h.Name + "/active":   {},
@@ -214,12 +217,48 @@ func TestFederatedHostsHideArchivedByDefault(t *testing.T) {
 		return ss, rt, view.HostOnline
 	})
 
-	ss, _ := federatedHostsWithFilter([]config.Host{{Name: "win01"}}, retention.ActiveOnly)
+	ss, _ := federatedHostsWithFilter([]config.Host{{Name: "box01"}}, retention.ActiveOnly)
 	if len(ss) != 1 || ss[0].ID != "active" {
 		t.Fatalf("default federatedHosts should hide archived rows, got %+v", ss)
 	}
-	ss, _ = federatedHostsWithFilter([]config.Host{{Name: "win01"}}, retention.All)
+	ss, _ = federatedHostsWithFilter([]config.Host{{Name: "box01"}}, retention.All)
 	if len(ss) != 2 {
 		t.Fatalf("--all federated host filter should include archived rows, got %+v", ss)
+	}
+}
+
+func TestRemoteLastOpenedUsesNativeReportAndClientFocus(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "11111111-2222-4333-8444-555555555555"
+	opened := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	remote := session.Session{Details: session.Details{ID: id}, LastOpened: opened}
+	data, err := json.Marshal(toWire(remote, state.Runtime{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row wire.Session
+	if err := json.Unmarshal(data, &row); err != nil {
+		t.Fatal(err)
+	}
+	if got := fromWire(row, "remote"); !got.LastOpened.Equal(opened) {
+		t.Fatalf("remote native opening missing: %+v", got)
+	}
+	focus := opened.Add(time.Minute)
+	if err := meta.SaveOpened("remote/"+id, focus); err != nil {
+		t.Fatal(err)
+	}
+	if got := fromWire(row, "remote"); !got.LastOpened.Equal(focus) {
+		t.Fatalf("newer client focus replaced by older remote opening: %+v", got)
+	}
+	row.LastOpened = focus.Add(time.Minute)
+	if got := fromWire(row, "remote"); !got.LastOpened.Equal(row.LastOpened) {
+		t.Fatalf("newer remote opening was hidden by older client focus: %+v", got)
+	}
+	row.LastOpened = time.Time{}
+	if got := fromWire(row, "remote"); !got.LastOpened.Equal(focus) {
+		t.Fatalf("older server without timestamp lost client focus: %+v", got)
+	}
+	if got := fromWire(row, "other"); !got.LastOpened.IsZero() {
+		t.Fatalf("unknown remote opening inherited another host's timestamp: %+v", got)
 	}
 }

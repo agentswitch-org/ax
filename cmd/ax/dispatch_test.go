@@ -6,7 +6,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
-// cfgWithDefault returns a minimal config with default_harness set.
 func cfgWithDefault(harness string) config.Config {
 	return config.Config{
 		DefaultHarness: harness,
@@ -17,7 +16,6 @@ func cfgWithDefault(harness string) config.Config {
 	}
 }
 
-// cfgNoDefault returns a minimal config with no default_harness.
 func cfgNoDefault() config.Config {
 	return config.Config{
 		Harnesses: []config.Harness{
@@ -35,7 +33,6 @@ func TestClassifyCmd_NoArgs(t *testing.T) {
 }
 
 func TestClassifyCmd_FlagOnlyArgs(t *testing.T) {
-	// First arg starting with - should still be picker.
 	action, _, _ := classifyCmd([]string{"--model", "opus"}, cfgNoDefault())
 	if action != actionPick {
 		t.Fatalf("flag-first args: want pick, got %v", action)
@@ -75,7 +72,7 @@ func TestClassifyCmd_DefaultHarness_MultiWordPrompt(t *testing.T) {
 
 func TestClassifyCmd_DefaultHarness_WithFlags(t *testing.T) {
 	cfg := cfgWithDefault("claude")
-	// ax "fix it" --model opus  ->  Launch("claude", ["fix it", "--model", "opus"])
+
 	action, name, args := classifyCmd([]string{"fix it", "--model", "opus"}, cfg)
 	if action != actionDefault || name != "claude" {
 		t.Fatalf("default+flags: want default/claude, got %v/%q", action, name)
@@ -92,7 +89,6 @@ func TestClassifyCmd_DefaultHarness_WithFlags(t *testing.T) {
 }
 
 func TestClassifyCmd_VerbTakesPrecedenceOverDefault(t *testing.T) {
-	// "list" is a known verb; even with default_harness set it must route as verb.
 	cfg := cfgWithDefault("claude")
 	action, name, _ := classifyCmd([]string{"list"}, cfg)
 	if action != actionVerb || name != "list" {
@@ -101,7 +97,6 @@ func TestClassifyCmd_VerbTakesPrecedenceOverDefault(t *testing.T) {
 }
 
 func TestClassifyCmd_HarnessTakesPrecedenceOverDefault(t *testing.T) {
-	// "pi" is a known harness; even with default_harness set it must route as harness.
 	cfg := cfgWithDefault("claude")
 	action, name, args := classifyCmd([]string{"pi", "x"}, cfg)
 	if action != actionHarness || name != "pi" {
@@ -131,7 +126,6 @@ func TestClassifyCmd_Extension(t *testing.T) {
 }
 
 func TestClassifyCmd_ExtensionTakesPrecedenceOverDefault(t *testing.T) {
-	// An ax-<cmd> binary on PATH should win over default_harness.
 	dir := t.TempDir()
 	writeExtension(t, dir, "ax-extfoo")
 	t.Setenv("PATH", dir)
@@ -172,7 +166,7 @@ func TestClassifyCmd_UnrecognizedDashedArgGoesToPicker(t *testing.T) {
 }
 
 func TestIsKnownVerb(t *testing.T) {
-	for _, v := range []string{"list", "kill", "read", "wait", "send", "runs", "metrics", "hook", "version", "help"} {
+	for _, v := range []string{"new", "list", "kill", "read", "send", "metrics", "hook", "version", "help"} {
 		if !isKnownVerb(v) {
 			t.Errorf("isKnownVerb(%q) = false, want true", v)
 		}
@@ -182,5 +176,37 @@ func TestIsKnownVerb(t *testing.T) {
 	}
 	if isKnownVerb("claude") {
 		t.Error("isKnownVerb(claude) = true, want false (it's a harness, not a verb)")
+	}
+}
+
+func TestNearVerbTypos(t *testing.T) {
+	for command, want := range map[string]string{
+		"pic": "pick", "piick": "pick", "pivk": "pick", "pikc": "", "pi": "",
+		"killl": "kill", "convertz": "convert", "attac": "attach", "listt": "list",
+		"réad": "", "readé": "", "unknown": "",
+	} {
+		if got := nearVerb(command); got != want {
+			t.Errorf("nearVerb(%q) = %q, want %q", command, got, want)
+		}
+	}
+	for _, args := range [][]string{{"listt"}, {"listt", "--json"}, {"listt", "these", "files"}} {
+		want := actionUnknown
+		if len(args) == 3 {
+			want = actionDefault
+		}
+		if got, _, _ := classifyCmd(args, cfgWithDefault("claude")); got != want {
+			t.Errorf("classifyCmd(%q) = %v, want %v", args, got, want)
+		}
+	}
+}
+
+func TestRetiredCommandsNeverBecomeHarnessPrompts(t *testing.T) {
+	for command := range retiredCommands {
+		for _, cfg := range []config.Config{{}, {DefaultHarness: "claude"}, {Harnesses: []config.Harness{{Name: command}}}} {
+			action, name, _ := classifyCmd([]string{command, "task"}, cfg)
+			if action != actionUnknown || name != command {
+				t.Fatalf("retired command %q dispatched as %v %q", command, action, name)
+			}
+		}
 	}
 }

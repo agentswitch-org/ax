@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +12,8 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
-	"github.com/agentswitch-org/ax/internal/hold"
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -25,19 +27,19 @@ type recordingWindowMux struct {
 	focuses  []string
 	openErr  error
 	focusErr error
+	panes    []mux.Pane
 }
 
 func (m *recordingWindowMux) Active() bool     { return true }
 func (m *recordingWindowMux) HasWindows() bool { return true }
 
-func (m *recordingWindowMux) Locate(id string) (string, bool) {
-	win, ok := m.loc[id]
-	return win, ok
+func (m *recordingWindowMux) Panes() []mux.Pane {
+	panes := append([]mux.Pane(nil), m.panes...)
+	for id, target := range m.loc {
+		panes = append(panes, mux.Pane{ID: target, Locator: target, SessionID: id, Tag: id})
+	}
+	return panes
 }
-
-func (m *recordingWindowMux) Live() map[string]string { return nil }
-
-func (m *recordingWindowMux) Panes() []mux.Pane { return nil }
 
 func (m *recordingWindowMux) Focus(win string) error {
 	m.focuses = append(m.focuses, win)
@@ -63,10 +65,59 @@ func setupPickerAttachState(t *testing.T) {
 	writeAppCfg(t, "mux = \"tmux\"\n")
 }
 
+func expectExit(t *testing.T, want int) {
+	t.Helper()
+	old, got := exitFn, -1
+	exitFn = func(code int) { got = code }
+	t.Cleanup(func() {
+		exitFn = old
+		if got != want {
+			t.Errorf("exit = %d, want %d", got, want)
+		}
+	})
+}
+
+func TestPickerRelinkFailureDoesNotLaunch(t *testing.T) {
+	for _, broken := range []string{"truncated", "null", "blocked parent"} {
+		t.Run(broken, func(t *testing.T) {
+			expectExit(t, 1)
+			isolate(t)
+			path := axdir.StatePath("dirmap.json")
+			data := []byte(`{"existing":"destination",`)
+			if broken == "null" {
+				data = []byte("null")
+			}
+			if broken == "blocked parent" {
+				path = filepath.Dir(path)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			local, remote := captureExec(t)
+			a := App{mux: inactiveMux{}, find: scriptedFinder{dir: dir}, dirs: staticDirs{dir}}
+			stderr := captureStderr(t, func() {
+				a.act(nomuxChoice(session.Session{Details: session.Details{
+					ID: "relink-session", Harness: "claude", Dir: filepath.Join(t.TempDir(), "missing"),
+				}}))
+			})
+			if !strings.Contains(stderr, "relink") || len(*local) != 0 || len(*remote) != 0 {
+				t.Fatalf("failed relink must report an error without launching: stderr=%q local=%v remote=%v", stderr, *local, *remote)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {
+				t.Fatalf("failed relink changed existing data: %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func writeFreshDeadLiveRecord(t *testing.T, id, cmd string) {
 	t.Helper()
 	const deadPID = 99999999
-	rec := fmt.Sprintf("%d\t%d\tdead-start-token\t%s", time.Now().Unix(), deadPID, cmd)
+	rec := fmt.Sprintf("0\t%d\tdirect:dead-start-token\t%s", deadPID, cmd)
 	if err := os.WriteFile(filepath.Join(axdir.State("live"), id), []byte(rec), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -76,26 +127,24 @@ func writeFreshDeadLiveRecord(t *testing.T, id, cmd string) {
 	if !ok {
 		t.Fatalf("live snapshot missing test fixture %q", id)
 	}
-	if e.Age > live.Fresh {
-		t.Fatalf("test fixture is not fresh: %#v", e)
+	if e.PID != deadPID || e.StartToken != "direct:dead-start-token" {
+		t.Fatalf("test fixture identity changed: %#v", e)
 	}
 	if live.Running(e) {
 		t.Fatalf("fresh dead-pid fixture unexpectedly verifies as running: %#v", e)
 	}
 }
 
-func TestPickerSingleLocalAliasReopensRealSessionID(t *testing.T) {
+func TestPickerSingleLocalPrefixReopensRealSessionID(t *testing.T) {
 	setupPickerAttachState(t)
-	const alias = "alias-session"
 	const real = "11111111-2222-4333-8444-555555555555"
-	if err := meta.SaveAlias(alias, real); err != nil {
-		t.Fatal(err)
-	}
 	mx := &recordingWindowMux{}
 	a := App{mux: mx}
 
 	stderr := captureStderr(t, func() {
-		a.act(nomuxChoice(session.Session{ID: alias, Harness: "claude"}))
+		choice := nomuxChoice(session.Session{Details: session.Details{ID: real[:8], Harness: "claude"}})
+		choice.Sessions = []session.Session{{Details: session.Details{ID: real, Harness: "claude"}}}
+		a.act(choice)
 	})
 
 	if stderr != "" {
@@ -111,9 +160,6 @@ func TestPickerSingleLocalAliasReopensRealSessionID(t *testing.T) {
 	if !open.focus {
 		t.Fatal("single Enter reopen must focus the replacement window")
 	}
-	if strings.Contains(open.cmd, alias) {
-		t.Fatalf("open command still references alias %q: %s", alias, open.cmd)
-	}
 	if !strings.Contains(open.cmd, real) || !shellCommandHasArg(open.cmd, "attach") {
 		t.Fatalf("open command = %q, want an attach command for real id %q", open.cmd, real)
 	}
@@ -123,7 +169,7 @@ func TestPickerSingleLocalExactSessionIDBeatsStaleAlias(t *testing.T) {
 	setupPickerAttachState(t)
 	const id = "alias-session"
 	const other = "other-real-session"
-	if err := meta.SaveAlias(id, other); err != nil {
+	if err := writeAliasFixture(id, other); err != nil {
 		t.Fatal(err)
 	}
 	mx := &recordingWindowMux{loc: map[string]string{
@@ -131,9 +177,9 @@ func TestPickerSingleLocalExactSessionIDBeatsStaleAlias(t *testing.T) {
 		other: "@wrong",
 	}}
 	a := App{mux: mx}
-	selected := session.Session{ID: id, Harness: "claude"}
+	selected := session.Session{Details: session.Details{ID: id, Harness: "claude"}}
 	choice := nomuxChoice(selected)
-	choice.Sessions = []session.Session{selected, {ID: other, Harness: "claude"}}
+	choice.Sessions = []session.Session{selected, {Details: session.Details{ID: other, Harness: "claude"}}}
 
 	stderr := captureStderr(t, func() {
 		a.act(choice)
@@ -154,16 +200,16 @@ func TestPickerSingleLocalExactSessionIDNoWindowIgnoresStaleAliasWindow(t *testi
 	setupPickerAttachState(t)
 	const id = "alias-session"
 	const other = "other-real-session"
-	if err := meta.SaveAlias(id, other); err != nil {
+	if err := writeAliasFixture(id, other); err != nil {
 		t.Fatal(err)
 	}
 	mx := &recordingWindowMux{loc: map[string]string{
 		other: "@wrong",
 	}}
 	a := App{mux: mx}
-	selected := session.Session{ID: id, Harness: "claude"}
+	selected := session.Session{Details: session.Details{ID: id, Harness: "claude"}}
 	choice := nomuxChoice(selected)
-	choice.Sessions = []session.Session{selected, {ID: other, Harness: "claude"}}
+	choice.Sessions = []session.Session{selected, {Details: session.Details{ID: other, Harness: "claude"}}}
 
 	stderr := captureStderr(t, func() {
 		a.act(choice)
@@ -191,18 +237,18 @@ func TestPickerOpenWindowsExactSessionIDNoWindowIgnoresStaleAliasWindow(t *testi
 	setupPickerAttachState(t)
 	const id = "alias-session"
 	const other = "other-real-session"
-	if err := meta.SaveAlias(id, other); err != nil {
+	if err := writeAliasFixture(id, other); err != nil {
 		t.Fatal(err)
 	}
 	mx := &recordingWindowMux{loc: map[string]string{
 		other: "@wrong",
 	}}
 	a := App{mux: mx}
-	selected := session.Session{ID: id, Harness: "claude"}
-	sessions := []session.Session{selected, {ID: other, Harness: "claude"}}
+	selected := session.Session{Details: session.Details{ID: id, Harness: "claude"}}
+	sessions := []session.Session{selected, {Details: session.Details{ID: other, Harness: "claude"}}}
 	cfg := nomuxChoice().Config
 
-	a.openWindows(cfg, harnessByName(cfg.Harnesses), nil, []session.Session{selected}, sessions)
+	a.openWindows(cfg, []session.Session{selected}, sessions)
 
 	if len(mx.focuses) != 0 {
 		t.Fatalf("focuses = %#v, want background reopen without focusing stale alias target", mx.focuses)
@@ -216,38 +262,6 @@ func TestPickerOpenWindowsExactSessionIDNoWindowIgnoresStaleAliasWindow(t *testi
 	}
 	if strings.Contains(open.cmd, other) || !strings.Contains(open.cmd, id) {
 		t.Fatalf("open command = %q, want exact id %q without stale alias target %q", open.cmd, id, other)
-	}
-}
-
-func TestPickerSingleLocalMissingWindowReopensLiveHolder(t *testing.T) {
-	setupPickerAttachState(t)
-	const id = "live-held"
-	srv, err := hold.Serve(id, hold.ServeOpts{})
-	if err != nil {
-		t.Fatalf("create holder stand-in: %v", err)
-	}
-	defer srv.Close()
-	live.Start(id, "claude --resume live-held")
-	defer live.Remove(id)
-	mx := &recordingWindowMux{}
-	a := App{mux: mx}
-
-	stderr := captureStderr(t, func() {
-		a.act(nomuxChoice(session.Session{ID: id, Harness: "claude"}))
-	})
-
-	if stderr != "" {
-		t.Fatalf("picker attach wrote stderr: %s", stderr)
-	}
-	if len(mx.opens) != 1 {
-		t.Fatalf("opens = %d, want 1: %#v", len(mx.opens), mx.opens)
-	}
-	open := mx.opens[0]
-	if open.sessionID != id || !open.focus {
-		t.Fatalf("open = %#v, want focused replacement for %q", open, id)
-	}
-	if !shellCommandHasArg(open.cmd, "attach") || !strings.Contains(open.cmd, id) {
-		t.Fatalf("open command = %q, want attach command for %q", open.cmd, id)
 	}
 }
 
@@ -265,7 +279,7 @@ func TestPickerSingleLocalFreshButNotRunningHeartbeatOpensReplacement(t *testing
 	a := App{mux: mx}
 
 	stderr := captureStderr(t, func() {
-		a.act(nomuxChoice(session.Session{ID: id, Harness: "claude"}))
+		a.act(nomuxChoice(session.Session{Details: session.Details{ID: id, Harness: "claude"}}))
 	})
 
 	if stderr != "" {
@@ -281,13 +295,14 @@ func TestPickerSingleLocalFreshButNotRunningHeartbeatOpensReplacement(t *testing
 }
 
 func TestPickerSingleLocalOpenFailureReported(t *testing.T) {
+	expectExit(t, 1)
 	setupPickerAttachState(t)
 	const id = "open-fails"
 	mx := &recordingWindowMux{openErr: errors.New("tmux is unavailable")}
 	a := App{mux: mx}
 
 	stderr := captureStderr(t, func() {
-		a.act(nomuxChoice(session.Session{ID: id, Harness: "claude"}))
+		a.act(nomuxChoice(session.Session{Details: session.Details{ID: id, Harness: "claude"}}))
 	})
 
 	if len(mx.opens) != 1 {
@@ -314,11 +329,14 @@ func TestAttachDirectFreshButNotRunningHeartbeatExecsReplacement(t *testing.T) {
 
 	var execs []string
 	exitCode := -1
-	origHeld, origExit := execHeldFn, exitFn
-	execHeldFn = func(id, cmd string) { execs = append(execs, id+"\x00"+cmd) }
+	origHeld, origExit := execSessionFn, exitFn
+	execSessionFn = func(h config.Harness, s session.Session, override *string) error {
+		execs = append(execs, s.ID+"\x00"+resumeCmd(h, s, override))
+		return nil
+	}
 	exitFn = func(code int) { exitCode = code }
 	t.Cleanup(func() {
-		execHeldFn = origHeld
+		execSessionFn = origHeld
 		exitFn = origExit
 	})
 
@@ -348,11 +366,14 @@ func TestAttachDirectAcceptsUniqueShortSessionID(t *testing.T) {
 
 	var execs []string
 	exitCode := -1
-	origHeld, origExit := execHeldFn, exitFn
-	execHeldFn = func(id, cmd string) { execs = append(execs, id+"\x00"+cmd) }
+	origHeld, origExit := execSessionFn, exitFn
+	execSessionFn = func(h config.Harness, s session.Session, override *string) error {
+		execs = append(execs, s.ID+"\x00"+resumeCmd(h, s, override))
+		return nil
+	}
 	exitFn = func(code int) { exitCode = code }
 	t.Cleanup(func() {
-		execHeldFn = origHeld
+		execSessionFn = origHeld
 		exitFn = origExit
 	})
 
@@ -375,83 +396,307 @@ func TestAttachDirectAcceptsUniqueShortSessionID(t *testing.T) {
 	}
 }
 
-type attachCalled struct {
-	id, cmd, adopt string
-}
-
-func TestAttachResolvesAliasBeforeHolderClient(t *testing.T) {
+func TestPickerFocusRecordsLastOpened(t *testing.T) {
 	setupPickerAttachState(t)
-	const alias = "alias-session"
-	const real = "11111111-2222-4333-8444-555555555555"
-	if err := meta.SaveAlias(alias, real); err != nil {
-		t.Fatal(err)
+	mx := &recordingWindowMux{loc: map[string]string{"chat": "%7"}}
+	s := session.Session{Details: session.Details{ID: "chat", Harness: "claude"}}
+	before := time.Now()
+	App{mux: mx}.act(finder.Choice{Picked: []session.Session{s}, Sessions: []session.Session{s}, Config: nomuxChoice().Config})
+	if got := meta.OpenedAt("chat"); got.Before(before) {
+		t.Fatalf("focus did not record opening: %v", got)
 	}
-	orig := attachHolderFn
-	attachHolderFn = func(id, cmd, adopt string) { panic(attachCalled{id: id, cmd: cmd, adopt: adopt}) }
-	defer func() { attachHolderFn = orig }()
-
-	defer func() {
-		c, ok := recover().(attachCalled)
-		if !ok {
-			t.Fatalf("attach did not enter holder client with captured call")
-		}
-		if c.id != real || c.cmd != "resume-real" || c.adopt != "" {
-			t.Fatalf("holder call = %#v, want real id %q and original cmd", c, real)
-		}
-	}()
-	App{}.Attach([]string{alias, "--cmd", "resume-real"})
+	if len(mx.focuses) != 1 || mx.focuses[0] != "%7" || len(mx.opens) != 0 {
+		t.Fatalf("focus duplicated session: %+v", mx)
+	}
 }
 
-func TestAttachCmdExactSessionIDBeatsStaleAlias(t *testing.T) {
+func TestPickerFocusFailureDoesNotDuplicateSession(t *testing.T) {
+	expectExit(t, 1)
+	setupPickerAttachState(t)
+	mx := &recordingWindowMux{loc: map[string]string{"chat": "%7"}, focusErr: errors.New("client disconnected")}
+	s := session.Session{Details: session.Details{ID: "chat", Harness: "claude"}}
+	App{mux: mx}.act(finder.Choice{Picked: []session.Session{s}, Sessions: []session.Session{s}, Config: nomuxChoice().Config})
+	if len(mx.opens) != 0 || !meta.OpenedAt("chat").IsZero() {
+		t.Fatal("failed focus opened a duplicate or recorded success")
+	}
+}
+
+func TestAttachPrefixAndExactSessionUseNativeResume(t *testing.T) {
 	home := isolate(t)
 	setupPickerAttachState(t)
 	const id = "00000000-0000-0000-0000-000000000101"
 	const other = "00000000-0000-0000-0000-000000000202"
 	writeClaudeTranscript(t, home, id, "exact target")
-	writeClaudeTranscript(t, home, other, "stale alias target")
-	if err := meta.SaveAlias(id, other); err != nil {
-		t.Fatal(err)
+	writeClaudeTranscript(t, home, other, "other target")
+	for alias, target := range map[string]string{"alias-session": id, id: other} {
+		if err := writeAliasFixture(alias, target); err != nil {
+			t.Fatal(err)
+		}
 	}
-	orig := attachHolderFn
-	attachHolderFn = func(id, cmd, adopt string) { panic(attachCalled{id: id, cmd: cmd, adopt: adopt}) }
-	defer func() { attachHolderFn = orig }()
-
-	defer func() {
-		c, ok := recover().(attachCalled)
-		if !ok {
-			t.Fatalf("attach did not enter holder client with captured call")
+	old := execSessionFn
+	t.Cleanup(func() { execSessionFn = old })
+	for _, input := range []string{id[:35], id} {
+		var got string
+		execSessionFn = func(_ config.Harness, s session.Session, _ *string) error { got = s.ID; return nil }
+		App{mux: inactiveMux{}}.Attach([]string{input})
+		if got != id {
+			t.Fatalf("attach %q resumed %q, want %q", input, got, id)
 		}
-		if c.id != id || c.cmd != "resume-exact" || c.adopt != "" {
-			t.Fatalf("holder call = %#v, want exact id %q and original cmd", c, id)
-		}
-	}()
-	App{}.Attach([]string{id, "--cmd", "resume-exact"})
+	}
 }
 
-func TestAttachReadsAndRemovesCommandFile(t *testing.T) {
-	home := isolate(t)
-	setupPickerAttachState(t)
-	const id = "00000000-0000-0000-0000-000000000303"
-	writeClaudeTranscript(t, home, id, "exact target")
-	path := filepath.Join(t.TempDir(), "cmd.txt")
-	if err := os.WriteFile(path, []byte("resume-from-file"), 0o600); err != nil {
-		t.Fatal(err)
+func TestAttachRejectsRetiredSupervisorFlags(t *testing.T) {
+	for _, args := range [][]string{{"id", "--cmd", "shell"}, {"id", "--cmd-file", "file"}, {"id", "--adopt", "claude"}, {"id", "--args"}} {
+		if _, _, _, err := parseAttachArgs(args); err == nil {
+			t.Fatalf("accepted invalid attach arguments: %q", args)
+		}
 	}
-	orig := attachHolderFn
-	attachHolderFn = func(id, cmd, adopt string) { panic(attachCalled{id: id, cmd: cmd, adopt: adopt}) }
-	defer func() { attachHolderFn = orig }()
+}
 
-	defer func() {
-		c, ok := recover().(attachCalled)
-		if !ok {
-			t.Fatalf("attach did not enter holder client with captured call")
+func TestAttachRoutesSessionAfterArgumentValue(t *testing.T) {
+	home := isolate(t)
+	const id = "00000000-0000-4000-8000-000000000108"
+	writeClaudeTranscript(t, home, id, "argument routing")
+	writeAppCfg(t, "auto_stores = false\n[[host]]\nname = 'fixture'\ntransport = 'ssh fixture'\nshell = 'posix'\n")
+	oldSession, oldRemote, oldExit := execSessionFn, execRemoteAttachFn, exitFn
+	t.Cleanup(func() { execSessionFn, execRemoteAttachFn, exitFn = oldSession, oldRemote, oldExit })
+	for _, value := range []string{"tasks/context.md", "plain", "--host", "", "--model provider/model"} {
+		for _, remote := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%q/remote=%t", value, remote), func(t *testing.T) {
+				localCalls, remoteCalls, exited := 0, 0, false
+				exitFn = func(int) { exited = true }
+				execSessionFn = func(_ config.Harness, s session.Session, override *string) error {
+					localCalls++
+					if s.ID != id || override == nil || *override != value {
+						t.Fatalf("resume changed session or override: %q %v", s.ID, override)
+					}
+					return nil
+				}
+				execRemoteAttachFn = func(cmd string) {
+					remoteCalls++
+					want, err := remoteInteractiveCommand(config.Host{Name: "fixture", Transport: "ssh fixture", Shell: "posix"}, "attach", "--args", value, id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if cmd != want {
+						t.Fatalf("remote attach = %q, want %q", cmd, want)
+					}
+				}
+				target := id
+				if remote {
+					target = "fixture/" + id
+				}
+				App{mux: inactiveMux{}}.Attach([]string{"--args", value, target})
+				if exited || localCalls != boolInt(!remote) || remoteCalls != boolInt(remote) {
+					t.Fatalf("local=%d remote=%d exited=%t", localCalls, remoteCalls, exited)
+				}
+			})
 		}
-		if c.id != id || c.cmd != "resume-from-file" || c.adopt != "" {
-			t.Fatalf("holder call = %#v, want exact id %q and command file contents", c, id)
+	}
+}
+
+func TestAttachNativeLauncherDoesNotFocusItself(t *testing.T) {
+	home := isolate(t)
+	const id = "00000000-0000-4000-8000-000000000107"
+	writeClaudeTranscript(t, home, id, "native resume")
+	t.Setenv("TMUX_PANE", "")
+	old := execSessionFn
+	t.Cleanup(func() { execSessionFn = old })
+	for _, own := range []string{id, "other-session"} {
+		t.Setenv("AX_SESSION_ID", own)
+		mx := &recordingWindowMux{loc: map[string]string{id: "native-tab"}}
+		executed := false
+		execSessionFn = func(_ config.Harness, s session.Session, _ *string) error {
+			if s.ID != id {
+				t.Fatalf("resumed %q, want %q", s.ID, id)
+			}
+			executed = true
+			return nil
 		}
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("command file still exists after attach parse: %v", err)
+		App{mux: mx}.Attach([]string{id})
+		if executed != (own == id) || len(mx.focuses) != boolInt(own != id) {
+			t.Fatalf("own identity %q: executed=%v focus=%v", own, executed, mx.focuses)
 		}
-	}()
-	App{}.Attach([]string{id, "--cmd-file", path})
+	}
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func writeAliasFixture(from, to string) error {
+	return os.WriteFile(filepath.Join(axdir.State("alias"), from), []byte(to), 0600)
+}
+
+func TestBackgroundWindowsReturnPartialOutcomes(t *testing.T) {
+	setupPickerAttachState(t)
+	mx := &recordingWindowMux{loc: map[string]string{"existing": "%fixture"}}
+	cfg := nomuxChoice().Config
+	picked := []session.Session{
+		{Details: session.Details{ID: "openable", Harness: "claude", Dir: t.TempDir()}},
+		{Details: session.Details{ID: "missing", Harness: "claude", Dir: filepath.Join(t.TempDir(), "missing")}},
+		{Details: session.Details{ID: "existing", Harness: "claude"}},
+	}
+	n, err := (App{mux: mx}).openWindows(cfg, picked, picked)
+	if n != 1 || err == nil || !strings.Contains(err.Error(), "missing: directory does not exist") {
+		t.Fatalf("opened=%d error=%v", n, err)
+	}
+	if len(mx.opens) != 1 || mx.opens[0].sessionID != "openable" || mx.opens[0].focus || len(mx.focuses) != 0 {
+		t.Fatalf("wrong background action: %+v, %v", mx.opens, mx.focuses)
+	}
+}
+
+func TestBackgroundWindowsReturnMultiplexerErrors(t *testing.T) {
+	setupPickerAttachState(t)
+	failure := errors.New("fixture multiplexer failure")
+	mx := &recordingWindowMux{openErr: failure}
+	cfg := nomuxChoice().Config
+	picked := []session.Session{{Details: session.Details{ID: "first", Harness: "claude"}}, {Details: session.Details{ID: "second", Harness: "claude"}}}
+	n, err := (App{mux: mx}).openWindows(cfg, picked, picked)
+	if n != 0 || !errors.Is(err, failure) || len(mx.opens) != 2 {
+		t.Fatalf("opened=%d error=%v attempted=%d", n, err, len(mx.opens))
+	}
+	for _, id := range []string{"first", "second"} {
+		if !strings.Contains(err.Error(), id+":") {
+			t.Fatalf("missing failed session %s: %v", id, err)
+		}
+	}
+}
+
+type countedPaneMux struct {
+	recordingWindowMux
+	reads int
+}
+
+func (m *countedPaneMux) Panes() []mux.Pane {
+	m.reads++
+	return m.panes
+}
+
+func TestBatchOpeningUsesOnePaneSnapshot(t *testing.T) {
+	setupPickerAttachState(t)
+	for _, background := range []bool{false, true} {
+		mx := &countedPaneMux{}
+		var picked []session.Session
+		for i := range 20 {
+			id := fmt.Sprintf("existing-%d", i)
+			picked = append(picked, session.Session{Details: session.Details{ID: id, Harness: "claude"}})
+			mx.panes = append(mx.panes, mux.Pane{ID: fmt.Sprintf("%%%d", i), Locator: fmt.Sprintf("fixture:0.%d", i), SessionID: id, Tag: id})
+		}
+		choice := nomuxChoice(picked...)
+		choice.Sessions = picked
+		a := App{mux: mx}
+		if background {
+			if n, err := a.openWindows(choice.Config, picked, picked); n != 0 || err != nil {
+				t.Fatalf("opened=%d error=%v", n, err)
+			}
+		} else {
+			a.act(choice)
+		}
+		if mx.reads != 1 || len(mx.opens) != 0 || len(mx.focuses) != 0 {
+			t.Fatalf("background=%v: scans=%d opens=%d focuses=%d", background, mx.reads, len(mx.opens), len(mx.focuses))
+		}
+	}
+}
+
+func TestBatchOpeningDoesNotDuplicateResolvedAliases(t *testing.T) {
+	setupPickerAttachState(t)
+	s := session.Session{Details: session.Details{ID: "0123456789-session", Harness: "claude"}}
+	alias := s
+	alias.ID = "0123456789"
+	for _, background := range []bool{false, true} {
+		mx := &countedPaneMux{}
+		choice := nomuxChoice(alias, s)
+		choice.Sessions = []session.Session{s}
+		a := App{mux: mx}
+		if background {
+			if n, err := a.openWindows(choice.Config, choice.Picked, choice.Sessions); n != 1 || err != nil {
+				t.Fatalf("opened=%d error=%v", n, err)
+			}
+		} else {
+			a.act(choice)
+		}
+		if len(mx.opens) != 1 || mx.opens[0].sessionID != s.ID || mx.reads != 1 {
+			t.Fatalf("background=%v: scans=%d opens=%+v", background, mx.reads, mx.opens)
+		}
+	}
+}
+
+func TestAdoptedAttachmentUsesOnePaneSnapshot(t *testing.T) {
+	setupPickerAttachState(t)
+	dir := t.TempDir()
+	started := live.ProcessStartedAt(os.Getpid())
+	if started.IsZero() {
+		t.Fatal("current process start time unavailable")
+	}
+	s := session.Session{Details: session.Details{ID: "adopted", Harness: "claude", Dir: dir}, Created: started.Add(time.Second)}
+	mx := &countedPaneMux{recordingWindowMux: recordingWindowMux{panes: []mux.Pane{
+		{ID: "%17", Locator: "fixture:0.1", Cmd: "claude", Cwd: dir, PID: os.Getpid()},
+	}}}
+	got := (App{mux: mx}).sessionWindows(config.Default(), []session.Session{s})(s, "")
+	if got != "fixture:0.1" || mx.reads != 1 {
+		t.Fatalf("adoption used target %q after %d snapshots", got, mx.reads)
+	}
+}
+
+func TestSessionWindowUsesNativeTargetAndExactTagPriority(t *testing.T) {
+	for _, pane := range []mux.Pane{
+		{ID: "%2", Window: "@1", Locator: "fixture:0.1", SessionID: "chat", Tag: "chat"},
+		{Window: "native-tab", Locator: "fixture:native-tab.0", SessionID: "chat", Tag: "chat"},
+	} {
+		t.Run(pane.Target(), func(t *testing.T) {
+			s := session.Session{Details: session.Details{ID: "chat"}}
+			mx := &countedPaneMux{recordingWindowMux: recordingWindowMux{panes: []mux.Pane{
+				{ID: "%1", Locator: "fixture:0.0", SessionID: "chat"}, pane,
+				{ID: "%3", Locator: "fixture:0.2", SessionID: "chat", Tag: "chat"},
+			}}}
+			a := App{mux: mx}
+			if got := a.sessionWindows(config.Default(), []session.Session{s})(s, ""); got != pane.Target() || mx.reads != 1 {
+				t.Fatalf("attachment used %q after %d snapshots, want %q", got, mx.reads, pane.Target())
+			}
+			if got := a.sessionWindows(config.Default(), []session.Session{s})(s, pane.Target()); got != "" {
+				t.Fatalf("attachment focused its excluded target: %q", got)
+			}
+		})
+	}
+}
+
+func TestPickerRelinkCancellationAndChooserFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"empty selection", nil, -1},
+		{"cancelled", context.Canceled, -1},
+		{"chooser failed", errors.New("terminal read failed"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			expectExit(t, tc.want)
+			local, remote := captureExec(t)
+			a := App{mux: inactiveMux{}, find: scriptedFinder{dirErr: tc.err}, dirs: staticDirs{}}
+			stderr := captureStderr(t, func() {
+				a.act(nomuxChoice(session.Session{Details: session.Details{ID: "relink", Harness: "claude", Dir: filepath.Join(t.TempDir(), "missing")}}))
+			})
+			if len(*local) != 0 || len(*remote) != 0 || (stderr != "") != (tc.want == 1) {
+				t.Fatalf("local=%v remote=%v stderr=%q", *local, *remote, stderr)
+			}
+		})
+	}
+}
+
+func TestPickerFailedSelectionContinuesBatch(t *testing.T) {
+	isolate(t)
+	expectExit(t, 1)
+	local, remote := captureExec(t)
+	choice := nomuxChoice(session.Session{Details: session.Details{ID: "failed", Harness: "missing"}}, session.Session{Details: session.Details{ID: "available", Harness: "claude"}})
+	var stderr string
+	stdout := captureStdout(t, func() { stderr = captureStderr(t, func() { App{mux: inactiveMux{}}.act(choice) }) })
+	if len(*local) != 0 || len(*remote) != 0 || !strings.Contains(stdout, "available") || !strings.Contains(stderr, "failed: attach: harness has no resume command") {
+		t.Fatalf("local=%v remote=%v stdout=%q stderr=%q", *local, *remote, stdout, stderr)
+	}
 }

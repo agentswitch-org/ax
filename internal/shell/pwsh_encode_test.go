@@ -7,7 +7,6 @@ import (
 	"unicode/utf16"
 )
 
-// decodePwshEncoded reverses encodePwshCommand: base64 -> UTF-16LE -> string.
 func decodePwshEncoded(t *testing.T, enc string) string {
 	t.Helper()
 	raw, err := base64.StdEncoding.DecodeString(enc)
@@ -25,8 +24,6 @@ func decodePwshEncoded(t *testing.T, enc string) string {
 }
 
 func TestEncodePwshCommandRoundTrip(t *testing.T) {
-	// The exact shape that killed the win01 launch: multi-line, with a line
-	// that begins with a flag PowerShell's -Command would read as `--`.
 	cmd := "ax run child \\\n  --task-file /tmp/t.md \\\n  --unattended"
 	enc := encodePwshCommand(cmd)
 	if got := decodePwshEncoded(t, enc); got != cmd {
@@ -40,7 +37,7 @@ func TestEncodePwshCommandDeterministic(t *testing.T) {
 	if second := encodePwshCommand(cmd); first != second {
 		t.Errorf("non-deterministic: %q != %q", first, second)
 	}
-	// Known-good vector so a change to the encoding is caught, not silently accepted.
+
 	if enc := encodePwshCommand("A"); enc != "QQA=" {
 		t.Errorf(`encodePwshCommand("A") = %q, want "QQA="`, enc)
 	}

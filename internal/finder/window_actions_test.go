@@ -1,19 +1,18 @@
 package finder
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-// fakeMux is a minimal Multiplexer for the picker's window actions: Locate
-// reports whether a session's window is currently "open" (keyed by session.Key),
-// which is all windowsOpen reads. Active is false so refreshMeta short-circuits
-// its adopt work; every other method is an inert no-op.
 type fakeMux struct{ open map[string]bool }
 
 func (f *fakeMux) Active() bool                            { return false }
@@ -38,72 +37,24 @@ func (f *fakeMux) Retag(string) error              { return nil }
 func windowActionPicker(mx mux.Multiplexer) *picker {
 	p := inputPicker()
 	p.mx = mx
-	p.meta = map[string]view.RowMeta{}
-	p.metaReady = make(chan map[string]view.RowMeta, 1) // absorb refreshMeta's background send
+	p.Meta = map[string]view.RowMeta{}
+	p.reindexReady = make(chan HostUpdate, 1)
 	p.recompute()
 	return p
 }
 
-// detachWindows resolves the acted-on set exactly like the other multi-select
-// actions (visual range or marks, falling back to the cursor row) and hands it to
-// the injected callback. The footer status counts the real window-presence delta,
-// so a session the callback skips (e.g. unheld) is reported as left up, not
-// detached.
-func TestDetachWindowsSelectionAndSkip(t *testing.T) {
-	mx := &fakeMux{open: map[string]bool{"a": true, "b": true, "c": true}}
-	p := windowActionPicker(mx)
-
-	var got []session.Session
-	// Simulate the app: close every selected window except "b" (stand-in for an
-	// unheld session the guard skips), by dropping it from the open set.
-	p.onDetachWindows = func(sel []session.Session) {
-		got = sel
-		for _, s := range sel {
-			if s.ID != "b" {
-				delete(mx.open, session.Key(s))
-			}
-		}
-	}
-
-	p.dispatch(keys.Visual) // anchor on "a"
-	p.move(1)               // extend to "b"
-	p.dispatch(keys.DetachWin)
-
-	if len(got) != 2 || got[0].ID != "a" || got[1].ID != "b" {
-		t.Fatalf("detach acted on %v, want the a+b visual range", ids(got))
-	}
-	notice := view.StripANSI(p.notice)
-	if !strings.Contains(notice, "detached 1 window") {
-		t.Errorf("notice = %q, want it to report 1 detached", notice)
-	}
-	if !strings.Contains(notice, "left 1 up") {
-		t.Errorf("notice = %q, want it to report the 1 skipped (unheld) window", notice)
-	}
-	// selection is cleared after the action, vim-style.
-	if len(p.marks) != 0 || p.visual != -1 {
-		t.Errorf("selection not cleared: marks=%v visual=%d", p.marks, p.visual)
-	}
-}
-
-// With no marks and no visual range, both window actions fall back to the cursor
-// row, the same single-row fallback selection() gives every other action.
 func TestWindowActionsCursorFallback(t *testing.T) {
 	mx := &fakeMux{open: map[string]bool{}}
 	p := windowActionPicker(mx)
-	p.cursor = 2 // the "c" row
+	p.cursor = 2
 
-	var detachGot, openGot []session.Session
-	p.onDetachWindows = func(sel []session.Session) { detachGot = sel }
-	p.onOpenWindows = func(sel []session.Session) {
+	var openGot []session.Session
+	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session) (int, error) {
 		openGot = sel
-		for _, s := range sel { // simulate the app bringing each window up
+		for _, s := range sel {
 			mx.open[session.Key(s)] = true
 		}
-	}
-
-	p.dispatch(keys.DetachWin)
-	if len(detachGot) != 1 || detachGot[0].ID != "c" {
-		t.Fatalf("detach fallback acted on %v, want just the cursor row c", ids(detachGot))
+		return len(sel), nil
 	}
 
 	p.dispatch(keys.OpenWin)
@@ -115,8 +66,6 @@ func TestWindowActionsCursorFallback(t *testing.T) {
 	}
 }
 
-// reopenWindows acts on the marked set (not just the cursor) and reports how many
-// windows came up by the presence delta.
 func TestOpenWindowsMarkedSet(t *testing.T) {
 	mx := &fakeMux{open: map[string]bool{}}
 	p := windowActionPicker(mx)
@@ -124,11 +73,12 @@ func TestOpenWindowsMarkedSet(t *testing.T) {
 	p.marks["c"] = true
 
 	var got []session.Session
-	p.onOpenWindows = func(sel []session.Session) {
+	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session) (int, error) {
 		got = sel
 		for _, s := range sel {
 			mx.open[session.Key(s)] = true
 		}
+		return len(sel), nil
 	}
 	p.dispatch(keys.OpenWin)
 
@@ -140,14 +90,34 @@ func TestOpenWindowsMarkedSet(t *testing.T) {
 	}
 }
 
-// A nil callback is inert: pressing the key without an injected handler must not
-// panic (a caller that did not wire the app-side action).
 func TestWindowActionsNilCallback(t *testing.T) {
 	p := windowActionPicker(&fakeMux{open: map[string]bool{}})
-	p.onDetachWindows = nil
-	p.onOpenWindows = nil
-	p.dispatch(keys.DetachWin)
+	p.OnOpenWindows = nil
 	p.dispatch(keys.OpenWin)
+}
+
+func TestOpenWindowsUsesRefreshedSnapshot(t *testing.T) {
+	p := windowActionPicker(nil)
+	p.reindexReady = nil
+	called := false
+	p.OnOpenWindows = func(cfg config.Config, picked, sessions []session.Session) (int, error) {
+		called = true
+		if len(cfg.Harnesses) != 1 || cfg.Harnesses[0].Name != "refreshed" || len(cfg.Hosts) != 1 || cfg.Hosts[0].Name != "peer" {
+			t.Fatalf("stale action configuration: %+v", cfg)
+		}
+		if len(picked) != 1 || picked[0].ID != "fresh" || len(sessions) != 1 || sessions[0].ID != "fresh" {
+			t.Fatalf("stale selection or session context: picked=%+v sessions=%+v", picked, sessions)
+		}
+		return 1, nil
+	}
+	cfg := p.Config
+	cfg.Harnesses = []config.Harness{{Name: "refreshed", ResumeArgv: []string{"fixture", "{id}"}}}
+	cfg.Hosts = []config.Host{{Name: "peer", Transport: "fixture-transport"}}
+	p.applyReindex(HostUpdate{Config: cfg, Sessions: []session.Session{{Details: session.Details{ID: "fresh", Harness: "refreshed"}}}})
+	p.reopenWindows()
+	if !called {
+		t.Fatal("window action did not receive the refreshed selection")
+	}
 }
 
 func ids(ss []session.Session) []string {
@@ -156,4 +126,58 @@ func ids(ss []session.Session) []string {
 		out[i] = s.ID
 	}
 	return out
+}
+
+func TestOpenWindowsReportsPartialFailureWithoutRescanning(t *testing.T) {
+	p := windowActionPicker(nil)
+	p.reindexReady = nil
+	p.marks["a"], p.marks["c"] = true, true
+	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session) (int, error) {
+		if len(sel) != 2 {
+			t.Fatalf("selection: %v", sel)
+		}
+		return 1, errors.New("c: fixture failure\nretry")
+	}
+	p.reopenWindows()
+	if got := view.StripANSI(p.notice); got != "opened 1 window; c: fixture failure; retry" {
+		t.Fatalf("action result: %q", got)
+	}
+	if len(p.marks) != 0 || p.visual >= 0 {
+		t.Fatal("selection was not cleared")
+	}
+}
+
+type failingMoveMux struct {
+	fakeMux
+	moved []string
+}
+
+func (*failingMoveMux) Active() bool { return true }
+func (m *failingMoveMux) MoveWindow(id, target string) error {
+	m.moved = append(m.moved, id+"/"+target)
+	return errors.New("fixture move failure")
+}
+
+func TestMoveWindowFailuresRemainVisible(t *testing.T) {
+	mx := &failingMoveMux{}
+	p := windowActionPicker(mx)
+	p.reindexReady = nil
+	p.marks["a"], p.marks["c"] = true, true
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc = &screen{rows: 24, cols: 100, out: out, events: make(chan ev, 8)}
+	for _, r := range "target" {
+		p.sc.events <- ev{t: evRune, r: r}
+	}
+	p.sc.events <- ev{t: evEnter}
+	p.moveSelected()
+	if len(mx.moved) != 2 || mx.moved[0] != "a/target" || mx.moved[1] != "c/target" {
+		t.Fatalf("moves: %v", mx.moved)
+	}
+	if got := view.StripANSI(p.notice); got != "move: a: fixture move failure; c: fixture move failure" {
+		t.Fatalf("move failures were hidden: %q", got)
+	}
 }

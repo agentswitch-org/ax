@@ -3,25 +3,66 @@ package finder
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
+type refreshMux struct {
+	fakeMux
+	panes []mux.Pane
+}
+
+func (m *refreshMux) Active() bool      { return true }
+func (m *refreshMux) Panes() []mux.Pane { return m.panes }
+
+func TestRefreshRecognizesHarnessExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process start matching requires ps")
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	p := newTestPicker([]session.Session{{Details: session.Details{
+		ID: "conversation", Harness: "antigravity", Dir: dir,
+	}, Created: time.Now()}}, nil)
+	p.Config = config.Default()
+	p.mx = &refreshMux{panes: []mux.Pane{{Locator: "%42", Cwd: dir, Cmd: "agy", PID: os.Getpid()}}}
+	p.Reindex = func() HostUpdate {
+		return HostUpdate{Config: p.Config, Sessions: []session.Session{{Details: session.Details{
+			ID: "discovered", Harness: "antigravity", Dir: dir,
+		}, Created: time.Now()}}}
+	}
+	p.reindexReady = make(chan HostUpdate, 1)
+	p.kickReindex()
+	select {
+	case update := <-p.reindexReady:
+		rows := update.Meta
+		if got := rows["discovered"].Locator; got != "%42" {
+			t.Fatalf("refreshed locator = %q, want %%42", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("metadata refresh did not complete")
+	}
+}
+
 func newTestPicker(sessions []session.Session, meta map[string]view.RowMeta) *picker {
-	p := &picker{
-		cfg:       config.Config{Columns: []string{"status", "name", "title"}},
-		all:       sessions,
-		meta:      meta,
-		collapsed: map[string]bool{},
-		marks:     map[string]bool{},
-		visual:    -1,
-		km:        keys.Build(nil),
+	p := &picker{View: View{Config: config.Config{Columns: []string{"status", "name", "title"}},
+		Sessions: sessions,
+		Meta:     meta}, collapsed: map[string]bool{},
+		marks:  map[string]bool{},
+		visual: -1,
+		km:     keys.Build[[]string](nil),
 	}
 	p.recompute()
 	return p
@@ -37,79 +78,65 @@ func testMatchIDs(p *picker) []string {
 	return out
 }
 
-// The `t` scope cycles All -> Live -> Working -> Active Run -> All, and each
-// scope hides the right rows.
-func TestScopeCycleThreeStates(t *testing.T) {
-	sessions := []session.Session{
-		{ID: "work"},
-		{ID: "idle"},
-		{ID: "dead"},
-	}
-	meta := map[string]view.RowMeta{
-		"work": {State: view.StateLive, Activity: view.Working},
-		"idle": {State: view.StateLive, Activity: view.Idle},
-		"dead": {}, // inactive: no live state
-	}
-	p := newTestPicker(sessions, meta)
-
-	ids := func() []string {
-		var out []string
-		for _, mi := range p.matches {
-			if s, ok := p.rowSession(mi); ok {
-				out = append(out, s.ID)
-			}
+func TestStateSelection(t *testing.T) {
+	p := newTestPicker([]session.Session{
+		{Details: session.Details{ID: "work"}},
+		{Details: session.Details{ID: "idle"}},
+		{Details: session.Details{ID: "dead"}},
+		{Details: session.Details{ID: "old", Archived: true}},
+	}, map[string]view.RowMeta{
+		"work": {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+		"idle": {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
+	})
+	for _, tc := range []struct {
+		label string
+		count int
+	}{
+		{"All sessions", 4}, {"Running", 2}, {"Working", 1}, {"Unarchived", 3}, {"Archived", 1}, {"All sessions", 4},
+	} {
+		chooseViewForTest(t, p, keys.Scope, tc.label)
+		if ids := testMatchIDs(p); len(ids) != tc.count || p.stateLabel() != tc.label {
+			t.Fatalf("selected %s: state %s, rows %v", tc.label, p.stateLabel(), ids)
 		}
-		return out
+		if !strings.Contains(view.StripANSI(p.frameLines()[0]), tc.label) {
+			t.Fatalf("header does not identify %s", tc.label)
+		}
 	}
+}
 
-	if p.scope != scopeAll {
-		t.Fatalf("default scope should be All, got %v", p.scope)
+func chooseViewForTest(t *testing.T, p *picker, action keys.Action, label string) {
+	t.Helper()
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := ids(); len(got) != 3 {
-		t.Fatalf("scopeAll should show all 3 rows, got %v", got)
+	t.Cleanup(func() { out.Close() })
+	p.sc = &screen{out: out, cols: 160, rows: 24, events: make(chan ev, len(label)+1)}
+	for _, r := range label {
+		p.sc.events <- ev{t: evRune, r: r}
 	}
+	if label == "" {
+		p.sc.events <- ev{t: evEsc}
+	} else {
+		p.sc.events <- ev{t: evEnter}
+	}
+	p.dispatch(action)
+}
 
-	// t -> Live
-	p.dispatch(keys.Scope)
-	if p.scope != scopeLive {
-		t.Fatalf("after one t, scope should be Live, got %v", p.scope)
-	}
-	if got := ids(); len(got) != 2 || got[0] != "work" || got[1] != "idle" {
-		t.Fatalf("scopeLive should keep working+idle, drop inactive; got %v", got)
-	}
-
-	// t -> Working
-	p.dispatch(keys.Scope)
-	if p.scope != scopeWorking {
-		t.Fatalf("after two t, scope should be Working, got %v", p.scope)
-	}
-	if got := ids(); len(got) != 1 || got[0] != "work" {
-		t.Fatalf("scopeWorking should keep only working, drop idle+inactive; got %v", got)
-	}
-
-	// t -> Active Run
-	p.dispatch(keys.Scope)
-	if p.scope != scopeActiveRun {
-		t.Fatalf("after three t, scope should be Active Run, got %v", p.scope)
-	}
-	if got := ids(); len(got) != 1 || got[0] != "work" {
-		t.Fatalf("scopeActiveRun should keep working rows here; got %v", got)
-	}
-
-	// t -> back to All
-	p.dispatch(keys.Scope)
-	if p.scope != scopeAll {
-		t.Fatalf("after four t, scope should wrap to All, got %v", p.scope)
-	}
-	if got := ids(); len(got) != 3 {
-		t.Fatalf("scopeAll should show all 3 again, got %v", got)
+func TestViewSelectionCanCancel(t *testing.T) {
+	p := newTestPicker(nil, nil)
+	p.scope, p.archive, p.groupBy = scopeWorking, retention.All, "host"
+	chooseViewForTest(t, p, keys.Scope, "")
+	chooseViewForTest(t, p, keys.GroupBy, "")
+	if p.scope != scopeWorking || p.archive != retention.All || p.groupBy != "host" {
+		t.Fatal("cancel changed the view")
 	}
 }
 
 func TestMetaRefreshRecomputesAllScopeInsertFilter(t *testing.T) {
 	sessions := []session.Session{
-		{ID: "left", Name: "left"},
-		{ID: "right", Name: "right"},
+		{Details: session.Details{ID: "left", Name: "left"}},
+		{Details: session.Details{ID: "right", Name: "right"}},
 	}
 
 	for _, tc := range []struct {
@@ -121,10 +148,10 @@ func TestMetaRefreshRecomputesAllScopeInsertFilter(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newTestPicker(sessions, map[string]view.RowMeta{
-				"left":  {State: view.StateLive, Activity: view.Working},
-				"right": {State: view.StateLive, Activity: view.Idle},
+				"left":  {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+				"right": {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
 			})
-			p.cfg.Columns = []string{"activity", "name"}
+			p.Config.Columns = []string{"activity", "name"}
 			p.selCol = 0
 			p.recompute()
 
@@ -133,7 +160,7 @@ func TestMetaRefreshRecomputesAllScopeInsertFilter(t *testing.T) {
 				t.Fatalf("initial activity filter = %v, want left", got)
 			}
 			if tc.committed {
-				p.handleInsert(ev{t: evEnter})
+				p.handle(ev{t: evEnter})
 				if p.mode != mNormal || p.committed != mFilter {
 					t.Fatalf("filter did not commit: mode=%d committed=%d", p.mode, p.committed)
 				}
@@ -142,9 +169,9 @@ func TestMetaRefreshRecomputesAllScopeInsertFilter(t *testing.T) {
 				t.Fatalf("test requires All scope, got %v", p.scope)
 			}
 
-			p.applyMetaReady(map[string]view.RowMeta{
-				"left":  {State: view.StateLive, Activity: view.Idle},
-				"right": {State: view.StateLive, Activity: view.Working},
+			p.applyTestMetadata(map[string]view.RowMeta{
+				"left":  {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
+				"right": {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
 			})
 			if got := testMatchIDs(p); len(got) != 1 || got[0] != "right" {
 				t.Fatalf("activity filter after metadata refresh = %v, want right", got)
@@ -155,26 +182,26 @@ func TestMetaRefreshRecomputesAllScopeInsertFilter(t *testing.T) {
 
 func TestCommittedFilterRefreshKeepsCursorOnHighlightedSession(t *testing.T) {
 	sessions := []session.Session{
-		{ID: "left", Name: "left"},
-		{ID: "picked", Name: "picked"},
-		{ID: "right", Name: "right"},
+		{Details: session.Details{ID: "left", Name: "left"}},
+		{Details: session.Details{ID: "picked", Name: "picked"}},
+		{Details: session.Details{ID: "right", Name: "right"}},
 	}
 	p := newTestPicker(sessions, map[string]view.RowMeta{
-		"left":   {State: view.StateLive, Activity: view.Working},
-		"picked": {State: view.StateLive, Activity: view.Working},
-		"right":  {State: view.StateLive, Activity: view.Idle},
+		"left":   {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+		"picked": {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+		"right":  {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
 	})
-	p.cfg.Columns = []string{"activity", "name"}
+	p.Config.Columns = []string{"activity", "name"}
 	p.selCol = 0
 	p.recompute()
 	typeFilter(p, "working")
-	p.handleInsert(ev{t: evEnter})
+	p.handle(ev{t: evEnter})
 	p.cursor = 1
 
-	p.applyMetaReady(map[string]view.RowMeta{
-		"left":   {State: view.StateLive, Activity: view.Idle},
-		"picked": {State: view.StateLive, Activity: view.Working},
-		"right":  {State: view.StateLive, Activity: view.Working},
+	p.applyTestMetadata(map[string]view.RowMeta{
+		"left":   {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
+		"picked": {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+		"right":  {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
 	})
 
 	if s, ok := p.cur(); !ok || s.ID != "picked" {
@@ -190,11 +217,11 @@ func TestCommittedFilterRefreshKeepsCursorOnHighlightedSession(t *testing.T) {
 
 func TestSortKeepsCursorOnHighlightedSession(t *testing.T) {
 	p := newTestPicker([]session.Session{
-		{ID: "picked", Name: "picked", Cost: 10, HasCost: true},
-		{ID: "rich", Name: "rich", Cost: 100, HasCost: true},
-		{ID: "cheap", Name: "cheap", Cost: 1, HasCost: true},
+		{Details: session.Details{ID: "picked", Name: "picked", Cost: 10, HasCost: true}},
+		{Details: session.Details{ID: "rich", Name: "rich", Cost: 100, HasCost: true}},
+		{Details: session.Details{ID: "cheap", Name: "cheap", Cost: 1, HasCost: true}},
 	}, map[string]view.RowMeta{})
-	p.cfg.Columns = []string{"cost", "name"}
+	p.Config.Columns = []string{"cost", "name"}
 	p.selCol = 0
 	p.cursor = 0
 
@@ -209,8 +236,8 @@ func TestArchiveFilterCycle(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 	p := newTestPicker([]session.Session{
-		{ID: "active"},
-		{ID: "archived", Archived: true},
+		{Details: session.Details{ID: "active"}},
+		{Details: session.Details{ID: "archived", Archived: true}},
 	}, map[string]view.RowMeta{})
 
 	ids := func() []string {
@@ -225,14 +252,14 @@ func TestArchiveFilterCycle(t *testing.T) {
 	if got := ids(); len(got) != 1 || got[0] != "active" {
 		t.Fatalf("default archive filter should show active only, got %v", got)
 	}
-	p.dispatch(keys.Archive)
+	chooseViewForTest(t, p, keys.Archive, "All sessions")
 	if p.archive != retention.All {
 		t.Fatalf("after one archive cycle, got %v", p.archive)
 	}
 	if got := ids(); len(got) != 2 {
 		t.Fatalf("all archive filter should show both rows, got %v", got)
 	}
-	p.dispatch(keys.Archive)
+	chooseViewForTest(t, p, keys.Archive, "Archived")
 	if p.archive != retention.ArchivedOnly {
 		t.Fatalf("after two archive cycles, got %v", p.archive)
 	}
@@ -241,35 +268,28 @@ func TestArchiveFilterCycle(t *testing.T) {
 	}
 }
 
-func TestArchiveStatusSegmentLabelsEveryMode(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	p := newTestPicker([]session.Session{{ID: "active"}}, map[string]view.RowMeta{})
-
-	if got := view.StripANSI(p.statusSegment()); got != "archive:unarchived" {
-		t.Fatalf("default archive status = %q, want archive:unarchived", got)
-	}
-	p.dispatch(keys.Archive)
-	if got := view.StripANSI(p.statusSegment()); got != "archive:all" {
-		t.Fatalf("all archive status = %q, want archive:all", got)
-	}
-	p.dispatch(keys.Archive)
-	if got := view.StripANSI(p.statusSegment()); got != "archive:archived" {
-		t.Fatalf("archived archive status = %q, want archive:archived", got)
+func TestStateHeaderMatchesMenu(t *testing.T) {
+	p := newTestPicker(nil, nil)
+	for _, choice := range stateChoices {
+		chooseViewForTest(t, p, keys.Scope, choice.label)
+		if got := view.StripANSI(p.statusSegment()); got != choice.label+"  Group: None" {
+			t.Fatalf("selected %s: header %s", choice.label, got)
+		}
 	}
 }
 
 func TestToggleArchivedArchivesSelectionAndHidesFromActiveView(t *testing.T) {
-	p := newTestPicker([]session.Session{{ID: "active"}}, map[string]view.RowMeta{"active": {}})
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "active"}}}, map[string]view.RowMeta{"active": {}})
 	var confirmed bool
 	var got []ArchiveChange
 	p.confirmFn = func(msg string) bool {
 		confirmed = true
-		if want := "archive 1 session(s)? hides from default view"; msg != want {
+		if want := "archive 1 session(s)?"; msg != want {
 			t.Fatalf("confirm message = %q, want %q", msg, want)
 		}
 		return true
 	}
-	p.onArchive = func(changes []ArchiveChange) map[string]error {
+	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		got = append(got, changes...)
 		return nil
 	}
@@ -281,8 +301,8 @@ func TestToggleArchivedArchivesSelectionAndHidesFromActiveView(t *testing.T) {
 	if len(got) != 1 || got[0].Session.ID != "active" || !got[0].Archived {
 		t.Fatalf("archive changes = %+v, want active -> archived", got)
 	}
-	if !p.all[0].Archived || !p.meta["active"].Archived {
-		t.Fatalf("successful archive did not update picker state: session=%+v meta=%+v", p.all[0], p.meta["active"])
+	if !p.Sessions[0].Archived || !p.Meta["active"].Archived {
+		t.Fatalf("successful archive did not update picker state: session=%+v meta=%+v", p.Sessions[0], p.Meta["active"])
 	}
 	if ids := testMatchIDs(p); len(ids) != 0 {
 		t.Fatalf("archived row should leave active-only view, got %v", ids)
@@ -296,10 +316,10 @@ func TestToggleArchivedArchivesSelectionAndHidesFromActiveView(t *testing.T) {
 
 func TestToggleArchivedConfirmMessageCountsLiveSessions(t *testing.T) {
 	p := newTestPicker([]session.Session{
-		{ID: "live"},
-		{ID: "idle"},
+		{Details: session.Details{ID: "live"}},
+		{Details: session.Details{ID: "idle"}},
 	}, map[string]view.RowMeta{
-		"live": {State: view.StateLive},
+		"live": {Runtime: state.Runtime{State: state.Live}},
 		"idle": {},
 	})
 	p.toggleMark()
@@ -309,13 +329,13 @@ func TestToggleArchivedConfirmMessageCountsLiveSessions(t *testing.T) {
 		msg = m
 		return false
 	}
-	p.onArchive = func(changes []ArchiveChange) map[string]error {
+	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		t.Fatal("onArchive should not run when confirm is declined")
 		return nil
 	}
 
 	p.dispatch(keys.ToggleArchived)
-	if want := "archive 2 session(s)? hides from default view (1 live)"; msg != want {
+	if want := "archive 2 session(s)? (1 live)"; msg != want {
 		t.Fatalf("confirm message = %q, want %q", msg, want)
 	}
 }
@@ -325,13 +345,13 @@ func TestToggleArchivedArchivesVisualSelectionAndHidesFromActiveView(t *testing.
 	meta := map[string]view.RowMeta{}
 	for i := range sessions {
 		id := fmt.Sprintf("session-%d", i+1)
-		sessions[i] = session.Session{ID: id}
+		sessions[i] = session.Session{Details: session.Details{ID: id}}
 		meta[id] = view.RowMeta{}
 	}
 	p := newTestPicker(sessions, meta)
 	p.confirmFn = func(string) bool { return true }
 	var got []ArchiveChange
-	p.onArchive = func(changes []ArchiveChange) map[string]error {
+	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		got = append(got, changes...)
 		return nil
 	}
@@ -362,13 +382,13 @@ func TestToggleArchivedArchivesVisualSelectionAndHidesFromActiveView(t *testing.
 
 func TestToggleArchivedHidesRowAndMovesSelectionToVisibleSession(t *testing.T) {
 	p := newTestPicker([]session.Session{
-		{ID: "first"},
-		{ID: "second"},
-		{ID: "third"},
+		{Details: session.Details{ID: "first"}},
+		{Details: session.Details{ID: "second"}},
+		{Details: session.Details{ID: "third"}},
 	}, map[string]view.RowMeta{"first": {}, "second": {}, "third": {}})
 	p.cursor = 1
 	p.confirmFn = func(string) bool { return true }
-	p.onArchive = func(changes []ArchiveChange) map[string]error { return nil }
+	p.OnArchive = func(changes []ArchiveChange) map[string]error { return nil }
 
 	p.dispatch(keys.ToggleArchived)
 
@@ -379,14 +399,14 @@ func TestToggleArchivedHidesRowAndMovesSelectionToVisibleSession(t *testing.T) {
 	if s, ok := p.cur(); !ok || s.ID != "third" {
 		t.Fatalf("cursor should move to a visible remaining row, got ok=%v session=%+v", ok, s)
 	}
-	if !p.all[1].Archived || !p.meta["second"].Archived {
-		t.Fatalf("archive state mismatch after success: session=%+v meta=%+v", p.all[1], p.meta["second"])
+	if !p.Sessions[1].Archived || !p.Meta["second"].Archived {
+		t.Fatalf("archive state mismatch after success: session=%+v meta=%+v", p.Sessions[1], p.Meta["second"])
 	}
 }
 
 func TestToggleArchivedUnarchivesSelectionAndRestoresActiveView(t *testing.T) {
 	p := newTestPicker(
-		[]session.Session{{ID: "restored", Archived: true}},
+		[]session.Session{{Details: session.Details{ID: "restored", Archived: true}}},
 		map[string]view.RowMeta{"restored": {Archived: true}},
 	)
 	p.archive = retention.ArchivedOnly
@@ -396,12 +416,12 @@ func TestToggleArchivedUnarchivesSelectionAndRestoresActiveView(t *testing.T) {
 	}
 	var got []ArchiveChange
 	p.confirmFn = func(msg string) bool {
-		if want := "unarchive 1 session(s)? restores to default view"; msg != want {
+		if want := "unarchive 1 session(s)?"; msg != want {
 			t.Fatalf("confirm message = %q, want %q", msg, want)
 		}
 		return true
 	}
-	p.onArchive = func(changes []ArchiveChange) map[string]error {
+	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		got = append(got, changes...)
 		return nil
 	}
@@ -410,8 +430,8 @@ func TestToggleArchivedUnarchivesSelectionAndRestoresActiveView(t *testing.T) {
 	if len(got) != 1 || got[0].Session.ID != "restored" || got[0].Archived {
 		t.Fatalf("archive changes = %+v, want restored -> unarchived", got)
 	}
-	if p.all[0].Archived || p.meta["restored"].Archived {
-		t.Fatalf("successful unarchive did not update picker state: session=%+v meta=%+v", p.all[0], p.meta["restored"])
+	if p.Sessions[0].Archived || p.Meta["restored"].Archived {
+		t.Fatalf("successful unarchive did not update picker state: session=%+v meta=%+v", p.Sessions[0], p.Meta["restored"])
 	}
 	if ids := testMatchIDs(p); len(ids) != 0 {
 		t.Fatalf("unarchived row should leave archived-only view, got %v", ids)
@@ -423,16 +443,41 @@ func TestToggleArchivedUnarchivesSelectionAndRestoresActiveView(t *testing.T) {
 	}
 }
 
+func TestArchiveSelectionSkipsCollapsedGroupHeaders(t *testing.T) {
+	for _, tc := range []struct{ selected, want string }{{"first", "third"}, {"third", "first"}} {
+		t.Run(tc.selected, func(t *testing.T) {
+			p := newTestPicker([]session.Session{
+				{Details: session.Details{ID: "first", Dir: "/projects/first"}},
+				{Details: session.Details{ID: "middle", Dir: "/projects/middle"}},
+				{Details: session.Details{ID: "third", Dir: "/projects/third"}},
+			}, map[string]view.RowMeta{})
+			p.groupBy = "dir"
+			p.collapsed["/projects/middle"] = true
+			p.confirmFn = func(string) bool { return true }
+			p.OnArchive = func([]ArchiveChange) map[string]error { return nil }
+			p.recompute()
+			p.cursor = p.matchIndexOf(tc.selected)
+			p.dispatch(keys.ToggleArchived)
+			if s, ok := p.cur(); !ok || s.ID != tc.want {
+				t.Fatalf("archiving %s selected %+v (session=%t), want %s", tc.selected, s, ok, tc.want)
+			}
+			if !p.collapsed["/projects/middle"] {
+				t.Fatal("archiving changed the collapsed group")
+			}
+		})
+	}
+}
+
 func TestToggleArchivedFailedArchiveKeepsRowVisible(t *testing.T) {
-	p := newTestPicker([]session.Session{{ID: "live"}}, map[string]view.RowMeta{"live": {State: view.StateLive}})
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "live"}}}, map[string]view.RowMeta{"live": {Runtime: state.Runtime{State: state.Live}}})
 	p.confirmFn = func(string) bool { return true }
-	p.onArchive = func([]ArchiveChange) map[string]error {
+	p.OnArchive = func([]ArchiveChange) map[string]error {
 		return map[string]error{"live": errors.New("live session requires --force")}
 	}
 
 	p.dispatch(keys.ToggleArchived)
-	if p.all[0].Archived || p.meta["live"].Archived {
-		t.Fatalf("failed archive changed picker state: session=%+v meta=%+v", p.all[0], p.meta["live"])
+	if p.Sessions[0].Archived || p.Meta["live"].Archived {
+		t.Fatalf("failed archive changed picker state: session=%+v meta=%+v", p.Sessions[0], p.Meta["live"])
 	}
 	if ids := testMatchIDs(p); len(ids) != 1 || ids[0] != "live" {
 		t.Fatalf("failed archive should keep row in active view, got %v", ids)
@@ -444,13 +489,13 @@ func TestToggleArchivedFailedArchiveKeepsRowVisible(t *testing.T) {
 
 func TestToggleArchivedMixedFailureKeepsFailedRowsVisible(t *testing.T) {
 	p := newTestPicker([]session.Session{
-		{ID: "live"},
-		{ID: "done"},
-	}, map[string]view.RowMeta{"live": {State: view.StateLive}, "done": {}})
+		{Details: session.Details{ID: "live"}},
+		{Details: session.Details{ID: "done"}},
+	}, map[string]view.RowMeta{"live": {Runtime: state.Runtime{State: state.Live}}, "done": {}})
 	p.marks["live"] = true
 	p.marks["done"] = true
 	p.confirmFn = func(string) bool { return true }
-	p.onArchive = func([]ArchiveChange) map[string]error {
+	p.OnArchive = func([]ArchiveChange) map[string]error {
 		return map[string]error{"live": errors.New("live session requires --force")}
 	}
 
@@ -459,11 +504,11 @@ func TestToggleArchivedMixedFailureKeepsFailedRowsVisible(t *testing.T) {
 	if ids := testMatchIDs(p); len(ids) != 1 || ids[0] != "live" {
 		t.Fatalf("only the failed row should remain visible, got %v", ids)
 	}
-	if p.all[0].Archived {
-		t.Fatalf("failed live row should not be archived: %+v", p.all[0])
+	if p.Sessions[0].Archived {
+		t.Fatalf("failed live row should not be archived: %+v", p.Sessions[0])
 	}
-	if !p.all[1].Archived {
-		t.Fatalf("successful done row should be archived: %+v", p.all[1])
+	if !p.Sessions[1].Archived {
+		t.Fatalf("successful done row should be archived: %+v", p.Sessions[1])
 	}
 	got := view.StripANSI(p.notice)
 	if !strings.Contains(got, "archived 1 session") || !strings.Contains(got, "failed 1: live session requires --force") {
@@ -473,12 +518,12 @@ func TestToggleArchivedMixedFailureKeepsFailedRowsVisible(t *testing.T) {
 
 func TestToggleArchivedSurvivesStaleReindex(t *testing.T) {
 	p := newTestPicker([]session.Session{
-		{ID: "first"},
-		{ID: "second"},
-		{ID: "third"},
+		{Details: session.Details{ID: "first"}},
+		{Details: session.Details{ID: "second"}},
+		{Details: session.Details{ID: "third"}},
 	}, map[string]view.RowMeta{"first": {}, "second": {}, "third": {}})
 	p.confirmFn = func(string) bool { return true }
-	p.onArchive = func([]ArchiveChange) map[string]error { return nil }
+	p.OnArchive = func([]ArchiveChange) map[string]error { return nil }
 
 	p.dispatch(keys.Visual)
 	p.move(1)
@@ -487,16 +532,16 @@ func TestToggleArchivedSurvivesStaleReindex(t *testing.T) {
 		t.Fatalf("archived rows should hide before reindex, got %v", ids)
 	}
 
-	p.applyReindex(reindexResult{
-		sessions: []session.Session{{ID: "first"}, {ID: "second"}, {ID: "third"}},
-		cfg:      p.cfg,
+	p.applyReindex(HostUpdate{
+		Sessions: []session.Session{{Details: session.Details{ID: "first"}}, {Details: session.Details{ID: "second"}}, {Details: session.Details{ID: "third"}}},
+		Config:   p.Config,
 	})
 
 	if ids := testMatchIDs(p); len(ids) != 1 || ids[0] != "third" {
 		t.Fatalf("stale reindex resurrected archived rows, got %v", ids)
 	}
-	if !p.all[0].Archived || !p.all[1].Archived || p.all[2].Archived {
-		t.Fatalf("archive overlay after stale reindex = %+v", p.all)
+	if !p.Sessions[0].Archived || !p.Sessions[1].Archived || p.Sessions[2].Archived {
+		t.Fatalf("archive overlay after stale reindex = %+v", p.Sessions)
 	}
 }
 
@@ -507,7 +552,7 @@ func TestToggleArchivedBulkSelectionBatchesStateMutation(t *testing.T) {
 	meta := make(map[string]view.RowMeta, total)
 	for i := range sessions {
 		id := fmt.Sprintf("bulk-%04d", i)
-		sessions[i] = session.Session{ID: id}
+		sessions[i] = session.Session{Details: session.Details{ID: id}}
 		meta[id] = view.RowMeta{}
 	}
 	p := newTestPicker(sessions, meta)
@@ -516,7 +561,7 @@ func TestToggleArchivedBulkSelectionBatchesStateMutation(t *testing.T) {
 	}
 	p.confirmFn = func(string) bool { return true }
 	var calls int
-	p.onArchive = func(changes []ArchiveChange) map[string]error {
+	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		calls++
 		if len(changes) != selected {
 			t.Fatalf("archive callback got %d changes, want %d", len(changes), selected)
@@ -533,8 +578,8 @@ func TestToggleArchivedBulkSelectionBatchesStateMutation(t *testing.T) {
 		t.Fatalf("visible rows after bulk archive = %d, want %d", len(ids), total-selected)
 	}
 	for i := 0; i < selected; i++ {
-		if !p.all[i].Archived {
-			t.Fatalf("selected row %d was not archived: %+v", i, p.all[i])
+		if !p.Sessions[i].Archived {
+			t.Fatalf("selected row %d was not archived: %+v", i, p.Sessions[i])
 		}
 	}
 	if len(p.marks) != 0 || p.visual != -1 {
@@ -542,75 +587,72 @@ func TestToggleArchivedBulkSelectionBatchesStateMutation(t *testing.T) {
 	}
 }
 
-// The persisted preference migrates the legacy activeOnly toggle to scopeLive and
-// otherwise round-trips the scope value.
-func TestPrefsScopeMigration(t *testing.T) {
-	if got := (uiPrefs{ActiveOnly: true}).scope(); got != scopeLive {
-		t.Fatalf("legacy activeOnly=true should map to scopeLive, got %v", got)
+func TestOldFilterPreferencesAreNotSaved(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(prefsPath()), 0700); err != nil {
+		t.Fatal(err)
 	}
-	if got := (uiPrefs{}).scope(); got != scopeAll {
-		t.Fatalf("empty prefs should be scopeAll, got %v", got)
+	if err := os.WriteFile(prefsPath(), []byte(`{"scope":2,"archive":2,"activeOnly":true,"groupBy":"host"}`), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if got := (uiPrefs{Scope: int(scopeWorking)}).scope(); got != scopeWorking {
-		t.Fatalf("stored scope should round-trip, got %v", got)
+	prefs := loadPrefs()
+	if prefs.groupBy() != "host" {
+		t.Fatal("lost grouping preference")
+	}
+	savePrefs(prefs)
+	data, err := os.ReadFile(prefsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"scope", "archive", "activeOnly"} {
+		if strings.Contains(string(data), key) {
+			t.Fatalf("retained narrowing preference %s", key)
+		}
 	}
 }
 
-func TestPrefsDefaultGroupByRun(t *testing.T) {
-	if got := (uiPrefs{}).groupBy(); got != "run" {
-		t.Fatalf("default groupBy = %q, want run", got)
+func TestPrefsDefaultGroupByDir(t *testing.T) {
+	if got := (uiPrefs{}).groupBy(); got != "dir" {
+		t.Fatalf("default groupBy = %q, want dir", got)
 	}
 }
 
 func TestLoadPrefsDefaultsAllScope(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	got := loadPrefs()
-	if got.scope() != scopeAll {
-		t.Fatalf("missing prefs default scope = %v, want all", got.scope())
-	}
-	if got.groupBy() != "run" {
-		t.Fatalf("missing prefs default groupBy = %q, want run", got.groupBy())
+	if got.groupBy() != "dir" {
+		t.Fatalf("missing prefs default groupBy = %q, want dir", got.groupBy())
 	}
 }
 
-// GroupBy prefs round-trip: saving and loading preserves the pivot value
-// alongside the scope, so the two fields do not clobber each other.
 func TestPrefsGroupByRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 
-	savePrefs(uiPrefs{Scope: int(scopeLive), GroupBy: "dir"})
+	savePrefs(uiPrefs{GroupBy: "dir"})
 	got := loadPrefs()
-	if got.scope() != scopeLive {
-		t.Fatalf("scope should survive GroupBy save, got %v", got.scope())
-	}
 	if got.GroupBy != "dir" {
 		t.Fatalf("GroupBy should round-trip as 'dir', got %q", got.GroupBy)
 	}
 
-	// Saving scope alone must not wipe GroupBy.
-	savePrefs(uiPrefs{Scope: int(scopeWorking), GroupBy: got.GroupBy})
+	savePrefs(uiPrefs{GroupBy: got.GroupBy})
 	got2 := loadPrefs()
 	if got2.GroupBy != "dir" {
 		t.Fatalf("GroupBy should survive scope-only save, got %q", got2.GroupBy)
 	}
 
-	// Empty GroupBy serializes as omitempty and loads back as "".
-	savePrefs(uiPrefs{Scope: int(scopeAll), GroupBy: ""})
+	savePrefs(uiPrefs{GroupBy: ""})
 	got3 := loadPrefs()
 	if got3.GroupBy != "" {
 		t.Fatalf("empty GroupBy should round-trip as empty string, got %q", got3.GroupBy)
 	}
 }
 
-// Collapsed group keys round-trip alongside GroupBy, and only apply when the
-// current pivot matches the one they were saved under: switching pivots must
-// not leak a stale fold state into the new one.
 func TestPrefsCollapsedRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 
-	savePrefs(uiPrefs{Scope: int(scopeLive), GroupBy: "dir", Collapsed: []string{"/src/blog", "/src/ax"}})
+	savePrefs(uiPrefs{GroupBy: "dir", Collapsed: []string{"/src/blog", "/src/ax"}})
 	got := loadPrefs()
 	if got.GroupBy != "dir" {
 		t.Fatalf("GroupBy should round-trip, got %q", got.GroupBy)
@@ -626,23 +668,20 @@ func TestPrefsCollapsedRoundTrip(t *testing.T) {
 	}
 }
 
-// The i filter matches session IDs when the ID column is selected, so pasting an
-// id (or a unique prefix) reliably lands on the right session without leaking ID
-// matching into filters for other highlighted columns.
 func TestFilterMatchesSessionID(t *testing.T) {
 	sessions := []session.Session{
-		{ID: "abc12345-0000-0000-0000-000000000000", Title: "alpha"},
-		{ID: "def67890-0000-0000-0000-000000000000", Title: "beta"},
-		{ID: "abc99999-0000-0000-0000-000000000000", Title: "gamma"},
+		{Details: session.Details{ID: "abc12345-0000-0000-0000-000000000000", Title: "alpha"}},
+		{Details: session.Details{ID: "def67890-0000-0000-0000-000000000000", Title: "beta"}},
+		{Details: session.Details{ID: "abc99999-0000-0000-0000-000000000000", Title: "gamma"}},
 	}
 	p := newTestPicker(sessions, map[string]view.RowMeta{})
-	p.cfg.Columns = []string{"id", "name", "title"}
+	p.Config.Columns = []string{"id", "name", "title"}
 	p.selCol = 0
 	p.recompute()
 
 	matchIDs := func(pp *picker) []string {
 		var out []string
-		for mi := range pp.matches { // range by index; rowSession expects a match-list index
+		for mi := range pp.matches {
 			if s, ok := pp.rowSession(mi); ok {
 				out = append(out, s.ID)
 			}
@@ -650,20 +689,18 @@ func TestFilterMatchesSessionID(t *testing.T) {
 		return out
 	}
 
-	// Prefix of the first id only
 	p.enter(mFilter)
 	for _, r := range "abc12345" {
-		p.handleInsert(ev{t: evRune, r: r})
+		p.handle(ev{t: evRune, r: r})
 	}
 	got := matchIDs(p)
 	if len(got) != 1 || got[0] != "abc12345-0000-0000-0000-000000000000" {
 		t.Fatalf("id prefix filter should return exactly the matching session, got %v", got)
 	}
 
-	// "abc" prefix matches two sessions
 	p.enter(mFilter)
 	for _, r := range "abc" {
-		p.handleInsert(ev{t: evRune, r: r})
+		p.handle(ev{t: evRune, r: r})
 	}
 	got2 := matchIDs(p)
 	if len(got2) != 2 {
@@ -671,20 +708,16 @@ func TestFilterMatchesSessionID(t *testing.T) {
 	}
 }
 
-// A live reindex brings in a newly created session, keeps the cursor on the same
-// session (by id, not row index), and preserves the visual/mark selection.
 func TestReindexAddsSessionPreservesCursor(t *testing.T) {
-	p := newTestPicker([]session.Session{{ID: "a", Title: "alpha"}}, map[string]view.RowMeta{})
-	// Cursor sits on "a".
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a", Title: "alpha"}}}, map[string]view.RowMeta{})
+
 	if s, ok := p.cur(); !ok || s.ID != "a" {
 		t.Fatalf("cursor should start on a")
 	}
 
-	// Another shell creates session "b"; the reindex returns both, with b first
-	// (as a fresh transcript would sort newest-first before an explicit sort).
-	rr := reindexResult{
-		sessions: []session.Session{{ID: "b", Title: "beta"}, {ID: "a", Title: "alpha"}},
-		cfg:      p.cfg,
+	rr := HostUpdate{
+		Sessions: []session.Session{{Details: session.Details{ID: "b", Title: "beta"}}, {Details: session.Details{ID: "a", Title: "alpha"}}},
+		Config:   p.Config,
 	}
 	p.applyReindex(rr)
 
@@ -704,22 +737,22 @@ func TestReindexAddsSessionPreservesCursor(t *testing.T) {
 
 func TestOpenUsesHighlightedSessionAfterReindexChurn(t *testing.T) {
 	p := newTestPicker([]session.Session{
-		{ID: "left", Title: "left"},
-		{ID: "weyoun-6", Title: "target"},
-		{ID: "right", Title: "right"},
+		{Details: session.Details{ID: "left", Title: "left"}},
+		{Details: session.Details{ID: "weyoun-6", Title: "target"}},
+		{Details: session.Details{ID: "right", Title: "right"}},
 	}, map[string]view.RowMeta{})
 	p.cursor = 1
 
-	p.applyReindex(reindexResult{sessions: []session.Session{
-		{ID: "right", Title: "right"},
-		{ID: "left", Title: "left"},
-		{ID: "weyoun-6", Title: "target"},
-	}, cfg: p.cfg})
-	p.applyReindex(reindexResult{sessions: []session.Session{
-		{ID: "left", Title: "left"},
-		{ID: "weyoun-6", Title: "target"},
-		{ID: "right", Title: "right"},
-	}, cfg: p.cfg})
+	p.applyReindex(HostUpdate{Sessions: []session.Session{
+		{Details: session.Details{ID: "right", Title: "right"}},
+		{Details: session.Details{ID: "left", Title: "left"}},
+		{Details: session.Details{ID: "weyoun-6", Title: "target"}},
+	}, Config: p.Config})
+	p.applyReindex(HostUpdate{Sessions: []session.Session{
+		{Details: session.Details{ID: "left", Title: "left"}},
+		{Details: session.Details{ID: "weyoun-6", Title: "target"}},
+		{Details: session.Details{ID: "right", Title: "right"}},
+	}, Config: p.Config})
 
 	if s, ok := p.cur(); !ok || s.ID != "weyoun-6" {
 		t.Fatalf("cursor after churn = ok=%v session=%+v, want weyoun-6", ok, s)
@@ -732,23 +765,31 @@ func TestOpenUsesHighlightedSessionAfterReindexChurn(t *testing.T) {
 	}
 }
 
-// A reindex that drops a session removes it from the view, and an empty scan is
-// ignored rather than blanking the picker.
 func TestReindexRemovesAndGuardsEmpty(t *testing.T) {
-	p := newTestPicker([]session.Session{{ID: "a"}, {ID: "b"}}, map[string]view.RowMeta{})
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}}, map[string]view.RowMeta{})
 
-	// b is killed elsewhere: reindex returns only a.
-	p.applyReindex(reindexResult{sessions: []session.Session{{ID: "a"}}, cfg: p.cfg})
+	p.applyReindex(HostUpdate{Sessions: []session.Session{{Details: session.Details{ID: "a"}}}, Config: p.Config})
 	for _, mi := range p.matches {
 		if s, ok := p.rowSession(mi); ok && s.ID == "b" {
 			t.Fatalf("removed session b should be gone after reindex")
 		}
 	}
 
-	// A transient empty scan must not blank the list.
 	before := len(p.matches)
-	p.applyReindex(reindexResult{sessions: nil, cfg: p.cfg})
+	p.applyReindex(HostUpdate{Sessions: nil, Config: p.Config})
 	if len(p.matches) != before {
 		t.Fatalf("empty scan should be ignored, matches changed from %d to %d", before, len(p.matches))
+	}
+}
+
+func (p *picker) applyTestMetadata(rows map[string]view.RowMeta) {
+	p.applyReindex(HostUpdate{Sessions: append([]session.Session(nil), p.Sessions...), Config: p.Config, Meta: rows})
+}
+
+func TestRefreshFailurePreservesView(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "current"}}}, nil)
+	p.applyReindex(HostUpdate{Err: errors.New("invalid layout")})
+	if s, ok := p.cur(); !ok || s.ID != "current" || p.notice != "invalid layout" {
+		t.Fatalf("refresh failure lost the view or error: session=%+v notice=%q", s, p.notice)
 	}
 }

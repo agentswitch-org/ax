@@ -2,15 +2,92 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/session"
 )
+
+func TestRemoteOutputBoundsCommandsAndPreservesFailures(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX transport fixture")
+	}
+	for _, tc := range []struct {
+		name, script string
+		code         int
+		timeout      bool
+	}{
+		{"output", "printf '%s\\n' \"$@\"; printf 'fixture warning' >&2", 0, false},
+		{"failure", "printf 'fixture failure' >&2; exit 127", 127, false},
+		{"timeout", "exec sleep 30", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "transport")
+			if err := os.WriteFile(file, []byte(tc.script), 0600); err != nil {
+				t.Fatal(err)
+			}
+			h := config.Host{Name: "fixture", Transport: "/bin/sh " + file, RawArgv: true}
+			limit := 2 * time.Second
+			if tc.timeout {
+				limit = 50 * time.Millisecond
+			}
+			start := time.Now()
+			out, err := remoteOutput(h, limit, "preview", "literal '; $(not-a-command)")
+			switch {
+			case tc.timeout:
+				if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+					t.Fatalf("timeout: elapsed=%v err=%v", time.Since(start), err)
+				}
+			case tc.code != 0:
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.ExitCode() != tc.code || !strings.Contains(err.Error(), "fixture failure") {
+					t.Fatalf("lost exit status or stderr: %v", err)
+				}
+			default:
+				if err != nil || string(out) != "ax\npreview\nliteral '; $(not-a-command)\n" {
+					t.Fatalf("stdout=%q err=%v", out, err)
+				}
+			}
+		})
+	}
+	if _, err := remoteOutput(config.Host{Name: "fixture"}, time.Second, "preview"); err == nil {
+		t.Fatal("empty transport succeeded")
+	}
+}
+
+func TestCommandsRejectInvalidConfig(t *testing.T) {
+	if os.Getenv("AX_TEST_BAD_CONFIG") == "1" {
+		App{}.Metrics(nil)
+		return
+	}
+	isolate(t)
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[[invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", path)
+	t.Setenv("AX_TEST_BAD_CONFIG", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(exe, "-test.run=^TestCommandsRejectInvalidConfig$").CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), "ax:") {
+		t.Fatalf("invalid config was ignored: output=%q err=%v", out, err)
+	}
+}
 
 func writeTestHostConfig(t *testing.T, home, name, transport, shell string) {
 	t.Helper()
@@ -34,10 +111,6 @@ func stubRemoteCommand(t *testing.T, fn remoteCommandFunc) {
 	t.Cleanup(func() { runRemoteCommand = orig })
 }
 
-// dehost is the one router every host-taking verb funnels through, so it must
-// agree with how Send historically pulled a host out of `--host NAME` and a
-// `host/id` first positional, and must not mistake a leftover flag value for the
-// routing id.
 func TestDehost(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -45,19 +118,16 @@ func TestDehost(t *testing.T) {
 		wantHost string
 		wantRest []string
 	}{
-		{"explicit --host consumed", []string{"--host", "win01", "abc", "hello"}, "win01", []string{"abc", "hello"}},
-		{"host/id qualifier split", []string{"win01/abc", "hello"}, "win01", []string{"abc", "hello"}},
+		{"explicit --host consumed", []string{"--host", "box01", "abc", "hello"}, "box01", []string{"abc", "hello"}},
+		{"host/id qualifier split", []string{"box01/abc", "hello"}, "box01", []string{"abc", "hello"}},
 		{"bare local id untouched", []string{"abc", "hello"}, "", []string{"abc", "hello"}},
 		{"no args is local", nil, "", []string{}},
-		// A value-taking flag left in args must not have its value read as the id.
-		// dehost runs after GroupArg, but even raw a `--run R` (no id) is local.
+
 		{"--run R with no id does not route", []string{"--run", "R"}, "", []string{"--run", "R"}},
-		// --host wins the host name; the qualifier's id part is still stripped bare,
-		// so both forms resolve to one consistent (host, id).
-		{"both --host and host/id resolve consistently", []string{"--host", "win01", "win01/abc"}, "win01", []string{"abc"}},
-		// Only the FIRST bare positional is split; a later slashed arg (e.g. send
-		// text) is forwarded verbatim.
-		{"only first positional is split", []string{"win01/abc", "a/b"}, "win01", []string{"abc", "a/b"}},
+
+		{"both --host and host/id resolve consistently", []string{"--host", "box01", "box01/abc"}, "box01", []string{"abc"}},
+
+		{"only first positional is split", []string{"box01/abc", "a/b"}, "box01", []string{"abc", "a/b"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,51 +142,61 @@ func TestDehost(t *testing.T) {
 	}
 }
 
-// remoteArgv reruns `<verb> <args...>` on a host. It must strip the pty (-t/-tt),
-// quote per the host shell, and inject fail-fast ssh options for one-shot verbs.
 func TestRemoteArgv(t *testing.T) {
 	t.Run("one-shot ssh: -t stripped, BatchMode+ConnectTimeout injected", func(t *testing.T) {
 		h := config.Host{Name: "vm", Transport: "ssh -t vm"}
-		prog, argv := remoteArgv(h, "result", []string{"abc"}, false)
-		if prog != "ssh" {
-			t.Fatalf("prog = %q, want ssh", prog)
+		argv, err := remoteArgv(h, "result", []string{"abc"}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if argv[0] != "ssh" {
+			t.Fatalf("prog = %q, want ssh", argv[0])
 		}
 		joined := strings.Join(argv, " ")
-		if strings.Contains(joined, " -t ") || contains(argv, "-t") {
+		if strings.Contains(joined, " -t ") || slices.Contains(argv, "-t") {
 			t.Fatalf("pty -t not stripped: %v", argv)
 		}
-		if !contains(argv, "BatchMode=yes") || !contains(argv, "ConnectTimeout=8") {
+		if !slices.Contains(argv, "BatchMode=yes") || !slices.Contains(argv, "ConnectTimeout=8") {
 			t.Fatalf("one-shot ssh missing fail-fast opts: %v", argv)
 		}
-		// The remote command is `ax result abc`, each arg POSIX-quoted by transportArgv.
-		if want := []string{"ax", "'result'", "'abc'"}; !reflect.DeepEqual(argv[len(argv)-3:], want) {
+
+		if want := []string{"'ax'", "'result'", "'abc'"}; !reflect.DeepEqual(argv[len(argv)-3:], want) {
 			t.Fatalf("tail = %v, want %v", argv[len(argv)-3:], want)
 		}
 	})
 
 	t.Run("-tt stripped too", func(t *testing.T) {
 		h := config.Host{Name: "vm", Transport: "ssh -tt vm"}
-		_, argv := remoteArgv(h, "kill", []string{"abc"}, false)
-		if contains(argv, "-tt") || contains(argv, "-t") {
+		argv, err := remoteArgv(h, "kill", []string{"abc"}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(argv, "-tt") || slices.Contains(argv, "-t") {
 			t.Fatalf("pty not stripped: %v", argv)
 		}
 	})
 
 	t.Run("streaming ssh: -t stripped, no ssh opts injected", func(t *testing.T) {
 		h := config.Host{Name: "vm", Transport: "ssh -t vm"}
-		_, argv := remoteArgv(h, "wait", []string{"abc"}, true)
-		if contains(argv, "-t") {
+		argv, err := remoteArgv(h, "wait", []string{"abc"}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(argv, "-t") {
 			t.Fatalf("pty -t not stripped for streaming: %v", argv)
 		}
-		if contains(argv, "BatchMode=yes") || contains(argv, "ConnectTimeout=8") {
+		if slices.Contains(argv, "BatchMode=yes") || slices.Contains(argv, "ConnectTimeout=8") {
 			t.Fatalf("streaming verb must run unbounded, no BatchMode/ConnectTimeout: %v", argv)
 		}
 	})
 
 	t.Run("raw_argv: no ssh opts, verbatim args", func(t *testing.T) {
 		h := config.Host{Name: "pod", Transport: "kubectl exec pod --", RawArgv: true}
-		_, argv := remoteArgv(h, "tag", []string{"x=y'z"}, false)
-		if contains(argv, "BatchMode=yes") || contains(argv, "ConnectTimeout=8") {
+		argv, err := remoteArgv(h, "tag", []string{"x=y'z"}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(argv, "BatchMode=yes") || slices.Contains(argv, "ConnectTimeout=8") {
 			t.Fatalf("raw_argv must not get ssh opts: %v", argv)
 		}
 		if argv[len(argv)-1] != "x=y'z" {
@@ -125,8 +205,11 @@ func TestRemoteArgv(t *testing.T) {
 	})
 
 	t.Run("pwsh host quotes per shell", func(t *testing.T) {
-		h := config.Host{Name: "win01", Transport: "ssh -t win01", Shell: "pwsh"}
-		_, argv := remoteArgv(h, "send", []string{"abc", "o'brien"}, false)
+		h := config.Host{Name: "box01", Transport: "ssh -t box01", Shell: "pwsh"}
+		argv, err := remoteArgv(h, "send", []string{"abc", "o'brien"}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
 		last := argv[len(argv)-1]
 		if strings.Contains(last, `'\''`) {
 			t.Fatalf("pwsh host used POSIX escaping: %q", last)
@@ -138,51 +221,77 @@ func TestRemoteArgv(t *testing.T) {
 
 	t.Run("user-set ConnectTimeout is not doubled", func(t *testing.T) {
 		h := config.Host{Name: "vm", Transport: "ssh -o ConnectTimeout=3 vm"}
-		_, argv := remoteArgv(h, "result", []string{"abc"}, false)
+		argv, err := remoteArgv(h, "result", []string{"abc"}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if strings.Count(strings.Join(argv, " "), "ConnectTimeout=") != 1 {
 			t.Fatalf("ConnectTimeout doubled: %v", argv)
 		}
-		if !contains(argv, "BatchMode=yes") {
+		if !slices.Contains(argv, "BatchMode=yes") {
 			t.Fatalf("BatchMode still expected: %v", argv)
 		}
 	})
 }
 
-// lookupHost resolves a configured host by name; Send and every routed verb rely
-// on it to turn a --host/host-qualifier into a transport.
 func TestLookupHost(t *testing.T) {
 	home := isolate(t)
-	writeTestHostConfig(t, home, "win01", "ssh -t win01", "pwsh")
-	h := lookupHost("win01")
-	if h.Name != "win01" || h.Shell != "pwsh" || h.Transport != "ssh -t win01" {
+	writeTestHostConfig(t, home, "box01", "ssh -t box01", "pwsh")
+	h := lookupHost("box01")
+	if h.Name != "box01" || h.Shell != "pwsh" || h.Transport != "ssh -t box01" {
 		t.Fatalf("lookupHost returned %#v", h)
 	}
 }
 
-func TestDefaultRemoteWaitPreservesSuccessAfterAggregatorCancel(t *testing.T) {
-	home := isolate(t)
-	writeTestHostConfig(t, home, "win01", "fake-transport", "pwsh")
-
-	parent, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	called := false
-	stubRemoteCommand(t, func(ctx context.Context, prog string, argv []string) error {
-		called = true
-		if prog != "fake-transport" {
-			t.Fatalf("prog = %q, want fake-transport", prog)
+func TestTransportKeepsNonSSHPTYArguments(t *testing.T) {
+	for _, host := range []config.Host{
+		{Name: "fixture", Transport: "bridge -t -tt fixture"},
+		{Name: "fixture", Transport: "ssh -t -tt fixture", RawArgv: true},
+	} {
+		for _, mode := range []transportMode{transportRead, transportStream, transportInteractive} {
+			argv, err := transportArgv(host, mode, "list")
+			if err != nil || !slices.Equal(argv[:4], strings.Fields(host.Transport)) {
+				t.Fatalf("transport=%+v mode=%v: argv=%q err=%v", host, mode, argv, err)
+			}
 		}
-		wantTail := []string{"ax", "'wait'", "'remote-done'", "'--any'"}
-		if len(argv) < len(wantTail) || !reflect.DeepEqual(argv[len(argv)-len(wantTail):], wantTail) {
-			t.Fatalf("argv tail = %#v, want %#v", argv, wantTail)
-		}
-		cancel()
-		return nil
-	})
-
-	if got := defaultRemoteWait(parent, "win01", []string{"remote-done"}, false, 0); got != 0 {
-		t.Fatalf("defaultRemoteWait after successful remote completion and aggregate cancel = %d, want 0", got)
 	}
-	if !called {
-		t.Fatal("remote command runner was not called")
+}
+
+func TestMalformedTransportStopsBeforeLaunch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX quote validation")
+	}
+	isolate(t)
+	writeAppCfg(t, "[[host]]\nname='fixture'\ntransport=\"ssh 'unfinished\"\nshell='posix'\n")
+	stubRemoteCommand(t, func(context.Context, string, []string) error { t.Fatal("invalid transport executed"); return nil })
+	stderr := captureStderr(t, func() {
+		if code := remoteVerbExitCode(nil, "list", "fixture", nil, false); code != 255 {
+			t.Fatalf("invalid transport exit code = %d", code)
+		}
+	})
+	if !strings.Contains(stderr, "transport for fixture") {
+		t.Fatalf("missing configuration error: %q", stderr)
+	}
+	_, remote := captureExec(t)
+	old := exitFn
+	code := 0
+	exitFn = func(value int) { code = value }
+	t.Cleanup(func() { exitFn = old })
+	captureStderr(t, func() { App{mux: inactiveMux{}}.Attach([]string{"fixture/session"}) })
+	if code != 1 || len(*remote) != 0 {
+		t.Fatalf("invalid attach: exit=%d launched=%q", code, *remote)
+	}
+	host := config.Host{Name: "fixture", Transport: "ssh 'unfinished", Shell: "posix"}
+	choice := nomuxChoice(session.Session{Details: session.Details{ID: "session", Harness: "codex"}, Host: host.Name})
+	choice.Config.Hosts = []config.Host{host}
+	code = 0
+	captureStderr(t, func() { App{mux: inactiveMux{}}.act(choice) })
+	if code != 1 || len(*remote) != 0 || !meta.OpenedAt("fixture/session").IsZero() {
+		t.Fatal("invalid picker attach launched or recorded opened timestamp")
+	}
+	for _, setting := range []string{`"" -c`, `sh 'unfinished`} {
+		if _, err := configuredNativeArgv([]string{"fixture"}, setting); err == nil {
+			t.Fatalf("invalid shell %q accepted", setting)
+		}
 	}
 }

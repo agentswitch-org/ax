@@ -1,0 +1,75 @@
+package session
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"slices"
+)
+
+type recordDecoder[T any] struct {
+	reader  *bufio.Reader
+	readErr error
+	Err     error
+	Cursor  int
+	Record  T
+}
+
+func newRecordDecoder[T any](r io.Reader) *recordDecoder[T] {
+	return &recordDecoder[T]{reader: bufio.NewReaderSize(r, 64*1024)}
+}
+
+func (d *recordDecoder[T]) Next() bool {
+	if d.Err != nil {
+		return false
+	}
+	for d.readErr == nil {
+		line, err := d.reader.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			var fragments [][]byte
+			for err == bufio.ErrBufferFull {
+				fragments = append(fragments, bytes.Clone(line))
+				line, err = d.reader.ReadSlice('\n')
+			}
+			line = slices.Concat(append(fragments, line)...)
+		}
+		d.readErr = err
+		if len(line) == 0 {
+			break
+		}
+		var record T
+		err = json.Unmarshal(line, &record)
+		if err != nil {
+			var syntax *json.SyntaxError
+			var value *json.UnmarshalTypeError
+			if !errors.As(err, &syntax) && !errors.As(err, &value) {
+				d.Err = err
+				return false
+			}
+			d.Cursor++
+			continue
+		}
+		d.Cursor++
+		d.Record = record
+		return true
+	}
+	d.Err = d.readErr
+	return false
+}
+
+func parseRecords[T any](path string, consume func(*Session, *T)) *Session {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	s := &Session{File: path}
+	dec := newRecordDecoder[T](f)
+	for dec.Next() {
+		consume(s, &dec.Record)
+	}
+	return s
+}

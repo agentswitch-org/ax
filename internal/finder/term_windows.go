@@ -15,18 +15,10 @@ var (
 	ttyOutModeOK bool
 )
 
-// openTTY opens the Windows console input device for the picker's raw key
-// input. Input only: CONIN$ rejects writes ("the handle is invalid"), so
-// rendering goes through openTTYOut's CONOUT$ handle instead.
 func openTTY() (*os.File, error) {
 	return os.OpenFile("CONIN$", os.O_RDWR, 0)
 }
 
-// openTTYOut opens the Windows console output device for full-frame rendering
-// and size measurement, and turns on VT processing so the picker's ANSI
-// sequences are interpreted (Windows Terminal defaults it on, a classic
-// conhost window does not). ENABLE_PROCESSED_OUTPUT is set alongside it because
-// VT processing is only effective when processed output is also enabled.
 func openTTYOut() (*os.File, error) {
 	f, err := os.OpenFile("CONOUT$", os.O_RDWR, 0)
 	if err != nil {
@@ -94,32 +86,11 @@ func cancelTTYRead(f *os.File) {
 	if f == nil {
 		return
 	}
-	// The shared reader blocks in a CONIN$ ReadConsoleInputW from another
-	// goroutine. The primary unblock is a sentinel input record: the pending
-	// read returns it immediately and the reader, seeing its stop channel
-	// closed, exits. CancelIoEx stays as a backup (it is not a reliable wake
-	// for a blocked console read on its own) for the case where the sentinel
-	// write itself fails.
+
 	_ = wakeConsoleInput(f)
 	_ = windows.CancelIoEx(windows.Handle(f.Fd()), nil)
 }
 
-// watchResize re-measures the screen on each console WINDOW_BUFFER_SIZE_EVENT
-// (delivered by readEvents via winResize, the Windows SIGWINCH) until the
-// screen closes.
-func (s *screen) watchResize() {
-	go func() {
-		for {
-			select {
-			case <-s.done:
-				return
-			case <-winResize:
-				s.measure()
-				select {
-				case s.resize <- struct{}{}:
-				default:
-				}
-			}
-		}
-	}()
+func (s *screen) watchResize() func() {
+	return forwardResize(winResize, s.events, func() {})
 }

@@ -1,8 +1,94 @@
 # Changelog
 
-All notable changes to ax are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
-[Semantic Versioning](https://semver.org/).
+## 0.2.0 - 2026-12-09
+
+### Changed
+
+- Enter, `ax attach`, and `ax new` hand off to the native harness without an AX
+  terminal proxy. Use the original AX version to reconnect to legacy holders.
+- Bundled harness commands are TOML data with literal argv templates. Native
+  interactive defaults preserve model, approval, sandbox, and trust settings.
+- New-session keys launch plain sessions. The default grouping is directory;
+  coordinator, recipe, and supervised-worker commands are retired.
+- Native launches claim the session atomically and track its process identity.
+- Run/group streaming, fleet profiles and config sync/rollback, the network panel, and legacy
+  proxy reconnection are retired. Per-session local and remote reads remain.
+- Wire v9 removes coordinator-only fields and launch aliases.
+- Remote attach supports host-qualified IDs, destination-shell quoting, and
+  automatic SSH terminal allocation. Windows defaults to no multiplexer.
+
+- Default columns are Harness, Session (name or title), Directory, and Last opened.
+  Window appears last inside tmux; other columns remain selectable.
+
+- Repaint only changed terminal rows. Spinner and status updates no longer clear
+  and redraw the entire picker, reducing flicker and tmux output traffic.
+
+- Parse independent transcripts with up to four workers. Warm scans still reuse
+  unchanged entries, and store precedence stays deterministic.
+- Source builds report embedded Go module/VCS identity instead of the hard-coded
+  `v0.1.0-dev` label. Release builds include their source revision and build date.
+
+- The picker header shows matching and total session counts, clearer archive
+  visibility, and when filters were automatically broadened to reveal history.
+- Hints stay on one row. Use h/l for columns, x to stop, t to choose state, and
+  b to choose grouping. Each launch shows all sessions, including archived rows.
+- Empty searches explain the current view, and fallback explanations stay visible
+  while browsing. Existing layout and shortcuts are preserved.
+
+### Added
+
+- Native session conversion between Codex, Claude Code, pi, and Antigravity CLI
+  with `ax convert`. Source sessions remain intact; unsupported content requires
+  explicit loss acceptance. Tool history, native resume, and new-turn persistence
+  are checked against the installed harnesses.
+
+- Native tmux popup bindings inherit the active pane's directory. Release
+  archives and Linux packages include the optional `ax.tmux` snippet. Terminal
+  shortcut guidance covers tmux, iTerm2, and Windows Terminal.
+
+- Mouse selection, double-click to open, group folding, column-header sorting,
+  range selection, pane scrolling, and draggable explorer/preview dividers.
+- `layout = "side-by-side"` places the explorer left of the preview. Stacked
+  remains the default; `\` toggles layouts, with Ctrl-L as an alias. Divider sizes persist per layout.
+  `mouse = false` disables capture. Narrow terminals fall back to stacked.
+
+- `LAST OPENED` shows minutes, hours, or days since opening a session through ax
+  on this machine. The preview includes its exact timestamp. Unknown history is
+  shown as `?`; transcript activity remains in `AGE`.
+
+- `ctrl-r` resets view filters and selections, includes archived sessions, and
+  expands groups without changing grouping, sorting, or columns. Rebind with
+  `[keys] reset_view`.
+
+### Fixed
+
+- Index and status refreshes use one picker snapshot; configuration reload errors
+  preserve the current view and display the failure.
+- Mounted stores retain their owning environment when resumed. OpenCode v2
+  sessions are indexed alongside v1; custom databases keep separate previews
+  and resume through the native private server.
+- Unicode search highlighting preserves character boundaries.
+
+- Default-store resume preserves the harness's normal configuration lookup;
+  Claude no longer enters onboarding because AX injected its default store path.
+- Editing a filter selects its best match and resets the viewport. Queued input
+  is ranked in batches; long-title fuzzy scoring visits matching positions only.
+
+- ANSI color sequences no longer consume column width or hide harness labels.
+- Discover nested Pi sessions by header identity and resume their exact files.
+  Automatic Codex discovery includes archived transcripts.
+
+- Corrupt JSONL records no longer hide later Claude, Codex, or pi activity from
+  the index, preview, search, and turn readers. Large records remain supported.
+- WSL discovers stores with quoted/custom automount roots and Windows-form home
+  overrides, and translates Windows working directories in env-selected stores.
+- OpenCode sessions with unset model or usage fields remain visible.
+- tmux focus, input, capture, retag, and closing target the selected pane. Split
+  siblings keep their own tags and remain open. Concurrent multiline sends use
+  separate paste buffers.
+
+- Expanding completed runs, including through reset view, persists across picker
+  opens. Help and footer shortcuts reflect effective custom bindings.
 
 ## 0.1.6 - 2026-10-13
 
@@ -36,9 +122,7 @@ All notable changes to ax are documented here. The format follows
 
 ### Known limitations
 
-- Cross-OS resume routing is unchanged. The reported missing-session issue on an
-  affected WSL installation still needs verification there; the discovery fixes
-  have regression coverage but have not been tested on that user's machine.
+- Cross-OS resume requires a compatible harness runtime.
 
 ## 0.1.5 - 2026-09-08
 

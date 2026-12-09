@@ -4,11 +4,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/keys"
 )
 
-// helpBoxLines returns the framed box lines (those bounded by the vertical
-// borders), each with its left indent and trailing newline removed.
 func helpBoxLines(out string) []string {
 	var box []string
 	for _, l := range strings.Split(out, "\n") {
@@ -22,23 +21,18 @@ func helpBoxLines(out string) []string {
 	return box
 }
 
-// TestHelpFrameFits checks that at a range of terminal widths every framed row
-// has the same display width (so the right border is flush) and the box never
-// exceeds the terminal width.
 func TestHelpFrameFits(t *testing.T) {
-	km := keys.Build(nil)
-	// The key column can't shrink below the widest key label, so the box has a
-	// hard minimum width. Above it the box must fit the terminal; below it (a
-	// terminal too narrow for a legible help) the frame must still be flush.
+	km := keys.Build[[]string](nil)
+
 	for _, cols := range []int{200, 160, 120, 100, 90, 70, 64, 50, 40} {
-		out := Help(km, "Ctrl-A then D", 60, cols)
+		out := Help(km, 60, cols)
 		box := helpBoxLines(out)
 		if len(box) == 0 {
 			t.Fatalf("cols=%d: no box rendered", cols)
 		}
-		want := dispWidth(box[0])
+		want := Width(box[0])
 		for i, l := range box {
-			if w := dispWidth(l); w != want {
+			if w := Width(l); w != want {
 				t.Errorf("cols=%d line %d width %d, want %d (ragged frame): %q", cols, i, w, want, l)
 			}
 		}
@@ -48,13 +42,9 @@ func TestHelpFrameFits(t *testing.T) {
 	}
 }
 
-// TestHelpShowsEveryBinding checks that every configurable action with at least
-// one resolved key has its keys and description in the wide render, plus the
-// structural rows. Keyless actions (New/NewArgs, reachable only through the
-// compose flow) are intentionally omitted so no blank-key rows render.
 func TestHelpShowsEveryBinding(t *testing.T) {
-	km := keys.Build(nil)
-	out := StripANSI(Help(km, "Ctrl-A then D", 60, 200))
+	km := keys.Build[[]string](nil)
+	out := StripANSI(Help(km, 60, 200))
 	for _, d := range keys.Defs {
 		if len(km.Keys(d.Action)) == 0 {
 			if strings.Contains(out, d.Desc) {
@@ -71,7 +61,7 @@ func TestHelpShowsEveryBinding(t *testing.T) {
 			}
 		}
 	}
-	for _, s := range []string{"enter", "esc", "ctrl-a then d", "MOVE", "PREVIEW", "SESSION", "QUIT",
+	for _, s := range []string{"enter", "esc", "MOVE", "PREVIEW", "SESSION", "QUIT",
 		"agentswitch", "support@agentswitch.org"} {
 		if !strings.Contains(out, s) {
 			t.Errorf("expected %q in help output", s)
@@ -79,19 +69,15 @@ func TestHelpShowsEveryBinding(t *testing.T) {
 	}
 }
 
-// TestHelpKeyColumnAligned checks that in the wide render every description in a
-// panel starts at the same column, so no row (such as the open-windows row) is
-// ragged relative to its neighbours.
 func TestHelpKeyColumnAligned(t *testing.T) {
-	km := keys.Build(nil)
-	out := Help(km, "Ctrl-A then D", 60, 200)
-	// Sample a few key rows that share the single-letter key column and confirm
-	// their descriptions align. "o" (open windows) must match the others.
+	km := keys.Build[[]string](nil)
+	out := Help(km, 60, 200)
+
 	probes := map[string]string{
 		"detach the attached window": "w",
 		"open a window and reattach": "o",
 		"resume the session with no": "e",
-		"kill the session, stopping": "x",
+		"stop the selected sessions": "x",
 	}
 	col := -1
 	for _, l := range strings.Split(StripANSI(out), "\n") {
@@ -110,16 +96,14 @@ func TestHelpKeyColumnAligned(t *testing.T) {
 	}
 }
 
-// TestHelpNarrowDropsBanner checks the banner is dropped (not overflowed) when
-// the terminal is too narrow to hold it.
 func TestHelpNarrowDropsBanner(t *testing.T) {
-	km := keys.Build(nil)
-	narrow := StripANSI(Help(km, "Ctrl-A then D", 70, 70))
-	if strings.Contains(narrow, "agentswitch  ·  v") {
+	km := keys.Build[[]string](nil)
+	narrow := StripANSI(Help(km, 70, 70))
+	if strings.Contains(narrow, "agentswitch  ·  "+build.Display()) {
 		t.Error("banner subtitle should be dropped on a narrow terminal")
 	}
-	wide := StripANSI(Help(km, "Ctrl-A then D", 70, 200))
-	if !strings.Contains(wide, "agentswitch  ·  v") {
+	wide := StripANSI(Help(km, 70, 200))
+	if !strings.Contains(wide, "agentswitch  ·  "+build.Display()) {
 		t.Error("banner subtitle should be present on a wide terminal")
 	}
 }

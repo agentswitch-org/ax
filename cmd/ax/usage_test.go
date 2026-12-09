@@ -11,27 +11,18 @@ func TestUsageDocumentsAcceptedFlags(t *testing.T) {
 	out := captureUsage(t)
 
 	for _, flag := range []string{
-		"--task-file", "--behavior", "--behavior-text", "--model", "--effort",
-		"--run", "--group", "--name", "--parent", "--label", "--host", "--dir", "--accept",
-		"--max-cost", "--max-tokens", "--max-workers", "--max-depth", "--timeout",
-		"--wait", "--unattended", "--interactive", "--headless", "--json", "--api",
-		"--clean-env", "--env", "--auth", "--close-on-done", "--keep-live", "--keep-live-for",
-		"--write", "--no-write", "--no-subagents", "--fence", "--self-propel",
-		"--propel-prompt", "--propel-until", "--done-check", "--max-idle-turns",
-		"--propel-max-idle", "--max-auto-turns", "--propel-backoff", "--propel-watch",
-		"--with-args", "--federated", "--hosts", "--args", "--force", "--older-than",
-		"--stdin", "--rm-label", "--default", "--prom", "--ax", "--yes",
+		"--run", "--group", "--name", "--host", "--timeout", "--json",
+		"--with-args", "--federated", "--hosts", "--args", "--force",
+		"--stdin", "--rm-label", "--prom", "--ax", "--yolo",
 	} {
 		if !strings.Contains(out, flag) {
-			t.Fatalf("usage does not document %s\n%s", flag, out)
+			t.Fatalf("usage does not document %s", flag)
 		}
 	}
-	if !strings.Contains(out, "--api is the deprecated alias for --auth api") {
-		t.Fatal("usage must explain the deprecated --api alias")
-	}
-	if !strings.Contains(out, "--done-check for --propel-until") ||
-		!strings.Contains(out, "--propel-max-idle for") {
-		t.Fatal("usage must explain deprecated self-propel aliases")
+	for _, obsolete := range []string{"ax coordinate", "ax run ", "ax ask", "ax prune", "--self-propel", "--headless", "--max-workers", "ax config sync", "ax config rollback", "export-profile", "apply-profile", "<id>|--run", "--exclude-self"} {
+		if strings.Contains(out, obsolete) {
+			t.Fatalf("usage still advertises %s", obsolete)
+		}
 	}
 }
 

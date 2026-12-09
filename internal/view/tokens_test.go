@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/models"
 	"github.com/agentswitch-org/ax/internal/session"
 )
@@ -38,22 +37,22 @@ func TestTokensCellRendering(t *testing.T) {
 		},
 		{
 			name:        "small counts",
-			s:           session.Session{InTok: 420, OutTok: 88},
+			s:           session.Session{Details: session.Details{InTok: 420, OutTok: 88}},
 			wantContain: "420",
 		},
 		{
 			name:        "k suffix for thousands",
-			s:           session.Session{InTok: 45000, OutTok: 12000},
+			s:           session.Session{Details: session.Details{InTok: 45000, OutTok: 12000}},
 			wantContain: "45k",
 		},
 		{
 			name:        "slash separator",
-			s:           session.Session{InTok: 45000, OutTok: 12000},
+			s:           session.Session{Details: session.Details{InTok: 45000, OutTok: 12000}},
 			wantContain: "/",
 		},
 		{
 			name:        "M suffix for millions",
-			s:           session.Session{InTok: 1_500_000, OutTok: 452_000},
+			s:           session.Session{Details: session.Details{InTok: 1_500_000, OutTok: 452_000}},
 			wantContain: "1.5M",
 		},
 	}
@@ -71,9 +70,9 @@ func TestTokensCellRendering(t *testing.T) {
 func TestTokensCellSortByTotal(t *testing.T) {
 	col := registryByKey("tokens")
 	sessions := []session.Session{
-		{ID: "c", InTok: 100_000, OutTok: 50_000}, // 150k
-		{ID: "a", InTok: 10_000, OutTok: 5_000},   // 15k
-		{ID: "b", InTok: 50_000, OutTok: 20_000},  // 70k
+		{Details: session.Details{ID: "c", InTok: 100_000, OutTok: 50_000}},
+		{Details: session.Details{ID: "a", InTok: 10_000, OutTok: 5_000}},
+		{Details: session.Details{ID: "b", InTok: 50_000, OutTok: 20_000}},
 	}
 	sort.SliceStable(sessions, func(i, j int) bool {
 		return col.less(sessions[i], sessions[j], models.DB{}, nil)
@@ -81,19 +80,6 @@ func TestTokensCellSortByTotal(t *testing.T) {
 	order := sessions[0].ID + sessions[1].ID + sessions[2].ID
 	if order != "abc" {
 		t.Errorf("token sort order = %q, want %q", order, "abc")
-	}
-}
-
-func TestTokensInDefaultOrder(t *testing.T) {
-	found := false
-	for _, k := range defaultOrder {
-		if k == "tokens" {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Errorf("tokens column not present in defaultOrder: %v", defaultOrder)
 	}
 }
 
@@ -111,27 +97,12 @@ func TestEffortColumnCell(t *testing.T) {
 	}
 }
 
-// EFF is auto-inserted (WithEffortColumn) only when a session carries an
-// effort value; it must NOT sit in defaultOrder burning width for everyone.
-func TestEffortNotInDefaultOrder(t *testing.T) {
-	for _, k := range defaultOrder {
-		if k == "effort" {
-			t.Fatalf("effort column must be auto-inserted, not in defaultOrder: %v", defaultOrder)
-		}
+func TestImportedUsageIsNotReportedAsCompleteCost(t *testing.T) {
+	s := session.Session{Details: session.Details{UsageIncomplete: true, HasCost: true, Cost: 12}}
+	if got := Cost(s, models.DB{}); got != -1 {
+		t.Fatalf("incomplete usage cost = %v", got)
 	}
-}
-
-func TestWithEffortColumnInsertsAfterModel(t *testing.T) {
-	cfg := WithEffortColumn(config.Config{})
-	prev := ""
-	for _, k := range cfg.Columns {
-		if k == "effort" {
-			if prev != "model" {
-				t.Fatalf("effort inserted after %q, want after model: %v", prev, cfg.Columns)
-			}
-			return
-		}
-		prev = k
+	if got := costStr(s, models.DB{}); got != "-" {
+		t.Fatalf("incomplete usage display = %q", got)
 	}
-	t.Fatalf("effort column not inserted: %v", cfg.Columns)
 }

@@ -9,7 +9,7 @@ func TestIsYolo(t *testing.T) {
 		"codex --dangerously-bypass-approvals-and-sandbox",
 		"codex exec --skip-git-repo-check --sandbox danger-full-access -c approval_policy=\"never\" 'task'",
 		"claude --permission-mode bypassPermissions",
-		// an odd apostrophe in the quoted text must not hide a real flag
+
 		`claude --append-system-prompt 'You'\''re the orchestrator' --dangerously-skip-permissions 'task'`,
 	}
 	no := []string{

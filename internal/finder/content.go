@@ -1,132 +1,102 @@
 package finder
 
 import (
-	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/search"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
+
+const (
+	localSearch = iota
+	remoteSearch
+)
+
+type searchResult struct {
+	source int
+	query  string
+	hits   map[string]bool
+}
+
+type contentSearch struct {
+	query           string
+	hits            map[string]bool
+	timer           *time.Timer
+	inFlight, again bool
+}
 
 func (p *picker) contentMode() bool {
 	return p.mode == mContent || (p.mode == mNormal && p.committed == mContent)
 }
 
-// Only one local scan may run at a time. If typing or a refresh overtakes it,
-// coalesce the pending work into one scan of the latest query and session set.
-func (p *picker) kickLocalSearch() {
-	if !p.contentMode() || strings.TrimSpace(p.query) == "" || p.searchReady == nil {
+func (p *picker) armSearch(source int) {
+	if p.contentMode() && p.searches[source].timer != nil {
+		p.searches[source].timer.Reset([2]time.Duration{120 * time.Millisecond, 300 * time.Millisecond}[source])
+	}
+}
+
+func (p *picker) kickSearch(source int) {
+	if !p.contentMode() || strings.TrimSpace(p.query) == "" || p.searchReady == nil || source == remoteSearch && p.RemoteSearch == nil {
 		return
 	}
-	if p.localSearchInFlight {
-		p.localSearchAgain = true
+	s := &p.searches[source]
+	if s.inFlight {
+		s.again = true
 		return
 	}
-	p.localSearchInFlight = true
-	p.localSearchAgain = false
-	q, cfg, searcher := strings.TrimSpace(p.query), p.cfg, p.searcher
-	all := append([]session.Session(nil), p.all...)
+	s.inFlight, s.again = true, false
+	q, fetch, ready, done := strings.TrimSpace(p.query), p.RemoteSearch, p.searchReady, p.done
+	if source == localSearch {
+		all, cfg, searcher := slices.Clone(p.Sessions), p.Config, p.searcher
+		fetch = func(query string) map[string]bool { return findContent(cfg, all, searcher, done, query) }
+	}
 	go func() {
-		hits := make(map[string]bool)
-		// Bound command-line length and transient memory for large histories.
-		for start := 0; start < len(all); start += 64 {
-			select {
-			case <-p.done:
-				return
-			default:
-			}
-			files := make([]string, 0, 64)
-			keys := make([]string, 0, 64)
-			for _, s := range all[start:min(start+64, len(all))] {
-				if s.Host != "" {
-					continue
-				}
+		ready <- searchResult{source: source, query: q, hits: fetch(q)}
+	}()
+}
+
+func findContent(cfg config.Config, all []session.Session, searcher search.Searcher, done <-chan struct{}, query string) map[string]bool {
+	hits := make(map[string]bool)
+	for chunk := range slices.Chunk(all, 64) {
+		select {
+		case <-done:
+			return nil
+		default:
+		}
+		files, keys := make([]string, 0, len(chunk)), make([]string, 0, len(chunk))
+		for _, s := range chunk {
+			if s.Host == "" {
 				if f := view.TextFile(cfg, s); f != "" {
 					files = append(files, f)
 					keys = append(keys, session.Key(s))
 				}
 			}
-			if len(files) == 0 {
-				continue
-			}
-			matches := searcher.Matches(q, files, 1)
+		}
+		if len(files) > 0 {
+			matches := searcher.Matches(query, files, 1)
 			for i, f := range files {
 				if len(matches[f]) > 0 {
 					hits[keys[i]] = true
 				}
 			}
 		}
-		select {
-		case p.searchReady <- searchResult{query: q, hits: hits, local: true}:
-		case <-p.done:
-		}
-	}()
+	}
+	return hits
 }
 
-func (p *picker) applySearchResult(sr searchResult) {
-	if sr.local {
-		p.localSearchInFlight = false
-	}
-	current := p.contentMode() && sr.query == strings.TrimSpace(p.query)
+func (p *picker) applySearchResult(result searchResult) {
+	s := &p.searches[result.source]
+	s.inFlight = false
+	current := p.contentMode() && result.query == strings.TrimSpace(p.query)
 	if current {
-		if sr.local {
-			p.localHits, p.localQuery = sr.hits, sr.query
-		} else {
-			p.remoteHits, p.remoteQuery = sr.hits, sr.query
-		}
+		s.hits, s.query = result.hits, result.query
 		p.recompute()
-		p.previewDirty = true
 	}
-	if sr.local && (!current || p.localSearchAgain) {
-		p.kickLocalSearch()
+	if !current || s.again {
+		p.kickSearch(result.source)
 	}
-}
-
-type contentPreviewResult struct {
-	key, query, file string
-	last             time.Time
-	lines            []string
-	matches          []int
-}
-
-// Keep only the most recent content preview, with one render in flight. A slow
-// transcript cannot spawn a new reader for every cursor movement or keystroke.
-func (p *picker) buildContentPreview(s session.Session, query string) {
-	key := session.Key(s)
-	if cached := p.contentPreview; cached != nil && cached.key == key && cached.query == query && cached.file == s.File && cached.last.Equal(s.Last) {
-		p.preview, p.matchLines = cached.lines, cached.matches
-		if len(p.matchLines) > 0 {
-			p.previewTop = max(p.matchLines[0]-2, 0)
-		}
-		return
-	}
-	p.preview = []string{"", "  loading search preview …"}
-	p.previewTop = 0
-	if p.contentInFlight || p.contentReady == nil {
-		return
-	}
-	p.contentInFlight = true
-	cfg, remotePreview := p.cfg, p.remotePreview
-	go func() {
-		result := contentPreviewResult{key: key, query: query, file: s.File, last: s.Last}
-		if s.Host != "" && remotePreview != nil {
-			result.lines = remotePreview(s)
-		} else {
-			data, _ := os.ReadFile(view.TextFile(cfg, s))
-			result.lines = strings.Split(string(data), "\n")
-		}
-		q := strings.ToLower(query)
-		for i, line := range result.lines {
-			line = expandTabs(line)
-			result.lines[i] = view.Highlight(line, query)
-			if strings.Contains(strings.ToLower(line), q) {
-				result.matches = append(result.matches, i)
-			}
-		}
-		select {
-		case p.contentReady <- result:
-		case <-p.done:
-		}
-	}()
 }

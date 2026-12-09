@@ -1,0 +1,261 @@
+package app
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/shell"
+	"github.com/google/uuid"
+)
+
+type nativeCommand struct {
+	Argv     []string
+	Dir      string
+	Env      []string
+	UnsetEnv []string
+}
+
+var execSessionFn = execSession
+var execNativeFn = execNative
+
+func nativeArgv(template []string, values map[string]string, args string) []string {
+	argv := make([]string, 0, len(template))
+	pairs := make([]string, 0, len(values)*2)
+	for k, v := range values {
+		pairs = append(pairs, "{"+k+"}", v)
+	}
+	replace := strings.NewReplacer(pairs...)
+	for _, word := range template {
+		if word != "{isolation}" || values["isolation"] != "" {
+			argv = append(argv, replace.Replace(word))
+		}
+	}
+	if strings.TrimSpace(args) != "" {
+		_, argv = shell.ExecReplaceArgs(nativeShellCommand(argv) + " " + args)
+	}
+	return argv
+}
+
+func nativeShellCommand(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	words := []string{shell.Invoke(argv[0])}
+	for _, arg := range argv[1:] {
+		words = append(words, shell.Quote(arg))
+	}
+	return strings.Join(words, " ")
+}
+
+func nativeExecCommand(argv []string) string {
+	command := nativeShellCommand(argv)
+	if runtime.GOOS != "windows" {
+		command = "exec " + command
+	}
+	return command
+}
+
+func resumeValues(h config.Harness, s session.Session) map[string]string {
+	transcript := cmp.Or(s.File, s.ID)
+	target := s.ID
+	if h.Format == "pi" {
+		target = transcript
+	}
+	isolation := ""
+	if s.Isolated {
+		isolation = h.IsolationArg
+	}
+	return map[string]string{"isolation": isolation, "id": s.ID, "session": target, "transcript": transcript, "dir": s.Dir, "model": s.Model}
+}
+
+func resumeArgv(h config.Harness, s session.Session, override *string) []string {
+	return nativeArgv(h.ResumeArgv, resumeValues(h, s), argsFor(h, override))
+}
+
+func resumePlan(h config.Harness, s session.Session, override *string) (nativeCommand, error) {
+	p := nativeCommand{Dir: s.Dir}
+	if len(h.ResumeArgv) > 0 {
+		p.Argv = resumeArgv(h, s, override)
+	} else if strings.TrimSpace(h.Resume) != "" {
+		_, p.Argv = shell.ExecReplaceArgs(resumeCmd(h, s, override))
+	} else {
+		return p, fmt.Errorf("harness %q has no resume command", h.Name)
+	}
+	if name, root := h.TranscriptEnv(cmp.Or(s.Database, s.File)); name != "" {
+		if root == "" {
+			p.UnsetEnv = []string{name}
+		} else {
+			p.Env = []string{name + "=" + root}
+		}
+	}
+	return p, nil
+}
+
+func launchPlan(h config.Harness, dir, id, args string) (nativeCommand, error) {
+	p := nativeCommand{Dir: dir}
+	if len(h.LaunchArgv) > 0 {
+		p.Argv = nativeArgv(h.LaunchArgv, map[string]string{"newid": id, "dir": dir}, args)
+	} else if strings.TrimSpace(h.Launch) != "" {
+		_, p.Argv = shell.ExecReplaceArgs(launchCmd(h, &args, id))
+	} else {
+		return p, fmt.Errorf("harness %q has no launch command", h.Name)
+	}
+	return p, nil
+}
+
+func execSession(h config.Harness, s session.Session, override *string) error {
+	plan, err := resumePlan(h, s, override)
+	if err != nil {
+		return err
+	}
+	return execNativeFn(s.ID, plan)
+}
+
+func configuredNativeArgv(argv []string, setting string) ([]string, error) {
+	fields, err := shell.Split(setting)
+	if err != nil {
+		return nil, fmt.Errorf("shell: %w", err)
+	}
+	if len(fields) == 0 {
+		return argv, nil
+	}
+	if fields[0] == "" {
+		return nil, fmt.Errorf("empty shell command")
+	}
+	return append(fields, nativeExecCommand(argv)), nil
+}
+
+func remoteInteractiveCommand(h config.Host, args ...string) (string, error) {
+	argv, err := transportArgv(h, transportInteractive, args...)
+	return nativeShellCommand(argv), err
+}
+
+func execNative(id string, command nativeCommand) error {
+	if len(command.Argv) == 0 || command.Argv[0] == "" {
+		return fmt.Errorf("empty harness command")
+	}
+	if command.Dir != "" {
+		old, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		if err := os.Chdir(command.Dir); err != nil {
+			return err
+		}
+		defer os.Chdir(old)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	command.Argv, err = configuredNativeArgv(command.Argv, cfg.Shell)
+	if err != nil {
+		return err
+	}
+	path, err := exec.LookPath(command.Argv[0])
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		release, err := live.Claim(id)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := live.CheckIdle(id); err != nil {
+			return err
+		}
+	}
+	return execNativeProcess(id, path, command.Argv, nativeEnvironment(id, command))
+}
+
+func nativeEnvironment(id string, command nativeCommand) []string {
+	env := shell.MergeEnv(os.Environ(), nil, append([]string{"AX_SESSION_ID"}, command.UnsetEnv...)...)
+	if id != "" {
+		env = append(env, "AX_SESSION_ID="+id)
+	}
+	return shell.MergeEnv(env, command.Env)
+}
+
+func transcriptCommand(h config.Harness, transcript, command string) string {
+	name, root := h.TranscriptEnv(transcript)
+	if name == "" {
+		return command
+	}
+	op := shell.SetLiteral(name, root)
+	if root == "" {
+		op = shell.Unset(name)
+	}
+	return shell.InheritEnv([]shell.Op{op}, command)
+}
+
+func attachArgs(id string, override *string, prefix ...string) []string {
+	argv := make([]string, len(prefix), len(prefix)+4)
+	copy(argv, prefix)
+	argv = append(argv, "attach", id)
+	if override != nil {
+		argv = append(argv, "--args", *override)
+	}
+	return argv
+}
+
+func nativeWindowCommand(argv []string, id string) (string, error) {
+	path, err := filepath.Abs(config.Path())
+	if err != nil {
+		return "", err
+	}
+	ops := []shell.Op{shell.SetLiteral("AX_CONFIG", path), shell.Unset("AX_SESSION_ID")}
+	if id != "" {
+		ops[1] = shell.SetLiteral("AX_SESSION_ID", id)
+	}
+	keys := append([]string{"HOME", "USERPROFILE", "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"}, config.StoreEnvironmentKeys()...)
+	for _, key := range keys {
+		if value, ok := os.LookupEnv(key); ok {
+			ops = append(ops, shell.SetLiteral(key, value))
+		} else {
+			ops = append(ops, shell.Unset(key))
+		}
+	}
+	return shell.InheritEnv(ops, nativeExecCommand(argv)), nil
+}
+
+func (a App) LaunchNative(name string, args []string) {
+	cfg := loadConfig()
+	h, ok := harnessByName(cfg.Harnesses)[name]
+	if !ok {
+		exitf(2, "ax: unknown harness %q", name)
+		return
+	}
+	dir, err := os.Getwd()
+	exitOnError(err, 1, "ax:")
+	if len(args) > 0 && args[0] == "--" {
+		args = args[1:]
+	}
+	id := ""
+	if strings.Contains(h.Launch+strings.Join(h.LaunchArgv, " "), "{newid}") {
+		id = uuid.NewString()
+	}
+	var plan nativeCommand
+	if len(h.LaunchArgv) > 0 {
+		plan, err = launchPlan(h, dir, id, "")
+		plan.Argv = append(plan.Argv, args...)
+	} else {
+		words := make([]string, len(args))
+		for i, arg := range args {
+			words[i] = shell.Quote(arg)
+		}
+		plan, err = launchPlan(h, dir, id, strings.Join(words, " "))
+	}
+	exitOnError(err, 1, "ax:")
+	if err := execNativeFn(id, plan); err != nil {
+		exitf(1, "ax: %v", err)
+	}
+}

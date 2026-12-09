@@ -1,0 +1,53 @@
+[[harness]]
+name = "claude"
+glob = ["~/.claude/projects/*/*.jsonl"]
+id_regex = "/(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.jsonl$"
+format = "claude"
+resume = "cd {dir} && claude --resume {transcript} {args}"
+launch = "claude --session-id {newid} {args}"
+waiting_re = "one you trust\\?|Do you trust|Do you want to"
+skip_permissions = "--dangerously-skip-permissions"
+resume_argv = ["claude", "--resume", "{transcript}"]
+launch_argv = ["claude", "--session-id", "{newid}"]
+
+[[harness]]
+name = "pi"
+glob = ["~/.pi/agent/sessions/*/*.jsonl"]
+id_regex = "_(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.jsonl$"
+format = "pi"
+resume = "cd {dir} && pi --session {transcript} {args}"
+launch = "pi --session-id {newid} {args}"
+skip_permissions = ""
+resume_argv = ["pi", "--session", "{transcript}"]
+launch_argv = ["pi", "--session-id", "{newid}"]
+
+[[harness]]
+name = "codex"
+glob = ["~/.codex/sessions/*/*/*/rollout-*.jsonl"]
+id_regex = "-(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.jsonl$"
+format = "codex"
+resume = "cd {dir} && codex resume {id} {args}"
+launch = "codex {args}"
+skip_permissions = ""
+resume_argv = ["codex", "resume", "{id}"]
+launch_argv = ["codex"]
+
+[[harness]]
+name = "opencode"
+db = ["~/.local/share/opencode/opencode.db"]
+format = "opencode"
+resume = "cd {dir} && opencode --session {id} {isolation} {args}"
+isolation_arg = "--standalone"
+launch = "opencode {args}"
+resume_argv = ["opencode", "--session", "{id}", "{isolation}"]
+launch_argv = ["opencode"]
+
+[[harness]]
+name = "antigravity"
+db = ["~/.gemini/antigravity-cli/conversation_summaries.db"]
+format = "antigravity"
+resume = "cd {dir} && agy --conversation {id} {args}"
+launch = "agy {args}"
+resume_argv = ["agy", "--conversation", "{id}"]
+launch_argv = ["agy"]
+skip_permissions = "--dangerously-skip-permissions"

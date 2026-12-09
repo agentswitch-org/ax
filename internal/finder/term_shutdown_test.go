@@ -5,9 +5,6 @@ import (
 	"time"
 )
 
-// A reader that never signals done must not pin teardown: waitReaderExit gives
-// up after inputShutdownTimeout, so shutdownInput (and with it exec handoff and
-// keybinding suspends) can never freeze on a read the platform failed to abort.
 func TestWaitReaderExitBounded(t *testing.T) {
 	start := time.Now()
 	if waitReaderExit(make(chan struct{})) {

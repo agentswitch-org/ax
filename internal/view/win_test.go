@@ -6,10 +6,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
-// winTarget turns a raw tmux locator ("session:window.pane") into the switch
-// target the user types ("session:window"), dropping the pane and preserving
-// the ":window" index when the session name would otherwise push it out of the
-// column.
 func TestWinTarget(t *testing.T) {
 	cases := []struct {
 		name string
@@ -29,14 +25,12 @@ func TestWinTarget(t *testing.T) {
 		if got := winTarget(c.loc, c.w); got != c.want {
 			t.Errorf("%s: winTarget(%q, %d) = %q, want %q", c.name, c.loc, c.w, got, c.want)
 		}
-		if dispWidth(winTarget(c.loc, c.w)) > c.w {
+		if Width(winTarget(c.loc, c.w)) > c.w {
 			t.Errorf("%s: winTarget(%q, %d) = %q overflows width %d", c.name, c.loc, c.w, winTarget(c.loc, c.w), c.w)
 		}
 	}
 }
 
-// The WIN column renders the jumpable target from a session's live locator, so
-// a row names the same "session:window" tmux does.
 func TestWinColumnRendersJumpTarget(t *testing.T) {
 	col := columnByKey(t, "win")
 	got := StripANSI(col.cell(session.Session{}, nil, RowMeta{Locator: "ax_812d2aed:2.0"}, col.width, 0))

@@ -1,33 +1,28 @@
 package finder
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-// loadingPicker is a picker in the state it starts in when opened with
-// View.Load: no sessions yet, a zero Config, loading=true. This is the state
-// the very first frame renders from, before the background load lands.
 func loadingPicker() *picker {
-	return &picker{
-		meta:         map[string]view.RowMeta{},
-		collapsed:    map[string]bool{},
+	return &picker{View: View{Meta: map[string]view.RowMeta{}}, collapsed: map[string]bool{},
 		marks:        map[string]bool{},
 		visual:       -1,
-		km:           keys.Build(nil),
+		km:           keys.Build[[]string](nil),
 		loading:      true,
-		previewCache: map[string][]string{}, // run() sets this up before load kicks off
-		fetching:     map[string]bool{},
+		previewCache: map[previewID]previewResult{},
+		fetching:     map[previewID]bool{},
 	}
 }
 
-// The loading skeleton must render safely with no sessions and a zero Config
-// (column layout falls back to defaults), and say so in the frame, so the
-// picker's first paint never waits on the background load.
 func TestLoadingFrameRendersSafely(t *testing.T) {
 	p := loadingPicker()
 	p.recompute()
@@ -55,10 +50,6 @@ func TestEmptyFrameShowsNoticeInListArea(t *testing.T) {
 	}
 }
 
-// While loading, actions that assume the real config/sessions are in (new
-// session, column cycling, kill, open) must no-op rather than act on a
-// half-initialized picker; only Quit stays live, so the skeleton is always
-// cancelable.
 func TestLoadingBlocksActionsExceptQuit(t *testing.T) {
 	p := loadingPicker()
 	p.recompute()
@@ -77,15 +68,12 @@ func TestLoadingBlocksActionsExceptQuit(t *testing.T) {
 	}
 }
 
-// applyInitialLoad replaces the loading skeleton with the real sessions and
-// clears the loading flag, exactly as the background load's result does when
-// it lands on run()'s loadReady channel.
 func TestApplyInitialLoadPopulatesAndClearsLoading(t *testing.T) {
 	p := loadingPicker()
 	p.recompute()
 
-	sessions := []session.Session{{ID: "a", Title: "alpha"}}
-	p.applyInitialLoad(View{Sessions: sessions, Meta: map[string]view.RowMeta{"a": {}}})
+	sessions := []session.Session{{Details: session.Details{ID: "a", Title: "alpha"}}}
+	p.applyInitialLoad(View{Sessions: sessions, Meta: map[string]view.RowMeta{"a": {}}}, true)
 
 	if p.loading {
 		t.Fatalf("loading should be false after applyInitialLoad")
@@ -95,5 +83,40 @@ func TestApplyInitialLoadPopulatesAndClearsLoading(t *testing.T) {
 	}
 	if s, ok := p.cur(); !ok || s.ID != "a" {
 		t.Fatalf("cursor should land on the loaded session, got %v", s)
+	}
+}
+
+func TestInitialViewAppliesPreferencesAndLoadedKeys(t *testing.T) {
+	for _, recordOpen := range []bool{false, true} {
+		t.Run(map[bool]string{false: "preloaded", true: "discovered"}[recordOpen], func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			p := loadingPicker()
+			p.openStamp = 12345
+			p.colPrefs = []colPref{{Key: "name", Width: 20, Visible: true}, {Key: "harness", Width: 12, Visible: true}, {Key: "opened", Width: 15, Visible: true}}
+			now := time.Now()
+			p.applyInitialLoad(View{
+				Config: config.Config{Layout: "side-by-side", Keys: map[string]config.StringList{"quit": {"Z"}}},
+				Sessions: []session.Session{
+					{Details: session.Details{ID: "older", Harness: "fixture"}, LastOpened: now.Add(-time.Hour)},
+					{Details: session.Details{ID: "newer", Harness: "fixture"}, LastOpened: now},
+				},
+			}, recordOpen)
+			if p.loading || p.Meta == nil || p.km.Lookup("Z") != keys.Quit || p.layoutMode() != "side-by-side" {
+				t.Fatal("initial view did not initialize loaded configuration")
+			}
+			if view.ColumnKey(p.Config, 0) != "name" || view.ColumnWidth(p.Config, 0) != 20 || view.ColumnKey(p.Config, p.selCol) != "opened" || p.selCol != p.sortCol || !p.sortDesc {
+				t.Fatalf("columns=%+v selected=%d sorted=%d descending=%t", p.Config, p.selCol, p.sortCol, p.sortDesc)
+			}
+			if current, ok := p.cur(); !ok || current.ID != "newer" {
+				t.Fatalf("initial selection=%+v exists=%t", current, ok)
+			}
+			if recordOpen {
+				if prefs := loadPrefs(); prefs.LastOpen != p.openStamp {
+					t.Fatalf("last open=%d", prefs.LastOpen)
+				}
+			} else if _, err := os.Stat(prefsPath()); !os.IsNotExist(err) {
+				t.Fatalf("preloaded view unexpectedly wrote preferences: %v", err)
+			}
+		})
 	}
 }

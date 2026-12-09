@@ -1,0 +1,300 @@
+package finder
+
+import (
+	"errors"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/retention"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/view"
+)
+
+func TestStateFiltersDoNotIncludeInactiveGroupMembers(t *testing.T) {
+	for _, group := range []string{"", "run", "dir", "host", "tag:project"} {
+		p := newTestPicker([]session.Session{
+			{Details: session.Details{ID: "working", Group: "batch", Labels: []string{"project=fixture"}}},
+			{Details: session.Details{ID: "idle", Group: "batch", Labels: []string{"project=fixture"}}},
+			{Details: session.Details{ID: "old", Group: "batch", Labels: []string{"project=fixture"}}},
+		}, map[string]view.RowMeta{
+			"working": {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+			"idle":    {Runtime: state.Runtime{State: state.Live}},
+		})
+		p.groupBy, p.groupFilter, p.archive = group, "batch", retention.All
+		for _, tc := range []struct {
+			scope scopeMode
+			ids   []string
+		}{{scopeWorking, []string{"working"}}, {scopeLive, []string{"working", "idle"}}, {scopeAll, []string{"working", "idle", "old"}}} {
+			p.scope = tc.scope
+			p.recompute()
+			if got := testMatchIDs(p); !slices.Equal(got, tc.ids) {
+				t.Fatalf("group=%q state=%v: got %v, want %v", group, tc.scope, got, tc.ids)
+			}
+		}
+	}
+}
+
+func TestStopFailureRemainsVisible(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "fixture"}}}, nil)
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc = &screen{rows: 24, cols: 80, out: out, events: make(chan ev, 1)}
+	p.sc.events <- ev{t: evRune, r: 'y'}
+	p.OnKill = func(picked []session.Session) error {
+		if len(picked) != 1 || picked[0].ID != "fixture" {
+			t.Fatalf("stopped wrong sessions: %v", picked)
+		}
+		return errors.New("fixture: transport failed")
+	}
+	if p.killSel() || !strings.Contains(view.StripANSI(p.footerLine()), "stop: fixture: transport failed") {
+		t.Fatalf("stop failure was hidden: %q", p.footerLine())
+	}
+}
+
+func TestResetViewRevealsHistoryAndKeepsLayout(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker([]session.Session{
+		{Details: session.Details{ID: "live", Group: "run"}},
+		{Details: session.Details{ID: "old", Group: "run", Parent: "live", Archived: true}},
+		{Details: session.Details{ID: "remote"}, Host: "other"},
+	}, map[string]view.RowMeta{"live": {Runtime: state.Runtime{State: state.Live}}, "old": {DisplayPhase: state.DisplayConcluded}})
+	p.scope, p.archive = scopeLive, retention.ActiveOnly
+	p.hostFilter, p.groupFilter = "local", "run"
+	p.groupBy, p.sortCol, p.sortDesc = "run", 1, true
+	p.colPrefs = []colPref{{Key: "title", Visible: true, Width: 40}}
+	p.collapsed["run"] = true
+	p.marks["live"] = true
+	p.visual, p.visualKey = 0, "live"
+	p.mode, p.query = mContent, "missing phrase"
+	p.searches[localSearch].inFlight = true
+	p.recompute()
+
+	if p.handle(ev{t: evCtrl, r: 'r'}) {
+		t.Fatal("reset closed the picker")
+	}
+	if got := testMatchIDs(p); len(got) != 3 {
+		t.Fatalf("reset did not reveal local, remote, and archived sessions: %v", got)
+	}
+	if p.mode != mNormal || p.committed != 0 || p.query != "" || p.hostFilter != "" || p.groupFilter != "" || p.scope != scopeAll || p.archive != retention.All {
+		t.Fatal("reset left narrowing filters behind")
+	}
+	if p.visual != -1 || len(p.marks) != 0 {
+		t.Fatal("reset left selected rows behind")
+	}
+	for _, g := range p.groupRows {
+		if g.collapsed {
+			t.Fatal("reset left a group folded")
+		}
+	}
+	if p.groupBy != "run" || p.sortCol != 1 || !p.sortDesc || len(p.colPrefs) != 1 || p.colPrefs[0].Width != 40 {
+		t.Fatal("reset changed layout or sorting")
+	}
+	prefs := loadPrefs()
+	if prefs.GroupBy != "run" || len(prefs.Collapsed) != 0 || len(prefs.Columns) != 1 {
+		t.Fatalf("reset recovery was not persisted with the layout: %+v", prefs)
+	}
+	reopened := newTestPicker(p.Sessions, p.Meta)
+	reopened.scope, reopened.archive = scopeAll, retention.All
+	reopened.groupBy, reopened.collapsed = prefs.groupBy(), prefs.collapsedFor(prefs.groupBy())
+	reopened.recompute()
+	if len(testMatchIDs(reopened)) != 3 {
+		t.Fatal("reopening hid completed run members after reset")
+	}
+
+	p.applySearchResult(searchResult{source: localSearch, query: "missing phrase", hits: map[string]bool{"live": true}})
+	if len(testMatchIDs(p)) != 3 || p.query != "" {
+		t.Fatal("a stale search result undid reset")
+	}
+}
+
+func TestExpandAllPersistsExplicitGroupExpansion(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "root", Group: "run"}}, {Details: session.Details{ID: "child", Group: "run", Parent: "root"}}}, map[string]view.RowMeta{"child": {DisplayPhase: state.DisplayConcluded}})
+	p.groupBy = "run"
+	p.collapsed["run"] = true
+	p.recompute()
+	if len(testMatchIDs(p)) != 0 {
+		t.Fatal("fixture should start with a folded group")
+	}
+	p.dispatch(keys.ExpandAll)
+	if len(testMatchIDs(p)) != 2 {
+		t.Fatal("expand all folded the completed run again")
+	}
+	p.collapsed = loadPrefs().collapsedFor("run")
+	p.recompute()
+	if len(testMatchIDs(p)) != 2 {
+		t.Fatal("explicit expansion was lost on reopen")
+	}
+}
+
+func TestResetShortcutRespectsExistingOverrides(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one"}}}, map[string]view.RowMeta{})
+	p.km = keys.Build(map[string][]string{"quit": {"ctrl-r"}})
+	if p.km.Lookup("ctrl-r") != keys.Quit || strings.Contains(view.StripANSI(p.resetHint()), "ctrl-r reset") {
+		t.Fatal("new default shadowed an existing shortcut or advertised a false binding")
+	}
+	p.km = keys.Build(map[string][]string{"reset_view": {"ctrl-y"}})
+	p.scope = scopeLive
+	if !strings.Contains(view.StripANSI(p.hintLine()), "ctrl-y reset") {
+		t.Fatal("reset hint ignored the custom key")
+	}
+	p.handle(ev{t: evCtrl, r: 'y'})
+	if p.scope != scopeAll || p.archive != retention.All {
+		t.Fatal("custom reset shortcut did not reset the view")
+	}
+}
+
+func TestEnterHintFollowsOpeningBehavior(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta view.RowMeta
+		want string
+	}{
+		{"historical", view.RowMeta{}, "open"},
+		{"held", view.RowMeta{Runtime: state.Runtime{State: state.Live}}, "open"},
+		{"window", view.RowMeta{Runtime: state.Runtime{State: state.Live}, Locator: "@1"}, "open"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPicker([]session.Session{{Details: session.Details{ID: "one", Harness: "codex"}}}, map[string]view.RowMeta{"one": tc.meta})
+			if got := p.enterHint(); got != tc.want {
+				t.Fatalf("Enter hint = %q, want %q", got, tc.want)
+			}
+			if !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 1 || p.choice.Picked[0].ID != "one" {
+				t.Fatal("Enter no longer opens the selected session")
+			}
+		})
+	}
+}
+
+func TestEnterHintForGroupsAndSelections(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a", Group: "run"}}, {Details: session.Details{ID: "b", Group: "run"}}}, map[string]view.RowMeta{})
+	p.groupBy, p.collapsed["run"] = "run", true
+	p.recompute()
+	if p.enterHint() != "expand group" || p.handle(ev{t: evEnter}) {
+		t.Fatal("Enter on a collapsed group should expand it")
+	}
+	if p.enterHint() != "collapse group" {
+		t.Fatal("expanded group hint should describe collapsing")
+	}
+	p.cursor, p.visual = 1, 1
+	if p.enterHint() != "mark selection" || p.handle(ev{t: evEnter}) || p.visual != -1 {
+		t.Fatal("Enter in visual mode should mark the selection")
+	}
+	p.marks["a"], p.marks["b"] = true, true
+	if p.enterHint() != "open 2 sessions" || !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 2 {
+		t.Fatal("Enter hint should describe the marked set")
+	}
+}
+
+func TestSearchStillRequiresCommitThenOpen(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a", Title: "alpha"}}, {Details: session.Details{ID: "b", Title: "beta"}}}, map[string]view.RowMeta{})
+	p.dispatch(keys.Filter)
+	for _, r := range "alpha" {
+		p.handle(ev{t: evRune, r: r})
+	}
+	if p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 0 || p.committed != mFilter {
+		t.Fatal("first Enter should keep the filter without opening")
+	}
+	if !strings.Contains(view.StripANSI(p.hintLine()), "esc clear filter") {
+		t.Fatal("committed filter should explain how to leave it")
+	}
+	if !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 1 || p.choice.Picked[0].ID != "a" {
+		t.Fatal("second Enter should open the filtered selection")
+	}
+}
+
+func TestEmptyViewExplainsFiltersAndReset(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}}, map[string]view.RowMeta{})
+	p.hostFilter = "unreachable"
+	p.recompute()
+	p.sc = &screen{cols: 100, rows: 24}
+	frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
+	for _, want := range []string{"0 of 2 sessions", "no sessions match this view", "unreachable", "ctrl-r reset view", "includes archived"} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("empty view is missing %q:\n%s", want, frame)
+		}
+	}
+	p.hostFilter = ""
+	p.mode, p.query = mContent, "needle"
+	p.recompute()
+	if got := strings.Join(p.emptyStateLines(), "\n"); !strings.Contains(got, "searching transcript text") {
+		t.Fatalf("pending search reported no results prematurely: %s", got)
+	}
+	p.searches[localSearch].query = "needle"
+	if got := strings.Join(p.emptyStateLines(), "\n"); !strings.Contains(got, "no sessions match this search") {
+		t.Fatalf("finished empty search has no explanation: %s", got)
+	}
+}
+
+func TestHeaderKeepsCountsAndFiltersOnNarrowScreen(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}}, map[string]view.RowMeta{"a": {Runtime: state.Runtime{State: state.Live}}})
+	p.scope, p.archive = scopeLive, retention.All
+	p.recompute()
+	p.sc = &screen{cols: 80, rows: 24}
+	header := view.StripANSI(p.frameLines()[0])
+	for _, want := range []string{"1 of 2 sessions", "Running", "Group: None"} {
+		if !strings.Contains(header, want) {
+			t.Fatalf("80-column header clipped %q: %q", want, header)
+		}
+	}
+}
+
+func TestRowAndColumnNavigationKeys(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}}, nil)
+	for _, key := range []rune{'j', 'k', 'l', 'h'} {
+		p.handle(ev{t: evRune, r: key})
+		switch key {
+		case 'j':
+			if p.cursor != 1 {
+				t.Fatal("j did not move down")
+			}
+		case 'k':
+			if p.cursor != 0 {
+				t.Fatal("k did not move up")
+			}
+		case 'l':
+			if p.selCol != 1 {
+				t.Fatal("l did not move right")
+			}
+		case 'h':
+			if p.selCol != 0 {
+				t.Fatal("h did not move left")
+			}
+		}
+	}
+	p.handle(ev{t: evRight})
+	if p.selCol != 1 {
+		t.Fatal("right arrow did not select next column")
+	}
+	p.handle(ev{t: evLeft})
+	if p.selCol != 0 {
+		t.Fatal("left arrow did not select previous column")
+	}
+	for _, key := range []string{"A", "'", "w", "ctrl-a"} {
+		if p.km.Lookup(key) != "" {
+			t.Fatalf("retired default binding %q remains", key)
+		}
+	}
+	if p.km.Lookup("T") != keys.Label {
+		t.Fatal("tagging no longer accessible")
+	}
+}
+
+func TestUngroupedViewPersists(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	p.groupBy = "dir"
+	chooseViewForTest(t, p, keys.GroupBy, "None")
+	if p.groupBy != "" || loadPrefs().groupBy() != "" {
+		t.Fatal("None grouping did not survive reopen")
+	}
+}
