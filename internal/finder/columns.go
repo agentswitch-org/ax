@@ -2,6 +2,7 @@ package finder
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -12,7 +13,7 @@ import (
 
 const (
 	colWidthMin  = 2
-	colWidthMax  = 60
+	colWidthMax  = 240
 	colWidthStep = 2
 )
 
@@ -145,6 +146,7 @@ func (p *picker) applySavedColLayout() {
 }
 
 func (p *picker) applyColRows(rows []colRow) {
+	ref := p.cursorRef()
 	sortKey, selKey := view.ColumnKey(p.Config, p.sortCol), view.ColumnKey(p.Config, p.selCol)
 	p.colPrefs = p.colPrefs[:0]
 	for _, r := range rows {
@@ -152,19 +154,71 @@ func (p *picker) applyColRows(rows []colRow) {
 	}
 	p.saveCurrentPrefs()
 	p.setColLayout(rows)
+	p.applyExpandedCols()
 	p.restoreColumns(sortKey, selKey)
 	p.rowText = map[columnTextKey]string{}
 	p.applySort()
-	p.recompute()
+	p.recomputeKeeping(ref)
+}
+
+func (p *picker) baseColRows() []colRow {
+	base := *p
+	if len(p.expandedCols) > 0 {
+		base.Config.ColWidths = nil
+		base.applySavedColLayout()
+	}
+	return base.currentColRows()
+}
+
+func (p *picker) resizeColumn(delta int) {
+	key := view.ColumnKey(p.Config, p.selCol)
+	rows := p.baseColRows()
+	for i := range rows {
+		if rows[i].key == key {
+			rows[i].width = clampColW(view.ColumnWidth(p.Config, p.selCol) + delta)
+			delete(p.expandedCols, key)
+			p.applyColRows(rows)
+			p.revealColumn()
+			return
+		}
+	}
+}
+
+func (p *picker) columnPreview(rows []colRow, expanded map[string]bool, selected string) picker {
+	preview := *p
+	preview.setColLayout(rows)
+	preview.expandedCols = expanded
+	preview.applyExpandedCols()
+	preview.sortCol = view.ColumnIndex(preview.Config, view.ColumnKey(p.Config, p.sortCol))
+	preview.selCol = view.ColumnIndex(preview.Config, selected)
+	if preview.selCol >= 0 {
+		preview.revealColumn()
+	}
+	if preview.summary.ShowCost != (view.ColumnIndex(preview.Config, "cost") >= 0) {
+		grouped := p.mode == mNormal && p.groupBy != ""
+		if grouped {
+			preview.matches = nil
+			for _, group := range p.groupRows {
+				preview.matches = append(preview.matches, group.members...)
+			}
+		}
+		preview.summarize()
+		if grouped {
+			preview.groupMatches()
+		}
+	}
+	return preview
 }
 
 func (p *picker) columnEditor() {
 	rows := p.currentColRows()
+	base := p.baseColRows()
+	expanded := maps.Clone(p.expandedCols)
 	menu := &menuState{controls: []menuControl{
 		{"Ctrl-U clear", ev{t: evCtrl, r: 'u'}}, {"Ctrl-R reset", ev{t: evCtrl, r: 'r'}},
 		{"Enter apply", ev{t: evEnter}}, {"Esc cancel", ev{t: evEsc}},
 	}}
-	query, selected := "", ""
+	query, selected, notice := "", view.ColumnKey(p.Config, p.selCol), ""
 	for {
 		matches := colMatches(rows, query)
 		if selected != "" {
@@ -172,8 +226,14 @@ func (p *picker) columnEditor() {
 			selected = ""
 		}
 		menu.viewport(len(matches), p.colBodyRows())
-		p.sc.render(p.overlay(p.colBox(rows, matches, menu, query)))
+		key := ""
+		if len(matches) > 0 {
+			key = rows[matches[menu.cursor]].key
+		}
+		preview := p.columnPreview(rows, expanded, key)
+		p.sc.render(preview.overlay(p.colBox(rows, matches, menu, query, notice)))
 		e, handled := menu.next(p.sc, len(matches), false, ev{t: evRune, r: ' '})
+		notice = ""
 		if handled {
 			continue
 		}
@@ -192,7 +252,18 @@ func (p *picker) columnEditor() {
 			return
 		case evEnter:
 			if slices.ContainsFunc(rows, func(r colRow) bool { return r.visible }) {
+				for i := range rows {
+					if expanded[rows[i].key] {
+						for _, r := range base {
+							if r.key == rows[i].key {
+								rows[i].width = r.width
+							}
+						}
+					}
+				}
+				p.expandedCols = expanded
 				p.applyColRows(rows)
+				p.revealColumn()
 				return
 			}
 		case evLeft, evRight:
@@ -210,7 +281,12 @@ func (p *picker) columnEditor() {
 		case evCtrl:
 			switch e.r {
 			case 'r':
-				rows = p.defaultColRows()
+				defaults := p.defaultColRows()
+				if slices.ContainsFunc(defaults, func(r colRow) bool { return r.visible }) {
+					rows, expanded = defaults, nil
+				} else {
+					notice = "Keep at least one column visible"
+				}
 				query, menu.cursor, menu.top = "", 0, 0
 			case 'u':
 				query = ""
@@ -222,7 +298,12 @@ func (p *picker) columnEditor() {
 			switch e.r {
 			case ' ':
 				if i >= 0 {
-					rows[i].visible = !rows[i].visible
+					other := slices.ContainsFunc(rows, func(r colRow) bool { return r.visible && r.key != rows[i].key })
+					if !rows[i].visible || other {
+						rows[i].visible = !rows[i].visible
+					} else {
+						notice = "Keep at least one column visible"
+					}
 				}
 			case '+', '>', '=', '-', '<', '_':
 				if i >= 0 {
@@ -231,6 +312,7 @@ func (p *picker) columnEditor() {
 						d = -d
 					}
 					rows[i].width = clampColW(rows[i].width + d)
+					delete(expanded, rows[i].key)
 				}
 			default:
 				query += string(e.r)
@@ -252,7 +334,7 @@ func colMatches(rows []colRow, query string) []int {
 	return appendMatches(matches[:0], matches, func(i int) bool { return pattern.Matches(rows[i].key + " " + rows[i].label) })
 }
 
-func (p *picker) colBox(rows []colRow, matches []int, menu *menuState, query string) []string {
+func (p *picker) colBox(rows []colRow, matches []int, menu *menuState, query, notice string) []string {
 	inner := max(1, min(68, p.sc.cols-6))
 	labelW := 4
 	for _, r := range rows {
@@ -268,14 +350,14 @@ func (p *picker) colBox(rows []colRow, matches []int, menu *menuState, query str
 		body = append(body, view.ANSI("2", "no matching columns"))
 	}
 	help := "↑/↓ select · Space toggle · ←/→ order · +/- width"
-	if !slices.ContainsFunc(rows, func(r colRow) bool { return r.visible }) {
-		help = "Select at least one column"
+	if notice != "" {
+		help = notice
 	}
 	return menu.box(p.sc, inner, []string{view.ANSI("1;36", "columns"), "search ❯ " + query + "\x1b[7m \x1b[0m"}, body, []string{view.ANSI("2", view.Clip(help, inner))})
 }
 
 func (p *picker) colBodyRows() int {
-	return max(1, p.sc.rows-10)
+	return max(1, min(10, p.sc.rows-14))
 }
 
 func (p *picker) colRowText(r colRow, sel bool, inner, labelW int) string {

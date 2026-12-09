@@ -3,6 +3,7 @@ package finder
 import (
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,6 +75,162 @@ func TestColumnPopupEmptySearchAndReset(t *testing.T) {
 	}
 	if want := view.WithDefaultColumns(config.Config{}).Columns; !reflect.DeepEqual(p.Config.Columns, want) {
 		t.Fatalf("reset = %v, want %v", p.Config.Columns, want)
+	}
+}
+
+func TestColumnPopupPreviewsBeforeSaving(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"width", "model++"},
+		{"order", "model\x1b[D"},
+		{"hide", "model "},
+		{"show", "cost " + strings.Repeat("\x1b[D", 30)},
+		{"reset", "\x12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			p := newTestPicker(nil, nil)
+			p.Config.Columns = []string{"harness", "model", "title"}
+			p.selCol, p.sortCol = 1, 2
+			p.applyColRows(p.currentColRows())
+			before, prefs := p.Config, loadPrefs()
+			runColumnKeys(t, p, append(decodeString(t, tc.input), ev{t: evEsc})...)
+			header := view.StripANSI(p.sc.lastFrame[1])
+			base := view.StripANSI(p.frameLines()[1])
+			if header == base || strings.Contains(header, "╭") {
+				t.Fatalf("background header did not preview %s: %q", tc.name, header)
+			}
+			switch tc.name {
+			case "width":
+				if strings.Index(header, "TITLE") != strings.Index(base, "TITLE")+4 {
+					t.Fatalf("width was not rendered: %q -> %q", base, header)
+				}
+			case "order":
+				if strings.Index(header, "MODEL") >= strings.Index(header, "HARNESS") {
+					t.Fatalf("order was not rendered: %q", header)
+				}
+			case "hide":
+				if strings.Contains(header, "MODEL") {
+					t.Fatalf("hidden column still rendered: %q", header)
+				}
+			case "show":
+				if !strings.Contains(header, "COST") {
+					t.Fatalf("enabled column not rendered: %q", header)
+				}
+			case "reset":
+				if strings.Contains(header, "MODEL") || !strings.Contains(header, "SESSION") {
+					t.Fatalf("defaults were not rendered: %q", header)
+				}
+			}
+			if !reflect.DeepEqual(before, p.Config) || !reflect.DeepEqual(prefs, loadPrefs()) || p.selCol != 1 || p.sortCol != 2 {
+				t.Fatal("cancel changed the saved or active layout")
+			}
+		})
+	}
+}
+
+func TestColumnResizeKeysPersistAndKeepAutoFitIndependent(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one", Dir: strings.Repeat("d", 55), Title: strings.Repeat("t", 52)}}}, nil)
+	p.Config.Columns = []string{"dir", "title", "harness"}
+	baseWidth := view.ColumnWidth(p.Config, 0)
+	p.sc = &screen{rows: 24, cols: 160}
+	p.selCol = 0
+	p.toggleColExpand()
+	p.selCol = 1
+	p.toggleColExpand()
+	p.handle(ev{t: evRune, r: '['})
+	if p.Config.ColWidths["title"] != 50 || p.Config.ColWidths["dir"] != 55 || p.expandedCols["title"] || !p.expandedCols["dir"] {
+		t.Fatalf("manual resize interfered with auto-fit: %v, %v", p.Config.ColWidths, p.expandedCols)
+	}
+	if dir, _ := colRowKey(p.savedColRows(), "dir"); dir.width != baseWidth {
+		t.Fatalf("temporary auto-fit persisted: %+v", dir)
+	}
+	p.handle(ev{t: evRune, r: ']'})
+	p.applyReindex(HostUpdate{Sessions: p.Sessions, Config: config.Config{Columns: []string{"dir", "title", "harness"}}})
+	if p.Config.ColWidths["title"] != 52 || p.Config.ColWidths["dir"] != 55 {
+		t.Fatalf("refresh lost widths: %v", p.Config.ColWidths)
+	}
+	reopened := colTestPicker(nil)
+	reopened.colPrefs = loadPrefs().Columns
+	reopened.applySavedColLayout()
+	if reopened.Config.ColWidths["title"] != 52 || reopened.Config.ColWidths["dir"] != baseWidth {
+		t.Fatalf("reopen lost manual widths or persisted auto-fit: %v", reopened.Config.ColWidths)
+	}
+	p.resizeColumn(colWidthMax * 2)
+	if p.Config.ColWidths["title"] != colWidthMax {
+		t.Fatal("widen exceeded maximum")
+	}
+	p.resizeColumn(-colWidthMax * 2)
+	if p.Config.ColWidths["title"] != colWidthMin {
+		t.Fatal("narrow exceeded minimum")
+	}
+}
+
+func TestColumnPreviewPreservesDefaultWidths(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	p.Config.Columns = []string{"title", "harness"}
+	p.sc = &screen{rows: 24, cols: 160}
+	width := view.ColumnWidth(p.Config, 0)
+	preview := p.columnPreview(p.currentColRows(), nil, "title")
+	if view.ColumnWidth(preview.Config, 0) != width {
+		t.Fatal("opening the editor shrank a default column")
+	}
+	p.selCol = 1
+	p.resizeColumn(colWidthStep)
+	if view.ColumnWidth(p.Config, 0) != width {
+		t.Fatal("resizing another column shrank the title")
+	}
+}
+
+func TestColumnPopupAutoFitSaveAndCancel(t *testing.T) {
+	for _, end := range []evType{evEnter, evEsc, evCtrlC} {
+		t.Run(string(rune('a'+end)), func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			p := newTestPicker([]session.Session{{Details: session.Details{ID: "one", Dir: strings.Repeat("d", 48)}}}, nil)
+			p.Config.Columns = []string{"dir", "harness"}
+			p.toggleColExpand()
+			runColumnKeys(t, p, append(decodeString(t, "dir-"), ev{t: end})...)
+			if end == evEnter {
+				if p.Config.ColWidths["dir"] != 46 || p.expandedCols["dir"] {
+					t.Fatal("saving a manual width did not replace auto-fit")
+				}
+			} else if p.Config.ColWidths["dir"] != 48 || !p.expandedCols["dir"] || len(loadPrefs().Columns) != 0 {
+				t.Fatal("cancel changed auto-fit or persisted draft")
+			}
+		})
+	}
+}
+
+func TestColumnPopupKeepsOneVisible(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	p.Config.Columns = []string{"harness"}
+	frame := runColumnKeys(t, p, decodeString(t, " \r")...)
+	if !slices.Equal(p.Config.Columns, []string{"harness"}) || !strings.Contains(frame, "Keep at least one column visible") {
+		t.Fatalf("last column disappeared: %v\n%s", p.Config.Columns, frame)
+	}
+}
+
+func TestColumnPreviewGroupedCostAndSelection(t *testing.T) {
+	p := pivotPicker()
+	p.groupBy = "dir"
+	p.Sessions[0].Cost, p.Sessions[0].HasCost = 12, true
+	p.Config.Columns = []string{"harness", "dir"}
+	p.recompute()
+	p.setCollapsedAll(true)
+	p.sc = &screen{rows: 24, cols: 120}
+	before := slices.Clone(p.matches)
+	rows := p.currentColRows()
+	for i := range rows {
+		rows[i].visible = rows[i].visible || rows[i].key == "cost"
+	}
+	preview := p.columnPreview(rows, nil, "cost")
+	if preview.summary.Cost != 12 || !preview.summary.ShowCost || !strings.Contains(strings.Join(preview.frameLines(), "\n"), "$12") {
+		t.Fatal("grouped cost preview was not recalculated")
+	}
+	if p.summary.ShowCost || p.summary.Cost != 0 || !slices.Equal(before, p.matches) {
+		t.Fatal("preview changed original groups or summary")
 	}
 }
 

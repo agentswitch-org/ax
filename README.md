@@ -117,9 +117,11 @@ header to sort or a group to fold it. Scroll over either pane; Shift-scroll
 moves horizontally. Drag the divider to resize. Click the preview to focus
 arrow-key scrolling; `Esc` returns focus to the explorer.
 
-Press `|` to edit columns. Type to search, use Up/Down to select, Space to toggle,
+Select a column with `h` / `l`, then use `[` / `]` to narrow or widen it. `z`
+toggles auto-fit. Press `|` to edit columns. Type to search, use Up/Down to select, Space to toggle,
 and Left/Right (or `[` / `]`) to reorder. `+` / `-` changes width; Ctrl-U clears
-search and Ctrl-R resets defaults. Enter saves; Esc cancels. Changes persist.
+search and Ctrl-R resets defaults. The table previews changes immediately.
+Enter saves; Esc restores the original layout. Saved changes persist.
 
 Cost is hidden from default columns and summaries; enable it in the column menu.
 The default columns are Harness, Session, Directory, and Last opened; Window

@@ -1094,6 +1094,7 @@ func (p *picker) hintLine() string {
 		add(p.km.Key(keys.Columns), "columns")
 		add(p.km.Key(keys.Layout), "layout")
 		add(p.km.Key(keys.ResetView), "reset")
+		add(pair(keys.ColNarrow, keys.ColWiden), "width")
 	}
 	end := hintKey(p.km.Key(keys.Quit), "quit", false)
 	if !p.loading {
@@ -1281,6 +1282,8 @@ var pickerActions = map[keys.Action]func(*picker){
 	keys.Search:          func(p *picker) { p.enter(mContent) },
 	keys.Layout:          (*picker).toggleLayout,
 	keys.ColExpand:       (*picker).toggleColExpand,
+	keys.ColNarrow:       func(p *picker) { p.resizeColumn(-colWidthStep) },
+	keys.ColWiden:        func(p *picker) { p.resizeColumn(colWidthStep) },
 	keys.ResetView:       (*picker).resetView,
 	keys.Machines:        func(p *picker) { p.cycleFilter(p.machineNames(), &p.hostFilter) },
 	keys.Groups:          func(p *picker) { p.cycleFilter(p.groupNames(), &p.groupFilter) },

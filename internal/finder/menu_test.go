@@ -3,6 +3,7 @@ package finder
 import (
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -87,10 +88,22 @@ func TestColumnPopupMouseToggleAndApply(t *testing.T) {
 	p := newTestPicker(nil, nil)
 	p.Config = view.WithDefaultColumns(config.Config{})
 	want := append([]string(nil), p.Config.Columns[1:]...)
-	runColumnKeys(t, p,
-		popupPointer(mouseDown, 12, 5), popupPointer(mouseUp, 12, 5),
-		popupPointer(mouseDown, 37, 21), popupPointer(mouseUp, 37, 21),
-	)
+	runColumnKeys(t, p)
+	var clicks []ev
+	for _, label := range []string{"[x] HARNESS", "Enter apply"} {
+		found := false
+		for y, line := range p.sc.lastFrame {
+			if x := strings.Index(view.StripANSI(line), label); x >= 0 {
+				clicks = append(clicks, popupPointer(mouseDown, x, y), popupPointer(mouseUp, x, y))
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("column menu lacks %q", label)
+		}
+	}
+	runColumnKeys(t, p, clicks...)
 	if !reflect.DeepEqual(p.Config.Columns, want) {
 		t.Fatalf("mouse edit=%v, want %v", p.Config.Columns, want)
 	}

@@ -30,6 +30,17 @@ func TestLayoutKeysAndOverride(t *testing.T) {
 	}
 }
 
+func TestColumnWidthKeysAndOverrides(t *testing.T) {
+	m := Build[[]string](nil)
+	if m.Lookup("[") != ColNarrow || m.Lookup("]") != ColWiden || m.Lookup("-") != CollapseAll || m.Lookup("+") != ExpandAll {
+		t.Fatal("width shortcuts conflict with group controls")
+	}
+	m = Build(map[string][]string{"col_narrow": {"ctrl-h"}, "col_widen": {"ctrl-w"}})
+	if m.Lookup("ctrl-h") != ColNarrow || m.Lookup("ctrl-w") != ColWiden || m.Lookup("[") == ColNarrow || m.Lookup("]") == ColWiden {
+		t.Fatal("width overrides did not replace defaults")
+	}
+}
+
 func TestBuildAcceptsDeprecatedGroupsKeyAlias(t *testing.T) {
 	m := Build(map[string][]string{"groups": {"z"}})
 	if got := m.Key(Groups); got != "z" {

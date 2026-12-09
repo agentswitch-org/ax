@@ -23,6 +23,8 @@ const (
 	ColNext         Action = "col_next"
 	Sort            Action = "sort"
 	ColExpand       Action = "col_expand"
+	ColNarrow       Action = "col_narrow"
+	ColWiden        Action = "col_widen"
 	FilterColumn    Action = "filter_col"
 	Jump            Action = "jump"
 	Yank            Action = "yank"
@@ -85,6 +87,8 @@ var Defs = []Def{
 	{ColNext, "sort", "select the column to the right", []string{"l", "L", "right"}},
 	{Sort, "sort", "sort by the selected column, flip if already sorted", []string{"s"}},
 	{ColExpand, "sort", "snap the selected column to its full content width, toggle back", []string{"z"}},
+	{ColNarrow, "sort", "narrow the selected column", []string{"["}},
+	{ColWiden, "sort", "widen the selected column", []string{"]"}},
 	{Scope, "view", "choose session state", []string{"t"}},
 	{Archive, "view", "choose archived or other session states", nil},
 	{Machines, "view", "filter the list by machine", []string{"m"}},

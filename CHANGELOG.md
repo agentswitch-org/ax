@@ -2,6 +2,12 @@
 
 ## 0.2.1 - 2026-12-09
 
+### Added
+
+- `[` / `]` narrow or widen the selected column; widths persist across launches.
+- The column menu previews width, order, visibility, and reset changes in the
+  background. Enter saves; Esc restores the original layout.
+
 ### Fixed
 
 - Session conversion accepts literal LF and CR characters inside quoted JSON
