@@ -101,23 +101,23 @@ func TestColumnPopupPreviewsBeforeSaving(t *testing.T) {
 			}
 			switch tc.name {
 			case "width":
-				if strings.Index(header, "TITLE") != strings.Index(base, "TITLE")+4 {
+				if strings.Index(header, "Title") != strings.Index(base, "Title")+4 {
 					t.Fatalf("width was not rendered: %q -> %q", base, header)
 				}
 			case "order":
-				if strings.Index(header, "MODEL") >= strings.Index(header, "HARNESS") {
+				if strings.Index(header, "Model") >= strings.Index(header, "Harness") {
 					t.Fatalf("order was not rendered: %q", header)
 				}
 			case "hide":
-				if strings.Contains(header, "MODEL") {
+				if strings.Contains(header, "Model") {
 					t.Fatalf("hidden column still rendered: %q", header)
 				}
 			case "show":
-				if !strings.Contains(header, "COST") {
+				if !strings.Contains(header, "Cost") {
 					t.Fatalf("enabled column not rendered: %q", header)
 				}
 			case "reset":
-				if strings.Contains(header, "MODEL") || !strings.Contains(header, "SESSION") {
+				if strings.Contains(header, "Model") || !strings.Contains(header, "Session") {
 					t.Fatalf("defaults were not rendered: %q", header)
 				}
 			}
@@ -296,10 +296,10 @@ func TestColumnToggleHidesColumn(t *testing.T) {
 	p.setColLayout(rows)
 
 	header := view.StripANSI(view.Columns(p.Config, 0, 0, false))
-	if strings.Contains(header, "MODEL") {
-		t.Fatalf("MODEL still shown after hide: %q", header)
+	if strings.Contains(header, "Model") {
+		t.Fatalf("Model still shown after hide: %q", header)
 	}
-	if !strings.Contains(header, "HARNESS") || !strings.Contains(header, "TITLE") {
+	if !strings.Contains(header, "Harness") || !strings.Contains(header, "Title") {
 		t.Fatalf("expected harness+title still shown: %q", header)
 	}
 
@@ -309,8 +309,8 @@ func TestColumnToggleHidesColumn(t *testing.T) {
 		}
 	}
 	p.setColLayout(rows)
-	if header = view.StripANSI(view.Columns(p.Config, 0, 0, false)); !strings.Contains(header, "MODEL") {
-		t.Fatalf("MODEL not restored after re-enable: %q", header)
+	if header = view.StripANSI(view.Columns(p.Config, 0, 0, false)); !strings.Contains(header, "Model") {
+		t.Fatalf("Model not restored after re-enable: %q", header)
 	}
 }
 
@@ -324,9 +324,9 @@ func TestColumnReorderChangesOrder(t *testing.T) {
 		t.Fatalf("order not applied: %v", p.Config.Columns[:2])
 	}
 	header := view.StripANSI(view.Columns(p.Config, 0, 0, false))
-	mi, hi := strings.Index(header, "MODEL"), strings.Index(header, "HARNESS")
+	mi, hi := strings.Index(header, "Model"), strings.Index(header, "Harness")
 	if mi < 0 || hi < 0 || mi > hi {
-		t.Fatalf("MODEL should precede HARNESS: %q", header)
+		t.Fatalf("Model should precede Harness: %q", header)
 	}
 }
 
@@ -386,7 +386,7 @@ func TestApplyColRowsPersistsAndApplies(t *testing.T) {
 	}
 	p.applyColRows(rows)
 
-	if strings.Contains(view.StripANSI(view.Columns(p.Config, 0, 0, false)), "HARNESS") {
+	if strings.Contains(view.StripANSI(view.Columns(p.Config, 0, 0, false)), "Harness") {
 		t.Fatalf("harness not hidden after apply: %v", p.Config.Columns)
 	}
 	saved := loadPrefs()
@@ -434,7 +434,7 @@ func TestColumnConfigDefaultsAndReset(t *testing.T) {
 	if !strings.Contains(header, "ID") {
 		t.Fatalf("config-visible id missing after reset: %q", header)
 	}
-	if strings.Contains(header, "MODEL") {
+	if strings.Contains(header, "Model") {
 		t.Fatalf("config-hidden model shown after reset: %q", header)
 	}
 }
@@ -469,7 +469,7 @@ func TestApplySavedColLayoutReappliesOverReload(t *testing.T) {
 		t.Fatalf("saved width not applied: %d", p.Config.ColWidths["title"])
 	}
 	header := view.StripANSI(view.Columns(p.Config, 0, 0, false))
-	if strings.Contains(header, "MODEL") {
+	if strings.Contains(header, "Model") {
 		t.Fatalf("model should stay hidden after reload: %q", header)
 	}
 
@@ -506,5 +506,51 @@ func TestSavedLayoutAddsOpenedBeforeAge(t *testing.T) {
 		if row.key == "opened" && row.visible {
 			t.Fatal("explicitly hidden opened column was restored")
 		}
+	}
+}
+
+func TestHiddenColumnOrderSurvivesResizeAndRestart(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	p.Config.Columns = []string{"harness", "model", "title"}
+	rows := p.currentColRows()
+	rows[0].visible = false
+	p.applyColRows(rows)
+	check := func(p *picker) {
+		t.Helper()
+		rows := p.currentColRows()
+		if rows[0].key != "harness" || rows[0].visible {
+			t.Fatalf("hidden column lost its position: %+v", rows[:3])
+		}
+	}
+	check(p)
+	p.selCol = 0
+	p.resizeColumn(2)
+	check(p)
+	reopened := colTestPicker(nil)
+	reopened.colPrefs = loadPrefs().Columns
+	reopened.applySavedColLayout()
+	check(reopened)
+	rows = reopened.currentColRows()
+	rows[0].visible = true
+	reopened.applyColRows(rows)
+	if reopened.Config.Columns[0] != "harness" {
+		t.Fatal("showing column did not restore its position")
+	}
+}
+
+func TestFailedColumnSaveIsReported(t *testing.T) {
+	root := t.TempDir() + "/blocked"
+	if err := os.WriteFile(root, []byte("file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", root)
+	p := newTestPicker(nil, nil)
+	p.Config.Columns = []string{"harness", "title"}
+	before := append([]string(nil), p.Config.Columns...)
+	rows := p.currentColRows()
+	rows[0].visible = false
+	if p.applyColRows(rows) || !strings.Contains(p.notice, "Cannot save view:") || !reflect.DeepEqual(before, p.Config.Columns) || len(p.colPrefs) != 0 {
+		t.Fatal("failed save was reported as success or applied")
 	}
 }

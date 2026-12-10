@@ -93,28 +93,28 @@ type column struct {
 }
 
 var registry = []column{
-	{"host", "HOST", 8, false, "machine the session runs on (blank for local)"},
-	{"status", "STATUS", 10, false, "merged status: needs-you / working / crashed"},
-	{"lifecycle", "LIFE", 13, false, "display lifecycle: working-live / waiting-live / done-resident / concluded"},
-	{"archived", "ARCH", 4, false, "archived session marker"},
-	{"harness", "HARNESS", 11, false, "the agent tool (claude, codex, ...)"},
-	{"state", "STATE", 5, false, "live / idle / crashed marker"},
+	{"host", "Host", 8, false, "machine the session runs on (blank for local)"},
+	{"status", "Status", 10, false, "merged status: needs-you / working / crashed"},
+	{"lifecycle", "Life", 13, false, "display lifecycle: working-live / waiting-live / done-resident / concluded"},
+	{"archived", "Arch", 4, false, "archived session marker"},
+	{"harness", "Harness", 11, false, "the agent tool (claude, codex, ...)"},
+	{"state", "State", 5, false, "live / idle / crashed marker"},
 	{"spin", "", 1, false, "activity spinner"},
-	{"activity", "ACT", 10, false, "what the session is doing right now"},
+	{"activity", "Act", 10, false, "what the session is doing right now"},
 	{"yolo", "", 1, false, "⚠ when running without guardrails"},
-	{"name", "SESSION", 36, false, "session name, or transcript title when unnamed"},
-	{"run", "RUN", 10, false, "the run (group) it belongs to"},
-	{"tags", "TAGS", 18, false, "labels attached to the session"},
-	{"model", "MODEL", 12, false, "the model in use"},
-	{"effort", "EFF", 6, false, "reasoning effort level"},
-	{"opened", "LAST OPENED", 11, true, "last opened through ax; ? means unrecorded"},
-	{"age", "AGE", 4, true, "time since last activity"},
-	{"ctx", "CTX", 4, true, "context-window pressure"},
-	{"cost", "COST", 8, true, "dollars spent so far"},
-	{"tokens", "TOKENS", 9, true, "tokens in / out"},
-	{"dir", "DIR", 24, false, "working directory"},
-	{"win", "WIN", 14, false, "tmux window target"},
-	{"title", "TITLE", 80, false, "latest turn summary"},
+	{"name", "Session", 36, false, "session name, or transcript title when unnamed"},
+	{"run", "Run", 10, false, "the run (group) it belongs to"},
+	{"tags", "Tags", 18, false, "labels attached to the session"},
+	{"model", "Model", 12, false, "the model in use"},
+	{"effort", "Eff", 6, false, "reasoning effort level"},
+	{"opened", "Last opened", 11, true, "last opened through ax; ? means unrecorded"},
+	{"age", "Age", 4, true, "time since last activity"},
+	{"ctx", "Ctx", 4, true, "context-window pressure"},
+	{"cost", "Cost", 8, true, "dollars spent so far"},
+	{"tokens", "Tokens", 9, true, "tokens in / out"},
+	{"dir", "Dir", 24, false, "working directory"},
+	{"win", "Window", 14, false, "tmux window target"},
+	{"title", "Title", 80, false, "latest turn summary"},
 	{"id", "ID", 8, false, "session id (first 8 chars)"},
 }
 
@@ -155,7 +155,7 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		}
 		return m
 	case "opened":
-		return openedAge(s.LastOpened)
+		return ANSI("2", openedAge(s.LastOpened))
 	case "age":
 		return ageColor(s.Last, Age(s.Last))
 	case "ctx":
@@ -197,9 +197,6 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 	case "win":
 		return ANSI("36", winTarget(m.Locator, w))
 	case "title":
-		if time.Since(s.Last) > 7*24*time.Hour {
-			return ANSI("2", title(s))
-		}
 		return title(s)
 	case "id":
 		return ANSI("2", s.ID[:min(8, len(s.ID))])
@@ -326,7 +323,10 @@ func runtimeCell(m RowMeta, frame int, footer bool) string {
 	case m.Done:
 		return ANSI("1;36", done)
 	case m.Activity == state.Working:
-		return ANSI("1;32", spinner[frame%len(spinner)]+" working")
+		if footer && frame >= 0 {
+			return ANSI("32", spinner[frame%len(spinner)]+" working")
+		}
+		return ANSI("32", "working")
 	case m.Detached && m.State == state.Live:
 		return ANSI("2", "detached")
 	case m.State == state.Live:
@@ -673,7 +673,7 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 		parts[i] = v
 	}
 	row := strings.Join(parts, " ")
-	if m.Archived || m.State != state.Live {
+	if m.Archived {
 		row = dimRow(row)
 	}
 	return row
@@ -702,25 +702,29 @@ func ColumnAt(cfg config.Config, x int) int {
 
 func Columns(cfg config.Config, selected, sortCol int, desc bool) string {
 	cols := layout(cfg)
-	arrow := "▲"
+	arrow := "▴"
 	if desc {
-		arrow = "▼"
+		arrow = "▾"
 	}
 	parts := make([]string, len(cols))
 	for i, c := range cols {
 		lab := c.label
+		if c.key == "opened" && c.width < 12 {
+			lab = "Opened"
+		}
 		if i == sortCol {
-			lab += arrow
+			lab = Clip(lab, c.width-1) + arrow
 		}
-		if i < len(cols)-1 {
-			lab = Pad(lab, c.width)
-		}
+		lab = Pad(lab, c.width)
 		if i == selected {
-			lab = "\x1b[7m" + lab + "\x1b[0m"
+			lab = ANSI("1;4;36", lab)
+		} else {
+			lab = ANSI("2", lab)
 		}
 		parts[i] = lab
 	}
-	return strings.Join(parts, " ")
+	separator := ANSI("90", "│")
+	return strings.Join(parts, separator) + separator
 }
 
 func Sort(cfg config.Config, ss []session.Session, db models.DB, col int, desc bool, meta map[string]RowMeta) {
@@ -792,25 +796,30 @@ func CostShort(c float64) string {
 }
 
 func Navbar(mode string, m Metrics, state string, width int) string {
-	w := max(width-2, 30)
-	left := " ax " + build.Display() + " "
-	badge := " " + mode + " "
-	mseg := ""
-	if state != "" {
-		mseg = state + "  "
+	left := ANSI("1", " ax ") + ANSI("2", build.Display()) + " "
+	if mode != "NORMAL" && mode != "LOADING" {
+		left += modeBadge(mode, " "+mode+" ")
 	}
-
-	count := fmt.Sprintf("%d of %d sessions", m.Sessions, m.Total)
-	metrics := fmt.Sprintf(" · %d live", m.Live)
-	if m.ShowCost {
-		metrics = " · " + CostShort(m.Cost) + metrics
+	right := state
+	if mode != "LOADING" {
+		count := fmt.Sprintf("%d sessions", m.Total)
+		if m.Sessions != m.Total {
+			count = fmt.Sprintf("%d/%d sessions", m.Sessions, m.Total)
+		}
+		metrics := ""
+		if m.Live > 0 {
+			metrics = fmt.Sprintf(" · %d live", m.Live)
+		}
+		if m.ShowCost {
+			metrics += " · " + CostShort(m.Cost)
+		}
+		if Width(left)+Width(count+metrics)+Width(state)+5 > width {
+			metrics = ""
+		}
+		right = ANSI("2", count+metrics) + "  " + state
 	}
-
-	rightPlain := " " + count + "  " + StripANSI(mseg) + metrics
-	rem := max(w-utf8.RuneCountInString(left)-utf8.RuneCountInString(badge)-utf8.RuneCountInString(rightPlain), 2)
-	rightRendered := " " + ANSI("2", count) + "  "
-	rightRendered += mseg + ANSI("2", metrics)
-	return ANSI("2", left) + modeBadge(mode, badge) + strings.Repeat("─", rem) + rightRendered
+	gap := max(width-Width(left)-Width(right)-3, 1)
+	return left + ANSI("90", strings.Repeat("─", gap)) + " " + right
 }
 
 func modeBadge(mode, badge string) string {
@@ -860,13 +869,37 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 	}
 	var b strings.Builder
 	b.WriteString(previewHeader(s, db) + "\n")
-	b.WriteString(strings.Repeat("─", 60) + "\n")
-	for _, t := range session.RecentText(format, s.File, 12) {
-		who := "you"
-		if t.Role == "assistant" {
-			who = "agent"
+	b.WriteString(ANSI("90", strings.Repeat("─", 60)) + "\n")
+	date := ""
+	for _, t := range session.RecentText(format, s.File, 12, true) {
+		who, style := cmp.Or(t.Role, "?"), "2"
+		switch t.Role {
+		case "user":
+			who, style = "you", "1;36"
+		case "assistant":
+			who, style = "agent", "1"
+		case "tool", "toolResult":
+			who, style = "tool", "2"
 		}
-		fmt.Fprintf(&b, "\n[%s %s] %s\n", who, TurnTime(t.Time), clipLines(t.Text, 6))
+		stamp := "?"
+		if !t.Time.IsZero() {
+			local := t.Time.Local()
+			day := local.Format("2006-01-02")
+			stamp = local.Format("15:04")
+			if day != date {
+				stamp = TurnTime(t.Time)
+				date = day
+			}
+		}
+		text := transcriptText(clipLines(t.Text, 6))
+		if who == "tool" {
+			lines := strings.Split(text, "\n")
+			for i, line := range lines {
+				lines[i] = ANSI("2", strings.ReplaceAll(line, "\x1b[0m", "\x1b[0m\x1b[2m"))
+			}
+			text = strings.Join(lines, "\n")
+		}
+		fmt.Fprintf(&b, "\n%s %s  %s\n", ANSI(style, who), ANSI("2", stamp), text)
 	}
 	return b.String()
 }
@@ -900,9 +933,9 @@ func previewHeader(s session.Session, db models.DB) string {
 		last = "active now"
 	}
 
-	who := s.Harness
+	who := ANSI(hueFor(s.Harness), s.Harness)
 	if s.Model != "" {
-		who += " · " + s.Model
+		who += ANSI("2", " · "+s.Model)
 	}
 	if s.Name != "" {
 		who = ANSI("1;36", s.Name) + " · " + who
@@ -914,9 +947,8 @@ func previewHeader(s session.Session, db models.DB) string {
 		}
 		who += "\ntags: " + strings.Join(parts, " ")
 	}
-	h := fmt.Sprintf("%s\n%s\n%s · in %s out %s · ctx %s · %s",
-		who, s.Dir, last,
-		HumanTok(s.InTok), HumanTok(s.OutTok), ctxPct(s, db), costStr(s, db))
+	h := who + "\n" + dirCell(s.Dir, Width(TildePath(s.Dir))) + "\n" + ANSI("2", fmt.Sprintf("%s · in %s out %s · ctx %s · %s",
+		last, HumanTok(s.InTok), HumanTok(s.OutTok), ctxPct(s, db), costStr(s, db)))
 	if !s.LastOpened.IsZero() {
 		h += "\nlast opened: " + s.LastOpened.Local().Format("2006-01-02 15:04:05 MST")
 	}
@@ -1235,4 +1267,10 @@ func lastCells(s string, n int) string {
 	return string(r[i:])
 }
 
-func ANSI(code, s string) string { return "\x1b[" + code + "m" + s + "\x1b[0m" }
+func ANSI(code, s string) string {
+	code = paletteCode(code)
+	if code != "" {
+		return "\x1b[" + code + "m" + s + "\x1b[0m"
+	}
+	return s
+}

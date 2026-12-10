@@ -90,7 +90,7 @@ func TestColumnPopupMouseToggleAndApply(t *testing.T) {
 	want := append([]string(nil), p.Config.Columns[1:]...)
 	runColumnKeys(t, p)
 	var clicks []ev
-	for _, label := range []string{"[x] HARNESS", "Enter apply"} {
+	for _, label := range []string{"[x] Harness", "Enter apply"} {
 		found := false
 		for y, line := range p.sc.lastFrame {
 			if x := strings.Index(view.StripANSI(line), label); x >= 0 {
@@ -133,6 +133,35 @@ func TestConfirmPopupMouseButtons(t *testing.T) {
 		p.sc.events <- ev{t: evEsc}
 		if got := p.confirm("Stop session?"); got != yes {
 			t.Fatalf("accepted=%t, want %t", got, yes)
+		}
+	}
+}
+
+func TestColumnPopupAllFooterHintsRespond(t *testing.T) {
+	p := newTestPicker(nil, nil)
+	p.Config = view.WithDefaultColumns(config.Config{})
+	p.sc = &screen{rows: 30, cols: 120}
+	menu := &menuState{}
+	rows := p.currentColRows()
+	menu.viewport(len(rows), p.colBodyRows())
+	p.colBox(rows, colMatches(rows, ""), menu, "", "")
+	for _, hint := range menu.hints {
+		menu.cursor = 1
+		at := strings.Index(menu.hintLine, hint.text)
+		x := menu.hintArea.x + view.Width(menu.hintLine[:at])
+		y := menu.hintArea.y
+		menu.input(popupPointer(mouseDown, x, y), len(rows), false, ev{t: evEnter})
+		got, handled := menu.input(popupPointer(mouseUp, x, y), len(rows), false, ev{t: evEnter})
+		if hint.event.t == evUp || hint.event.t == evDown {
+			want := 0
+			if hint.event.t == evDown {
+				want = 2
+			}
+			if !handled || menu.cursor != want {
+				t.Fatalf("hint %q did not move to %d", hint.text, want)
+			}
+		} else if handled || got != hint.event {
+			t.Fatalf("hint %q returned %v, handled=%t", hint.text, got, handled)
 		}
 	}
 }

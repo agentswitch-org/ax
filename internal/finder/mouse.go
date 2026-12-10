@@ -1,6 +1,8 @@
 package finder
 
 import (
+	"maps"
+	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/session"
@@ -49,6 +51,9 @@ type mouseGesture struct {
 	row        rowRef
 	index      int
 	previewTop int
+	column     string
+	width      int
+	event      ev
 	dragged    bool
 }
 
@@ -57,6 +62,8 @@ func (p *picker) mouseEnabled() bool { return p.Config.Mouse == nil || *p.Config
 func (p *picker) cancelMouse() {
 	if p.gesture.target == "divider" {
 		p.saveCurrentPrefs()
+	} else if p.gesture.target == "column" && p.gesture.dragged {
+		p.resizeColumn(0)
 	}
 	p.gesture = mouseGesture{}
 	p.lastClickKey = ""
@@ -100,8 +107,15 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			return false
 		}
 		p.notice = ""
+		p.flashText = ""
 		p.awaitingBind = false
+		hint, onHint := p.hintAt(m.x, m.y)
 		switch {
+		case onHint:
+			p.gesture = mouseGesture{target: "hint", event: hint}
+		case m.y == 0 && !p.loading:
+			p.previewFocused = false
+			p.gesture = mouseGesture{target: p.navControlAt(m.x)}
 		case g.divider.contains(m.x, m.y):
 			p.gesture = mouseGesture{target: "divider"}
 		case g.preview.contains(m.x, m.y):
@@ -109,6 +123,11 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			p.gesture = mouseGesture{target: "preview", y: m.y, previewTop: p.previewTop, row: rowRef{sessionKey: p.previewKey}}
 		case g.header.contains(m.x, m.y) && !p.loading:
 			p.previewFocused = false
+			if col := p.columnBoundaryAt(m.x); col >= 0 {
+				p.selCol = col
+				p.gesture = mouseGesture{target: "column", index: col, column: view.ColumnKey(p.Config, col), width: view.ColumnWidth(p.Config, col), x: m.x}
+				break
+			}
 			col := view.ColumnAt(p.Config, m.x-g.header.x+p.listLeft-2)
 			if col >= 0 {
 				p.selCol = col
@@ -160,6 +179,23 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		return false
 	}
 	switch gesture.target {
+	case "column":
+		if view.ColumnKey(p.Config, gesture.index) != gesture.column {
+			p.gesture = mouseGesture{}
+			return false
+		}
+		width := clampColW(gesture.width + m.x - gesture.x)
+		if width != view.ColumnWidth(p.Config, gesture.index) {
+			if !p.gesture.dragged {
+				p.Config.ColWidths = maps.Clone(p.Config.ColWidths)
+				if p.Config.ColWidths == nil {
+					p.Config.ColWidths = map[string]int{}
+				}
+			}
+			p.gesture.dragged = true
+			delete(p.expandedCols, gesture.column)
+			p.Config.ColWidths[gesture.column] = width
+		}
 	case "divider":
 		p.resizeDivider(m.x, m.y)
 		p.gesture.geometry = p.geometry()
@@ -191,8 +227,21 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 	if m.action != mouseUp {
 		return false
 	}
+	gesture = p.gesture
 	p.gesture = mouseGesture{}
 	switch gesture.target {
+	case "hint":
+		if event, ok := p.hintAt(m.x, m.y); ok && event == gesture.event {
+			return p.activateHint(event)
+		}
+	case "column":
+		if gesture.dragged {
+			p.resizeColumn(0)
+		}
+	case "state", "group":
+		if m.y == 0 && p.navControlAt(m.x) == gesture.target {
+			p.cycleNavControl(gesture.target)
+		}
 	case "divider":
 		p.saveCurrentPrefs()
 	case "header":
@@ -225,6 +274,51 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		p.lastClickKey, p.lastClickTime = key, now
 	}
 	return false
+}
+
+func (p *picker) columnBoundaryAt(x int) int {
+	edge := 2 - p.listLeft
+	for col := 0; col < view.NumCols(p.Config); col++ {
+		edge += view.ColumnWidth(p.Config, col)
+		if x == edge {
+			return col
+		}
+		edge++
+	}
+	return -1
+}
+
+func (p *picker) navControlAt(x int) string {
+	line := view.StripANSI(view.Fit(view.Navbar(p.modeName(), p.summary, p.statusSegment(), p.sc.cols), p.sc.cols))
+	for _, control := range []struct{ key, label string }{
+		{"state", "↻ " + view.Pad(p.stateLabel(), 12)}, {"group", "Group: ↻ " + view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9)},
+	} {
+		if at := strings.Index(line, control.label); at >= 0 {
+			left := view.Width(line[:at])
+			if x >= left && x < left+view.Width(control.label) {
+				return control.key
+			}
+		}
+	}
+	return ""
+}
+
+func (p *picker) cycleNavControl(control string) {
+	if control == "state" {
+		index := 0
+		for i, choice := range stateChoices {
+			if choice.scope == p.scope && choice.archive == p.archive {
+				index = (i + 1) % len(stateChoices)
+				break
+			}
+		}
+		p.scope, p.archive = stateChoices[index].scope, stateChoices[index].archive
+	} else {
+		p.groupBy = cycleNext(p.groupByDims(), p.groupBy)
+		p.collapsed = map[string]bool{}
+		p.saveCurrentPrefs()
+	}
+	p.recompute()
 }
 
 func (p *picker) refAt(index int) rowRef {

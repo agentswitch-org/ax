@@ -53,6 +53,6 @@ func loadPrefs() uiPrefs {
 	return p
 }
 
-func savePrefs(p uiPrefs) {
-	axdir.WriteJSON(prefsPath(), p)
+func savePrefs(p uiPrefs) error {
+	return axdir.WriteJSON(prefsPath(), p)
 }

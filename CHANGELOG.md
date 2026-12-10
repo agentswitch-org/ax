@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.2 - 2026-12-10
+
+### Added
+
+- Click action hints and popup controls, or cycle session state and grouping
+  directly from the title bar.
+- Drag column-header separators to resize, with a live guide and width readout.
+- Preview styling distinguishes headings, quotes, lists, code, diffs, and tool
+  output. Codex and Claude tool results now appear alongside pi tool output.
+
+### Changed
+
+- Clearer row selection and pane focus preserve harness colours. The compact
+  header retains the build version, and hints stay on one row.
+- One delayed startup spinner replaces duplicate loading indicators.
+- Help scrolls in short panes and uses one column in narrow terminals.
+- Respect `NO_COLOR` and select a light palette when indicated by `COLORFGBG`.
+
+### Fixed
+
+- Hidden columns retain their saved order through editing, resizing, and restart.
+- Failed preference writes report an error instead of a save confirmation.
+
 ## 0.2.1 - 2026-12-09
 
 ### Added

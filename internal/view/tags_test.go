@@ -31,7 +31,7 @@ func TestTagColumns(t *testing.T) {
 		t.Fatalf("tag:workstream column missing value: %q", row)
 	}
 	head := StripANSI(Columns(cfg, -1, -1, false))
-	if !strings.Contains(head, "TAGS") || !strings.Contains(head, "WORKSTREAM") {
+	if !strings.Contains(head, "Tags") || !strings.Contains(head, "WORKSTREAM") {
 		t.Fatalf("headers missing: %q", head)
 	}
 }

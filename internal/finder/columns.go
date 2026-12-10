@@ -58,11 +58,19 @@ func (p *picker) colRows(order []string, settings func(view.ColInfo) (bool, int)
 
 func (p *picker) currentColRows() []colRow {
 	cols := view.WithDefaultColumns(p.Config).Columns
+	order := cols
+	if len(p.colPrefs) > 0 {
+		order = make([]string, 0, len(p.colPrefs)+len(cols))
+		for _, pref := range p.colPrefs {
+			order = append(order, pref.Key)
+		}
+		order = append(order, cols...)
+	}
 	visible := map[string]bool{}
 	for _, key := range cols {
 		visible[view.ColKey(key)] = true
 	}
-	return p.colRows(cols, func(ci view.ColInfo) (bool, int) {
+	return p.colRows(order, func(ci view.ColInfo) (bool, int) {
 		return visible[ci.Key], p.widthOf(ci)
 	})
 }
@@ -145,20 +153,25 @@ func (p *picker) applySavedColLayout() {
 	}
 }
 
-func (p *picker) applyColRows(rows []colRow) {
+func (p *picker) applyColRows(rows []colRow) bool {
 	ref := p.cursorRef()
 	sortKey, selKey := view.ColumnKey(p.Config, p.sortCol), view.ColumnKey(p.Config, p.selCol)
-	p.colPrefs = p.colPrefs[:0]
+	previous := p.colPrefs
+	p.colPrefs = make([]colPref, 0, len(rows))
 	for _, r := range rows {
 		p.colPrefs = append(p.colPrefs, colPref{Key: r.key, Visible: r.visible, Width: clampColW(r.width)})
 	}
-	p.saveCurrentPrefs()
+	if !p.saveCurrentPrefs() {
+		p.colPrefs = previous
+		return false
+	}
 	p.setColLayout(rows)
 	p.applyExpandedCols()
 	p.restoreColumns(sortKey, selKey)
 	p.rowText = map[columnTextKey]string{}
 	p.applySort()
 	p.recomputeKeeping(ref)
+	return true
 }
 
 func (p *picker) baseColRows() []colRow {
@@ -177,8 +190,11 @@ func (p *picker) resizeColumn(delta int) {
 		if rows[i].key == key {
 			rows[i].width = clampColW(view.ColumnWidth(p.Config, p.selCol) + delta)
 			delete(p.expandedCols, key)
-			p.applyColRows(rows)
+			if !p.applyColRows(rows) {
+				return
+			}
 			p.revealColumn()
+			p.flash(fmt.Sprintf("%s width %d", rows[i].label, rows[i].width))
 			return
 		}
 	}
@@ -262,8 +278,12 @@ func (p *picker) columnEditor() {
 					}
 				}
 				p.expandedCols = expanded
-				p.applyColRows(rows)
+				if !p.applyColRows(rows) {
+					notice = p.notice
+					continue
+				}
 				p.revealColumn()
+				p.flash("Columns saved")
 				return
 			}
 		case evLeft, evRight:
@@ -350,9 +370,16 @@ func (p *picker) colBox(rows []colRow, matches []int, menu *menuState, query, no
 		body = append(body, view.ANSI("2", "no matching columns"))
 	}
 	help := "↑/↓ select · Space toggle · ←/→ order · +/- width"
+	menu.hints = []menuControl{
+		{"↑", ev{t: evUp}}, {"↓", ev{t: evDown}}, {"select", ev{t: evDown}},
+		{"Space toggle", ev{t: evRune, r: ' '}}, {"←", ev{t: evLeft}}, {"→", ev{t: evRight}}, {"order", ev{t: evRight}},
+		{"+", ev{t: evRune, r: '+'}}, {"-", ev{t: evRune, r: '-'}}, {"width", ev{t: evRune, r: '+'}},
+	}
 	if notice != "" {
 		help = notice
+		menu.hints = nil
 	}
+	menu.hintLine = view.Clip(help, inner)
 	return menu.box(p.sc, inner, []string{view.ANSI("1;36", "columns"), "search ❯ " + query + "\x1b[7m \x1b[0m"}, body, []string{view.ANSI("2", view.Clip(help, inner))})
 }
 
@@ -373,7 +400,7 @@ func (p *picker) colRowText(r colRow, sel bool, inner, labelW int) string {
 		help = view.Clip(r.help, room)
 	}
 	if sel {
-		return "\x1b[7m" + view.Pad(head+help, inner) + "\x1b[0m"
+		return view.HighlightRow(head+view.ANSI("2", help), inner, true)
 	}
 	if !r.visible {
 		return view.ANSI("2", head+help)

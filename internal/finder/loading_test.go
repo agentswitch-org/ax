@@ -35,6 +35,13 @@ func TestLoadingFrameRendersSafely(t *testing.T) {
 	if !strings.Contains(view.StripANSI(joined), "loading") {
 		t.Fatalf("loading skeleton should say it's loading, got:\n%s", joined)
 	}
+	if strings.Count(joined, loadSpinner[0]) != 1 || strings.Count(joined, "loading sessions") != 1 {
+		t.Fatalf("loading feedback is duplicated:\n%s", view.StripANSI(joined))
+	}
+	p.loadingSince = time.Now()
+	if frame := strings.Join(p.frameLines(), "\n"); strings.Contains(frame, "loading sessions") {
+		t.Fatal("fast discovery flashed a loading indicator")
+	}
 }
 
 func TestEmptyFrameShowsNoticeInListArea(t *testing.T) {

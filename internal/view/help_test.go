@@ -13,8 +13,8 @@ func helpBoxLines(out string) []string {
 	for _, l := range strings.Split(out, "\n") {
 		s := StripANSI(l)
 		t := strings.TrimLeft(s, " ")
-		if strings.HasPrefix(t, "║") || strings.HasPrefix(t, "╔") ||
-			strings.HasPrefix(t, "╚") || strings.HasPrefix(t, "╠") {
+		if strings.HasPrefix(t, "│") || strings.HasPrefix(t, "╭") ||
+			strings.HasPrefix(t, "╰") || strings.HasPrefix(t, "├") {
 			box = append(box, t)
 		}
 	}
@@ -62,7 +62,7 @@ func TestHelpShowsEveryBinding(t *testing.T) {
 		}
 	}
 	for _, s := range []string{"enter", "esc", "MOVE", "PREVIEW", "SESSION", "QUIT",
-		"agentswitch", "support@agentswitch.org"} {
+		"ax " + build.Display(), "support@agentswitch.org"} {
 		if !strings.Contains(out, s) {
 			t.Errorf("expected %q in help output", s)
 		}
@@ -96,14 +96,12 @@ func TestHelpKeyColumnAligned(t *testing.T) {
 	}
 }
 
-func TestHelpNarrowDropsBanner(t *testing.T) {
+func TestHelpKeepsVersionInCompactHeader(t *testing.T) {
 	km := keys.Build[[]string](nil)
-	narrow := StripANSI(Help(km, 70, 70))
-	if strings.Contains(narrow, "agentswitch  ·  "+build.Display()) {
-		t.Error("banner subtitle should be dropped on a narrow terminal")
-	}
-	wide := StripANSI(Help(km, 70, 200))
-	if !strings.Contains(wide, "agentswitch  ·  "+build.Display()) {
-		t.Error("banner subtitle should be present on a wide terminal")
+	for _, width := range []int{70, 200} {
+		out := StripANSI(Help(km, 30, width))
+		if !strings.Contains(out, "ax "+build.Display()) {
+			t.Fatalf("width %d lost build information", width)
+		}
 	}
 }

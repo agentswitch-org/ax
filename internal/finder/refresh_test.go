@@ -272,7 +272,7 @@ func TestStateHeaderMatchesMenu(t *testing.T) {
 	p := newTestPicker(nil, nil)
 	for _, choice := range stateChoices {
 		chooseViewForTest(t, p, keys.Scope, choice.label)
-		if got := view.StripANSI(p.statusSegment()); got != choice.label+"  Group: None" {
+		if got := view.StripANSI(p.statusSegment()); got != "↻ "+view.Pad(choice.label, 12)+"  Group: ↻ "+view.Pad("None", 9) {
 			t.Fatalf("selected %s: header %s", choice.label, got)
 		}
 	}

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"io"
 	"os"
 )
@@ -27,7 +28,8 @@ func Turns(format, path string, since int) ([]NormTurn, int) {
 	return turns, cursor
 }
 
-func walkNormTurns(format, path string, since int, textOnly bool, emit func(NormTurn)) int {
+func walkNormTurns(format, path string, since int, textOnly bool, emit func(NormTurn), includeTools ...bool) int {
+	tools := len(includeTools) > 0 && includeTools[0]
 	f, err := os.Open(path)
 	if err != nil {
 		return since
@@ -40,11 +42,47 @@ func walkNormTurns(format, path string, since int, textOnly bool, emit func(Norm
 		return decodeTurns(f, since, textOnly, emit, func(r messageRecord) NormTurn {
 			claude := format == "claude"
 			if role := r.role(claude); role != "" {
+				if tools && claude && role == "user" {
+					var blocks []struct {
+						Type    string          `json:"type"`
+						Content json.RawMessage `json:"content"`
+					}
+					if json.Unmarshal(r.Message.Content, &blocks) == nil {
+						for _, block := range blocks {
+							if text := extractText(block.Content); block.Type == "tool_result" && text != "" {
+								emit(NormTurn{Role: "tool", Ts: r.Timestamp, Text: text})
+							}
+						}
+					}
+				}
 				return NormTurn{Role: role, Model: r.Message.Model, Ts: r.Timestamp, Text: extractText(r.Message.Content), Tokens: r.Message.tokens(claude)}
 			}
 			return NormTurn{}
 		})
 	case "codex":
+		if tools {
+			return decodeTurns(f, since, true, emit, func(r struct {
+				Type, Timestamp string
+				Payload         struct {
+					Type, Role      string
+					Content, Output json.RawMessage
+				}
+			}) NormTurn {
+				if r.Type != "response_item" {
+					return NormTurn{}
+				}
+				p := r.Payload
+				switch p.Type {
+				case "function_call_output", "custom_tool_call_output":
+					return NormTurn{Role: "tool", Ts: r.Timestamp, Text: extractText(p.Output)}
+				case "message":
+					if p.Role == "user" || p.Role == "assistant" {
+						return NormTurn{Role: p.Role, Ts: r.Timestamp, Text: extractText(p.Content)}
+					}
+				}
+				return NormTurn{}
+			})
+		}
 		return decodeTurns(f, since, textOnly, emit, func(r codexRec) NormTurn {
 			if r.Type != "response_item" {
 				return NormTurn{}

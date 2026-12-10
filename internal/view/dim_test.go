@@ -10,7 +10,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/state"
 )
 
-func TestRowDimsNonLive(t *testing.T) {
+func TestRowKeepsSavedSessionsReadable(t *testing.T) {
 	cfg := config.Config{Columns: []string{"name", "title"}}
 	db := models.DB{}
 	s := session.Session{Details: session.Details{Name: "alpha", Title: "some work"}}
@@ -31,12 +31,15 @@ func TestRowDimsNonLive(t *testing.T) {
 	}
 	for _, c := range nonLive {
 		got := Row(cfg, db, s, c.m, 0)
-		if !strings.HasPrefix(got, dim) {
-			t.Errorf("%s row not dimmed: %q", c.name, got)
+		if strings.HasPrefix(got, dim) {
+			t.Errorf("%s row was dimmed: %q", c.name, got)
 		}
 
 		if StripANSI(got) != StripANSI(live) {
 			t.Errorf("%s row text differs from live row: %q vs %q", c.name, StripANSI(got), StripANSI(live))
 		}
+	}
+	if got := Row(cfg, db, s, RowMeta{Archived: true}, 0); !strings.HasPrefix(got, dim) || StripANSI(got) != StripANSI(live) {
+		t.Fatalf("archived row lost its distinction or content: %q", got)
 	}
 }

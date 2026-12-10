@@ -106,7 +106,11 @@ func (p *picker) frameLines() []string {
 		}
 	}
 	put(0, view.Fit(view.Navbar(p.modeName(), p.summary, p.statusSegment(), w), w))
-	put(g.header.y, view.CellWindow("  "+view.Columns(p.Config, p.selCol, p.sortCol, p.sortDesc), p.listLeft, g.header.w))
+	selected := p.selCol
+	if p.previewFocused {
+		selected = -1
+	}
+	put(g.header.y, view.CellWindow("  "+view.Columns(p.Config, selected, p.sortCol, p.sortDesc), p.listLeft, g.header.w))
 	empty := p.emptyStateLines()
 	for r := 0; r < g.list.h; r++ {
 		mi := p.top + r
@@ -114,14 +118,24 @@ func (p *picker) frameLines() []string {
 		switch {
 		case mi < len(p.matches):
 			line = p.rowLine(mi, g.list.w)
-		case r == 0 && p.loading:
-			line = view.Fit("  "+view.ANSI("2", loadSpinner[p.frame%len(loadSpinner)]+" loading sessions…"), g.list.w)
 		case r == 0 && p.notice != "":
 			line = view.Fit("  "+p.notice, g.list.w)
 		case len(empty) > 0 && r >= 1 && r-1 < len(empty):
 			line = view.Fit(empty[r-1], g.list.w)
 		}
 		put(g.list.y+r, line)
+	}
+	if p.gesture.target == "column" {
+		x := 2 - p.listLeft
+		for i := 0; i <= p.gesture.index; i++ {
+			x += view.ColumnWidth(p.Config, i) + 1
+		}
+		x--
+		if x >= 0 && x < g.list.w {
+			for y := g.header.y; y < min(g.list.y+g.list.h, h); y++ {
+				lines[y] = view.Pad(view.CellWindow(lines[y], 0, x), x) + view.ANSI("1;36", "│") + view.CellWindow(lines[y], x+1, g.list.w-x-1)
+			}
+		}
 	}
 	color := "90"
 	if p.previewFocused || p.gesture.target == "divider" {
@@ -136,7 +150,7 @@ func (p *picker) frameLines() []string {
 		if r == g.preview.h-1 {
 			line = view.Fit(p.footerLine(), g.preview.w)
 		} else if idx >= 0 && idx < len(p.preview) {
-			line = view.CellWindow(p.preview[idx], p.previewLeft, g.preview.w)
+			line = " " + view.CellWindow(p.preview[idx], p.previewLeft, max(g.preview.w-1, 0))
 		}
 		if g.sideBySide {
 			line = view.Pad(lines[y], g.list.w) + separator + line
@@ -171,7 +185,7 @@ func (p *picker) previewMaxLeft() int {
 			width = max(width, view.Width(p.preview[i]))
 		}
 	}
-	return max(width-p.geometry().preview.w, 0)
+	return max(width-p.geometry().preview.w+1, 0)
 }
 
 func (p *picker) revealColumn() {

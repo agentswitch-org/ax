@@ -426,20 +426,21 @@ type Turn struct {
 	Time time.Time
 }
 
-func RecentText(format, path string, n int) []Turn {
+func RecentText(format, path string, n int, includeTools ...bool) []Turn {
 	if n <= 0 {
 		return nil
 	}
 	var turns []Turn
 	next := 0
-	walkTurns(format, path, func(t Turn) {
+	walkNormTurns(format, path, 0, true, func(record NormTurn) {
+		t := Turn{Role: record.Role, Text: record.Text, Time: parseTime(record.Ts)}
 		if len(turns) < n {
 			turns = append(turns, t)
 			return
 		}
 		turns[next] = t
 		next = (next + 1) % n
-	})
+	}, includeTools...)
 	if next == 0 {
 		return turns
 	}

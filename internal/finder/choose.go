@@ -55,6 +55,9 @@ type menuState struct {
 	held        bool
 	controls    []menuControl
 	controlArea paneRect
+	hints       []menuControl
+	hintLine    string
+	hintArea    paneRect
 }
 
 func (m *menuState) viewport(count, height int) int {
@@ -79,6 +82,7 @@ func (m *menuState) box(sc *screen, width int, heading, body []string, footer ..
 	box := frameBox(width, append([][]string{heading, body}, footer...)...)
 	bounds := centeredBox(box, sc.rows, sc.cols)
 	m.controlArea = paneRect{bounds.x + 2, bounds.y + len(box) - 2, width, 1}
+	m.hintArea = paneRect{bounds.x + 2, bounds.y + len(box) - 3, width, 1}
 	area := bounds
 	area.x++
 	area.w -= 2
@@ -130,6 +134,11 @@ func (m *menuState) input(e ev, count int, vim bool, activate ev) (ev, bool) {
 				x += width + 3
 			}
 		}
+		if m.hintArea.contains(e.m.x, e.m.y) {
+			if i, ok := controlHint(m.hintLine, m.hints, e.m.x-m.hintArea.x); ok {
+				inside, row = true, count+len(m.controls)+i
+			}
+		}
 		switch e.m.action {
 		case mouseWheel:
 			m.held = false
@@ -137,7 +146,7 @@ func (m *menuState) input(e ev, count int, vim bool, activate ev) (ev, bool) {
 				m.cursor += 6*e.m.button - 3
 			}
 		case mouseDown:
-			m.held = inside && row < count+len(m.controls) && e.m.button == 0
+			m.held = inside && row < count+len(m.controls)+len(m.hints) && e.m.button == 0
 			if m.held {
 				m.pressed = row
 				if row < count {
@@ -148,6 +157,9 @@ func (m *menuState) input(e ev, count int, vim bool, activate ev) (ev, bool) {
 			accept := m.held && inside && row == m.pressed && (e.m.button == 0 || e.m.button == 3)
 			m.held = false
 			if accept {
+				if row >= count+len(m.controls) {
+					return m.input(m.hints[row-count-len(m.controls)].event, count, vim, activate)
+				}
 				if row >= count {
 					return m.controls[row-count].event, false
 				}
@@ -223,7 +235,7 @@ func chooseBox(sc *screen, header, prompt, query string, matches []string, menu 
 		if mi < len(matches) {
 			text = cell("  " + matches[mi])
 			if mi == menu.cursor {
-				text = "\x1b[7m" + text + "\x1b[0m"
+				text = view.HighlightRow(view.ANSI("36", "›")+text[1:], innerW, true)
 			}
 		}
 		rows = append(rows, text)

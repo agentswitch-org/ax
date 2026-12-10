@@ -40,6 +40,88 @@ func click(p *picker, x, y int) bool {
 	return pointer(p, mouseUp, x, y)
 }
 
+func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.scope, p.archive = stateChoices[0].scope, stateChoices[0].archive
+	findControl := func(name string) int {
+		t.Helper()
+		for x := 0; x < p.sc.cols; x++ {
+			if p.navControlAt(x) == name {
+				return x + 2
+			}
+		}
+		t.Fatalf("missing %s control", name)
+		return -1
+	}
+	x := findControl("state")
+	for i := 1; i <= len(stateChoices); i++ {
+		click(p, x, 0)
+		if want := stateChoices[i%len(stateChoices)].label; p.stateLabel() != want {
+			t.Fatalf("state=%s, want %s", p.stateLabel(), want)
+		}
+	}
+	x = findControl("group")
+	for _, want := range []string{"dir", "host", ""} {
+		click(p, x, 0)
+		if p.groupBy != want || loadPrefs().groupBy() != want {
+			t.Fatalf("group=%s, saved=%s, want %s", p.groupBy, loadPrefs().groupBy(), want)
+		}
+	}
+	pointer(p, mouseDown, x, 0)
+	pointer(p, mouseUp, x, 3)
+	if p.groupBy != "" {
+		t.Fatal("releasing outside a control activated it")
+	}
+}
+
+func TestDragColumnPreviewsAndSavesOnRelease(t *testing.T) {
+	for _, layout := range []string{"stacked", "side-by-side"} {
+		t.Run(layout, func(t *testing.T) {
+			p := mousePicker(t, layout)
+			p.Config.Columns = []string{"harness", "model"}
+			p.sortCol = 1
+			g := p.geometry()
+			width := view.ColumnWidth(p.Config, 0)
+			x := 2 + width
+			before := loadPrefs()
+			pointer(p, mouseDown, x, g.header.y)
+			pointer(p, mouseDrag, x+8, g.header.y)
+			if view.ColumnWidth(p.Config, 0) != width+8 || len(loadPrefs().Columns) != len(before.Columns) || p.sortCol != 1 {
+				t.Fatal("drag did not preview, saved too early, or changed sort")
+			}
+			pointer(p, mouseUp, x+8, g.header.y)
+			if len(loadPrefs().Columns) == 0 || loadPrefs().Columns[0].Width != width+8 {
+				t.Fatal("released width did not persist")
+			}
+			click(p, 4, g.header.y)
+			if p.sortCol != 0 {
+				t.Fatal("header click no longer sorts")
+			}
+			p.listLeft = 5
+			x = 2 - p.listLeft + width + 8 + 1 + view.ColumnWidth(p.Config, 1)
+			last := view.ColumnWidth(p.Config, 1)
+			pointer(p, mouseDown, x, g.header.y)
+			pointer(p, mouseDrag, x-4, g.header.y)
+			pointer(p, mouseUp, x-4, g.header.y)
+			if view.ColumnWidth(p.Config, 1) != last-4 {
+				t.Fatal("last-column resizing ignored horizontal scroll")
+			}
+		})
+	}
+}
+
+func TestColumnDragSurvivesRefresh(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	width := view.ColumnWidth(p.Config, 0)
+	x := 2 + width
+	pointer(p, mouseDown, x, 1)
+	pointer(p, mouseDrag, x+5, 1)
+	p.applyReindex(HostUpdate{Config: p.Config, Sessions: p.Sessions})
+	if view.ColumnWidth(p.Config, 0) != width+5 || p.gesture.target != "" || loadPrefs().Columns[0].Width != width+5 {
+		t.Fatal("refresh reset an in-progress width or retained a stale drag")
+	}
+}
+
 func TestLayoutShortcutInputAndHint(t *testing.T) {
 	p := mousePicker(t, "stacked")
 	for _, input := range []string{"\\", "\x0c"} {
@@ -258,5 +340,129 @@ func TestMouseReportingLifecycle(t *testing.T) {
 	}
 	if string(data) != mouseReporting+mouseReportingOff {
 		t.Fatalf("unexpected mouse modes %q", data)
+	}
+}
+
+func TestEveryDisplayedHintHasAnAction(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.sc.cols = 240
+	for _, mode := range []int{mNormal, mFilter, mContent} {
+		p.mode = mode
+		line := view.StripANSI(p.hintLine())
+		for _, part := range strings.Split(strings.TrimSpace(line), "  ") {
+			if part == "" {
+				continue
+			}
+			at := strings.Index(line, part)
+			x := view.Width(line[:at])
+			_, got, ok := p.hintBar(x)
+			want, valid := hintEvent(part, 0)
+			if !ok || !valid || got != want {
+				t.Fatalf("unusable hint %q: %v %v", part, got, ok)
+			}
+		}
+	}
+}
+
+func TestDisabledBindingsDoNotRenderInertHints(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.km = keys.Build(map[string][]string{"help": {}, "quit": {}})
+	line := view.StripANSI(p.hintLine())
+	if strings.Contains(line, "help") || strings.Contains(line, "quit") {
+		t.Fatalf("disabled actions remained clickable-looking hints: %q", line)
+	}
+}
+
+func TestHintClicksUseBothKeysAndRespectRelease(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.sc.cols = 240
+	press := func(text string, offset int) bool {
+		t.Helper()
+		line := view.StripANSI(p.hintLine())
+		at := strings.Index(line, text)
+		if at < 0 {
+			t.Fatalf("missing %q in %q", text, line)
+		}
+		return click(p, view.Width(line[:at])+offset, p.geometry().promptY)
+	}
+	press("j/k", 0)
+	if p.cursor != 1 {
+		t.Fatal("down hint did not move")
+	}
+	press("j/k", 2)
+	if p.cursor != 0 {
+		t.Fatal("up hint did not move")
+	}
+	p.selCol = 0
+	press("h/l", 2)
+	if p.selCol != 1 {
+		t.Fatal("right hint did not select next column")
+	}
+	press("h/l", 0)
+	if p.selCol != 0 {
+		t.Fatal("left hint did not select previous column")
+	}
+	before := view.ColumnWidth(p.Config, p.selCol)
+	press("[/]", 2)
+	if view.ColumnWidth(p.Config, p.selCol) != before+2 {
+		t.Fatal("widen hint did not resize")
+	}
+	press("[/]", 0)
+	if view.ColumnWidth(p.Config, p.selCol) != before {
+		t.Fatal("narrow hint did not resize")
+	}
+	press("\\ layout", 0)
+	if !p.geometry().sideBySide {
+		t.Fatal("layout hint did not toggle")
+	}
+	press("v select", 0)
+	press("esc clear selection", 0)
+	if p.visual >= 0 {
+		t.Fatal("clear selection hint failed")
+	}
+	line := view.StripANSI(p.hintLine())
+	at := strings.Index(line, "q quit")
+	x := view.Width(line[:at])
+	pointer(p, mouseDown, x, p.geometry().promptY)
+	if pointer(p, mouseUp, 0, 0) {
+		t.Fatal("release outside quit activated it")
+	}
+	p.enterAllFilter()
+	if !click(p, view.Width(view.StripANSI(p.hintLine()))-4, p.geometry().promptY+1) {
+		t.Fatal("quit hint typed into the search instead of quitting")
+	}
+}
+
+func TestHintClickFollowsRemappedKey(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.sc.cols = 240
+	p.km = keys.Build(map[string][]string{"layout": {"ctrl-y"}, "down": {"ctrl-j"}, "up": {"ctrl-k"}})
+	line := view.StripANSI(p.hintLine())
+	for _, label := range []string{"ctrl-j", "ctrl-y"} {
+		at := strings.Index(line, label)
+		click(p, view.Width(line[:at]), p.geometry().promptY)
+	}
+	if p.cursor != 1 || !p.geometry().sideBySide {
+		t.Fatal("mouse hints ignored remapped bindings")
+	}
+}
+
+func TestDragShowsGuideAndLiveWidth(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	x := 2 + view.ColumnWidth(p.Config, 0)
+	pointer(p, mouseDown, x, 1)
+	pointer(p, mouseDrag, x+6, 1)
+	frame := p.frameLines()
+	for _, y := range []int{1, 2, p.geometry().list.y + p.geometry().list.h - 1} {
+		if got := view.StripANSI(view.CellWindow(frame[y], x+6, 1)); got != "│" {
+			t.Fatalf("missing guide at row %d: %q", y, got)
+		}
+	}
+	if !strings.Contains(view.StripANSI(p.footerLine()), "Harness width 17") {
+		t.Fatal("drag has no live width")
+	}
+	pointer(p, mouseUp, x+6, 1)
+	if strings.Contains(view.StripANSI(p.frameLines()[2]), "│") {
+		t.Fatal("guide remained after release")
 	}
 }

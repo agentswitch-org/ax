@@ -11,7 +11,7 @@ import (
 
 func TestLastOpenedColumn(t *testing.T) {
 	cfg := config.Config{Columns: []string{"opened"}}
-	if got := Columns(cfg, -1, -1, false); got != "LAST OPENED" {
+	if got := StripANSI(Columns(cfg, -1, -1, false)); got != "Opened     │" {
 		t.Fatalf("header = %q", got)
 	}
 	for _, tc := range []struct {

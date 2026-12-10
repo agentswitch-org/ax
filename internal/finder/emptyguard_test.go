@@ -32,7 +32,7 @@ func TestEmptyStateFilterDoesNotBroadenResults(t *testing.T) {
 			}
 			p.sc = &screen{cols: 100, rows: 24}
 			frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
-			for _, want := range []string{tc.name, "0 of 1 sessions", "no sessions match this view", "ctrl-r reset view"} {
+			for _, want := range []string{tc.name, "0/1 sessions", "no sessions match this view", "ctrl-r reset view"} {
 				if !strings.Contains(frame, want) {
 					t.Fatalf("missing %q: %s", want, frame)
 				}

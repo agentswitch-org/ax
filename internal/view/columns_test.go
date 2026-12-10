@@ -13,9 +13,9 @@ import (
 func TestRunColumnKeyAndDeprecatedGroupAlias(t *testing.T) {
 	for _, key := range []string{"run", "group"} {
 		cfg := config.Config{Columns: []string{key}}
-		got := Columns(cfg, -1, -1, false)
-		if got != "RUN" {
-			t.Errorf("columns=[%q]: header = %q, want %q", key, got, "RUN")
+		got := StripANSI(Columns(cfg, -1, -1, false))
+		if got != "Run       │" {
+			t.Errorf("columns=[%q]: header = %q, want %q", key, got, "Run       │")
 		}
 		if NumCols(cfg) != 1 {
 			t.Errorf("columns=[%q]: NumCols = %d, want 1", key, NumCols(cfg))

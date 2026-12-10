@@ -83,11 +83,14 @@ type picker struct {
 
 	confirmFn       func(string) bool
 	loading         bool
+	loadingSince    time.Time
 	awaitingBind    bool
 	prevOpen        time.Time
 	openStamp       int64
 	newKeys         map[string]bool
 	notice          string
+	flashText       string
+	flashUntil      time.Time
 	archiveEdits    map[string]archiveEdit
 	mode            int
 	query           string
@@ -173,6 +176,7 @@ func (p *picker) run() (Choice, error) {
 	if p.Load != nil {
 		p.km = keys.Build(p.Config.Keys)
 		p.loading = true
+		p.loadingSince = time.Now()
 		loadReady = make(chan View, 1)
 		load := p.Load
 		go func() { loadReady <- load() }()
@@ -239,6 +243,10 @@ func (p *picker) run() (Choice, error) {
 				p.kickReindex()
 			}
 			redraw = p.working || p.loading
+			if p.flashText != "" && !time.Now().Before(p.flashUntil) {
+				p.flashText = ""
+				redraw = true
+			}
 			if redraw {
 				p.frame++
 			}
@@ -302,8 +310,12 @@ func (p *picker) chooseGroupBy() {
 	}
 }
 
-func (p *picker) saveCurrentPrefs() {
-	savePrefs(uiPrefs{StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent, GroupBy: cmp.Or(p.groupBy, "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false), Columns: p.colPrefs, LastOpen: p.openStamp})
+func (p *picker) saveCurrentPrefs() bool {
+	if err := savePrefs(uiPrefs{StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent, GroupBy: cmp.Or(p.groupBy, "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false), Columns: p.colPrefs, LastOpen: p.openStamp}); err != nil {
+		p.notice = "Cannot save view: " + err.Error()
+		return false
+	}
+	return true
 }
 
 func groupKeys(m map[string]bool, folded bool) []string {
@@ -694,6 +706,9 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	if rr.Sessions == nil {
 		return
 	}
+	if p.gesture.target == "column" {
+		p.cancelMouse()
+	}
 	ref := p.cursorRef()
 	sortKey := view.ColumnKey(p.Config, p.sortCol)
 	selKey := view.ColumnKey(p.Config, p.selCol)
@@ -889,14 +904,32 @@ func (p *picker) emptyStateLines() []string {
 }
 
 func (p *picker) footerLine() string {
+	if p.gesture.target == "column" {
+		return "  " + view.ANSI("1;36", fmt.Sprintf("%s width %d", view.ColumnLabel(p.Config, p.gesture.index), view.ColumnWidth(p.Config, p.gesture.index)))
+	}
 	if p.notice != "" {
+		if len(p.matches) == 0 {
+			return ""
+		}
 		return "  " + p.notice
+	}
+	if p.flashText != "" {
+		return "  " + p.flashText
 	}
 	s, ok := p.cur()
 	if !ok {
 		return ""
 	}
-	return "  " + view.FooterLine(p.Meta[session.Key(s)], s.Last, p.frame)
+	frame := p.frame
+	if view.ColumnIndex(p.Config, "spin") >= 0 {
+		frame = -1
+	}
+	return "  " + view.FooterLine(p.Meta[session.Key(s)], s.Last, frame)
+}
+
+func (p *picker) flash(message string) {
+	p.flashText = view.ANSI("32", message)
+	p.flashUntil = time.Now().Add(1200 * time.Millisecond)
 }
 
 func (p *picker) rowLine(mi, w int) string {
@@ -917,25 +950,17 @@ func (p *picker) rowLine(mi, w int) string {
 	}
 	if p.marks[session.Key(s)] || p.inVisual(mi) {
 		mark = view.ANSI("1;35", "+")
+	} else if mi == p.cursor && mark == " " {
+		mark = view.ANSI("1;36", "›")
 	}
 	body := view.CellWindow(mark+" "+row, p.listLeft, w)
 	if mi == p.cursor {
-		return "\x1b[7m" + view.Pad(view.StripANSI(body), w) + "\x1b[0m"
+		return view.HighlightRow(body, w, !p.previewFocused)
 	}
 	if p.marks[session.Key(s)] || p.inVisual(mi) {
-		return tintRow(body, w)
+		return view.HighlightRow(body, w, false)
 	}
 	return body
-}
-
-func tintRow(s string, w int) string {
-	const bg = "\x1b[48;5;237m"
-	s = bg + strings.ReplaceAll(s, "\x1b[0m", "\x1b[0m"+bg)
-	out := strings.TrimSuffix(view.Fit(s, w), "\x1b[0m")
-	if pad := w - view.Width(out); pad > 0 {
-		out += strings.Repeat(" ", pad)
-	}
-	return out + "\x1b[0m"
 }
 
 func (p *picker) headerLine(g groupRow, mi, w int) string {
@@ -966,7 +991,7 @@ func (p *picker) headerLine(g groupRow, mi, w int) string {
 	}
 	body := "  " + view.ANSI("1;36", arrow+" "+g.label) + "  " + view.ANSI("2", info)
 	if mi == p.cursor {
-		return "\x1b[7m" + view.Pad(view.StripANSI(body), w) + "\x1b[0m"
+		return view.HighlightRow(view.ANSI("1;36", "›")+body[1:], w, true)
 	}
 	return view.Fit(body, w)
 }
@@ -990,13 +1015,16 @@ func (p *picker) promptLine() string {
 }
 
 func (p *picker) statusSegment() string {
+	if p.loading {
+		if !p.loadingSince.IsZero() && time.Since(p.loadingSince) < tick {
+			return ""
+		}
+		return view.ANSI("36", loadSpinner[p.frame%len(loadSpinner)]) + " " + view.ANSI("2", "loading sessions…")
+	}
 	var segs []string
-	segs = append(segs, view.ANSI("1;36", p.stateLabel()), view.ANSI("1;36", "Group: "+groupLabel(p.groupBy)))
+	segs = append(segs, view.ANSI("36", "↻ ")+view.Pad(p.stateLabel(), 12), view.ANSI("2", "Group: ")+view.ANSI("36", "↻ ")+view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9))
 	if n := p.attention; n > 0 {
 		segs = append(segs, view.ANSI("1;31", "⚑ "+strconv.Itoa(n)+" need"+singularS(n)+" you"))
-	}
-	if p.loading {
-		segs = append(segs, view.ANSI("1;33", loadSpinner[p.frame%len(loadSpinner)])+" "+view.ANSI("2", "loading"))
 	}
 	if len(p.Hosts) > 0 || p.hostFilter != "" {
 		if p.hostFilter == "" {
@@ -1054,7 +1082,7 @@ func hintKey(key, label string, hot bool) string {
 	return view.ANSI("2", key+" "+label)
 }
 
-func (p *picker) hintLine() string {
+func (p *picker) hintBar(hit int) (string, ev, bool) {
 	var parts []string
 	add := func(key, label string) {
 		if key != "" && label != "" {
@@ -1068,13 +1096,11 @@ func (p *picker) hintLine() string {
 		}
 		return x + "/" + y
 	}
-	if p.loading {
-		parts = append(parts, "loading sessions…")
-	} else if p.mode != mNormal {
+	if !p.loading && p.mode != mNormal {
 		add("enter", "keep search")
 		add("esc", "clear")
 		add("↑/↓", "rows")
-	} else {
+	} else if !p.loading {
 		add("enter", p.enterHint())
 		add(p.km.Key(keys.New), "create")
 		add(pair(keys.Down, keys.Up), "↓/↑")
@@ -1096,9 +1122,18 @@ func (p *picker) hintLine() string {
 		add(p.km.Key(keys.ResetView), "reset")
 		add(pair(keys.ColNarrow, keys.ColWiden), "width")
 	}
-	end := hintKey(p.km.Key(keys.Quit), "quit", false)
-	if !p.loading {
-		end = hintKey(p.km.Key(keys.Help), "help", true) + "  " + end
+	var endParts []string
+	end := ""
+	if key := p.km.Key(keys.Help); !p.loading && key != "" {
+		endParts = append(endParts, key+" help")
+		end = hintKey(key, "help", true)
+	}
+	if key := p.km.Key(keys.Quit); key != "" {
+		endParts = append(endParts, key+" quit")
+		if end != "" {
+			end += "  "
+		}
+		end += hintKey(key, "quit", false)
 	}
 	width := 160
 	if p.sc != nil {
@@ -1108,19 +1143,35 @@ func (p *picker) hintLine() string {
 	line.Grow(max(width, 0))
 	line.WriteString("  ")
 	used, available := 2, width-view.Width(end)
+	var event ev
+	found := false
 	for _, part := range parts {
 		cells := view.Width(part) + 2
 		if used+cells <= available {
-			line.WriteString(part)
+			if e, ok := hintEvent(part, hit-used); ok {
+				event, found = e, true
+			}
+			key, label, _ := strings.Cut(part, " ")
+			line.WriteString(hintKey(key, label, true))
 			line.WriteString("  ")
 			used += cells
 		}
 	}
-	return view.Fit(view.ANSI("2", line.String())+end, width)
+	for _, part := range endParts {
+		if used+view.Width(part) <= width {
+			if e, ok := hintEvent(part, hit-used); ok {
+				event, found = e, true
+			}
+		}
+		used += view.Width(part) + 2
+	}
+	return view.Fit(line.String()+end, width), event, found
 }
 
 func (p *picker) modeName() string {
 	switch {
+	case p.loading:
+		return "LOADING"
 	case p.mode != mNormal:
 		return "INSERT"
 	case p.visual >= 0:
@@ -1164,6 +1215,7 @@ func (p *picker) handle(e ev) bool {
 			return p.handleBindKey(e)
 		}
 		p.notice = ""
+		p.flashText = ""
 	}
 	switch e.t {
 	case evEnter:
@@ -1986,14 +2038,53 @@ func (p *picker) confirmBox(msg string, yes bool, menu *menuState) []string {
 }
 
 func (p *picker) showHelp() {
+	top := 0
+	menu := &menuState{hints: []menuControl{{"↑", ev{t: evUp}}, {"↓", ev{t: evDown}}, {"scroll", ev{t: evDown}}, {"esc close", ev{t: evEsc}}}}
 	for {
-		p.sc.lastFrame = nil
-		p.sc.out.WriteString("\x1b[2J\x1b[H" + strings.ReplaceAll(view.Help(p.km, p.sc.rows, p.sc.cols), "\n", "\r\n"))
+		lines := strings.Split(view.Help(p.km, p.sc.rows, p.sc.cols), "\n")
+		height := max(p.sc.rows-1, 1)
+		top = clamp(top, 0, max(len(lines)-height, 0))
+		frame := make([]string, height+1)
+		copy(frame, lines[top:min(top+height, len(lines))])
+		frame[height] = view.Fit("  "+hintKey("↑/↓", "scroll", true)+"  "+hintKey("esc", "close", true), p.sc.cols)
+		menu.hintLine, menu.hintArea = frame[height], paneRect{0, height, p.sc.cols, 1}
+		p.sc.render(frame)
 		e := <-p.sc.events
-		if p.sc.acceptResize(e) || (e.t == evMouse && (e.m.action != mouseUp || e.m.button != 0)) {
+		if p.sc.acceptResize(e) {
+			menu.held = false
 			continue
 		}
-		return
+		if e.t == evMouse && (menu.held || menu.hintArea.contains(e.m.x, e.m.y)) {
+			var handled bool
+			e, handled = menu.input(e, 0, false, ev{})
+			if handled {
+				continue
+			}
+		} else if e.t != evMouse {
+			menu.held = false
+		}
+		switch {
+		case e.t == evDown || e.t == evRune && e.r == 'j':
+			top++
+		case e.t == evUp || e.t == evRune && e.r == 'k':
+			top--
+		case e.t == evCtrl && e.r == 'd':
+			top += height / 2
+		case e.t == evCtrl && e.r == 'u':
+			top -= height / 2
+		case e.t == evRune && e.r == 'g':
+			top = 0
+		case e.t == evRune && e.r == 'G':
+			top = len(lines)
+		case e.t == evMouse:
+			if e.m.action == mouseWheel && e.m.button < 2 {
+				top += 6*e.m.button - 3
+			} else if e.m.action == mouseUp && e.m.button == 0 {
+				return
+			}
+		default:
+			return
+		}
 	}
 }
 

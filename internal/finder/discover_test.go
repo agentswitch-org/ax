@@ -54,7 +54,7 @@ func TestHintRowUsesAvailableWidth(t *testing.T) {
 				p.mode, p.query = mode, "界 session"
 				lines := p.frameLines()
 				g := p.geometry()
-				if !strings.Contains(lines[g.promptY], p.query) || !strings.Contains(lines[g.promptY+1], "enter keep search") {
+				if !strings.Contains(lines[g.promptY], p.query) || !strings.Contains(view.StripANSI(lines[g.promptY+1]), "enter keep search") {
 					t.Fatal("editing prompt lost its separate hint row")
 				}
 			}
@@ -65,8 +65,8 @@ func TestHintRowUsesAvailableWidth(t *testing.T) {
 func TestLoadingHintsOnlyAdvertiseAvailableActions(t *testing.T) {
 	p := loadingPicker()
 	hints := view.StripANSI(p.hintLine())
-	if !strings.Contains(hints, "loading sessions") || !strings.Contains(hints, "q quit") {
-		t.Fatalf("missing loading/quit hint: %q", hints)
+	if strings.TrimSpace(hints) != "q quit" {
+		t.Fatalf("loading must only show its available quit action: %q", hints)
 	}
 	if strings.Contains(hints, "reset") || strings.Contains(hints, "help") || strings.Contains(hints, "open") {
 		t.Fatalf("loading hints advertise unavailable actions: %q", hints)

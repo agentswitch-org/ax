@@ -110,6 +110,7 @@ Press `?` for the complete key map; `ax help` documents the CLI.
 The picker opens with All sessions, including archived sessions. `t` selects a
 state; `b` selects grouping. Filters apply to the current picker only. The hint
 bar uses one row and omits lower-priority shortcuts when space is tight.
+Click action hints to run them, or click the title-bar state and grouping to cycle them.
 
 Click a row to preview it, double-click to open it, and drag across rows to
 select a range. Ctrl-click toggles selection; Shift-click extends it. Click a
@@ -122,6 +123,9 @@ toggles auto-fit. Press `|` to edit columns. Type to search, use Up/Down to sele
 and Left/Right (or `[` / `]`) to reorder. `+` / `-` changes width; Ctrl-U clears
 search and Ctrl-R resets defaults. The table previews changes immediately.
 Enter saves; Esc restores the original layout. Saved changes persist.
+You can also drag column-header separators to resize; release saves the width.
+
+The picker honors `NO_COLOR` and uses `COLORFGBG`, when provided, to select its light palette.
 
 Cost is hidden from default columns and summaries; enable it in the column menu.
 The default columns are Harness, Session, Directory, and Last opened; Window

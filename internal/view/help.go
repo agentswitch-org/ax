@@ -1,15 +1,11 @@
 package view
 
 import (
-	_ "embed"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/keys"
 )
-
-//go:embed banner.txt
-var bannerArt string
 
 type hItem struct{ key, desc string }
 
@@ -35,8 +31,18 @@ func Help(km keys.Map, rows, cols int) string {
 	left = append(left, hItem{"esc", "clear the query or selection; view filters stay"})
 	right := group(nil, "preview")
 	right = group(append(right, hItem{}), "session", hItem{"enter", "open or resume the selection, no flags"})
+	right = append(right, hItem{}, hItem{key: "MOUSE"},
+		hItem{"click", "cycle state/group; select rows; sort headers"},
+		hItem{"double-click", "open the selected session"},
+		hItem{"drag", "resize column edges/panes; select rows"},
+		hItem{"wheel", "move rows or scroll the preview"})
 	right = group(append(right, hItem{}), "quit")
 
+	single := cols < 100
+	if single {
+		left = append(append(left, hItem{}), right...)
+		right = nil
+	}
 	keyW, descW := 0, 0
 	for _, list := range [][]hItem{left, right} {
 		for _, item := range list {
@@ -45,51 +51,52 @@ func Help(km keys.Map, rows, cols int) string {
 			}
 		}
 	}
-	colW := max(keyW+14, min((cols-7)/2, keyW+descW+6))
+	colW := max(1, min((cols-7)/2, keyW+descW+6))
+	if single {
+		colW = max(cols-4, 1)
+	}
+	keyW = min(keyW, max(colW-8, 1))
 	descW = colW - keyW - 6
 	width, separator := 2*colW+5, colW+2
+	if single {
+		width = colW + 2
+	}
 	itemAt := func(items []hItem, i int) string {
 		if i >= len(items) || items[i].key == "" {
 			return ""
 		}
 		item := items[i]
 		if item.desc == "" {
-			return "  " + ANSI("1;33", Clip(item.key, colW-2))
+			return "  " + ANSI("1;36", Clip(item.key, colW-2))
 		}
-		return "    " + ANSI("1;37", Pad(item.key, keyW)) + "  " + Clip(item.desc, descW)
+		return "    " + ANSI("1", Pad(item.key, keyW)) + "  " + Clip(item.desc, descW)
 	}
 	border := func(left, fill, right string) string { return ANSI("90", left+strings.Repeat(fill, width)+right) }
 	junction := func(left, middle, right string) string {
-		return ANSI("90", left+strings.Repeat("═", separator)+middle+strings.Repeat("═", width-separator-1)+right)
+		if single {
+			return border(left, "─", right)
+		}
+		return ANSI("90", left+strings.Repeat("─", separator)+middle+strings.Repeat("─", max(width-separator-1, 0))+right)
 	}
 	full := func(text string) string {
 		padding := max(0, width-Width(text))
-		return ANSI("90", "║") + strings.Repeat(" ", padding/2) + text + strings.Repeat(" ", padding-padding/2) + ANSI("90", "║")
+		return ANSI("90", "│") + strings.Repeat(" ", padding/2) + text + strings.Repeat(" ", padding-padding/2) + ANSI("90", "│")
 	}
-	lines := []string{border("╔", "═", "╗")}
-	banner := strings.Split(strings.TrimRight(bannerArt, "\n"), "\n")
-	bannerW := 0
-	for _, line := range banner {
-		bannerW = max(bannerW, Width(line))
-	}
+	lines := []string{border("╭", "─", "╮"), full(ANSI("2", "ax "+build.Display())), junction("├", "┬", "┤")}
 	n := max(len(left), len(right))
-	if rows >= len(banner)+n+9 && width >= bannerW {
-		for _, line := range banner {
-			lines = append(lines, full(ANSI("1;36", line)))
-		}
-		lines = append(lines, full(ANSI("2", "agentswitch  ·  "+build.Display())), junction("╠", "╤", "╣"))
-	}
 	for i := range n {
-		lines = append(lines, ANSI("90", "║")+" "+Pad(itemAt(left, i), colW)+" "+ANSI("90", "│")+" "+Pad(itemAt(right, i), colW)+" "+ANSI("90", "║"))
+		line := ANSI("90", "│") + " " + Pad(itemAt(left, i), colW) + " "
+		if !single {
+			line += ANSI("90", "│") + " " + Pad(itemAt(right, i), colW) + " "
+		}
+		lines = append(lines, line+ANSI("90", "│"))
 	}
-	lines = append(lines, junction("╠", "╧", "╣"),
+	lines = append(lines, junction("├", "┴", "┤"),
 		full(ANSI("2", Clip("from a shell:  ax list  ·  ax attach <id>  ·  ax new", width))),
-		full(ANSI("2", "feedback  ·  support@agentswitch.org")), border("╚", "═", "╝"))
+		full(ANSI("2", "feedback  ·  support@agentswitch.org")), border("╰", "─", "╯"))
 	indent := strings.Repeat(" ", max(0, (cols-width-2)/2))
 	for i := range lines {
 		lines[i] = indent + lines[i]
 	}
-	tip := "press any key to close"
-	return strings.Repeat("\n", max(0, (rows-len(lines)-2)/2)) + strings.Join(lines, "\n") + "\n\n" +
-		strings.Repeat(" ", max(0, (cols-len(tip))/2)) + ANSI("2", tip) + "\n"
+	return strings.Join(lines, "\n")
 }

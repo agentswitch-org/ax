@@ -218,7 +218,7 @@ func TestEmptyViewExplainsFiltersAndReset(t *testing.T) {
 	p.recompute()
 	p.sc = &screen{cols: 100, rows: 24}
 	frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
-	for _, want := range []string{"0 of 2 sessions", "no sessions match this view", "unreachable", "ctrl-r reset view", "includes archived"} {
+	for _, want := range []string{"0/2 sessions", "no sessions match this view", "unreachable", "ctrl-r reset view", "includes archived"} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("empty view is missing %q:\n%s", want, frame)
 		}
@@ -241,7 +241,7 @@ func TestHeaderKeepsCountsAndFiltersOnNarrowScreen(t *testing.T) {
 	p.recompute()
 	p.sc = &screen{cols: 80, rows: 24}
 	header := view.StripANSI(p.frameLines()[0])
-	for _, want := range []string{"1 of 2 sessions", "Running", "Group: None"} {
+	for _, want := range []string{"1/2 sessions", "Running", "Group: ↻ None"} {
 		if !strings.Contains(header, want) {
 			t.Fatalf("80-column header clipped %q: %q", want, header)
 		}
