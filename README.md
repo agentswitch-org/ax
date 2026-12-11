@@ -213,6 +213,13 @@ read operations do not. Set host `shell = "pwsh"` for a PowerShell SSH server,
 such as `docker exec` that pass arguments directly. `ax config status` checks
 host compatibility.
 
+Use `ax preview remote/ID` to read a remote conversation and `ax attach remote/ID`
+(or Enter in the picker) to open it. On a Unix SSH host using the tmux backend,
+AX attaches the SSH terminal to the matching pane. If the conversation is stopped,
+AX resumes it inside tmux so it survives a dropped connection. Run the same attach
+again to reconnect. Set `mux = "none"` on the remote for direct terminal handoff
+without persistence. This applies to ordinary attach, not `--yolo` relaunches.
+
 ## Terminal shortcuts
 
 Add native bindings to your tmux config:

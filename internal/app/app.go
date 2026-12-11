@@ -466,6 +466,13 @@ func (a App) Attach(args []string) {
 		return
 	}
 	s := sessions[i]
+	if tmuxPath := sshAttachTmux(cfg.Mux); !yolo && tmuxPath != "" {
+		if err := a.attachSSHTmux(tmuxPath, byName[s.Harness], s, override); err != nil {
+			reportAttachError(s.ID, "attach over SSH", err)
+			exitFn(1)
+		}
+		return
+	}
 	if !yolo && os.Getenv("AX_SESSION_ID") != s.ID {
 		if win := a.sessionWindows(cfg, sessions)(s, os.Getenv("TMUX_PANE")); win != "" {
 			if err := a.focusSession(s, win); err != nil {
@@ -865,8 +872,13 @@ func (a App) List(args []string) {
 }
 
 func (a App) Preview(args []string) {
+	if host, rest := dehost(args); host != "" {
+		a.remoteVerb("preview", host, rest, false)
+		return
+	}
 	if len(args) < 1 {
 		exitf(1, "ax: preview needs a session id")
+		return
 	}
 	cfg := loadConfig()
 	db := models.Load()
