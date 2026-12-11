@@ -166,7 +166,7 @@ func TestClassifyCmd_UnrecognizedDashedArgGoesToPicker(t *testing.T) {
 }
 
 func TestIsKnownVerb(t *testing.T) {
-	for _, v := range []string{"new", "list", "kill", "read", "send", "metrics", "hook", "version", "help"} {
+	for _, v := range []string{"new", "list", "kill", "read", "send", "metrics", "hook", "skill", "version", "help"} {
 		if !isKnownVerb(v) {
 			t.Errorf("isKnownVerb(%q) = false, want true", v)
 		}

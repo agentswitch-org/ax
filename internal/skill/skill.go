@@ -1,0 +1,232 @@
+// Package skill makes the guide shipped in the AX executable discoverable to agents.
+package skill
+
+import (
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+)
+
+// Keep this loader stable. If it must change, recognize the exact previous
+// release's bytes too; never treat a marker or filename alone as ownership.
+//
+//go:embed SKILL.md
+var stub string
+
+//go:embed guide.md
+var guide string
+
+const usage = `Usage:
+  ax skill show                         Print the embedded operating guide
+  ax skill setup [--dry-run] [--json]   Install discovery stubs for this user
+  ax skill status [--json]              Inspect discovery paths without writing
+  ax skill remove [--dry-run] [--json]  Remove only unmodified AX stubs
+`
+
+type result struct {
+	Reader string `json:"reader"`
+	Path   string `json:"path"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Run is independent of AX runtime state so even a broken config, missing
+// harness, or unavailable remote host cannot hide the embedded guide.
+func Run(args []string, out, stderr io.Writer) int {
+	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help")) {
+		fmt.Fprint(out, usage)
+		return 0
+	}
+	cmd := args[0]
+	flags := flag.NewFlagSet("ax skill "+cmd, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, usage) }
+	var dry, asJSON bool
+	switch cmd {
+	case "setup", "remove":
+		flags.BoolVar(&dry, "dry-run", false, "preview without writing")
+		fallthrough
+	case "status":
+		flags.BoolVar(&asJSON, "json", false, "emit JSON")
+	case "show":
+	default:
+		fmt.Fprintf(stderr, "ax skill: unknown subcommand %q\n%s", cmd, usage)
+		return 2
+	}
+	if err := flags.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintf(stderr, "ax skill: unexpected argument %q\n%s", flags.Arg(0), usage)
+		return 2
+	}
+	if cmd == "show" {
+		_, err := io.WriteString(out, guide)
+		return reportErr(stderr, err)
+	}
+	targets, err := discoveryPaths()
+	if err != nil {
+		return reportErr(stderr, err)
+	}
+	code := 0
+	rows := make([]result, 0, len(targets))
+	for _, t := range targets {
+		r := result{Reader: t.reader, Path: filepath.Join(t.dir, "SKILL.md")}
+		r.Status, err = manage(t, cmd, dry)
+		if err != nil {
+			r.Status, r.Detail, code = "error", err.Error(), 1
+		} else if r.Status == "conflict" {
+			r.Detail = "not an unmodified AX stub; left untouched"
+			if cmd != "status" {
+				code = 1
+			}
+		}
+		rows = append(rows, r)
+	}
+	if asJSON {
+		err = json.NewEncoder(out).Encode(rows)
+	} else {
+		for _, r := range rows {
+			detail := r.Detail
+			if detail != "" {
+				detail = " (" + detail + ")"
+			}
+			if _, err = fmt.Fprintf(out, "%s: %s  %s%s\n", r.Reader, r.Status, r.Path, detail); err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		return reportErr(stderr, err)
+	}
+	return code
+}
+
+func reportErr(stderr io.Writer, err error) int {
+	if err == nil {
+		return 0
+	}
+	fmt.Fprintln(stderr, "ax skill:", err)
+	return 1
+}
+
+type target struct {
+	reader, dir string
+	detected    bool
+}
+
+func discoveryPaths() ([]target, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(home) {
+		return nil, fmt.Errorf("user home must be an absolute path: %q", home)
+	}
+	claude := os.Getenv("CLAUDE_CONFIG_DIR")
+	custom := claude != ""
+	if !custom {
+		claude = filepath.Join(home, ".claude")
+	} else if !filepath.IsAbs(claude) {
+		return nil, fmt.Errorf("CLAUDE_CONFIG_DIR must be an absolute path: %q", claude)
+	}
+	agy := filepath.Join(home, ".gemini", "antigravity-cli")
+	return []target{
+		{"shared (Codex, OpenCode, Pi)", filepath.Join(home, ".agents", "skills", "ax"), true},
+		{"Claude Code", filepath.Join(claude, "skills", "ax"), custom || detected(claude, "claude")},
+		{"Antigravity CLI", filepath.Join(agy, "skills", "ax"), detected(agy, "agy")},
+	}, nil
+}
+
+func detected(dir, exe string) bool {
+	if st, err := os.Stat(dir); err == nil && st.IsDir() {
+		return true
+	}
+	_, err := exec.LookPath(exe)
+	return err == nil
+}
+
+func manage(t target, cmd string, dry bool) (string, error) {
+	path := filepath.Join(t.dir, "SKILL.md")
+	st, err := os.Lstat(t.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if !t.detected {
+			return "not-detected", nil
+		}
+		if cmd != "setup" {
+			return "missing", nil
+		}
+		if dry {
+			return "would-install", nil
+		}
+		return "installed", install(t.dir, path)
+	}
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() { // Includes symlinks at the skill directory itself.
+		return "conflict", nil
+	}
+	st, err = os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "conflict", nil // Don't adopt someone else's directory.
+	}
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() || st.Size() != int64(len(stub)) {
+		return "conflict", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if string(b) != stub {
+		return "conflict", nil
+	}
+	if cmd != "remove" {
+		return "current", nil
+	}
+	if dry {
+		return "would-remove", nil
+	}
+	if err := os.Remove(path); err != nil {
+		return "", err
+	}
+	// Preserve any sibling files the user added; never recursively remove.
+	entries, err := os.ReadDir(t.dir)
+	if err == nil && len(entries) == 0 {
+		err = os.Remove(t.dir)
+	}
+	return "removed", err
+}
+
+func install(dir, path string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = os.Remove(dir) // Only if still empty.
+		return err
+	}
+	_, writeErr := f.WriteString(stub)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		_ = os.Remove(path)
+		_ = os.Remove(dir)
+		return err
+	}
+	return nil
+}

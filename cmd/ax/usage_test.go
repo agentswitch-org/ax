@@ -19,6 +19,13 @@ func TestUsageDocumentsAcceptedFlags(t *testing.T) {
 			t.Fatalf("usage does not document %s", flag)
 		}
 	}
+	// Discovery stubs and installers check help before invoking a verb that
+	// older releases might otherwise interpret as a default-harness prompt.
+	for _, hint := range []string{"  ax skill show", "  ax skill setup"} {
+		if !strings.Contains(out, hint) {
+			t.Fatalf("missing skill discovery hint %q", hint)
+		}
+	}
 	for _, obsolete := range []string{"ax coordinate", "ax run ", "ax ask", "ax prune", "--self-propel", "--headless", "--max-workers", "ax config sync", "ax config rollback", "export-profile", "apply-profile", "<id>|--run", "--exclude-self"} {
 		if strings.Contains(out, obsolete) {
 			t.Fatalf("usage still advertises %s", obsolete)

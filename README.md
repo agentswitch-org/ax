@@ -48,6 +48,27 @@ cd ax
 make install
 ```
 
+### Teach your agents to use AX
+
+After installing AX, run `ax skill setup` once as **your own user on each host**.
+Then start a new agent session (or reload its skills). It can find the `ax` skill
+from any repository, including when started outside AX. For example, ask:
+“Which session was working on the release, and what did it last report?”
+
+Setup writes a small `SKILL.md` under `~/.agents/skills/ax` for Codex, OpenCode,
+and Pi, even if none are installed yet. It also sets up Claude Code under
+`${CLAUDE_CONFIG_DIR:-~/.claude}/skills/ax` and Antigravity CLI under
+`~/.gemini/antigravity-cli/skills/ax` when their config directory or executable
+is present. Run setup again after adding a harness, or with `CLAUDE_CONFIG_DIR`
+set for each Claude profile. Setup neither installs hooks nor changes permissions
+in any harness. Other agents with shell access can run `ax skill show` directly.
+
+`ax skill show` prints the guide embedded in **this** AX binary; upgrading AX
+updates the guide without reinstalling the stub. `ax skill status --json` lists
+paths and conflicts. Preview changes with `ax skill setup --dry-run` or
+`ax skill remove --dry-run`. Setup never replaces a foreign or edited skill;
+remove deletes only unchanged AX stubs. Run `ax skill remove` before uninstalling AX.
+
 ## Use
 
 ```sh

@@ -95,6 +95,8 @@ homebrew_casks:
     homepage: https://github.com/agentswitch-org/ax
     description: Session switcher for LLM CLI agents
     license: "MIT"
+    caveats: |
+      To teach your coding agents to use AX, run `ax skill setup` as your user.
     binaries:
       - ax
     hooks:

@@ -1,0 +1,59 @@
+# Using AX from an agent
+
+AX finds coding-agent Sessions across harnesses. Use the CLI directly, from any
+working directory. Use `ax help` for syntax. Bare `ax`, `ax pick`, and `ax new`
+open interactive interfaces; they aren't discovery calls.
+
+## Find the right Session
+
+- Start with `ax list --json`. Read the `sessions` array: match the full `id`,
+  `harness`, `dir`, and `name` or `title`. Use `state` and `activity`, not the
+  transcript timestamp, to check whether a Session is live. An indexed Session
+  need not have a live pane. An empty list is not an error.
+- For “this Session,” `AX_SESSION_ID`, when set, is a hint; verify it against
+  the inventory. The most recent Session, the focused pane, and your own
+  Session can all be different. Ask if more than one matches the request.
+- Use `ax list --all --json` for archived history and `ax list --run NAME --json`
+  for one group. Use `ax list --federated --json` when the request includes
+  configured hosts. Keep remote IDs as `host/id`; don't strip the host prefix.
+- `ax search "phrase" --json` searches local transcripts. For “what did it
+  last report?”, use `ax read ID --limit 5 --format text` on the chosen Session.
+  `ax preview ID` gives a summary. Keep reads small and report only what the
+  request calls for. If a remote host is unavailable, don't substitute a local ID.
+
+## Navigate or organize
+
+- When the user wants to **go there**, use `ax attach ID` (or `ax attach host/ID`)
+  from the user's interactive terminal. This can change focus, resume the harness,
+  or take over that terminal. If you're running headless, give the user the
+  attach command. Don't attach just to read progress.
+- **Group without moving:** `ax tag ID --run release --add-label role=review`.
+  To rename it, use `ax tag ID --name "Release review"`. Check the result with
+  `ax list --run release --json`.
+  `--run` here is a group name, not a worker launcher.
+- **Move physically:** for example, in tmux `ax move ID --to release` moves the
+  whole window, including sibling panes, to the destination tmux session.
+  Confirm the intended scope first. Placement depends on the mux; report an
+  unsupported move rather than closing or relaunching a Session to imitate it.
+- `ax archive ID` hides a Session; `ax unarchive ID` restores it. Archiving is
+  not stopping. Don't kill, force-archive, interrupt, or bypass harness approvals
+  just to organize the list.
+
+## Hand a task to an existing agent
+
+1. Delegate only when asked. Identify the intended **live agent** Session and
+   verify its harness, host, directory, and recent activity. Don't send to
+   yourself, a guessed pane, or a Session waiting for unrelated user input.
+2. Feed a brief to `ax send ID --stdin` on standard input: the task, scope,
+   constraints, and expected reply. This submits input through a supported
+   multiplexer. If no reachable agent pane matches, stop and report that;
+   don't spray the request across Sessions or start another agent silently.
+3. A successful send means **delivered**, not **finished**. Read back with
+   `ax read ID --limit 5 --format text`; for new events use
+   `ax read ID --follow --from-now --timeout 30s`. If no reply is visible,
+   report “sent, awaiting reply.” Don't resend automatically.
+
+If asked to start a fresh Session instead, `ax codex "your task"` (or another
+configured harness) launches interactively in the current terminal. It does
+not return a supervised background worker. For a separate interactive Session,
+use a separate terminal or supported mux. AX doesn't schedule jobs or retries.

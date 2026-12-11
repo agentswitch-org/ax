@@ -14,6 +14,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/shell"
+	"github.com/agentswitch-org/ax/internal/skill"
 )
 
 var appCommands = map[string]func(app.App, []string){
@@ -44,6 +45,10 @@ var retiredCommands = map[string]bool{
 }
 
 func main() {
+	// Reading or installing the guide needs no AX config, mux, or session store.
+	if len(os.Args) > 1 && os.Args[1] == "skill" {
+		os.Exit(skill.Run(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	rawArgs := os.Args[1:]
 
 	cfg, err := config.Load()
@@ -193,7 +198,7 @@ func nearVerb(cmd string) string {
 	for _, v := range []string{
 		"pick", "new", "list", "attach", "preview", "search", "kill",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
-		"metrics", "host", "config", "hook",
+		"metrics", "host", "config", "hook", "skill",
 		"log", "models", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
@@ -222,7 +227,7 @@ func editDistanceAtMost1(a, b string) bool {
 }
 
 func isKnownVerb(cmd string) bool {
-	if appCommands[cmd] != nil {
+	if cmd == "skill" || appCommands[cmd] != nil {
 		return true
 	}
 	switch cmd {
@@ -284,6 +289,9 @@ func usage() {
                           report session cost, tokens, and duration
   ax host register --name N --transport T [--ax PATH]
   ax host deregister --name N
+  ax skill show           print this binary's guide for agents
+  ax skill setup|status|remove [--json] (setup/remove: --dry-run)
+                          manage discovery of the guide for the current user
   ax hook install <harness>
                           install native harness activity hooks
   ax config stores        show indexed stores and match counts

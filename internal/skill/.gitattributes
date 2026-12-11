@@ -1,0 +1,3 @@
+# The installed loader is identified by its exact bytes across builds.
+SKILL.md text eol=lf
+guide.md text eol=lf
