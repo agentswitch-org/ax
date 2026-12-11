@@ -103,7 +103,7 @@ func (p *picker) chooseView(title string, labels []string) int {
 		return fuzzy.Rank(query, labels, 0, func(i int) string { return labels[i] })
 	}, func(query string, items []string, menu *menuState) []string {
 		return p.overlay(chooseBox(p.sc, title, "", query, items, menu))
-	}, true, true, false)
+	}, p.Config.PopupVimOn(), true, false)
 	if ok {
 		return slices.Index(labels, item)
 	}

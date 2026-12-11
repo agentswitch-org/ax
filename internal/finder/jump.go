@@ -28,7 +28,7 @@ func (p *picker) jumpModal() (session.Session, bool) {
 		return fuzzy.Rank(strings.TrimSpace(query), cands, jumpRows, func(i int) string { return texts[i] })
 	}, func(query string, shown []session.Session, menu *menuState) []string {
 		return p.overlay(p.jumpBox(query, shown, menu))
-	}, false, true, false)
+	}, p.Config.PopupVimOn(), true, false)
 	return selected, ok
 }
 
@@ -49,7 +49,7 @@ func (p *picker) jumpBox(query string, shown []session.Session, menu *menuState)
 		}
 		body = append(body, line)
 	}
-	return menu.box(p.sc, inner, []string{view.ANSI("1;36", "jump ❯ ") + query + "\x1b[7m \x1b[0m"}, body, []string{view.ANSI("2", "type to find · enter opens · esc closes")})
+	return menu.box(p.sc, inner, []string{view.ANSI("1;36", "jump ❯ ") + query + "\x1b[7m \x1b[0m"}, body, []string{view.ANSI("2", cmp.Or(menu.filter.hint(), "type to find · enter opens · esc closes"))})
 }
 
 func (p *picker) yankSel() {

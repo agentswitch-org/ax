@@ -67,7 +67,7 @@ func TestStatePopupMouseSelection(t *testing.T) {
 	defer out.Close()
 	p := newTestPicker(nil, nil)
 	p.sc = &screen{out: out, rows: 24, cols: 80, events: make(chan ev, 3)}
-	menu := &menuState{}
+	menu := &menuState{filter: filterInsert}
 	var labels []string
 	for _, choice := range stateChoices {
 		labels = append(labels, choice.label)

@@ -53,7 +53,12 @@ func main() {
 		os.Exit(1)
 	}
 	m := mux.New(cfg.Mux)
-	a := app.New(app.Deps{Find: finder.New(m), Mux: m, Dirs: dirs.New()})
+	popupVim := cfg.PopupVimOn()
+	// The initiating picker can override this one remote `new` invocation.
+	if name == "new" && len(args) > 0 && (args[0] == "--popup-vim=false" || args[0] == "--popup-vim=true") {
+		popupVim, args = args[0] == "--popup-vim=true", args[1:]
+	}
+	a := app.New(app.Deps{Find: finder.New(m, popupVim), Mux: m, Dirs: dirs.New()})
 
 	switch action {
 	case actionPick:

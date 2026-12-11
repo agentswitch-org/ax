@@ -37,6 +37,7 @@ type Host struct {
 }
 
 type Config struct {
+	PopupVim       *bool                 `toml:"popup_vim"`
 	Layout         string                `toml:"layout"`
 	Mouse          *bool                 `toml:"mouse"`
 	Harnesses      []Harness             `toml:"harness"`
@@ -55,6 +56,8 @@ type Config struct {
 	Offline        bool                  `toml:"offline"`
 	AutoStores     *bool                 `toml:"auto_stores"`
 }
+
+func (c Config) PopupVimOn() bool { return c.PopupVim == nil || *c.PopupVim }
 
 func (c Config) AutoStoresOn() bool {
 	return c.AutoStores == nil || *c.AutoStores

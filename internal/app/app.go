@@ -92,7 +92,7 @@ func (a App) act(choice finder.Choice) {
 	byName := harnessByName(cfg.Harnesses)
 	hostByName := hostsByName(cfg.Hosts)
 	if choice.New || choice.NewArgs {
-		reportLaunchError(a.newSession(choice.Hosts, hostByName, choice.NewArgs))
+		reportLaunchError(a.newSession(choice.Hosts, hostByName, choice.NewArgs, cfg.PopupVim))
 		return
 	}
 	if len(choice.Picked) == 0 {
@@ -704,7 +704,7 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string) error
 	return execNativeFn(newid, plan)
 }
 
-func (a App) newSession(hosts []view.HostStatus, hostByName map[string]config.Host, withArgs bool) error {
+func (a App) newSession(hosts []view.HostStatus, hostByName map[string]config.Host, withArgs bool, popupVim *bool) error {
 	var names []string
 	for _, h := range hosts {
 		if h.State == view.HostLocal || h.State == view.HostOnline {
@@ -723,6 +723,9 @@ func (a App) newSession(hosts []view.HostStatus, hostByName map[string]config.Ho
 		return a.newLocalSession("", withArgs, nil)
 	}
 	args := []string{"new"}
+	if popupVim != nil {
+		args = append(args, fmt.Sprintf("--popup-vim=%t", *popupVim))
+	}
 	if withArgs {
 		args = append(args, "--with-args")
 	}
@@ -782,6 +785,10 @@ func browseDirsWithReadDir(query string, base []string, readDir func(string) ([]
 	if err != nil {
 		return out
 	}
+	if q != "" && leaf == "" {
+		// The directory itself is a valid choice, even when it has no children.
+		out = append([]string{q}, slices.DeleteFunc(out, func(dir string) bool { return dir == q })...)
+	}
 	showHidden := q != "" && strings.HasPrefix(leaf, ".")
 	for _, e := range entries {
 		if e.IsDir() && (showHidden || !strings.HasPrefix(e.Name(), ".")) {
@@ -793,7 +800,7 @@ func browseDirsWithReadDir(query string, base []string, readDir func(string) ([]
 
 func browsePrefix(q string) (prefix, leaf string, ok bool) {
 	switch {
-	case q == "":
+	case q == "" || q == "~":
 		return "~/", "", true
 	case strings.HasPrefix(q, "/"), strings.HasPrefix(q, "~"), isWindowsPathQuery(q):
 		sep := lastPathSeparator(q)

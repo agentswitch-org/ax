@@ -116,7 +116,7 @@ func chooseViewForTest(t *testing.T, p *picker, action keys.Action, label string
 		p.sc.events <- ev{t: evRune, r: r}
 	}
 	if label == "" {
-		p.sc.events <- ev{t: evEsc}
+		p.sc.events <- ev{t: evCtrlC}
 	} else {
 		p.sc.events <- ev{t: evEnter}
 	}

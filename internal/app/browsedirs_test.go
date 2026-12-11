@@ -2,6 +2,8 @@ package app
 
 import (
 	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -33,6 +35,23 @@ func (i fakeFileInfo) Mode() fs.FileMode {
 func (i fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (i fakeFileInfo) IsDir() bool        { return i.dir }
 func (i fakeFileInfo) Sys() any           { return nil }
+
+func TestBrowseHomeIsSelectableAndListsChildren(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := os.Mkdir(filepath.Join(home, "project"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"~", "~/"} {
+		if got, want := browseDirs(query, nil), []string{query, "~/project"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("browse %q = %#v, want %#v", query, got, want)
+		}
+	}
+	if got := browseDirs("~/project/", nil); !reflect.DeepEqual(got, []string{"~/project/"}) {
+		t.Fatalf("empty directory not selectable: %v", got)
+	}
+}
 
 func TestBrowseDirsWindowsPathQueries(t *testing.T) {
 	entries := []fs.DirEntry{

@@ -178,7 +178,7 @@ func TestTerminalReaderDeadlinesAndBuffering(t *testing.T) {
 
 func TestPromptReportsMissingTerminal(t *testing.T) {
 	if os.Getenv("AX_TEST_PROMPT_NO_TTY") == "1" {
-		text, err := New(nil).Prompt("fixture", "")
+		text, err := New(nil, true).Prompt("fixture", "")
 		if err == nil || text != "" {
 			t.Fatalf("prompt without terminal: text=%q error=%v", text, err)
 		}

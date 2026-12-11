@@ -1,2 +1,3 @@
 layout = "stacked"
 mouse = true
+popup_vim = true

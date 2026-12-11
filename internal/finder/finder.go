@@ -62,9 +62,10 @@ type Choice struct {
 	Sessions []session.Session
 }
 
-func New(m mux.Multiplexer) Finder { return &tui{mx: m} }
+func New(m mux.Multiplexer, popupVim bool) Finder { return &tui{mx: m, popupVim: popupVim} }
 
 type tui struct {
+	popupVim  bool
 	mx        mux.Multiplexer
 	lastFrame []string
 }
@@ -82,11 +83,11 @@ func (t *tui) Pick(v View) (Choice, error) {
 }
 
 func (t *tui) Choose(prompt, header string, items, expect []string) (string, string, error) {
-	return runChoose(prompt, header, items, nil, expect, t.lastFrame)
+	return runChoose(prompt, header, items, nil, expect, t.lastFrame, t.popupVim)
 }
 
 func (t *tui) ChooseDir(prompt, header string, browse func(string) []string, expect []string) (string, string, error) {
-	return runChoose(prompt, header, nil, browse, expect, t.lastFrame)
+	return runChoose(prompt, header, nil, browse, expect, t.lastFrame, t.popupVim)
 }
 
 func (t *tui) Prompt(label, initial string) (string, error) {

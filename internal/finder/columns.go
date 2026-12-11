@@ -230,9 +230,9 @@ func (p *picker) columnEditor() {
 	rows := p.currentColRows()
 	base := p.baseColRows()
 	expanded := maps.Clone(p.expandedCols)
-	menu := &menuState{controls: []menuControl{
+	menu := &menuState{filter: initialFilterMode(p.Config.PopupVimOn()), controls: []menuControl{
 		{"Ctrl-U clear", ev{t: evCtrl, r: 'u'}}, {"Ctrl-R reset", ev{t: evCtrl, r: 'r'}},
-		{"Enter apply", ev{t: evEnter}}, {"Esc cancel", ev{t: evEsc}},
+		{"Enter apply", ev{t: evEnter}}, {"Ctrl-C cancel", ev{t: evCtrlC}},
 	}}
 	query, selected, notice := "", view.ColumnKey(p.Config, p.selCol), ""
 	for {
@@ -248,7 +248,7 @@ func (p *picker) columnEditor() {
 		}
 		preview := p.columnPreview(rows, expanded, key)
 		p.sc.render(preview.overlay(p.colBox(rows, matches, menu, query, notice)))
-		e, handled := menu.next(p.sc, len(matches), false, ev{t: evRune, r: ' '})
+		e, handled := menu.nextFiltered(p.sc, len(matches), ev{t: evRune, r: ' '})
 		notice = ""
 		if handled {
 			continue
@@ -297,7 +297,9 @@ func (p *picker) columnEditor() {
 				selected = rows[to].key
 			}
 		case evBack:
-			query, menu.cursor = dropLastRune(query), 0
+			if menu.filter != filterNormal {
+				query, menu.cursor = dropLastRune(query), 0
+			}
 		case evCtrl:
 			switch e.r {
 			case 'r':
@@ -335,8 +337,10 @@ func (p *picker) columnEditor() {
 					delete(expanded, rows[i].key)
 				}
 			default:
-				query += string(e.r)
-				menu.cursor = 0
+				if menu.filter != filterNormal {
+					query += string(e.r)
+					menu.cursor = 0
+				}
 			}
 		}
 	}
@@ -380,7 +384,7 @@ func (p *picker) colBox(rows []colRow, matches []int, menu *menuState, query, no
 		menu.hints = nil
 	}
 	menu.hintLine = view.Clip(help, inner)
-	return menu.box(p.sc, inner, []string{view.ANSI("1;36", "columns"), "search ❯ " + query + "\x1b[7m \x1b[0m"}, body, []string{view.ANSI("2", view.Clip(help, inner))})
+	return menu.box(p.sc, inner, []string{view.ANSI("1;36", strings.TrimSpace("columns  "+menu.filter.hint())), "search ❯ " + query + "\x1b[7m \x1b[0m"}, body, []string{view.ANSI("2", view.Clip(help, inner))})
 }
 
 func (p *picker) colBodyRows() int {

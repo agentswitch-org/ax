@@ -142,6 +142,7 @@ Built-in harnesses work without a config file. Copy
 | --- | --- |
 | `layout = "side-by-side"` | Explorer left, preview right; default is `"stacked"` |
 | `mouse = false` | Disable mouse capture |
+| `popup_vim = false` | Turn off Vim modes in filterable popups; type to filter and Esc cancels |
 | `columns = ["harness", "name", "dir", "opened"]` | Set initial columns |
 | `default_harness = "codex"` | Allow `ax "prompt"`; verbs and harness names take precedence |
 | `auto_stores = false` | Use only configured transcript paths |
@@ -156,6 +157,13 @@ for each layout; small terminals fall back to stacked. tmux may intercept Ctrl-L
 use `\` or change its binding. `[keys]` overrides picker actions. `[[column]]`
 entries accept `key`, `width`, and `visible`; the column dialog saves overrides
 and can reset them to config defaults.
+
+Filterable popups start in **INSERT**: type to filter, then press `Esc` once to
+keep the filter and navigate with `j`/`k`. Press `i` to edit again, `Enter` to
+select, or `Esc` in **NORMAL** to cancel. `Ctrl-C` cancels from either mode.
+In the directory chooser, `~` selects home and `~/` lists its directories. Over
+SSH these paths refer to the remote user. An explicit `popup_vim` setting is
+passed to remote `ax new` for that invocation; it does not edit the host config.
 
 Harness overrides merge by name. For additional transcript stores:
 

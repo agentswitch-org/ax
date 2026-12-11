@@ -17,7 +17,10 @@ func TestChooseInteractions(t *testing.T) {
 	}{
 		{name: "retain cursor after filter", events: []ev{{t: evDown}, {t: evRune, r: 'x'}, {t: evEnter}}, want: "xb", accepted: true, queries: []string{"", "x"}},
 		{name: "jump resets cursor", events: []ev{{t: evDown}, {t: evRune, r: 'x'}, {t: evEnter}}, reset: true, want: "xa", accepted: true, queries: []string{"", "x"}},
-		{name: "vim navigation", events: []ev{{t: evRune, r: 'G'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'j'}, {t: evEnter}}, vim: true, want: "b", accepted: true, queries: []string{""}},
+		{name: "vim navigation", events: []ev{{t: evEsc}, {t: evRune, r: 'G'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'j'}, {t: evEnter}}, vim: true, want: "b", accepted: true, queries: []string{""}},
+		{name: "edit preserved filter", vim: true, events: []ev{{t: evRune, r: 'j'}, {t: evEsc}, {t: evRune, r: 'j'}, {t: evRune, r: 'x'}, {t: evRune, r: 'i'}, {t: evRune, r: 'k'}, {t: evEnter}}, want: "jkb", accepted: true, queries: []string{"", "j", "jk"}},
+		{name: "normal escape cancels", vim: true, events: []ev{{t: evRune, r: 'a'}, {t: evEsc}, {t: evEsc}}, queries: []string{"", "a"}},
+		{name: "plain escape cancels", events: []ev{{t: evRune, r: 'j'}, {t: evEsc}}, queries: []string{"", "j"}},
 		{name: "directory query", events: []ev{{t: evRune, r: 'j'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'G'}, {t: evEnter}}, want: "jkgGa", accepted: true, queries: []string{"", "j", "jk", "jkg", "jkgG"}},
 		{name: "unicode backspace", events: []ev{{t: evRune, r: 'é'}, {t: evBack}, {t: evEnter}}, want: "a", accepted: true, queries: []string{"", "é", ""}},
 		{name: "tab accepted", events: []ev{{t: evTab}}, tab: true, want: "a", key: "tab", accepted: true, queries: []string{""}},
