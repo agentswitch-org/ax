@@ -39,7 +39,7 @@ func inspectTmuxForeground(p *Pane, tty string, names map[string]bool, hosts []c
 		p.SessionID = ""
 	} // Grok's launch ID can outlive /resume or /new
 	checkAgy := p.Cmd == "agy" && names["agy"]
-	checkNative := names[p.Cmd] && (p.Cmd == "codex" || p.Cmd == "claude" || p.Cmd == "opencode")
+	checkNative := names[p.Cmd] && (p.Cmd == "codex" || p.Cmd == "claude" || p.Cmd == "opencode" || p.Cmd == "pi")
 	if !checkNative && !checkAgy && !checkGrok && attach == "" && !interpreter(p.Cmd) && p.Cmd != "muse" && !strings.HasPrefix(p.Cmd, "muse-bin-") {
 		return
 	}
@@ -84,7 +84,7 @@ func foregroundClient(listing, paneCmd string, names map[string]bool, attach str
 			if attach != "" && (f[4] == attach || strings.HasPrefix(f[4], attach+" ")) {
 				name = "ssh"
 			}
-		case (paneCmd == "codex" || paneCmd == "claude" || paneCmd == "opencode") && cmd == paneCmd && names[cmd]:
+		case (paneCmd == "codex" || paneCmd == "claude" || paneCmd == "opencode" || paneCmd == "pi") && cmd == paneCmd && names[cmd]:
 			name = cmd
 		case paneCmd == "agy" && cmd == "agy" && names["agy"]:
 			name = "agy"

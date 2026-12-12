@@ -508,6 +508,7 @@ func (tmux) Inventory() (Inventory, error) {
 		ps = append(ps, pane)
 	}
 	identifyGrokPanes(ps, cfg)
+	identifyPiPanes(ps)
 	inv.indexPanes(ps)
 	inv.completeTmux = true
 	return inv, nil

@@ -303,6 +303,8 @@ Session even when several clients share a directory. If you have a `pane-…`
 ID, use `ax preview PANE_ID` to see the Target, current Session ID and visible
 screen without switching focus. Use the saved ID for `ax read` and `ax send`.
 
+For a direct `ax pi` launch in tmux, AX loads a Pi extension for that process only. It reports the active Session ID to `$XDG_STATE_HOME/ax/pi-tui` (by default `~/.local/state/ax/pi-tui`). AX checks that report against the foreground process and its start time, so `ax send` can follow a Session switch without a manual pane tag. A missing or expired report can leave the pane unlinked. `ax pi --no-extensions` skips the extension.
+
 For Grok Build TUI, `ax new grok` starts `grok --session-id <uuid>`. AX indexes `~/.grok/sessions/*/*/summary.json`, reads conversation text from `updates.jsonl`, and uses `grok --resume <uuid>` for stopped Sessions. In tmux, AX matches the foreground Grok process to `active_sessions.json` by PID and process start time. If Grok has several Sessions open in one process, AX won’t guess which one the pane shows. Grok transcript conversion is not supported.
 
 Custom harnesses specify `name`, `format` (`claude`, `codex`, `pi`, `opencode`, `grok`, or `antigravity`),

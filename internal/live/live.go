@@ -68,7 +68,7 @@ func Snapshot() map[string]Entry {
 		if strings.HasPrefix(e.Name(), ".") || axdir.ValidateSessionID(e.Name()) != nil {
 			continue
 		}
-		if entry := launchRecord(e.Name()); entry.PID > 0 && !staleAntigravityLaunch(e.Name(), entry) && !staleOpenCodeLaunch(e.Name(), entry) {
+		if entry := launchRecord(e.Name()); entry.PID > 0 && !staleAntigravityLaunch(e.Name(), entry) && !staleOpenCodeLaunch(e.Name(), entry) && !stalePiLaunch(e.Name(), entry) {
 			out[e.Name()] = entry
 		}
 	}

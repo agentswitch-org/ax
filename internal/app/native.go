@@ -324,6 +324,7 @@ func (a App) LaunchNative(name string, args []string) {
 	exitOnError(err, 1, "ax:")
 	prepareOpenCode(h, &plan)
 	prepareCodexIdentity(h, &plan)
+	preparePiRoute(h, id, &plan)
 	if err := execNativeFn(id, plan); err != nil {
 		exitf(1, "ax: %v", err)
 	}

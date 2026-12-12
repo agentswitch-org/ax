@@ -14,6 +14,10 @@ func TestForegroundClient(t *testing.T) {
 		{"versioned muse", "muse-bin-1.4.28", "2 2 2 /home/me/.local/bin/muse-bin-1.4.28-R10562.1", "muse"},
 		{"unrelated binary", "muse-bin-1.4.28", "2 2 2 /bin/muse-bin-1.4.28-test", ""},
 		{"node harness", "node", "2 2 2 node /somewhere/pi", "pi"},
+		{"Pi process title", "node", "2 2 2 pi", "pi"},
+		{"native Pi", "pi", "2 2 2 pi", "pi"},
+		{"background Pi", "node", "2 2 3 pi", ""},
+		{"ambiguous Pi", "node", "2 2 2 pi\n3 2 2 pi", ""},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			pid, name := foregroundClient(tc.ps, tc.cmd, map[string]bool{"pi": true}, route)
