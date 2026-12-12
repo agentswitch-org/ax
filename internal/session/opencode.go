@@ -35,9 +35,13 @@ func indexOpencode(dbPath string) []Session {
 	var out []Session
 	seen := map[string]bool{}
 	for _, table := range []struct{ session, message string }{{"session_v2", "session_message"}, {"session", "message"}} {
-		rows, err := db.Query(`SELECT id, COALESCE(directory,''), COALESCE(title,''), COALESCE(model,''), cost,
-			COALESCE(tokens_input,0), COALESCE(tokens_output,0), COALESCE(tokens_cache_read,0), COALESCE(tokens_cache_write,0), time_updated
-			FROM ` + table.session + ` ORDER BY time_updated DESC`)
+		const columns = `SELECT id, COALESCE(directory,''), COALESCE(title,''), COALESCE(model,''), cost,
+			COALESCE(tokens_input,0), COALESCE(tokens_output,0), COALESCE(tokens_cache_read,0), COALESCE(tokens_cache_write,0), `
+		from := ` FROM ` + table.session + ` ORDER BY time_updated DESC`
+		rows, err := db.Query(columns + `COALESCE(NULLIF(time_updated,0), time_created)` + from)
+		if err != nil { // Older stores may not expose time_created.
+			rows, err = db.Query(columns + `time_updated` + from)
+		}
 		if err != nil {
 			continue
 		}
@@ -85,16 +89,24 @@ func indexOpencode(dbPath string) []Session {
 		} else {
 			axlog.Printf("opencode parent metadata unavailable: %v", err)
 		}
-		if rows, err := db.Query(`SELECT session_id, json_extract(data,'$.tokens.input'),
-			json_extract(data,'$.tokens.cache.read'), MAX(time_created) FROM ` + table.message + `
+		if rows, err := db.Query(`SELECT session_id, COALESCE(NULLIF(json_extract(data,'$.tokens.total'),0),
+			COALESCE(json_extract(data,'$.tokens.input'),0) + COALESCE(json_extract(data,'$.tokens.output'),0) +
+			COALESCE(json_extract(data,'$.tokens.cache.read'),0) + COALESCE(json_extract(data,'$.tokens.cache.write'),0)),
+			COALESCE(json_extract(data,'$.modelID'),json_extract(data,'$.model.id')), MAX(time_created) FROM ` + table.message + `
 			WHERE json_extract(data,'$.tokens') IS NOT NULL GROUP BY session_id`); err == nil {
 			for rows.Next() {
 				var id string
-				var input, cache, created sql.NullInt64
-				if err := rows.Scan(&id, &input, &cache, &created); err != nil {
+				var used, created sql.NullInt64
+				var model sql.NullString
+				if err := rows.Scan(&id, &used, &model, &created); err != nil {
 					axlog.Printf("opencode context scan: %v", err)
 				} else if i, ok := byID[id]; ok {
-					out[i].CtxTok = int(input.Int64 + cache.Int64)
+					if out[i].Model == "" {
+						out[i].Model = model.String
+					}
+					if model.String == "" || model.String == out[i].Model {
+						out[i].CtxTok = int(used.Int64)
+					}
 				}
 			}
 			if err := rows.Err(); err != nil {
@@ -107,18 +119,28 @@ func indexOpencode(dbPath string) []Session {
 		if table.message == "session_message" {
 			role = "type"
 		}
-		rows, err = db.Query(`SELECT session_id, MAX(COALESCE(json_extract(data,'$.time.completed'), time_created))
+		rows, err = db.Query(`SELECT session_id, ` + role + `, COALESCE(json_extract(data,'$.finish'),''),
+			json_extract(data,'$.time.completed'), json_extract(data,'$.error') IS NOT NULL,
+			MAX(COALESCE(NULLIF(json_extract(data,'$.time.completed'),0), time_created))
 			FROM ` + table.message + ` WHERE ` + role + ` IN ('user','assistant') GROUP BY session_id`)
 		if err != nil {
 			axlog.Printf("opencode activity: %v", err)
 		} else {
 			for rows.Next() {
-				var id string
-				var stamp sql.NullInt64
-				if err := rows.Scan(&id, &stamp); err != nil {
+				var id, speaker, finish string
+				var completed, stamp sql.NullInt64
+				var failed bool
+				if err := rows.Scan(&id, &speaker, &finish, &completed, &failed, &stamp); err != nil {
 					axlog.Printf("opencode activity: %v", err)
 				} else if i, ok := byID[id]; ok && stamp.Valid {
-					activity[i-start] = opencodeTime(stamp)
+					at := opencodeTime(stamp)
+					activity[i-start] = at
+					switch {
+					case speaker == "user" || finish == "tool-calls":
+						out[i].recordTurn("working", at)
+					case failed || completed.Valid && finish != "":
+						out[i].recordTurn("stop", at)
+					}
 				}
 			}
 			if err := rows.Err(); err != nil {
@@ -167,7 +189,7 @@ func openCodeExecutionTimes(db *sql.DB, sessions []Session, byID map[string]int)
 }
 
 func opencodeTime(value sql.NullInt64) time.Time {
-	if !value.Valid {
+	if !value.Valid || value.Int64 <= 0 {
 		return time.Time{}
 	}
 	return time.UnixMilli(value.Int64)
@@ -175,10 +197,23 @@ func opencodeTime(value sql.NullInt64) time.Time {
 
 func opencodeModel(j string) string {
 	var m struct {
-		ID string `json:"id"`
+		ID      string `json:"id"`
+		ModelID string `json:"modelID"`
 	}
-	json.Unmarshal([]byte(j), &m)
-	return m.ID
+	if json.Unmarshal([]byte(j), &m) == nil {
+		if m.ID != "" {
+			return m.ID
+		}
+		return m.ModelID
+	}
+	var id string
+	if json.Unmarshal([]byte(j), &id) == nil {
+		return id
+	}
+	if !strings.ContainsAny(j, "{}[]\" \t\r\n") {
+		return j
+	}
+	return ""
 }
 
 func ensureOpencodeSidecar(db *sql.DB, s Session, fresh time.Time) string {

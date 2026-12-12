@@ -33,6 +33,7 @@ var storeSpecs = []storeSpec{
 	{format: "codex", envVar: "CODEX_HOME", homeSub: []string{".codex"}, fileSub: []string{"sessions", "*", "*", "*", "rollout-*.jsonl"}, extraFileSubs: [][]string{{"archived_sessions", "rollout-*.jsonl"}}},
 	{format: "pi", envVar: "PI_CODING_AGENT_DIR", homeSub: []string{".pi", "agent"}, fileSub: []string{"sessions", "*", "*.jsonl"}, extraFileSubs: [][]string{{"sessions", "*", "*", "*", "run-*", "session.jsonl"}}},
 
+	{format: "grok", envVar: "GROK_HOME", homeSub: []string{".grok"}, fileSub: []string{"sessions", "*", "*", "summary.json"}},
 	{format: "opencode", dbEnv: "OPENCODE_DB", envVar: "XDG_DATA_HOME", homeSub: []string{".local", "share"}, dbSub: []string{"opencode", "opencode.db"}},
 	{format: "antigravity", homeSub: []string{".gemini", "antigravity-cli"}, dbSub: []string{"conversation_summaries.db"}},
 }
@@ -173,6 +174,10 @@ func (h Harness) EffectiveStores() []Store {
 func (h Harness) TranscriptStore(path string) (Store, bool) {
 	if path == "" {
 		return Store{}, false
+	}
+	// Grok indexes the summary but reads the adjacent ACP transcript.
+	if h.Format == "grok" && filepath.Base(path) == "updates.jsonl" {
+		path = filepath.Join(filepath.Dir(path), "summary.json")
 	}
 	for _, st := range h.EffectiveStores() {
 		match, err := filepath.Match(st.Glob, path)

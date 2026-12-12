@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"path/filepath"
@@ -47,16 +48,30 @@ type Details struct {
 
 type Session struct {
 	Details
-	Host       string
-	Database   string
-	Isolated   bool
-	File       string
-	LivePane   string `json:"-"`
-	LastOpened time.Time
-	Created    time.Time
-	Effort     string
-	TurnState  string    `json:",omitempty"` // last explicit harness turn signal, not process liveness
-	TurnAt     time.Time `json:",omitzero"`
+	Host         string
+	Format       string    `json:"-"`
+	TranscriptAt time.Time `json:"-"`
+	Database     string
+	Isolated     bool
+	File         string
+	LivePane     string `json:"-"`
+	LastOpened   time.Time
+	Created      time.Time
+	Effort       string
+	TurnState    string    `json:",omitempty"` // last explicit harness turn signal, not process liveness
+	TurnAt       time.Time `json:",omitzero"`
+	Bypass       bool      `json:",omitempty"`
+	BypassAt     time.Time `json:",omitzero"` // last explicit Codex permission setting
+}
+
+func (s *Session) setModel(model string) {
+	if model == "" {
+		return
+	}
+	if s.Model != "" && s.Model != model {
+		s.CtxTok, s.CtxWindow = 0, 0
+	}
+	s.Model = model
 }
 
 func (s *Session) recordTurn(value string, at time.Time) {
@@ -112,7 +127,7 @@ func Index(cfg config.Config) []Session {
 				if changed == nil {
 					changed = make(map[string]cacheEntry, len(cache)+1)
 				}
-				changed[file.path] = cacheEntry{MTime: file.info.ModTime().UnixNano(), Size: file.info.Size(), Format: h.Format, IDRe: h.IDRe, Sess: *file.sess}
+				changed[file.path] = cacheEntry{UpdatesMTime: file.updatesMTime, UsageMTime: file.usageMTime, MTime: file.info.ModTime().UnixNano(), Size: file.info.Size(), Format: h.Format, IDRe: h.IDRe, Sess: *file.sess}
 			} else {
 				delete(changed, file.path)
 			}
@@ -128,6 +143,11 @@ func Index(cfg config.Config) []Session {
 			add := func(s Session) {
 				if axdir.ValidateSessionID(s.ID) != nil {
 					return
+				}
+				// Resolve missing clocks after merging any database summary, on
+				// both fresh reads and cache hits, before deduplication and sorting.
+				if s.Last.IsZero() {
+					s.Last = cmp.Or(s.TurnAt, s.TranscriptAt, s.Created)
 				}
 				if prev, found := seenID[s.ID]; found {
 					if prev.store == priority && s.Last.After(out[prev.row].Last) {
@@ -161,6 +181,9 @@ func Index(cfg config.Config) []Session {
 		}
 		if h.Format == "pi" {
 			markPiSubagents(out[start:], parents)
+		} else if h.Format == "grok" {
+			markGrokSubagents(out[start:])
+			grokContextWindows(out[start:])
 		}
 	}
 
@@ -220,12 +243,15 @@ func ApplyMetadata(sessions []Session) {
 
 func (s *Session) ApplyMeta(m meta.Meta) {
 	s.Name, s.Group, s.Mode = cmp.Or(m.Name, s.Name), m.Group, m.Mode
-	s.Effort, s.Labels = m.Effort, m.Labels
+	s.Effort, s.Labels = cmp.Or(m.Effort, s.Effort), m.Labels
 	s.Archived, s.ArchivedAt = m.Archived, m.ArchivedAt
 }
 
 func inStore(s Session, h config.Harness, store config.Store) Session {
-	s.Harness, s.Store = h.Name, store.Label
+	s.Harness, s.Store, s.Format = h.Name, store.Label, h.Format
+	if s.CtxWindow == 0 && s.Model != "" {
+		s.CtxWindow = max(0, h.ContextWindows[s.Model])
+	}
 	s.Dir = config.TranslateCwd(store, s.Dir)
 	return s
 }
@@ -296,11 +322,13 @@ type messageRecord struct {
 }
 
 type messageBody struct {
-	ID      string          `json:"id"`
-	Role    string          `json:"role"`
-	Model   string          `json:"model"`
-	Content json.RawMessage `json:"content"`
-	Usage   struct {
+	ID         string          `json:"id"`
+	Role       string          `json:"role"`
+	Model      string          `json:"model"`
+	ClaudeStop string          `json:"stop_reason"`
+	PiStop     string          `json:"stopReason"`
+	Content    json.RawMessage `json:"content"`
+	Usage      struct {
 		Input        int `json:"input_tokens"`
 		Output       int `json:"output_tokens"`
 		CacheRead    int `json:"cache_read_input_tokens"`
@@ -337,6 +365,7 @@ func (r messageRecord) role(claude bool) string {
 func parseMessages(path string, claude bool) *Session {
 	unknownCost := false
 	seen := map[string]bool{}
+	questions := map[string]bool{}
 	var activity time.Time
 	s := parseRecords(path, func(s *Session, r *messageRecord) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
@@ -361,13 +390,47 @@ func parseMessages(path string, claude bool) *Session {
 		if claude && r.AiTitle != "" {
 			s.Title = r.AiTitle
 		}
-		if !claude && r.Type == "model_change" && r.ModelID != "" {
-			s.Model = r.ModelID
+		if !claude && r.Type == "model_change" {
+			s.setModel(r.ModelID)
 		}
+		if !claude && r.Type == "compaction" {
+			s.CtxTok = 0
+		} // tokensBefore is not current usage
 		m, role := r.Message, r.role(claude)
 		text := ""
 		if role == "user" {
 			text = extractText(m.Content)
+		}
+		if claude && (role == "user" || role == "assistant") && (len(questions) > 0 || bytes.Contains(m.Content, []byte(`"AskUserQuestion"`))) {
+			var blocks []struct {
+				Type, Name, ID string
+				ToolUseID      string `json:"tool_use_id"`
+			}
+			_ = json.Unmarshal(m.Content, &blocks)
+			if role == "user" && titleText(text) != "" {
+				clear(questions)
+			}
+			for _, b := range blocks {
+				switch {
+				case role == "assistant" && b.Type == "tool_use" && b.Name == "AskUserQuestion" && b.ID != "":
+					questions[b.ID] = true
+					s.recordTurn("blocked", stamp)
+				case role == "user" && b.Type == "tool_result":
+					delete(questions, b.ToolUseID)
+				}
+			}
+		}
+		switch {
+		case role == "assistant" && claude && (m.ClaudeStop == "end_turn" || m.ClaudeStop == "max_tokens" || m.ClaudeStop == "stop_sequence" || m.ClaudeStop == "refusal"):
+			clear(questions)
+			s.recordTurn("stop", stamp)
+		case len(questions) > 0:
+		case role == "user" && (text == "" || titleText(text) != "") || role == "toolResult":
+			s.recordTurn("working", stamp)
+		case role == "assistant" && !claude && (m.PiStop == "stop" || m.PiStop == "aborted" || m.PiStop == "error"):
+			s.recordTurn("stop", stamp)
+		case role == "assistant" && (claude && m.ClaudeStop == "tool_use" || !claude && m.PiStop == "toolUse"):
+			s.recordTurn("working", stamp)
 		}
 		if role != "" && role != "system" && (role != "user" || text == "" || titleText(text) != "") && stamp.After(activity) {
 			activity = stamp
@@ -379,13 +442,13 @@ func parseMessages(path string, claude bool) *Session {
 			return
 		}
 		if m.Model != "" && (!claude || !strings.HasPrefix(m.Model, "<")) {
-			s.Model = m.Model
+			s.setModel(m.Model)
 		}
 		u := m.tokens(claude)
-		ctx := u.In + u.CacheRead
-		if claude {
-			ctx += u.CacheWrite
-		}
+		ctx := u.In + u.CacheRead + u.CacheWrite
+		if !claude {
+			ctx += u.Out
+		} // Pi's context estimate includes the assistant response
 		if ctx > 0 {
 			s.CtxTok = ctx
 		}
@@ -420,25 +483,54 @@ func parseMessages(path string, claude bool) *Session {
 	return s
 }
 
+type codexPermissionsRecord struct {
+	Approval string                `json:"approval_policy"`
+	Active   struct{ ID string }   `json:"active_permission_profile"`
+	Sandbox  struct{ Type string } `json:"sandbox_policy"`
+}
+
+func (p codexPermissionsRecord) apply(s *Session, at time.Time) {
+	if p.Approval == "" || at.IsZero() || at.Before(s.BypassAt) {
+		return
+	}
+	if p.Active.ID == "" && p.Sandbox.Type == "" {
+		return
+	}
+	full := p.Active.ID == ":danger-full-access"
+	if p.Sandbox.Type != "" {
+		full = p.Sandbox.Type == "danger-full-access"
+	}
+	s.Bypass, s.BypassAt = full && p.Approval == "never", at
+}
+
 type codexRec struct {
 	conversionRecord
 	Type      string `json:"type"`
 	Timestamp string `json:"timestamp"`
 	Payload   struct {
-		ID, Cwd, Model, Type, Role string
-		ParentThreadID             string          `json:"parent_thread_id"`
-		ThreadSource               string          `json:"thread_source"`
-		Source                     json.RawMessage `json:"source"`
-		Content                    json.RawMessage `json:"content"`
-		CtxWindow                  int             `json:"model_context_window"`
-		Info                       *struct {
-			Total *codexTokUsage `json:"total_token_usage"`
-			Last  *codexTokUsage `json:"last_token_usage"`
+		ID, Cwd, Model, Type, Role, Name string
+		ThreadID                         string `json:"thread_id"`
+		codexPermissionsRecord
+		Settings struct {
+			Model string
+			codexPermissionsRecord
+		} `json:"thread_settings"`
+		CallID         string          `json:"call_id"`
+		ParentThreadID string          `json:"parent_thread_id"`
+		ThreadSource   string          `json:"thread_source"`
+		Source         json.RawMessage `json:"source"`
+		Content        json.RawMessage `json:"content"`
+		CtxWindow      int             `json:"model_context_window"`
+		Info           *struct {
+			Total  *codexTokUsage `json:"total_token_usage"`
+			Last   *codexTokUsage `json:"last_token_usage"`
+			Window int            `json:"model_context_window"`
 		} `json:"info"`
 	} `json:"payload"`
 }
 
 type codexTokUsage struct {
+	Total  int `json:"total_tokens"`
 	Input  int `json:"input_tokens"`
 	Cached int `json:"cached_input_tokens"`
 	Output int `json:"output_tokens"`
@@ -446,6 +538,7 @@ type codexTokUsage struct {
 
 func parseCodex(path string) *Session {
 	var activity time.Time
+	inputCalls := map[string]bool{}
 	s := parseRecords(path, func(s *Session, r *codexRec) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
 		stamp := s.recordTime(r.Timestamp)
@@ -468,25 +561,54 @@ func parseCodex(path string) *Session {
 				s.Parent = cmp.Or(p.ParentThreadID, agent.ThreadSpawn.Parent)
 				s.Subagent = s.Parent != "" || p.ThreadSource == "subagent" || len(source.Subagent) > 0 && string(source.Subagent) != "null"
 			}
-			if r.Type == "turn_context" && p.Model != "" {
-				s.Model = p.Model
+			if r.Type == "turn_context" {
+				p.codexPermissionsRecord.apply(s, stamp)
+				s.setModel(p.Model)
 			}
 			s.Dir = cmp.Or(s.Dir, p.Cwd)
 		case "event_msg":
-			if p.Type == "task_started" && p.CtxWindow > 0 {
-				s.CtxWindow = p.CtxWindow
+			if p.ThreadID != "" && s.ID != "" && p.ThreadID != s.ID {
+				return
+			}
+			switch p.Type {
+			case "thread_settings_applied":
+				p.Settings.codexPermissionsRecord.apply(s, stamp)
+				// /model can change settings before another turn_context exists.
+				s.setModel(p.Settings.Model)
+			case "task_started":
+				clear(inputCalls)
+				s.recordTurn("working", stamp)
+				if p.CtxWindow > 0 {
+					s.CtxWindow = p.CtxWindow
+				}
+			case "task_complete", "turn_aborted":
+				clear(inputCalls)
+				s.recordTurn("stop", stamp)
 			}
 			if p.Type == "token_count" && p.Info != nil {
+				if p.Info.Window > 0 {
+					s.CtxWindow = p.Info.Window
+				}
 				if total := p.Info.Total; total != nil {
 					s.InTok = max(0, total.Input-total.Cached)
 					s.CacheReadT = total.Cached
 					s.OutTok = total.Output
 				}
 				if p.Info.Last != nil {
-					s.CtxTok = p.Info.Last.Input
+					s.CtxTok = cmp.Or(p.Info.Last.Total, p.Info.Last.Input)
 				}
 			}
 		case "response_item":
+			switch {
+			case p.Type == "function_call" && p.Name == "request_user_input" && p.CallID != "":
+				inputCalls[p.CallID] = true
+				s.recordTurn("blocked", stamp)
+			case p.Type == "function_call_output" && inputCalls[p.CallID]:
+				delete(inputCalls, p.CallID)
+				if len(inputCalls) == 0 {
+					s.recordTurn("working", stamp)
+				}
+			}
 			txt := ""
 			if p.Type == "message" && p.Role == "user" {
 				txt = titleText(extractText(p.Content))
@@ -521,6 +643,8 @@ func ParseByFormat(format, path string) *Session {
 		return parseMessages(path, format == "claude")
 	case "codex":
 		return parseCodex(path)
+	case "grok":
+		return parseGrok(path)
 	case "antigravity":
 		return parseAntigravity(path)
 	}

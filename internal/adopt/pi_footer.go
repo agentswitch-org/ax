@@ -50,40 +50,99 @@ func piFooterModel(screen, cwd string) string {
 	return ""
 }
 
-type modelSample struct {
-	model string
-	at    time.Time
+// Match Pi's status widget at the top of its editor, not braille or the
+// word Working in arbitrary output. Older releases put it just above the
+// rule; newer ones can embed it inside that rule.
+var piWorkingLine = regexp.MustCompile(`^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working(?:\.{3}|…)?(?: \(esc to (?:cancel|interrupt)\))?$`)
+var piWorkingBorder = regexp.MustCompile(`^── [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: Working(?:\.{3}|…)?)? ─+(?: ↑ [0-9]+ more ─+)?$`)
+var piContext = regexp.MustCompile(`(?:^| )([0-9]+(?:\.[0-9]+)?%|\?)/([0-9]+(?:\.[0-9]+)?[kKmM]?)(?: |$)`)
+
+func piIndicators(screen string) (working bool, ctx string) {
+	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
+	for stats := len(lines) - 1; stats >= 3 && stats >= len(lines)-2; stats-- {
+		footer := strings.TrimSpace(lines[stats])
+		m := piContext.FindStringSubmatch(footer)
+		if m == nil || !piStats.MatchString(footer) {
+			continue
+		}
+		bottom := stats - 2
+		border := strings.TrimSpace(lines[bottom])
+		for _, mode := range []string{" INSERT", " NORMAL", " VISUAL", " REPLACE"} {
+			border = strings.TrimSuffix(border, mode)
+		}
+		if !piRule(border) {
+			continue
+		}
+		ctx = m[1] + "/" + m[2]
+		for i := bottom - 1; i >= max(0, bottom-32); i-- {
+			line := strings.TrimSpace(lines[i])
+			if piWorkingBorder.MatchString(line) {
+				return true, ctx
+			}
+			if piRule(line) {
+				j := i - 1
+				if j >= 0 && strings.TrimSpace(lines[j]) == "" {
+					j--
+				}
+				return j >= 0 && piWorkingLine.MatchString(strings.TrimSpace(lines[j])), ctx
+			}
+		}
+		return false, ctx
+	}
+	return false, ""
+}
+func piRule(s string) bool {
+	s = strings.TrimSpace(s)
+	return strings.HasPrefix(s, "────────") && strings.Trim(s, "─") == ""
 }
 
-var piModels = struct {
+type modelSample struct {
+	threadID string // Codex's native thread-id status item; never parsed from conversation text
+	working  bool
+	context  string
+	model    string
+	input    bool
+	at       time.Time
+}
+
+var screenSamples = struct {
 	sync.Mutex
 	byPane map[string]modelSample
 }{byPane: make(map[string]modelSample)}
 
-// The picker refreshes inventory about once a second. Cache only the extracted
-// model (including misses), never the screen. A new process gets a new key.
-func livePiModel(mx mux.Multiplexer, key string, p mux.Pane) string {
+// Cache only the parsed indicators, including misses, never terminal text.
+func sampleScreen(mx mux.Multiplexer, key string, p mux.Pane, harness string, changed time.Time) modelSample {
 	reader, ok := mx.(mux.ScreenReader)
-	if !ok || p.Cwd == "" || p.Shell() {
-		return ""
+	if !ok || (harness == "pi" && p.Shell() && p.Agent != "pi") {
+		return modelSample{}
 	}
-	const ttl = 5 * time.Second
-	piModels.Lock()
-	sample := piModels.byPane[key]
-	piModels.Unlock()
-	if time.Since(sample.at) < ttl {
-		return sample.model
+	const ttl = 2 * time.Second
+	screenSamples.Lock()
+	sample := screenSamples.byPane[key]
+	screenSamples.Unlock()
+	if !sample.at.Before(changed) && time.Since(sample.at) < ttl {
+		return sample
 	}
-	text, err := reader.ReadScreen(p.Target())
-	model := ""
-	if err == nil {
-		model = piFooterModel(text, p.Cwd)
+	at := time.Now()
+	sample = modelSample{}
+	if text, err := reader.ReadScreen(p.Target()); err == nil {
+		switch harness {
+		case "pi":
+			sample.model = piFooterModel(text, p.Cwd)
+			sample.working, sample.context = piIndicators(text)
+		case "codex", "ssh":
+			sample = codexScreen(text)
+			if harness == "ssh" && !sample.working {
+				sample.working, sample.context = piIndicators(text)
+			}
+		}
 	}
-	piModels.Lock()
-	if len(piModels.byPane) >= 256 {
-		clear(piModels.byPane)
+	sample.at = at
+	screenSamples.Lock()
+	if len(screenSamples.byPane) >= 256 {
+		clear(screenSamples.byPane)
 	}
-	piModels.byPane[key] = modelSample{model, time.Now()}
-	piModels.Unlock()
-	return model
+	screenSamples.byPane[key] = sample
+	screenSamples.Unlock()
+	return sample
 }

@@ -18,15 +18,21 @@ func TestChooseInteractions(t *testing.T) {
 	}{
 		{name: "retain cursor after filter", events: []ev{{t: evDown}, {t: evRune, r: 'x'}, {t: evEnter}}, want: "xb", accepted: true, queries: []string{"", "x"}},
 		{name: "jump resets cursor", events: []ev{{t: evDown}, {t: evRune, r: 'x'}, {t: evEnter}}, reset: true, want: "xa", accepted: true, queries: []string{"", "x"}},
-		{name: "vim navigation", events: []ev{{t: evEsc}, {t: evRune, r: 'G'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'j'}, {t: evEnter}}, vim: true, want: "b", accepted: true, queries: []string{""}},
-		{name: "edit preserved filter", vim: true, events: []ev{{t: evRune, r: 'j'}, {t: evEsc}, {t: evRune, r: 'j'}, {t: evRune, r: 'x'}, {t: evRune, r: 'i'}, {t: evRune, r: 'k'}, {t: evEnter}}, want: "jkb", accepted: true, queries: []string{"", "j", "jk"}},
+		{name: "vim navigation", events: []ev{{t: evTab}, {t: evRune, r: 'G'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'j'}, {t: evEnter}}, vim: true, want: "b", accepted: true, queries: []string{""}},
+		{name: "edit preserved filter", vim: true, events: []ev{{t: evRune, r: 'i'}, {t: evRune, r: 'j'}, {t: evEsc}, {t: evRune, r: 'j'}, {t: evRune, r: 'x'}, {t: evRune, r: 'i'}, {t: evRune, r: 'k'}, {t: evEnter}}, want: "jkb", accepted: true, queries: []string{"", "j", "jk"}},
+		{name: "fresh list escape cancels", vim: true, events: []ev{{t: evEsc}}, queries: []string{""}},
+		{name: "empty edit escape stays open", vim: true, events: []ev{{t: evRune, r: 'i'}, {t: evEsc}, {t: evRune, r: 'j'}, {t: evEnter}}, want: "b", accepted: true, queries: []string{""}},
+		{name: "leave edited filter with selection intact", vim: true, events: []ev{{t: evRune, r: 'a'}, {t: evDown}, {t: evEsc}, {t: evEnter}}, want: "ab", accepted: true, queries: []string{"", "a"}},
+		{name: "no matches can edit again", vim: true, events: []ev{{t: evRune, r: '?'}, {t: evEsc}, {t: evRune, r: 'i'}, {t: evBack}, {t: evEnter}}, want: "a", accepted: true, queries: []string{"", "?", ""}},
+		{name: "directory absolute path", vim: true, events: []ev{{t: evRune, r: '/'}, {t: evRune, r: 'k'}, {t: evEsc}, {t: evEnter}}, want: "/ka", accepted: true, queries: []string{"", "/", "/k"}},
+		{name: "ctrl-c from edit", vim: true, events: []ev{{t: evRune, r: 'a'}, {t: evCtrlC}}, queries: []string{"", "a"}},
 		{name: "normal escape cancels", vim: true, events: []ev{{t: evRune, r: 'a'}, {t: evEsc}, {t: evEsc}}, queries: []string{"", "a"}},
 		{name: "plain escape cancels", events: []ev{{t: evRune, r: 'j'}, {t: evEsc}}, queries: []string{"", "j"}},
 		{name: "directory query", events: []ev{{t: evRune, r: 'j'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'G'}, {t: evEnter}}, want: "jkgGa", accepted: true, queries: []string{"", "j", "jk", "jkg", "jkgG"}},
 		{name: "unicode backspace", events: []ev{{t: evRune, r: 'é'}, {t: evBack}, {t: evEnter}}, want: "a", accepted: true, queries: []string{"", "é", ""}},
 		{name: "subdirectory action", events: []ev{{t: evTab}, {t: evDown}, {t: evCtrl, r: 'n'}}, acceptCtrl: []string{"ctrl-n"}, want: "b", key: "ctrl-n", accepted: true, queries: []string{""}},
 		{name: "tab ignored", events: []ev{{t: evTab}, {t: evDown}, {t: evEnter}}, want: "b", accepted: true, queries: []string{""}},
-		{name: "normal slash resumes filter with navigation key", events: []ev{{t: evEsc}, {t: evRune, r: '/'}, {t: evRune, r: 'j'}, {t: evEnter}}, vim: true, want: "ja", accepted: true, queries: []string{"", "j"}},
+		{name: "normal i resumes filter with navigation key", events: []ev{{t: evTab}, {t: evRune, r: 'i'}, {t: evRune, r: 'j'}, {t: evEnter}}, vim: true, want: "ja", accepted: true, queries: []string{"", "j"}},
 		{name: "empty selection ignored", events: []ev{{t: evRune, r: '?'}, {t: evDown}, {t: evEnter}, {t: evEsc}}, queries: []string{"", "?"}},
 		{name: "cancel", events: []ev{{t: evCtrlC}}, queries: []string{""}},
 	} {
@@ -54,7 +60,7 @@ func TestChooseInteractions(t *testing.T) {
 					t.Fatalf("cursor %d, items %v", cursor, items)
 				}
 				return chooseBox(sc, "", "", q, items, nil, menu)
-			}, tc.vim, tc.reset, tc.acceptCtrl)
+			}, chooseOptions{vim: tc.vim, resetOnQuery: tc.reset, acceptCtrl: tc.acceptCtrl})
 			if got != tc.want || key != tc.key || accepted != tc.accepted {
 				t.Fatalf("got (%q, %q, %t), want (%q, %q, %t)", got, key, accepted, tc.want, tc.key, tc.accepted)
 			}

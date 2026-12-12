@@ -23,20 +23,23 @@ func TestHintRowUsesAvailableWidth(t *testing.T) {
 				if len(p.helpLines()) != 1 {
 					t.Fatalf("%d columns: hints must occupy one row", cols)
 				}
-				if !strings.Contains(first, "? help") || !strings.Contains(first, "q quit") {
-					t.Fatalf("%d columns: missing help/quit: %q", cols, first)
+				if !strings.HasSuffix(strings.TrimSpace(first), "? help") {
+					t.Fatalf("%d columns: help must be last: %q", cols, first)
 				}
-				if cols >= 80 && !strings.Contains(first, "enter open 9 sessions") {
-					t.Fatalf("missing selection action: %q", first)
+				if strings.Count(first, "\\ columns") != 1 {
+					t.Fatalf("%d columns: expected one columns hint: %q", cols, first)
 				}
 				if cols >= 200 {
-					for _, want := range []string{"c new session", "x stop", "D archive", "j/k ↓/↑", "h/l ←/→", "v select", "t state", "b group", "| columns", "\\ layout"} {
-						if !strings.Contains(first, want) {
-							t.Errorf("missing %q: %q", want, first)
+					remaining := first
+					for _, want := range []string{"j/k ↓/↑", "h/l ←/→", "v select", "i filter", "/ search", "c new session", "b group", "t state", "D archive", "| layout", "\\ columns", "? help"} {
+						var found bool
+						_, remaining, found = strings.Cut(remaining, want)
+						if !found {
+							t.Fatalf("missing or unordered %q: %q", want, first)
 						}
 					}
 				}
-				for _, removed := range []string{"kill", "tag", "scope", "quick", "detach", "  w ", "  o ", "  A "} {
+				for _, removed := range []string{"enter open", "x stop", "kill", "tag", "scope", "quick", "detach", "  w ", "  o ", "  A "} {
 					if strings.Contains(first, removed) {
 						t.Errorf("removed hint %q: %q", removed, first)
 					}
@@ -54,7 +57,8 @@ func TestHintRowUsesAvailableWidth(t *testing.T) {
 				p.mode, p.query = mode, "界 session"
 				lines := p.frameLines()
 				g := p.geometry()
-				if !strings.Contains(lines[g.promptY], p.query) || !strings.Contains(view.StripANSI(lines[g.promptY+1]), "enter keep search") {
+				hints := view.StripANSI(lines[g.promptY+1])
+				if !strings.Contains(lines[g.promptY], p.query) || !strings.Contains(hints, "enter keep search") || strings.Contains(hints, "\\ columns") {
 					t.Fatal("editing prompt lost its separate hint row")
 				}
 			}

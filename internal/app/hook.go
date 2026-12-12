@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,9 +23,21 @@ func (a App) HookState(args []string) {
 		return
 	}
 	var payload struct {
-		SessionID string `json:"session_id"`
+		SessionID    string `json:"session_id"`
+		Event        string `json:"hook_event_name"`
+		Notification string `json:"notification_type"`
 	}
-	json.NewDecoder(os.Stdin).Decode(&payload)
+	if err := json.NewDecoder(os.Stdin).Decode(&payload); err != nil && err != io.EOF {
+		fmt.Fprintln(os.Stderr, "ax: invalid hook payload:", err)
+		return
+	}
+	activity := args[0]
+	if activity == "blocked" {
+		if (payload.Event == "Notification" || payload.Notification != "") && payload.Notification != "permission_prompt" && payload.Notification != "elicitation_dialog" {
+			return
+		}
+		activity = "input"
+	}
 	id := payload.SessionID
 	if id == "" {
 		id = os.Getenv("AX_SESSION_ID")
@@ -32,14 +45,13 @@ func (a App) HookState(args []string) {
 	if id == "" {
 		return
 	}
-	activity := args[0]
 	wasBlocked := state.Blocked(id)
 	if err := state.WriteHook(id, activity); err != nil {
 		fmt.Fprintln(os.Stderr, "ax:", err)
 		return
 	}
 	mux.RememberCurrentPane(id, 0)
-	if activity == "blocked" && !wasBlocked {
+	if activity == "input" && !wasBlocked {
 		cfg, err := config.Load()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ax:", err)

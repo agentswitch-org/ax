@@ -27,7 +27,7 @@ func runColumnKeys(t *testing.T, p *picker, input ...ev) string {
 		p.sc.events <- e
 	}
 	p.sc.events <- ev{t: evCtrlC}
-	p.handle(ev{t: evRune, r: '|'})
+	p.handle(ev{t: evRune, r: '\\'})
 	data, err := os.ReadFile(out.Name())
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,13 @@ func TestColumnPopupSearchToggleOrderAndCancel(t *testing.T) {
 		t.Fatalf("column changes not persisted: %+v", saved.Columns)
 	}
 	want := append([]string(nil), p.Config.Columns...)
+	// runColumnKeys sends Ctrl-C last. The first Esc must leave the edit
+	// without closing or applying the column draft.
 	runColumnKeys(t, p, append(decodeString(t, "cost \x1b[C"), ev{t: evEsc})...)
+	last := view.StripANSI(strings.Join(p.sc.lastFrame, "\n"))
+	if !strings.Contains(last, "NORMAL") || !strings.Contains(last, "search ❯ cost") {
+		t.Fatal("lost the column popup or its filter:", last)
+	}
 	if !reflect.DeepEqual(want, p.Config.Columns) || !reflect.DeepEqual(saved, loadPrefs()) {
 		t.Fatal("cancel applied changes")
 	}
@@ -63,6 +69,27 @@ func TestColumnPopupSearchToggleOrderAndCancel(t *testing.T) {
 	reopened.applySavedColLayout()
 	if !reflect.DeepEqual(reopened.Config.Columns, want) {
 		t.Fatalf("reopened columns = %v, want %v", reopened.Config.Columns, want)
+	}
+}
+
+func TestContextColumnsSavedLayoutAndToggle(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	p.colPrefs = []colPref{{Key: "ctx", Visible: true, Width: 4}}
+	p.applySavedColLayout()
+	if view.ColumnLabel(p.Config, 0) != "Ctx%" || view.ColumnIndex(p.Config, "ctx_ratio") >= 0 {
+		t.Fatalf("legacy ctx should enable only percentage: %v", p.Config.Columns)
+	}
+	runColumnKeys(t, p, decodeString(t, "ratio \r")...)
+	reopened := colTestPicker(nil)
+	reopened.colPrefs = loadPrefs().Columns
+	reopened.applySavedColLayout()
+	if view.ColumnIndex(reopened.Config, "ctx_ratio") < 0 || view.ColumnIndex(reopened.Config, "ctx") < 0 {
+		t.Fatalf("could not enable both context columns: %v", reopened.Config.Columns)
+	}
+	runColumnKeys(t, p, decodeString(t, "ctx% \r")...)
+	if view.ColumnIndex(p.Config, "ctx_ratio") < 0 || view.ColumnIndex(p.Config, "ctx") >= 0 {
+		t.Fatalf("could not show the ratio alone: %v", p.Config.Columns)
 	}
 }
 

@@ -125,7 +125,7 @@ func TestCircleTracksReportedStopsAndResumes(t *testing.T) {
 	refresh("idle", 0, time.Time{}, true)
 }
 
-func TestPinAttention(t *testing.T) {
+func TestAttentionDoesNotReorderRows(t *testing.T) {
 	sessions := []session.Session{
 		{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}, {Details: session.Details{ID: "c"}},
 	}
@@ -137,8 +137,8 @@ func TestPinAttention(t *testing.T) {
 	p := awayPicker(sessions, meta)
 	p.recompute()
 	ids := testMatchIDs(p)
-	if len(ids) != 3 || ids[0] != "b" {
-		t.Fatalf("attention row not pinned first: %v", ids)
+	if !slices.Equal(ids, []string{"a", "b", "c"}) {
+		t.Fatalf("attention changed the row order: %v", ids)
 	}
 }
 
@@ -162,24 +162,27 @@ func TestGlobalFilter(t *testing.T) {
 	}
 }
 
-func TestPinAttentionKeepsStableRowsAndInput(t *testing.T) {
+func TestUpdatedSortAndVisitAcknowledgement(t *testing.T) {
+	now := time.Now()
+	wait := now.Add(-time.Hour)
 	p := awayPicker([]session.Session{
-		{Details: session.Details{ID: "quiet"}},
-		{Details: session.Details{ID: "input"}},
-		{Details: session.Details{ID: "auth"}},
-	}, map[string]view.RowMeta{
-		"input": {Runtime: state.Runtime{Waiting: "input"}},
-		"auth":  {Runtime: state.Runtime{Waiting: "auth"}},
-	})
-	for _, tc := range []struct{ input, want []int }{
-		{nil, nil}, {[]int{}, []int{}}, {[]int{-1, 0, -2}, []int{-1, 0, -2}},
-		{[]int{0, 2, -1, 1, 2, -2, 0}, []int{2, 1, 2, 0, -1, -2, 0}},
-		{[]int{2, 1, 2}, []int{2, 1, 2}},
-	} {
-		original := slices.Clone(tc.input)
-		got := p.pinAttention(tc.input)
-		if !slices.Equal(got, tc.want) || !slices.Equal(tc.input, original) || (got == nil) != (tc.want == nil) {
-			t.Fatalf("input=%v result=%v want=%v", tc.input, got, tc.want)
-		}
+		{Details: session.Details{ID: "grok", Last: wait}, LastOpened: now},
+		{Details: session.Details{ID: "newer", Last: now}},
+	}, map[string]view.RowMeta{"grok": {Runtime: state.Runtime{State: state.Live, Waiting: "input", StoppedAt: wait}}})
+	p.Config.Columns = []string{"updated", "name"}
+	p.sortCol, p.sortDesc = 0, true
+	p.locations.native = map[string]mux.Pane{"grok": {Location: mux.Location{SessionID: "s", WindowID: "w"}}}
+	p.unread = map[string]time.Time{"grok": wait}
+	p.updateUnread(false, nil)
+	p.applySort()
+	p.recompute()
+	if ids := testMatchIDs(p); !slices.Equal(ids, []string{"newer", "grok"}) || p.attention != 0 || len(p.locations.activity) != 0 || strings.Contains(p.rowLine(1, 80), "●") {
+		t.Fatal(ids, p.unread, p.locations.activity)
+	}
+	p.Meta["grok"] = view.RowMeta{Runtime: state.Runtime{State: state.Live, Waiting: "input", StoppedAt: now.Add(time.Second)}}
+	p.updateUnread(false, nil)
+	p.sortBy(0)
+	if ids := testMatchIDs(p); !slices.Equal(ids, []string{"grok", "newer"}) || p.attention != 1 || !strings.Contains(p.rowLine(0, 80), "●") {
+		t.Fatal(ids, p.unread)
 	}
 }

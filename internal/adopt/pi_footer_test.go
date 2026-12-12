@@ -51,7 +51,7 @@ func TestDiscoverModelFromExactPiPane(t *testing.T) {
 		t.Fatal("polled a screen on every refresh")
 	}
 	rows, _, _, _ = Discover(m, []session.Session{{Details: session.Details{ID: "pending", Harness: "pi", Model: "transcript-model"}}}, names)
-	if m.calls != 1 || rows[0].Model != "transcript-model" {
-		t.Fatal("overrode indexed metadata")
+	if m.calls != 1 || rows[0].Model != "small-local" {
+		t.Fatal("stale transcript overrode the live model")
 	}
 }

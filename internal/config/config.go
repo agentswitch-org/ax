@@ -12,20 +12,23 @@ import (
 )
 
 type Harness struct {
-	Name            string     `toml:"name"`
-	Glob            StringList `toml:"glob"`
-	IDRe            string     `toml:"id_regex"`
-	Format          string     `toml:"format"`
-	DB              StringList `toml:"db"`
-	Stores          []Store    `toml:"-"`
-	Resume          string     `toml:"resume"`
-	IsolationArg    string     `toml:"isolation_arg"`
-	ResumeArgv      []string   `toml:"resume_argv"`
-	LaunchArgv      []string   `toml:"launch_argv"`
-	Launch          string     `toml:"launch"`
-	Args            string     `toml:"args"`
-	WaitingRe       string     `toml:"waiting_re"`
-	SkipPermissions string     `toml:"skip_permissions"`
+	Name               string         `toml:"name"`
+	Glob               StringList     `toml:"glob"`
+	IDRe               string         `toml:"id_regex"`
+	Format             string         `toml:"format"`
+	DB                 StringList     `toml:"db"`
+	Stores             []Store        `toml:"-"`
+	Resume             string         `toml:"resume"`
+	IsolationArg       string         `toml:"isolation_arg"`
+	ResumeArgv         []string       `toml:"resume_argv"`
+	LaunchArgv         []string       `toml:"launch_argv"`
+	Launch             string         `toml:"launch"`
+	Args               string         `toml:"args"`
+	WaitingRe          string         `toml:"waiting_re"`
+	SkipPermissions    string         `toml:"skip_permissions"`
+	AlwaysYOLO         bool           `toml:"always_yolo"` // no built-in approval gate, not merely a missing on/off pair
+	GuardedPermissions string         `toml:"guarded_permissions"`
+	ContextWindows     map[string]int `toml:"context_windows"` // exact local model ID => deployed token limit
 }
 
 type Host struct {
@@ -37,6 +40,7 @@ type Host struct {
 }
 
 type Config struct {
+	LargeSkullFont    bool                  `toml:"large_skull_font"` // opt in only with the generated AX Badge terminal face
 	PopupVim          *bool                 `toml:"popup_vim"`
 	MuxBindingHistory *bool                 `toml:"mux_binding_history"`
 	Layout            string                `toml:"layout"`

@@ -16,6 +16,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/google/uuid"
@@ -42,7 +43,13 @@ type ScreenReader interface {
 
 type Pane struct {
 	Agent, AgentName, AgentStatus string
+	ScreenModel                   string // structured live footer, not a Session ID
+	ScreenInput                   bool   // visible confirmation dialog
+	ScreenAt                      time.Time
+	ScreenWorkingAt               time.Time
+	ScreenContext                 string // Pi's displayed percent/limit, not an exact token count
 	StatusAt                      time.Time
+	OutputAt                      time.Time // terminal output, not a harness status or turn signal
 	CompletedTurns                uint64
 	Location                      Location
 	ID                            string
@@ -447,6 +454,7 @@ func (tmux) Inventory() (Inventory, error) {
 		return inv, err
 	}
 	names := cfg.HarnessNames()
+	hosts := hostreg.Merge(cfg.Hosts)
 	var ps []Pane
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
@@ -482,20 +490,24 @@ func (tmux) Inventory() (Inventory, error) {
 			PID:      pid,
 			Start:    tmuxStartCommand(f[11]),
 		}
-		if interpreter(pane.Cmd) || pane.Cmd == "agy" && names["agy"] || pane.Cmd == "opencode" && names["opencode"] {
-			pid, name := foregroundHarness(f[10], names)
-			// The pane PID can be a shell that launched agy. If the tty
-			// lookup fails, the root PID must still pass the owner check.
-			if name != "" && (interpreter(pane.Cmd) || name == pane.Cmd) {
-				pane.Agent, pane.PID = name, pid
+		pane.SessionID = paneSessionID(pane, names, true)
+		inspectTmuxForeground(&pane, f[10], names, hosts)
+		// window_activity includes sibling panes. The PTY's modification
+		// time belongs to this pane alone, even in a split Target.
+		if tty := f[10]; strings.HasPrefix(tty, "/dev/") {
+			if info, err := os.Stat(tty); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+				pane.OutputAt = info.ModTime()
 			}
 		}
+		pane.identifyAntigravity(cfg.Harnesses)
 		if pane.ID == origin {
 			inv.Origin, inv.OriginPane = loc, pane.ID
 		}
 		ps = append(ps, pane)
 	}
-	inv.identify(ps, names, cfg.Harnesses)
+	identifyGrokPanes(ps, cfg)
+	inv.indexPanes(ps)
+	inv.completeTmux = true
 	return inv, nil
 }
 
@@ -505,37 +517,6 @@ func interpreter(cmd string) bool {
 		return true
 	}
 	return false
-}
-
-func foregroundHarness(tty string, names map[string]bool) (int, string) {
-	if !strings.HasPrefix(tty, "/dev/") {
-		return 0, ""
-	}
-	out, err := exec.Command("ps", "-ww", "-t", strings.TrimPrefix(tty, "/dev/"), "-o", "pid=,pgid=,tpgid=,args=").Output()
-	if err != nil {
-		return 0, ""
-	}
-	var pid int
-	var harness string
-	for line := range strings.SplitSeq(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 4 || f[1] != f[2] {
-			continue
-		}
-		cmd := filepath.Base(f[3])
-		if interpreter(cmd) && len(f) > 4 {
-			cmd = filepath.Base(f[4])
-		}
-		if !names[cmd] {
-			continue
-		}
-		proc, err := strconv.Atoi(f[0])
-		if err != nil || proc <= 0 || pid != 0 {
-			return 0, ""
-		}
-		pid, harness = proc, cmd
-	}
-	return pid, harness
 }
 
 func (tmux) Focus(window string) error {

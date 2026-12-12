@@ -28,7 +28,7 @@ func TestDefaultColumns(t *testing.T) {
 	for _, tmux := range []string{"", "socket,1,0"} {
 		t.Run(tmux, func(t *testing.T) {
 			t.Setenv("TMUX", tmux)
-			want := []string{"harness", "name", "dir", "age"}
+			want := []string{"harness", "name", "dir", "age", "ctx"}
 			if tmux != "" {
 				want = append(want, "win")
 			}

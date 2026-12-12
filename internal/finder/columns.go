@@ -288,7 +288,7 @@ func (p *picker) columnEditor() {
 				selected = rows[to].key
 			}
 		case evBack:
-			if menu.filter != filterNormal {
+			if !menu.filter.navigating() {
 				query, menu.cursor = dropLastRune(query), 0
 			}
 		case evCtrl:
@@ -328,7 +328,7 @@ func (p *picker) columnEditor() {
 					delete(expanded, rows[i].key)
 				}
 			default:
-				if menu.filter != filterNormal {
+				if menu.typeFilter() {
 					query += string(e.r)
 					menu.cursor = 0
 				}
@@ -375,7 +375,7 @@ func (p *picker) colBox(rows []colRow, matches []int, menu *menuState, query, no
 		menu.hints = nil
 	}
 	menu.hintLine = view.Clip(help, inner)
-	return menu.box(p.sc, inner, []string{view.ANSI("1;36", strings.TrimSpace("columns  "+menu.filter.hint())), "search ❯ " + query + "\x1b[7m \x1b[0m"}, body, []string{view.ANSI("2", view.Clip(help, inner))})
+	return menu.box(p.sc, inner, []string{view.ANSI("1;36", strings.TrimSpace("columns  "+menu.filter.hint())), "search ❯ " + query + menu.filter.caret()}, body, []string{view.ANSI("2", view.Clip(help, inner))})
 }
 
 func (p *picker) colBodyRows() int {

@@ -3,6 +3,7 @@ package finder
 import (
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,6 +41,25 @@ func TestMenuMouseGestures(t *testing.T) {
 				t.Fatalf("cursor=%d accepted=%t", menu.cursor, accepted)
 			}
 		})
+	}
+}
+
+func TestPopupFilterClickAndEscape(t *testing.T) {
+	sc := &screen{rows: 24, cols: 100, events: make(chan ev, 3)}
+	m := &menuState{filter: filterNormal, cursor: 1}
+	box := chooseBox(sc, "Move to target", "", "lab", []string{"lab one", "lab two"}, nil, m)
+	bounds := centeredBox(box, sc.rows, sc.cols)
+	row := slices.IndexFunc(box, func(line string) bool { return strings.Contains(view.StripANSI(line), "❯ lab") })
+	if row < 0 {
+		t.Fatal("filter not rendered")
+	}
+	sc.events <- popupPointer(mouseDown, bounds.x+3, bounds.y+row)
+	sc.events <- popupPointer(mouseUp, bounds.x+3, bounds.y+row)
+	sc.events <- ev{t: evEsc}
+	for _, want := range []filterMode{filterInsert, filterInsert, filterNormal} {
+		if _, handled := m.nextFiltered(sc, 2, ev{t: evEnter}); !handled || m.filter != want || m.cursor != 1 {
+			t.Fatalf("filter=%v cursor=%d handled=%v", m.filter, m.cursor, handled)
+		}
 	}
 }
 

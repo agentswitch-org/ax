@@ -170,10 +170,9 @@ func TestResetShortcutRespectsExistingOverrides(t *testing.T) {
 		t.Fatal("new default shadowed an existing shortcut or advertised a false binding")
 	}
 	p.km = keys.Build(map[string][]string{"reset_view": {"ctrl-y"}})
-	p.sc = &screen{cols: 240, rows: 30} // Check the binding, not footer truncation.
 	p.scope = scopeLive
-	if !strings.Contains(view.StripANSI(p.hintLine()), "ctrl-y reset") {
-		t.Fatal("reset hint ignored the custom key")
+	if !strings.Contains(view.StripANSI(view.Help(p.km, 80, 240)), "ctrl-y") {
+		t.Fatal("full key map ignored the custom reset key")
 	}
 	p.handle(ev{t: evCtrl, r: 'y'})
 	if p.scope != scopeMain || p.archive != retention.All {
@@ -181,20 +180,19 @@ func TestResetShortcutRespectsExistingOverrides(t *testing.T) {
 	}
 }
 
-func TestEnterHintFollowsOpeningBehavior(t *testing.T) {
+func TestEnterOpensSessionWithoutHint(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		meta view.RowMeta
-		want string
 	}{
-		{"historical", view.RowMeta{}, "open"},
-		{"held", view.RowMeta{Runtime: state.Runtime{State: state.Live}}, "open"},
-		{"window", view.RowMeta{Runtime: state.Runtime{State: state.Live}, Locator: "@1"}, "open"},
+		{"historical", view.RowMeta{}},
+		{"held", view.RowMeta{Runtime: state.Runtime{State: state.Live}}},
+		{"window", view.RowMeta{Runtime: state.Runtime{State: state.Live}, Locator: "@1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newTestPicker([]session.Session{{Details: session.Details{ID: "one", Harness: "codex"}}}, map[string]view.RowMeta{"one": tc.meta})
-			if got := p.enterHint(); got != tc.want {
-				t.Fatalf("Enter hint = %q, want %q", got, tc.want)
+			if got := p.enterHint(); got != "" {
+				t.Fatalf("unexpected Session hint: %q", got)
 			}
 			if !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 1 || p.choice.Picked[0].ID != "one" {
 				t.Fatal("Enter no longer opens the selected session")
@@ -219,8 +217,8 @@ func TestEnterHintForGroupsAndSelections(t *testing.T) {
 		t.Fatal("Enter in visual mode should mark the selection")
 	}
 	p.marks["a"], p.marks["b"] = true, true
-	if p.enterHint() != "open 2 sessions" || !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 2 {
-		t.Fatal("Enter hint should describe the marked set")
+	if p.enterHint() != "" || !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 2 {
+		t.Fatal("Enter should open the marked set without an open hint")
 	}
 }
 
@@ -323,6 +321,97 @@ func TestRowAndColumnNavigationKeys(t *testing.T) {
 	}
 	if p.km.Lookup("T") != keys.Label {
 		t.Fatal("tagging no longer accessible")
+	}
+}
+
+func runViewKeys(t *testing.T, p *picker, open string, input ...string) string {
+	t.Helper()
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	key := func(name string) ev {
+		e, ok := keyEvent(name)
+		if !ok {
+			t.Fatalf("unknown key %q", name)
+		}
+		return e
+	}
+	p.sc = &screen{out: out, rows: 24, cols: 120, events: make(chan ev, len(input)+1)}
+	for _, name := range input {
+		p.sc.events <- key(name)
+	}
+	p.sc.events <- ev{t: evCtrlC} // fail rather than block if the popup didn't close
+	if p.handle(key(open)) || len(p.sc.events) != 1 {
+		t.Fatalf("%s %v did not close just the popup", open, input)
+	}
+	return view.StripANSI(strings.Join(p.sc.lastFrame, "\n"))
+}
+
+func TestStateHotkeyCyclesAndPreviews(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one"}}, {Details: session.Details{ID: "two"}}}, nil)
+	p.scope, p.archive, p.cursor = scopeMain, retention.All, 1
+	frame := runViewKeys(t, p, "t", "esc")
+	for _, want := range []string{"↻ All sessions", "› All sessions", "t cycle", "i search", "Esc close"} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("opening toggle missing %q:\n%s", want, frame)
+		}
+	}
+	if p.stateLabel() != "All sessions" {
+		t.Fatalf("Esc lost opening toggle: %s", p.stateLabel())
+	}
+	// Cycle through empty Running/Working views and wrap without losing the cursor.
+	runViewKeys(t, p, "t", "t", "t", "t", "t", "esc")
+	if p.stateLabel() != "Main sessions" || p.cursor != 1 {
+		t.Fatalf("after wrap: state=%s cursor=%d", p.stateLabel(), p.cursor)
+	}
+	p.locations.scope = "tmux:test"
+	p.scope, p.archive = scopeAll, retention.ArchivedOnly
+	p.km = keys.Build(map[string][]string{"scope": {"j"}, "archive": {"ctrl-y"}})
+	frame = runViewKeys(t, p, "ctrl-y", "t", "esc")
+	if p.stateLabel() != "In this mux" || !strings.Contains(frame, "j cycle") {
+		t.Fatalf("custom bindings or mux state missing:\n%s", frame)
+	}
+	runViewKeys(t, p, "j", "j", "ctrl-y", "esc")
+	if p.stateLabel() != "Running" {
+		t.Fatalf("remapped cycle keys: %s", p.stateLabel())
+	}
+}
+
+func TestGroupHotkeyCyclesAndSearches(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one", Labels: []string{"build=abc"}}}}, nil)
+	p.groupBy, p.collapsed["old"] = "dir", true
+	runViewKeys(t, p, "b", "b", "esc")
+	if p.groupBy != "tag:build" || loadPrefs().groupBy() != p.groupBy || len(p.collapsed) != 0 {
+		t.Fatalf("group=%q prefs=%+v folds=%v", p.groupBy, loadPrefs(), p.collapsed)
+	}
+	runViewKeys(t, p, "b", "x", "j", "esc")
+	if p.groupBy != "" || loadPrefs().groupBy() != "" {
+		t.Fatal("Esc should keep the wrapped toggle, not apply a browsed row")
+	}
+	frame := runViewKeys(t, p, "b", "i", "b", "u", "esc", "enter")
+	if !strings.Contains(frame, "❯ bu") || p.groupBy != "tag:build" {
+		t.Fatalf("cycle key was not literal in INSERT:\n%s", frame)
+	}
+	runViewKeys(t, p, "b", "b", "i", "x", "ctrl-c")
+	if p.groupBy != "tag:build" || loadPrefs().groupBy() != p.groupBy {
+		t.Fatal("Ctrl-C saved a preview")
+	}
+}
+
+func TestPlainViewPopupKeepsTypeAhead(t *testing.T) {
+	p := newTestPicker(nil, nil)
+	p.Config.PopupVim = new(bool)
+	p.scope, p.archive = scopeMain, retention.All
+	runViewKeys(t, p, "t", "esc")
+	if p.stateLabel() != "Main sessions" {
+		t.Fatal("plain popup toggled on cancel")
+	}
+	runViewKeys(t, p, "t", "w", "o", "enter")
+	if p.stateLabel() != "Working" {
+		t.Fatal("plain popup lost type-ahead")
 	}
 }
 

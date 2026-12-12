@@ -1,14 +1,12 @@
 package app
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -17,7 +15,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
-	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 var shellWarned sync.Map
@@ -156,20 +153,12 @@ const (
 )
 
 func transportArgv(h config.Host, mode transportMode, axArgs ...string) ([]string, error) {
-	fields, err := shell.Split(h.Transport)
+	fields, ssh, err := h.TransportFields(mode == transportInteractive)
 	if err != nil {
-		return nil, fmt.Errorf("transport for %s: %w", h.Name, err)
+		return nil, err
 	}
-	if len(fields) == 0 || fields[0] == "" {
-		return nil, fmt.Errorf("empty transport for host %q", h.Name)
-	}
-	ssh := strings.TrimSuffix(strings.ToLower(filepath.Base(fields[0])), ".exe") == "ssh" && !h.RawArgv
 	if ssh {
-		if mode == transportInteractive {
-			if !slices.Contains(fields, "-t") && !slices.Contains(fields, "-tt") {
-				fields = slices.Insert(fields, 1, "-t")
-			}
-		} else {
+		if mode != transportInteractive {
 			fields = slices.DeleteFunc(fields, func(field string) bool { return field == "-t" || field == "-tt" })
 			if mode == transportRead {
 				fields = injectSSHOpts(fields)
@@ -177,20 +166,7 @@ func transportArgv(h config.Host, mode transportMode, axArgs ...string) ([]strin
 		}
 		warnMissingShell(h)
 	}
-	words := append([]string{cmp.Or(h.Ax, "ax")}, axArgs...)
-	if !h.RawArgv {
-		quote := shell.QuotePosix
-		if h.Shell == "pwsh" {
-			quote = shell.QuotePwsh
-		}
-		for i := range words {
-			words[i] = quote(words[i])
-		}
-		if h.Shell == "pwsh" {
-			words[0] = "& " + words[0]
-		}
-	}
-	return append(fields, words...), nil
+	return append(fields, h.AXWords(axArgs...)...), nil
 }
 
 func injectSSHOpts(fields []string) []string {

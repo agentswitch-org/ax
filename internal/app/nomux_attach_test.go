@@ -478,10 +478,10 @@ func TestNewSelectionCancellationAndTargetErrors(t *testing.T) {
 				case "directory":
 					a.New("claude", false, nil)
 				default:
-					a.act(finder.Choice{
+					reportLaunchError(a.act(finder.Choice{
 						New: true, Hosts: []view.HostStatus{{Name: "local", State: view.HostLocal}, {Name: "fixture", State: view.HostOnline}},
 						Config: config.Config{Hosts: []config.Host{{Name: "fixture", Transport: `""`}}},
-					})
+					}))
 				}
 			})
 			if calls != 0 || len(mx.opens) != 0 || exit != wantExit || (stderr != "") != (wantExit != 0) {

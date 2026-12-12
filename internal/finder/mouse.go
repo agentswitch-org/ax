@@ -1,10 +1,13 @@
 package finder
 
 import (
+	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -16,6 +19,7 @@ const (
 	mouseUp
 	mouseDrag
 	mouseWheel
+	mouseHover // motion with no button held (SGR 35)
 )
 
 type mouseEvent struct {
@@ -36,6 +40,8 @@ func emitMouse(out chan<- ev, stop <-chan struct{}, code, x, y int, released boo
 			return true
 		}
 		m.action = mouseWheel
+	case !released && code&35 == 35:
+		m.action = mouseHover
 	case released || code&3 == 3:
 		m.action = mouseUp
 	case code&32 != 0:
@@ -55,6 +61,9 @@ type mouseGesture struct {
 	width      int
 	event      ev
 	dragged    bool
+	scope      string
+	drop       locationRow
+	dropTop    int
 }
 
 func (p *picker) mouseEnabled() bool { return p.Config.Mouse == nil || *p.Config.Mouse }
@@ -64,13 +73,33 @@ func (p *picker) cancelMouse() {
 		p.saveCurrentPrefs()
 	} else if p.gesture.target == "column" && p.gesture.dragged {
 		p.resizeColumn(0)
+	} else if p.gesture.target == "list" && p.gesture.dragged {
+		p.clearVisual()
 	}
 	p.gesture = mouseGesture{}
 	p.lastClickKey = ""
 }
 
+// Scrolling during a move must not change the Location filtering Sessions.
+func (p *picker) locationTop() int {
+	if p.gesture.target == "move" {
+		return p.gesture.dropTop
+	}
+	return p.locations.top
+}
+
+func (p *picker) locationAt(m mouseEvent, g paneGeometry) (locationRow, bool) {
+	l := &p.locations
+	first := l.firstRowY()
+	i := p.locationTop() + m.y - first
+	if m.x < 0 || m.x >= g.header.x-1 || m.y < first || m.y >= p.sc.rows || i < 0 || i >= len(l.visible) {
+		return locationRow{}, false
+	}
+	return l.visible[i], true
+}
+
 func (p *picker) handleMouse(m mouseEvent) bool {
-	if p.sc == nil || !p.mouseEnabled() {
+	if p.sc == nil || !p.mouseEnabled() || m.action == mouseHover {
 		return false
 	}
 	g := p.geometry()
@@ -86,20 +115,24 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		l := &p.locations
 		if m.action == mouseDown && m.button == 0 || m.action == mouseWheel {
 			l.focused, p.previewFocused = true, false
-			i := l.top + m.y - l.firstRowY()
 			if m.action == mouseWheel {
-				i = l.index() + 1
+				i := l.index() + 1
 				if m.button == 0 {
 					i -= 2
 				}
-				i = clamp(i, 0, len(l.visible)-1)
-			}
-			if i >= 0 && i < len(l.visible) && (m.y >= l.firstRowY() || m.action == mouseWheel) {
-				p.chooseLocation(l.visible[i])
+				p.moveLocation(i)
+			} else if row, hit := p.locationAt(m, g); hit {
+				p.chooseLocation(row)
 			}
 			p.lastClickKey = ""
 		}
 		return false
+	}
+	if m.action == mouseWheel && p.gesture.target == "move" && m.x < g.header.x-1 && m.button < 2 {
+		height := p.sc.rows - p.locations.firstRowY()
+		step := 2*m.button - 1
+		p.gesture.dropTop = clamp(p.gesture.dropTop+step, 0, max(0, len(p.locations.visible)-height))
+		m.action, m.button = mouseDrag, 0 // update the preview under the pointer
 	}
 	if m.action == mouseWheel {
 		p.locations.focused, p.locations.typing = false, false
@@ -165,32 +198,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 				p.gesture = mouseGesture{target: "header", index: col, x: m.x, y: m.y}
 			}
 		case g.list.contains(m.x, m.y) && !p.loading:
-			idx := p.top + m.y - g.list.y
-			if idx >= len(p.matches) {
-				break
-			}
-			p.previewFocused = false
-			old := p.cursor
-			p.cursor = idx
-			p.fixScroll()
-			p.markPreviewDirty()
-			p.gesture = mouseGesture{target: "list", row: p.cursorRef(), index: idx, x: m.x, y: m.y}
-			if m.mods&16 != 0 {
-				if s, ok := p.cur(); ok {
-					key := session.Key(s)
-					toggleKey(p.marks, key)
-				} else if group, ok := p.rowHeader(idx); ok {
-					p.toggleGroupMarks(group)
-				}
-				p.gesture = mouseGesture{}
-			} else if m.mods&4 != 0 {
-				p.visual = old
-				p.toggleVisual()
-				p.gesture = mouseGesture{}
-			} else {
-				p.clearVisual()
-				p.marks = map[string]bool{}
-			}
+			p.pressListRow(m, g)
 		}
 		p.gesture.geometry = g
 		if p.gesture.target != "list" || m.mods != 0 {
@@ -242,9 +250,16 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			return false
 		}
 		p.scrollPreview(gesture.previewTop + gesture.y - m.y - p.previewTop)
-	case "list":
-		if gesture.index >= len(p.matches) || p.refAt(gesture.index) != gesture.row {
+	case "list", "move":
+		if p.refAt(gesture.index) != gesture.row || gesture.scope != p.locations.scope {
+			if gesture.target == "move" || m.x < g.header.x {
+				p.notice = "Session list changed; drag again"
+			}
 			p.cancelMouse()
+			return false
+		}
+		if gesture.target == "move" || m.x < g.header.x {
+			p.dragToLocation(m, g)
 			return false
 		}
 		if m.action == mouseDrag && m.y != gesture.y {
@@ -290,6 +305,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			p.sortBy(gesture.index)
 		}
 	case "list":
+		clear(p.marks)
 		if gesture.dragged {
 			p.toggleVisual()
 			return false
@@ -315,6 +331,128 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		p.lastClickKey, p.lastClickTime = key, now
 	}
 	return false
+}
+
+func (p *picker) pressListRow(m mouseEvent, g paneGeometry) {
+	idx := p.top + m.y - g.list.y
+	if idx >= len(p.matches) {
+		return
+	}
+	p.previewFocused = false
+	row := p.refAt(idx)
+	ctrl, shift := m.mods&16 != 0, m.mods&4 != 0
+	if ctrl || shift {
+		old := p.cursor
+		p.move(idx - old)
+		if ctrl {
+			if group, ok := p.rowHeader(idx); ok {
+				p.toggleGroupMarks(group)
+			} else {
+				toggleKey(p.marks, row.sessionKey)
+			}
+		} else {
+			p.visual = old
+			p.toggleVisual()
+		}
+		return
+	}
+	// Freeze the existing selection before changing its visual endpoint.
+	// A plain click still clears it on release.
+	if g.header.x > 0 && row.sessionKey != "" && (p.marks[row.sessionKey] || p.inVisual(idx)) {
+		if p.visual >= 0 {
+			p.toggleVisual()
+		}
+	} else {
+		p.clearVisual()
+		clear(p.marks)
+	}
+	p.move(idx - p.cursor)
+	p.gesture = mouseGesture{target: "list", row: row, index: idx, x: m.x, y: m.y, scope: p.locations.scope}
+}
+
+func (p *picker) dropProblem(dest locationRow) string {
+	switch {
+	case p.OnPlace == nil:
+		return moveUnsupported
+	case p.locations.unavailable:
+		return "Cannot move Sessions while Locations are unavailable"
+	case dest.closed:
+		return "Cannot drop on a closed Location"
+	case !dest.moveDestination():
+		return "Drop on a live Target or " + mux.Controls(p.locations.backend()).ParentName
+	}
+	return ""
+}
+
+func (p *picker) dropHint() string {
+	dest := p.gesture.drop
+	if problem := p.dropProblem(dest); problem != "" {
+		return problem
+	}
+	n := max(1, len(p.marks))
+	if !dest.IsTarget() {
+		return fmt.Sprintf("Move %d → separate Target%s in %s", n, plural(n), dest.label())
+	}
+	return fmt.Sprintf("Move %d → %s", n, dest.path())
+}
+
+func (p *picker) dragToLocation(m mouseEvent, g paneGeometry) {
+	gesture := p.gesture
+	if gesture.row.sessionKey == "" {
+		p.cancelMouse()
+		return
+	}
+	if gesture.target == "list" {
+		// A diagonal drag may have crossed other Sessions. Discard only
+		// that tentative range, not the marks present at mouse-down.
+		p.clearVisual()
+		p.move(gesture.index - p.cursor)
+		p.lastClickKey = ""
+		p.gesture.dropTop = p.locations.top
+	}
+	dest, hit := p.locationAt(m, g)
+	if m.action == mouseDrag {
+		p.gesture.target, p.gesture.drop, p.gesture.y = "move", dest, m.y
+		if !hit {
+			p.gesture.y = -1
+		}
+		return
+	}
+	p.gesture = mouseGesture{}
+	if !hit {
+		return
+	}
+	if problem := p.dropProblem(dest); problem != "" {
+		p.notice = problem
+		return
+	}
+	// A background update can replace the row under a stationary pointer.
+	// Check the preview, then verify the exact address against fresh inventory.
+	if gesture.target == "move" && gesture.y == m.y && gesture.drop != dest {
+		p.notice = "Location changed; drop again"
+		return
+	}
+	if !p.refreshLocations() {
+		if !p.locations.unavailable {
+			p.notice = "Cannot verify the destination"
+		}
+		return
+	}
+	if gesture.scope != p.locations.scope || !slices.Contains(p.locations.rows, dest) {
+		p.notice = "Location changed; drop again"
+		return
+	}
+	if !p.restoreCursorRef(gesture.row) {
+		p.notice = "Session changed; drop again"
+		return
+	}
+	p.fixScroll()
+	picked := p.selection()
+	if len(picked) != max(1, len(p.marks)) {
+		p.notice = "Selection changed; drop again"
+		return
+	}
+	p.placeSessions(picked, dest.Location)
 }
 
 func (p *picker) columnBoundaryAt(x int) int {

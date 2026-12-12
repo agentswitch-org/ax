@@ -624,7 +624,7 @@ func TestZellijNativeIntegration(t *testing.T) {
 				run("fixture", "action", "write-chars", "--pane-id", picker, "sidebar")
 				keys("Enter")
 				frameContains("› ▦ sidebar")
-				keys("/", "f", "i", "x", "t", "u", "r", "e", "Enter", "H", "Esc")
+				keys("i", "f", "i", "x", "t", "u", "r", "e", "Enter", "H", "Esc")
 				frameContains("t new tab in fixture")
 				keys("t")
 				frameContains("New tab ")
@@ -683,6 +683,10 @@ func TestZellijNativeIntegration(t *testing.T) {
 			}
 		}
 		chooser := openShortcut("A", "new", "harness")
+		run("fixture", "action", "send-keys", "--pane-id", chooser, "i")
+		await(func() bool {
+			return strings.Contains(run("fixture", "action", "dump-screen", "--pane-id", chooser), "INSERT")
+		})
 		run("fixture", "action", "send-keys", "--pane-id", chooser, "Esc")
 		await(func() bool {
 			return strings.Contains(run("fixture", "action", "dump-screen", "--pane-id", chooser), "NORMAL")

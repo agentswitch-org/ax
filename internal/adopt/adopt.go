@@ -29,7 +29,7 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 	byDir := map[string][]session.Session{}
 	for _, s := range slices.Backward(sessions) {
 		key := session.Key(s)
-		if s.Host != "" || s.LivePane != "" || s.Subagent || resolvedKey[key] {
+		if s.Host != "" || s.LivePane != "" || s.Subagent || s.Harness == "grok" || resolvedKey[key] {
 			continue
 		}
 		resolvedKey[key] = true
@@ -45,6 +45,9 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 		if p.Agent != "" || p.SessionID != "" || p.Tag != "" || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
 			continue
 		}
+		if p.Harness(harnesses) == "grok" {
+			continue
+		} // A directory cannot identify Grok's current conversation.
 		// OpenCode tabs can change without changing the PID or directory.
 		if p.Harness(harnesses) == "opencode" {
 			continue
@@ -119,6 +122,23 @@ func Discover(mx mux.Multiplexer, sessions []session.Session, names map[string]b
 	if inv == nil || err != nil {
 		return sessions, loc, inv, err
 	}
+	return reconcile(mx, sessions, names, inv, loc), loc, inv, nil
+}
+
+// ReconcileHostRows joins asynchronous host reports to the same local pane
+// snapshot as the picker. No mux RPC or screen reads on the UI thread. A
+// transport-only row is replaced by the indexed host/ID, not added beside it.
+func ReconcileHostRows(sessions []session.Session, names map[string]bool, snapshot mux.Inventory) ([]session.Session, map[string]string, *mux.Inventory) {
+	loc := mux.Live(snapshot.Panes)
+	for key, p := range snapshot.LiveSessions {
+		if !IsNativeID(key) {
+			loc[key] = p.Locator
+		}
+	}
+	return reconcile(nil, sessions, names, &snapshot, loc), loc, &snapshot
+}
+
+func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]bool, inv *mux.Inventory, loc map[string]string) []session.Session {
 	indexed := map[string]int{}
 	rows := make([]session.Session, 0, len(sessions))
 	for _, s := range sessions {
@@ -135,11 +155,59 @@ func Discover(mx mux.Multiplexer, sessions []session.Session, names map[string]b
 	}
 	md := meta.LoadAll()
 	inv.LiveSessions = map[string]mux.Pane{}
-	for _, p := range inv.Panes {
+	for paneIndex, p := range inv.Panes {
 		name := p.Harness(names)
 		key := claimed[p.Locator]
 		if name == "" && key == "" || p.Target() == "" || p.Locator == "" || p.Location.WindowID == "" {
 			continue
+		}
+		// A verified SSH attach may be carrying a Codex TUI whose remote AX
+		// predates model-change events. Keep observations on this inventory
+		// so an asynchronous host report need not read a screen on the UI thread.
+		screenHarness := name
+		if p.Agent == "ssh" && p.Tag == p.SessionID && strings.Contains(p.SessionID, "/") {
+			screenHarness = "codex" // the parser requires Codex's own TUI controls
+		}
+		changed := p.StatusAt
+		if i, found := indexed[key]; found {
+			s := rows[i]
+			for _, at := range []time.Time{s.TurnAt, s.TranscriptAt, s.Last} {
+				if at.After(changed) {
+					changed = at
+				}
+			}
+		}
+		if mx != nil && (screenHarness == "codex" || screenHarness == "pi") {
+			parser := screenHarness
+			if p.Agent == "ssh" {
+				parser = "ssh"
+			}
+			sample := sampleScreen(mx, nativeID(inv.Scope, p, name)+":"+p.SessionID, p, parser, changed)
+			// A bare Codex client may share a daemon with other panes in this
+			// directory. Its native thread-id footer identifies the selected
+			// conversation; never choose a thread by recency, cwd or model.
+			if parser == "codex" && key == "" && sample.threadID != "" {
+				if idx, ok := indexed[sample.threadID]; ok {
+					s := rows[idx]
+					if s.Host == "" && s.Harness == "codex" && !s.Subagent && (loc[s.ID] == "" || loc[s.ID] == p.Locator) {
+						key = s.ID
+						p.SessionID = key
+						loc[key] = p.Locator
+						inv.Associate(p, key)
+					}
+				}
+			}
+			p.ScreenAt = sample.at
+			p.ScreenModel, p.ScreenInput, p.ScreenContext = sample.model, sample.input, sample.context
+			if sample.working {
+				p.ScreenWorkingAt = sample.at
+			} else {
+				p.ScreenWorkingAt = time.Time{}
+			}
+			inv.Panes[paneIndex] = p
+		}
+		if !p.ScreenAt.IsZero() && p.ScreenAt.Before(changed) {
+			p.ScreenModel, p.ScreenContext, p.ScreenInput, p.ScreenWorkingAt = "", "", false, time.Time{}
 		}
 		if key == "" {
 			key = nativeID(inv.Scope, p, name)
@@ -149,9 +217,11 @@ func Discover(mx mux.Multiplexer, sessions []session.Session, names map[string]b
 				}
 				return r
 			}, cmp.Or(p.AgentName, p.Location.Window, name))
-			row := session.Session{Details: session.Details{ID: key, Harness: name, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: p.StatusAt}, LivePane: p.Target()}
-			if name == "pi" {
-				row.Model = livePiModel(mx, key, p)
+			// Only an unlinked live Session uses terminal output as its clock.
+			// Redraws must never displace a saved conversation's last turn.
+			row := session.Session{Details: session.Details{ID: key, Harness: name, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: cmp.Or(p.StatusAt, p.OutputAt)}, LivePane: p.Target()}
+			if name == screenHarness {
+				row.Model = p.ScreenModel
 			}
 			row.LastOpened = meta.OpenedAt(key)
 			if p.AgentName != "" {
@@ -165,12 +235,18 @@ func Discover(mx mux.Multiplexer, sessions []session.Session, names map[string]b
 			}
 			rows = append(rows, row)
 			loc[key] = p.Locator
-		} else if i := indexed[key]; rows[i].Harness == "pi" && rows[i].Model == "" {
-			rows[i].Model = livePiModel(mx, nativeID(inv.Scope, p, "pi"), p)
+		} else {
+			s := &rows[indexed[key]]
+			if s.Harness == screenHarness && p.ScreenModel != "" {
+				if s.Model != p.ScreenModel {
+					s.CtxTok, s.CtxWindow = 0, 0
+				}
+				s.Model = p.ScreenModel
+			}
 		}
 		inv.LiveSessions[key] = p
 	}
-	return rows, loc, inv, nil
+	return rows
 }
 
 func nativeID(scope string, p mux.Pane, name string) string {

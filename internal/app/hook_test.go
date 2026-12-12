@@ -146,6 +146,45 @@ func TestHookStateUsesNativeSessionIDAndDeduplicatesAttention(t *testing.T) {
 	}
 }
 
+func TestHookStateOnlyAlertsForActionableNotifications(t *testing.T) {
+	isolate(t)
+	writeAppCfg(t, "notify = 'bell'\n")
+	old := os.Stdin
+	t.Cleanup(func() { os.Stdin = old })
+	send := func(kind string) string {
+		t.Helper()
+		file, err := os.CreateTemp(t.TempDir(), "notification")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		if err := json.NewEncoder(file).Encode(map[string]string{"session_id": "fixture", "hook_event_name": "Notification", "notification_type": kind}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.Seek(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		os.Stdin = file
+		return captureStderr(t, func() { App{}.HookState([]string{"blocked"}) })
+	}
+	for _, actionable := range []string{"permission_prompt", "elicitation_dialog"} {
+		if err := state.WriteHook("fixture", "stop"); err != nil {
+			t.Fatal(err)
+		}
+		for _, kind := range []string{"idle_prompt", "auth_success", "task_complete", ""} {
+			if got := send(kind); got != "" || state.Blocked("fixture") {
+				t.Fatalf("%q created a false wait or fired a bell %q", kind, got)
+			}
+		}
+		if got := send(actionable); got != "\a" || !state.Blocked("fixture") {
+			t.Fatalf("%q didn't create a wait: %q", actionable, got)
+		}
+		if got := send("idle_prompt"); got != "" || !state.Blocked("fixture") {
+			t.Fatal("idle reminder changed a real request")
+		}
+	}
+}
+
 func TestInstallClaudeHookPreservesMixedGroups(t *testing.T) {
 	home := isolate(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")

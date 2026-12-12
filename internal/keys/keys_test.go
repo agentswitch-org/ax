@@ -21,18 +21,18 @@ func TestBuildKeepsSharedOverrideSlicesUnchanged(t *testing.T) {
 
 func TestLayoutKeysAndOverride(t *testing.T) {
 	m := Build[[]string](nil)
-	if m.Key(Layout) != "\\" || m.Lookup("\\") != Layout || m.Lookup("ctrl-l") != Layout {
-		t.Fatal("layout requires a plain-key default and Ctrl-L alias")
+	if m.Key(Layout) != "|" || m.Lookup("|") != Layout || m.Lookup("\\") != Columns || m.Lookup("ctrl-l") != "" {
+		t.Fatal("layout and columns must have distinct plain keys")
 	}
 	m = Build(map[string][]string{"layout": {"ctrl-y"}})
-	if m.Key(Layout) != "ctrl-y" || m.Lookup("ctrl-y") != Layout || m.Lookup("\\") == Layout || m.Lookup("ctrl-l") == Layout {
+	if m.Key(Layout) != "ctrl-y" || m.Lookup("ctrl-y") != Layout || m.Lookup("|") == Layout || m.Lookup("\\") != Columns {
 		t.Fatal("layout override did not replace the defaults")
 	}
 }
 
 func TestColumnWidthKeysAndOverrides(t *testing.T) {
 	m := Build[[]string](nil)
-	if m.Lookup("[") != ColNarrow || m.Lookup("]") != ColWiden || m.Lookup("-") != CollapseAll || m.Lookup("+") != ExpandAll {
+	if m.Lookup("[") != ColNarrow || m.Lookup("]") != ColWiden || m.Lookup("-") != CollapseAll || m.Lookup("=") != ExpandAll {
 		t.Fatal("width shortcuts conflict with group controls")
 	}
 	m = Build(map[string][]string{"col_narrow": {"ctrl-h"}, "col_widen": {"ctrl-w"}})
@@ -60,7 +60,7 @@ func TestBuildPrefersRunsOverDeprecatedGroupsKey(t *testing.T) {
 
 func TestNativeNewDefaults(t *testing.T) {
 	m := Build[[]string](nil)
-	for key, want := range map[string]Action{"c": New, "C": NewArgs, "ctrl-n": New} {
+	for key, want := range map[string]Action{"c": New, "C": NewArgs, "ctrl-n": "", "a": "", "e": "", "o": ToggleClosed, "O": OpenWin} {
 		if got := m.Lookup(key); got != want {
 			t.Fatalf("%s = %s, want %s", key, got, want)
 		}
@@ -74,7 +74,7 @@ func TestNativeNewDefaults(t *testing.T) {
 
 func TestExplicitSessionKeyOverride(t *testing.T) {
 	m := Build(map[string][]string{"bottom": {"c"}})
-	if m.Lookup("c") != Bottom || m.Lookup("ctrl-n") != New || m.Lookup("C") != NewArgs {
+	if m.Lookup("c") != Bottom || m.Lookup("ctrl-n") != "" || m.Lookup("C") != NewArgs {
 		t.Fatal("explicit key override changed other native new keys")
 	}
 }
@@ -127,7 +127,7 @@ func TestDisplayedKeysExcludeShadowedDefaults(t *testing.T) {
 	if m.Key(ResetView) != "" || len(m.Keys(ResetView)) != 0 {
 		t.Fatal("help advertises ctrl-r for reset when it actually quits")
 	}
-	if m.Key(New) != "ctrl-n" {
+	if m.Key(New) != "" {
 		t.Fatalf("new hint should use its first effective key, got %q", m.Key(New))
 	}
 	for _, d := range Defs {

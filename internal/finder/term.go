@@ -29,6 +29,7 @@ const (
 	evCtrlC
 	evMouse
 	evResize
+	evCycle // popup binding, not a terminal escape sequence
 )
 
 type ev struct {
@@ -180,7 +181,11 @@ func openScreen() (*screen, error) {
 }
 
 func (s *screen) close() {
+	if s.stopResize == nil {
+		return
+	}
 	s.stopResize()
+	s.stopResize = nil
 	s.out.WriteString(screenTeardown)
 	restoreInput(s.tty, s.old)
 	restoreSharedOutputMode()

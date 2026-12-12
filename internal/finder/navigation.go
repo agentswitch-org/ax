@@ -1,12 +1,11 @@
 package finder
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/fuzzy"
-
+	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -81,10 +80,9 @@ func (p *picker) chooseState() {
 	for i, choice := range choices {
 		labels[i] = choice.label
 	}
-	if i := p.chooseView("State", labels); i >= 0 {
+	p.cycleView("State", labels, p.stateLabel(), p.cycleKeys(keys.Scope, keys.Archive), func(p *picker, i int) {
 		p.scope, p.archive = choices[i].scope, choices[i].archive
-		p.recompute()
-	}
+	})
 }
 
 func groupLabel(group string) string {
@@ -102,12 +100,83 @@ func groupLabel(group string) string {
 	}
 }
 
+func (p *picker) cycleKeys(actions ...keys.Action) []string {
+	var bindings []string
+	for _, action := range actions {
+		for _, key := range p.km.Keys(action) {
+			switch key {
+			case "", "i", "enter", "esc", "ctrl-c": // reserved by the popup
+			default:
+				bindings = append(bindings, key)
+			}
+		}
+	}
+	return bindings
+}
+
+// The opening key is the first toggle. Preview each toggle against the original
+// picker so cycling through an empty view can't lose the selected Session.
+func (p *picker) cycleView(title string, labels []string, current string, bindings []string, set func(*picker, int)) bool {
+	apply := func(i int) bool {
+		if i < 0 {
+			return false
+		}
+		set(p, i)
+		p.recompute()
+		return true
+	}
+	if !p.Config.PopupVimOn() {
+		return apply(p.chooseView(title, labels))
+	}
+
+	query, matches := "", labels
+	active := (slices.Index(labels, current) + 1) % len(labels)
+	menu := &menuState{filter: filterNormal, cycleKeys: bindings, cursor: active}
+	var preview picker
+	show := func() {
+		preview = *p
+		preview.locations.activity = nil // summarize rebuilds this map in place
+		set(&preview, active)
+		preview.recompute()
+	}
+	show()
+	for {
+		p.sc.render(preview.overlay(chooseBox(p.sc, title, "", query, matches, nil, menu)))
+		e, handled := menu.nextFiltered(p.sc, len(matches), ev{t: evEnter})
+		if handled {
+			continue
+		}
+		switch e.t {
+		case evCtrlC:
+			return false
+		case evEsc:
+			return apply(active)
+		case evEnter, evCycle:
+			if len(matches) == 0 {
+				continue
+			}
+			if e.t == evCycle {
+				menu.cursor = (menu.cursor + 1) % len(matches)
+			}
+			active = slices.Index(labels, matches[menu.cursor])
+			if e.t == evEnter {
+				return apply(active)
+			}
+			show()
+		}
+		if edited := menu.editQuery(query, e); edited != query {
+			query, menu.cursor = edited, 0
+			matches = fuzzy.Rank(query, labels, 0, func(i int) string { return labels[i] })
+		}
+	}
+}
+
 func (p *picker) chooseView(title string, labels []string) int {
 	item, _, ok := chooseItems(p.sc, func(query string) []string {
 		return fuzzy.Rank(query, labels, 0, func(i int) string { return labels[i] })
 	}, func(query string, items []string, menu *menuState) []string {
 		return p.overlay(chooseBox(p.sc, title, "", query, items, nil, menu))
-	}, p.Config.PopupVimOn(), true, nil)
+	}, chooseOptions{vim: p.Config.PopupVimOn(), resetOnQuery: true})
 	if ok {
 		return slices.Index(labels, item)
 	}
@@ -124,20 +193,7 @@ func (p *picker) enterHint() string {
 	if p.visual >= 0 {
 		return "mark selection"
 	}
-	_, ok := p.cur()
-	if len(p.marks) > 0 {
-		picked := p.selection()
-		if len(picked) > 1 {
-			return fmt.Sprintf("open %d sessions", len(picked))
-		}
-		if len(picked) == 1 {
-			ok = true
-		}
-	}
-	if !ok {
-		return ""
-	}
-	return "open"
+	return ""
 }
 
 func (p *picker) filteredEmptyLines() []string {

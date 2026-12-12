@@ -27,6 +27,62 @@ import (
 	"golang.org/x/term"
 )
 
+func TestNewPiSessionFromStaleMuxPath(t *testing.T) {
+	home := isolate(t)
+	t.Setenv("MISE_DATA_DIR", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	mise := filepath.Join(home, ".local", "share", "mise")
+	shims := filepath.Join(mise, "shims")
+	if err := os.MkdirAll(shims, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shims, "pi"), []byte("#!/bin/sh\nprintf '%s\\n' \"$AX_SESSION_ID\" \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A hotkey starts AX with the mux server's PATH from before the upgrade.
+	stale := filepath.Join(mise, "installs", "npm-pi", "removed", "node_modules", ".bin")
+	t.Setenv("PATH", stale+":/bin:/usr/bin")
+	m := &recordingWindowMux{}
+	a := App{mux: m, find: scriptedFinder{chooseItem: "pi", dir: home}, dirs: staticDirs{home}}
+	if err := a.newLocalSession("", false, nil, sessionDestination{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.opens) != 1 || m.opens[0].sessionID == "" {
+		t.Fatalf("expected one Pi launch, got %+v", m.opens)
+	}
+	launch := m.opens[0]
+	cmd := exec.Command("/bin/sh", "-c", launch.cmd)
+	cmd.Dir = launch.dir
+	out, err := cmd.CombinedOutput()
+	if want := launch.sessionID + "\n--session-id\n" + launch.sessionID + "\n"; err != nil || string(out) != want {
+		t.Fatalf("Pi launch: %v: %s", err, out)
+	}
+}
+
+func TestMuxLaunchPathOnlyFallsBackForStaleMiseInstalls(t *testing.T) {
+	mise := filepath.Join(t.TempDir(), "custom mise")
+	t.Setenv("MISE_DATA_DIR", mise)
+	current := filepath.Join(mise, "installs", "tool", "current", "bin")
+	stale := filepath.Join(mise, "installs", "tool", "removed", "bin") + ":/usr/bin"
+	shims := filepath.Join(mise, "shims")
+	if got := muxLaunchPath(stale); got != stale {
+		t.Fatalf("added missing shims directory: %q", got)
+	}
+	for _, dir := range []string{current, shims} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{"", "/usr/bin", current, shims + ":" + stale} {
+		if got := muxLaunchPath(path); got != path {
+			t.Errorf("unexpected change from %q to %q", path, got)
+		}
+	}
+	if got := muxLaunchPath(stale); got != stale+":"+shims {
+		t.Errorf("expected shims after existing PATH entries, got %q", got)
+	}
+}
+
 func TestRemoteNewFailureWaitsInItsOwnTerminal(t *testing.T) {
 	const failure = `sh -c 'echo "fixture: model unavailable" >&2; exit 5'`
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

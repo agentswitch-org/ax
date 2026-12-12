@@ -88,6 +88,10 @@ func (d *sessionDestination) promptTarget(f finder.Finder) error {
 	if err != nil {
 		return err
 	}
+	return d.promptChild(f, owner)
+}
+
+func (d *sessionDestination) promptChild(f finder.Finder, owner mux.Location) error {
 	child, err := targetComponent(f, d.controls.ChildName+" name", owner.DisplayName()+" / ", "")
 	if err != nil {
 		return err
@@ -107,8 +111,14 @@ func (d *sessionDestination) choose(f finder.Finder, prompt string, items []stri
 			choices = append(slices.Clone(items), action)
 		}
 		item, _, err := f.Choose(prompt, d.heading(), choices, nil)
-		if err != nil || item == "" || item != action {
-			return item, err
+		if err != nil {
+			return "", err
+		}
+		if item == "" {
+			return "", context.Canceled
+		}
+		if item != action {
+			return item, nil
 		}
 		if err := d.promptTarget(f); err != nil {
 			return "", err

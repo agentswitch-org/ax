@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"os/exec"
 	"runtime"
-	"sort"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/fuzzy"
@@ -17,7 +16,7 @@ const jumpRows = 8
 
 func (p *picker) jumpModal() (session.Session, bool) {
 	cands := append([]session.Session(nil), p.Sessions...)
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].Last.After(cands[j].Last) })
+	view.Sort(p.Config, cands, p.Models, -1, true, p.Meta)
 	texts := make([]string, len(cands))
 	for i, s := range cands {
 		texts[i] = strings.Join([]string{
@@ -28,7 +27,7 @@ func (p *picker) jumpModal() (session.Session, bool) {
 		return fuzzy.Rank(strings.TrimSpace(query), cands, jumpRows, func(i int) string { return texts[i] })
 	}, func(query string, shown []session.Session, menu *menuState) []string {
 		return p.overlay(p.jumpBox(query, shown, menu))
-	}, p.Config.PopupVimOn(), true, nil)
+	}, chooseOptions{vim: p.Config.PopupVimOn(), resetOnQuery: true})
 	return selected, ok
 }
 
@@ -43,13 +42,13 @@ func (p *picker) jumpBox(query string, shown []session.Session, menu *menuState)
 	}
 	for i, s := range shown {
 		name := cmp.Or(s.Name, s.Title, "(no title)")
-		line := view.Clip(name, inner*2/5) + view.ANSI("2", " · "+view.Clip(view.TildePath(s.Dir), inner*2/5)+" · "+view.Age(s.Last))
+		line := view.Clip(name, inner*2/5) + view.ANSI("2", " · "+view.Clip(view.TildePath(s.Dir), inner*2/5)+" · "+view.UpdatedAge(s, p.Meta[session.Key(s)]))
 		if i == menu.cursor {
 			line = "\x1b[7m" + view.Pad(view.StripANSI(line), inner) + "\x1b[0m"
 		}
 		body = append(body, line)
 	}
-	return menu.box(p.sc, inner, []string{view.ANSI("1;36", "jump ❯ ") + query + "\x1b[7m \x1b[0m"}, body, []string{view.ANSI("2", cmp.Or(menu.filter.hint(), "type to find · enter opens · esc closes"))})
+	return menu.box(p.sc, inner, []string{view.ANSI("1;36", "jump ❯ ") + query + menu.filter.caret()}, body, []string{view.ANSI("2", cmp.Or(menu.filter.hint(), "type to find · enter opens · esc closes"))})
 }
 
 func (p *picker) yankSel() {

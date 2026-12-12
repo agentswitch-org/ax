@@ -62,6 +62,7 @@ type LocationRecord struct {
 }
 
 type Inventory struct {
+	completeTmux bool // authoritative list-panes -a; partial placement updates cannot prove a link disappeared
 	Origin       Location
 	OriginPane   string // exact source terminal, not the temporary picker pane
 	Scope        string
@@ -130,7 +131,7 @@ func EditLocationHistory(scope string, edit func(map[string]LocationRecord) bool
 
 func RememberLocations(inv Inventory) (map[string]LocationRecord, error) {
 	return EditLocationHistory(inv.Scope, func(records map[string]LocationRecord) bool {
-		changed := false
+		changed := inv.completeTmux && followMovedWindows(records, inv.Windows)
 		observed := map[string]bool{}
 		for _, row := range inv.Windows {
 			for _, agent := range row.Latest {
@@ -173,6 +174,49 @@ func RememberLocations(inv Inventory) (map[string]LocationRecord, error) {
 		}
 		return changed
 	})
+}
+
+// tmux keeps @window when moving it to another session. Do not manufacture a
+// closed copy at the old address. Follow only an unambiguous surviving link
+// on the same server; a name match on a different server is not evidence.
+func followMovedWindows(records, windows map[string]LocationRecord) bool {
+	type window struct{ instance, id string }
+	current := map[window]string{}
+	for k, r := range windows {
+		w := window{r.Instance, r.WindowID}
+		if _, ok := current[w]; ok {
+			current[w] = ""
+		} else {
+			current[w] = k
+		}
+	}
+	changed := false
+	for k, r := range records {
+		if _, ok := windows[k]; ok || r.Instance == "" || !r.IsTarget() {
+			continue
+		}
+		dst := current[window{r.Instance, r.WindowID}]
+		if dst == "" {
+			continue
+		}
+		next := records[dst]
+		next.Location = windows[dst].Location
+		next.Agents = unionIDs(next.Agents, r.Agents)
+		next.Latest = unionIDs(next.Latest, r.Latest)
+		records[dst] = next
+		delete(records, k)
+		changed = true
+	}
+	return changed
+}
+
+func unionIDs(current, extra []string) []string {
+	for _, id := range extra {
+		if !slices.Contains(current, id) {
+			current = append(current, id)
+		}
+	}
+	return current
 }
 
 func ChangeLocation(backend Multiplexer, loc Location, verb, value string, dest Location) error {
@@ -278,12 +322,16 @@ func locationScope(backend string) string {
 }
 
 func (i *Inventory) identify(panes []Pane, names map[string]bool, harnesses []config.Harness) {
-	i.Panes = panes
 	for index, p := range panes {
-		i.Panes[index].SessionID = paneSessionID(p, names, true)
-		i.Panes[index].identifyAntigravity(harnesses)
+		panes[index].SessionID = paneSessionID(p, names, true)
+		panes[index].identifyAntigravity(harnesses)
 	}
-	for _, p := range i.Panes {
+	i.indexPanes(panes)
+}
+
+func (i *Inventory) indexPanes(panes []Pane) {
+	i.Panes = panes
+	for _, p := range panes {
 		i.Associate(p, p.SessionID)
 		if p.SessionID == "" && p.Tag != "" && p.Location.WindowID != "" {
 			key := p.Location.Key()

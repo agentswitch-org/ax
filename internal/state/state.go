@@ -1,6 +1,8 @@
 package state
 
 import (
+	"cmp"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +33,10 @@ func RemoveHook(id string) {
 	os.Remove(filepath.Join(readHookStateDir(), id))
 }
 
-func Blocked(id string) bool { return readHook(id).value == "blocked" }
+func Blocked(id string) bool {
+	value := readHook(id).value
+	return value == "blocked" || value == "input"
+}
 func Terminal(id string) bool {
 	value := readHook(id).value
 	return value == doneState || value == failedState
@@ -47,15 +52,20 @@ func readHook(id string) hookRecord {
 		return hookRecord{}
 	}
 	path := filepath.Join(readHookStateDir(), id)
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return hookRecord{}
 	}
-	record := hookRecord{value: strings.TrimSpace(string(data))}
-	if info, err := os.Stat(path); err == nil {
-		record.modified = info.ModTime()
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return hookRecord{}
 	}
-	return record
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return hookRecord{}
+	}
+	return hookRecord{value: strings.TrimSpace(string(data)), modified: info.ModTime()}
 }
 
 func hookSnapshot(sessions []session.Session) map[string]hookRecord {
@@ -101,15 +111,17 @@ const doneState = "done"
 const failedState = "failed"
 
 type Runtime struct {
-	State      string    `json:"state"`
-	Activity   string    `json:"activity"`
-	DirExists  bool      `json:"dir_exists"`
-	Yolo       bool      `json:"yolo,omitempty"`
-	Waiting    string    `json:"waiting,omitempty"`
-	Done       bool      `json:"done,omitempty"`
-	Failed     bool      `json:"failed,omitempty"`
-	TerminalAt time.Time `json:"terminal_at,omitempty,omitzero"`
-	StoppedAt  time.Time `json:"stopped_at,omitempty,omitzero"` // reported turn stop or input wait, not inferred idleness
+	State             string    `json:"state"`
+	Activity          string    `json:"activity"`
+	DirExists         bool      `json:"dir_exists"`
+	Yolo              bool      `json:"yolo,omitempty"`
+	Waiting           string    `json:"waiting,omitempty"`
+	SignalAt          time.Time `json:"-"`
+	PendingPermission bool      `json:"-"` // outstanding native request, not a generic idle/blocked hint
+	Done              bool      `json:"done,omitempty"`
+	Failed            bool      `json:"failed,omitempty"`
+	TerminalAt        time.Time `json:"terminal_at,omitempty,omitzero"`
+	StoppedAt         time.Time `json:"stopped_at,omitempty,omitzero"` // reported turn stop or input wait, not inferred idleness
 }
 
 func Lifecycle(r Runtime) string {
@@ -163,6 +175,16 @@ func IsYolo(cmd string) bool {
 }
 
 func ComputeAll(sessions []session.Session, locators map[string]string) map[string]Runtime {
+	return ComputeWithOwners(sessions, locators, nil)
+}
+
+func ComputeWithOwners(sessions []session.Session, locators map[string]string, panePIDs map[string]int) map[string]Runtime {
+	ungated := map[string]bool{}
+	if cfg, err := config.Load(); err == nil {
+		for _, h := range cfg.Harnesses {
+			ungated[h.Name] = h.AlwaysYOLO && h.GuardedPermissions == ""
+		}
+	}
 	snap := live.Snapshot()
 	var openCode map[string]bool
 	hooks := hookSnapshot(sessions)
@@ -183,24 +205,72 @@ func ComputeAll(sessions []session.Session, locators map[string]string) map[stri
 		}
 		e, beat := snap[s.ID]
 		running := beat && live.Running(e)
+		r.Yolo = ungated[s.Harness] || running && IsYolo(e.Cmd)
+		pid := panePIDs[s.ID]
+		if running {
+			pid = e.PID
+		}
+		var start time.Time
+		if pid > 0 {
+			start = live.ProcessStartedAt(pid)
+		}
+		format := cmp.Or(s.Format, s.Harness)
+		// A loaded Codex thread may have no separately identifiable pane.
+		// Show its last recorded setting, not a claim of process ownership. If
+		// we know the owner, don't apply a record from an earlier process.
+		if format == "codex" && !s.BypassAt.IsZero() {
+			if pid == 0 {
+				r.Yolo = s.Bypass
+			} else if !start.IsZero() && !s.BypassAt.Before(start) {
+				r.Yolo = s.Bypass
+			}
+		}
 		hook := hooks[s.ID]
 		if s.Isolated && openCode == nil {
 			openCode = live.OpenCodeSessions()
 		}
 		if running || locators[s.ID] != "" || s.Isolated && openCode[s.ID] {
-			if s.TurnAt.After(hook.modified) && hook.value != doneState && hook.value != failedState {
-				hook = hookRecord{value: s.TurnState, modified: s.TurnAt}
+			if hook.modified.Before(start) && hook.value != doneState && hook.value != failedState {
+				hook = hookRecord{}
+			}
+			// Use native turn events even without installed AX hooks. A model
+			// change or a token-count update is not a new turn or an input wait.
+			turn, at := s.TurnState, s.TurnAt
+			legacyIdle := hook.value == "blocked" && (format == "claude" || format == "grok") && turn == "stop"
+			if format == "grok" {
+				status, event, mode := session.GrokTurnSignal(s)
+				if !start.IsZero() && !mode.At.Before(start) {
+					r.Yolo = mode.Enabled
+				}
+				if hook.value == "blocked" && status != "" && !event.Before(start) {
+					legacyIdle = true
+				}
+				// A parallel tool can keep streaming while a permission is
+				// outstanding. Only its answer or a later turn end clears it.
+				if status != "" && !event.Before(start) && (!event.Before(at) || status == "blocked" && turn != "stop") {
+					turn, at = status, event
+					r.PendingPermission = status == "blocked"
+				}
+			}
+			if turn != "" && !at.Before(start) && (r.PendingPermission || at.After(hook.modified) || legacyIdle || hook.value == Idle && turn == "blocked") {
+				hook = hookRecord{value: turn, modified: at}
+			}
+			r.SignalAt = hook.modified
+			if r.SignalAt.Before(start) {
+				r.SignalAt = start
 			}
 			r.State = Live
 			r.Activity = activityOf(s, hook)
+			if hook.value == "" && s.Last.Before(start) {
+				r.Activity = Idle
+			}
 			switch hook.value {
-			case "blocked":
+			case "blocked", "input":
 				r.Waiting, r.Activity = "input", Idle
-			case "stop":
+			case "stop", doneState, failedState:
 				r.Activity = Idle
 			}
 		}
-		r.Yolo = running && IsYolo(e.Cmd)
 		r.Done, r.Failed = hook.value == doneState, hook.value == failedState
 		if r.Done || r.Failed {
 			r.TerminalAt = hook.modified
@@ -217,8 +287,21 @@ func ComputeAll(sessions []session.Session, locators map[string]string) map[stri
 const HookFresh = 15 * time.Minute
 
 func activityOf(s session.Session, hook hookRecord) string {
+	if cmp.Or(s.Format, s.Harness) == "codex" && s.TurnState == Working && hook.value == Working && s.Last.After(hook.modified) {
+		hook.modified = s.Last
+	}
 	if !hook.modified.IsZero() && time.Since(hook.modified) <= HookFresh {
 		if hook.value == Working {
+			return Working
+		}
+		return Idle
+	}
+	// A terminal redraw is useful for Updated, but is not a working signal.
+	if s.LivePane != "" {
+		return Idle
+	}
+	if !s.Last.IsZero() {
+		if recent(s.Last) {
 			return Working
 		}
 		return Idle

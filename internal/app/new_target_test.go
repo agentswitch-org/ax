@@ -123,6 +123,8 @@ func TestSessionTargetDialogDefersNamedLaunch(t *testing.T) {
 		mode  string
 	}{
 		{"current", false, []string{"seed|fixture"}, "split"},
+		{"selected space", false, []string{"review", "review|fixture", "dir"}, "launch"},
+		{"selected space canceled", false, []string{"cancel"}, "cancel"},
 		{"whole path", false, []string{action, "❯ |Design", "Design / |review", "Design / review|fixture", "dir"}, "pair"},
 		{"whole path shell", false, []string{action, "❯ |Design", "Design / |review", "Design / review|Shell"}, "shell"},
 		{"cancel first component", false, []string{action, "❯ |cancel"}, "cancel"},
@@ -155,6 +157,9 @@ func TestSessionTargetDialogDefersNamedLaunch(t *testing.T) {
 			}
 			other := mux.Location{Instance: "instance", SessionID: "other-id", Session: "Hub"}
 			choice := finder.Choice{NewLocation: src, Hosts: hosts, TargetOwners: []mux.Location{other}}
+			if strings.HasPrefix(tc.name, "selected space") {
+				choice.NewLocation.Window, choice.NewLocation.WindowID = "", ""
+			}
 			if tc.mode == "aggregate" {
 				choice.NewLocation = mux.Location{}
 				choice.NewTarget = true

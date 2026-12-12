@@ -113,6 +113,7 @@ func TestLiveSessionPreviewRefreshesAtItsMuxTarget(t *testing.T) {
 		t.Fatalf("discover: %v %v", rows, err)
 	}
 	s := rows[0]
+	discoveryReads := len(mx.reads) // live status sampling is independent of preview refreshes
 	p := localPreviewPicker(t, s)
 	p.mx = mx
 	receive := func(want string) {
@@ -144,7 +145,7 @@ func TestLiveSessionPreviewRefreshesAtItsMuxTarget(t *testing.T) {
 	mx.err = errors.New("fixture read failed")
 	refresh()
 	receive("Cannot read Session preview: fixture read failed")
-	if len(mx.reads) != 4 {
+	if len(mx.reads) != discoveryReads+4 {
 		t.Fatalf("screen reads: %v", mx.reads)
 	}
 	for _, id := range mx.reads {
@@ -154,7 +155,7 @@ func TestLiveSessionPreviewRefreshesAtItsMuxTarget(t *testing.T) {
 	}
 	mx.inventory.Panes[0].PID++
 	result := previewLines(p.View, mx, nil, s, "")
-	if !strings.Contains(strings.Join(result.lines, "\n"), "no longer running") || len(mx.reads) != 4 {
+	if !strings.Contains(strings.Join(result.lines, "\n"), "no longer running") || len(mx.reads) != discoveryReads+4 {
 		t.Fatalf("read a replacement Session: %+v", result.lines)
 	}
 }

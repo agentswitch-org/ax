@@ -16,6 +16,21 @@ func openedName(key string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
 }
 
+// FirstSeenAt is a last resort for Sessions without a clock. Creating the
+// marker once keeps polling and reopening AX from advancing the observation.
+func FirstSeenAt(key string) time.Time {
+	path := axdir.StatePath("first-seen", openedName(key))
+	if info, err := os.Stat(path); err == nil {
+		return info.ModTime()
+	}
+	if err := axdir.WriteFileExclusive(path, nil, 0600); err == nil || os.IsExist(err) {
+		if info, err := os.Stat(path); err == nil {
+			return info.ModTime()
+		}
+	}
+	return time.Time{}
+}
+
 func OpenedAt(key string) time.Time {
 	data, err := os.ReadFile(axdir.StatePath("opened", openedName(key)))
 	if err != nil {

@@ -137,6 +137,69 @@ func TestInvalidLiveProcessDoesNotProduceWorkingRuntime(t *testing.T) {
 	}
 }
 
+func TestOldOwnerCannotKeepLiveColumnsActive(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	pid := os.Getpid()
+	start := live.ProcessStartedAt(pid)
+	if start.IsZero() {
+		t.Fatal("missing process start")
+	}
+	old := start.Add(-time.Second)
+	for _, h := range []string{"claude", "codex", "pi", "grok", "antigravity", "opencode", "custom"} {
+		for _, signal := range []string{"blocked", "working"} {
+			s := session.Session{Details: session.Details{ID: h, Harness: h, Last: old}, TurnState: signal, TurnAt: old}
+			if err := WriteHook(h, signal); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(filepath.Join(hookStateDir(), h), old, old); err != nil {
+				t.Fatal(err)
+			}
+			r := ComputeWithOwners([]session.Session{s}, map[string]string{h: "pane"}, map[string]int{h: pid})[h]
+			if r.State != Live || r.Activity != Idle || r.Waiting != "" || !r.StoppedAt.IsZero() {
+				t.Errorf("%s inherited old %s: %+v", h, signal, r)
+			}
+		}
+	}
+}
+
+func TestNotificationPrecedence(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := session.Session{Details: session.Details{ID: "thread", Harness: "custom"}, Format: "claude", TurnAt: time.Now().Add(-time.Minute), TurnState: "stop"}
+	for _, tc := range []struct {
+		hook string
+		wait bool
+	}{{"blocked", false}, {"input", true}} {
+		if err := WriteHook(s.ID, tc.hook); err != nil {
+			t.Fatal(err)
+		}
+		r := ComputeAll([]session.Session{s}, map[string]string{s.ID: "pane"})[s.ID]
+		if (r.Waiting == "input") != tc.wait || r.StoppedAt.IsZero() {
+			t.Fatalf("after %q: %+v", tc.hook, r)
+		}
+	}
+	s.TurnState = "blocked"
+	if err := WriteHook(s.ID, "idle"); err != nil {
+		t.Fatal(err)
+	}
+	if r := ComputeAll([]session.Session{s}, map[string]string{s.ID: "pane"})[s.ID]; r.Waiting != "input" {
+		t.Fatalf("subagent idle hid pending user question: %+v", r)
+	}
+}
+
+func TestLaterNativeTurnSupersedesTerminalMarker(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	for _, v := range []string{"done", "failed"} {
+		if err := WriteHook(v, v); err != nil {
+			t.Fatal(err)
+		}
+		s := session.Session{Details: session.Details{ID: v}, TurnState: "working", TurnAt: time.Now().Add(time.Second)}
+		r := ComputeAll([]session.Session{s}, map[string]string{v: "pane"})[v]
+		if r.Done || r.Failed || !r.TerminalAt.IsZero() || r.Activity != Working {
+			t.Fatal(r)
+		}
+	}
+}
+
 func writeLiveRecordForTest(t *testing.T, id string, lastOutput time.Time, pid int) {
 	t.Helper()
 	path := filepath.Join(axdir.State("live"), id)

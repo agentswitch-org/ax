@@ -73,7 +73,7 @@ func hostsByName(hosts []config.Host) map[string]config.Host {
 
 func (a App) Pick() {
 	restore := logShellWarnings()
-	choice, err := a.find.Pick(finder.View{Load: a.loadPickView})
+	err := a.find.Pick(finder.View{Load: a.loadPickView}, a.act)
 	restore()
 	if errors.Is(err, finder.ErrNoSessions) {
 		hint := ""
@@ -84,19 +84,17 @@ func (a App) Pick() {
 		return
 	}
 	exitOnError(err, 1, "ax:")
-	a.act(choice)
 }
 
-func (a App) act(choice finder.Choice) {
+func (a App) act(choice finder.Choice) error {
 	cfg := choice.Config
 	byName := harnessByName(cfg.Harnesses)
 	hostByName := hostsByName(cfg.Hosts)
 	if choice.New || choice.NewArgs {
-		reportLaunchError(a.newSession(cfg, choice))
-		return
+		return a.newSession(cfg, choice)
 	}
 	if len(choice.Picked) == 0 {
-		return
+		return nil
 	}
 
 	var override *string
@@ -150,9 +148,13 @@ func (a App) act(choice finder.Choice) {
 		if s.Host == "" {
 			dir, err := a.resolveDir(cfg, s)
 			if err != nil {
-				if !errors.Is(err, context.Canceled) {
-					fail(key, "relink directory", err)
+				if errors.Is(err, context.Canceled) {
+					if failed {
+						break
+					}
+					return err
 				}
+				fail(key, "relink directory", err)
 				continue
 			}
 			s.Dir = dir
@@ -193,6 +195,7 @@ func (a App) act(choice finder.Choice) {
 	if failed {
 		exitFn(1)
 	}
+	return nil
 }
 
 func recordOpened(s session.Session) {
@@ -210,6 +213,9 @@ func localAttachPreflight(h config.Harness, s session.Session, cmd string) error
 	}
 	if h.Format == "antigravity" && live.AntigravityOpen(s.Database, s.ID) {
 		return errors.New("Antigravity has this Session open but no pane was verified; refusing to launch a duplicate")
+	}
+	if h.Format == "grok" && live.ReadGrokOwners([]config.Harness{h}).Running(s.ID) {
+		return errors.New("Grok has this Session open but no unique pane was verified; refusing to launch a duplicate")
 	}
 	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
 		return fmt.Errorf("session is live in another terminal; no multiplexer pane was found, refusing to open a duplicate")
@@ -609,7 +615,7 @@ func (a App) resolveDir(cfg config.Config, s session.Session) (string, error) {
 	}
 
 	browse := func(query string) []string { return browseDirs(query, cands) }
-	header := "folder gone: " + s.Dir + "   pick its new location (type / or ~ to browse, esc to skip)"
+	header := "folder gone: " + s.Dir + "   pick its new location (type / or ~ to browse, esc to cancel)"
 	sel, _, err := a.find.ChooseDir("relink "+filepath.Base(s.Dir)+"❯ ", header, browse, nil)
 	if err != nil {
 		return "", err
@@ -703,6 +709,10 @@ func (a App) Attach(args []string) {
 		return
 	}
 	if yolo {
+		if byName[s.Harness].SkipPermissions == "" {
+			exitf(2, "ax: %s has no configured permission-bypass flag; Session unchanged", s.Harness)
+			return
+		}
 		override = yoloOverride(byName[s.Harness], override)
 		if err := stopForRelaunch(s.ID); err != nil {
 			reportAttachError(s.ID, "stop for relaunch", err)
@@ -887,7 +897,7 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst s
 		}
 		var err error
 		name, err = dst.choose(a.find, "Harness ❯ ", names)
-		if err != nil || name == "" {
+		if err != nil {
 			return err
 		}
 		if dst.specified() && name == shellItem {
@@ -992,7 +1002,13 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 			return errors.New("selected location is not available")
 		}
 		if !dst.IsTarget() {
-			if err := dst.promptTarget(a.find); err != nil {
+			if !choice.NewTarget && dst.SessionID != "" {
+				// An explicitly selected mux session/space is already resolved.
+				// Ask only for its new window/tab, not for the owner again.
+				if err := dst.promptChild(a.find, dst.Location); err != nil {
+					return err
+				}
+			} else if err := dst.promptTarget(a.find); err != nil {
 				return err
 			}
 		}
@@ -1007,7 +1023,7 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 	if len(names) > 1 {
 		var err error
 		host, err = dst.choose(a.find, "Host ❯ ", names)
-		if err != nil || host == "" {
+		if err != nil {
 			return err
 		}
 	}
@@ -1399,14 +1415,15 @@ func (a App) remoteSearch(hostByName map[string]config.Host, hosts []view.HostSt
 
 func (a App) listView(group string, arch retention.ArchiveFilter, federated bool) finder.View {
 	cfg := loadConfig()
-	sessions, loc, inv, invErr := adopt.Discover(a.mux, session.Index(cfg), cfg.HarnessNames())
-	sessions = retention.FilterSessions(sessions, arch)
+	sessions := session.Index(cfg)
 	var remoteState map[string]state.Runtime
 	if federated {
 		var remote []session.Session
-		remote, remoteState = federatedHostsWithFilter(hostreg.Merge(cfg.Hosts), arch)
+		remote, remoteState = federatedHostsWithFilter(hostreg.Merge(cfg.Hosts), retention.All)
 		sessions = append(sessions, remote...)
 	}
+	sessions, loc, inv, invErr := adopt.Discover(a.mux, sessions, cfg.HarnessNames())
+	sessions = retention.FilterSessions(sessions, arch)
 	if group != "" {
 		sessions = filterGroup(sessions, group)
 	}
@@ -1609,6 +1626,9 @@ func fromWire(ws wire.Session, host string) session.Session {
 	opened := meta.OpenedAt(host + "/" + ws.ID)
 	if ws.LastOpened.After(opened) {
 		opened = ws.LastOpened
+	}
+	if ws.Last.IsZero() {
+		ws.Last = ws.IdleSince
 	}
 	return session.Session{Details: ws.Details, Host: host, LastOpened: opened}
 }

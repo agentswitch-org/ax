@@ -4,12 +4,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/view"
 )
 
 func TestBuildMetaInvalidLiveRecordNotWorking(t *testing.T) {
@@ -101,6 +104,61 @@ func TestBuildMetaNativePaneMatchesRuntime(t *testing.T) {
 	if runtime.State != state.Live || runtime.Waiting != "input" || m.Runtime != runtime || m.Detached {
 		t.Fatalf("native pane runtime = %+v; picker = %+v", runtime, m)
 	}
+}
+
+func TestGrokStaleNotificationAndLiveReindex(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.Config.Columns = []string{"status", "activity", "spin"}
+	p.openStamp = time.Now().Add(-time.Hour).Unix()
+	id := "fixture"
+	dir := filepath.Join(t.TempDir(), id)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	at := time.Now().Add(-2 * time.Minute)
+	emit := func(kind string, stamp time.Time) {
+		t.Helper()
+		if _, err := fmt.Fprintf(f, `{"type":%q,"ts":%q,"tool_name":"Read"}`+"\n", kind, stamp.UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := session.Session{Details: session.Details{ID: id, Harness: "grok", Last: at}, File: filepath.Join(dir, "updates.jsonl"), TurnState: "stop", TurnAt: at}
+	loc := mux.Location{SessionID: "s", WindowID: "w"}
+	pane := mux.Pane{ID: "%1", Location: loc}
+	check := func(want string) {
+		t.Helper()
+		rows := []session.Session{s}
+		inv := &mux.Inventory{Scope: "tmux:fixture", Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}, LiveSessions: map[string]mux.Pane{id: pane}}
+		meta := BuildMeta(rows, map[string]string{id: "%1"}, nil, inv)
+		p.applyReindex(HostUpdate{Sessions: rows, Meta: meta, Inventory: inv, Config: p.Config})
+		p.chooseLocation(locationRow{Location: loc})
+		footer := want
+		if want == "needs you" {
+			footer = "needs input"
+		}
+		if got := view.StripANSI(view.FooterState(meta[id], -1)); got != footer || p.columnFilterTextFor(0, 0) != want || p.columnFilterTextFor(0, 1) != want || p.working != (want == "working") || (p.locations.activity[loc.Key()] == locationNeedsInput) != (want == "needs you") || !strings.Contains(view.StripANSI(p.rowLine(p.cursor, 100)), want) {
+			t.Fatalf("want %s: footer %q, row %q, meta %+v, Target %+v", want, got, view.StripANSI(p.rowLine(p.cursor, 100)), meta[id], p.locations.activity)
+		}
+	}
+	emit("turn_ended", at)
+	if err := state.WriteHook(id, "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	check("idle")
+	pane.AgentStatus, pane.StatusAt = "blocked", at.Add(time.Minute)
+	emit("turn_started", at.Add(2*time.Minute))
+	check("working")
+	emit("permission_requested", at.Add(121*time.Second))
+	check("needs you")
+	emit("permission_resolved", at.Add(122*time.Second))
+	check("working")
+	emit("turn_ended", at.Add(123*time.Second))
+	check("idle")
 }
 
 func writeInvalidLiveRecordForTest(t *testing.T, id string, lastOutput time.Time) {

@@ -12,6 +12,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/mattn/go-runewidth"
 )
@@ -21,6 +22,9 @@ type locationRow struct {
 	closed, unlocated, liveOnly bool
 	action                      string // synthetic menu row; never a mux address
 }
+
+// A live parent requests a separate Target for each Session, just as in M.
+func (r locationRow) moveDestination() bool { return r.SessionID != "" && !r.closed }
 
 func (r locationRow) includes(l mux.Location) bool {
 	return r.ParentKey() == l.ParentKey() && (r.WindowID == "" || r.WindowID == l.WindowID)
@@ -107,24 +111,42 @@ func (l *locationSidebar) activityDot(row locationRow) string {
 func (l *locationSidebar) selectRow(r locationRow) {
 	l.selected = r
 	l.agents = nil
-	if r.SessionID == "" && !r.unlocated {
+	if r.SessionID == "" && !r.unlocated && !r.liveOnly {
 		return
 	}
 	l.agents = map[string]bool{}
 	for key, pane := range l.native {
-		if r.unlocated || r.includes(pane.Location) {
+		if r.unlocated || r.liveOnly || r.includes(pane.Location) {
 			l.agents[key] = true
 		}
 	}
+	latest := map[string]bool{}
 	for _, record := range l.records {
-		if r.unlocated || r.includes(record.Location) {
+		for _, id := range record.Latest {
+			latest[id] = true
+		}
+	}
+	for k, record := range l.records {
+		_, live := l.live[k]
+		if r.unlocated || r.includes(record.Location) || r.liveOnly && live && record.IsTarget() {
 			for _, id := range record.Agents {
-				if _, running := l.native[id]; !running {
+				if _, running := l.native[id]; !running && (!latest[id] || slices.Contains(record.Latest, id)) {
 					l.agents[id] = true
 				}
 			}
 		}
 	}
+}
+
+// A saved membership is useful when browsing history, never evidence that
+// a Session is running here. All/No Location have their own semantics.
+func (l *locationSidebar) historyRow(key string) bool {
+	_, live := l.native[key]
+	return !live && (l.selected.liveOnly || l.selected.SessionID != "") && l.agents[key]
+}
+
+func (p *picker) includeLocationRow(key string, m view.RowMeta) bool {
+	return !p.locations.historyRow(key) || !p.locations.hideClosed && m.State != state.Live
 }
 
 func (l *locationSidebar) matches(key string) bool {
@@ -133,7 +155,7 @@ func (l *locationSidebar) matches(key string) bool {
 	}
 	if l.selected.liveOnly {
 		_, running := l.native[key]
-		return running && !l.unavailable
+		return !l.unavailable && (running || !l.hideClosed && l.agents[key])
 	}
 	if l.selected.unlocated {
 		return !l.unavailable && !l.agents[key]
@@ -221,13 +243,35 @@ func (l *locationSidebar) index() int {
 	}))
 }
 
+// Remember the sidebar selection, not the Target of the highlighted Session.
+func (p *picker) rememberTarget() bool {
+	l := &p.locations
+	if l.scope == "" || l.unavailable {
+		return false
+	}
+	previous := p.lastTargets[l.scope]
+	if p.liveWindowSelected() {
+		if p.lastTargets == nil {
+			p.lastTargets = map[string]string{}
+		}
+		p.lastTargets[l.scope] = l.selected.Key()
+	} else {
+		delete(p.lastTargets, l.scope)
+	}
+	return previous != p.lastTargets[l.scope]
+}
+
 func (p *picker) applyLocations(inv *mux.Inventory, err error) {
 	if inv == nil {
 		return
 	}
 	l := &p.locations
-	if l.scope == "" && inv.Scope != "" && err == nil && !l.hidden && p.Config.DefaultLocation != "all" {
-		l.selected = locationRow{liveOnly: true}
+	if l.scope == "" && inv.Scope != "" && err == nil && !l.hidden {
+		if target, ok := inv.Windows[p.lastTargets[inv.Scope]]; ok && target.IsTarget() {
+			l.selected = locationRow{Location: target.Location}
+		} else if p.Config.DefaultLocation != "all" {
+			l.selected = locationRow{liveOnly: true}
+		}
 	}
 	l.scope = inv.Scope
 	if err != nil {
@@ -245,6 +289,19 @@ func (p *picker) applyLocations(inv *mux.Inventory, err error) {
 		if saveErr != nil {
 			records = inv.Windows
 			p.reportError("Location history: ", saveErr)
+		}
+		if old := l.selected; l.backend() == "tmux" && old.IsTarget() {
+			if _, kept := records[old.Key()]; !kept {
+				var moved []mux.Location
+				for _, record := range inv.Windows {
+					if record.Instance == old.Instance && record.WindowID == old.WindowID {
+						moved = append(moved, record.Location)
+					}
+				}
+				if len(moved) == 1 {
+					l.selected = locationRow{Location: moved[0]}
+				}
+			}
 		}
 		l.records, l.live, l.unavailable = records, inv.Windows, false
 		if !l.origin.IsTarget() {
@@ -354,13 +411,14 @@ func (p *picker) drawLocations(lines []string, w int) {
 	first := l.firstRowY()
 	height := max(len(lines)-first, 1)
 	l.top = clamp(l.top, max(0, selected-height+1), selected)
+	top := p.locationTop()
 	color := "90"
 	if p.gesture.target == "locations-divider" {
 		color = "36"
 	}
 	for y := 1; y < len(lines); y++ {
 		label := ""
-		i := l.top + y - first
+		i := top + y - first
 		switch {
 		case l.unavailable && l.hideClosed && y == 1:
 			label = view.ANSI("2", " Locations unavailable")
@@ -379,7 +437,9 @@ func (p *picker) drawLocations(lines []string, w int) {
 			name := locationText(l.visible, i, max(0, w-3-view.Width(dot)), l.query != "", !l.unavailable)
 			name = rowWithSuffix(name, dot, w-3)
 			label = "  " + name
-			if i == selected {
+			if p.gesture.target == "move" && y == p.gesture.y && p.gesture.drop == l.visible[i] && p.dropProblem(p.gesture.drop) == "" {
+				label = view.HighlightRow(view.ANSI("1;32", "→")+" "+name, w-1, true)
+			} else if i == selected {
 				label = view.HighlightRow(view.ANSI("1;36", "›")+" "+name, w-1, l.focused)
 			}
 		}
@@ -587,7 +647,7 @@ func (p *picker) chooseLocationFrom(title string, rows []locationRow, allowNew b
 			}
 		}
 		return p.overlay(chooseBox(p.sc, title, "", q, labels, dots, m))
-	}, p.Config.PopupVimOn(), true, nil)
+	}, chooseOptions{vim: p.Config.PopupVimOn(), resetOnQuery: true})
 	return item, ok
 }
 
@@ -668,18 +728,65 @@ func (p *picker) liveWindowSelected() bool {
 	return p.locations.selected.IsTarget() && p.locations.selectedLive()
 }
 
-// Search, grouping, and state filters can hide real Sessions. Never offer to
-// create one just because the right-hand table happens to look empty.
-func (p *picker) emptyLiveTarget() bool {
-	if !p.liveWindowSelected() {
-		return false
+const (
+	enterSessions = "sessions"
+	enterNew      = "new session"
+	enterFocus    = "focus target"
+)
+
+func (p *picker) locationEnterAction() string {
+	if p.loading || !p.liveWindowSelected() {
+		return enterSessions
 	}
+	// Search and state filters can hide Sessions that still belong here.
 	for _, s := range p.Sessions {
-		if p.locations.agents[session.Key(s)] {
-			return false
+		key := session.Key(s)
+		if p.locations.agents[key] && p.includeLocationRow(key, p.Meta[key]) {
+			return enterSessions
 		}
 	}
-	return true
+	if p.Inventory != nil {
+		found := false
+		for _, pane := range p.Inventory.Panes {
+			if !p.locations.selected.includes(pane.Location) {
+				continue
+			}
+			if !pane.Shell() || pane.Agent != "" || pane.SessionID != "" {
+				return enterNew
+			}
+			found = true
+		}
+		if found {
+			return enterFocus
+		}
+	}
+	return enterNew
+}
+
+func (p *picker) focusShellTarget() bool {
+	dst := p.locations.selected.Location
+	// A shell might now host a Session, or a window might have moved. Don't
+	// reinterpret the key as a launch or follow a replacement sidebar row.
+	if !p.refreshLocations() {
+		if !p.locations.unavailable {
+			p.notice = "Cannot verify the shell Target"
+		}
+		return false
+	}
+	if p.locations.selected.Key() != dst.Key() || p.locationEnterAction() != enterFocus {
+		p.notice = "Target changed; select a shell-only Target to focus"
+		return false
+	}
+	windows, ok := p.mx.(mux.WindowActions)
+	if !ok {
+		p.notice = "This multiplexer does not support focusing a Target"
+		return false
+	}
+	if _, err := windows.FocusLocation(dst); err != nil {
+		p.reportError("Focus target: ", err)
+		return false
+	}
+	return true // native focus succeeded; close AX without opening a Session
 }
 
 func (p *picker) handleLocationKey(e ev) bool {
@@ -690,7 +797,10 @@ func (p *picker) handleLocationKey(e ev) bool {
 		if p.loading || len(l.visible) == 0 {
 			return false
 		}
-		if p.emptyLiveTarget() {
+		switch p.locationEnterAction() {
+		case enterFocus:
+			return p.focusShellTarget()
+		case enterNew:
 			return p.dispatch(keys.New)
 		}
 		l.focused = false
@@ -763,6 +873,18 @@ func (p *picker) handleLocationKey(e ev) bool {
 		return false
 	case keys.New, keys.NewArgs:
 		return p.dispatch(action)
+	case keys.Filter:
+		l.query, l.typing = "", true
+		l.filterRows()
+		p.recompute()
+		return false
+	case keys.Search:
+		l.focused = false
+		p.enter(mContent)
+		return false
+	case keys.ToggleClosed:
+		p.toggleClosed()
+		return false
 	case keys.FocusSessions:
 		l.focused = false
 		return false
@@ -800,28 +922,13 @@ func (p *picker) handleLocationKey(e ev) bool {
 		p.moveLocation(0)
 	case "G":
 		p.moveLocation(len(l.visible) - 1)
-	case "/":
-		l.query = ""
-		l.typing = true
-		l.filterRows()
-		p.recompute()
-	case "o":
-		l.hideClosed = !l.hideClosed
-		prev := l.selected
-		l.rebuild()
-		if l.selected != prev || len(l.visible) == 0 {
-			p.marks = map[string]bool{}
-			p.clearVisual()
-		}
-		p.recompute()
-		p.saveCurrentPrefs()
 	case "s":
 		l.desc = !l.desc
 		l.rebuild()
 		p.saveCurrentPrefs()
 	case "t":
 		p.createLocation()
-	case "x", "X":
+	case "x":
 		p.editLocation("x")
 	case "R", "M", "S":
 		p.editLocation(key)
@@ -834,6 +941,36 @@ func (p *picker) moveLocation(i int) {
 	if len(l.visible) > 0 {
 		p.chooseLocation(l.visible[clamp(i, 0, len(l.visible)-1)])
 	}
+}
+
+func (l *locationSidebar) closedHint() string {
+	if l.hideClosed {
+		return "show closed"
+	}
+	return "hide closed"
+}
+
+func (p *picker) toggleClosed() {
+	l := &p.locations
+	if l.scope == "" {
+		return
+	}
+	prev := l.selected
+	l.hideClosed = !l.hideClosed
+	l.rebuild()
+	if l.selected != prev || len(l.visible) == 0 {
+		clear(p.marks)
+		p.clearVisual()
+	} else {
+		// Don't operate on now-hidden history rows, or discard live marks.
+		for key := range p.marks {
+			if !l.matches(key) || !p.includeLocationRow(key, p.Meta[key]) {
+				delete(p.marks, key)
+			}
+		}
+	}
+	p.recompute()
+	p.saveCurrentPrefs()
 }
 
 func (p *picker) refreshLocations() bool {

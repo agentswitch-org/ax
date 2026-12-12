@@ -32,7 +32,7 @@ func Help(km keys.Map, rows, cols int) string {
 	right := []hItem{
 		{key: "LOCATIONS"},
 		{"← marker", "Target where this picker opened"},
-		{"Enter", "show Sessions; create at an empty Target"},
+		{"Enter", "show Sessions; focus a shell-only Target"},
 		{"Esc", "back from Sessions"},
 		{km.Key(keys.New), "new session in an existing or new Target"},
 		{"t", "create an empty mux location"},
@@ -44,6 +44,7 @@ func Help(km keys.Map, rows, cols int) string {
 		hItem{"click", "cycle state/group; select rows; sort headers"},
 		hItem{"double-click", "open the selected session"},
 		hItem{"drag", "resize column edges/panes; select rows"},
+		hItem{"→ Locations", "drag Sessions to move (tmux or Herdr)"},
 		hItem{"wheel", "move rows or scroll the preview"})
 	right = group(append(right, hItem{}), "quit")
 

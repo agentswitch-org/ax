@@ -1,0 +1,45 @@
+package mux
+
+import "testing"
+
+func TestForegroundClient(t *testing.T) {
+	const route = "ssh -t box '/worker/ax' 'attach' 'abc'"
+	for _, tc := range []struct{ desc, cmd, ps, name string }{
+		{"shell wrapping SSH", "bash", "1 1 1 /bin/sh -c " + route + "\n2 1 1 " + route + " '--args' ''", "ssh"},
+		{"different host", "bash", "2 1 1 ssh -t other '/worker/ax' 'attach' 'abc'", ""},
+		{"different session", "ssh", "2 1 1 ssh -t box '/worker/ax' 'attach' 'abcd'", ""},
+		{"background", "bash", "2 1 3 " + route, ""},
+		{"two processes", "bash", "2 1 1 " + route + "\n3 1 1 " + route, ""},
+		{"only wrapper remains", "bash", "1 1 1 /bin/sh -c " + route, ""},
+		{"versioned muse", "muse-bin-1.4.28", "2 2 2 /home/me/.local/bin/muse-bin-1.4.28-R10562.1", "muse"},
+		{"unrelated binary", "muse-bin-1.4.28", "2 2 2 /bin/muse-bin-1.4.28-test", ""},
+		{"node harness", "node", "2 2 2 node /somewhere/pi", "pi"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			pid, name := foregroundClient(tc.ps, tc.cmd, map[string]bool{"pi": true}, route)
+			if name != tc.name || (name != "" && pid != 2) {
+				t.Fatalf("got pid=%d agent=%q", pid, name)
+			}
+		})
+	}
+}
+
+func TestTmuxMoveFollowsWindowIdentityNotName(t *testing.T) {
+	a := Location{Instance: "server", Session: "agentswitch", SessionID: "$1", Window: "cx-001", WindowID: "@6"}
+	b := a
+	b.Session, b.SessionID = "Lab", "$3"
+	other := a
+	other.Instance = "old-server"
+	saved := map[string]LocationRecord{a.Key(): {Location: a, Agents: []string{"old"}, Latest: []string{"old"}}, other.Key(): {Location: other}}
+	both := map[string]LocationRecord{a.Key(): {Location: a}, b.Key(): {Location: b}}
+	if followMovedWindows(saved, both) {
+		t.Fatal("removed a live linked target")
+	}
+	delete(both, a.Key())
+	if !followMovedWindows(saved, both) {
+		t.Fatal("did not follow the move")
+	}
+	if _, ok := saved[a.Key()]; ok || saved[b.Key()].Latest[0] != "old" || saved[other.Key()].Location != other {
+		t.Fatal(saved)
+	}
+}

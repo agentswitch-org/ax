@@ -62,9 +62,7 @@ func parseAntigravity(path string) *Session {
 			s.Title = r.text()
 		}
 		if r.Type == "PLANNER_RESPONSE" {
-			if r.Model != "" {
-				s.Model = r.Model
-			}
+			s.setModel(r.Model)
 			s.InTok += r.Input
 			s.OutTok += r.Output
 			s.CacheReadT += r.CacheRead
@@ -126,6 +124,13 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 		}
 		if s.Last.IsZero() {
 			s.Last = stamp
+		}
+		if s.Last.IsZero() && s.TranscriptAt.IsZero() {
+			// A new conversation can have a year-one summary and no log yet.
+			// Its own directory is a clock; the shared database is not.
+			if dir, err := os.Stat(filepath.Join(filepath.Dir(path), "brain", id)); err == nil && dir.IsDir() {
+				s.Last = dir.ModTime()
+			}
 		}
 		// agy writes the new user message before updating the summary,
 		// and advances last_modified_time only when the turn finishes.

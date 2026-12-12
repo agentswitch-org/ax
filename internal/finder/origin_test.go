@@ -44,6 +44,51 @@ func TestPickerStartsOnOriginAndDoesNotFollowItOnRefresh(t *testing.T) {
 	}
 }
 
+func TestReopenSelectedTargetWithSameSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dst := mux.Location{Instance: "server", SessionID: "space", WindowID: "tab", Window: "work"}
+	other := dst
+	other.WindowID = "other" // same label, different Target
+	inv := &mux.Inventory{Scope: "herdr-app:test", Origin: dst, OriginPane: "t2",
+		Windows:      map[string]mux.LocationRecord{dst.Key(): {Location: dst}, other.Key(): {Location: other}},
+		LiveSessions: map[string]mux.Pane{"1": {ID: "t1", Location: other}, "2": {ID: "t2", Location: dst}},
+	}
+	open := func() *picker {
+		p := newTestPicker([]session.Session{{Details: session.Details{ID: "1"}}, {Details: session.Details{ID: "2"}}}, nil)
+		prefs := loadPrefs()
+		p.lastSession, p.lastTargets = prefs.LastSession, prefs.LastTargets
+		p.Inventory = inv
+		p.applyInitialLoad(p.View, true)
+		return p
+	}
+	if err := savePrefs(uiPrefs{LastSession: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	p := open()
+	p.chooseLocation(locationRow{Location: dst})
+	if !p.handle(ev{t: evEnter}) {
+		t.Fatal("Enter did not leave the picker")
+	}
+	if picked := p.finish().Picked; len(picked) != 1 || picked[0].ID != "2" {
+		t.Fatalf("expected Session 2 at the selected Target, got %v", picked)
+	}
+	dst.Window = "renamed"
+	inv.Windows[dst.Key()] = mux.LocationRecord{Location: dst}
+	p = open()
+	if s, ok := p.cur(); !ok || s.ID != "2" || len(p.matches) != 1 || p.locations.selected.Location != dst || p.locations.focused {
+		t.Fatalf("reopened with selection %+v, Sessions %v", p.locations.selected, p.matches)
+	}
+	p.chooseLocation(locationRow{liveOnly: true})
+	p.applyReindex(HostUpdate{Inventory: inv, Config: p.Config, Sessions: p.Sessions, Meta: p.Meta})
+	if !p.locations.selected.liveOnly {
+		t.Fatal("refresh reapplied the remembered Target")
+	}
+	p.finish()
+	if p = open(); !p.locations.selected.liveOnly || len(p.matches) != 2 {
+		t.Fatal("leaving the Target filter did not clear it for next time")
+	}
+}
+
 func TestPaneOnlyRenameUsesSessionIdentityWhenKnown(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	const uuid = "d3a0a696-0af9-4dd3-8f51-47af20158225"

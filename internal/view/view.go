@@ -24,12 +24,14 @@ import (
 
 type RowMeta struct {
 	state.Runtime
-	Locator      string
-	DirGone      bool
-	Lifecycle    string
-	DisplayPhase string
-	Archived     bool
-	Detached     bool
+	SeenAt        time.Time // observation only, never evidence of conversation activity
+	ScreenContext string    // displayed by a verified Pi pane, e.g. 37.5%/272k
+	Locator       string
+	DirGone       bool
+	Lifecycle     string
+	DisplayPhase  string
+	Archived      bool
+	Detached      bool
 }
 
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -72,6 +74,36 @@ func hueFor(name string) string {
 	return hueCycle[sum%len(hueCycle)]
 }
 
+// ActivityTime never substitutes an AX visit or observation for a turn.
+func ActivityTime(s session.Session, m RowMeta) time.Time {
+	if !s.Last.IsZero() {
+		return s.Last
+	}
+	at := s.TurnAt
+	for _, t := range []time.Time{m.SignalAt, m.StoppedAt, m.TerminalAt} {
+		if t.After(at) {
+			at = t
+		}
+	}
+	return cmp.Or(at, s.TranscriptAt, s.Created)
+}
+
+// With read-only AX state (or before metadata arrives), retain the first
+// observation for this process. Never turn a redraw into fresh activity.
+var transientObservations sync.Map
+
+func UpdatedAge(s session.Session, m RowMeta) string {
+	if at := ActivityTime(s, m); !at.IsZero() {
+		return Age(at)
+	}
+	seen := cmp.Or(m.SeenAt, s.LastOpened)
+	if seen.IsZero() {
+		first, _ := transientObservations.LoadOrStore(session.Key(s), time.Now())
+		seen = first.(time.Time)
+	}
+	return "seen " + Age(seen)
+}
+
 func ageColor(t time.Time, s string) string {
 	switch d := time.Since(t); {
 	case d < time.Hour:
@@ -93,6 +125,9 @@ type column struct {
 	help  string
 }
 
+// Request the monochrome text glyph, even in terminals with an emoji font.
+const yoloSkull = "☠︎" // U+2620, VS15 (text presentation)
+
 var registry = []column{
 	{"host", "Host", 8, false, "machine the session runs on (blank for local)"},
 	{"status", "Status", 10, false, "merged status: needs-you / working / crashed"},
@@ -102,7 +137,7 @@ var registry = []column{
 	{"state", "State", 5, false, "live / idle / crashed marker"},
 	{"spin", "", 1, false, "activity spinner"},
 	{"activity", "Act", 10, false, "what the session is doing right now"},
-	{"yolo", "", 1, false, "⚠ when running without guardrails"},
+	{"yolo", "", 3, false, "YOLO: permission bypass reported or requested at launch"},
 	{"name", "Session", 36, false, "session name, or transcript title when unnamed"},
 	{"run", "Run", 10, false, "the run (group) it belongs to"},
 	{"tags", "Tags", 18, false, "labels attached to the session"},
@@ -110,7 +145,8 @@ var registry = []column{
 	{"effort", "Eff", 6, false, "reasoning effort level"},
 	{"opened", "Last opened", 11, true, "last opened through ax; ? means unrecorded"},
 	{"age", "Updated", 9, true, "time since last conversation activity"},
-	{"ctx", "Ctx", 4, true, "context-window pressure"},
+	{"ctx", "Ctx%", 4, true, "percentage of the context window used"},
+	{"ctx_ratio", "Ctx ratio", 11, true, "context tokens used/window, e.g. 21K/128K"},
 	{"cost", "Cost", 8, true, "dollars spent so far"},
 	{"tokens", "Tokens", 9, true, "tokens in / out"},
 	{"dir", "Dir", 24, false, "working directory"},
@@ -142,7 +178,7 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		return activityCell(m)
 	case "yolo":
 		if m.Yolo {
-			return ANSI("1;33", "⚠︎")
+			return ANSI("1;93", yoloSkull)
 		}
 		return ""
 	case "name":
@@ -158,16 +194,16 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 	case "opened":
 		return ANSI("2", openedAge(s.LastOpened))
 	case "age":
-		return ageColor(s.Last, Age(s.Last))
-	case "ctx":
-		cell := ctxPct(s, db)
-		if !strings.HasSuffix(cell, "%") {
-			if cell == "-" {
-				return cell
-			}
-			return ANSI("2", cell)
+		if at := ActivityTime(s, m); !at.IsZero() {
+			return ageColor(at, Age(at))
 		}
-		switch f := ctxFrac(s, db); {
+		return ANSI("2", UpdatedAge(s, m))
+	case "ctx", "ctx_ratio":
+		cell, f := contextMetric(c.key, s, db, m)
+		if len(cell) > w {
+			return "" // A truncated denominator would show a different limit.
+		}
+		switch {
 		case f >= 0.85:
 			return ANSI("1;31", cell)
 		case f >= 0.6:
@@ -242,7 +278,7 @@ func (c column) text(s session.Session, m RowMeta) string {
 func (c column) less(a, b session.Session, db models.DB, meta map[string]RowMeta) bool {
 	var am, bm RowMeta
 	switch c.key {
-	case "status", "lifecycle", "archived", "state", "spin", "activity", "yolo", "win":
+	case "status", "lifecycle", "archived", "state", "spin", "activity", "yolo", "win", "ctx", "ctx_ratio":
 		am, bm = meta[session.Key(a)], meta[session.Key(b)]
 	}
 	switch c.key {
@@ -261,9 +297,14 @@ func (c column) less(a, b session.Session, db models.DB, meta map[string]RowMeta
 	case "opened":
 		return a.LastOpened.Before(b.LastOpened)
 	case "age":
-		return a.Last.Before(b.Last)
-	case "ctx":
-		return ctxFrac(a, db) < ctxFrac(b, db)
+		if !a.Last.IsZero() && !b.Last.IsZero() {
+			return a.Last.Before(b.Last)
+		}
+		return ActivityTime(a, meta[session.Key(a)]).Before(ActivityTime(b, meta[session.Key(b)]))
+	case "ctx", "ctx_ratio":
+		af := readContext(a, db, am).fraction(c.key)
+		bf := readContext(b, db, bm).fraction(c.key)
+		return af < bf
 	case "cost":
 		return Cost(a, db) < Cost(b, db)
 	case "tokens":
@@ -486,7 +527,7 @@ func displayName(s session.Session) string {
 
 func activityRank(a string) int { return pairRank(a, state.Working, state.Idle) }
 
-var defaultOrder = []string{"harness", "name", "dir", "age"}
+var defaultOrder = []string{"harness", "name", "dir", "age", "ctx"}
 
 const defaultSortKey = "age"
 
@@ -639,15 +680,16 @@ func ColumnFilterText(cfg config.Config, db models.DB, s session.Session, m RowM
 		return StripANSI(activityCell(m))
 	case "yolo":
 		if m.Yolo {
-			return "yolo unsandboxed"
+			return "yolo bypass"
 		}
 		return ""
 	case "opened":
 		return openedAge(s.LastOpened) + " " + TurnTime(s.LastOpened)
 	case "age":
-		return Age(s.Last)
-	case "ctx":
-		return ctxPct(s, db)
+		return UpdatedAge(s, m)
+	case "ctx", "ctx_ratio":
+		text, _ := contextMetric(c.key, s, db, m)
+		return text
 	case "cost":
 		return costStr(s, db)
 	case "tokens":
@@ -671,6 +713,19 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 	parts := make([]string, len(cols))
 	for i, c := range cols {
 		v := c.cell(s, db, m, c.width, frame)
+		if c.key == "yolo" && v != "" {
+			if cfg.LargeSkullFont && c.width >= 2 {
+				// The local badge font slices one 1.2x outline across whole
+				// cells. Use two tiles for even widths and three for odd widths
+				// so neither the center nor the cell advance is rounded away.
+				glyph := "\U0010ed20\U0010ed21"
+				if c.width%2 == 1 {
+					glyph = "\U0010ed22\U0010ed23\U0010ed24"
+				}
+				v = ANSI("1;93", glyph)
+			}
+			v = centerBadge(v, c.width)
+		}
 		if i < len(cols)-1 {
 			v = Pad(v, c.width)
 		}
@@ -681,6 +736,10 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 		row = dimRow(row)
 	}
 	return row
+}
+
+func centerBadge(text string, width int) string {
+	return Pad(strings.Repeat(" ", max(0, (width-Width(text))/2))+text, width)
 }
 
 func dimRow(s string) string {
@@ -716,7 +775,7 @@ func Columns(cfg config.Config, selected, sortCol int, desc bool) string {
 		if c.key == "opened" && c.width < 12 {
 			lab = "Opened"
 		}
-		if i == sortCol {
+		if i == sortCol && c.key != "yolo" {
 			lab = Clip(lab, c.width-1) + arrow
 		}
 		lab = Pad(lab, c.width)
@@ -945,9 +1004,13 @@ func Highlight(text, query string) string {
 }
 
 func previewHeader(s session.Session, db models.DB) string {
-	last := "last " + Age(s.Last) + " ago"
-	if Age(s.Last) == "now" {
-		last = "active now"
+	last := "no output yet"
+	if at := ActivityTime(s, RowMeta{}); !at.IsZero() {
+		age := Age(at)
+		last = "last " + age + " ago"
+		if age == "now" {
+			last = "active now"
+		}
 	}
 
 	who := ANSI(hueFor(s.Harness), s.Harness)
@@ -964,8 +1027,11 @@ func previewHeader(s session.Session, db models.DB) string {
 		}
 		who += "\ntags: " + strings.Join(parts, " ")
 	}
-	h := who + "\n" + dirCell(s.Dir, Width(TildePath(s.Dir))) + "\n" + ANSI("2", fmt.Sprintf("%s · in %s out %s · ctx %s · %s",
-		last, HumanTok(s.InTok), HumanTok(s.OutTok), ctxPct(s, db), costStr(s, db)))
+	usage := fmt.Sprintf("%s · in %s out %s", last, HumanTok(s.InTok), HumanTok(s.OutTok))
+	if pct, _ := contextMetric("ctx", s, db, RowMeta{}); pct != "" {
+		usage += " · ctx " + pct
+	}
+	h := who + "\n" + dirCell(s.Dir, Width(TildePath(s.Dir))) + "\n" + ANSI("2", usage+" · "+costStr(s, db))
 	if !s.LastOpened.IsZero() {
 		h += "\nlast opened: " + s.LastOpened.Local().Format("2006-01-02 15:04:05 MST")
 	}
@@ -974,24 +1040,6 @@ func previewHeader(s session.Session, db models.DB) string {
 		h += "\n" + ANSI("1;36", "run "+s.Group)
 	}
 	return h
-}
-
-func contextWindow(s session.Session, db models.DB) int {
-	if s.CtxWindow != 0 {
-		return s.CtxWindow
-	}
-	info, _ := db[s.Model]
-	return info.Context
-}
-
-func ctxFrac(s session.Session, db models.DB) float64 {
-	if s.CtxTok == 0 {
-		return -1
-	}
-	if win := contextWindow(s, db); win > 0 {
-		return float64(s.CtxTok) / float64(win)
-	}
-	return float64(s.CtxTok)
 }
 
 func Cost(s session.Session, db models.DB) float64 {
@@ -1062,16 +1110,6 @@ func shortModel(m string) string {
 
 func HostLabel(h string) string {
 	return cmp.Or(h, "local")
-}
-
-func ctxPct(s session.Session, db models.DB) string {
-	if s.CtxTok == 0 {
-		return "-"
-	}
-	if win := contextWindow(s, db); win > 0 {
-		return fmt.Sprintf("%d%%", s.CtxTok*100/win)
-	}
-	return HumanTok(s.CtxTok)
 }
 
 func costStr(s session.Session, db models.DB) string {

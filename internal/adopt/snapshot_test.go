@@ -3,6 +3,7 @@ package adopt
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -79,6 +80,29 @@ func TestNativeSessionDiscovery(t *testing.T) {
 				t.Fatal("closed Session remained focusable")
 			}
 		})
+	}
+}
+
+func TestLiveOnlyUpdatedUsesOwnOutputUntilIndexed(t *testing.T) {
+	stamp := time.Unix(1700000000, 0)
+	for _, name := range []string{"pi", "claude", "codex", "opencode", "agy", "grok"} {
+		p := mux.Pane{ID: "p", Locator: "p", Agent: name, OutputAt: stamp, ScreenAt: time.Now(), Location: mux.Location{SessionID: "s", WindowID: "w"}}
+		m := &inventoryMux{inv: mux.Inventory{Scope: "test", Panes: []mux.Pane{p}}}
+		names := map[string]bool{name: true}
+		rows, _, inv, err := Discover(m, nil, names)
+		if err != nil || len(rows) != 1 || !rows[0].Last.Equal(stamp) {
+			t.Fatalf("%s output clock: %+v %v", name, rows, err)
+		}
+		rows, _, _ = ReconcileHostRows(rows, names, *inv)
+		if len(rows) != 1 || !rows[0].Last.Equal(stamp) {
+			t.Fatalf("%s poll changed the timestamp: %+v", name, rows)
+		}
+		m.inv.Panes[0].SessionID = "saved"
+		prior := stamp.Add(-time.Hour)
+		rows, _, _, _ = Discover(m, []session.Session{{Details: session.Details{ID: "saved", Harness: name, Last: prior}}}, names)
+		if len(rows) != 1 || !rows[0].Last.Equal(prior) {
+			t.Fatalf("%s redraw displaced the saved turn: %+v", name, rows)
+		}
 	}
 }
 

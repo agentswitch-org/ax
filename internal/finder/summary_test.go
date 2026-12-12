@@ -21,6 +21,7 @@ func TestViewSummaryTracksFilterGroupAndRefresh(t *testing.T) {
 		p.Sessions[i].Cost, p.Sessions[i].HasCost = float64(i+1), true
 	}
 	p.Sessions[2].Archived = true
+	p.updateUnread(false, nil)
 	p.recompute()
 	check := func(name string, sessions, live int, cost float64, show, working bool, attention int) {
 		t.Helper()

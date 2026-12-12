@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -121,6 +122,28 @@ func TestSlowHostUpdatePreservesLatestLocalDiscovery(t *testing.T) {
 	}
 	if s, ok := p.cur(); !ok || s.ID != created.ID {
 		t.Fatalf("host result moved selection away from new local session: %+v", s)
+	}
+}
+
+func TestHostUpdateJoinsSSHAndKeepsMuseInLiveLocations(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker(nil, nil)
+	dst := mux.Location{Instance: "server", SessionID: "$3", Session: "Lab", WindowID: "@6"}
+	inv := &mux.Inventory{Scope: "tmux:test", Windows: map[string]mux.LocationRecord{dst.Key(): {Location: dst}}, Panes: []mux.Pane{{Location: dst, ID: "%2", Locator: "Lab:1.1", PID: 123, Agent: "ssh", SessionID: "box/id"}, {Location: dst, ID: "%3", Locator: "Lab:1.2", PID: 456, Agent: "muse"}}}
+	p.applyLocations(inv, nil)
+	p.chooseLocation(locationRow{liveOnly: true})
+	p.applyHostUpdate(HostUpdate{Config: p.Config})
+	if len(p.matches) != 2 {
+		t.Fatal("missing foreground client before host update", p.Sessions)
+	}
+	s := session.Session{Host: "box", Details: session.Details{ID: "id", Harness: "codex"}}
+	for range 2 {
+		p.applyHostUpdate(HostUpdate{Config: p.Config, Sessions: []session.Session{s}, RemoteState: map[string]state.Runtime{"box/id": {State: state.Live}}})
+		// A reindex that started before the host reply must not undo the join.
+		p.applyReindex(HostUpdate{Config: p.Config, Inventory: inv, Sessions: []session.Session{}, locationRevision: p.locations.revision - 1})
+		if len(p.matches) != 2 || len(p.Sessions) != 2 || p.locations.native["box/id"].ID != "%2" || p.Meta["box/id"].Locator != "Lab:1.1" {
+			t.Fatal("lost or duplicated live clients", p.Sessions, p.locations.native)
+		}
 	}
 }
 

@@ -41,6 +41,82 @@ func TestSubagentMetadataKeepsManualForksVisible(t *testing.T) {
 	}
 }
 
+func TestNativeFeedbackSignals(t *testing.T) {
+	for _, format := range []string{"claude", "pi"} {
+		t.Run(format, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			var data strings.Builder
+			step := func(role, fields, want string) {
+				t.Helper()
+				typ := "message"
+				if format == "claude" {
+					typ = role
+				}
+				fmt.Fprintf(&data, `{"timestamp":"2026-12-09T12:00:00Z","type":%q,"message":{"role":%q,%s}}`+"\n", typ, role, fields)
+				if err := os.WriteFile(path, []byte(data.String()), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if s := ParseByFormat(format, path); s.TurnState != want || s.TurnAt.IsZero() {
+					t.Fatalf("after %s: %+v", fields, s)
+				}
+			}
+			step("user", `"content":"hello"`, "working")
+			if format == "claude" {
+				step("assistant", `"stop_reason":"tool_use","content":[{"type":"tool_use","name":"AskUserQuestion","id":"q"}]`, "blocked")
+				step("user", `"content":[{"type":"tool_result","tool_use_id":"other"}]`, "blocked")
+				step("assistant", `"stop_reason":"tool_use","content":[{"type":"tool_use","name":"AskUserQuestion","id":"second"}]`, "blocked")
+				step("user", `"content":[{"type":"tool_result","tool_use_id":"second"}]`, "blocked")
+				step("user", `"content":[{"type":"tool_result","tool_use_id":"q"}]`, "working")
+				step("assistant", `"stop_reason":"end_turn"`, "stop")
+			} else {
+				step("assistant", `"stopReason":"toolUse"`, "working")
+				step("assistant", `"stopReason":"stop"`, "stop")
+			}
+			step("user", `"content":"next turn"`, "working")
+		})
+	}
+}
+
+func TestCodexWaitEndsOnlyAfterLastAnswer(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "thread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	step := func(kind, id, want string) {
+		t.Helper()
+		if _, err := fmt.Fprintf(f, `{"type":"response_item","timestamp":"2026-12-09T12:00:00Z","payload":{"type":%q,"name":"request_user_input","call_id":%q}}`+"\n", kind, id); err != nil {
+			t.Fatal(err)
+		}
+		if s := parseCodex(f.Name()); s == nil || s.TurnState != want {
+			t.Fatalf("%s %s: %+v", kind, id, s)
+		}
+	}
+	step("function_call", "one", "blocked")
+	step("function_call", "two", "blocked")
+	step("function_call_output", "two", "blocked")
+	step("function_call_output", "one", "working")
+}
+
+func TestModelChangeDropsPreviousContext(t *testing.T) {
+	for format, records := range map[string]string{
+		"claude": `{"type":"assistant","message":{"model":"first","usage":{"input_tokens":23}}}
+{"type":"assistant","message":{"model":"second"}}`,
+		"pi": `{"type":"message","message":{"role":"assistant","model":"first","usage":{"input":23}}}
+{"type":"message","message":{"role":"assistant","model":"second"}}`,
+		"antigravity": `{"type":"PLANNER_RESPONSE","model":"first","input_tokens":23}
+{"type":"PLANNER_RESPONSE","model":"second"}`,
+	} {
+		p := filepath.Join(t.TempDir(), "session.jsonl")
+		if err := os.WriteFile(p, []byte(records), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if s := ParseByFormat(format, p); s == nil || s.Model != "second" || s.CtxTok != 0 {
+			t.Errorf("%s: old model usage survived: %+v", format, s)
+		}
+	}
+}
+
 func TestSessionTitleAndRecencyIgnoreMetadata(t *testing.T) {
 	for _, format := range []string{"codex", "pi", "claude"} {
 		t.Run(format, func(t *testing.T) {

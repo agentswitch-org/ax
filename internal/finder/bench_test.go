@@ -98,9 +98,7 @@ func BenchmarkPickerAttention(b *testing.B) {
 	for _, percent := range []int{0, 10, 100} {
 		b.Run(fmt.Sprint(percent), func(b *testing.B) {
 			p := benchmarkPicker(b, 2000, "stacked")
-			matches := make([]int, len(p.Sessions))
 			for i, s := range p.Sessions {
-				matches[i] = i
 				if i%100 < percent {
 					m := p.Meta[s.ID]
 					m.Waiting = "input"
@@ -110,7 +108,7 @@ func BenchmarkPickerAttention(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				p.pinAttention(matches)
+				p.summarize()
 			}
 		})
 	}

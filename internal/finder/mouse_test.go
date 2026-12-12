@@ -125,7 +125,7 @@ func TestColumnDragSurvivesRefresh(t *testing.T) {
 
 func TestLayoutShortcutInputAndHint(t *testing.T) {
 	p := mousePicker(t, "stacked")
-	for _, input := range []string{"\\", "\x0c"} {
+	for _, input := range []string{"|"} {
 		for _, e := range decodeString(t, input) {
 			p.handle(e)
 		}
@@ -140,7 +140,7 @@ func TestLayoutShortcutInputAndHint(t *testing.T) {
 		}
 	}
 	p.sc.cols = 200
-	if !strings.Contains(view.StripANSI(p.hintLine()), "\\ layout") {
+	if !strings.Contains(view.StripANSI(p.hintLine()), "| layout") {
 		t.Fatal("layout shortcut missing from footer")
 	}
 	p.km = keys.Build(map[string][]string{"layout": {"ctrl-y"}})
@@ -403,16 +403,7 @@ func TestHintClicksUseBothKeysAndRespectRelease(t *testing.T) {
 	if p.selCol != 0 {
 		t.Fatal("left hint did not select previous column")
 	}
-	before := view.ColumnWidth(p.Config, p.selCol)
-	press("[/]", 2)
-	if view.ColumnWidth(p.Config, p.selCol) != before+2 {
-		t.Fatal("widen hint did not resize")
-	}
-	press("[/]", 0)
-	if view.ColumnWidth(p.Config, p.selCol) != before {
-		t.Fatal("narrow hint did not resize")
-	}
-	press("\\ layout", 0)
+	press("| layout", 0)
 	if !p.geometry().sideBySide {
 		t.Fatal("layout hint did not toggle")
 	}
@@ -422,11 +413,11 @@ func TestHintClicksUseBothKeysAndRespectRelease(t *testing.T) {
 		t.Fatal("clear selection hint failed")
 	}
 	line := view.StripANSI(p.hintLine())
-	at := strings.Index(line, "q quit")
+	at := strings.Index(line, "| layout")
 	x := view.Width(line[:at])
 	pointer(p, mouseDown, x, p.geometry().promptY)
 	if pointer(p, mouseUp, 0, 0) {
-		t.Fatal("release outside quit activated it")
+		t.Fatal("release outside the hint activated it")
 	}
 	p.enterAllFilter()
 	if !click(p, view.Width(view.StripANSI(p.hintLine()))-4, p.geometry().promptY+1) {

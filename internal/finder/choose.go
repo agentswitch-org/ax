@@ -2,11 +2,13 @@ package finder
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/fuzzy"
+	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -32,13 +34,16 @@ func runChoose(prompt, header string, items []string, browse func(string) []stri
 		}
 		return fuzzy.Rank(query, base, 0, func(i int) string { return base[i] })
 	}
-	item, key, _ := chooseItems(sc, itemsFor, func(query string, matches []string, menu *menuState) []string {
+	item, key, accepted := chooseItems(sc, itemsFor, func(query string, matches []string, menu *menuState) []string {
 		base := append([]string(nil), backdrop...)
 		if len(base) == 0 {
 			base = make([]string, sc.rows)
 		}
 		return composite(base, chooseBox(sc, header, prompt, query, matches, nil, menu), sc.rows, sc.cols)
-	}, popupVim, browse != nil, expect)
+	}, chooseOptions{vim: popupVim, resetOnQuery: browse != nil, acceptCtrl: expect})
+	if !accepted {
+		return "", "", context.Canceled
+	}
 	return item, key, nil
 }
 
@@ -50,22 +55,25 @@ type menuControl struct {
 type filterMode uint8
 
 const (
-	filterPlain filterMode = iota
+	filterPlain  filterMode = iota
+	filterBrowse            // initial list focus: navigation plus type-ahead
 	filterInsert
 	filterNormal
 )
 
 func initialFilterMode(vim bool) filterMode {
 	if vim {
-		return filterInsert
+		return filterBrowse
 	}
 	return filterPlain
 }
 
 func (mode filterMode) hint() string {
 	switch mode {
+	case filterBrowse:
+		return "NORMAL · j/k move · i filter · Esc cancel"
 	case filterInsert:
-		return "INSERT · Esc navigate"
+		return "INSERT · Esc/Tab navigate · Ctrl-C cancel"
 	case filterNormal:
 		return "NORMAL · j/k move · i edit · Esc cancel"
 	default:
@@ -73,10 +81,44 @@ func (mode filterMode) hint() string {
 	}
 }
 
+func (mode filterMode) navigating() bool { return mode == filterBrowse || mode == filterNormal }
+
+func (mode filterMode) caret() string {
+	if mode.navigating() {
+		return ""
+	}
+	return "\x1b[7m \x1b[0m"
+}
+
+// A fresh list accepts type-ahead. After leaving an edit, explicitly focus
+// the filter again; stray letters in normal mode don't alter the query.
+func (m *menuState) typeFilter() bool {
+	if m.filter == filterBrowse {
+		m.filter = filterInsert
+	}
+	return !m.filter.navigating()
+}
+
+func (m *menuState) editQuery(query string, e ev) string {
+	switch e.t {
+	case evRune:
+		if m.typeFilter() {
+			return query + string(e.r)
+		}
+	case evBack:
+		if !m.filter.navigating() {
+			return dropLastRune(query)
+		}
+	}
+	return query
+}
+
 type menuState struct {
 	filter      filterMode
+	cycleKeys   []string
 	cursor, top int
 	area        paneRect
+	filterArea  paneRect
 	pressed     int
 	held        bool
 	controls    []menuControl
@@ -107,6 +149,9 @@ func (m *menuState) box(sc *screen, width int, heading, body []string, footer ..
 	}
 	box := frameBox(width, append([][]string{heading, body}, footer...)...)
 	bounds := centeredBox(box, sc.rows, sc.cols)
+	// In filterable menus the input is the last heading line, immediately
+	// before the divider. Non-filtering menus never enter INSERT.
+	m.filterArea = paneRect{bounds.x + 2, bounds.y + len(heading), width, 1}
 	m.controlArea = paneRect{bounds.x + 2, bounds.y + len(box) - 2, width, 1}
 	m.hintArea = paneRect{bounds.x + 2, bounds.y + len(box) - 3, width, 1}
 	area := bounds
@@ -136,6 +181,14 @@ func (m *menuState) next(sc *screen, count int, vim bool, activate ev) (ev, bool
 func (m *menuState) input(e ev, count int, vim bool, activate ev) (ev, bool) {
 	if e.t != evMouse {
 		m.held = false
+	}
+	// A remapped cycle key can also be a navigation key, such as j.
+	if m.filter.navigating() {
+		for _, key := range m.cycleKeys {
+			if evToKey(e) == keys.NormKey(key) {
+				return ev{t: evCycle}, false
+			}
+		}
 	}
 	switch {
 	case count > 0 && (e.t == evUp || vim && e.t == evRune && e.r == 'k'):
@@ -172,6 +225,10 @@ func (m *menuState) input(e ev, count int, vim bool, activate ev) (ev, bool) {
 				m.cursor += 6*e.m.button - 3
 			}
 		case mouseDown:
+			if e.m.button == 0 && m.filter.navigating() && m.filterArea.contains(e.m.x, e.m.y) {
+				m.filter, m.held = filterInsert, false
+				return e, true
+			}
 			m.held = inside && row < count+len(m.controls)+len(m.hints) && e.m.button == 0
 			if m.held {
 				m.pressed = row
@@ -202,13 +259,13 @@ func (m *menuState) input(e ev, count int, vim bool, activate ev) (ev, bool) {
 // Keep the current filter and selection when switching modes. Non-filtering
 // menus continue to use next() directly (including their own Esc behavior).
 func (m *menuState) nextFiltered(sc *screen, count int, activate ev) (ev, bool) {
-	e, handled := m.next(sc, count, m.filter == filterNormal, activate)
+	e, handled := m.next(sc, count, m.filter.navigating(), activate)
 	if !handled {
 		switch {
-		case m.filter == filterInsert && e.t == evEsc:
+		case m.filter == filterInsert && e.t == evEsc, m.filter != filterPlain && e.t == evTab:
 			m.filter = filterNormal
 			return e, true
-		case m.filter == filterNormal && e.t == evRune && (e.r == 'i' || e.r == '/'):
+		case m.filter.navigating() && e.t == evRune && e.r == 'i':
 			m.filter = filterInsert
 			return e, true
 		}
@@ -216,9 +273,14 @@ func (m *menuState) nextFiltered(sc *screen, count int, activate ev) (ev, bool) 
 	return e, handled
 }
 
-func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(string, []T, *menuState) []string, vim, resetOnQuery bool, acceptCtrl []string) (T, string, bool) {
+type chooseOptions struct {
+	vim, resetOnQuery bool
+	acceptCtrl        []string
+}
+
+func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(string, []T, *menuState) []string, opts chooseOptions) (T, string, bool) {
 	query := ""
-	menu := &menuState{filter: initialFilterMode(vim)}
+	menu := &menuState{filter: initialFilterMode(opts.vim)}
 	items := itemsFor(query)
 	for {
 		sc.render(render(query, items, menu))
@@ -226,16 +288,7 @@ func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(strin
 		if handled {
 			continue
 		}
-		before := query
 		switch e.t {
-		case evRune:
-			if menu.filter != filterNormal {
-				query += string(e.r)
-			}
-		case evBack:
-			if menu.filter != filterNormal {
-				query = dropLastRune(query)
-			}
 		case evEsc, evCtrlC:
 			var zero T
 			return zero, "", false
@@ -244,13 +297,14 @@ func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(strin
 				return items[menu.cursor], "", true
 			}
 		case evCtrl:
-			if key := evToKey(e); len(items) > 0 && slices.Contains(acceptCtrl, key) {
+			if key := evToKey(e); len(items) > 0 && slices.Contains(opts.acceptCtrl, key) {
 				return items[menu.cursor], key, true
 			}
 		}
-		if query != before {
+		if edited := menu.editQuery(query, e); edited != query {
+			query = edited
 			items = itemsFor(query)
-			if resetOnQuery {
+			if opts.resetOnQuery {
 				menu.cursor = 0
 			}
 			menu.cursor = clamp(menu.cursor, 0, max(len(items)-1, 0))
@@ -267,7 +321,11 @@ func rowWithSuffix(label, suffix string, width int) string {
 
 func chooseBox(sc *screen, header, prompt, query string, matches, suffixes []string, menu *menuState) []string {
 	pr := cmp.Or(prompt, "❯ ")
-	innerW := max(24, view.Width(pr)+view.Width(query)+1, view.Width(header), view.Width(menu.filter.hint()))
+	hint := menu.filter.hint()
+	if menu.filter.navigating() && len(menu.cycleKeys) > 0 {
+		hint = "NORMAL · " + menu.cycleKeys[0] + " cycle · i search · Enter choose · Esc close"
+	}
+	innerW := max(24, view.Width(pr)+view.Width(query)+1, view.Width(header), view.Width(hint))
 	for i, label := range matches {
 		width := view.Width(label) + 2
 		if suffixes != nil {
@@ -285,7 +343,7 @@ func chooseBox(sc *screen, header, prompt, query string, matches, suffixes []str
 	if header != "" {
 		heading = append(heading, view.ANSI("2", cell(header)))
 	}
-	heading = append(heading, view.ANSI("1;36", pr)+query+"\x1b[7m \x1b[0m")
+	heading = append(heading, view.ANSI("1;36", pr)+query+menu.filter.caret())
 	for r := 0; r < listH; r++ {
 		mi := menu.top + r
 		text := ""
@@ -301,7 +359,7 @@ func chooseBox(sc *screen, header, prompt, query string, matches, suffixes []str
 		}
 		rows = append(rows, text)
 	}
-	if hint := menu.filter.hint(); hint != "" {
+	if hint != "" {
 		return menu.box(sc, innerW, heading, rows, []string{view.ANSI("2", cell(hint))})
 	}
 	return menu.box(sc, innerW, heading, rows)

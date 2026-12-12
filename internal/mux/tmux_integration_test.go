@@ -130,7 +130,7 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 			}
 		}
 		files := map[string]string{
-			filepath.Join(home, "config.toml"):                                   "offline = true\nauto_stores = false\n",
+			filepath.Join(home, "config.toml"):                                   "offline = true\nauto_stores = false\ndefault_location = 'all'\n",
 			filepath.Join(state, "ui.json"):                                      `{"scope":1,"groupBy":"dir"}`,
 			filepath.Join(project, "00000000-0000-0000-0000-000000000001.jsonl"): fmt.Sprintf(`{"type":"user","timestamp":%q,"cwd":%q,"message":{"content":"recent popup session"}}`+"\n", time.Now().UTC().Format(time.RFC3339), home),
 		}
@@ -207,7 +207,7 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 		mouse(0, 37, 4, true)
 		waitPrefs("expanded", func(v any) bool { a, _ := v.([]any); return len(a) == 1 })
 		tmuxCmd("set-option", "mouse", "on")
-		if _, err := terminal.Write([]byte{12}); err != nil {
+		if _, err := terminal.Write([]byte("|")); err != nil {
 			t.Fatal(err)
 		}
 		mouse(0, 79, 8, false)
@@ -275,22 +275,20 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 		frame := waitPane(func(s string) bool { return strings.Contains(s, "preview line 99") })
 		t.Logf("side-by-side rendered frame:\n%s", frame)
 		tmuxCmd("bind-key", "-n", "C-l", "select-pane", "-R")
-		if _, err := terminal.Write([]byte("\\")); err != nil {
+		if _, err := terminal.Write([]byte("|")); err != nil {
 			t.Fatal(err)
 		}
 		waitPane(func(s string) bool { return strings.Contains(s, "│"+strings.Repeat("─", 93)) })
-		if _, err := terminal.Write([]byte("\\")); err != nil {
+		if _, err := terminal.Write([]byte("|")); err != nil {
 			t.Fatal(err)
 		}
 		waitPane(func(s string) bool { return strings.Contains(s, "│ preview line 99") })
-		t.Log("plain backslash toggled both layouts with Ctrl-L reserved for tmux navigation")
+		t.Log("plain pipe toggled both layouts with Ctrl-L reserved for tmux navigation")
 		if _, err := terminal.Write([]byte("?")); err != nil {
 			t.Fatal(err)
 		}
 		waitPane(func(s string) bool { return strings.Contains(s, "esc close") })
-		if _, err := terminal.Write([]byte{27}); err != nil {
-			t.Fatal(err)
-		}
+		tmuxCmd("send-keys", "-t", pickerPane, "Escape")
 		waitPane(func(s string) bool {
 			return strings.Contains(s, "│ preview line 99") && !strings.Contains(s, "esc close")
 		})
@@ -528,7 +526,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 	transcript := filepath.Join(root, "rollout-fixture.jsonl")
 	cfg := filepath.Join(root, "config.toml")
 	scriptText := "#!/bin/sh\nprintf 'NATIVE_READY %s %s\\n' \"$$\" \"$1\"\nwhile IFS= read -r line; do printf 'RECEIVED %s\\n' \"$line\"; done\n"
-	cfgText := "offline=true\nauto_stores=false\ndefault_location='all'\npopup_vim=false\n"
+	cfgText := "offline=true\nauto_stores=false\ndefault_location='all'\n"
 	for _, name := range []string{"claude", "codex", "pi", "opencode", "antigravity"} {
 		cfgText += fmt.Sprintf("[[harness]]\nname=%q\nglob=[]\ndb=[]\n", name)
 	}
@@ -597,7 +595,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 	deadlinePicker := time.Now().Add(5 * time.Second)
 	for !strings.Contains(run("capture-pane", "-p", "-t", pickerPane), "(no title)") {
 		if time.Now().After(deadlinePicker) {
-			t.Fatal("picker did not show session")
+			t.Fatal("picker did not show session:", run("capture-pane", "-p", "-t", pickerPane))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -614,9 +612,9 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 				if strings.Contains(line, "? help") {
 					hintRows++
 				}
-				joined = joined || (strings.Contains(line, "enter ") && strings.Contains(line, "? help") && strings.Contains(line, "q quit"))
+				joined = joined || (strings.Contains(line, "| layout") && strings.Contains(line, "\\ columns") && strings.Contains(line, "? help"))
 			}
-			if run("display-message", "-p", "-t", pickerPane, "#{pane_width}") == fmt.Sprint(cols) && joined && hintRows == 1 && (cols != 220 || strings.Contains(frame, "ctrl-r reset")) {
+			if run("display-message", "-p", "-t", pickerPane, "#{pane_width}") == fmt.Sprint(cols) && joined && hintRows == 1 && (cols != 220 || strings.Contains(frame, "D archive")) {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -625,10 +623,10 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		if cols == 220 {
-			run("send-keys", "-t", pickerPane, "\\")
+			run("send-keys", "-t", pickerPane, "|")
 		}
 	}
-	columnKeys := []string{"send-keys", "-t", pickerPane, "|", "cost", "Space"}
+	columnKeys := []string{"send-keys", "-t", pickerPane, "\\", "i", "cost", "Escape", "Space"}
 	for range 30 {
 		columnKeys = append(columnKeys, "Left")
 	}
@@ -649,9 +647,9 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 		}
 	}
 	waitColumns(true)
-	run("send-keys", "-t", pickerPane, "|", "cost", "Space", "Escape")
+	run("send-keys", "-t", pickerPane, "\\", "i", "cost", "Escape", "Space", "Escape")
 	waitColumns(true)
-	run("send-keys", "-t", pickerPane, "|", "cost", "Space", "Enter")
+	run("send-keys", "-t", pickerPane, "\\", "i", "cost", "Escape", "Space", "Enter")
 	waitColumns(false)
 	deadlinePicker = time.Now().Add(5 * time.Second)
 	rowLabel := "(no title)"
@@ -970,32 +968,38 @@ func TestTmuxLocationsPicker(t *testing.T) {
 		return run("new-window", "-t", "other:", "-n", "picker", "-P", "-F", "#{pane_id}", "exec "+shell.QuotePosix(candidate)+" pick")
 	}
 	ui := open()
-	wait := func(want ...string) {
+	waitFrame := func(desc string, matches func(string) bool) {
 		t.Helper()
 		deadline := time.Now().Add(8 * time.Second)
 		for {
 			frame := run("capture-pane", "-p", "-t", ui)
-			if slices.ContainsFunc(want, func(w string) bool { return strings.Contains(frame, w) }) {
+			if matches(frame) {
 				return
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("missing %q:\n%s", want, frame)
+				t.Fatalf("waiting for %s:\n%s", desc, frame)
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+	wait := func(want ...string) {
+		t.Helper()
+		waitFrame(strings.Join(want, " or "), func(frame string) bool {
+			return slices.ContainsFunc(want, func(w string) bool { return strings.Contains(frame, w) })
+		})
+	}
 	send := func(keys ...string) { run(append([]string{"send-keys", "-t", ui}, keys...)...) }
-	find := func(label string) { send("/"); send(label); send("Right", "H", "Escape") }
+	find := func(label string) { send("i"); send(label); send("Right", "H", "Escape") }
 	wait("› All Locations")
-	wait("│ tmux")
+	wait("← other / picker")
 	if strings.Contains(run("capture-pane", "-p", "-t", ui), "Live Sessions") {
 		t.Fatal("session filter rendered in the Locations sidebar")
 	}
 	send("t")
 	wait("In this mux")
-	send("m", "u", "x", "Enter")
+	send("i", "mux", "Enter")
 	wait("1/3 sessions")
-	send("t", "a", "l", "l", "Enter")
+	send("t", "i", "all", "Enter")
 	wait("Sample conversation 3")
 	const agent = "00000000-0000-0000-0000-000000000001"
 	if err := state.WriteHook(agent, "blocked"); err != nil {
@@ -1027,6 +1031,28 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	send("H", "[")
 	wait(view.Pad("› All Locations", 26) + "│")
 	wait("t new tmux session")
+	// Moving over work must leave the cursor on All, so Down selects Live.
+	// Only a click should select work and filter the Sessions.
+	frame := strings.Split(run("capture-pane", "-p", "-t", ui), "\n")
+	y := slices.IndexFunc(frame, func(line string) bool { return strings.Contains(line, "▦ work") })
+	if y < 0 {
+		t.Fatal("missing work row")
+	}
+	run("send-keys", "-t", ui, "-l", fmt.Sprintf("\x1b[<35;4;%dM", y+1))
+	send("Down")
+	wait("› Live Locations")
+	run("send-keys", "-t", ui, "-l", fmt.Sprintf("\x1b[<0;4;%dM\x1b[<0;4;%dm", y+1, y+1))
+	wait("t new window in work")
+	wait("1/3 sessions")
+	send("t")
+	wait("New window ")
+	send("click-test", "Enter")
+	wait("›  ├─ click-test", "›  └─ click-test")
+	if got := run("list-windows", "-t", "=work", "-F", "#{window_name}"); !slices.Contains(strings.Split(got, "\n"), "click-test") {
+		t.Fatal("click created outside work:", got)
+	}
+	send("g")
+	wait("t new tmux session")
 	send("t")
 	wait("New tmux session ")
 	send("review", "Enter")
@@ -1037,6 +1063,33 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	send("desk", "Enter")
 	wait("›  ├─ desk", "›  └─ desk")
 	wait("t new window in review")
+	panesBeforeCancel := run("list-panes", "-a", "-F", "#{pane_id}")
+	cancelAtDesk := func(heading string) {
+		t.Helper()
+		wait(heading)
+		send("Escape")
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			frame := run("capture-pane", "-p", "-t", ui)
+			if !strings.Contains(frame, heading) && strings.Contains(frame, "t new window in review") && (strings.Contains(frame, "›  ├─ desk") || strings.Contains(frame, "›  └─ desk")) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Esc did not return to the selected Location:\n%s", frame)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if got := run("list-panes", "-a", "-F", "#{pane_id}"); got != panesBeforeCancel {
+			t.Fatal("cancel changed mux panes:", got)
+		}
+	}
+	send("c")
+	cancelAtDesk("New session in review / desk")
+	send("c")
+	wait("New session in review / desk")
+	send("New Target", "Enter")
+	cancelAtDesk("tmux session name")
+	send("t")
+	cancelAtDesk("New window ")
 	send("t")
 	wait("New window ")
 	send("sibling", "Enter")
@@ -1048,22 +1101,29 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	if got := run("display-message", "-p", "-t", "other:", "#{pane_id}"); got != ui {
 		t.Fatal("creation switched focus to", got)
 	}
-	send("g", "L")
+	send("g", "Right")
 	wait("› All Locations")
-	send("Escape", "G")
+	send("H", "G")
 	wait("› No Location")
 	wait("2/3 sessions")
 	send("k")
 	wait("›  └─ projects")
 	send("g")
 	wait("› All Locations")
-	send("L", "H")
+	send("Right", "H")
 	find("anchor")
 	wait("No sessions in this location")
 	find("projects")
 	wait("1/3 sessions")
 	run("set-option", "-p", "-t", pane, "@ax_session", "00000000-0000-0000-0000-000000000002")
 	wait("2/3 sessions")
+	// One live conversation and one stopped conversation remembered here.
+	// Toggle history from Sessions as well as from the Locations sidebar.
+	send("Right", "o")
+	wait("1/3 sessions")
+	send("o")
+	wait("2/3 sessions")
+	send("H")
 	if got := run("display-message", "-p", "-t", "other:", "#{pane_id}"); got != ui {
 		t.Fatal("filter switched tmux focus")
 	}
@@ -1096,7 +1156,7 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	send("G")
 	wait("› No Location")
 	wait("1/3 sessions")
-	send("f")
+	send("H")
 	find("projects-new")
 	wait("2/3 sessions")
 	send("x")
@@ -1116,35 +1176,55 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	wait("› All Locations")
 	movable := run("new-window", "-d", "-t", "other:", "-n", "movable", "-P", "-F", "#{pane_id}", "cat")
 	run("new-session", "-d", "-s", "storage", "-n", "scratch", "cat")
+	waitOwner := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			got := run("display-message", "-p", "-t", movable, "#{session_name}:#{window_name}")
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected %s, got %s:\n%s", want, got, run("capture-pane", "-p", "-t", ui))
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
 	wait("movable")
-	send("f")
+	send("H")
 	find("movable")
 	send("M")
 	wait("Choose destination")
 	send("storage", "Enter")
-	wait("›  └─ movable · closed", "›  ├─ movable · closed")
-	if target := run("display-message", "-p", "-t", movable, "#{session_name}:#{window_name}"); target != "storage:movable" {
-		t.Fatalf("moved window in %q", target)
-	}
-	send("B", "B", "f")
+	wait(view.Pad("›  ├─ movable", 26)+"│", view.Pad("›  └─ movable", 26)+"│")
+	waitOwner("storage:movable")
+	send("B", "B", "H")
 	find("storage / movable")
 	send("S")
 	wait("Choose destination")
 	send("other / anchor", "Enter")
-	wait("›  └─ movable · closed", "›  ├─ movable · closed")
-	if target := run("display-message", "-p", "-t", movable, "#{session_name}:#{window_name}"); target != "other:movable" {
-		t.Fatalf("swapped window in %q", target)
-	}
-	run("link-window", "-d", "-s", "other:movable", "-t", "storage:")
 	wait(view.Pad("›  ├─ movable", 26)+"│", view.Pad("›  └─ movable", 26)+"│")
-	send("B", "B", "f")
+	waitOwner("other:movable")
+	run("link-window", "-d", "-s", "other:movable", "-t", "storage:")
+	for deadline := time.Now().Add(6 * time.Second); ; {
+		frame := run("capture-pane", "-p", "-t", ui)
+		if strings.Count(frame, "─ movable") == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("linked window did not appear twice:", frame)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	send("B", "B", "H")
 	find("storage / movable")
 	send("x")
 	wait("Close storage / movable")
 	send("y")
-	wait("›  └─ movable · closed", "›  ├─ movable · closed")
-	if target := run("display-message", "-p", "-t", movable, "#{session_name}:#{window_name}"); target != "other:movable" {
-		t.Fatalf("closing link affected remaining window: %q", target)
+	wait(view.Pad("›  ├─ movable", 26)+"│", view.Pad("›  └─ movable", 26)+"│")
+	waitOwner("other:movable")
+	if got := run("list-windows", "-t", "=storage", "-F", "#{window_name}"); slices.Contains(strings.Split(got, "\n"), "movable") {
+		t.Fatal("closed link still present", got)
 	}
 
 	run("select-window", "-t", ui)
@@ -1176,11 +1256,28 @@ resume_argv=['/bin/sh',%q,'--session','{transcript}']
 	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	send("g", "L")
+	send("g", "Right")
 	wait("4 sessions")
 	send("i", "Old pi #{pane_id}", "Enter")
 	wait("Old pi #{pane_id}")
 	send("R", "Old pi #{pane_id}", "Enter")
+	send("M")
+	wait("Move to target")
+	const draft = "not-a-real-location"
+	unchanged := run("list-panes", "-a", "-F", "#{session_id}:#{window_id}.#{pane_id}")
+	send("i", draft)
+	wait("INSERT · Esc/Tab navigate")
+	send("Escape")
+	waitFrame("Move list with the draft filter intact", func(frame string) bool {
+		return strings.Contains(frame, "Move to target") && strings.Contains(frame, "NORMAL · j/k move · i edit") && strings.Contains(frame, "❯ "+draft)
+	})
+	send("Escape")
+	waitFrame("same picker without Move popup", func(frame string) bool {
+		return strings.Contains(frame, "Old pi #{pane_id}") && !strings.Contains(frame, "Move to target")
+	})
+	if got := run("list-panes", "-a", "-F", "#{session_id}:#{window_id}.#{pane_id}"); got != unchanged {
+		t.Fatal("canceling Move changed native Targets:", got)
+	}
 	send("M")
 	wait("Move to target")
 	send("new-pi-#{pid}")
@@ -1201,7 +1298,11 @@ resume_argv=['/bin/sh',%q,'--session','{transcript}']
 	agentPID := run("display-message", "-p", "-t", pidPane, "#{pane_pid}")
 	send("M")
 	wait("Move to target")
-	send("review / desk", "Enter")
+	send("review / desk")
+	wait("INSERT · Esc/Tab navigate")
+	send("Escape")
+	wait("NORMAL · j/k move · i edit")
+	send("Enter")
 	wait("›  ├─ desk", "›  └─ desk")
 	if got := run("list-panes", "-t", "review:desk", "-F", "#{pane_id} #{pane_pid} #{@ax_session}"); !strings.Contains(got, pidPane+" "+agentPID+" "+piID) {
 		t.Fatal("live move changed the process or missed the selected window:", got)
@@ -1257,4 +1358,76 @@ resume_argv=['/bin/sh',%q,'--session','{transcript}']
 	if strings.Count(panes, "\n") != 2 || !strings.Contains(panes, pidPane+" "+agentPID+" "+piID) || !strings.Contains(panes, secondID) {
 		t.Fatal("expected both conversations and the original shell in desk:", panes)
 	}
+
+	// Drag one of the two Sessions out of desk. Use the actual screen rows:
+	// closed history and sort order can change the sidebar offsets.
+	frame = strings.Split(run("capture-pane", "-p", "-t", ui), "\n")
+	sourceY := slices.IndexFunc(frame, func(line string) bool {
+		return strings.Contains(view.CellWindow(line, 27, 133), "Old pi #{pane_id}")
+	})
+	dropY := slices.IndexFunc(frame, func(line string) bool {
+		return strings.Contains(view.CellWindow(line, 0, 26), "─ scratch")
+	})
+	if sourceY < 2 || dropY < 1 {
+		t.Fatal("missing Session or Target for drag:", strings.Join(frame, "\n"))
+	}
+	run("send-keys", "-t", ui, "-l", fmt.Sprintf("\x1b[<0;32;%dM\x1b[<32;5;%dM", sourceY+1, dropY+1))
+	wait("Move 1 → storage / scratch")
+	if got := run("list-panes", "-t", "review:desk", "-F", "#{pane_id} #{pane_pid} #{@ax_session}"); got != panes {
+		t.Fatal("drag moved a Session before release:", got)
+	}
+	run("send-keys", "-t", ui, "-l", fmt.Sprintf("\x1b[<0;5;%dm", dropY+1))
+	wait("›  ├─ scratch", "›  └─ scratch")
+	if got := run("list-panes", "-t", "storage:scratch", "-F", "#{pane_id} #{pane_pid} #{@ax_session}"); !strings.Contains(got, pidPane+" "+agentPID+" "+piID) || strings.Contains(got, secondID) {
+		t.Fatal("drop did not move just the original live Session:", got)
+	}
+
+	// Enter on a shell-only Target must switch the client to that exact window,
+	// retaining its active split, without allocating a pane or starting a Session.
+	send("q")
+	activeShell := run("split-window", "-h", "-t", "review:sibling", "-P", "-F", "#{pane_id}")
+	shells := run("list-panes", "-t", "review:sibling", "-F", "#{pane_id}:#{pane_pid}:#{pane_current_command}")
+	client := exec.Command("tmux", "-L", socket, "attach-session", "-t", "other")
+	client.Env = append(os.Environ(), "TMUX=", "TERM=xterm-256color")
+	tty, err := pty.StartWithSize(client, &pty.Winsize{Rows: 35, Cols: 160})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tty.Close(); _ = client.Process.Kill(); _ = client.Wait() })
+	go io.Copy(io.Discard, tty)
+	waitFocus := func(want string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			got := run("list-clients", "-F", "#{session_name}:#{window_name}.#{pane_id}")
+			if got == want && !slices.Contains(strings.Split(run("list-panes", "-a", "-F", "#{pane_id}"), "\n"), ui) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Enter did not close AX on %s: got %s", want, got)
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+	}
+	ui = open()
+	wait("← other / picker")
+	send("H", "i", "review / sibling")
+	wait("enter focus target")
+	send("Enter")
+	waitFocus("review:sibling." + activeShell)
+	if got := run("list-panes", "-t", "review:sibling", "-F", "#{pane_id}:#{pane_pid}:#{pane_current_command}"); got != shells {
+		t.Fatal("focus changed shell panes:", got)
+	}
+	run("switch-client", "-t", "other:")
+	ui = open()
+	wait("›  ├─ sibling", "›  └─ sibling")
+	wait("No sessions in this location")
+
+	// Enter a running Session, then reopen with its Target still filtering Sessions.
+	send("H", "i", "storage / scratch", "Enter")
+	wait("1/5 sessions")
+	send("Enter")
+	waitFocus("storage:scratch." + pidPane)
+	ui = open()
+	wait("›  ├─ scratch", "›  └─ scratch")
+	wait("1/5 sessions")
 }

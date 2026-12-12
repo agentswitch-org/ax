@@ -7,16 +7,19 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
 type transcriptFile struct {
-	path   string
-	info   os.FileInfo
-	cached bool
-	sess   *Session
+	path         string
+	usageMTime   int64
+	updatesMTime int64
+	info         os.FileInfo
+	cached       bool
+	sess         *Session
 }
 
 func transcriptFiles(h config.Harness, glob string, re *regexp.Regexp, idIdx int, cache map[string]cacheEntry) []transcriptFile {
@@ -53,10 +56,25 @@ func readTranscript(h config.Harness, path string, cache map[string]cacheEntry) 
 		return transcriptFile{}
 	}
 	file := transcriptFile{path: path, info: info}
-	if e, ok := cache[path]; ok && e.MTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Format == h.Format && e.IDRe == h.IDRe {
+	if h.Format == "grok" {
+		if updates, err := os.Stat(filepath.Join(filepath.Dir(path), "updates.jsonl")); err == nil {
+			file.updatesMTime = updates.ModTime().UnixNano()
+		}
+		if usage, err := os.Stat(filepath.Join(filepath.Dir(path), "usage.json")); err == nil {
+			file.usageMTime = usage.ModTime().UnixNano()
+		}
+	}
+	if e, ok := cache[path]; ok && e.UpdatesMTime == file.updatesMTime && e.UsageMTime == file.usageMTime && e.MTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Format == h.Format && e.IDRe == h.IDRe {
 		file.sess, file.cached = &e.Sess, true
 	} else {
 		file.sess = ParseByFormat(h.Format, path)
+	}
+	if file.sess != nil {
+		file.sess.TranscriptAt = info.ModTime()
+		if file.updatesMTime > 0 && file.sess.Last.IsZero() {
+			// Grok's summary is the index, not the conversation stream.
+			file.sess.TranscriptAt = time.Unix(0, file.updatesMTime)
+		}
 	}
 	return file
 }

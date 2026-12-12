@@ -14,7 +14,8 @@ import (
 var ErrNoSessions = errors.New("no sessions found")
 
 type Finder interface {
-	Pick(View) (Choice, error)
+	// Pick keeps the current view when the chosen action returns context.Canceled.
+	Pick(View, func(Choice) error) error
 	Choose(prompt, header string, items, expect []string) (item, key string, err error)
 	ChooseDir(prompt, header string, browse func(query string) []string, expect []string) (item, key string, err error)
 	Prompt(label, initial string) (string, error)
@@ -83,16 +84,16 @@ type tui struct {
 	lastFrame []string
 }
 
-func (t *tui) Pick(v View) (Choice, error) {
+func (t *tui) Pick(v View, act func(Choice) error) error {
 	if v.Load == nil && v.Inventory == nil && len(v.Sessions) == 0 {
-		return Choice{}, nil
+		return nil
 	}
 	p := &picker{View: v, mx: t.mx, hostMux: mux.DetectedName()}
-	choice, err := p.run()
-	if p.sc != nil {
+	return p.run(func(choice Choice) error {
 		t.lastFrame = p.frameLines()
-	}
-	return choice, err
+		defer func() { t.lastFrame = nil }()
+		return act(choice)
+	})
 }
 
 func (t *tui) Choose(prompt, header string, items, expect []string) (string, string, error) {

@@ -1,7 +1,7 @@
 # agentswitch (ax)
 
 AX discovers, searches, previews, and resumes Claude Code, Codex, pi,
-OpenCode, and Antigravity CLI sessions. Custom harnesses and remote hosts are configurable.
+OpenCode, Grok Build TUI, and Antigravity CLI sessions. Custom harnesses and remote hosts are configurable.
 
 AX hands the terminal to the selected harness. For persistent panes, run AX inside
 tmux, Zellij, Herdr TUI, or Herdr Desktop. SSH handles remote connections.
@@ -119,21 +119,21 @@ The header reads left to right: AX and mode, view controls, Session counts, then
 From tmux, Enter on a local Session still running in Herdr Desktop opens `hc attach` in tmux when the Session ID and live foreground process both match. This is a view of the original Session, not a migration. `Ctrl+\` detaches the viewer without stopping the harness.
 
 The temporary tab that hosts the AX shortcut is not a location.
-Click a location or press `H` or `f` to focus the sidebar.
-Use the arrows to select, `g` for **All Locations**, `G` for the last visible location, and `/`
-to filter the sidebar. **Enter** in Locations focuses the Sessions list; it does not switch terminals. On an empty live Target it opens **New session** for that Target instead. **Enter** in Sessions opens the highlighted Session; **Esc** returns to Locations after clearing any active search or selection.
-Press `c` (**New session**) in either picker. Use the highlighted Target, or choose **New Target**. In Herdr Desktop the two fields are space and tab. Enter an existing space name to reuse it, or a new name to create it. If a space is already selected, Enter keeps it. Then type the tab name after the fixed space prefix, e.g. `Design / review`. The next menu shows **New session in Design / review**. Nothing is created until you launch. All Locations offers the same **New Target** form. The prompts use the mux’s own terms: space/tab in Herdr Desktop, workspace/tab in Herdr, session/window in tmux, and session/tab in Zellij. In Sessions, `c` reuses an explicitly selected live Target, otherwise the highlighted Session’s live Target. If neither is known, AX asks rather than assuming the origin. Outside a mux there is no Target step. For SSH hosts, choosing the host launches the remote setup in the selected Target; AX asks for the project
-directory on the remote machine. If the remote command exits with an error, its terminal keeps the diagnostic on screen until you press Enter. `Ctrl+n` is an alias for `c`. The right arrow also returns to Sessions. `B` shows or hides
+Click a Location to select it and filter the Session list. Moving the pointer over a row leaves the selection and focus unchanged. Press `H` to focus the sidebar from the keyboard.
+Use the arrows to select, `g` for **All Locations**, `G` for the last visible location, and `i` to filter the sidebar. `/` searches Session transcripts in the selected Location. **Enter** in Locations shows the Sessions at that Location. If a live Target has no Sessions and contains only shell panes, Enter focuses that Target’s active pane instead. Press `c` there to create a Session. On other live Targets without Sessions, Enter still opens **New session**. Filtering Sessions out of the list does not turn Enter into a shortcut to the shell. **Enter** in Sessions opens the highlighted Session; **Esc** returns to Locations after clearing any active search or selection.
+Press `c` (**New session**) in either picker. Use the highlighted Target, or choose **New Target**. In Herdr Desktop the two fields are space and tab. Enter an existing space name to reuse it, or a new name to create it. When you press `c` on a live space in Locations, AX asks only for the new tab name. In tmux, `c` on a live tmux session asks for a window name. Then type the tab name after the fixed space prefix, e.g. `Design / review`. The next menu shows **New session in Design / review**. Nothing is created until you launch. All Locations offers the same **New Target** form. The prompts use the mux’s own terms: space/tab in Herdr Desktop, workspace/tab in Herdr, session/window in tmux, and session/tab in Zellij. In Sessions, `c` reuses an explicitly selected live Target, otherwise the highlighted Session’s live Target. If neither is known, AX asks rather than assuming the origin. Outside a mux there is no Target step. For SSH hosts, choosing the host launches the remote setup in the selected Target; AX asks for the project
+directory on the remote machine. If the remote command exits with an error, its terminal keeps the diagnostic on screen until you press Enter. The right arrow also returns to Sessions. `B` shows or hides
 the sidebar. Drag its right edge to resize it, or press `[` and `]` while
 Locations has focus. AX remembers the width. Press `z` to fit the names
 and again to restore the previous width.
 **All Locations** is the first row and includes saved sessions. **Live Locations**
-comes next and is selected by default; it shows only sessions with a live pane
-in this mux. **No Location**, at the bottom, shows sessions with no recorded window.
+comes next and is selected by default; it shows Sessions with a live pane in this mux and, when showing closed history, saved Sessions from its live Targets. In tmux this includes a foreground Muse client even without a transcript adapter: Enter returns to the running pane, but AX can’t resume it once it exits. A foreground SSH `ax attach` that matches the configured host and tagged Session ID is shown at its local Target, using the host’s harness name when its report arrives. **No Location**, at the bottom, shows sessions with no recorded window.
 
-The circle marks an unread stop, failure, or request for input. Highlighting or
-previewing the row doesn't clear it. It clears when you enter that session or
-the agent resumes work. Opening the picker highlights the Session in the originating pane when known (`←`); otherwise it restores the last highlighted Session still visible, or the most recently opened visible Session. Highlighting does not acknowledge a stop. Press `R` in Sessions to name that Session, not its Target. For a Pi Session without indexed model metadata, AX checks the model in the live Pi footer; if unavailable it stays unknown.
+A red dot marks an unread request for input on the Session, its live Target, and its parent. Entering the Session clears the dot, not the prompt: its status can still say **needs you**. A new request lights the dot again. A yellow dot marks an unread stop or failure. Highlighting or previewing a row acknowledges neither. Attention never overrides the selected sort order. AX uses reported turn events from Codex, Claude, Pi, and Grok, as well as hooks and mux status. For a live Grok Session it follows `permission_requested` and `permission_resolved` in that Session’s `events.jsonl`. Another tool finishing doesn't answer the outstanding request. AX never grants or rejects it. A quiet terminal alone doesn’t earn a dot.
+
+The model column follows Codex’s applied thread settings without waiting for another reply. For a live Codex or Pi Session, AX also checks the model in its visible footer. A recognized footer takes precedence over older indexed metadata, including on a verified SSH attach to Codex. If the footer is hidden or ambiguous, AX uses the reported model rather than guessing from conversation text.
+
+When you reopen AX, Locations returns to the Target you selected if it’s still live in the same mux. Otherwise, AX uses `default_location`. Within that view, AX highlights the Session in the originating pane when visible (`←`), then falls back to the last highlighted Session or the most recently opened visible Session. Press `R` in Sessions to name that Session, not its Target.
 
 In tmux, resuming a conversation returns to its recorded window. If the window
 or its session closed, AX recreates it with its native name. If the window
@@ -142,14 +142,15 @@ working directory matches, choose a destination in **Resume in** or select
 **New target** for the configured default.
 
 AX remembers the indexed Sessions it opened or observed in each window. Closed
-windows stay searchable. With Locations focused, `o` switches between all and
-live locations. Live locations include tabs and windows with no agent. AX remembers this preference. To create a location without starting an agent, press `t`. On **All Locations** or **Live Locations**, the hint names the parent it will create: a tmux or Zellij session, a Herdr workspace, or a Desktop space. On a parent or one of its children, the hint names the destination, e.g. `t new window in dev` or `t new tab in dev`. A child gets a sibling, not a split. Press `g` then `t` to create another parent.
+windows stay searchable. Moving a tmux window carries its history to its new Target instead of leaving a closed copy; a window linked in two tmux sessions still has two live addresses. Press `o` in either pane to show or hide closed history. In a Target or its parent, saved Sessions that are no longer running appear gray and remain selectable with Enter. **Live Locations** includes history only for Targets that still exist. **All Locations** remains the full Session library. State and archive filters still apply. AX remembers this preference. To create a location without starting an agent, press `t`. On **All Locations** or **Live Locations**, the hint names the parent it will create: a tmux or Zellij session, a Herdr workspace, or a Desktop space. On a parent or one of its children, the hint names the destination, e.g. `t new window in dev` or `t new tab in dev`. A child gets a sibling, not a split. Press `g` then `t` to create another parent.
 In Locations, `s` reverses name order, `R` renames,
-and `x` or `X` closes a live location or forgets a closed one after confirmation.
+and `x` closes a live location or forgets a closed one after confirmation.
 For a tmux window, `M` moves it to another session and `S` swaps it with
 another window. For a Zellij or Herdr tab, `M` moves it left or right.
 
-In tmux or Herdr, highlight a Session in **Sessions** and press `M` (**Move to target**). Type to filter destinations, then press Enter. No marking is needed. To move several Sessions together, select a range with `v` and `j`/`k`, or mark individual rows with `V`, before pressing `M`. Pick an existing Target to place the Sessions together, or choose **Separate target in** a listed location to give each Session its own Target there. You can also choose the row for a completely new path. AX resumes a saved conversation or moves its running terminal. Moving Sessions with `M` is not supported in Zellij.
+In tmux or Herdr, drag a Session onto a live Target in **Locations**. To move several Sessions together, mark them first and drag any marked row. The `→` shows where they’ll land. Scroll over Locations while dragging to reach more Targets, or press `Esc` to cancel. Drop on a parent to give each Session its own Target there. Closed locations and the **All Locations**, **Live Locations**, and **No Location** filters don’t accept drops.
+
+With the keyboard, highlight a Session and press `M` (**Move to target**). Type to filter destinations, then press Enter. To move several Sessions, select a range with `v` and `j`/`k`, or mark individual rows with `V`, before pressing `M`. Pick an existing Target to place the Sessions together, choose **Separate target in** for individual Targets, or choose a new path. Both methods move a running terminal or resume a saved conversation. Zellij doesn’t support moving Sessions.
 Press Enter on the conversation to focus it. If its tab closed, AX can restore the
 remembered location. Keep the Desktop window open for placement and focus.
 
@@ -160,22 +161,29 @@ Press `?` for the complete key map; `ax help` documents the CLI.
 | `j` / `k`, arrows | Move |
 | `i`, `I`, `/` | Filter all columns, filter selected column, search transcript text |
 | `Enter` | Keep a typed search; press again to open the session |
-| `c` / `ctrl-n`, `C` | New session, or new session with configured arguments |
-| `e` / `E` | Resume without / with configured arguments |
+| `c`, `C` | New session, or new session with configured arguments |
+| `E` | Resume with configured arguments |
 | `J` / `K`, `n` / `N` | Scroll preview, next / previous text match |
-| `h` / `l`, `s`, `\|` | Select column, sort, configure columns |
-| `t`, `m`, `b` | Choose state, machine, grouping |
+| `h` / `l`, `s`, `\` | Select column, sort, configure columns |
+| `t`, `b` | Cycle Session state or grouping |
+| `m` | Cycle machines |
 | `M` | Move selected Sessions to a Target (tmux or Herdr). |
 | `v`, `V` | Select a visual range; mark or unmark one row and advance |
 | `T`, `D`, `x` | Tag, archive / unarchive, stop |
 | `ctrl-r` | Clear filters and selection, include archived rows, expand groups |
-| `\`, `ctrl-l` | Toggle stacked / side-by-side layout |
+| `\|` | Toggle stacked / side-by-side layout |
+| `o`, `O` | Toggle closed history; reopen a Target for the selected Session |
 | `q` | Quit |
 
 The picker opens with Main sessions, including manual forks and archived sessions.
-Delegated subagents are hidden; press `t` and select All sessions to include them.
-`b` selects grouping. Filters apply to the current picker only. The hint
-bar uses one row and omits lower-priority shortcuts when space is tight.
+Delegated subagents are hidden. Press `t` once to switch to All sessions.
+
+In Sessions, `t` (State) and `b` (Group) open a popup and switch to the next
+choice. Repeat the key to cycle, then press `Esc` to keep the change and close.
+To search instead, press `i`, type a filter, and press `Enter` to choose a match.
+`Ctrl-C` restores the original view. AX remembers grouping across launches.
+Filters apply to the current picker only. The hint bar uses one row and omits
+lower-priority shortcuts when space is tight.
 Claude subagent transcripts can be inspected here; resume them through their parent in Claude.
 Click action hints to run them, or click the title-bar state and grouping to cycle them.
 
@@ -186,19 +194,32 @@ moves horizontally. Drag the divider to resize. Click the preview to focus
 arrow-key scrolling; `Esc` returns focus to the explorer.
 
 Select a column with `h` / `l`, then use `[` / `]` to narrow or widen it. `z`
-toggles auto-fit. Press `|` to edit columns. Type to search, use Up/Down to select, Space to toggle,
+toggles auto-fit. Press `\` to edit columns. Type to search, use Up/Down to select, Space to toggle,
 and Left/Right (or `[` / `]`) to reorder. `+` / `-` changes width; Ctrl-U clears
 search and Ctrl-R resets defaults. The table previews changes immediately.
-Enter saves; Esc restores the original layout. Saved changes persist.
+Enter saves; canceling restores the original layout. Saved changes persist.
 You can also drag column-header separators to resize; release saves the width.
 
 The picker honors `NO_COLOR` and uses `COLORFGBG`, when provided, to select its light palette.
 
 Cost is hidden from default columns and summaries; enable it in the column menu.
-The default columns are Harness, Session, Directory, and Updated; Target
+The default columns are Harness, Session, Directory, Updated, and Ctx%; Target
 appears last inside tmux or Zellij. Session uses its name, otherwise its title. Updated
-shows conversation activity and sorts newest first. The optional Last opened
-column records AX opens and shows `?` when unknown.
+shows conversation activity and sorts newest first. For a live-only Session, AX
+uses the harness status or that terminal’s latest output. If no activity time is
+available, `seen 5m` means AX observed the Session five minutes ago, not that it
+produced output then. The optional Last opened column records AX opens and shows
+`?` when unknown.
+
+### Permissions and context
+
+Stock Pi has no native approval gate. Set `always_yolo = false` on a guarded Pi adapter. A bold, centered `☠︎` in the YOLO column marks a detected bypass. For a saved Codex thread without a verified process, it shows the last recorded setting, not whether the thread is running. A blank cell is not proof of sandboxing. Press `\` to show or resize the column.
+
+**Larger monochrome badge on macOS:** With the AX Badge terminal font, `large_skull_font = true` in the top level of the AX config renders the same skull 20% larger, centered even in a two-cell column. At one cell there isn’t room, so AX uses the plain glyph. To build the optional font locally, run `tools/macos-badge-font.py` with Python as described in its docstring. It uses the installed Menlo and JetBrains Mono Nerd Font faces; no fonts ship with AX. Install the generated faces and select **AX Badge Mono** in the terminal profile before enabling the setting. Leave it off in terminals without that font.
+
+**Ctx%** (`ctx`) shows the latest context use as a whole percentage, such as `19%`. Press `\` to enable **Ctx ratio** (`ctx_ratio`) for tokens used versus the window size, such as `21K/128K`. You can show either column or both. Cells stay blank when the value is unknown or too wide to fit. Press `z` to fit the column.
+
+AX rounds large counts to the nearest thousand. If Pi reports a live percentage and window size, AX estimates the used count in thousands from that pair. Otherwise it uses the reported token count and window size, falling back to a known model limit. For a private deployment, set `context_windows = { "my-model" = 32768 }` in its `[[harness]]` configuration.
 
 ## Configuration
 
@@ -208,7 +229,7 @@ Built-in harnesses work without a config file. Copy
 | Setting | Purpose |
 | --- | --- |
 | `layout = "side-by-side"` | Explorer left, preview right; default is `"stacked"` |
-| `default_location = "live"` | Initial Locations row. Use `"all"` to include saved sessions on startup. |
+| `default_location = "live"` | Initial Locations row when there’s no selected Target to restore. Use `"all"` to include saved Sessions. |
 | `mouse = false` | Disable mouse capture |
 | `popup_vim = false` | Turn off Vim modes in filterable popups; type to filter and Esc cancels |
 | `columns = ["harness", "name", "dir", "opened"]` | Set initial columns |
@@ -231,14 +252,13 @@ window name. An explicit `mux_prefix` applies to both generated group and window
 names. Set it to `"off"` to disable both prefixes.
 
 Layout toggles apply to the current invocation. Divider sizes persist separately
-for each layout; small terminals fall back to stacked. tmux may intercept Ctrl-L;
-use `\` or change its binding. `[keys]` overrides picker actions. `[[column]]`
+for each layout; small terminals fall back to stacked. `[keys]` overrides picker actions. `[[column]]`
 entries accept `key`, `width`, and `visible`; the column dialog saves overrides
 and can reset them to config defaults.
 
-Filterable popups start in **INSERT**: type to filter, then press `Esc` once to
-keep the filter and navigate with `j`/`k`. Press `i` to edit again, `Enter` to
-select, or `Esc` in **NORMAL** to cancel. `Ctrl-C` cancels from either mode.
+Filterable popups open with the list focused. Use `j`/`k` to move and `Enter` to choose. Press `i` or click the filter to edit it. Except in State and Group, you can also start typing on a fresh list; use `i` first if the text starts with a navigation key. In **INSERT**, `Esc` or `Tab` keeps the filter and highlighted row and returns to **NORMAL**. `Esc` on the list closes it without choosing the highlighted row. State and Group keep the last hotkey toggle. `Ctrl-C` cancels from either mode.
+
+Cancel returns to the same picker view and selection. For example, `c` then `Esc` in Locations creates nothing and leaves Locations focused. In a name prompt or with `popup_vim = false`, `Esc` cancels immediately. With `popup_vim = false`, State and Group also open for typing without cycling.
 In the directory chooser, `~` selects home and `~/` lists its directories. Over
 SSH these paths refer to the remote user. An explicit `popup_vim` setting is
 passed to remote `ax new` for that invocation; it does not edit the host config.
@@ -253,7 +273,7 @@ glob = ["~/.claude/projects/*/*.jsonl", "~/.claude-work/projects/*/*.jsonl"]
 
 `glob` and `db` accept one path or a list. The first store wins when
 copies overlap. Automatic discovery honors `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
-`PI_CODING_AGENT_DIR`, `XDG_DATA_HOME`, and `OPENCODE_DB`. Custom paths replace automatic
+`PI_CODING_AGENT_DIR`, `GROK_HOME`, `XDG_DATA_HOME`, and `OPENCODE_DB`. Custom paths replace automatic
 discovery for that harness. OpenCode v1 and v2 databases are supported. Recognized local stores resume with their owning
 home environment. WSL also discovers mounted Windows stores; Windows discovers
 running WSL distros. Cross-OS resume requires a compatible harness runtime.
@@ -281,7 +301,9 @@ Session even when several clients share a directory. If you have a `pane-…`
 ID, use `ax preview PANE_ID` to see the Target, current Session ID and visible
 screen without switching focus. Use the saved ID for `ax read` and `ax send`.
 
-Custom harnesses specify `name`, `format` (`claude`, `codex`, `pi`, `opencode`, or `antigravity`),
+For Grok Build TUI, `ax new grok` starts `grok --session-id <uuid>`. AX indexes `~/.grok/sessions/*/*/summary.json`, reads conversation text from `updates.jsonl`, and uses `grok --resume <uuid>` for stopped Sessions. In tmux, AX matches the foreground Grok process to `active_sessions.json` by PID and process start time. If Grok has several Sessions open in one process, AX won’t guess which one the pane shows. Grok transcript conversion is not supported.
+
+Custom harnesses specify `name`, `format` (`claude`, `codex`, `pi`, `opencode`, `grok`, or `antigravity`),
 `glob` or `db`, and native `resume_argv` / `launch_argv` arrays. `id_regex` can
 extract an ID from filenames. Literal placeholders are `{id}`, `{transcript}`,
 `{session}`, `{dir}`, `{model}`, and `{newid}`; `{session}` is the transcript path

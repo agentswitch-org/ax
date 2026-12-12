@@ -18,8 +18,10 @@ type uiPrefs struct {
 	Collapsed             []string             `json:"collapsed,omitempty"`
 	Expanded              []string             `json:"expanded,omitempty"`
 	LastSession           string               `json:"lastSession,omitempty"`
+	LastTargets           map[string]string    `json:"lastTargets,omitempty"` // mux scope → selected Target key
 	LastOpen              int64                `json:"lastOpen,omitempty"`
 	Unread                map[string]time.Time `json:"unread,omitempty"`
+	ScreenWait            map[string]time.Time `json:"screenWait,omitempty"` // first observation of an untimestamped approval
 	Columns               []colPref            `json:"columns,omitempty"`
 }
 

@@ -7,14 +7,16 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
-const cacheVersion = 18
+const cacheVersion = 20
 
 type cacheEntry struct {
-	MTime  int64   `json:"m"`
-	Size   int64   `json:"z"`
-	Format string  `json:"f"`
-	IDRe   string  `json:"r"`
-	Sess   Session `json:"s"`
+	UsageMTime   int64   `json:"u,omitempty"`
+	UpdatesMTime int64   `json:"a,omitempty"`
+	MTime        int64   `json:"m"`
+	Size         int64   `json:"z"`
+	Format       string  `json:"f"`
+	IDRe         string  `json:"r"`
+	Sess         Session `json:"s"`
 }
 
 type indexCache struct {

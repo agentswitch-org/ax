@@ -18,7 +18,7 @@ func TestIsYolo(t *testing.T) {
 		`claude "--dangerously-skip-permissions"`,
 	}
 	no := []string{
-		"codex --full-auto",
+		"codex --full-auto", // the sandboxed preset is not YOLO
 		"codex -- --yolo",
 		"codex --yolo-extra",
 		"codex --model=--yolo",

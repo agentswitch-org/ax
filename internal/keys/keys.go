@@ -53,6 +53,7 @@ const (
 	FocusLocations  Action = "focus_locations"
 	FocusSessions   Action = "focus_sessions"
 	Layout          Action = "layout"
+	ToggleClosed    Action = "toggle_closed"
 	Open            Action = "open"
 	OpenArgs        Action = "open_args"
 	Kill            Action = "kill"
@@ -73,8 +74,8 @@ type Def struct {
 var Defs = []Def{
 	{Locations, "view", "show or hide Locations", []string{"B"}},
 	{FocusSessions, "view", "focus Sessions", nil},
-	{FocusLocations, "view", "go to location", []string{"H", "f"}},
-	{Layout, "view", "toggle stacked / side-by-side panes", []string{"\\", "ctrl-l"}},
+	{FocusLocations, "view", "go to location", []string{"H"}},
+	{Layout, "view", "toggle stacked / side-by-side panes", []string{"|"}},
 
 	{ResetView, "view", "reset filters, show archived sessions, and expand groups", []string{"ctrl-r"}},
 	{Down, "move", "move the selection down one line", []string{"j"}},
@@ -97,16 +98,16 @@ var Defs = []Def{
 	{ColExpand, "sort", "snap the selected column to its full content width, toggle back", []string{"z"}},
 	{ColNarrow, "sort", "narrow the selected column", []string{"["}},
 	{ColWiden, "sort", "widen the selected column", []string{"]"}},
-	{Scope, "view", "choose session state", []string{"t"}},
-	{Archive, "view", "choose archived or other session states", nil},
+	{Scope, "view", "cycle session state; i to search", []string{"t"}},
+	{Archive, "view", "cycle archived and other session states", nil},
 	{Machines, "view", "filter the list by machine", []string{"m"}},
 	{Groups, "view", "filter the list to the selected run", nil},
-	{GroupBy, "view", "choose grouping: none, directory, host, or tag", []string{"b"}},
-	{Columns, "view", "search columns, show or hide, reorder, resize", []string{"|"}},
+	{GroupBy, "view", "cycle grouping; i to search", []string{"b"}},
+	{Columns, "view", "search columns, show or hide, reorder, resize", []string{"\\"}},
 	{Fold, "view", "fold or unfold the selected group", []string{"space"}},
 	{CollapseAll, "view", "collapse every group", []string{"-"}},
-	{ExpandAll, "view", "expand every group", []string{"=", "+"}},
-	{Filter, "search", "filter across every column as you type", []string{"i", "a"}},
+	{ExpandAll, "view", "expand every group", []string{"="}},
+	{Filter, "search", "filter across every column as you type", []string{"i"}},
 	{FilterColumn, "search", "filter only the selected column as you type", []string{"I"}},
 	{Jump, "search", "find and open a session across all filters", nil},
 	{Yank, "session", "yank the session id to the clipboard", []string{"y"}},
@@ -117,11 +118,12 @@ var Defs = []Def{
 	{Rename, "session", "rename the focused session", []string{"R"}},
 	{ToggleArchived, "session", "archive or unarchive the selected sessions", []string{"D"}},
 	{Move, "session", "move selected sessions to a target", []string{"M"}},
-	{OpenWin, "session", "reopen a target for the selected session and attach it", []string{"o"}},
-	{Open, "session", "resume the session with no extra flags", []string{"e"}},
+	{ToggleClosed, "view", "show or hide closed Locations and their Session history", []string{"o"}},
+	{OpenWin, "session", "reopen a target for the selected session and attach it", []string{"O"}},
+	{Open, "session", "resume the session with no extra flags", nil},
 	{OpenArgs, "session", "resume the session with configured flags", []string{"E"}},
 	{Kill, "session", "stop the selected sessions", []string{"x"}},
-	{New, "session", "start a new session with no extra flags", []string{"c", "ctrl-n"}},
+	{New, "session", "start a new session with no extra flags", []string{"c"}},
 	{NewArgs, "session", "start a new session with configured flags", []string{"C"}},
 	{Bind, "session", "leader key: run a configured [[bind]] command", []string{"`"}},
 	{Quit, "quit", "quit the picker", []string{"q"}},

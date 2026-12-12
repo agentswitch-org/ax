@@ -214,17 +214,12 @@ func TestQuotedSSHOptionsSurviveTransportModes(t *testing.T) {
 func TestRemoteNewReportsWindowFailure(t *testing.T) {
 	mx := &recordingWindowMux{openErr: errors.New("window fixture failed")}
 	a := App{mux: mx, find: scriptedFinder{chooseItem: "fixture"}}
-	oldExit, exit := exitFn, 0
-	exitFn = func(code int) { exit = code }
-	t.Cleanup(func() { exitFn = oldExit })
-	stderr := captureStderr(t, func() {
-		a.act(finder.Choice{
-			NewArgs: true,
-			Hosts:   []view.HostStatus{{Name: "local", State: view.HostLocal}, {Name: "fixture", State: view.HostOnline}},
-			Config:  config.Config{Hosts: []config.Host{{Name: "fixture", Transport: "ssh fixture", Shell: "posix"}}},
-		})
+	err := a.act(finder.Choice{
+		NewArgs: true,
+		Hosts:   []view.HostStatus{{Name: "local", State: view.HostLocal}, {Name: "fixture", State: view.HostOnline}},
+		Config:  config.Config{Hosts: []config.Host{{Name: "fixture", Transport: "ssh fixture", Shell: "posix"}}},
 	})
-	if exit != 1 || len(mx.opens) != 1 || !strings.Contains(mx.opens[0].cmd, "--with-args") || !strings.Contains(mx.opens[0].cmd, "Press Enter to dismiss") || !strings.Contains(stderr, "window fixture failed") {
-		t.Fatalf("remote window failure hidden: exit=%d opens=%+v stderr=%q", exit, mx.opens, stderr)
+	if !errors.Is(err, mx.openErr) || len(mx.opens) != 1 || !strings.Contains(mx.opens[0].cmd, "--with-args") || !strings.Contains(mx.opens[0].cmd, "Press Enter to dismiss") {
+		t.Fatalf("remote window failure hidden: opens=%+v err=%v", mx.opens, err)
 	}
 }

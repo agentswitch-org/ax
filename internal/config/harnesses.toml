@@ -7,6 +7,7 @@ resume = "cd {dir} && claude --resume {transcript} {args}"
 launch = "claude --session-id {newid} {args}"
 waiting_re = "one you trust\\?|Do you trust|Do you want to"
 skip_permissions = "--dangerously-skip-permissions"
+guarded_permissions = "--permission-mode manual"
 resume_argv = ["claude", "--resume", "{transcript}"]
 launch_argv = ["claude", "--session-id", "{newid}"]
 
@@ -15,6 +16,7 @@ name = "pi"
 glob = ["~/.pi/agent/sessions/*/*.jsonl"]
 id_regex = "_(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.jsonl$"
 format = "pi"
+always_yolo = true
 resume = "cd {dir} && pi --session {transcript} {args}"
 launch = "pi --session-id {newid} {args}"
 skip_permissions = ""
@@ -28,7 +30,8 @@ id_regex = "-(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 format = "codex"
 resume = "cd {dir} && codex resume {id} {args}"
 launch = "codex {args}"
-skip_permissions = ""
+skip_permissions = "--dangerously-bypass-approvals-and-sandbox"
+guarded_permissions = "--sandbox workspace-write --ask-for-approval on-request"
 resume_argv = ["codex", "resume", "{id}"]
 launch_argv = ["codex"]
 
@@ -43,6 +46,17 @@ resume_argv = ["opencode", "--session", "{id}", "{isolation}"]
 launch_argv = ["opencode"]
 
 [[harness]]
+name = "grok"
+format = "grok"
+glob = ["~/.grok/sessions/*/*/summary.json"]
+resume = "cd {dir} && grok --resume {id} {args}"
+launch = "grok --session-id {newid} {args}"
+skip_permissions = "--always-approve"
+guarded_permissions = "--permission-mode default"
+resume_argv = ["grok", "--resume", "{id}"]
+launch_argv = ["grok", "--session-id", "{newid}"]
+
+[[harness]]
 name = "antigravity"
 db = ["~/.gemini/antigravity-cli/conversation_summaries.db"]
 format = "antigravity"
@@ -51,3 +65,4 @@ launch = "agy {args}"
 resume_argv = ["agy", "--conversation", "{id}"]
 launch_argv = ["agy"]
 skip_permissions = "--dangerously-skip-permissions"
+guarded_permissions = "--mode plan"

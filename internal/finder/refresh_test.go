@@ -111,7 +111,10 @@ func chooseViewForTest(t *testing.T, p *picker, action keys.Action, label string
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { out.Close() })
-	p.sc = &screen{out: out, cols: 160, rows: 24, events: make(chan ev, len(label)+1)}
+	p.sc = &screen{out: out, cols: 160, rows: 24, events: make(chan ev, len(label)+2)}
+	if label != "" && p.Config.PopupVimOn() {
+		p.sc.events <- ev{t: evRune, r: 'i'}
+	}
 	for _, r := range label {
 		p.sc.events <- ev{t: evRune, r: r}
 	}

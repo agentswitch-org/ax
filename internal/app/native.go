@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -143,20 +144,24 @@ func remoteInteractiveCommand(h config.Host, args ...string) (string, error) {
 // A mux may remove a pane as soon as SSH exits. Keep the remote diagnostic
 // in that pane until acknowledged; never wait when there is no terminal.
 func holdRemoteLaunchFailure(command string) string {
+	return holdLaunchFailure(command, "remote session")
+}
+
+func holdLaunchFailure(command, label string) string {
 	if runtime.GOOS == "windows" {
 		return `try { ` + command + `; $axCode = $LASTEXITCODE } catch { [Console]::Error.WriteLine($_); $axCode = 1 }
 if ($axCode -ne 0) {
-  [Console]::Error.WriteLine("ax: remote session exited with status $axCode.")
+  [Console]::Error.WriteLine("ax: ` + label + ` exited with status $axCode.")
   if (-not [Console]::IsInputRedirected -and -not [Console]::IsErrorRedirected) {
     [Console]::Error.Write('Press Enter to dismiss. '); [void][Console]::ReadLine()
   }
   exit $axCode
 }`
 	}
-	return "(\n" + command + `
+	return "(\n(\n" + command + "\n)" + `
 ax_status=$?
 if [ "$ax_status" -ne 0 ]; then
-  printf '\nax: remote session exited with status %s.\n' "$ax_status" >&2
+  printf '\nax: ` + label + ` exited with status %s.\n' "$ax_status" >&2
   if [ -t 0 ] && [ -t 2 ]; then
     printf 'Press Enter to dismiss. ' >&2
     IFS= read -r ax_ack || :
@@ -242,6 +247,29 @@ func attachArgs(id string, override *string, prefix ...string) []string {
 	return argv
 }
 
+// A mux hotkey can inherit versioned mise directories long after an upgrade
+// removed them. Keep the original lookup order and use stable shims only as
+// a fallback, without sourcing an interactive shell or changing the server.
+func muxLaunchPath(path string) string {
+	if runtime.GOOS == "windows" {
+		return path
+	}
+	data := cmp.Or(os.Getenv("XDG_DATA_HOME"), filepath.Join(os.Getenv("HOME"), ".local", "share"))
+	mise := cmp.Or(os.Getenv("MISE_DATA_DIR"), filepath.Join(data, "mise"))
+	shims := filepath.Join(mise, "shims")
+	dirs := filepath.SplitList(path)
+	if !filepath.IsAbs(shims) || strings.ContainsRune(shims, os.PathListSeparator) || slices.Contains(dirs, shims) {
+		return path
+	}
+	installs := filepath.Join(mise, "installs") + "/"
+	for _, dir := range dirs {
+		if strings.HasPrefix(dir, installs) && !config.DirExists(dir) && config.DirExists(shims) {
+			return path + ":" + shims
+		}
+	}
+	return path
+}
+
 func nativeWindowCommand(argv []string, id string) (string, error) {
 	path, err := filepath.Abs(config.Path())
 	if err != nil {
@@ -254,6 +282,9 @@ func nativeWindowCommand(argv []string, id string) (string, error) {
 	keys := append([]string{"HOME", "USERPROFILE", "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"}, config.StoreEnvironmentKeys()...)
 	for _, key := range keys {
 		if value, ok := os.LookupEnv(key); ok {
+			if key == "PATH" {
+				value = muxLaunchPath(value)
+			}
 			ops = append(ops, shell.SetLiteral(key, value))
 		} else {
 			ops = append(ops, shell.Unset(key))

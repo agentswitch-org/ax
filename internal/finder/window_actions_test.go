@@ -57,7 +57,7 @@ func TestPlacementHints(t *testing.T) {
 	}
 	p.locations = locationSidebar{focused: true, scope: "tmux:fixture", visible: []locationRow{{}}}
 	line := view.StripANSI(p.hintLine())
-	if !strings.Contains(line, "c new session") || !strings.Contains(line, "t new tmux session") || strings.Contains(line, "T new") {
+	if !strings.Contains(line, "c new session") || !strings.Contains(line, "t new tmux session") || strings.Contains(line, "T new") || strings.Contains(line, "| columns") {
 		t.Fatalf("unexpected Locations hints: %q", line)
 	}
 	help := view.StripANSI(view.Help(p.km, p.sc.rows, p.sc.cols))

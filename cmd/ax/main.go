@@ -330,7 +330,7 @@ func usage() {
   ax version              print the build version
   ax <verb> ...           run an ax-<verb> executable from PATH
 
-Picker: Enter resumes; c starts a session; \ or Ctrl-L changes layout; ? shows keys.
+Picker: Enter resumes; c starts a session; | changes layout; \ selects columns; ? shows keys.
 Set layout = "stacked" or "side-by-side" in config for the default layout.
 Use terminal shortcuts or native tmux bindings to open AX.
 Manual: https://agentswitch.org

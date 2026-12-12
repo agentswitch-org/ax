@@ -68,6 +68,20 @@ func TestOpencodeActivityIgnoresSessionMetadata(t *testing.T) {
 			if got = indexOpencode(path); len(got) != 1 || !got[0].Last.Equal(time.UnixMilli(4000)) {
 				t.Fatalf("new prompt missing from activity: %+v", got)
 			}
+			if got[0].TurnState != "working" || !got[0].TurnAt.Equal(got[0].Last) {
+				t.Fatalf("new prompt didn't start a turn: %+v", got)
+			}
+			for i, finish := range []string{"tool-calls", "stop"} {
+				instant := 5000 + i
+				data := fmt.Sprintf(`{"role":"assistant","finish":%q,"model":{"id":"test-model"},"tokens":{"input":7,"output":3},"time":{"completed":%d}}`, finish, instant)
+				if _, err := db.Exec("INSERT INTO "+table.message+" VALUES ('chat','assistant',?,?)", instant, data); err != nil {
+					t.Fatal(err)
+				}
+				got = indexOpencode(path)
+				if len(got) != 1 || got[0].Model != "test-model" || got[0].CtxTok != 10 || got[0].TurnState != []string{"working", "stop"}[i] || got[0].TurnAt.UnixMilli() != int64(instant) {
+					t.Fatalf("after %s: %+v", finish, got)
+				}
+			}
 		})
 	}
 }
