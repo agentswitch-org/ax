@@ -47,6 +47,28 @@ func (d desktop) FocusLocation(dst Location) (string, error) {
 	return "", nil
 }
 
+func (d desktop) StagePane(dst Location, command string) error {
+	s, err := d.snapshot()
+	if err != nil {
+		return err
+	}
+	var paneID string
+	for _, p := range s.Panes {
+		if p.Location.Key() == dst.Key() && p.ID != "" {
+			paneID = p.ID
+			break
+		}
+	}
+	if paneID == "" {
+		return d.NewPane(dst, command)
+	}
+	args := desktopArgs{"pane": paneID, "direction": "right"}
+	if command != "" {
+		args["argv"] = shell.Command(command).Args
+	}
+	return desktopAction("pane.split", args, nil)
+}
+
 func (d desktop) NewPane(dst Location, command string) error {
 	if _, err := d.selectLocation(dst); err != nil {
 		return err
@@ -99,10 +121,11 @@ func (d desktop) createLocation(parent Location, name string) (Location, error) 
 		loc = parent
 		loc.WindowID, loc.Window = r.Tab, name
 	} else if parent.Session != "" {
-		loc.Session, loc.WindowID, loc.Window = parent.Session, r.Tab, name
+		loc.Session, loc.WindowID = parent.Session, r.Tab
 		if err := desktopAction("tab.rename", desktopArgs{"id": r.Tab, "name": name}, nil); err != nil {
 			return loc, err
 		}
+		loc.Window = name
 	}
 	return loc, nil
 }
@@ -178,6 +201,9 @@ func (d desktop) Open(dir, title, cmd, id, target string, focus bool) error {
 }
 
 func (d desktop) MoveWindow(id, target string) error {
+	if strings.TrimSpace(target) == "" {
+		return errors.New("missing Herdr Desktop target space")
+	}
 	s, err := d.snapshot()
 	if err != nil {
 		return err
@@ -189,6 +215,17 @@ func (d desktop) MoveWindow(id, target string) error {
 	dst, err := s.namedSpace(target)
 	if err != nil {
 		return err
+	}
+	if dst.SessionID == "" {
+		if prefixed := prefixName(target); prefixed != target {
+			if match, merr := s.namedSpace(prefixed); merr != nil {
+				return merr
+			} else if match.SessionID != "" {
+				dst = match
+			} else {
+				dst.Session = prefixed
+			}
+		}
 	}
 	_, err = d.place(dst, AgentPlacement{Agent: id, Pane: p.ID, Title: p.Location.Window}, false, moveDesktop)
 	return err
@@ -414,9 +451,9 @@ func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (str
 	argv := shell.Command(a.Command).Args
 	if !cfg.MuxCloseOnExit {
 		if runtime.GOOS == "windows" {
-			argv = shell.Command(a.Command + "; hc label $env:HC_TERMINAL_ID ax.session= ax.foreground=; & " + shell.QuotePwsh(argv[0]) + " -NoLogo -NoExit").Args
+			argv = shell.Command(a.Command + "\nhc label $env:HC_TERMINAL_ID ax.session= ax.foreground=\n& " + shell.QuotePwsh(argv[0]) + " -NoLogo -NoExit").Args
 		} else {
-			argv = append([]string{"/bin/sh", "-ic", `"$@"; hc label "$HC_TERMINAL_ID" ax.session= ax.foreground= >/dev/null; exec "${SHELL:-/bin/sh}" -l`, "ax"}, argv...)
+			argv = append([]string{"/bin/sh", "-c", `"$@"; hc label "$HC_TERMINAL_ID" ax.session= ax.foreground= >/dev/null 2>&1; exec "${SHELL:-/bin/sh}" -l`, "ax"}, argv...)
 		}
 	}
 	args := desktopArgs{"argv": argv, "labels": labels, "no_parent": true, "keep": true}

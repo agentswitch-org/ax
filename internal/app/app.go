@@ -1,11 +1,13 @@
 package app
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -59,6 +61,13 @@ func harnessByName(harnesses []config.Harness) map[string]config.Harness {
 	byName := map[string]config.Harness{}
 	for _, h := range harnesses {
 		byName[h.Name] = h
+	}
+	for _, h := range harnesses {
+		if h.Format == "antigravity" {
+			if _, ok := byName["antigravity"]; !ok {
+				byName["antigravity"] = h
+			}
+		}
 	}
 	return byName
 }
@@ -163,7 +172,16 @@ func (a App) act(choice finder.Choice) error {
 			s.Dir = dir
 		}
 		if windows {
-			if err := a.openSessionWindow(cfg, byName[s.Harness], hostByName[s.Host], s, key, override, single, choice.ResumeLocations[key]); err != nil {
+			var host config.Host
+			if s.Host != "" {
+				var ok bool
+				host, ok = hostByName[s.Host]
+				if !ok {
+					fail(key, "open window", fmt.Errorf("unknown host %q", s.Host))
+					continue
+				}
+			}
+			if err := a.openSessionWindow(cfg, byName[s.Harness], host, s, key, override, single, choice.ResumeLocations[key]); err != nil {
 				fail(key, "open window", err)
 			} else {
 				opened = append(opened, key)
@@ -171,7 +189,12 @@ func (a App) act(choice finder.Choice) error {
 			continue
 		}
 		if s.Host != "" {
-			cmd, err := remoteInteractiveCommand(hostByName[s.Host], attachArgs(s.ID, override)...)
+			host, ok := hostByName[s.Host]
+			if !ok {
+				fail(key, "transport", fmt.Errorf("unknown host %q", s.Host))
+				continue
+			}
+			cmd, err := remoteInteractiveCommand(host, attachArgs(s.ID, override)...)
 			if err != nil {
 				fail(key, "transport", err)
 				continue
@@ -253,11 +276,11 @@ func (a App) loadPickView() finder.View {
 	base := cfg
 	sessions := pickerSessions(session.Index(cfg))
 	remoteState := map[string]state.Runtime{}
-	var fed *federation
+	fed := newFederation(cfg.Hosts)
 	var hosts []view.HostStatus
 	var hostUpdates chan finder.HostUpdate
-	if len(cfg.Hosts) > 0 {
-		fed = newFederation(cfg.Hosts)
+	hasHosts := len(cfg.Hosts) > 0
+	if hasHosts {
 		_, _, hosts = fed.snapshot(len(sessions))
 		hostUpdates = make(chan finder.HostUpdate, len(cfg.Hosts))
 		local := append([]session.Session(nil), sessions...)
@@ -270,23 +293,22 @@ func (a App) loadPickView() finder.View {
 		go func() { wg.Wait(); close(hostUpdates) }()
 	}
 	_, locations := a.mux.(mux.Inspector)
-	if len(sessions) == 0 && fed == nil && !(locations && a.mux.Active()) {
+	if len(sessions) == 0 && !hasHosts && !(locations && a.mux.Active()) {
 		return finder.View{}
 	}
 	cfg = composeCols(cfg, false)
-	hostByName := hostsByName(cfg.Hosts)
 
 	sessions, loc, inv, invErr := adopt.Discover(a.mux, sessions, cfg.HarnessNames())
 	meta := finder.BuildMeta(sessions, loc, remoteState, inv)
 	d := view.DefaultSortCol(cfg)
 	view.Sort(cfg, sessions, db, d, view.DefaultDescFor(cfg, d), meta)
 
-	var remoteSearch func(string) map[string]bool
-	if fed != nil {
-		remoteSearch = func(q string) map[string]bool {
-			_, _, hosts := fed.snapshot(0)
-			return a.remoteSearch(hostByName, hosts, q)
+	remoteSearch := func(q string) map[string]bool {
+		_, _, hosts := fed.snapshot(0)
+		if len(hosts) == 0 {
+			return nil
 		}
+		return a.remoteSearch(fed.hostMap(), hosts, q)
 	}
 
 	v := finder.View{
@@ -294,11 +316,11 @@ func (a App) loadPickView() finder.View {
 		Config: cfg, Models: db, Sessions: sessions, Meta: meta,
 		RemoteState: remoteState, Hosts: hosts, HostUpdates: hostUpdates,
 		CodexPermissions: codexPermissions,
-		OnKill:           func(picked []session.Session) error { return a.killSessions(hostByName, picked) },
+		OnKill:           func(picked []session.Session) error { return a.killSessions(fed.hostMap(), picked) },
 		OnArchive: func(changes []finder.ArchiveChange) map[string]error {
-			return a.applyArchiveChanges(hostByName, fed, changes)
+			return a.applyArchiveChanges(fed.hostMap(), fed, changes)
 		},
-		RemotePreview: func(s session.Session) []string { return a.remotePreview(hostByName, s) },
+		RemotePreview: func(s session.Session) []string { return a.remotePreview(fed.hostMap(), s) },
 		RemoteSearch:  remoteSearch,
 		Reindex:       func() finder.HostUpdate { return a.fedSnapshot(fed) },
 	}
@@ -313,35 +335,79 @@ func (a App) loadPickView() finder.View {
 
 func (a App) applyArchiveChanges(hostByName map[string]config.Host, fed *federation, changes []finder.ArchiveChange) map[string]error {
 	errs := map[string]error{}
+	type hostBatchKey struct {
+		host     string
+		archived bool
+	}
+	remoteBatches := map[hostBatchKey][]finder.ArchiveChange{}
 	for _, ch := range changes {
 		s := ch.Session
 		key := session.Key(s)
-		var err error
 		if s.Host == "" {
+			var err error
 			if ch.Archived {
 				err = archiveSession(s.ID, true, nil)
 			} else {
 				err = meta.SetArchived(s.ID, false)
 			}
-		} else {
-			h, ok := hostByName[s.Host]
-			if !ok {
-				err = fmt.Errorf("unknown host %q", s.Host)
+			if err != nil {
+				errs[key] = err
+			}
+			continue
+		}
+		if _, ok := hostByName[s.Host]; !ok {
+			errs[key] = fmt.Errorf("unknown host %q", s.Host)
+			continue
+		}
+		bk := hostBatchKey{host: s.Host, archived: ch.Archived}
+		remoteBatches[bk] = append(remoteBatches[bk], ch)
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for bk, batch := range remoteBatches {
+		h := hostByName[bk.host]
+		wg.Go(func() {
+			var args []string
+			if bk.archived {
+				args = append(args, "archive", "--force")
 			} else {
-				verb := "unarchive"
-				if ch.Archived {
-					verb = "archive"
+				args = append(args, "unarchive")
+			}
+			for _, ch := range batch {
+				args = append(args, ch.Session.ID)
+			}
+			if _, err := remoteOutput(h, remoteVerbTimeout, args...); err == nil {
+				if fed != nil {
+					for _, ch := range batch {
+						fed.setArchived(bk.host, ch.Session.ID, bk.archived)
+					}
 				}
-				_, err = remoteOutput(h, remoteVerbTimeout, verb, s.ID)
-				if err == nil && fed != nil {
-					fed.setArchived(s.Host, s.ID, ch.Archived)
+				return
+			} else if len(batch) == 1 {
+				mu.Lock()
+				errs[session.Key(batch[0].Session)] = err
+				mu.Unlock()
+				return
+			}
+			// Batch call failed (e.g. one invalid ID or older remote ax); fall back per ID.
+			for _, ch := range batch {
+				var err error
+				if bk.archived {
+					_, err = remoteOutput(h, remoteVerbTimeout, "archive", "--force", ch.Session.ID)
+				} else {
+					_, err = remoteOutput(h, remoteVerbTimeout, "unarchive", ch.Session.ID)
+				}
+				if err != nil {
+					mu.Lock()
+					errs[session.Key(ch.Session)] = err
+					mu.Unlock()
+				} else if fed != nil {
+					fed.setArchived(bk.host, ch.Session.ID, bk.archived)
 				}
 			}
-		}
-		if err != nil {
-			errs[key] = err
-		}
+		})
 	}
+	wg.Wait()
 	return errs
 }
 
@@ -397,17 +463,48 @@ func (a App) remotePreview(hostByName map[string]config.Host, s session.Session)
 
 func (a App) killSessions(hostByName map[string]config.Host, picked []session.Session) error {
 	var errs []error
+	remoteByHost := map[string][]session.Session{}
 	for _, s := range picked {
-		var err error
-		if s.Host != "" {
-			_, err = remoteOutput(hostByName[s.Host], remoteVerbTimeout, "kill", s.ID)
-		} else {
-			err = a.killLocal(s.ID)
+		if s.Host == "" {
+			if err := a.killLocal(s.ID); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", session.Key(s), err))
+			}
+			continue
 		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", session.Key(s), err))
+		if _, ok := hostByName[s.Host]; !ok {
+			errs = append(errs, fmt.Errorf("%s: unknown host %q", session.Key(s), s.Host))
+			continue
 		}
+		remoteByHost[s.Host] = append(remoteByHost[s.Host], s)
 	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for host, batch := range remoteByHost {
+		h := hostByName[host]
+		wg.Go(func() {
+			args := make([]string, 0, 1+len(batch))
+			args = append(args, "kill")
+			for _, s := range batch {
+				args = append(args, s.ID)
+			}
+			if _, err := remoteOutput(h, remoteVerbTimeout, args...); err == nil {
+				return
+			} else if len(batch) == 1 {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("%s: %w", session.Key(batch[0]), err))
+				mu.Unlock()
+				return
+			}
+			for _, s := range batch {
+				if _, err := remoteOutput(h, remoteVerbTimeout, "kill", s.ID); err != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("%s: %w", session.Key(s), err))
+					mu.Unlock()
+				}
+			}
+		})
+	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 
@@ -434,8 +531,15 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session, 
 		var err error
 		if s.Host == "" && s.Dir != "" && !config.DirExists(s.Dir) {
 			err = fmt.Errorf("directory does not exist: %s", s.Dir)
+		} else if s.Host != "" {
+			h, ok := hostByName[s.Host]
+			if !ok {
+				err = fmt.Errorf("unknown host %q", s.Host)
+			} else {
+				err = a.openSessionWindow(cfg, byName[s.Harness], h, s, key, &empty, false, locations[key])
+			}
 		} else {
-			err = a.openSessionWindow(cfg, byName[s.Harness], hostByName[s.Host], s, key, &empty, false, locations[key])
+			err = a.openSessionWindow(cfg, byName[s.Harness], config.Host{}, s, key, &empty, false, locations[key])
 		}
 		if err != nil {
 			axlog.Printf("open window %s: %v", key, err)
@@ -582,8 +686,15 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 		if !identified {
 			if s.Host == "" && s.Dir != "" && !config.DirExists(s.Dir) {
 				err = fmt.Errorf("directory does not exist: %s", s.Dir)
+			} else if s.Host != "" {
+				h, ok := hosts[s.Host]
+				if !ok {
+					err = fmt.Errorf("unknown host %q", s.Host)
+				} else {
+					spec.Dir, spec.Command, err = sessionWindowCommand(harnesses[s.Harness], h, s, &empty)
+				}
 			} else {
-				spec.Dir, spec.Command, err = sessionWindowCommand(harnesses[s.Harness], hosts[s.Host], s, &empty)
+				spec.Dir, spec.Command, err = sessionWindowCommand(harnesses[s.Harness], config.Host{}, s, &empty)
 			}
 		}
 		var loc mux.Location
@@ -632,7 +743,12 @@ func (a App) resolveDir(cfg config.Config, s session.Session) (string, error) {
 }
 
 func (a App) Attach(args []string) {
-	if host, rest, _ := routeHost(args, func(arg string) bool { return arg == "--args" }); host != "" {
+	host, rest, _, routeErr := routeHostErr(args, func(arg string) bool { return arg == "--args" }, false)
+	if routeErr != nil {
+		exitf(2, "ax attach: %v", routeErr)
+		return
+	}
+	if host != "" {
 		h, ok := findHost(host)
 		if !ok {
 			exitf(1, "ax: unknown host %q", host)
@@ -647,7 +763,7 @@ func (a App) Attach(args []string) {
 		return
 	}
 
-	id, override, yolo, parseErr := parseAttachArgs(args)
+	id, override, yolo, parseErr := parseAttachArgs(rest)
 	if parseErr != nil {
 		exitf(2, "ax: %v", parseErr)
 		return
@@ -678,8 +794,14 @@ func (a App) Attach(args []string) {
 		return
 	}
 	s := sessions[i]
+	h := byName[s.Harness]
+	if err := resumeSupported(h, s); err != nil {
+		reportAttachError(s.ID, "resume", err)
+		exitFn(1)
+		return
+	}
 	if !yolo {
-		argv, err := a.sshTmuxCommand(cfg.Mux, byName[s.Harness], s, override)
+		argv, err := a.sshTmuxCommand(cfg.Mux, h, s, override)
 		if err == nil && len(argv) != 0 {
 			err = execReplaceFn(argv[0], argv, os.Environ())
 		}
@@ -707,30 +829,35 @@ func (a App) Attach(args []string) {
 		}
 	}
 
-	if err := resumeSupported(byName[s.Harness], s); err != nil {
-		reportAttachError(s.ID, "resume", err)
-		exitFn(1)
-		return
-	}
 	if yolo {
-		if byName[s.Harness].SkipPermissions == "" {
+		if h.SkipPermissions == "" {
 			exitf(2, "ax: %s has no configured permission-bypass flag; Session unchanged", s.Harness)
 			return
 		}
-		override = yoloOverride(byName[s.Harness], override)
+		override = yoloOverride(h, override)
+		if strings.TrimSpace(resumeCmd(h, s, override)) == "" {
+			reportAttachError(s.ID, "attach", fmt.Errorf("harness has no resume command"))
+			exitFn(1)
+			return
+		}
+		if s.Dir != "" && !config.DirExists(s.Dir) {
+			reportAttachError(s.ID, "attach", fmt.Errorf("directory does not exist: %s", s.Dir))
+			exitFn(1)
+			return
+		}
 		if err := stopForRelaunch(s.ID); err != nil {
 			reportAttachError(s.ID, "stop for relaunch", err)
 			exitFn(1)
 			return
 		}
 	}
-	cmd := resumeCmd(byName[s.Harness], s, override)
-	if err := localAttachPreflight(byName[s.Harness], s, cmd); err != nil {
+	cmd := resumeCmd(h, s, override)
+	if err := localAttachPreflight(h, s, cmd); err != nil {
 		reportAttachError(s.ID, "attach", err)
 		exitFn(1)
 		return
 	}
-	if err := execSessionFn(byName[s.Harness], s, override); err != nil {
+	if err := execSessionFn(h, s, override); err != nil {
 		reportAttachError(s.ID, "resume", err)
 		exitFn(1)
 	}
@@ -742,11 +869,7 @@ func yoloOverride(h config.Harness, override *string) *string {
 		base = *override
 	}
 	bp := h.SkipPermissions
-	if bp == "" {
-		fmt.Fprintf(os.Stderr, "ax: harness %q has no permission-bypass flag configured (skip_permissions); relaunching with its default args\n", h.Name)
-		return &base
-	}
-	if !strings.Contains(" "+base+" ", " "+bp+" ") {
+	if bp != "" && !strings.Contains(" "+base+" ", " "+bp+" ") {
 		base = strings.TrimSpace(base + " " + bp)
 	}
 	return &base
@@ -792,16 +915,19 @@ func execRemote(cmd string) {
 }
 
 func (a App) Kill(args []string) {
-	if host, rest := dehost(args); host != "" {
+	host, rest, err := dehostErr(args, true)
+	exitOnError(err, 2, "ax kill:")
+	if host != "" {
 		a.remoteVerb("kill", host, rest, false)
 		return
 	}
-	if len(args) == 0 {
+	if len(rest) == 0 {
 		exitf(2, "usage: ax kill <id>...")
+		return
 	}
 	failed := false
 	sessions := session.Index(loadConfig())
-	for _, id := range args {
+	for _, id := range rest {
 		id = resolveIDFromSessions(id, sessions)
 		if err := a.killLocal(id); err != nil {
 			fmt.Fprintf(os.Stderr, "ax: kill %s: %v\n", id, err)
@@ -943,13 +1069,17 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst s
 		if err != nil {
 			return err
 		}
-		cmd, err := nativeWindowCommand(argv, newid)
-		if err != nil {
-			return err
+		extraOps := make([]shell.Op, 0, len(plan.UnsetEnv)+len(plan.Env))
+		for _, key := range plan.UnsetEnv {
+			extraOps = append(extraOps, shell.Unset(key))
 		}
 		for _, entry := range plan.Env {
 			key, value, _ := strings.Cut(entry, "=")
-			cmd = shell.InheritEnv([]shell.Op{shell.SetLiteral(key, value)}, cmd)
+			extraOps = append(extraOps, shell.SetLiteral(key, value))
+		}
+		cmd, err := nativeWindowCommand(argv, newid, extraOps...)
+		if err != nil {
+			return err
 		}
 		target := muxTargetFor(seedProjectLabel(nil, dir), cfg.MuxGroup)
 		title := view.NewWindowTitle(dir, harness.Name, mux.EffectiveName(cfg.Mux))
@@ -1042,7 +1172,11 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 	if choice.NewArgs {
 		args = append(args, "--with-args")
 	}
-	cmd, err := remoteInteractiveCommand(hostsByName(cfg.Hosts)[host], args...)
+	h, ok := hostsByName(cfg.Hosts)[host]
+	if !ok {
+		return fmt.Errorf("unknown host %q", host)
+	}
+	cmd, err := remoteInteractiveCommand(h, args...)
 	if err != nil {
 		return err
 	}
@@ -1115,11 +1249,23 @@ func browseDirsWithReadDir(query string, base []string, readDir func(string) ([]
 	}
 	showHidden := q != "" && strings.HasPrefix(leaf, ".")
 	for _, e := range entries {
-		if e.IsDir() && (showHidden || !strings.HasPrefix(e.Name(), ".")) {
+		if isDirEntry(prefix, e) && (showHidden || !strings.HasPrefix(e.Name(), ".")) {
 			out = append(out, prefix+e.Name())
 		}
 	}
 	return out
+}
+
+func isDirEntry(prefix string, e fs.DirEntry) bool {
+	if e.IsDir() {
+		return true
+	}
+	if e.Type()&fs.ModeSymlink != 0 {
+		if fi, err := os.Stat(filepath.Join(config.ExpandHome(prefix), e.Name())); err == nil && fi.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func browsePrefix(q string) (prefix, leaf string, ok bool) {
@@ -1132,7 +1278,7 @@ func browsePrefix(q string) (prefix, leaf string, ok bool) {
 			return q[:sep+1], q[sep+1:], true
 		}
 		if isWindowsDriveQuery(q) {
-			return q, "", true
+			return q[:2] + `\`, q[2:], true
 		}
 	}
 	return "", "", false
@@ -1206,17 +1352,19 @@ func (a App) List(args []string) {
 }
 
 func (a App) Preview(args []string) {
-	if host, rest := dehost(args); host != "" {
+	host, rest, err := dehostErr(args, false)
+	exitOnError(err, 2, "ax preview:")
+	if host != "" {
 		a.remoteVerb("preview", host, rest, false)
 		return
 	}
-	if len(args) < 1 {
+	if len(rest) < 1 {
 		exitf(1, "ax: preview needs a session id")
 		return
 	}
 	cfg := loadConfig()
-	if adopt.IsNativeID(args[0]) {
-		p, screen, err := adopt.ReadNativeScreen(a.mux, nil, args[0], cfg.HarnessNames())
+	if adopt.IsNativeID(rest[0]) {
+		p, screen, err := adopt.ReadNativeScreen(a.mux, nil, rest[0], cfg.HarnessNames())
 		exitOnError(err, 1, "ax preview:")
 		id := view.ScreenText(cmp.Or(p.SessionID, "not linked"))
 		fmt.Printf("Target: %s\nSession: %s\n\n%s\n", p.Location.DisplayPath(), view.Clip(id, 256), view.ScreenText(screen))
@@ -1224,14 +1372,14 @@ func (a App) Preview(args []string) {
 	}
 	db := models.Load()
 	sessions := session.Index(cfg)
-	id := resolveIDFromSessions(args[0], sessions)
+	id := resolveIDFromSessions(rest[0], sessions)
 	for _, s := range sessions {
 		if s.ID == id {
 			fmt.Print(view.Preview(cfg, db, s))
 			return
 		}
 	}
-	exitf(1, "ax: session not found: %v", args[0])
+	exitf(1, "ax: session not found: %v", rest[0])
 }
 
 type SearchResult struct {
@@ -1267,7 +1415,7 @@ func (a App) Search(args []string) {
 
 	cfg := loadConfig()
 	sessions := session.Index(cfg)
-	results := a.searchResults(cfg, sessions, query)
+	results := a.searchResultsWithDetails(cfg, sessions, query, jsonOut)
 
 	if jsonOut {
 		ids := make([]string, len(results))
@@ -1286,6 +1434,10 @@ func (a App) Search(args []string) {
 }
 
 func (a App) searchResults(cfg config.Config, sessions []session.Session, query string) []SearchResult {
+	return a.searchResultsWithDetails(cfg, sessions, query, true)
+}
+
+func (a App) searchResultsWithDetails(cfg config.Config, sessions []session.Session, query string, withDetails bool) []SearchResult {
 	if strings.TrimSpace(query) == "" {
 		return []SearchResult{}
 	}
@@ -1300,7 +1452,10 @@ func (a App) searchResults(cfg config.Config, sessions []session.Session, query 
 			files = append(files, f)
 		}
 	}
-	rt := state.ComputeAll(sessions, adopt.Locators(a.mux, sessions, cfg.HarnessNames()))
+	var rt map[string]state.Runtime
+	if withDetails {
+		rt = state.ComputeAll(sessions, adopt.Locators(a.mux, sessions, cfg.HarnessNames()))
+	}
 	matches := search.New(cfg).Matches(query, files, searchHitCap)
 	results := make([]SearchResult, 0, len(matches))
 	for f, lines := range matches {
@@ -1308,7 +1463,7 @@ func (a App) searchResults(cfg config.Config, sessions []session.Session, query 
 		if !ok {
 			continue
 		}
-		results = append(results, SearchResult{
+		res := SearchResult{
 			ID:        s.ID,
 			Harness:   s.Harness,
 			Name:      s.Name,
@@ -1316,7 +1471,6 @@ func (a App) searchResults(cfg config.Config, sessions []session.Session, query 
 			Project:   session.LabelValue(s.Labels, "project"),
 			Group:     s.Group,
 			Labels:    s.Labels,
-			State:     flatState(s, rt[s.ID]),
 			Dir:       s.Dir,
 			Model:     s.Model,
 			CtxTok:    s.CtxTok,
@@ -1325,8 +1479,12 @@ func (a App) searchResults(cfg config.Config, sessions []session.Session, query 
 			Cost:      s.Cost,
 			HasCost:   s.HasCost,
 			Hits:      len(lines),
-			Snippets:  snippetLines(f, lines, searchSnippetCap),
-		})
+		}
+		if withDetails {
+			res.State = flatState(s, rt[s.ID])
+			res.Snippets = snippetLines(f, lines, searchSnippetCap)
+		}
+		results = append(results, res)
 	}
 
 	sort.Slice(results, func(i, j int) bool {
@@ -1361,20 +1519,43 @@ func flatState(s session.Session, r state.Runtime) string {
 }
 
 func snippetLines(file string, lines []int, limit int) []string {
-	if len(lines) == 0 || limit == 0 {
+	if len(lines) == 0 || limit <= 0 {
 		return nil
 	}
-	data, err := os.ReadFile(file)
+	wanted := make(map[int]string, len(lines))
+	maxLine := 0
+	for _, n := range lines {
+		if n >= 1 {
+			wanted[n] = ""
+			if n > maxLine {
+				maxLine = n
+			}
+		}
+	}
+	if maxLine == 0 {
+		return nil
+	}
+	f, err := os.Open(file)
 	if err != nil {
 		return nil
 	}
-	all := strings.Split(string(data), "\n")
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 32*1024)
+	for lineNo := 1; lineNo <= maxLine; lineNo++ {
+		text, err := r.ReadString('\n')
+		if _, need := wanted[lineNo]; need && (err == nil || len(text) > 0) {
+			wanted[lineNo] = strings.TrimSpace(text)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
+		}
+	}
 	out := make([]string, 0, limit)
 	for _, n := range lines {
-		if n < 1 || n > len(all) {
-			continue
-		}
-		s := strings.TrimSpace(all[n-1])
+		s := wanted[n]
 		if s == "" {
 			continue
 		}
@@ -1476,7 +1657,28 @@ type hostResult struct {
 }
 
 func newFederation(hosts []config.Host) *federation {
-	return &federation{hosts: hosts, got: map[string]hostResult{}}
+	return &federation{hosts: slices.Clone(hosts), got: map[string]hostResult{}}
+}
+
+func (f *federation) updateHosts(hosts []config.Host) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hosts = slices.Clone(hosts)
+	keep := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		keep[h.Name] = struct{}{}
+	}
+	for name := range f.got {
+		if _, ok := keep[name]; !ok {
+			delete(f.got, name)
+		}
+	}
+}
+
+func (f *federation) hostMap() map[string]config.Host {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return hostsByName(f.hosts)
 }
 
 func (f *federation) record(name string, r hostResult) {
@@ -1535,6 +1737,9 @@ func (f *federation) refresh(now time.Time, updated func(config.Host, hostResult
 func (f *federation) snapshot(localCount int) ([]session.Session, map[string]state.Runtime, []view.HostStatus) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if len(f.hosts) == 0 {
+		return nil, map[string]state.Runtime{}, nil
+	}
 	var sessions []session.Session
 	rt := map[string]state.Runtime{}
 	hosts := []view.HostStatus{{Name: "local", State: view.HostLocal, Sessions: localCount}}
@@ -1556,6 +1761,7 @@ func (a App) fedSnapshot(fed *federation) finder.HostUpdate {
 	}
 	ncfg.Hosts = hostreg.Merge(ncfg.Hosts)
 	if fed != nil {
+		fed.updateHosts(ncfg.Hosts)
 		fed.refresh(time.Now(), nil)
 	}
 	return pickSnapshot(ncfg, session.Index(ncfg), fed)
@@ -1635,7 +1841,14 @@ func fromWire(ws wire.Session, host string) session.Session {
 	if ws.Last.IsZero() {
 		ws.Last = ws.IdleSince
 	}
-	return session.Session{Details: ws.Details, Host: host, LastOpened: opened}
+	format := ""
+	if ws.Harness == "antigravity" {
+		ws.Harness = "agy"
+		format = "antigravity"
+	} else if ws.Harness == "agy" {
+		format = "antigravity"
+	}
+	return session.Session{Details: ws.Details, Host: host, Format: format, LastOpened: opened}
 }
 
 func composeCols(cfg config.Config, hasRemote bool) config.Config {

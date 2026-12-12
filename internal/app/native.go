@@ -41,7 +41,11 @@ func nativeArgv(template []string, values map[string]string, args string) []stri
 		}
 	}
 	if strings.TrimSpace(args) != "" {
-		_, argv = shell.ExecReplaceArgs(nativeShellCommand(argv) + " " + args)
+		if words, err := shell.SplitPosix(args); err == nil && len(words) > 0 {
+			argv = append(argv, words...)
+		} else {
+			_, argv = shell.ExecReplaceArgs(nativeExecCommand(argv) + " " + args)
+		}
 	}
 	return argv
 }
@@ -150,7 +154,7 @@ func holdRemoteLaunchFailure(command string) string {
 
 func holdLaunchFailure(command, label string) string {
 	if runtime.GOOS == "windows" {
-		return `try { ` + command + `; $axCode = $LASTEXITCODE } catch { [Console]::Error.WriteLine($_); $axCode = 1 }
+		return `try { ` + command + `; $axCode = [int]$LASTEXITCODE } catch { [Console]::Error.WriteLine($_); $axCode = 1 }
 if ($axCode -ne 0) {
   [Console]::Error.WriteLine("ax: ` + label + ` exited with status $axCode.")
   if (-not [Console]::IsInputRedirected -and -not [Console]::IsErrorRedirected) {
@@ -176,16 +180,6 @@ func execNative(id string, command nativeCommand) error {
 	if len(command.Argv) == 0 || command.Argv[0] == "" {
 		return fmt.Errorf("empty harness command")
 	}
-	if command.Dir != "" {
-		old, err := os.Getwd()
-		if err != nil {
-			return err
-		}
-		if err := os.Chdir(command.Dir); err != nil {
-			return err
-		}
-		defer os.Chdir(old)
-	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -193,6 +187,15 @@ func execNative(id string, command nativeCommand) error {
 	command.Argv, err = configuredNativeArgv(command.Argv, cfg.Shell)
 	if err != nil {
 		return err
+	}
+	if command.Dir != "" {
+		old, oldErr := os.Getwd()
+		if err := os.Chdir(command.Dir); err != nil {
+			return err
+		}
+		if oldErr == nil {
+			defer os.Chdir(old)
+		}
 	}
 	path, err := exec.LookPath(command.Argv[0])
 	if err != nil {
@@ -271,7 +274,7 @@ func muxLaunchPath(path string) string {
 	return path
 }
 
-func nativeWindowCommand(argv []string, id string) (string, error) {
+func nativeWindowCommand(argv []string, id string, extraOps ...shell.Op) (string, error) {
 	path, err := filepath.Abs(config.Path())
 	if err != nil {
 		return "", err
@@ -291,6 +294,7 @@ func nativeWindowCommand(argv []string, id string) (string, error) {
 			ops = append(ops, shell.Unset(key))
 		}
 	}
+	ops = append(ops, extraOps...)
 	return shell.InheritEnv(ops, nativeExecCommand(argv)), nil
 }
 

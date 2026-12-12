@@ -13,8 +13,8 @@ func (p *Pane) identifyCodex(harnesses []config.Harness) {
 		if h.Format == "codex" {
 			if id := live.CodexOwnedSession(h, p.PID); id != "" {
 				p.SessionID = id
+				return
 			}
-			return
 		}
 	}
 }

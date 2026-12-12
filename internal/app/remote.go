@@ -84,23 +84,58 @@ func remoteOutput(h config.Host, timeout time.Duration, args ...string) ([]byte,
 }
 
 func dehost(args []string) (host string, rest []string) {
-	host, rest, _ = routeHost(args, nil)
+	host, rest, _, _ = routeHostErr(args, nil, false)
 	return host, rest
 }
 
+func dehostErr(args []string, multiID bool) (host string, rest []string, err error) {
+	host, rest, _, err = routeHostErr(args, nil, multiID)
+	return host, rest, err
+}
+
 func routeHost(args []string, takesValue func(string) bool) (host string, rest []string, streaming bool) {
+	host, rest, streaming, _ = routeHostErr(args, takesValue, false)
+	return host, rest, streaming
+}
+
+func routeHostErr(args []string, takesValue func(string) bool, multiID bool) (host string, rest []string, streaming bool, err error) {
 	rest = make([]string, 0, len(args))
 	firstBare := true
+	afterDashDash := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if afterDashDash {
+			rest = append(rest, a)
+			continue
+		}
+		if a == "--" {
+			afterDashDash = true
+			rest = append(rest, a)
+			continue
+		}
 		if a == "--follow" {
 			streaming = true
 		}
 		if a == "--host" {
-			if i+1 < len(args) {
-				host = args[i+1]
-				i++
+			if i+1 >= len(args) || args[i+1] == "" {
+				return "", nil, false, fmt.Errorf("--host needs a value")
 			}
+			next := args[i+1]
+			if host != "" && host != next {
+				return "", nil, false, fmt.Errorf("conflicting hosts %q and %q", host, next)
+			}
+			host = next
+			i++
+			continue
+		}
+		if v, ok := strings.CutPrefix(a, "--host="); ok {
+			if v == "" {
+				return "", nil, false, fmt.Errorf("--host needs a value")
+			}
+			if host != "" && host != v {
+				return "", nil, false, fmt.Errorf("conflicting hosts %q and %q", host, v)
+			}
+			host = v
 			continue
 		}
 		if takesValue != nil && takesValue(a) {
@@ -111,19 +146,20 @@ func routeHost(args []string, takesValue func(string) bool) (host string, rest [
 			}
 			continue
 		}
-		if firstBare && !strings.HasPrefix(a, "-") {
+		if (firstBare || multiID) && !strings.HasPrefix(a, "-") {
 			firstBare = false
-			if h, id, ok := strings.Cut(a, "/"); ok {
-				if host == "" {
-					host = h
+			if h, id, ok := strings.Cut(a, "/"); ok && h != "" {
+				if host != "" && host != h {
+					return "", nil, false, fmt.Errorf("conflicting hosts %q and %q", host, h)
 				}
+				host = h
 				rest = append(rest, id)
 				continue
 			}
 		}
 		rest = append(rest, a)
 	}
-	return host, rest, streaming
+	return host, rest, streaming, nil
 }
 
 func findHost(name string) (config.Host, bool) {
@@ -170,12 +206,12 @@ func transportArgv(h config.Host, mode transportMode, axArgs ...string) ([]strin
 }
 
 func injectSSHOpts(fields []string) []string {
-	joined := strings.Join(fields, " ")
+	lower := strings.ToLower(strings.Join(fields, " "))
 	var opts []string
-	if !strings.Contains(joined, "BatchMode=") {
+	if !strings.Contains(lower, "batchmode=") {
 		opts = append(opts, "-o", "BatchMode=yes")
 	}
-	if !strings.Contains(joined, "ConnectTimeout=") {
+	if !strings.Contains(lower, "connecttimeout=") {
 		opts = append(opts, "-o", "ConnectTimeout=8")
 	}
 	if len(opts) == 0 {

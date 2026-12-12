@@ -6,13 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -40,28 +39,7 @@ func nativeCodexModes(h config.Harness) bool {
 }
 
 func codexSocket(st config.Store) (string, error) {
-	if st.Xlate != "" {
-		return "", nil
-	}
-	var root string
-	for _, suffix := range []string{"/sessions/*/*/*/rollout-*.jsonl", "/archived_sessions/rollout-*.jsonl"} {
-		if dir, ok := strings.CutSuffix(filepath.ToSlash(st.Glob), suffix); ok {
-			root = filepath.FromSlash(dir)
-			break
-		}
-	}
-	if !filepath.IsAbs(root) || strings.ContainsAny(root, "*?[") {
-		return "", nil
-	}
-	socket := filepath.Join(root, "app-server-control", "app-server-control.sock")
-	if info, err := os.Stat(socket); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
-		return "", err
-	} else if info.Mode()&os.ModeSocket == 0 {
-		return "", errors.New("Codex control endpoint is not a local socket")
-	}
-	return socket, nil
+	return live.CodexControlSocket(st)
 }
 
 type codexControl struct {
@@ -127,7 +105,10 @@ func visitCodexThreads(socket string, visit func(*codexControl, []string) (bool,
 	d := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}
-	ws, _, err := d.DialContext(ctx, "ws://localhost/", nil)
+	ws, resp, err := d.DialContext(ctx, "ws://localhost/", nil)
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
 	if err != nil {
 		return false, err
 	}
@@ -137,7 +118,7 @@ func visitCodexThreads(socket string, visit func(*codexControl, []string) (bool,
 	ws.SetReadDeadline(deadline)
 	ws.SetReadLimit(1 << 20)
 	c := codexControl{Conn: ws}
-	if err = c.call("initialize", map[string]any{"clientInfo": map[string]string{"name": "ax", "title": "AgentSwitch", "version": "0.3"}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err != nil {
+	if err = c.call("initialize", map[string]any{"clientInfo": map[string]string{"name": "ax", "title": "AgentSwitch", "version": build.Display()}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err != nil {
 		return false, err
 	}
 	if err = ws.WriteJSON(map[string]string{"method": "initialized"}); err != nil {

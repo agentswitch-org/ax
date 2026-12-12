@@ -193,8 +193,11 @@ func (p *picker) resizeColumn(delta int) {
 
 func (p *picker) columnPreview(rows []colRow, expanded map[string]bool, selected string) picker {
 	preview := *p
+	preview.locations.activity = nil // summarize rebuilds this map in place
+	preview.Config.Columns = slices.Clone(p.Config.Columns)
+	preview.Config.ColWidths = maps.Clone(p.Config.ColWidths)
 	preview.setColLayout(rows)
-	preview.expandedCols = expanded
+	preview.expandedCols = maps.Clone(expanded)
 	preview.applyExpandedCols()
 	preview.sortCol = view.ColumnIndex(preview.Config, view.ColumnKey(p.Config, p.sortCol))
 	preview.selCol = view.ColumnIndex(preview.Config, selected)
@@ -248,7 +251,7 @@ func (p *picker) columnEditor() {
 		if len(matches) > 0 {
 			i = matches[menu.cursor]
 		}
-		if e.t == evRune && (e.r == '[' || e.r == ']') {
+		if menu.filter.navigating() && e.t == evRune && (e.r == '[' || e.r == ']') {
 			e.t = evLeft
 			if e.r == ']' {
 				e.t = evRight
@@ -293,6 +296,10 @@ func (p *picker) columnEditor() {
 			}
 		case evCtrl:
 			switch e.r {
+			case 'h':
+				if !menu.filter.navigating() {
+					query, menu.cursor = dropLastRune(query), 0
+				}
 			case 'r':
 				defaults := p.defaultColRows()
 				if slices.ContainsFunc(defaults, func(r colRow) bool { return r.visible }) {
@@ -319,6 +326,11 @@ func (p *picker) columnEditor() {
 					}
 				}
 			case '+', '>', '=', '-', '<', '_':
+				if e.r == '_' && !menu.filter.navigating() {
+					query += string(e.r)
+					menu.cursor = 0
+					break
+				}
 				if i >= 0 {
 					d := colWidthStep
 					if strings.ContainsRune("-<_", e.r) {

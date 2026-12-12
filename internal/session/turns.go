@@ -28,20 +28,48 @@ func Turns(format, path string, since int) ([]NormTurn, int) {
 	return turns, cursor
 }
 
+// TurnsFromOffset incrementally reads newly appended JSONL turns starting at
+// byte offset (with cursor already at since), avoiding full-file rescans on
+// append-only transcripts. Non-JSONL formats (e.g. grok) fall back to offset 0.
+func TurnsFromOffset(format, path string, since int, offset int64) ([]NormTurn, int, int64) {
+	if offset <= 0 || format == "grok" {
+		var turns []NormTurn
+		cursor, nextOff := walkNormTurnsOffset(format, path, since, 0, false, func(t NormTurn) { turns = append(turns, t) })
+		return turns, cursor, nextOff
+	}
+	var turns []NormTurn
+	cursor, nextOff := walkNormTurnsOffset(format, path, since, offset, false, func(t NormTurn) { turns = append(turns, t) })
+	return turns, cursor, nextOff
+}
+
 func walkNormTurns(format, path string, since int, textOnly bool, emit func(NormTurn), includeTools ...bool) int {
+	cursor, _ := walkNormTurnsOffset(format, path, since, 0, textOnly, emit, includeTools...)
+	return cursor
+}
+
+func walkNormTurnsOffset(format, path string, since int, offset int64, textOnly bool, emit func(NormTurn), includeTools ...bool) (int, int64) {
 	tools := len(includeTools) > 0 && includeTools[0]
 	f, err := os.Open(path)
 	if err != nil {
-		return since
+		return since, offset
 	}
 	defer f.Close()
+	if format == "grok" {
+		return grokTurns(f, path, since, emit), 0
+	}
+	startCursor := 0
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			offset = 0
+		} else {
+			startCursor = since
+		}
+	}
 	switch format {
-	case "grok":
-		return grokTurns(f, path, since, emit)
 	case "antigravity":
-		return decodeTurns(f, since, textOnly, emit, func(r antigravityRecord) NormTurn { return r.turn() })
+		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r antigravityRecord) NormTurn { return r.turn() })
 	case "claude", "pi":
-		return decodeTurns(f, since, textOnly, emit, func(r messageRecord) NormTurn {
+		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r messageRecord) NormTurn {
 			claude := format == "claude"
 			if role := r.role(claude); role != "" {
 				if tools && claude && role == "user" {
@@ -63,7 +91,7 @@ func walkNormTurns(format, path string, since int, textOnly bool, emit func(Norm
 		})
 	case "codex":
 		if tools {
-			return decodeTurns(f, since, true, emit, func(r struct {
+			return decodeTurnsOffset(f, since, startCursor, offset, true, emit, func(r struct {
 				Type, Timestamp string
 				Payload         struct {
 					Type, Role      string
@@ -85,22 +113,24 @@ func walkNormTurns(format, path string, since int, textOnly bool, emit func(Norm
 				return NormTurn{}
 			})
 		}
-		return decodeTurns(f, since, textOnly, emit, func(r codexRec) NormTurn {
+		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r codexRec) NormTurn {
 			if r.Type != "response_item" {
 				return NormTurn{}
 			}
 			p := r.Payload
-			if textOnly && (p.Type != "message" || (p.Role != "user" && p.Role != "assistant")) {
+			if p.Type != "message" || (p.Role != "user" && p.Role != "assistant") {
 				return NormTurn{}
 			}
 			return NormTurn{Role: p.Role, Ts: r.Timestamp, Text: extractText(p.Content)}
 		})
 	}
-	return 0
+	return 0, 0
 }
 
-func decodeTurns[T any](r io.Reader, since int, textOnly bool, emit func(NormTurn), normalize func(T) NormTurn) int {
+func decodeTurnsOffset[T any](r io.Reader, since, startCursor int, baseOffset int64, textOnly bool, emit func(NormTurn), normalize func(T) NormTurn) (int, int64) {
 	dec := newRecordDecoder[T](r)
+	dec.Cursor = startCursor
+	dec.Bytes = baseOffset
 	for dec.Next() {
 		if dec.Cursor <= since {
 			continue
@@ -112,5 +142,5 @@ func decodeTurns[T any](r io.Reader, since int, textOnly bool, emit func(NormTur
 		turn.Seq = dec.Cursor
 		emit(turn)
 	}
-	return dec.resumeCursor()
+	return dec.resumeCursor(), dec.Bytes
 }

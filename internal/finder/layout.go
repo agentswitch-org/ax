@@ -137,14 +137,14 @@ func (p *picker) frameLines() []string {
 	help := p.helpLines()
 	g := p.geometry()
 	w, h := p.sc.cols, p.sc.rows
-	p.fixScroll()
-	p.placePreview()
+	p.fixScrollFor(max(g.list.h, 1))
+	p.placePreviewFor(max(g.preview.h-1, 0))
 	p.listLeft, p.previewLeft = max(p.listLeft, 0), max(p.previewLeft, 0)
 	if p.listLeft > 0 {
-		p.listLeft = min(p.listLeft, p.listMaxLeft())
+		p.listLeft = min(p.listLeft, p.listMaxLeftFor(g.list.w))
 	}
 	if p.previewLeft > 0 {
-		p.previewLeft = min(p.previewLeft, p.previewMaxLeft())
+		p.previewLeft = min(p.previewLeft, p.previewMaxLeftFor(g.preview.w, max(g.preview.h-1, 0)))
 	}
 	lines := make([]string, max(h, 0))
 	put := func(y int, s string) {
@@ -223,21 +223,30 @@ func (p *picker) helpLines() []string {
 }
 
 func (p *picker) listMaxLeft() int {
+	return p.listMaxLeftFor(p.geometry().list.w)
+}
+
+func (p *picker) listMaxLeftFor(listW int) int {
 	width := 2
 	for i := 0; i < view.NumCols(p.Config); i++ {
 		width += view.ColumnWidth(p.Config, i) + 1
 	}
-	return max(width-p.geometry().list.w, 0)
+	return max(width-listW, 0)
 }
 
 func (p *picker) previewMaxLeft() int {
+	g := p.geometry()
+	return p.previewMaxLeftFor(g.preview.w, max(g.preview.h-1, 0))
+}
+
+func (p *picker) previewMaxLeftFor(previewW, viewH int) int {
 	width := 0
-	for i := p.previewTop; i < min(p.previewTop+p.previewViewH(), len(p.preview)); i++ {
+	for i := p.previewTop; i < min(p.previewTop+viewH, len(p.preview)); i++ {
 		if i >= 0 {
 			width = max(width, view.Width(p.preview[i]))
 		}
 	}
-	return max(width-p.geometry().preview.w+1, 0)
+	return max(width-previewW+1, 0)
 }
 
 func (p *picker) revealColumn() {

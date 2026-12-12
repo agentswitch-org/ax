@@ -1,9 +1,12 @@
 package app
 
 import (
+	"context"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/session"
 )
@@ -27,23 +30,48 @@ func seedProjectLabel(labels []string, dir string) []string {
 	return labels
 }
 
+var (
+	projectCacheMu sync.Mutex
+	projectCache   = map[string]string{}
+)
+
 func deriveProject(dir string) string {
+	clean := ""
+	if dir != "" {
+		clean = filepath.Clean(dir)
+		projectCacheMu.Lock()
+		if p, ok := projectCache[clean]; ok {
+			projectCacheMu.Unlock()
+			return p
+		}
+		projectCacheMu.Unlock()
+	}
+	var res string
 	if url := gitOutput(dir, "remote", "get-url", "origin"); url != "" {
-		if name := repoNameFromURL(url); name != "" {
-			return name
+		res = repoNameFromURL(url)
+	}
+	if res == "" {
+		if top := gitOutput(dir, "rev-parse", "--show-toplevel"); top != "" {
+			res = filepath.Base(top)
+		} else if dir != "" {
+			res = filepath.Base(dir)
 		}
 	}
-	if top := gitOutput(dir, "rev-parse", "--show-toplevel"); top != "" {
-		return filepath.Base(top)
+	if clean != "" {
+		projectCacheMu.Lock()
+		if len(projectCache) >= 256 {
+			clear(projectCache)
+		}
+		projectCache[clean] = res
+		projectCacheMu.Unlock()
 	}
-	if dir != "" {
-		return filepath.Base(dir)
-	}
-	return ""
+	return res
 }
 
 func gitOutput(dir string, args ...string) string {
-	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).Output()
 	if err != nil {
 		return ""
 	}

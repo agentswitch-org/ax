@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -24,20 +25,12 @@ func desktopPath() (string, error) {
 }
 
 func desktopChord(k string) string {
-	s, _ := chord(k)
-	i := strings.LastIndexByte(s, '+') + 1
-	mods, key := strings.ReplaceAll(s[:i], "+", "-"), s[i:]
-	switch key {
-	case "minus":
-		key = "-"
-	case "plus":
-		key = "+"
-	case "comma":
-		key = ","
-	case "esc":
-		key = "escape"
+	c, ok := ParseTmuxChord(k)
+	if !ok {
+		return ""
 	}
-	return mods + key
+	s, _ := FormatDesktopChord(c)
+	return s
 }
 
 type desktopEntry struct {
@@ -87,11 +80,56 @@ func desktopBinding(prefix string, g Gesture, exe string) (desktopEntry, bool) {
 		}
 	case action == "ax pick" || action == "ax new":
 		return desktopLauncher(e.key, exe, strings.TrimPrefix(action, "ax ")), true
-	case action == "switch_tab":
-		e.value = "tab.select:" + b.Key
-
+	case strings.HasPrefix(action, "tab.select:"):
+		e.value = action
 	}
 	return e, true
+}
+
+func desktopAXVerb(val any) string {
+	m, ok := val.(map[string]any)
+	if !ok {
+		return ""
+	}
+	cmd, _ := m["command"].(string)
+	if cmd != "tab.new" && cmd != "terminal.open" {
+		return ""
+	}
+	args, _ := m["args"].(map[string]any)
+	rawArgv, ok := args["argv"]
+	if !ok {
+		return ""
+	}
+	var argv []string
+	switch list := rawArgv.(type) {
+	case []string:
+		argv = list
+	case []any:
+		for _, item := range list {
+			s, ok := item.(string)
+			if !ok {
+				return ""
+			}
+			argv = append(argv, s)
+		}
+	default:
+		return ""
+	}
+	if len(argv) < 2 || !isAXBinary(argv[0]) {
+		return ""
+	}
+	if len(argv) == 2 && (argv[1] == "pick" || argv[1] == "new") {
+		return "ax " + argv[1]
+	}
+	if len(argv) == 4 && argv[1] == "bindings" && argv[2] == "desktop" {
+		switch argv[3] {
+		case "pick", "new":
+			return "ax " + argv[3]
+		case "tree", "prompt", "which-key":
+			return "retired " + argv[3]
+		}
+	}
+	return ""
 }
 
 var retiredMenus = []string{"tree", "prompt", "which-key"}
@@ -119,7 +157,9 @@ func conflictingChord[V any](keys map[string]V, key string) string {
 
 func desktopKeymap(raw []byte, entries []desktopEntry, exe string, old ownership, launcher bool) ([]byte, ownership, error) {
 	var sections map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &sections); err != nil {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		sections = map[string]json.RawMessage{}
+	} else if err := json.Unmarshal(raw, &sections); err != nil {
 		return nil, nil, err
 	}
 	if sections == nil {
@@ -155,11 +195,9 @@ func installDesktop(keys keyValues, entries []desktopEntry, exe string) error {
 			delete(keys, key)
 			continue
 		}
-		for _, verb := range retiredMenus {
-			if sameValue(old, desktopOpen(exe, "bindings", "desktop", verb)) {
-				delete(keys, key)
-				break
-			}
+		if strings.HasPrefix(desktopAXVerb(old), "retired ") {
+			delete(keys, key)
+			continue
 		}
 	}
 	for _, e := range entries {
@@ -167,7 +205,11 @@ func installDesktop(keys keyValues, entries []desktopEntry, exe string) error {
 			return fmt.Errorf("Desktop chord %s conflicts with %s", e.key, other)
 		}
 		if old, ok := keys[e.key]; ok && !sameValue(old, e.value) && !slices.ContainsFunc(e.previous, func(v any) bool { return sameValue(old, v) }) {
-			return fmt.Errorf("another Herdr Desktop command owns %s", e.key)
+			// Allow upgrading an existing AX-owned launcher even if the ax binary moved.
+			newVerb := desktopAXVerb(e.value)
+			if newVerb == "" || desktopAXVerb(old) != newVerb {
+				return fmt.Errorf("another Herdr Desktop command owns %s", e.key)
+			}
 		}
 		keys[e.key] = e.value
 	}
@@ -183,7 +225,13 @@ func applyDesktop(h History, launcher bool) error {
 	if err != nil {
 		return err
 	}
-	entries := []desktopEntry{desktopLauncher("ctrl-s a", exe, "pick")}
+	launcherPrefix := "ctrl-s"
+	if !launcher && h.Prefix != "" {
+		if p := desktopChord(h.Prefix); p != "" {
+			launcherPrefix = p
+		}
+	}
+	entries := []desktopEntry{desktopLauncher(launcherPrefix+" a", exe, "pick")}
 	for _, g := range h.installable("herdr-app") {
 		if g.launcher {
 			continue
@@ -195,7 +243,107 @@ func applyDesktop(h History, launcher bool) error {
 		entries = append(entries, e)
 	}
 	check := func() error { return checkApplied("herdr-app", h, exe) }
-	return updateKeymap(path, false, func(raw []byte, old ownership) ([]byte, ownership, error) {
+	return updateKeymap(path, true, func(raw []byte, old ownership) ([]byte, ownership, error) {
 		return desktopKeymap(raw, entries, exe, old, launcher)
 	}, nil, nil, check)
+}
+
+// ReadDesktop parses Herdr Desktop's keys.json into a canonical History so its
+// bindings can be translated to tmux, Herdr TUI, or Zellij.
+func ReadDesktop() (History, error) {
+	path, err := desktopPath()
+	if err != nil {
+		return History{}, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return History{}, err
+	}
+	return parseDesktopConfig(raw)
+}
+
+func parseDesktopConfig(raw []byte) (History, error) {
+	var sections struct {
+		Terminal map[string]any `json:"terminal"`
+		Global   map[string]any `json:"global"`
+	}
+	if err := json.Unmarshal(raw, &sections); err != nil {
+		return History{}, err
+	}
+	combined := map[string]any{}
+	maps.Copy(combined, sections.Global)
+	maps.Copy(combined, sections.Terminal)
+
+	// Detect the most common 2-step sequence prefix (e.g. "ctrl-s").
+	prefixCounts := map[string]int{}
+	for rawKey := range combined {
+		steps, ok := ParseDesktopChord(rawKey)
+		if ok && len(steps) == 2 {
+			if p, ok := FormatTmuxChord(steps[0]); ok {
+				prefixCounts[p]++
+			}
+		}
+	}
+	prefix := "C-s"
+	bestCount := 0
+	for _, p := range slices.Sorted(maps.Keys(prefixCounts)) {
+		if prefixCounts[p] > bestCount {
+			prefix, bestCount = p, prefixCounts[p]
+		}
+	}
+
+	var bindings []Binding
+	seen := map[[2]string]bool{}
+	add := func(table, key, action string) {
+		k := [2]string{table, key}
+		if seen[k] || action == "" {
+			return
+		}
+		seen[k] = true
+		bindings = append(bindings, Binding{
+			Table:     table,
+			Key:       key,
+			Action:    action,
+			Signature: digest("herdr-app:" + table + ":" + key + ":" + action),
+		})
+	}
+	for _, rawKey := range slices.Sorted(maps.Keys(combined)) {
+		val := combined[rawKey]
+		steps, ok := ParseDesktopChord(rawKey)
+		if !ok || len(steps) == 0 || len(steps) > 2 {
+			continue
+		}
+		action := ""
+		if s, isStr := val.(string); isStr {
+			if c, ok := desktopToCanonical[s]; ok {
+				action = c
+			} else if d, ok := strings.CutPrefix(s, "tab.select:"); ok && len(d) == 1 && d[0] >= '1' && d[0] <= '9' {
+				action = "select-window -t :=" + d
+			}
+		} else if verb := desktopAXVerb(val); verb == "ax pick" || verb == "ax new" {
+			action = verb
+		}
+		if action == "" {
+			continue
+		}
+		if len(steps) == 2 {
+			p, okP := FormatTmuxChord(steps[0])
+			k, okK := FormatTmuxChord(steps[1])
+			if okP && okK && p == prefix {
+				add("prefix", k, action)
+			}
+		} else {
+			if k, okK := FormatTmuxChord(steps[0]); okK {
+				add("root", k, action)
+			}
+		}
+	}
+	h := History{
+		ID:                 digest("herdr-app:" + prefix + ":" + strconv.Itoa(len(bindings))),
+		Source:             "herdr-app",
+		Prefix:             prefix,
+		Configured:         len(bindings),
+		ConfiguredBindings: bindings,
+	}
+	return h, nil
 }

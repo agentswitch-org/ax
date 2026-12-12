@@ -2,6 +2,7 @@ package finder
 
 import (
 	"cmp"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -25,7 +26,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/google/uuid"
-	"github.com/mattn/go-runewidth"
 )
 
 const (
@@ -87,67 +87,71 @@ type picker struct {
 	groupRows   []groupRow
 	km          keys.Map
 
-	confirmFn       func(string) bool
-	loading         bool
-	loadingSince    time.Time
-	awaitingBind    bool
-	prevOpen        time.Time
-	openStamp       int64
-	unread          map[string]time.Time
-	screenWait      map[string]time.Time
-	notice          string
-	flashText       string
-	flashUntil      time.Time
-	modeChanges     map[string]modeChange
-	archiveEdits    map[string]archiveEdit
-	mode            int
-	query           string
-	batchInput      bool
-	filterDirty     bool
-	committed       int
-	filterCol       int
-	filterKey       string
-	visual          int
-	visualKey       string
-	matches         []int
-	cursor          int
-	top             int
-	marks           map[string]bool
-	selCol          int
-	sortCol         int
-	sortDesc        bool
-	expandedCols    map[string]bool
-	scope           scopeMode
-	archive         retention.ArchiveFilter
-	colPrefs        []colPref
-	frame           int
-	preview         []string
-	previewTop      int
-	previewKey      string
-	previewStick    bool
-	previewDirty    bool
-	previewCache    map[previewID]previewResult
-	shownPreview    previewID
-	fetching        map[previewID]bool
-	previewReady    chan previewResult
-	matchLines      []int
-	matchIdx        int
-	searches        [2]contentSearch
-	searchReady     chan searchResult
-	searcher        search.Searcher
-	contentInFlight bool
-	done            chan struct{}
-	rowText         map[columnTextKey]string
-	selfID          string
-	lastSession     string
-	lastTargets     map[string]string
-	reindexReady    chan HostUpdate
-	reindexInFlight bool
-	lastReindex     time.Time
-	choice          Choice
-	summary         view.Metrics
-	working         bool
-	attention       int
+	confirmFn         func(string) bool
+	loading           bool
+	loadingSince      time.Time
+	awaitingBind      bool
+	prevOpen          time.Time
+	openStamp         int64
+	unread            map[string]time.Time
+	screenWait        map[string]time.Time
+	notice            string
+	flashText         string
+	flashUntil        time.Time
+	modeChanges       map[string]modeChange
+	archiveEdits      map[string]archiveEdit
+	mode              int
+	query             string
+	batchInput        bool
+	filterDirty       bool
+	committed         int
+	filterCol         int
+	filterKey         string
+	visual            int
+	visualKey         string
+	matches           []int
+	cursor            int
+	top               int
+	marks             map[string]bool
+	selCol            int
+	sortCol           int
+	sortDesc          bool
+	expandedCols      map[string]bool
+	scope             scopeMode
+	archive           retention.ArchiveFilter
+	colPrefs          []colPref
+	frame             int
+	preview           []string
+	previewTop        int
+	previewKey        string
+	previewStick      bool
+	previewDirty      bool
+	previewReset      bool
+	previewCache      map[previewID]previewResult
+	previewLRU        *list.List
+	previewElems      map[previewID]*list.Element
+	previewCacheBytes int
+	shownPreview      previewID
+	fetching          map[previewID]bool
+	previewReady      chan previewResult
+	matchLines        []int
+	matchIdx          int
+	searches          [2]contentSearch
+	searchReady       chan searchResult
+	searcher          search.Searcher
+	contentInFlight   bool
+	done              chan struct{}
+	rowText           map[columnTextKey]string
+	selfID            string
+	lastSession       string
+	lastTargets       map[string]string
+	reindexReady      chan HostUpdate
+	reindexInFlight   bool
+	lastReindex       time.Time
+	choice            Choice
+	summary           view.Metrics
+	working           bool
+	attention         int
 }
 
 func (p *picker) run(act func(Choice) error) error {
@@ -206,6 +210,7 @@ func (p *picker) run(act func(Choice) error) error {
 	pv := time.NewTimer(time.Hour)
 	pv.Stop()
 	defer pv.Stop()
+	previewArmed := false
 	ticks := 0
 	redraw := true
 	for {
@@ -215,7 +220,10 @@ func (p *picker) run(act func(Choice) error) error {
 		}
 		redraw = true
 		select {
-		case e := <-sc.events:
+		case e, ok := <-sc.events:
+			if !ok || e.t == evEOF {
+				return nil
+			}
 			if p.handleInputBatch(e) {
 				choice := p.finish()
 				if !choice.New && !choice.NewArgs && len(choice.Picked) == 0 {
@@ -229,7 +237,7 @@ func (p *picker) run(act func(Choice) error) error {
 					if err != nil {
 						p.reportError("Permissions: ", err)
 					} else {
-						p.rememberMode(session.Key(choice.Picked[0]), choice.Permissions == "on", false)
+						p.rememberMode(choice.Picked[0], choice.Permissions == "on", false)
 						p.notice = "Applying YOLO " + choice.Permissions + " to the highlighted Session"
 					}
 				} else if !errors.Is(err, context.Canceled) {
@@ -262,6 +270,7 @@ func (p *picker) run(act func(Choice) error) error {
 			}
 			p.applyHostUpdate(hu)
 		case <-pv.C:
+			previewArmed = false
 			p.buildPreview()
 		case pr := <-p.previewReady:
 			p.applyPreview(pr)
@@ -288,8 +297,10 @@ func (p *picker) run(act func(Choice) error) error {
 				p.frame++
 			}
 		}
-		if p.previewDirty {
+		if p.previewDirty && (!previewArmed || p.previewReset) {
 			pv.Reset(60 * time.Millisecond)
+			previewArmed = true
+			p.previewReset = false
 		}
 	}
 }
@@ -505,7 +516,7 @@ func (sc *screen) textBox(label, header, buf string) []string {
 	}
 	var heading []string
 	if header != "" {
-		heading = []string{view.ANSI("2", runewidth.Truncate(header, inner, "…"))}
+		heading = []string{view.ANSI("2", view.Truncate(header, inner, "…"))}
 	}
 	// Keep the editable component and cursor visible even after a long space name.
 	if space, ok := strings.CutSuffix(label, " / "); ok {
@@ -712,6 +723,9 @@ func (p *picker) columnFilterTextFor(i, col int) string {
 		}
 		parts = append(parts, s.Name, s.Title, view.TildePath(s.Dir), s.Dir,
 			strings.Join(s.Labels, " "), s.ID, s.Harness)
+		if s.Format == "antigravity" || s.Harness == "agy" {
+			parts = append(parts, "antigravity")
+		}
 		t = strings.Join(parts, " ")
 	} else {
 		t = view.ColumnFilterText(p.Config, p.Models, s, p.Meta[session.Key(s)], col)
@@ -754,11 +768,41 @@ func (p *picker) kickReindex() {
 			if p.mx != nil {
 				update.Sessions, loc, update.Inventory, update.InventoryErr = adopt.Discover(p.mx, update.Sessions, update.Config.HarnessNames())
 				update.locationRevision = revision
+				if update.Inventory != nil && update.InventoryErr == nil {
+					update.rememberedLocations, update.rememberedLocationsErr = mux.RememberLocations(*update.Inventory)
+				}
 			}
+			session.ApplyMetadata(update.Sessions)
+			update.metadataApplied = true
 			update.Meta = BuildMeta(update.Sessions, loc, update.RemoteState, update.Inventory)
 		}
 		p.reindexReady <- update
 	}()
+}
+
+func localSessionsChanged(prev, next []session.Session) bool {
+	type stamp struct {
+		file string
+		last time.Time
+		at   time.Time
+	}
+	old := make(map[string]stamp, len(prev))
+	for _, s := range prev {
+		if s.Host == "" {
+			old[s.ID] = stamp{file: s.File, last: s.Last, at: s.TranscriptAt}
+		}
+	}
+	count := 0
+	for _, s := range next {
+		if s.Host != "" {
+			continue
+		}
+		count++
+		if prevStamp, ok := old[s.ID]; !ok || prevStamp.file != s.File || !prevStamp.last.Equal(s.Last) || !prevStamp.at.Equal(s.TranscriptAt) {
+			return true
+		}
+	}
+	return count != len(old)
 }
 
 func (p *picker) applyReindex(rr HostUpdate) {
@@ -773,7 +817,7 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	}
 	previous := p.locations.native
 	if rr.Inventory != nil {
-		p.applyLocations(rr.Inventory, rr.InventoryErr)
+		p.applyLocationsWithRecords(rr.Inventory, rr.InventoryErr, rr.rememberedLocations, rr.rememberedLocationsErr)
 	}
 	p.RemoteState, p.Hosts = rr.RemoteState, rr.Hosts
 	if rr.Sessions == nil {
@@ -785,14 +829,17 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	ref := p.cursorRef()
 	sortKey := view.ColumnKey(p.Config, p.sortCol)
 	selKey := view.ColumnKey(p.Config, p.selCol)
+	p.Config = rr.Config
+	p.applySavedColLayout()
+	prevSessions := p.Sessions
+	p.Sessions = append([]session.Session(nil), rr.Sessions...)
+	if !rr.metadataApplied {
+		session.ApplyMetadata(p.Sessions)
+	}
 	if rr.Meta != nil {
 		p.Meta = maps.Clone(rr.Meta)
 		p.reconcileModes()
 	}
-	p.Config = rr.Config
-	p.applySavedColLayout()
-	p.Sessions = append([]session.Session(nil), rr.Sessions...)
-	session.ApplyMetadata(p.Sessions)
 	for i := range p.Sessions {
 		s := &p.Sessions[i]
 		key := session.Key(*s)
@@ -826,7 +873,9 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	}
 	p.applySort()
 	p.recomputeKeeping(ref)
-	p.armSearch(localSearch)
+	if localSessionsChanged(prevSessions, p.Sessions) {
+		p.armSearch(localSearch)
+	}
 }
 
 func (p *picker) applyHostUpdate(hu HostUpdate) {
@@ -880,8 +929,10 @@ func (p *picker) updateUnread(digest bool, previous map[string]mux.Pane) bool {
 	}
 	changed := false
 	var done, failed, needs int
+	alive := make(map[string]struct{}, len(p.Sessions))
 	for _, s := range p.Sessions {
 		key := session.Key(s)
+		alive[key] = struct{}{}
 		pending := p.unread[key]
 		m := p.Meta[key]
 		attention := needsAttention(m.Waiting)
@@ -958,6 +1009,18 @@ func (p *picker) updateUnread(digest bool, previous map[string]mux.Pane) bool {
 			changed = true
 		}
 	}
+	for key := range p.unread {
+		if _, ok := alive[key]; !ok {
+			delete(p.unread, key)
+			changed = true
+		}
+	}
+	for key := range p.screenWait {
+		if _, ok := alive[key]; !ok {
+			delete(p.screenWait, key)
+			changed = true
+		}
+	}
 	if !digest || needs+failed+done == 0 {
 		return changed
 	}
@@ -1031,7 +1094,7 @@ func (p *picker) summarize() {
 	for _, s := range p.Sessions {
 		key := session.Key(s)
 		m := p.Meta[key]
-		if p.unread[key].After(s.LastOpened) {
+		if ts, ok := p.unread[key]; ok && !ts.IsZero() && ts.After(s.LastOpened) {
 			activity := locationUnread
 			if needsAttention(m.Waiting) {
 				p.attention++
@@ -1152,7 +1215,7 @@ func (p *picker) rowLine(mi, w int) string {
 	}
 	body := view.CellWindow(mark+sep+row, p.listLeft, w)
 	if mi == p.cursor {
-		return view.HighlightRow(body, w, !p.previewFocused)
+		return view.HighlightRow(body, w, !p.previewFocused && !p.locations.focused)
 	}
 	if p.marks[session.Key(s)] || p.inVisual(mi) {
 		return view.HighlightRow(body, w, false)
@@ -1186,11 +1249,11 @@ func (p *picker) headerLine(g groupRow, mi, w int) string {
 	if !g.latest.IsZero() {
 		info += " · " + view.Age(g.latest)
 	}
-	body := "  " + view.ANSI("1;36", arrow+" "+g.label) + "  " + view.ANSI("2", info)
+	text := " " + view.ANSI("1;36", arrow+" "+g.label) + "  " + view.ANSI("2", info)
 	if mi == p.cursor {
-		return view.HighlightRow(view.ANSI("1;36", "›")+body[1:], w, true)
+		return view.HighlightRow(view.ANSI("1;36", "›")+text, w, !p.previewFocused && !p.locations.focused)
 	}
-	return view.Fit(body, w)
+	return view.Fit(" "+text, w)
 }
 
 func plural(n int) string {
@@ -1501,6 +1564,42 @@ func (p *picker) handle(e ev) bool {
 			case evEsc:
 				p.previewFocused = false
 				return false
+			case evCtrl:
+				switch e.r {
+				case 'd':
+					p.scrollPreview(max(1, p.previewViewH()/2))
+					return false
+				case 'u':
+					p.scrollPreview(-max(1, p.previewViewH()/2))
+					return false
+				}
+			case evRune:
+				switch e.r {
+				case 'k':
+					p.scrollPreview(-1)
+					return false
+				case 'j':
+					p.scrollPreview(1)
+					return false
+				case 'h':
+					p.previewLeft = max(p.previewLeft-3, 0)
+					return false
+				case 'l':
+					p.previewLeft = min(p.previewLeft+3, p.previewMaxLeft())
+					return false
+				case 'g':
+					p.previewTop, p.previewStick = 0, false
+					return false
+				case 'G':
+					p.previewTop, p.previewStick = p.previewMaxTop(), true
+					return false
+				case 'd':
+					p.scrollPreview(max(1, p.previewViewH()/2))
+					return false
+				case 'u':
+					p.scrollPreview(-max(1, p.previewViewH()/2))
+					return false
+				}
 			}
 		}
 		if p.awaitingBind {
@@ -1541,6 +1640,11 @@ func (p *picker) handle(e ev) bool {
 		p.previewDirty = true
 	default:
 		switch {
+		case !normal && e.t == evCtrl && e.r == 'h':
+			if p.query != "" {
+				p.query = dropLastRune(p.query)
+				p.queryChanged()
+			}
 		case normal || e.t == evCtrl:
 			return p.dispatch(p.km.Lookup(evToKey(e)))
 		case e.t == evRune:
@@ -1564,6 +1668,9 @@ func (p *picker) handleInputBatch(e ev) bool {
 		if e.t != evRune && e.t != evBack {
 			p.flushFilter()
 		}
+		if e.t == evEOF {
+			return true
+		}
 		if p.handle(e) {
 			return true
 		}
@@ -1571,7 +1678,11 @@ func (p *picker) handleInputBatch(e ev) bool {
 			break
 		}
 		select {
-		case e = <-p.sc.events:
+		case next, ok := <-p.sc.events:
+			if !ok {
+				return true
+			}
+			e = next
 		default:
 			return false
 		}
@@ -1703,24 +1814,29 @@ func (p *picker) selectColumn(delta int) {
 }
 
 func (p *picker) enter(mode int) {
+	p.enterWith(mode, p.selCol, view.ColumnKey(p.Config, p.selCol))
+}
+
+func (p *picker) enterWith(mode, col int, key string) {
 	p.previewFocused = false
-	if p.contentMode() || mode == mContent {
+	preserve := mode != mNormal && p.mode == mNormal && p.committed == mode && (mode == mContent || p.filterKey == key)
+	if !preserve && (p.contentMode() || mode == mContent) {
 		p.resetContentSearch()
 	}
 	p.mode = mode
-	p.query = ""
+	if !preserve {
+		p.query = ""
+	}
 	p.committed = 0
 	if mode != mContent {
-		p.filterCol = p.selCol
-		p.filterKey = view.ColumnKey(p.Config, p.selCol)
+		p.filterCol = col
+		p.filterKey = key
 	}
 	p.recompute()
 }
 
 func (p *picker) enterAllFilter() {
-	p.enter(mFilter)
-	p.filterCol = -1
-	p.filterKey = filterAllKey
+	p.enterWith(mFilter, -1, filterAllKey)
 }
 
 func (p *picker) move(d int) {
@@ -1733,7 +1849,11 @@ func (p *picker) move(d int) {
 }
 
 func (p *picker) fixScroll() {
-	p.top = scrollTop(p.cursor, p.top, p.listHeight())
+	p.fixScrollFor(p.listHeight())
+}
+
+func (p *picker) fixScrollFor(height int) {
+	p.top = scrollTop(p.cursor, p.top, height)
 }
 
 func (p *picker) clampCursor() {
@@ -1906,8 +2026,12 @@ func (p *picker) selection() []session.Session {
 }
 
 func (p *picker) labelEditor() {
-	sel := slices.DeleteFunc(p.selection(), func(s session.Session) bool { return s.Host != "" })
+	picked := p.selection()
+	sel := slices.DeleteFunc(slices.Clone(picked), func(s session.Session) bool { return s.Host != "" })
 	if len(sel) == 0 {
+		if len(picked) > 0 {
+			p.notice = "Labels can only be edited on local Sessions"
+		}
 		return
 	}
 	menu := &menuState{controls: []menuControl{
@@ -1952,10 +2076,20 @@ func (p *picker) labelEditor() {
 
 func (p *picker) renameRow() {
 	s, ok := p.cur()
-	if !ok || s.Host != "" {
+	if !ok {
 		return
 	}
-	name := strings.TrimSpace(p.promptText("rename ❯ ", "renaming "+session.Key(s)+" · Enter applies", s.Name))
+	if s.Host != "" {
+		p.notice = "Remote Sessions cannot be renamed locally"
+		return
+	}
+	raw, accepted := p.sc.editText(s.Name, func(text string) []string {
+		return p.overlay(p.sc.textBox("rename ❯ ", "renaming "+session.Key(s)+" · Enter applies", text))
+	})
+	if !accepted {
+		return
+	}
+	name := strings.TrimSpace(raw)
 	if name == "" || name == s.Name {
 		return
 	}
@@ -2367,10 +2501,7 @@ func composite(base, box []string, rows, cols int) []string {
 			base = append(base, "")
 		}
 		row := base[r]
-		if view.Width(row) < x {
-			row += strings.Repeat(" ", x-view.Width(row))
-		}
-		left := view.Fit(row, x)
+		left := view.Pad(view.Fit(row, x), x)
 		right := ansiSkip(row, x+boxW)
 		base[r] = left + view.Pad(ln, boxW) + "\x1b[0m" + right
 	}
@@ -2395,7 +2526,11 @@ func (p *picker) confirmBox(msg string, yes bool, menu *menuState) []string {
 		no = "\x1b[7m" + no + "\x1b[0m"
 	}
 	menu.controls = []menuControl{{no, ev{t: evRune, r: 'n'}}, {ye, ev{t: evRune, r: 'y'}}}
-	return menu.box(p.sc, max(view.Width(msg), 24), []string{view.ANSI("1;37", msg)}, nil)
+	inner := max(view.Width(msg), 24)
+	if p.sc != nil && p.sc.cols > 6 {
+		inner = min(inner, p.sc.cols-6)
+	}
+	return menu.box(p.sc, inner, []string{view.ANSI("1;37", view.Clip(msg, inner))}, nil)
 }
 
 func (p *picker) showHelp() {
@@ -2410,7 +2545,10 @@ func (p *picker) showHelp() {
 		frame[height] = view.Fit("  "+hintKey("↑/↓", "scroll", true)+"  "+hintKey("esc", "close", true), p.sc.cols)
 		menu.hintLine, menu.hintArea = frame[height], paneRect{0, height, p.sc.cols, 1}
 		p.sc.render(frame)
-		e := <-p.sc.events
+		e, ok := <-p.sc.events
+		if !ok || e.t == evEOF {
+			return
+		}
 		if p.sc.acceptResize(e) {
 			menu.held = false
 			continue

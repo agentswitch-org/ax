@@ -109,6 +109,10 @@ func (m *menuState) editQuery(query string, e ev) string {
 		if !m.filter.navigating() {
 			return dropLastRune(query)
 		}
+	case evCtrl:
+		if e.r == 'h' && !m.filter.navigating() {
+			return dropLastRune(query)
+		}
 	}
 	return query
 }
@@ -170,7 +174,10 @@ func (m *menuState) box(sc *screen, width int, heading, body []string, footer ..
 }
 
 func (m *menuState) next(sc *screen, count int, vim bool, activate ev) (ev, bool) {
-	e := <-sc.events
+	e, ok := <-sc.events
+	if !ok || e.t == evEOF {
+		return ev{t: evCtrlC}, false
+	}
 	if sc.acceptResize(e) {
 		m.held = false
 		return e, true
@@ -348,13 +355,17 @@ func chooseBox(sc *screen, header, prompt, query string, matches, suffixes []str
 		mi := menu.top + r
 		text := ""
 		if mi < len(matches) {
-			text = "  " + matches[mi]
+			prefix := "  "
+			if mi == menu.cursor {
+				prefix = view.ANSI("36", "›") + " "
+			}
+			text = prefix + matches[mi]
 			if suffixes != nil {
 				text = rowWithSuffix(text, suffixes[mi], innerW)
 			}
 			text = cell(text)
 			if mi == menu.cursor {
-				text = view.HighlightRow(view.ANSI("36", "›")+text[1:], innerW, true)
+				text = view.HighlightRow(text, innerW, true)
 			}
 		}
 		rows = append(rows, text)

@@ -1,7 +1,7 @@
 package shell
 
 import (
-	"slices"
+	"runtime"
 	"strings"
 )
 
@@ -66,24 +66,39 @@ func pwshInvoke(path string) string { return "& " + QuotePwsh(path) }
 
 func pwshBackgroundScript(shellPath, cmd string) string {
 	return "Start-Process -FilePath " + QuotePwsh(shellPath) +
-		" -ArgumentList '-NoProfile','-Command'," + QuotePwsh(cmd) +
+		" -ArgumentList '-NoProfile','-EncodedCommand'," + QuotePwsh(encodePwshCommand(cmd)) +
 		" -WindowStyle Hidden"
 }
 
 func MergeEnv(base, extra []string, unset ...string) []string {
+	return mergeEnv(base, extra, runtime.GOOS == "windows", unset...)
+}
+
+func mergeEnv(base, extra []string, foldCase bool, unset ...string) []string {
 	if len(extra) == 0 && len(unset) == 0 {
 		return base
+	}
+	norm := func(k string) string {
+		if foldCase {
+			return strings.ToUpper(k)
+		}
+		return k
 	}
 	keys := map[string]bool{}
 	for _, kv := range extra {
 		if k, _, ok := strings.Cut(kv, "="); ok {
-			keys[k] = true
+			keys[norm(k)] = true
 		}
+	}
+	unsetKeys := map[string]bool{}
+	for _, u := range unset {
+		unsetKeys[norm(u)] = true
 	}
 	out := base[:0:0]
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
-		if ok && keys[k] || slices.Contains(unset, k) {
+		nk := norm(k)
+		if ok && keys[nk] || unsetKeys[nk] {
 			continue
 		}
 		out = append(out, kv)

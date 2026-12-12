@@ -153,9 +153,19 @@ func TestInvoke(t *testing.T) {
 	}
 }
 
+func TestMergeEnvCaseInsensitive(t *testing.T) {
+	base := []string{"Path=C:\\Windows", "TEMP=C:\\Temp", "Keep=1"}
+	got := mergeEnv(base, []string{"PATH=C:\\Custom"}, true, "temp")
+	want := []string{"Keep=1", "PATH=C:\\Custom"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("mergeEnv(foldCase=true) = %q, want %q", got, want)
+	}
+}
+
 func TestPwshBackgroundScript(t *testing.T) {
-	got := pwshBackgroundScript("pwsh.exe", "ax send id 'hi'")
-	want := "Start-Process -FilePath 'pwsh.exe' -ArgumentList '-NoProfile','-Command','ax send id ''hi''' -WindowStyle Hidden"
+	cmd := "ax send id 'hi'"
+	got := pwshBackgroundScript("pwsh.exe", cmd)
+	want := "Start-Process -FilePath 'pwsh.exe' -ArgumentList '-NoProfile','-EncodedCommand','" + encodePwshCommand(cmd) + "' -WindowStyle Hidden"
 	if got != want {
 		t.Errorf("pwshBackgroundScript = %q, want %q", got, want)
 	}

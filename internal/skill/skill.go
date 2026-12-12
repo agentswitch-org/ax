@@ -148,8 +148,15 @@ func discoveryPaths() ([]target, error) {
 	custom := claude != ""
 	if !custom {
 		claude = filepath.Join(home, ".claude")
-	} else if !filepath.IsAbs(claude) {
-		return nil, fmt.Errorf("CLAUDE_CONFIG_DIR must be an absolute path: %q", claude)
+	} else {
+		if claude == "~" {
+			claude = home
+		} else if len(claude) > 1 && claude[0] == '~' && (claude[1] == '/' || claude[1] == '\\') {
+			claude = filepath.Join(home, claude[2:])
+		}
+		if !filepath.IsAbs(claude) {
+			return nil, fmt.Errorf("CLAUDE_CONFIG_DIR must be an absolute path: %q", claude)
+		}
 	}
 	agy := filepath.Join(home, ".gemini", "antigravity-cli")
 	return []target{
@@ -227,11 +234,11 @@ func manage(t target, cmd string, dry bool) (string, error) {
 		return "", err
 	}
 	// Preserve any sibling files the user added; never recursively remove.
-	entries, err := os.ReadDir(t.dir)
-	if err == nil && len(entries) == 0 {
-		err = os.Remove(t.dir)
+	// SKILL.md is already removed; treat directory cleanup as best-effort.
+	if entries, err := os.ReadDir(t.dir); err == nil && len(entries) == 0 {
+		_ = os.Remove(t.dir)
 	}
-	return "removed", err
+	return "removed", nil
 }
 
 func install(dir, path string) error {

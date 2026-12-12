@@ -62,11 +62,11 @@ func duration(start, end time.Time) time.Duration {
 func RenderTable(snap Snapshot) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "SESSIONS  %d\n", len(snap.Sessions))
-	fmt.Fprintf(&b, "%-38s %-9s %-20s %8s %8s %8s %8s %8s\n",
-		"ID", "HARNESS", "MODEL", "COST", "IN", "OUT", "CACHE", "DUR")
+	fmt.Fprintf(&b, "%s %s %s %8s %8s %8s %8s %8s\n",
+		view.Pad("ID", 38), view.Pad("HARNESS", 9), view.Pad("MODEL", 20), "COST", "IN", "OUT", "CACHE", "DUR")
 	for _, s := range snap.Sessions {
-		fmt.Fprintf(&b, "%-38s %-9s %-20s %8s %8s %8s %8s %8s\n",
-			s.ID, s.Harness, view.Clip(s.Model, 20), costCell(s.Cost, s.HasCost),
+		fmt.Fprintf(&b, "%s %s %s %8s %8s %8s %8s %8s\n",
+			view.Pad(s.ID, 38), view.Pad(s.Harness, 9), view.Pad(view.Clip(s.Model, 20), 20), costCell(s.Cost, s.HasCost),
 			view.HumanTok(s.InTok), view.HumanTok(s.OutTok),
 			view.HumanTok(s.CacheRead+s.CacheWrite), view.HumanDuration(s.Duration))
 	}

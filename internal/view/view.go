@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
@@ -19,7 +18,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/textcache"
 	terminal "github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 )
 
 type RowMeta struct {
@@ -37,10 +35,13 @@ type RowMeta struct {
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 var harnessHues = map[string]string{
-	"claude":   "38;5;215",
-	"pi":       "38;5;140",
-	"codex":    "38;5;114",
-	"opencode": "38;5;75",
+	"claude":      "38;5;215",
+	"pi":          "38;5;140",
+	"codex":       "38;5;114",
+	"opencode":    "38;5;75",
+	"grok":        "38;5;210",
+	"agy":         "38;5;80",
+	"antigravity": "38;5;80",
 }
 
 var hueCycle = []string{"38;5;215", "38;5;140", "38;5;114", "38;5;75", "38;5;210", "38;5;80"}
@@ -64,14 +65,11 @@ func hueFor(name string) string {
 	if h, ok := harnessHues[name]; ok {
 		return h
 	}
-	sum := 0
+	var sum uint64
 	for _, r := range name {
-		sum = sum*31 + int(r)
+		sum = sum*31 + uint64(r)
 	}
-	if sum < 0 {
-		sum = -sum
-	}
-	return hueCycle[sum%len(hueCycle)]
+	return hueCycle[sum%uint64(len(hueCycle))]
 }
 
 // ActivityTime never substitutes an AX visit or observation for a turn.
@@ -90,7 +88,25 @@ func ActivityTime(s session.Session, m RowMeta) time.Time {
 
 // With read-only AX state (or before metadata arrives), retain the first
 // observation for this process. Never turn a redraw into fresh activity.
-var transientObservations sync.Map
+var (
+	transientObsMu  sync.Mutex
+	transientObs    = map[string]time.Time{}
+	maxTransientObs = 4096
+)
+
+func observeTransient(key string) time.Time {
+	transientObsMu.Lock()
+	defer transientObsMu.Unlock()
+	if t, ok := transientObs[key]; ok {
+		return t
+	}
+	if len(transientObs) >= maxTransientObs {
+		clear(transientObs)
+	}
+	now := time.Now()
+	transientObs[key] = now
+	return now
+}
 
 func UpdatedAge(s session.Session, m RowMeta) string {
 	if at := ActivityTime(s, m); !at.IsZero() {
@@ -98,8 +114,7 @@ func UpdatedAge(s session.Session, m RowMeta) string {
 	}
 	seen := cmp.Or(m.SeenAt, s.LastOpened)
 	if seen.IsZero() {
-		first, _ := transientObservations.LoadOrStore(session.Key(s), time.Now())
-		seen = first.(time.Time)
+		seen = observeTransient(session.Key(s))
 	}
 	return "seen " + Age(seen)
 }
@@ -573,7 +588,12 @@ func WithHostColumn(cfg config.Config) config.Config {
 	return cfg
 }
 
-var layoutCache sync.Map
+var (
+	layoutCacheMu sync.Mutex
+	layoutCache   = map[string][]column{}
+)
+
+const maxLayoutCache = 64
 
 func layout(cfg config.Config) []column {
 	keys := cfg.Columns
@@ -591,9 +611,12 @@ func layout(cfg config.Config) []column {
 		}
 		cacheKey += b.String()
 	}
-	if v, ok := layoutCache.Load(cacheKey); ok {
-		return v.([]column)
+	layoutCacheMu.Lock()
+	if v, ok := layoutCache[cacheKey]; ok {
+		layoutCacheMu.Unlock()
+		return v
 	}
+	layoutCacheMu.Unlock()
 	var out []column
 	for _, k := range keys {
 		if c, ok := columnSpec(ColKey(k)); ok {
@@ -613,7 +636,12 @@ func layout(cfg config.Config) []column {
 			}
 		}
 	}
-	layoutCache.Store(cacheKey, out)
+	layoutCacheMu.Lock()
+	if len(layoutCache) >= maxLayoutCache {
+		clear(layoutCache)
+	}
+	layoutCache[cacheKey] = out
+	layoutCacheMu.Unlock()
 	return out
 }
 
@@ -790,22 +818,98 @@ func Columns(cfg config.Config, selected, sortCol int, desc bool) string {
 	return strings.Join(parts, separator) + separator
 }
 
+type sortKeyKind uint8
+
+const (
+	sortKeyText sortKeyKind = iota
+	sortKeyInt
+	sortKeyFloat
+	sortKeyTime
+)
+
+type sortEntry struct {
+	idx int
+	i   int
+	f   float64
+	t   time.Time
+	s   string
+}
+
 func Sort(cfg config.Config, ss []session.Session, db models.DB, col int, desc bool, meta map[string]RowMeta) {
 	cols := layout(cfg)
-	if col >= len(cols) {
+	if col >= len(cols) || len(ss) < 2 {
 		return
 	}
 	c := column{key: defaultSortKey}
 	if col >= 0 {
 		c = cols[col]
 	}
-	less := c.less
-	sort.SliceStable(ss, func(i, j int) bool {
-		if desc {
-			return less(ss[j], ss[i], db, meta)
+	kind := sortKeyText
+	entries := make([]sortEntry, len(ss))
+	for idx, s := range ss {
+		e := sortEntry{idx: idx}
+		var m RowMeta
+		switch c.key {
+		case "status", "lifecycle", "archived", "state", "spin", "activity", "yolo", "win", "ctx", "ctx_ratio", "age":
+			m = meta[session.Key(s)]
 		}
-		return less(ss[i], ss[j], db, meta)
+		switch c.key {
+		case "status":
+			kind, e.i = sortKeyInt, statusRank(m)
+		case "lifecycle":
+			kind, e.i = sortKeyInt, lifecycleRank(displayLife(m))
+		case "archived":
+			kind = sortKeyInt
+			if !m.Archived {
+				e.i = 1
+			}
+		case "state":
+			kind, e.i = sortKeyInt, stateRank(m.State)
+		case "spin", "activity":
+			kind, e.i = sortKeyInt, activityRank(m.Activity)
+		case "yolo":
+			kind = sortKeyInt
+			if !m.Yolo {
+				e.i = 1
+			}
+		case "opened":
+			kind, e.t = sortKeyTime, s.LastOpened
+		case "age":
+			kind, e.t = sortKeyTime, ActivityTime(s, m)
+		case "ctx", "ctx_ratio":
+			kind, e.f = sortKeyFloat, readContext(s, db, m).fraction(c.key)
+		case "cost":
+			kind, e.f = sortKeyFloat, Cost(s, db)
+		case "tokens":
+			kind, e.i = sortKeyInt, s.InTok+s.OutTok
+		default:
+			kind, e.s = sortKeyText, c.text(s, m)
+		}
+		entries[idx] = e
+	}
+	less := func(a, b sortEntry) bool {
+		switch kind {
+		case sortKeyInt:
+			return a.i < b.i
+		case sortKeyFloat:
+			return a.f < b.f
+		case sortKeyTime:
+			return a.t.Before(b.t)
+		default:
+			return a.s < b.s
+		}
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if desc {
+			return less(entries[j], entries[i])
+		}
+		return less(entries[i], entries[j])
 	})
+	ordered := make([]session.Session, len(ss))
+	for i, e := range entries {
+		ordered[i] = ss[e.idx]
+	}
+	copy(ss, ordered)
 }
 
 type Metrics struct {
@@ -940,8 +1044,7 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 			"\n\nremote session on " + s.Host
 	}
 	if format == "opencode" {
-		data, _ := os.ReadFile(s.File)
-		return string(data)
+		return sanitizePreviewFile(s.File)
 	}
 	var b strings.Builder
 	b.WriteString(previewHeader(s, db) + "\n")
@@ -980,27 +1083,141 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 	return b.String()
 }
 
+// Highlight highlights all case-insensitive occurrences of query in text while
+// preserving ANSI escape sequences intact and avoiding slice-bounds bugs.
 func Highlight(text, query string) string {
-	lower, query := strings.ToLower(text), strings.ToLower(query)
-	if query == "" || !strings.Contains(lower, query) {
-		return text
+	out, _ := HighlightMatch(text, query)
+	return out
+}
+
+func HighlightMatch(text, query string) (string, bool) {
+	if query == "" || text == "" {
+		return text, false
 	}
-	runes := []rune(text)
-	matched := utf8.RuneCountInString(query)
+	qRunes := []rune(strings.ToLower(query))
+	if len(qRunes) == 0 {
+		return text, false
+	}
 	var b strings.Builder
-	for {
-		at := strings.Index(lower, query)
-		if at < 0 {
-			b.WriteString(string(runes))
-			return b.String()
+	matched := false
+	i := 0
+	for i < len(text) {
+		if text[i] == '\x1b' {
+			end := ansiSeqEnd(text, i)
+			b.WriteString(text[i:end])
+			i = end
+			continue
 		}
-		prefix := utf8.RuneCountInString(lower[:at])
-		b.WriteString(string(runes[:prefix]))
-		b.WriteString("\x1b[7m")
-		b.WriteString(string(runes[prefix : prefix+matched]))
-		b.WriteString("\x1b[0m")
-		runes, lower = runes[prefix+matched:], lower[at+len(query):]
+		segStart := i
+		for i < len(text) && text[i] != '\x1b' {
+			i++
+		}
+		seg := text[segStart:i]
+		highlighted, hit := highlightPlain(seg, qRunes)
+		if hit {
+			matched = true
+		}
+		b.WriteString(highlighted)
 	}
+	if !matched {
+		return text, false
+	}
+	return b.String(), true
+}
+
+func ansiSeqEnd(s string, start int) int {
+	if start+1 >= len(s) {
+		return start + 1
+	}
+	switch s[start+1] {
+	case '[': // CSI
+		for i := start + 2; i < len(s); i++ {
+			if s[i] >= 0x40 && s[i] <= 0x7e {
+				return i + 1
+			}
+		}
+		return len(s)
+	case ']': // OSC
+		for i := start + 2; i < len(s); i++ {
+			if s[i] == '\a' {
+				return i + 1
+			}
+			if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '\\' {
+				return i + 2
+			}
+		}
+		return len(s)
+	default:
+		return start + 2
+	}
+}
+
+func highlightPlain(seg string, qRunes []rune) (string, bool) {
+	runes := []rune(seg)
+	if len(runes) < len(qRunes) {
+		return seg, false
+	}
+	var b strings.Builder
+	hit := false
+	i := 0
+	for i <= len(runes)-len(qRunes) {
+		ok := true
+		for j, qr := range qRunes {
+			if unicode.ToLower(runes[i+j]) != qr {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			if !hit {
+				b.Grow(len(seg) + 16)
+				b.WriteString(string(runes[:i]))
+				hit = true
+			}
+			b.WriteString("\x1b[7m")
+			b.WriteString(string(runes[i : i+len(qRunes)]))
+			b.WriteString("\x1b[0m")
+			i += len(qRunes)
+		} else {
+			if hit {
+				b.WriteRune(runes[i])
+			}
+			i++
+		}
+	}
+	if !hit {
+		return seg, false
+	}
+	b.WriteString(string(runes[i:]))
+	return b.String(), true
+}
+
+func sanitizePreviewFile(path string) string {
+	const maxPreviewBytes = 2 << 20
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, maxPreviewBytes+1)
+	n, _ := f.Read(buf)
+	if n == 0 {
+		return ""
+	}
+	truncated := n > maxPreviewBytes
+	if truncated {
+		n = maxPreviewBytes
+	}
+	text := strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, StripANSI(string(buf[:n])))
+	if truncated {
+		text += "\n…"
+	}
+	return text
 }
 
 func previewHeader(s session.Session, db models.DB) string {
@@ -1085,7 +1302,13 @@ func WindowTitle(s session.Session, backend string) string {
 		}
 		title = NewWindowTitle(s.Dir, s.Harness, backend)
 	} else {
-		dir := strings.TrimRight(s.Dir, "/")
+		dir := s.Dir
+		if len(dir) >= 2 && dir[1] == ':' {
+			dir = strings.ReplaceAll(dir[2:], `\`, "/")
+		} else if strings.HasPrefix(dir, `\\`) {
+			dir = strings.ReplaceAll(dir, `\`, "/")
+		}
+		dir = strings.TrimRight(dir, "/")
 		title = dir[strings.LastIndexByte(dir, '/')+1:] + "·" + s.Harness
 	}
 	if s.Host != "" {
@@ -1184,14 +1407,14 @@ func Pad(s string, n int) string {
 	switch {
 	case w > n:
 		trimmed := Fit(s, n)
-		return trimmed + strings.Repeat(" ", n-Width(trimmed))
+		return trimmed + strings.Repeat(" ", max(0, n-Width(trimmed)))
 	case w < n:
 		return s + strings.Repeat(" ", n-w)
 	}
 	return s
 }
 
-func Width(s string) int { return runewidth.StringWidth(StripANSI(s)) }
+func Width(s string) int { return terminal.StringWidth(s) }
 
 // ScreenText makes a mux capture safe to print in the picker or CLI.
 func ScreenText(screen string) string {
@@ -1225,32 +1448,43 @@ func Clip(s string, n int) string {
 	return Fit(s, n-1) + "…"
 }
 
-func Fit(s string, n int) string {
-	plain := StripANSI(s)
-	prefix := runewidth.Truncate(plain, max(n, 0), "")
-	if prefix == plain {
+func Truncate(s string, n int, tail string) string {
+	n = max(n, 0)
+	if Width(s) <= n {
 		return s
 	}
-	if prefix == "" || plain == s {
-		return prefix
+	if n == 0 {
+		return ""
 	}
-	return terminal.Truncate(s, terminal.StringWidth(prefix), "") + "\x1b[0m"
+	cut := terminal.Truncate(s, n, tail)
+	if strings.ContainsRune(s, '\x1b') {
+		return cut + "\x1b[0m"
+	}
+	return cut
+}
+
+func Fit(s string, n int) string {
+	return Truncate(s, n, "")
 }
 
 func CellWindow(s string, offset, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	if offset == 0 {
+	if offset <= 0 {
 		return Fit(s, width)
 	}
 	right := offset + width
 	prefix := ""
-	if offset > 0 && Width(terminal.Truncate(s, offset, "")) < offset && Width(s) > offset {
+	if Width(terminal.Truncate(s, offset, "")) < offset && Width(s) > offset {
 		prefix = " "
 		offset++
 	}
-	return prefix + terminal.Cut(s, offset, right)
+	cut := prefix + terminal.Cut(s, offset, right)
+	if strings.ContainsRune(s, '\x1b') {
+		return cut + "\x1b[0m"
+	}
+	return cut
 }
 
 func clipLines(s string, n int) string {
@@ -1261,12 +1495,44 @@ func clipLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
+var (
+	homeCacheMu  sync.Mutex
+	homeCacheEnv string
+	homeCacheDir string
+)
+
+func cachedHomeDir() string {
+	envKey := os.Getenv("HOME") + "\x00" + os.Getenv("USERPROFILE")
+	homeCacheMu.Lock()
+	defer homeCacheMu.Unlock()
+	if homeCacheDir != "" && homeCacheEnv == envKey {
+		return homeCacheDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	homeCacheEnv, homeCacheDir = envKey, home
+	return home
+}
+
 func TildePath(p string) string {
 	if p == "" {
 		return "(no dir)"
 	}
-	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(p, home) {
-		p = "~" + strings.TrimPrefix(p, home)
+	if home := cachedHomeDir(); home != "" && home != "/" && home != `\` {
+		if p == home {
+			return "~"
+		}
+		sep := string(os.PathSeparator)
+		if rest, ok := strings.CutPrefix(p, home+sep); ok {
+			return "~" + sep + rest
+		}
+		if sep != "/" {
+			if rest, ok := strings.CutPrefix(p, home+"/"); ok {
+				return "~/" + rest
+			}
+		}
 	}
 	return p
 }
@@ -1286,7 +1552,7 @@ func tagsCell(labels []string, w int) string {
 	for i, l := range labels {
 		sep := min(i, 1)
 		used += sep
-		width := runewidth.StringWidth(l)
+		width := Width(l)
 		truncated := width > w-used
 		if truncated && w-used < 2 {
 			break
@@ -1315,9 +1581,15 @@ func colorLabel(l string) string {
 }
 
 func tildeTail(p string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	p = TildePath(p)
-	if runewidth.StringWidth(p) <= n {
+	if Width(p) <= n {
 		return p
+	}
+	if n == 1 {
+		return "…"
 	}
 	return "…" + lastCells(p, n-1)
 }
@@ -1332,33 +1604,30 @@ func winTarget(loc string, w int) string {
 			loc = loc[:c+d]
 		}
 	}
-	if w <= 0 || runewidth.StringWidth(loc) <= w {
+	if w <= 0 || Width(loc) <= w {
 		return loc
 	}
 	c := strings.IndexByte(loc, ':')
 	if c < 0 {
-		return runewidth.Truncate(loc, w, "…")
+		return terminal.Truncate(loc, w, "…")
 	}
 	tail := loc[c:]
-	if runewidth.StringWidth(tail)+1 >= w {
-		return runewidth.Truncate(tail, w, "…")
+	if Width(tail)+1 >= w {
+		return terminal.Truncate(tail, w, "…")
 	}
-	room := w - runewidth.StringWidth(tail) - 1
+	room := w - Width(tail) - 1
 	return "…" + lastCells(loc[:c], room) + tail
 }
 
 func lastCells(s string, n int) string {
-	r := []rune(s)
-	w, i := 0, len(r)
-	for i > 0 {
-		rw := runewidth.RuneWidth(r[i-1])
-		if w+rw > n {
-			break
-		}
-		w += rw
-		i--
+	if n <= 0 {
+		return ""
 	}
-	return string(r[i:])
+	total := Width(s)
+	if total <= n {
+		return s
+	}
+	return terminal.Cut(s, total-n, total)
 }
 
 func ANSI(code, s string) string {

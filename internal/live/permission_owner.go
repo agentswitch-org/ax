@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,30 @@ import (
 	"github.com/google/uuid"
 )
 
+var grokVersionedBinary = regexp.MustCompile(`^grok-[0-9]+(\.[0-9]+)+-(macos|linux|windows)-(aarch64|arm64|x86_64|amd64)(\.exe)?$`)
+
+// IsGrokBinary reports whether name is a Grok executable (plain or versioned).
+func IsGrokBinary(name string) bool {
+	base := filepath.Base(name)
+	trimmed := strings.TrimSuffix(base, ".exe")
+	return strings.EqualFold(trimmed, "grok") || grokVersionedBinary.MatchString(base)
+}
+
+func matchesHarnessBinary(argv0, format string) (string, bool) {
+	base := filepath.Base(argv0)
+	trimmed := strings.TrimSuffix(base, ".exe")
+	switch format {
+	case "antigravity":
+		return "agy", strings.EqualFold(trimmed, "agy")
+	case "codex", "claude", "opencode":
+		return format, strings.EqualFold(trimmed, format)
+	case "grok":
+		return "grok", IsGrokBinary(base)
+	default:
+		return "", false
+	}
+}
+
 // Claude records the current (not necessarily launched) conversation for
 // each interactive client. Ignore stale PID files from a previous process.
 func ClaudeSession(h config.Harness, pid int, birth time.Time) string {
@@ -23,17 +49,22 @@ func ClaudeSession(h config.Harness, pid int, birth time.Time) string {
 	}
 	var found string
 	for _, st := range h.EffectiveStores() {
-		root, ok := strings.CutSuffix(filepath.ToSlash(st.Glob), "/projects/*/*.jsonl")
+		root, ok := config.StoreRoot("claude", st)
 		if !ok || st.Xlate != "" {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(root, "sessions", strconv.Itoa(pid)+".json"))
+		f, err := os.Open(filepath.Join(root, "sessions", strconv.Itoa(pid)+".json"))
+		if err != nil {
+			continue
+		}
+		b, err := io.ReadAll(io.LimitReader(f, 65537))
+		f.Close()
 		var r struct {
 			PID       int
 			SessionID string
 			StartedAt int64
 		}
-		if err != nil || len(b) > 65536 || json.Unmarshal(b, &r) != nil || r.PID != pid || uuid.Validate(r.SessionID) != nil || r.StartedAt < birth.UnixMilli() || r.StartedAt > birth.Add(time.Minute).UnixMilli() {
+		if err != nil || len(b) > 65536 || json.Unmarshal(b, &r) != nil || r.PID != pid || len(r.SessionID) != 36 || uuid.Validate(r.SessionID) != nil || r.StartedAt < birth.UnixMilli() || r.StartedAt > birth.Add(time.Minute).UnixMilli() {
 			continue
 		}
 		if found != "" && found != r.SessionID {
@@ -60,10 +91,10 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 	if start == "" || birth.IsZero() {
 		return Entry{}
 	}
-	var owner, binary string
+	var owner string
 	switch h.Format {
 	case "codex":
-		owner, binary = CodexOwnedSession(h, pid), "codex"
+		owner = CodexOwnedSession(h, pid)
 	case "grok":
 		owners := ReadGrokOwners([]config.Harness{h})
 		owner = owners.SessionFor(pid, birth.UnixMicro())
@@ -72,14 +103,18 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 				return Entry{}
 			}
 		}
-		binary = "grok"
 	case "antigravity":
 		owner = AntigravitySession([]config.Harness{h}, pid)
-		binary = "agy"
 	case "claude":
 		owner = ClaudeSession(h, pid, birth)
-		binary = "claude"
 		if owner == "" && Running(recorded) {
+			return recorded
+		}
+	case "opencode":
+		active, observed := OpenCodeRoute(pid)
+		if observed {
+			owner = active
+		} else if Running(recorded) {
 			return recorded
 		}
 	default:
@@ -95,7 +130,11 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 		return recorded
 	}
 	argv := processArgv(pid)
-	if len(argv) == 0 || filepath.Base(argv[0]) != binary {
+	if len(argv) == 0 {
+		return Entry{}
+	}
+	binary, ok := matchesHarnessBinary(argv[0], h.Format)
+	if !ok {
 		return Entry{}
 	}
 	cmd := shell.Invoke(binary)
@@ -112,16 +151,11 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 // ForegroundPermissionArgs is for displaying launch evidence only; it does
 // not establish the conversation's identity or authorize a restart.
 func ForegroundPermissionArgs(pid int, format string) []string {
-	binary := format
-	switch format {
-	case "antigravity":
-		binary = "agy"
-	case "codex", "grok", "claude":
-	default:
+	argv := processArgv(pid)
+	if len(argv) == 0 {
 		return nil
 	}
-	argv := processArgv(pid)
-	if len(argv) == 0 || filepath.Base(argv[0]) != binary {
+	if _, ok := matchesHarnessBinary(argv[0], format); !ok {
 		return nil
 	}
 	return argv
@@ -132,6 +166,10 @@ func nulArgs(b []byte, n int) []string {
 	for len(b) > 0 && n != 0 {
 		i := bytes.IndexByte(b, 0)
 		if i < 0 {
+			if n < 0 {
+				args = append(args, string(b))
+				return args
+			}
 			return nil
 		}
 		args = append(args, string(b[:i]))
@@ -149,4 +187,11 @@ func StopPermissionOwner(h config.Harness, id string, expected Entry) error {
 		return errors.New("Session owner changed; nothing stopped")
 	}
 	return terminate(expected.PID)
+}
+
+func ForceStopPermissionOwner(h config.Harness, id string, expected Entry) error {
+	if !Running(expected) || PermissionOwner(h, id, expected.PID) != expected {
+		return errors.New("Session owner changed; nothing stopped")
+	}
+	return terminateForce(expected.PID)
 }

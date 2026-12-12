@@ -1,6 +1,7 @@
 package muxkeys
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -28,22 +29,35 @@ type Observation struct {
 }
 
 type History struct {
-	ID            string
-	Prefix        string
-	Configured    int
-	Observed      []Observation
-	TabNavigation []Binding
+	ID                 string
+	Source             string `json:",omitempty"`
+	Prefix             string
+	Prefix2            string `json:",omitempty"`
+	Configured         int
+	Observed           []Observation
+	TabNavigation      []Binding
+	ConfiguredBindings []Binding `json:",omitempty"`
 }
 
 func (h History) bindings() []Binding {
 	var bindings []Binding
+	seen := map[[2]string]bool{}
+	add := func(b Binding) {
+		k := [2]string{b.Table, b.Key}
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		bindings = append(bindings, b)
+	}
 	for _, o := range h.Observed {
-		bindings = append(bindings, o.Binding)
+		add(o.Binding)
 	}
 	for _, b := range h.TabNavigation {
-		if !slices.Contains(bindings, b) {
-			bindings = append(bindings, b)
-		}
+		add(b)
+	}
+	for _, b := range h.ConfiguredBindings {
+		add(b)
 	}
 	return bindings
 }
@@ -67,15 +81,7 @@ func digest(s string) string {
 }
 
 func locked(path string, work func() error) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := axdir.Lock(f, true); err != nil {
-		return err
-	}
-	return work()
+	return axdir.WithLock(path, work)
 }
 
 func historyDir() string { return axdir.State("mux-bindings") }
@@ -96,7 +102,9 @@ func storeInventory(dir string, profile History) error {
 	return locked(filepath.Join(dir, "history.lock"), func() error {
 		stored, err := readHistory(dir, profile.ID)
 		if err == nil {
-			if stored.TabNavigation != nil && slices.Equal(stored.TabNavigation, profile.TabNavigation) {
+			if stored.TabNavigation != nil && slices.Equal(stored.TabNavigation, profile.TabNavigation) &&
+				slices.Equal(stored.ConfiguredBindings, profile.ConfiguredBindings) &&
+				stored.Prefix2 == profile.Prefix2 {
 				return nil
 			}
 			profile.Observed = stored.Observed
@@ -130,8 +138,16 @@ func readHistory(dir, id string) (History, error) {
 }
 
 func (h History) Coverage(target string) string {
+	src := cmp.Or(h.Source, "tmux")
 	if h.Configured == 0 {
-		return "No tmux bindings inventoried"
+		return "No " + src + " bindings inventoried"
+	}
+	if len(h.Observed) == 0 && len(h.ConfiguredBindings) > 0 {
+		s := fmt.Sprintf("%d configured %s bindings", h.Configured, src)
+		if !TargetSupported(target) {
+			return s
+		}
+		return s + "; " + target + ": " + h.ApplySummary(target)
 	}
 	mapped, uses, mappedUses, unknown := 0, 0, 0, 0
 	for _, b := range h.Observed {
@@ -182,7 +198,9 @@ func (b Binding) Label(prefix string) string {
 
 func (h History) Lines(target string) []string {
 	lines := []string{h.Coverage(target)}
+	seen := map[[2]string]bool{}
 	for _, o := range h.Observed {
+		seen[[2]string{o.Table, o.Key}] = true
 		action := o.Action
 		if TargetSupported(target) {
 			mapped, ok := mapping(target, h.Prefix, o.Binding)
@@ -196,10 +214,24 @@ func (h History) Lines(target string) []string {
 		}
 		lines = append(lines, fmt.Sprintf("%s  ×%d  %s", o.Label(h.Prefix), o.Count, action))
 	}
-	for _, b := range h.TabNavigation {
-		if !slices.ContainsFunc(h.Observed, func(o Observation) bool { return o.Binding == b }) {
-			lines = append(lines, fmt.Sprintf("%s  configured  %s", b.Label(h.Prefix), b.Action))
+	for _, b := range append(slices.Clone(h.TabNavigation), h.ConfiguredBindings...) {
+		k := [2]string{b.Table, b.Key}
+		if seen[k] {
+			continue
 		}
+		seen[k] = true
+		action := b.Action
+		if TargetSupported(target) {
+			mapped, ok := mapping(target, h.Prefix, b)
+			if ok {
+				action = mapped
+			} else if mapped != "" {
+				action = "partial (" + mappingLimit(target, b.Action) + ")"
+			} else {
+				action = "unmapped (" + b.Action + ")"
+			}
+		}
+		lines = append(lines, fmt.Sprintf("%s  configured  %s", b.Label(h.Prefix), action))
 	}
 	return lines
 }

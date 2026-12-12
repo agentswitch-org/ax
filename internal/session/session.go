@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,7 +44,7 @@ type Details struct {
 	Mode            string    `json:"mode,omitempty"`
 	Labels          []string  `json:"labels,omitempty"`
 	Archived        bool      `json:"archived,omitempty"`
-	ArchivedAt      time.Time `json:"archived_at,omitempty,omitzero"`
+	ArchivedAt      time.Time `json:"archived_at,omitzero"`
 }
 
 type Session struct {
@@ -127,7 +128,12 @@ func Index(cfg config.Config) []Session {
 				if changed == nil {
 					changed = make(map[string]cacheEntry, len(cache)+1)
 				}
-				changed[file.path] = cacheEntry{UpdatesMTime: file.updatesMTime, UsageMTime: file.usageMTime, MTime: file.info.ModTime().UnixNano(), Size: file.info.Size(), Format: h.Format, IDRe: h.IDRe, Sess: *file.sess}
+				changed[file.path] = cacheEntry{
+					UpdatesMTime: file.updatesMTime, UpdatesSize: file.updatesSize,
+					UsageMTime: file.usageMTime, UsageSize: file.usageSize,
+					MTime: file.info.ModTime().UnixNano(), Size: file.info.Size(),
+					Format: h.Format, IDRe: h.IDRe, Sess: *file.sess,
+				}
 			} else {
 				delete(changed, file.path)
 			}
@@ -206,13 +212,19 @@ func Index(cfg config.Config) []Session {
 	if err != nil {
 		axlog.Printf("load directory map: %v", err)
 	}
+	opened := meta.LoadAllOpened()
 	for i := range out {
 		if nd, ok := rm[out[i].Dir]; ok {
 			out[i].Dir = nd
 		}
-		out[i].LastOpened = meta.OpenedAt(Key(out[i]))
+		out[i].LastOpened = opened.At(Key(out[i]))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Last.After(out[j].Last) })
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Last.Equal(out[j].Last) {
+			return out[i].Last.After(out[j].Last)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
@@ -243,7 +255,7 @@ func ApplyMetadata(sessions []Session) {
 
 func (s *Session) ApplyMeta(m meta.Meta) {
 	s.Name, s.Group, s.Mode = cmp.Or(m.Name, s.Name), m.Group, m.Mode
-	s.Effort, s.Labels = cmp.Or(m.Effort, s.Effort), m.Labels
+	s.Effort, s.Labels = cmp.Or(m.Effort, s.Effort), slices.Clone(m.Labels)
 	s.Archived, s.ArchivedAt = m.Archived, m.ArchivedAt
 }
 
@@ -364,7 +376,7 @@ func (r messageRecord) role(claude bool) string {
 
 func parseMessages(path string, claude bool) *Session {
 	unknownCost := false
-	seen := map[string]bool{}
+	seen := map[string]NormTokens{}
 	questions := map[string]bool{}
 	var activity time.Time
 	s := parseRecords(path, func(s *Session, r *messageRecord) {
@@ -452,16 +464,25 @@ func parseMessages(path string, claude bool) *Session {
 		if ctx > 0 {
 			s.CtxTok = ctx
 		}
-		if claude && m.ID != "" && seen[m.ID] {
-			return
+		if claude && m.ID != "" {
+			prev := seen[m.ID]
+			next := NormTokens{
+				In:         max(prev.In, u.In),
+				Out:        max(prev.Out, u.Out),
+				CacheRead:  max(prev.CacheRead, u.CacheRead),
+				CacheWrite: max(prev.CacheWrite, u.CacheWrite),
+			}
+			s.InTok += next.In - prev.In
+			s.OutTok += next.Out - prev.Out
+			s.CacheReadT += next.CacheRead - prev.CacheRead
+			s.CacheWriteT += next.CacheWrite - prev.CacheWrite
+			seen[m.ID] = next
+		} else {
+			s.InTok += u.In
+			s.OutTok += u.Out
+			s.CacheReadT += u.CacheRead
+			s.CacheWriteT += u.CacheWrite
 		}
-		if claude {
-			seen[m.ID] = true
-		}
-		s.InTok += u.In
-		s.OutTok += u.Out
-		s.CacheReadT += u.CacheRead
-		s.CacheWriteT += u.CacheWrite
 		if !claude && role == "assistant" {
 			if r.Imported.UsageUnknown || m.Usage.Cost.Total == nil {
 				unknownCost = true

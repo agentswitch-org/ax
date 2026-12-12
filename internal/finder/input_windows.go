@@ -125,6 +125,14 @@ func readEvents(tty *os.File, out chan<- ev, stop <-chan struct{}, done chan<- s
 		}
 		n, err := readConsoleInput(h, recs[:])
 		if err != nil {
+			select {
+			case <-stop:
+			default:
+				select {
+				case out <- ev{t: evEOF}:
+				default:
+				}
+			}
 			return
 		}
 		for i := uint32(0); i < n; i++ {
@@ -163,6 +171,20 @@ func readEvents(tty *os.File, out chan<- ev, stop <-chan struct{}, done chan<- s
 	}
 }
 
+func consoleViewportOffset() (int, int) {
+	outputMu.Lock()
+	out := sharedOut
+	outputMu.Unlock()
+	if out == nil {
+		return 0, 0
+	}
+	var csbi windows.ConsoleScreenBufferInfo
+	if err := windows.GetConsoleScreenBufferInfo(windows.Handle(out.Fd()), &csbi); err != nil {
+		return 0, 0
+	}
+	return int(csbi.Window.Left), int(csbi.Window.Top)
+}
+
 func emitConsoleMouse(out chan<- ev, stop <-chan struct{}, r [4]uint32, buttons *uint32) bool {
 	code := 0
 	if r[2]&windows.SHIFT_PRESSED != 0 {
@@ -174,7 +196,8 @@ func emitConsoleMouse(out chan<- ev, stop <-chan struct{}, r [4]uint32, buttons 
 	if r[2]&(windows.LEFT_CTRL_PRESSED|windows.RIGHT_CTRL_PRESSED) != 0 {
 		code |= 16
 	}
-	x, y := int(int16(r[0]&0xffff)), int(int16(r[0]>>16))
+	offX, offY := consoleViewportOffset()
+	x, y := int(int16(r[0]&0xffff))-offX, int(int16(r[0]>>16))-offY
 	current := r[1] & 0xffff
 	released := false
 	switch r[3] {
@@ -187,19 +210,32 @@ func emitConsoleMouse(out chan<- ev, stop <-chan struct{}, r [4]uint32, buttons 
 			code |= 1
 		}
 	default:
-		pressed := current
-		if pressed == 0 {
-			pressed = *buttons
-			released = true
+		prev := *buttons
+		*buttons = current
+		diff := prev ^ current
+		var mask uint32
+		if r[3] == 1 {
+			mask = current
+		} else if diff != 0 {
+			added := current &^ prev
+			removed := prev &^ current
+			if removed != 0 && added == 0 {
+				released = true
+				mask = removed
+			} else {
+				mask = added
+			}
+		} else {
+			mask = current
 		}
-		if pressed == 0 {
+		if mask == 0 {
 			return true
 		}
 		switch {
-		case pressed&1 != 0:
-		case pressed&4 != 0:
+		case mask&1 != 0:
+		case mask&4 != 0:
 			code |= 1
-		case pressed&2 != 0:
+		case mask&2 != 0:
 			code |= 2
 		default:
 			return true
@@ -207,7 +243,6 @@ func emitConsoleMouse(out chan<- ev, stop <-chan struct{}, r [4]uint32, buttons 
 		if r[3] == 1 && !released {
 			code |= 32
 		}
-		*buttons = current
 	}
 	return emitMouse(out, stop, code, x, y, released)
 }
@@ -232,6 +267,9 @@ func emitKeyRecord(out chan<- ev, stop <-chan struct{}, k *keyEventRecord, pendi
 
 			return true
 		}
+		if ctrl && k.virtualKeyCode == 'C' {
+			return sendEv(out, stop, ev{t: evCtrlC})
+		}
 		if ctrl && k.virtualKeyCode >= 'A' && k.virtualKeyCode <= 'Z' {
 			return sendEv(out, stop, ev{t: evCtrl, r: rune(k.virtualKeyCode - 'A' + 'a')})
 		}
@@ -255,16 +293,19 @@ func emitKeyRecord(out chan<- ev, stop <-chan struct{}, k *keyEventRecord, pendi
 	case c < 0x80:
 		return emitKey(out, stop, byte(c))
 	case utf16.IsSurrogate(rune(c)):
-
-		if *pendingHigh != 0 {
+		if c >= 0xD800 && c <= 0xDBFF {
+			*pendingHigh = c
+			return true
+		}
+		if c >= 0xDC00 && c <= 0xDFFF && *pendingHigh != 0 {
 			r := utf16.DecodeRune(rune(*pendingHigh), rune(c))
 			*pendingHigh = 0
 			if r != 0xFFFD {
 				return sendEv(out, stop, ev{t: evRune, r: r})
 			}
-			return true
+		} else {
+			*pendingHigh = 0
 		}
-		*pendingHigh = c
 		return true
 	case c >= 0x20:
 		return sendEv(out, stop, ev{t: evRune, r: rune(c)})

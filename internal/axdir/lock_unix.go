@@ -3,6 +3,8 @@
 package axdir
 
 import (
+	"errors"
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -13,5 +15,14 @@ func Lock(file *os.File, wait bool) error {
 	if !wait {
 		flags |= unix.LOCK_NB
 	}
-	return unix.Flock(int(file.Fd()), flags)
+	for {
+		err := unix.Flock(int(file.Fd()), flags)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return fmt.Errorf("%w: %w", ErrLocked, err)
+		}
+		return err
+	}
 }

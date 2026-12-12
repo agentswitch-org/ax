@@ -28,6 +28,7 @@ export default Plugin.define({
     }
     publish()
     const timer = setInterval(publish, 150)
+    timer.unref?.()
     return () => {
       clearInterval(timer)
       try { rmSync(file, { force: true }) } catch {}

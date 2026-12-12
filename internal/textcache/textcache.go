@@ -35,8 +35,18 @@ func Ensure(format, transcript string) string {
 	if err := os.MkdirAll(dir(), 0o700); err != nil {
 		return ""
 	}
-	if err := axdir.WriteFileAtomic(cache, []byte(session.FullText(format, transcript)), 0o600); err != nil {
+	text := session.FullText(format, transcript)
+	if text == "" && src.Size() > 0 {
+		// Do not poison the cache on a transient read error or unsupported format.
+		if after, err := os.Stat(transcript); err != nil || !after.ModTime().Equal(src.ModTime()) || after.Size() != src.Size() {
+			return ""
+		}
+	}
+	if err := axdir.WriteFileAtomic(cache, []byte(text), 0o600); err != nil {
 		return ""
 	}
+	// Pin cache mtime to the pre-read transcript snapshot so any append that
+	// happened concurrently during FullText triggers a rebuild on the next call.
+	_ = os.Chtimes(cache, src.ModTime(), src.ModTime())
 	return cache
 }

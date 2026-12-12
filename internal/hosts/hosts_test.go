@@ -231,3 +231,12 @@ func TestMergeStaticOrderPreserved(t *testing.T) {
 		t.Errorf("static order should be preserved, got %v", got)
 	}
 }
+
+func TestRegisterRejectsTraversalNames(t *testing.T) {
+	redirectState(t)
+	for _, bad := range []string{"", ".", "..", "../evil", "a/b", `a\b`, "bad\x00name", "bad\nname"} {
+		if err := Register(Record{Name: bad, Transport: "ssh x"}); err == nil {
+			t.Fatalf("Register(%q) should fail", bad)
+		}
+	}
+}

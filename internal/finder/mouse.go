@@ -69,7 +69,7 @@ type mouseGesture struct {
 func (p *picker) mouseEnabled() bool { return p.Config.Mouse == nil || *p.Config.Mouse }
 
 func (p *picker) cancelMouse() {
-	if p.gesture.target == "divider" || p.gesture.target == "locations-divider" && p.gesture.dragged {
+	if (p.gesture.target == "divider" || p.gesture.target == "locations-divider") && p.gesture.dragged {
 		p.saveCurrentPrefs()
 	} else if p.gesture.target == "column" && p.gesture.dragged {
 		p.resizeColumn(0)
@@ -113,7 +113,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			return false
 		}
 		l := &p.locations
-		if m.action == mouseDown && m.button == 0 || m.action == mouseWheel {
+		if m.action == mouseDown && m.button == 0 || (m.action == mouseWheel && m.button < 2) {
 			l.focused, p.previewFocused = true, false
 			if m.action == mouseWheel {
 				i := l.index() + 1
@@ -129,7 +129,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		return false
 	}
 	if m.action == mouseWheel && p.gesture.target == "move" && m.x < g.header.x-1 && m.button < 2 {
-		height := p.sc.rows - p.locations.firstRowY()
+		height := max(1, p.sc.rows-p.locations.firstRowY())
 		step := 2*m.button - 1
 		p.gesture.dropTop = clamp(p.gesture.dropTop+step, 0, max(0, len(p.locations.visible)-height))
 		m.action, m.button = mouseDrag, 0 // update the preview under the pointer
@@ -242,8 +242,11 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			p.gesture.geometry = p.geometry()
 		}
 	case "divider":
-		p.resizeDivider(m.x, m.y)
-		p.gesture.geometry = p.geometry()
+		if m.action == mouseDrag {
+			p.gesture.dragged = true
+			p.resizeDivider(m.x, m.y)
+			p.gesture.geometry = p.geometry()
+		}
 	case "preview":
 		if gesture.row.sessionKey != p.previewKey {
 			p.cancelMouse()
@@ -299,7 +302,9 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			p.saveCurrentPrefs()
 		}
 	case "divider":
-		p.saveCurrentPrefs()
+		if gesture.dragged {
+			p.saveCurrentPrefs()
+		}
 	case "header":
 		if m.x == gesture.x && m.y == gesture.y {
 			p.sortBy(gesture.index)

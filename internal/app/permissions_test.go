@@ -2,6 +2,7 @@ package app
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -12,7 +13,7 @@ import (
 
 func TestPermissionPlans(t *testing.T) {
 	hs := harnessByName(config.Default().Harnesses)
-	for _, name := range []string{"grok", "claude", "codex", "antigravity"} {
+	for _, name := range []string{"grok", "claude", "codex", "agy", "antigravity", "opencode"} {
 		t.Run(name, func(t *testing.T) {
 			h := hs[name]
 			h.Args = h.SkipPermissions // E's configured default must not leak into Off
@@ -41,9 +42,90 @@ func TestPermissionPlans(t *testing.T) {
 			}
 		})
 	}
-	for _, name := range []string{"pi", "opencode"} {
-		if _, _, err := permissionPlan(hs[name], session.Session{Details: session.Details{Harness: name, ID: "id"}}, "on"); err == nil {
-			t.Fatal(name)
-		}
+	if _, _, err := permissionPlan(hs["pi"], session.Session{Details: session.Details{Harness: "pi", ID: "id"}}, "on"); err == nil {
+		t.Fatal("pi should not be toggleable")
+	}
+	// Custom harness where guarded mode is omitting skip_permissions.
+	custom := config.Harness{
+		Name:            "custom",
+		Format:          "opencode",
+		ResumeArgv:      []string{"opencode", "--session", "{id}"},
+		SkipPermissions: "--auto",
+	}
+	s := session.Session{Details: session.Details{Harness: "custom", ID: "ses_1", Dir: t.TempDir()}}
+	offPlan, offFlags, err := permissionPlan(custom, s, "off")
+	if err != nil || offFlags != "" || slices.Contains(offPlan.Argv, "--auto") {
+		t.Fatalf("empty guarded_permissions failed: plan=%+v flags=%q err=%v", offPlan, offFlags, err)
+	}
+}
+
+func TestAntigravityGuardedModeIsNotPlan(t *testing.T) {
+	hs := harnessByName(config.Default().Harnesses)
+	h := hs["agy"]
+	s := session.Session{Details: session.Details{Harness: "agy", ID: "conv-1", Dir: t.TempDir()}}
+	plan, flags, err := permissionPlan(h, s, "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(flags, "plan") || slices.Contains(plan.Argv, "plan") {
+		t.Fatalf("antigravity guarded mode must not force read-only plan mode: %q %v", flags, plan.Argv)
+	}
+}
+
+func TestNativeArgvAppendsLiteralArgsWithoutShellWrapper(t *testing.T) {
+	hs := harnessByName(config.Default().Harnesses)
+	h := hs["claude"]
+	s := session.Session{Details: session.Details{Harness: "claude", ID: "abc", Dir: t.TempDir()}, File: "/tmp/abc.jsonl"}
+	yolo := h.SkipPermissions
+	argv := resumeArgv(h, s, &yolo)
+	if len(argv) == 0 || argv[0] != "claude" || !slices.Contains(argv, "--dangerously-skip-permissions") {
+		t.Fatalf("expected direct claude argv without sh -c wrapper, got %q", argv)
+	}
+	if !ordinaryModeLaunch(h, s, live.Entry{Cmd: nativeShellCommand(argv)}) {
+		t.Fatalf("literal yolo resume must be toggleable: %q", argv)
+	}
+}
+
+func TestPreservedPermissionArgsUnwrapsLegacyShellAndKeepsSafeOptions(t *testing.T) {
+	hs := harnessByName(config.Default().Harnesses)
+	grok := hs["grok"]
+	s := session.Session{Details: session.Details{Harness: "grok", ID: "fddb966d-972b-4aec-a85c-516baa1e6d1f", Dir: t.TempDir()}}
+	legacy := `'sh' '-c' ''\''grok'\'' '\''--resume'\'' '\''fddb966d-972b-4aec-a85c-516baa1e6d1f'\'' --model grok-4.7 --reasoning-effort xhigh --no-memory --no-subagents --disable-web-search --sandbox enabled --permission-mode acceptEdits --tools read_file,list_dir,grep,search_replace,write --no-plan'`
+	extra, ok := preservedPermissionArgs(grok, s, live.Entry{Cmd: legacy})
+	if !ok {
+		t.Fatalf("expected legacy sh -c grok launch to be accepted")
+	}
+	wantExtra := []string{
+		"--model", "grok-4.7",
+		"--reasoning-effort", "xhigh",
+		"--no-memory",
+		"--no-subagents",
+		"--disable-web-search",
+		"--sandbox", "enabled",
+		"--tools", "read_file,list_dir,grep,search_replace,write",
+		"--no-plan",
+	}
+	if !slices.Equal(extra, wantExtra) {
+		t.Fatalf("extra = %q, want %q", extra, wantExtra)
+	}
+	plan, _, err := permissionPlanWithExtra(grok, s, "on", extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(plan.Argv, "--model") || !slices.Contains(plan.Argv, "--always-approve") || slices.Contains(plan.Argv, "acceptEdits") {
+		t.Fatalf("unexpected plan argv: %q", plan.Argv)
+	}
+	// Versioned grok binary must also be accepted.
+	versioned := `'/Users/test/.grok/downloads/grok-1.0.106-macos-aarch64' '--session-id' 'fddb966d-972b-4aec-a85c-516baa1e6d1f' '--model' 'grok-4.7'`
+	extra2, ok := preservedPermissionArgs(grok, s, live.Entry{Cmd: versioned})
+	if !ok || !slices.Equal(extra2, []string{"--model", "grok-4.7"}) {
+		t.Fatalf("versioned grok failed: ok=%v extra=%q", ok, extra2)
+	}
+	// Shell metacharacters or deny rules must still be rejected.
+	if _, ok := preservedPermissionArgs(grok, s, live.Entry{Cmd: `'sh' '-c' 'grok --resume id && echo hi'`}); ok {
+		t.Fatal("compound shell command should be rejected")
+	}
+	if _, ok := preservedPermissionArgs(grok, s, live.Entry{Cmd: `'grok' '--resume' 'id' '--disallowed-tools' 'bash'`}); ok {
+		t.Fatal("disallowed-tools restriction should be rejected")
 	}
 }

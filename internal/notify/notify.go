@@ -1,9 +1,12 @@
 package notify
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/shell"
@@ -26,12 +29,16 @@ func (c *Config) UnmarshalTOML(v any) error {
 	case string:
 		c.Attention = x
 	case map[string]any:
-		c.Events = make(map[string]string)
+		c.Events = make(map[string]string, len(x))
 		for k, ev := range x {
-			if s, ok := ev.(string); ok {
-				c.Events[k] = s
+			s, ok := ev.(string)
+			if !ok {
+				return fmt.Errorf("notify.%s must be a string, got %T", k, ev)
 			}
+			c.Events[k] = s
 		}
+	default:
+		return fmt.Errorf("notify must be a string or table, got %T", v)
 	}
 	return nil
 }
@@ -59,7 +66,10 @@ func Fire(cfg Config, ev Event) {
 		os.Stderr.Write([]byte{'\a'})
 		return
 	case "tmux":
-		runCmd(true, exec.Command("tmux", "display-message", "ax: "+ev.State+" "+ev.Summary))
+		msg := strings.ReplaceAll("ax: "+ev.State+" "+ev.Summary, "#", "##")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		runCmd(true, exec.CommandContext(ctx, "tmux", "display-message", msg))
 		return
 	}
 
@@ -81,8 +91,14 @@ func runCmd(wait bool, c *exec.Cmd) {
 		return
 	}
 	if wait {
-		c.Wait()
+		if err := c.Wait(); err != nil {
+			axlog.Printf("notify: %v", err)
+		}
 		return
 	}
-	go c.Wait()
+	go func() {
+		if err := c.Wait(); err != nil {
+			axlog.Printf("notify: %v", err)
+		}
+	}()
 }

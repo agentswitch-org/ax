@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -69,7 +70,13 @@ func warnInteropHarnesses(cfg config.Config) {
 		return
 	}
 	for _, h := range cfg.Harnesses {
-		p, err := exec.LookPath(h.Name)
+		exe := h.Name
+		if len(h.LaunchArgv) > 0 && h.LaunchArgv[0] != "" {
+			exe = h.LaunchArgv[0]
+		} else if cmds, err := shell.Commands(h.Launch); err == nil && len(cmds) > 0 && len(cmds[len(cmds)-1]) > 0 && cmds[len(cmds)-1][0] != "" {
+			exe = cmds[len(cmds)-1][0]
+		}
+		p, err := exec.LookPath(exe)
 		if err != nil {
 			continue
 		}
@@ -77,7 +84,7 @@ func warnInteropHarnesses(cfg config.Config) {
 			p = abs
 		}
 		if strings.HasPrefix(p, root) {
-			fmt.Fprintf(os.Stderr, "note: %q resolves to a Windows binary through interop (%s); its sessions file in the Windows store and show with a ·win badge. Install the native Linux %s in WSL for same-store resume.\n", h.Name, p, h.Name)
+			fmt.Fprintf(os.Stderr, "note: %q resolves to a Windows binary through interop (%s); its sessions file in the Windows store and show with a ·win badge. Install the native Linux %s in WSL for same-store resume.\n", h.Name, p, exe)
 		}
 	}
 }

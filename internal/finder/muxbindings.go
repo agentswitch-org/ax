@@ -31,27 +31,56 @@ func (p *picker) muxBindings() {
 			p.notice = "Binding history setting saved"
 		}
 	case "Binding history":
+		sources := muxkeys.AvailableSources("")
+		src := "tmux"
+		if len(sources) > 1 {
+			if pick := p.chooseView("Inspect bindings from", sources); pick >= 0 {
+				src = sources[pick]
+			} else {
+				return
+			}
+		} else if len(sources) == 1 {
+			src = sources[0]
+		}
 		var h muxkeys.History
-		h, err = muxkeys.Latest()
+		h, err = muxkeys.LoadSource(src)
 		if err == nil {
-			p.chooseView("Binding history", h.Lines(p.hostMux))
+			target := p.hostMux
+			if target == src {
+				target = ""
+			}
+			p.chooseView("Bindings ("+src+")", h.Lines(target))
 		}
 	case "Test applied bindings":
+		sources := muxkeys.AvailableSources(p.hostMux)
+		src := "tmux"
+		if len(sources) > 1 {
+			if pick := p.chooseView("Test bindings imported from", sources); pick >= 0 {
+				src = sources[pick]
+			} else {
+				return
+			}
+		} else if len(sources) == 1 {
+			src = sources[0]
+		}
 		var h muxkeys.History
-		h, err = muxkeys.Latest()
+		h, err = muxkeys.LoadSource(src)
 		if err == nil {
 			err = p.testMuxBindings(h)
 		}
 	case "Apply keybindings from":
-		if p.chooseView("Apply keybindings from", []string{"tmux"}) < 0 {
+		sources := muxkeys.AvailableSources(p.hostMux)
+		pick := p.chooseView("Apply keybindings from", sources)
+		if pick < 0 {
 			return
 		}
+		src := sources[pick]
 		var h muxkeys.History
-		h, err = muxkeys.Latest()
-		if err == nil && p.confirm("Apply to "+p.hostMux+"? "+h.ApplySummary(p.hostMux)) {
+		h, err = muxkeys.LoadSource(src)
+		if err == nil && p.confirm("Apply "+src+" -> "+p.hostMux+"? "+h.ApplySummary(p.hostMux)) {
 			err = muxkeys.Apply(p.hostMux, h)
 			if err == nil {
-				p.notice = "Applied to " + p.hostMux + " · " + h.ApplySummary(p.hostMux)
+				p.notice = "Applied " + src + " -> " + p.hostMux + " · " + h.ApplySummary(p.hostMux)
 			}
 		}
 	}

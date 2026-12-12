@@ -24,7 +24,10 @@ func runPrompt(label, prefix, initial string, backdrop []string) (string, error)
 func (sc *screen) editText(text string, render func(string) []string) (string, bool) {
 	for {
 		sc.render(render(text))
-		e := <-sc.events
+		e, ok := <-sc.events
+		if !ok || e.t == evEOF {
+			return "", false
+		}
 		if sc.acceptResize(e) {
 			continue
 		}
@@ -33,6 +36,12 @@ func (sc *screen) editText(text string, render func(string) []string) (string, b
 			text += string(e.r)
 		case evBack:
 			text = dropLastRune(text)
+		case evCtrl:
+			if e.r == 'h' {
+				text = dropLastRune(text)
+			} else if e.r == 'u' {
+				text = ""
+			}
 		case evEnter:
 			return text, true
 		case evEsc, evCtrlC:

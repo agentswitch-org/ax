@@ -1,14 +1,15 @@
 package adopt
 
 import (
-	"github.com/google/uuid"
 	"regexp"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 // Match the TUI's own controls at the bottom of the *visible* screen. Neither
 // prose mentioning a model nor an empty composer is a request for feedback.
-var codexFooter = regexp.MustCompile(`(?i)^(gpt-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*) (default|none|minimal|low|medium|high|xhigh) · (?:~|/|[A-Z]:\\)`)
+var codexFooter = regexp.MustCompile(`(?i)^(gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*) (default|none|minimal|low|medium|high|xhigh) · (?:~|/|[A-Z]:\\)`)
 
 var codexWorkingLine = regexp.MustCompile(`^[•◦] .+ \((?:[0-9]+h )?(?:[0-9]+m )?[0-9]+s [•·] esc to interrupt\)(?: [•·] .+)?$`)
 
@@ -58,7 +59,8 @@ func codexScreen(screen string) modelSample {
 	if composer < len(lines)-2 && (controls == "? for shortcuts" || controls == "← for agents · ? for shortcuts") {
 		footer = strings.TrimSpace(lines[len(lines)-2])
 	}
-	for _, part := range strings.Split(footer, " · ") {
+	footerLeft, _, _ := strings.Cut(footer, "  ")
+	for _, part := range strings.Split(footerLeft, " · ") {
 		id := strings.TrimSpace(part)
 		if len(id) == 36 && uuid.Validate(id) == nil {
 			if sample.threadID != "" {
@@ -69,10 +71,16 @@ func codexScreen(screen string) modelSample {
 		}
 	}
 	if sample.threadID != "" {
-		footer = strings.TrimPrefix(footer, sample.threadID+" · ")
+		footerLeft = strings.TrimPrefix(footerLeft, sample.threadID+" · ")
 	}
-	if m := codexFooter.FindStringSubmatch(footer); m != nil {
+	if m := codexFooter.FindStringSubmatch(footerLeft); m != nil {
 		sample.model = strings.ToLower(m[1])
+		parts := strings.Split(footerLeft, " · ")
+		if len(parts) >= 3 {
+			if title := strings.TrimSpace(strings.Join(parts[2:], " · ")); title != "" {
+				sample.threadTitle = title
+			}
+		}
 	}
 	return sample
 }

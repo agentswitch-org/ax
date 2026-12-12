@@ -51,12 +51,16 @@ func Update() (int, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("models.dev returned HTTP %d instead of the catalog", resp.StatusCode)
+	}
+	const maxCatalogBytes = 32 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogBytes+1))
 	if err != nil {
 		return 0, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("models.dev returned HTTP %d instead of the catalog", resp.StatusCode)
+	if len(body) > maxCatalogBytes {
+		return 0, fmt.Errorf("models.dev response exceeded %d MiB limit", maxCatalogBytes>>20)
 	}
 
 	if !json.Valid(body) {

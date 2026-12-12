@@ -50,15 +50,18 @@ type ArchiveChange struct {
 }
 
 type HostUpdate struct {
-	Inventory        *mux.Inventory
-	InventoryErr     error
-	locationRevision int
-	Err              error
-	Meta             map[string]view.RowMeta
-	Sessions         []session.Session
-	Config           config.Config
-	RemoteState      map[string]state.Runtime
-	Hosts            []view.HostStatus
+	Inventory              *mux.Inventory
+	InventoryErr           error
+	locationRevision       int
+	metadataApplied        bool
+	rememberedLocations    map[string]mux.LocationRecord
+	rememberedLocationsErr error
+	Err                    error
+	Meta                   map[string]view.RowMeta
+	Sessions               []session.Session
+	Config                 config.Config
+	RemoteState            map[string]state.Runtime
+	Hosts                  []view.HostStatus
 }
 
 const NewTargetLabel = "New Target"

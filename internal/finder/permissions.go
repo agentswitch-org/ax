@@ -15,15 +15,27 @@ import (
 // Never interpret an old reindex as the result of a new keystroke. A native
 // acknowledgement is authoritative immediately; staging a restart is not.
 type modeChange struct {
+	id               string
 	on, acknowledged bool
+	startedAt        time.Time
 	until            time.Time
+	bypassAt         time.Time
 }
 
-func (p *picker) rememberMode(key string, on, ack bool) {
+func (p *picker) rememberMode(s session.Session, on, ack bool) {
+	key := session.Key(s)
 	if p.modeChanges == nil {
 		p.modeChanges = map[string]modeChange{}
 	}
-	p.modeChanges[key] = modeChange{on, ack, time.Now().Add(8 * time.Second)}
+	now := time.Now()
+	p.modeChanges[key] = modeChange{
+		id:           s.ID,
+		on:           on,
+		acknowledged: ack,
+		startedAt:    now,
+		until:        now.Add(10 * time.Second),
+		bypassAt:     s.BypassAt,
+	}
 	if ack {
 		if p.Meta == nil {
 			p.Meta = map[string]view.RowMeta{}
@@ -36,15 +48,39 @@ func (p *picker) rememberMode(key string, on, ack bool) {
 }
 
 func (p *picker) reconcileModes() {
+	byKey := make(map[string]session.Session, len(p.Sessions))
+	for _, s := range p.Sessions {
+		byKey[session.Key(s)] = s
+	}
 	for key, change := range p.modeChanges {
 		m, ok := p.Meta[key]
-		switch {
-		case !ok || time.Now().After(change.until) || m.Yolo == change.on:
+		if !ok {
 			delete(p.modeChanges, key)
-		case change.acknowledged:
-			m.Yolo = change.on
-			p.Meta[key] = m
+			continue
 		}
+		if !change.acknowledged {
+			if msg := live.ReadPermissionError(change.id, change.startedAt); msg != "" {
+				live.ClearPermissionError(change.id)
+				delete(p.modeChanges, key)
+				p.notice = "Permissions: " + msg
+				continue
+			}
+			if m.Yolo == change.on || time.Now().After(change.until) {
+				delete(p.modeChanges, key)
+			}
+			continue
+		}
+		// An acknowledged in-place toggle (e.g. Codex thread/settings/update)
+		// applies to subsequent turns and may not flush to the transcript until
+		// the next turn starts. Keep showing the acknowledged mode until the
+		// transcript records a newer setting or natively matches.
+		s := byKey[key]
+		if m.Yolo == change.on || (!s.BypassAt.IsZero() && s.BypassAt.After(change.bypassAt)) {
+			delete(p.modeChanges, key)
+			continue
+		}
+		m.Yolo = change.on
+		p.Meta[key] = m
 	}
 }
 
@@ -68,12 +104,16 @@ func (p *picker) choosePermissions() bool {
 		p.notice = h.Name + ": ☠︎ no built-in approval gate; there is nothing to toggle"
 		return false
 	}
-	if h.SkipPermissions == "" || h.GuardedPermissions == "" || len(h.ResumeArgv) == 0 {
+	if h.SkipPermissions == "" || len(h.ResumeArgv) == 0 {
 		p.notice = h.Name + " has no configured YOLO on/off modes"
 		return false
 	}
 	if s.LivePane != "" {
-		p.notice = h.Name + ": this client hasn’t reported its conversation ID; no permissions changed"
+		if h.Format == "opencode" {
+			p.notice = h.Name + ": this client hasn’t reported its conversation ID (run `ax hook install opencode` or launch via `ax opencode`)"
+		} else {
+			p.notice = h.Name + ": this client hasn’t reported its conversation ID; no permissions changed"
+		}
 		return false
 	}
 	key := session.Key(s)
@@ -94,7 +134,7 @@ func (p *picker) choosePermissions() bool {
 			return false
 		}
 		if loaded {
-			p.rememberMode(key, on, true)
+			p.rememberMode(s, on, true)
 			p.notice = "Codex YOLO " + mode + " · applies to subsequent turns"
 			return false
 		}

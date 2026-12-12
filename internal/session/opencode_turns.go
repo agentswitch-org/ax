@@ -13,19 +13,17 @@ import (
 // Never include reasoning, tool payloads or raw provider responses in the text.
 const openCodeV2Messages = `SELECT m.seq, m.type, m.time_created, m.data,
 	CASE WHEN m.type = 'assistant' THEN (
-		SELECT group_concat(text, char(10)) FROM (
-			SELECT json_extract(p.data,'$.text') AS text FROM session_part p
-			WHERE p.session_id=m.session_id AND p.message_id=m.id AND p.type='text' ORDER BY p.ordinal
-		)
+		SELECT group_concat(json_extract(p.data,'$.text'), char(10) ORDER BY p.ordinal)
+		FROM session_part p
+		WHERE p.session_id=m.session_id AND p.message_id=m.id AND p.type='text'
 	) END
 	FROM session_message m WHERE m.session_id=? AND m.seq>? AND m.type IN ('user','assistant') ORDER BY m.seq`
 
 const openCodeV1Messages = `SELECT m.rowid, json_extract(m.data,'$.role'), m.time_created, m.data, (
-	SELECT group_concat(text, char(10)) FROM (
-		SELECT json_extract(p.data,'$.text') AS text FROM part p
-		WHERE p.session_id=m.session_id AND p.message_id=m.id AND json_extract(p.data,'$.type')='text'
-		AND NOT COALESCE(json_extract(p.data,'$.synthetic'),0) ORDER BY p.time_created,p.id
-	)
+	SELECT group_concat(json_extract(p.data,'$.text'), char(10) ORDER BY p.time_created, p.id)
+	FROM part p
+	WHERE p.session_id=m.session_id AND p.message_id=m.id AND json_extract(p.data,'$.type')='text'
+	AND NOT COALESCE(json_extract(p.data,'$.synthetic'),0)
 	) FROM message m WHERE m.session_id=? AND m.rowid>? AND json_extract(m.data,'$.role') IN ('user','assistant') ORDER BY m.rowid`
 
 type openCodeMessage struct {
@@ -68,16 +66,44 @@ func (m openCodeMessage) turn(t NormTurn, created int64, parts string) NormTurn 
 	return t
 }
 
+// OpenCodeReader holds a reusable read-only SQLite connection for incremental
+// turn polling (e.g. ax read --follow) without reopening the database every tick.
+type OpenCodeReader struct {
+	db *sql.DB
+}
+
+func NewOpenCodeReader(database string) (*OpenCodeReader, error) {
+	db, err := openDatabase(database)
+	if err != nil {
+		return nil, err
+	}
+	return &OpenCodeReader{db: db}, nil
+}
+
+func (r *OpenCodeReader) Turns(id string, v2 bool, since int) ([]NormTurn, int, error) {
+	if r == nil || r.db == nil {
+		return nil, since, sql.ErrConnDone
+	}
+	return readOpenCodeMessages(r.db, id, v2, since, false)
+}
+
+func (r *OpenCodeReader) Close() {
+	if r != nil && r.db != nil {
+		_ = r.db.Close()
+		r.db = nil
+	}
+}
+
 // OpenCodeTurns reads the owning database, not the picker's plain-text cache.
 // A running server can append to its WAL without a picker reindex or DB mtime change.
 func OpenCodeTurns(database, id string, v2 bool, since int) ([]NormTurn, int) {
-	db, err := openDatabase(database)
+	r, err := NewOpenCodeReader(database)
 	if err != nil {
 		axlog.Printf("opencode read: %v", err)
 		return nil, since
 	}
-	defer db.Close()
-	turns, cursor, err := readOpenCodeMessages(db, id, v2, since, false)
+	defer r.Close()
+	turns, cursor, err := r.Turns(id, v2, since)
 	if err != nil {
 		axlog.Printf("opencode read: %v", err)
 		return nil, since

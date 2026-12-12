@@ -1,0 +1,256 @@
+package live
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/build"
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+)
+
+// CodexLoadedThread describes a thread currently loaded in Codex's local
+// app-server daemon. Read-only metadata from the daemon's own control socket.
+type CodexLoadedThread struct {
+	ID   string
+	Name string
+	Cwd  string
+}
+
+// CodexControlSocket locates the existing local Codex control socket for st.
+// It never starts a daemon or touches remote/translated stores.
+func CodexControlSocket(st config.Store) (string, error) {
+	if st.Xlate != "" {
+		return "", nil
+	}
+	root, ok := config.StoreRoot("codex", st)
+	if !ok || !filepath.IsAbs(root) {
+		return "", nil
+	}
+	socket := filepath.Join(root, "app-server-control", "app-server-control.sock")
+	if info, err := os.Stat(socket); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	} else if info.Mode()&os.ModeSocket == 0 {
+		return "", errors.New("Codex control endpoint is not a local socket")
+	}
+	return socket, nil
+}
+
+type codexLoadedCacheEntry struct {
+	at      time.Time
+	threads []CodexLoadedThread
+}
+
+var codexLoadedCache = struct {
+	sync.Mutex
+	bySocket map[string]codexLoadedCacheEntry
+}{bySocket: map[string]codexLoadedCacheEntry{}}
+
+// CodexLoadedThreads queries existing local Codex control sockets for currently
+// loaded threads. Results are briefly cached per socket to avoid repeated dials
+// during discovery ticks.
+func CodexLoadedThreads(harnesses []config.Harness) []CodexLoadedThread {
+	seenSock := map[string]bool{}
+	var out []CodexLoadedThread
+	for _, h := range harnesses {
+		if h.Format != "codex" {
+			continue
+		}
+		for _, st := range h.EffectiveStores() {
+			socket, err := CodexControlSocket(st)
+			if err != nil || socket == "" || seenSock[socket] {
+				continue
+			}
+			seenSock[socket] = true
+			out = append(out, cachedCodexLoadedThreads(socket)...)
+		}
+	}
+	return out
+}
+
+func cachedCodexLoadedThreads(socket string) []CodexLoadedThread {
+	const ttl = 2 * time.Second
+	codexLoadedCache.Lock()
+	entry, ok := codexLoadedCache.bySocket[socket]
+	codexLoadedCache.Unlock()
+	if ok && time.Since(entry.at) < ttl {
+		return entry.threads
+	}
+	threads, err := ReadCodexLoadedThreads(socket)
+	if err != nil {
+		return nil
+	}
+	codexLoadedCache.Lock()
+	if len(codexLoadedCache.bySocket) >= 32 {
+		clear(codexLoadedCache.bySocket)
+	}
+	codexLoadedCache.bySocket[socket] = codexLoadedCacheEntry{at: time.Now(), threads: threads}
+	codexLoadedCache.Unlock()
+	return threads
+}
+
+type codexRPC struct {
+	*websocket.Conn
+	seq int
+}
+
+func (c *codexRPC) call(method string, params, result any) error {
+	c.seq++
+	if err := c.WriteJSON(map[string]any{"id": c.seq, "method": method, "params": params}); err != nil {
+		return err
+	}
+	for range 100 {
+		var r struct {
+			ID     json.RawMessage
+			Result json.RawMessage
+			Error  *struct {
+				Code    int
+				Message string
+			}
+		}
+		if err := c.ReadJSON(&r); err != nil {
+			return err
+		}
+		if string(r.ID) != fmt.Sprint(c.seq) {
+			continue
+		}
+		if r.Error != nil {
+			return fmt.Errorf("Codex rejected %s (%d): %.240s", method, r.Error.Code, r.Error.Message)
+		}
+		if len(r.Result) == 0 {
+			return errors.New("invalid Codex response")
+		}
+		if result != nil {
+			return json.Unmarshal(r.Result, result)
+		}
+		return nil
+	}
+	return errors.New("no matching Codex response")
+}
+
+// ReadCodexLoadedThreads reads the loaded thread IDs and their (name, cwd)
+// metadata from a local Codex control socket.
+func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	d := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	ws, resp, err := d.DialContext(ctx, "ws://localhost/", nil)
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer ws.Close()
+	deadline, _ := ctx.Deadline()
+	ws.SetWriteDeadline(deadline)
+	ws.SetReadDeadline(deadline)
+	ws.SetReadLimit(4 << 20)
+	c := codexRPC{Conn: ws}
+	if err := c.call("initialize", map[string]any{
+		"clientInfo":   map[string]string{"name": "ax", "title": "AgentSwitch", "version": build.Display()},
+		"capabilities": map[string]bool{"experimentalApi": true},
+	}, nil); err != nil {
+		return nil, err
+	}
+	if err := ws.WriteJSON(map[string]string{"method": "initialized"}); err != nil {
+		return nil, err
+	}
+	loaded := map[string]bool{}
+	var order []string
+	cursor := ""
+	for range 16 {
+		var r struct {
+			Data       []string
+			NextCursor string
+		}
+		params := map[string]any{"limit": 100}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		if err := c.call("thread/loaded/list", params, &r); err != nil {
+			return nil, err
+		}
+		for _, id := range r.Data {
+			if len(id) == 36 && uuid.Validate(id) == nil && !loaded[id] {
+				loaded[id] = true
+				order = append(order, id)
+			}
+		}
+		if r.NextCursor == "" {
+			break
+		}
+		cursor = r.NextCursor
+	}
+	if len(order) == 0 {
+		return nil, nil
+	}
+	byID := make(map[string]CodexLoadedThread, len(order))
+	cursor = ""
+	for range 6 {
+		var r struct {
+			Data []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+				Cwd  string `json:"cwd"`
+			} `json:"data"`
+			NextCursor string `json:"nextCursor"`
+		}
+		params := map[string]any{"limit": 100}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		if err := c.call("thread/list", params, &r); err != nil {
+			break
+		}
+		for _, item := range r.Data {
+			if loaded[item.ID] {
+				byID[item.ID] = CodexLoadedThread{ID: item.ID, Name: strings.TrimSpace(item.Name), Cwd: item.Cwd}
+			}
+		}
+		if len(byID) == len(loaded) || r.NextCursor == "" {
+			break
+		}
+		cursor = r.NextCursor
+	}
+	reads := 0
+	for _, id := range order {
+		if _, ok := byID[id]; ok {
+			continue
+		}
+		if reads >= 16 {
+			break
+		}
+		reads++
+		var r struct {
+			Thread struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+				Cwd  string `json:"cwd"`
+			} `json:"thread"`
+		}
+		if err := c.call("thread/read", map[string]any{"threadId": id, "includeTurns": false}, &r); err == nil && r.Thread.ID == id {
+			byID[id] = CodexLoadedThread{ID: id, Name: strings.TrimSpace(r.Thread.Name), Cwd: r.Thread.Cwd}
+		}
+	}
+	out := make([]CodexLoadedThread, 0, len(byID))
+	for _, id := range order {
+		if t, ok := byID[id]; ok {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}

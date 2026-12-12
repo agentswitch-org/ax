@@ -1,10 +1,12 @@
 package hosts
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
@@ -16,7 +18,15 @@ type Record struct {
 	Name      string    `json:"name"`
 	Transport string    `json:"transport"`
 	Ax        string    `json:"ax,omitempty"`
+	Shell     string    `json:"shell,omitempty"`
 	Updated   time.Time `json:"updated"`
+}
+
+func ValidateName(name string) error {
+	if name == "" || name == "." || name == ".." || !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\\x00") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return fmt.Errorf("invalid host name %q", name)
+	}
+	return nil
 }
 
 func dir() string { return axdir.State("hosts") }
@@ -24,11 +34,19 @@ func dir() string { return axdir.State("hosts") }
 func path(name string) string { return filepath.Join(dir(), name+".json") }
 
 func Register(r Record) error {
+	if err := ValidateName(r.Name); err != nil {
+		return err
+	}
 	r.Updated = time.Now()
 	return axdir.WriteJSON(path(r.Name), r)
 }
 
-func Deregister(name string) { os.Remove(path(name)) }
+func Deregister(name string) {
+	if ValidateName(name) != nil {
+		return
+	}
+	os.Remove(path(name))
+}
 
 func List() []config.Host {
 	es, err := os.ReadDir(dir())
@@ -49,7 +67,7 @@ func List() []config.Host {
 			os.Remove(p)
 			continue
 		}
-		out = append(out, config.Host{Name: r.Name, Transport: r.Transport, Ax: r.Ax})
+		out = append(out, config.Host{Name: r.Name, Transport: r.Transport, Ax: r.Ax, Shell: r.Shell})
 	}
 	return out
 }

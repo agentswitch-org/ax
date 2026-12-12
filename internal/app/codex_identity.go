@@ -17,7 +17,7 @@ import (
 // thread ID. This follows /new and /resume in the same process. No global
 // config edit, daemon launch, project config override, or command into a TUI.
 func prepareCodexIdentity(h config.Harness, p *nativeCommand) {
-	if h.Format != "codex" || len(p.Argv) == 0 || filepath.Base(p.Argv[0]) != "codex" || (os.Getenv("TMUX") == "" && os.Getenv("HC_TERMINAL_ID") == "" && os.Getenv("ZELLIJ") == "") {
+	if h.Format != "codex" || len(p.Argv) == 0 || !strings.EqualFold(strings.TrimSuffix(filepath.Base(p.Argv[0]), ".exe"), "codex") || (os.Getenv("TMUX") == "" && os.Getenv("HC_TERMINAL_ID") == "" && os.Getenv("ZELLIJ") == "") {
 		return
 	}
 	if len(p.Argv) != 1 && !(len(p.Argv) == 3 && p.Argv[1] == "resume" && uuid.Validate(p.Argv[2]) == nil) {
@@ -32,7 +32,9 @@ func prepareCodexIdentity(h config.Harness, p *nativeCommand) {
 			root = v
 		}
 	}
-	if root == "" {
+	if root != "" {
+		root = config.ExpandHome(root)
+	} else {
 		home, e := os.UserHomeDir()
 		if e != nil {
 			return

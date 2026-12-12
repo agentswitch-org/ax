@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,12 +11,56 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
+
+const zellijCmdTimeout = 5 * time.Second
+
+type zellijHelpKey struct {
+	bin   string
+	size  int64
+	mtime int64
+	old   string
+}
+
+var (
+	zellijHelpMu     sync.Mutex
+	zellijHelpCached zellijHelpKey
+	zellijHelpResult bool
+)
+
+func checkZellijNewPaneSupport() error {
+	bin, err := exec.LookPath("zellij")
+	if err != nil {
+		return err
+	}
+	key := zellijHelpKey{bin: bin, old: os.Getenv("AX_ZELLIJ_OLD")}
+	if fi, err := os.Stat(bin); err == nil {
+		key.size, key.mtime = fi.Size(), fi.ModTime().UnixNano()
+	}
+	zellijHelpMu.Lock()
+	if zellijHelpResult && zellijHelpCached == key {
+		zellijHelpMu.Unlock()
+		return nil
+	}
+	zellijHelpMu.Unlock()
+	help, err := zellijOutput("", "action", "new-pane", "--help")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(help, "--pane-id") || !strings.Contains(help, "--no-focus") {
+		return fmt.Errorf("opening sessions requires Zellij 0.46 or newer for exact pane targeting and background tabs")
+	}
+	zellijHelpMu.Lock()
+	zellijHelpCached, zellijHelpResult = key, true
+	zellijHelpMu.Unlock()
+	return nil
+}
 
 type zellij struct{}
 
@@ -37,6 +82,13 @@ type zellijPane struct {
 func (zellij) Active() bool     { return os.Getenv("ZELLIJ") != "" }
 func (zellij) HasWindows() bool { return true }
 
+func zellijNameFlag(name string) []string {
+	if strings.HasPrefix(name, "-") {
+		return []string{"--name=" + name}
+	}
+	return []string{"--name", name}
+}
+
 func zellijOutput(session string, args ...string) (string, error) {
 	out, err := zellijText(session, args...)
 	return strings.TrimSpace(out), err
@@ -46,7 +98,9 @@ func zellijText(session string, args ...string) (string, error) {
 	if session != "" {
 		args = append([]string{"--session", session}, args...)
 	}
-	out, err := exec.Command("zellij", args...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), zellijCmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "zellij", args...).Output()
 	if err != nil {
 		var failure *exec.ExitError
 		if errors.As(err, &failure) {
@@ -91,7 +145,11 @@ func zellijSessions() ([]string, error) {
 }
 
 func (z zellij) Open(dir, title, command, sessionID, target string, focus bool) error {
-	return z.open(dir, prefixName(title), command, sessionID, prefixName(target), true, focus)
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	return z.openWithConfig(cfg, dir, prefixedName(title, cfg.MuxPrefix, "ax:"), command, sessionID, prefixedName(target, cfg.MuxPrefix, "ax:"), true, focus)
 }
 
 func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
@@ -101,29 +159,33 @@ func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
 	if parent.SessionID == "" || parent.SessionID != parent.Session || parent.WindowID != "" {
 		return errors.New("invalid Zellij session destination")
 	}
-	// Use the selected native ID verbatim: no project prefix, recreation, or
-	// fallback to the caller's session if the selected parent disappeared.
-	title := a.Title
-	if !a.ExactTitle {
-		title = prefixName(title)
-	}
-	return z.open(a.Dir, title, a.Command, a.Agent, parent.SessionID, false, true)
-}
-
-func (z zellij) open(dir, title, command, sessionID, owner string, allowCreateOwner, focus bool) error {
-	if strings.TrimSpace(command) == "" {
-		return fmt.Errorf("refusing to open empty zellij command for session %s", sessionID)
-	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	help, err := zellijOutput("", "action", "new-pane", "--help")
+	// Use the selected native ID verbatim: no project prefix, recreation, or
+	// fallback to the caller's session if the selected parent disappeared.
+	title := a.Title
+	if !a.ExactTitle {
+		title = prefixedName(title, cfg.MuxPrefix, "ax:")
+	}
+	return z.openWithConfig(cfg, a.Dir, title, a.Command, a.Agent, parent.SessionID, false, true)
+}
+
+func (z zellij) open(dir, title, command, sessionID, owner string, allowCreateOwner, focus bool) error {
+	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(help, "--pane-id") || !strings.Contains(help, "--no-focus") {
-		return fmt.Errorf("opening sessions requires Zellij 0.46 or newer for exact pane targeting and background tabs")
+	return z.openWithConfig(cfg, dir, title, command, sessionID, owner, allowCreateOwner, focus)
+}
+
+func (z zellij) openWithConfig(cfg config.Config, dir, title, command, sessionID, owner string, allowCreateOwner, focus bool) error {
+	if strings.TrimSpace(command) == "" {
+		return fmt.Errorf("refusing to open empty zellij command for session %s", sessionID)
+	}
+	if err := checkZellijNewPaneSupport(); err != nil {
+		return err
 	}
 	current := os.Getenv("ZELLIJ_SESSION_NAME")
 	if current == "" {
@@ -139,12 +201,12 @@ func (z zellij) open(dir, title, command, sessionID, owner string, allowCreateOw
 		}
 		if !slices.Contains(names, owner) {
 			if !allowCreateOwner {
-				return fmt.Errorf("Zellij parent %q no longer exists", owner)
+				return fmt.Errorf("Zellij session %q no longer exists", owner)
 			}
 			return z.launchNewPath(owner, a, focus)
 		}
 	}
-	args := []string{"action", "new-tab", "--no-focus", "--name", title}
+	args := append([]string{"action", "new-tab", "--no-focus"}, zellijNameFlag(title)...)
 	if dir != "" {
 		args = append(args, "--cwd", dir)
 	}
@@ -257,7 +319,7 @@ func (zellij) Inventory() (Inventory, error) {
 			if args, err := shell.Split(command); err == nil && len(args) > 0 {
 				command = filepath.Base(args[0])
 			}
-			start := strings.TrimPrefix(p.Start, "/bin/sh -c ")
+			start := p.Start
 			if start == "" {
 				start = p.Command
 			}
@@ -266,7 +328,7 @@ func (zellij) Inventory() (Inventory, error) {
 				tag = strings.TrimPrefix(p.Title, "ax-session:")
 			}
 			id := name + "/terminal_" + strconv.Itoa(p.ID)
-			if name == os.Getenv("ZELLIJ_SESSION_NAME") && strconv.Itoa(p.ID) == os.Getenv("ZELLIJ_PANE_ID") {
+			if name == os.Getenv("ZELLIJ_SESSION_NAME") && strconv.Itoa(p.ID) == strings.TrimPrefix(os.Getenv("ZELLIJ_PANE_ID"), "terminal_") {
 				inv.Origin, inv.OriginPane = loc, id
 			}
 			panes = append(panes, Pane{Location: loc, ID: id,
@@ -339,15 +401,36 @@ func (zellij) FocusLocation(dst Location) (string, error) {
 	return dst.SessionID + "/" + id, focusZellijPane(dst.SessionID, id)
 }
 
+func (z zellij) StagePane(dst Location, command string) error {
+	return z.splitPane(dst, command, false)
+}
+
 func (z zellij) NewPane(dst Location, command string) error {
+	return z.splitPane(dst, command, true)
+}
+
+func (z zellij) splitPane(dst Location, command string, focus bool) error {
 	p, err := zellijLocationPane(dst)
 	if err != nil {
 		return err
+	}
+	if p.Plugin || p.Cwd == "" {
+		if panes, perr := zellijPanes(dst.SessionID); perr == nil {
+			for _, candidate := range panes {
+				if strconv.Itoa(candidate.TabID) == dst.WindowID && !candidate.Plugin && !candidate.Exited && !candidate.Suppressed && candidate.Cwd != "" {
+					p = candidate
+					break
+				}
+			}
+		}
 	}
 	if p.Cwd == "" {
 		return fmt.Errorf("Zellij did not report a working directory for the selected pane")
 	}
 	args := []string{"action", "new-pane", "--tab-id", dst.WindowID, "--no-focus", "--cwd", p.Cwd}
+	if !focus {
+		args = append(args, "--close-on-exit")
+	}
 	if command != "" {
 		runner, argv := shell.ExecReplaceArgs(command)
 		args = append(args, "--", runner)
@@ -357,18 +440,25 @@ func (z zellij) NewPane(dst Location, command string) error {
 	if err != nil {
 		return err
 	}
+	if !focus {
+		return nil
+	}
 	return z.Focus(dst.SessionID + "/" + pane)
 }
 
-func (z zellij) paneAction(id, action string, args ...string) (string, error) {
+func (z zellij) resolvePane(id string) (owner, pane string, err error) {
 	p, ok := SessionPane(z.Panes(), id)
 	if !ok {
-		return "", fmt.Errorf("session %q not open in zellij", id)
+		return "", "", fmt.Errorf("session %q not open in zellij", id)
 	}
 	if isInteractiveShell(p.Cmd) {
-		return "", fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness", id, p.Cmd)
+		return "", "", fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness", id, p.Cmd)
 	}
-	owner, pane, err := splitZellijTarget(p.Target())
+	return splitZellijTarget(p.Target())
+}
+
+func (z zellij) paneAction(id, action string, args ...string) (string, error) {
+	owner, pane, err := z.resolvePane(id)
 	if err != nil {
 		return "", err
 	}
@@ -376,12 +466,16 @@ func (z zellij) paneAction(id, action string, args ...string) (string, error) {
 }
 
 func (z zellij) Send(id, text string, enter bool) error {
+	owner, pane, err := z.resolvePane(id)
+	if err != nil {
+		return err
+	}
 	if text != "" {
 		action := "write-chars"
 		if strings.Contains(text, "\n") {
 			action = "paste"
 		}
-		if _, err := z.paneAction(id, action, "--", text); err != nil {
+		if _, err := zellijOutput(owner, "action", action, "--pane-id", pane, "--", text); err != nil {
 			return err
 		}
 	}
@@ -389,11 +483,11 @@ func (z zellij) Send(id, text string, enter bool) error {
 		if text != "" {
 			time.Sleep(submitDelay)
 		}
-		_, err := z.paneAction(id, "send-keys", "Enter")
+		_, err := zellijOutput(owner, "action", "send-keys", "--pane-id", pane, "Enter")
 		return err
 	}
 	if text == "" {
-		_, err := z.paneAction(id, "write-chars", "--", "")
+		_, err := zellijOutput(owner, "action", "write-chars", "--pane-id", pane, "--", "")
 		return err
 	}
 	return nil

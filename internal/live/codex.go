@@ -1,12 +1,14 @@
 package live
 
 import (
-	"github.com/agentswitch-org/ax/internal/axdir"
-	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/google/uuid"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/google/uuid"
 )
 
 // An embedded Codex client owns the rollout and its native writer lock. A
@@ -15,9 +17,10 @@ func CodexOwnedSession(h config.Harness, pid int) string {
 	if h.Format != "codex" || pid <= 0 {
 		return ""
 	}
-	return codexFileOwner(h, ownerFiles(pid, "codex", func(path string) bool {
+	files, _ := ownerFiles(pid, "codex", func(path string) bool {
 		return strings.HasSuffix(path, ".lock") && filepath.Base(filepath.Dir(path)) == "thread-writer-locks" || strings.HasPrefix(filepath.Base(path), "rollout-") && strings.HasSuffix(path, ".jsonl")
-	}))
+	})
+	return codexFileOwner(h, files)
 }
 func CodexWriterBusy(h config.Harness, file, id string) bool {
 	st, ok := h.TranscriptStore(file)
@@ -28,12 +31,15 @@ func CodexWriterBusy(h config.Harness, file, id string) bool {
 	if !ok {
 		return false
 	}
-	f, err := os.Open(filepath.Join(filepath.FromSlash(root), "thread-writer-locks", id+".lock"))
+	f, err := os.OpenFile(filepath.Join(filepath.FromSlash(root), "thread-writer-locks", id+".lock"), os.O_RDWR, 0)
 	if err != nil {
-		return false
+		f, err = os.Open(filepath.Join(filepath.FromSlash(root), "thread-writer-locks", id+".lock"))
+		if err != nil {
+			return false
+		}
 	}
 	defer f.Close()
-	return axdir.Lock(f, false) != nil
+	return errors.Is(axdir.Lock(f, false), axdir.ErrLocked)
 }
 
 func codexFileOwner(h config.Harness, files []string) string {

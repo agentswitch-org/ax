@@ -2,6 +2,7 @@ package finder
 
 import (
 	"cmp"
+	"maps"
 	"math"
 	"path/filepath"
 	"slices"
@@ -14,7 +15,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
-	"github.com/mattn/go-runewidth"
 )
 
 type locationRow struct {
@@ -262,6 +262,10 @@ func (p *picker) rememberTarget() bool {
 }
 
 func (p *picker) applyLocations(inv *mux.Inventory, err error) {
+	p.applyLocationsWithRecords(inv, err, nil, nil)
+}
+
+func (p *picker) applyLocationsWithRecords(inv *mux.Inventory, err error, preloaded map[string]mux.LocationRecord, preloadedErr error) {
 	if inv == nil {
 		return
 	}
@@ -285,7 +289,10 @@ func (p *picker) applyLocations(inv *mux.Inventory, err error) {
 		l.unavailable = true
 		p.reportError("Locations: ", err)
 	} else {
-		records, saveErr := mux.RememberLocations(*inv)
+		records, saveErr := preloaded, preloadedErr
+		if records == nil && saveErr == nil {
+			records, saveErr = mux.RememberLocations(*inv)
+		}
 		if saveErr != nil {
 			records = inv.Windows
 			p.reportError("Location history: ", saveErr)
@@ -369,7 +376,7 @@ func locationText(rows []locationRow, i, width int, qualified, showClosed bool) 
 	var prefix, style, suffix string
 	switch {
 	case r.SessionID == "":
-		return runewidth.Truncate(name, width, "…")
+		return view.Truncate(name, width, "…")
 	case r.WindowID == "":
 		prefix, style = "▦ ", "1;36"
 	case qualified:
@@ -389,11 +396,11 @@ func locationText(rows []locationRow, i, width int, qualified, showClosed bool) 
 		room = max(0, room-view.Width(suffix))
 	}
 	if qualified && r.WindowID != "" && room >= 8 {
-		parent := runewidth.Truncate(r.parentLabel(), max(room/3, room-view.Width(name)-3), "…")
+		parent := view.Truncate(r.parentLabel(), max(room/3, room-view.Width(name)-3), "…")
 		prefix += parent + " / "
 		room -= view.Width(parent) + 3
 	}
-	title := runewidth.Truncate(name, max(0, room), "…")
+	title := view.Truncate(name, max(0, room), "…")
 	if r.WindowID == "" {
 		return view.ANSI(style, prefix+title) + view.ANSI("2", suffix)
 	}
@@ -613,18 +620,18 @@ func (p *picker) chooseLocationFrom(title string, rows []locationRow, allowNew b
 		return s
 	}
 	item, _, ok := chooseItems(p.sc, func(q string) []locationRow {
-		matches := fuzzy.Rank(q, rows, 0, func(i int) string {
+		trimmed := strings.TrimSpace(q)
+		matches := fuzzy.Rank(trimmed, rows, 0, func(i int) string {
 			if allowNew && rows[i].SessionID != "" {
 				return rows[i].path()
 			}
 			return label(rows[i])
 		})
-		q = strings.TrimSpace(q)
-		if allowNew && q == "" {
+		if allowNew && trimmed == "" {
 			return append([]locationRow{{}}, matches...)
 		}
-		if allowNew && !slices.ContainsFunc(rows, func(r locationRow) bool { return r.WindowID == "" && r.Session == q }) {
-			matches = append(matches, locationRow{Location: mux.Location{Session: q}})
+		if allowNew && !slices.ContainsFunc(rows, func(r locationRow) bool { return r.WindowID == "" && r.Session == trimmed }) {
+			matches = append(matches, locationRow{Location: mux.Location{Session: trimmed}})
 		}
 		return matches
 	}, func(q string, items []locationRow, m *menuState) []string {
@@ -817,6 +824,14 @@ func (p *picker) handleLocationKey(e ev) bool {
 			l.query += string(e.r)
 		case evBack:
 			l.query = dropLastRune(l.query)
+		case evCtrl:
+			if e.r == 'h' {
+				l.query = dropLastRune(l.query)
+			} else if e.r == 'u' {
+				l.query = ""
+			} else {
+				return false
+			}
 		case evEsc:
 			l.query = ""
 			l.typing = false
@@ -871,10 +886,10 @@ func (p *picker) handleLocationKey(e ev) bool {
 		return false
 	case keys.FocusLocations:
 		return false
-	case keys.New, keys.NewArgs:
+	case keys.New, keys.NewArgs, keys.Layout, keys.Columns:
 		return p.dispatch(action)
 	case keys.Filter:
-		l.query, l.typing = "", true
+		l.typing = true
 		l.filterRows()
 		p.recompute()
 		return false
@@ -1091,7 +1106,7 @@ func (p *picker) editLocation(key string) {
 				if d.closed || d.SessionID == "" {
 					continue
 				}
-				if verb == "move" && d.WindowID == "" && d.ParentKey() != r.ParentKey() || verb == "swap" && d.WindowID != "" && d.WindowID != r.WindowID {
+				if verb == "move" && d.WindowID == "" && d.ParentKey() != r.ParentKey() || verb == "swap" && d.WindowID != "" && d.Key() != r.Key() {
 					choices = append(choices, d)
 				}
 			}
@@ -1107,9 +1122,11 @@ func (p *picker) editLocation(key string) {
 		}
 	}
 	if !p.refreshLocations() {
-		return
+		if !(r.closed && verb == "forget") {
+			return
+		}
 	}
-	if l.selected != r || dest.SessionID != "" && !slices.Contains(l.rows, dest) {
+	if (!r.closed || verb != "forget") && (l.selected != r || dest.SessionID != "" && !slices.Contains(l.rows, dest)) {
 		p.flash("Location changed")
 		return
 	}
@@ -1121,8 +1138,10 @@ func (p *picker) editLocation(key string) {
 	}
 	if r.closed || verb == "rename" && r.WindowID == "" {
 		_, err := mux.EditLocationHistory(l.scope, func(records map[string]mux.LocationRecord) bool {
-			for k, record := range records {
-				if !r.includes(record.Location) {
+			snapshot := slices.Collect(maps.Keys(records))
+			for _, k := range snapshot {
+				record, exists := records[k]
+				if !exists || !r.includes(record.Location) {
 					continue
 				}
 				switch verb {

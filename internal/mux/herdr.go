@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
@@ -136,6 +137,18 @@ func (h herdr) FocusLocation(dst Location) (string, error) {
 		return "", err
 	}
 	return p.ID, h.Focus(p.ID)
+}
+
+// StagePane launches command directly without a waiting shell wrapper and
+// without stealing focus from the picker.
+func (h herdr) StagePane(dst Location, command string) error {
+	p, err := h.locationPane(dst)
+	if err != nil {
+		return err
+	}
+	dir := cmp.Or(p.ForegroundCwd, p.Cwd)
+	_, err = h.placeAgentOpts(dst, AgentPlacement{Command: command, Dir: dir}, false, true)
+	return err
 }
 
 func (h herdr) NewPane(dst Location, command string) error {
@@ -288,6 +301,7 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 		pane.Cwd = cmp.Or(proc.Cwd, pane.Cwd)
 	}
 	if pane.Shell() {
+		pane.Agent, pane.AgentStatus = "", ""
 		return pane
 	}
 	tag := herdrSession(p.Tokens)
@@ -475,15 +489,16 @@ func (h herdr) Open(dir, title, cmd, sessionID, target string, focus bool) error
 	if err != nil {
 		return err
 	}
+	cfg, _ := config.Load()
 	workspace := cmp.Or(h.caller(snap).Workspace, snap.FocusedWorkspace)
 	replaceTab := ""
 	if target != "" || workspace == "" {
-		workspace, replaceTab, err = h.resolveWorkspace(snap, prefixName(target), dir)
+		workspace, replaceTab, err = h.resolveWorkspace(snap, prefixedName(target, cfg.MuxPrefix, "ax:"), dir)
 		if err != nil {
 			return err
 		}
 	}
-	pane, err := h.launch(workspace, replaceTab, AgentPlacement{Agent: sessionID, Title: prefixName(title), Dir: dir, Command: cmd}, focus)
+	pane, err := h.launchWithConfig(cfg, workspace, replaceTab, AgentPlacement{Agent: sessionID, Title: prefixedName(title, cfg.MuxPrefix, "ax:"), Dir: dir, Command: cmd}, focus, false)
 	if err != nil {
 		return err
 	}
@@ -515,15 +530,23 @@ func (h herdr) resolveWorkspace(snap herdrSnapshot, name, dir string) (string, s
 }
 
 func (h herdr) launch(workspace, replaceTab string, a AgentPlacement, focus bool) (herdrPane, error) {
-	if strings.TrimSpace(a.Command) == "" {
-		return herdrPane{}, fmt.Errorf("refusing to open an empty Herdr command")
-	}
+	return h.launchOpts(workspace, replaceTab, a, focus, false)
+}
+
+func (h herdr) launchOpts(workspace, replaceTab string, a AgentPlacement, focus, directExit bool) (herdrPane, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return herdrPane{}, err
 	}
+	return h.launchWithConfig(cfg, workspace, replaceTab, a, focus, directExit)
+}
+
+func (h herdr) launchWithConfig(cfg config.Config, workspace, replaceTab string, a AgentPlacement, focus, directExit bool) (herdrPane, error) {
+	if strings.TrimSpace(a.Command) == "" {
+		return herdrPane{}, fmt.Errorf("refusing to open an empty Herdr command")
+	}
 	command := []string{"/bin/sh", "-c", a.Command}
-	if !cfg.MuxCloseOnExit {
+	if !directExit && !cfg.MuxCloseOnExit {
 		command = []string{"/bin/sh", "-c", `/bin/sh -c "$1"; exec "${SHELL:-/bin/sh}" -l`, "ax", a.Command}
 	}
 	node := herdrParams{"type": "pane", "command": command}
@@ -587,13 +610,14 @@ func (h herdr) MoveWindow(id, target string) error {
 	if err != nil {
 		return err
 	}
+	prefixedTarget := prefixName(target)
 	workspace := ""
 	for _, w := range snap.Workspaces {
 		if w.ID == target {
 			workspace = w.ID
 			break
 		}
-		if w.Label == target || w.Label == prefixName(target) {
+		if w.Label == target || w.Label == prefixedTarget {
 			if workspace != "" {
 				return fmt.Errorf("Herdr workspace name %q is ambiguous", target)
 			}
@@ -610,12 +634,30 @@ func (h herdr) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
 }
 
 func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
+	if dst.Instance != h.socket {
+		return fmt.Errorf("Herdr location belongs to another instance")
+	}
+	lock, err := os.OpenFile(locationHistoryPath(h.scope())+".placement.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = axdir.Lock(lock, true); err != nil {
+		return err
+	}
 	snap, err := h.snapshot()
 	if err != nil {
 		return err
 	}
-	if dst.Instance != h.socket {
-		return fmt.Errorf("Herdr location belongs to another instance")
+	if a.Agent != "" {
+		for _, p := range snap.Panes {
+			if herdrSession(p.Tokens) == a.Agent || herdrReportedID(p) == a.Agent {
+				if focus {
+					return h.Focus(p.ID)
+				}
+				return nil
+			}
+		}
 	}
 	if _, exists := h.locations(snap).Windows[dst.Key()]; exists {
 		_, err = h.placeAgent(dst, a, focus)
@@ -654,6 +696,10 @@ func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
 }
 
 func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location, error) {
+	return h.placeAgentOpts(dst, a, focus, false)
+}
+
+func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit bool) (Location, error) {
 	snap, err := h.snapshot()
 	if err != nil {
 		return Location{}, err
@@ -678,7 +724,7 @@ func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location,
 	}
 	pane := herdrPane{ID: a.Pane}
 	if a.Pane == "" {
-		pane, err = h.launch(workspace, replaceTab, a, focus && dst.WindowID == "")
+		pane, err = h.launchOpts(workspace, replaceTab, a, focus && dst.WindowID == "", directExit)
 		if err != nil {
 			return Location{}, err
 		}

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -39,7 +40,7 @@ func (c *Conversation) readAntigravity() error {
 	if c.Source.Database == "" {
 		return fmt.Errorf("Antigravity session has no source database")
 	}
-	if c.Source.ID == "" || strings.ContainsAny(c.Source.ID, `/\`) || c.Source.ID == "." || c.Source.ID == ".." {
+	if axdir.ValidateSessionID(c.Source.ID) != nil {
 		return fmt.Errorf("invalid Antigravity conversation ID")
 	}
 	path := filepath.Join(filepath.Dir(c.Source.Database), "conversations", c.Source.ID+".db")

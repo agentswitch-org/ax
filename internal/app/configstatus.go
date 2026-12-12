@@ -15,6 +15,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -99,9 +100,10 @@ func (a App) configStatus(args []string) {
 	if hostName != "" {
 		targets = []config.Host{lookupHost(hostName)}
 	} else {
-		targets = append(targets, cfg.Hosts...)
+		targets = append(targets, hostreg.Merge(cfg.Hosts)...)
 		if len(targets) == 0 {
 			exitf(1, "ax config status: no [[host]] configured (use --host NAME to target one)")
+			return
 		}
 	}
 

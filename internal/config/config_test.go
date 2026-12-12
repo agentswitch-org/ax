@@ -124,8 +124,8 @@ func TestCodexAndPiBuiltinTemplates(t *testing.T) {
 	if strings.Contains(claude.Launch, "danger-full-access") || strings.Contains(claude.Launch, "--approve") {
 		t.Fatalf("claude launch must stay unchanged: %q", claude.Launch)
 	}
-	agy := byName["antigravity"]
-	if strings.Join(agy.ResumeArgv, " ") != "agy --conversation {id}" || strings.Join(agy.LaunchArgv, " ") != "agy" || len(agy.DB) != 1 || agy.DB[0] != "~/.gemini/antigravity-cli/conversation_summaries.db" {
+	agy := byName["agy"]
+	if agy.Format != "antigravity" || strings.Join(agy.ResumeArgv, " ") != "agy --conversation {id}" || strings.Join(agy.LaunchArgv, " ") != "agy" || len(agy.DB) != 1 || agy.DB[0] != "~/.gemini/antigravity-cli/conversation_summaries.db" {
 		t.Fatalf("Antigravity native defaults = %+v", agy)
 	}
 }

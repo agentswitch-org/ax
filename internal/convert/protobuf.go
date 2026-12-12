@@ -60,12 +60,16 @@ func protoFields(data []byte) (map[int][][]byte, error) {
 }
 
 func protoAt(data []byte, path ...int) ([]byte, error) {
-	for _, field := range path {
+	for i, field := range path {
 		values, err := protoValues(data, field)
 		if err != nil || len(values) == 0 {
 			return nil, err
 		}
-		data = values[0]
+		if i < len(path)-1 && len(values) > 1 {
+			data = bytes.Join(values, nil)
+		} else {
+			data = values[len(values)-1]
+		}
 	}
 	return data, nil
 }

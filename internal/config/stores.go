@@ -91,19 +91,22 @@ func buildStores(h Harness, auto bool) []Store {
 
 	if auto && spec.dbEnv != "" {
 		if path := strings.TrimSpace(os.Getenv(spec.dbEnv)); path != "" && path != ":memory:" {
+			st := Store{Source: "env:" + spec.dbEnv}
 			root := os.Getenv(spec.envVar)
 			if root == "" {
 				home, _ := os.UserHomeDir()
 				root = filepath.Join(append([]string{home}, spec.homeSub...)...)
 			}
 			if InWSL() {
-				path, root = winToUnixWSL(path, wslMountRoot()), winToUnixWSL(root, wslMountRoot())
+				st.Xlate, st.Root = "win2unix", wslMountRoot()
+				path, root = winToUnixWSL(path, st.Root), winToUnixWSL(root, st.Root)
 			}
 			if !filepath.IsAbs(path) {
 				_, db := spec.underRoot(root)
 				path = filepath.Join(filepath.Dir(db), path)
 			}
-			push(Store{DB: path, Source: "env:" + spec.dbEnv})
+			st.DB = path
+			push(st)
 		}
 	}
 	if auto && known && spec.envVar != "" {
@@ -188,6 +191,33 @@ func (h Harness) TranscriptStore(path string) (Store, bool) {
 	return Store{}, false
 }
 
+// StoreRoot returns the filesystem root directory backing st for a known format,
+// stripping any known glob suffix (or taking filepath.Dir of a database store).
+func StoreRoot(format string, st Store) (string, bool) {
+	spec, ok := specFor(format)
+	if !ok {
+		return "", false
+	}
+	if st.Glob != "" && len(spec.fileSub) > 0 {
+		slashGlob := filepath.ToSlash(st.Glob)
+		for _, sub := range append([][]string{spec.fileSub}, spec.extraFileSubs...) {
+			suffix := "/" + strings.Join(sub, "/")
+			if dir, trimmed := strings.CutSuffix(slashGlob, suffix); trimmed {
+				root := cmp.Or(filepath.FromSlash(dir), string(filepath.Separator))
+				if strings.ContainsAny(root, "*?[") {
+					return "", false
+				}
+				return root, true
+			}
+		}
+		return "", false
+	}
+	if st.DB != "" {
+		return filepath.Dir(st.DB), true
+	}
+	return "", false
+}
+
 func (h Harness) TranscriptEnv(path string) (name, value string) {
 	st, ok := h.TranscriptStore(path)
 	if !ok {
@@ -200,19 +230,8 @@ func (h Harness) TranscriptEnv(path string) (name, value string) {
 	if !ok || len(spec.fileSub) == 0 || spec.envVar == "" {
 		return "", ""
 	}
-	var suffix string
-	for _, sub := range append([][]string{spec.fileSub}, spec.extraFileSubs...) {
-		candidate := string(filepath.Separator) + filepath.Join(sub...)
-		if strings.HasSuffix(st.Glob, candidate) {
-			suffix = candidate
-			break
-		}
-	}
-	if suffix == "" {
-		return "", ""
-	}
-	root := cmp.Or(strings.TrimSuffix(st.Glob, suffix), string(filepath.Separator))
-	if strings.ContainsAny(root, "*?[") {
+	root, ok := StoreRoot(h.Format, st)
+	if !ok {
 		return "", ""
 	}
 	root, err := filepath.Abs(root)

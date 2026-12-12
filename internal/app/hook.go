@@ -116,14 +116,18 @@ func installClaudeHook() error {
 		hooks[ev] = append(list, entry)
 	}
 	m["hooks"] = hooks
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	mode := os.FileMode(0o600)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	}
+	return axdir.WriteFileAtomic(path, data, mode)
 }
 
 func withoutAxHookstate(list []any) []any {

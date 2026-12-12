@@ -30,6 +30,7 @@ const (
 	evMouse
 	evResize
 	evCycle // popup binding, not a terminal escape sequence
+	evEOF
 )
 
 type ev struct {
@@ -65,15 +66,15 @@ func sharedOutput() (*os.File, error) {
 	return sharedOut, err
 }
 
-func sharedInput() (*os.File, chan ev, error) {
+func sharedInput() (*os.File, *termState, chan ev, error) {
 	inputMu.Lock()
 	defer inputMu.Unlock()
 	if sharedTTY != nil {
-		return sharedTTY, sharedEvents, nil
+		return sharedTTY, sharedOld, sharedEvents, nil
 	}
 	tty, err := openTTY()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	old, err := makeRawInput(tty)
 	events, stop, done := make(chan ev, 32), make(chan struct{}), make(chan struct{})
@@ -84,10 +85,10 @@ func sharedInput() (*os.File, chan ev, error) {
 	if err != nil {
 		restoreInput(tty, old)
 		tty.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	sharedTTY, sharedOld, sharedEvents, sharedStop, sharedCancel = tty, old, events, stop, cancel
-	return tty, events, nil
+	return tty, old, events, nil
 }
 
 func ShutdownInputForExec() {
@@ -126,6 +127,7 @@ type screen struct {
 	cols       int
 	events     chan ev
 	stopResize func()
+	stopTerm   func()
 	lastFrame  []string
 	mouse      bool
 }
@@ -144,6 +146,10 @@ func (s *screen) setMouse(enabled bool) {
 		return
 	}
 	s.mouse = enabled
+	setConsoleMouse(s.tty, enabled)
+	if s.out == nil {
+		return
+	}
 	if enabled {
 		s.out.WriteString(mouseReporting)
 	} else {
@@ -181,41 +187,64 @@ func openScreen() (*screen, error) {
 }
 
 func (s *screen) close() {
-	if s.stopResize == nil {
+	if s.stopResize == nil && s.stopTerm == nil {
 		return
 	}
-	s.stopResize()
-	s.stopResize = nil
-	s.out.WriteString(screenTeardown)
-	restoreInput(s.tty, s.old)
+	if s.stopTerm != nil {
+		s.stopTerm()
+		s.stopTerm = nil
+	}
+	if s.stopResize != nil {
+		s.stopResize()
+		s.stopResize = nil
+	}
+	if s.out != nil {
+		s.out.WriteString(screenTeardown)
+	}
+	if s.tty != nil {
+		restoreInput(s.tty, s.old)
+	}
 	restoreSharedOutputMode()
 }
 
 func (s *screen) suspend() {
-	s.stopResize()
-	s.out.WriteString(screenTeardown)
+	if s.stopTerm != nil {
+		s.stopTerm()
+		s.stopTerm = nil
+	}
+	if s.stopResize != nil {
+		s.stopResize()
+		s.stopResize = nil
+	}
+	if s.out != nil {
+		s.out.WriteString(screenTeardown)
+	}
 	restoreSharedOutputMode()
 	shutdownInput()
+	s.tty, s.old = nil, nil
 }
 
 func (s *screen) resume() error {
-	tty, events, err := sharedInput()
+	tty, old, events, err := sharedInput()
 	if err != nil {
 		return err
 	}
-
 	if err := reRawInput(tty); err != nil {
+		shutdownInput()
 		return err
 	}
 	out, err := sharedOutput()
 	if err != nil {
+		shutdownInput()
 		return err
 	}
-	s.tty, s.old, s.events, s.out = tty, sharedOld, events, out
+	s.tty, s.old, s.events, s.out = tty, old, events, out
 	s.stopResize = s.watchResize()
+	s.stopTerm = s.watchTerm()
 	s.measure()
 	s.out.WriteString(screenEnter)
 	s.lastFrame = nil
+	setConsoleMouse(s.tty, s.mouse)
 	if s.mouse {
 		s.out.WriteString(mouseReporting)
 	}
@@ -323,6 +352,11 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 		case "escape":
 			mode, pending = "", pending[:0]
 			switch b {
+			case 0x1b:
+				if !sendEv(out, stop, ev{t: evEsc}) {
+					return
+				}
+				mode = "escape"
 			case '[':
 				mode = "csi"
 			case 'O':

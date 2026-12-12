@@ -1,12 +1,15 @@
 package finder
 
 import (
+	"container/list"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -26,30 +29,71 @@ type previewResult struct {
 	rev     previewRevision
 	lines   []string
 	matches []int
+	bytes   int
+}
+
+func previewBytes(lines []string) int {
+	n := 0
+	for _, line := range lines {
+		n += len(line)
+	}
+	return n
+}
+
+func (p *picker) touchPreviewLRU(id previewID) {
+	if p.previewLRU == nil || p.previewElems == nil {
+		return
+	}
+	if el, ok := p.previewElems[id]; ok {
+		p.previewLRU.MoveToFront(el)
+	}
 }
 
 func (p *picker) cachePreview(result previewResult) {
 	if p.previewCache == nil {
 		p.previewCache = make(map[previewID]previewResult)
 	}
-	p.previewCache[result.previewID] = result
-	bytes := 0
-	for _, cached := range p.previewCache {
-		for _, line := range cached.lines {
-			bytes += len(line)
+	if p.previewLRU == nil {
+		p.previewLRU = list.New()
+		p.previewElems = make(map[previewID]*list.Element)
+		// Synchronize if tests pre-populated previewCache directly.
+		p.previewCacheBytes = 0
+		for id, existing := range p.previewCache {
+			b := previewBytes(existing.lines)
+			existing.bytes = b
+			p.previewCache[id] = existing
+			p.previewCacheBytes += b
+			p.previewElems[id] = p.previewLRU.PushBack(id)
 		}
 	}
-	for id, cached := range p.previewCache {
-		if len(p.previewCache) <= maxCachedPreviews && bytes <= maxPreviewCacheBytes {
+	result.bytes = previewBytes(result.lines)
+	if old, exists := p.previewCache[result.previewID]; exists {
+		p.previewCacheBytes -= old.bytes
+		if el, ok := p.previewElems[result.previewID]; ok {
+			p.previewLRU.MoveToFront(el)
+		} else {
+			p.previewElems[result.previewID] = p.previewLRU.PushFront(result.previewID)
+		}
+	} else {
+		p.previewElems[result.previewID] = p.previewLRU.PushFront(result.previewID)
+	}
+	p.previewCache[result.previewID] = result
+	p.previewCacheBytes += result.bytes
+	for p.previewLRU.Len() > 1 && (len(p.previewCache) > maxCachedPreviews || p.previewCacheBytes > maxPreviewCacheBytes) {
+		back := p.previewLRU.Back()
+		if back == nil {
 			break
 		}
-		if id == result.previewID {
-			continue
+		evictID := back.Value.(previewID)
+		if evictID == result.previewID {
+			break
 		}
-		for _, line := range cached.lines {
-			bytes -= len(line)
+		p.previewLRU.Remove(back)
+		delete(p.previewElems, evictID)
+		if cached, ok := p.previewCache[evictID]; ok {
+			p.previewCacheBytes -= cached.bytes
+			delete(p.previewCache, evictID)
 		}
-		delete(p.previewCache, id)
 	}
 }
 
@@ -80,6 +124,7 @@ func (p *picker) applyPreview(result previewResult) {
 	if result.query != "" {
 		p.contentInFlight = false
 		p.previewDirty = true
+		p.previewReset = true
 	}
 	p.cachePreview(result)
 	if cur, ok := p.cur(); ok && session.Key(cur) == result.key && p.previewQuery() == result.query {
@@ -89,6 +134,7 @@ func (p *picker) applyPreview(result previewResult) {
 
 func (p *picker) markPreviewDirty() {
 	p.previewDirty = true
+	p.previewReset = true
 	s, ok := p.cur()
 	if !ok {
 		p.clearPreview()
@@ -100,6 +146,7 @@ func (p *picker) markPreviewDirty() {
 	}
 	p.previewLeft, p.previewTop, p.previewKey = 0, 0, key
 	if cached, ok := p.previewCache[previewID{key, query}]; ok {
+		p.touchPreviewLRU(cached.previewID)
 		p.usePreview(cached)
 		return
 	}
@@ -139,6 +186,7 @@ func (p *picker) buildPreview() {
 		p.previewLeft, p.previewTop, p.previewKey = 0, 0, key
 	}
 	if cached, ok := p.previewCache[previewID{key, query}]; ok {
+		p.touchPreviewLRU(cached.previewID)
 		p.usePreview(cached)
 		if !cached.rev.same(s) {
 			p.kickPreviewFetch(s, query, nil)
@@ -169,6 +217,15 @@ func (p *picker) kickPreviewFetch(s session.Session, query string, inventory *mu
 	}
 	v, mx, ready, done := p.View, p.mx, p.previewReady, p.done
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				axlog.Printf("preview panic: %v", r)
+				select {
+				case ready <- previewResult{previewID: id, lines: []string{"Preview unavailable"}}:
+				case <-done:
+				}
+			}
+		}()
 		result := previewLines(v, mx, inventory, s, query)
 		select {
 		case ready <- result:
@@ -189,22 +246,35 @@ func previewLines(v View, mx mux.Multiplexer, inventory *mux.Inventory, s sessio
 	case s.Host != "" && v.RemotePreview != nil:
 		result.lines = v.RemotePreview(s)
 	case query != "":
-		data, err := os.ReadFile(view.TextFile(v.Config, s))
+		f, err := os.Open(view.TextFile(v.Config, s))
 		if err != nil {
 			result.lines, result.rev = []string{fmt.Sprintf("Cannot read transcript: %v", err)}, previewRevision{}
 			return result
 		}
+		data, err := io.ReadAll(io.LimitReader(f, maxPreviewCacheBytes+1))
+		_ = f.Close()
+		if err != nil {
+			result.lines, result.rev = []string{fmt.Sprintf("Cannot read transcript: %v", err)}, previewRevision{}
+			return result
+		}
+		truncated := len(data) > maxPreviewCacheBytes
+		if truncated {
+			data = data[:maxPreviewCacheBytes]
+		}
 		result.lines = strings.Split(string(data), "\n")
+		if truncated {
+			result.lines = append(result.lines, "… (transcript truncated at 8 MiB)")
+		}
 	default:
 		result.lines = strings.Split(view.Preview(v.Config, v.Models, s), "\n")
 	}
-	lowerQuery := strings.ToLower(query)
 	for i, line := range result.lines {
 		line = expandTabs(line)
 		result.lines[i] = line
 		if query != "" {
-			result.lines[i] = view.Highlight(line, query)
-			if strings.Contains(strings.ToLower(line), lowerQuery) {
+			var hit bool
+			result.lines[i], hit = view.HighlightMatch(line, query)
+			if hit {
 				result.matches = append(result.matches, i)
 			}
 		}
@@ -223,8 +293,11 @@ func previewRevisionFor(s session.Session) previewRevision {
 }
 
 func (r previewRevision) same(s session.Session) bool {
+	if r.file != s.File || !r.last.Equal(s.Last) {
+		return false
+	}
 	other := previewRevisionFor(s)
-	return r.file == other.file && r.last.Equal(other.last) && r.mtimeOK == other.mtimeOK && (!r.mtimeOK || r.mtime.Equal(other.mtime))
+	return r.mtimeOK == other.mtimeOK && (!r.mtimeOK || r.mtime.Equal(other.mtime))
 }
 
 func expandTabs(s string) string { return strings.ReplaceAll(s, "\t", "    ") }
@@ -250,7 +323,11 @@ func (p *picker) previewMaxTop() int {
 }
 
 func (p *picker) placePreview() {
-	maxTop := p.previewMaxTop()
+	p.placePreviewFor(p.previewViewH())
+}
+
+func (p *picker) placePreviewFor(viewH int) {
+	maxTop := max(len(p.preview)-viewH, 0)
 	if p.previewStick {
 		p.previewTop = maxTop
 		return

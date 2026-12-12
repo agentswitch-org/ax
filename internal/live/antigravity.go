@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -29,12 +28,15 @@ func AntigravityOpen(database, id string) bool {
 	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
-		return false
+		f, err = os.Open(path)
+		if err != nil {
+			return false
+		}
 	}
 	defer f.Close()
-	return errors.Is(axdir.Lock(f, false), syscall.EWOULDBLOCK)
+	return errors.Is(axdir.Lock(f, false), axdir.ErrLocked)
 }
 
 // AntigravitySession binds a foreground agy process to the one presence
@@ -44,7 +46,8 @@ func AntigravitySession(harnesses []config.Harness, pid int) string {
 	if pid <= 0 {
 		return ""
 	}
-	return antigravityOwner(harnesses, agyPresenceFiles(pid))
+	files, _ := agyPresenceFiles(pid)
+	return antigravityOwner(harnesses, files)
 }
 
 // A direct resume record describes the process at exec time. Never let a
@@ -61,7 +64,14 @@ func staleAntigravityLaunch(id string, e Entry) bool {
 		return true
 	}
 	cfg, err := config.Load()
-	return err != nil || AntigravitySession(cfg.Harnesses, e.PID) != id
+	if err != nil {
+		return true
+	}
+	files, ok := agyPresenceFiles(e.PID)
+	if !ok {
+		return false
+	}
+	return antigravityOwner(cfg.Harnesses, files) != id
 }
 
 func antigravityOwner(harnesses []config.Harness, files []string) string {
@@ -101,22 +111,22 @@ func antigravityDatabase(harnesses []config.Harness, presence string) string {
 	return ""
 }
 
-func agyPresenceFiles(pid int) []string {
+func agyPresenceFiles(pid int) ([]string, bool) {
 	return ownerFiles(pid, "agy", func(path string) bool { return strings.HasSuffix(path, ".lock") })
 }
 
-func ownerFiles(pid int, binary string, relevant func(string) bool) []string {
+func ownerFiles(pid int, binary string, relevant func(string) bool) ([]string, bool) {
 	var files []string
 	switch runtime.GOOS {
 	case "linux":
 		root := filepath.Join("/proc", strconv.Itoa(pid))
 		if name, err := os.ReadFile(filepath.Join(root, "comm")); err != nil || string(name) != binary+"\n" {
-			return nil
+			return nil, true
 		}
 		dir := filepath.Join(root, "fd")
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return nil
+			return nil, false
 		}
 		for _, entry := range entries {
 			path, err := os.Readlink(filepath.Join(dir, entry.Name()))
@@ -124,18 +134,30 @@ func ownerFiles(pid int, binary string, relevant func(string) bool) []string {
 				files = append(files, path)
 			}
 		}
+		return files, true
 	case "darwin":
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-w", "-a", "-p", strconv.Itoa(pid), "-c", "/^"+binary+"$/", "-Fn").Output()
-		if err != nil {
-			return nil
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		// lsof can exit non-zero on inaccessible FDs while still writing valid
+		// paths to stdout. Treat non-empty stdout as usable; an empty stdout
+		// with an exit error means no matching process/FDs.
+		if err != nil && len(out) == 0 {
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) {
+				return nil, false
+			}
+			return nil, true
 		}
 		for line := range strings.SplitSeq(string(out), "\n") {
 			if path, ok := strings.CutPrefix(line, "n"); ok && relevant(path) {
 				files = append(files, path)
 			}
 		}
+		return files, true
 	}
-	return files
+	return files, false
 }

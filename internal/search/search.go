@@ -2,10 +2,14 @@ package search
 
 import (
 	"bufio"
+	"context"
+	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 )
@@ -56,29 +60,64 @@ func (inproc) Matches(query string, files []string, perFile int) map[string][]in
 
 type ripgrep struct{}
 
+const (
+	rgMaxFilesPerBatch = 128
+	rgMaxBytesPerBatch = 16 << 10
+)
+
 func (ripgrep) Matches(query string, files []string, perFile int) map[string][]int {
 	query = strings.TrimSpace(query)
 	if query == "" || len(files) == 0 {
 		return nil
 	}
-	args := []string{"-n", "-H", "-i", "-F", "--null"}
+	base := []string{"--no-config", "--color=never", "--text", "-n", "-H", "-i", "-F", "--null"}
 	if perFile > 0 {
-		args = append(args, "-m", strconv.Itoa(perFile))
+		base = append(base, "-m", strconv.Itoa(perFile))
 	}
-	args = append(args, "--", query)
-	args = append(args, files...)
-	out, _ := exec.Command("rg", args...).Output()
+	base = append(base, "--", query)
+
 	res := map[string][]int{}
-	rest := string(out)
-	for rest != "" {
-		path, body, ok := strings.Cut(rest, "\x00")
-		if !ok {
-			break
+	for start := 0; start < len(files); {
+		end := start
+		bytes := 0
+		for end < len(files) && end-start < rgMaxFilesPerBatch {
+			add := len(files[end]) + 1
+			if end > start && bytes+add > rgMaxBytesPerBatch {
+				break
+			}
+			bytes += add
+			end++
 		}
-		record, tail, _ := strings.Cut(body, "\n")
-		rest = tail
-		if file, line, ok := splitMatch(path + "\x00" + record); ok {
-			res[file] = append(res[file], line)
+		batch := files[start:end]
+		start = end
+
+		args := make([]string, 0, len(base)+len(batch))
+		args = append(args, base...)
+		args = append(args, batch...)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, err := exec.CommandContext(ctx, "rg", args...).Output()
+		cancel()
+		if err != nil {
+			var ee *exec.ExitError
+			// rg exits 1 when no matches are found, and 2 on bad args/unreadable
+			// files (while still printing matches from readable files). Fall back
+			// to in-process search only when rg itself fails to execute or exits >2.
+			if !errors.As(err, &ee) || (ee.ExitCode() != 1 && !(ee.ExitCode() == 2 && len(out) > 0)) {
+				maps.Copy(res, inproc{}.Matches(query, batch, perFile))
+				continue
+			}
+		}
+		rest := string(out)
+		for rest != "" {
+			path, body, ok := strings.Cut(rest, "\x00")
+			if !ok {
+				break
+			}
+			record, tail, _ := strings.Cut(body, "\n")
+			rest = tail
+			if file, line, ok := splitMatch(path + "\x00" + record); ok {
+				res[file] = append(res[file], line)
+			}
 		}
 	}
 	return res

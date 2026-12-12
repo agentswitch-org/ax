@@ -306,7 +306,7 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 			continue
 		}
 		p := t.pane(loc, names)
-		if v, ok := s.views[t.Address]; ok && (t.Status.State != "" || v.Status != "") {
+		if v, ok := s.views[t.Address]; ok && !p.Shell() && (t.Status.State != "" || v.Status != "") {
 			p.Agent, p.AgentName = cmp.Or(t.Status.App, v.App, p.Cmd, "agent"), v.Name
 			// Core timestamps and turn counts belong to its reported status;
 			// the Desktop layout can lag by a refresh.
@@ -328,6 +328,10 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 		p.identifyClaude(cfg.Harnesses)
 		p.identifyCodex(cfg.Harnesses)
 		s.Panes = append(s.Panes, p)
+	}
+	identifyGrokPanes(s.Panes, cfg)
+	identifyPiPanes(s.Panes)
+	for _, p := range s.Panes {
 		s.Associate(p, p.SessionID)
 	}
 	if layoutErr != nil {
@@ -617,15 +621,15 @@ func RunDesktopPicker(exe, verb string) error {
 	child := exec.Command(exe, verb)
 	child.Env = append(os.Environ(), "AX_DESKTOP_ORIGIN="+os.Getenv("HC_TERMINAL_ID")+":"+source)
 	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := child.Run(); err != nil {
-		return err
-	}
+	runErr := child.Run()
+	var focusErr error
 	if origin.Pane != "" && origin.Pane != pane {
 		var current desktopFocus
-		current, err = desktopFocused()
-		if err == nil && current.Pane == pane {
-			err = desktopAction("pane.focus", desktopArgs{"pane": origin.Pane}, nil)
+		current, focusErr = desktopFocused()
+		if focusErr == nil && current.Pane == pane {
+			focusErr = desktopAction("pane.focus", desktopArgs{"pane": origin.Pane}, nil)
 		}
 	}
-	return errors.Join(err, desktopAction("pane.close", desktopArgs{"pane": pane}, nil))
+	closeErr := desktopAction("pane.close", desktopArgs{"pane": pane}, nil)
+	return errors.Join(runErr, focusErr, closeErr)
 }

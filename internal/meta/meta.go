@@ -19,7 +19,7 @@ type Meta struct {
 	Effort     string    `json:"effort,omitempty"`
 	Labels     []string  `json:"labels,omitempty"`
 	Archived   bool      `json:"archived,omitempty"`
-	ArchivedAt time.Time `json:"archived_at,omitempty,omitzero"`
+	ArchivedAt time.Time `json:"archived_at,omitzero"`
 	Updated    time.Time `json:"updated,omitempty"`
 }
 
@@ -86,7 +86,7 @@ func LoadAll() map[string]Meta {
 	if err != nil {
 		if !os.IsNotExist(err) {
 			axlog.Printf("read metadata directory: %v", err)
-			if loadAll.dir == d {
+			if loadAll.dir == d && loadAll.out != nil {
 				return loadAll.out
 			}
 		}
@@ -123,6 +123,12 @@ func Save(id string, m Meta) error {
 	if err := axdir.ValidateSessionID(id); err != nil {
 		return err
 	}
+	return axdir.WithLock(path(id)+".lock", func() error {
+		return saveUnlocked(id, m)
+	})
+}
+
+func saveUnlocked(id string, m Meta) error {
 	m.Updated = time.Now()
 	if err := axdir.WriteJSON(path(id), m); err != nil {
 		return err
@@ -136,20 +142,14 @@ func Update(id string, fn func(*Meta)) error {
 		return err
 	}
 	file := path(id)
-	lock, err := os.OpenFile(file+".lock", os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err := axdir.Lock(lock, true); err != nil {
-		return err
-	}
-	m, err := readMeta(file)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	fn(&m)
-	return Save(id, m)
+	return axdir.WithLock(file+".lock", func() error {
+		m, err := readMeta(file)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		fn(&m)
+		return saveUnlocked(id, m)
+	})
 }
 
 func SetArchived(id string, archived bool) error {

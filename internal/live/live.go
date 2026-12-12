@@ -64,11 +64,18 @@ func Snapshot() map[string]Entry {
 	if err != nil {
 		return out
 	}
+	now := time.Now()
 	for _, e := range es {
 		if strings.HasPrefix(e.Name(), ".") || axdir.ValidateSessionID(e.Name()) != nil {
 			continue
 		}
 		if entry := launchRecord(e.Name()); entry.PID > 0 && !staleAntigravityLaunch(e.Name(), entry) && !staleOpenCodeLaunch(e.Name(), entry) && !stalePiLaunch(e.Name(), entry) {
+			if !Running(entry) {
+				if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > time.Hour {
+					_ = os.Remove(filepath.Join(d, e.Name()))
+					continue
+				}
+			}
 			out[e.Name()] = entry
 		}
 	}
@@ -92,6 +99,17 @@ func launchRecord(id string) Entry {
 		return Entry{}
 	}
 	return Entry{Cmd: parts[3], PID: pid, StartToken: parts[2]}
+}
+
+func Lookup(id string) (Entry, bool) {
+	if axdir.ValidateSessionID(id) != nil {
+		return Entry{}, false
+	}
+	entry := launchRecord(id)
+	if entry.PID <= 0 || staleAntigravityLaunch(id, entry) || staleOpenCodeLaunch(id, entry) || stalePiLaunch(id, entry) {
+		return Entry{}, false
+	}
+	return entry, true
 }
 
 // LaunchPendingOrRunning is a veto only. A process still in onboarding may

@@ -79,14 +79,41 @@ type receipt struct {
 
 type keymapEdit func([]byte, ownership) ([]byte, ownership, error)
 
-func updateKeymap(path string, allowMissing bool, render keymapEdit, validate func([]byte) error, activate, check func() error) error {
+func resolveSymlinkTarget(path string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
-	} else if !allowMissing || !os.IsNotExist(err) {
+		return filepath.Abs(resolved)
+	}
+	cur := path
+	for range 16 {
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return filepath.Abs(cur)
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return filepath.Abs(cur)
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		cur = target
+	}
+	return "", fmt.Errorf("too many symlinks resolving %s", path)
+}
+
+func updateKeymap(path string, allowMissing bool, render keymapEdit, validate func([]byte) error, activate, check func() error) error {
+	resolved, err := resolveSymlinkTarget(path)
+	if err != nil {
 		return err
 	}
-	path, err := filepath.Abs(path)
-	if err != nil {
+	path = resolved
+	if _, err := os.Stat(path); os.IsNotExist(err) && !allowMissing {
 		return err
 	}
 	dir := filepath.Dir(path)

@@ -67,6 +67,24 @@ func main() {
 		return
 	}
 
+	if len(rawArgs) == 1 {
+		switch rawArgs[0] {
+		case "version", "--version":
+			printVersion()
+			return
+		case "help", "-h", "--help":
+			usage()
+			return
+		case "log":
+			os.Stdout.Write(axlog.Dump())
+			return
+		}
+	}
+	if len(rawArgs) >= 2 && isKnownVerb(rawArgs[0]) && (rawArgs[1] == "--help" || rawArgs[1] == "-h") {
+		usage()
+		return
+	}
+
 	cfg, err := config.Load()
 	if len(rawArgs) > 0 && rawArgs[0] == "__ax_permissions" {
 		if err == nil {
@@ -74,7 +92,8 @@ func main() {
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ax: permissions:", err)
-			if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stderr.Fd())) {
+			detachedPreStop := os.Getenv("AX_PERMISSIONS_DETACHED") == "1" && app.IsPermissionPreStop(err)
+			if !detachedPreStop && term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stderr.Fd())) {
 				fmt.Fprint(os.Stderr, "Press Enter to dismiss. ")
 				fmt.Scanln()
 			}
@@ -83,11 +102,13 @@ func main() {
 		return
 	}
 	action, name, args := classifyCmd(rawArgs, cfg)
-	if err != nil && name != "help" && name != "--help" && name != "-h" && name != "version" && name != "--version" {
+	verbHelp := action == actionVerb && len(args) > 0 && (args[0] == "--help" || args[0] == "-h")
+	if err != nil && !verbHelp && name != "help" && name != "--help" && name != "-h" && name != "version" && name != "--version" && name != "log" {
 		fmt.Fprintln(os.Stderr, "ax: config:", err)
 		os.Exit(1)
 	}
-	if err == nil && term.IsTerminal(int(os.Stdin.Fd())) && name != "hook" && name != "hookstate" {
+	needsBindingSync := action == actionPick || (action == actionVerb && (name == "pick" || (name == "bindings" && (len(args) == 0 || args[0] != "off"))))
+	if err == nil && needsBindingSync && term.IsTerminal(int(os.Stdin.Fd())) {
 		if err := muxkeys.Sync(cfg.MuxBindingHistory == nil || *cfg.MuxBindingHistory); err != nil {
 			fmt.Fprintln(os.Stderr, "ax: mux binding history:", err)
 		}
@@ -147,25 +168,32 @@ func main() {
 		case "models":
 			app.UpdateModels(cfg, args)
 		case "version", "--version":
-			v := "ax " + build.Display()
-			detail := []string{}
-			if build.Commit != "" {
-				detail = append(detail, build.Commit)
-			}
-			if build.Date != "" {
-				detail = append(detail, "built "+build.Date)
-			}
-			if len(detail) > 0 {
-				v += " (" + strings.Join(detail, ", ") + ")"
-			}
-			fmt.Println(v)
+			printVersion()
 		case "help", "-h", "--help":
 			usage()
 		}
 	}
 }
 
+func printVersion() {
+	v := "ax " + build.Display()
+	detail := []string{}
+	if build.Commit != "" {
+		detail = append(detail, build.Commit)
+	}
+	if build.Date != "" {
+		detail = append(detail, "built "+build.Date)
+	}
+	if len(detail) > 0 {
+		v += " (" + strings.Join(detail, ", ") + ")"
+	}
+	fmt.Println(v)
+}
+
 func tryExtension(cmd string, args []string) bool {
+	if cmd == "" || strings.ContainsAny(cmd, `/\`) {
+		return false
+	}
 	path, err := exec.LookPath("ax-" + cmd)
 	if err != nil {
 		return false
@@ -217,8 +245,17 @@ func classifyCmd(args []string, cfg config.Config) (action dispatchAction, name 
 			return actionHarness, cmd, rest
 		}
 	}
-	if _, err := exec.LookPath("ax-" + cmd); err == nil {
-		return actionExtension, cmd, rest
+	if cmd == "antigravity" {
+		for _, h := range cfg.Harnesses {
+			if h.Format == "antigravity" {
+				return actionHarness, h.Name, rest
+			}
+		}
+	}
+	if !strings.ContainsAny(cmd, `/\`) {
+		if _, err := exec.LookPath("ax-" + cmd); err == nil {
+			return actionExtension, cmd, rest
+		}
 	}
 	if cfg.DefaultHarness != "" {
 		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
@@ -238,7 +275,7 @@ func nearVerb(cmd string) string {
 	for _, v := range []string{
 		"pick", "new", "list", "attach", "preview", "search", "kill",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
-		"metrics", "host", "config", "hook", "skill",
+		"metrics", "host", "config", "hook", "skill", "bindings",
 		"log", "models", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
@@ -313,7 +350,7 @@ func usage() {
                           read turns (--since N, --limit N, --format json|text)
                           --follow streams updates (--active, --from-now,
                           --with-content, --timeout D, --events LIST)
-  ax send [--host H] <id> [TEXT] [--stdin] [--interrupt] [--no-enter]
+  ax send [--host H] [--stdin] [--interrupt] [--no-enter] <id> [--] [TEXT]
                           send input through the session's multiplexer
   ax kill [--host H] <id>...
                           stop selected sessions

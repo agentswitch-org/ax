@@ -40,6 +40,39 @@ func OpenedAt(key string) time.Time {
 	return at
 }
 
+// OpenedMap holds all recorded session-open timestamps loaded in a single
+// directory scan, avoiding N per-session file stats/opens during indexing.
+type OpenedMap map[string]time.Time
+
+func LoadAllOpened() OpenedMap {
+	d := axdir.StatePath("opened")
+	entries, err := os.ReadDir(d)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	out := make(OpenedMap, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(d, e.Name()))
+		if err != nil {
+			continue
+		}
+		if at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(data))); err == nil {
+			out[e.Name()] = at
+		}
+	}
+	return out
+}
+
+func (m OpenedMap) At(key string) time.Time {
+	if len(m) == 0 {
+		return time.Time{}
+	}
+	return m[openedName(key)]
+}
+
 func SaveOpened(key string, at time.Time) error {
 	finish, err := BeginOpened(key, at)
 	if err != nil {

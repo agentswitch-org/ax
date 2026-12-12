@@ -27,23 +27,21 @@ func Add(old, new string) error {
 		return nil
 	}
 	axdir.State()
-	lock, err := os.OpenFile(path()+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err := axdir.Lock(lock, true); err != nil {
-		return err
-	}
-	m, err := Load()
-	if err != nil {
-		return err
-	}
-	for k, v := range m {
-		if v == old {
-			m[k] = new
+	return axdir.WithLock(path()+".lock", func() error {
+		m, err := Load()
+		if err != nil {
+			return err
 		}
-	}
-	m[old] = new
-	return axdir.WriteJSON(path(), m)
+		for k, v := range m {
+			if v == old {
+				if k == new {
+					delete(m, k)
+				} else {
+					m[k] = new
+				}
+			}
+		}
+		m[old] = new
+		return axdir.WriteJSON(path(), m)
+	})
 }

@@ -19,6 +19,8 @@ func terminate(pid int) error {
 	return p.Kill()
 }
 
+func terminateForce(pid int) error { return terminate(pid) }
+
 func processStartToken(pid int) string {
 	if pid <= 0 || uint64(pid) > 1<<32-1 {
 		return ""

@@ -7,7 +7,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/models"
 	"github.com/agentswitch-org/ax/internal/session"
-	"github.com/mattn/go-runewidth"
+	terminal "github.com/charmbracelet/x/ansi"
 )
 
 func TestRunColumnKeyAndDeprecatedGroupAlias(t *testing.T) {
@@ -125,7 +125,7 @@ func TestFitKeepsConfiguredCharacterWidths(t *testing.T) {
 	for _, text := range []string{"αβγ", "界界", "a👩‍💻Z", "éxy"} {
 		for width := 0; width < 8; width++ {
 			got := Fit("\x1b[31m"+text, width)
-			want := runewidth.Truncate(text, width, "")
+			want := terminal.Truncate(text, width, "")
 			if StripANSI(got) != want || Width(got) > width {
 				t.Fatalf("fit %q at %d cells = %q, want %q", text, width, got, want)
 			}

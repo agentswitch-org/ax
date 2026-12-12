@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 var navigatorEditor = regexp.MustCompile(`(?i)^g?(view|l?n?vim?x?|fzf)(diff)?$`)
@@ -32,7 +34,9 @@ func NavigateHerdr(key, direction string) error {
 			return h.call("pane.send_keys", herdrParams{"pane_id": pane, "keys": []string{k}}, nil)
 		}
 	}
-	out, err := exec.Command("herdr", "pane", "focus", "--pane", pane, "--direction", dir).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "herdr", "pane", "focus", "--pane", pane, "--direction", dir).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("Herdr pane focus: %w: %s", err, strings.TrimSpace(string(out)))
 	}

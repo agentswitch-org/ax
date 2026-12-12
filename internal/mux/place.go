@@ -98,9 +98,25 @@ func (tmux) createLocation(parent Location, name string) (Location, error) {
 	return loc, err
 }
 
-func (zellij) createLocation(parent Location, name string) (Location, error) {
+func (z zellij) createLocation(parent Location, name string) (Location, error) {
 	owner := parent.Session
 	tab := -1
+	pair := parent.SessionID == "" && parent.Session != ""
+	if pair {
+		if err := z.launchNewPath(parent.Session, AgentPlacement{Title: name, ExactTitle: true}, false); err != nil {
+			return Location{}, err
+		}
+		panes, err := zellijPanes(parent.Session)
+		if err != nil {
+			return Location{}, err
+		}
+		for _, p := range panes {
+			if !p.Plugin && p.TabName == name {
+				return zellijLocation(parent.Session, p), nil
+			}
+		}
+		return Location{}, fmt.Errorf("Zellij did not confirm %q in session %q", name, parent.Session)
+	}
 	if parent.SessionID == "" {
 		if strings.HasPrefix(name, "-") || strings.Contains(name, "://") {
 			return Location{}, fmt.Errorf("enter a local Zellij session name")
@@ -113,7 +129,9 @@ func (zellij) createLocation(parent Location, name string) (Location, error) {
 		}
 		owner = name
 	} else {
-		out, err := zellijOutput(owner, "action", "new-tab", "--name", name, "--no-focus")
+		tabArgs := append([]string{"action", "new-tab"}, zellijNameFlag(name)...)
+		tabArgs = append(tabArgs, "--no-focus")
+		out, err := zellijOutput(owner, tabArgs...)
 		if err != nil {
 			return Location{}, err
 		}
@@ -196,6 +214,49 @@ func (t tmux) NewPane(dst Location, command string) error { return t.splitTarget
 // split-window succeeded must not look like a failed permission request.
 func (t tmux) StagePane(dst Location, command string) error {
 	return t.splitTarget(dst, command, false)
+}
+
+// DisarmTmuxPaneExit clears AX's remain-on-exit respawn hook on paneID when
+// its root process is expectedPID, so replacing an AX-launched pane closes
+// cleanly instead of leaving a stray shell split. Returns a restore func if
+// the caller aborts before stopping the process.
+func DisarmTmuxPaneExit(paneID string, expectedPID int) func() {
+	if paneID == "" || expectedPID <= 0 || os.Getenv("TMUX") == "" {
+		return nil
+	}
+	out, err := tmuxOutput("display-message", "-p", "-t", paneID, "#{pane_pid}\t#{remain-on-exit}")
+	if err != nil {
+		return nil
+	}
+	pidText, remain, ok := strings.Cut(out, "\t")
+	if !ok || pidText != strconv.Itoa(expectedPID) || (remain != "on" && remain != "1") {
+		return nil
+	}
+	oldHook, _ := tmuxOutput("show-hooks", "-pv", "-t", paneID, "pane-died")
+	_ = runTmux("set-hook", "-pu", "-t", paneID, "pane-died")
+	_ = runTmux("set-option", "-pu", "-t", paneID, "remain-on-exit")
+	return func() {
+		_ = runTmux("set-option", "-p", "-t", paneID, "remain-on-exit", "on")
+		if oldHook != "" {
+			_ = runTmux("set-hook", "-p", "-t", paneID, "pane-died", oldHook)
+		}
+	}
+}
+
+// ArmTmuxPaneExit configures a freshly staged replacement pane with the same
+// @ax_session tag and shell-respawn hook used by normal AX launches.
+func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
+	if paneID == "" || os.Getenv("TMUX") == "" {
+		return
+	}
+	if sessionID != "" {
+		_ = runTmux("set-option", "-p", "-t", paneID, "@ax_session", sessionID)
+	}
+	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
+		hook := `set-hook -pu pane-died; set-option -pu @ax_session; respawn-pane /bin/sh -c 'exec "${SHELL:-/bin/sh}" -l'; set-option -pu remain-on-exit`
+		_ = runTmux("set-option", "-p", "-t", paneID, "remain-on-exit", "on")
+		_ = runTmux("set-hook", "-p", "-t", paneID, "pane-died", hook)
+	}
 }
 
 func (t tmux) splitTarget(dst Location, command string, focus bool) error {
@@ -363,7 +424,7 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 	}
 	args = append(args, "-P", "-F", "#{pane_id}")
 	if a.Dir != "" {
-		args = append(args, "-c", a.Dir)
+		args = append(args, "-c", tmuxLiteralName(a.Dir))
 	}
 	pane, err := tmuxOutput(append(args, "/bin/sh", "-c", command)...)
 	if err != nil {
@@ -413,7 +474,7 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 	}
 	args := []string{"break-pane", "-d", "-s", a.Pane, "-t", dst.SessionID + ":"}
 	if count != "1" {
-		args = append(args, "-n", a.Title)
+		args = append(args, "-n", tmuxLiteralName(a.Title))
 	}
 	err = runTmux(args...)
 	if seed != "" {

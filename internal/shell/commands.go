@@ -44,7 +44,41 @@ func commands(source string, depth int) ([][]string, error) {
 func argvCommands(argv []string, depth int, result [][]string) ([][]string, error) {
 	for len(argv) > 0 {
 		switch filepath.Base(argv[0]) {
-		case "exec", "command", "nohup", "env":
+		case "exec":
+			argv = argv[1:]
+			for len(argv) > 0 {
+				if argv[0] == "--" {
+					argv = argv[1:]
+					break
+				}
+				if argv[0] == "-a" && len(argv) >= 2 {
+					argv = argv[2:]
+					continue
+				}
+				if argv[0] == "-c" || argv[0] == "-l" {
+					argv = argv[1:]
+					continue
+				}
+				break
+			}
+		case "env":
+			argv = argv[1:]
+			for len(argv) > 0 {
+				if argv[0] == "--" {
+					argv = argv[1:]
+					break
+				}
+				if (argv[0] == "-u" || argv[0] == "-C" || argv[0] == "--unset" || argv[0] == "--chdir") && len(argv) >= 2 {
+					argv = argv[2:]
+					continue
+				}
+				if strings.HasPrefix(argv[0], "-") || strings.Contains(argv[0], "=") {
+					argv = argv[1:]
+					continue
+				}
+				break
+			}
+		case "command", "nohup":
 			argv = argv[1:]
 			for len(argv) > 0 && (argv[0] == "--" || strings.Contains(argv[0], "=")) {
 				argv = argv[1:]

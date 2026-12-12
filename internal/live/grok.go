@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/google/uuid"
@@ -28,12 +27,12 @@ func ReadGrokOwners(harnesses []config.Harness) GrokOwners {
 			continue
 		}
 		for _, st := range h.EffectiveStores() {
-			root, ok := strings.CutSuffix(filepath.ToSlash(st.Glob), "/sessions/*/*/summary.json")
+			root, ok := config.StoreRoot("grok", st)
 			if !ok || seen[root] {
 				continue
 			}
 			seen[root] = true
-			b, err := os.ReadFile(filepath.Join(filepath.FromSlash(root), "active_sessions.json"))
+			b, err := os.ReadFile(filepath.Join(root, "active_sessions.json"))
 			var entries GrokOwners
 			if err == nil && json.Unmarshal(b, &entries) == nil {
 				owners = append(owners, entries...)

@@ -44,6 +44,8 @@ isolation_arg = "--standalone"
 launch = "opencode {args}"
 resume_argv = ["opencode", "--session", "{id}", "{isolation}"]
 launch_argv = ["opencode"]
+skip_permissions = "--auto"
+guarded_permissions = "--auto=false"
 
 [[harness]]
 name = "grok"
@@ -57,7 +59,7 @@ resume_argv = ["grok", "--resume", "{id}"]
 launch_argv = ["grok", "--session-id", "{newid}"]
 
 [[harness]]
-name = "antigravity"
+name = "agy"
 db = ["~/.gemini/antigravity-cli/conversation_summaries.db"]
 format = "antigravity"
 resume = "cd {dir} && agy --conversation {id} {args}"
@@ -65,4 +67,4 @@ launch = "agy {args}"
 resume_argv = ["agy", "--conversation", "{id}"]
 launch_argv = ["agy"]
 skip_permissions = "--dangerously-skip-permissions"
-guarded_permissions = "--mode plan"
+guarded_permissions = "--dangerously-skip-permissions=false"

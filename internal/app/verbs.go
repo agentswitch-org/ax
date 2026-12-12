@@ -38,31 +38,36 @@ func exitOnError(err error, code int, prefix string) {
 	}
 }
 
+func tagValueFlag(arg string) bool {
+	return slices.Contains([]string{"--name", "--run", "--group", "--add-label", "--rm-label", "--task", "--outcome"}, arg)
+}
+
 func tagRoute(args []string) (host string, rest []string) {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return "", args
-	}
-	return dehost(args)
+	host, rest, _, _ = routeHostErr(args, tagValueFlag, false)
+	return host, rest
 }
 
 func (a App) Tag(args []string) {
-	if host, rest := tagRoute(args); host != "" {
+	host, rest, _, err := routeHostErr(args, tagValueFlag, false)
+	exitOnError(err, 2, "ax tag:")
+	if host != "" {
 		a.remoteVerb("tag", host, rest, false)
 		return
 	}
 	id := ""
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		id, args = args[0], args[1:]
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		id, rest = rest[0], rest[1:]
 	} else {
 		id = os.Getenv("AX_SESSION_ID")
 	}
 	if id == "" {
 		exitf(2, "ax: tag needs a session id (pass one, or run inside a session)")
+		return
 	}
 	id = resolveID(id)
 	var name, group *string
 	var add, rm []string
-	pos, err := parseFlags(args, map[string]any{"--name": &name, "--run": &group, "--group": &group, "--add-label": &add, "--rm-label": &rm}, true)
+	pos, err := parseFlags(rest, map[string]any{"--name": &name, "--run": &group, "--group": &group, "--add-label": &add, "--rm-label": &rm}, true)
 	exitOnError(err, 2, "ax tag:")
 	if len(pos) != 0 {
 		exitOnError(fmt.Errorf("unexpected argument %q", pos[0]), 2, "ax tag:")
@@ -85,35 +90,82 @@ func (a App) Tag(args []string) {
 	}), 1, "ax:")
 }
 
+func parseSendArgs(args []string) (id, text string, stdin, noEnter, interrupt, hasText bool, err error) {
+	var pos []string
+	afterDashDash := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		// Once <id> and at least one message token have been seen, treat all
+		// remaining arguments as literal message text so flags inside a prompt
+		// (like "--interrupt" or "--stdin") are never interpreted.
+		if !afterDashDash && len(pos) <= 1 {
+			switch arg {
+			case "--":
+				afterDashDash = true
+				continue
+			case "--stdin":
+				stdin = true
+				continue
+			case "--no-enter":
+				noEnter = true
+				continue
+			case "--interrupt":
+				interrupt = true
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				if len(pos) == 0 {
+					return "", "", false, false, false, false, fmt.Errorf("unknown flag %q", arg)
+				}
+				// After <id>, an unrecognized leading "-" token begins message text.
+			}
+		}
+		pos = append(pos, arg)
+	}
+	if len(pos) == 0 {
+		return "", "", false, false, false, false, fmt.Errorf("needs a session id")
+	}
+	id = pos[0]
+	if len(pos) > 1 {
+		if stdin {
+			return "", "", false, false, false, false, fmt.Errorf("cannot combine positional text with --stdin")
+		}
+		text = strings.Join(pos[1:], " ")
+		hasText = true
+	}
+	return id, text, stdin, noEnter, interrupt, hasText, nil
+}
+
 func (a App) Send(args []string) {
-	if host, rest := dehost(args); host != "" {
+	host, rest, err := dehostErr(args, false)
+	exitOnError(err, 2, "ax send:")
+	if host != "" {
 		a.remoteVerb("send", host, rest, false)
 		return
 	}
-	stdin, noEnter, interrupt := false, false, false
-	pos, err := parseFlags(args, map[string]any{"--stdin": &stdin, "--no-enter": &noEnter, "--interrupt": &interrupt}, false)
+	id, text, stdin, noEnter, interrupt, hasText, err := parseSendArgs(rest)
 	exitOnError(err, 2, "ax send:")
-	if len(pos) == 0 {
-		exitf(2, "ax: send needs a session id")
-	}
-	id := pos[0]
 	if adopt.IsNativeID(id) {
 		exitf(1, "ax send: use `ax preview %s` to check the linked Session, then send to its Session ID", id)
 		return
 	}
-	text := strings.Join(pos[1:], " ")
 	if stdin {
 		b, err := io.ReadAll(os.Stdin)
 		exitOnError(err, 1, "ax send:")
 		text = strings.TrimRight(string(b), "\n")
+		hasText = true
 	}
 	id = resolveID(id)
 
 	if e, ok := live.Snapshot()[id]; ok && !live.Running(e) {
 		exitf(1, "ax: %s", notRunningHint(id))
+		return
 	}
 	if interrupt {
 		exitOnError(a.mux.Interrupt(id), 1, "ax send:")
+		if !hasText {
+			return
+		}
 	}
 	if err := a.mux.Send(id, text, !noEnter); err != nil {
 		if state.Terminal(id) {
@@ -121,25 +173,39 @@ func (a App) Send(args []string) {
 		} else {
 			fmt.Fprintln(os.Stderr, "ax:", err)
 		}
-		os.Exit(1)
+		exitFn(1)
 	}
 }
 
 func (a App) Host(args []string) {
 	if len(args) == 0 {
-		exitf(2, "usage: ax host register --name N --transport T [--ax PATH] | ax host deregister --name N")
+		exitf(2, "usage: ax host register --name N --transport T [--ax PATH] [--shell posix|pwsh] | ax host deregister --name N")
+		return
 	}
 	sub, args := args[0], args[1:]
 	var r hosts.Record
-	_, err := parseFlags(args, map[string]any{"--name": &r.Name, "--transport": &r.Transport, "--ax": &r.Ax}, true)
+	pos, err := parseFlags(args, map[string]any{"--name": &r.Name, "--transport": &r.Transport, "--ax": &r.Ax, "--shell": &r.Shell}, true)
 	exitOnError(err, 2, "ax host:")
+	if len(pos) > 0 {
+		exitf(2, "ax host: unexpected argument %q", pos[0])
+		return
+	}
 	switch sub {
 	case "register":
 		if r.Name == "" || r.Transport == "" {
 			exitf(2, "ax: host register needs --name and --transport")
+			return
 		}
 		exitOnError(hosts.Register(r), 1, "ax:")
 	case "deregister":
+		if r.Name == "" {
+			exitf(2, "ax: host deregister needs --name")
+			return
+		}
+		if err := hosts.ValidateName(r.Name); err != nil {
+			exitf(2, "ax: %v", err)
+			return
+		}
 		hosts.Deregister(r.Name)
 	default:
 		exitf(2, "ax: unknown host subcommand %q", sub)
@@ -154,7 +220,7 @@ func (a App) Metrics(args []string) {
 	snap := metrics.Build(cfg, models.Load())
 	switch {
 	case jsonOut:
-		json.NewEncoder(os.Stdout).Encode(snap)
+		exitOnError(json.NewEncoder(os.Stdout).Encode(snap), 1, "ax metrics:")
 	case promOut:
 		fmt.Print(metrics.RenderProm(snap))
 	default:
@@ -168,6 +234,7 @@ func (a App) Move(args []string) {
 	exitOnError(err, 2, "ax move:")
 	if tag == "" && group == "" && len(ids) == 0 {
 		exitf(2, "ax move: need --tag k=v, --run R, or session ids")
+		return
 	}
 	if to == "" {
 		switch {
@@ -181,17 +248,20 @@ func (a App) Move(args []string) {
 			to = group
 		default:
 			exitf(2, "ax move: --to NAME required with explicit ids")
+			return
 		}
 	}
 	cfg := loadConfig()
+	sessions := session.Index(cfg)
 	var picked []session.Session
 	switch {
 	case len(ids) > 0:
 		for _, id := range ids {
-			picked = append(picked, session.Session{Details: session.Details{ID: id}})
+			resolved := resolveIDFromSessions(id, sessions)
+			picked = append(picked, session.Session{Details: session.Details{ID: resolved}})
 		}
 	default:
-		for _, s := range session.Index(cfg) {
+		for _, s := range sessions {
 			if group != "" && s.Group != group {
 				continue
 			}
@@ -201,10 +271,11 @@ func (a App) Move(args []string) {
 			picked = append(picked, s)
 		}
 	}
-	moved := 0
+	moved, failed := 0, 0
 	for _, s := range picked {
 		if err := a.mux.MoveWindow(s.ID, to); err != nil {
 			fmt.Fprintf(os.Stderr, "skip %s: %v\n", short(s), err)
+			failed++
 			continue
 		}
 		fmt.Printf("moved %s -> %s\n", short(s), to)
@@ -212,6 +283,10 @@ func (a App) Move(args []string) {
 	}
 	if moved == 0 {
 		exitf(1, "ax move: nothing moved (no open windows matched)")
+		return
+	}
+	if failed > 0 {
+		exitFn(1)
 	}
 }
 
@@ -272,11 +347,17 @@ func (a App) Read(args []string) {
 		}
 	}
 
-	if host, rest, streaming := readRoute(args); host != "" {
+	host, rest, streaming, err := routeHostErr(args, readValueFlag, false)
+	exitOnError(err, 2, "ax read:")
+	if host != "" {
 		a.remoteVerb("read", host, rest, streaming)
 		return
 	}
-	o, id := parseReadArgs(args)
+	o, id := parseReadArgs(rest)
+	if id == "" {
+		exitf(2, "usage: ax read [--host HOST] <id> [--since N] [--limit N] [--format json|text] [--follow]")
+		return
+	}
 	cfg := loadConfig()
 	sessions := session.Index(cfg)
 	target, err := readTarget(cfg, sessions, id, o)
@@ -300,6 +381,14 @@ func parseReadArgs(args []string) (readOpts, string) {
 		"--timeout": &o.timeout, "--events": &events,
 	}, true)
 	exitOnError(err, 2, "ax read:")
+	if o.format != "json" && o.format != "text" {
+		exitf(2, "ax read: --format must be json or text, got %q", o.format)
+		return o, ""
+	}
+	if len(pos) > 1 {
+		exitf(2, "ax read: unexpected argument %q", pos[1])
+		return o, ""
+	}
 	if len(pos) > 0 {
 		id = pos[0]
 	}
@@ -382,14 +471,32 @@ func (a App) readFollow(cfg config.Config, id string, target follow.Target, o re
 		}
 		target = fresh
 	}
-	exitOnError(encodeFollowEvents(os.Stdout, follow.Stream(ctx, target, fo), o.limit), 1, "ax read:")
+	exitOnError(writeFollowEvents(os.Stdout, follow.Stream(ctx, target, fo), o.limit, o.format), 1, "ax read:")
 }
 
 func encodeFollowEvents(w io.Writer, events iter.Seq[follow.Event], limit int) error {
+	return writeFollowEvents(w, events, limit, "json")
+}
+
+func writeFollowEvents(w io.Writer, events iter.Seq[follow.Event], limit int, format string) error {
 	enc := json.NewEncoder(w)
 	n := 0
 	for ev := range events {
-		if err := enc.Encode(ev); err != nil {
+		var err error
+		if format == "text" {
+			ts, _ := time.Parse(time.RFC3339, ev.Ts)
+			detail := cmp.Or(ev.Preview, ev.Hint, ev.Reason)
+			if ev.Role != "" {
+				_, err = fmt.Fprintf(w, "[%s %s %s] %s\n", ev.Event, ev.Role, view.TurnTime(ts), strings.TrimSpace(detail))
+			} else if detail != "" {
+				_, err = fmt.Fprintf(w, "[%s] %s\n", ev.Event, strings.TrimSpace(detail))
+			} else {
+				_, err = fmt.Fprintf(w, "[%s]\n", ev.Event)
+			}
+		} else {
+			err = enc.Encode(ev)
+		}
+		if err != nil {
 			return err
 		}
 		if n++; limit > 0 && n >= limit {
@@ -438,7 +545,7 @@ func filterActive(sessions []session.Session, snap map[string]live.Entry) []sess
 		}
 		// New agy conversations get their ID after launch, so there may
 		// be no AX process record even when the conversation is open.
-		if s.Harness == "antigravity" && live.AntigravityOpen(s.Database, s.ID) {
+		if cmp.Or(s.Format, s.Harness) == "antigravity" && live.AntigravityOpen(s.Database, s.ID) {
 			return false
 		}
 		e, ok := snap[s.ID]

@@ -21,7 +21,8 @@ func Printf(format string, args ...any) {
 	defer mu.Unlock()
 	p := Path()
 	if fi, err := os.Stat(p); err == nil && fi.Size() > maxSize {
-		os.Rename(p, p+".1")
+		_ = os.Remove(p + ".1")
+		_ = os.Rename(p, p+".1")
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -32,6 +33,8 @@ func Printf(format string, args ...any) {
 }
 
 func Dump() []byte {
+	mu.Lock()
+	defer mu.Unlock()
 	var out []byte
 	for _, p := range []string{Path() + ".1", Path()} {
 		if data, err := os.ReadFile(p); err == nil {

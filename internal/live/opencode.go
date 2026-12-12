@@ -28,10 +28,13 @@ func OpenCodeRoute(pid int) (id string, observed bool) {
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > 132 || time.Since(st.ModTime()) > 6*time.Second {
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 132 {
 		return "", true
 	}
-	if start := ProcessStartedAt(pid); start.IsZero() || st.ModTime().Before(start) {
+	if age := time.Since(st.ModTime()); age < 0 || age > 6*time.Second {
+		return "", true
+	}
+	if start := ProcessStartedAt(pid); start.IsZero() || st.ModTime().Before(start.Add(-2*time.Second)) {
 		return "", true
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 133))
@@ -60,8 +63,8 @@ func staleOpenCodeLaunch(id string, e Entry) bool {
 	if !strings.HasPrefix(id, "ses_") || !strings.Contains(e.Cmd, "opencode") {
 		return false
 	}
-	argv, err := shell.Split(e.Cmd)
-	if err != nil || len(argv) == 0 || strings.TrimSuffix(filepath.Base(argv[0]), ".exe") != "opencode" {
+	cmds, err := shell.Commands(strings.TrimPrefix(e.Cmd, "& "))
+	if err != nil || len(cmds) == 0 || len(cmds[0]) == 0 || !strings.EqualFold(strings.TrimSuffix(filepath.Base(cmds[0][0]), ".exe"), "opencode") {
 		return false
 	}
 	if !Running(e) {

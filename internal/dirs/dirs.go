@@ -1,8 +1,10 @@
 package dirs
 
 import (
+	"context"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 type Source interface {
@@ -14,7 +16,9 @@ func New() Source { return zoxide{} }
 type zoxide struct{}
 
 func (zoxide) Candidates() []string {
-	out, err := exec.Command("zoxide", "query", "-l").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "zoxide", "query", "-l").Output()
 	if err != nil {
 		return nil
 	}

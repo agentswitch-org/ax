@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/agentswitch-org/ax/internal/notify"
@@ -149,29 +150,48 @@ func Load() (Config, error) {
 	userStores := map[string]bool{}
 	for _, raw := range user.Harnesses {
 		var fields struct {
-			Name   string      `toml:"name"`
-			Resume *string     `toml:"resume"`
-			Launch *string     `toml:"launch"`
-			Glob   *StringList `toml:"glob"`
-			DB     *StringList `toml:"db"`
+			Name       string      `toml:"name"`
+			Resume     *string     `toml:"resume"`
+			Launch     *string     `toml:"launch"`
+			ResumeArgv *[]string   `toml:"resume_argv"`
+			LaunchArgv *[]string   `toml:"launch_argv"`
+			Glob       *StringList `toml:"glob"`
+			DB         *StringList `toml:"db"`
 		}
 		if err := md.PrimitiveDecode(raw, &fields); err != nil {
 			return cfg, err
 		}
+		if strings.TrimSpace(fields.Name) == "" {
+			return cfg, fmt.Errorf("harness entry must have a non-empty name")
+		}
+		aliased := false
 		index := slices.IndexFunc(cfg.Harnesses, func(h Harness) bool { return h.Name == fields.Name })
+		if index < 0 && fields.Name == "antigravity" {
+			index = slices.IndexFunc(cfg.Harnesses, func(h Harness) bool { return h.Name == "agy" && h.Format == "antigravity" })
+			aliased = index >= 0
+		}
 		base := Harness{}
 		if index >= 0 {
 			base = cfg.Harnesses[index]
 		}
 		before := base
-		if fields.Resume != nil {
+		if fields.Resume != nil && fields.ResumeArgv == nil {
 			base.ResumeArgv = nil
 		}
-		if fields.Launch != nil {
+		if fields.ResumeArgv != nil && fields.Resume == nil {
+			base.Resume = ""
+		}
+		if fields.Launch != nil && fields.LaunchArgv == nil {
 			base.LaunchArgv = nil
+		}
+		if fields.LaunchArgv != nil && fields.Launch == nil {
+			base.Launch = ""
 		}
 		if err := md.PrimitiveDecode(raw, &base); err != nil {
 			return cfg, err
+		}
+		if aliased {
+			base.Name = "agy"
 		}
 		if index >= 0 {
 			if !sameStorePaths(before.Glob, base.Glob) || !sameStorePaths(before.DB, base.DB) {
@@ -183,14 +203,24 @@ func Load() (Config, error) {
 			userStores[base.Name] = fields.Glob != nil || fields.DB != nil
 		}
 	}
+	if cfg.DefaultHarness == "antigravity" && !slices.ContainsFunc(cfg.Harnesses, func(h Harness) bool { return h.Name == "antigravity" }) {
+		cfg.DefaultHarness = "agy"
+	}
 	ResolveStores(&cfg, userStores)
 	return cfg, nil
 }
 
 func ExpandHome(p string) string {
-	if len(p) > 0 && p[0] == '~' {
-		home, _ := os.UserHomeDir()
-		return filepath.Join(home, p[1:])
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home
+		}
+		return p
+	}
+	if len(p) > 1 && p[0] == '~' && (p[1] == '/' || p[1] == '\\') {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
 	}
 	return p
 }
@@ -207,6 +237,9 @@ func (c Config) HarnessNames() map[string]bool {
 	m := make(map[string]bool, len(c.Harnesses))
 	for _, h := range c.Harnesses {
 		m[h.Name] = true
+		if h.Format == "antigravity" {
+			m["antigravity"] = true
+		}
 		for _, command := range []struct {
 			argv []string
 			text string

@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"slices"
+
+	"github.com/agentswitch-org/ax/internal/axlog"
 )
 
 type recordDecoder[T any] struct {
@@ -16,6 +18,7 @@ type recordDecoder[T any] struct {
 	retryLast bool
 	Err       error
 	Cursor    int
+	Bytes     int64
 	Record    T
 }
 
@@ -52,8 +55,12 @@ func (d *recordDecoder[T]) Next() bool {
 			}
 			d.Cursor++
 			d.retryLast = syntax != nil && errors.Is(d.readErr, io.EOF)
+			if !d.retryLast {
+				d.Bytes += int64(len(line))
+			}
 			continue
 		}
+		d.Bytes += int64(len(line))
 		d.Cursor++
 		d.Record = record
 		return true
@@ -79,6 +86,10 @@ func parseRecords[T any](path string, consume func(*Session, *T)) *Session {
 	dec := newRecordDecoder[T](f)
 	for dec.Next() {
 		consume(s, &dec.Record)
+	}
+	if dec.Err != nil && !errors.Is(dec.Err, io.EOF) {
+		axlog.Printf("parse transcript %s: %v", path, dec.Err)
+		return nil
 	}
 	return s
 }

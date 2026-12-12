@@ -16,9 +16,16 @@ func TestIsYolo(t *testing.T) {
 		`claude --append-system-prompt 'You'\''re the orchestrator' --dangerously-skip-permissions 'task'`,
 		"claude '--yolo'",
 		`claude "--dangerously-skip-permissions"`,
+		"agy --conversation abc --dangerously-skip-permissions",
+		"agy --conversation abc --dangerously-skip-permissions=true",
+		"opencode --session ses_1 --auto",
+		"'/Users/test/.opencode/bin/opencode' '--session' 'ses_1' '--standalone' '--auto=true'",
 	}
 	no := []string{
 		"codex --full-auto", // the sandboxed preset is not YOLO
+		"opencode --session ses_1 --auto=false",
+		"claude --auto",
+		"agy --conversation abc --dangerously-skip-permissions=false",
 		"codex -- --yolo",
 		"codex --yolo-extra",
 		"codex --model=--yolo",

@@ -1,64 +1,20 @@
 package muxkeys
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"regexp"
-	"slices"
+	"os"
 	"strings"
 )
 
-var nativeActions = map[string]struct{ tui, desktop string }{
-	"select-pane -L":  {"focus_pane_left", "pane.go:left"},
-	"select-pane -D":  {"focus_pane_down", "pane.go:down"},
-	"select-pane -U":  {"focus_pane_up", "pane.go:up"},
-	"select-pane -R":  {"focus_pane_right", "pane.go:right"},
-	"session tree":    {"workspace_picker", ""},
-	"window tree":     {"workspace_picker", ""},
-	"previous-window": {"previous_tab", "tab.prev"},
-	"next-window":     {"next_tab", "tab.next"},
-	"new-window":      {"new_tab", "tab.new"},
-	`split-window -h -c "#{pane_current_path}"`: {"split_vertical", "pane.split:right"},
-	`split-window -v -c "#{pane_current_path}"`: {"split_horizontal", "pane.split:down"},
-	"split-window -h":    {"split_vertical", "pane.split:right"},
-	"split-window":       {"split_horizontal", "pane.split:down"},
-	"resize-pane -Z":     {"zoom", "pane.zoom"},
-	"last-pane":          {"last_pane", ""},
-	"select-pane -t :.+": {"cycle_pane_next", ""},
-	"detach-client":      {"detach", ""},
-	"kill-pane":          {"close_pane", "pane.close"},
-	"kill-window":        {"close_tab", ""},
-}
-var functionKey = regexp.MustCompile(`^F[1-9][0-9]?$`)
-
 func chord(key string) (string, bool) {
-	mod := ""
-	for len(key) > 2 && key[1] == '-' {
-		switch key[0] {
-		case 'C':
-			mod += "ctrl+"
-		case 'M':
-			mod += "alt+"
-		case 'S':
-			mod += "shift+"
-		default:
-			return "", false
-		}
-		key = key[2:]
+	c, ok := ParseTmuxChord(key)
+	if !ok {
+		return "", false
 	}
-	if len(key) == 1 && key[0] >= 'A' && key[0] <= 'Z' {
-		mod += "shift+"
-	}
-	if name, ok := map[string]string{"-": "minus", "+": "plus", "\\": "\\", ",": "comma", " ": "space", "BSpace": "backspace", "Escape": "esc", "Enter": "enter"}[key]; ok {
-		return mod + name, true
-	}
-	if len(key) == 1 || slices.Contains([]string{"Space", "Tab", "Left", "Right", "Up", "Down", "Home", "End", "Delete", "Insert", "PageUp", "PageDown"}, key) || functionKey.MatchString(key) {
-		return mod + strings.ToLower(key), true
-	}
-	return "", false
+	return FormatHerdrChord(c)
 }
-
-func TargetSupported(target string) bool { return target == "herdr" || target == "herdr-app" }
 
 func mappingLimit(target, sourceAction string) string {
 	if target == "herdr-app" && sourceAction == "which-key creation menu" {
@@ -67,48 +23,74 @@ func mappingLimit(target, sourceAction string) string {
 	if target == "herdr" && (sourceAction == "session tree" || sourceAction == "window tree") {
 		return "workspace selection only"
 	}
-	if target == "herdr-app" && strings.HasPrefix(sourceAction, "split-window ") && strings.HasSuffix(sourceAction, ` -c "#{pane_current_path}"`) {
-		return "splits in the last directory reported by Herdr"
+	if (target == "herdr-app" || target == "zellij") && strings.HasPrefix(sourceAction, "split-window ") && strings.HasSuffix(sourceAction, ` -c "#{pane_current_path}"`) {
+		if target == "herdr-app" {
+			return "splits in the last directory reported by Herdr"
+		}
+		return "splits in the focused pane directory"
 	}
 	return ""
 }
 
 func mapping(target, prefix string, b Binding) (string, bool) {
-	if !TargetSupported(target) || b.Repeat && b.Table == "prefix" {
+	if !TargetSupported(target) {
 		return "", false
-	}
-	if b.Table == "prefix" {
-		if _, ok := chord(prefix); !ok {
-			return "", false
-		}
 	}
 	if b.Table != "root" && b.Table != "prefix" {
 		return "", false
 	}
-	if _, ok := chord(b.Key); !ok {
-		return "", false
-	}
-	if b.Table == "prefix" && (b.Key == prefix || strings.EqualFold(b.Key, "C-s")) {
-		return "", false
-	}
-	if b.Table == "prefix" && b.Key == "a" && b.Action != "ax pick" && (target == "herdr" || prefix == "C-s") {
-		return "", false
-	}
-	if a, ok := nativeActions[b.Action]; ok {
-		action := a.tui
-		if target == "herdr-app" {
-			action = a.desktop
+	if b.Table == "prefix" {
+		if _, ok := ParseTmuxChord(prefix); !ok {
+			return "", false
 		}
+	}
+	c, ok := ParseTmuxChord(b.Key)
+	if !ok {
+		return "", false
+	}
+	if target == "herdr" {
+		if _, ok := FormatHerdrChord(c); !ok {
+			return "", false
+		}
+	}
+	if b.Repeat && b.Table == "prefix" && !canonicalActions[b.Action].repeat {
+		return "", false
+	}
+	if b.Table == "prefix" {
+		if pc, ok := ParseTmuxChord(prefix); ok && pc == c {
+			return "", false
+		}
+	}
+	if b.Table == "prefix" && b.Key == "a" && b.Action != "ax pick" && (target == "herdr" || target == "herdr-app" && prefix == "C-s") {
+		return "", false
+	}
+	if spec, ok := canonicalActions[b.Action]; ok {
+		action := targetActionFor(target, spec)
 		return action, action != "" && mappingLimit(target, b.Action) == ""
 	}
 	if target == "herdr-app" && b.Action == "which-key creation menu" {
 		return "space.new / tab.new", false
 	}
-	if b.Action == "ax pick" || b.Action == "ax new" || target == "herdr" && validNavigator(b.Action) {
+	if b.Action == "ax pick" || b.Action == "ax new" {
 		return b.Action, true
 	}
-	if strings.HasPrefix(b.Action, "select-window -t :=") && len(b.Key) == 1 && b.Key >= "1" && b.Key <= "9" && strings.HasSuffix(b.Action, ":="+b.Key) && b.Table == "prefix" {
-		return "switch_tab", true
+	if (target == "herdr" || target == "tmux") && validNavigator(b.Action) {
+		return b.Action, true
+	}
+	if n, ok := selectWindowIndex(b.Action); ok {
+		digit := string(rune('0' + n))
+		switch target {
+		case "herdr":
+			if b.Table == "prefix" && c.Key == digit && !c.Ctrl && !c.Alt && !c.Shift {
+				return "switch_tab", true
+			}
+		case "herdr-app":
+			return "tab.select:" + digit, true
+		case "zellij":
+			return fmt.Sprintf("GoToTab %d", n), true
+		case "tmux":
+			return "select-window -t :=" + digit, true
+		}
 	}
 	return "", false
 }
@@ -127,15 +109,24 @@ func validNavigator(action string) bool {
 
 func Apply(target string, h History) error {
 	if !TargetSupported(target) {
-		return errors.New("open AX inside the destination multiplexer to apply bindings")
+		return errors.New("open AX inside a supported destination multiplexer (tmux, herdr, herdr-app, zellij) to apply bindings")
 	}
 	if len(h.bindings()) == 0 {
-		return errors.New("no observed tmux bindings yet")
+		src := cmp.Or(h.Source, "tmux")
+		return fmt.Errorf("no configured or observed %s bindings found", src)
 	}
-	if target == "herdr-app" {
+	switch target {
+	case "tmux":
+		return ApplyTmux(h, false)
+	case "herdr":
+		return ApplyHerdr(h, false)
+	case "herdr-app":
 		return applyDesktop(h, false)
+	case "zellij":
+		return ApplyZellij(h, false)
+	default:
+		return fmt.Errorf("unsupported target %q", target)
 	}
-	return ApplyHerdr(h, false)
 }
 
 func Launcher(target string) error {
@@ -146,7 +137,96 @@ func Launcher(target string) error {
 		return ApplyHerdr(History{}, true)
 	case "herdr-app":
 		return applyDesktop(History{}, true)
+	case "zellij":
+		return ApplyZellij(History{}, true)
 	default:
 		return fmt.Errorf("unsupported launcher %q", target)
 	}
+}
+
+// LoadSource loads translatable keybindings from any supported source mux
+// ("tmux", "herdr", "herdr-app", "zellij"), reading static configuration and
+// merging observed usage history when available.
+func LoadSource(source string) (History, error) {
+	switch source {
+	case "tmux":
+		return ReadTmux()
+	case "herdr":
+		return ReadHerdr()
+	case "herdr-app":
+		return ReadDesktop()
+	case "zellij":
+		return ReadZellij()
+	default:
+		return History{}, fmt.Errorf("unsupported binding source %q (use tmux, herdr, herdr-app, or zellij)", source)
+	}
+}
+
+// AvailableSources returns all source muxes that have a detectable config file,
+// active server, or recorded binding history, excluding excludeTarget.
+func AvailableSources(excludeTarget string) []string {
+	var out []string
+	for _, src := range allSupportedMuxes {
+		if src == excludeTarget {
+			continue
+		}
+		if sourceAvailable(src) {
+			out = append(out, src)
+		}
+	}
+	if len(out) == 0 {
+		for _, src := range allSupportedMuxes {
+			if src != excludeTarget {
+				out = append(out, src)
+			}
+		}
+	}
+	return out
+}
+
+func sourceAvailable(source string) bool {
+	switch source {
+	case "tmux":
+		if os.Getenv("TMUX") != "" {
+			return true
+		}
+		if _, err := os.Stat(filepathJoinSafe(historyDir(), "tmux-current")); err == nil {
+			return true
+		}
+		if p, err := tmuxConfPath(); err == nil {
+			if _, err := os.Stat(p); err == nil {
+				return true
+			}
+		}
+		return false
+	case "herdr":
+		if p, err := herdrPathErr(); err == nil {
+			if _, err := os.Stat(p); err == nil {
+				return true
+			}
+		}
+		return false
+	case "herdr-app":
+		if p, err := desktopPath(); err == nil {
+			if _, err := os.Stat(p); err == nil {
+				return true
+			}
+		}
+		return false
+	case "zellij":
+		if p, err := zellijPath(); err == nil {
+			if _, err := os.Stat(p); err == nil {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func filepathJoinSafe(dir, name string) string {
+	if dir == "" {
+		return name
+	}
+	return dir + string(os.PathSeparator) + name
 }

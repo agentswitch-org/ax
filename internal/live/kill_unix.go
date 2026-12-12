@@ -3,6 +3,7 @@
 package live
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,11 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const hardKill = false
 
 func terminate(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) }
+
+func terminateForce(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }
 
 func processStartToken(pid int) string {
 	if pid <= 0 {
@@ -35,7 +39,9 @@ func processStartToken(pid int) string {
 	if token := procStatStartToken(pid); token != "" {
 		return "procstat:" + token
 	}
-	cmd := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, err := cmd.Output()
 	if err != nil {

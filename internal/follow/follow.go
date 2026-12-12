@@ -55,11 +55,12 @@ type Options struct {
 	Snap        func() map[string]live.Entry
 }
 
-func (o Options) snapshot() map[string]live.Entry {
+func (o Options) lookup(id string) (live.Entry, bool) {
 	if o.Snap != nil {
-		return o.Snap()
+		e, ok := o.Snap()[id]
+		return e, ok
 	}
-	return live.Snapshot()
+	return live.Lookup(id)
 }
 
 func (o Options) wants(ev string) bool {
@@ -80,7 +81,14 @@ func Stream(ctx context.Context, t Target, o Options) iter.Seq[Event] {
 		}
 		var pending []session.NormTurn
 		var lastSize int64
+		var fileOffset int64
 		var lastMod time.Time
+		var ocReader *session.OpenCodeReader
+		defer func() {
+			if ocReader != nil {
+				ocReader.Close()
+			}
+		}()
 		beat := false
 		tick := time.NewTicker(poll)
 		defer tick.Stop()
@@ -91,7 +99,7 @@ func Stream(ctx context.Context, t Target, o Options) iter.Seq[Event] {
 			case <-tick.C:
 			}
 
-			e, ok := o.snapshot()[t.ID]
+			e, ok := o.lookup(t.ID)
 			ending := ""
 			switch {
 			case ok && !live.Running(e):
@@ -104,14 +112,29 @@ func Stream(ctx context.Context, t Target, o Options) iter.Seq[Event] {
 
 			var fresh []session.NormTurn
 			if t.Format == "opencode" && t.Database != "" {
-				fresh, cursor = t.Turns(cursor)
+				if ocReader == nil {
+					if r, err := session.NewOpenCodeReader(t.Database); err == nil {
+						ocReader = r
+					}
+				}
+				if ocReader != nil {
+					var err error
+					fresh, cursor, err = ocReader.Turns(t.ID, t.Isolated, cursor)
+					if err != nil {
+						ocReader.Close()
+						ocReader = nil
+					}
+				}
 				if len(fresh) > 0 {
 					lastMod = time.Now()
 				}
 			} else if st, err := os.Stat(t.File); t.File != "" && err == nil {
+				if st.Size() < fileOffset {
+					fileOffset = 0
+				}
 				if st.Size() != lastSize || !st.ModTime().Equal(lastMod) {
 					lastSize, lastMod = st.Size(), st.ModTime()
-					fresh, cursor = t.Turns(cursor)
+					fresh, cursor, fileOffset = session.TurnsFromOffset(t.Format, t.File, cursor, fileOffset)
 				}
 			}
 			if len(fresh) > 0 {
@@ -156,7 +179,7 @@ func waiting(t Target, o Options) (reason, hint string) {
 	if !re.MatchString(tail) {
 		return "", ""
 	}
-	if m := authRe.FindString(tail); m != "" && strings.Contains(strings.ToLower(tail+m), "http") {
+	if authRe.MatchString(tail) {
 		return "auth", firstURL(tail)
 	}
 	return "input", lastLine(tail)

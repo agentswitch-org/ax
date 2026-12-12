@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 )
@@ -121,5 +122,56 @@ func TestHostReportUsesVerifiedCodexScreen(t *testing.T) {
 	rows, _, inv, _ = Discover(m, []session.Session{host}, names)
 	if m.calls != 2 || inv.LiveSessions["lab/id"].ScreenInput {
 		t.Fatal("stale transport read or associated", rows)
+	}
+}
+
+func TestCodexSharedDaemonLinksByUniqueFooterTitle(t *testing.T) {
+	const idA = "01a268ed-1e67-7941-a666-6b71533ed6e1"
+	const idB = "01a26890-1de5-7dc2-9a42-dc4a40ea315a"
+	cwd := t.TempDir()
+	oldFn := codexLoadedThreadsFn
+	t.Cleanup(func() { codexLoadedThreadsFn = oldFn })
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{
+			{ID: idA, Name: "Fix AX session picker spinners", Cwd: cwd},
+			{ID: idB, Name: "Review findings and validate fixes", Cwd: cwd},
+		}
+	}
+	screen := "› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/src/ax · Fix AX session picker spinners\n  ← for agents · ? for shortcuts      ⚠ 1 warning · f2 to view"
+	if got := codexScreen(screen).threadTitle; got != "Fix AX session picker spinners" {
+		t.Fatalf("threadTitle = %q", got)
+	}
+	p := mux.Pane{Agent: "codex", ID: "%35", Cwd: cwd, Locator: "codex:1.1", Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+	m := &modelScreenMux{inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{p}}}, screen: screen}
+	sessions := []session.Session{
+		{Details: session.Details{ID: idA, Harness: "codex", Dir: cwd}},
+		{Details: session.Details{ID: idB, Harness: "codex", Dir: cwd}},
+	}
+	rows, loc, inv, err := Discover(m, sessions, map[string]bool{"codex": true})
+	if err != nil || len(rows) != 2 || loc[idA] != "codex:1.1" || inv.LiveSessions[idA].ID != "%35" {
+		t.Fatalf("failed to link shared-daemon Codex pane: rows=%+v loc=%v inv=%+v err=%v", rows, loc, inv, err)
+	}
+
+	// Truncated footer title matches when unique.
+	m.screen = "› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/src/ax · Review findings…\n  ← for agents · ? for shortcuts"
+	m.inventoryMux.inv.Panes[0].PID++
+	rows, loc, inv, err = Discover(m, sessions, map[string]bool{"codex": true})
+	if err != nil || len(rows) != 2 || loc[idB] != "codex:1.1" || inv.LiveSessions[idB].ID != "%35" {
+		t.Fatalf("failed to match truncated Codex title: rows=%+v loc=%v err=%v", rows, loc, err)
+	}
+
+	// Ambiguous duplicate loaded titles in the same cwd must not guess.
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{
+			{ID: idA, Name: "Same title", Cwd: cwd},
+			{ID: idB, Name: "Same title", Cwd: cwd},
+		}
+	}
+	m.screen = "› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/src/ax · Same title\n  ← for agents · ? for shortcuts"
+	m.inventoryMux.inv.Panes[0].PID++
+	m.inventoryMux.inv.Panes[0].SessionID = ""
+	rows, loc, _, err = Discover(m, sessions, map[string]bool{"codex": true})
+	if err != nil || loc[idA] != "" || loc[idB] != "" || len(rows) != 3 {
+		t.Fatalf("ambiguous title should stay unlinked: loc=%v rows=%d err=%v", loc, len(rows), err)
 	}
 }

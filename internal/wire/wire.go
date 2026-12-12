@@ -33,6 +33,6 @@ type Session struct {
 	state.Runtime
 	Lifecycle  string    `json:"lifecycle,omitempty"`
 	Ephemeral  bool      `json:"ephemeral,omitempty"`
-	IdleSince  time.Time `json:"idle_since,omitempty,omitzero"`
-	LastOpened time.Time `json:"last_opened,omitempty,omitzero"`
+	IdleSince  time.Time `json:"idle_since,omitzero"`
+	LastOpened time.Time `json:"last_opened,omitzero"`
 }

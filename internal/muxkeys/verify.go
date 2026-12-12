@@ -22,7 +22,10 @@ type Gesture struct {
 
 func (g Gesture) Label(prefix string) string {
 	if g.launcher {
-		return "C-s a"
+		if prefix == "" {
+			return "C-s a"
+		}
+		return prefix + " a"
 	}
 	return strings.TrimSpace(g.Binding.Label(prefix) + " " + g.Steps)
 }
@@ -47,7 +50,7 @@ func (h History) gestures() []Gesture {
 		default:
 			add("", b.Action)
 		}
-		launcher = launcher || h.Prefix == "C-s" && b.Table == "prefix" && b.Key == "a" && b.Action == "ax pick"
+		launcher = launcher || b.Table == "prefix" && b.Key == "a" && b.Action == "ax pick"
 	}
 	if !launcher {
 		cases = append(cases, Gesture{Binding: Binding{Table: "prefix", Key: "a", Action: "ax pick"}, Behavior: "Open AX", launcher: true})
@@ -155,6 +158,7 @@ type targetConfig struct {
 			Prompt bool `toml:"prompt_new_tab_name"`
 		}
 	}
+	parsed History
 }
 
 func loadTarget(target string) (targetConfig, error) {
@@ -162,46 +166,56 @@ func loadTarget(target string) (targetConfig, error) {
 	var err error
 	switch target {
 	case "herdr":
-		c.path = herdrPath()
+		c.path, err = herdrPathErr()
 	case "herdr-app":
 		c.path, err = desktopPath()
+	case "tmux":
+		c.path, err = tmuxConfPath()
+	case "zellij":
+		c.path, err = zellijPath()
 	default:
 		return c, fmt.Errorf("unknown binding target %q", target)
 	}
 	if err != nil {
 		return c, err
 	}
-	path, err := filepath.EvalSymlinks(c.path)
+	resolved, err := resolveSymlinkTarget(c.path)
+	if err != nil {
+		return c, err
+	}
+	c.path = resolved
+	raw, err := os.ReadFile(c.path)
 	if os.IsNotExist(err) {
 		return c, nil
 	}
 	if err != nil {
 		return c, err
 	}
-	c.path = path
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return c, err
-	}
-	if target == "herdr-app" {
+	switch target {
+	case "herdr-app":
 		err = json.Unmarshal(raw, &c.desktop)
 		if err == nil && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			err = errors.New("empty Desktop keymap")
 		}
-	} else {
+	case "herdr":
 		c.tui.UI.Prompt = true
 		_, err = toml.Decode(string(raw), &c.tui)
+	case "tmux":
+		c.parsed = parseTmuxConf(string(raw))
+	case "zellij":
+		c.parsed = parseZellijConfig(string(raw))
 	}
 	return c, err
 }
 
 func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) (string, error) {
-	if g.launcher {
+	if g.launcher && prefix == "" {
 		prefix = "C-s"
 	}
 	b := g.Binding
 	var identity any
-	if target == "herdr-app" {
+	switch target {
+	case "herdr-app":
 		e, ok := desktopBinding(prefix, g, exe)
 		if !ok {
 			return "", nil
@@ -211,11 +225,26 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 			return "", err
 		}
 		keys := c.desktop.Terminal
-		if !sameJSON(keys[e.key], want) || conflictingChord(keys, e.key) != "" {
+		if conflictingChord(keys, e.key) != "" {
 			return "", nil
 		}
-		identity = []any{e.key, e.value}
-	} else {
+		matched := sameJSON(keys[e.key], want)
+		wantVerb := desktopAXVerb(e.value)
+		if !matched && wantVerb != "" && len(keys[e.key]) > 0 {
+			var gotVal any
+			if json.Unmarshal(keys[e.key], &gotVal) == nil && desktopAXVerb(gotVal) == wantVerb {
+				matched = true
+			}
+		}
+		if !matched {
+			return "", nil
+		}
+		normVal := e.value
+		if wantVerb != "" {
+			normVal = wantVerb
+		}
+		identity = []any{e.key, normVal}
+	case "herdr":
 		key, action, cmd, ok := herdrBinding(prefix, b, exe)
 		if !ok {
 			return "", nil
@@ -232,6 +261,10 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 			}
 		}
 		found := false
+		wantCmdVerb := ""
+		if cmd != nil {
+			wantCmdVerb = herdrCommandVerb(cmd)
+		}
 		for field, value := range keys {
 			if field == "prefix" {
 				continue
@@ -245,7 +278,8 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 					if v["key"] != key {
 						continue
 					}
-					if cmd == nil || found || cmd["type"] != v["type"] || cmd["command"] != v["command"] {
+					sameCmd := cmd != nil && cmd["type"] == v["type"] && (cmd["command"] == v["command"] || (wantCmdVerb != "" && herdrCommandVerb(v) == wantCmdVerb))
+					if !sameCmd || found {
 						return "", nil
 					}
 					found = true
@@ -267,18 +301,58 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 		if !found || action == "new_tab" && c.tui.UI.Prompt {
 			return "", nil
 		}
-		identity = []any{key, action, cmd}
+		var normCmd any = cmd
+		if wantCmdVerb != "" {
+			normCmd = map[string]any{"key": key, "type": cmd["type"], "verb": wantCmdVerb}
+		}
+		identity = []any{key, action, normCmd}
 		if action == "workspace_picker" {
-			for field, want := range map[string]string{"navigate_workspace_up": "k", "navigate_workspace_down": "j"} {
-				values, err := shortcuts(keys[field])
-				if err != nil {
-					return "", err
-				}
-				if !slices.Contains(values, want) {
-					return "", nil
+			for _, field := range []string{"navigate_workspace_up", "navigate_workspace_down"} {
+				if rawVal, explicit := keys[field]; explicit {
+					values, err := shortcuts(rawVal)
+					if err != nil || len(values) == 0 {
+						return "", nil
+					}
 				}
 			}
 		}
+	case "tmux", "zellij":
+		wantAction, ok := mapping(target, prefix, b)
+		if !ok && !g.launcher {
+			return "", nil
+		}
+		if b.Table == "prefix" && prefix != "" {
+			wantPC, okP := ParseTmuxChord(prefix)
+			gotPC1, ok1 := ParseTmuxChord(c.parsed.Prefix)
+			gotPC2, ok2 := ParseTmuxChord(c.parsed.Prefix2)
+			if !okP || !((ok1 && gotPC1 == wantPC) || (ok2 && gotPC2 == wantPC)) {
+				return "", nil
+			}
+		}
+		wantKey, okK := ParseTmuxChord(b.Key)
+		if !okK {
+			return "", nil
+		}
+		matched := false
+		for _, installed := range c.parsed.ConfiguredBindings {
+			if installed.Table != b.Table {
+				continue
+			}
+			gotKey, okGK := ParseTmuxChord(installed.Key)
+			if !okGK || gotKey != wantKey {
+				continue
+			}
+			if installed.Action == b.Action || targetActionMatches(target, prefix, installed, wantAction) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return "", nil
+		}
+		identity = []any{b.Table, wantKey, wantAction}
+	default:
+		return "", fmt.Errorf("unknown binding target %q", target)
 	}
 	revision := gestureRevision(b.Action)
 	raw, err := json.Marshal([]any{target, g.Label(prefix), b, identity, g.Behavior, revision})
@@ -286,6 +360,14 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 		return "", err
 	}
 	return digest(string(raw)), nil
+}
+
+func targetActionMatches(target, prefix string, installed Binding, wantAction string) bool {
+	if wantAction == "" {
+		return false
+	}
+	got, _ := mapping(target, prefix, installed)
+	return got == wantAction
 }
 
 func gestureRevision(action string) string {

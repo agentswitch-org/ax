@@ -22,6 +22,10 @@ export default function route(pi: ExtensionAPI) {
   }
   pi.on('session_start', (_, ctx) => {
     if (ctx.mode !== 'tui') return
+    if (timer) {
+      clearInterval(timer)
+      timer = undefined
+    }
     const update = () => publish(ctx.sessionManager.getSessionId())
     update()
     timer = setInterval(update, 2000)
@@ -31,9 +35,10 @@ export default function route(pi: ExtensionAPI) {
     if (!timer) return
     clearInterval(timer)
     timer = undefined
-    publish('') // Invalidate before /new, /resume, /fork or /reload.
     if (event.reason === 'quit') {
       try { rmSync(file, { force: true }) } catch {}
+      return
     }
+    publish('') // Invalidate before /new, /resume, /fork or /reload.
   })
 }

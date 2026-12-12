@@ -120,8 +120,8 @@ type Runtime struct {
 	PendingPermission bool      `json:"-"` // outstanding native request, not a generic idle/blocked hint
 	Done              bool      `json:"done,omitempty"`
 	Failed            bool      `json:"failed,omitempty"`
-	TerminalAt        time.Time `json:"terminal_at,omitempty,omitzero"`
-	StoppedAt         time.Time `json:"stopped_at,omitempty,omitzero"` // reported turn stop or input wait, not inferred idleness
+	TerminalAt        time.Time `json:"terminal_at,omitzero"`
+	StoppedAt         time.Time `json:"stopped_at,omitzero"` // reported turn stop or input wait, not inferred idleness
 }
 
 func Lifecycle(r Runtime) string {
@@ -166,12 +166,21 @@ func IsYolo(cmd string) bool {
 }
 
 func yoloArgv(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	openCode := strings.EqualFold(strings.TrimSuffix(filepath.Base(argv[0]), ".exe"), "opencode")
 	for i := 1; i < len(argv) && argv[i] != "--"; i++ {
 		arg := argv[i]
 		switch arg {
-		case "--yolo", "--always-approve", "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
+		case "--yolo", "--always-approve", "--dangerously-skip-permissions", "--dangerously-skip-permissions=true",
+			"--dangerously-bypass-approvals-and-sandbox",
 			"--sandbox=danger-full-access", "-s=danger-full-access", "--permission-mode=bypassPermissions":
 			return true
+		case "--auto", "--auto=true":
+			if openCode {
+				return true
+			}
 		case "--sandbox", "-s", "--permission-mode":
 			if i+1 < len(argv) && ((arg == "--permission-mode" && argv[i+1] == "bypassPermissions") || (arg != "--permission-mode" && argv[i+1] == "danger-full-access")) {
 				return true

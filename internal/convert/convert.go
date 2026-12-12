@@ -184,6 +184,14 @@ func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error
 	if c.Notes == nil {
 		c.Notes = map[string]int{}
 	}
+	if len(c.Messages) > 0 {
+		msgs := make([]Message, len(c.Messages))
+		for i, m := range c.Messages {
+			m.Parts = slices.Clone(m.Parts)
+			msgs[i] = m
+		}
+		c.Messages = msgs
+	}
 	result := Result{Harness: target.Name, Messages: len(c.Messages), Losses: c.Losses, Notes: c.Notes}
 	if err := c.validate(); err != nil {
 		return result, err
@@ -249,6 +257,9 @@ func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error
 func targetRoot(h config.Harness) (string, error) {
 	if h.Format == "antigravity" {
 		for _, store := range h.EffectiveStores() {
+			if store.Xlate != "" {
+				continue
+			}
 			if filepath.Base(store.DB) == "conversation_summaries.db" {
 				return filepath.Abs(filepath.Dir(store.DB))
 			}
@@ -259,6 +270,9 @@ func targetRoot(h config.Harness) (string, error) {
 		return "", fmt.Errorf("conversion to %q is not supported", h.Format)
 	}
 	for _, store := range h.EffectiveStores() {
+		if store.Xlate != "" {
+			continue
+		}
 		path := filepath.ToSlash(store.Glob)
 		if strings.HasSuffix(path, suffix) {
 			root := strings.TrimSuffix(path, suffix)

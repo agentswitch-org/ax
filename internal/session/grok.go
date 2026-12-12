@@ -86,8 +86,10 @@ func readGrokTurnState(s *Session) {
 	if err != nil {
 		return
 	}
-	const limit = 128 << 10
-	offset := max(0, info.Size()-limit)
+	const (
+		initialLimit = 128 << 10
+		maxLimit     = 4 << 20
+	)
 	type header struct {
 		Method    string
 		Timestamp int64
@@ -107,39 +109,47 @@ func readGrokTurnState(s *Session) {
 			}
 		}
 	}
-	dec := newRecordDecoder[header](io.NewSectionReader(f, offset, limit))
-	for dec.Next() {
-		r := dec.Record
-		if r.Params.SessionID != s.ID || (offset > 0 && dec.Cursor == 1) {
-			continue
-		}
-		var stamp time.Time
-		if r.Micros > 0 {
-			stamp = time.UnixMicro(r.Micros)
-		} else if r.Timestamp > 0 {
-			stamp = time.Unix(r.Timestamp, 0)
-		}
-		u := r.Params.Update
-		if r.Method == "session/update" && r.Params.Meta.RequestTrimmedTokens != nil && r.Params.Meta.TotalTokens > 0 {
-			s.CtxTok = r.Params.Meta.TotalTokens
-		}
-		switch r.Method + "/" + u.SessionUpdate {
-		case "session/update/usage_update":
-			if u.Used > 0 && u.Size > 0 {
-				s.CtxTok, s.CtxWindow = u.Used, u.Size
+	for limit := int64(initialLimit); ; limit *= 2 {
+		offset := max(int64(0), info.Size()-limit)
+		dec := newRecordDecoder[header](io.NewSectionReader(f, offset, info.Size()-offset))
+		matched := 0
+		for dec.Next() {
+			r := dec.Record
+			if r.Params.SessionID != s.ID || (offset > 0 && dec.Cursor == 1) {
+				continue
 			}
-		case "_x.ai/session/update/auto_compact_started":
-			if u.TokensUsed > 0 && u.ContextWindow > 0 {
-				s.CtxTok, s.CtxWindow = u.TokensUsed, u.ContextWindow
+			matched++
+			var stamp time.Time
+			if r.Micros > 0 {
+				stamp = time.UnixMicro(r.Micros)
+			} else if r.Timestamp > 0 {
+				stamp = time.Unix(r.Timestamp, 0)
 			}
-		case "_x.ai/session/update/auto_compact_completed":
-			if u.TokensAfter > 0 {
-				s.CtxTok = u.TokensAfter
+			u := r.Params.Update
+			if r.Method == "session/update" && r.Params.Meta.RequestTrimmedTokens != nil && r.Params.Meta.TotalTokens > 0 {
+				s.CtxTok = r.Params.Meta.TotalTokens
 			}
-		case "_x.ai/session/update/turn_completed":
-			s.recordTurn("stop", stamp)
-		case "session/update/user_message_chunk", "session/update/agent_message_chunk", "session/update/tool_call":
-			s.recordTurn("working", stamp)
+			switch r.Method + "/" + u.SessionUpdate {
+			case "session/update/usage_update":
+				if u.Used > 0 && u.Size > 0 {
+					s.CtxTok, s.CtxWindow = u.Used, u.Size
+				}
+			case "_x.ai/session/update/auto_compact_started":
+				if u.TokensUsed > 0 && u.ContextWindow > 0 {
+					s.CtxTok, s.CtxWindow = u.TokensUsed, u.ContextWindow
+				}
+			case "_x.ai/session/update/auto_compact_completed":
+				if u.TokensAfter > 0 {
+					s.CtxTok = u.TokensAfter
+				}
+			case "_x.ai/session/update/turn_completed":
+				s.recordTurn("stop", stamp)
+			case "session/update/user_message_chunk", "session/update/agent_message_chunk", "session/update/tool_call":
+				s.recordTurn("working", stamp)
+			}
+		}
+		if matched > 0 || offset == 0 || limit >= maxLimit {
+			break
 		}
 	}
 }

@@ -30,10 +30,10 @@ models:
 	$(MAKE) build
 
 clean:
-	rm -f $(BIN)
+	rm -f $(BIN) $(BIN)-linux-* $(BIN)-darwin-* $(BIN)-windows-*
 
 check:
 	go vet ./...
-	@files=$$(find . -name '*.go' | xargs gofmt -l); \
+	@files=$$(git ls-files '*.go' | xargs gofmt -l); \
 	if [ -n "$$files" ]; then echo "gofmt: $$files"; exit 1; fi
 	go test -race ./...

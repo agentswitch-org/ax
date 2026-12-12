@@ -81,7 +81,7 @@ func TestAntigravityWSLStores(t *testing.T) {
 	cfg := Default()
 	ResolveStores(&cfg, nil)
 	for _, h := range cfg.Harnesses {
-		if h.Name != "antigravity" {
+		if h.Format != "antigravity" {
 			continue
 		}
 		if len(h.Stores) != 2 || !h.Stores[0].Primary || h.Stores[1].Label != "win" || h.Stores[1].DB != filepath.FromSlash("/windows/c/Users/example/.gemini/antigravity-cli/conversation_summaries.db") {

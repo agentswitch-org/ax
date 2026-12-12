@@ -34,13 +34,28 @@ func ProcessStartedAt(pid int) time.Time {
 	return time.Time{}
 }
 
-var linuxBootTime = sync.OnceValue(func() int64 {
+var (
+	bootTimeMu      sync.Mutex
+	bootTimeCached  int64
+	bootTimeChecked time.Time
+)
+
+func linuxBootTime() int64 {
+	bootTimeMu.Lock()
+	defer bootTimeMu.Unlock()
+	if bootTimeCached > 0 && time.Since(bootTimeChecked) < time.Minute {
+		return bootTimeCached
+	}
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
-		return 0
+		return bootTimeCached
 	}
 	_, value, _ := strings.Cut(string(data), "\nbtime ")
 	line, _, _ := strings.Cut(value, "\n")
 	seconds, _ := strconv.ParseInt(strings.TrimSpace(line), 10, 64)
-	return seconds
-})
+	if seconds > 0 {
+		bootTimeCached = seconds
+		bootTimeChecked = time.Now()
+	}
+	return bootTimeCached
+}

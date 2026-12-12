@@ -1,17 +1,15 @@
 package muxkeys
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 
 	"github.com/BurntSushi/toml"
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/pelletier/go-toml/v2/unstable/edit"
 )
 
 func HistoryEnabled() (bool, error) {
@@ -26,13 +24,11 @@ func HistoryEnabled() (bool, error) {
 }
 
 func SetEnabled(enabled bool) error {
-	path := config.Path()
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		path = real
-	} else if !os.IsNotExist(err) {
+	path, err := resolveSymlinkTarget(config.Path())
+	if err != nil {
 		return err
 	}
-	err := locked(filepath.Join(historyDir(), "settings.lock"), func() error {
+	err = locked(filepath.Join(historyDir(), "settings.lock"), func() error {
 		data, err := os.ReadFile(path)
 		if err != nil && !os.IsNotExist(err) {
 			return err
@@ -41,16 +37,17 @@ func SetEnabled(enabled bool) error {
 		if _, err := toml.Decode(string(data), &before); err != nil {
 			return err
 		}
-		value := strconv.FormatBool(enabled)
 		if _, found := before["mux_binding_history"]; found {
-			re := regexp.MustCompile(`(?m)^([ \t]*(?:mux_binding_history|"mux_binding_history"|'mux_binding_history')[ \t]*=[ \t]*)(?:true|false)([ \t]*(?:#[^\n]*)?\r?)$`)
-			loc := re.FindSubmatchIndex(data)
-			if loc == nil {
-				return errors.New("edit mux_binding_history in the AX configuration")
+			doc, err := edit.Parse(data)
+			if err != nil {
+				return err
 			}
-			data = bytes.Join([][]byte{data[:loc[3]], []byte(value), data[loc[4]:]}, nil)
+			if err := doc.Set([]string{"mux_binding_history"}, enabled); err != nil {
+				return err
+			}
+			data = doc.Bytes()
 		} else {
-			data = append([]byte("mux_binding_history = "+value+"\n"), data...)
+			data = append([]byte("mux_binding_history = "+strconv.FormatBool(enabled)+"\n"), data...)
 		}
 		var after struct {
 			Value *bool `toml:"mux_binding_history"`

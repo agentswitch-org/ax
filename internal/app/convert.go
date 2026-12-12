@@ -8,18 +8,21 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
 func (a App) Convert(args []string) {
-	if host, rest, _ := routeHost(args, func(s string) bool { return s == "--to" || s == "--dir" }); host != "" {
+	host, rest, _, routeErr := routeHostErr(args, func(s string) bool { return s == "--to" || s == "--dir" }, false)
+	exitOnError(routeErr, 2, "ax convert:")
+	if host != "" {
 		a.remoteVerb("convert", host, rest, false)
 		return
 	}
 	var target, dir string
 	var allowLoss, jsonOut bool
-	pos, err := parseFlags(args, map[string]any{"--to": &target, "--dir": &dir, "--allow-loss": &allowLoss, "--json": &jsonOut}, true)
+	pos, err := parseFlags(rest, map[string]any{"--to": &target, "--dir": &dir, "--allow-loss": &allowLoss, "--json": &jsonOut}, true)
 	exitOnError(err, 2, "ax convert:")
 	if len(pos) != 1 || target == "" {
 		exitOnError(fmt.Errorf("usage: ax convert <id> --to <harness> [--dir <path>] [--allow-loss] [--json]"), 2, "ax:")
@@ -48,7 +51,7 @@ func (a App) Convert(args []string) {
 	c, err := convert.Load(harnesses[source.Harness].Format, *source)
 	exitOnError(err, 1, "ax convert:")
 	if dir != "" {
-		c.Source.Dir, err = filepath.Abs(dir)
+		c.Source.Dir, err = filepath.Abs(config.ExpandHome(dir))
 		exitOnError(err, 1, "ax convert:")
 	}
 	result, err := convert.Write(c, h, allowLoss)

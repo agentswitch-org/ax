@@ -5,16 +5,86 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 )
+
+var codexLoadedThreadsFn = loadCodexLoadedThreads
+
+func loadCodexLoadedThreads() []live.CodexLoadedThread {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil
+	}
+	return live.CodexLoadedThreads(cfg.Harnesses)
+}
+
+func sameCleanPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(ca)
+	rb, errB := filepath.EvalSymlinks(cb)
+	return errA == nil && errB == nil && ra == rb
+}
+
+// matchCodexLoadedThread links a shared-daemon Codex pane using its own TUI
+// footer thread title + working directory against the daemon's currently loaded
+// thread list. Returns a thread ID only when strictly unique.
+func matchCodexLoadedThread(threads []live.CodexLoadedThread, cwd, title string) string {
+	if cwd == "" || title == "" || len(threads) == 0 {
+		return ""
+	}
+	var exact string
+	exactCount := 0
+	for _, t := range threads {
+		if t.Name != "" && t.Name == title && sameCleanPath(t.Cwd, cwd) {
+			exact = t.ID
+			exactCount++
+		}
+	}
+	if exactCount == 1 {
+		return exact
+	}
+	if exactCount > 1 {
+		return ""
+	}
+	var prefix string
+	if cut, ok := strings.CutSuffix(title, "…"); ok {
+		prefix = cut
+	} else if cut, ok := strings.CutSuffix(title, "..."); ok {
+		prefix = cut
+	}
+	if utf8.RuneCountInString(prefix) < 6 {
+		return ""
+	}
+	var matched string
+	matchedCount := 0
+	for _, t := range threads {
+		if t.Name != "" && strings.HasPrefix(t.Name, prefix) && sameCleanPath(t.Cwd, cwd) {
+			matched = t.ID
+			matchedCount++
+		}
+	}
+	if matchedCount == 1 {
+		return matched
+	}
+	return ""
+}
 
 const slack = 10 * time.Second
 
@@ -45,24 +115,22 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 		if p.Agent != "" || p.SessionID != "" || p.Tag != "" || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
 			continue
 		}
-		if p.Harness(harnesses) == "grok" {
+		paneHarness := p.Harness(harnesses)
+		if paneHarness == "grok" {
 			continue
 		} // A directory cannot identify Grok's current conversation.
 		// OpenCode tabs can change without changing the PID or directory.
-		if p.Harness(harnesses) == "opencode" {
+		if paneHarness == "opencode" {
 			continue
 		}
 		t0 := procStart(p.PID)
 		if t0.IsZero() {
 			continue
 		}
-		agy := p.Harness(harnesses) == "agy"
 		var only session.Session
 		n := 0
 		for _, s := range byDir[p.Cwd] {
-			// An agy transcript must not be claimed by a different harness
-			// launched in the same project (or vice versa).
-			if (s.Harness == "antigravity") != agy {
+			if !sameAdoptHarness(paneHarness, s) {
 				continue
 			}
 			if s.Created.After(t0.Add(-slack)) {
@@ -155,6 +223,15 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	}
 	md := meta.LoadAll()
 	inv.LiveSessions = map[string]mux.Pane{}
+	var codexLoaded []live.CodexLoadedThread
+	codexLoadedFetched := false
+	hasLocalCodex := false
+	for _, s := range rows {
+		if s.Host == "" && !s.Subagent && cmp.Or(s.Format, s.Harness) == "codex" {
+			hasLocalCodex = true
+			break
+		}
+	}
 	for paneIndex, p := range inv.Panes {
 		name := p.Harness(names)
 		key := claimed[p.Locator]
@@ -184,17 +261,31 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			}
 			sample := sampleScreen(mx, nativeID(inv.Scope, p, name)+":"+p.SessionID, p, parser, changed)
 			// A bare Codex client may share a daemon with other panes in this
-			// directory. Its native thread-id footer identifies the selected
-			// conversation; never choose a thread by recency, cwd or model.
-			if parser == "codex" && sample.threadID != "" && sample.threadID != key {
-				if old := key; old != "" && loc[old] == p.Locator {
-					delete(loc, old)
+			// directory. Prefer its native thread-id footer, or match its exact
+			// footer thread title + cwd against a strictly unique loaded daemon
+			// thread. Never choose a thread by recency, cwd or model alone.
+			resolvedID := sample.threadID
+			if parser == "codex" && resolvedID == "" && sample.threadTitle != "" && p.Cwd != "" && hasLocalCodex {
+				if !codexLoadedFetched {
+					codexLoaded = codexLoadedThreadsFn()
+					codexLoadedFetched = true
+				}
+				resolvedID = matchCodexLoadedThread(codexLoaded, p.Cwd, sample.threadTitle)
+			}
+			if parser == "codex" && resolvedID != "" && resolvedID != key {
+				if old := key; old != "" {
+					if loc[old] == p.Locator {
+						delete(loc, old)
+					}
+					if inv.Windows != nil {
+						inv.Disassociate(p, old)
+					}
 					key = ""
 				}
 				p.SessionID = ""
-				if idx, ok := indexed[sample.threadID]; ok {
+				if idx, ok := indexed[resolvedID]; ok {
 					s := rows[idx]
-					if s.Host == "" && s.Harness == "codex" && !s.Subagent && (loc[s.ID] == "" || loc[s.ID] == p.Locator) {
+					if s.Host == "" && cmp.Or(s.Format, s.Harness) == "codex" && !s.Subagent && (loc[s.ID] == "" || loc[s.ID] == p.Locator) {
 						key = s.ID
 						p.SessionID = key
 						loc[key] = p.Locator
@@ -319,3 +410,20 @@ func resolveNativePane(mx mux.Multiplexer, inventory *mux.Inventory, key string,
 }
 
 func runsHarness(p mux.Pane, names map[string]bool) bool { return p.Harness(names) != "" }
+
+func sameAdoptHarness(paneHarness string, s session.Session) bool {
+	if paneHarness == "" {
+		return false
+	}
+	if s.Harness == "" && s.Format == "" {
+		return true
+	}
+	if paneHarness == s.Harness || (s.Format != "" && paneHarness == s.Format) {
+		return true
+	}
+	if (paneHarness == "agy" || paneHarness == "antigravity") &&
+		(s.Harness == "agy" || s.Harness == "antigravity" || s.Format == "antigravity") {
+		return true
+	}
+	return false
+}

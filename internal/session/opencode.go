@@ -21,7 +21,11 @@ func opencodeSidecarDir() string {
 }
 
 func openDatabase(path string) (*sql.DB, error) {
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro", OmitHost: true}
+	abs, err := filepath.Abs(path)
+	if err == nil {
+		path = abs
+	}
+	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(5000)", OmitHost: true}
 	return sql.Open("sqlite", uri.String())
 }
 
@@ -43,6 +47,9 @@ func indexOpencode(dbPath string) []Session {
 			rows, err = db.Query(columns + `time_updated` + from)
 		}
 		if err != nil {
+			if !strings.Contains(err.Error(), "no such table") {
+				axlog.Printf("index opencode %s (%s): %v", dbPath, table.session, err)
+			}
 			continue
 		}
 		start := len(out)
@@ -89,11 +96,17 @@ func indexOpencode(dbPath string) []Session {
 		} else {
 			axlog.Printf("opencode parent metadata unavailable: %v", err)
 		}
-		if rows, err := db.Query(`SELECT session_id, COALESCE(NULLIF(json_extract(data,'$.tokens.total'),0),
-			COALESCE(json_extract(data,'$.tokens.input'),0) + COALESCE(json_extract(data,'$.tokens.output'),0) +
-			COALESCE(json_extract(data,'$.tokens.cache.read'),0) + COALESCE(json_extract(data,'$.tokens.cache.write'),0)),
-			COALESCE(json_extract(data,'$.modelID'),json_extract(data,'$.model.id')), MAX(time_created) FROM ` + table.message + `
-			WHERE json_extract(data,'$.tokens') IS NOT NULL GROUP BY session_id`); err == nil {
+		if rows, err := db.Query(`SELECT session_id, used, model, time_created FROM (
+			SELECT session_id,
+				COALESCE(NULLIF(json_extract(data,'$.tokens.total'),0),
+					COALESCE(json_extract(data,'$.tokens.input'),0) + COALESCE(json_extract(data,'$.tokens.output'),0) +
+					COALESCE(json_extract(data,'$.tokens.cache.read'),0) + COALESCE(json_extract(data,'$.tokens.cache.write'),0)) AS used,
+				COALESCE(json_extract(data,'$.modelID'),json_extract(data,'$.model.id')) AS model,
+				time_created,
+				ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY time_created DESC, rowid DESC) AS rn
+			FROM ` + table.message + `
+			WHERE json_extract(data,'$.tokens') IS NOT NULL
+		) WHERE rn = 1`); err == nil {
 			for rows.Next() {
 				var id string
 				var used, created sql.NullInt64
@@ -119,10 +132,17 @@ func indexOpencode(dbPath string) []Session {
 		if table.message == "session_message" {
 			role = "type"
 		}
-		rows, err = db.Query(`SELECT session_id, ` + role + `, COALESCE(json_extract(data,'$.finish'),''),
-			json_extract(data,'$.time.completed'), json_extract(data,'$.error') IS NOT NULL,
-			MAX(COALESCE(NULLIF(json_extract(data,'$.time.completed'),0), time_created))
-			FROM ` + table.message + ` WHERE ` + role + ` IN ('user','assistant') GROUP BY session_id`)
+		rows, err = db.Query(`SELECT session_id, speaker, finish, completed, failed, stamp FROM (
+			SELECT session_id,
+				` + role + ` AS speaker,
+				COALESCE(json_extract(data,'$.finish'),'') AS finish,
+				json_extract(data,'$.time.completed') AS completed,
+				json_extract(data,'$.error') IS NOT NULL AS failed,
+				COALESCE(NULLIF(json_extract(data,'$.time.completed'),0), time_created) AS stamp,
+				ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY COALESCE(NULLIF(json_extract(data,'$.time.completed'),0), time_created) DESC, rowid DESC) AS rn
+			FROM ` + table.message + `
+			WHERE ` + role + ` IN ('user','assistant')
+		) WHERE rn = 1`)
 		if err != nil {
 			axlog.Printf("opencode activity: %v", err)
 		} else {
@@ -219,7 +239,7 @@ func opencodeModel(j string) string {
 func ensureOpencodeSidecar(db *sql.DB, s Session, fresh time.Time) string {
 	key := sha256.Sum256([]byte("messages-v2\x00" + s.Database + "\x00" + s.ID))
 	path := filepath.Join(opencodeSidecarDir(), fmt.Sprintf("%x.txt", key))
-	if st, err := os.Stat(path); err == nil && !fresh.IsZero() && fresh.Equal(st.ModTime()) {
+	if st, err := os.Stat(path); err == nil && !fresh.IsZero() && fresh.Truncate(time.Millisecond).Equal(st.ModTime().Truncate(time.Millisecond)) {
 		return path
 	}
 	var b strings.Builder

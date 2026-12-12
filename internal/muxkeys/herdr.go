@@ -1,6 +1,7 @@
 package muxkeys
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -17,16 +19,24 @@ import (
 	"github.com/pelletier/go-toml/v2/unstable/edit"
 )
 
-func herdrPath() string {
+func herdrPathErr() (string, error) {
 	if path := os.Getenv("HERDR_CONFIG_PATH"); path != "" {
-		return path
+		return path, nil
 	}
 	base := os.Getenv("XDG_CONFIG_HOME")
 	if base == "" {
-		home, _ := os.UserHomeDir()
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
 		base = filepath.Join(home, ".config")
 	}
-	return filepath.Join(base, "herdr", "config.toml")
+	return filepath.Join(base, "herdr", "config.toml"), nil
+}
+
+func herdrPath() string {
+	p, _ := herdrPathErr()
+	return p
 }
 
 type commandBinding = map[string]any
@@ -102,6 +112,64 @@ func herdrBinding(prefix string, b Binding, exe string) (key, field string, comm
 
 const promptTabName = "ui/prompt_new_tab_name"
 
+func isAXHerdrCommand(item map[string]any, verb string) bool {
+	cmd, ok := item["command"].(string)
+	if !ok {
+		return false
+	}
+	cmds, err := shell.Commands(cmd)
+	if err != nil || len(cmds) == 0 {
+		return false
+	}
+	argv := cmds[len(cmds)-1]
+	if len(argv) < 2 || !isAXBinary(argv[0]) {
+		return false
+	}
+	want := strings.Fields(verb)
+	if len(argv)-1 < len(want) {
+		return false
+	}
+	return slices.Equal(argv[1:1+len(want)], want)
+}
+
+func herdrCommandVerb(item map[string]any) string {
+	cmd, ok := item["command"].(string)
+	if !ok {
+		return ""
+	}
+	cmds, err := shell.Commands(cmd)
+	if err != nil || len(cmds) == 0 {
+		return ""
+	}
+	argv := cmds[len(cmds)-1]
+	if len(argv) < 2 || !isAXBinary(argv[0]) {
+		return ""
+	}
+	if argv[1] == "pick" || argv[1] == "new" {
+		return "ax " + argv[1]
+	}
+	if len(argv) == 5 && argv[1] == "bindings" && argv[2] == "navigate" {
+		nav := "navigator " + argv[3] + " " + argv[4]
+		if validNavigator(nav) {
+			return nav
+		}
+	}
+	return ""
+}
+
+// Known stock Herdr TUI default shortcuts that would collide if we assign the
+// same shortcut to another imported action without clearing the default.
+var herdrDefaultShortcuts = map[string]string{
+	"toggle_sidebar":   "prefix+b",
+	"settings":         "prefix+s",
+	"workspace_picker": "prefix+w",
+	"new_tab":          "prefix+t",
+	"close_pane":       "prefix+x",
+	"close_tab":        "prefix+W",
+	"zoom":             "prefix+z",
+	"detach":           "prefix+d",
+}
+
 func installHerdr(keys keyValues, h History, launcherOnly bool, exe string) error {
 	prefixes, err := shortcuts(keys["prefix"])
 	if err != nil {
@@ -116,8 +184,16 @@ func installHerdr(keys keyValues, h History, launcherOnly bool, exe string) erro
 			return fmt.Errorf("unsupported source prefix %q", h.Prefix)
 		}
 		prefixes = appendUnique(prefixes, source)
+		if h.Prefix2 != "" && h.Prefix2 != "None" {
+			if source2, ok := chord(h.Prefix2); ok {
+				prefixes = appendUnique(prefixes, source2)
+			}
+		}
 	}
-	setShortcuts(keys, "prefix", appendUnique(prefixes, "ctrl+s"))
+	if launcherOnly || h.Prefix == "" || h.Prefix == "C-s" || h.Prefix2 == "C-s" {
+		prefixes = appendUnique(prefixes, "ctrl+s")
+	}
+	setShortcuts(keys, "prefix", prefixes)
 	actions := map[string][]string{}
 	commands := map[string]commandBinding{}
 	commands["prefix+a"] = herdrPopup("prefix+a", "pick", exe)
@@ -143,13 +219,36 @@ func installHerdr(keys keyValues, h History, launcherOnly bool, exe string) erro
 			}
 		}
 	}
-	for field, key := range map[string]string{"toggle_sidebar": "prefix+b", "settings": "prefix+s"} {
+	// Clear implicit stock Herdr defaults when an imported action claims their chord.
+	claimed := map[string]string{}
+	for act, triggers := range actions {
+		for _, trig := range triggers {
+			claimed[trig] = act
+		}
+	}
+	for key := range commands {
+		claimed[key] = "command/" + key
+	}
+	for field, defKey := range herdrDefaultShortcuts {
 		if _, explicit := keys[field]; explicit {
 			continue
 		}
-		for action, triggers := range actions {
-			if action != field && slices.Contains(triggers, key) {
-				keys[field] = ""
+		if owner, hit := claimed[defKey]; hit && owner != field {
+			keys[field] = ""
+		}
+	}
+	// Check explicit collisions against existing user actions before mutating.
+	for field, raw := range keys {
+		if field == "prefix" || field == promptTabName || strings.HasPrefix(field, "command/") {
+			continue
+		}
+		existing, err := shortcuts(raw)
+		if err != nil {
+			continue
+		}
+		for _, trig := range existing {
+			if owner, hit := claimed[trig]; hit && owner != field {
+				return fmt.Errorf("Herdr shortcut %s is already bound to %s (conflicts with %s)", trig, field, owner)
 			}
 		}
 	}
@@ -172,7 +271,7 @@ func installHerdr(keys keyValues, h History, launcherOnly bool, exe string) erro
 			continue
 		}
 		for _, verb := range retiredMenus {
-			if item["type"] == "popup" && item["command"] == herdrPopup("", "bindings "+verb, exe)["command"] {
+			if item["type"] == "popup" && isAXHerdrCommand(item, "bindings "+verb) {
 				delete(keys, k)
 			}
 		}
@@ -180,12 +279,19 @@ func installHerdr(keys keyValues, h History, launcherOnly bool, exe string) erro
 	for _, key := range slices.Sorted(maps.Keys(commands)) {
 		slot := "command/" + key
 		if old, ok := keys[slot]; ok && !sameValue(old, commands[key]) {
-			return fmt.Errorf("custom Herdr command already owns %s", key)
+			// Seamlessly migrate AX-owned commands when the ax binary path changes (e.g. upgrade).
+			oldMap, isMap := old.(map[string]any)
+			newVerb := herdrCommandVerb(commands[key])
+			if !isMap || newVerb == "" || herdrCommandVerb(oldMap) != newVerb {
+				return fmt.Errorf("custom Herdr command already owns %s", key)
+			}
 		}
 		keys[slot] = commands[key]
 	}
 	if len(actions["new_tab"]) > 0 {
-		keys[promptTabName] = false
+		if _, explicit := keys[promptTabName]; !explicit {
+			keys[promptTabName] = false
+		}
 	}
 	return nil
 }
@@ -345,7 +451,10 @@ func herdrKeymap(raw []byte, h History, launcher bool, exe string, old ownership
 }
 
 func ApplyHerdr(h History, launcherOnly bool) error {
-	path := herdrPath()
+	path, err := herdrPathErr()
+	if err != nil {
+		return err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -360,7 +469,9 @@ func ApplyHerdr(h History, launcherOnly bool) error {
 		if err := errors.Join(writeErr, f.Close()); err != nil {
 			return err
 		}
-		check := exec.Command("herdr", "config", "check")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		check := exec.CommandContext(ctx, "herdr", "config", "check")
 		check.Env = shell.MergeEnv(os.Environ(), []string{"HERDR_CONFIG_PATH=" + f.Name()})
 		if out, err := check.CombinedOutput(); err != nil {
 			return fmt.Errorf("Herdr config check: %w: %s", err, out)
@@ -370,7 +481,9 @@ func ApplyHerdr(h History, launcherOnly bool) error {
 	var activate func() error
 	if mux.DetectedName() == "herdr" {
 		activate = func() error {
-			if out, err := exec.Command("herdr", "server", "reload-config").CombinedOutput(); err != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if out, err := exec.CommandContext(ctx, "herdr", "server", "reload-config").CombinedOutput(); err != nil {
 				return fmt.Errorf("reload Herdr: %w: %s", err, out)
 			}
 			return nil
@@ -380,4 +493,124 @@ func ApplyHerdr(h History, launcherOnly bool) error {
 	return updateKeymap(path, true, func(raw []byte, old ownership) ([]byte, ownership, error) {
 		return herdrKeymap(raw, h, launcherOnly, exe, old)
 	}, validate, activate, check)
+}
+
+// ReadHerdr parses Herdr TUI's config.toml into a canonical History so its
+// bindings can be translated to tmux, Herdr Desktop, or Zellij.
+func ReadHerdr() (History, error) {
+	path, err := herdrPathErr()
+	if err != nil {
+		return History{}, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return History{}, err
+	}
+	return parseHerdrConfig(raw)
+}
+
+func parseHerdrConfig(raw []byte) (History, error) {
+	var cfg struct {
+		Keys map[string]any `toml:"keys"`
+	}
+	if _, err := toml.Decode(string(raw), &cfg); err != nil {
+		return History{}, err
+	}
+	h := History{Source: "herdr", Prefix: "C-b"}
+	if prefixes, err := shortcuts(cfg.Keys["prefix"]); err == nil {
+		var parsed []string
+		for _, p := range prefixes {
+			if _, c, ok := ParseHerdrChord(p); ok {
+				if tk, ok := FormatTmuxChord(c); ok && !slices.Contains(parsed, tk) {
+					parsed = append(parsed, tk)
+				}
+			}
+		}
+		if len(parsed) > 0 {
+			h.Prefix = parsed[0]
+			if len(parsed) > 1 {
+				h.Prefix2 = parsed[1]
+			}
+		}
+	}
+	var bindings []Binding
+	seen := map[[2]string]bool{}
+	add := func(table, key, action string) {
+		k := [2]string{table, key}
+		if seen[k] || action == "" {
+			return
+		}
+		seen[k] = true
+		bindings = append(bindings, Binding{
+			Table:     table,
+			Key:       key,
+			Action:    action,
+			Signature: digest("herdr:" + table + ":" + key + ":" + action),
+		})
+	}
+	for _, field := range slices.Sorted(maps.Keys(cfg.Keys)) {
+		if field == "prefix" || field == "command" {
+			continue
+		}
+		if field == "switch_tab" {
+			ss, _ := shortcuts(cfg.Keys[field])
+			for _, s := range ss {
+				if strings.EqualFold(strings.TrimSpace(s), "prefix+1..9") {
+					for d := '1'; d <= '9'; d++ {
+						add("prefix", string(d), "select-window -t :="+string(d))
+					}
+				}
+			}
+			continue
+		}
+		canonical, ok := herdrToCanonical[field]
+		if !ok {
+			continue
+		}
+		ss, err := shortcuts(cfg.Keys[field])
+		if err != nil {
+			continue
+		}
+		for _, s := range ss {
+			prefixed, c, ok := ParseHerdrChord(s)
+			if !ok {
+				continue
+			}
+			tk, ok := FormatTmuxChord(c)
+			if !ok {
+				continue
+			}
+			table := "root"
+			if prefixed {
+				table = "prefix"
+			}
+			add(table, tk, canonical)
+		}
+	}
+	if cmds, err := herdrCommands(cfg.Keys["command"]); err == nil {
+		for _, item := range cmds {
+			keyStr, _ := item["key"].(string)
+			action := herdrCommandVerb(item)
+			if keyStr == "" || action == "" {
+				continue
+			}
+			prefixed, c, ok := ParseHerdrChord(keyStr)
+			if !ok {
+				continue
+			}
+			tk, ok := FormatTmuxChord(c)
+			if !ok {
+				continue
+			}
+			table := "root"
+			if prefixed {
+				table = "prefix"
+			}
+			add(table, tk, action)
+		}
+	}
+	h.Configured = len(bindings)
+	h.ConfiguredBindings = bindings
+	h.ID = digest("herdr:" + h.Prefix + ":" + strconv.Itoa(len(bindings)))
+	return h, nil
 }

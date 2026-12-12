@@ -123,13 +123,23 @@ func GrokTurnSignal(s Session) (string, time.Time, GrokMode) {
 	}
 	g.info = info
 	if info.Size() > g.offset {
-		r := bufio.NewReaderSize(io.NewSectionReader(f, g.offset, info.Size()-g.offset), 64<<10)
-		var skipped int64
+		const maxEventLine = 2 << 20
+		r := bufio.NewReaderSize(io.NewSectionReader(f, g.offset, info.Size()-g.offset), 256<<10)
+		var buf []byte
+		var lineBytes int64
+		oversize := false
 		for {
-			line, err := r.ReadSlice('\n')
+			chunk, err := r.ReadSlice('\n')
+			lineBytes += int64(len(chunk))
 			if err == bufio.ErrBufferFull {
-				// Permission records are small. Skip unbounded diagnostic payloads.
-				skipped += int64(len(line))
+				if !oversize {
+					if len(buf)+len(chunk) <= maxEventLine {
+						buf = append(buf, chunk...)
+					} else {
+						buf = nil
+						oversize = true
+					}
+				}
 				continue
 			}
 			if err != nil {
@@ -138,11 +148,23 @@ func GrokTurnSignal(s Session) (string, time.Time, GrokMode) {
 				}
 				break // retry an incomplete final record after the next append
 			}
-			if skipped == 0 {
-				g.consume(line, s.ID)
+			if !oversize {
+				line := chunk
+				if len(buf) > 0 {
+					if len(buf)+len(chunk) <= maxEventLine {
+						line = append(buf, chunk...)
+					} else {
+						oversize = true
+					}
+				}
+				if !oversize {
+					g.consume(line, s.ID)
+				}
 			}
-			g.offset += skipped + int64(len(line))
-			skipped = 0
+			g.offset += lineBytes
+			buf = buf[:0]
+			lineBytes = 0
+			oversize = false
 		}
 	}
 	var latest time.Time

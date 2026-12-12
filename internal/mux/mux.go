@@ -2,6 +2,7 @@ package mux
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -211,7 +212,7 @@ func tmuxWindowCommand(cmd, sessionID string, cfg config.Config) (string, error)
 		setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(sessionID))
 	}
 	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
-		hook := `set-hook -pu pane-died; set-option -pu @ax_session; respawn-pane /bin/sh -c 'exec "$SHELL" -l'; set-option -pu remain-on-exit`
+		hook := `set-hook -pu pane-died; set-option -pu @ax_session; respawn-pane /bin/sh -c 'exec "${SHELL:-/bin/sh}" -l'; set-option -pu remain-on-exit`
 		setup = append(setup, `set-option -p -t "$TMUX_PANE" remain-on-exit on`, `set-hook -p -t "$TMUX_PANE" pane-died `+shell.QuotePosix(hook))
 	}
 	if len(setup) == 0 {
@@ -224,13 +225,23 @@ func tmuxWindowCommand(cmd, sessionID string, cfg config.Config) (string, error)
 	return shell.QuotePosix(binary) + " " + strings.Join(setup, ` \; `) + " && {\n" + cmd + "\n}", nil
 }
 
+const muxCmdTimeout = 5 * time.Second
+
 func tmuxOutput(args ...string) (string, error) {
-	out, err := exec.Command("tmux", args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), muxCmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "tmux", args...).CombinedOutput()
 	text := strings.TrimSpace(string(out))
 	if err != nil {
 		return "", fmt.Errorf("tmux %s: %w: %s", args[0], err, text)
 	}
 	return text, nil
+}
+
+func tmuxStdout(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), muxCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "tmux", args...).Output()
 }
 
 func runTmux(args ...string) error {
@@ -245,7 +256,7 @@ func windowArgs(dir, title, cmd, target string, focus bool) []string {
 	}
 	args = append(args, "-n", tmuxLiteralName(title))
 	if dir != "" {
-		args = append(args, "-c", dir)
+		args = append(args, "-c", tmuxLiteralName(dir))
 	}
 	if target != "" {
 		args = append(args, "-t", tmuxSessionName(target)+":")
@@ -283,7 +294,7 @@ func tmuxSessionName(s string) string {
 
 func ensureSession(target string) (stray string, err error) {
 	sessName := tmuxSessionName(target)
-	if exec.Command("tmux", "has-session", "-t", "="+sessName).Run() == nil {
+	if _, err := tmuxStdout("has-session", "-t", "="+sessName); err == nil {
 		return "", nil
 	}
 	return tmuxOutput("new-session", "-d", "-s", tmuxLiteralName(sessName), "-P", "-F", "#{window_id}")
@@ -349,6 +360,11 @@ func (p Pane) Harness(names map[string]bool) string {
 		for _, argv := range commands {
 			if name := filepath.Base(argv[0]); names[name] {
 				return name
+			}
+			if interpreter(argv[0]) && len(argv) > 1 && !strings.HasPrefix(argv[1], "-") {
+				if name := filepath.Base(argv[1]); names[name] {
+					return name
+				}
 			}
 		}
 	}
@@ -444,8 +460,8 @@ func (tmux) Inventory() (Inventory, error) {
 	inv := Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}
 	// SSH need not forward a UTF-8 locale. Without -u, tmux can replace
 	// the tab separators in this machine-readable format with underscores.
-	out, err := exec.Command("tmux", "-u", "list-panes", "-a", "-F",
-		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}").Output()
+	out, err := tmuxStdout("-u", "list-panes", "-a", "-F",
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}")
 	if err != nil {
 		return inv, err
 	}
@@ -456,6 +472,7 @@ func (tmux) Inventory() (Inventory, error) {
 	names := cfg.HarnessNames()
 	hosts := hostreg.Merge(cfg.Hosts)
 	var ps []Pane
+	var ttys []string
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
 		fields := strings.SplitN(line, "\t", 15)
@@ -491,7 +508,6 @@ func (tmux) Inventory() (Inventory, error) {
 			Start:    tmuxStartCommand(f[11]),
 		}
 		pane.SessionID = paneSessionID(pane, names, true)
-		inspectTmuxForeground(&pane, f[10], names, hosts)
 		// window_activity includes sibling panes. The PTY's modification
 		// time belongs to this pane alone, even in a split Target.
 		if tty := f[10]; strings.HasPrefix(tty, "/dev/") {
@@ -499,13 +515,17 @@ func (tmux) Inventory() (Inventory, error) {
 				pane.OutputAt = info.ModTime()
 			}
 		}
-		pane.identifyAntigravity(cfg.Harnesses)
-		pane.identifyClaude(cfg.Harnesses)
-		pane.identifyCodex(cfg.Harnesses)
 		if pane.ID == origin {
 			inv.Origin, inv.OriginPane = loc, pane.ID
 		}
 		ps = append(ps, pane)
+		ttys = append(ttys, f[10])
+	}
+	inspectTmuxForegroundBatch(ps, ttys, names, hosts)
+	for i := range ps {
+		ps[i].identifyAntigravity(cfg.Harnesses)
+		ps[i].identifyClaude(cfg.Harnesses)
+		ps[i].identifyCodex(cfg.Harnesses)
 	}
 	identifyGrokPanes(ps, cfg)
 	identifyPiPanes(ps)
@@ -554,7 +574,7 @@ func currentTmuxClient() string {
 	if pane == "" {
 		return ""
 	}
-	out, err := exec.Command("tmux", "list-clients", "-F", "#{client_name}\t#{pane_id}").Output()
+	out, err := tmuxStdout("list-clients", "-F", "#{client_name}\t#{pane_id}")
 	if err != nil {
 		return ""
 	}
@@ -568,7 +588,7 @@ func currentTmuxClient() string {
 }
 
 func currentTmuxClientFromDisplayMessage() string {
-	out, err := exec.Command("tmux", "display-message", "-p", "#{client_name}").Output()
+	out, err := tmuxStdout("display-message", "-p", "#{client_name}")
 	if err != nil {
 		return ""
 	}
@@ -592,7 +612,7 @@ func (t tmux) Send(sessionID, text string, enter bool) error {
 		if err := runTmux("set-buffer", "-b", buffer, "--", text); err != nil {
 			return err
 		}
-		defer exec.Command("tmux", "delete-buffer", "-b", buffer).Run()
+		defer runTmux("delete-buffer", "-b", buffer)
 		if err := runTmux("paste-buffer", "-d", "-p", "-b", buffer, "-t", p.Target()); err != nil {
 			return err
 		}
@@ -659,7 +679,7 @@ func closeWindowArgs(window string) []string {
 }
 
 func (tmux) ReadScreen(target string) (string, error) {
-	out, err := exec.Command("tmux", "capture-pane", "-p", "-t", target).Output()
+	out, err := tmuxStdout("capture-pane", "-p", "-t", target)
 	return string(out), err
 }
 
@@ -668,7 +688,7 @@ func (t tmux) PaneTail(sessionID string, lines int) string {
 	if !ok {
 		return ""
 	}
-	out, err := exec.Command("tmux", "capture-pane", "-p", "-t", p.Target(), "-S", "-"+strconv.Itoa(lines)).Output()
+	out, err := tmuxStdout("capture-pane", "-p", "-t", p.Target(), "-S", "-"+strconv.Itoa(lines))
 	if err != nil {
 		return ""
 	}

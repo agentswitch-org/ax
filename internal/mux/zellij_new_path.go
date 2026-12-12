@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -36,7 +37,9 @@ func (z zellij) launchNewPath(owner string, a AgentPlacement, focus bool) error 
 	mark := "ax-new-" + uuid.NewString()
 	quote := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	layout := fmt.Sprintf("layout {\n tab name=\"%s\" {\n  pane name=\"%s\"\n }\n}\n", quote.Replace(a.Title), mark)
-	create := exec.Command("zellij", "--layout-string", layout, "attach", "--create-background", owner)
+	ctx, cancel := context.WithTimeout(context.Background(), zellijCmdTimeout)
+	defer cancel()
+	create := exec.CommandContext(ctx, "zellij", "--layout-string", layout, "attach", "--create-background", owner)
 	// With ZELLIJ set, --layout-string can add a tab to the caller instead.
 	create.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
 		key, _, _ := strings.Cut(kv, "=")

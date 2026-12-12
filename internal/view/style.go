@@ -85,6 +85,9 @@ func HighlightRow(s string, width int, focused bool) string {
 		}
 	}
 	prefix := stylePrefix(code)
+	if !colorEnabled && prefix == "" {
+		prefix = "\x1b[7m"
+	}
 	s = prefix + strings.ReplaceAll(s, "\x1b[0m", "\x1b[0m"+prefix)
 	return Pad(s, width) + "\x1b[0m"
 }

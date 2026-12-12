@@ -9,6 +9,23 @@ import (
 	"strings"
 )
 
+// ErrLocked is returned by non-blocking Lock calls when another process holds the lock.
+var ErrLocked = errors.New("file is locked")
+
+// WithLock acquires an exclusive advisory lock on path, runs fn, and closes the
+// lock file before returning.
+func WithLock(path string, fn func() error) error {
+	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := Lock(lock, true); err != nil {
+		return err
+	}
+	return fn()
+}
+
 func ValidateSessionID(id string) error {
 	if id == "." || !filepath.IsLocal(id) || strings.ContainsAny(id, "/\\\x00") {
 		return fmt.Errorf("invalid session ID %q", id)

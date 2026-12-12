@@ -16,7 +16,9 @@ import (
 type transcriptFile struct {
 	path         string
 	usageMTime   int64
+	usageSize    int64
 	updatesMTime int64
+	updatesSize  int64
 	info         os.FileInfo
 	cached       bool
 	sess         *Session
@@ -59,12 +61,14 @@ func readTranscript(h config.Harness, path string, cache map[string]cacheEntry) 
 	if h.Format == "grok" {
 		if updates, err := os.Stat(filepath.Join(filepath.Dir(path), "updates.jsonl")); err == nil {
 			file.updatesMTime = updates.ModTime().UnixNano()
+			file.updatesSize = updates.Size()
 		}
 		if usage, err := os.Stat(filepath.Join(filepath.Dir(path), "usage.json")); err == nil {
 			file.usageMTime = usage.ModTime().UnixNano()
+			file.usageSize = usage.Size()
 		}
 	}
-	if e, ok := cache[path]; ok && e.UpdatesMTime == file.updatesMTime && e.UsageMTime == file.usageMTime && e.MTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Format == h.Format && e.IDRe == h.IDRe {
+	if e, ok := cache[path]; ok && e.UpdatesMTime == file.updatesMTime && e.UpdatesSize == file.updatesSize && e.UsageMTime == file.usageMTime && e.UsageSize == file.usageSize && e.MTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Format == h.Format && e.IDRe == h.IDRe {
 		file.sess, file.cached = &e.Sess, true
 	} else {
 		file.sess = ParseByFormat(h.Format, path)

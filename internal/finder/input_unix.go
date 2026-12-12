@@ -60,6 +60,14 @@ func startInputReader(tty *os.File, out chan ev, stop chan struct{}, done chan s
 			}
 			return reader.ReadByte()
 		}, out, stop)
+		select {
+		case <-stop:
+		default:
+			select {
+			case out <- ev{t: evEOF}:
+			default:
+			}
+		}
 	}()
 	return func() { tty.Close(); <-done }, nil
 }

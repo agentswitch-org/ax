@@ -22,26 +22,40 @@ func bindingCommand(args []string) error {
 		return mux.RunDesktopPicker(exe, args[1])
 	}
 	if len(args) == 0 || args[0] == "status" {
+		source := "tmux"
 		target := mux.DetectedName()
 		switch len(args) {
 		case 0, 1:
 			if !muxkeys.TargetSupported(target) {
 				target = ""
 			}
+			if target == source {
+				if avail := muxkeys.AvailableSources(target); len(avail) > 0 {
+					source = avail[0]
+				}
+			}
 		case 2:
 			target = args[1]
 			if !muxkeys.TargetSupported(target) {
-				return fmt.Errorf("unknown binding target %q", target)
+				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, or zellij)", target)
+			}
+		case 3:
+			source, target = args[1], args[2]
+			if !muxkeys.SourceSupported(source) {
+				return fmt.Errorf("unknown binding source %q (use tmux, herdr, herdr-app, or zellij)", source)
+			}
+			if !muxkeys.TargetSupported(target) {
+				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, or zellij)", target)
 			}
 		default:
-			return errors.New("use ax bindings status [herdr|herdr-app]")
+			return errors.New("use ax bindings status [[FROM] TO]")
 		}
-		h, err := muxkeys.Latest()
+		h, err := muxkeys.LoadSource(source)
 		if err != nil {
 			return err
 		}
 		fmt.Println(strings.Join(h.Lines(target), "\n"))
-		if target == "" {
+		if target == "" || target == source {
 			return nil
 		}
 		t, err := muxkeys.TrialFor(target, h)
@@ -54,35 +68,49 @@ func bindingCommand(args []string) error {
 		}
 		return nil
 	}
-	switch strings.Join(args, " ") {
+	switch args[0] {
 	case "host":
+		if len(args) != 1 {
+			break
+		}
 		fmt.Println(mux.DetectedName())
 		return nil
 	case "on", "off":
+		if len(args) != 1 {
+			break
+		}
 		return muxkeys.SetEnabled(args[0] == "on")
-	case "launcher tmux":
-		return muxkeys.Launcher("tmux")
-	case "launcher herdr-app":
-		return muxkeys.Launcher("herdr-app")
-	case "launcher herdr":
-		return muxkeys.Launcher("herdr")
-	case "apply tmux", "apply tmux herdr", "apply tmux herdr-app":
-		h, err := muxkeys.Latest()
-		if err != nil {
-			return err
+	case "launcher":
+		if len(args) == 2 && muxkeys.TargetSupported(args[1]) {
+			return muxkeys.Launcher(args[1])
 		}
-		target := mux.DetectedName()
+	case "apply":
+		if (len(args) == 2 || len(args) == 3) && muxkeys.SourceSupported(args[1]) {
+			source := args[1]
+			target := mux.DetectedName()
+			if len(args) == 3 {
+				target = args[2]
+			}
+			if !muxkeys.TargetSupported(target) {
+				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, or zellij)", target)
+			}
+			if source == target {
+				return fmt.Errorf("source and target multiplexer are both %q", target)
+			}
+			h, err := muxkeys.LoadSource(source)
+			if err != nil {
+				return err
+			}
+			if err := muxkeys.Apply(target, h); err != nil {
+				return err
+			}
+			fmt.Printf("%s -> %s: %s\n", source, target, h.ApplySummary(target))
+			return nil
+		}
+	case "navigate":
 		if len(args) == 3 {
-			target = args[2]
+			return mux.NavigateHerdr(args[1], args[2])
 		}
-		if err := muxkeys.Apply(target, h); err != nil {
-			return err
-		}
-		fmt.Println(target + ": " + h.ApplySummary(target))
-		return nil
 	}
-	if len(args) == 3 && args[0] == "navigate" {
-		return mux.NavigateHerdr(args[1], args[2])
-	}
-	return errors.New("use status [herdr|herdr-app], apply tmux [herdr|herdr-app], launcher tmux|herdr|herdr-app, on or off")
+	return errors.New("use status [[FROM] TO], apply FROM [TO], launcher tmux|herdr|herdr-app|zellij, on or off")
 }

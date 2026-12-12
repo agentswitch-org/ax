@@ -1,4 +1,5 @@
 [[ -o interactive && -n ${HC_TERMINAL_ID:-} && -z ${TMUX:-}${ZELLIJ:-}${HERDR_PANE_ID:-}${NVIM:-} ]] || return 0
+(( $+commands[ax] && $+commands[herdr-app] )) || return 0
 [[ "$(ax bindings host)" == herdr-app ]] || return 0
 
 _ax_herdr_move_pane() {

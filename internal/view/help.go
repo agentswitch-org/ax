@@ -1,7 +1,9 @@
 package view
 
 import (
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/keys"
@@ -9,7 +11,37 @@ import (
 
 type hItem struct{ key, desc string }
 
+var (
+	helpCacheMu sync.Mutex
+	helpCache   = map[string]string{}
+)
+
+func helpCacheKey(km keys.Map, cols int) string {
+	var b strings.Builder
+	b.Grow(256)
+	b.WriteString(strconv.Itoa(cols))
+	b.WriteByte('|')
+	b.WriteString(build.Display())
+	for _, d := range keys.Defs {
+		b.WriteByte('|')
+		for i, k := range km.Keys(d.Action) {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(k)
+		}
+	}
+	return b.String()
+}
+
 func Help(km keys.Map, rows, cols int) string {
+	cacheKey := helpCacheKey(km, cols)
+	helpCacheMu.Lock()
+	if cached, ok := helpCache[cacheKey]; ok {
+		helpCacheMu.Unlock()
+		return cached
+	}
+	helpCacheMu.Unlock()
 	group := func(dst []hItem, name string, first ...hItem) []hItem {
 		dst = append(dst, hItem{key: strings.ToUpper(name)})
 		dst = append(dst, first...)
@@ -92,7 +124,7 @@ func Help(km keys.Map, rows, cols int) string {
 		padding := max(0, width-Width(text))
 		return ANSI("90", "│") + strings.Repeat(" ", padding/2) + text + strings.Repeat(" ", padding-padding/2) + ANSI("90", "│")
 	}
-	lines := []string{border("╭", "─", "╮"), full(ANSI("2", "ax "+build.Display())), junction("├", "┬", "┤")}
+	lines := []string{border("╭", "─", "╮"), full(ANSI("2", Clip("ax "+build.Display(), width))), junction("├", "┬", "┤")}
 	n := max(len(left), len(right))
 	for i := range n {
 		line := ANSI("90", "│") + " " + Pad(itemAt(left, i), colW) + " "
@@ -103,10 +135,17 @@ func Help(km keys.Map, rows, cols int) string {
 	}
 	lines = append(lines, junction("├", "┴", "┤"),
 		full(ANSI("2", Clip("from a shell:  ax list  ·  ax attach <id>  ·  ax new", width))),
-		full(ANSI("2", "feedback  ·  support@agentswitch.org")), border("╰", "─", "╯"))
+		full(ANSI("2", Clip("feedback  ·  support@agentswitch.org", width))), border("╰", "─", "╯"))
 	indent := strings.Repeat(" ", max(0, (cols-width-2)/2))
 	for i := range lines {
 		lines[i] = indent + lines[i]
 	}
-	return strings.Join(lines, "\n")
+	out := strings.Join(lines, "\n")
+	helpCacheMu.Lock()
+	if len(helpCache) >= 16 {
+		clear(helpCache)
+	}
+	helpCache[cacheKey] = out
+	helpCacheMu.Unlock()
+	return out
 }

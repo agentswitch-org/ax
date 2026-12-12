@@ -3,6 +3,7 @@ package config
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf16"
 )
 
@@ -20,7 +22,11 @@ var (
 	windowsHomesFromWSL = sync.OnceValue(func() []string { return enumWindowsHomes(wslMountRoot()) })
 	wslHomesFromWindows = sync.OnceValue(enumWSLHomes)
 	enumWindowsHomes    = windowsHomesUnder
-	listWSLDistros      = func() ([]byte, error) { return exec.Command("wsl.exe", "--list", "--running", "--quiet").Output() }
+	listWSLDistros      = func() ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, "wsl.exe", "--list", "--running", "--quiet").Output()
+	}
 )
 
 func InWSL() bool { return inWSL() }

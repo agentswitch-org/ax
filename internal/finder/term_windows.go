@@ -4,7 +4,9 @@ package finder
 
 import (
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/term"
@@ -49,22 +51,43 @@ func restoreTTYOut(f *os.File) {
 	_ = windows.SetConsoleMode(windows.Handle(f.Fd()), ttyOutMode)
 }
 
+func setConsoleMouse(tty *os.File, enabled bool) {
+	if tty == nil {
+		return
+	}
+	h := windows.Handle(tty.Fd())
+	var mode uint32
+	if windows.GetConsoleMode(h, &mode) != nil {
+		return
+	}
+	if enabled {
+		mode |= windows.ENABLE_MOUSE_INPUT | windows.ENABLE_EXTENDED_FLAGS
+	} else {
+		mode &^= windows.ENABLE_MOUSE_INPUT
+	}
+	_ = windows.SetConsoleMode(h, mode)
+}
+
 func measureTTYSize(out *os.File) (int, int, error) {
-	var candidates []terminalSize
+	var live []terminalSize
 	c, r, err := term.GetSize(int(out.Fd()))
 	if err == nil {
-		candidates = append(candidates, terminalSize{cols: c, rows: r})
+		live = append(live, terminalSize{cols: c, rows: r})
 	}
-	if c, r, e := term.GetSize(int(os.Stdout.Fd())); e == nil {
-		candidates = append(candidates, terminalSize{cols: c, rows: r})
+	if c2, r2, e := term.GetSize(int(os.Stdout.Fd())); e == nil {
+		live = append(live, terminalSize{cols: c2, rows: r2})
 	}
+	if c, r, ok := chooseTerminalSize(live...); ok {
+		return c, r, nil
+	}
+	var fallback []terminalSize
 	if c, r, ok := envTTYSize("AX_COLUMNS", "AX_LINES"); ok {
-		candidates = append(candidates, terminalSize{cols: c, rows: r})
+		fallback = append(fallback, terminalSize{cols: c, rows: r})
 	}
 	if c, r, ok := envTTYSize("COLUMNS", "LINES"); ok {
-		candidates = append(candidates, terminalSize{cols: c, rows: r})
+		fallback = append(fallback, terminalSize{cols: c, rows: r})
 	}
-	if c, r, ok := chooseTerminalSize(candidates...); ok {
+	if c, r, ok := chooseTerminalSize(fallback...); ok {
 		return c, r, nil
 	}
 	return c, r, err
@@ -93,4 +116,24 @@ func cancelTTYRead(f *os.File) {
 
 func (s *screen) watchResize() func() {
 	return forwardResize(winResize, s.events, func() {})
+}
+
+func (s *screen) watchTerm() func() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ch:
+			select {
+			case s.events <- ev{t: evEOF}:
+			default:
+			}
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(ch)
+		close(done)
+	}
 }

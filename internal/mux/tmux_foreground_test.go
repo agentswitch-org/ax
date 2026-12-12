@@ -47,3 +47,21 @@ func TestTmuxMoveFollowsWindowIdentityNotName(t *testing.T) {
 		t.Fatal(saved)
 	}
 }
+
+func TestNormalizeTTYNameAndBatchRow(t *testing.T) {
+	cases := []struct{ a, b string }{
+		{"/dev/ttys001", "s001"},
+		{"ttys001", "s001"},
+		{"/dev/pts/12", "pts/12"},
+		{"/dev/tty1", "1"},
+	}
+	for _, tc := range cases {
+		if normalizeTTYName(tc.a) != normalizeTTYName(tc.b) {
+			t.Errorf("normalizeTTYName(%q) = %q != normalizeTTYName(%q) = %q", tc.a, normalizeTTYName(tc.a), tc.b, normalizeTTYName(tc.b))
+		}
+	}
+	f := batchTTYRow.FindStringSubmatch("s001   12345  12345  12345 /usr/local/bin/codex --yolo")
+	if f == nil || f[1] != "s001" || f[2] != "12345" || f[3] != "12345" || f[4] != "12345" || f[5] != "/usr/local/bin/codex --yolo" {
+		t.Fatalf("unexpected batchTTYRow match: %#v", f)
+	}
+}

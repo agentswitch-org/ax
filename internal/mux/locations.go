@@ -82,6 +82,9 @@ type WindowActions interface {
 }
 
 func (i *Inventory) add(l Location, agent string) {
+	if agent != "" && !l.IsTarget() {
+		return
+	}
 	key := l.Key()
 	r := i.Windows[key]
 	r.Location = l
@@ -100,31 +103,44 @@ func (i *Inventory) Associate(p Pane, agent string) {
 	}
 }
 
+func (i *Inventory) Disassociate(p Pane, agent string) {
+	if !p.Location.IsTarget() || agent == "" || i.Windows == nil {
+		return
+	}
+	key := p.Location.Key()
+	r, ok := i.Windows[key]
+	if !ok {
+		return
+	}
+	r.Agents = slices.DeleteFunc(r.Agents, func(a string) bool { return a == agent })
+	r.Latest = slices.DeleteFunc(r.Latest, func(a string) bool { return a == agent })
+	i.Windows[key] = r
+}
+
 func locationHistoryPath(scope string) string {
 	return filepath.Join(axdir.State("locations"), fmt.Sprintf("%x", sha256.Sum256([]byte(scope))))
 }
 
 func EditLocationHistory(scope string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
 	path := locationHistoryPath(scope)
-	lock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	var records map[string]LocationRecord
+	err := axdir.WithLock(path+".lock", func() error {
+		records = map[string]LocationRecord{}
+		if err := axdir.ReadJSON(path+".json", &records); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if records == nil {
+			return fmt.Errorf("invalid location history")
+		}
+		if edit != nil && edit(records) {
+			if err := axdir.WriteJSON(path+".json", records); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer lock.Close()
-	if err = axdir.Lock(lock, true); err != nil {
-		return nil, err
-	}
-	records := map[string]LocationRecord{}
-	if err = axdir.ReadJSON(path+".json", &records); err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	if records == nil {
-		return nil, fmt.Errorf("invalid location history")
-	}
-	if edit != nil && edit(records) {
-		if err = axdir.WriteJSON(path+".json", records); err != nil {
-			return nil, err
-		}
 	}
 	return records, nil
 }
@@ -257,6 +273,9 @@ func Controls(backend string) LocationControls {
 }
 
 func (tmux) changeLocation(loc Location, verb, value string, dest Location) error {
+	if loc.SessionID == "" {
+		return fmt.Errorf("missing tmux session ID")
+	}
 	target := loc.SessionID
 	if loc.WindowID != "" {
 		target += ":" + loc.WindowID
@@ -274,14 +293,23 @@ func (tmux) changeLocation(loc Location, verb, value string, dest Location) erro
 		}
 		return runTmux("unlink-window", "-k", "-t", target)
 	case "move":
+		if loc.WindowID == "" || dest.SessionID == "" {
+			return fmt.Errorf("missing tmux move source or destination")
+		}
 		return runTmux("move-window", "-d", "-s", target, "-t", dest.SessionID+":")
 	case "swap":
+		if loc.WindowID == "" || dest.SessionID == "" || dest.WindowID == "" {
+			return fmt.Errorf("missing tmux swap source or destination")
+		}
 		return runTmux("swap-window", "-d", "-s", target, "-t", dest.SessionID+":"+dest.WindowID)
 	}
 	return fmt.Errorf("unsupported tmux location action %q", verb)
 }
 
 func (zellij) changeLocation(loc Location, verb, value string, _ Location) error {
+	if loc.Session == "" {
+		return fmt.Errorf("missing Zellij session name")
+	}
 	var args []string
 	switch verb {
 	case "rename":
@@ -297,6 +325,9 @@ func (zellij) changeLocation(loc Location, verb, value string, _ Location) error
 		}
 		args = []string{"action", "close-tab-by-id", loc.WindowID}
 	case "left", "right":
+		if loc.WindowID == "" {
+			return fmt.Errorf("select a Zellij tab to reorder")
+		}
 		args = []string{"action", "move-tab", "--tab-id", loc.WindowID, verb}
 	default:
 		return fmt.Errorf("unsupported location action %q", verb)
@@ -308,6 +339,9 @@ func (zellij) changeLocation(loc Location, verb, value string, _ Location) error
 func locationScope(backend string) string {
 	if backend == "herdr" {
 		return currentHerdr().scope()
+	}
+	if backend == "herdr-app" {
+		return "herdr-app:" + cmp.Or(os.Getenv("HC_SOCKET"), os.Getenv("HERDR_APP_HOME"))
 	}
 	if backend == "zellij" {
 		return backend + ":" + os.Getenv("ZELLIJ_SOCKET_DIR")
@@ -325,7 +359,11 @@ func (i *Inventory) identify(panes []Pane, names map[string]bool, harnesses []co
 	for index, p := range panes {
 		panes[index].SessionID = paneSessionID(p, names, true)
 		panes[index].identifyAntigravity(harnesses)
+		panes[index].identifyClaude(harnesses)
+		panes[index].identifyCodex(harnesses)
 	}
+	identifyGrokPanes(panes, config.Config{Harnesses: harnesses})
+	identifyPiPanes(panes)
 	i.indexPanes(panes)
 }
 

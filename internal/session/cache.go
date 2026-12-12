@@ -7,11 +7,13 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
-const cacheVersion = 20
+const cacheVersion = 21
 
 type cacheEntry struct {
 	UsageMTime   int64   `json:"u,omitempty"`
+	UsageSize    int64   `json:"us,omitempty"`
 	UpdatesMTime int64   `json:"a,omitempty"`
+	UpdatesSize  int64   `json:"as,omitempty"`
 	MTime        int64   `json:"m"`
 	Size         int64   `json:"z"`
 	Format       string  `json:"f"`
@@ -58,9 +60,17 @@ func loadIndexCache() map[string]cacheEntry {
 
 func saveIndexCache(m map[string]cacheEntry) {
 	axdir.State()
-	if axdir.WriteJSON(indexCachePath(), indexCache{Version: cacheVersion, Entries: m}) == nil {
+	p := indexCachePath()
+	if axdir.WriteJSON(p, indexCache{Version: cacheVersion, Entries: m}) == nil {
 		loaded.Lock()
-		loaded.entries = nil
+		if fi, err := os.Stat(p); err == nil {
+			loaded.path = p
+			loaded.mtime = fi.ModTime().UnixNano()
+			loaded.size = fi.Size()
+			loaded.entries = m
+		} else {
+			loaded.entries = nil
+		}
 		loaded.Unlock()
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
@@ -25,7 +26,8 @@ func preparePiRoute(h config.Harness, id string, plan *nativeCommand) {
 		return
 	}
 	for _, arg := range args[3:] {
-		switch arg {
+		flag, _, _ := strings.Cut(arg, "=")
+		switch flag {
 		case "--no-extensions", "-ne", "--no-session", "--print", "-p", "--mode", "--session-id", "--session", "--continue", "-c", "--resume", "-r":
 			return
 		}

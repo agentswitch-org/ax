@@ -4,18 +4,19 @@ package shell
 
 import (
 	"os/exec"
+	"sync"
 
 	"golang.org/x/sys/windows"
 )
 
 func splitQuoted(source string) ([]string, error) { return windows.DecomposeCommandLine(source) }
 
-func pwsh() string {
+var pwsh = sync.OnceValue(func() string {
 	if p, err := exec.LookPath("pwsh"); err == nil {
 		return p
 	}
 	return "powershell.exe"
-}
+})
 
 func Command(cmd string) *exec.Cmd {
 	return exec.Command(pwsh(), "-NoProfile", "-EncodedCommand", encodePwshCommand(cmd))

@@ -2,10 +2,12 @@ package finder
 
 import (
 	"cmp"
+	"context"
 	"encoding/base64"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -19,8 +21,12 @@ func (p *picker) jumpModal() (session.Session, bool) {
 	view.Sort(p.Config, cands, p.Models, -1, true, p.Meta)
 	texts := make([]string, len(cands))
 	for i, s := range cands {
+		alias := ""
+		if s.Format == "antigravity" || s.Harness == "agy" {
+			alias = "antigravity"
+		}
 		texts[i] = strings.Join([]string{
-			s.Name, s.Title, view.TildePath(s.Dir), strings.Join(s.Labels, " "), s.Harness, s.ID,
+			s.Name, s.Title, view.TildePath(s.Dir), strings.Join(s.Labels, " "), s.Harness, alias, s.ID,
 		}, " ")
 	}
 	selected, _, ok := chooseItems(p.sc, func(query string) []session.Session {
@@ -63,15 +69,25 @@ func (p *picker) yankSel() {
 }
 
 func yankNative(text string) bool {
-	commands := [][]string{{"wl-copy"}, {"xclip", "-selection", "clipboard"}}
-	if runtime.GOOS == "darwin" {
+	commands := [][]string{{"wl-copy"}, {"xclip", "-selection", "clipboard"}, {"xsel", "--clipboard", "--input"}}
+	switch runtime.GOOS {
+	case "darwin":
 		commands = [][]string{{"pbcopy"}}
+	case "windows":
+		commands = [][]string{{"clip.exe"}, {"clip"}}
 	}
 	for _, argv := range commands {
-		c := exec.Command(argv[0], argv[1:]...)
-		if c.Err == nil {
-			c.Stdin = strings.NewReader(text)
-			return c.Run() == nil
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		c := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		if c.Err != nil {
+			cancel()
+			continue
+		}
+		c.Stdin = strings.NewReader(text)
+		err := c.Run()
+		cancel()
+		if err == nil {
+			return true
 		}
 	}
 	return false

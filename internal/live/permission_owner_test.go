@@ -1,13 +1,15 @@
 package live
 
 import (
+	"errors"
 	"fmt"
-	"github.com/agentswitch-org/ax/internal/config"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/agentswitch-org/ax/internal/config"
 )
 
 func TestNulArgs(t *testing.T) {
@@ -18,8 +20,47 @@ func TestNulArgs(t *testing.T) {
 	if got := nulArgs(b, -1); len(got) != 4 || got[3] != "" {
 		t.Fatal(got)
 	}
+	if got := nulArgs([]byte("claude\x00--resume"), -1); !slices.Equal(got, []string{"claude", "--resume"}) {
+		t.Fatalf("unterminated linux cmdline dropped args: %q", got)
+	}
 	if got := nulArgs(b, 7); got != nil {
 		t.Fatal(got)
+	}
+}
+
+func TestMatchesHarnessBinary(t *testing.T) {
+	for _, tc := range []struct {
+		argv0, format string
+		want          bool
+	}{
+		{"/Users/a/.grok/downloads/grok-1.0.106-macos-aarch64", "grok", true},
+		{"grok", "grok", true},
+		{"/Users/a/.opencode/bin/opencode", "opencode", true},
+		{"opencode.exe", "opencode", true},
+		{"agy", "antigravity", true},
+		{"claude", "claude", true},
+		{"codex.exe", "codex", true},
+		{"node", "claude", false},
+	} {
+		if _, got := matchesHarnessBinary(tc.argv0, tc.format); got != tc.want {
+			t.Fatalf("matchesHarnessBinary(%q, %q) = %v, want %v", tc.argv0, tc.format, got, tc.want)
+		}
+	}
+}
+
+func TestPermissionErrorRoundTrip(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	start := time.Now()
+	WritePermissionError("sess-1", errors.New("line 1\nline 2"))
+	if got := ReadPermissionError("sess-1", start); got != "line 1; line 2" {
+		t.Fatalf("ReadPermissionError = %q", got)
+	}
+	if got := ReadPermissionError("sess-1", start.Add(5*time.Second)); got != "" {
+		t.Fatalf("stale error returned: %q", got)
+	}
+	ClearPermissionError("sess-1")
+	if got := ReadPermissionError("sess-1", start); got != "" {
+		t.Fatalf("cleared error remained: %q", got)
 	}
 }
 func TestClaudeSessionRequiresCurrentRegistration(t *testing.T) {

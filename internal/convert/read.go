@@ -76,16 +76,17 @@ func activeBranch(records []nativeRecord, format string) ([]nativeRecord, error)
 		var turns []int
 		for _, r := range records {
 			var payload struct {
-				Type  string `json:"type"`
-				Role  string `json:"role"`
-				Turns int    `json:"num_turns"`
+				Type    string          `json:"type"`
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+				Turns   int             `json:"num_turns"`
 			}
 			if r.Type == "response_item" || r.Type == "event_msg" {
 				if err := json.Unmarshal(r.Payload, &payload); err != nil {
 					return nil, err
 				}
 			}
-			if r.Type == "response_item" && payload.Type == "message" && payload.Role == "user" {
+			if r.Type == "response_item" && payload.Type == "message" && payload.Role == "user" && !isCodexInjectedUserMessage(payload.Content) {
 				turns = append(turns, len(out))
 			}
 			if r.Type == "event_msg" && payload.Type == "thread_rolled_back" {
@@ -237,7 +238,7 @@ func (c *Conversation) readMessage(format string, r nativeMessage, at time.Time)
 	if m.Role == "toolResult" {
 		m.Role = "tool"
 	}
-	parts, err := decodeParts(r.Content)
+	parts, err := decodeParts(r.Content, m.Role == "tool")
 	if err != nil {
 		return err
 	}
@@ -286,9 +287,40 @@ func (c *Conversation) readMessage(format string, r nativeMessage, at time.Time)
 	return nil
 }
 
-func decodeParts(raw json.RawMessage) ([]nativePart, error) {
+func isCodexInjectedUserMessage(raw json.RawMessage) bool {
+	parts, err := decodeParts(raw, true)
+	if err != nil || len(parts) == 0 {
+		return false
+	}
+	var text string
+	for _, p := range parts {
+		if p.Type == "text" || p.Type == "input_text" {
+			if t := strings.TrimSpace(p.Text); t != "" {
+				text = t
+				break
+			}
+		}
+	}
+	if text == "" {
+		return false
+	}
+	if strings.HasPrefix(text, "# AGENTS.md instructions") && strings.Contains(text, "<INSTRUCTIONS>") {
+		return true
+	}
+	for _, prefix := range []string{"<environment_context>", "<permissions instructions>", "<TURN_ABORTED>"} {
+		if strings.HasPrefix(text, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeParts(raw json.RawMessage, allowEmpty bool) ([]nativePart, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		if allowEmpty {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("message content is missing")
 	}
 	if raw[0] == '"' {
