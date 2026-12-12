@@ -116,6 +116,8 @@ cannot represent, blocks conversion. Review the reported losses before using
 
 **Locations** shows parents and their Targets. In tmux a Target is a session + window; in Zellij it is a session + tab. Herdr TUI uses a workspace + tab, and Herdr Desktop uses a space + tab. These are native mux names: a tmux or Zellij session is not an AX Session.
 The header reads left to right: AX and mode, view controls, Session counts, then `← parent / target`. The arrow marks the Target that opened AX, both in the header and in Locations. It stays put while you browse; it is not a launch destination. On narrow terminals the version and mux name yield space first.
+From tmux, Enter on a local Session still running in Herdr Desktop opens `hc attach` in tmux when the Session ID and live foreground process both match. This is a view of the original Session, not a migration. `Ctrl+\` detaches the viewer without stopping the harness.
+
 The temporary tab that hosts the AX shortcut is not a location.
 Click a location or press `H` or `f` to focus the sidebar.
 Use the arrows to select, `g` for **All Locations**, `G` for the last visible location, and `/`

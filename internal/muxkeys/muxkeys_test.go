@@ -132,6 +132,7 @@ func TestLearnedActions(t *testing.T) {
 	for src, want := range map[string]string{
 		`if-shell "ps -o state= -o comm= -t '#{pane_tty}'       | grep -iqE '^[^TXZ ]+ +(\\S+\\/)?g?(view|l?n?vim?x?|fzf)(diff)?$'" "send-keys 'C-h'" "select-pane -L"`: "navigator C-h L",
 		`display-popup -E -d "#{pane_current_path}" -h "85%" -w "90%" "exec ax pick"`:                                                                                   "ax pick",
+		`display-popup -EE -d "#{pane_current_path}" -h "85%" -w "90%" "exec env AX_ORIGIN_TMUX_PANE=#{pane_id} ax pick"`:                                               "ax pick",
 		"select-pane -L":                "select-pane -L",
 		`run-shell "a private command"`: "unsupported run-shell",
 		`select-pane -L \; kill-pane`:   "unsupported select-pane",

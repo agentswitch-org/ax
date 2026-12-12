@@ -100,6 +100,63 @@ func TestClaudeSubagentIsNotResumedAsStandaloneSession(t *testing.T) {
 	}
 }
 
+func TestPickerOpensVerifiedHerdrViewerInTmux(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX Core CLI fixture")
+	}
+	setupPickerAttachState(t)
+	const id = "11111111-2222-4333-8444-555555555555"
+	dir := t.TempDir()
+	t.Setenv("TMUX", "fixture")
+	t.Setenv("HC_SOCKET", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	hc := filepath.Join(dir, "hc")
+	if err := os.WriteFile(hc, []byte("#!/bin/sh\n[ \"$1\" = connect ] || exit 2\nread -r request\nprintf '%s' \"$AX_FIXTURE_REPLY\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	if err := live.StartDirect(id, pid, "pi"); err != nil {
+		t.Fatal(err)
+	}
+	term := func(addr, label string, fg int) string {
+		return fmt.Sprintf(`{"address":%q,"state":"live","labels":{"ax.session":%q,"ax.foreground":"%d"},"foreground":{"pid":%d}}`, addr, label, pid, fg)
+	}
+	owner := term("t76", id, pid)
+	for _, tc := range []struct {
+		name, terms string
+		want        bool
+	}{
+		{"verified", owner, true}, {"other session", term("t76", "other", pid), false},
+		{"stale foreground", term("t76", id, pid+1), false}, {"ambiguous", owner + "," + term("t77", id, pid), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AX_FIXTURE_REPLY", `{"id":1,"result":{"terminals":[`+tc.terms+`]}}`)
+			if !tc.want {
+				expectExit(t, 1)
+			}
+			mx := &recordingWindowMux{}
+			s := session.Session{Details: session.Details{ID: id, Harness: "pi", Dir: dir}}
+			choice := finder.Choice{Config: config.Config{Mux: "tmux"}, Sessions: []session.Session{s}, Picked: []session.Session{s}}
+			stderr := captureStderr(t, func() { App{mux: mx}.act(choice) })
+			if !tc.want {
+				if len(mx.opens) != 0 || stderr == "" {
+					t.Fatalf("unsafe open: %+v (%s)", mx.opens, stderr)
+				}
+				return
+			}
+			if len(mx.opens) != 1 || !strings.Contains(mx.opens[0].cmd, "'"+hc+"' 'attach' 't76'") || mx.opens[0].sessionID != id || !mx.opens[0].focus {
+				t.Fatalf("expected native viewer in a tagged tmux pane: %+v (%s)", mx.opens, stderr)
+			}
+			mx.loc = map[string]string{id: "%8"}
+			App{mux: mx}.act(choice)
+			if len(mx.opens) != 1 || len(mx.focuses) != 1 || mx.focuses[0] != "%8" {
+				t.Fatalf("did not reuse existing viewer: %+v", mx)
+			}
+		})
+	}
+}
+
 func TestPickerRelinkFailureDoesNotLaunch(t *testing.T) {
 	for _, broken := range []string{"truncated", "null", "blocked parent"} {
 		t.Run(broken, func(t *testing.T) {

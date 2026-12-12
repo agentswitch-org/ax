@@ -218,6 +218,34 @@ func (t desktopTerminal) pane(loc Location, names map[string]bool) Pane {
 	return p
 }
 
+// HerdrAttachClient returns the native viewer, not a second harness. Only a
+// live Core terminal whose AX label and foreground process both agree with
+// the checked local process record can be used across muxes.
+func HerdrAttachClient(id string, entry live.Entry) ([]string, error) {
+	path, err := exec.LookPath("hc")
+	if err != nil || !live.Running(entry) {
+		return nil, nil
+	}
+	var list struct{ Terminals []desktopTerminal }
+	if err := desktopCore("terminal.list", nil, &list); err != nil {
+		return nil, fmt.Errorf("Session is already running; cannot verify a Herdr terminal: %w", err)
+	}
+	var address string
+	for _, t := range list.Terminals {
+		if t.State != "live" || !desktopAddress(t.Address) || t.Labels[desktopAgent] != id || t.Foreground == nil || t.Foreground.PID != entry.PID || t.Labels[desktopPID] != strconv.Itoa(entry.PID) {
+			continue
+		}
+		if address != "" {
+			return nil, errors.New("multiple Herdr terminals claim this Session; refusing to choose")
+		}
+		address = t.Address
+	}
+	if address == "" || !live.Running(entry) {
+		return nil, nil
+	}
+	return []string{path, "attach", address}, nil
+}
+
 func (desktop) snapshot() (desktopSnapshot, error) {
 	s := desktopSnapshot{Inventory: Inventory{Scope: "herdr-app:", Windows: map[string]LocationRecord{}}, shown: map[string]Location{}, terminals: map[string]desktopTerminal{}}
 	var hello struct {

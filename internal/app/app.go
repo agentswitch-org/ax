@@ -432,7 +432,23 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session, 
 }
 
 func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.Host, s session.Session, key string, override *string, focus bool, location mux.Location) error {
-	dir, cmd, err := sessionWindowCommand(h, host, s, override)
+	var client []string
+	var dir, cmd string
+	var err error
+	if focus {
+		client, err = herdrClientInTmux(cfg, s)
+		if err != nil {
+			return err
+		}
+	}
+	if len(client) != 0 {
+		cmd, err = nativeWindowCommand(client, "")
+		// The tmux server can have a different environment than the picker.
+		// Use the same Core endpoint for the viewer as for verification.
+		cmd = shell.InheritEnv(herdrClientEnv(), cmd)
+	} else {
+		dir, cmd, err = sessionWindowCommand(h, host, s, override)
+	}
 	if err != nil {
 		return err
 	}
@@ -446,10 +462,30 @@ func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.
 		title := view.WindowTitle(s, mux.EffectiveName(cfg.Mux))
 		err = a.mux.Open(dir, title, cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), focus)
 	}
-	if err == nil && focus && s.Host != "" {
+	if err == nil && focus && (s.Host != "" || len(client) != 0) {
 		recordOpened(s)
 	}
 	return err
+}
+
+func herdrClientInTmux(cfg config.Config, s session.Session) ([]string, error) {
+	if s.Host != "" || os.Getenv("TMUX") == "" || mux.EffectiveName(cfg.Mux) != "tmux" {
+		return nil, nil
+	}
+	entry, ok := live.Snapshot()[s.ID]
+	if !ok {
+		return nil, nil
+	}
+	return mux.HerdrAttachClient(s.ID, entry)
+}
+
+func herdrClientEnv() []shell.Op {
+	socket := cmp.Or(os.Getenv("HC_SOCKET"), os.Getenv("HC_TERMINAL_SOCKET"))
+	op := shell.Unset("HC_SOCKET")
+	if socket != "" {
+		op = shell.SetLiteral("HC_SOCKET", socket)
+	}
+	return []shell.Op{shell.Unset("HC_TERMINAL_SOCKET"), op}
 }
 
 func sessionWindowCommand(h config.Harness, host config.Host, s session.Session, override *string) (string, string, error) {

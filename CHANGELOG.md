@@ -6,6 +6,8 @@
   Herdr Desktop. The header marks where AX opened while you browse elsewhere.
 - Create a Session in an exact Target, including an empty one, or name a new
   Target before launching. Move Sessions to a Target in tmux or Herdr.
+- From tmux, open a verified live Herdr Session with `hc attach` without
+  restarting it. The tmux picker popup stays open on errors.
 - Rename the selected Session without renaming its Target. Use the live Pi
   footer for model details when the transcript lacks them.
 - Distinguish delegated subagents from manual forks and sort conversations by

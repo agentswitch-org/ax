@@ -330,12 +330,17 @@ func classify(command string) string {
 	if m := navigator.FindStringSubmatch(command); m != nil {
 		return "navigator " + m[1] + " " + m[2]
 	}
-	popup := `display-popup -E -d "#{pane_current_path}" -h "85%" -w "90%" `
-	if strings.HasPrefix(command, popup) {
+	// Both the legacy close-on-exit and current close-on-success launchers.
+	popup := ` -d "#{pane_current_path}" -h "85%" -w "90%" `
+	for _, flags := range []string{"-E", "-EE"} {
+		body, ok := strings.CutPrefix(command, "display-popup "+flags+popup)
+		if !ok {
+			continue
+		}
 		exe, _ := os.Executable()
 		for _, verb := range []string{"pick", "new"} {
 			for _, binary := range []string{"ax", shell.QuotePosix(exe)} {
-				if strings.TrimPrefix(command, popup) == tmuxWord("exec "+binary+" "+verb) {
+				if body == tmuxWord("exec "+binary+" "+verb) || body == tmuxWord(tmuxPickerExec(binary)) && verb == "pick" {
 					return "ax " + verb
 				}
 			}
@@ -349,6 +354,10 @@ func classify(command string) string {
 	}
 	verb, _, _ := strings.Cut(command, " ")
 	return "unsupported " + verb
+}
+
+func tmuxPickerExec(binary string) string {
+	return "exec env AX_ORIGIN_TMUX_PANE=#{pane_id} " + binary + " pick"
 }
 
 func TmuxLauncher() error {
@@ -367,7 +376,7 @@ func TmuxLauncher() error {
 	if err != nil {
 		return err
 	}
-	args := []string{"bind-key", "-T", "prefix", "a", "display-popup", "-E", "-w", "90%", "-h", "85%", "-d", "#{pane_current_path}", "exec " + shell.QuotePosix(exe) + " pick"}
+	args := []string{"bind-key", "-T", "prefix", "a", "display-popup", "-EE", "-w", "90%", "-h", "85%", "-d", "#{pane_current_path}", tmuxPickerExec(shell.QuotePosix(exe))}
 	if !prefixes["C-s"] {
 		args = append(args, ";", "set-option", "-g", "prefix2", "C-s")
 	}
