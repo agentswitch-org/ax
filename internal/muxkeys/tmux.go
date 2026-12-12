@@ -292,7 +292,7 @@ func whichKeyCreationMenu(command string) bool {
 	if !strings.HasPrefix(command, "display-menu ") || strings.Contains(command, ` \; `) {
 		return false
 	}
-	words, err := shell.Split(strings.ReplaceAll(command, " ` ", " '`' "))
+	words, err := shell.SplitPosix(strings.ReplaceAll(command, " ` ", " '`' "))
 	if err != nil || len(words) < 2 {
 		return false
 	}

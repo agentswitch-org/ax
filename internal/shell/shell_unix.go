@@ -2,28 +2,9 @@
 
 package shell
 
-import (
-	"fmt"
-	"os/exec"
-	"strings"
+import "os/exec"
 
-	"mvdan.cc/sh/v3/syntax"
-)
-
-func splitQuoted(source string) ([]string, error) {
-	var argv []string
-	for word, err := range syntax.NewParser().WordsSeq(strings.NewReader(source)) {
-		if err != nil {
-			return nil, err
-		}
-		value, ok := staticWord(word)
-		if !ok {
-			return nil, fmt.Errorf("command prefix requires literal arguments")
-		}
-		argv = append(argv, value)
-	}
-	return argv, nil
-}
+func splitQuoted(source string) ([]string, error) { return SplitPosix(source) }
 
 func Command(cmd string) *exec.Cmd { return exec.Command("sh", "-c", cmd) }
 

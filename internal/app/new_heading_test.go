@@ -47,7 +47,7 @@ func TestNewSessionDialogsIdentifyDestination(t *testing.T) {
 				hosts = append(hosts, view.HostStatus{Name: "box", State: view.HostOnline})
 				prompt = "Host ❯ "
 			}
-			if err := a.newSession(config.Config{}, finder.Choice{Hosts: hosts, NewLocation: tc.dst}); err != context.Canceled || f.heading != tc.want || f.prompt != prompt {
+			if err := a.newSession(config.Config{Mux: "herdr-app"}, finder.Choice{Hosts: hosts, NewLocation: tc.dst}); err != context.Canceled || f.heading != tc.want || f.prompt != prompt {
 				t.Fatalf("got %q %q, %v; want %q %q", f.heading, f.prompt, err, tc.want, prompt)
 			}
 		}

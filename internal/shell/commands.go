@@ -94,6 +94,23 @@ func staticWord(word *syntax.Word) (string, bool) {
 	return values[0], true
 }
 
+// SplitPosix parses literal shell words for formats (such as tmux bindings)
+// that use Unix quoting regardless of the OS on which AX reads them.
+func SplitPosix(source string) ([]string, error) {
+	var argv []string
+	for word, err := range syntax.NewParser().WordsSeq(strings.NewReader(source)) {
+		if err != nil {
+			return nil, err
+		}
+		value, ok := staticWord(word)
+		if !ok {
+			return nil, fmt.Errorf("command prefix requires literal arguments")
+		}
+		argv = append(argv, value)
+	}
+	return argv, nil
+}
+
 func Split(source string) ([]string, error) {
 	if !strings.ContainsAny(source, `"'`) {
 		return strings.Fields(source), nil
