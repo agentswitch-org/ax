@@ -98,9 +98,12 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 		} else if s.Title == "" {
 			s.Title = preview
 		}
-		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999-07:00"} {
-			if t, err := time.Parse(layout, modified); err == nil && t.After(s.Last) {
-				s.Last = t
+		if s.Last.IsZero() {
+			for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999-07:00"} {
+				if t, err := time.Parse(layout, modified); err == nil {
+					s.Last = t
+					break
+				}
 			}
 		}
 		out = append(out, s)
@@ -111,6 +114,22 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 	byID := make(map[string]*Session, len(out))
 	for i := range out {
 		byID[out[i].ID] = &out[i]
+	}
+	if rows, err := db.Query(`SELECT conversation_id FROM conversation_summaries WHERE nesting_depth > 0`); err == nil {
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				axlog.Printf("antigravity subagent: %v", err)
+			} else if s := byID[id]; s != nil {
+				s.Subagent = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			axlog.Printf("antigravity subagents: %v", err)
+		}
+		rows.Close()
+	} else {
+		axlog.Printf("antigravity subagent metadata unavailable: %v", err)
 	}
 	resolved := make(map[*Session]bool, len(out))
 	var chain []*Session

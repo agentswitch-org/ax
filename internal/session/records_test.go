@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,73 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/meta"
 )
+
+func TestSubagentMetadataKeepsManualForksVisible(t *testing.T) {
+	for _, tc := range []struct {
+		name, format, record, id, parent string
+		child                            bool
+	}{
+		{"codex parent", "codex", `{"type":"session_meta","payload":{"id":"child","parent_thread_id":"root","thread_source":"subagent","source":{"subagent":{"other":"worker"}}}}`, "child", "root", true},
+		{"codex legacy spawn", "codex", `{"type":"session_meta","payload":{"id":"child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root","depth":1}}}}}`, "child", "root", true},
+		{"codex unknown parent", "codex", `{"type":"session_meta","payload":{"id":"child","source":{"subagent":"review"}}}`, "child", "", true},
+		{"codex manual fork", "codex", `{"type":"session_meta","payload":{"id":"fork","forked_from_id":"root","thread_source":"user","source":"cli"}}`, "fork", "", false},
+		{"claude sidechain", "claude", `{"type":"user","sessionId":"root","agentId":"worker","isSidechain":true,"message":{"content":"task"}}`, "worker", "root", true},
+		{"claude message parent", "claude", `{"type":"user","sessionId":"root","parentUuid":"earlier-message","isSidechain":false,"message":{"content":"task"}}`, "root", "", false},
+		{"pi manual fork", "pi", `{"type":"session","id":"fork","parentSession":"/sessions/root.jsonl"}`, "fork", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session.jsonl")
+			if err := os.WriteFile(path, []byte(tc.record+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s := ParseByFormat(tc.format, path)
+			if s == nil || s.ID != tc.id || s.Parent != tc.parent || s.Subagent != tc.child {
+				t.Fatalf("wrong delegation metadata: %+v", s)
+			}
+		})
+	}
+}
+
+func TestSessionTitleAndRecencyIgnoreMetadata(t *testing.T) {
+	for _, format := range []string{"codex", "pi", "claude"} {
+		t.Run(format, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session.jsonl")
+			var data strings.Builder
+			for _, text := range []string{"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nProject rules\n</INSTRUCTIONS>", "<environment_context>\nWorking directory\n</environment_context>", "/clear", "Fix the failing build"} {
+				message := map[string]any{"role": "user", "content": text}
+				record := map[string]any{"type": "message", "message": message}
+				if format == "codex" {
+					message["type"] = "message"
+					record = map[string]any{"type": "response_item", "payload": message}
+				} else if format == "claude" {
+					record["type"] = "user"
+				}
+				record["timestamp"] = "2026-12-07T12:00:00Z"
+				encoded, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data.Write(encoded)
+				data.WriteByte('\n')
+			}
+			metadata := map[string]string{"codex": "turn_context", "pi": "model_change", "claude": "summary"}[format]
+			fmt.Fprintf(&data, "{\"type\":%q,\"timestamp\":\"2026-12-10T12:00:00Z\"}\n", metadata)
+			if err := os.WriteFile(path, []byte(data.String()), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if got := ParseByFormat(format, path); got == nil || got.Title != "Fix the failing build" || !got.Last.Equal(time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)) {
+				t.Fatalf("session title = %+v", got)
+			}
+		})
+	}
+	for _, prompt := range []string{"/work/project/main.go needs a fix", "Explain AGENTS.md", "# AGENTS.md is being ignored"} {
+		if got := titleText(prompt); got != prompt {
+			t.Fatalf("user prompt discarded: %q", prompt)
+		}
+	}
+}
 
 func TestRecordDecoderPreservesCursorAndClearsMalformedValues(t *testing.T) {
 	type record struct {
@@ -113,5 +180,24 @@ func TestRecordDecoderBufferBoundaries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPiSessionInfoNameAndAXMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"session","id":"fixture"}
+{"type":"session_info","name":"Seed"}
+{"type":"session_info","name":"Orchard"}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := ParseByFormat("pi", path)
+	s.ApplyMeta(meta.Meta{Group: "Garden"})
+	if s.Name != "Orchard" || s.Group != "Garden" {
+		t.Fatal("group metadata displaced the latest Pi name")
+	}
+	s.ApplyMeta(meta.Meta{Name: "AX name"})
+	if s.Name != "AX name" {
+		t.Fatal("AX rename did not override Pi name")
 	}
 }

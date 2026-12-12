@@ -78,8 +78,8 @@ func Load(format string, source session.Session) (Conversation, error) {
 		var r nativeRecord
 		offset := dec.InputOffset()
 		err := dec.Decode(&r)
-		syntax, badJSON := err.(*json.SyntaxError)
-		if multiline == nil && badJSON && (syntax.Error() == "invalid character '\\n' in string literal" || syntax.Error() == "invalid character '\\r' in string literal") {
+		_, badJSON := err.(*json.SyntaxError)
+		if multiline == nil && badJSON {
 			if _, err := f.Seek(offset, io.SeekStart); err != nil {
 				return c, err
 			}

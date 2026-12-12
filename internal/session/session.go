@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
@@ -35,6 +37,7 @@ type Details struct {
 	Name            string    `json:"name,omitempty"`
 	Group           string    `json:"group,omitempty"`
 	Parent          string    `json:"parent,omitempty"`
+	Subagent        bool      `json:"subagent,omitempty"`
 	Mode            string    `json:"mode,omitempty"`
 	Labels          []string  `json:"labels,omitempty"`
 	Archived        bool      `json:"archived,omitempty"`
@@ -47,6 +50,7 @@ type Session struct {
 	Database   string
 	Isolated   bool
 	File       string
+	LivePane   string `json:"-"`
 	LastOpened time.Time
 	Created    time.Time
 	Effort     string
@@ -61,9 +65,12 @@ func Key(s Session) string {
 
 func titleText(txt string) string {
 	t := strings.TrimSpace(txt)
+	if t == "/clear" || t == "/new" || strings.HasPrefix(t, "# AGENTS.md instructions") && strings.Contains(t, "<INSTRUCTIONS>") {
+		return ""
+	}
 	for _, skip := range []string{
 		"<local-command-", "Caveat:", "<command-name>", "<command-message>",
-		"<system-reminder>", "<task-notification>",
+		"<system-reminder>", "<task-notification>", "<environment_context>",
 	} {
 		if strings.HasPrefix(t, skip) {
 			return ""
@@ -78,12 +85,20 @@ func Index(cfg config.Config) []Session {
 	var changed map[string]cacheEntry
 	out := make([]Session, 0, len(cache))
 	for _, h := range cfg.Harnesses {
+		start := len(out)
+		var parents map[string]string
+		if h.Format == "pi" {
+			parents = make(map[string]string)
+		}
 		seenID := map[string]struct{ row, store int }{}
 		remember := func(file transcriptFile) *Session {
 			if file.sess == nil {
 				return nil
 			}
 			seenPaths[file.path] = struct{}{}
+			if parents != nil {
+				parents[filepath.Clean(file.path)] = file.sess.ID
+			}
 			if !file.cached {
 				if changed == nil {
 					changed = make(map[string]cacheEntry, len(cache)+1)
@@ -132,6 +147,9 @@ func Index(cfg config.Config) []Session {
 				}
 			}
 		}
+		if h.Format == "pi" {
+			markPiSubagents(out[start:], parents)
+		}
 	}
 
 	if len(changed) > 0 || len(seenPaths) != len(cache) {
@@ -163,16 +181,35 @@ func Index(cfg config.Config) []Session {
 	return out
 }
 
+func markPiSubagents(sessions []Session, parents map[string]string) {
+	for i := range sessions {
+		s := &sessions[i]
+		run := filepath.Dir(s.File)
+		index, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(run), "run-"))
+		if filepath.Base(s.File) != "session.jsonl" || !strings.HasPrefix(filepath.Base(run), "run-") || err != nil || index < 0 {
+			continue
+		}
+		parent := filepath.Dir(filepath.Dir(run)) + ".jsonl"
+		if id := parents[parent]; id != "" && id != s.ID {
+			s.Parent, s.Subagent = id, true
+		}
+	}
+}
+
 func ApplyMetadata(sessions []Session) {
 	md := meta.LoadAll()
 	for i := range sessions {
 		s := &sessions[i]
 		if m, ok := md[s.ID]; ok && s.Host == "" {
-			s.Name, s.Group, s.Mode = m.Name, m.Group, m.Mode
-			s.Effort, s.Labels = m.Effort, m.Labels
-			s.Archived, s.ArchivedAt = m.Archived, m.ArchivedAt
+			s.ApplyMeta(m)
 		}
 	}
+}
+
+func (s *Session) ApplyMeta(m meta.Meta) {
+	s.Name, s.Group, s.Mode = cmp.Or(m.Name, s.Name), m.Group, m.Mode
+	s.Effort, s.Labels = m.Effort, m.Labels
+	s.Archived, s.ArchivedAt = m.Archived, m.ArchivedAt
 }
 
 func inStore(s Session, h config.Harness, store config.Store) Session {
@@ -181,8 +218,9 @@ func inStore(s Session, h config.Harness, store config.Store) Session {
 	return s
 }
 
-func (s *Session) recordTime(timestamp string) {
-	if t := parseTime(timestamp); !t.IsZero() {
+func (s *Session) recordTime(timestamp string) time.Time {
+	t := parseTime(timestamp)
+	if !t.IsZero() {
 		if t.After(s.Last) {
 			s.Last = t
 		}
@@ -190,6 +228,7 @@ func (s *Session) recordTime(timestamp string) {
 			s.Created = t
 		}
 	}
+	return t
 }
 
 func parseTime(s string) time.Time {
@@ -234,7 +273,10 @@ type messageRecord struct {
 	Type      string      `json:"type"`
 	ID        string      `json:"id"`
 	SessionID string      `json:"sessionId"`
+	AgentID   string      `json:"agentId"`
+	Sidechain bool        `json:"isSidechain"`
 	Cwd       string      `json:"cwd"`
+	Name      string      `json:"name"`
 	AiTitle   string      `json:"aiTitle"`
 	Timestamp string      `json:"timestamp"`
 	ModelID   string      `json:"modelId"`
@@ -283,18 +325,26 @@ func (r messageRecord) role(claude bool) string {
 func parseMessages(path string, claude bool) *Session {
 	unknownCost := false
 	seen := map[string]bool{}
+	var activity time.Time
 	s := parseRecords(path, func(s *Session, r *messageRecord) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
-		s.recordTime(r.Timestamp)
+		stamp := s.recordTime(r.Timestamp)
 		if claude || r.Type == "session" {
 			id := r.SessionID
 			if !claude {
 				id = r.ID
 			}
-			if id != "" {
+			if id != "" && !s.Subagent {
 				s.ID = id
 			}
 			s.Dir = cmp.Or(s.Dir, r.Cwd)
+		}
+		if claude && r.Sidechain {
+			s.Subagent, s.Parent = true, cmp.Or(s.Parent, r.SessionID)
+			s.ID = cmp.Or(r.AgentID, s.ID)
+		}
+		if !claude && r.Type == "session_info" {
+			s.Name = strings.TrimSpace(strings.Join(strings.FieldsFunc(r.Name, unicode.IsControl), " "))
 		}
 		if claude && r.AiTitle != "" {
 			s.Title = r.AiTitle
@@ -303,8 +353,15 @@ func parseMessages(path string, claude bool) *Session {
 			s.Model = r.ModelID
 		}
 		m, role := r.Message, r.role(claude)
+		text := ""
+		if role == "user" {
+			text = extractText(m.Content)
+		}
+		if role != "" && role != "system" && (role != "user" || text == "" || titleText(text) != "") && stamp.After(activity) {
+			activity = stamp
+		}
 		if role == "user" && s.Title == "" {
-			s.Title = titleText(extractText(m.Content))
+			s.Title = titleText(text)
 		}
 		if claude && role != "assistant" || !claude && r.Type != "message" {
 			return
@@ -340,6 +397,9 @@ func parseMessages(path string, claude bool) *Session {
 		}
 	})
 	if s != nil {
+		if !activity.IsZero() {
+			s.Last = activity
+		}
 		if s.Dir == "" {
 			s.Dir = dirFromMangled(path)
 		}
@@ -354,6 +414,9 @@ type codexRec struct {
 	Timestamp string `json:"timestamp"`
 	Payload   struct {
 		ID, Cwd, Model, Type, Role string
+		ParentThreadID             string          `json:"parent_thread_id"`
+		ThreadSource               string          `json:"thread_source"`
+		Source                     json.RawMessage `json:"source"`
 		Content                    json.RawMessage `json:"content"`
 		CtxWindow                  int             `json:"model_context_window"`
 		Info                       struct {
@@ -370,14 +433,28 @@ type codexTokUsage struct {
 }
 
 func parseCodex(path string) *Session {
-	return parseRecords(path, func(s *Session, r *codexRec) {
+	var activity time.Time
+	s := parseRecords(path, func(s *Session, r *codexRec) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
-		s.recordTime(r.Timestamp)
+		stamp := s.recordTime(r.Timestamp)
 		p := r.Payload
 		switch r.Type {
 		case "session_meta", "turn_context":
 			if r.Type == "session_meta" && p.ID != "" {
 				s.ID = p.ID
+				var source struct {
+					Subagent json.RawMessage `json:"subagent"`
+				}
+				var agent struct {
+					ThreadSpawn struct {
+						Parent string `json:"parent_thread_id"`
+					} `json:"thread_spawn"`
+				}
+				if json.Unmarshal(p.Source, &source) == nil {
+					json.Unmarshal(source.Subagent, &agent)
+				}
+				s.Parent = cmp.Or(p.ParentThreadID, agent.ThreadSpawn.Parent)
+				s.Subagent = s.Parent != "" || p.ThreadSource == "subagent" || len(source.Subagent) > 0 && string(source.Subagent) != "null"
 			}
 			if r.Type == "turn_context" && p.Model != "" {
 				s.Model = p.Model
@@ -396,16 +473,32 @@ func parseCodex(path string) *Session {
 				s.CtxTok = p.Info.Last.Input
 			}
 		case "response_item":
+			txt := ""
+			if p.Type == "message" && p.Role == "user" {
+				txt = titleText(extractText(p.Content))
+			}
+			conversation := p.Type == "message" && (p.Role == "assistant" || p.Role == "user" && txt != "")
+			switch p.Type {
+			case "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "reasoning":
+				conversation = true
+			}
+			if conversation && stamp.After(activity) {
+				activity = stamp
+			}
 			if s.Title != "" {
 				return
 			}
 			if p.Type == "message" && p.Role == "user" {
-				if txt := titleText(extractText(p.Content)); txt != "" && !strings.HasPrefix(txt, "<") {
+				if txt != "" && !strings.HasPrefix(txt, "<") {
 					s.Title = txt
 				}
 			}
 		}
 	})
+	if s != nil && !activity.IsZero() {
+		s.Last = activity
+	}
+	return s
 }
 
 func ParseByFormat(format, path string) *Session {

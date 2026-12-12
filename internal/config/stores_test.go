@@ -46,19 +46,22 @@ func TestLoadCopiedDefaultStoreKeepsDiscovery(t *testing.T) {
 
 func boolp(b bool) *bool { return &b }
 
-func TestResolveStoresDefaultSingle(t *testing.T) {
+func TestResolveStoresClaudeIncludesSidechains(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	cfg := Config{Harnesses: []Harness{{Name: "claude", Format: "claude", Glob: StringList{"~/.claude/projects/*/*.jsonl"}}}}
 	ResolveStores(&cfg, nil)
 	st := cfg.Harnesses[0].EffectiveStores()
-	if len(st) != 1 {
-		t.Fatalf("stores = %d, want 1: %+v", len(st), st)
+	if len(st) != 2 {
+		t.Fatalf("stores = %d, want main and subagent stores: %+v", len(st), st)
 	}
 	if !st[0].Primary || st[0].Label != "" {
 		t.Fatalf("primary/label wrong: %+v", st[0])
 	}
 	if want := ExpandHome("~/.claude/projects/*/*.jsonl"); st[0].Glob != want {
 		t.Fatalf("glob = %q, want %q", st[0].Glob, want)
+	}
+	if want := ExpandHome("~/.claude/projects/*/*/subagents/agent-*.jsonl"); st[1].Glob != want || st[1].Primary {
+		t.Fatalf("subagent store = %+v, want %q", st[1], want)
 	}
 }
 

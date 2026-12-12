@@ -9,6 +9,60 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
+func TestDelegatedSessionDiscoveryAndCache(t *testing.T) {
+	for _, format := range []string{"claude", "pi"} {
+		t.Run(format, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			root := t.TempDir()
+			var h config.Harness
+			for _, candidate := range config.Default().Harnesses {
+				if candidate.Format == format {
+					h = candidate
+				}
+			}
+			var records map[string]string
+			if format == "claude" {
+				t.Setenv("CLAUDE_CONFIG_DIR", root)
+				h.Glob = config.StringList{filepath.Join(root, "projects", "*", "*.jsonl")}
+				records = map[string]string{
+					"projects/project/root.jsonl":                        `{"type":"user","sessionId":"root","parentUuid":"message","message":{"content":"Main conversation"}}`,
+					"projects/project/root/subagents/agent-worker.jsonl": `{"type":"user","sessionId":"root","agentId":"worker","isSidechain":true,"message":{"content":"Delegated task"}}`,
+				}
+			} else {
+				t.Setenv("PI_CODING_AGENT_DIR", root)
+				h.Glob = config.StringList{filepath.Join(root, "sessions", "*", "*.jsonl")}
+				records = map[string]string{
+					"sessions/project/root.jsonl":                    `{"type":"session","id":"root","cwd":"/project"}`,
+					"sessions/project/root/task/run-0/session.jsonl": `{"type":"session","id":"worker","cwd":"/project"}`,
+					"sessions/project/fork.jsonl":                    `{"type":"session","id":"fork","parentSession":"/sessions/root.jsonl","cwd":"/project"}`,
+				}
+			}
+			for path, record := range records {
+				path = filepath.Join(root, filepath.FromSlash(path))
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(record+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := config.Config{Harnesses: []config.Harness{h}}
+			config.ResolveStores(&cfg, nil)
+			for pass := range 2 {
+				got := Index(cfg)
+				if len(got) != len(records) {
+					t.Fatalf("pass %d: parent/child identity collision: %+v", pass, got)
+				}
+				for _, s := range got {
+					if s.Subagent != (s.ID == "worker") || s.ID == "worker" && s.Parent != "root" {
+						t.Fatalf("pass %d: wrong delegation: %+v", pass, s)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestNestedPiAndArchivedCodexDiscovery(t *testing.T) {
 	for _, format := range []string{"pi", "codex"} {
 		t.Run(format, func(t *testing.T) {

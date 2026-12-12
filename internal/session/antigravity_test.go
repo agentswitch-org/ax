@@ -51,6 +51,25 @@ func antigravityFixture(t testing.TB) (config.Config, *sql.DB, string) {
 	return config.Config{Harnesses: []config.Harness{{Name: "antigravity", Format: "antigravity", DB: config.StringList{path}}}}, db, file
 }
 
+func TestAntigravityDelegationRequiresNesting(t *testing.T) {
+	cfg, db, _ := antigravityFixture(t)
+	if _, err := db.Exec(`ALTER TABLE conversation_summaries ADD COLUMN nesting_depth INTEGER DEFAULT 0;
+		UPDATE conversation_summaries SET nesting_depth=1 WHERE conversation_id='child';
+		UPDATE conversation_summaries SET nesting_depth=2 WHERE conversation_id='grandchild';
+		UPDATE conversation_summaries SET parent_conversation_id='parent' WHERE conversation_id='empty';`); err != nil {
+		t.Fatal(err)
+	}
+	got := Index(cfg)
+	if len(got) != 4 {
+		t.Fatalf("sessions lost: %+v", got)
+	}
+	for _, s := range got {
+		if s.Subagent != (s.ID == "child" || s.ID == "grandchild") {
+			t.Fatalf("parent alone was treated as delegation: %+v", s)
+		}
+	}
+}
+
 func TestAntigravityIndexAndCache(t *testing.T) {
 	cfg, db, file := antigravityFixture(t)
 	check := func(title string) {
@@ -70,8 +89,11 @@ func TestAntigravityIndexAndCache(t *testing.T) {
 		if s.InTok != 50 || s.OutTok != 15 || s.CacheReadT != 220 || s.CtxTok != 150 || s.HasCost {
 			t.Fatalf("usage = %+v", s)
 		}
-		if s.Last.Format(time.RFC3339Nano) != "2026-01-02T03:04:09.123456Z" || s.Created.Format(time.RFC3339) != "2026-01-02T03:04:05Z" {
+		if s.Last.Format(time.RFC3339Nano) != "2026-01-02T03:04:08Z" || s.Created.Format(time.RFC3339) != "2026-01-02T03:04:05Z" {
 			t.Fatalf("timestamps = %v, %v", s.Last, s.Created)
+		}
+		if byID["child"].Last.Format(time.RFC3339) != "2026-01-02T03:04:10Z" {
+			t.Fatalf("summary fallback lost: %v", byID["child"].Last)
 		}
 		if byID["child"].Dir != s.Dir || byID["grandchild"].Dir != s.Dir || byID["child"].Title != "Child preview" {
 			t.Fatalf("child metadata = %+v", got)

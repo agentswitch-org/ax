@@ -2,6 +2,7 @@ package session
 
 import (
 	"database/sql"
+	"fmt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"os"
 	"path/filepath"
@@ -9,6 +10,67 @@ import (
 	"testing"
 	"time"
 )
+
+func TestOpencodeDelegatedSessions(t *testing.T) {
+	for _, table := range []string{"session", "session_v2"} {
+		t.Run(table, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			path := filepath.Join(t.TempDir(), "opencode.db")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(`CREATE TABLE ` + table + ` (id TEXT, directory TEXT, title TEXT, model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_updated INTEGER, parent_id TEXT);
+				INSERT INTO ` + table + ` (id, parent_id) VALUES ('root',NULL), ('fork',NULL), ('child','root');`); err != nil {
+				t.Fatal(err)
+			}
+			got := indexOpencode(path)
+			if len(got) != 3 {
+				t.Fatalf("sessions lost: %+v", got)
+			}
+			for _, s := range got {
+				if s.Subagent != (s.ID == "child") || s.ID == "child" && s.Parent != "root" {
+					t.Fatalf("wrong delegation: %+v", s)
+				}
+			}
+		})
+	}
+}
+
+func TestOpencodeActivityIgnoresSessionMetadata(t *testing.T) {
+	for _, table := range []struct{ session, message string }{{"session", "message"}, {"session_v2", "session_message"}} {
+		t.Run(table.session, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			path := filepath.Join(t.TempDir(), "opencode.db")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			_, err = db.Exec(fmt.Sprintf(`CREATE TABLE %s (id TEXT, directory TEXT, title TEXT, model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_updated INTEGER);
+				CREATE TABLE %s (session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+				INSERT INTO %s (id, time_updated) VALUES ('chat', 1796644800000);
+				INSERT INTO %s VALUES
+				('chat', 'user', 1000, '{"role":"user"}'),
+				('chat', 'assistant', 2000, '{"role":"assistant","time":{"completed":3000}}'),
+				('chat', 'system', 5000, '{"role":"system"}');`, table.session, table.message, table.session, table.message))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := indexOpencode(path)
+			if len(got) != 1 || !got[0].Last.Equal(time.UnixMilli(3000)) {
+				t.Fatalf("metadata displaced conversation activity: %+v", got)
+			}
+			if _, err := db.Exec("INSERT INTO " + table.message + " VALUES ('chat', 'user', 4000, '{\"role\":\"user\"}')"); err != nil {
+				t.Fatal(err)
+			}
+			if got = indexOpencode(path); len(got) != 1 || !got[0].Last.Equal(time.UnixMilli(4000)) {
+				t.Fatalf("new prompt missing from activity: %+v", got)
+			}
+		})
+	}
+}
 
 func TestOpencodeSessionBeforeFirstModelResponse(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())

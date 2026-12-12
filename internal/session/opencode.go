@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/axlog"
 	_ "modernc.org/sqlite"
 )
 
@@ -55,6 +56,22 @@ func indexOpencode(dbPath string) []Session {
 			out = append(out, s)
 		}
 		rows.Close()
+		if rows, err := db.Query(`SELECT id, parent_id FROM ` + table.session + ` WHERE parent_id IS NOT NULL AND parent_id != ''`); err == nil {
+			for rows.Next() {
+				var id, parent string
+				if err := rows.Scan(&id, &parent); err != nil {
+					axlog.Printf("opencode parent: %v", err)
+				} else if i, ok := byID[id]; ok {
+					out[i].Parent, out[i].Subagent = parent, true
+				}
+			}
+			if err := rows.Err(); err != nil {
+				axlog.Printf("opencode parents: %v", err)
+			}
+			rows.Close()
+		} else {
+			axlog.Printf("opencode parent metadata unavailable: %v", err)
+		}
 		if rows, err := db.Query(`SELECT session_id, json_extract(data,'$.tokens.input'),
 			json_extract(data,'$.tokens.cache.read'), MAX(time_created) FROM ` + table.message + `
 			WHERE json_extract(data,'$.tokens') IS NOT NULL GROUP BY session_id`); err == nil {
@@ -72,6 +89,29 @@ func indexOpencode(dbPath string) []Session {
 		for i := start; i < len(out); i++ {
 			out[i].File = ensureOpencodeSidecar(db, out[i])
 		}
+		role := "json_extract(data,'$.role')"
+		if table.message == "session_message" {
+			role = "type"
+		}
+		rows, err = db.Query(`SELECT session_id, MAX(COALESCE(json_extract(data,'$.time.completed'), time_created))
+			FROM ` + table.message + ` WHERE ` + role + ` IN ('user','assistant') GROUP BY session_id`)
+		if err != nil {
+			axlog.Printf("opencode activity: %v", err)
+			continue
+		}
+		for rows.Next() {
+			var id string
+			var stamp sql.NullInt64
+			if err := rows.Scan(&id, &stamp); err != nil {
+				axlog.Printf("opencode activity: %v", err)
+			} else if i, ok := byID[id]; ok && stamp.Valid {
+				out[i].Last = opencodeTime(stamp)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			axlog.Printf("opencode activity: %v", err)
+		}
+		rows.Close()
 	}
 	return out
 }

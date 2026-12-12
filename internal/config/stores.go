@@ -29,7 +29,7 @@ type storeSpec struct {
 }
 
 var storeSpecs = []storeSpec{
-	{format: "claude", envVar: "CLAUDE_CONFIG_DIR", homeSub: []string{".claude"}, fileSub: []string{"projects", "*", "*.jsonl"}},
+	{format: "claude", envVar: "CLAUDE_CONFIG_DIR", homeSub: []string{".claude"}, fileSub: []string{"projects", "*", "*.jsonl"}, extraFileSubs: [][]string{{"projects", "*", "*", "subagents", "agent-*.jsonl"}}},
 	{format: "codex", envVar: "CODEX_HOME", homeSub: []string{".codex"}, fileSub: []string{"sessions", "*", "*", "*", "rollout-*.jsonl"}, extraFileSubs: [][]string{{"archived_sessions", "rollout-*.jsonl"}}},
 	{format: "pi", envVar: "PI_CODING_AGENT_DIR", homeSub: []string{".pi", "agent"}, fileSub: []string{"sessions", "*", "*.jsonl"}, extraFileSubs: [][]string{{"sessions", "*", "*", "*", "run-*", "session.jsonl"}}},
 
