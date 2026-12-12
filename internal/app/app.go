@@ -92,7 +92,7 @@ func (a App) act(choice finder.Choice) {
 	byName := harnessByName(cfg.Harnesses)
 	hostByName := hostsByName(cfg.Hosts)
 	if choice.New || choice.NewArgs {
-		reportLaunchError(a.newSession(choice.Hosts, hostByName, choice.NewArgs, cfg.PopupVim))
+		reportLaunchError(a.newSession(cfg, choice))
 		return
 	}
 	if len(choice.Picked) == 0 {
@@ -106,7 +106,7 @@ func (a App) act(choice finder.Choice) {
 	}
 
 	single, windows := len(choice.Picked) == 1, muxHasWindows(a.mux)
-	windowFor := a.sessionWindows(cfg, choice.Sessions)
+	var windowFor func(session.Session, string) string
 	failed := false
 	fail := func(id, action string, err error) {
 		reportAttachError(id, action, err)
@@ -114,6 +114,16 @@ func (a App) act(choice finder.Choice) {
 	}
 	var opened []string
 	for _, s := range choice.Picked {
+		if s.LivePane != "" {
+			if single {
+				if err := adopt.FocusNative(a.mux, s.ID, cfg.HarnessNames()); err != nil {
+					fail(s.ID, "focus terminal", err)
+				} else {
+					recordOpened(s)
+				}
+			}
+			continue
+		}
 		if s.Host == "" {
 			s.ID = resolveIDFromSessions(s.ID, choice.Sessions)
 		}
@@ -121,10 +131,18 @@ func (a App) act(choice finder.Choice) {
 		if slices.Contains(opened, key) {
 			continue
 		}
+		if windowFor == nil {
+			var err error
+			windowFor, err = a.sessionWindows(cfg, choice.Sessions)
+			if err != nil {
+				fail(key, "read mux inventory", err)
+				break
+			}
+		}
 		if win := windowFor(s, ""); win != "" {
 			if single {
 				if err := a.focusSession(s, win); err != nil {
-					fail(key, "focus tmux pane", err)
+					fail(key, "focus pane", err)
 				}
 			}
 			continue
@@ -140,8 +158,8 @@ func (a App) act(choice finder.Choice) {
 			s.Dir = dir
 		}
 		if windows {
-			if err := a.openSessionWindow(cfg, byName[s.Harness], hostByName[s.Host], s, key, override, single); err != nil {
-				fail(key, "open tmux window", err)
+			if err := a.openSessionWindow(cfg, byName[s.Harness], hostByName[s.Host], s, key, override, single, choice.ResumeLocations[key]); err != nil {
+				fail(key, "open window", err)
 			} else {
 				opened = append(opened, key)
 			}
@@ -162,7 +180,7 @@ func (a App) act(choice finder.Choice) {
 			continue
 		}
 		cmd := resumeCmd(byName[s.Harness], s, override)
-		if err := localAttachPreflight(s.ID, cmd); err != nil {
+		if err := localAttachPreflight(byName[s.Harness], s, cmd); err != nil {
 			fail(s.ID, "attach", err)
 			continue
 		}
@@ -183,12 +201,25 @@ func recordOpened(s session.Session) {
 	}
 }
 
-func localAttachPreflight(id, cmd string) error {
-	if e, ok := live.Snapshot()[id]; ok && live.Running(e) {
+func localAttachPreflight(h config.Harness, s session.Session, cmd string) error {
+	if err := resumeSupported(h, s); err != nil {
+		return err
+	}
+	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
 		return fmt.Errorf("session is live in another terminal; no multiplexer pane was found, refusing to open a duplicate")
 	}
 	if strings.TrimSpace(cmd) == "" {
 		return fmt.Errorf("harness has no resume command")
+	}
+	return nil
+}
+
+func resumeSupported(h config.Harness, s session.Session) error {
+	if h.Format == "claude" && s.Subagent {
+		if s.Parent == "" {
+			return fmt.Errorf("Claude subagent %s must be resumed from its parent session; the transcript does not identify the parent", s.ID)
+		}
+		return fmt.Errorf("Claude subagents resume within their parent session; open %s and ask Claude to resume agent %s", s.Parent, s.ID)
 	}
 	return nil
 }
@@ -223,14 +254,15 @@ func (a App) loadPickView() finder.View {
 		})
 		go func() { wg.Wait(); close(hostUpdates) }()
 	}
-	if len(sessions) == 0 && fed == nil {
+	_, locations := a.mux.(mux.Inspector)
+	if len(sessions) == 0 && fed == nil && !(locations && a.mux.Active()) {
 		return finder.View{}
 	}
 	cfg = composeCols(cfg, false)
 	hostByName := hostsByName(cfg.Hosts)
 
-	loc := adopt.Locators(a.mux, sessions, cfg.HarnessNames())
-	meta := finder.BuildMeta(sessions, loc, remoteState)
+	sessions, loc, inv, invErr := adopt.Discover(a.mux, sessions, cfg.HarnessNames())
+	meta := finder.BuildMeta(sessions, loc, remoteState, inv)
 	d := view.DefaultSortCol(cfg)
 	view.Sort(cfg, sessions, db, d, view.DefaultDescFor(cfg, d), meta)
 
@@ -243,6 +275,7 @@ func (a App) loadPickView() finder.View {
 	}
 
 	v := finder.View{
+		Inventory: inv, InventoryErr: invErr,
 		Config: cfg, Models: db, Sessions: sessions, Meta: meta,
 		RemoteState: remoteState, Hosts: hosts, HostUpdates: hostUpdates,
 		OnKill: func(picked []session.Session) error { return a.killSessions(hostByName, picked) },
@@ -252,6 +285,9 @@ func (a App) loadPickView() finder.View {
 		RemotePreview: func(s session.Session) []string { return a.remotePreview(hostByName, s) },
 		RemoteSearch:  remoteSearch,
 		Reindex:       func() finder.HostUpdate { return a.fedSnapshot(fed) },
+	}
+	if _, ok := a.mux.(mux.AgentPlacer); ok && a.mux.Active() {
+		v.OnPlace = a.placeSessions
 	}
 	if muxHasWindows(a.mux) {
 		v.OnOpenWindows = a.openWindows
@@ -293,10 +329,18 @@ func (a App) applyArchiveChanges(hostByName map[string]config.Host, fed *federat
 	return errs
 }
 
-func (a App) sessionWindows(cfg config.Config, sessions []session.Session) func(session.Session, string) string {
+func (a App) sessionWindows(cfg config.Config, sessions []session.Session) (func(session.Session, string) string, error) {
 	var panes []mux.Pane
 	if muxHasWindows(a.mux) {
-		panes = a.mux.Panes()
+		if inspector, ok := a.mux.(mux.Inspector); ok {
+			inv, err := inspector.Inventory()
+			if err != nil {
+				return nil, err
+			}
+			panes = inv.Panes
+		} else {
+			panes = a.mux.Panes()
+		}
 	}
 	var matched map[string]mux.Pane
 	return func(s session.Session, exclude string) string {
@@ -307,10 +351,10 @@ func (a App) sessionWindows(cfg config.Config, sessions []session.Session) func(
 			matched = adopt.Match(panes, sessions, mux.Live(panes), cfg.HarnessNames(), live.ProcessStartedAt)
 		}
 		if p, ok := matched[session.Key(s)]; ok && (exclude == "" || p.ID != exclude && p.Locator != exclude) {
-			return p.Locator
+			return p.Target()
 		}
 		return ""
-	}
+	}, nil
 }
 
 func (a App) focusSession(s session.Session, window string) error {
@@ -351,7 +395,7 @@ func (a App) killSessions(hostByName map[string]config.Host, picked []session.Se
 	return errors.Join(errs...)
 }
 
-func (a App) openWindows(cfg config.Config, picked, sessions []session.Session) (int, error) {
+func (a App) openWindows(cfg config.Config, picked, sessions []session.Session, locations map[string]mux.Location) (int, error) {
 	if !muxHasWindows(a.mux) {
 		return 0, nil
 	}
@@ -359,7 +403,10 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session) 
 	empty := ""
 	var errs []error
 	var openedKeys []string
-	windowFor := a.sessionWindows(cfg, sessions)
+	windowFor, err := a.sessionWindows(cfg, sessions)
+	if err != nil {
+		return 0, fmt.Errorf("read mux inventory: %w", err)
+	}
 	for _, s := range picked {
 		if s.Host == "" {
 			s.ID = resolveIDFromSessions(s.ID, sessions)
@@ -372,7 +419,7 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session) 
 		if s.Host == "" && s.Dir != "" && !config.DirExists(s.Dir) {
 			err = fmt.Errorf("directory does not exist: %s", s.Dir)
 		} else {
-			err = a.openSessionWindow(cfg, byName[s.Harness], hostByName[s.Host], s, key, &empty, false)
+			err = a.openSessionWindow(cfg, byName[s.Harness], hostByName[s.Host], s, key, &empty, false, locations[key])
 		}
 		if err != nil {
 			axlog.Printf("open window %s: %v", key, err)
@@ -384,7 +431,28 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session) 
 	return len(openedKeys), errors.Join(errs...)
 }
 
-func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.Host, s session.Session, key string, override *string, focus bool) error {
+func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.Host, s session.Session, key string, override *string, focus bool, location mux.Location) error {
+	dir, cmd, err := sessionWindowCommand(h, host, s, override)
+	if err != nil {
+		return err
+	}
+	if location.WindowID != "" {
+		restorer, ok := a.mux.(mux.WindowRestorer)
+		if !ok {
+			return errors.New("this multiplexer cannot restore a location")
+		}
+		err = restorer.RestoreWindow(location, mux.AgentPlacement{Agent: key, Dir: dir, Command: cmd, Title: location.Window}, focus)
+	} else {
+		title := view.WindowTitle(s, mux.EffectiveName(cfg.Mux))
+		err = a.mux.Open(dir, title, cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), focus)
+	}
+	if err == nil && focus && s.Host != "" {
+		recordOpened(s)
+	}
+	return err
+}
+
+func sessionWindowCommand(h config.Harness, host config.Host, s session.Session, override *string) (string, string, error) {
 	var cmd string
 	var err error
 	dir := s.Dir
@@ -392,19 +460,99 @@ func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.
 		dir = ""
 		cmd, err = remoteInteractiveCommand(host, attachArgs(s.ID, override)...)
 	} else {
-		if err := localAttachPreflight(s.ID, resumeCmd(h, s, override)); err != nil {
-			return err
+		if err := localAttachPreflight(h, s, resumeCmd(h, s, override)); err != nil {
+			return "", "", err
 		}
 		cmd, err = nativeWindowCommand(attachArgs(s.ID, override, self()), s.ID)
 	}
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	err = a.mux.Open(dir, view.WindowTitle(s), cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), focus)
-	if err == nil && focus && s.Host != "" {
-		recordOpened(s)
+	return dir, cmd, nil
+}
+
+func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst mux.Location) (mux.Location, map[string]error) {
+	failed := map[string]error{}
+	placer := a.mux.(mux.AgentPlacer)
+	harnesses, hosts := harnessByName(cfg.Harnesses), hostsByName(cfg.Hosts)
+	running := live.Snapshot()
+	wasSession := dst.WindowID == ""
+	backend := mux.EffectiveName(cfg.Mux)
+	var placed mux.Location
+	empty := ""
+	for _, s := range picked {
+		key := session.Key(s)
+		locators, inventory, err := adopt.Snapshot(a.mux, all, cfg.HarnessNames())
+		if err != nil {
+			failed[key] = err
+			continue
+		}
+		if inventory == nil {
+			failed[key] = errors.New("multiplexer inventory unavailable")
+			continue
+		}
+		pane, identified := mux.SessionPane(inventory.Panes, key)
+		if s.LivePane != "" {
+			pane, err = adopt.NativePane(inventory, key, cfg.HarnessNames())
+			if err != nil {
+				failed[key] = err
+				continue
+			}
+			identified = true
+		}
+		if !identified {
+			entry := running[key]
+			if locators[key] != "" {
+				for _, candidate := range inventory.Panes {
+					if candidate.Locator == locators[key] && candidate.PID == entry.PID && live.Running(entry) {
+						pane, identified = candidate, true
+						break
+					}
+				}
+				if !identified {
+					failed[key] = errors.New("cannot verify which live pane belongs to this conversation")
+					continue
+				}
+			} else if live.Running(entry) {
+				failed[key] = errors.New("running conversation has no identifiable pane")
+				continue
+			}
+		}
+		title := view.WindowTitle(s, backend)
+		if backend != "tmux" || !wasSession {
+			title = view.Clip(strings.Join(strings.Fields(cmp.Or(s.Name, s.Title, title)), " "), 48)
+		}
+		spec := mux.AgentPlacement{Agent: key, Pane: pane.ID, Title: title}
+		if s.LivePane != "" {
+			spec.Agent = pane.SessionID
+			spec.NativePID = pane.PID
+		}
+		if !identified {
+			if s.Host == "" && s.Dir != "" && !config.DirExists(s.Dir) {
+				err = fmt.Errorf("directory does not exist: %s", s.Dir)
+			} else {
+				spec.Dir, spec.Command, err = sessionWindowCommand(harnesses[s.Harness], hosts[s.Host], s, &empty)
+			}
+		}
+		var loc mux.Location
+		if err == nil {
+			loc, err = placer.PlaceAgent(dst, spec)
+		}
+		if loc.WindowID != "" {
+			placed = loc
+			if dst.SessionID == "" {
+				dst = loc
+				dst.WindowID, dst.Window = "", ""
+			}
+		}
+		if err != nil {
+			failed[key] = err
+		}
 	}
-	return err
+	if len(picked) > 1 && wasSession {
+		placed.WindowID, placed.Window = "", ""
+	}
+	return placed, failed
 }
 
 func (a App) resolveDir(cfg config.Config, s session.Session) (string, error) {
@@ -457,6 +605,18 @@ func (a App) Attach(args []string) {
 		return
 	}
 	cfg := loadConfig()
+	if adopt.IsNativeID(id) {
+		if yolo || override != nil {
+			exitf(2, "ax: a live terminal can be focused without launch arguments")
+			return
+		}
+		if err := adopt.FocusNative(a.mux, id, cfg.HarnessNames()); err != nil {
+			exitf(1, "ax: %v", err)
+		} else {
+			recordOpened(session.Session{Details: session.Details{ID: id}})
+		}
+		return
+	}
 	sessions := session.Index(cfg)
 	byName := harnessByName(cfg.Harnesses)
 	id = resolveIDFromSessions(id, sessions)
@@ -474,15 +634,25 @@ func (a App) Attach(args []string) {
 		return
 	}
 	if !yolo && os.Getenv("AX_SESSION_ID") != s.ID {
-		if win := a.sessionWindows(cfg, sessions)(s, os.Getenv("TMUX_PANE")); win != "" {
+		windowFor, err := a.sessionWindows(cfg, sessions)
+		if err != nil {
+			exitf(1, "ax: read mux inventory: %v", err)
+			return
+		}
+		if win := windowFor(s, mux.CurrentPane(cfg.Mux)); win != "" {
 			if err := a.focusSession(s, win); err != nil {
-				reportAttachError(s.ID, "focus tmux pane", err)
+				reportAttachError(s.ID, "focus pane", err)
 				exitFn(1)
 			}
 			return
 		}
 	}
 
+	if err := resumeSupported(byName[s.Harness], s); err != nil {
+		reportAttachError(s.ID, "resume", err)
+		exitFn(1)
+		return
+	}
 	if yolo {
 		override = yoloOverride(byName[s.Harness], override)
 		if err := stopForRelaunch(s.ID); err != nil {
@@ -492,7 +662,7 @@ func (a App) Attach(args []string) {
 		}
 	}
 	cmd := resumeCmd(byName[s.Harness], s, override)
-	if err := localAttachPreflight(s.ID, cmd); err != nil {
+	if err := localAttachPreflight(byName[s.Harness], s, cmd); err != nil {
 		reportAttachError(s.ID, "attach", err)
 		exitFn(1)
 		return
@@ -643,7 +813,7 @@ func quoteVal(s string) string {
 }
 
 func (a App) New(name string, withArgs bool, explicit *string) {
-	reportLaunchError(a.newLocalSession(name, withArgs, explicit))
+	reportLaunchError(a.newLocalSession(name, withArgs, explicit, sessionDestination{}))
 }
 
 func reportLaunchError(err error) {
@@ -652,26 +822,40 @@ func reportLaunchError(err error) {
 	}
 }
 
-func (a App) newLocalSession(name string, withArgs bool, explicit *string) error {
+func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst sessionDestination) error {
 	cfg := loadConfig()
 	if name == "" {
 		var names []string
 		for _, h := range cfg.Harnesses {
 			names = append(names, h.Name)
 		}
+		shellItem := "Shell"
+		if dst.specified() {
+			for slices.Contains(names, shellItem) {
+				shellItem += " (terminal)"
+			}
+			names = append(names, shellItem)
+		}
 		var err error
-		name, _, err = a.find.Choose("", "harness", names, nil)
+		name, err = dst.choose(a.find, "Harness ❯ ", names)
 		if err != nil || name == "" {
 			return err
+		}
+		if dst.specified() && name == shellItem {
+			return a.openNewAt(dst, mux.AgentPlacement{})
 		}
 	}
 	harness := harnessByName(cfg.Harnesses)[name]
 	if harness.Name == "" {
 		return fmt.Errorf("unknown harness %q", name)
 	}
-	dir, err := a.pickDir(cfg, harness.Name)
-	if err != nil {
-		return err
+	var dir string
+	if dst.WindowID == "" { // Splits inherit the selected terminal's directory.
+		var err error
+		dir, err = a.pickDir(cfg, harness.Name)
+		if err != nil {
+			return err
+		}
 	}
 	args := ""
 	switch {
@@ -699,42 +883,107 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string) error
 			return err
 		}
 		target := muxTargetFor(seedProjectLabel(nil, dir), cfg.MuxGroup)
-		return a.mux.Open(dir, harness.Name, cmd, newid, target, true)
+		title := view.NewWindowTitle(dir, harness.Name, mux.EffectiveName(cfg.Mux))
+		if dst.specified() {
+			return a.openNewAt(dst, mux.AgentPlacement{Title: title, Command: cmd, Dir: dir, Agent: newid})
+		}
+		return a.mux.Open(dir, title, cmd, newid, target, true)
+	}
+	if dst.specified() {
+		return errors.New("selected location is no longer available")
 	}
 	return execNativeFn(newid, plan)
 }
 
-func (a App) newSession(hosts []view.HostStatus, hostByName map[string]config.Host, withArgs bool, popupVim *bool) error {
+func (a App) openNewAt(dst sessionDestination, launch mux.AgentPlacement) error {
+	windows, ok := a.mux.(mux.WindowActions)
+	if !ok || !a.mux.Active() {
+		return fmt.Errorf("selected location is not available")
+	}
+	if !dst.specified() || !dst.IsTarget() && dst.newTargetName == "" {
+		return errors.New("missing Target destination")
+	}
+	if dst.IsTarget() {
+		return windows.NewPane(dst.Location, launch.Command)
+	}
+	var loc mux.Location
+	var err error
+	launch.Title, launch.ExactTitle = dst.newTargetName, true
+	if launcher, ok := a.mux.(mux.ParentLauncher); ok && (launch.Command != "" || dst.SessionID == "") {
+		return launcher.LaunchInParent(dst.Location, launch)
+	}
+	if launch.Command == "" { // Shell: the new Target's initial terminal is enough.
+		loc, err = mux.CreateLocation(a.mux, dst.Location, dst.newTargetName)
+	} else {
+		placer, ok := a.mux.(mux.AgentPlacer)
+		if !ok {
+			return errors.New("this multiplexer cannot create the requested Target")
+		}
+		loc, err = placer.PlaceAgent(dst.Location, launch)
+	}
+	if err != nil {
+		return err
+	}
+	if !loc.IsTarget() || (dst.SessionID != "" && loc.ParentKey() != dst.ParentKey()) || (dst.SessionID == "" && loc.Session != dst.Session) || loc.Window != dst.newTargetName {
+		return errors.New("multiplexer did not return the requested Target")
+	}
+	_, err = windows.FocusLocation(loc)
+	return err
+}
+
+func (a App) newSession(cfg config.Config, choice finder.Choice) error {
+	dst := sessionDestination{Location: choice.NewLocation, owners: choice.TargetOwners, controls: mux.Controls(mux.EffectiveName(cfg.Mux))}
+	if choice.NewTarget || dst.specified() {
+		if !muxHasWindows(a.mux) || dst.controls.ChildName == "" {
+			return errors.New("selected location is not available")
+		}
+		if !dst.IsTarget() {
+			if err := dst.promptTarget(a.find); err != nil {
+				return err
+			}
+		}
+	}
 	var names []string
-	for _, h := range hosts {
-		if h.State == view.HostLocal || h.State == view.HostOnline {
+	for _, h := range choice.Hosts {
+		if h.State == view.HostLocal || h.State == view.HostOnline || h.State == view.HostPending {
 			names = append(names, h.Name)
 		}
 	}
-	target := ""
+	host := ""
 	if len(names) > 1 {
 		var err error
-		target, _, err = a.find.Choose("new session on ❯ ", "", names, nil)
-		if err != nil || target == "" {
+		host, err = dst.choose(a.find, "Host ❯ ", names)
+		if err != nil || host == "" {
 			return err
 		}
 	}
-	if target == "" || target == "local" {
-		return a.newLocalSession("", withArgs, nil)
+	if host == "" || host == "local" {
+		return a.newLocalSession("", choice.NewArgs, nil, dst)
 	}
 	args := []string{"new"}
-	if popupVim != nil {
-		args = append(args, fmt.Sprintf("--popup-vim=%t", *popupVim))
+	if cfg.PopupVim != nil {
+		args = append(args, fmt.Sprintf("--popup-vim=%t", *cfg.PopupVim))
 	}
-	if withArgs {
+	if choice.NewArgs {
 		args = append(args, "--with-args")
 	}
-	cmd, err := remoteInteractiveCommand(hostByName[target], args...)
+	cmd, err := remoteInteractiveCommand(hostsByName(cfg.Hosts)[host], args...)
 	if err != nil {
 		return err
 	}
 	if muxHasWindows(a.mux) {
-		return a.mux.Open("", target+"·new", cmd, "", "", true)
+		cmd = holdRemoteLaunchFailure(cmd)
+		title := host + "·new"
+		if mux.EffectiveName(cfg.Mux) == "tmux" {
+			title = host + "-new"
+		}
+		if dst.specified() {
+			return a.openNewAt(dst, mux.AgentPlacement{Title: title, Command: cmd})
+		}
+		return a.mux.Open("", title, cmd, "", "", true)
+	}
+	if dst.specified() {
+		return errors.New("selected location is no longer available")
 	}
 	execRemoteNewFn(cmd)
 	return nil
@@ -744,7 +993,7 @@ func (a App) pickDir(cfg config.Config, harness string) (string, error) {
 	cands := a.candidateDirs(cfg)
 	browse := func(query string) []string { return browseDirs(query, cands) }
 	sel, key, err := a.find.ChooseDir(harness+" dir❯ ",
-		"enter: use directory   tab: make a subdir   type / or ~ to browse", browse, []string{"tab"})
+		"enter: use directory   ctrl-n: make a subdir   type / or ~ to browse", browse, []string{"ctrl-n"})
 	if err != nil {
 		return "", err
 	}
@@ -752,7 +1001,7 @@ func (a App) pickDir(cfg config.Config, harness string) (string, error) {
 		return "", context.Canceled
 	}
 	dir := config.ExpandHome(sel)
-	if key == "tab" {
+	if key == "ctrl-n" {
 		entered, err := a.find.Prompt(fmt.Sprintf("new subdir under %s (blank = use as-is)", dir), "")
 		if err != nil {
 			return "", err
@@ -861,6 +1110,9 @@ func (a App) List(args []string) {
 	}, true)
 	exitOnError(err, 2, "ax list:")
 	v := a.listView(group, arch, federated)
+	if v.InventoryErr != nil {
+		fmt.Fprintf(os.Stderr, "ax: multiplexer inventory: %v\n", v.InventoryErr)
+	}
 	if jsonOut {
 		encodeReport(listReport(v))
 		return
@@ -1086,7 +1338,8 @@ func (a App) remoteSearch(hostByName map[string]config.Host, hosts []view.HostSt
 
 func (a App) listView(group string, arch retention.ArchiveFilter, federated bool) finder.View {
 	cfg := loadConfig()
-	sessions := retention.FilterSessions(session.Index(cfg), arch)
+	sessions, loc, inv, invErr := adopt.Discover(a.mux, session.Index(cfg), cfg.HarnessNames())
+	sessions = retention.FilterSessions(sessions, arch)
 	var remoteState map[string]state.Runtime
 	if federated {
 		var remote []session.Session
@@ -1096,8 +1349,7 @@ func (a App) listView(group string, arch retention.ArchiveFilter, federated bool
 	if group != "" {
 		sessions = filterGroup(sessions, group)
 	}
-	loc := adopt.Locators(a.mux, sessions, cfg.HarnessNames())
-	return finder.View{Config: composeCols(cfg, len(remoteState) > 0), Sessions: sessions, Meta: finder.BuildMeta(sessions, loc, remoteState)}
+	return finder.View{Config: composeCols(cfg, len(remoteState) > 0), Sessions: sessions, Inventory: inv, InventoryErr: invErr, Meta: finder.BuildMeta(sessions, loc, remoteState, inv)}
 }
 
 func listReport(v finder.View) wire.Report {

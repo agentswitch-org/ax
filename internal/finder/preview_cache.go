@@ -5,9 +5,10 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/agentswitch-org/ax/internal/models"
+	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -97,7 +98,6 @@ func (p *picker) buildPreview() {
 		return
 	}
 	key, query := session.Key(s), p.previewQuery()
-	delete(p.newKeys, key)
 	if key != p.previewKey {
 		p.previewStick = true
 		p.previewLeft, p.previewTop, p.previewKey = 0, 0, key
@@ -105,12 +105,12 @@ func (p *picker) buildPreview() {
 	if cached, ok := p.previewCache[previewID{key, query}]; ok {
 		p.usePreview(cached)
 		if !cached.rev.same(s) {
-			p.kickPreviewFetch(s, query)
+			p.kickPreviewFetch(s, query, nil)
 		}
 		return
 	}
 	if p.previewReady == nil {
-		result := previewLines(p.Config, p.Models, s, p.RemotePreview, query)
+		result := previewLines(p.View, p.mx, nil, s, query)
 		p.cachePreview(result)
 		p.usePreview(result)
 		return
@@ -124,10 +124,10 @@ func (p *picker) buildPreview() {
 	}
 	p.preview, p.matchLines = []string{"", label + " …"}, nil
 	p.previewTop = 0
-	p.kickPreviewFetch(s, query)
+	p.kickPreviewFetch(s, query, nil)
 }
 
-func (p *picker) kickPreviewFetch(s session.Session, query string) {
+func (p *picker) kickPreviewFetch(s session.Session, query string, inventory *mux.Inventory) {
 	id := previewID{session.Key(s), query}
 	if p.fetching[id] || p.previewReady == nil || query != "" && p.contentInFlight {
 		return
@@ -139,9 +139,9 @@ func (p *picker) kickPreviewFetch(s session.Session, query string) {
 	if query != "" {
 		p.contentInFlight = true
 	}
-	cfg, db, remote, ready, done := p.Config, p.Models, p.RemotePreview, p.previewReady, p.done
+	v, mx, ready, done := p.View, p.mx, p.previewReady, p.done
 	go func() {
-		result := previewLines(cfg, db, s, remote, query)
+		result := previewLines(v, mx, inventory, s, query)
 		select {
 		case ready <- result:
 		case <-done:
@@ -149,20 +149,36 @@ func (p *picker) kickPreviewFetch(s session.Session, query string) {
 	}()
 }
 
-func previewLines(cfg config.Config, db models.DB, s session.Session, remote func(session.Session) []string, query string) previewResult {
+func previewLines(v View, mx mux.Multiplexer, inventory *mux.Inventory, s session.Session, query string) previewResult {
 	result := previewResult{previewID: previewID{session.Key(s), query}, rev: previewRevisionFor(s)}
 	switch {
-	case s.Host != "" && remote != nil:
-		result.lines = remote(s)
+	case s.LivePane != "":
+		screen, err := adopt.ReadNativeScreen(mx, inventory, s.ID, v.Config.HarnessNames())
+		if err != nil {
+			screen = "Cannot read Session preview: " + err.Error()
+		}
+		screen = strings.Map(func(r rune) rune {
+			if r != '\n' && r != '\t' && unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, view.StripANSI(screen))
+		screen = strings.TrimRight(screen, " \t\n")
+		if screen == "" {
+			screen = "No terminal output"
+		}
+		result.lines = strings.Split(screen, "\n")
+	case s.Host != "" && v.RemotePreview != nil:
+		result.lines = v.RemotePreview(s)
 	case query != "":
-		data, err := os.ReadFile(view.TextFile(cfg, s))
+		data, err := os.ReadFile(view.TextFile(v.Config, s))
 		if err != nil {
 			result.lines, result.rev = []string{fmt.Sprintf("Cannot read transcript: %v", err)}, previewRevision{}
 			return result
 		}
 		result.lines = strings.Split(string(data), "\n")
 	default:
-		result.lines = strings.Split(view.Preview(cfg, db, s), "\n")
+		result.lines = strings.Split(view.Preview(v.Config, v.Models, s), "\n")
 	}
 	lowerQuery := strings.ToLower(query)
 	for i, line := range result.lines {

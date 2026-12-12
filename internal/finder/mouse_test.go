@@ -42,6 +42,7 @@ func click(p *picker, x, y int) bool {
 
 func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 	p := mousePicker(t, "stacked")
+	p.hostMux = "tmux"
 	p.scope, p.archive = stateChoices[0].scope, stateChoices[0].archive
 	findControl := func(name string) int {
 		t.Helper()

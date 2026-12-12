@@ -8,6 +8,7 @@ import (
 )
 
 func TestBackendSelector(t *testing.T) {
+	clearMuxHost(t)
 	cases := map[string]any{
 		"tmux":    tmux{},
 		"zellij":  zellij{},
@@ -25,6 +26,7 @@ func TestBackendSelector(t *testing.T) {
 }
 
 func TestNewDefaultsToTmux(t *testing.T) {
+	clearMuxHost(t)
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "absent.toml"))
 	if _, ok := New("").(tmux); !ok {
 		t.Fatalf("New(empty) = %T, want tmux", New(""))

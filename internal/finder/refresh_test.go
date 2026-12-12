@@ -92,7 +92,7 @@ func TestStateSelection(t *testing.T) {
 		label string
 		count int
 	}{
-		{"All sessions", 4}, {"Running", 2}, {"Working", 1}, {"Unarchived", 3}, {"Archived", 1}, {"All sessions", 4},
+		{"Main sessions", 4}, {"All sessions", 4}, {"Running", 2}, {"Working", 1}, {"Unarchived", 3}, {"Archived", 1}, {"All sessions", 4},
 	} {
 		chooseViewForTest(t, p, keys.Scope, tc.label)
 		if ids := testMatchIDs(p); len(ids) != tc.count || p.stateLabel() != tc.label {
@@ -165,8 +165,8 @@ func TestMetaRefreshRecomputesAllScopeInsertFilter(t *testing.T) {
 					t.Fatalf("filter did not commit: mode=%d committed=%d", p.mode, p.committed)
 				}
 			}
-			if p.scope != scopeAll {
-				t.Fatalf("test requires All scope, got %v", p.scope)
+			if p.scope != scopeMain {
+				t.Fatalf("test requires Main scope, got %v", p.scope)
 			}
 
 			p.applyTestMetadata(map[string]view.RowMeta{
@@ -272,7 +272,7 @@ func TestStateHeaderMatchesMenu(t *testing.T) {
 	p := newTestPicker(nil, nil)
 	for _, choice := range stateChoices {
 		chooseViewForTest(t, p, keys.Scope, choice.label)
-		if got := view.StripANSI(p.statusSegment()); got != "↻ "+view.Pad(choice.label, 12)+"  Group: ↻ "+view.Pad("None", 9) {
+		if got := view.StripANSI(p.statusSegment()); got != "↻ "+view.Pad(choice.label, 13)+"  Group: ↻ "+view.Pad("None", 9) {
 			t.Fatalf("selected %s: header %s", choice.label, got)
 		}
 	}

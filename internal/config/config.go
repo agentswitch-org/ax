@@ -37,24 +37,28 @@ type Host struct {
 }
 
 type Config struct {
-	PopupVim       *bool                 `toml:"popup_vim"`
-	Layout         string                `toml:"layout"`
-	Mouse          *bool                 `toml:"mouse"`
-	Harnesses      []Harness             `toml:"harness"`
-	Hosts          []Host                `toml:"host"`
-	Columns        []string              `toml:"columns"`
-	ColumnDefaults []ColumnDefault       `toml:"column"`
-	ColWidths      map[string]int        `toml:"-"`
-	Keys           map[string]StringList `toml:"keys"`
-	Shell          string                `toml:"shell"`
-	Notify         notify.Config         `toml:"notify"`
-	Mux            string                `toml:"mux"`
-	MuxPrefix      string                `toml:"mux_prefix"`
-	MuxGroup       string                `toml:"mux_group"`
-	Binds          []Bind                `toml:"bind"`
-	DefaultHarness string                `toml:"default_harness"`
-	Offline        bool                  `toml:"offline"`
-	AutoStores     *bool                 `toml:"auto_stores"`
+	PopupVim          *bool                 `toml:"popup_vim"`
+	MuxBindingHistory *bool                 `toml:"mux_binding_history"`
+	Layout            string                `toml:"layout"`
+	DefaultLocation   string                `toml:"default_location"`
+	Mouse             *bool                 `toml:"mouse"`
+	Harnesses         []Harness             `toml:"harness"`
+	Hosts             []Host                `toml:"host"`
+	Columns           []string              `toml:"columns"`
+	ColumnDefaults    []ColumnDefault       `toml:"column"`
+	ColWidths         map[string]int        `toml:"-"`
+	Keys              map[string]StringList `toml:"keys"`
+	Shell             string                `toml:"shell"`
+	Notify            notify.Config         `toml:"notify"`
+	Mux               string                `toml:"mux"`
+	MuxPrefix         string                `toml:"mux_prefix"`
+	MuxGroup          string                `toml:"mux_group"`
+	TmuxCloseOnExit   bool                  `toml:"tmux_close_on_exit"`
+	MuxCloseOnExit    bool                  `toml:"mux_close_on_exit"`
+	Binds             []Bind                `toml:"bind"`
+	DefaultHarness    string                `toml:"default_harness"`
+	Offline           bool                  `toml:"offline"`
+	AutoStores        *bool                 `toml:"auto_stores"`
 }
 
 func (c Config) PopupVimOn() bool { return c.PopupVim == nil || *c.PopupVim }
@@ -98,7 +102,7 @@ func (s *StringList) UnmarshalTOML(v any) error {
 }
 
 func Default() Config {
-	return Config{Harnesses: defaultHarnesses()}
+	return Config{Harnesses: defaultHarnesses(), DefaultLocation: "live"}
 }
 
 func Path() string {
@@ -134,6 +138,9 @@ func Load() (Config, error) {
 	cfg = user.Config
 	if cfg.Layout != "" && cfg.Layout != "stacked" && cfg.Layout != "side-by-side" {
 		return cfg, fmt.Errorf("layout must be stacked or side-by-side, got %q", cfg.Layout)
+	}
+	if cfg.DefaultLocation != "live" && cfg.DefaultLocation != "all" {
+		return cfg, fmt.Errorf("default_location must be live or all, got %q", cfg.DefaultLocation)
 	}
 	userStores := map[string]bool{}
 	for _, raw := range user.Harnesses {

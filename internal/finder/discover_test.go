@@ -30,13 +30,13 @@ func TestHintRowUsesAvailableWidth(t *testing.T) {
 					t.Fatalf("missing selection action: %q", first)
 				}
 				if cols >= 200 {
-					for _, want := range []string{"c create", "x stop", "D archive", "j/k ↓/↑", "h/l ←/→", "v select", "t state", "b group", "| columns", "\\ layout"} {
+					for _, want := range []string{"c new session", "x stop", "D archive", "j/k ↓/↑", "h/l ←/→", "v select", "t state", "b group", "| columns", "\\ layout"} {
 						if !strings.Contains(first, want) {
 							t.Errorf("missing %q: %q", want, first)
 						}
 					}
 				}
-				for _, removed := range []string{"kill", "tag", "scope", "quick", "detach", "w ", "o ", "A "} {
+				for _, removed := range []string{"kill", "tag", "scope", "quick", "detach", "  w ", "  o ", "  A "} {
 					if strings.Contains(first, removed) {
 						t.Errorf("removed hint %q: %q", removed, first)
 					}
@@ -79,7 +79,7 @@ func TestEmptyStateTeachesHowToStart(t *testing.T) {
 	p.recompute()
 	p.sc = &screen{cols: 120, rows: 30}
 	frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
-	for _, want := range []string{"no sessions yet", "start a session", "ax config stores"} {
+	for _, want := range []string{"No sessions yet", "start a session"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("empty-state frame missing %q", want)
 		}

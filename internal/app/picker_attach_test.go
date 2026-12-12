@@ -77,6 +77,29 @@ func expectExit(t *testing.T, want int) {
 	})
 }
 
+func TestClaudeSubagentIsNotResumedAsStandaloneSession(t *testing.T) {
+	for _, backend := range []string{"none", "tmux"} {
+		t.Run(backend, func(t *testing.T) {
+			setupPickerAttachState(t)
+			expectExit(t, 1)
+			local, remote := captureExec(t)
+			s := session.Session{Details: session.Details{ID: "worker", Harness: "claude", Parent: "root", Subagent: true, Dir: t.TempDir()}}
+			cfg := config.Default()
+			mx := &recordingWindowMux{}
+			a := App{mux: mx}
+			if backend == "none" {
+				a.mux = mux.New("none")
+			}
+			output := captureStderr(t, func() {
+				a.act(finder.Choice{Config: cfg, Sessions: []session.Session{s}, Picked: []session.Session{s}})
+			})
+			if len(*local) != 0 || len(*remote) != 0 || len(mx.opens) != 0 || !strings.Contains(output, "parent session; open root") {
+				t.Fatalf("subagent incorrectly launched: %s", output)
+			}
+		})
+	}
+}
+
 func TestPickerRelinkFailureDoesNotLaunch(t *testing.T) {
 	for _, broken := range []string{"truncated", "null", "blocked parent"} {
 		t.Run(broken, func(t *testing.T) {
@@ -248,7 +271,7 @@ func TestPickerOpenWindowsExactSessionIDNoWindowIgnoresStaleAliasWindow(t *testi
 	sessions := []session.Session{selected, {Details: session.Details{ID: other, Harness: "claude"}}}
 	cfg := nomuxChoice().Config
 
-	a.openWindows(cfg, []session.Session{selected}, sessions)
+	a.openWindows(cfg, []session.Session{selected}, sessions, nil)
 
 	if len(mx.focuses) != 0 {
 		t.Fatalf("focuses = %#v, want background reopen without focusing stale alias target", mx.focuses)
@@ -308,7 +331,7 @@ func TestPickerSingleLocalOpenFailureReported(t *testing.T) {
 	if len(mx.opens) != 1 {
 		t.Fatalf("opens = %d, want one attempted replacement", len(mx.opens))
 	}
-	if !strings.Contains(stderr, "open tmux window") || !strings.Contains(stderr, "tmux is unavailable") {
+	if !strings.Contains(stderr, "open window") || !strings.Contains(stderr, "tmux is unavailable") {
 		t.Fatalf("stderr = %q, want the tmux open failure", stderr)
 	}
 }
@@ -418,6 +441,35 @@ func TestPickerFocusFailureDoesNotDuplicateSession(t *testing.T) {
 	App{mux: mx}.act(finder.Choice{Picked: []session.Session{s}, Sessions: []session.Session{s}, Config: nomuxChoice().Config})
 	if len(mx.opens) != 0 || !meta.OpenedAt("chat").IsZero() {
 		t.Fatal("failed focus opened a duplicate or recorded success")
+	}
+}
+
+type unavailableInventoryMux struct{ recordingWindowMux }
+
+func (*unavailableInventoryMux) Inventory() (mux.Inventory, error) {
+	return mux.Inventory{}, errors.New("fixture inventory unavailable")
+}
+
+func TestUnavailableInventoryBlocksResume(t *testing.T) {
+	home := isolate(t)
+	setupPickerAttachState(t)
+	mx := &unavailableInventoryMux{}
+	a := App{mux: mx}
+	const id = "00000000-0000-0000-0000-000000000101"
+	writeClaudeTranscript(t, home, id, "existing session")
+	s := session.Session{Details: session.Details{ID: id, Harness: "claude"}}
+	choice := nomuxChoice(s)
+	choice.Sessions = choice.Picked
+	old := execSessionFn
+	t.Cleanup(func() { execSessionFn = old })
+	execSessionFn = func(config.Harness, session.Session, *string) error {
+		t.Fatal("resumed while inventory was unavailable")
+		return nil
+	}
+	t.Run("picker", func(t *testing.T) { expectExit(t, 1); a.act(choice) })
+	t.Run("attach", func(t *testing.T) { expectExit(t, 1); a.Attach([]string{id}) })
+	if n, err := a.openWindows(choice.Config, choice.Sessions, choice.Picked, nil); n != 0 || err == nil || len(mx.opens) != 0 {
+		t.Fatalf("opened %d, calls %v, error %v", n, mx.opens, err)
 	}
 }
 
@@ -540,7 +592,7 @@ func TestBackgroundWindowsReturnPartialOutcomes(t *testing.T) {
 		{Details: session.Details{ID: "missing", Harness: "claude", Dir: filepath.Join(t.TempDir(), "missing")}},
 		{Details: session.Details{ID: "existing", Harness: "claude"}},
 	}
-	n, err := (App{mux: mx}).openWindows(cfg, picked, picked)
+	n, err := (App{mux: mx}).openWindows(cfg, picked, picked, nil)
 	if n != 1 || err == nil || !strings.Contains(err.Error(), "missing: directory does not exist") {
 		t.Fatalf("opened=%d error=%v", n, err)
 	}
@@ -555,7 +607,7 @@ func TestBackgroundWindowsReturnMultiplexerErrors(t *testing.T) {
 	mx := &recordingWindowMux{openErr: failure}
 	cfg := nomuxChoice().Config
 	picked := []session.Session{{Details: session.Details{ID: "first", Harness: "claude"}}, {Details: session.Details{ID: "second", Harness: "claude"}}}
-	n, err := (App{mux: mx}).openWindows(cfg, picked, picked)
+	n, err := (App{mux: mx}).openWindows(cfg, picked, picked, nil)
 	if n != 0 || !errors.Is(err, failure) || len(mx.opens) != 2 {
 		t.Fatalf("opened=%d error=%v attempted=%d", n, err, len(mx.opens))
 	}
@@ -590,7 +642,7 @@ func TestBatchOpeningUsesOnePaneSnapshot(t *testing.T) {
 		choice.Sessions = picked
 		a := App{mux: mx}
 		if background {
-			if n, err := a.openWindows(choice.Config, picked, picked); n != 0 || err != nil {
+			if n, err := a.openWindows(choice.Config, picked, picked, nil); n != 0 || err != nil {
 				t.Fatalf("opened=%d error=%v", n, err)
 			}
 		} else {
@@ -613,7 +665,7 @@ func TestBatchOpeningDoesNotDuplicateResolvedAliases(t *testing.T) {
 		choice.Sessions = []session.Session{s}
 		a := App{mux: mx}
 		if background {
-			if n, err := a.openWindows(choice.Config, choice.Picked, choice.Sessions); n != 1 || err != nil {
+			if n, err := a.openWindows(choice.Config, choice.Picked, choice.Sessions, nil); n != 1 || err != nil {
 				t.Fatalf("opened=%d error=%v", n, err)
 			}
 		} else {
@@ -636,8 +688,12 @@ func TestAdoptedAttachmentUsesOnePaneSnapshot(t *testing.T) {
 	mx := &countedPaneMux{recordingWindowMux: recordingWindowMux{panes: []mux.Pane{
 		{ID: "%17", Locator: "fixture:0.1", Cmd: "claude", Cwd: dir, PID: os.Getpid()},
 	}}}
-	got := (App{mux: mx}).sessionWindows(config.Default(), []session.Session{s})(s, "")
-	if got != "fixture:0.1" || mx.reads != 1 {
+	windowFor, err := (App{mux: mx}).sessionWindows(config.Default(), []session.Session{s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := windowFor(s, "")
+	if got != "%17" || mx.reads != 1 {
 		t.Fatalf("adoption used target %q after %d snapshots", got, mx.reads)
 	}
 }
@@ -645,6 +701,7 @@ func TestAdoptedAttachmentUsesOnePaneSnapshot(t *testing.T) {
 func TestSessionWindowUsesNativeTargetAndExactTagPriority(t *testing.T) {
 	for _, pane := range []mux.Pane{
 		{ID: "%2", Window: "@1", Locator: "fixture:0.1", SessionID: "chat", Tag: "chat"},
+		{ID: "workspace/terminal_7", Window: "workspace/0", Locator: "workspace:tab.7", SessionID: "chat", Tag: "chat"},
 		{Window: "native-tab", Locator: "fixture:native-tab.0", SessionID: "chat", Tag: "chat"},
 	} {
 		t.Run(pane.Target(), func(t *testing.T) {
@@ -654,10 +711,14 @@ func TestSessionWindowUsesNativeTargetAndExactTagPriority(t *testing.T) {
 				{ID: "%3", Locator: "fixture:0.2", SessionID: "chat", Tag: "chat"},
 			}}}
 			a := App{mux: mx}
-			if got := a.sessionWindows(config.Default(), []session.Session{s})(s, ""); got != pane.Target() || mx.reads != 1 {
+			windowFor, err := a.sessionWindows(config.Default(), []session.Session{s})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := windowFor(s, ""); got != pane.Target() || mx.reads != 1 {
 				t.Fatalf("attachment used %q after %d snapshots, want %q", got, mx.reads, pane.Target())
 			}
-			if got := a.sessionWindows(config.Default(), []session.Session{s})(s, pane.Target()); got != "" {
+			if got := windowFor(s, pane.Target()); got != "" {
 				t.Fatalf("attachment focused its excluded target: %q", got)
 			}
 		})

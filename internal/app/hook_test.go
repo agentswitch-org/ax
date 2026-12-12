@@ -130,8 +130,19 @@ func TestHookStateUsesNativeSessionIDAndDeduplicatesAttention(t *testing.T) {
 		t.Fatalf("new attention event = %q", got)
 	}
 	fire("stop")
-	if state.Terminal("native-id") || state.Blocked("native-id") || state.ComputeAll([]session.Session{{Details: session.Details{ID: "native-id"}}}, map[string]string{"native-id": "fixture-pane"})["native-id"].Activity != state.Idle {
-		t.Fatal("stop hook still applies worker lifecycle")
+	runtime := func() state.Runtime {
+		return state.ComputeAll([]session.Session{{Details: session.Details{ID: "native-id"}}}, map[string]string{"native-id": "fixture-pane"})["native-id"]
+	}
+	if r := runtime(); state.Terminal("native-id") || state.Blocked("native-id") || r.Activity != state.Idle || r.StoppedAt.IsZero() {
+		t.Fatalf("expected a turn stop, not a concluded session: %+v", r)
+	}
+	fire("working")
+	if r := runtime(); !r.StoppedAt.IsZero() || r.Activity != state.Working {
+		t.Fatalf("resume kept stop: %+v", r)
+	}
+	fire("idle")
+	if !runtime().StoppedAt.IsZero() {
+		t.Fatal("subagent idle hook reported a parent stop")
 	}
 }
 

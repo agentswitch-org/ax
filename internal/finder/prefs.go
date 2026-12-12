@@ -2,18 +2,25 @@ package finder
 
 import (
 	"cmp"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
 type uiPrefs struct {
-	StackedPreviewPercent int       `json:"stackedPreviewPercent,omitempty"`
-	SidePreviewPercent    int       `json:"sidePreviewPercent,omitempty"`
-	GroupBy               string    `json:"groupBy,omitempty"`
-	Collapsed             []string  `json:"collapsed,omitempty"`
-	Expanded              []string  `json:"expanded,omitempty"`
-	LastOpen              int64     `json:"lastOpen,omitempty"`
-	Columns               []colPref `json:"columns,omitempty"`
+	HideClosedLocations   bool                 `json:"hideClosedLocations,omitempty"`
+	HideLocations         bool                 `json:"hideLocations,omitempty"`
+	LocationsWidth        int                  `json:"locationsWidth,omitempty"`
+	LocationsDescending   bool                 `json:"locationsDescending,omitempty"`
+	StackedPreviewPercent int                  `json:"stackedPreviewPercent,omitempty"`
+	SidePreviewPercent    int                  `json:"sidePreviewPercent,omitempty"`
+	GroupBy               string               `json:"groupBy,omitempty"`
+	Collapsed             []string             `json:"collapsed,omitempty"`
+	Expanded              []string             `json:"expanded,omitempty"`
+	LastSession           string               `json:"lastSession,omitempty"`
+	LastOpen              int64                `json:"lastOpen,omitempty"`
+	Unread                map[string]time.Time `json:"unread,omitempty"`
+	Columns               []colPref            `json:"columns,omitempty"`
 }
 
 type colPref struct {

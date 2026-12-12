@@ -28,7 +28,7 @@ func (p *picker) jumpModal() (session.Session, bool) {
 		return fuzzy.Rank(strings.TrimSpace(query), cands, jumpRows, func(i int) string { return texts[i] })
 	}, func(query string, shown []session.Session, menu *menuState) []string {
 		return p.overlay(p.jumpBox(query, shown, menu))
-	}, p.Config.PopupVimOn(), true, false)
+	}, p.Config.PopupVimOn(), true, nil)
 	return selected, ok
 }
 

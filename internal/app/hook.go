@@ -12,6 +12,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/notify"
 	"github.com/agentswitch-org/ax/internal/state"
 )
@@ -32,14 +33,12 @@ func (a App) HookState(args []string) {
 		return
 	}
 	activity := args[0]
-	if activity == "stop" {
-		activity = state.Idle
-	}
 	wasBlocked := state.Blocked(id)
 	if err := state.WriteHook(id, activity); err != nil {
 		fmt.Fprintln(os.Stderr, "ax:", err)
 		return
 	}
+	mux.RememberCurrentPane(id, 0)
 	if activity == "blocked" && !wasBlocked {
 		cfg, err := config.Load()
 		if err != nil {

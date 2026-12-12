@@ -18,9 +18,12 @@ type Finder interface {
 	Choose(prompt, header string, items, expect []string) (item, key string, err error)
 	ChooseDir(prompt, header string, browse func(query string) []string, expect []string) (item, key string, err error)
 	Prompt(label, initial string) (string, error)
+	PromptPath(header, prefix string) (string, error)
 }
 
 type View struct {
+	Inventory     *mux.Inventory
+	InventoryErr  error
 	Err           error
 	Config        config.Config
 	Models        models.DB
@@ -30,7 +33,8 @@ type View struct {
 	Hosts         []view.HostStatus
 	OnKill        func([]session.Session) error
 	OnArchive     func([]ArchiveChange) map[string]error
-	OnOpenWindows func(config.Config, []session.Session, []session.Session) (int, error)
+	OnPlace       func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error)
+	OnOpenWindows func(config.Config, []session.Session, []session.Session, map[string]mux.Location) (int, error)
 	RemotePreview func(session.Session) []string
 	RemoteSearch  func(query string) map[string]bool
 	Reindex       func() HostUpdate
@@ -44,22 +48,31 @@ type ArchiveChange struct {
 }
 
 type HostUpdate struct {
-	Err         error
-	Meta        map[string]view.RowMeta
-	Sessions    []session.Session
-	Config      config.Config
-	RemoteState map[string]state.Runtime
-	Hosts       []view.HostStatus
+	Inventory        *mux.Inventory
+	InventoryErr     error
+	locationRevision int
+	Err              error
+	Meta             map[string]view.RowMeta
+	Sessions         []session.Session
+	Config           config.Config
+	RemoteState      map[string]state.Runtime
+	Hosts            []view.HostStatus
 }
 
+const NewTargetLabel = "New Target"
+
 type Choice struct {
-	Picked   []session.Session
-	New      bool
-	NewArgs  bool
-	WithArgs bool
-	Config   config.Config
-	Hosts    []view.HostStatus
-	Sessions []session.Session
+	NewLocation     mux.Location
+	NewTarget       bool // run the same two-field form as the harness menu
+	TargetOwners    []mux.Location
+	ResumeLocations map[string]mux.Location
+	Picked          []session.Session
+	New             bool
+	NewArgs         bool
+	WithArgs        bool
+	Config          config.Config
+	Hosts           []view.HostStatus
+	Sessions        []session.Session
 }
 
 func New(m mux.Multiplexer, popupVim bool) Finder { return &tui{mx: m, popupVim: popupVim} }
@@ -71,10 +84,10 @@ type tui struct {
 }
 
 func (t *tui) Pick(v View) (Choice, error) {
-	if v.Load == nil && len(v.Sessions) == 0 {
+	if v.Load == nil && v.Inventory == nil && len(v.Sessions) == 0 {
 		return Choice{}, nil
 	}
-	p := &picker{View: v, mx: t.mx}
+	p := &picker{View: v, mx: t.mx, hostMux: mux.DetectedName()}
 	choice, err := p.run()
 	if p.sc != nil {
 		t.lastFrame = p.frameLines()
@@ -91,5 +104,9 @@ func (t *tui) ChooseDir(prompt, header string, browse func(string) []string, exp
 }
 
 func (t *tui) Prompt(label, initial string) (string, error) {
-	return runPrompt(label, initial)
+	return runPrompt(label, "❯ ", initial, t.lastFrame)
+}
+
+func (t *tui) PromptPath(header, prefix string) (string, error) {
+	return runPrompt(header, prefix, "", t.lastFrame)
 }

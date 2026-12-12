@@ -2,12 +2,10 @@ package finder
 
 import (
 	"context"
-	"strings"
-
-	"github.com/agentswitch-org/ax/internal/view"
+	"slices"
 )
 
-func runPrompt(label, initial string) (string, error) {
+func runPrompt(label, prefix, initial string, backdrop []string) (string, error) {
 	sc, err := openScreen()
 	if err != nil {
 		return "", err
@@ -15,11 +13,7 @@ func runPrompt(label, initial string) (string, error) {
 	defer sc.close()
 
 	text, accepted := sc.editText(initial, func(text string) []string {
-		return []string{
-			view.Fit(view.ANSI("1;36", "  "+label), sc.cols),
-			view.Fit("  ❯ "+text+"\x1b[7m \x1b[0m", sc.cols),
-			view.ANSI("90", strings.Repeat("─", sc.cols)),
-		}
+		return composite(slices.Clone(backdrop), sc.textBox(prefix, label, text), sc.rows, sc.cols)
 	})
 	if !accepted {
 		return "", context.Canceled

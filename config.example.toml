@@ -1,3 +1,6 @@
 layout = "stacked"
+# Initial Locations row: "live" or "all".
+default_location = "live"
 mouse = true
 popup_vim = true
+mux_binding_history = true

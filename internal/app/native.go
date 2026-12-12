@@ -11,6 +11,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/google/uuid"
@@ -138,6 +139,32 @@ func remoteInteractiveCommand(h config.Host, args ...string) (string, error) {
 	return nativeShellCommand(argv), err
 }
 
+// A mux may remove a pane as soon as SSH exits. Keep the remote diagnostic
+// in that pane until acknowledged; never wait when there is no terminal.
+func holdRemoteLaunchFailure(command string) string {
+	if runtime.GOOS == "windows" {
+		return `try { ` + command + `; $axCode = $LASTEXITCODE } catch { [Console]::Error.WriteLine($_); $axCode = 1 }
+if ($axCode -ne 0) {
+  [Console]::Error.WriteLine("ax: remote session exited with status $axCode.")
+  if (-not [Console]::IsInputRedirected -and -not [Console]::IsErrorRedirected) {
+    [Console]::Error.Write('Press Enter to dismiss. '); [void][Console]::ReadLine()
+  }
+  exit $axCode
+}`
+	}
+	return "(\n" + command + `
+ax_status=$?
+if [ "$ax_status" -ne 0 ]; then
+  printf '\nax: remote session exited with status %s.\n' "$ax_status" >&2
+  if [ -t 0 ] && [ -t 2 ]; then
+    printf 'Press Enter to dismiss. ' >&2
+    IFS= read -r ax_ack || :
+  fi
+fi
+exit "$ax_status"
+)`
+}
+
 func execNative(id string, command nativeCommand) error {
 	if len(command.Argv) == 0 || command.Argv[0] == "" {
 		return fmt.Errorf("empty harness command")
@@ -172,6 +199,13 @@ func execNative(id string, command nativeCommand) error {
 		defer release()
 		if err := live.CheckIdle(id); err != nil {
 			return err
+		}
+		if os.Getenv("HC_TERMINAL_ID") != "" || os.Getenv("TMUX") != "" && os.Getenv("ZELLIJ") == "" {
+			pid := 0
+			if runtime.GOOS != "windows" {
+				pid = os.Getpid()
+			}
+			mux.RememberCurrentPane(id, pid)
 		}
 	}
 	return execNativeProcess(id, path, command.Argv, nativeEnvironment(id, command))

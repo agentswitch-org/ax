@@ -224,7 +224,7 @@ func TestRemoteNewReportsWindowFailure(t *testing.T) {
 			Config:  config.Config{Hosts: []config.Host{{Name: "fixture", Transport: "ssh fixture", Shell: "posix"}}},
 		})
 	})
-	if exit != 1 || len(mx.opens) != 1 || !strings.Contains(mx.opens[0].cmd, "--with-args") || !strings.Contains(stderr, "window fixture failed") {
+	if exit != 1 || len(mx.opens) != 1 || !strings.Contains(mx.opens[0].cmd, "--with-args") || !strings.Contains(mx.opens[0].cmd, "Press Enter to dismiss") || !strings.Contains(stderr, "window fixture failed") {
 		t.Fatalf("remote window failure hidden: exit=%d opens=%+v stderr=%q", exit, mx.opens, stderr)
 	}
 }

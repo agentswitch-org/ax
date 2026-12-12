@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -33,28 +34,42 @@ type Multiplexer interface {
 	CloseWindow(sessionID string) error
 }
 
-type Pane struct {
-	ID        string
-	SessionID string
-	Window    string
-	Locator   string
-	Tag       string
-	Start     string
-	Cmd       string
-	Cwd       string
-	PID       int
+type ScreenReader interface {
+	ReadScreen(target string) (string, error)
 }
+
+type Pane struct {
+	Agent, AgentName, AgentStatus string
+	StatusAt                      time.Time
+	CompletedTurns                uint64
+	Location                      Location
+	ID                            string
+	SessionID                     string
+	Window                        string
+	Locator                       string
+	Tag                           string
+	Start                         string
+	Cmd                           string
+	Cwd                           string
+	PID                           int
+}
+
+func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
 
 func (p Pane) Target() string { return cmp.Or(p.ID, p.Window, p.Locator) }
 
 func New(name string) Multiplexer {
-	switch name {
+	switch EffectiveName(name) {
 	case "zellij":
 		return zellij{}
-	case "process", "none":
-		return none{}
+	case "herdr-app":
+		return desktop{}
+	case "herdr":
+		return currentHerdr()
+	case "tmux":
+		return tmux{}
 	default:
-		return defaultMux(name)
+		return none{}
 	}
 }
 
@@ -66,8 +81,11 @@ func effectiveName(name, goos string) string {
 	switch name {
 	case "process":
 		return "none"
-	case "zellij", "none", "tmux":
+	case "zellij", "none", "tmux", "herdr", "herdr-app":
 		return name
+	}
+	if host := detectedName(goos); host != "" {
+		return host
 	}
 	if goos == "windows" {
 		return "none"
@@ -75,30 +93,44 @@ func effectiveName(name, goos string) string {
 	return "tmux"
 }
 
-func resolvePrefix(raw string) string {
-	switch raw {
-	case "":
-		return "ax:"
-	case "off":
-		return ""
-	default:
-		return raw
-	}
+func DetectedName() string {
+	return detectedName(runtime.GOOS)
 }
 
-func namePrefix() string {
-	cfg, _ := config.Load()
-	return resolvePrefix(cfg.MuxPrefix)
+func detectedName(goos string) string {
+	if currentHerdr().Active() {
+		return "herdr"
+	}
+	if desktopCaller() {
+		return "herdr-app"
+	}
+	if (zellij{}).Active() {
+		return "zellij"
+	}
+	if goos != "windows" && (tmux{}).Active() {
+		return "tmux"
+	}
+	return ""
+}
+
+func CurrentPane(name string) string {
+	if t, ok := New(name).(paneTracker); ok {
+		return t.currentPane()
+	}
+	return ""
 }
 
 func prefixName(name string) string {
-	if name == "" {
+	cfg, _ := config.Load()
+	return prefixedName(name, cfg.MuxPrefix, "ax:")
+}
+
+func prefixedName(name, configured, fallback string) string {
+	prefix := cmp.Or(configured, fallback)
+	if name == "" || prefix == "off" || strings.HasPrefix(name, prefix) {
 		return name
 	}
-	if p := namePrefix(); p != "" && !strings.HasPrefix(name, p) {
-		return p + name
-	}
-	return name
+	return prefix + name
 }
 
 type none struct{}
@@ -125,8 +157,16 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 	if strings.TrimSpace(cmd) == "" {
 		return fmt.Errorf("refusing to open empty tmux command for session %s", sessionID)
 	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	cmd, err = tmuxWindowCommand(cmd, sessionID, cfg)
+	if err != nil {
+		return err
+	}
 
-	target = prefixName(target)
+	target = prefixedName(target, cfg.MuxPrefix, "ax-")
 	var stray string
 	if target != "" {
 		var err error
@@ -139,18 +179,13 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 	if err != nil {
 		return err
 	}
-	wid, err := tmuxOutput(windowArgs(dir, prefixName(title), cmd, target, focus)...)
+	wid, err := tmuxOutput(windowArgs(dir, prefixedName(title, cfg.MuxPrefix, ""), cmd, target, focus)...)
 	if err != nil {
 		cleanup()
 		return err
 	}
-	if wid != "" && sessionID != "" {
-		if err := runTmux("set-option", "-p", "-t", wid, "@ax_session", sessionID); err != nil {
-			return err
-		}
-	}
-
 	killStrayWindow(stray)
+	rememberPane("tmux", "", wid, sessionID)
 	if target != "" && focus {
 		focusTarget := wid
 		if focusTarget == "" {
@@ -159,6 +194,25 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 		return runTmux(switchClientArgs(focusTarget)...)
 	}
 	return nil
+}
+
+func tmuxWindowCommand(cmd, sessionID string, cfg config.Config) (string, error) {
+	var setup []string
+	if sessionID != "" {
+		setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(sessionID))
+	}
+	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
+		hook := `set-hook -pu pane-died; set-option -pu @ax_session; respawn-pane /bin/sh -c 'exec "$SHELL" -l'; set-option -pu remain-on-exit`
+		setup = append(setup, `set-option -p -t "$TMUX_PANE" remain-on-exit on`, `set-hook -p -t "$TMUX_PANE" pane-died `+shell.QuotePosix(hook))
+	}
+	if len(setup) == 0 {
+		return cmd, nil
+	}
+	binary, err := exec.LookPath("tmux")
+	if err != nil {
+		return "", err
+	}
+	return shell.QuotePosix(binary) + " " + strings.Join(setup, ` \; `) + " && {\n" + cmd + "\n}", nil
 }
 
 func tmuxOutput(args ...string) (string, error) {
@@ -180,14 +234,14 @@ func windowArgs(dir, title, cmd, target string, focus bool) []string {
 	if !focus {
 		args = append(args, "-d")
 	}
-	args = append(args, "-n", title)
+	args = append(args, "-n", tmuxLiteralName(title))
 	if dir != "" {
 		args = append(args, "-c", dir)
 	}
 	if target != "" {
 		args = append(args, "-t", tmuxSessionName(target)+":")
 	}
-	return append(args, cmd)
+	return append(args, "/bin/sh", "-c", cmd)
 }
 
 const spillCmdThreshold = 12 * 1024
@@ -223,7 +277,7 @@ func ensureSession(target string) (stray string, err error) {
 	if exec.Command("tmux", "has-session", "-t", "="+sessName).Run() == nil {
 		return "", nil
 	}
-	return tmuxOutput("new-session", "-d", "-s", sessName, "-P", "-F", "#{window_id}")
+	return tmuxOutput("new-session", "-d", "-s", tmuxLiteralName(sessName), "-P", "-F", "#{window_id}")
 }
 
 func killStrayWindow(stray string) {
@@ -269,13 +323,25 @@ func Live(panes []Pane) map[string]string {
 	return located
 }
 
-func identifyPanes(panes []Pane, checkStale bool) []Pane {
-	cfg, _ := config.Load()
-	names := cfg.HarnessNames()
-	for i, p := range panes {
-		panes[i].SessionID = paneSessionID(p, names, checkStale)
+func (p Pane) Harness(names map[string]bool) string {
+	if p.Agent != "" {
+		return p.Agent
 	}
-	return panes
+	if p.Shell() {
+		return ""
+	}
+	if cmd := filepath.Base(p.Cmd); names[cmd] {
+		return cmd
+	}
+	if interpreter(p.Cmd) {
+		commands, _ := shell.Commands(p.Start)
+		for _, argv := range commands {
+			if name := filepath.Base(argv[0]); names[name] {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
@@ -349,32 +415,110 @@ func tmuxStartCommand(raw string) string {
 	return raw
 }
 
-func (tmux) Panes() []Pane {
+func (t tmux) Panes() []Pane {
+	inv, _ := t.Inventory()
+	return inv.Panes
+}
+
+func (tmux) Inventory() (Inventory, error) {
+	inv := Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}
 	out, err := exec.Command("tmux", "list-panes", "-a", "-F",
-		"#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_start_command}").Output()
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}").Output()
 	if err != nil {
-		return nil
+		return inv, err
 	}
+	cfg, err := config.Load()
+	if err != nil {
+		return inv, err
+	}
+	names := cfg.HarnessNames()
 	var ps []Pane
+	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-		f := strings.SplitN(line, "\t", 11)
-		if len(f) < 11 || f[9] != "0" {
+		fields := strings.SplitN(line, "\t", 15)
+		if len(fields) != 15 {
+			return inv, fmt.Errorf("invalid tmux pane inventory")
+		}
+		f := fields[3:]
+		loc := Location{Instance: fields[0], SessionID: fields[1], Session: f[1], WindowID: f[4], Window: fields[2]}
+		inv.add(loc, "")
+		if f[7] != "" {
+			key := loc.Key()
+			record := inv.Windows[key]
+			dir := filepath.Clean(f[7])
+			if !slices.Contains(record.Dirs, dir) {
+				record.Dirs = append(record.Dirs, dir)
+				slices.Sort(record.Dirs)
+				inv.Windows[key] = record
+			}
+		}
+		if f[9] != "0" {
 			continue
 		}
 		pid, _ := strconv.Atoi(f[8])
 		pane := Pane{
-			ID:      f[0],
-			Window:  f[4],
-			Locator: f[1] + ":" + f[2] + "." + f[3],
-			Tag:     strings.TrimSpace(f[5]),
-			Cmd:     f[6],
-			Cwd:     f[7],
-			PID:     pid,
-			Start:   tmuxStartCommand(f[10]),
+			Location: loc,
+			ID:       f[0],
+			Window:   f[4],
+			Locator:  f[1] + ":" + f[2] + "." + f[3],
+			Tag:      strings.TrimSpace(f[5]),
+			Cmd:      f[6],
+			Cwd:      f[7],
+			PID:      pid,
+			Start:    tmuxStartCommand(f[11]),
+		}
+		if interpreter(pane.Cmd) {
+			pid, name := foregroundHarness(f[10], names)
+			if name != "" {
+				pane.Agent, pane.PID = name, pid
+			}
+		}
+		if pane.ID == origin {
+			inv.Origin, inv.OriginPane = loc, pane.ID
 		}
 		ps = append(ps, pane)
 	}
-	return identifyPanes(ps, true)
+	inv.identify(ps, names)
+	return inv, nil
+}
+
+func interpreter(cmd string) bool {
+	switch filepath.Base(cmd) {
+	case "node", "bun", "deno", "python", "python3", "ruby":
+		return true
+	}
+	return false
+}
+
+func foregroundHarness(tty string, names map[string]bool) (int, string) {
+	if !strings.HasPrefix(tty, "/dev/") {
+		return 0, ""
+	}
+	out, err := exec.Command("ps", "-ww", "-t", strings.TrimPrefix(tty, "/dev/"), "-o", "pid=,pgid=,tpgid=,args=").Output()
+	if err != nil {
+		return 0, ""
+	}
+	var pid int
+	var harness string
+	for line := range strings.SplitSeq(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 4 || f[1] != f[2] {
+			continue
+		}
+		cmd := filepath.Base(f[3])
+		if interpreter(cmd) && len(f) > 4 {
+			cmd = filepath.Base(f[4])
+		}
+		if !names[cmd] {
+			continue
+		}
+		proc, err := strconv.Atoi(f[0])
+		if err != nil || proc <= 0 || pid != 0 {
+			return 0, ""
+		}
+		pid, harness = proc, cmd
+	}
+	return pid, harness
 }
 
 func (tmux) Focus(window string) error {
@@ -481,7 +625,11 @@ func (t tmux) MoveWindow(sessionID, target string) error {
 	if !ok {
 		return fmt.Errorf("no window running %s", sessionID)
 	}
-	target = prefixName(target)
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	target = prefixedName(target, cfg.MuxPrefix, "ax-")
 	stray, err := ensureSession(target)
 	if err != nil {
 		return err
@@ -507,6 +655,11 @@ func closeWindowArgs(window string) []string {
 		return []string{"kill-pane", "-t", window}
 	}
 	return []string{"kill-window", "-t", window}
+}
+
+func (tmux) ReadScreen(target string) (string, error) {
+	out, err := exec.Command("tmux", "capture-pane", "-p", "-t", target).Output()
+	return string(out), err
 }
 
 func (t tmux) PaneTail(sessionID string, lines int) string {

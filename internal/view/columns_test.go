@@ -24,10 +24,11 @@ func TestRunColumnKeyAndDeprecatedGroupAlias(t *testing.T) {
 }
 
 func TestDefaultColumns(t *testing.T) {
+	t.Setenv("ZELLIJ", "")
 	for _, tmux := range []string{"", "socket,1,0"} {
 		t.Run(tmux, func(t *testing.T) {
 			t.Setenv("TMUX", tmux)
-			want := []string{"harness", "name", "dir", "opened"}
+			want := []string{"harness", "name", "dir", "age"}
 			if tmux != "" {
 				want = append(want, "win")
 			}
@@ -44,10 +45,19 @@ func TestDefaultColumns(t *testing.T) {
 			if !reflect.DeepEqual(visible, want) {
 				t.Fatalf("reset columns = %v, want %v", visible, want)
 			}
-			if ColumnKey(cfg, DefaultSortCol(cfg)) != "opened" {
-				t.Fatal("default sort must use last opened")
+			if ColumnKey(cfg, DefaultSortCol(cfg)) != "age" {
+				t.Fatal("default sort must use conversation activity")
 			}
 		})
+	}
+}
+
+func TestZellijDefaultWindowColumn(t *testing.T) {
+	t.Setenv("TMUX", "")
+	t.Setenv("ZELLIJ", "1")
+	columns := WithDefaultColumns(config.Config{}).Columns
+	if columns[len(columns)-1] != "win" {
+		t.Fatalf("Zellij location column missing: %v", columns)
 	}
 }
 

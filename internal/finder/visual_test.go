@@ -54,6 +54,23 @@ func TestEnterCommitsFilter(t *testing.T) {
 	}
 }
 
+func TestSessionSelectionKeys(t *testing.T) {
+	p := inputPicker()
+	p.recompute()
+	if p.handle(ev{t: evTab}) || len(p.marks) != 0 || p.cursor != 0 || p.visual >= 0 {
+		t.Fatal("Tab selected a session")
+	}
+	p.handle(ev{t: evRune, r: 'V'})
+	if !p.marks["a"] || p.cursor != 1 {
+		t.Fatal("V should mark the row and advance")
+	}
+	p.handle(ev{t: evRune, r: 'v'})
+	p.handle(ev{t: evRune, r: 'j'})
+	if got := p.selection(); len(got) != 3 {
+		t.Fatalf("visual range plus marked rows = %v", got)
+	}
+}
+
 func TestVisualSelectTag(t *testing.T) {
 	p := inputPicker()
 	p.recompute()

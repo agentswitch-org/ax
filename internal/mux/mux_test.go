@@ -103,7 +103,15 @@ func TestNewUsesSelectedBackend(t *testing.T) {
 	}
 }
 
+func clearMuxHost(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"TMUX", "ZELLIJ", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID"} {
+		t.Setenv(key, "")
+	}
+}
+
 func TestEffectiveNameReportsPlatformDefault(t *testing.T) {
+	clearMuxHost(t)
 	cases := []struct {
 		name string
 		goos string
@@ -125,17 +133,40 @@ func TestEffectiveNameReportsPlatformDefault(t *testing.T) {
 	}
 }
 
-func TestResolvePrefix(t *testing.T) {
-	cases := map[string]string{
-		"":      "ax:",
-		"off":   "",
-		"myax:": "myax:",
-		"[ax] ": "[ax] ",
+func TestDetectedNameFollowsHost(t *testing.T) {
+	clearMuxHost(t)
+	if got := DetectedName(); got != "" {
+		t.Fatalf("standalone host = %q", got)
 	}
-	for raw, want := range cases {
-		if got := resolvePrefix(raw); got != want {
-			t.Errorf("resolvePrefix(%q) = %q, want %q", raw, got, want)
-		}
+	t.Setenv("TMUX", "outer")
+	t.Setenv("HERDR_SOCKET_PATH", "socket")
+	if got := detectedName("linux"); got != "tmux" {
+		t.Fatalf("tmux host = %q", got)
+	}
+	t.Setenv("ZELLIJ", "1")
+	if got := DetectedName(); got != "zellij" {
+		t.Fatalf("Zellij host = %q", got)
+	}
+	t.Setenv("HERDR_ACTIVE_PANE_ID", "w1:p1")
+	if runtime.GOOS != "windows" && DetectedName() != "herdr" {
+		t.Fatal("Herdr popup did not override inherited mux environment")
+	}
+}
+
+func TestZellijAutoDetectionAndExplicitOverrides(t *testing.T) {
+	clearMuxHost(t)
+	t.Setenv("ZELLIJ", "1")
+	t.Setenv("ZELLIJ_SESSION_NAME", "workspace")
+	t.Setenv("ZELLIJ_PANE_ID", "7")
+	t.Setenv("TMUX_PANE", "%2")
+	if _, ok := New("").(zellij); !ok || EffectiveName("") != "zellij" || CurrentPane("") != "workspace/terminal_7" {
+		t.Fatal("active Zellij was not selected")
+	}
+	if _, ok := New("tmux").(tmux); !ok || CurrentPane("tmux") != "%2" {
+		t.Fatal("explicit tmux override was ignored")
+	}
+	if _, ok := New("none").(none); !ok {
+		t.Fatal("explicit no-multiplexer mode was ignored")
 	}
 }
 
@@ -171,20 +202,48 @@ func TestPrefixName(t *testing.T) {
 
 func TestWindowArgs(t *testing.T) {
 	got := windowArgs("/proj", "ax:proj·claude", "claude --resume x", "", true)
-	want := []string{"new-window", "-P", "-F", "#{pane_id}", "-n", "ax:proj·claude", "-c", "/proj", "claude --resume x"}
+	want := []string{"new-window", "-P", "-F", "#{pane_id}", "-n", "ax:proj·claude", "-c", "/proj", "/bin/sh", "-c", "claude --resume x"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("windowArgs = %v, want %v", got, want)
 	}
 	got = windowArgs("", "ax:proj·claude", "claude", "", false)
-	want = []string{"new-window", "-P", "-F", "#{pane_id}", "-d", "-n", "ax:proj·claude", "claude"}
+	want = []string{"new-window", "-P", "-F", "#{pane_id}", "-d", "-n", "ax:proj·claude", "/bin/sh", "-c", "claude"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("windowArgs (background, no dir) = %v, want %v", got, want)
 	}
 
 	got = windowArgs("/proj", "ax:proj·claude", "claude", "ax:proj", true)
-	want = []string{"new-window", "-P", "-F", "#{pane_id}", "-n", "ax:proj·claude", "-c", "/proj", "-t", "ax_proj:", "claude"}
+	want = []string{"new-window", "-P", "-F", "#{pane_id}", "-n", "ax:proj·claude", "-c", "/proj", "-t", "ax_proj:", "/bin/sh", "-c", "claude"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("windowArgs (grouped) = %v, want %v", got, want)
+	}
+}
+
+func TestTmuxGeneratedNames(t *testing.T) {
+	installFakeTmux(t)
+	for _, tc := range []struct{ prefix, session, window string }{
+		{"", "ax-infra", "deploy-config"},
+		{"off", "infra", "deploy-config"},
+		{"team:", "team_infra", "team:deploy-config"},
+		{"[ax] ", "[ax] infra", "[ax] deploy-config"},
+	} {
+		t.Run(tc.session, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(cfg, []byte("mux_prefix = '"+tc.prefix+"'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AX_CONFIG", cfg)
+			log := filepath.Join(t.TempDir(), "tmux.log")
+			t.Setenv("TMUX_FAKE_LOG", log)
+			if err := (tmux{}).Open("", "deploy-config", "cat", "", "infra", false); err != nil {
+				t.Fatal(err)
+			}
+			calls := readFile(t, log)
+			if !strings.Contains(calls, "new-session -d -s "+tc.session+" -P") ||
+				!strings.Contains(calls, "-n "+tc.window+" -t "+tc.session+":") {
+				t.Fatalf("unexpected generated session or window name: %s", calls)
+			}
+		})
 	}
 }
 
@@ -243,7 +302,7 @@ func TestTmuxGroupedFocusSwitchesToNewWindow(t *testing.T) {
 	if !strings.Contains(calls, "switch-client -t @123\n") {
 		t.Fatalf("tmux calls = %q, want switch-client to target new window @123", calls)
 	}
-	if strings.Contains(calls, "switch-client -t ax_group\n") {
+	if strings.Contains(calls, "switch-client -t ax-group\n") {
 		t.Fatalf("tmux calls = %q, must not switch only to the target session", calls)
 	}
 }
@@ -315,7 +374,7 @@ func TestTmuxGroupedNewSessionKillsStrayWindow(t *testing.T) {
 		t.Fatalf("tmux.Open grouped = %v", err)
 	}
 	calls := readFile(t, log)
-	if !strings.Contains(calls, "new-session -d -s ax_group -P -F #{window_id}\n") {
+	if !strings.Contains(calls, "new-session -d -s ax-group -P -F #{window_id}\n") {
 		t.Fatalf("tmux calls = %q, want new-session to print the initial window id", calls)
 	}
 	if !strings.Contains(calls, "kill-window -t @88\n") {
@@ -434,7 +493,7 @@ esac
 func TestTmuxSendRefusesShellForegroundPane(t *testing.T) {
 	installFakeTmux(t)
 	id := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
-	t.Setenv("TMUX_FAKE_PANES", "@5\tfixture\t0\t0\t@5\t"+id+"\tbash\t/project\t100\t0\tax attach "+id+"\n")
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tfixture\t@5\tfixture\t0\t0\t@5\t"+id+"\tbash\t/project\t100\t0\t/dev/tty-test\tax attach "+id+"\n")
 
 	err := (tmux{}).Send(id, "ADDENDUM — local development notes", true)
 	if err == nil || !strings.Contains(err.Error(), "shell") {
@@ -446,13 +505,13 @@ func TestLocatePaneFallbackSkipsShellPane(t *testing.T) {
 	installFakeTmux(t)
 	id := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
 
-	t.Setenv("TMUX_FAKE_PANES", "@5\tfixture\t0\t0\t@5\t\tzsh\t/project\t100\t0\tclaude --resume "+id+"\n")
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tfixture\t@5\tfixture\t0\t0\t@5\t\tzsh\t/project\t100\t0\t/dev/tty-test\tclaude --resume "+id+"\n")
 
 	if w, ok := SessionPane((tmux{}).Panes(), id); ok {
 		t.Fatalf("lookup matched shell pane %q, want no input target", w.Target())
 	}
 
-	t.Setenv("TMUX_FAKE_PANES", "@5\tfixture\t0\t0\t@5\t\tclaude\t/project\t100\t0\tclaude --resume "+id+"\n")
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tfixture\t@5\tfixture\t0\t0\t@5\t\tclaude\t/project\t100\t0\t/dev/tty-test\tclaude --resume "+id+"\n")
 	w, ok := SessionPane((tmux{}).Panes(), id)
 	if !ok || w.Target() != "@5" || w.Cmd != "claude" {
 		t.Fatalf("locatePane harness pane = (%q, %q, %v), want (@5, claude, true)", w.Target(), w.Cmd, ok)
@@ -462,7 +521,7 @@ func TestLocatePaneFallbackSkipsShellPane(t *testing.T) {
 func TestLocateStillFindsShellPaneWindow(t *testing.T) {
 	installFakeTmux(t)
 	id := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
-	t.Setenv("TMUX_FAKE_PANES", "@5\tfixture\t0\t0\t@5\t"+id+"\tbash\t/project\t100\t0\tax attach "+id+"\n")
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tfixture\t@5\tfixture\t0\t0\t@5\t"+id+"\tbash\t/project\t100\t0\t/dev/tty-test\tax attach "+id+"\n")
 
 	if w, ok := SessionPane((tmux{}).Panes(), id); !ok || w.Target() != "@5" {
 		t.Fatalf("tagged shell pane = (%q, %v), want (@5, true)", w.Target(), ok)

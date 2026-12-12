@@ -1,0 +1,816 @@
+package mux
+
+import (
+	"cmp"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/axlog"
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
+)
+
+type herdr struct{ socket string }
+type herdrParams = map[string]any
+
+func currentHerdr() herdr { return herdr{socket: os.Getenv("HERDR_SOCKET_PATH")} }
+func (h herdr) Active() bool {
+	return runtime.GOOS != "windows" && h.socket != "" && cmp.Or(os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_ACTIVE_PANE_ID")) != ""
+}
+func (herdr) HasWindows() bool { return true }
+func (h herdr) scope() string  { return "herdr:" + h.socket }
+
+func (h herdr) call(method string, params herdrParams, result any) error {
+	if runtime.GOOS == "windows" {
+		return fmt.Errorf("the Herdr adapter requires a Unix socket")
+	}
+	if h.socket == "" {
+		return fmt.Errorf("Herdr socket is unavailable; run ax in a Herdr TUI pane")
+	}
+	conn, err := net.DialTimeout("unix", h.socket, 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("Herdr %s: %w", method, err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		return err
+	}
+	if params == nil {
+		params = herdrParams{}
+	}
+	if err := json.NewEncoder(conn).Encode(herdrParams{"id": "ax", "method": method, "params": params}); err != nil {
+		return fmt.Errorf("Herdr %s: %w", method, err)
+	}
+	var response struct {
+		ID     string
+		Result json.RawMessage
+		Error  *struct{ Code, Message string }
+	}
+	if err := json.NewDecoder(conn).Decode(&response); err != nil {
+		return fmt.Errorf("Herdr %s: %w", method, err)
+	}
+	if response.Error != nil {
+		return fmt.Errorf("Herdr %s: %s (%s)", method, response.Error.Message, response.Error.Code)
+	}
+	if response.ID != "ax" || len(response.Result) == 0 || string(response.Result) == "null" {
+		return fmt.Errorf("Herdr %s: invalid response", method)
+	}
+	if result != nil {
+		if err := json.Unmarshal(response.Result, result); err != nil {
+			return fmt.Errorf("Herdr %s: %w", method, err)
+		}
+	}
+	return nil
+}
+
+type herdrWorkspace struct {
+	ID    string `json:"workspace_id"`
+	Label string
+}
+type herdrTab struct {
+	ID        string `json:"tab_id"`
+	Workspace string `json:"workspace_id"`
+	Label     string
+	Number    int
+}
+type herdrPane struct {
+	ID            string `json:"pane_id"`
+	Workspace     string `json:"workspace_id"`
+	Tab           string `json:"tab_id"`
+	Cwd           string
+	Agent         string
+	AgentStatus   string                        `json:"agent_status"`
+	ForegroundCwd string                        `json:"foreground_cwd"`
+	AgentSession  *struct{ Kind, Value string } `json:"agent_session"`
+	Tokens        map[string]string
+}
+type herdrSnapshot struct {
+	Workspaces []herdrWorkspace
+	Tabs       []herdrTab
+	Panes      []herdrPane
+	Layouts    []struct {
+		Workspace string `json:"workspace_id"`
+		Tab       string `json:"tab_id"`
+		Focused   string `json:"focused_pane_id"`
+	}
+	FocusedWorkspace string `json:"focused_workspace_id"`
+}
+
+func (h herdr) snapshot() (herdrSnapshot, error) {
+	var out struct{ Snapshot herdrSnapshot }
+	err := h.call("session.snapshot", nil, &out)
+	return out.Snapshot, err
+}
+
+func (h herdr) locationPane(dst Location) (herdrPane, error) {
+	s, err := h.snapshot()
+	if err != nil {
+		return herdrPane{}, err
+	}
+	if dst.Instance == h.socket {
+		for _, layout := range s.Layouts {
+			if layout.Workspace == dst.SessionID && layout.Tab == dst.WindowID {
+				for _, p := range s.Panes {
+					if p.ID == layout.Focused && p.Tab == dst.WindowID && p.Workspace == dst.SessionID {
+						return p, nil
+					}
+				}
+			}
+		}
+	}
+	return herdrPane{}, fmt.Errorf("Herdr tab no longer has a focused pane")
+}
+
+func (h herdr) FocusLocation(dst Location) (string, error) {
+	p, err := h.locationPane(dst)
+	if err != nil {
+		return "", err
+	}
+	return p.ID, h.Focus(p.ID)
+}
+
+func (h herdr) NewPane(dst Location, command string) error {
+	p, err := h.locationPane(dst)
+	if err != nil {
+		return err
+	}
+	dir := cmp.Or(p.ForegroundCwd, p.Cwd)
+	if command != "" {
+		_, err := h.placeAgent(dst, AgentPlacement{Command: command, Dir: dir}, true)
+		return err
+	}
+	args := herdrParams{"target_pane_id": p.ID, "direction": "right", "focus": true}
+	if dir != "" {
+		args["cwd"] = dir
+	}
+	return h.call("pane.split", args, nil)
+}
+
+func (h herdr) locations(s herdrSnapshot) Inventory {
+	inv := Inventory{Scope: h.scope(), Windows: map[string]LocationRecord{}}
+	for _, w := range s.Workspaces {
+		inv.add(Location{Instance: h.socket, SessionID: w.ID, Session: w.Label}, "")
+	}
+	for _, tab := range s.Tabs {
+		parent := Location{Instance: h.socket, SessionID: tab.Workspace}
+		if r, ok := inv.Windows[parent.Key()]; ok {
+			loc := r.Location
+			loc.WindowID, loc.Window = tab.ID, cmp.Or(tab.Label, strconv.Itoa(tab.Number))
+			inv.add(loc, "")
+		}
+	}
+	return inv
+}
+
+func (h herdr) Inventory() (Inventory, error) {
+	snap, err := h.snapshot()
+	inv := h.locations(snap)
+	if err != nil {
+		return inv, err
+	}
+	var panes []Pane
+	cfg, err := config.Load()
+	if err != nil {
+		return inv, err
+	}
+	names := cfg.HarnessNames()
+	running := live.Snapshot()
+	var inspectErr error
+	for _, p := range snap.Panes {
+		loc := Location{Instance: h.socket, SessionID: p.Workspace, WindowID: p.Tab}
+		record, ok := inv.Windows[loc.Key()]
+		if !ok {
+			continue
+		}
+		pane, err := h.inspect(p, names, running)
+		if err != nil {
+			inspectErr = errors.Join(inspectErr, fmt.Errorf("inspect Herdr pane %s: %w", p.ID, err))
+			continue
+		}
+		pane.Location = record.Location
+		if pane.ID == cmp.Or(os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_ACTIVE_PANE_ID")) {
+			inv.Origin, inv.OriginPane = pane.Location, pane.ID
+		}
+		panes = append(panes, pane)
+	}
+	inv.identify(panes, names)
+	return inv, inspectErr
+}
+
+type herdrProcessInfo struct {
+	Shell     int `json:"shell_pid"`
+	TTY       string
+	Processes []struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	} `json:"foreground_processes"`
+}
+
+func (h herdr) processInfo(id string) (herdrProcessInfo, error) {
+	var out struct {
+		Info herdrProcessInfo `json:"process_info"`
+	}
+	err := h.call("pane.process_info", herdrParams{"pane_id": id}, &out)
+	return out.Info, err
+}
+
+func (h herdr) caller(snap herdrSnapshot) herdrPane {
+	inherited := cmp.Or(os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_ACTIVE_PANE_ID"))
+	for _, pane := range snap.Panes {
+		if pane.ID == inherited {
+			return pane
+		}
+	}
+	var devices []os.FileInfo
+	for _, f := range []*os.File{os.Stdin, os.Stdout, os.Stderr} {
+		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+			devices = append(devices, info)
+		}
+	}
+	if len(devices) == 0 {
+		return herdrPane{}
+	}
+	for _, pane := range snap.Panes {
+		proc, err := h.processInfo(pane.ID)
+		if err != nil || proc.TTY == "" {
+			continue
+		}
+		info, err := os.Stat(proc.TTY)
+		if err != nil {
+			continue
+		}
+		for _, device := range devices {
+			if os.SameFile(info, device) {
+				return pane
+			}
+		}
+	}
+	return herdrPane{}
+}
+
+func (h herdr) currentPane() string {
+	snap, err := h.snapshot()
+	if err != nil {
+		return ""
+	}
+	return h.caller(snap).ID
+}
+
+func (h herdr) inspect(p herdrPane, names map[string]bool, running map[string]live.Entry) (Pane, error) {
+	info, err := h.processInfo(p.ID)
+	if err != nil && p.Agent == "" {
+		return Pane{}, err
+	}
+	return herdrInventoryPane(p, info, names, running), nil
+}
+
+func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]bool, running map[string]live.Entry) Pane {
+	pane := Pane{Agent: p.Agent, AgentStatus: p.AgentStatus, ID: p.ID, Window: p.Tab, Locator: p.ID, Cwd: cmp.Or(p.ForegroundCwd, p.Cwd)}
+	for _, proc := range info.Processes {
+		name := strings.TrimPrefix(filepath.Base(proc.Name), "-")
+		if len(proc.Argv) > 0 && names[filepath.Base(proc.Argv[0])] {
+			name = filepath.Base(proc.Argv[0])
+		}
+		if pane.PID != 0 && !names[name] && (names[pane.Cmd] || proc.PID == info.Shell) {
+			continue
+		}
+		pane.PID, pane.Cmd, pane.Start = proc.PID, name, proc.Cmdline
+		pane.Cwd = cmp.Or(proc.Cwd, pane.Cwd)
+	}
+	if pane.Shell() {
+		return pane
+	}
+	tag := herdrSession(p.Tokens)
+	if pane.PID > 0 {
+		pane.Tag = tag
+	}
+	if entry, ok := running[tag]; ok && live.Running(entry) {
+		pane.Tag = tag
+		if pane.PID == 0 {
+			pane.PID, pane.Cmd = entry.PID, cmp.Or(p.Agent, filepath.Base(entry.Cmd))
+		}
+	}
+	if session := herdrReportedID(p); session != "" && !strings.Contains(tag, "/") {
+		pane.Tag = session
+		pane.Cmd = cmp.Or(p.Agent, pane.Cmd)
+	}
+	return pane
+}
+
+func herdrReportedID(p herdrPane) string {
+	if p.Agent == "" || p.AgentSession == nil {
+		return ""
+	}
+	value := p.AgentSession.Value
+	switch p.AgentSession.Kind {
+	case "id":
+		return value
+	case "path":
+		if id := sessionArgumentID(value); id != value {
+			return id
+		}
+	}
+	return ""
+}
+
+func herdrSession(tokens map[string]string) string {
+	var encoded strings.Builder
+	for i := 0; i < 16; i++ {
+		part := tokens["ax_session_"+strconv.Itoa(i)]
+		if part == "" {
+			break
+		}
+		encoded.WriteString(part)
+		if len(part) < 80 {
+			break
+		}
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded.String())
+	if err != nil {
+		return ""
+	}
+	return string(decoded)
+}
+
+func (h herdr) tag(pane, session string) error {
+	encoded := base64.RawURLEncoding.EncodeToString([]byte(session))
+	if len(encoded) > 16*80 {
+		return fmt.Errorf("AgentSwitch session identity is too long for Herdr pane metadata")
+	}
+	tokens := herdrParams{}
+	for i := 0; i < 16; i++ {
+		key := "ax_session_" + strconv.Itoa(i)
+		if encoded == "" {
+			tokens[key] = nil
+			continue
+		}
+		size := min(len(encoded), 80)
+		tokens[key], encoded = encoded[:size], encoded[size:]
+	}
+	return h.call("pane.report_metadata", herdrParams{"pane_id": pane, "source": "ax", "tokens": tokens}, nil)
+}
+
+func (h herdr) Panes() []Pane {
+	inv, err := h.Inventory()
+	if err != nil {
+		axlog.Printf("Herdr inventory: %v", err)
+	}
+	return inv.Panes
+}
+
+func (h herdr) Focus(pane string) error {
+	return h.call("pane.focus", herdrParams{"pane_id": pane}, nil)
+}
+
+func (h herdr) agentPane(id string) (Pane, error) {
+	inv, err := h.Inventory()
+	if err != nil {
+		return Pane{}, err
+	}
+	p, ok := SessionPane(inv.Panes, id)
+	if !ok || p.PID == 0 && p.Tag == "" || p.Shell() {
+		return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", id)
+	}
+	return p, nil
+}
+
+func (h herdr) Send(id, text string, enter bool) error {
+	p, err := h.agentPane(id)
+	if err != nil {
+		return err
+	}
+	if text != "" {
+		if err := h.call("pane.send_input", herdrParams{"pane_id": p.ID, "text": text}, nil); err != nil {
+			return err
+		}
+	}
+	if enter {
+		if text != "" {
+			time.Sleep(submitDelay)
+		}
+		return h.call("pane.send_keys", herdrParams{"pane_id": p.ID, "keys": []string{"enter"}}, nil)
+	}
+	return nil
+}
+
+func (h herdr) Interrupt(id string) error {
+	p, err := h.agentPane(id)
+	if err != nil {
+		return err
+	}
+	return h.call("pane.send_keys", herdrParams{"pane_id": p.ID, "keys": []string{"ctrl+c"}}, nil)
+}
+
+func (h herdr) PaneTail(id string, lines int) string {
+	p, err := h.agentPane(id)
+	if err != nil {
+		return ""
+	}
+	text, err := h.readText(herdrParams{"pane_id": p.ID, "source": "recent", "lines": lines})
+	if err != nil {
+		axlog.Printf("Herdr read: %v", err)
+		return ""
+	}
+	return text
+}
+
+func (h herdr) ReadScreen(target string) (string, error) {
+	return h.readText(herdrParams{"pane_id": target, "source": "visible", "format": "text"})
+}
+
+func (h herdr) readText(params herdrParams) (string, error) {
+	var out struct{ Read struct{ Text *string } }
+	if err := h.call("pane.read", params, &out); err != nil {
+		return "", err
+	}
+	if out.Read.Text == nil {
+		return "", fmt.Errorf("Herdr returned no pane text")
+	}
+	return *out.Read.Text, nil
+}
+
+func (h herdr) CloseWindow(id string) error {
+	p, err := h.agentPane(id)
+	if err != nil {
+		return err
+	}
+	return h.call("pane.close", herdrParams{"pane_id": p.ID}, nil)
+}
+
+type herdrCreated struct {
+	Workspace herdrWorkspace
+	Tab       herdrTab
+}
+
+func (h herdr) createWorkspace(name, dir string) (herdrCreated, error) {
+	var out herdrCreated
+	params := herdrParams{"label": name, "focus": false}
+	if dir != "" {
+		params["cwd"] = dir
+	}
+	if err := h.call("workspace.create", params, &out); err != nil {
+		return out, err
+	}
+	if out.Workspace.ID == "" || out.Tab.ID == "" {
+		return out, fmt.Errorf("Herdr did not return the created workspace and tab")
+	}
+	return out, nil
+}
+
+func (h herdr) Open(dir, title, cmd, sessionID, target string, focus bool) error {
+	snap, err := h.snapshot()
+	if err != nil {
+		return err
+	}
+	workspace := cmp.Or(h.caller(snap).Workspace, snap.FocusedWorkspace)
+	replaceTab := ""
+	if target != "" || workspace == "" {
+		workspace, replaceTab, err = h.resolveWorkspace(snap, prefixName(target), dir)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = h.launch(workspace, replaceTab, AgentPlacement{Agent: sessionID, Title: prefixName(title), Dir: dir, Command: cmd}, focus)
+	return err
+}
+
+func (h herdr) resolveWorkspace(snap herdrSnapshot, name, dir string) (string, string, error) {
+	workspace := ""
+	for _, w := range snap.Workspaces {
+		if w.ID == name {
+			return w.ID, "", nil
+		}
+		if name == "" || w.Label != name {
+			continue
+		}
+		if workspace != "" {
+			return "", "", fmt.Errorf("Herdr workspace name %q is ambiguous", name)
+		}
+		workspace = w.ID
+	}
+	if workspace != "" {
+		return workspace, "", nil
+	}
+	made, err := h.createWorkspace(name, dir)
+	return made.Workspace.ID, made.Tab.ID, err
+}
+
+func (h herdr) launch(workspace, replaceTab string, a AgentPlacement, focus bool) (herdrPane, error) {
+	if strings.TrimSpace(a.Command) == "" {
+		return herdrPane{}, fmt.Errorf("refusing to open an empty Herdr command")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return herdrPane{}, err
+	}
+	command := []string{"/bin/sh", "-c", a.Command}
+	if !cfg.MuxCloseOnExit {
+		command = []string{"/bin/sh", "-c", `/bin/sh -c "$1"; exec "${SHELL:-/bin/sh}" -l`, "ax", a.Command}
+	}
+	node := herdrParams{"type": "pane", "command": command}
+	if a.Dir != "" {
+		node["cwd"] = a.Dir
+	}
+	params := herdrParams{"tab_label": a.Title, "root": node, "focus": focus}
+	if replaceTab != "" {
+		params["tab_id"] = replaceTab
+	} else {
+		params["workspace_id"] = workspace
+	}
+	var out struct {
+		Layout struct {
+			Pane      string `json:"focused_pane_id"`
+			Tab       string `json:"tab_id"`
+			Workspace string `json:"workspace_id"`
+		}
+	}
+	if err := h.call("layout.apply", params, &out); err != nil {
+		return herdrPane{}, err
+	}
+	pane := herdrPane{ID: out.Layout.Pane, Tab: out.Layout.Tab, Workspace: out.Layout.Workspace}
+	if pane.ID == "" || pane.Tab == "" || pane.Workspace != workspace {
+		return pane, fmt.Errorf("Herdr did not return a pane in the requested workspace")
+	}
+	if a.Agent != "" {
+		if err := h.tag(pane.ID, a.Agent); err != nil {
+			return pane, fmt.Errorf("started Herdr pane %s in workspace %s, tab %s, but tagging failed: %w", pane.ID, pane.Workspace, pane.Tab, err)
+		}
+		rememberPane("herdr", "", pane.ID, a.Agent)
+	}
+	return pane, nil
+}
+
+func (h herdr) move(pane string, destination herdrParams, focus bool) (herdrPane, error) {
+	var out struct {
+		Move struct {
+			Pane    herdrPane
+			Changed bool
+			Reason  string
+		} `json:"move_result"`
+	}
+	if err := h.call("pane.move", herdrParams{"pane_id": pane, "destination": destination, "focus": focus}, &out); err != nil {
+		return herdrPane{}, err
+	}
+	if out.Move.Pane.ID == "" || !out.Move.Changed && out.Move.Reason != "same_tab" {
+		return herdrPane{}, fmt.Errorf("Herdr did not move pane %s: %s", pane, out.Move.Reason)
+	}
+	return out.Move.Pane, nil
+}
+
+func (h herdr) MoveWindow(id, target string) error {
+	pane, err := h.agentPane(id)
+	if err != nil {
+		return err
+	}
+	snap, err := h.snapshot()
+	if err != nil {
+		return err
+	}
+	workspace := ""
+	for _, w := range snap.Workspaces {
+		if w.ID == target {
+			workspace = w.ID
+			break
+		}
+		if w.Label == target || w.Label == prefixName(target) {
+			if workspace != "" {
+				return fmt.Errorf("Herdr workspace name %q is ambiguous", target)
+			}
+			workspace = w.ID
+		}
+	}
+	dst := Location{Instance: h.socket, SessionID: workspace, Session: target}
+	_, err = h.PlaceAgent(dst, AgentPlacement{Agent: id, Pane: pane.ID, Title: pane.Location.Window})
+	return err
+}
+
+func (h herdr) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
+	return h.placeAgent(dst, a, false)
+}
+
+func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
+	snap, err := h.snapshot()
+	if err != nil {
+		return err
+	}
+	if dst.Instance != h.socket {
+		return fmt.Errorf("Herdr location belongs to another instance")
+	}
+	if _, exists := h.locations(snap).Windows[dst.Key()]; exists {
+		_, err = h.placeAgent(dst, a, focus)
+		return err
+	}
+	workspace := ""
+	for _, w := range snap.Workspaces {
+		if w.ID == dst.SessionID {
+			workspace = w.ID
+			break
+		}
+	}
+	if workspace == "" {
+		for _, w := range snap.Workspaces {
+			if w.Label != dst.Session {
+				continue
+			}
+			if workspace != "" {
+				return fmt.Errorf("Herdr workspace name %q is ambiguous", dst.Session)
+			}
+			workspace = w.ID
+		}
+	}
+	dst.SessionID, dst.WindowID = workspace, ""
+	for _, tab := range snap.Tabs {
+		if tab.Workspace != workspace || cmp.Or(tab.Label, strconv.Itoa(tab.Number)) != dst.Window {
+			continue
+		}
+		if dst.WindowID != "" {
+			return fmt.Errorf("Herdr tab name %q is ambiguous", dst.Window)
+		}
+		dst.WindowID = tab.ID
+	}
+	_, err = h.placeAgent(dst, a, focus)
+	return err
+}
+
+func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location, error) {
+	snap, err := h.snapshot()
+	if err != nil {
+		return Location{}, err
+	}
+	inv := h.locations(snap)
+	if dst.SessionID == "" {
+		if strings.TrimSpace(dst.Session) == "" || dst.WindowID != "" {
+			return Location{}, fmt.Errorf("missing Herdr destination")
+		}
+	} else if _, ok := inv.Windows[dst.Key()]; !ok {
+		return Location{}, fmt.Errorf("Herdr destination changed")
+	}
+	workspace, replaceTab := dst.SessionID, ""
+	if workspace == "" && a.Pane == "" {
+		made, err := h.createWorkspace(dst.Session, a.Dir)
+		if err != nil {
+			return Location{}, err
+		}
+		workspace, replaceTab = made.Workspace.ID, made.Tab.ID
+	}
+	pane := herdrPane{ID: a.Pane}
+	if a.Pane == "" {
+		pane, err = h.launch(workspace, replaceTab, a, focus && dst.WindowID == "")
+		if err != nil {
+			return Location{}, err
+		}
+	}
+	if dst.WindowID != "" && pane.Tab != dst.WindowID {
+		staged := pane
+		pane, err = h.move(pane.ID, herdrParams{"type": "tab", "tab_id": dst.WindowID, "split": "right"}, focus)
+		if err != nil && a.Pane == "" {
+			pane, err = h.recoverStagedPane(staged, dst, focus, err)
+		}
+	} else if a.Pane != "" {
+		destination := herdrParams{"type": "new_tab", "workspace_id": workspace, "label": a.Title}
+		if workspace == "" {
+			destination = herdrParams{"type": "new_workspace", "label": dst.Session, "tab_label": a.Title}
+		}
+		pane, err = h.move(pane.ID, destination, focus)
+	}
+	if err != nil {
+		return Location{}, err
+	}
+	if workspace != "" && pane.Workspace != workspace || dst.WindowID != "" && pane.Tab != dst.WindowID {
+		return Location{}, fmt.Errorf("Herdr pane did not reach the requested destination")
+	}
+	snap, err = h.snapshot()
+	if err != nil {
+		return Location{}, err
+	}
+	inv = h.locations(snap)
+	loc := Location{Instance: h.socket, SessionID: pane.Workspace, WindowID: pane.Tab}
+	record, ok := inv.Windows[loc.Key()]
+	if !ok {
+		return Location{}, fmt.Errorf("Herdr destination disappeared after placement")
+	}
+	if a.Agent == "" {
+		return record.Location, nil
+	}
+	if a.Pane != "" {
+		if err := h.tag(pane.ID, a.Agent); err != nil {
+			return record.Location, err
+		}
+	}
+	inv.add(record.Location, a.Agent)
+	_, err = RememberLocations(inv)
+	return record.Location, err
+}
+
+func (h herdr) recoverStagedPane(staged herdrPane, dst Location, focus bool, cause error) (herdrPane, error) {
+	s, err := h.snapshot()
+	if err != nil {
+		return staged, fmt.Errorf("could not locate newly started pane %s (created in tab %s): %w", staged.ID, staged.Tab, errors.Join(cause, err))
+	}
+	for _, p := range s.Panes {
+		if p.ID != staged.ID {
+			continue
+		}
+		if p.Workspace == dst.SessionID && p.Tab == dst.WindowID {
+			if focus {
+				return p, h.Focus(p.ID)
+			}
+			return p, nil
+		}
+		if p.Workspace == staged.Workspace && p.Tab == staged.Tab {
+			if err := h.call("pane.close", herdrParams{"pane_id": p.ID}, nil); err == nil {
+				return p, cause
+			} else {
+				cause = errors.Join(cause, err)
+			}
+		}
+		return p, fmt.Errorf("check newly started pane %s in workspace %s, tab %s before retrying: %w", p.ID, p.Workspace, p.Tab, cause)
+	}
+	return staged, fmt.Errorf("pane %s left staging tab %s; check destination tab %s before retrying: %w", staged.ID, staged.Tab, dst.WindowID, cause)
+}
+
+func (h herdr) createLocation(parent Location, name string) (Location, error) {
+	if parent.SessionID == "" {
+		made, err := h.createWorkspace(cmp.Or(parent.Session, name), "")
+		loc := Location{Instance: h.socket, SessionID: made.Workspace.ID, Session: made.Workspace.Label}
+		if err == nil && parent.Session != "" {
+			loc.WindowID, loc.Window = made.Tab.ID, name
+			err = h.call("tab.rename", herdrParams{"tab_id": made.Tab.ID, "label": name}, nil)
+		}
+		return loc, err
+	}
+	snap, err := h.snapshot()
+	if err != nil {
+		return Location{}, err
+	}
+	if _, ok := h.locations(snap).Windows[parent.Key()]; !ok {
+		return Location{}, fmt.Errorf("Herdr workspace no longer exists")
+	}
+	var out herdrCreated
+	if err := h.call("tab.create", herdrParams{"workspace_id": parent.SessionID, "label": name, "focus": false}, &out); err != nil {
+		return Location{}, err
+	}
+	if out.Tab.ID == "" || out.Tab.Workspace != parent.SessionID {
+		return Location{}, fmt.Errorf("Herdr did not return a tab in the requested workspace")
+	}
+	parent.WindowID, parent.Window = out.Tab.ID, out.Tab.Label
+	return parent, nil
+}
+
+func (h herdr) changeLocation(loc Location, verb, value string, _ Location) error {
+	snap, err := h.snapshot()
+	if err != nil {
+		return err
+	}
+	if r, ok := h.locations(snap).Windows[loc.Key()]; !ok || r.Location != loc {
+		return fmt.Errorf("Herdr location changed")
+	}
+	kind, target := "workspace", loc.SessionID
+	if loc.WindowID != "" {
+		kind, target = "tab", loc.WindowID
+	}
+	params := herdrParams{kind + "_id": target}
+	switch verb {
+	case "rename":
+		params["label"] = value
+	case "close":
+	case "left", "right":
+		if kind != "tab" {
+			return fmt.Errorf("select a Herdr tab to reorder")
+		}
+		var tabs []string
+		for _, t := range snap.Tabs {
+			if t.Workspace == loc.SessionID {
+				tabs = append(tabs, t.ID)
+			}
+		}
+		for i, id := range tabs {
+			if id != target {
+				continue
+			}
+			dest := i - 1
+			if verb == "right" {
+				dest = i + 1
+			}
+			if dest < 0 || dest >= len(tabs) {
+				return nil
+			}
+			params["insert_index"] = dest
+			return h.call("tab.move", params, nil)
+		}
+		return fmt.Errorf("Herdr tab no longer exists")
+	default:
+		return fmt.Errorf("unsupported Herdr location action %q", verb)
+	}
+	return h.call(kind+"."+verb, params, nil)
+}

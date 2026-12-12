@@ -13,8 +13,10 @@ import (
 	"github.com/agentswitch-org/ax/internal/dirs"
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/muxkeys"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/skill"
+	"golang.org/x/term"
 )
 
 var appCommands = map[string]func(app.App, []string){
@@ -50,12 +52,31 @@ func main() {
 		os.Exit(skill.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	rawArgs := os.Args[1:]
+	if len(rawArgs) == 1 && rawArgs[0] == "__ax_mux_refresh" {
+		if err := muxkeys.Refresh(); err != nil {
+			fmt.Fprintln(os.Stderr, "ax binding refresh:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(rawArgs) > 0 && rawArgs[0] == "__ax_mux_binding" {
+		if err := muxkeys.Record(rawArgs); err != nil {
+			fmt.Fprintln(os.Stderr, "ax binding:", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	cfg, err := config.Load()
 	action, name, args := classifyCmd(rawArgs, cfg)
 	if err != nil && name != "help" && name != "--help" && name != "-h" && name != "version" && name != "--version" {
 		fmt.Fprintln(os.Stderr, "ax: config:", err)
 		os.Exit(1)
+	}
+	if err == nil && term.IsTerminal(int(os.Stdin.Fd())) && name != "hook" && name != "hookstate" {
+		if err := muxkeys.Sync(cfg.MuxBindingHistory == nil || *cfg.MuxBindingHistory); err != nil {
+			fmt.Fprintln(os.Stderr, "ax: mux binding history:", err)
+		}
 	}
 	m := mux.New(cfg.Mux)
 	popupVim := cfg.PopupVimOn()
@@ -102,6 +123,11 @@ func main() {
 		switch name {
 		case "pick":
 			a.Pick()
+		case "bindings":
+			if err := bindingCommand(args); err != nil {
+				fmt.Fprintln(os.Stderr, "ax bindings:", err)
+				os.Exit(1)
+			}
 		case "log":
 			os.Stdout.Write(axlog.Dump())
 		case "models":
@@ -231,7 +257,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "log", "models", "version", "--version", "help", "-h", "--help":
+	case "pick", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -297,6 +323,8 @@ func usage() {
   ax config stores        show indexed stores and match counts
   ax config status [--host N|--all] [--json]
                           report remote versions and compatibility
+  ax bindings [status|apply tmux|launcher TARGET|on|off]
+                          inspect mux shortcuts or configure the Herdr picker
   ax log                  print the diagnostic log
   ax models update        refresh model prices and context sizes
   ax version              print the build version

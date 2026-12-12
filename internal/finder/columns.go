@@ -117,15 +117,6 @@ func (p *picker) savedColRows() []colRow {
 		}
 		return ci.DefaultVisible, ci.Width
 	})
-	if _, savedOpened := saved["opened"]; !savedOpened {
-		from := slices.IndexFunc(rows, func(r colRow) bool { return r.key == "opened" })
-		to := slices.IndexFunc(rows, func(r colRow) bool { return r.key == "age" || r.key == "title" })
-		if to >= 0 && to < from {
-			row := rows[from]
-			copy(rows[to+1:from+1], rows[to:from])
-			rows[to] = row
-		}
-	}
 	return rows
 }
 
@@ -422,6 +413,6 @@ func (p *picker) restoreColumns(sortKey, selKey string) {
 	if idx := view.ColumnIndex(p.Config, selKey); idx >= 0 {
 		p.selCol = idx
 	} else {
-		p.selCol = p.sortCol
+		p.selCol = max(0, p.sortCol)
 	}
 }

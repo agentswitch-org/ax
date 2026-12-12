@@ -14,6 +14,34 @@ import (
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
+func TestDefaultViewHidesDelegationButKeepsForks(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker([]session.Session{
+		{Details: session.Details{ID: "root"}},
+		{Details: session.Details{ID: "fork", Parent: "root"}},
+		{Details: session.Details{ID: "child", Parent: "root", Subagent: true}},
+		{Details: session.Details{ID: "remote-child", Parent: "remote-root", Subagent: true}, Host: "remote"},
+		{Details: session.Details{ID: "old", Archived: true}},
+	}, nil)
+	p.archive = retention.All
+	p.recompute()
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork", "old"}) || p.stateLabel() != "Main sessions" {
+		t.Fatalf("default includes delegation or hides forks: %v, %s", got, p.stateLabel())
+	}
+	chooseViewForTest(t, p, keys.Scope, "All sessions")
+	if got := testMatchIDs(p); len(got) != 5 {
+		t.Fatalf("All sessions hid local or remote subagents: %v", got)
+	}
+	p.resetView()
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork", "old"}) || p.stateLabel() != "Main sessions" {
+		t.Fatalf("reset did not restore main sessions: %v", got)
+	}
+	p.cycleNavControl("state")
+	if len(testMatchIDs(p)) != 5 || p.stateLabel() != "All sessions" {
+		t.Fatal("mouse state cycle did not reveal subagents")
+	}
+}
+
 func TestStateFiltersDoNotIncludeInactiveGroupMembers(t *testing.T) {
 	for _, group := range []string{"", "run", "dir", "host", "tag:project"} {
 		p := newTestPicker([]session.Session{
@@ -82,7 +110,7 @@ func TestResetViewRevealsHistoryAndKeepsLayout(t *testing.T) {
 	if got := testMatchIDs(p); len(got) != 3 {
 		t.Fatalf("reset did not reveal local, remote, and archived sessions: %v", got)
 	}
-	if p.mode != mNormal || p.committed != 0 || p.query != "" || p.hostFilter != "" || p.groupFilter != "" || p.scope != scopeAll || p.archive != retention.All {
+	if p.mode != mNormal || p.committed != 0 || p.query != "" || p.hostFilter != "" || p.groupFilter != "" || p.scope != scopeMain || p.archive != retention.All {
 		t.Fatal("reset left narrowing filters behind")
 	}
 	if p.visual != -1 || len(p.marks) != 0 {
@@ -101,7 +129,7 @@ func TestResetViewRevealsHistoryAndKeepsLayout(t *testing.T) {
 		t.Fatalf("reset recovery was not persisted with the layout: %+v", prefs)
 	}
 	reopened := newTestPicker(p.Sessions, p.Meta)
-	reopened.scope, reopened.archive = scopeAll, retention.All
+	reopened.scope, reopened.archive = scopeMain, retention.All
 	reopened.groupBy, reopened.collapsed = prefs.groupBy(), prefs.collapsedFor(prefs.groupBy())
 	reopened.recompute()
 	if len(testMatchIDs(reopened)) != 3 {
@@ -138,16 +166,17 @@ func TestResetShortcutRespectsExistingOverrides(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one"}}}, map[string]view.RowMeta{})
 	p.km = keys.Build(map[string][]string{"quit": {"ctrl-r"}})
-	if p.km.Lookup("ctrl-r") != keys.Quit || strings.Contains(view.StripANSI(p.resetHint()), "ctrl-r reset") {
+	if p.km.Lookup("ctrl-r") != keys.Quit || strings.Contains(view.StripANSI(p.hintLine()), "ctrl-r reset") {
 		t.Fatal("new default shadowed an existing shortcut or advertised a false binding")
 	}
 	p.km = keys.Build(map[string][]string{"reset_view": {"ctrl-y"}})
+	p.sc = &screen{cols: 240, rows: 30} // Check the binding, not footer truncation.
 	p.scope = scopeLive
 	if !strings.Contains(view.StripANSI(p.hintLine()), "ctrl-y reset") {
 		t.Fatal("reset hint ignored the custom key")
 	}
 	p.handle(ev{t: evCtrl, r: 'y'})
-	if p.scope != scopeAll || p.archive != retention.All {
+	if p.scope != scopeMain || p.archive != retention.All {
 		t.Fatal("custom reset shortcut did not reset the view")
 	}
 }
@@ -212,13 +241,13 @@ func TestSearchStillRequiresCommitThenOpen(t *testing.T) {
 	}
 }
 
-func TestEmptyViewExplainsFiltersAndReset(t *testing.T) {
+func TestEmptyViewShowsActiveFilterAndSearchState(t *testing.T) {
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}}, map[string]view.RowMeta{})
 	p.hostFilter = "unreachable"
 	p.recompute()
 	p.sc = &screen{cols: 100, rows: 24}
 	frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
-	for _, want := range []string{"0/2 sessions", "no sessions match this view", "unreachable", "ctrl-r reset view", "includes archived"} {
+	for _, want := range []string{"0/2 sessions", "No matching sessions", "unreachable"} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("empty view is missing %q:\n%s", want, frame)
 		}
@@ -230,7 +259,7 @@ func TestEmptyViewExplainsFiltersAndReset(t *testing.T) {
 		t.Fatalf("pending search reported no results prematurely: %s", got)
 	}
 	p.searches[localSearch].query = "needle"
-	if got := strings.Join(p.emptyStateLines(), "\n"); !strings.Contains(got, "no sessions match this search") {
+	if got := strings.Join(p.emptyStateLines(), "\n"); !strings.Contains(got, "No sessions match this search") {
 		t.Fatalf("finished empty search has no explanation: %s", got)
 	}
 }
@@ -240,10 +269,18 @@ func TestHeaderKeepsCountsAndFiltersOnNarrowScreen(t *testing.T) {
 	p.scope, p.archive = scopeLive, retention.All
 	p.recompute()
 	p.sc = &screen{cols: 80, rows: 24}
+	p.hostMux = "herdr-app"
 	header := view.StripANSI(p.frameLines()[0])
 	for _, want := range []string{"1/2 sessions", "Running", "Group: ↻ None"} {
 		if !strings.Contains(header, want) {
 			t.Fatalf("80-column header clipped %q: %q", want, header)
+		}
+	}
+	for _, width := range []int{80, 40} {
+		p.sc.cols = width
+		header = view.StripANSI(p.frameLines()[0])
+		if view.Width(header) != width || strings.Contains(header, "herdr-app") != (width == 80) {
+			t.Fatalf("mux label should yield to controls on very narrow screens (%d): %q", width, header)
 		}
 	}
 }

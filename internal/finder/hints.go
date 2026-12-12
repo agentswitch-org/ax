@@ -78,19 +78,18 @@ func (p *picker) hintAt(x, y int) (ev, bool) {
 		hintY++
 	}
 	if y == hintY {
-		_, e, ok := p.hintBar(x)
+		_, e, ok := p.hintBar(x - g.header.x)
 		return e, ok
 	}
 	if len(p.matches) == 0 && g.list.contains(x, y) {
-		line := y - g.list.y - 1
 		lines := p.emptyStateLines()
-		if line >= 0 && line < len(lines) {
-			text := view.StripANSI(lines[line])
-			for _, action := range []keys.Action{keys.ResetView, keys.Help, keys.New} {
-				key := p.km.Key(action)
-				if at := strings.Index(text, key+" "); key != "" && at >= 0 && x >= view.Width(text[:at]) && x < min(view.Width(text), g.list.w) {
-					return keyEvent(key)
-				}
+		row := y - g.list.y - max(0, (g.list.h-len(lines))/2)
+		if row >= 0 && row < len(lines) {
+			part := view.StripANSI(view.Fit(lines[row], g.list.w))
+			key := p.km.Key(keys.New)
+			col := x - g.list.x - max(0, (g.list.w-view.Width(part))/2)
+			if key != "" && strings.HasPrefix(part, key+" ") && col >= 0 && col < view.Width(part) {
+				return keyEvent(key)
 			}
 		}
 	}

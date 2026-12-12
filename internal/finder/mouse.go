@@ -60,7 +60,7 @@ type mouseGesture struct {
 func (p *picker) mouseEnabled() bool { return p.Config.Mouse == nil || *p.Config.Mouse }
 
 func (p *picker) cancelMouse() {
-	if p.gesture.target == "divider" {
+	if p.gesture.target == "divider" || p.gesture.target == "locations-divider" && p.gesture.dragged {
 		p.saveCurrentPrefs()
 	} else if p.gesture.target == "column" && p.gesture.dragged {
 		p.resizeColumn(0)
@@ -74,7 +74,35 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		return false
 	}
 	g := p.geometry()
+	if g.header.x > 0 && m.x == g.header.x-1 && m.y > 0 && m.y < p.sc.rows && m.action == mouseDown && m.button == 0 {
+		p.cancelMouse()
+		p.gesture = mouseGesture{target: "locations-divider", geometry: g, x: m.x}
+		return false
+	}
+	if g.header.x > 0 && m.x < g.header.x && m.y > 0 && p.gesture.target == "" {
+		if p.mode != mNormal {
+			return false
+		}
+		l := &p.locations
+		if m.action == mouseDown && m.button == 0 || m.action == mouseWheel {
+			l.focused, p.previewFocused = true, false
+			i := l.top + m.y - l.firstRowY()
+			if m.action == mouseWheel {
+				i = l.index() + 1
+				if m.button == 0 {
+					i -= 2
+				}
+				i = clamp(i, 0, len(l.visible)-1)
+			}
+			if i >= 0 && i < len(l.visible) && (m.y >= l.firstRowY() || m.action == mouseWheel) {
+				p.chooseLocation(l.visible[i])
+			}
+			p.lastClickKey = ""
+		}
+		return false
+	}
 	if m.action == mouseWheel {
+		p.locations.focused, p.locations.typing = false, false
 		p.cancelMouse()
 		delta := 3
 		if m.button == 0 || m.button == 2 {
@@ -110,6 +138,9 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		p.flashText = ""
 		p.awaitingBind = false
 		hint, onHint := p.hintAt(m.x, m.y)
+		if !onHint {
+			p.locations.focused, p.locations.typing = false, false
+		}
 		switch {
 		case onHint:
 			p.gesture = mouseGesture{target: "hint", event: hint}
@@ -196,6 +227,12 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			delete(p.expandedCols, gesture.column)
 			p.Config.ColWidths[gesture.column] = width
 		}
+	case "locations-divider":
+		if m.x != gesture.x || gesture.dragged {
+			p.setSidebarWidth(m.x + 1)
+			p.gesture.dragged = true
+			p.gesture.geometry = p.geometry()
+		}
 	case "divider":
 		p.resizeDivider(m.x, m.y)
 		p.gesture.geometry = p.geometry()
@@ -242,6 +279,10 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		if m.y == 0 && p.navControlAt(m.x) == gesture.target {
 			p.cycleNavControl(gesture.target)
 		}
+	case "locations-divider":
+		if gesture.dragged {
+			p.saveCurrentPrefs()
+		}
 	case "divider":
 		p.saveCurrentPrefs()
 	case "header":
@@ -277,7 +318,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 }
 
 func (p *picker) columnBoundaryAt(x int) int {
-	edge := 2 - p.listLeft
+	edge := p.geometry().header.x + 2 - p.listLeft
 	for col := 0; col < view.NumCols(p.Config); col++ {
 		edge += view.ColumnWidth(p.Config, col)
 		if x == edge {
@@ -289,9 +330,10 @@ func (p *picker) columnBoundaryAt(x int) int {
 }
 
 func (p *picker) navControlAt(x int) string {
-	line := view.StripANSI(view.Fit(view.Navbar(p.modeName(), p.summary, p.statusSegment(), p.sc.cols), p.sc.cols))
+	body, _ := p.navbarParts()
+	line := view.StripANSI(body) // Target names are not controls.
 	for _, control := range []struct{ key, label string }{
-		{"state", "↻ " + view.Pad(p.stateLabel(), 12)}, {"group", "Group: ↻ " + view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9)},
+		{"state", "↻ " + view.Pad(p.stateLabel(), stateLabelWidth)}, {"group", "Group: ↻ " + view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9)},
 	} {
 		if at := strings.Index(line, control.label); at >= 0 {
 			left := view.Width(line[:at])
@@ -305,14 +347,15 @@ func (p *picker) navControlAt(x int) string {
 
 func (p *picker) cycleNavControl(control string) {
 	if control == "state" {
+		choices := p.sessionStates()
 		index := 0
-		for i, choice := range stateChoices {
+		for i, choice := range choices {
 			if choice.scope == p.scope && choice.archive == p.archive {
-				index = (i + 1) % len(stateChoices)
+				index = (i + 1) % len(choices)
 				break
 			}
 		}
-		p.scope, p.archive = stateChoices[index].scope, stateChoices[index].archive
+		p.scope, p.archive = choices[index].scope, choices[index].archive
 	} else {
 		p.groupBy = cycleNext(p.groupByDims(), p.groupBy)
 		p.collapsed = map[string]bool{}

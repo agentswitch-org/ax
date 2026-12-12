@@ -43,13 +43,36 @@ func windowActionPicker(mx mux.Multiplexer) *picker {
 	return p
 }
 
+func TestPlacementHints(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.sc.cols = 240 // Check omissions even when there is room for every hint.
+	if strings.Contains(view.StripANSI(p.hintLine()), "M move to target") {
+		t.Fatal("advertised move without a placement backend")
+	}
+	p.OnPlace = func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error) {
+		return mux.Location{}, nil
+	}
+	if line := view.StripANSI(p.hintLine()); !strings.Contains(line, "c new session") || !strings.Contains(line, "M move to target") {
+		t.Fatalf("missing placement hints for an unmarked session: %q", line)
+	}
+	p.locations = locationSidebar{focused: true, scope: "tmux:fixture", visible: []locationRow{{}}}
+	line := view.StripANSI(p.hintLine())
+	if !strings.Contains(line, "c new session") || !strings.Contains(line, "t new tmux session") || strings.Contains(line, "T new") {
+		t.Fatalf("unexpected Locations hints: %q", line)
+	}
+	help := view.StripANSI(view.Help(p.km, p.sc.rows, p.sc.cols))
+	if !strings.Contains(help, "create an empty mux location") {
+		t.Fatal("context-aware creation shortcut missing from help")
+	}
+}
+
 func TestWindowActionsCursorFallback(t *testing.T) {
 	mx := &fakeMux{open: map[string]bool{}}
 	p := windowActionPicker(mx)
 	p.cursor = 2
 
 	var openGot []session.Session
-	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session) (int, error) {
+	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session, _ map[string]mux.Location) (int, error) {
 		openGot = sel
 		for _, s := range sel {
 			mx.open[session.Key(s)] = true
@@ -61,7 +84,7 @@ func TestWindowActionsCursorFallback(t *testing.T) {
 	if len(openGot) != 1 || openGot[0].ID != "c" {
 		t.Fatalf("open fallback acted on %v, want just the cursor row c", ids(openGot))
 	}
-	if notice := view.StripANSI(p.notice); !strings.Contains(notice, "opened 1 window") {
+	if notice := view.StripANSI(p.notice); !strings.Contains(notice, "opened 1 target") {
 		t.Errorf("open notice = %q, want it to report 1 opened", notice)
 	}
 }
@@ -73,7 +96,7 @@ func TestOpenWindowsMarkedSet(t *testing.T) {
 	p.marks["c"] = true
 
 	var got []session.Session
-	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session) (int, error) {
+	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session, _ map[string]mux.Location) (int, error) {
 		got = sel
 		for _, s := range sel {
 			mx.open[session.Key(s)] = true
@@ -85,7 +108,7 @@ func TestOpenWindowsMarkedSet(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("open acted on %v, want the 2 marked sessions", ids(got))
 	}
-	if notice := view.StripANSI(p.notice); !strings.Contains(notice, "opened 2 window") {
+	if notice := view.StripANSI(p.notice); !strings.Contains(notice, "opened 2 targets") {
 		t.Errorf("open notice = %q, want 2 opened", notice)
 	}
 }
@@ -100,7 +123,7 @@ func TestOpenWindowsUsesRefreshedSnapshot(t *testing.T) {
 	p := windowActionPicker(nil)
 	p.reindexReady = nil
 	called := false
-	p.OnOpenWindows = func(cfg config.Config, picked, sessions []session.Session) (int, error) {
+	p.OnOpenWindows = func(cfg config.Config, picked, sessions []session.Session, _ map[string]mux.Location) (int, error) {
 		called = true
 		if len(cfg.Harnesses) != 1 || cfg.Harnesses[0].Name != "refreshed" || len(cfg.Hosts) != 1 || cfg.Hosts[0].Name != "peer" {
 			t.Fatalf("stale action configuration: %+v", cfg)
@@ -132,14 +155,14 @@ func TestOpenWindowsReportsPartialFailureWithoutRescanning(t *testing.T) {
 	p := windowActionPicker(nil)
 	p.reindexReady = nil
 	p.marks["a"], p.marks["c"] = true, true
-	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session) (int, error) {
+	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session, _ map[string]mux.Location) (int, error) {
 		if len(sel) != 2 {
 			t.Fatalf("selection: %v", sel)
 		}
 		return 1, errors.New("c: fixture failure\nretry")
 	}
 	p.reopenWindows()
-	if got := view.StripANSI(p.notice); got != "opened 1 window; c: fixture failure; retry" {
+	if got := view.StripANSI(p.notice); got != "opened 1 target; c: fixture failure; retry" {
 		t.Fatalf("action result: %q", got)
 	}
 	if len(p.marks) != 0 || p.visual >= 0 {
@@ -147,19 +170,16 @@ func TestOpenWindowsReportsPartialFailureWithoutRescanning(t *testing.T) {
 	}
 }
 
-type failingMoveMux struct {
-	fakeMux
-	moved []string
-}
+type movePickerMux struct{ fakeMux }
 
-func (*failingMoveMux) Active() bool { return true }
-func (m *failingMoveMux) MoveWindow(id, target string) error {
-	m.moved = append(m.moved, id+"/"+target)
-	return errors.New("fixture move failure")
+func (*movePickerMux) Active() bool { return true }
+func (*movePickerMux) Inventory() (mux.Inventory, error) {
+	return mux.Inventory{Scope: "tmux:test", Windows: map[string]mux.LocationRecord{}}, nil
 }
 
 func TestMoveWindowFailuresRemainVisible(t *testing.T) {
-	mx := &failingMoveMux{}
+	mx := &movePickerMux{}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := windowActionPicker(mx)
 	p.reindexReady = nil
 	p.marks["a"], p.marks["c"] = true, true
@@ -173,9 +193,17 @@ func TestMoveWindowFailuresRemainVisible(t *testing.T) {
 		p.sc.events <- ev{t: evRune, r: r}
 	}
 	p.sc.events <- ev{t: evEnter}
+	calls := 0
+	p.OnPlace = func(_ config.Config, sel, _ []session.Session, d mux.Location) (mux.Location, map[string]error) {
+		calls++
+		if len(sel) != 2 || sel[0].ID != "a" || sel[1].ID != "c" || d.Session != "target" || d.SessionID != "" {
+			t.Fatalf("wrong selection or destination: %v %+v", sel, d)
+		}
+		return mux.Location{}, map[string]error{"a": errors.New("fixture move failure"), "c": errors.New("fixture move failure")}
+	}
 	p.moveSelected()
-	if len(mx.moved) != 2 || mx.moved[0] != "a/target" || mx.moved[1] != "c/target" {
-		t.Fatalf("moves: %v", mx.moved)
+	if calls != 1 || !p.marks["a"] || !p.marks["c"] {
+		t.Fatal("failed selections lost")
 	}
 	if got := view.StripANSI(p.notice); got != "move: a: fixture move failure; c: fixture move failure" {
 		t.Fatalf("move failures were hidden: %q", got)

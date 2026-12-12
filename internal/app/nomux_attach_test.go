@@ -340,7 +340,7 @@ type subdirPromptFinder struct {
 }
 
 func (f subdirPromptFinder) ChooseDir(string, string, func(string) []string, []string) (string, string, error) {
-	return f.dir, "tab", nil
+	return f.dir, "ctrl-n", nil
 }
 
 func (f subdirPromptFinder) Prompt(string, string) (string, error) { return f.text, f.err }

@@ -4,6 +4,8 @@ import "slices"
 
 type Action string
 
+const MuxBindings Action = "mux_bindings"
+
 const (
 	Down            Action = "down"
 	Up              Action = "up"
@@ -47,6 +49,9 @@ const (
 	OpenWin         Action = "open_window"
 	GroupBy         Action = "group_by"
 	Columns         Action = "columns"
+	Locations       Action = "locations"
+	FocusLocations  Action = "focus_locations"
+	FocusSessions   Action = "focus_sessions"
 	Layout          Action = "layout"
 	Open            Action = "open"
 	OpenArgs        Action = "open_args"
@@ -66,6 +71,9 @@ type Def struct {
 }
 
 var Defs = []Def{
+	{Locations, "view", "show or hide Locations", []string{"B"}},
+	{FocusSessions, "view", "focus Sessions", nil},
+	{FocusLocations, "view", "go to location", []string{"H", "f"}},
 	{Layout, "view", "toggle stacked / side-by-side panes", []string{"\\", "ctrl-l"}},
 
 	{ResetView, "view", "reset filters, show archived sessions, and expand groups", []string{"ctrl-r"}},
@@ -83,8 +91,8 @@ var Defs = []Def{
 	{PreviewBottom, "preview", "jump to the newest line in the preview", []string{"ctrl-e"}},
 	{NextMatch, "preview", "jump to the next search match", []string{"n"}},
 	{PrevMatch, "preview", "jump to the previous search match", []string{"N"}},
-	{ColPrev, "sort", "select the column to the left", []string{"h", "H", "left"}},
-	{ColNext, "sort", "select the column to the right", []string{"l", "L", "right"}},
+	{ColPrev, "sort", "select the column to the left", []string{"h", "left"}},
+	{ColNext, "sort", "select the column to the right", []string{"l", "right"}},
 	{Sort, "sort", "sort by the selected column, flip if already sorted", []string{"s"}},
 	{ColExpand, "sort", "snap the selected column to its full content width, toggle back", []string{"z"}},
 	{ColNarrow, "sort", "narrow the selected column", []string{"["}},
@@ -103,13 +111,13 @@ var Defs = []Def{
 	{Jump, "search", "find and open a session across all filters", nil},
 	{Yank, "session", "yank the session id to the clipboard", []string{"y"}},
 	{Search, "search", "search the transcript text", []string{"/"}},
-	{Mark, "session", "mark or unmark the selected session", []string{"tab"}},
+	{Mark, "session", "mark or unmark one session and move down", []string{"V"}},
 	{Visual, "session", "visual select: j and k extend, v marks the range", []string{"v"}},
 	{Label, "session", "tag or untag the selected sessions", []string{"T"}},
 	{Rename, "session", "rename the focused session", []string{"R"}},
 	{ToggleArchived, "session", "archive or unarchive the selected sessions", []string{"D"}},
-	{Move, "session", "move the selection into a tmux session", []string{"M"}},
-	{OpenWin, "session", "reopen a window for the selected session and attach it", []string{"o"}},
+	{Move, "session", "move selected sessions to a target", []string{"M"}},
+	{OpenWin, "session", "reopen a target for the selected session and attach it", []string{"o"}},
 	{Open, "session", "resume the session with no extra flags", []string{"e"}},
 	{OpenArgs, "session", "resume the session, prompting for flags", []string{"E"}},
 	{Kill, "session", "stop the selected sessions", []string{"x"}},
@@ -117,6 +125,7 @@ var Defs = []Def{
 	{NewArgs, "session", "start a new session with configured flags", []string{"C"}},
 	{Bind, "session", "leader key: run a configured [[bind]] command", []string{"`"}},
 	{Quit, "quit", "quit the picker", []string{"q"}},
+	{MuxBindings, "view", "multiplexer keybindings", []string{"P"}},
 	{Help, "quit", "show this help screen", []string{"?"}},
 }
 

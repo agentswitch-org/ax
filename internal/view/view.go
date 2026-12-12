@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/agentswitch-org/ax/internal/build"
@@ -108,12 +109,12 @@ var registry = []column{
 	{"model", "Model", 12, false, "the model in use"},
 	{"effort", "Eff", 6, false, "reasoning effort level"},
 	{"opened", "Last opened", 11, true, "last opened through ax; ? means unrecorded"},
-	{"age", "Age", 4, true, "time since last activity"},
+	{"age", "Updated", 9, true, "time since last conversation activity"},
 	{"ctx", "Ctx", 4, true, "context-window pressure"},
 	{"cost", "Cost", 8, true, "dollars spent so far"},
 	{"tokens", "Tokens", 9, true, "tokens in / out"},
 	{"dir", "Dir", 24, false, "working directory"},
-	{"win", "Window", 14, false, "tmux window target"},
+	{"win", "Target", 14, false, "mux address of the session's pane"},
 	{"title", "Title", 80, false, "latest turn summary"},
 	{"id", "ID", 8, false, "session id (first 8 chars)"},
 }
@@ -485,13 +486,13 @@ func displayName(s session.Session) string {
 
 func activityRank(a string) int { return pairRank(a, state.Working, state.Idle) }
 
-var defaultOrder = []string{"harness", "name", "dir", "opened"}
+var defaultOrder = []string{"harness", "name", "dir", "age"}
 
-const defaultSortKey = "opened"
+const defaultSortKey = "age"
 
 func defaultColumns() []string {
 	cols := append([]string(nil), defaultOrder...)
-	if os.Getenv("TMUX") != "" {
+	if os.Getenv("TMUX") != "" || os.Getenv("ZELLIJ") != "" {
 		cols = append(cols, "win")
 	}
 	return cols
@@ -505,6 +506,9 @@ func WithDefaultColumns(cfg config.Config) config.Config {
 }
 
 func colKeyAlias(key string) string {
+	if key == "updated" {
+		return "age"
+	}
 	if key == "group" {
 		return "run"
 	}
@@ -586,7 +590,7 @@ func columnSpec(key string) (column, bool) {
 
 func NumCols(cfg config.Config) int { return len(layout(cfg)) }
 
-func DefaultSortCol(cfg config.Config) int { return max(0, ColumnIndex(cfg, defaultSortKey)) }
+func DefaultSortCol(cfg config.Config) int { return ColumnIndex(cfg, defaultSortKey) }
 
 func columnAt(cfg config.Config, col int) column {
 	cols := layout(cfg)
@@ -596,7 +600,7 @@ func columnAt(cfg config.Config, col int) column {
 	return column{}
 }
 
-func DefaultDescFor(cfg config.Config, col int) bool { return columnAt(cfg, col).desc }
+func DefaultDescFor(cfg config.Config, col int) bool { return col < 0 || columnAt(cfg, col).desc }
 func ColumnKey(cfg config.Config, col int) string    { return columnAt(cfg, col).key }
 
 func ColumnIndex(cfg config.Config, key string) int {
@@ -729,10 +733,14 @@ func Columns(cfg config.Config, selected, sortCol int, desc bool) string {
 
 func Sort(cfg config.Config, ss []session.Session, db models.DB, col int, desc bool, meta map[string]RowMeta) {
 	cols := layout(cfg)
-	if col < 0 || col >= len(cols) {
+	if col >= len(cols) {
 		return
 	}
-	less := cols[col].less
+	c := column{key: defaultSortKey}
+	if col >= 0 {
+		c = cols[col]
+	}
+	less := c.less
 	sort.SliceStable(ss, func(i, j int) bool {
 		if desc {
 			return less(ss[j], ss[i], db, meta)
@@ -796,30 +804,39 @@ func CostShort(c float64) string {
 }
 
 func Navbar(mode string, m Metrics, state string, width int) string {
-	left := ANSI("1", " ax ") + ANSI("2", build.Display()) + " "
+	brand := ANSI("1", " ax")
+	modeText := ""
 	if mode != "NORMAL" && mode != "LOADING" {
-		left += modeBadge(mode, " "+mode+" ")
+		modeText = modeBadge(mode, " "+mode+" ")
 	}
-	right := state
+	count, detail := "", ""
 	if mode != "LOADING" {
-		count := fmt.Sprintf("%d sessions", m.Total)
+		count = fmt.Sprintf("%d sessions", m.Total)
 		if m.Sessions != m.Total {
 			count = fmt.Sprintf("%d/%d sessions", m.Sessions, m.Total)
 		}
-		metrics := ""
 		if m.Live > 0 {
-			metrics = fmt.Sprintf(" · %d live", m.Live)
+			detail = fmt.Sprintf(" · %d live", m.Live)
 		}
 		if m.ShowCost {
-			metrics += " · " + CostShort(m.Cost)
+			detail += " · " + CostShort(m.Cost)
 		}
-		if Width(left)+Width(count+metrics)+Width(state)+5 > width {
-			metrics = ""
-		}
-		right = ANSI("2", count+metrics) + "  " + state
 	}
-	gap := max(width-Width(left)-Width(right)-3, 1)
-	return left + ANSI("90", strings.Repeat("─", gap)) + " " + right
+	// Keep view controls together and before their result count. The build
+	// version and secondary metrics can yield space; never wrap the navbar.
+	room := width - Width(brand+modeText+state) - 4
+	if Width(count+detail) > room {
+		detail = ""
+	}
+	version := " " + build.Display()
+	if Width(version+count+detail) <= room {
+		brand += ANSI("2", version)
+	}
+	body := brand + modeText + "  " + state
+	if count != "" && Width(count) <= room {
+		body = Pad(body, width-Width(count+detail)-1) + " " + ANSI("2", count+detail)
+	}
+	return Fit(body, width)
 }
 
 func modeBadge(mode, badge string) string {
@@ -992,12 +1009,37 @@ func Cost(s session.Session, db models.DB) float64 {
 		float64(s.CacheReadT)*info.CacheRead + float64(s.CacheWriteT)*info.CacheWrite) / 1e6
 }
 
-func WindowTitle(s session.Session) string {
-	dir := strings.TrimRight(s.Dir, "/")
-	if i := strings.LastIndexByte(dir, '/'); i >= 0 {
-		dir = dir[i+1:]
+func NewWindowTitle(dir, harness, backend string) string {
+	if backend != "tmux" && backend != "herdr-app" {
+		return harness
 	}
-	title := dir + "·" + s.Harness
+	if len(dir) >= 2 && dir[1] == ':' {
+		dir = strings.ReplaceAll(dir[2:], `\`, "/")
+	} else if strings.HasPrefix(dir, `\\`) {
+		dir = strings.ReplaceAll(dir, `\`, "/")
+	}
+	dir = strings.TrimRight(dir, "/")
+	project := dir[strings.LastIndexByte(dir, '/')+1:]
+	if project == "" || project == "." || project == ".." {
+		return harness
+	}
+	if harness == "" {
+		return project
+	}
+	return project + "-" + harness
+}
+
+func WindowTitle(s session.Session, backend string) string {
+	var title string
+	if backend == "tmux" || backend == "herdr-app" {
+		if name := strings.TrimSpace(strings.Join(strings.FieldsFunc(s.Name, unicode.IsControl), " ")); name != "" {
+			return name
+		}
+		title = NewWindowTitle(s.Dir, s.Harness, backend)
+	} else {
+		dir := strings.TrimRight(s.Dir, "/")
+		title = dir[strings.LastIndexByte(dir, '/')+1:] + "·" + s.Harness
+	}
 	if s.Host != "" {
 		title = s.Host + ":" + title
 	}

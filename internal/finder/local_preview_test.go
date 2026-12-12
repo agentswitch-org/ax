@@ -1,13 +1,16 @@
 package finder
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -79,5 +82,79 @@ func TestReindexChangedLocalPreviewRendersAsync(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("background local preview render never delivered on previewReady")
+	}
+}
+
+type screenPreviewMux struct {
+	fakeMux
+	inventory   mux.Inventory
+	reads       []string
+	screen      string
+	err         error
+	inventories int
+}
+
+func (*screenPreviewMux) Active() bool { return true }
+func (m *screenPreviewMux) Inventory() (mux.Inventory, error) {
+	m.inventories++
+	return m.inventory, nil
+}
+func (m *screenPreviewMux) ReadScreen(target string) (string, error) {
+	m.reads = append(m.reads, target)
+	return m.screen, m.err
+}
+
+func TestLiveSessionPreviewRefreshesAtItsMuxTarget(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	target := mux.Pane{ID: "t7", Agent: "codex", Locator: "t7", PID: 10, Location: mux.Location{Instance: "fixture", SessionID: "space", WindowID: "tab"}}
+	mx := &screenPreviewMux{inventory: mux.Inventory{Scope: "herdr-app:fixture", Panes: []mux.Pane{target}}}
+	rows, _, inv, err := adopt.Discover(mx, nil, nil)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("discover: %v %v", rows, err)
+	}
+	s := rows[0]
+	p := localPreviewPicker(t, s)
+	p.mx = mx
+	receive := func(want string) {
+		t.Helper()
+		select {
+		case result := <-p.previewReady:
+			p.applyPreview(result)
+			if got := strings.Join(p.preview, "\n"); got != want {
+				t.Fatalf("preview %q, want %q", got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("preview did not load")
+		}
+	}
+	mx.screen = "  first\n\x1b[32msecond\x1b[0m\a\n    \n"
+	p.buildPreview()
+	receive("  first\nsecond")
+	calls := mx.inventories
+	refresh := func() { p.applyReindex(HostUpdate{Sessions: rows, Config: p.Config, Inventory: inv}) }
+	mx.screen = "more output"
+	refresh()
+	receive("more output")
+	if mx.inventories != calls {
+		t.Fatal("preview re-read the inventory during refresh")
+	}
+	mx.screen = "   \n"
+	refresh()
+	receive("No terminal output")
+	mx.err = errors.New("fixture read failed")
+	refresh()
+	receive("Cannot read Session preview: fixture read failed")
+	if len(mx.reads) != 4 {
+		t.Fatalf("screen reads: %v", mx.reads)
+	}
+	for _, id := range mx.reads {
+		if id != target.ID {
+			t.Fatalf("read wrong target %q", id)
+		}
+	}
+	mx.inventory.Panes[0].PID++
+	result := previewLines(p.View, mx, nil, s, "")
+	if !strings.Contains(strings.Join(result.lines, "\n"), "no longer running") || len(mx.reads) != 4 {
+		t.Fatalf("read a replacement Session: %+v", result.lines)
 	}
 }

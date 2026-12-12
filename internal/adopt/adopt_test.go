@@ -37,6 +37,7 @@ func TestMatch(t *testing.T) {
 		{Details: session.Details{ID: "old", Harness: "claude", Dir: "/proj"}, Created: base.Add(-time.Hour)},
 		{Details: session.Details{ID: "mine", Harness: "claude", Dir: "/proj"}, Created: base.Add(1 * time.Minute)},
 		{Details: session.Details{ID: "tagged", Harness: "claude", Dir: "/proj"}, Created: base.Add(2 * time.Minute)},
+		{Details: session.Details{ID: "worker", Harness: "claude", Dir: "/proj", Parent: "mine", Subagent: true}, Created: base.Add(3 * time.Minute)},
 	}
 
 	located := map[string]string{"tagged": "s:9.1"}

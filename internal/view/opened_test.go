@@ -9,6 +9,25 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
+func TestDefaultSortUsesConversationRecency(t *testing.T) {
+	for _, columns := range [][]string{nil, {"name", "opened"}, {"name", "updated"}} {
+		cfg := WithDefaultColumns(config.Config{Columns: columns})
+		now := time.Now()
+		ss := []session.Session{
+			{Details: session.Details{ID: "old-conversation", Last: now.Add(-30 * 24 * time.Hour)}, LastOpened: now},
+			{Details: session.Details{ID: "recent-conversation", Last: now.Add(-time.Minute)}},
+		}
+		col := DefaultSortCol(cfg)
+		Sort(cfg, ss, nil, col, DefaultDescFor(cfg, col), nil)
+		if ss[0].ID != "recent-conversation" {
+			t.Fatalf("columns %v: opened time displaced recent conversation", columns)
+		}
+		if len(columns) == 0 && !strings.Contains(StripANSI(Columns(cfg, col, col, true)), "Updated") {
+			t.Fatal("default header does not identify conversation recency")
+		}
+	}
+}
+
 func TestLastOpenedColumn(t *testing.T) {
 	cfg := config.Config{Columns: []string{"opened"}}
 	if got := StripANSI(Columns(cfg, -1, -1, false)); got != "Opened     │" {

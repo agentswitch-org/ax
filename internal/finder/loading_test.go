@@ -104,17 +104,17 @@ func TestInitialViewAppliesPreferencesAndLoadedKeys(t *testing.T) {
 			p.applyInitialLoad(View{
 				Config: config.Config{Layout: "side-by-side", Keys: map[string]config.StringList{"quit": {"Z"}}},
 				Sessions: []session.Session{
-					{Details: session.Details{ID: "older", Harness: "fixture"}, LastOpened: now.Add(-time.Hour)},
-					{Details: session.Details{ID: "newer", Harness: "fixture"}, LastOpened: now},
+					{Details: session.Details{ID: "older", Harness: "fixture", Last: now.Add(-time.Hour)}, LastOpened: now},
+					{Details: session.Details{ID: "newer", Harness: "fixture", Last: now}, LastOpened: now.Add(-time.Hour)},
 				},
 			}, recordOpen)
 			if p.loading || p.Meta == nil || p.km.Lookup("Z") != keys.Quit || p.layoutMode() != "side-by-side" {
 				t.Fatal("initial view did not initialize loaded configuration")
 			}
-			if view.ColumnKey(p.Config, 0) != "name" || view.ColumnWidth(p.Config, 0) != 20 || view.ColumnKey(p.Config, p.selCol) != "opened" || p.selCol != p.sortCol || !p.sortDesc {
+			if view.ColumnKey(p.Config, 0) != "name" || view.ColumnWidth(p.Config, 0) != 20 || view.ColumnKey(p.Config, p.selCol) != "age" || p.selCol != p.sortCol || !p.sortDesc {
 				t.Fatalf("columns=%+v selected=%d sorted=%d descending=%t", p.Config, p.selCol, p.sortCol, p.sortDesc)
 			}
-			if current, ok := p.cur(); !ok || current.ID != "newer" {
+			if current, ok := p.cur(); !ok || current.ID != "older" { // most recently opened, not most recently updated
 				t.Fatalf("initial selection=%+v exists=%t", current, ok)
 			}
 			if recordOpen {

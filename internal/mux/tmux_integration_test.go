@@ -11,16 +11,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/shell"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/creack/pty"
 )
 
 func TestTmuxSplitPaneIntegration(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	if os.Getenv("AX_TEST_TMUX") != "1" {
 		t.Skip("AX_TEST_TMUX=1 enables the isolated tmux server")
 	}
@@ -159,10 +162,10 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = popup.Process.Kill() })
-		waitOutput("LAST OPENED")
-		waitOutput("SESSION")
+		waitOutput("Updated")
+		waitOutput("Session")
 		waitOutput("recent popup session")
-		waitOutput("All sessions")
+		waitOutput("Main sessions")
 		t.Logf("popup rows ready in %s", time.Since(started))
 		if _, err := terminal.Write([]byte{18}); err != nil {
 			t.Fatal(err)
@@ -193,23 +196,23 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
-		mouse(0, 10, 21, false)
-		mouse(32, 10, 17, false)
-		mouse(0, 10, 17, true)
+		mouse(0, 37, 21, false)
+		mouse(32, 37, 17, false)
+		mouse(0, 37, 17, true)
 		waitPrefs("stackedPreviewPercent", func(v any) bool { return v == float64(65) })
-		mouse(0, 10, 4, false)
-		mouse(0, 10, 4, true)
+		mouse(0, 37, 4, false)
+		mouse(0, 37, 4, true)
 		waitPrefs("collapsed", func(v any) bool { a, _ := v.([]any); return len(a) == 1 })
-		mouse(0, 10, 4, false)
-		mouse(0, 10, 4, true)
+		mouse(0, 37, 4, false)
+		mouse(0, 37, 4, true)
 		waitPrefs("expanded", func(v any) bool { a, _ := v.([]any); return len(a) == 1 })
 		tmuxCmd("set-option", "mouse", "on")
 		if _, err := terminal.Write([]byte{12}); err != nil {
 			t.Fatal(err)
 		}
-		mouse(0, 67, 8, false)
-		mouse(32, 57, 8, false)
-		mouse(0, 57, 8, true)
+		mouse(0, 79, 8, false)
+		mouse(32, 72, 8, false)
+		mouse(0, 72, 8, true)
 		waitPrefs("sidePreviewPercent", func(v any) bool { return v == float64(53) })
 		t.Log("tmux popup accepted divider drags in both layouts and group clicks with mouse off/on")
 		if _, err := terminal.Write([]byte("q")); err != nil {
@@ -265,31 +268,31 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 			}
 		}
 		waitPane(func(s string) bool {
-			return strings.Contains(s, "SESSION") && strings.Contains(s, "claude      recent popup session")
+			return strings.Contains(s, "Session") && strings.Contains(s, "claude      recent popup session")
 		})
-		mouse(0, 5, 4, false)
-		mouse(0, 5, 4, true)
+		mouse(0, 32, 4, false)
+		mouse(0, 32, 4, true)
 		frame := waitPane(func(s string) bool { return strings.Contains(s, "preview line 99") })
 		t.Logf("side-by-side rendered frame:\n%s", frame)
 		tmuxCmd("bind-key", "-n", "C-l", "select-pane", "-R")
 		if _, err := terminal.Write([]byte("\\")); err != nil {
 			t.Fatal(err)
 		}
-		waitPane(func(s string) bool { return strings.Contains(s, strings.Repeat("─", 120)) })
+		waitPane(func(s string) bool { return strings.Contains(s, "│"+strings.Repeat("─", 93)) })
 		if _, err := terminal.Write([]byte("\\")); err != nil {
 			t.Fatal(err)
 		}
-		waitPane(func(s string) bool { return strings.Contains(s, "│preview line 99") })
+		waitPane(func(s string) bool { return strings.Contains(s, "│ preview line 99") })
 		t.Log("plain backslash toggled both layouts with Ctrl-L reserved for tmux navigation")
 		if _, err := terminal.Write([]byte("?")); err != nil {
 			t.Fatal(err)
 		}
-		waitPane(func(s string) bool { return strings.Contains(s, "press any key to close") })
+		waitPane(func(s string) bool { return strings.Contains(s, "esc close") })
 		if _, err := terminal.Write([]byte{27}); err != nil {
 			t.Fatal(err)
 		}
 		waitPane(func(s string) bool {
-			return strings.Contains(s, "│preview line 99") && !strings.Contains(s, "press any key to close")
+			return strings.Contains(s, "│ preview line 99") && !strings.Contains(s, "esc close")
 		})
 		mouse(64, 85, 10, false)
 		waitPane(func(s string) bool {
@@ -304,11 +307,11 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 		if err := pty.Setsize(terminal, &pty.Winsize{Rows: 30, Cols: 80}); err != nil {
 			t.Fatal(err)
 		}
-		waitPane(func(s string) bool { return strings.Contains(s, strings.Repeat("─", 80)) })
+		waitPane(func(s string) bool { return strings.Contains(s, "│"+strings.Repeat("─", 54)) })
 		if err := pty.Setsize(terminal, &pty.Winsize{Rows: 40, Cols: 120}); err != nil {
 			t.Fatal(err)
 		}
-		waitPane(func(s string) bool { return strings.Contains(s, "│preview line") })
+		waitPane(func(s string) bool { return strings.Contains(s, "│ preview line") })
 		if _, err := terminal.Write([]byte("q")); err != nil {
 			t.Fatal(err)
 		}
@@ -317,8 +320,8 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 	if err := m.Open("", "other", "cat", "third", "other", true); err != nil {
 		t.Fatal(err)
 	}
-	if got := tmuxCmd("list-clients", "-F", "#{session_name}"); got != "ax_other" {
-		t.Fatalf("client did not follow grouped open: %q", got)
+	if got := tmuxCmd("list-clients", "-F", "#{session_name}:#{window_name}"); got != "ax-other:other" {
+		t.Fatalf("client did not follow the named grouped window: %q", got)
 	}
 	if err := m.Focus(second); err != nil {
 		t.Fatal(err)
@@ -394,6 +397,111 @@ func TestTmuxNativeResumeIntegration(t *testing.T) {
 	}
 }
 
+func TestTmuxHarnessExitReturnsShell(t *testing.T) {
+	if os.Getenv("AX_TEST_TMUX") != "1" {
+		t.Skip("AX_TEST_TMUX=1 enables the isolated tmux server")
+	}
+	binary, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"exit", "failure", "interrupt", "instant", "zsh", "pwsh", "close", "mux-close"} {
+		t.Run(mode, func(t *testing.T) {
+			loginShell := "/bin/bash"
+			if mode == "zsh" || mode == "pwsh" {
+				var err error
+				loginShell, err = exec.LookPath(mode)
+				if err != nil {
+					t.Skip(mode + " is not installed")
+				}
+			}
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			socket := fmt.Sprintf("ax-exit-%d-%d", os.Getpid(), time.Now().UnixNano())
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := exec.Command(binary, append([]string{"-L", socket}, args...)...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("tmux %v: %v: %s", args, err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			t.Setenv("HOME", root)
+			t.Setenv("TMUX", "")
+			t.Cleanup(func() { exec.Command(binary, "-L", socket, "kill-server").Run() })
+			anchor := run("-f", "/dev/null", "new-session", "-d", "-s", "fixture", "-P", "-F", "#{pane_id}", "cat")
+			run("set-option", "-g", "default-shell", loginShell)
+			cfg := filepath.Join(root, "config.toml")
+			if err := os.WriteFile(cfg, []byte(fmt.Sprintf("mux_prefix='off'\ntmux_close_on_exit=%t\nmux_close_on_exit=%t\n", mode == "close", mode == "mux-close")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AX_CONFIG", cfg)
+			proxy := filepath.Join(root, "tmux")
+			if err := os.WriteFile(proxy, []byte("#!/bin/sh\nexec "+shell.QuotePosix(binary)+" -L "+shell.QuotePosix(socket)+" \"$@\"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			code := "0"
+			if mode == "failure" {
+				code = "7"
+			}
+			cmd := "exec /bin/sh -c " + shell.QuotePosix("printf 'HARNESS_READY\\n'; read answer; exit "+code)
+			if mode == "instant" {
+				cmd = "exit 0"
+			}
+			if err := (tmux{}).Open(root, "agent", cmd, "fixture-session", "", false); err != nil {
+				t.Fatal(err)
+			}
+			pane := run("display-message", "-p", "-t", "fixture:agent", "#{pane_id}")
+			await := func(check func() bool) {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for !check() {
+					if time.Now().After(deadline) {
+						t.Fatalf("pane did not reach the expected state: %s", run("capture-pane", "-p", "-t", pane))
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if mode != "instant" {
+				await(func() bool { return strings.Contains(run("capture-pane", "-p", "-t", pane), "HARNESS_READY") })
+			}
+			sibling := run("split-window", "-d", "-h", "-t", pane, "-P", "-F", "#{pane_id}", "cat")
+			run("rename-window", "-t", pane, "my workspace")
+			key := "Enter"
+			if mode == "interrupt" {
+				key = "C-c"
+			}
+			if mode != "instant" {
+				run("send-keys", "-t", pane, key)
+			}
+			if mode != "close" && mode != "mux-close" {
+				await(func() bool {
+					return run("display-message", "-p", "-t", pane, "#{pane_current_command}:#{pane_dead}:#{@ax_session}:#{remain-on-exit}") == filepath.Base(loginShell)+":0::off"
+				})
+				if got := run("display-message", "-p", "-t", pane, "#{window_name}\t#{pane_current_path}"); got != "my workspace\t"+root {
+					t.Fatalf("workspace changed: %q", got)
+				}
+				if _, ok := SessionPane((tmux{}).Panes(), "fixture-session"); ok {
+					t.Fatal("returned shell still identified as the exited harness")
+				}
+				if mode == "pwsh" {
+					await(func() bool {
+						frame := run("capture-pane", "-p", "-t", pane)
+						return strings.Contains(frame, "PS ") && strings.Contains(frame, ">")
+					})
+				}
+				run("send-keys", "-t", pane, "printf 'SHELL_%s\\n' READY", "Enter")
+				await(func() bool { return strings.Contains(run("capture-pane", "-p", "-t", pane), "SHELL_READY") })
+				run("send-keys", "-t", pane, "exit", "Enter")
+			}
+			await(func() bool { return run("list-panes", "-a", "-F", "#{pane_id}") == anchor+"\n"+sibling })
+		})
+	}
+}
+
 func testTmuxNativeResume(t *testing.T, harness string) {
 	candidate := os.Getenv("AX_TEST_BINARY")
 	if os.Getenv("AX_TEST_TMUX") != "1" || candidate == "" {
@@ -419,7 +527,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 	script := filepath.Join(root, "harness")
 	transcript := filepath.Join(root, "rollout-fixture.jsonl")
 	cfg := filepath.Join(root, "config.toml")
-	scriptText := "#!/bin/sh\nprintf 'NATIVE_READY %s\\n' \"$$\"\nwhile IFS= read -r line; do printf 'RECEIVED %s\\n' \"$line\"; done\n"
+	scriptText := "#!/bin/sh\nprintf 'NATIVE_READY %s %s\\n' \"$$\" \"$1\"\nwhile IFS= read -r line; do printf 'RECEIVED %s\\n' \"$line\"; done\n"
 	cfgText := "offline=true\nauto_stores=false\n"
 	for _, name := range []string{"claude", "codex", "pi", "opencode", "antigravity"} {
 		cfgText += fmt.Sprintf("[[harness]]\nname=%q\nglob=[]\ndb=[]\n", name)
@@ -530,7 +638,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 		deadline := time.Now().Add(3 * time.Second)
 		for {
 			frame := run("capture-pane", "-p", "-t", pickerPane)
-			cost, harness := strings.Index(frame, "COST"), strings.Index(frame, "HARNESS")
+			cost, harness := strings.Index(frame, "Cost"), strings.Index(frame, "Harness")
 			if !strings.Contains(frame, "search ❯") && harness >= 0 && ((visible && cost >= 0 && cost < harness) || (!visible && cost < 0)) {
 				return
 			}
@@ -546,7 +654,14 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 	run("send-keys", "-t", pickerPane, "|", "cost", "Space", "Enter")
 	waitColumns(false)
 	deadlinePicker = time.Now().Add(5 * time.Second)
-	run("send-keys", "-t", pickerPane, "j", "Enter")
+	rowLabel := "(no title)"
+	wantWindow := filepath.Base(root) + "-" + harness
+	run("send-keys", "-t", pickerPane, "j")
+	if harness == "antigravity" {
+		rowLabel, wantWindow = "ship_#{pid}", "ship_#{pid}"
+		run("send-keys", "-t", pickerPane, "R", wantWindow, "Enter")
+	}
+	run("send-keys", "-t", pickerPane, "Enter")
 	pane := ""
 	for pane == "" {
 		for _, row := range strings.Split(run("list-panes", "-a", "-F", "#{pane_id} #{@ax_session}"), "\n") {
@@ -559,6 +674,9 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 			t.Fatalf("Enter did not open a session pane: %s", run("capture-pane", "-p", "-t", pickerPane))
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if got := run("display-message", "-p", "-t", pane, "#{window_name}"); got != wantWindow {
+		t.Fatalf("picker opened window %q, want %q", got, wantWindow)
 	}
 	var frame string
 	deadline := time.Now().Add(5 * time.Second)
@@ -636,7 +754,8 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(view.StripANSI(string(data[before.Size():])), want) {
+			frame := view.StripANSI(string(data[before.Size():]))
+			if strings.Contains(frame, want) && (verb != "pick" || strings.Contains(frame, "1 sessions")) {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -671,7 +790,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 		}
 	}
 	panesBefore := run("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}")
-	openShortcut('a', "(no title)", "pick")
+	openShortcut('a', rowLabel, "pick")
 	if _, err := tty.Write([]byte("j\r")); err != nil {
 		t.Fatal(err)
 	}
@@ -693,4 +812,449 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 	}
 	t.Log("sourced tmux bindings opened both choosers in the pane directory and returned to the same native harness")
 	t.Log("native harness owns the tmux pane; attach focuses it without a holder or restart")
+	if harness != "codex" {
+		return
+	}
+	run("rename-window", "-t", pane, "demo_config")
+	window := run("display-message", "-p", "-t", pane, "#{window_id}")
+	search := func() string {
+		t.Helper()
+		ui := run("new-window", "-t", "fixture:", "-P", "-F", "#{pane_id}", command)
+		deadline := time.Now().Add(6 * time.Second)
+		for !strings.Contains(run("capture-pane", "-p", "-t", ui), "(no title)") {
+			if time.Now().After(deadline) {
+				t.Fatal("recovery picker did not load")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return ui
+	}
+	ui := search()
+	run("kill-window", "-t", window)
+	resume := func(ui string) string {
+		t.Helper()
+		run("send-keys", "-t", ui, "i", "codex", "Enter", "Enter")
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			panes := run("list-panes", "-a", "-F", "#{pane_id} #{@ax_session}")
+			for _, line := range strings.Split(panes, "\n") {
+				target, agent, _ := strings.Cut(line, " ")
+				if agent == id && strings.Contains(run("capture-pane", "-p", "-t", target), "NATIVE_READY") {
+					return target
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("search did not resume the saved conversation: %s", panes)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	restored := resume(ui)
+	if got := run("display-message", "-p", "-t", restored, "#{session_name}:#{window_name}"); got != "fixture:demo_config" {
+		t.Fatalf("search resumed into %q; want the original fixture:demo_config", got)
+	}
+	sibling := run("split-window", "-d", "-t", restored, "-P", "-F", "#{pane_id}", "cat")
+	window = run("display-message", "-p", "-t", sibling, "#{window_id}")
+	run("kill-pane", "-t", restored)
+	restored = resume(search())
+	if got := run("display-message", "-p", "-t", restored, "#{window_id}"); got != window ||
+		run("list-clients", "-F", "#{pane_id}") != restored ||
+		run("display-message", "-p", "-t", sibling, "#{pane_current_command}") != "cat" {
+		t.Fatalf("recovery missed the surviving window, its sibling or native focus: %s", got)
+	}
+
+	const unknownID = "22222222-2222-4222-8222-222222222222"
+	untracked := run("new-window", "-d", "-t", "fixture:", "-n", "manual_config", "-c", root, "-P", "-F", "#{pane_id}", "/bin/sh")
+	ui = search()
+	run("kill-window", "-t", untracked)
+	run("send-keys", "-t", ui, "q")
+	if err := os.WriteFile(transcript, []byte(strings.ReplaceAll(data, id, unknownID)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ui = search()
+	pickUnknown := func() {
+		t.Helper()
+		run("send-keys", "-t", ui, "Enter")
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			frame := run("capture-pane", "-p", "-t", ui)
+			if strings.Contains(frame, "Resume in") && strings.Contains(frame, "fixture / manual_config · closed") {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("missing directory-based recovery choice: %s", frame)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	run("send-keys", "-t", ui, "i", "codex", "Enter")
+	pickUnknown()
+	before := run("list-panes", "-a", "-F", "#{pane_id} #{@ax_session}")
+	run("send-keys", "-t", ui, "Escape")
+	if got := run("list-panes", "-a", "-F", "#{pane_id} #{@ax_session}"); got != before {
+		t.Fatal("cancelling an ambiguous recovery changed tmux")
+	}
+	pickUnknown()
+	run("send-keys", "-t", ui, "manual_config", "Enter")
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		active := run("list-clients", "-F", "#{pane_id}")
+		if run("display-message", "-p", "-t", active, "#{session_name}:#{window_name} #{@ax_session}") == "fixture:manual_config "+unknownID &&
+			strings.Contains(run("capture-pane", "-p", "-t", active), unknownID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("manual recovery missed the chosen window or conversation ID")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	native := run("list-clients", "-F", "#{pane_id}")
+	run("new-session", "-d", "-s", "original-owner", "-n", "anchor", "cat")
+	run("move-window", "-d", "-s", native, "-t", "original-owner:")
+	ui = search()
+	run("kill-session", "-t", "=original-owner")
+	run("send-keys", "-t", ui, "i", "codex", "Enter", "Enter")
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		active := run("list-clients", "-F", "#{pane_id}")
+		if run("display-message", "-p", "-t", active, "#{session_name}:#{window_name} #{@ax_session}") == "original-owner:manual_config "+unknownID {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("search recovery did not recreate the missing parent and focus its window")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestTmuxLocationsPicker(t *testing.T) {
+	candidate := os.Getenv("AX_TEST_BINARY")
+	if candidate == "" || os.Getenv("AX_TEST_TMUX") != "1" {
+		t.Skip("requires AX_TEST_TMUX=1 and AX_TEST_BINARY")
+	}
+	clearMuxHost(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, ".claude", "projects", "demo")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		name := fmt.Sprintf("00000000-0000-0000-0000-%012d", i)
+		line := fmt.Sprintf(`{"type":"user","timestamp":"2026-01-01T12:00:00Z","cwd":%q,"sessionId":%q,"message":{"content":"Sample conversation %d"}}`, root, name, i)
+		if err := os.WriteFile(filepath.Join(dir, name+".jsonl"), []byte(line+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for k, v := range map[string]string{"HOME": root, "XDG_STATE_HOME": root + "/state", "AX_CONFIG": root + "/ax.toml", "TMUX": "", "ZELLIJ": "", "CLAUDE_CONFIG_DIR": ""} {
+		t.Setenv(k, v)
+	}
+	if err := os.WriteFile(root+"/ax.toml", []byte("offline=true\nauto_stores=false\ndefault_location='all'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	socket := fmt.Sprintf("ax-locations-%d-%d", os.Getpid(), time.Now().UnixNano())
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("tmux", append([]string{"-L", socket}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	t.Cleanup(func() { exec.Command("tmux", "-L", socket, "kill-server").Run() })
+	pane := run("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "projects", "-P", "-F", "#{pane_id}", "-x", "160", "-y", "35", "cat")
+	run("set", "-g", "default-shell", "/bin/sh")
+	run("set-option", "-p", "-t", pane, "@ax_session", "00000000-0000-0000-0000-000000000001")
+	run("new-session", "-d", "-s", "other", "-n", "anchor", "-x", "160", "-y", "35", "cat")
+	open := func() string {
+		return run("new-window", "-t", "other:", "-n", "picker", "-P", "-F", "#{pane_id}", "exec "+shell.QuotePosix(candidate)+" pick")
+	}
+	ui := open()
+	wait := func(want ...string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			frame := run("capture-pane", "-p", "-t", ui)
+			if slices.ContainsFunc(want, func(w string) bool { return strings.Contains(frame, w) }) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("missing %q:\n%s", want, frame)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	send := func(keys ...string) { run(append([]string{"send-keys", "-t", ui}, keys...)...) }
+	find := func(label string) { send("/"); send(label); send("Right", "H", "Escape") }
+	wait("› All Locations")
+	wait("│ tmux")
+	if strings.Contains(run("capture-pane", "-p", "-t", ui), "Live Sessions") {
+		t.Fatal("session filter rendered in the Locations sidebar")
+	}
+	send("t")
+	wait("In this mux")
+	send("m", "u", "x", "Enter")
+	wait("1/3 sessions")
+	send("t", "a", "l", "l", "Enter")
+	wait("Sample conversation 3")
+	const agent = "00000000-0000-0000-0000-000000000001"
+	if err := state.WriteHook(agent, "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	wait(view.Pad("  ▦ work", 23) + " • │")
+	wait(view.Pad("   └─ projects", 23) + " • │")
+	if err := state.WriteHook(agent, state.Working); err != nil {
+		t.Fatal(err)
+	}
+	wait(view.Pad("   └─ projects", 26) + "│")
+	if err := state.WriteHook(agent, "done"); err != nil {
+		t.Fatal(err)
+	}
+	wait(view.Pad("   └─ projects", 23) + " • │")
+	if err := state.WriteHook(agent, state.Working); err != nil {
+		t.Fatal(err)
+	}
+	wait(view.Pad("   └─ projects", 26) + "│")
+	send("H", "]")
+	wait(view.Pad("› All Locations", 28) + "│")
+	run("send-keys", "-t", ui, "-l", "\x1b[<0;29;3M\x1b[<32;42;3M\x1b[<0;42;3m")
+	wait(view.Pad("› All Locations", 41) + "│")
+	send("q")
+	ui = open()
+	wait(view.Pad("› All Locations", 41) + "│")
+	run("send-keys", "-t", ui, "-l", "\x1b[<0;42;3M\x1b[<32;29;3M\x1b[<0;29;3m")
+	wait(view.Pad("› All Locations", 28) + "│")
+	send("H", "[")
+	wait(view.Pad("› All Locations", 26) + "│")
+	wait("t new tmux session")
+	send("t")
+	wait("New tmux session ")
+	send("review", "Enter")
+	wait("› ▦ review")
+	wait("t new window in review")
+	send("t")
+	wait("New window ")
+	send("desk", "Enter")
+	wait("›  ├─ desk", "›  └─ desk")
+	wait("t new window in review")
+	send("t")
+	wait("New window ")
+	send("sibling", "Enter")
+	wait("›  ├─ sibling", "›  └─ sibling")
+	windowsAfterCreate := strings.Split(run("list-windows", "-t", "=review", "-F", "#{window_name} #{window_panes}"), "\n")
+	if !slices.Contains(windowsAfterCreate, "desk 1") || !slices.Contains(windowsAfterCreate, "sibling 1") {
+		t.Fatal("t on desk should create a sibling, not split the window:", windowsAfterCreate)
+	}
+	if got := run("display-message", "-p", "-t", "other:", "#{pane_id}"); got != ui {
+		t.Fatal("creation switched focus to", got)
+	}
+	send("g", "L")
+	wait("› All Locations")
+	send("Escape", "G")
+	wait("› No Location")
+	wait("2/3 sessions")
+	send("k")
+	wait("›  └─ projects")
+	send("g")
+	wait("› All Locations")
+	send("L", "H")
+	find("anchor")
+	wait("No sessions in this location")
+	find("projects")
+	wait("1/3 sessions")
+	run("set-option", "-p", "-t", pane, "@ax_session", "00000000-0000-0000-0000-000000000002")
+	wait("2/3 sessions")
+	if got := run("display-message", "-p", "-t", "other:", "#{pane_id}"); got != ui {
+		t.Fatal("filter switched tmux focus")
+	}
+	send("R")
+	wait("Name ")
+	send("--", "-new", "Enter")
+	wait("›  └─ projects-new")
+	if got := run("display-message", "-p", "-t", pane, "#{window_name}"); got != "projects-new" {
+		t.Fatalf("rename = %q", got)
+	}
+	send("q")
+	run("kill-pane", "-t", pane)
+	ui = open()
+	wait("projects-ne… · closed", "projects-n… · closed")
+	send("H", "o")
+	wait("Live Locations")
+	if strings.Contains(run("capture-pane", "-p", "-t", ui), "projects-n") {
+		t.Fatal("closed window still visible")
+	}
+	send("q")
+	ui = open()
+	wait("› All Locations")
+	send("H")
+	wait("Live Locations")
+	if strings.Contains(run("capture-pane", "-p", "-t", ui), "projects-n") {
+		t.Fatal("closed window visibility preference was lost")
+	}
+	send("o")
+	wait("projects-ne… · closed", "projects-n… · closed")
+	send("G")
+	wait("› No Location")
+	wait("1/3 sessions")
+	send("f")
+	find("projects-new")
+	wait("2/3 sessions")
+	send("x")
+	wait("Forget ")
+	send("y")
+	wait("› All Locations")
+	if frame := run("capture-pane", "-p", "-t", ui); strings.Contains(frame, "projects-new") {
+		t.Fatal("forgotten location still visible")
+	}
+	send("B", "q")
+	ui = open()
+	wait("Main sessions")
+	if frame := run("capture-pane", "-p", "-t", ui); strings.Contains(frame, "› All Locations") {
+		t.Fatal("hidden sidebar reopened")
+	}
+	send("B")
+	wait("› All Locations")
+	movable := run("new-window", "-d", "-t", "other:", "-n", "movable", "-P", "-F", "#{pane_id}", "cat")
+	run("new-session", "-d", "-s", "storage", "-n", "scratch", "cat")
+	wait("movable")
+	send("f")
+	find("movable")
+	send("M")
+	wait("Choose destination")
+	send("storage", "Enter")
+	wait("›  └─ movable · closed", "›  ├─ movable · closed")
+	if target := run("display-message", "-p", "-t", movable, "#{session_name}:#{window_name}"); target != "storage:movable" {
+		t.Fatalf("moved window in %q", target)
+	}
+	send("B", "B", "f")
+	find("storage / movable")
+	send("S")
+	wait("Choose destination")
+	send("other / anchor", "Enter")
+	wait("›  └─ movable · closed", "›  ├─ movable · closed")
+	if target := run("display-message", "-p", "-t", movable, "#{session_name}:#{window_name}"); target != "other:movable" {
+		t.Fatalf("swapped window in %q", target)
+	}
+	run("link-window", "-d", "-s", "other:movable", "-t", "storage:")
+	wait(view.Pad("›  ├─ movable", 26)+"│", view.Pad("›  └─ movable", 26)+"│")
+	send("B", "B", "f")
+	find("storage / movable")
+	send("x")
+	wait("Close storage / movable")
+	send("y")
+	wait("›  └─ movable · closed", "›  ├─ movable · closed")
+	if target := run("display-message", "-p", "-t", movable, "#{session_name}:#{window_name}"); target != "other:movable" {
+		t.Fatalf("closing link affected remaining window: %q", target)
+	}
+
+	run("select-window", "-t", ui)
+	piDir := filepath.Join(root, ".pi", "agent", "sessions", "demo")
+	if err := os.MkdirAll(piDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(root, "pi-harness")
+	if err := os.WriteFile(script, []byte(`printf 'PI_READY %s\n' "$2"
+exec /bin/cat
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf(`offline=true
+auto_stores=false
+default_location='all'
+[[harness]]
+name='pi'
+resume_argv=['/bin/sh',%q,'--session','{transcript}']
+`, script)
+	if err := os.WriteFile(root+"/ax.toml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const piID = "12345678-1234-4321-9876-000000000001"
+	file := filepath.Join(piDir, "old_"+piID+".jsonl")
+	data := fmt.Sprintf(`{"type":"session","version":3,"id":%q,"cwd":%q,"timestamp":"2026-01-01T12:00:00Z"}
+{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T12:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Old pi #{pane_id}"}]}}
+`, piID, root)
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	send("g", "L")
+	wait("4 sessions")
+	send("i", "Old pi #{pane_id}", "Enter")
+	wait("Old pi #{pane_id}")
+	send("R", "Old pi #{pane_id}", "Enter")
+	send("M")
+	wait("Move to target")
+	send("new-pi-#{pid}")
+	wait("New target in new tmux session “new-pi-#{pid}”")
+	send("Enter")
+	wait("›  └─ Old pi #{pane_id}")
+	pidPane := run("list-panes", "-s", "-t", "=new-pi-#{pid}:", "-F", "#{pane_id}")
+	if strings.Contains(pidPane, "\n") {
+		t.Fatal("unexpected placeholder pane", pidPane)
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for !strings.Contains(run("capture-pane", "-J", "-p", "-t", pidPane), "PI_READY "+file) {
+		if time.Now().After(deadline) {
+			t.Fatal("pi did not resume the original transcript:", run("capture-pane", "-J", "-p", "-t", pidPane))
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	agentPID := run("display-message", "-p", "-t", pidPane, "#{pane_pid}")
+	send("M")
+	wait("Move to target")
+	send("review / desk", "Enter")
+	wait("›  ├─ desk", "›  └─ desk")
+	if got := run("list-panes", "-t", "review:desk", "-F", "#{pane_id} #{pane_pid} #{@ax_session}"); !strings.Contains(got, pidPane+" "+agentPID+" "+piID) {
+		t.Fatal("live move changed the process or missed the selected window:", got)
+	}
+	wait("1/4 sessions")
+	if got := run("display-message", "-p", "-t", "other:", "#{pane_id}"); got != ui {
+		t.Fatal("move switched native focus:", got)
+	}
+	sibling := run("display-message", "-p", "-t", "review:desk", "#{pane_id}")
+	stale := run("new-window", "-d", "-t", "review:", "-n", "ephemeral", "-P", "-F", "#{window_id}", "cat")
+	send("M")
+	wait("Move to target")
+	send("review / ephemeral")
+	wait("review / ephemeral")
+	run("kill-window", "-t", stale)
+	send("Enter")
+	wait("move: ")
+	if got := run("display-message", "-p", "-t", pidPane, "#{session_name}:#{window_name} #{pane_pid}"); got != "review:desk "+agentPID {
+		t.Fatal("stale destination moved the agent:", got)
+	}
+
+	const secondID = "12345678-1234-4321-9876-000000000002"
+	secondFile := filepath.Join(piDir, "old_"+secondID+".jsonl")
+	second := strings.NewReplacer(piID, secondID, "Old pi #{pane_id}", "Old pi companion").Replace(data)
+	if err := os.WriteFile(secondFile, []byte(second), 0600); err != nil {
+		t.Fatal(err)
+	}
+	send("C-r")
+	wait("5 sessions")
+	send("i", "Old pi", "Enter", "G", "v", "k")
+	wait("visual:2")
+	send("M")
+	wait("Move to target")
+	send("batch-destination", "Enter")
+	wait("› ▦ batch-destination")
+	windows := run("list-windows", "-t", "=batch-destination:", "-F", "#{window_name} #{window_panes}")
+	for _, name := range []string{filepath.Base(root) + "-pi", "Old pi #{pane_id}"} {
+		if !slices.Contains(strings.Split(windows, "\n"), name+" 1") {
+			t.Fatal("expected one named window per conversation:", windows)
+		}
+	}
+	if strings.Count(windows, "\n") != 1 || run("list-panes", "-t", "review:desk", "-F", "#{pane_id}") != sibling {
+		t.Fatal("unexpected placeholder or moved sibling:", windows)
+	}
+	send("G", "v", "k")
+	wait("visual:2")
+	send("M")
+	wait("Move to target")
+	send("review / desk", "Enter")
+	wait("›  ├─ desk", "›  └─ desk")
+	wait("2/5 sessions")
+	panes := run("list-panes", "-t", "review:desk", "-F", "#{pane_id} #{pane_pid} #{@ax_session}")
+	if strings.Count(panes, "\n") != 2 || !strings.Contains(panes, pidPane+" "+agentPID+" "+piID) || !strings.Contains(panes, secondID) {
+		t.Fatal("expected both conversations and the original shell in desk:", panes)
+	}
 }

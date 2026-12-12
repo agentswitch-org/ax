@@ -1,0 +1,414 @@
+package mux
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/config"
+)
+
+type AgentPlacement struct {
+	NativePID                        int
+	ExactTitle                       bool // user-named child: do not add the automatic mux prefix
+	Agent, Pane, Title, Dir, Command string
+}
+
+// ParentLauncher can start a new Session in a new child Target without
+// advertising that it can move an existing Session (notably Zellij).
+type ParentLauncher interface {
+	LaunchInParent(Location, AgentPlacement) error
+}
+
+type AgentPlacer interface {
+	PlaceAgent(Location, AgentPlacement) (Location, error)
+}
+
+func (l Location) tmuxTarget() string { return l.SessionID + ":" + l.WindowID }
+
+func tmuxLiteralName(name string) string { return strings.ReplaceAll(name, "#", "##") }
+
+func parseTmuxLocation(data string) (Location, error) {
+	f := strings.SplitN(data, "\t", 5)
+	if len(f) != 5 || !strings.HasPrefix(f[1], "$") || !strings.HasPrefix(f[3], "@") {
+		return Location{}, fmt.Errorf("tmux location no longer exists")
+	}
+	return Location{Instance: f[0], SessionID: f[1], Session: f[2], WindowID: f[3], Window: f[4]}, nil
+}
+
+func tmuxDestination(dst Location) (Location, error) {
+	if dst.SessionID == "" {
+		return Location{}, fmt.Errorf("missing tmux destination")
+	}
+	data, err := tmuxOutput("display-message", "-p", "-t", dst.tmuxTarget(), tmuxLocationFormat)
+	if err != nil {
+		return Location{}, err
+	}
+	found, err := parseTmuxLocation(data)
+	if err != nil {
+		return Location{}, err
+	}
+	if found.ParentKey() != dst.ParentKey() || dst.WindowID != "" && found.WindowID != dst.WindowID {
+		return Location{}, fmt.Errorf("tmux destination changed")
+	}
+	return found, nil
+}
+
+func CreateLocation(backend Multiplexer, parent Location, name string) (Location, error) {
+	if strings.TrimSpace(name) == "" {
+		return Location{}, fmt.Errorf("enter a name")
+	}
+	manager, ok := backend.(locationManager)
+	if !ok {
+		return Location{}, fmt.Errorf("%T does not support editing locations", backend)
+	}
+	return manager.createLocation(parent, name)
+}
+
+func (tmux) createLocation(parent Location, name string) (Location, error) {
+	owner := name
+	pair := parent.SessionID == "" && parent.Session != ""
+	if pair {
+		owner = parent.Session
+	}
+	args := []string{"new-session", "-d", "-s", tmuxLiteralName(owner)}
+	if pair {
+		args = append(args, "-n", tmuxLiteralName(name))
+	}
+	if parent.SessionID != "" {
+		if _, err := tmuxDestination(parent); err != nil {
+			return Location{}, err
+		}
+		args = []string{"new-window", "-d", "-t", parent.SessionID + ":", "-n", tmuxLiteralName(name)}
+	} else if tmuxSessionName(owner) != owner {
+		return Location{}, fmt.Errorf("tmux session names cannot contain . or :")
+	}
+	data, err := tmuxOutput(append(args, "-P", "-F", tmuxLocationFormat)...)
+	if err != nil {
+		return Location{}, err
+	}
+	loc, err := parseTmuxLocation(data)
+	if err == nil && parent.SessionID == "" && !pair {
+		loc.WindowID, loc.Window = "", ""
+	}
+	return loc, err
+}
+
+func (zellij) createLocation(parent Location, name string) (Location, error) {
+	owner := parent.Session
+	tab := -1
+	if parent.SessionID == "" {
+		if strings.HasPrefix(name, "-") || strings.Contains(name, "://") {
+			return Location{}, fmt.Errorf("enter a local Zellij session name")
+		}
+		names, err := zellijSessions()
+		if err != nil {
+			return Location{}, err
+		}
+		if slices.Contains(names, name) {
+			return Location{}, fmt.Errorf("session %q already exists", name)
+		}
+		if _, err = zellijOutput("", "attach", "--create-background", name); err != nil {
+			return Location{}, err
+		}
+		owner = name
+	} else {
+		out, err := zellijOutput(owner, "action", "new-tab", "--name", name, "--no-focus")
+		if err != nil {
+			return Location{}, err
+		}
+		tab, err = strconv.Atoi(out)
+		if err != nil {
+			return Location{}, fmt.Errorf("Zellij did not return a tab ID for %q", owner)
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		panes, err := zellijPanes(owner)
+		for _, p := range panes {
+			if tab < 0 {
+				return Location{SessionID: owner, Session: owner}, nil
+			}
+			if p.TabID == tab && p.TabName == name {
+				return zellijLocation(owner, p), nil
+			}
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return Location{}, err
+			}
+			return Location{}, fmt.Errorf("Zellij did not create %q; attach session %q before adding a tab", name, owner)
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
+}
+
+func (t tmux) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
+	if dst.SessionID != "" {
+		if _, err := tmuxDestination(dst); err != nil {
+			return Location{}, err
+		}
+	} else if dst.Session == "" || tmuxSessionName(dst.Session) != dst.Session || dst.WindowID != "" {
+		return Location{}, fmt.Errorf("invalid new tmux session name %q", dst.Session)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return Location{}, err
+	}
+	if dst.WindowID == "" && !a.ExactTitle {
+		a.Title = prefixedName(a.Title, cfg.MuxPrefix, "")
+	}
+	pane := a.Pane
+	if pane == "" {
+		pane, err = launchAtLocation(dst, a, cfg)
+	} else {
+		err = movePaneToLocation(dst, a)
+	}
+	if err != nil {
+		return Location{}, err
+	}
+
+	return rememberPlacedPane(dst, pane, a.Agent)
+}
+
+func (t tmux) FocusLocation(dst Location) (string, error) {
+	if !dst.IsTarget() {
+		return "", errors.New("select a target to focus")
+	}
+	window, err := tmuxDestination(dst)
+	if err != nil {
+		return "", err
+	}
+	target := window.tmuxTarget()
+	if err := t.Focus(target); err != nil {
+		return "", err
+	}
+	pane, _ := tmuxOutput("display-message", "-p", "-t", target, "#{pane_id}")
+	return pane, nil
+}
+
+func (t tmux) NewPane(dst Location, command string) error {
+	if !dst.IsTarget() {
+		return errors.New("select a target to split")
+	}
+	window, err := tmuxDestination(dst)
+	if err != nil {
+		return err
+	}
+	args := []string{"split-window", "-hdP", "-F", "#{pane_id}", "-t", window.tmuxTarget(), "-c", "#{pane_current_path}"}
+	if command != "" {
+		args = append(args, "/bin/sh", "-c", command)
+	}
+	pane, err := tmuxOutput(args...)
+	if err != nil {
+		return err
+	}
+	return t.Focus(window.tmuxTarget() + "." + pane)
+}
+
+func rememberPlacedPane(dst Location, pane, agent string) (Location, error) {
+	found, ok, err := paneAtDestination(dst, pane)
+	if err != nil {
+		return Location{}, err
+	}
+	if !ok {
+		return Location{}, fmt.Errorf("agent pane %s was not found in the requested location", pane)
+	}
+	inv := Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}
+	inv.add(found, agent)
+	_, err = RememberLocations(inv)
+	return found, err
+}
+
+type WindowRestorer interface {
+	RestoreWindow(Location, AgentPlacement, bool) error
+}
+
+func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error {
+	lock, err := os.OpenFile(locationHistoryPath(locationScope("tmux"))+".restore.lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = axdir.Lock(lock, true); err != nil {
+		return err
+	}
+	inv, err := t.Inventory()
+	if err != nil {
+		return err
+	}
+	if pane, ok := SessionPane(inv.Panes, a.Agent); ok {
+		if focus {
+			return t.Focus(pane.Target())
+		}
+		return nil
+	}
+	dst, err := restoreDestination(saved, inv.Windows)
+	if err != nil {
+		return err
+	}
+	if dst.SessionID != "" {
+		if _, err := tmuxDestination(dst); err != nil {
+			return err
+		}
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	pane, err := launchAtLocation(dst, a, cfg)
+	if err != nil {
+		return err
+	}
+	placed, err := rememberPlacedPane(dst, pane, a.Agent)
+	if err != nil {
+		return err
+	}
+	if focus {
+		return t.Focus(placed.tmuxTarget() + "." + pane)
+	}
+	return nil
+}
+
+func restoreDestination(saved Location, windows map[string]LocationRecord) (Location, error) {
+	if saved.WindowID == "" || saved.Session == "" || saved.Window == "" {
+		return Location{}, errors.New("missing recorded tmux session or window")
+	}
+	if window, ok := windows[saved.Key()]; ok {
+		return window.Location, nil
+	}
+	var parent Location
+	for _, window := range windows {
+		if window.ParentKey() == saved.ParentKey() {
+			parent = window.Location
+			break
+		}
+		if window.Session == saved.Session {
+			parent = window.Location
+		}
+	}
+	if parent.SessionID == "" {
+		return Location{Session: saved.Session}, nil
+	}
+	parent.WindowID, parent.Window = "", ""
+	var match Location
+	for _, window := range windows {
+		if window.ParentKey() == parent.ParentKey() && window.Window == saved.Window {
+			if match.WindowID != "" {
+				return Location{}, fmt.Errorf("multiple tmux windows named %q in %q; select the destination with M", saved.Window, parent.Session)
+			}
+			match = window.Location
+		}
+	}
+	if match.WindowID != "" {
+		return match, nil
+	}
+	return parent, nil
+}
+
+func paneAtDestination(dst Location, pane string) (Location, bool, error) {
+	sessionTarget := dst.SessionID
+	if sessionTarget == "" {
+		sessionTarget = "=" + dst.Session
+	}
+	out, err := tmuxOutput("list-panes", "-s", "-t", sessionTarget+":", "-F", "#{pane_id}\t"+tmuxLocationFormat)
+	if err != nil {
+		return Location{}, false, err
+	}
+	for _, row := range strings.Split(out, "\n") {
+		id, data, _ := strings.Cut(row, "\t")
+		if id != pane {
+			continue
+		}
+		found, err := parseTmuxLocation(data)
+		if err != nil {
+			return Location{}, false, err
+		}
+		if dst.SessionID == "" && found.Session != dst.Session || dst.SessionID != "" && found.ParentKey() != dst.ParentKey() {
+			return Location{}, false, fmt.Errorf("tmux destination changed")
+		}
+		return found, dst.WindowID == "" || dst.WindowID == found.WindowID, nil
+	}
+	return Location{}, false, nil
+}
+
+func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string, error) {
+	command, err := tmuxWindowCommand(a.Command, a.Agent, cfg)
+	if err != nil {
+		return "", err
+	}
+	command, cleanup, err := spillLongCmd(command)
+	if err != nil {
+		return "", err
+	}
+	args := []string{"new-window", "-d", "-t", dst.tmuxTarget(), "-n", tmuxLiteralName(a.Title)}
+	if dst.SessionID == "" {
+		args = []string{"new-session", "-d", "-s", tmuxLiteralName(dst.Session), "-n", tmuxLiteralName(a.Title)}
+	} else if dst.WindowID != "" {
+		args = []string{"split-window", "-d", "-t", dst.tmuxTarget()}
+	}
+	args = append(args, "-P", "-F", "#{pane_id}")
+	if a.Dir != "" {
+		args = append(args, "-c", a.Dir)
+	}
+	pane, err := tmuxOutput(append(args, "/bin/sh", "-c", command)...)
+	if err != nil {
+		cleanup()
+		return "", err
+	}
+	if dst.WindowID != "" {
+		if err = runTmux("select-pane", "-t", pane, "-T", tmuxLiteralName(a.Title)); err != nil {
+			return "", err
+		}
+	}
+	return pane, nil
+}
+
+func movePaneToLocation(dst Location, a AgentPlacement) error {
+	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}")
+	if err != nil {
+		return err
+	}
+	pane, count, ok := strings.Cut(info, "\t")
+	if !ok || pane != a.Pane {
+		return fmt.Errorf("source pane %s is no longer available", a.Pane)
+	}
+	if dst.SessionID != "" {
+		_, present, err := paneAtDestination(dst, a.Pane)
+		if err != nil {
+			return err
+		}
+		if present && (dst.WindowID != "" || count == "1") {
+			return nil
+		}
+		if dst.WindowID != "" {
+			return runTmux("join-pane", "-d", "-s", a.Pane, "-t", dst.tmuxTarget())
+		}
+	}
+	var seed string
+	if dst.SessionID == "" {
+		out, err := tmuxOutput("new-session", "-d", "-s", tmuxLiteralName(dst.Session), "-P", "-F", "#{session_id}\t#{pane_id}", "/bin/cat")
+		if err != nil {
+			return err
+		}
+		var ok bool
+		dst.SessionID, seed, ok = strings.Cut(out, "\t")
+		if !ok {
+			return fmt.Errorf("invalid tmux session creation result")
+		}
+	}
+	args := []string{"break-pane", "-d", "-s", a.Pane, "-t", dst.SessionID + ":"}
+	if count != "1" {
+		args = append(args, "-n", a.Title)
+	}
+	err = runTmux(args...)
+	if seed != "" {
+		err = errors.Join(err, runTmux("kill-pane", "-t", seed))
+	}
+	return err
+}

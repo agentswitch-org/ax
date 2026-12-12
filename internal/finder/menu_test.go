@@ -72,9 +72,9 @@ func TestStatePopupMouseSelection(t *testing.T) {
 	for _, choice := range stateChoices {
 		labels = append(labels, choice.label)
 	}
-	chooseBox(p.sc, "State", "", "", labels, menu)
+	chooseBox(p.sc, "State", "", "", labels, nil, menu)
 	for _, action := range []mouseAction{mouseDown, mouseUp} {
-		p.sc.events <- popupPointer(action, menu.area.x+2, menu.area.y+1)
+		p.sc.events <- popupPointer(action, menu.area.x+2, menu.area.y+2)
 	}
 	p.sc.events <- ev{t: evEsc}
 	p.chooseState()

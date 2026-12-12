@@ -1,14 +1,19 @@
 package adopt
 
 import (
-	"path/filepath"
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
-	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 const slack = 10 * time.Second
@@ -24,7 +29,7 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 	byDir := map[string][]session.Session{}
 	for _, s := range slices.Backward(sessions) {
 		key := session.Key(s)
-		if s.Host != "" || resolvedKey[key] {
+		if s.Host != "" || s.LivePane != "" || s.Subagent || resolvedKey[key] {
 			continue
 		}
 		resolvedKey[key] = true
@@ -37,7 +42,7 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 	claims := map[string]int{}
 	pane := map[string]mux.Pane{}
 	for _, p := range panes {
-		if p.Tag != "" || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
+		if p.Agent != "" || p.SessionID != "" || p.Tag != "" || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
 			continue
 		}
 		t0 := procStart(p.PID)
@@ -70,26 +75,153 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 }
 
 func Locators(mx mux.Multiplexer, sessions []session.Session, harnesses map[string]bool) map[string]string {
-	if mx == nil || !mx.Active() {
-		return nil
-	}
-	panes := mx.Panes()
-	loc := mux.Live(panes)
-	for k, p := range Match(panes, sessions, loc, harnesses, live.ProcessStartedAt) {
-		loc[k] = p.Locator
-	}
+	loc, _, _ := Snapshot(mx, sessions, harnesses)
 	return loc
 }
 
-func runsHarness(p mux.Pane, harnesses map[string]bool) bool {
-	if harnesses[p.Cmd] {
-		return true
+func Snapshot(mx mux.Multiplexer, sessions []session.Session, harnesses map[string]bool) (map[string]string, *mux.Inventory, error) {
+	if mx == nil || !mx.Active() {
+		return nil, nil, nil
 	}
-	commands, _ := shell.Commands(p.Start)
-	for _, argv := range commands {
-		if harnesses[filepath.Base(argv[0])] {
-			return true
+	var panes []mux.Pane
+	var inventory *mux.Inventory
+	var err error
+	if inspector, ok := mx.(mux.Inspector); ok {
+		var inv mux.Inventory
+		inv, err = inspector.Inventory()
+		inventory = &inv
+		panes = inv.Panes
+	} else {
+		panes = mx.Panes()
+	}
+	loc := mux.Live(panes)
+	for k, p := range Match(panes, sessions, loc, harnesses, live.ProcessStartedAt) {
+		loc[k] = p.Locator
+		if inventory != nil {
+			inventory.Associate(p, k)
 		}
 	}
-	return false
+	return loc, inventory, err
 }
+
+func Discover(mx mux.Multiplexer, sessions []session.Session, names map[string]bool) ([]session.Session, map[string]string, *mux.Inventory, error) {
+	loc, inv, err := Snapshot(mx, sessions, names)
+	if inv == nil || err != nil {
+		return sessions, loc, inv, err
+	}
+	indexed := map[string]int{}
+	rows := make([]session.Session, 0, len(sessions))
+	for _, s := range sessions {
+		if s.LivePane == "" {
+			rows = append(rows, s)
+			indexed[session.Key(s)] = len(rows) - 1
+		}
+	}
+	claimed := map[string]string{}
+	for key, locator := range loc {
+		if _, ok := indexed[key]; ok {
+			claimed[locator] = key
+		}
+	}
+	md := meta.LoadAll()
+	inv.LiveSessions = map[string]mux.Pane{}
+	for _, p := range inv.Panes {
+		name := p.Harness(names)
+		key := claimed[p.Locator]
+		if name == "" && key == "" || p.Target() == "" || p.Locator == "" || p.Location.WindowID == "" {
+			continue
+		}
+		if key == "" {
+			key = nativeID(inv.Scope, p, name)
+			title := strings.Map(func(r rune) rune {
+				if unicode.IsControl(r) {
+					return ' '
+				}
+				return r
+			}, cmp.Or(p.AgentName, p.Location.Window, name))
+			row := session.Session{Details: session.Details{ID: key, Harness: name, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: p.StatusAt}, LivePane: p.Target()}
+			if name == "pi" {
+				row.Model = livePiModel(mx, key, p)
+			}
+			row.LastOpened = meta.OpenedAt(key)
+			if p.AgentName != "" {
+				row.Name = title
+			}
+			if m, ok := md[p.SessionID]; ok {
+				row.ApplyMeta(m)
+			}
+			if m, ok := md[key]; ok {
+				row.ApplyMeta(m)
+			}
+			rows = append(rows, row)
+			loc[key] = p.Locator
+		} else if i := indexed[key]; rows[i].Harness == "pi" && rows[i].Model == "" {
+			rows[i].Model = livePiModel(mx, nativeID(inv.Scope, p, "pi"), p)
+		}
+		inv.LiveSessions[key] = p
+	}
+	return rows, loc, inv, nil
+}
+
+func nativeID(scope string, p mux.Pane, name string) string {
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%d", scope, p.Location.Instance, p.Target(), name, p.PID)))
+	return fmt.Sprintf("pane-%x", digest[:12])
+}
+
+func IsNativeID(key string) bool {
+	value, ok := strings.CutPrefix(key, "pane-")
+	if !ok || len(value) != 24 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func NativePane(inv *mux.Inventory, key string, names map[string]bool) (mux.Pane, error) {
+	if inv != nil {
+		for _, p := range inv.Panes {
+			name := p.Harness(names)
+			if name != "" && p.Location.WindowID != "" && nativeID(inv.Scope, p, name) == key {
+				return p, nil
+			}
+		}
+	}
+	return mux.Pane{}, fmt.Errorf("Session is no longer running at this Location")
+}
+
+func FocusNative(mx mux.Multiplexer, key string, names map[string]bool) error {
+	p, err := resolveNativePane(mx, nil, key, names)
+	if err != nil {
+		return err
+	}
+	return mx.Focus(p.Target())
+}
+
+func ReadNativeScreen(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (string, error) {
+	reader, ok := mx.(mux.ScreenReader)
+	if !ok {
+		return "", fmt.Errorf("this adapter cannot read a Session screen")
+	}
+	p, err := resolveNativePane(mx, inventory, key, names)
+	if err != nil {
+		return "", err
+	}
+	return reader.ReadScreen(p.Target())
+}
+
+func resolveNativePane(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (mux.Pane, error) {
+	if inventory != nil {
+		return NativePane(inventory, key, names)
+	}
+	inspector, ok := mx.(mux.Inspector)
+	if !ok || !mx.Active() {
+		return mux.Pane{}, fmt.Errorf("Session requires its original Location")
+	}
+	inv, err := inspector.Inventory()
+	if err != nil {
+		return mux.Pane{}, err
+	}
+	return NativePane(&inv, key, names)
+}
+
+func runsHarness(p mux.Pane, names map[string]bool) bool { return p.Harness(names) != "" }

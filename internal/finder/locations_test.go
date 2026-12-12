@@ -1,0 +1,610 @@
+package finder
+
+import (
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/view"
+)
+
+func TestRememberedRecoveryWindow(t *testing.T) {
+	first := mux.Location{Instance: "server", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	last := mux.Location{Instance: "server", SessionID: "$0", Session: "work", WindowID: "@2", Window: "jobs"}
+	sidebar := locationSidebar{records: map[string]mux.LocationRecord{
+		first.Key(): {Location: first, Agents: []string{"agent"}},
+		last.Key():  {Location: last, Agents: []string{"agent"}},
+	}}
+	if choices := sidebar.rememberedWindows("agent"); len(choices) != 2 {
+		t.Fatalf("legacy history should offer both destinations: %+v", choices)
+	}
+	record := sidebar.records[last.Key()]
+	record.Latest = []string{"agent"}
+	sidebar.records[last.Key()] = record
+	if choices := sidebar.rememberedWindows("agent"); len(choices) != 1 || choices[0].Location != last {
+		t.Fatalf("expected the last observed window: %+v", choices)
+	}
+	sidebar.selected = locationRow{Location: first, closed: true}
+	if choices := sidebar.rememberedWindows("agent"); len(choices) != 1 || choices[0].Location != first {
+		t.Fatalf("expected the selected historical window: %+v", choices)
+	}
+}
+
+func TestLocationClickFiltersSessionRows(t *testing.T) {
+	for _, layout := range []string{"stacked", "side-by-side"} {
+		t.Run(layout, func(t *testing.T) {
+			p := mousePicker(t, layout)
+			l := mux.Location{Instance: "server", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+			inv := mux.Inventory{Scope: "tmux:fixture", Windows: map[string]mux.LocationRecord{l.Key(): {Location: l, Agents: []string{"1", "2"}}}}
+			p.applyLocations(&inv, nil)
+			p.recompute()
+			if p.geometry().list.x <= 0 {
+				t.Fatal("Locations hidden on first load")
+			}
+			if click(p, 4, 4) || click(p, 4, 4) {
+				t.Fatal("double click opened a session")
+			}
+			if len(p.matches) != 2 || p.locations.selected.Location != l {
+				t.Fatalf("window filter: %v, %+v", p.matches, p.locations.selected)
+			}
+			for _, i := range p.matches {
+				if k := session.Key(p.Sessions[i]); k != "1" && k != "2" {
+					t.Fatal("unrelated session", k)
+				}
+			}
+			p.applyLocations(&mux.Inventory{Scope: inv.Scope}, errors.New("disconnected"))
+			if p.locations.selected.closed || len(p.locations.agents) != 2 {
+				t.Fatal("failed read closed a location")
+			}
+			g := p.geometry()
+			if g.sideBySide {
+				click(p, g.preview.x+1, g.preview.y)
+				if !p.previewFocused || p.locations.focused {
+					t.Fatal("preview hit testing")
+				}
+			}
+			click(p, g.header.x+3, g.header.y)
+			if p.selCol != view.ColumnAt(p.Config, 1) || p.locations.focused {
+				t.Fatal("session header hit testing")
+			}
+			p.toggleLocations()
+			if !loadPrefs().HideLocations || p.geometry().list.x != 0 || len(p.matches) != len(p.Sessions) {
+				t.Fatal("toggle did not clear scope and save preference")
+			}
+		})
+	}
+}
+
+func TestNewSessionKeyKeepsSelectedWorkspaceOrTab(t *testing.T) {
+	for _, window := range []string{"", "tab"} {
+		for _, focused := range []bool{true, false} {
+			if window == "" && !focused {
+				continue
+			} // A parent is a creation choice only in Locations.
+			for _, key := range []string{"c", "ctrl-n", "C"} {
+				p := mousePicker(t, "stacked")
+				loc := mux.Location{SessionID: "space", WindowID: window}
+				row := locationRow{Location: loc}
+				p.locations = locationSidebar{focused: focused, selected: row, visible: []locationRow{row}, live: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}}
+				e, _ := keyEvent(key)
+				if !p.handle(e) || p.choice.NewLocation != loc || p.choice.New != (key != "C") || p.choice.NewArgs != (key == "C") {
+					t.Fatalf("key=%s focused=%v location=%v: choice=%+v", key, focused, loc, p.choice)
+				}
+			}
+		}
+	}
+}
+
+func TestNewSessionOnSynthesizedParent(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	child := mux.Location{SessionID: "fixture", Session: "fixture", WindowID: "3", Window: "desk"}
+	records := map[string]mux.LocationRecord{child.Key(): {Location: child}}
+	l := &p.locations
+	l.focused = true
+	l.live, l.records = records, records
+	l.rebuild()
+	parent := child
+	parent.WindowID, parent.Window = "", ""
+	l.selected = locationRow{Location: parent}
+	if !l.selectedLive() || p.liveWindowSelected() {
+		t.Fatal("live parent is selectable for creation but must not be focusable as a target")
+	}
+	if !p.handle(ev{t: evRune, r: 'c'}) || p.choice.NewLocation != parent || !p.choice.New {
+		t.Fatalf("did not preserve selected parent for child creation: %+v", p.choice)
+	}
+	l.live = nil
+	if l.selectedLive() {
+		t.Fatal("accepted parent without a live record or live child")
+	}
+}
+
+func TestContextualLocationCreation(t *testing.T) {
+	for _, tc := range []struct{ backend, parent, child string }{
+		{"tmux", "tmux session", "window"}, {"zellij", "Zellij session", "tab"},
+		{"herdr", "workspace", "tab"}, {"herdr-app", "space", "tab"},
+	} {
+		t.Run(tc.backend, func(t *testing.T) {
+			p := mousePicker(t, "stacked")
+			parent := mux.Location{Instance: "fixture", SessionID: "s", Session: "dev"}
+			child := parent
+			child.WindowID, child.Window = "w", "editor"
+			live := map[string]mux.LocationRecord{child.Key(): {Location: child}}
+			l := &p.locations
+			*l = locationSidebar{scope: tc.backend + ":fixture", focused: true, records: live, live: live}
+			l.rebuild()
+			for _, row := range l.visible {
+				l.selectRow(row)
+				got, kind := l.creation()
+				hints := view.StripANSI(p.hintLine())
+				switch {
+				case row.unlocated:
+					if kind != "" || strings.Contains(hints, "t new ") {
+						t.Fatalf("No Location advertised creation: %q", hints)
+					}
+				case row.SessionID == "":
+					if got != (mux.Location{}) || kind != tc.parent || !strings.Contains(hints, "t new "+tc.parent) {
+						t.Fatalf("%s: destination %+v, hints %q", row.label(), got, hints)
+					}
+				default:
+					if got != parent || kind != tc.child || !strings.Contains(hints, "t new "+tc.child+" in dev") {
+						t.Fatalf("%s: destination %+v, hints %q", row.path(), got, hints)
+					}
+				}
+			}
+			l.query = "editor"
+			l.filterRows()
+			p.handle(ev{t: evRune, r: 'g'})
+			if l.query != "" || l.selected != (locationRow{}) {
+				t.Fatal("g did not return to All Locations from a filtered child")
+			}
+			// No uppercase creation binding: T must neither prompt nor change the selection.
+			if p.handle(ev{t: evRune, r: 'T'}) || l.selected != (locationRow{}) {
+				t.Fatal("T acted in Locations")
+			}
+			l.live = nil
+			l.rebuild()
+			l.selectRow(locationRow{Location: child, closed: true})
+			if _, kind := l.creation(); kind != "" {
+				t.Fatal("closed parent fell back to another destination")
+			}
+			l.unavailable = true
+			l.selectRow(locationRow{})
+			if _, kind := l.creation(); kind != "" {
+				t.Fatal("unavailable inventory advertised creation")
+			}
+		})
+	}
+}
+
+func TestCreateHintFitsLongParentAndIsClickable(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.sc.cols = 80
+	parent := locationRow{Location: mux.Location{SessionID: "s2", Session: strings.Repeat("界", 60)}}
+	child := parent
+	child.WindowID, child.Window = "w", "editor"
+	p.locations = locationSidebar{scope: "tmux:fixture", focused: true, selected: child, rows: []locationRow{parent, child}, visible: []locationRow{child}}
+	line := view.StripANSI(p.hintLine())
+	i := strings.Index(line, "t new window in ")
+	if i < 0 || !strings.Contains(line, "…") || !strings.Contains(line, "? help") {
+		t.Fatalf("long parent name displaced the action or help: %q", line)
+	}
+	if _, e, ok := p.hintBar(view.Width(line[:i]) + 2); !ok || e != (ev{t: evRune, r: 't'}) {
+		t.Fatal("clicking the creation hint did not resolve to lowercase t")
+	}
+}
+
+func TestLocationCloseKeysRequireConfirmation(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	for _, closed := range []bool{false, true} {
+		row := locationRow{Location: mux.Location{SessionID: "space", Session: "AgentSwitch", WindowID: "tab", Window: "5"}, closed: closed}
+		p.locations = locationSidebar{focused: true, selected: row, visible: []locationRow{row}}
+		for _, key := range "xX" {
+			var prompt string
+			p.confirmFn = func(msg string) bool { prompt = msg; return false }
+			want := "Close AgentSwitch / 5 and its terminals?"
+			if closed {
+				want = "Forget AgentSwitch / 5 from location history?"
+			}
+			if p.handle(ev{t: evRune, r: key}) || prompt != want || p.locations.selected != row {
+				t.Fatalf("key %c, closed=%t: confirmation %q, selection %+v", key, closed, prompt, p.locations.selected)
+			}
+		}
+	}
+}
+
+func TestEnterLiveWindowWithoutAgent(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	dst := mux.Location{Instance: "server", SessionID: "space", WindowID: "tab"}
+	row := locationRow{Location: dst}
+	p.Sessions = nil
+	p.locations = locationSidebar{focused: true, typing: true, selected: row, visible: []locationRow{row}, live: map[string]mux.LocationRecord{dst.Key(): {Location: dst}}}
+	if !p.handle(ev{t: evEnter}) || !p.choice.New || p.choice.NewLocation != dst || len(p.choice.Picked) != 0 {
+		t.Fatalf("Enter must open the new Session flow at the exact empty Target: %+v", p.choice)
+	}
+	p.choice = Choice{}
+	p.locations.visible = nil
+	if p.handle(ev{t: evEnter}) || !p.locations.focused {
+		t.Fatal("an empty filter opened a location")
+	}
+	p.locations.visible = []locationRow{row}
+	p.locations.unavailable = true
+	if p.handle(ev{t: evEnter}) {
+		t.Fatal("opened a location after losing the inventory")
+	}
+}
+
+func TestEnterLocationDoesNotOpenOrAcknowledgeASession(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	dst := mux.Location{SessionID: "space", WindowID: "tab"}
+	row := locationRow{Location: dst}
+	p.locations = locationSidebar{focused: true, selected: row, visible: []locationRow{row}, live: map[string]mux.LocationRecord{dst.Key(): {Location: dst}}, native: map[string]mux.Pane{
+		"1": {Location: dst, ID: "p1"}, "2": {Location: dst, ID: "p2"},
+	}}
+	p.chooseLocation(row)
+	if p.handle(ev{t: evEnter}) || p.locations.focused || p.choice.New || len(p.choice.Picked) != 0 || !meta.OpenedAt("2").IsZero() {
+		t.Fatal("first Enter must only focus Sessions")
+	}
+	if !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 1 {
+		t.Fatal("second Enter must open the selected Session")
+	}
+	p.choice = Choice{}
+	p.locations.focused = true
+	p.hostFilter = "no such host"
+	p.recompute()
+	if len(p.matches) != 0 || p.handle(ev{t: evEnter}) || p.choice.New {
+		t.Fatal("hidden Sessions must not trigger creation")
+	}
+}
+
+func TestLocationFocusAndEmptyTable(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	inv := mux.Inventory{Scope: "tmux:demo", Windows: map[string]mux.LocationRecord{}}
+	for _, w := range []string{"api", "jobs"} {
+		l := mux.Location{Instance: "server", SessionID: "$0", Session: "work", WindowID: w, Window: w}
+		inv.Windows[l.Key()] = mux.LocationRecord{Location: l}
+	}
+	p.applyLocations(&inv, nil)
+	p.recompute()
+	p.handle(ev{t: evEsc})
+	if !p.locations.focused {
+		t.Fatal("Escape did not focus the sidebar")
+	}
+	p.handle(ev{t: evRune, r: 'G'})
+	if !p.locations.selected.unlocated || len(p.matches) != len(p.Sessions) {
+		t.Fatal("G did not select sessions without a recorded location")
+	}
+	p.handle(ev{t: evRune, r: 'k'})
+	if p.locations.selected.Window != "jobs" {
+		t.Fatal("last window missing above No Location")
+	}
+	g := p.geometry()
+	text := "No sessions in this location"
+	line := view.StripANSI(p.frameLines()[g.list.y+(g.list.h-1)/2])
+	if want := g.list.x + (g.list.w-view.Width(text))/2; !strings.Contains(line, text) || view.Width(strings.SplitN(line, text, 2)[0]) != want {
+		t.Fatalf("centered empty state at column %d: %q", want, line)
+	}
+	p.handle(ev{t: evRune, r: 'g'})
+	if p.locations.selected.SessionID != "" {
+		t.Fatal("g did not select All Locations")
+	}
+	for _, r := range "/api" {
+		p.handle(ev{t: evRune, r: r})
+	}
+	if len(p.locations.visible) != 1 || p.locations.selected.Window != "api" {
+		t.Fatalf("sidebar filter: %+v", p.locations.visible)
+	}
+	if p.handle(ev{t: evRight}) || p.locations.focused || len(p.choice.Picked) > 0 {
+		t.Fatal("Right should focus even an empty filtered table")
+	}
+	p.handle(ev{t: evRune, r: 'H'})
+	if !p.locations.focused {
+		t.Fatal("H did not focus the sidebar")
+	}
+	p.handle(ev{t: evEsc})
+	if len(p.locations.visible) != 6 || p.locations.selected.Window != "api" {
+		t.Fatal("clearing sidebar search lost the selected location")
+	}
+	p.handle(ev{t: evRight})
+	if p.locations.focused || len(p.matches) != 0 {
+		t.Fatal("Right changed the location filter")
+	}
+}
+
+func TestLocationWidthFollowsColumnBindings(t *testing.T) {
+	p := mousePicker(t, "side-by-side")
+	p.locations.scope = "tmux:test"
+	p.locations.focused = true
+	row := locationRow{Location: mux.Location{SessionID: "$1", Session: "work", WindowID: "@1", Window: strings.Repeat("界", 20)}}
+	p.locations.visible = []locationRow{row}
+	p.locations.selected = row
+	col := view.ColumnWidth(p.Config, p.selCol)
+	key := func(r rune) { p.handle(ev{t: evRune, r: r}) }
+	key(']')
+	if p.sidebarWidth() != 29 || loadPrefs().LocationsWidth != 29 {
+		t.Fatalf("widened width %d", p.sidebarWidth())
+	}
+	key('z')
+	if p.sidebarWidth() != 47 {
+		t.Fatalf("fitted width %d", p.sidebarWidth())
+	}
+	key('z')
+	key('[')
+	if p.sidebarWidth() != 27 || !p.locations.focused || p.locations.selected != row || col != view.ColumnWidth(p.Config, p.selCol) {
+		t.Fatal("restoring and narrowing changed the wrong pane")
+	}
+	pointer(p, mouseDown, 26, 3)
+	pointer(p, mouseDrag, 100, 3)
+	if p.sidebarWidth() != 80 || loadPrefs().LocationsWidth != 27 {
+		t.Fatal("drag did not clamp live width or persisted it before release")
+	}
+	pointer(p, mouseUp, 44, 3)
+	if loadPrefs().LocationsWidth != 45 || !p.locations.focused || p.locations.selected != row {
+		t.Fatal("release did not retain width, focus and selection")
+	}
+	p.sc.cols = 29
+	if p.sidebarWidth() != 9 {
+		t.Fatal("saved width crowded out Sessions on a small terminal")
+	}
+	p.sc.cols = 120
+	if p.sidebarWidth() != 45 {
+		t.Fatal("resizing the terminal overwrote the preferred width")
+	}
+}
+
+func TestLocationResizeWithCustomKeys(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.locations.scope, p.locations.focused = "tmux:test", true
+	p.km = keys.Build(map[string][]string{string(keys.ColNarrow): {"<"}, string(keys.ColWiden): {">"}})
+	for _, key := range "]>>[" {
+		p.handle(ev{t: evRune, r: key})
+	}
+	if p.sidebarWidth() != 31 {
+		t.Fatalf("custom widen binding gave %d", p.sidebarWidth())
+	}
+	p.handle(ev{t: evRune, r: '<'})
+	if p.sidebarWidth() != 29 {
+		t.Fatalf("custom narrow binding gave %d", p.sidebarWidth())
+	}
+}
+
+func TestLiveLocationsIsSelectable(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	dst := mux.Location{Instance: "desktop", SessionID: "s", WindowID: "tab"}
+	inv := mux.Inventory{Scope: "herdr-app:test", Windows: map[string]mux.LocationRecord{dst.Key(): {Location: dst, Agents: []string{"1", "2"}}}, LiveSessions: map[string]mux.Pane{"1": {Location: dst}}}
+	p.applyLocations(&inv, nil)
+	p.locations.focused = true
+	check := func() {
+		t.Helper()
+		if !p.locations.selected.liveOnly || len(p.matches) != 1 || session.Key(p.Sessions[p.matches[0]]) != "1" {
+			t.Fatalf("live row selected=%+v matches=%v", p.locations.selected, p.matches)
+		}
+	}
+	p.recompute()
+	check() // Live is selected on startup, below All.
+	for range 2 {
+		if p.locations.visible[0] != (locationRow{}) || !p.locations.visible[1].liveOnly {
+			t.Fatalf("unexpected location order: %v", p.locations.visible)
+		}
+		p.handle(ev{t: evRune, r: 'o'})
+		check()
+	}
+	p.handle(ev{t: evDown})
+	pointer(p, mouseWheel, 4, 2)
+	check()
+	p.handle(ev{t: evDown})
+	click(p, 4, 2)
+	check()
+	p.applyLocations(&inv, nil)
+	p.recompute()
+	check()
+	p.applyLocations(&mux.Inventory{Scope: inv.Scope}, errors.New("disconnected"))
+	p.recompute()
+	if len(p.matches) != 0 {
+		t.Fatal("stale inventory exposed live sessions")
+	}
+}
+
+func TestDefaultLocationOnlyAppliesOnStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting    string
+		hidden, wantLive bool
+	}{
+		{"default", "", false, true}, {"live", "live", false, true}, {"all", "all", false, false}, {"hidden", "live", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := mousePicker(t, "stacked")
+			p.Config.DefaultLocation = tc.setting
+			p.locations.hidden = tc.hidden
+			inv := mux.Inventory{Scope: "herdr-app:test"}
+			p.applyLocations(nil, nil)
+			if p.locations.selected.liveOnly {
+				t.Fatal("no mux: startup hid saved sessions")
+			}
+			p.applyLocations(&inv, nil)
+			if p.locations.selected.liveOnly != tc.wantLive {
+				t.Fatalf("startup selection = %+v", p.locations.selected)
+			}
+			p.chooseLocation(locationRow{liveOnly: !tc.wantLive})
+			p.applyLocations(&inv, nil)
+			if p.locations.selected.liveOnly == tc.wantLive {
+				t.Fatal("refresh reapplied startup selection")
+			}
+		})
+	}
+}
+
+func TestHideClosedLocationKeepsParentAndHistory(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	live := mux.Location{Instance: "server", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	closed := mux.Location{Instance: "server", SessionID: "$0", Session: "work", WindowID: "@2", Window: "logs"}
+	old := mux.Location{Instance: "server", SessionID: "$1", Session: "retired", WindowID: "@3", Window: "notes"}
+	inv := mux.Inventory{Scope: "tmux:history", Windows: map[string]mux.LocationRecord{
+		live.Key(): {Location: live}, closed.Key(): {Location: closed, Agents: []string{"1"}}, old.Key(): {Location: old},
+	}}
+	p.applyLocations(&inv, nil)
+	delete(inv.Windows, closed.Key())
+	delete(inv.Windows, old.Key())
+	p.applyLocations(&inv, nil)
+	p.locations.focused = true
+	p.chooseLocation(locationRow{Location: closed, closed: true})
+	p.handle(ev{t: evRune, r: 'o'})
+	if p.locations.selected.SessionID != live.SessionID || p.locations.selected.WindowID != "" || !p.locations.matches("1") || !loadPrefs().HideClosedLocations {
+		t.Fatal("hiding the selected window lost its open parent or history")
+	}
+	if len(p.locations.visible) != 5 {
+		t.Fatalf("expected All Locations, Live Locations, work, api and No Location, got %v", p.locations.visible)
+	}
+	for _, r := range "/logs" {
+		p.handle(ev{t: evRune, r: r})
+	}
+	if len(p.locations.visible) != 0 || p.locations.matches("1") {
+		t.Fatal("sidebar search exposed a hidden window")
+	}
+	p.handle(ev{t: evEnter})
+	p.handle(ev{t: evRune, r: 'o'})
+	if len(p.locations.visible) != 1 || p.locations.selected.Location != closed || !p.locations.matches("1") {
+		t.Fatal("showing closed locations did not restore the search result")
+	}
+}
+
+func TestHerdrWorkspaceRowsAndRememberedTab(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	workspace := mux.Location{Instance: "socket", SessionID: "w1", Session: "work"}
+	tab := workspace
+	tab.WindowID, tab.Window = "w1:t2", "agents"
+	p.applyLocations(&mux.Inventory{Scope: "herdr:fixture", Windows: map[string]mux.LocationRecord{
+		workspace.Key(): {Location: workspace},
+		tab.Key():       {Location: tab, Agents: []string{"1"}, Latest: []string{"1"}},
+	}}, nil)
+	if len(p.locations.rows) != 5 || p.locations.rows[2].Location != workspace || p.locations.rows[3].Location != tab {
+		t.Fatalf("expected one workspace row and one tab row: %+v", p.locations.rows)
+	}
+	p.chooseLocation(p.locations.rows[3])
+	if len(p.matches) != 1 || session.Key(p.Sessions[p.matches[0]]) != "1" {
+		t.Fatal("tab did not filter to the placed session")
+	}
+	targets, ok := p.resumeLocations([]session.Session{p.Sessions[p.matches[0]]})
+	if !ok || targets["1"] != tab {
+		t.Fatalf("resume target = %+v, %v", targets, ok)
+	}
+}
+
+func TestLiveSessionFollowsItsMuxTarget(t *testing.T) {
+	old := mux.Location{Instance: "server", SessionID: "space", WindowID: "before"}
+	next := old
+	next.WindowID = "after"
+	l := locationSidebar{records: map[string]mux.LocationRecord{old.Key(): {Location: old, Agents: []string{"running"}}, next.Key(): {Location: next}}, native: map[string]mux.Pane{"running": {Location: next}}}
+	l.rebuild()
+	for _, tc := range []struct {
+		row  locationRow
+		want bool
+	}{
+		{locationRow{Location: old}, false}, {locationRow{Location: next}, true}, {locationRow{unlocated: true}, false},
+	} {
+		l.selectRow(tc.row)
+		if l.matches("running") != tc.want {
+			t.Errorf("selected %v: want %v", tc.row, tc.want)
+		}
+	}
+	p := picker{scope: scopeInMux, locations: l}
+	if !p.inScope(session.Session{Details: session.Details{ID: "running"}}, view.RowMeta{}) || p.inScope(session.Session{Details: session.Details{ID: "saved"}}, view.RowMeta{}) {
+		t.Fatal("In this mux must include only sessions with a live pane")
+	}
+}
+
+func TestLocationChoiceMarksCurrentWaitingWindow(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.sc.cols = 50
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc.out, p.sc.events = out, make(chan ev, 1)
+	p.locations.hidden = true
+	current := mux.Location{Instance: "server", SessionID: "s", Session: "work", WindowID: "@1", Window: strings.Repeat("界", 30)}
+	other := current
+	other.WindowID = "@2"
+	p.locations.native = map[string]mux.Pane{"1": {Location: current}}
+	p.Meta = map[string]view.RowMeta{"1": {Runtime: state.Runtime{Waiting: "auth"}}}
+	p.updateUnread(false, nil)
+	p.recompute()
+	p.sc.events <- ev{t: evEnter}
+	rows := []locationRow{{Location: current}, {Location: other}}
+	if chosen, ok := p.chooseLocationFrom("Move to target", rows, false); !ok || chosen.Location != current {
+		t.Fatal("marked destination was not selectable")
+	}
+	frame := view.StripANSI(strings.Join(p.sc.lastFrame, "\n"))
+	if !strings.Contains(frame, "@1 •  │") || !strings.Contains(frame, "@2") || strings.Count(frame, "•") != 1 {
+		t.Fatalf("attention dot or duplicate window IDs are misplaced:\n%s", frame)
+	}
+	p.locations.native["1"] = mux.Pane{Location: other}
+	p.recompute()
+	if p.locations.activityDot(rows[0]) != "" || p.locations.activityDot(rows[1]) == "" {
+		t.Fatal("attention did not move with the session")
+	}
+}
+
+func TestLocationActivityDots(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	parent := mux.Location{Instance: "desktop", SessionID: "space"}
+	first, second := parent, parent
+	first.WindowID, second.WindowID = "first", "second"
+	p.locations.native = map[string]mux.Pane{"0": {Location: first}, "1": {Location: second}}
+	p.Meta = map[string]view.RowMeta{
+		"0": {Runtime: state.Runtime{Waiting: "input"}},
+		"1": {Runtime: state.Runtime{Activity: state.Working}},
+	}
+	check := func(loc mux.Location, want string) {
+		t.Helper()
+		if got := p.locations.activityDot(locationRow{Location: loc}); got != want {
+			t.Fatalf("dot for %q = %q, want %q", loc.Key(), got, want)
+		}
+	}
+	red := " " + view.ANSI("31", "•") + " "
+	p.updateUnread(false, nil)
+	p.recompute()
+	check(first, red)
+	check(second, "")
+	check(parent, red)
+	p.Meta["0"] = view.RowMeta{Runtime: state.Runtime{Activity: state.Working}}
+	p.updateUnread(false, nil)
+	p.recompute()
+	check(first, "")
+	check(parent, "")
+	if p.attention != 0 {
+		t.Fatal("a working session was counted as needing attention")
+	}
+	delete(p.locations.native, "1")
+	p.recompute()
+	check(second, "")
+	check(parent, "")
+}
+
+func TestLiveLocationsWithUnwritableHistory(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	path := t.TempDir() + "/not-a-directory"
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", path)
+	origin := mux.Location{Instance: "fixture", SessionID: "space", Session: "Orchard", WindowID: "tab", Window: "Seedbed"}
+	p.locations.hideClosed = true
+	p.applyLocations(&mux.Inventory{Scope: "herdr-app:fixture", Origin: origin, Windows: map[string]mux.LocationRecord{origin.Key(): {Location: origin}}}, nil)
+	frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
+	for _, want := range []string{"Live Locations", "← Orchard / Seedbed", "Seedbed", "←"} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	p.chooseLocation(locationRow{Location: origin})
+	if !p.liveWindowSelected() || len(p.matches) != 0 {
+		t.Fatal("agentless live tab lost or populated with session rows")
+	}
+}

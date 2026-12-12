@@ -1,9 +1,12 @@
 package adopt
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/session"
 )
 
 type snapshotMux struct {
@@ -23,5 +26,77 @@ func TestLocatorsUsesOnePaneSnapshot(t *testing.T) {
 	got := Locators(m, nil, nil)
 	if m.reads != 1 || got["chat"] != "work:0.1" {
 		t.Fatalf("pane discovery: reads=%d locators=%v", m.reads, got)
+	}
+}
+
+type inventoryMux struct {
+	snapshotMux
+	inv     mux.Inventory
+	focused string
+}
+
+func (m *inventoryMux) Inventory() (mux.Inventory, error) { return m.inv, nil }
+func (m *inventoryMux) Focus(target string) error         { m.focused = target; return nil }
+
+func TestNativeSessionDiscovery(t *testing.T) {
+	names := map[string]bool{"codex": true}
+	for _, backend := range []string{"tmux", "zellij", "herdr", "herdr-app"} {
+		t.Run(backend, func(t *testing.T) {
+			location := mux.Location{Instance: "server", SessionID: "space", WindowID: "tab", Window: "Work"}
+			p := mux.Pane{ID: "target", Locator: "address", Cmd: "codex", Location: location, PID: 100}
+			if backend == "herdr" || backend == "herdr-app" {
+				p.Agent, p.Cmd = "codex", ""
+			}
+			m := &inventoryMux{inv: mux.Inventory{Scope: backend + ":fixture", Panes: []mux.Pane{p, {Cmd: "zsh", ID: "shell", Locator: "shell", Location: location}}}}
+			rows, loc, inv, err := Discover(m, nil, names)
+			if err != nil || len(rows) != 1 || rows[0].LivePane != p.ID || !IsNativeID(rows[0].ID) || loc[rows[0].ID] != p.Locator || inv.LiveSessions[rows[0].ID] != p {
+				t.Fatalf("discovery: %+v %+v %v", rows, loc, err)
+			}
+			key := rows[0].ID
+			if err := FocusNative(m, key, names); err != nil || m.focused != p.ID {
+				t.Fatalf("focus: %q %v", m.focused, err)
+			}
+			refreshed, _, _, _ := Discover(m, rows, names)
+			if !slices.EqualFunc(refreshed, rows, func(a, b session.Session) bool { return a.ID == b.ID }) {
+				t.Fatalf("repeat: %+v", refreshed)
+			}
+			m.inv.Panes[0].SessionID = "saved"
+			rows = append(rows, session.Session{Details: session.Details{ID: "saved", Harness: "codex"}})
+			merged, _, mergedInv, _ := Discover(m, rows, names)
+			if len(merged) != 1 || merged[0].ID != "saved" || merged[0].LivePane != "" || mergedInv.LiveSessions["saved"].ID != p.ID {
+				t.Fatalf("indexed: %+v", merged)
+			}
+			m.inv.Scope += "other"
+			if err := FocusNative(m, key, names); err == nil {
+				t.Fatal("focused a different mux instance")
+			}
+			m.inv.Panes = nil
+			after, _, _, _ := Discover(m, rows, names)
+			if len(after) != 1 || after[0].ID != "saved" {
+				t.Fatalf("closed: %+v", after)
+			}
+			if err := FocusNative(m, key, names); err == nil {
+				t.Fatal("closed Session remained focusable")
+			}
+		})
+	}
+}
+
+func TestNamedPiBeforeAndAfterIndexing(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "orchard-pi"
+	if err := meta.Save(id, meta.Meta{Group: "Garden"}); err != nil {
+		t.Fatal(err)
+	}
+	p := mux.Pane{ID: "t1", Locator: "t1", SessionID: id, Agent: "pi", AgentName: "Aster", Location: mux.Location{SessionID: "s", WindowID: "t"}}
+	m := &inventoryMux{inv: mux.Inventory{Scope: "herdr-app:fixture", Panes: []mux.Pane{p}}}
+	rows, _, inv, err := Discover(m, nil, map[string]bool{"pi": true})
+	if err != nil || len(rows) != 1 || rows[0].Name != "Aster" || rows[0].Group != "Garden" || rows[0].LivePane != "t1" || inv.LiveSessions[rows[0].ID] != p {
+		t.Fatal("unnamed, ungrouped or unlocated live Pi")
+	}
+	indexed := session.Session{Details: session.Details{ID: id, Name: "Renamed"}}
+	rows, _, inv, err = Discover(m, append(rows, indexed), map[string]bool{"pi": true})
+	if err != nil || len(rows) != 1 || rows[0].ID != id || rows[0].Name != "Renamed" || inv.LiveSessions[id] != p {
+		t.Fatal("indexed Pi duplicated or detached from live tab")
 	}
 }

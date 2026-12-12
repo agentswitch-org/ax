@@ -97,6 +97,7 @@ type Runtime struct {
 	Done       bool      `json:"done,omitempty"`
 	Failed     bool      `json:"failed,omitempty"`
 	TerminalAt time.Time `json:"terminal_at,omitempty,omitzero"`
+	StoppedAt  time.Time `json:"stopped_at,omitempty,omitzero"` // reported turn stop or input wait, not inferred idleness
 }
 
 func Lifecycle(r Runtime) string {
@@ -187,6 +188,9 @@ func ComputeAll(sessions []session.Session, locators map[string]string) map[stri
 		r.Done, r.Failed = hook.value == doneState, hook.value == failedState
 		if r.Done || r.Failed {
 			r.TerminalAt = hook.modified
+		}
+		if hook.value == "stop" || r.Waiting == "input" {
+			r.StoppedAt = hook.modified
 		}
 
 		out[s.ID] = r

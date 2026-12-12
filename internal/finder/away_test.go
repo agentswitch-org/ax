@@ -2,11 +2,13 @@ package finder
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -41,24 +43,86 @@ func TestComputeAway(t *testing.T) {
 	}
 	p := awayPicker(sessions, meta)
 	p.prevOpen = now.Add(-time.Hour)
-	p.computeAway()
+	p.updateUnread(true, nil)
 
-	if !p.newKeys["fresh-done"] || !p.newKeys["needs"] {
-		t.Fatalf("fresh conclusions/attention not marked: %v", p.newKeys)
+	if p.unread["fresh-done"].IsZero() || p.unread["needs"].IsZero() {
+		t.Fatalf("fresh conclusions/attention not marked: %v", p.unread)
 	}
-	if p.newKeys["old-done"] || p.newKeys["quiet"] {
-		t.Fatalf("stale/quiet sessions marked: %v", p.newKeys)
+	if !p.unread["old-done"].IsZero() || !p.unread["quiet"].IsZero() {
+		t.Fatalf("stale/quiet sessions marked: %v", p.unread)
 	}
 	if p.notice == "" {
 		t.Fatal("no while-you-were-away digest")
 	}
 
-	p.recompute()
+	loc := mux.Location{SessionID: "work", WindowID: "done"}
+	row := locationRow{Location: loc}
+	p.locations.records = map[string]mux.LocationRecord{loc.Key(): {Location: loc, Agents: []string{"fresh-done"}, Latest: []string{"fresh-done"}}}
+	p.chooseLocation(row)
 	p.cursor = p.matchIndexOf("fresh-done")
 	p.buildPreview()
-	if p.newKeys["fresh-done"] {
-		t.Fatal("previewing did not clear the mark")
+	if !strings.Contains(p.rowLine(p.cursor, 80), "●") || p.locations.activityDot(row) == "" {
+		t.Fatal("browsing or previewing cleared the unread circle")
 	}
+
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p.openStamp = now.Unix()
+	if !p.saveCurrentPrefs() {
+		t.Fatal(p.notice)
+	}
+	reopened := awayPicker(sessions, map[string]view.RowMeta{}) // hooks have gone idle
+	prefs := loadPrefs()
+	reopened.prevOpen, reopened.unread = time.Unix(prefs.LastOpen, 0), prefs.Unread
+	reopened.updateUnread(true, nil)
+	if len(reopened.unread) != 2 || reopened.notice != "" {
+		t.Fatal("reopening the picker lost unread events or repeated the digest")
+	}
+	reopened.Sessions[0].LastOpened = now
+	reopened.updateUnread(false, nil)
+	if !reopened.unread["fresh-done"].IsZero() || reopened.unread["needs"].IsZero() {
+		t.Fatal("entering one session must clear only that session's circle")
+	}
+	reopened.Meta["fresh-done"] = view.RowMeta{Runtime: state.Runtime{Done: true, TerminalAt: now.Add(time.Minute)}}
+	reopened.updateUnread(false, nil)
+	if reopened.unread["fresh-done"].IsZero() {
+		t.Fatal("new activity after entry was not marked")
+	}
+}
+
+func TestCircleTracksReportedStopsAndResumes(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	now := time.Now()
+	p.openStamp = now.Unix()
+	dst := mux.Location{SessionID: "s", WindowID: "tab"}
+	row := locationRow{Location: dst}
+	s := session.Session{Details: session.Details{ID: "a", Last: now.Add(-time.Minute)}}
+	ss := []session.Session{s}
+	refresh := func(status string, turn uint64, at time.Time, want bool) {
+		t.Helper()
+		inv := &mux.Inventory{Scope: "herdr-app:test", Windows: map[string]mux.LocationRecord{dst.Key(): {Location: dst}}, LiveSessions: map[string]mux.Pane{
+			"a": {Location: dst, ID: "t1", AgentStatus: status, CompletedTurns: turn, StatusAt: at},
+		}}
+		p.applyReindex(HostUpdate{Inventory: inv, Sessions: ss, Config: p.Config, Meta: BuildMeta(ss, nil, nil, inv)})
+		p.chooseLocation(row)
+		p.buildPreview()
+		if got := strings.Contains(p.rowLine(p.cursor, 80), "●"); got != want || (p.locations.activityDot(row) != "") != want || !loadPrefs().Unread["a"].IsZero() != want {
+			t.Fatalf("%s turn %d: session dot %t, location dot %q, pending %v; want %t", status, turn, got, p.locations.activityDot(row), p.unread, want)
+		}
+	}
+	refresh("idle", 0, now, false) // just launched, never worked
+	refresh("working", 0, now, false)
+	refresh("idle", 1, now.Add(time.Second), true)
+	refresh("working", 1, now.Add(2*time.Second), false) // no visit required
+	refresh("blocked", 2, now.Add(3*time.Second), true)
+	refresh("working", 2, now.Add(4*time.Second), false)
+	refresh("error", 3, now.Add(5*time.Second), true)
+	ss[0].LastOpened = now.Add(6 * time.Second)
+	refresh("error", 3, now.Add(5*time.Second), false)
+	// Backends without a turn clock can still report working → idle.
+	refresh("working", 0, time.Time{}, false)
+	ss[0].LastOpened = now.Add(-time.Second)
+	refresh("idle", 0, time.Time{}, true)
+	refresh("idle", 0, time.Time{}, true)
 }
 
 func TestPinAttention(t *testing.T) {

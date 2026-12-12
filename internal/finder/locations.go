@@ -1,0 +1,1018 @@
+package finder
+
+import (
+	"cmp"
+	"math"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/fuzzy"
+	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/view"
+	"github.com/mattn/go-runewidth"
+)
+
+type locationRow struct {
+	mux.Location
+	closed, unlocated, liveOnly bool
+	action                      string // synthetic menu row; never a mux address
+}
+
+func (r locationRow) includes(l mux.Location) bool {
+	return r.ParentKey() == l.ParentKey() && (r.WindowID == "" || r.WindowID == l.WindowID)
+}
+
+func (r locationRow) label() string {
+	if r.liveOnly {
+		return "Live Locations"
+	}
+	if r.unlocated {
+		return "No Location"
+	}
+	if r.SessionID == "" {
+		return "All Locations"
+	}
+	return r.DisplayName()
+}
+
+func (r locationRow) path() string {
+	if r.WindowID == "" {
+		return r.label()
+	}
+	return r.DisplayPath()
+}
+
+func (r locationRow) parentLabel() string {
+	r.WindowID = ""
+	return r.label()
+}
+
+type locationActivity uint8
+
+const (
+	locationUnread locationActivity = iota + 1
+	locationNeedsInput
+)
+
+type locationSidebar struct {
+	scope                                          string
+	origin                                         mux.Location
+	hidden, focused, desc, unavailable, hideClosed bool
+	revision, top, width, fitWidth                 int
+	rows, visible                                  []locationRow
+	query                                          string
+	typing                                         bool
+	selected                                       locationRow
+	agents                                         map[string]bool
+	activity                                       map[string]locationActivity
+	records, live                                  map[string]mux.LocationRecord
+	native                                         map[string]mux.Pane
+}
+
+func (l *locationSidebar) backend() string { name, _, _ := strings.Cut(l.scope, ":"); return name }
+
+func (l *locationSidebar) markActivity(key string, activity locationActivity) {
+	pane, ok := l.native[key]
+	if !ok {
+		return
+	}
+	l.markLocation(pane.Location, activity)
+}
+
+func (l *locationSidebar) markLocation(loc mux.Location, activity locationActivity) {
+	if l.activity == nil {
+		l.activity = make(map[string]locationActivity)
+	}
+	l.activity[loc.Key()] = max(l.activity[loc.Key()], activity)
+	loc.WindowID = ""
+	l.activity[loc.Key()] = max(l.activity[loc.Key()], activity)
+}
+
+func (l *locationSidebar) activityDot(row locationRow) string {
+	if !l.unavailable && row.SessionID != "" {
+		switch l.activity[row.Key()] {
+		case locationNeedsInput:
+			return " " + view.ANSI("31", "•") + " "
+		case locationUnread:
+			return " " + view.ANSI("33", "•") + " "
+		}
+	}
+	return ""
+}
+
+func (l *locationSidebar) selectRow(r locationRow) {
+	l.selected = r
+	l.agents = nil
+	if r.SessionID == "" && !r.unlocated {
+		return
+	}
+	l.agents = map[string]bool{}
+	for key, pane := range l.native {
+		if r.unlocated || r.includes(pane.Location) {
+			l.agents[key] = true
+		}
+	}
+	for _, record := range l.records {
+		if r.unlocated || r.includes(record.Location) {
+			for _, id := range record.Agents {
+				if _, running := l.native[id]; !running {
+					l.agents[id] = true
+				}
+			}
+		}
+	}
+}
+
+func (l *locationSidebar) matches(key string) bool {
+	if l.query != "" && len(l.visible) == 0 {
+		return false
+	}
+	if l.selected.liveOnly {
+		_, running := l.native[key]
+		return running && !l.unavailable
+	}
+	if l.selected.unlocated {
+		return !l.unavailable && !l.agents[key]
+	}
+	return l.agents == nil || l.agents[key]
+}
+
+func (l *locationSidebar) rebuild() {
+	parents := map[string]locationRow{}
+	children := map[string][]locationRow{}
+	for k, record := range l.records {
+		_, live := l.live[k]
+		if l.hideClosed && !l.unavailable && !live {
+			continue
+		}
+		child := locationRow{Location: record.Location, closed: !live}
+		pk := child.ParentKey()
+		if child.WindowID != "" {
+			children[pk] = append(children[pk], child)
+		}
+		if prev, ok := parents[pk]; !ok || prev.closed && live {
+			parent := child
+			parent.WindowID, parent.Window = "", ""
+			parents[pk] = parent
+		}
+	}
+	order := func(a, b locationRow) int {
+		if a.closed != b.closed {
+			if a.closed {
+				return 1
+			}
+			return -1
+		}
+		c := strings.Compare(strings.ToLower(a.label()), strings.ToLower(b.label()))
+		if l.desc {
+			c = -c
+		}
+		return cmp.Or(c, strings.Compare(a.Key(), b.Key()))
+	}
+	var groups []locationRow
+	for _, r := range parents {
+		groups = append(groups, r)
+	}
+	slices.SortFunc(groups, order)
+	l.rows = []locationRow{{}, {liveOnly: true}}
+	for _, parent := range groups {
+		group := children[parent.ParentKey()]
+		slices.SortFunc(group, order)
+		l.rows = append(l.rows, parent)
+		l.rows = append(l.rows, group...)
+	}
+	l.rows = append(l.rows, locationRow{unlocated: true})
+	if l.hideClosed && !l.unavailable && l.selected.WindowID != "" {
+		if _, live := l.live[l.selected.Key()]; !live {
+			l.selected.WindowID, l.selected.Window = "", ""
+		}
+	}
+	l.filterRows()
+}
+
+func (l *locationSidebar) filterRows() {
+	l.visible = l.rows
+	if l.query != "" {
+		l.visible = fuzzy.Rank(l.query, l.rows, 0, func(i int) string { return l.rows[i].path() })
+	}
+	if len(l.visible) > 0 {
+		l.selectRow(l.visible[l.index()])
+	}
+}
+
+func (l *locationSidebar) firstRowY() int {
+	first := 1
+	if l.unavailable && l.hideClosed {
+		first++
+	}
+	if l.typing || l.query != "" {
+		first++
+	}
+	return first
+}
+
+func (l *locationSidebar) index() int {
+	return max(0, slices.IndexFunc(l.visible, func(r locationRow) bool {
+		return r.liveOnly == l.selected.liveOnly && r.unlocated == l.selected.unlocated && r.Key() == l.selected.Key()
+	}))
+}
+
+func (p *picker) applyLocations(inv *mux.Inventory, err error) {
+	if inv == nil {
+		return
+	}
+	l := &p.locations
+	if l.scope == "" && inv.Scope != "" && err == nil && !l.hidden && p.Config.DefaultLocation != "all" {
+		l.selected = locationRow{liveOnly: true}
+	}
+	l.scope = inv.Scope
+	if err != nil {
+		if l.records == nil {
+			var readErr error
+			l.records, readErr = mux.EditLocationHistory(inv.Scope, nil)
+			if readErr != nil {
+				p.reportError("Locations: ", readErr)
+			}
+		}
+		l.unavailable = true
+		p.reportError("Locations: ", err)
+	} else {
+		records, saveErr := mux.RememberLocations(*inv)
+		if saveErr != nil {
+			records = inv.Windows
+			p.reportError("Location history: ", saveErr)
+		}
+		l.records, l.live, l.unavailable = records, inv.Windows, false
+		if !l.origin.IsTarget() {
+			l.origin = inv.Origin // once known, keep the opening Target across refreshes
+		}
+		l.native = inv.LiveSessions
+		p.Inventory = inv
+	}
+	l.rebuild()
+}
+
+func (p *picker) chooseLocation(r locationRow) {
+	p.locations.selectRow(r)
+	p.marks = map[string]bool{}
+	p.clearVisual()
+	p.recompute()
+}
+
+func (p *picker) toggleLocations() {
+	l := &p.locations
+	if l.scope == "" {
+		return
+	}
+	l.hidden = !l.hidden
+	if l.hidden {
+		l.focused, l.typing = false, false
+		l.query = ""
+		l.filterRows()
+		p.chooseLocation(locationRow{})
+	}
+	p.saveCurrentPrefs()
+}
+
+func (p *picker) focusLocations() {
+	l := &p.locations
+	if l.scope == "" {
+		return
+	}
+	if l.hidden {
+		p.toggleLocations()
+	}
+	l.focused = true
+	p.previewFocused = false
+}
+
+func (p *picker) sidebarWidth() int {
+	if p.locations.scope == "" || p.locations.hidden || p.sc == nil {
+		return 0
+	}
+	width := cmp.Or(p.locations.fitWidth, p.locations.width)
+	if width <= 0 {
+		return min(27, p.sc.cols/3)
+	}
+	return p.boundedSidebarWidth(width)
+}
+
+func (p *picker) boundedSidebarWidth(width int) int {
+	maxWidth := max(p.sc.cols/3, p.sc.cols-40)
+	return clamp(width, min(12, maxWidth), maxWidth)
+}
+
+func locationText(rows []locationRow, i, width int, qualified, showClosed bool) string {
+	r := rows[i]
+	name := r.label()
+	var prefix, style, suffix string
+	switch {
+	case r.SessionID == "":
+		return runewidth.Truncate(name, width, "…")
+	case r.WindowID == "":
+		prefix, style = "▦ ", "1;36"
+	case qualified:
+		prefix = "▫ "
+	default:
+		prefix = " └─ "
+		if i+1 < len(rows) && rows[i+1].WindowID != "" && r.ParentKey() == rows[i+1].ParentKey() {
+			prefix = " ├─ "
+		}
+	}
+	room := max(0, width-view.Width(prefix))
+	if r.closed && showClosed {
+		style, suffix = "2", " · closed"
+		if room < view.Width(suffix)+4 {
+			suffix = " ◌"
+		}
+		room = max(0, room-view.Width(suffix))
+	}
+	if qualified && r.WindowID != "" && room >= 8 {
+		parent := runewidth.Truncate(r.parentLabel(), max(room/3, room-view.Width(name)-3), "…")
+		prefix += parent + " / "
+		room -= view.Width(parent) + 3
+	}
+	title := runewidth.Truncate(name, max(0, room), "…")
+	if r.WindowID == "" {
+		return view.ANSI(style, prefix+title) + view.ANSI("2", suffix)
+	}
+	return view.ANSI("2", prefix) + view.ANSI(style, title) + view.ANSI("2", suffix)
+}
+
+func (p *picker) setSidebarWidth(width int) {
+	p.locations.fitWidth = 0
+	p.locations.width = p.boundedSidebarWidth(width)
+}
+
+func (p *picker) drawLocations(lines []string, w int) {
+	l := &p.locations
+	selected := l.index()
+	first := l.firstRowY()
+	height := max(len(lines)-first, 1)
+	l.top = clamp(l.top, max(0, selected-height+1), selected)
+	color := "90"
+	if p.gesture.target == "locations-divider" {
+		color = "36"
+	}
+	for y := 1; y < len(lines); y++ {
+		label := ""
+		i := l.top + y - first
+		switch {
+		case l.unavailable && l.hideClosed && y == 1:
+			label = view.ANSI("2", " Locations unavailable")
+		case y < first:
+			label = view.ANSI("36", " /") + l.query
+			if l.typing {
+				label += view.ANSI("7", " ")
+			}
+		case len(l.visible) == 0 && l.query != "" && y == first:
+			label = view.ANSI("2", " No matches")
+		case i >= 0 && i < len(l.visible):
+			dot := l.activityDot(l.visible[i])
+			if l.origin.WindowID != "" && l.visible[i].Key() == l.origin.Key() {
+				dot = view.ANSI("36", " ←") + dot
+			}
+			name := locationText(l.visible, i, max(0, w-3-view.Width(dot)), l.query != "", !l.unavailable)
+			name = rowWithSuffix(name, dot, w-3)
+			label = "  " + name
+			if i == selected {
+				label = view.HighlightRow(view.ANSI("1;36", "›")+" "+name, w-1, l.focused)
+			}
+		}
+		lines[y] = view.Pad(label, w-1) + view.ANSI(color, "│") + lines[y]
+	}
+}
+
+func (p *picker) resumeLocations(picked []session.Session) (map[string]mux.Location, bool) {
+	l := &p.locations
+	if !mux.Controls(l.backend()).Restore {
+		return nil, true
+	}
+	if l.unavailable {
+		p.notice = "Cannot recover the location while the multiplexer inventory is unavailable"
+		return nil, false
+	}
+	targets := map[string]mux.Location{}
+	for _, s := range picked {
+		if s.LivePane != "" {
+			continue
+		}
+		key := session.Key(s)
+		choices := l.distinctRecoveryWindows(l.rememberedWindows(key))
+		if len(choices) == 1 {
+			targets[key] = choices[0].Location
+			continue
+		}
+		if locator := p.Meta[key].Locator; locator != "" && p.Inventory != nil {
+			found := slices.IndexFunc(p.Inventory.Panes, func(pane mux.Pane) bool { return pane.Locator == locator })
+			if found >= 0 && p.Inventory.Panes[found].Location.IsTarget() {
+				targets[key] = p.Inventory.Panes[found].Location
+				continue
+			}
+		}
+		if len(choices) == 0 && s.Host == "" && mux.Controls(l.backend()).DirectoryRecovery {
+			choices = l.distinctRecoveryWindows(p.directoryWindows(s.Dir))
+		}
+		if len(choices) == 0 {
+			continue
+		}
+		slices.SortFunc(choices, func(a, b locationRow) int {
+			return cmp.Or(strings.Compare(a.path(), b.path()), strings.Compare(a.Key(), b.Key()))
+		})
+		title := "Resume in"
+		if len(picked) > 1 {
+			title += " · " + view.Clip(cmp.Or(s.Name, s.Title, s.ID), 40)
+		}
+		chosen, ok := p.chooseLocationFrom(title, append(choices, locationRow{}), false)
+		if !ok {
+			return nil, false
+		}
+		if chosen.WindowID != "" {
+			targets[key] = chosen.Location
+		}
+	}
+	return targets, true
+}
+
+func (p *picker) directoryWindows(dir string) []locationRow {
+	if dir == "" || p.Inventory == nil {
+		return nil
+	}
+	dir = filepath.Clean(dir)
+	physical, _ := filepath.EvalSymlinks(dir)
+	var rows []locationRow
+	for _, pane := range p.Inventory.Panes {
+		if !pane.Shell() || pane.Cwd == "" || (pane.Cwd != dir && pane.Cwd != physical) {
+			continue
+		}
+		row := locationRow{Location: pane.Location}
+		if row.WindowID != "" && !slices.Contains(rows, row) {
+			rows = append(rows, row)
+		}
+	}
+	for k, record := range p.locations.records {
+		if _, live := p.locations.live[k]; live {
+			continue
+		}
+		if slices.Contains(record.Dirs, dir) || physical != "" && slices.Contains(record.Dirs, physical) {
+			rows = append(rows, locationRow{Location: record.Location, closed: true})
+		}
+	}
+	return rows
+}
+
+func (l *locationSidebar) distinctRecoveryWindows(rows []locationRow) []locationRow {
+	if len(rows) < 2 {
+		return rows
+	}
+	parents := map[string]string{}
+	for _, current := range l.live {
+		parents[current.ParentKey()] = current.Session
+	}
+	type path struct{ session, window string }
+	seen := map[path]bool{}
+	slices.SortFunc(rows, func(a, b locationRow) int {
+		if a.closed != b.closed {
+			if a.closed {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a.Key(), b.Key())
+	})
+	distinct := rows[:0]
+	for _, row := range rows {
+		row.Session = cmp.Or(parents[row.ParentKey()], row.Session)
+		target := path{row.Session, row.Window}
+		if row.closed && seen[target] {
+			continue
+		}
+		seen[target] = true
+		distinct = append(distinct, row)
+	}
+	return distinct
+}
+
+func (l *locationSidebar) rememberedWindows(key string) []locationRow {
+	var choices []locationRow
+	best := -1
+	for k, record := range l.records {
+		if !record.IsTarget() || !slices.Contains(record.Agents, key) {
+			continue
+		}
+		priority := 0
+		if l.selected.SessionID != "" && l.selected.includes(record.Location) {
+			priority = 2
+		}
+		if slices.Contains(record.Latest, key) {
+			priority++
+		}
+		if priority < best {
+			continue
+		}
+		if priority > best {
+			best, choices = priority, nil
+		}
+		_, live := l.live[k]
+		choices = append(choices, locationRow{Location: record.Location, closed: !live})
+	}
+	return choices
+}
+
+func (p *picker) chooseLocationFrom(title string, rows []locationRow, allowNew bool) (locationRow, bool) {
+	paths := map[string]int{}
+	for _, r := range rows {
+		if r.SessionID != "" {
+			paths[r.path()]++
+		}
+	}
+	label := func(r locationRow) string {
+		if r.action != "" {
+			return r.action
+		}
+		if r.SessionID == "" {
+			if !allowNew {
+				return "New target"
+			}
+			if r.Session != "" {
+				return "New target in new " + mux.Controls(p.locations.backend()).ParentName + " “" + r.Session + "”"
+			}
+			return mux.Controls(p.locations.backend()).NewPathLabel()
+		}
+		if allowNew && !r.IsTarget() {
+			return "Separate target in " + r.label()
+		}
+		s := r.path()
+		if r.closed && !p.locations.unavailable {
+			s += " · closed"
+		}
+		return s
+	}
+	item, _, ok := chooseItems(p.sc, func(q string) []locationRow {
+		matches := fuzzy.Rank(q, rows, 0, func(i int) string {
+			if allowNew && rows[i].SessionID != "" {
+				return rows[i].path()
+			}
+			return label(rows[i])
+		})
+		q = strings.TrimSpace(q)
+		if allowNew && q == "" {
+			return append([]locationRow{{}}, matches...)
+		}
+		if allowNew && !slices.ContainsFunc(rows, func(r locationRow) bool { return r.WindowID == "" && r.Session == q }) {
+			matches = append(matches, locationRow{Location: mux.Location{Session: q}})
+		}
+		return matches
+	}, func(q string, items []locationRow, m *menuState) []string {
+		labels := make([]string, len(items))
+		dots := make([]string, len(items))
+		qualified := q != "" || !allowNew
+		for i, r := range items {
+			if r.action != "" {
+				labels[i] = view.ANSI("36", r.action)
+			} else if r.SessionID == "" || allowNew && !r.IsTarget() {
+				labels[i] = view.ANSI("36", "+ ") + label(r)
+				dots[i] = p.locations.activityDot(r)
+			} else {
+				id := ""
+				if paths[r.path()] > 1 {
+					id = " " + cmp.Or(r.WindowID, r.SessionID)
+				}
+				dots[i] = p.locations.activityDot(r)
+				labels[i] = locationText(items, i, max(0, p.sc.cols-8-view.Width(id)-view.Width(dots[i])), qualified, !p.locations.unavailable) + view.ANSI("2", id)
+			}
+		}
+		return p.overlay(chooseBox(p.sc, title, "", q, labels, dots, m))
+	}, p.Config.PopupVimOn(), true, nil)
+	return item, ok
+}
+
+func (l *locationSidebar) selectedLive() bool {
+	if l.unavailable || len(l.visible) == 0 || l.selected.SessionID == "" || l.selected.closed {
+		return false
+	}
+	if _, ok := l.live[l.selected.Key()]; ok {
+		return true
+	}
+	// Some adapters enumerate only children; their parents are synthesized in rebuild.
+	if !l.selected.IsTarget() {
+		for _, child := range l.live {
+			if child.ParentKey() == l.selected.ParentKey() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Resolve placement before the host/harness dialogs. The source Target in
+// the header is a breadcrumb, never a fallback launch address.
+func (p *picker) newSessionDestination() (locationRow, bool) {
+	l := &p.locations
+	if l.unavailable {
+		p.notice = "Cannot choose a Target while the mux inventory is unavailable"
+		return locationRow{}, false
+	}
+	if l.focused && len(l.visible) == 0 {
+		p.notice = "No matching Location"
+		return locationRow{}, false
+	}
+	if l.selectedLive() && (l.selected.IsTarget() || l.focused) {
+		return l.selected, true // a parent in Locations requests a new child
+	}
+	if l.scope == "" {
+		// Remote rows can arrive before local inventory on initial load.
+		if _, ok := p.mx.(mux.Inspector); ok && p.mx.Active() {
+			p.notice = "Waiting for mux Targets"
+			return locationRow{}, false
+		}
+		return locationRow{}, true // outside a mux: normal terminal handoff
+	}
+	if !l.focused {
+		if s, ok := p.cur(); ok {
+			if pane, ok := l.native[session.Key(s)]; ok && pane.Location.IsTarget() {
+				if record, ok := l.live[pane.Location.Key()]; ok {
+					return locationRow{Location: record.Location}, true
+				}
+			}
+		}
+	}
+	if mux.Controls(l.backend()).ChildName == "" {
+		p.notice = "This multiplexer does not support choosing a Target"
+		return locationRow{}, false
+	}
+	var targets []locationRow
+	for _, r := range l.rows {
+		if r.IsTarget() && !r.closed {
+			targets = append(targets, r)
+		}
+	}
+	return p.chooseLocationFrom("Create in which Target?", append(targets, locationRow{action: NewTargetLabel}), false)
+}
+
+func (l *locationSidebar) targetOwners() []mux.Location {
+	var owners []mux.Location
+	for _, r := range l.rows {
+		if !r.closed && r.SessionID != "" && !r.IsTarget() {
+			owners = append(owners, r.Location)
+		}
+	}
+	return owners
+}
+
+func (p *picker) liveWindowSelected() bool {
+	return p.locations.selected.IsTarget() && p.locations.selectedLive()
+}
+
+// Search, grouping, and state filters can hide real Sessions. Never offer to
+// create one just because the right-hand table happens to look empty.
+func (p *picker) emptyLiveTarget() bool {
+	if !p.liveWindowSelected() {
+		return false
+	}
+	for _, s := range p.Sessions {
+		if p.locations.agents[session.Key(s)] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *picker) handleLocationKey(e ev) bool {
+	l := &p.locations
+	key := evToKey(e)
+	if e.t == evEnter {
+		l.typing = false
+		if p.loading || len(l.visible) == 0 {
+			return false
+		}
+		if p.emptyLiveTarget() {
+			return p.dispatch(keys.New)
+		}
+		l.focused = false
+		if group, ok := p.rowHeader(p.cursor); ok && len(group.members) > 0 {
+			// Enter again should open a Session, not toggle a group header.
+			delete(p.collapsed, group.key)
+			p.recomputeKeeping(rowRef{sessionKey: session.Key(p.Sessions[group.members[0]])})
+		}
+		return false
+	}
+	if l.typing {
+		switch e.t {
+		case evRune:
+			l.query += string(e.r)
+		case evBack:
+			l.query = dropLastRune(l.query)
+		case evEsc:
+			l.query = ""
+			l.typing = false
+		case evRight:
+			l.typing = false
+			if len(l.visible) > 0 {
+				l.focused = false
+			}
+			return false
+		case evCtrlC:
+			return true
+		case evUp, evDown:
+			d := 1
+			if e.t == evUp {
+				d = -1
+			}
+			p.moveLocation(l.index() + d)
+			return false
+		default:
+			return false
+		}
+		l.filterRows()
+		p.marks = map[string]bool{}
+		p.clearVisual()
+		p.recompute()
+		return false
+	}
+	action := p.km.Lookup(key)
+	switch action {
+	case keys.ColNarrow, keys.ColWiden:
+		step := colWidthStep
+		if action == keys.ColNarrow {
+			step = -step
+		}
+		p.setSidebarWidth(p.sidebarWidth() + step)
+		p.saveCurrentPrefs()
+		return false
+	case keys.ColExpand:
+		if l.fitWidth != 0 {
+			l.fitWidth = 0
+		} else {
+			width := view.Width(l.query) + 4
+			for i := range l.visible {
+				name := locationText(l.visible, i, math.MaxInt, l.query != "", !l.unavailable)
+				width = max(width, view.Width(name)+view.Width(l.activityDot(l.visible[i]))+3)
+			}
+			l.fitWidth = p.boundedSidebarWidth(width)
+		}
+		return false
+	case keys.Locations:
+		p.toggleLocations()
+		return false
+	case keys.FocusLocations:
+		return false
+	case keys.New, keys.NewArgs:
+		return p.dispatch(action)
+	case keys.FocusSessions:
+		l.focused = false
+		return false
+	case keys.Help:
+		p.showHelp()
+		return false
+	case keys.Quit:
+		return true
+	case keys.ResetView:
+		p.resetView()
+		return false
+	}
+	switch key {
+	case "ctrl-c":
+		return true
+	case "esc":
+		if l.query != "" {
+			l.query = ""
+			l.filterRows()
+			p.recompute()
+		} else {
+			l.focused = false
+		}
+	case "right":
+		l.focused = false
+	case "up", "k":
+		p.moveLocation(l.index() - 1)
+	case "down", "j":
+		p.moveLocation(l.index() + 1)
+	case "g":
+		if l.query != "" {
+			l.query = ""
+			l.filterRows()
+		}
+		p.moveLocation(0)
+	case "G":
+		p.moveLocation(len(l.visible) - 1)
+	case "/":
+		l.query = ""
+		l.typing = true
+		l.filterRows()
+		p.recompute()
+	case "o":
+		l.hideClosed = !l.hideClosed
+		prev := l.selected
+		l.rebuild()
+		if l.selected != prev || len(l.visible) == 0 {
+			p.marks = map[string]bool{}
+			p.clearVisual()
+		}
+		p.recompute()
+		p.saveCurrentPrefs()
+	case "s":
+		l.desc = !l.desc
+		l.rebuild()
+		p.saveCurrentPrefs()
+	case "t":
+		p.createLocation()
+	case "x", "X":
+		p.editLocation("x")
+	case "R", "M", "S":
+		p.editLocation(key)
+	}
+	return false
+}
+
+func (p *picker) moveLocation(i int) {
+	l := &p.locations
+	if len(l.visible) > 0 {
+		p.chooseLocation(l.visible[clamp(i, 0, len(l.visible)-1)])
+	}
+}
+
+func (p *picker) refreshLocations() bool {
+	l := &p.locations
+	l.revision++
+	previous := l.native
+	sessions, locators, inv, err := adopt.Discover(p.mx, p.Sessions, p.Config.HarnessNames())
+	p.applyLocations(inv, err)
+	if inv != nil && err == nil {
+		p.Sessions = sessions
+		p.Meta = BuildMeta(sessions, locators, p.RemoteState, inv)
+		if p.updateUnread(false, previous) {
+			p.saveCurrentPrefs()
+		}
+		p.rowText = nil
+		p.applySort()
+	}
+	p.recompute()
+	return inv != nil && err == nil && !l.unavailable
+}
+
+// creation resolves both the displayed hint and the native operation. An empty
+// kind means there is no destination; never fall back to some other parent.
+func (l *locationSidebar) creation() (parent mux.Location, kind string) {
+	if l.unavailable || len(l.visible) == 0 || l.selected.unlocated {
+		return
+	}
+	controls := mux.Controls(l.backend())
+	if l.selected.SessionID == "" {
+		return parent, controls.ParentName
+	}
+	parentKey := l.selected.ParentKey()
+	for _, r := range l.rows {
+		if r.WindowID == "" && r.ParentKey() == parentKey && !r.closed {
+			return r.Location, controls.ChildName
+		}
+	}
+	return
+}
+
+func (p *picker) createLocation() {
+	parent, kind := p.locations.creation()
+	if kind == "" {
+		p.notice = "Cannot create here; select All Locations, Live Locations, or a live " + mux.Controls(p.locations.backend()).ParentName
+		return
+	}
+	header := ""
+	if parent.SessionID != "" {
+		header = locationRow{Location: parent}.label()
+	}
+	name := strings.TrimSpace(p.promptText("New "+kind+" ", header, ""))
+	if name == "" {
+		return
+	}
+	loc, err := mux.CreateLocation(p.mx, parent, name)
+	if err != nil {
+		p.reportError("Create: ", err)
+		return
+	}
+	p.selectCreatedLocation(loc)
+}
+
+func (p *picker) selectCreatedLocation(loc mux.Location) {
+	l := &p.locations
+	l.query, l.typing = "", false
+	l.selected = locationRow{Location: loc}
+	if p.refreshLocations() && l.selected.Key() != loc.Key() {
+		p.notice = "Created location is no longer present"
+	}
+}
+
+func (p *picker) editLocation(key string) {
+	l := &p.locations
+	r := l.selected
+	if r.SessionID == "" || len(l.visible) == 0 {
+		return
+	}
+	backend := l.backend()
+	verb, value := "", ""
+	var dest locationRow
+	switch key {
+	case "R":
+		value = strings.TrimSpace(p.promptText("Name ", r.path(), r.label()))
+		if value == "" || value == r.label() {
+			return
+		}
+		verb = "rename"
+	case "x":
+		verb = "close"
+		msg := "Close " + r.path() + " and its terminals?"
+		if r.closed {
+			verb = "forget"
+			msg = "Forget " + r.path() + " from location history?"
+		}
+		if !p.askConfirm(msg) {
+			return
+		}
+	case "M", "S":
+		if r.closed || r.WindowID == "" {
+			return
+		}
+		if mux.Controls(backend).Reorder {
+			if key != "M" {
+				return
+			}
+			choice := p.chooseView("Move target", []string{"Left", "Right"})
+			if choice < 0 {
+				return
+			}
+			verb = []string{"left", "right"}[choice]
+		} else {
+			verb = "move"
+			if key == "S" {
+				verb = "swap"
+			}
+			var choices []locationRow
+			for _, d := range l.rows {
+				if d.closed || d.SessionID == "" {
+					continue
+				}
+				if verb == "move" && d.WindowID == "" && d.ParentKey() != r.ParentKey() || verb == "swap" && d.WindowID != "" && d.WindowID != r.WindowID {
+					choices = append(choices, d)
+				}
+			}
+			if len(choices) == 0 {
+				p.flash("No destination available")
+				return
+			}
+			var ok bool
+			dest, ok = p.chooseLocationFrom("Choose destination", choices, false)
+			if !ok {
+				return
+			}
+		}
+	}
+	if !p.refreshLocations() {
+		return
+	}
+	if l.selected != r || dest.SessionID != "" && !slices.Contains(l.rows, dest) {
+		p.flash("Location changed")
+		return
+	}
+	if !r.closed {
+		if err := mux.ChangeLocation(p.mx, r.Location, verb, value, dest.Location); err != nil {
+			p.reportError("Location: ", err)
+			return
+		}
+	}
+	if r.closed || verb == "rename" && r.WindowID == "" {
+		_, err := mux.EditLocationHistory(l.scope, func(records map[string]mux.LocationRecord) bool {
+			for k, record := range records {
+				if !r.includes(record.Location) {
+					continue
+				}
+				switch verb {
+				case "forget":
+					delete(records, k)
+				case "rename":
+					if r.WindowID != "" {
+						record.Window = value
+					} else {
+						record.Session = value
+						if mux.Controls(backend).NamedParentID && !r.closed {
+							delete(records, k)
+							record.SessionID = value
+						}
+					}
+					records[record.Key()] = record
+				}
+			}
+			return true
+		})
+		if err != nil {
+			p.reportError("Location history: ", err)
+			return
+		}
+	}
+	if !r.closed && mux.Controls(backend).NamedParentID && verb == "rename" && r.WindowID == "" {
+		l.selected.SessionID = value
+	}
+	p.refreshLocations()
+}

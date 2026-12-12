@@ -31,7 +31,7 @@ func TestBatchOpeningAdoptsExistingHarnesses(t *testing.T) {
 		choice.Sessions = append(append([]session.Session(nil), choice.Picked...), choice.Picked...)
 		a := App{mux: mx}
 		if background {
-			a.openWindows(choice.Config, choice.Picked, choice.Sessions)
+			a.openWindows(choice.Config, choice.Picked, choice.Sessions, nil)
 		} else {
 			a.act(choice)
 		}

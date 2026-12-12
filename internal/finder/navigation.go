@@ -6,16 +6,19 @@ import (
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/fuzzy"
-	"github.com/agentswitch-org/ax/internal/keys"
+
 	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
 func (p *picker) resetView() {
 	ref := p.cursorRef()
+	p.locations.query, p.locations.typing = "", false
+	p.locations.filterRows()
+	p.locations.selectRow(locationRow{})
 	p.mode, p.committed = mNormal, 0
 	p.query, p.hostFilter, p.groupFilter = "", "", ""
-	p.scope, p.archive = scopeAll, retention.All
+	p.scope, p.archive = scopeMain, retention.All
 	p.filterCol, p.filterKey = p.selCol, view.ColumnKey(p.Config, p.selCol)
 	p.expandGroups()
 	p.marks = map[string]bool{}
@@ -30,7 +33,7 @@ func (p *picker) resetView() {
 	}
 	p.saveCurrentPrefs()
 	p.recomputeKeeping(ref)
-	p.notice = "view reset: all indexed sessions, including archived"
+	p.notice = "view reset: main sessions, including archived"
 }
 
 func (p *picker) expandGroups() {
@@ -43,19 +46,16 @@ func (p *picker) expandGroups() {
 	}
 }
 
-func (p *picker) resetHint() string {
-	key := p.km.Key(keys.ResetView)
-	if key == "" || p.km.Lookup(keys.NormKey(key)) != keys.ResetView {
-		return hintKey(p.km.Key(keys.Help), "view controls", false)
-	}
-	return hintKey(key, "reset view", true)
-}
+const stateLabelWidth = 13
 
-var stateChoices = []struct {
+type stateChoice struct {
 	label   string
 	scope   scopeMode
 	archive retention.ArchiveFilter
-}{
+}
+
+var stateChoices = []stateChoice{
+	{"Main sessions", scopeMain, retention.All},
 	{"All sessions", scopeAll, retention.All},
 	{"Running", scopeLive, retention.All},
 	{"Working", scopeWorking, retention.All},
@@ -63,8 +63,17 @@ var stateChoices = []struct {
 	{"Archived", scopeAll, retention.ArchivedOnly},
 }
 
+var muxStateChoices = append(slices.Clone(stateChoices), stateChoice{"In this mux", scopeInMux, retention.All})
+
+func (p *picker) sessionStates() []stateChoice {
+	if p.locations.scope != "" {
+		return muxStateChoices
+	}
+	return stateChoices
+}
+
 func (p *picker) stateLabel() string {
-	for _, choice := range stateChoices {
+	for _, choice := range p.sessionStates() {
 		if choice.scope == p.scope && choice.archive == p.archive {
 			return choice.label
 		}
@@ -73,12 +82,13 @@ func (p *picker) stateLabel() string {
 }
 
 func (p *picker) chooseState() {
-	labels := make([]string, len(stateChoices))
-	for i, choice := range stateChoices {
+	choices := p.sessionStates()
+	labels := make([]string, len(choices))
+	for i, choice := range choices {
 		labels[i] = choice.label
 	}
 	if i := p.chooseView("State", labels); i >= 0 {
-		p.scope, p.archive = stateChoices[i].scope, stateChoices[i].archive
+		p.scope, p.archive = choices[i].scope, choices[i].archive
 		p.recompute()
 	}
 }
@@ -102,8 +112,8 @@ func (p *picker) chooseView(title string, labels []string) int {
 	item, _, ok := chooseItems(p.sc, func(query string) []string {
 		return fuzzy.Rank(query, labels, 0, func(i int) string { return labels[i] })
 	}, func(query string, items []string, menu *menuState) []string {
-		return p.overlay(chooseBox(p.sc, title, "", query, items, menu))
-	}, p.Config.PopupVimOn(), true, false)
+		return p.overlay(chooseBox(p.sc, title, "", query, items, nil, menu))
+	}, p.Config.PopupVimOn(), true, nil)
 	if ok {
 		return slices.Index(labels, item)
 	}
@@ -137,18 +147,22 @@ func (p *picker) enterHint() string {
 }
 
 func (p *picker) filteredEmptyLines() []string {
-	message := "no sessions match this view"
+	message := "No matching sessions"
+	if p.locations.selected.liveOnly && len(p.locations.native) == 0 {
+		message = "No sessions in live locations"
+	}
+	if (p.locations.selected.unlocated || p.locations.selected.liveOnly) && p.locations.unavailable {
+		message = "Locations unavailable"
+	}
+	if p.locations.selected.SessionID != "" && len(p.locations.agents) == 0 {
+		message = "No sessions in this location"
+	}
 	if strings.TrimSpace(p.query) != "" && (p.mode != mNormal || p.committed != 0) {
-		message = "no sessions match this search"
+		message = "No sessions match this search"
 		q := strings.TrimSpace(p.query)
 		if p.contentMode() && (p.searches[localSearch].query != q || (p.RemoteSearch != nil && p.searches[remoteSearch].query != q)) {
 			message = "searching transcript text…"
 		}
 	}
-	filters := p.statusSegment()
-	return []string{
-		"  " + view.ANSI("1", message),
-		"  " + filters,
-		"  " + p.resetHint() + view.ANSI("2", " · includes archived sessions"),
-	}
+	return []string{view.ANSI("2", message)}
 }

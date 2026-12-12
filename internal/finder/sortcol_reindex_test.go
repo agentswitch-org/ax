@@ -2,6 +2,7 @@ package finder
 
 import (
 	"testing"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
@@ -10,7 +11,7 @@ import (
 )
 
 func TestApplyReindexKeepsSortColumnByKey(t *testing.T) {
-	sessions := []session.Session{{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}}
+	sessions := []session.Session{{Details: session.Details{ID: "a", Last: time.Now().Add(-time.Hour)}}, {Details: session.Details{ID: "b", Last: time.Now()}}}
 	p := &picker{View: View{Config: config.Config{Columns: []string{"harness", "status", "age", "title"}},
 		Sessions: sessions}, collapsed: map[string]bool{},
 		marks:  map[string]bool{},
@@ -18,6 +19,7 @@ func TestApplyReindexKeepsSortColumnByKey(t *testing.T) {
 		km:     keys.Build[[]string](nil),
 	}
 	p.sortCol = view.ColumnIndex(p.Config, "age")
+	p.sortDesc = true
 	p.selCol = p.sortCol
 	if p.sortCol != 2 {
 		t.Fatalf("setup: age at %d, want 2", p.sortCol)
@@ -36,7 +38,7 @@ func TestApplyReindexKeepsSortColumnByKey(t *testing.T) {
 
 	shrunk := config.Config{Columns: []string{"harness", "status", "title"}}
 	p.applyReindex(HostUpdate{Sessions: sessions, Config: shrunk})
-	if p.sortCol < 0 || p.sortCol >= view.NumCols(p.Config) {
-		t.Fatalf("sort column out of range after shrink: %d", p.sortCol)
+	if p.sortCol != -1 || p.selCol < 0 || p.selCol >= view.NumCols(p.Config) || p.Sessions[0].ID != "b" {
+		t.Fatalf("hidden recency sort lost after shrink: sorted=%d selected=%d first=%s", p.sortCol, p.selCol, p.Sessions[0].ID)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
+	"github.com/google/uuid"
 	"github.com/mattn/go-runewidth"
 )
 
@@ -35,9 +36,11 @@ const (
 type scopeMode int
 
 const (
-	scopeAll scopeMode = iota
+	scopeMain scopeMode = iota
+	scopeAll
 	scopeLive
 	scopeWorking
+	scopeInMux
 )
 
 const tick = 150 * time.Millisecond
@@ -62,6 +65,8 @@ type columnTextKey struct {
 }
 
 type picker struct {
+	locations locationSidebar
+	hostMux   string
 	View
 	layout                                    string
 	stackedPreviewPercent, sidePreviewPercent int
@@ -87,7 +92,7 @@ type picker struct {
 	awaitingBind    bool
 	prevOpen        time.Time
 	openStamp       int64
-	newKeys         map[string]bool
+	unread          map[string]time.Time
 	notice          string
 	flashText       string
 	flashUntil      time.Time
@@ -131,6 +136,7 @@ type picker struct {
 	done            chan struct{}
 	rowText         map[columnTextKey]string
 	selfID          string
+	lastSession     string
 	reindexReady    chan HostUpdate
 	reindexInFlight bool
 	lastReindex     time.Time
@@ -163,11 +169,17 @@ func (p *picker) run() (Choice, error) {
 	p.reindexReady = make(chan HostUpdate, 1)
 	p.selfID = os.Getenv("AX_SESSION_ID")
 	prefs := loadPrefs()
+	p.lastSession = prefs.LastSession
+	p.unread = prefs.Unread
+	p.locations.width = prefs.LocationsWidth
+	p.locations.hidden = prefs.HideLocations
+	p.locations.hideClosed = prefs.HideClosedLocations
+	p.locations.desc = prefs.LocationsDescending
 	if prefs.LastOpen > 0 {
 		p.prevOpen = time.Unix(prefs.LastOpen, 0)
 	}
 	p.openStamp = time.Now().Unix()
-	p.scope, p.archive = scopeAll, retention.All
+	p.scope, p.archive = scopeMain, retention.All
 	p.groupBy = prefs.groupBy()
 	p.collapsed = prefs.collapsedFor(p.groupBy)
 	p.stackedPreviewPercent, p.sidePreviewPercent = prefs.StackedPreviewPercent, prefs.SidePreviewPercent
@@ -208,11 +220,11 @@ func (p *picker) run() (Choice, error) {
 			if lv.Err != nil {
 				return Choice{}, lv.Err
 			}
-			if len(lv.Sessions) == 0 && lv.HostUpdates == nil {
+			if len(lv.Sessions) == 0 && lv.HostUpdates == nil && lv.Inventory == nil {
 				return Choice{}, ErrNoSessions
 			}
 			p.applyInitialLoad(lv, true)
-			if len(p.Sessions) == 0 {
+			if len(p.Sessions) == 0 && lv.Inventory == nil {
 				p.loading = true
 			}
 		case hu, ok := <-p.HostUpdates:
@@ -311,7 +323,7 @@ func (p *picker) chooseGroupBy() {
 }
 
 func (p *picker) saveCurrentPrefs() bool {
-	if err := savePrefs(uiPrefs{StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent, GroupBy: cmp.Or(p.groupBy, "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false), Columns: p.colPrefs, LastOpen: p.openStamp}); err != nil {
+	if err := savePrefs(uiPrefs{HideLocations: p.locations.hidden, HideClosedLocations: p.locations.hideClosed, LocationsWidth: p.locations.width, LocationsDescending: p.locations.desc, StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent, GroupBy: cmp.Or(p.groupBy, "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false), Columns: p.colPrefs, LastOpen: p.openStamp, LastSession: p.lastSession, Unread: p.unread}); err != nil {
 		p.notice = "Cannot save view: " + err.Error()
 		return false
 	}
@@ -442,19 +454,27 @@ func (p *picker) setCollapsedAll(collapse bool) {
 
 func (p *picker) promptText(label, header, initial string) string {
 	text, _ := p.sc.editText(initial, func(text string) []string {
-		return p.overlay(p.textBox(label, header, text))
+		return p.overlay(p.sc.textBox(label, header, text))
 	})
 	return text
 }
 
-func (p *picker) textBox(label, header, buf string) []string {
+func (sc *screen) textBox(label, header, buf string) []string {
 	inner := max(view.Width(label)+view.Width(buf)+1, view.Width(header), 44)
-	if m := p.sc.cols - 6; m > 0 {
+	if m := sc.cols - 6; m > 0 {
 		inner = min(inner, m)
 	}
 	var heading []string
 	if header != "" {
 		heading = []string{view.ANSI("2", runewidth.Truncate(header, inner, "…"))}
+	}
+	// Keep the editable component and cursor visible even after a long space name.
+	if space, ok := strings.CutSuffix(label, " / "); ok {
+		label = view.Clip(space, max(1, inner-4-min(max(8, view.Width(buf)), inner/2))) + " / "
+	}
+	room := max(0, inner-view.Width(label)-1)
+	if w := view.Width(buf); w > room {
+		buf = view.CellWindow(buf, w-room, room)
 	}
 	return frameBox(inner, heading, []string{view.ANSI("1;36", label) + buf + "\x1b[7m \x1b[0m"})
 }
@@ -554,10 +574,15 @@ func (p *picker) pinAttention(matches []int) []int {
 
 func (p *picker) inScope(s session.Session, m view.RowMeta) bool {
 	switch p.scope {
+	case scopeMain:
+		return !s.Subagent
+	case scopeInMux:
+		_, present := p.locations.native[session.Key(s)]
+		return present && !p.locations.unavailable
 	case scopeLive:
 		return m.State == state.Live
 	case scopeWorking:
-		return m.Activity == state.Working || m.Waiting == "children"
+		return isWorking(m)
 	}
 	return true
 }
@@ -569,7 +594,7 @@ func (p *picker) inArchive(s session.Session) bool {
 func (p *picker) scoped() []int {
 	out := make([]int, 0, len(p.Sessions))
 	for i, s := range p.Sessions {
-		if p.inArchive(s) && p.inScope(s, p.Meta[session.Key(s)]) &&
+		if p.locations.matches(session.Key(s)) && p.inArchive(s) && p.inScope(s, p.Meta[session.Key(s)]) &&
 			(p.hostFilter == "" || view.HostLabel(s.Host) == p.hostFilter) &&
 			(p.groupFilter == "" || s.Group == p.groupFilter) {
 			out = append(out, i)
@@ -682,6 +707,7 @@ func (p *picker) kickReindex() {
 	p.lastReindex = time.Now()
 	load := p.Reindex
 	update := HostUpdate{Sessions: append([]session.Session(nil), p.Sessions...), Config: p.Config, RemoteState: p.RemoteState, Hosts: p.Hosts}
+	revision := p.locations.revision
 	go func() {
 		if load != nil {
 			update = load()
@@ -689,9 +715,10 @@ func (p *picker) kickReindex() {
 		if update.Err == nil {
 			var loc map[string]string
 			if p.mx != nil {
-				loc = adopt.Locators(p.mx, update.Sessions, update.Config.HarnessNames())
+				update.Sessions, loc, update.Inventory, update.InventoryErr = adopt.Discover(p.mx, update.Sessions, update.Config.HarnessNames())
+				update.locationRevision = revision
 			}
-			update.Meta = BuildMeta(update.Sessions, loc, update.RemoteState)
+			update.Meta = BuildMeta(update.Sessions, loc, update.RemoteState, update.Inventory)
 		}
 		p.reindexReady <- update
 	}()
@@ -701,6 +728,10 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	if rr.Err != nil {
 		p.notice = rr.Err.Error()
 		return
+	}
+	previous := p.locations.native
+	if rr.Inventory != nil && rr.locationRevision == p.locations.revision {
+		p.applyLocations(rr.Inventory, rr.InventoryErr)
 	}
 	p.RemoteState, p.Hosts = rr.RemoteState, rr.Hosts
 	if rr.Sessions == nil {
@@ -734,9 +765,21 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	p.restoreColumns(sortKey, selKey)
 	p.rowText = map[columnTextKey]string{}
 	if fresh, ok := sessionByKey(ref.sessionKey, p.Sessions); ok {
-		if cached, ok := p.previewCache[previewID{key: ref.sessionKey}]; ok && !cached.rev.same(fresh) {
-			p.kickPreviewFetch(fresh, "")
+		query := ""
+		var inventory *mux.Inventory
+		refreshScreen := fresh.LivePane != "" && rr.Inventory != nil && rr.locationRevision == p.locations.revision
+		if refreshScreen {
+			query = p.previewQuery()
+			if rr.InventoryErr == nil {
+				inventory = rr.Inventory
+			}
 		}
+		if cached, ok := p.previewCache[previewID{key: ref.sessionKey, query: query}]; ok && (refreshScreen || !cached.rev.same(fresh)) {
+			p.kickPreviewFetch(fresh, query, inventory)
+		}
+	}
+	if p.openStamp != 0 && p.updateUnread(false, previous) {
+		p.saveCurrentPrefs()
 	}
 	p.applySort()
 	p.recomputeKeeping(ref)
@@ -755,6 +798,7 @@ func (p *picker) applyHostUpdate(hu HostUpdate) {
 
 func (p *picker) applyInitialLoad(v View, recordOpen bool) {
 	p.View = v
+	p.applyLocations(v.Inventory, v.InventoryErr)
 	if p.Meta == nil {
 		p.Meta = map[string]view.RowMeta{}
 	}
@@ -764,43 +808,80 @@ func (p *picker) applyInitialLoad(v View, recordOpen bool) {
 
 	p.km = keys.Build(p.Config.Keys)
 	p.sortCol = view.DefaultSortCol(p.Config)
-	p.selCol = p.sortCol
+	p.selCol = max(0, p.sortCol)
 	p.sortDesc = view.DefaultDescFor(p.Config, p.sortCol)
 
+	p.updateUnread(recordOpen, nil)
 	if recordOpen {
-		p.computeAway()
 		p.saveCurrentPrefs()
 	}
 	p.applySort()
 	p.recompute()
+	p.selectOpeningSession()
 	p.buildPreview()
 }
 
-func (p *picker) computeAway() {
-	if p.prevOpen.IsZero() {
-		return
+// A quiet transcript is not a stop, and previewing a stop is not a visit.
+// Keep reported stops until the session is entered or resumes work.
+func (p *picker) updateUnread(digest bool, previous map[string]mux.Pane) bool {
+	since := p.prevOpen
+	if since.IsZero() {
+		since = time.Unix(p.openStamp, 0)
 	}
-	p.newKeys = map[string]bool{}
+	changed := false
 	var done, failed, needs int
 	for _, s := range p.Sessions {
-		m := p.Meta[session.Key(s)]
-		concluded := !m.TerminalAt.IsZero() && m.TerminalAt.After(p.prevOpen)
-		attention := needsAttention(m.Waiting) && s.Last.After(p.prevOpen)
-		if !concluded && !attention {
+		key := session.Key(s)
+		pending := p.unread[key]
+		m := p.Meta[key]
+		attention := needsAttention(m.Waiting)
+		if isWorking(m) && !attention && !m.Done && !m.Failed {
+			if !pending.IsZero() {
+				delete(p.unread, key)
+				changed = true
+			}
 			continue
 		}
-		p.newKeys[session.Key(s)] = true
-		switch {
-		case attention:
-			needs++
-		case m.Failed:
-			failed++
-		default:
-			done++
+		event := m.TerminalAt
+		if event.IsZero() {
+			event = m.StoppedAt
+		}
+		if event.IsZero() {
+			pane, prev := p.locations.native[key], previous[key]
+			switch {
+			case prev.AgentStatus == "working" && prev.ID == pane.ID && (pane.AgentStatus == "idle" || attention || m.Done || m.Failed):
+				// A mux without event times can still report an actual transition.
+				event = time.Now()
+			case attention || m.Done || m.Failed:
+				event = s.Last
+				if event.IsZero() && pending.IsZero() && s.LastOpened.IsZero() {
+					event = time.Now()
+				}
+			}
+		}
+		if (attention || event.After(since)) && event.After(s.LastOpened) && event.After(pending) {
+			if p.unread == nil {
+				p.unread = make(map[string]time.Time)
+			}
+			p.unread[key] = event
+			changed = true
+			if digest && !p.prevOpen.IsZero() && event.After(since) {
+				switch {
+				case attention:
+					needs++
+				case m.Failed:
+					failed++
+				case m.Done:
+					done++
+				}
+			}
+		} else if !pending.IsZero() && !pending.After(s.LastOpened) {
+			delete(p.unread, key)
+			changed = true
 		}
 	}
-	if len(p.newKeys) == 0 {
-		return
+	if !digest || needs+failed+done == 0 {
+		return changed
 	}
 	var parts []string
 	if needs > 0 {
@@ -813,6 +894,7 @@ func (p *picker) computeAway() {
 		parts = append(parts, view.ANSI("1;36", strconv.Itoa(done)+" finished"))
 	}
 	p.notice = view.ANSI("1;33", "● ") + view.ANSI("2", "while you were away: ") + strings.Join(parts, view.ANSI("2", " · "))
+	return changed
 }
 
 func singularS(n int) string {
@@ -823,6 +905,10 @@ func singularS(n int) string {
 }
 
 func (p *picker) finish() Choice {
+	if s, ok := p.cur(); ok && !p.loading && session.Key(s) != p.lastSession {
+		p.lastSession = session.Key(s)
+		p.saveCurrentPrefs()
+	}
 	p.choice.Config = p.Config
 	p.choice.Hosts = p.Hosts
 	p.choice.Sessions = p.Sessions
@@ -857,9 +943,29 @@ func sessionByKey(key string, sessions []session.Session) (session.Session, bool
 func (p *picker) summarize() {
 	p.summary = view.Metrics{Sessions: len(p.matches), Total: len(p.Sessions), ShowCost: view.ColumnIndex(p.Config, "cost") >= 0}
 	p.attention = 0
+	clear(p.locations.activity)
 	for _, s := range p.Sessions {
-		if needsAttention(p.Meta[session.Key(s)].Waiting) {
+		key := session.Key(s)
+		m := p.Meta[key]
+		if needsAttention(m.Waiting) {
 			p.attention++
+		}
+		if !p.unread[key].IsZero() {
+			activity := locationUnread
+			if needsAttention(m.Waiting) {
+				activity = locationNeedsInput
+			}
+			p.locations.markActivity(key, activity)
+		}
+	}
+	if len(p.unread) > 0 {
+		for _, record := range p.locations.records {
+			for _, key := range record.Latest {
+				if _, live := p.locations.native[key]; !live && !p.unread[key].IsZero() {
+					p.locations.markLocation(record.Location, locationUnread)
+					break
+				}
+			}
 		}
 	}
 	for _, i := range p.matches {
@@ -890,17 +996,10 @@ func (p *picker) emptyStateLines() []string {
 	if p.loading || len(p.matches) > 0 {
 		return nil
 	}
-	if len(p.Sessions) > 0 {
+	if p.locations.selected != (locationRow{}) || p.locations.query != "" || len(p.Sessions) > 0 {
 		return p.filteredEmptyLines()
 	}
-	newKey := cmp.Or(p.km.Key(keys.New), "c")
-	key := func(k string) string { return view.ANSI("1;36", k) }
-	return []string{
-		"  " + view.ANSI("1", "no sessions yet"),
-		"",
-		"    " + key(newKey) + view.ANSI("2", "  start a session"),
-		"    " + key("ax config stores") + view.ANSI("2", "  inspect discovery paths"),
-	}
+	return []string{view.ANSI("2", "No sessions yet"), hintKey(cmp.Or(p.km.Key(keys.New), "c"), "start a session", false)}
 }
 
 func (p *picker) footerLine() string {
@@ -941,19 +1040,25 @@ func (p *picker) rowLine(mi, w int) string {
 		return ""
 	}
 	row := view.Row(p.Config, p.Models, s, p.Meta[session.Key(s)], p.frame)
+	key := session.Key(s)
 	mark := " "
-	if p.selfID != "" && s.ID == p.selfID {
-		mark = view.ANSI("1;36", "•")
-	}
-	if p.newKeys[session.Key(s)] {
+	unread := !p.unread[key].IsZero()
+	if unread {
 		mark = view.ANSI("1;33", "●")
 	}
-	if p.marks[session.Key(s)] || p.inVisual(mi) {
+	sep := " "
+	if key == p.selfID && key != "" {
+		sep = view.ANSI("1;36", "←")
+	}
+	if p.marks[key] || p.inVisual(mi) {
+		if unread {
+			sep = mark
+		}
 		mark = view.ANSI("1;35", "+")
 	} else if mi == p.cursor && mark == " " {
 		mark = view.ANSI("1;36", "›")
 	}
-	body := view.CellWindow(mark+" "+row, p.listLeft, w)
+	body := view.CellWindow(mark+sep+row, p.listLeft, w)
 	if mi == p.cursor {
 		return view.HighlightRow(body, w, !p.previewFocused)
 	}
@@ -1022,13 +1127,13 @@ func (p *picker) statusSegment() string {
 		return view.ANSI("36", loadSpinner[p.frame%len(loadSpinner)]) + " " + view.ANSI("2", "loading sessions…")
 	}
 	var segs []string
-	segs = append(segs, view.ANSI("36", "↻ ")+view.Pad(p.stateLabel(), 12), view.ANSI("2", "Group: ")+view.ANSI("36", "↻ ")+view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9))
+	segs = append(segs, view.ANSI("36", "↻ ")+view.Pad(p.stateLabel(), stateLabelWidth), view.ANSI("2", "Group: ")+view.ANSI("36", "↻ ")+view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9))
 	if n := p.attention; n > 0 {
 		segs = append(segs, view.ANSI("1;31", "⚑ "+strconv.Itoa(n)+" need"+singularS(n)+" you"))
 	}
-	if len(p.Hosts) > 0 || p.hostFilter != "" {
+	if len(p.Hosts) > 1 || p.hostFilter != "" {
 		if p.hostFilter == "" {
-			segs = append(segs, view.ANSI("1;36", "▸")+" "+view.ANSI("2", "all"))
+			segs = append(segs, view.ANSI("2", "Host: all"))
 		} else {
 			m := view.ANSI("1;36", "▸") + " " + p.hostFilter
 			for _, h := range p.Hosts {
@@ -1071,6 +1176,10 @@ func (p *picker) statusSegment() string {
 	return strings.Join(segs, "  ")
 }
 
+func isWorking(m view.RowMeta) bool {
+	return m.Activity == state.Working || m.Waiting == "children"
+}
+
 func needsAttention(waiting string) bool {
 	return waiting == "input" || waiting == "auth" || waiting == "done"
 }
@@ -1084,6 +1193,7 @@ func hintKey(key, label string, hot bool) string {
 
 func (p *picker) hintBar(hit int) (string, ev, bool) {
 	var parts []string
+	var createHint string
 	add := func(key, label string) {
 		if key != "" && label != "" {
 			parts = append(parts, key+" "+label)
@@ -1100,9 +1210,65 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		add("enter", "keep search")
 		add("esc", "clear")
 		add("↑/↓", "rows")
+	} else if p.locations.focused {
+		if !p.locations.typing && !p.loading {
+			if parent, kind := p.locations.creation(); kind != "" {
+				createHint = "new " + kind
+				if parent.SessionID != "" {
+					createHint += " in " + locationRow{Location: parent}.label()
+				}
+			}
+			add(p.km.Key(keys.New), "new session")
+		}
+		if p.emptyLiveTarget() {
+			add("enter", "new session")
+		} else {
+			add("enter", "sessions")
+		}
+		if p.locations.typing {
+			add("esc", "clear")
+		} else {
+			add("/", "filter")
+			r := p.locations.selected
+			if r.SessionID != "" && len(p.locations.visible) > 0 {
+				if r.closed {
+					add("x/X", "forget")
+				} else {
+					add("x/X", "close")
+				}
+			}
+			if p.locations.hideClosed {
+				add("o", "all locations")
+			} else {
+				add("o", "live locations")
+			}
+			add("g/G", "all/end")
+			add(pair(keys.ColNarrow, keys.ColWiden), "width")
+			add(p.km.Key(keys.ColExpand), "fit")
+			if p.locations.query != "" {
+				add("esc", "clear filter")
+			}
+			if r.SessionID != "" {
+				add("R", "rename")
+			}
+			add("s", "sort")
+			if r.WindowID != "" && !r.closed {
+				add("M", "move")
+				if mux.Controls(p.locations.backend()).Swap {
+					add("S", "swap")
+				}
+			}
+			add(p.km.Key(keys.Locations), "hide")
+		}
 	} else if !p.loading {
 		add("enter", p.enterHint())
-		add(p.km.Key(keys.New), "create")
+		add(p.km.Key(keys.New), "new session")
+		if _, highlighted := p.cur(); p.OnPlace != nil && (highlighted || len(p.marks) > 0 || p.visual >= 0) {
+			add(p.km.Key(keys.Move), "move to target")
+		}
+		if p.locations.scope != "" && p.visual < 0 && len(p.marks) == 0 && p.committed == 0 {
+			add("esc", "locations")
+		}
 		add(pair(keys.Down, keys.Up), "↓/↑")
 		add(pair(keys.ColPrev, keys.ColNext), "←/→")
 		add(p.km.Key(keys.Scope), "state")
@@ -1119,7 +1285,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		add(p.km.Key(keys.Search), "search")
 		add(p.km.Key(keys.Columns), "columns")
 		add(p.km.Key(keys.Layout), "layout")
-		add(p.km.Key(keys.ResetView), "reset")
+		if p.locations.selected == (locationRow{}) && p.locations.query == "" {
+			add(p.km.Key(keys.ResetView), "reset")
+		}
 		add(pair(keys.ColNarrow, keys.ColWiden), "width")
 	}
 	var endParts []string
@@ -1137,12 +1305,16 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 	}
 	width := 160
 	if p.sc != nil {
-		width = p.sc.cols
+		width = p.sc.cols - p.sidebarWidth()
 	}
 	var line strings.Builder
 	line.Grow(max(width, 0))
 	line.WriteString("  ")
 	used, available := 2, width-view.Width(end)
+	// Keep the action visible even if a long parent name would not fit.
+	if createHint != "" && available-used > 4 {
+		parts = append([]string{"t " + view.Clip(createHint, available-used-4)}, parts...)
+	}
 	var event ev
 	found := false
 	for _, part := range parts {
@@ -1192,6 +1364,9 @@ func (p *picker) handle(e ev) bool {
 	p.cancelMouse()
 	normal := p.mode == mNormal
 	if normal {
+		if p.locations.focused {
+			return p.handleLocationKey(e)
+		}
 		if p.previewFocused {
 			switch e.t {
 			case evUp:
@@ -1243,6 +1418,8 @@ func (p *picker) handle(e ev) bool {
 			p.marks = map[string]bool{}
 		case p.committed != 0:
 			p.enter(mNormal)
+		case p.locations.scope != "":
+			p.focusLocations()
 		}
 		p.previewDirty = true
 	default:
@@ -1332,6 +1509,9 @@ var pickerActions = map[keys.Action]func(*picker){
 	keys.ExpandAll:       func(p *picker) { p.setCollapsedAll(false) },
 	keys.FilterColumn:    func(p *picker) { p.enter(mFilter) },
 	keys.Search:          func(p *picker) { p.enter(mContent) },
+	keys.Locations:       (*picker).toggleLocations,
+	keys.FocusLocations:  (*picker).focusLocations,
+	keys.FocusSessions:   func(p *picker) { p.previewFocused = false; p.locations.focused = false },
 	keys.Layout:          (*picker).toggleLayout,
 	keys.ColExpand:       (*picker).toggleColExpand,
 	keys.ColNarrow:       func(p *picker) { p.resizeColumn(-colWidthStep) },
@@ -1351,11 +1531,19 @@ var pickerActions = map[keys.Action]func(*picker){
 	keys.GroupBy:         (*picker).chooseGroupBy,
 	keys.Columns:         (*picker).columnEditor,
 	keys.Help:            (*picker).showHelp,
+	keys.MuxBindings:     (*picker).muxBindings,
 }
 
 func (p *picker) dispatch(a keys.Action) bool {
 	if p.loading && a != keys.Quit {
 		return false
+	}
+	switch a {
+	case keys.OpenArgs, keys.Kill, keys.Label, keys.ToggleArchived, keys.OpenWin, keys.Bind:
+		if slices.ContainsFunc(p.selection(), func(s session.Session) bool { return s.LivePane != "" }) {
+			p.notice = "This action requires a saved session"
+			return false
+		}
 	}
 	if action := pickerActions[a]; action != nil {
 		action(p)
@@ -1372,7 +1560,11 @@ func (p *picker) dispatch(a keys.Action) bool {
 	case keys.Kill:
 		return p.killSel()
 	case keys.New, keys.NewArgs:
-		p.choice = Choice{New: a == keys.New, NewArgs: a == keys.NewArgs}
+		dst, ok := p.newSessionDestination()
+		if !ok {
+			return false
+		}
+		p.choice = Choice{New: a == keys.New, NewArgs: a == keys.NewArgs, NewLocation: dst.Location, NewTarget: dst.action == NewTargetLabel, TargetOwners: p.locations.targetOwners()}
 		return true
 	case keys.Quit:
 		return true
@@ -1713,15 +1905,23 @@ func (p *picker) editMetadata(sel []session.Session, edit func(*meta.Meta)) {
 		if s.Host != "" || !target[s.ID] {
 			continue
 		}
+		id := s.ID
+		if s.LivePane != "" {
+			// AX-launched Pi can have a real UUID before it writes a transcript.
+			// Otherwise name only this pane/process lifetime, not a guessed session.
+			if native := p.locations.native[id].SessionID; len(native) == 36 && uuid.Validate(native) == nil {
+				id = native
+			}
+		}
 		var row meta.Meta
-		if err := meta.Update(s.ID, func(m *meta.Meta) {
+		if err := meta.Update(id, func(m *meta.Meta) {
 			edit(m)
 			row = *m
 		}); err != nil {
 			p.notice = fmt.Sprintf("save %s: %v", s.ID, err)
 			continue
 		}
-		s.Name, s.Labels = row.Name, row.Labels
+		s.Name, s.Labels = cmp.Or(row.Name, s.Name), row.Labels
 	}
 	p.rowText = map[columnTextKey]string{}
 	p.applySort()
@@ -1890,28 +2090,51 @@ func (p *picker) labelBox(items []labelItem, menu *menuState, nSel int) []string
 }
 
 func (p *picker) moveSelected() {
-	if p.mx == nil || !p.mx.Active() || !p.mx.HasWindows() {
+	if p.OnPlace == nil {
+		p.notice = "Moving Sessions requires tmux or Herdr"
 		return
 	}
-	sel := p.selection()
-	if len(sel) == 0 {
+	picked := p.selection()
+	if len(picked) == 0 || !p.refreshLocations() {
 		return
 	}
-	name := strings.TrimSpace(p.promptText("move to ❯ ", "tmux session name · created if missing", ""))
-	if name == "" {
+	var choices []locationRow
+	for _, r := range p.locations.rows {
+		if r.SessionID != "" && !r.closed {
+			choices = append(choices, r)
+		}
+	}
+	dest, ok := p.chooseLocationFrom("Move to target", choices, true)
+	if !ok {
 		return
+	}
+	if dest.SessionID == "" && dest.Session == "" {
+		dest.Session = strings.TrimSpace(p.promptText("❯ ", "New "+mux.Controls(p.locations.backend()).ParentName+" name", ""))
+		if dest.Session == "" {
+			return
+		}
+	}
+	loc, failed := p.OnPlace(p.Config, picked, p.Sessions, dest.Location)
+	p.clearVisual()
+	p.marks = map[string]bool{}
+	if loc.SessionID != "" && len(failed) == 0 {
+		p.selectCreatedLocation(loc)
+	} else {
+		p.refreshLocations()
 	}
 	var errs []error
-	for _, s := range sel {
-		if s.Host != "" {
-			continue
-		}
-		if err := p.mx.MoveWindow(s.ID, name); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", s.ID, err))
+	for _, s := range picked {
+		if err := failed[session.Key(s)]; err != nil {
+			p.marks[session.Key(s)] = true
+			errs = append(errs, fmt.Errorf("%s: %w", session.Key(s), err))
 		}
 	}
-	p.reportError("move: ", errors.Join(errs...))
-	p.finishSelectionAction()
+	if len(errs) > 0 {
+		p.reportError("move: ", errors.Join(errs...))
+	} else {
+		p.flash(fmt.Sprintf("Moved %d to %s", len(picked), locationRow{Location: loc}.path()))
+	}
+	p.recompute()
 }
 
 func (p *picker) reopenWindows() {
@@ -1922,8 +2145,12 @@ func (p *picker) reopenWindows() {
 	if len(sel) == 0 {
 		return
 	}
-	opened, err := p.OnOpenWindows(p.Config, sel, p.Sessions)
-	p.notice = view.ANSI("1;36", "opened "+strconv.Itoa(opened)+" window"+plural(opened))
+	locations, ok := p.resumeLocations(sel)
+	if !ok {
+		return
+	}
+	opened, err := p.OnOpenWindows(p.Config, sel, p.Sessions, locations)
+	p.notice = view.ANSI("1;36", "opened "+strconv.Itoa(opened)+" target"+plural(opened))
 	p.reportError(p.notice+"; ", err)
 	p.finishSelectionAction()
 }
@@ -1942,7 +2169,11 @@ func (p *picker) openWith(withArgs bool) bool {
 	if len(picked) == 0 {
 		return false
 	}
-	p.choice = Choice{Picked: picked, WithArgs: withArgs}
+	locations, ok := p.resumeLocations(picked)
+	if !ok {
+		return false
+	}
+	p.choice = Choice{Picked: picked, WithArgs: withArgs, ResumeLocations: locations}
 	return true
 }
 
@@ -2123,7 +2354,7 @@ func clamp(n, lo, hi int) int {
 	return max(lo, min(n, hi))
 }
 
-func BuildMeta(sessions []session.Session, locators map[string]string, remoteState map[string]state.Runtime) map[string]view.RowMeta {
+func BuildMeta(sessions []session.Session, locators map[string]string, remoteState map[string]state.Runtime, inventories ...*mux.Inventory) map[string]view.RowMeta {
 	rt := state.ComputeAll(sessions, locators)
 
 	meta := make(map[string]view.RowMeta, len(sessions))
@@ -2131,6 +2362,31 @@ func BuildMeta(sessions []session.Session, locators map[string]string, remoteSta
 		r, known := rt[s.ID]
 		if s.Host != "" {
 			r, known = remoteState[session.Key(s)]
+		}
+		if len(inventories) > 0 && inventories[0] != nil && s.Host == "" {
+			p := inventories[0].LiveSessions[session.Key(s)]
+			switch p.AgentStatus {
+			case "working", "blocked", "idle", "done", "failed", "error":
+				r.State, r.Activity, r.Waiting = state.Live, state.Idle, ""
+				r.Done, r.Failed = p.AgentStatus == "done", p.AgentStatus == "failed" || p.AgentStatus == "error"
+				// An idle agent may just be starting. Core's turn counter advances
+				// when the agent leaves working, not when output merely goes quiet.
+				r.StoppedAt = time.Time{}
+				if p.AgentStatus == "blocked" || (p.AgentStatus == "idle" && p.CompletedTurns > 0) {
+					r.StoppedAt = p.StatusAt
+				}
+				if r.Done || r.Failed {
+					r.TerminalAt = p.StatusAt
+				} else {
+					r.TerminalAt = time.Time{}
+				}
+				if p.AgentStatus == "working" {
+					r.Activity = state.Working
+				}
+				if p.AgentStatus == "blocked" {
+					r.Waiting = "input"
+				}
+			}
 		}
 		m := view.RowMeta{Runtime: r, Locator: locators[session.Key(s)], DirGone: known && s.Dir != "" && !r.DirExists, Archived: s.Archived}
 		m.Detached = s.Host == "" && m.State == state.Live && m.Locator == ""

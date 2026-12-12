@@ -39,6 +39,7 @@ func TestColumnPopupSearchToggleOrderAndCancel(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := newTestPicker(nil, nil)
 	p.Config = view.WithDefaultColumns(config.Config{})
+	p.Config.Columns = append(p.Config.Columns, "opened")
 	p.sortCol, p.selCol = view.ColumnIndex(p.Config, "opened"), view.ColumnIndex(p.Config, "dir")
 	input := decodeString(t, "cost "+strings.Repeat("\x1b[D", 30)+"\x15\r")
 	frame := runColumnKeys(t, p, input...)
@@ -491,20 +492,25 @@ func TestApplySavedColLayoutNoopWithoutPrefs(t *testing.T) {
 	}
 }
 
-func TestSavedLayoutAddsOpenedBeforeAge(t *testing.T) {
+func TestSavedLayoutKeepsUpdatedAndOptionalOpened(t *testing.T) {
 	p := &picker{colPrefs: []colPref{
 		{Key: "model", Visible: true, Width: 16},
 		{Key: "age", Visible: true, Width: 4},
 		{Key: "title", Visible: true, Width: 40},
 	}}
 	rows := p.savedColRows()
-	if rows[1].key != "opened" || !rows[1].visible || rows[2].key != "age" {
-		t.Fatalf("new column not beside recency: %+v", rows[:4])
+	if rows[1].key != "age" || !rows[1].visible || rows[1].label != "Updated" {
+		t.Fatalf("conversation recency column changed: %+v", rows[:3])
 	}
-	p.colPrefs = append(p.colPrefs, colPref{Key: "opened", Visible: false, Width: 11})
-	for _, row := range p.savedColRows() {
+	for _, row := range rows {
 		if row.key == "opened" && row.visible {
-			t.Fatal("explicitly hidden opened column was restored")
+			t.Fatal("opened column should be optional")
+		}
+	}
+	p.colPrefs = append(p.colPrefs, colPref{Key: "opened", Visible: true, Width: 11})
+	for _, row := range p.savedColRows() {
+		if row.key == "opened" && !row.visible {
+			t.Fatal("explicitly enabled opened column was hidden")
 		}
 	}
 }

@@ -8,12 +8,13 @@ import (
 
 func TestChooseInteractions(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		events          []ev
-		vim, reset, tab bool
-		want, key       string
-		accepted        bool
-		queries         []string
+		name       string
+		events     []ev
+		vim, reset bool
+		acceptCtrl []string
+		want, key  string
+		accepted   bool
+		queries    []string
 	}{
 		{name: "retain cursor after filter", events: []ev{{t: evDown}, {t: evRune, r: 'x'}, {t: evEnter}}, want: "xb", accepted: true, queries: []string{"", "x"}},
 		{name: "jump resets cursor", events: []ev{{t: evDown}, {t: evRune, r: 'x'}, {t: evEnter}}, reset: true, want: "xa", accepted: true, queries: []string{"", "x"}},
@@ -23,8 +24,9 @@ func TestChooseInteractions(t *testing.T) {
 		{name: "plain escape cancels", events: []ev{{t: evRune, r: 'j'}, {t: evEsc}}, queries: []string{"", "j"}},
 		{name: "directory query", events: []ev{{t: evRune, r: 'j'}, {t: evRune, r: 'k'}, {t: evRune, r: 'g'}, {t: evRune, r: 'G'}, {t: evEnter}}, want: "jkgGa", accepted: true, queries: []string{"", "j", "jk", "jkg", "jkgG"}},
 		{name: "unicode backspace", events: []ev{{t: evRune, r: 'é'}, {t: evBack}, {t: evEnter}}, want: "a", accepted: true, queries: []string{"", "é", ""}},
-		{name: "tab accepted", events: []ev{{t: evTab}}, tab: true, want: "a", key: "tab", accepted: true, queries: []string{""}},
+		{name: "subdirectory action", events: []ev{{t: evTab}, {t: evDown}, {t: evCtrl, r: 'n'}}, acceptCtrl: []string{"ctrl-n"}, want: "b", key: "ctrl-n", accepted: true, queries: []string{""}},
 		{name: "tab ignored", events: []ev{{t: evTab}, {t: evDown}, {t: evEnter}}, want: "b", accepted: true, queries: []string{""}},
+		{name: "normal slash resumes filter with navigation key", events: []ev{{t: evEsc}, {t: evRune, r: '/'}, {t: evRune, r: 'j'}, {t: evEnter}}, vim: true, want: "ja", accepted: true, queries: []string{"", "j"}},
 		{name: "empty selection ignored", events: []ev{{t: evRune, r: '?'}, {t: evDown}, {t: evEnter}, {t: evEsc}}, queries: []string{"", "?"}},
 		{name: "cancel", events: []ev{{t: evCtrlC}}, queries: []string{""}},
 	} {
@@ -51,8 +53,8 @@ func TestChooseInteractions(t *testing.T) {
 				if cursor < 0 || cursor >= max(1, len(items)) {
 					t.Fatalf("cursor %d, items %v", cursor, items)
 				}
-				return chooseBox(sc, "", "", q, items, menu)
-			}, tc.vim, tc.reset, tc.tab)
+				return chooseBox(sc, "", "", q, items, nil, menu)
+			}, tc.vim, tc.reset, tc.acceptCtrl)
 			if got != tc.want || key != tc.key || accepted != tc.accepted {
 				t.Fatalf("got (%q, %q, %t), want (%q, %q, %t)", got, key, accepted, tc.want, tc.key, tc.accepted)
 			}

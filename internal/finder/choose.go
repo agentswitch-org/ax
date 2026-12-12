@@ -8,7 +8,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/view"
-	"github.com/mattn/go-runewidth"
 )
 
 func runChoose(prompt, header string, items []string, browse func(string) []string, expect []string, backdrop []string, popupVim bool) (string, string, error) {
@@ -38,8 +37,8 @@ func runChoose(prompt, header string, items []string, browse func(string) []stri
 		if len(base) == 0 {
 			base = make([]string, sc.rows)
 		}
-		return composite(base, chooseBox(sc, header, prompt, query, matches, menu), sc.rows, sc.cols)
-	}, popupVim, browse != nil, slices.Contains(expect, "tab"))
+		return composite(base, chooseBox(sc, header, prompt, query, matches, nil, menu), sc.rows, sc.cols)
+	}, popupVim, browse != nil, expect)
 	return item, key, nil
 }
 
@@ -217,7 +216,7 @@ func (m *menuState) nextFiltered(sc *screen, count int, activate ev) (ev, bool) 
 	return e, handled
 }
 
-func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(string, []T, *menuState) []string, vim, resetOnQuery, tab bool) (T, string, bool) {
+func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(string, []T, *menuState) []string, vim, resetOnQuery bool, acceptCtrl []string) (T, string, bool) {
 	query := ""
 	menu := &menuState{filter: initialFilterMode(vim)}
 	items := itemsFor(query)
@@ -240,12 +239,12 @@ func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(strin
 		case evEsc, evCtrlC:
 			var zero T
 			return zero, "", false
-		case evEnter, evTab:
-			if len(items) > 0 && (e.t == evEnter || tab) {
-				key := ""
-				if e.t == evTab {
-					key = "tab"
-				}
+		case evEnter:
+			if len(items) > 0 {
+				return items[menu.cursor], "", true
+			}
+		case evCtrl:
+			if key := evToKey(e); len(items) > 0 && slices.Contains(acceptCtrl, key) {
 				return items[menu.cursor], key, true
 			}
 		}
@@ -259,19 +258,29 @@ func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(strin
 	}
 }
 
-func chooseBox(sc *screen, header, prompt, query string, matches []string, menu *menuState) []string {
-	pr := cmp.Or(prompt, "❯ ")
+func rowWithSuffix(label, suffix string, width int) string {
+	if suffix == "" {
+		return label
+	}
+	return view.Pad(label, width-view.Width(suffix)) + suffix
+}
 
+func chooseBox(sc *screen, header, prompt, query string, matches, suffixes []string, menu *menuState) []string {
+	pr := cmp.Or(prompt, "❯ ")
 	innerW := max(24, view.Width(pr)+view.Width(query)+1, view.Width(header), view.Width(menu.filter.hint()))
-	for _, m := range matches {
-		innerW = max(innerW, view.Width(m)+2)
+	for i, label := range matches {
+		width := view.Width(label) + 2
+		if suffixes != nil {
+			width += view.Width(suffixes[i])
+		}
+		innerW = max(innerW, width)
 	}
 	if sc.cols > 6 {
 		innerW = min(innerW, sc.cols-6)
 	}
 	listH := menu.viewport(len(matches), min(sc.rows-6, 12))
 
-	cell := func(s string) string { return view.Pad(runewidth.Truncate(s, innerW, ""), innerW) }
+	cell := func(s string) string { return view.Pad(s, innerW) }
 	var heading, rows []string
 	if header != "" {
 		heading = append(heading, view.ANSI("2", cell(header)))
@@ -281,7 +290,11 @@ func chooseBox(sc *screen, header, prompt, query string, matches []string, menu 
 		mi := menu.top + r
 		text := ""
 		if mi < len(matches) {
-			text = cell("  " + matches[mi])
+			text = "  " + matches[mi]
+			if suffixes != nil {
+				text = rowWithSuffix(text, suffixes[mi], innerW)
+			}
+			text = cell(text)
 			if mi == menu.cursor {
 				text = view.HighlightRow(view.ANSI("36", "›")+text[1:], innerW, true)
 			}

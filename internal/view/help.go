@@ -29,7 +29,16 @@ func Help(km keys.Map, rows, cols int) string {
 		left = group(append(left, hItem{}), name)
 	}
 	left = append(left, hItem{"esc", "clear the query or selection; view filters stay"})
-	right := group(nil, "preview")
+	right := []hItem{
+		{key: "LOCATIONS"},
+		{"← marker", "Target where this picker opened"},
+		{"Enter", "show Sessions; create at an empty Target"},
+		{"Esc", "back from Sessions"},
+		{km.Key(keys.New), "new session in an existing or new Target"},
+		{"t", "create an empty mux location"},
+		{"g", "go to All Locations"},
+	}
+	right = group(append(right, hItem{}), "preview")
 	right = group(append(right, hItem{}), "session", hItem{"enter", "open or resume the selection, no flags"})
 	right = append(right, hItem{}, hItem{key: "MOUSE"},
 		hItem{"click", "cycle state/group; select rows; sort headers"},

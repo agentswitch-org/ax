@@ -6,6 +6,23 @@ import (
 	"testing"
 )
 
+func TestDefaultLocationConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("AX_CONFIG", path)
+	if cfg, err := Load(); err != nil || cfg.DefaultLocation != "live" {
+		t.Fatalf("without config: location %q, err %v", cfg.DefaultLocation, err)
+	}
+	for _, location := range []string{"all", "live", "invalid"} {
+		if err := os.WriteFile(path, []byte("default_location = \""+location+"\"\nauto_stores = false\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load()
+		if (err != nil) != (location == "invalid") || cfg.DefaultLocation != location {
+			t.Fatalf("default_location %q: got %q, err %v", location, cfg.DefaultLocation, err)
+		}
+	}
+}
+
 func TestPickerLayoutConfig(t *testing.T) {
 	for _, layout := range []string{"stacked", "side-by-side", "invalid"} {
 		path := filepath.Join(t.TempDir(), "config.toml")

@@ -29,7 +29,8 @@ func (p *picker) layoutMode() string {
 }
 
 func (p *picker) geometry() paneGeometry {
-	w, h := p.sc.cols, p.sc.rows
+	left := p.sidebarWidth()
+	w, h := p.sc.cols-left, p.sc.rows
 	helpRows := 1
 	if p.mode != mNormal {
 		helpRows++
@@ -42,8 +43,8 @@ func (p *picker) geometry() paneGeometry {
 		pw := clamp((w-1)*clamp(percent, 1, 99)/100, 32, w-1-40)
 		lw := w - 1 - pw
 		return paneGeometry{
-			header: paneRect{0, 1, lw, 1}, list: paneRect{0, 2, lw, h - 2 - helpRows},
-			divider: paneRect{lw, 1, 1, h - 1 - helpRows}, preview: paneRect{lw + 1, 1, pw, h - 1 - helpRows},
+			header: paneRect{left, 1, lw, 1}, list: paneRect{left, 2, lw, h - 2 - helpRows},
+			divider: paneRect{left + lw, 1, 1, h - 1 - helpRows}, preview: paneRect{left + lw + 1, 1, pw, h - 1 - helpRows},
 			promptY: h - helpRows, sideBySide: true,
 		}
 	}
@@ -55,8 +56,8 @@ func (p *picker) geometry() paneGeometry {
 	ph := clamp(available*clamp(percent, 1, 99)/100, min(3, available), max(available-3, min(3, available)))
 	lh := max(available-ph, 0)
 	return paneGeometry{
-		header: paneRect{0, 1, w, 1}, list: paneRect{0, 2, w, lh},
-		divider: paneRect{0, lh + 2 + helpRows, w, 1}, preview: paneRect{0, lh + 3 + helpRows, w, ph},
+		header: paneRect{left, 1, w, 1}, list: paneRect{left, 2, w, lh},
+		divider: paneRect{left, lh + 2 + helpRows, w, 1}, preview: paneRect{left, lh + 3 + helpRows, w, ph},
 		promptY: lh + 2,
 	}
 }
@@ -64,8 +65,9 @@ func (p *picker) geometry() paneGeometry {
 func (p *picker) resizeDivider(x, y int) {
 	g := p.geometry()
 	if g.sideBySide {
-		width := clamp(x, 40, p.sc.cols-33)
-		p.sidePreviewPercent = clamp(((p.sc.cols-1-width)*100+p.sc.cols-2)/(p.sc.cols-1), 1, 99)
+		available := p.sc.cols - g.header.x
+		width := clamp(x-g.header.x, 40, available-33)
+		p.sidePreviewPercent = clamp(((available-1-width)*100+available-2)/(available-1), 1, 99)
 	} else if available := g.list.h + g.preview.h; available >= 6 {
 		ph := clamp(p.sc.rows-y-1, 3, available-3)
 		p.stackedPreviewPercent = clamp((ph*100+available-1)/available, 1, 99)
@@ -84,6 +86,51 @@ func (p *picker) toggleLayout() {
 	p.listLeft, p.previewLeft = 0, 0
 	p.fixScroll()
 	p.placePreview()
+}
+
+func originBadge(r locationRow, width int) string {
+	if !r.IsTarget() || width < 4 {
+		return ""
+	}
+	room := width - 2 // ← and a space
+	parent, child := r.parentLabel(), r.label()
+	path := r.path()
+	if view.Width(path) > room {
+		if room < 9 {
+			path = view.Clip(child, room)
+		} else {
+			// Keep the child distinguishable even if its parent has a long name.
+			pw := min(view.Width(parent), max(room/3, room-3-view.Width(child)))
+			path = view.Clip(parent, pw) + " / " + view.Clip(child, room-pw-3)
+		}
+	}
+	return view.ANSI("36", "← "+path)
+}
+
+func (p *picker) navbarParts() (string, string) {
+	width := p.sc.cols
+	suffix := originBadge(locationRow{Location: p.locations.origin}, width/3)
+	backend := p.locations.backend()
+	if backend == "" {
+		backend = p.hostMux
+	}
+	if backend != "" && width-view.Width(suffix)-view.Width(backend) >= 68 {
+		if suffix != "" {
+			suffix = "  " + suffix
+		}
+		suffix = view.ANSI("90", backend) + suffix
+	}
+	if suffix != "" {
+		suffix = "  " + suffix
+	}
+	bodyWidth := width - view.Width(suffix)
+	body := view.Navbar(p.modeName(), p.summary, p.statusSegment(), bodyWidth)
+	return view.Pad(body, bodyWidth), suffix
+}
+
+func (p *picker) navbar() string {
+	body, context := p.navbarParts()
+	return body + context
 }
 
 func (p *picker) frameLines() []string {
@@ -105,13 +152,14 @@ func (p *picker) frameLines() []string {
 			lines[y] = s
 		}
 	}
-	put(0, view.Fit(view.Navbar(p.modeName(), p.summary, p.statusSegment(), w), w))
+	put(0, p.navbar())
 	selected := p.selCol
-	if p.previewFocused {
+	if p.previewFocused || p.locations.focused {
 		selected = -1
 	}
 	put(g.header.y, view.CellWindow("  "+view.Columns(p.Config, selected, p.sortCol, p.sortDesc), p.listLeft, g.header.w))
 	empty := p.emptyStateLines()
+	emptyY := max(0, (g.list.h-len(empty))/2)
 	for r := 0; r < g.list.h; r++ {
 		mi := p.top + r
 		line := ""
@@ -120,8 +168,9 @@ func (p *picker) frameLines() []string {
 			line = p.rowLine(mi, g.list.w)
 		case r == 0 && p.notice != "":
 			line = view.Fit("  "+p.notice, g.list.w)
-		case len(empty) > 0 && r >= 1 && r-1 < len(empty):
-			line = view.Fit(empty[r-1], g.list.w)
+		case r >= emptyY && r-emptyY < len(empty):
+			line = view.Fit(empty[r-emptyY], g.list.w)
+			line = strings.Repeat(" ", max(0, (g.list.w-view.Width(line))/2)) + line
 		}
 		put(g.list.y+r, line)
 	}
@@ -142,7 +191,7 @@ func (p *picker) frameLines() []string {
 		color = "36"
 	}
 	if !g.sideBySide {
-		put(g.divider.y, view.ANSI(color, strings.Repeat("─", max(w, 0))))
+		put(g.divider.y, view.ANSI(color, strings.Repeat("─", max(w-g.header.x, 0))))
 	}
 	separator := view.ANSI(color, "│")
 	for r := range g.preview.h {
@@ -158,7 +207,10 @@ func (p *picker) frameLines() []string {
 		put(y, line)
 	}
 	for i, line := range help {
-		put(g.promptY+i, view.Fit(line, w))
+		put(g.promptY+i, view.Fit(line, w-g.header.x))
+	}
+	if g.header.x > 0 {
+		p.drawLocations(lines, g.header.x)
 	}
 	return lines
 }

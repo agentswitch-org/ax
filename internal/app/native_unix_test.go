@@ -27,6 +27,47 @@ import (
 	"golang.org/x/term"
 )
 
+func TestRemoteNewFailureWaitsInItsOwnTerminal(t *testing.T) {
+	const failure = `sh -c 'echo "fixture: model unavailable" >&2; exit 5'`
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", holdRemoteLaunchFailure(failure))
+	tty, err := pty.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tty.Close()
+	reader := bufio.NewReader(tty)
+	var screen strings.Builder
+	for !strings.Contains(screen.String(), "Press Enter to dismiss.") {
+		b, err := reader.ReadByte()
+		if err != nil {
+			t.Fatalf("missing prompt: %q, %v", screen.String(), err)
+		}
+		screen.WriteByte(b)
+	}
+	if !strings.Contains(screen.String(), "fixture: model unavailable") || !strings.Contains(screen.String(), "status 5") {
+		t.Fatal(screen.String())
+	}
+	go io.Copy(io.Discard, reader) // drain the remaining PTY output while the shell exits
+	if _, err := tty.WriteString("\r"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 5 {
+		t.Fatalf("lost remote exit status: %v", err)
+	}
+	for _, tc := range []struct {
+		command string
+		code    int
+	}{{"true", 0}, {failure, 5}} {
+		cmd := shell.Command(holdRemoteLaunchFailure(tc.command))
+		out, _ := cmd.CombinedOutput()
+		if cmd.ProcessState.ExitCode() != tc.code || strings.Contains(string(out), "Press Enter") || (tc.code == 0 && len(out) != 0) {
+			t.Fatalf("redirected command: %q, %v", out, cmd.ProcessState)
+		}
+	}
+}
+
 func TestNativeLauncherProcess(t *testing.T) {
 	if os.Getenv("AX_NATIVE_FIXTURE") != "1" {
 		return
