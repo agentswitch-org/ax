@@ -49,6 +49,22 @@ print mode, and background processes can leave a transcript without a Target.
   `ax preview ID` gives a summary. Keep reads small and report only what the
   request calls for. If a remote host is unavailable, don't substitute a local ID.
 
+## When the ID starts with `pane-`
+
+A `pane-…` ID identifies a live terminal, not a saved conversation. Run
+`ax preview PANE_ID` with the full ID to check its Target and visible screen
+without taking focus. The `Session:` header shows the linked ID, if known.
+Verify that ID, harness, directory and live state in `ax list --json` before
+using `ax read` or `ax send`. If the header says `not linked`, don't guess by
+directory, title or recency. Check again after the first turn. A conversation
+switch can change the Session ID without changing the terminal.
+
+For Antigravity CLI (`agy`), the AX harness name is `antigravity`. To start an
+approved interactive Session with an initial prompt, use
+`ax antigravity --prompt-interactive "short non-sensitive prompt"` in the
+intended Target. `-p` means **print and exit**, not interactive. If a saved
+Session is missing, check its database with `ax config stores`.
+
 ## Navigate or organize
 
 - When the user wants to **go there**, use `ax attach ID` (or `ax attach host/ID`)
@@ -72,14 +88,17 @@ print mode, and background processes can leave a transcript without a Target.
 1. Delegate only when asked. Identify the intended **live agent** Session and
    verify its harness, host, directory, and recent activity. Don't send to
    yourself, a guessed pane, or a Session waiting for unrelated user input.
-2. Feed a brief to `ax send ID --stdin` on standard input: the task, scope,
+2. Note the `cursor` from `ax read ID --limit 1` **before** sending. Feed a
+   brief to `ax send ID --stdin` on standard input: the task, scope,
    constraints, and expected reply. This submits input through a supported
    multiplexer. If no reachable agent pane matches, stop and report that;
    don't spray the request across Sessions or start another agent silently.
 3. A successful send means **delivered**, not **finished**. Read back with
-   `ax read ID --limit 5 --format text`; for new events use
-   `ax read ID --follow --from-now --timeout 30s`. If no reply is visible,
-   report “sent, awaiting reply.” Don't resend automatically.
+   `ax read ID --since N --format text` using that cursor, or wait with
+   `ax read ID --since N --follow --timeout 30s`. Starting `--from-now` after
+   sending can miss a fast reply. Check the assistant's turn, not just the
+   echoed prompt. If no reply is visible, report “sent, awaiting reply.”
+   Don't resend automatically.
 
 Outside a mux, `ax <harness>` launches in the current terminal. It takes over
 that terminal. AX doesn't schedule jobs or retries.

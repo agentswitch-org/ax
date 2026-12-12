@@ -210,6 +210,16 @@ func TestRemovalLeavesSiblingFiles(t *testing.T) {
 	}
 }
 
+func TestEmbeddedGuideCoversLiveTerminalHandoff(t *testing.T) {
+	sandbox(t)
+	guide := run(t, 0, "show")
+	for _, command := range []string{"ax preview PANE_ID", "ax antigravity --prompt-interactive", "ax read ID --since N"} {
+		if !strings.Contains(guide, command) {
+			t.Errorf("ax skill show missing %q", command)
+		}
+	}
+}
+
 func TestNoWritesOnBadArguments(t *testing.T) {
 	home := sandbox(t)
 	for _, args := range [][]string{{"oops"}, {"setup", "extra"}, {"setup", "--force"}, {"status", "--dry-run"}, {"show", "--json"}} {
