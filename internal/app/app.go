@@ -626,12 +626,19 @@ func (a App) Attach(args []string) {
 		return
 	}
 	s := sessions[i]
-	if tmuxPath := sshAttachTmux(cfg.Mux); !yolo && tmuxPath != "" {
-		if err := a.attachSSHTmux(tmuxPath, byName[s.Harness], s, override); err != nil {
+	if !yolo {
+		argv, err := a.sshTmuxCommand(cfg.Mux, byName[s.Harness], s, override)
+		if err == nil && len(argv) != 0 {
+			err = execReplaceFn(argv[0], argv, os.Environ())
+		}
+		if err != nil {
 			reportAttachError(s.ID, "attach over SSH", err)
 			exitFn(1)
+			return
 		}
-		return
+		if len(argv) != 0 {
+			return
+		}
 	}
 	if !yolo && os.Getenv("AX_SESSION_ID") != s.ID {
 		windowFor, err := a.sessionWindows(cfg, sessions)

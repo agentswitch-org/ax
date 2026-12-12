@@ -2,9 +2,11 @@ package app
 
 import (
 	"context"
+	"os/exec"
 	"slices"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 )
@@ -29,6 +31,7 @@ func TestSSHAttachRequiresUnambiguousPane(t *testing.T) {
 		{"linked window", []mux.Pane{pane, pane}, 42, "%7", false},
 		{"live outside visible panes", nil, 42, "", true},
 		{"unidentified native harness in project", []mux.Pane{{ID: "%9", Cmd: "codex", Cwd: s.Dir}}, 0, "", true},
+		{"unidentified interpreted harness in project", []mux.Pane{{ID: "%9", Cmd: "node", Agent: "codex", Cwd: s.Dir}}, 0, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := sshPane(tc.panes, s, tc.pid)
@@ -36,6 +39,38 @@ func TestSSHAttachRequiresUnambiguousPane(t *testing.T) {
 				t.Fatalf("target=%q err=%v", got, err)
 			}
 		})
+	}
+}
+
+func TestSSHResumeRoute(t *testing.T) {
+	h := config.Harness{Name: "codex", ResumeArgv: []string{"codex", "resume", "{id}"}}
+	s := session.Session{Details: session.Details{ID: "chat", Harness: h.Name}}
+	owner := mux.Pane{ID: "%7", SessionID: s.ID, PID: 42}
+	for _, persist := range []bool{false, true} {
+		argv, err := sshTmuxRoute("tmux", persist, []mux.Pane{owner}, 42, h, s, nil)
+		if err != nil || !slices.Equal(argv, []string{"tmux", "attach-session", "-t", "%7"}) {
+			t.Fatalf("live persist=%v: %q, %v", persist, argv, err)
+		}
+		if _, err := sshTmuxRoute("tmux", persist, nil, 42, h, s, nil); err == nil {
+			t.Fatalf("unidentified live process allowed with persist=%v", persist)
+		}
+		argv, err = sshTmuxRoute("tmux", persist, []mux.Pane{{ID: "%8", SessionID: "other"}}, 0, h, s, nil)
+		if err != nil || (!persist && len(argv) != 0) || (persist && (len(argv) < 3 || argv[1] != "new-session" || slices.Contains(argv, "-A"))) {
+			t.Fatalf("stopped persist=%v: %q, %v", persist, argv, err)
+		}
+	}
+}
+
+func TestSSHTmuxMissingServerVsFailedInventory(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"no server running on /tmp/tmux-1000/default\n":                            true,
+		"error connecting to /tmp/tmux-1000/default (No such file or directory)\n": true,
+		"error connecting to /tmp/tmux-1000/default (Permission denied)\n":         false,
+		"server version is too old":                                                false,
+	} {
+		if got := noTmuxServer(&exec.ExitError{Stderr: []byte(msg)}); got != want {
+			t.Fatalf("noTmuxServer(%q) = %v, want %v", msg, got, want)
+		}
 	}
 }
 

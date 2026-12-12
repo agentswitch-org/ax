@@ -12,8 +12,9 @@
   activity rather than incidental transcript updates.
 - Inspect tmux shortcuts and apply supported bindings to Herdr. Optional
   Neovim and zsh helpers navigate between editor splits and Herdr panes.
-- Reconnect SSH attaches to the owning tmux pane. A failed remote launch in
-  a mux keeps its diagnostic visible until dismissed.
+- SSH attaches reconnect to an existing remote tmux pane. Stopped Sessions
+  resume directly on the SSH terminal unless the remote explicitly sets
+  `mux = "tmux"`. Failed remote launches in a mux keep their diagnostic visible.
 - Use optional Vim filter modes in popups. `ax skill setup` installs discovery
   for coding agents; `ax skill show` prints the guide from the running binary.
 

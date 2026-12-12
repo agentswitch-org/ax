@@ -2,10 +2,12 @@ package app
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
@@ -17,18 +19,47 @@ import (
 
 // A new SSH pty is outside the host mux. Selecting a pane alone would
 // change the server's focus and immediately close the SSH connection.
-func sshAttachTmux(name string) string {
+// A nil command leaves the SSH terminal to the normal direct resume path.
+func (a App) sshTmuxCommand(name string, h config.Harness, s session.Session, override *string) ([]string, error) {
 	if runtime.GOOS == "windows" || os.Getenv("SSH_TTY") == "" || os.Getenv("TMUX") != "" || mux.EffectiveName(name) != "tmux" {
-		return ""
+		return nil, nil
 	}
 	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return ""
+		return nil, nil
 	}
+	persist := name == "tmux" // Explicit remote configuration, not the Unix fallback.
 	path, err := exec.LookPath("tmux")
-	if err != nil {
-		return ""
+	if !persist && errors.Is(err, exec.ErrNotFound) {
+		return nil, nil
 	}
-	return path
+	if err != nil {
+		return nil, err
+	}
+	inspector, ok := a.mux.(mux.Inspector)
+	if !ok {
+		return nil, fmt.Errorf("cannot inspect remote tmux panes")
+	}
+	inv, err := inspector.Inventory()
+	if err != nil && !noTmuxServer(err) {
+		return nil, fmt.Errorf("read remote tmux panes: %w", err)
+	}
+	pid := 0
+	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
+		pid = e.PID
+	}
+	return sshTmuxRoute(path, persist, inv.Panes, pid, h, s, override)
+}
+
+// tmux list-panes exits 1 both for an absent server and for real failures
+// (e.g. socket permissions). Only the former is an empty inventory.
+func noTmuxServer(err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	msg := strings.TrimSpace(string(exit.Stderr))
+	return strings.HasPrefix(msg, "no server running on ") ||
+		strings.HasPrefix(msg, "error connecting to ") && strings.HasSuffix(msg, " (No such file or directory)")
 }
 
 func sshPane(panes []mux.Pane, s session.Session, pid int) (string, error) {
@@ -36,7 +67,7 @@ func sshPane(panes []mux.Pane, s session.Session, pid int) (string, error) {
 	unknown := false
 	for _, p := range panes {
 		if p.SessionID != s.ID && (pid == 0 || pid != p.PID) {
-			if p.SessionID == "" && s.Dir != "" && p.Cwd == s.Dir && p.Cmd == s.Harness {
+			if p.SessionID == "" && s.Dir != "" && p.Cwd == s.Dir && (p.Cmd == s.Harness || p.Agent == s.Harness) {
 				unknown = true
 			}
 			continue
@@ -55,31 +86,29 @@ func sshPane(panes []mux.Pane, s session.Session, pid int) (string, error) {
 	return target, nil
 }
 
-func (a App) attachSSHTmux(path string, h config.Harness, s session.Session, override *string) error {
-	pid := 0
-	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
-		pid = e.PID
-	}
-	target, err := sshPane(a.mux.Panes(), s, pid)
+func sshTmuxRoute(path string, persist bool, panes []mux.Pane, pid int, h config.Harness, s session.Session, override *string) ([]string, error) {
+	target, err := sshPane(panes, s, pid)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	argv := []string{path, "attach-session", "-t", target}
-	if target == "" {
-		if _, err := resumePlan(h, s, override); err != nil {
-			return err
-		}
-		cmd, err := nativeWindowCommand(attachArgs(s.ID, override, self()), s.ID)
-		if err != nil {
-			return err
-		}
-		// tmux rejects duplicate session names atomically. Never use -A here:
-		// a coincidentally named session is not proof of a matching conversation.
-		digest := sha256.Sum256([]byte(s.ID))
-		argv = []string{path, "new-session", "-s", fmt.Sprintf("ax-ssh-%x", digest[:8])}
-		// The inner AX changes to the transcript's directory. Don't pass the
-		// directory to tmux as a format string. Use sh regardless of default-shell.
-		argv = append(argv, "--", "sh", "-c", `tmux set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(s.ID)+" || exit 1; "+cmd)
+	if target != "" {
+		return []string{path, "attach-session", "-t", target}, nil
 	}
-	return execReplaceFn(path, argv, os.Environ())
+	if !persist {
+		return nil, nil
+	}
+	if _, err := resumePlan(h, s, override); err != nil {
+		return nil, err
+	}
+	cmd, err := nativeWindowCommand(attachArgs(s.ID, override, self()), s.ID)
+	if err != nil {
+		return nil, err
+	}
+	// tmux rejects duplicate session names atomically. Never use -A here:
+	// a coincidentally named session is not proof of a matching conversation.
+	digest := sha256.Sum256([]byte(s.ID))
+	argv := []string{path, "new-session", "-s", fmt.Sprintf("ax-ssh-%x", digest[:8])}
+	// The inner AX changes to the transcript's directory. Don't pass the
+	// directory to tmux as a format string. Use sh regardless of default-shell.
+	return append(argv, "--", "sh", "-c", `tmux set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(s.ID)+" || exit 1; "+cmd), nil
 }

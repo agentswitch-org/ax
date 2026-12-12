@@ -422,7 +422,9 @@ func (t tmux) Panes() []Pane {
 
 func (tmux) Inventory() (Inventory, error) {
 	inv := Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}
-	out, err := exec.Command("tmux", "list-panes", "-a", "-F",
+	// SSH need not forward a UTF-8 locale. Without -u, tmux can replace
+	// the tab separators in this machine-readable format with underscores.
+	out, err := exec.Command("tmux", "-u", "list-panes", "-a", "-F",
 		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}").Output()
 	if err != nil {
 		return inv, err

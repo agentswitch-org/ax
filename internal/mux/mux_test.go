@@ -423,6 +423,7 @@ func installFakeTmux(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tmux")
 	script := `#!/bin/sh
+if [ "$1" = -u ]; then shift; fi
 if [ -n "$TMUX_FAKE_LOG" ]; then
 	printf '%s\n' "$*" >> "$TMUX_FAKE_LOG"
 fi

@@ -298,11 +298,15 @@ such as `docker exec` that pass arguments directly. `ax config status` checks
 host compatibility.
 
 Use `ax preview remote/ID` to read a remote conversation and `ax attach remote/ID`
-(or Enter in the picker) to open it. On a Unix SSH host using the tmux backend,
-AX attaches the SSH terminal to the matching pane. If the conversation is stopped,
-AX resumes it inside tmux so it survives a dropped connection. Run the same attach
-again to reconnect. Set `mux = "none"` on the remote for direct terminal handoff
-without persistence. This applies to ordinary attach, not `--yolo` relaunches.
+(or Enter in the picker) to open it. By default on Unix, a stopped Session resumes
+directly on the SSH terminal; your local Target is the only mux layer. If a remote
+tmux pane already owns that Session, AX reconnects to the exact pane instead of
+launching a second harness. It refuses ambiguous matches.
+
+To keep resumed Sessions running across SSH disconnects, explicitly set
+`mux = "tmux"` in the **remote** AX config. AX will create a remote tmux session
+when needed. With `mux = "none"`, AX does not use remote tmux at all. These rules
+apply to ordinary `attach`, not `ax new` or `--yolo` relaunches.
 
 ## Terminal shortcuts
 
