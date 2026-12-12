@@ -49,15 +49,39 @@ print mode, and background processes can leave a transcript without a Target.
   `ax preview ID` gives a summary. Keep reads small and report only what the
   request calls for. If a remote host is unavailable, don't substitute a local ID.
 
+## Coordinate multiple Sessions
+
+List live main Sessions (omit `--federated` for local only):
+
+```sh
+ax list --federated --json | jq '.sessions[] | select(.state == "live" and
+  (.subagent | not) and (.id | test("(^|/)pane-") | not)) | {id,harness,dir,activity}'
+```
+
+Keep `pane-…` and `host/pane-…` rows separate. A terminal and a live Session
+can represent the same work. Don't count the terminal as another worker.
+Assign one writer per checkout; use separate worktrees for parallel edits.
+Ask each Session for a commit or changed files, checks and results, and blockers.
+Idle isn't proof of success. Check the reply against the assigned scope:
+
+```sh
+ax read ID --since N --limit 20 | jq -r '.turns[]? | select(.role == "user" or
+  .role == "assistant") | select(.text != null) | "\(.role): \(.text[:1000])"'
+```
+
+Use the pre-send cursor for `N` (omit `--since N` for recent context). The
+limit applies before filtering, so tool-heavy turns can hide a reply.
+
 ## When the ID starts with `pane-`
 
 A `pane-…` ID identifies a live terminal, not a saved conversation. Run
 `ax preview PANE_ID` with the full ID to check its Target and visible screen
 without taking focus. The `Session:` header shows the linked ID, if known.
-Verify that ID, harness, directory and live state in `ax list --json` before
-using `ax read` or `ax send`. If the header says `not linked`, don't guess by
-directory, title or recency. Check again after the first turn. A conversation
-switch can change the Session ID without changing the terminal.
+Match it to the intended live Session and Target on the same host. A live,
+readable ID doesn't prove `ax send` can reach it. If `Session: not linked`
+appears, recheck after the first turn. If still unlinked or mismatched, stop
+and report the blocker. Don't guess by directory or title, manually tag the
+pane, or send a probe. A conversation switch can change the link.
 
 For Antigravity CLI (`agy`), the AX harness name is `antigravity`. To start an
 approved interactive Session with an initial prompt, use
@@ -94,7 +118,7 @@ Session is missing, check its database with `ax config stores`.
    multiplexer. If no reachable agent pane matches, stop and report that;
    don't spray the request across Sessions or start another agent silently.
 3. A successful send means **delivered**, not **finished**. Read back with
-   `ax read ID --since N --format text` using that cursor, or wait with
+   the bounded `ax read` above using that cursor, or wait with
    `ax read ID --since N --follow --timeout 30s`. Starting `--from-now` after
    sending can miss a fast reply. Check the assistant's turn, not just the
    echoed prompt. If no reply is visible, report “sent, awaiting reply.”

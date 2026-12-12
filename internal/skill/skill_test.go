@@ -220,6 +220,20 @@ func TestEmbeddedGuideCoversLiveTerminalHandoff(t *testing.T) {
 	}
 }
 
+func TestEmbeddedGuideCoversCoordination(t *testing.T) {
+	sandbox(t)
+	guide := run(t, 0, "show")
+	for _, fragment := range []string{
+		`ax list --federated --json`, `.state == "live"`, `.subagent | not`, `test("(^|/)pane-") | not`,
+		`Session: not linked`, `one writer per checkout`, `commit or changed files`,
+		`ax read ID --since N --limit`, `.turns[]?`, `.role == "user"`, `.role == "assistant"`, `.text[:`,
+	} {
+		if !strings.Contains(guide, fragment) {
+			t.Errorf("ax skill show missing %q", fragment)
+		}
+	}
+}
+
 func TestNoWritesOnBadArguments(t *testing.T) {
 	home := sandbox(t)
 	for _, args := range [][]string{{"oops"}, {"setup", "extra"}, {"setup", "--force"}, {"status", "--dry-run"}, {"show", "--json"}} {
