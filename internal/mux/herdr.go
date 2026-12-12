@@ -202,7 +202,7 @@ func (h herdr) Inventory() (Inventory, error) {
 		}
 		panes = append(panes, pane)
 	}
-	inv.identify(panes, names)
+	inv.identify(panes, names, cfg.Harnesses)
 	return inv, inspectErr
 }
 

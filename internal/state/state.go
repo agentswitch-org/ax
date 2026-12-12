@@ -184,10 +184,16 @@ func ComputeAll(sessions []session.Session, locators map[string]string) map[stri
 		running := beat && live.Running(e)
 		hook := hooks[s.ID]
 		if running || locators[s.ID] != "" {
+			if s.TurnAt.After(hook.modified) && hook.value != doneState && hook.value != failedState {
+				hook = hookRecord{value: s.TurnState, modified: s.TurnAt}
+			}
 			r.State = Live
 			r.Activity = activityOf(s, hook)
-			if hook.value == "blocked" {
-				r.Waiting = "input"
+			switch hook.value {
+			case "blocked":
+				r.Waiting, r.Activity = "input", Idle
+			case "stop":
+				r.Activity = Idle
 			}
 		}
 		r.Yolo = running && IsYolo(e.Cmd)

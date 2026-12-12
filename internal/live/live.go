@@ -68,7 +68,10 @@ func Snapshot() map[string]Entry {
 		}
 		pid, err := strconv.Atoi(parts[1])
 		if err == nil && pid > 0 {
-			out[e.Name()] = Entry{Cmd: parts[3], PID: pid, StartToken: parts[2]}
+			entry := Entry{Cmd: parts[3], PID: pid, StartToken: parts[2]}
+			if !staleAntigravityLaunch(e.Name(), entry) {
+				out[e.Name()] = entry
+			}
 		}
 	}
 	return out

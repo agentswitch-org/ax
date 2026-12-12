@@ -14,6 +14,7 @@ import (
 
 type antigravityRecord struct {
 	conversionRecord
+	Source    string `json:"source"`
 	Type      string `json:"type"`
 	CreatedAt string `json:"created_at"`
 	Content   string `json:"content"`
@@ -21,6 +22,22 @@ type antigravityRecord struct {
 	Input     int    `json:"input_tokens"`
 	Output    int    `json:"output_tokens"`
 	CacheRead int    `json:"cache_read_tokens"`
+}
+
+// The CLI wraps explicit user messages with local time, editor context and
+// settings changes. Strip only the complete native envelope, not literal tags
+// in a prompt, a converted transcript or the assistant's response.
+func (r antigravityRecord) text() string {
+	text := strings.TrimSpace(r.Content)
+	if r.Type != "USER_INPUT" || r.Source != "USER_EXPLICIT" {
+		return text
+	}
+	body, ok := strings.CutPrefix(text, "<USER_REQUEST>\n")
+	const end = "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>"
+	if i := strings.LastIndex(body, end); ok && i >= 0 && strings.Contains(body[i+len(end):], "</ADDITIONAL_METADATA>") {
+		return strings.TrimSpace(body[:i])
+	}
+	return text
 }
 
 func (r antigravityRecord) turn() NormTurn {
@@ -33,7 +50,7 @@ func (r antigravityRecord) turn() NormTurn {
 	default:
 		return NormTurn{}
 	}
-	return NormTurn{Role: role, Model: r.Model, Ts: r.CreatedAt, Text: strings.TrimSpace(r.Content),
+	return NormTurn{Role: role, Model: r.Model, Ts: r.CreatedAt, Text: r.text(),
 		Tokens: NormTokens{In: r.Input, Out: r.Output, CacheRead: r.CacheRead}}
 }
 
@@ -42,7 +59,7 @@ func parseAntigravity(path string) *Session {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
 		s.recordTime(r.CreatedAt)
 		if r.Type == "USER_INPUT" && s.Title == "" {
-			s.Title = strings.TrimSpace(r.Content)
+			s.Title = r.text()
 		}
 		if r.Type == "PLANNER_RESPONSE" {
 			if r.Model != "" {
@@ -68,8 +85,12 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 		return nil
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT conversation_id, title, preview, workspace_uris, last_modified_time, parent_conversation_id
-		FROM conversation_summaries ORDER BY last_modified_time DESC`)
+	const columns = `SELECT conversation_id, title, preview, workspace_uris, last_modified_time, parent_conversation_id, `
+	const summaries = ` FROM conversation_summaries ORDER BY last_modified_time DESC`
+	rows, err := db.Query(columns + `COALESCE(status, '')` + summaries)
+	if err != nil { // Older stores have no run status.
+		rows, err = db.Query(columns + `''` + summaries)
+	}
 	if err != nil {
 		axlog.Printf("antigravity index: %v", err)
 		return nil
@@ -77,8 +98,8 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 	defer rows.Close()
 	var out []Session
 	for rows.Next() {
-		var id, title, preview, workspaces, modified, parent string
-		if err := rows.Scan(&id, &title, &preview, &workspaces, &modified, &parent); err != nil {
+		var id, title, preview, workspaces, modified, parent, status string
+		if err := rows.Scan(&id, &title, &preview, &workspaces, &modified, &parent, &status); err != nil {
 			axlog.Printf("antigravity summary: %v", err)
 			continue
 		}
@@ -99,12 +120,21 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 		} else if s.Title == "" {
 			s.Title = preview
 		}
+		stamp := parseTime(modified)
+		if stamp.IsZero() {
+			stamp, _ = time.Parse("2006-01-02 15:04:05.999999999-07:00", modified)
+		}
 		if s.Last.IsZero() {
-			for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999-07:00"} {
-				if t, err := time.Parse(layout, modified); err == nil {
-					s.Last = t
-					break
-				}
+			s.Last = stamp
+		}
+		// agy writes the new user message before updating the summary,
+		// and advances last_modified_time only when the turn finishes.
+		switch status {
+		case "CASCADE_RUN_STATUS_RUNNING":
+			s.recordTurn("working", s.Last)
+		case "CASCADE_RUN_STATUS_IDLE":
+			if !stamp.Before(s.Last) {
+				s.recordTurn("stop", stamp)
 			}
 		}
 		out = append(out, s)

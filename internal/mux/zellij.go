@@ -274,7 +274,7 @@ func (zellij) Inventory() (Inventory, error) {
 				Tag: tag, Cmd: command, Start: start, Cwd: p.Cwd})
 		}
 	}
-	inv.identify(panes, harnesses)
+	inv.identify(panes, harnesses, cfg.Harnesses)
 	return inv, firstErr
 }
 

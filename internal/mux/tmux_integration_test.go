@@ -528,7 +528,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 	transcript := filepath.Join(root, "rollout-fixture.jsonl")
 	cfg := filepath.Join(root, "config.toml")
 	scriptText := "#!/bin/sh\nprintf 'NATIVE_READY %s %s\\n' \"$$\" \"$1\"\nwhile IFS= read -r line; do printf 'RECEIVED %s\\n' \"$line\"; done\n"
-	cfgText := "offline=true\nauto_stores=false\n"
+	cfgText := "offline=true\nauto_stores=false\ndefault_location='all'\npopup_vim=false\n"
 	for _, name := range []string{"claude", "codex", "pi", "opencode", "antigravity"} {
 		cfgText += fmt.Sprintf("[[harness]]\nname=%q\nglob=[]\ndb=[]\n", name)
 	}
@@ -772,8 +772,8 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 			t.Fatalf("shortcut context = %q, want %q", got, want)
 		}
 	}
-	openShortcut('A', "harness", "new")
-	if _, err := tty.Write([]byte{27}); err != nil {
+	openShortcut('a', rowLabel, "pick")
+	if _, err := tty.Write([]byte("q")); err != nil {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(3 * time.Second)
@@ -786,7 +786,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("canceling new-session popup did not return input to the harness")
+			t.Fatal("closing the picker popup did not return input to the harness")
 		}
 	}
 	panesBefore := run("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}")
@@ -810,7 +810,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 	if after := run("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}"); after != panesBefore {
 		t.Fatalf("shortcut duplicated or replaced a pane: before %s, after %s", panesBefore, after)
 	}
-	t.Log("sourced tmux bindings opened both choosers in the pane directory and returned to the same native harness")
+	t.Log("sourced tmux binding opened the picker in the pane directory and returned to the same native harness")
 	t.Log("native harness owns the tmux pane; attach focuses it without a holder or restart")
 	if harness != "codex" {
 		return

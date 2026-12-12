@@ -5,7 +5,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -182,21 +181,11 @@ func previewLines(v View, mx mux.Multiplexer, inventory *mux.Inventory, s sessio
 	result := previewResult{previewID: previewID{session.Key(s), query}, rev: previewRevisionFor(s)}
 	switch {
 	case s.LivePane != "":
-		screen, err := adopt.ReadNativeScreen(mx, inventory, s.ID, v.Config.HarnessNames())
+		_, screen, err := adopt.ReadNativeScreen(mx, inventory, s.ID, v.Config.HarnessNames())
 		if err != nil {
 			screen = "Cannot read Session preview: " + err.Error()
 		}
-		screen = strings.Map(func(r rune) rune {
-			if r != '\n' && r != '\t' && unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, view.StripANSI(screen))
-		screen = strings.TrimRight(screen, " \t\n")
-		if screen == "" {
-			screen = "No terminal output"
-		}
-		result.lines = strings.Split(screen, "\n")
+		result.lines = strings.Split(view.ScreenText(screen), "\n")
 	case s.Host != "" && v.RemotePreview != nil:
 		result.lines = v.RemotePreview(s)
 	case query != "":

@@ -13,6 +13,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
+	"github.com/agentswitch-org/ax/internal/config"
 )
 
 type Location struct {
@@ -276,10 +277,11 @@ func locationScope(backend string) string {
 	return backend + ":" + socket
 }
 
-func (i *Inventory) identify(panes []Pane, names map[string]bool) {
+func (i *Inventory) identify(panes []Pane, names map[string]bool, harnesses []config.Harness) {
 	i.Panes = panes
 	for index, p := range panes {
 		i.Panes[index].SessionID = paneSessionID(p, names, true)
+		i.Panes[index].identifyAntigravity(harnesses)
 	}
 	for _, p := range i.Panes {
 		i.Associate(p, p.SessionID)

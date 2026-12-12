@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/follow"
 	"github.com/agentswitch-org/ax/internal/hosts"
@@ -96,6 +97,10 @@ func (a App) Send(args []string) {
 		exitf(2, "ax: send needs a session id")
 	}
 	id := pos[0]
+	if adopt.IsNativeID(id) {
+		exitf(1, "ax send: use `ax preview %s` to check the linked Session, then send to its Session ID", id)
+		return
+	}
 	text := strings.Join(pos[1:], " ")
 	if stdin {
 		b, err := io.ReadAll(os.Stdin)
@@ -427,6 +432,11 @@ func sessionKnownAfter(s session.Session, started time.Time) bool {
 
 func filterActive(sessions []session.Session, snap map[string]live.Entry) []session.Session {
 	return slices.DeleteFunc(sessions, func(s session.Session) bool {
+		// New agy conversations get their ID after launch, so there may
+		// be no AX process record even when the conversation is open.
+		if s.Harness == "antigravity" && live.AntigravityOpen(s.Database, s.ID) {
+			return false
+		}
 		e, ok := snap[s.ID]
 		return !ok || !live.Running(e)
 	})

@@ -261,6 +261,11 @@ running WSL distros. Cross-OS resume requires a compatible harness runtime.
 Antigravity CLI reads `~/.gemini/antigravity-cli/conversation_summaries.db` and
 its `brain/*/.system_generated/logs/transcript_full.jsonl` files. `ax antigravity`
 starts `agy`; resume uses [`agy --conversation <id>`](https://antigravity.google/docs/cli/conversations/).
+On macOS and Linux, when the mux reports the foreground process, AX checks
+which conversation lock `agy` holds. This lets `ax send` follow the saved
+Session even when several clients share a directory. If you have a `pane-…`
+ID, use `ax preview PANE_ID` to see the Target, current Session ID and visible
+screen without switching focus. Use the saved ID for `ax read` and `ax send`.
 
 Custom harnesses specify `name`, `format` (`claude`, `codex`, `pi`, `opencode`, or `antigravity`),
 `glob` or `db`, and native `resume_argv` / `launch_argv` arrays. `id_regex` can

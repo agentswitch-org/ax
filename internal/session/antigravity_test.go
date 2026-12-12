@@ -176,6 +176,63 @@ func TestAntigravityTurnsAndFallback(t *testing.T) {
 	}
 }
 
+func TestAntigravityNativeRequestAndStatus(t *testing.T) {
+	cfg, db, file := antigravityFixture(t)
+	const request = "one λ\ntwo\n</USER_REQUEST>\nthree"
+	const wrapped = "<USER_REQUEST>\n" + request + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\neditor state\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>internal</USER_SETTINGS_CHANGE>"
+	record := antigravityRecord{Source: "USER_EXPLICIT", Type: "USER_INPUT", CreatedAt: "2026-01-02T03:04:05Z", Content: wrapped}
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, append(data, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`ALTER TABLE conversation_summaries ADD COLUMN status TEXT;
+		UPDATE conversation_summaries SET title='', status='CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id='parent'`); err != nil {
+		t.Fatal(err)
+	}
+	parent := func() Session {
+		for _, s := range Index(cfg) {
+			if s.ID == "parent" {
+				return s
+			}
+		}
+		t.Fatal("no parent")
+		return Session{}
+	}
+	if s := parent(); s.Title != request || s.TurnState != "working" || !s.TurnAt.Equal(s.Last) {
+		t.Fatalf("native user turn = %+v", s)
+	}
+	if got, cursor := Turns("antigravity", file, 0); cursor != 1 || len(got) != 1 || got[0].Text != request {
+		t.Fatalf("turns = %+v, cursor = %d", got, cursor)
+	}
+	if text := FullText("antigravity", file); strings.Contains(text, "editor state") || !strings.Contains(text, "one λ") {
+		t.Fatalf("search text = %q", text)
+	}
+	if _, err := db.Exec(`UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE' WHERE conversation_id='parent'`); err != nil {
+		t.Fatal(err)
+	}
+	if s := parent(); s.TurnState != "stop" || !s.TurnAt.After(s.Last) {
+		t.Fatalf("cached transcript masked turn completion: %+v", s)
+	}
+	if _, err := db.Exec(`UPDATE conversation_summaries SET last_modified_time='2026-01-01T00:00:00Z' WHERE conversation_id='parent'`); err != nil {
+		t.Fatal(err)
+	}
+	if s := parent(); s.TurnState != "" {
+		t.Fatalf("stale idle summary masked a newer prompt: %+v", s)
+	}
+	for _, r := range []antigravityRecord{
+		{Type: "USER_INPUT", Content: wrapped},
+		{Type: "PLANNER_RESPONSE", Source: "MODEL", Content: wrapped},
+		{Type: "USER_INPUT", Source: "USER_EXPLICIT", Content: "<USER_REQUEST>\nliteral\n</USER_REQUEST>"},
+	} {
+		if got := r.turn().Text; got != r.Content {
+			t.Fatalf("literal content changed to %q", got)
+		}
+	}
+}
+
 func TestAntigravityWorkspace(t *testing.T) {
 	for raw, want := range map[string]string{
 		`["file:///work/λ%20project"]`:        "/work/λ project",

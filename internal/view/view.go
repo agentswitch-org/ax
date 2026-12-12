@@ -1155,6 +1155,20 @@ func Pad(s string, n int) string {
 
 func Width(s string) int { return runewidth.StringWidth(StripANSI(s)) }
 
+// ScreenText makes a mux capture safe to print in the picker or CLI.
+func ScreenText(screen string) string {
+	text := strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, StripANSI(screen))
+	if text = strings.TrimRight(text, " \t\n"); text == "" {
+		return "No terminal output"
+	}
+	return text
+}
+
 func StripANSI(s string) string {
 	if !strings.ContainsRune(s, '\x1b') {
 		return s

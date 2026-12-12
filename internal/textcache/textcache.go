@@ -15,7 +15,11 @@ func dir() string {
 }
 
 func pathFor(format, transcript string) string {
-	sum := sha1.Sum([]byte("v3\x00" + format + "\x00" + transcript))
+	version := "v3"
+	if format == "antigravity" {
+		version = "v4" // discard cached CLI metadata surrounding user requests
+	}
+	sum := sha1.Sum([]byte(version + "\x00" + format + "\x00" + transcript))
 	return filepath.Join(dir(), hex.EncodeToString(sum[:])+".txt")
 }
 

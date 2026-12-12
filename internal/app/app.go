@@ -205,6 +205,9 @@ func localAttachPreflight(h config.Harness, s session.Session, cmd string) error
 	if err := resumeSupported(h, s); err != nil {
 		return err
 	}
+	if h.Format == "antigravity" && live.AntigravityOpen(s.Database, s.ID) {
+		return errors.New("Antigravity has this Session open but no pane was verified; refusing to launch a duplicate")
+	}
 	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
 		return fmt.Errorf("session is live in another terminal; no multiplexer pane was found, refusing to open a duplicate")
 	}
@@ -1183,6 +1186,13 @@ func (a App) Preview(args []string) {
 		return
 	}
 	cfg := loadConfig()
+	if adopt.IsNativeID(args[0]) {
+		p, screen, err := adopt.ReadNativeScreen(a.mux, nil, args[0], cfg.HarnessNames())
+		exitOnError(err, 1, "ax preview:")
+		id := view.ScreenText(cmp.Or(p.SessionID, "not linked"))
+		fmt.Printf("Target: %s\nSession: %s\n\n%s\n", p.Location.DisplayPath(), view.Clip(id, 256), view.ScreenText(screen))
+		return
+	}
 	db := models.Load()
 	sessions := session.Index(cfg)
 	id := resolveIDFromSessions(args[0], sessions)

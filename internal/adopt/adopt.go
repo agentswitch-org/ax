@@ -49,9 +49,15 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 		if t0.IsZero() {
 			continue
 		}
+		agy := p.Harness(harnesses) == "agy"
 		var only session.Session
 		n := 0
 		for _, s := range byDir[p.Cwd] {
+			// An agy transcript must not be claimed by a different harness
+			// launched in the same project (or vice versa).
+			if (s.Harness == "antigravity") != agy {
+				continue
+			}
 			if s.Created.After(t0.Add(-slack)) {
 				only = s
 				n++
@@ -197,16 +203,17 @@ func FocusNative(mx mux.Multiplexer, key string, names map[string]bool) error {
 	return mx.Focus(p.Target())
 }
 
-func ReadNativeScreen(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (string, error) {
+func ReadNativeScreen(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (mux.Pane, string, error) {
 	reader, ok := mx.(mux.ScreenReader)
 	if !ok {
-		return "", fmt.Errorf("this adapter cannot read a Session screen")
+		return mux.Pane{}, "", fmt.Errorf("this adapter cannot read a Session screen")
 	}
 	p, err := resolveNativePane(mx, inventory, key, names)
 	if err != nil {
-		return "", err
+		return mux.Pane{}, "", err
 	}
-	return reader.ReadScreen(p.Target())
+	text, err := reader.ReadScreen(p.Target())
+	return p, text, err
 }
 
 func resolveNativePane(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (mux.Pane, error) {

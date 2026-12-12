@@ -55,6 +55,14 @@ type Session struct {
 	LastOpened time.Time
 	Created    time.Time
 	Effort     string
+	TurnState  string    `json:",omitempty"` // last explicit harness turn signal, not process liveness
+	TurnAt     time.Time `json:",omitzero"`
+}
+
+func (s *Session) recordTurn(value string, at time.Time) {
+	if !at.IsZero() && !at.Before(s.TurnAt) {
+		s.TurnState, s.TurnAt = value, at
+	}
 }
 
 func Key(s Session) string {

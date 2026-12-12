@@ -324,6 +324,7 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 				p.AgentName = piLaunchName(running[id].Cmd)
 			}
 		}
+		p.identifyAntigravity(cfg.Harnesses)
 		s.Panes = append(s.Panes, p)
 		s.Associate(p, p.SessionID)
 	}

@@ -57,6 +57,18 @@ func TestMatch(t *testing.T) {
 	}
 }
 
+func TestMatchDoesNotCrossAntigravityAndOtherHarnesses(t *testing.T) {
+	start := time.Now()
+	names := map[string]bool{"agy": true, "pi": true}
+	for cmd, harness := range map[string]string{"agy": "pi", "pi": "antigravity"} {
+		panes := []mux.Pane{{Cmd: cmd, Cwd: "/work", Locator: "one"}}
+		rows := []session.Session{{Details: session.Details{ID: "other", Harness: harness, Dir: "/work"}, Created: start}}
+		if got := Match(panes, rows, nil, names, func(int) time.Time { return start }); len(got) != 0 {
+			t.Fatalf("%s claimed %s by directory alone: %v", cmd, harness, got)
+		}
+	}
+}
+
 func TestMatchAbstainsWhenAmbiguous(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
 	procStart := func(int) time.Time { return base }

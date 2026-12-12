@@ -472,9 +472,11 @@ func (tmux) Inventory() (Inventory, error) {
 			PID:      pid,
 			Start:    tmuxStartCommand(f[11]),
 		}
-		if interpreter(pane.Cmd) {
+		if interpreter(pane.Cmd) || pane.Cmd == "agy" && names["agy"] {
 			pid, name := foregroundHarness(f[10], names)
-			if name != "" {
+			// The pane PID can be a shell that launched agy. If the tty
+			// lookup fails, the root PID must still pass the owner check.
+			if name != "" && (pane.Cmd != "agy" || name == "agy") {
 				pane.Agent, pane.PID = name, pid
 			}
 		}
@@ -483,7 +485,7 @@ func (tmux) Inventory() (Inventory, error) {
 		}
 		ps = append(ps, pane)
 	}
-	inv.identify(ps, names)
+	inv.identify(ps, names, cfg.Harnesses)
 	return inv, nil
 }
 
