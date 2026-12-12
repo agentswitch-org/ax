@@ -23,24 +23,25 @@ type Finder interface {
 }
 
 type View struct {
-	Inventory     *mux.Inventory
-	InventoryErr  error
-	Err           error
-	Config        config.Config
-	Models        models.DB
-	Sessions      []session.Session
-	Meta          map[string]view.RowMeta
-	RemoteState   map[string]state.Runtime
-	Hosts         []view.HostStatus
-	OnKill        func([]session.Session) error
-	OnArchive     func([]ArchiveChange) map[string]error
-	OnPlace       func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error)
-	OnOpenWindows func(config.Config, []session.Session, []session.Session, map[string]mux.Location) (int, error)
-	RemotePreview func(session.Session) []string
-	RemoteSearch  func(query string) map[string]bool
-	Reindex       func() HostUpdate
-	Load          func() View
-	HostUpdates   <-chan HostUpdate
+	Inventory        *mux.Inventory
+	InventoryErr     error
+	Err              error
+	Config           config.Config
+	Models           models.DB
+	Sessions         []session.Session
+	Meta             map[string]view.RowMeta
+	RemoteState      map[string]state.Runtime
+	Hosts            []view.HostStatus
+	OnKill           func([]session.Session) error
+	CodexPermissions func(config.Harness, session.Session, string) (bool, error) // empty mode probes without changing anything
+	OnArchive        func([]ArchiveChange) map[string]error
+	OnPlace          func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error)
+	OnOpenWindows    func(config.Config, []session.Session, []session.Session, map[string]mux.Location) (int, error)
+	RemotePreview    func(session.Session) []string
+	RemoteSearch     func(query string) map[string]bool
+	Reindex          func() HostUpdate
+	Load             func() View
+	HostUpdates      <-chan HostUpdate
 }
 
 type ArchiveChange struct {
@@ -71,6 +72,9 @@ type Choice struct {
 	New             bool
 	NewArgs         bool
 	WithArgs        bool
+	Permissions     string // "on" or "off", never inferred from a missing indicator
+	OwnerPID        int
+	OwnerStart      string
 	Config          config.Config
 	Hosts           []view.HostStatus
 	Sessions        []session.Session

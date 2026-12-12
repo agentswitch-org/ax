@@ -98,6 +98,7 @@ type picker struct {
 	notice          string
 	flashText       string
 	flashUntil      time.Time
+	modeChanges     map[string]modeChange
 	archiveEdits    map[string]archiveEdit
 	mode            int
 	query           string
@@ -224,7 +225,14 @@ func (p *picker) run(act func(Choice) error) error {
 				// the picker, its live updates, filters and selection until commit.
 				sc.close()
 				err := act(choice)
-				if !errors.Is(err, context.Canceled) {
+				if choice.Permissions != "" && len(choice.Picked) == 1 {
+					if err != nil {
+						p.reportError("Permissions: ", err)
+					} else {
+						p.rememberMode(session.Key(choice.Picked[0]), choice.Permissions == "on", false)
+						p.notice = "Applying YOLO " + choice.Permissions + " to the highlighted Session"
+					}
+				} else if !errors.Is(err, context.Canceled) {
 					return err
 				}
 				p.choice = Choice{}
@@ -779,6 +787,7 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	selKey := view.ColumnKey(p.Config, p.selCol)
 	if rr.Meta != nil {
 		p.Meta = maps.Clone(rr.Meta)
+		p.reconcileModes()
 	}
 	p.Config = rr.Config
 	p.applySavedColLayout()
@@ -1668,6 +1677,8 @@ func (p *picker) dispatch(a keys.Action) bool {
 		return p.openWith(a == keys.OpenArgs)
 	case keys.Kill:
 		return p.killSel()
+	case keys.Permissions:
+		return p.choosePermissions()
 	case keys.New, keys.NewArgs:
 		dst, ok := p.newSessionDestination()
 		if !ok {

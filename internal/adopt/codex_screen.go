@@ -57,9 +57,6 @@ func codexScreen(screen string) modelSample {
 	}
 	if composer < len(lines)-2 && (controls == "? for shortcuts" || controls == "← for agents · ? for shortcuts") {
 		footer = strings.TrimSpace(lines[len(lines)-2])
-		if m := codexFooter.FindStringSubmatch(strings.TrimSpace(lines[len(lines)-2])); m != nil {
-			sample.model = strings.ToLower(m[1])
-		}
 	}
 	for _, part := range strings.Split(footer, " · ") {
 		id := strings.TrimSpace(part)
@@ -70,6 +67,12 @@ func codexScreen(screen string) modelSample {
 			}
 			sample.threadID = id
 		}
+	}
+	if sample.threadID != "" {
+		footer = strings.TrimPrefix(footer, sample.threadID+" · ")
+	}
+	if m := codexFooter.FindStringSubmatch(footer); m != nil {
+		sample.model = strings.ToLower(m[1])
 	}
 	return sample
 }

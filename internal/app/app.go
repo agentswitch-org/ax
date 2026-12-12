@@ -93,6 +93,9 @@ func (a App) act(choice finder.Choice) error {
 	if choice.New || choice.NewArgs {
 		return a.newSession(cfg, choice)
 	}
+	if choice.Permissions != "" {
+		return a.changePermissions(choice)
+	}
 	if len(choice.Picked) == 0 {
 		return nil
 	}
@@ -290,7 +293,8 @@ func (a App) loadPickView() finder.View {
 		Inventory: inv, InventoryErr: invErr,
 		Config: cfg, Models: db, Sessions: sessions, Meta: meta,
 		RemoteState: remoteState, Hosts: hosts, HostUpdates: hostUpdates,
-		OnKill: func(picked []session.Session) error { return a.killSessions(hostByName, picked) },
+		CodexPermissions: codexPermissions,
+		OnKill:           func(picked []session.Session) error { return a.killSessions(hostByName, picked) },
 		OnArchive: func(changes []finder.ArchiveChange) map[string]error {
 			return a.applyArchiveChanges(hostByName, fed, changes)
 		},
@@ -933,6 +937,7 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst s
 		return err
 	}
 	prepareOpenCode(harness, &plan)
+	prepareCodexIdentity(harness, &plan)
 	if muxHasWindows(a.mux) {
 		argv, err := configuredNativeArgv(plan.Argv, cfg.Shell)
 		if err != nil {

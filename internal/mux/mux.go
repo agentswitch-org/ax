@@ -500,6 +500,8 @@ func (tmux) Inventory() (Inventory, error) {
 			}
 		}
 		pane.identifyAntigravity(cfg.Harnesses)
+		pane.identifyClaude(cfg.Harnesses)
+		pane.identifyCodex(cfg.Harnesses)
 		if pane.ID == origin {
 			inv.Origin, inv.OriginPane = loc, pane.ID
 		}

@@ -1,0 +1,84 @@
+package finder
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/view"
+)
+
+func TestPermissionPicker(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.Config.Harnesses = config.Default().Harnesses
+	p.visual = -1
+	p.Sessions[0].Harness = "grok"
+	s := p.Sessions[0]
+	key := session.Key(s)
+	p.Meta = map[string]view.RowMeta{}
+	action := p.km.Lookup("Y")
+	if action != keys.Permissions {
+		t.Fatal(action)
+	}
+	// No screen input channel or confirm callback: the key itself is the action.
+	for _, mode := range []string{"on", "off"} {
+		if !p.dispatch(action) || len(p.choice.Picked) != 1 || p.choice.Picked[0].ID != s.ID || p.choice.Permissions != mode {
+			t.Fatal(mode, p.choice)
+		}
+		p.choice = Choice{}
+		p.Meta[key] = view.RowMeta{Runtime: state.Runtime{Yolo: true}}
+	}
+	p.Meta[key] = view.RowMeta{Runtime: state.Runtime{State: state.Live}}
+	if p.dispatch(action) || p.notice == "" {
+		t.Fatal("unowned live Session accepted")
+	}
+	p.Sessions[0].LivePane = "%11"
+	for name, want := range map[string]string{"pi": "no built-in approval gate", "opencode": "no configured YOLO on/off modes", "codex": "conversation ID"} {
+		p.Sessions[0].Harness = name
+		if p.dispatch(action) || !strings.Contains(p.notice, want) {
+			t.Fatal(name, p.notice)
+		}
+	}
+}
+
+func TestCodexNativePermissionPicker(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.Config.Harnesses = config.Default().Harnesses
+	p.visual = -1
+	p.Sessions[0].Harness = "codex"
+	s := p.Sessions[0]
+	key := session.Key(s)
+	var calls []string
+	p.CodexPermissions = func(_ config.Harness, r session.Session, mode string) (bool, error) {
+		if r.ID != s.ID {
+			t.Fatal("redirected action", r)
+		}
+		calls = append(calls, mode)
+		return true, nil
+	}
+	for _, want := range []bool{true, false} {
+		if p.dispatch(p.km.Lookup("Y")) || p.Meta[key].Yolo != want {
+			t.Fatal("no in-place acknowledgement", want, p.notice)
+		}
+		m := p.Meta[key]
+		m.Yolo = !want
+		p.Meta[key] = m
+		p.reconcileModes()
+		if p.Meta[key].Yolo != want {
+			t.Fatal("old snapshot reverted acknowledged change")
+		}
+	}
+	if !slices.Equal(calls, []string{"on", "off"}) {
+		t.Fatal(calls)
+	}
+	p.CodexPermissions = func(config.Harness, session.Session, string) (bool, error) { return false, errors.New("rejected") }
+	p.dispatch(p.km.Lookup("Y"))
+	if p.Meta[key].Yolo || !strings.Contains(p.notice, "rejected") {
+		t.Fatal("false success", p.notice)
+	}
+}

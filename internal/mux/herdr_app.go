@@ -325,6 +325,8 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 			}
 		}
 		p.identifyAntigravity(cfg.Harnesses)
+		p.identifyClaude(cfg.Harnesses)
+		p.identifyCodex(cfg.Harnesses)
 		s.Panes = append(s.Panes, p)
 		s.Associate(p, p.SessionID)
 	}

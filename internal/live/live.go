@@ -1,6 +1,7 @@
 package live
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -41,6 +42,15 @@ func Kill(id string) error {
 	return nil
 }
 
+// StopOwner never looks up a replacement PID to signal. A stale confirmation
+// must not stop a subsequent incarnation of the same conversation.
+func StopOwner(id string, expected Entry) error {
+	if current := Snapshot()[id]; current != expected || !Running(expected) {
+		return errors.New("Session owner changed; nothing stopped")
+	}
+	return terminate(expected.PID)
+}
+
 type Entry struct {
 	Cmd        string
 	PID        int
@@ -58,24 +68,35 @@ func Snapshot() map[string]Entry {
 		if strings.HasPrefix(e.Name(), ".") || axdir.ValidateSessionID(e.Name()) != nil {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(d, e.Name()))
-		if err != nil {
-			continue
-		}
-		parts := strings.SplitN(strings.TrimRight(string(data), "\n"), "\t", 4)
-		if len(parts) != 4 || !strings.HasPrefix(parts[2], directPrefix) || len(parts[2]) == len(directPrefix) {
-			continue
-		}
-		pid, err := strconv.Atoi(parts[1])
-		if err == nil && pid > 0 {
-			entry := Entry{Cmd: parts[3], PID: pid, StartToken: parts[2]}
-			if !staleAntigravityLaunch(e.Name(), entry) && !staleOpenCodeLaunch(e.Name(), entry) {
-				out[e.Name()] = entry
-			}
+		if entry := launchRecord(e.Name()); entry.PID > 0 && !staleAntigravityLaunch(e.Name(), entry) && !staleOpenCodeLaunch(e.Name(), entry) {
+			out[e.Name()] = entry
 		}
 	}
 	return out
 }
+
+func launchRecord(id string) Entry {
+	if axdir.ValidateSessionID(id) != nil {
+		return Entry{}
+	}
+	data, err := os.ReadFile(filepath.Join(readDir(), id))
+	if err != nil {
+		return Entry{}
+	}
+	parts := strings.SplitN(strings.TrimRight(string(data), "\n"), "\t", 4)
+	if len(parts) != 4 || !strings.HasPrefix(parts[2], directPrefix) || len(parts[2]) == len(directPrefix) {
+		return Entry{}
+	}
+	pid, err := strconv.Atoi(parts[1])
+	if err != nil || pid <= 0 {
+		return Entry{}
+	}
+	return Entry{Cmd: parts[3], PID: pid, StartToken: parts[2]}
+}
+
+// LaunchPendingOrRunning is a veto only. A process still in onboarding may
+// not own the conversation yet; the launch record must not authorize a kill.
+func LaunchPendingOrRunning(id string) bool { return Running(launchRecord(id)) }
 
 func LiveIDs() map[string]bool {
 	out := map[string]bool{}

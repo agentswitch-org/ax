@@ -190,7 +190,15 @@ func (t tmux) FocusLocation(dst Location) (string, error) {
 	return pane, nil
 }
 
-func (t tmux) NewPane(dst Location, command string) error {
+func (t tmux) NewPane(dst Location, command string) error { return t.splitTarget(dst, command, true) }
+
+// StagePane leaves the current client and picker alone. A focus error after
+// split-window succeeded must not look like a failed permission request.
+func (t tmux) StagePane(dst Location, command string) error {
+	return t.splitTarget(dst, command, false)
+}
+
+func (t tmux) splitTarget(dst Location, command string, focus bool) error {
 	if !dst.IsTarget() {
 		return errors.New("select a target to split")
 	}
@@ -205,6 +213,9 @@ func (t tmux) NewPane(dst Location, command string) error {
 	pane, err := tmuxOutput(args...)
 	if err != nil {
 		return err
+	}
+	if !focus {
+		return nil
 	}
 	return t.Focus(window.tmuxTarget() + "." + pane)
 }

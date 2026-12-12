@@ -158,16 +158,23 @@ func IsYolo(cmd string) bool {
 		return false
 	}
 	for _, argv := range commands {
-		for i := 1; i < len(argv) && argv[i] != "--"; i++ {
-			arg := argv[i]
-			switch arg {
-			case "--yolo", "--always-approve", "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
-				"--sandbox=danger-full-access", "-s=danger-full-access", "--permission-mode=bypassPermissions":
+		if yoloArgv(argv) {
+			return true
+		}
+	}
+	return false
+}
+
+func yoloArgv(argv []string) bool {
+	for i := 1; i < len(argv) && argv[i] != "--"; i++ {
+		arg := argv[i]
+		switch arg {
+		case "--yolo", "--always-approve", "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
+			"--sandbox=danger-full-access", "-s=danger-full-access", "--permission-mode=bypassPermissions":
+			return true
+		case "--sandbox", "-s", "--permission-mode":
+			if i+1 < len(argv) && ((arg == "--permission-mode" && argv[i+1] == "bypassPermissions") || (arg != "--permission-mode" && argv[i+1] == "danger-full-access")) {
 				return true
-			case "--sandbox", "-s", "--permission-mode":
-				if i+1 < len(argv) && ((arg == "--permission-mode" && argv[i+1] == "bypassPermissions") || (arg != "--permission-mode" && argv[i+1] == "danger-full-access")) {
-					return true
-				}
 			}
 		}
 	}
@@ -215,6 +222,9 @@ func ComputeWithOwners(sessions []session.Session, locators map[string]string, p
 			start = live.ProcessStartedAt(pid)
 		}
 		format := cmp.Or(s.Format, s.Harness)
+		if !running && pid > 0 && locators[s.ID] != "" {
+			r.Yolo = r.Yolo || yoloArgv(live.ForegroundPermissionArgs(pid, format))
+		}
 		// A loaded Codex thread may have no separately identifiable pane.
 		// Show its last recorded setting, not a claim of process ownership. If
 		// we know the owner, don't apply a record from an earlier process.

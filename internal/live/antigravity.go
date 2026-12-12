@@ -102,11 +102,15 @@ func antigravityDatabase(harnesses []config.Harness, presence string) string {
 }
 
 func agyPresenceFiles(pid int) []string {
+	return ownerFiles(pid, "agy", func(path string) bool { return strings.HasSuffix(path, ".lock") })
+}
+
+func ownerFiles(pid int, binary string, relevant func(string) bool) []string {
 	var files []string
 	switch runtime.GOOS {
 	case "linux":
 		root := filepath.Join("/proc", strconv.Itoa(pid))
-		if name, err := os.ReadFile(filepath.Join(root, "comm")); err != nil || string(name) != "agy\n" {
+		if name, err := os.ReadFile(filepath.Join(root, "comm")); err != nil || string(name) != binary+"\n" {
 			return nil
 		}
 		dir := filepath.Join(root, "fd")
@@ -116,19 +120,19 @@ func agyPresenceFiles(pid int) []string {
 		}
 		for _, entry := range entries {
 			path, err := os.Readlink(filepath.Join(dir, entry.Name()))
-			if err == nil && strings.HasSuffix(path, ".lock") {
+			if err == nil && relevant(path) {
 				files = append(files, path)
 			}
 		}
 	case "darwin":
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-w", "-a", "-p", strconv.Itoa(pid), "-c", "/^agy$/", "-Fn").Output()
+		out, err := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-w", "-a", "-p", strconv.Itoa(pid), "-c", "/^"+binary+"$/", "-Fn").Output()
 		if err != nil {
 			return nil
 		}
 		for line := range strings.SplitSeq(string(out), "\n") {
-			if path, ok := strings.CutPrefix(line, "n"); ok && strings.HasSuffix(path, ".lock") {
+			if path, ok := strings.CutPrefix(line, "n"); ok && relevant(path) {
 				files = append(files, path)
 			}
 		}

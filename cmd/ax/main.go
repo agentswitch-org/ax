@@ -68,6 +68,20 @@ func main() {
 	}
 
 	cfg, err := config.Load()
+	if len(rawArgs) > 0 && rawArgs[0] == "__ax_permissions" {
+		if err == nil {
+			err = (app.App{}).ResumePermissions(cfg, rawArgs[1:])
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ax: permissions:", err)
+			if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stderr.Fd())) {
+				fmt.Fprint(os.Stderr, "Press Enter to dismiss. ")
+				fmt.Scanln()
+			}
+			os.Exit(1)
+		}
+		return
+	}
 	action, name, args := classifyCmd(rawArgs, cfg)
 	if err != nil && name != "help" && name != "--help" && name != "-h" && name != "version" && name != "--version" {
 		fmt.Fprintln(os.Stderr, "ax: config:", err)

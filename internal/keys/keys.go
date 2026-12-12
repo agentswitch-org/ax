@@ -57,6 +57,7 @@ const (
 	Open            Action = "open"
 	OpenArgs        Action = "open_args"
 	Kill            Action = "kill"
+	Permissions     Action = "permissions"
 	New             Action = "new"
 	NewArgs         Action = "new_args"
 	Quit            Action = "quit"
@@ -123,6 +124,7 @@ var Defs = []Def{
 	{Open, "session", "resume the session with no extra flags", nil},
 	{OpenArgs, "session", "resume the session with configured flags", []string{"E"}},
 	{Kill, "session", "stop the selected sessions", []string{"x"}},
+	{Permissions, "session", "toggle YOLO on the highlighted Session", []string{"Y"}},
 	{New, "session", "start a new session with no extra flags", []string{"c"}},
 	{NewArgs, "session", "start a new session with configured flags", []string{"C"}},
 	{Bind, "session", "leader key: run a configured [[bind]] command", []string{"`"}},

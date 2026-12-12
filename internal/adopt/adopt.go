@@ -186,14 +186,21 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			// A bare Codex client may share a daemon with other panes in this
 			// directory. Its native thread-id footer identifies the selected
 			// conversation; never choose a thread by recency, cwd or model.
-			if parser == "codex" && key == "" && sample.threadID != "" {
+			if parser == "codex" && sample.threadID != "" && sample.threadID != key {
+				if old := key; old != "" && loc[old] == p.Locator {
+					delete(loc, old)
+					key = ""
+				}
+				p.SessionID = ""
 				if idx, ok := indexed[sample.threadID]; ok {
 					s := rows[idx]
 					if s.Host == "" && s.Harness == "codex" && !s.Subagent && (loc[s.ID] == "" || loc[s.ID] == p.Locator) {
 						key = s.ID
 						p.SessionID = key
 						loc[key] = p.Locator
-						inv.Associate(p, key)
+						if inv.Windows != nil {
+							inv.Associate(p, key)
+						}
 					}
 				}
 			}

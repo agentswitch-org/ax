@@ -13,6 +13,18 @@ import (
 	"time"
 )
 
+func TestPendingLaunchIsOnlyAVeto(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	// Same birth token, but the process doesn't hold the agy Session lock.
+	if err := StartDirect("pending", os.Getpid(), "agy --conversation pending"); err != nil {
+		t.Fatal(err)
+	}
+	if !LaunchPendingOrRunning("pending") || LiveIDs()["pending"] || LaunchPendingOrRunning("../pending") {
+		t.Fatal("pending launch incorrectly treated as an owner or lost")
+	}
+}
+
 func TestNativeStopChecksStartTokenBeforeSignalling(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	c := exec.Command("sleep", "30")
@@ -23,6 +35,11 @@ func TestNativeStopChecksStartTokenBeforeSignalling(t *testing.T) {
 	pid := c.Process.Pid
 	if err := StartDirect("session", pid, "sleep 30"); err != nil {
 		t.Fatal(err)
+	}
+	wrong := Snapshot()["session"]
+	wrong.StartToken += "-prior"
+	if err := StopOwner("session", wrong); err == nil || !pidAlive(pid) {
+		t.Fatal("stale relaunch confirmation accepted")
 	}
 	path := filepath.Join(readDir(), "session")
 	record, err := os.ReadFile(path)

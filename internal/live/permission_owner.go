@@ -1,0 +1,152 @@
+package live
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/shell"
+	"github.com/google/uuid"
+)
+
+// Claude records the current (not necessarily launched) conversation for
+// each interactive client. Ignore stale PID files from a previous process.
+func ClaudeSession(h config.Harness, pid int, birth time.Time) string {
+	if h.Format != "claude" || pid <= 0 || birth.IsZero() {
+		return ""
+	}
+	var found string
+	for _, st := range h.EffectiveStores() {
+		root, ok := strings.CutSuffix(filepath.ToSlash(st.Glob), "/projects/*/*.jsonl")
+		if !ok || st.Xlate != "" {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(root, "sessions", strconv.Itoa(pid)+".json"))
+		var r struct {
+			PID       int
+			SessionID string
+			StartedAt int64
+		}
+		if err != nil || len(b) > 65536 || json.Unmarshal(b, &r) != nil || r.PID != pid || uuid.Validate(r.SessionID) != nil || r.StartedAt < birth.UnixMilli() || r.StartedAt > birth.Add(time.Minute).UnixMilli() {
+			continue
+		}
+		if found != "" && found != r.SessionID {
+			return ""
+		}
+		found = r.SessionID
+	}
+	return found
+}
+
+// PermissionOwner never registers an adopted launch or makes it killable by
+// AX's generic stop action. A foreign process needs independent native proof
+// of both this conversation and its birth, not a pane tag or matching cwd.
+func PermissionOwner(h config.Harness, id string, pid int) Entry {
+	if pid <= 0 {
+		return Entry{}
+	}
+	recorded := Snapshot()[id]
+	if Running(recorded) && recorded.PID != pid {
+		return Entry{}
+	}
+	birth := ProcessStartedAt(pid)
+	start := processStartToken(pid)
+	if start == "" || birth.IsZero() {
+		return Entry{}
+	}
+	var owner, binary string
+	switch h.Format {
+	case "codex":
+		owner, binary = CodexOwnedSession(h, pid), "codex"
+	case "grok":
+		owners := ReadGrokOwners([]config.Harness{h})
+		owner = owners.SessionFor(pid, birth.UnixMicro())
+		for _, o := range owners {
+			if o.ID == id && o.PID > 0 && o.PID != pid && o.Start > 0 && ProcessStartedAt(o.PID).UnixMicro() == o.Start {
+				return Entry{}
+			}
+		}
+		binary = "grok"
+	case "antigravity":
+		owner = AntigravitySession([]config.Harness{h}, pid)
+		binary = "agy"
+	case "claude":
+		owner = ClaudeSession(h, pid, birth)
+		binary = "claude"
+		if owner == "" && Running(recorded) {
+			return recorded
+		}
+	default:
+		if Running(recorded) {
+			return recorded
+		}
+		return Entry{}
+	}
+	if owner != id || owner == "" {
+		return Entry{}
+	}
+	if Running(recorded) {
+		return recorded
+	}
+	argv := processArgv(pid)
+	if len(argv) == 0 || filepath.Base(argv[0]) != binary {
+		return Entry{}
+	}
+	cmd := shell.Invoke(binary)
+	for _, arg := range argv[1:] {
+		cmd += " " + shell.Quote(arg)
+	}
+	e := Entry{PID: pid, StartToken: directPrefix + start, Cmd: cmd}
+	if !Running(e) {
+		return Entry{}
+	}
+	return e
+}
+
+// ForegroundPermissionArgs is for displaying launch evidence only; it does
+// not establish the conversation's identity or authorize a restart.
+func ForegroundPermissionArgs(pid int, format string) []string {
+	binary := format
+	switch format {
+	case "antigravity":
+		binary = "agy"
+	case "codex", "grok", "claude":
+	default:
+		return nil
+	}
+	argv := processArgv(pid)
+	if len(argv) == 0 || filepath.Base(argv[0]) != binary {
+		return nil
+	}
+	return argv
+}
+
+func nulArgs(b []byte, n int) []string {
+	var args []string
+	for len(b) > 0 && n != 0 {
+		i := bytes.IndexByte(b, 0)
+		if i < 0 {
+			return nil
+		}
+		args = append(args, string(b[:i]))
+		b = b[i+1:]
+		n--
+	}
+	if n > 0 {
+		return nil
+	}
+	return args
+}
+
+func StopPermissionOwner(h config.Harness, id string, expected Entry) error {
+	if !Running(expected) || PermissionOwner(h, id, expected.PID) != expected {
+		return errors.New("Session owner changed; nothing stopped")
+	}
+	return terminate(expected.PID)
+}
