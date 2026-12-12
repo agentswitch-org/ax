@@ -164,6 +164,7 @@ func IsYolo(cmd string) bool {
 
 func ComputeAll(sessions []session.Session, locators map[string]string) map[string]Runtime {
 	snap := live.Snapshot()
+	var openCode map[string]bool
 	hooks := hookSnapshot(sessions)
 	dirOK := map[string]bool{}
 	out := make(map[string]Runtime, len(sessions))
@@ -183,7 +184,10 @@ func ComputeAll(sessions []session.Session, locators map[string]string) map[stri
 		e, beat := snap[s.ID]
 		running := beat && live.Running(e)
 		hook := hooks[s.ID]
-		if running || locators[s.ID] != "" {
+		if s.Isolated && openCode == nil {
+			openCode = live.OpenCodeSessions()
+		}
+		if running || locators[s.ID] != "" || s.Isolated && openCode[s.ID] {
 			if s.TurnAt.After(hook.modified) && hook.value != doneState && hook.value != failedState {
 				hook = hookRecord{value: s.TurnState, modified: s.TurnAt}
 			}

@@ -205,6 +205,9 @@ func localAttachPreflight(h config.Harness, s session.Session, cmd string) error
 	if err := resumeSupported(h, s); err != nil {
 		return err
 	}
+	if h.Format == "opencode" && s.Isolated && live.OpenCodeSessions()[s.ID] {
+		return errors.New("OpenCode has this Session open but no Target was verified; refusing to launch a duplicate")
+	}
 	if h.Format == "antigravity" && live.AntigravityOpen(s.Database, s.ID) {
 		return errors.New("Antigravity has this Session open but no pane was verified; refusing to launch a duplicate")
 	}
@@ -919,6 +922,7 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst s
 	if err != nil {
 		return err
 	}
+	prepareOpenCode(harness, &plan)
 	if muxHasWindows(a.mux) {
 		argv, err := configuredNativeArgv(plan.Argv, cfg.Shell)
 		if err != nil {
@@ -927,6 +931,10 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst s
 		cmd, err := nativeWindowCommand(argv, newid)
 		if err != nil {
 			return err
+		}
+		for _, entry := range plan.Env {
+			key, value, _ := strings.Cut(entry, "=")
+			cmd = shell.InheritEnv([]shell.Op{shell.SetLiteral(key, value)}, cmd)
 		}
 		target := muxTargetFor(seedProjectLabel(nil, dir), cfg.MuxGroup)
 		title := view.NewWindowTitle(dir, harness.Name, mux.EffectiveName(cfg.Mux))

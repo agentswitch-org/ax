@@ -45,6 +45,10 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 		if p.Agent != "" || p.SessionID != "" || p.Tag != "" || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
 			continue
 		}
+		// OpenCode tabs can change without changing the PID or directory.
+		if p.Harness(harnesses) == "opencode" {
+			continue
+		}
 		t0 := procStart(p.PID)
 		if t0.IsZero() {
 			continue

@@ -78,7 +78,7 @@ func resumeValues(h config.Harness, s session.Session) map[string]string {
 }
 
 func resumeArgv(h config.Harness, s session.Session, override *string) []string {
-	return nativeArgv(h.ResumeArgv, resumeValues(h, s), argsFor(h, override))
+	return nativeArgv(openCodeArgv(h, h.ResumeArgv), resumeValues(h, s), argsFor(h, override))
 }
 
 func resumePlan(h config.Harness, s session.Session, override *string) (nativeCommand, error) {
@@ -103,7 +103,7 @@ func resumePlan(h config.Harness, s session.Session, override *string) (nativeCo
 func launchPlan(h config.Harness, dir, id, args string) (nativeCommand, error) {
 	p := nativeCommand{Dir: dir}
 	if len(h.LaunchArgv) > 0 {
-		p.Argv = nativeArgv(h.LaunchArgv, map[string]string{"newid": id, "dir": dir}, args)
+		p.Argv = nativeArgv(openCodeArgv(h, h.LaunchArgv), map[string]string{"newid": id, "dir": dir}, args)
 	} else if strings.TrimSpace(h.Launch) != "" {
 		_, p.Argv = shell.ExecReplaceArgs(launchCmd(h, &args, id, dir))
 	} else {
@@ -117,6 +117,7 @@ func execSession(h config.Harness, s session.Session, override *string) error {
 	if err != nil {
 		return err
 	}
+	prepareOpenCode(h, &plan)
 	return execNativeFn(s.ID, plan)
 }
 
@@ -289,6 +290,7 @@ func (a App) LaunchNative(name string, args []string) {
 		plan, err = launchPlan(h, dir, id, strings.Join(words, " "))
 	}
 	exitOnError(err, 1, "ax:")
+	prepareOpenCode(h, &plan)
 	if err := execNativeFn(id, plan); err != nil {
 		exitf(1, "ax: %v", err)
 	}

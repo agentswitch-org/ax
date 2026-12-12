@@ -16,6 +16,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/google/uuid"
 )
@@ -348,6 +349,11 @@ func (p Pane) Harness(names map[string]bool) string {
 }
 
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
+	if names["opencode"] && (p.Cmd == "opencode" || p.Agent == "opencode") && !strings.Contains(p.Tag, "/") {
+		if id, observed := live.OpenCodeRoute(p.PID); observed {
+			return id
+		}
+	}
 	if p.Tag != "" && (!checkStale || !isInteractiveShell(p.Cmd)) {
 		return p.Tag
 	}
@@ -377,6 +383,10 @@ func sessionIDFromCmd(cmd string, names map[string]bool) string {
 			flag, value, inline := strings.Cut(args[i], "=")
 			switch flag {
 			case "--resume", "--conversation", "-r", "--session", "--session-id", "resume":
+			case "-s":
+				if name != "opencode" {
+					continue
+				}
 			case "attach":
 				if !ax {
 					continue
@@ -472,11 +482,11 @@ func (tmux) Inventory() (Inventory, error) {
 			PID:      pid,
 			Start:    tmuxStartCommand(f[11]),
 		}
-		if interpreter(pane.Cmd) || pane.Cmd == "agy" && names["agy"] {
+		if interpreter(pane.Cmd) || pane.Cmd == "agy" && names["agy"] || pane.Cmd == "opencode" && names["opencode"] {
 			pid, name := foregroundHarness(f[10], names)
 			// The pane PID can be a shell that launched agy. If the tty
 			// lookup fails, the root PID must still pass the owner check.
-			if name != "" && (pane.Cmd != "agy" || name == "agy") {
+			if name != "" && (interpreter(pane.Cmd) || name == pane.Cmd) {
 				pane.Agent, pane.PID = name, pid
 			}
 		}

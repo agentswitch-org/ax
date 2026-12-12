@@ -317,9 +317,9 @@ func parseReadArgs(args []string) (readOpts, string) {
 func readOnce(target follow.Target, o readOpts) {
 	since := o.since
 	if o.fromNow {
-		since = cursorFor(target.Format, target.File)
+		since = target.Cursor()
 	}
-	turns, cursor := session.Turns(target.Format, target.File, since)
+	turns, cursor := target.Turns(since)
 	if o.limit > 0 && len(turns) > o.limit {
 		turns = turns[len(turns)-o.limit:]
 	}
@@ -342,7 +342,7 @@ func readTarget(cfg config.Config, sessions []session.Session, id string, o read
 	for _, s := range targets {
 		if s.ID == id || len(targets) == 1 {
 			h := harnessByName(cfg.Harnesses)[s.Harness]
-			return follow.Target{ID: s.ID, Name: cmp.Or(s.Name, s.Title), Group: s.Group, Format: h.Format, File: s.File, WaitingRe: h.WaitingRe}, nil
+			return follow.Target{ID: s.ID, Name: cmp.Or(s.Name, s.Title), Group: s.Group, Format: h.Format, File: s.File, WaitingRe: h.WaitingRe, Database: s.Database, Isolated: s.Isolated}, nil
 		}
 	}
 	if len(targets) > 1 {
@@ -358,9 +358,9 @@ func (a App) readFollow(cfg config.Config, id string, target follow.Target, o re
 	fo := follow.Options{Since: o.since, WithContent: o.withContent, Events: o.events,
 		PaneTail: func(sid string) string { return a.mux.PaneTail(sid, 40) }}
 	if o.fromNow {
-		fo.Since = cursorFor(target.Format, target.File)
+		fo.Since = target.Cursor()
 	}
-	for target.File == "" {
+	for target.File == "" && !(target.Format == "opencode" && target.Database != "") {
 		select {
 		case <-ctx.Done():
 			return
@@ -376,7 +376,7 @@ func (a App) readFollow(cfg config.Config, id string, target follow.Target, o re
 			fo.Since = 0
 			for _, s := range sessions {
 				if s.ID == fresh.ID && !sessionKnownAfter(s, started) {
-					fo.Since = cursorFor(fresh.Format, fresh.File)
+					fo.Since = fresh.Cursor()
 				}
 			}
 		}
@@ -412,11 +412,6 @@ func prefixMatches(sessions []session.Session, id string) []session.Session {
 	return m
 }
 
-func cursorFor(format, file string) int {
-	_, cursor := session.Turns(format, file, 0)
-	return cursor
-}
-
 func sessionKnownAfter(s session.Session, started time.Time) bool {
 	if started.IsZero() {
 		return false
@@ -431,7 +426,16 @@ func sessionKnownAfter(s session.Session, started time.Time) bool {
 }
 
 func filterActive(sessions []session.Session, snap map[string]live.Entry) []session.Session {
+	var openCode map[string]bool
 	return slices.DeleteFunc(sessions, func(s session.Session) bool {
+		if s.Isolated {
+			if openCode == nil {
+				openCode = live.OpenCodeSessions()
+			}
+			if openCode[s.ID] {
+				return false
+			}
+		}
 		// New agy conversations get their ID after launch, so there may
 		// be no AX process record even when the conversation is open.
 		if s.Harness == "antigravity" && live.AntigravityOpen(s.Database, s.ID) {

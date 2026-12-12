@@ -157,7 +157,7 @@ func TestReadTargetPreservesIdentityAndTranscriptCursor(t *testing.T) {
 	if got.Name != "builder" || got.Group != "run-1" || got.File != path || got.Format != "claude" {
 		t.Fatalf("target identity = %+v, want session name, group and transcript", got)
 	}
-	if cursor := cursorFor(got.Format, got.File); cursor != 1 {
+	if cursor := got.Cursor(); cursor != 1 {
 		t.Fatalf("transcript cursor = %d, want 1", cursor)
 	}
 }

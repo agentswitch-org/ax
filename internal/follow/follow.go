@@ -31,6 +31,20 @@ type Event struct {
 
 type Target struct {
 	ID, Name, Group, Format, File, WaitingRe string
+	Database                                 string
+	Isolated                                 bool
+}
+
+func (t Target) Turns(since int) ([]session.NormTurn, int) {
+	if t.Format == "opencode" && t.Database != "" {
+		return session.OpenCodeTurns(t.Database, t.ID, t.Isolated, since)
+	}
+	return session.Turns(t.Format, t.File, since)
+}
+
+func (t Target) Cursor() int {
+	_, cursor := t.Turns(0)
+	return cursor
 }
 
 type Options struct {
@@ -88,17 +102,22 @@ func Stream(ctx context.Context, t Target, o Options) iter.Seq[Event] {
 				ending = "exit"
 			}
 
-			if st, err := os.Stat(t.File); t.File != "" && err == nil {
+			var fresh []session.NormTurn
+			if t.Format == "opencode" && t.Database != "" {
+				fresh, cursor = t.Turns(cursor)
+				if len(fresh) > 0 {
+					lastMod = time.Now()
+				}
+			} else if st, err := os.Stat(t.File); t.File != "" && err == nil {
 				if st.Size() != lastSize || !st.ModTime().Equal(lastMod) {
 					lastSize, lastMod = st.Size(), st.ModTime()
-					var fresh []session.NormTurn
-					fresh, cursor = session.Turns(t.Format, t.File, cursor)
-					if len(fresh) > 0 {
-						pending = fresh[len(fresh)-1:]
-						if !send(Event{Event: "output", Preview: preview(fresh, o.WithContent)}) {
-							return
-						}
-					}
+					fresh, cursor = t.Turns(cursor)
+				}
+			}
+			if len(fresh) > 0 {
+				pending = fresh[len(fresh)-1:]
+				if !send(Event{Event: "output", Preview: preview(fresh, o.WithContent)}) {
+					return
 				}
 			}
 

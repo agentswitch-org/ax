@@ -55,6 +55,9 @@ func (a App) Hook(args []string) {
 		exitf(2, "usage: ax hook install <harness>")
 	}
 	switch args[1] {
+	case "opencode":
+		exitOnError(installOpenCodeHook(), 1, "ax:")
+		fmt.Println("installed AX OpenCode v2 TUI plugin at", openCodeHookPath())
 	case "claude":
 		exitOnError(installClaudeHook(), 1, "ax:")
 		fmt.Println("installed ax state hooks into", claudeSettingsPath())

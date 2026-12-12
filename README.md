@@ -258,6 +258,20 @@ discovery for that harness. OpenCode v1 and v2 databases are supported. Recogniz
 home environment. WSL also discovers mounted Windows stores; Windows discovers
 running WSL distros. Cross-OS resume requires a compatible harness runtime.
 
+`ax opencode` opens the OpenCode TUI. In v2, AX uses a local TUI plugin to
+follow the selected conversation when you switch tabs. A blank tab has no
+saved Session ID until the first prompt. Use `ax list --json` to find the
+`ses_…` ID, `ax send ID "message"` to submit to the active tab in a verified
+Target, and `ax read ID --follow --from-now` to follow replies. AX reads v1
+and v2 turns directly from SQLite, including replies written while AX is closed.
+
+For OpenCode launched outside AX, run `ax hook install opencode` and reopen
+OpenCode. This also enables tracking if your own CLI plugin list or
+`OPENCODE_CLI_CONFIG_CONTENT` prevents AX from loading its per-launch plugin.
+The hook installs only `plugins/agentswitch-ax/tui.ts` under OpenCode's config
+directory. Delete that file to remove it. The plugin reports the active Session
+ID under AX's state directory, keyed by the TUI process, not the shared server.
+
 Antigravity CLI reads `~/.gemini/antigravity-cli/conversation_summaries.db` and
 its `brain/*/.system_generated/logs/transcript_full.jsonl` files. `ax antigravity`
 starts `agy`; resume uses [`agy --conversation <id>`](https://antigravity.google/docs/cli/conversations/).
