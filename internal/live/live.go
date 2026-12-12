@@ -16,7 +16,12 @@ func dir() string { return axdir.State("live") }
 
 func readDir() string { return axdir.StatePath("live") }
 
-func Remove(id string) { os.Remove(filepath.Join(readDir(), id)) }
+func Remove(id string) {
+	if axdir.ValidateSessionID(id) != nil {
+		return
+	}
+	os.Remove(filepath.Join(readDir(), id))
+}
 
 func Kill(id string) error {
 	e, ok := Snapshot()[id]
@@ -50,7 +55,7 @@ func Snapshot() map[string]Entry {
 		return out
 	}
 	for _, e := range es {
-		if strings.HasPrefix(e.Name(), ".") {
+		if strings.HasPrefix(e.Name(), ".") || axdir.ValidateSessionID(e.Name()) != nil {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(d, e.Name()))

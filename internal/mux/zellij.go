@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -95,7 +96,7 @@ func (z zellij) Open(dir, title, command, sessionID, target string, focus bool) 
 
 func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
 	if parent.SessionID == "" && parent.Session != "" && a.ExactTitle && parent.WindowID == "" {
-		return z.launchNewPath(parent.Session, a)
+		return z.launchNewPath(parent.Session, a, true)
 	}
 	if parent.SessionID == "" || parent.SessionID != parent.Session || parent.WindowID != "" {
 		return errors.New("invalid Zellij session destination")
@@ -128,22 +129,7 @@ func (z zellij) open(dir, title, command, sessionID, owner string, allowCreateOw
 	if current == "" {
 		return fmt.Errorf("run inside Zellij to open a session")
 	}
-	created, cleanup := false, true
-	tab := -1
-	defer func() {
-		if !cleanup {
-			return
-		}
-		var err error
-		if created {
-			_, err = zellijOutput("", "kill-session", owner)
-		} else if tab >= 0 {
-			_, err = zellijOutput(owner, "action", "close-tab-by-id", strconv.Itoa(tab))
-		}
-		if err != nil {
-			axlog.Printf("zellij cleanup: %v", err)
-		}
-	}()
+	a := AgentPlacement{Title: title, Dir: dir, Command: command, Agent: sessionID}
 	if owner == "" {
 		owner = current
 	} else {
@@ -151,76 +137,56 @@ func (z zellij) open(dir, title, command, sessionID, owner string, allowCreateOw
 		if err != nil {
 			return err
 		}
-		found := false
-		for _, name := range names {
-			found = found || name == owner
-		}
-		if !found {
+		if !slices.Contains(names, owner) {
 			if !allowCreateOwner {
 				return fmt.Errorf("Zellij parent %q no longer exists", owner)
 			}
-			spawn := exec.Command("zellij", "attach", "--create-background", owner)
-			spawn.Dir = dir
-			if out, err := spawn.CombinedOutput(); err != nil {
-				return fmt.Errorf("zellij create session: %w: %s", err, out)
-			}
-			created = true
+			return z.launchNewPath(owner, a, focus)
 		}
 	}
-	if !created {
-		args := []string{"action", "new-tab", "--no-focus", "--name", title}
-		if dir != "" {
-			args = append(args, "--cwd", dir)
-		}
-		out, err := zellijOutput(owner, args...)
-		if err != nil {
-			return err
-		}
-		id, err := strconv.Atoi(out)
-		if err != nil || id < 0 {
-			return fmt.Errorf("zellij returned invalid tab ID %q", out)
-		}
-		tab = id
+	args := []string{"action", "new-tab", "--no-focus", "--name", title}
+	if dir != "" {
+		args = append(args, "--cwd", dir)
 	}
-	var anchor *zellijPane
+	out, err := zellijOutput(owner, args...)
+	if err != nil {
+		return err
+	}
+	tab, err := strconv.Atoi(out)
+	if err != nil || tab < 0 {
+		return fmt.Errorf("zellij returned invalid tab ID %q", out)
+	}
 	deadline := time.Now().Add(3 * time.Second)
-	for anchor == nil {
+	for {
 		panes, err := zellijPanes(owner)
-		if err != nil && !created {
-			return err
+		if err != nil {
+			return rollbackZellijTab(owner, tab, err)
 		}
+		var anchor *zellijPane
 		for i := range panes {
 			p := &panes[i]
-			if (tab < 0 || p.TabID == tab) && !p.Plugin && !p.Exited && !p.Suppressed && (anchor == nil || p.Focused) {
+			if p.TabID == tab && !p.Plugin && !p.Exited && !p.Suppressed && (anchor == nil || p.Focused) {
 				anchor = p
 			}
 		}
-		if anchor == nil {
-			if time.Now().After(deadline) {
-				if err != nil {
-					return fmt.Errorf("zellij pane inventory: %w", err)
+		if anchor != nil {
+			if focus {
+				if err := z.Focus(owner + "/terminal_" + strconv.Itoa(anchor.ID)); err != nil {
+					return rollbackZellijTab(owner, tab, err)
 				}
-				return fmt.Errorf("zellij did not create a terminal pane in session %q; attach that session before opening another tab", owner)
 			}
-			time.Sleep(25 * time.Millisecond)
+			return launchZellijPane(owner, *anchor, a, cfg)
 		}
-	}
-	if created {
-		tab = anchor.TabID
-		if _, err := zellijOutput(owner, "action", "rename-tab-by-id", strconv.Itoa(tab), title); err != nil {
-			return err
+		if time.Now().After(deadline) {
+			return fmt.Errorf("Zellij did not confirm a terminal in session %q, tab %d. Check the tab before retrying", owner, tab)
 		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	if focus {
-		if err := z.Focus(owner + "/terminal_" + strconv.Itoa(anchor.ID)); err != nil {
-			return err
-		}
-	}
-	if err := launchZellijPane(owner, *anchor, AgentPlacement{Dir: dir, Command: command, Agent: sessionID}, cfg); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+}
+
+func rollbackZellijTab(owner string, tab int, cause error) error {
+	_, err := zellijOutput(owner, "action", "close-tab-by-id", strconv.Itoa(tab))
+	return errors.Join(cause, err)
 }
 
 func launchZellijPane(owner string, anchor zellijPane, a AgentPlacement, cfg config.Config) error {
@@ -238,15 +204,15 @@ func launchZellijPane(owner string, anchor zellijPane, a AgentPlacement, cfg con
 	args = append(args, "--", runner)
 	args = append(args, argv[1:]...)
 	pane, err := zellijOutput(owner, args...)
-	if err != nil {
-		return err
+	if err == nil {
+		_, _, err = splitZellijTarget(owner + "/" + pane)
 	}
-	if _, _, err := splitZellijTarget(owner + "/" + pane); err != nil {
-		return err
+	if err != nil {
+		return fmt.Errorf("Zellij launch unconfirmed in %q, tab %d. Check the tab before retrying: %w", owner, anchor.TabID, err)
 	}
 	if cfg.MuxCloseOnExit {
 		if _, err := zellijOutput(owner, "action", "close-pane", "--pane-id", strconv.Itoa(anchor.ID)); err != nil {
-			return err
+			return fmt.Errorf("Zellij started %s in %q, tab %d but could not close the initial pane: %w", pane, owner, anchor.TabID, err)
 		}
 	}
 	rememberPane("zellij", owner, pane, a.Agent)

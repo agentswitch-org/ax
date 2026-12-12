@@ -3,9 +3,18 @@ package axdir
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+func ValidateSessionID(id string) error {
+	if id == "." || !filepath.IsLocal(id) || strings.ContainsAny(id, "/\\\x00") {
+		return fmt.Errorf("invalid session ID %q", id)
+	}
+	return nil
+}
 
 func StatePath(sub ...string) string {
 	base := os.Getenv("XDG_STATE_HOME")

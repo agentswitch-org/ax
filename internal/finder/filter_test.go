@@ -1,6 +1,7 @@
 package finder
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -130,6 +131,8 @@ func TestLabelFilterReturnsAll(t *testing.T) {
 
 		{Details: session.Details{ID: "other", Title: "o", Labels: []string{"project=blogwork"}}},
 
+		{Details: session.Details{ID: "longer", Title: "x", Labels: []string{"project=agentswitch-extra"}}},
+
 		{Details: session.Details{ID: "none", Title: "n"}},
 	}
 
@@ -142,6 +145,51 @@ func TestLabelFilterReturnsAll(t *testing.T) {
 		if !want[id] {
 			t.Fatalf("unexpected session %q in label filter results", id)
 		}
+	}
+}
+
+func TestTagColumnMatchesWholeLabel(t *testing.T) {
+	p := &picker{View: View{Config: config.Config{Columns: []string{"tag:project", "title"}},
+		Sessions: []session.Session{
+			{Details: session.Details{ID: "exact", Labels: []string{"project=agentswitch"}}},
+			{Details: session.Details{ID: "longer", Title: "project=agentswitch", Labels: []string{"project=agentswitch-extra"}}},
+			{Details: session.Details{ID: "other", Labels: []string{"project=other"}}},
+		},
+		Meta: map[string]view.RowMeta{}}, collapsed: map[string]bool{},
+		marks: map[string]bool{}, visual: -1, km: keys.Build[[]string](nil),
+	}
+	p.recompute()
+	p.mode = mFilter
+	p.query = "project=agentswitch"
+	p.filterCol = 0
+	p.filterKey = "tag:project"
+	p.recompute()
+	got := filterMatchIDs(p)
+	if len(got) != 1 || got[0] != "exact" {
+		t.Fatalf("tag filter returned %v, want exact", got)
+	}
+	p.query = "agentswitch"
+	p.recompute()
+	if !slices.Contains(filterMatchIDs(p), "exact") {
+		t.Fatal("plain tag text filter dropped the exact row")
+	}
+}
+
+func TestFilterAfterPreviewClickReturnsToSessions(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	g := p.geometry()
+	click(p, g.preview.x+3, g.preview.y+1)
+	if !p.previewFocused {
+		t.Fatal("preview not focused")
+	}
+	p.handle(ev{t: evRune, r: 'i'})
+	if p.mode != mFilter || p.previewFocused {
+		t.Fatal("filter did not take focus")
+	}
+	p.handle(ev{t: evEsc})
+	p.handle(ev{t: evDown})
+	if p.mode != mNormal || p.cursor != 1 {
+		t.Fatalf("mode %d cursor %d", p.mode, p.cursor)
 	}
 }
 

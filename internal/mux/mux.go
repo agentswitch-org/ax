@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/google/uuid"
@@ -173,6 +174,7 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 		if stray, err = ensureSession(target); err != nil {
 			return err
 		}
+		defer killStrayWindow(stray)
 	}
 
 	cmd, cleanup, err := spillLongCmd(cmd)
@@ -184,7 +186,6 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 		cleanup()
 		return err
 	}
-	killStrayWindow(stray)
 	rememberPane("tmux", "", wid, sessionID)
 	if target != "" && focus {
 		focusTarget := wid
@@ -284,7 +285,9 @@ func killStrayWindow(stray string) {
 	if stray == "" {
 		return
 	}
-	exec.Command("tmux", "kill-window", "-t", stray).Run()
+	if err := runTmux("kill-window", "-t", stray); err != nil {
+		axlog.Printf("tmux cleanup %s: %v", stray, err)
+	}
 }
 
 func SessionPane(panes []Pane, id string) (Pane, bool) {
@@ -636,11 +639,11 @@ func (t tmux) MoveWindow(sessionID, target string) error {
 	if err != nil {
 		return err
 	}
+	defer killStrayWindow(stray)
 	if err := runTmux("move-window", "-d", "-s", p.Target(), "-t", tmuxSessionName(target)+":"); err != nil {
 		return err
 	}
 
-	killStrayWindow(stray)
 	return nil
 }
 

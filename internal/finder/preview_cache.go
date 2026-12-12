@@ -88,13 +88,50 @@ func (p *picker) applyPreview(result previewResult) {
 	}
 }
 
+func (p *picker) markPreviewDirty() {
+	p.previewDirty = true
+	s, ok := p.cur()
+	if !ok {
+		p.clearPreview()
+		return
+	}
+	key, query := session.Key(s), p.previewQuery()
+	if p.previewKey == "" || key == p.previewKey {
+		return
+	}
+	p.previewLeft, p.previewTop, p.previewKey = 0, 0, key
+	if cached, ok := p.previewCache[previewID{key, query}]; ok {
+		p.usePreview(cached)
+		return
+	}
+	p.loadingPreview(s, query)
+}
+
+func (p *picker) clearPreview() {
+	p.preview, p.matchLines = nil, nil
+	p.previewTop, p.previewLeft, p.previewKey = 0, 0, ""
+	p.shownPreview = previewID{}
+}
+
+func (p *picker) loadingPreview(s session.Session, query string) {
+	p.shownPreview = previewID{}
+	p.previewStick = query == ""
+	label := "  loading preview"
+	if query != "" {
+		label = "  loading search preview"
+	}
+	if s.Host != "" && p.RemotePreview != nil {
+		label += " from " + s.Host
+	}
+	p.preview, p.matchLines = []string{"", label + " …"}, nil
+	p.previewTop = 0
+}
+
 func (p *picker) buildPreview() {
 	p.previewDirty = false
 	s, ok := p.cur()
 	if !ok {
-		p.preview, p.matchLines = nil, nil
-		p.previewTop, p.previewKey = 0, ""
-		p.shownPreview = previewID{}
+		p.clearPreview()
 		return
 	}
 	key, query := session.Key(s), p.previewQuery()
@@ -115,15 +152,7 @@ func (p *picker) buildPreview() {
 		p.usePreview(result)
 		return
 	}
-	label := "  loading preview"
-	if query != "" {
-		label = "  loading search preview"
-	}
-	if s.Host != "" && p.RemotePreview != nil {
-		label += " from " + s.Host
-	}
-	p.preview, p.matchLines = []string{"", label + " …"}, nil
-	p.previewTop = 0
+	p.loadingPreview(s, query)
 	p.kickPreviewFetch(s, query, nil)
 }
 

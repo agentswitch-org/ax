@@ -177,6 +177,68 @@ func TestResetViewDiscardsPendingRemoteSearch(t *testing.T) {
 	}
 }
 
+func TestSelectionChangeDropsPreviousPreview(t *testing.T) {
+	one := session.Session{Details: session.Details{ID: "one"}}
+	two := session.Session{Details: session.Details{ID: "two"}}
+	p := newTestPicker([]session.Session{one, two}, nil)
+	p.preview = []string{"session one body"}
+	p.previewKey = session.Key(one)
+	p.previewReady = make(chan previewResult, 1)
+	p.move(1)
+	body := strings.Join(p.preview, "\n")
+	if strings.Contains(body, "session one body") || !strings.Contains(body, "loading preview") || !p.previewDirty {
+		t.Fatalf("preview = %q dirty=%v", body, p.previewDirty)
+	}
+	select {
+	case <-p.previewReady:
+		t.Fatal("selection change started preview IO")
+	default:
+	}
+	p.previewCache = map[previewID]previewResult{
+		{key: session.Key(one)}: {previewID: previewID{key: session.Key(one)}, lines: []string{"cached one"}},
+	}
+	p.move(-1)
+	if strings.Join(p.preview, "\n") != "cached one" {
+		t.Fatalf("cached preview = %v", p.preview)
+	}
+	select {
+	case <-p.previewReady:
+		t.Fatal("cached selection started preview IO")
+	default:
+	}
+	p.preview = []string{"old body"}
+	p.markPreviewDirty()
+	if !strings.Contains(strings.Join(p.preview, "\n"), "old body") {
+		t.Fatal("same session refresh cleared the body")
+	}
+}
+
+func TestEscLeavesContentSearchWithoutStaleHits(t *testing.T) {
+	s := session.Session{Details: session.Details{ID: "one"}, File: "transcript"}
+	p := newTestPicker([]session.Session{s}, nil)
+	key := session.Key(s)
+	p.mode = mContent
+	p.query = "needle"
+	old := searchResult{generation: p.searches[localSearch].generation, source: localSearch, query: "needle", hits: map[string]bool{key: true}}
+	p.searches[localSearch].query = "needle"
+	p.searches[localSearch].hits = map[string]bool{key: true}
+	p.handle(ev{t: evEnter})
+	if p.committed != mContent || p.searches[localSearch].query != "needle" || !p.searches[localSearch].hits[key] {
+		t.Fatal("commit dropped the current search")
+	}
+	p.handle(ev{t: evEsc})
+	if p.mode != mNormal || p.searches[localSearch].query != "" || len(p.searches[localSearch].hits) != 0 {
+		t.Fatalf("esc kept hits query=%q hits=%v mode=%d", p.searches[localSearch].query, p.searches[localSearch].hits, p.mode)
+	}
+	p.enter(mContent)
+	p.query = "needle"
+	p.recompute()
+	p.applySearchResult(old)
+	if len(p.matches) != 0 {
+		t.Fatal("previous search populated a new query")
+	}
+}
+
 func TestContentPreviewLoadsOffInputLoop(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "session.txt")
 	if err := os.WriteFile(f, []byte("first\nneedle in a transcript\nlast"), 0o600); err != nil {

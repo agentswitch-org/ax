@@ -386,6 +386,42 @@ func TestTmuxGroupedNewSessionKillsStrayWindow(t *testing.T) {
 	}
 }
 
+func TestTmuxGroupedFailureKillsOwnedInitialWindow(t *testing.T) {
+	installFakeTmux(t)
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "absent.toml"))
+	log := filepath.Join(t.TempDir(), "tmux.log")
+	t.Setenv("TMUX_FAKE_LOG", log)
+	t.Setenv("TMUX_FAKE_FAIL_NEW_WINDOW", "1")
+	if err := (tmux{}).Open("", "title", "claude --resume x", "sid", "group", false); err == nil {
+		t.Fatal("new-window failure was ignored")
+	}
+	calls := readFile(t, log)
+	if !strings.Contains(calls, "kill-window -t @88\n") {
+		t.Fatalf("owned initial window was left behind: %s", calls)
+	}
+	t.Setenv("TMUX_FAKE_FAIL_NEW_WINDOW", "")
+	t.Setenv("TMUX_FAKE_HAS_SESSION", "1")
+	t.Setenv("TMUX_FAKE_FAIL_MOVE", "1")
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tfixture\t@5\tfixture\t0\t0\t@5\tsid\tclaude\t/project\t100\t0\t/dev/tty-test\tclaude\n")
+	if err := os.WriteFile(log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := (tmux{}).MoveWindow("sid", "group"); err == nil {
+		t.Fatal("move-window failure was ignored")
+	}
+	calls = readFile(t, log)
+	if !strings.Contains(calls, "move-window") || strings.Contains(calls, "kill-window") || strings.Contains(calls, "new-session") {
+		t.Fatalf("existing session was cleaned up: %s", calls)
+	}
+	t.Setenv("TMUX_FAKE_HAS_SESSION", "")
+	if err := (tmux{}).MoveWindow("sid", "group"); err == nil {
+		t.Fatal("expected move failure")
+	}
+	if calls = readFile(t, log); strings.Count(calls, "kill-window -t @88") != 1 || strings.Count(calls, "move-window") != 2 {
+		t.Fatal(calls)
+	}
+}
+
 func TestTmuxGroupedExistingSessionNoStrayKill(t *testing.T) {
 	installFakeTmux(t)
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "absent.toml"))
@@ -446,7 +482,18 @@ kill-window)
 	exit 0
 	;;
 new-window)
+	if [ "$TMUX_FAKE_FAIL_NEW_WINDOW" = "1" ]; then
+		echo "new-window failed" >&2
+		exit 45
+	fi
 	echo "@123"
+	exit 0
+	;;
+move-window)
+	if [ "$TMUX_FAKE_FAIL_MOVE" = "1" ]; then
+		echo "move-window failed" >&2
+		exit 46
+	fi
 	exit 0
 	;;
 list-clients)

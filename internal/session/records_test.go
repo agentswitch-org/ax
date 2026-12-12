@@ -94,6 +94,40 @@ func TestRecordDecoderPreservesCursorAndClearsMalformedValues(t *testing.T) {
 	}
 }
 
+func TestTurnsRetryUnterminatedRecord(t *testing.T) {
+	for _, format := range []string{"codex", "grok"} {
+		t.Run(format, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "chat", "updates.jsonl")
+			if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			record := `{"type":"response_item","payload":{"type":"message","role":"user","content":"hello"}}`
+			if format == "grok" {
+				record = `{"method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"}}}}`
+			}
+			write := func(data string) {
+				if err := os.WriteFile(path, []byte("invalid\n"+data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(record[:len(record)-1])
+			turns, cursor := Turns(format, path, 0)
+			if cursor != 1 || len(turns) != 0 {
+				t.Fatal(cursor, turns)
+			}
+			write(record)
+			turns, cursor = Turns(format, path, cursor)
+			if cursor != 2 || len(turns) != 1 || turns[0].Text != "hello" || turns[0].Seq != 2 {
+				t.Fatal(cursor, turns)
+			}
+			write(record + "\n")
+			if extra, end := Turns(format, path, cursor); end != 2 || len(extra) != 0 {
+				t.Fatal(end, extra)
+			}
+		})
+	}
+}
+
 type failedRecordReader struct{ err error }
 
 func (r failedRecordReader) Read([]byte) (int, error) { return 0, r.err }

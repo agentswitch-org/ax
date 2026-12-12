@@ -4,6 +4,9 @@ import "testing"
 
 func TestIsYolo(t *testing.T) {
 	yes := []string{
+		"'sh' '-c' 'exec grok --always-approve'",
+		"'codex' '--sandbox=danger-full-access'",
+		"& 'claude' '--permission-mode' 'bypassPermissions'",
 		"claude --session-id 'x' --dangerously-skip-permissions 'do the task'",
 		"codex --yolo 'task'",
 		"codex --dangerously-bypass-approvals-and-sandbox",
@@ -11,11 +14,21 @@ func TestIsYolo(t *testing.T) {
 		"claude --permission-mode bypassPermissions",
 
 		`claude --append-system-prompt 'You'\''re the orchestrator' --dangerously-skip-permissions 'task'`,
+		"claude '--yolo'",
+		`claude "--dangerously-skip-permissions"`,
 	}
 	no := []string{
+		"codex --full-auto",
+		"codex -- --yolo",
+		"codex --yolo-extra",
+		"codex --model=--yolo",
+		"claude 'bypassPermissions'",
+		"codex 'danger-full-access'",
 		"claude --session-id 'x' 'document the --dangerously-skip-permissions flag'",
 		"pi --session 'y'",
 		"claude 'is --yolo safe?'",
+		`claude "is --yolo safe?"`,
+		`claude "document the --dangerously-skip-permissions flag"`,
 	}
 	for _, c := range yes {
 		if !IsYolo(c) {

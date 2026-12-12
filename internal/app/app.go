@@ -1633,27 +1633,32 @@ func resumeCmd(h config.Harness, s session.Session, override *string) string {
 	return transcriptCommand(h, cmp.Or(s.Database, s.File), cmd)
 }
 
-func launchCmd(h config.Harness, override *string, newid string) string {
+func launchCmd(h config.Harness, override *string, newid, dir string) string {
 	return fillTemplate(h.Launch, map[string]string{
-		"newid": newid, "args": argsFor(h, override),
+		"newid": newid, "args": argsFor(h, override), "dir": dir,
 	})
 }
 
 func fillTemplate(tmpl string, vals map[string]string) string {
 	if vals["model"] == "" {
 		tmpl = dropFlagged(tmpl, "{model}")
-	} else {
-		tmpl = strings.ReplaceAll(tmpl, "{model}", quoteVal(vals["model"]))
 	}
-	tmpl = strings.NewReplacer(
+	args := strings.TrimSpace(vals["args"])
+	if args == "" {
+		tmpl = strings.ReplaceAll(tmpl, " {args}", "")
+	} else if !strings.Contains(tmpl, "{args}") {
+		tmpl += " {args}"
+	}
+	return strings.NewReplacer(
 		"{session}", quoteVal(vals["session"]),
 		"{transcript}", quoteVal(vals["transcript"]),
 		"{isolation}", quoteVal(vals["isolation"]),
 		"{id}", quoteVal(vals["id"]),
-		"{dir}", quoteVal(vals["dir"]),
+		"{dir}", shell.Quote(cmp.Or(vals["dir"], ".")),
 		"{newid}", quoteVal(vals["newid"]),
+		"{model}", quoteVal(vals["model"]),
+		"{args}", args,
 	).Replace(tmpl)
-	return fillArgs(tmpl, vals["args"])
 }
 
 func dropFlagged(tmpl, ph string) string {
@@ -1684,16 +1689,4 @@ func argsFor(h config.Harness, override *string) string {
 		return *override
 	}
 	return h.Args
-}
-
-func fillArgs(tmpl, args string) string {
-	args = strings.TrimSpace(args)
-	if args == "" {
-		tmpl = strings.ReplaceAll(tmpl, " {args}", "")
-		return strings.ReplaceAll(tmpl, "{args}", "")
-	}
-	if strings.Contains(tmpl, "{args}") {
-		return strings.ReplaceAll(tmpl, "{args}", args)
-	}
-	return tmpl + " " + args
 }

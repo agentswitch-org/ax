@@ -4,6 +4,34 @@ AX finds coding-agent Sessions across harnesses. Use the CLI directly, from any
 working directory. Use `ax help` for syntax. Bare `ax`, `ax pick`, and `ax new`
 open interactive interfaces; they aren't discovery calls.
 
+## Start or reuse a Session
+
+Before starting, resuming, or delegating work, check for `ax` and inspect the
+live mux inventory. Environment variables can be stale. If sandbox restrictions
+block the socket, retry with the required access. Delegate only when asked.
+
+When AX and a supported mux are available, use AX in a visible Target unless
+the user explicitly requests another method. This includes work in isolated
+directories and jobs that return a final report. Direct harness launches,
+print mode, and background processes can leave a transcript without a Target.
+
+1. Match the requested live Session with `ax list --json` and the mux inventory.
+   To delegate to it, use `ax send` as described below. Don't resume a second copy.
+2. For an authorized new Session, use the requested Target. A Target is a tmux
+   session and window, Zellij session and tab, or Herdr workspace (Desktop
+   space) and tab. If only a parent is specified, create a child there. Prefer
+   the existing harness parent when no destination was given. Verify native IDs.
+3. Use the mux to place the interactive `ax <harness>` command in the intended
+   directory without replacing the caller. For example, with a verified tmux
+   parent ID and a new window, run
+   `tmux new-window -d -P -F '#{window_id} #{pane_id}' -t "${parent_id}:" -c "$workdir" -- ax grok`.
+   This preserves focus. Use native placement for other supported muxes.
+4. Check the new pane and match its Session ID, harness, directory and live
+   state in AX before sending the task. If indexing requires an initial prompt,
+   pass a short non-sensitive prompt to the interactive launch. Report the ID
+   and Target. Use `ax read` to monitor through completion. If placement or
+   identity can't be verified, report the blocker. Don't guess or start a duplicate.
+
 ## Find the right Session
 
 - Start with `ax list --json`. Read the `sessions` array: match the full `id`,
@@ -53,7 +81,5 @@ open interactive interfaces; they aren't discovery calls.
    `ax read ID --follow --from-now --timeout 30s`. If no reply is visible,
    report “sent, awaiting reply.” Don't resend automatically.
 
-If asked to start a fresh Session instead, `ax codex "your task"` (or another
-configured harness) launches interactively in the current terminal. It does
-not return a supervised background worker. For a separate interactive Session,
-use a separate terminal or supported mux. AX doesn't schedule jobs or retries.
+Outside a mux, `ax <harness>` launches in the current terminal. It takes over
+that terminal. AX doesn't schedule jobs or retries.

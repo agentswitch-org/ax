@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
@@ -34,6 +35,9 @@ func transcriptFiles(h config.Harness, glob string, re *regexp.Regexp, idIdx int
 						continue
 					}
 					file.sess.ID = m[idIdx]
+				}
+				if file.sess != nil && axdir.ValidateSessionID(file.sess.ID) != nil {
+					continue
 				}
 				files[i] = file
 			}

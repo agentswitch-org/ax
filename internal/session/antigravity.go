@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 )
 
@@ -81,7 +82,7 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 			axlog.Printf("antigravity summary: %v", err)
 			continue
 		}
-		if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
+		if axdir.ValidateSessionID(id) != nil {
 			continue
 		}
 		s := Session{}

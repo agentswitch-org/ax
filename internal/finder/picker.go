@@ -554,7 +554,7 @@ func (p *picker) recomputeKeeping(ref rowRef) {
 	p.working = slices.ContainsFunc(p.matches, func(i int) bool {
 		return i >= 0 && p.Meta[session.Key(p.Sessions[i])].Activity == state.Working
 	})
-	p.previewDirty = true
+	p.markPreviewDirty()
 }
 
 func (p *picker) pinAttention(matches []int) []int {
@@ -611,7 +611,18 @@ func (p *picker) fuzzy(base []int, query string) []int {
 	col := p.filterColumn()
 
 	var matches func(string) bool
-	if strings.Contains(query, "=") {
+	if key, value, ok := strings.Cut(query, "="); ok {
+		if col >= 0 && key != "" && value != "" {
+			column := view.ColumnKey(p.Config, col)
+			if column == "tags" || strings.HasPrefix(column, "tag:") {
+				return appendMatches(nil, base, func(i int) bool {
+					if column != "tags" && !strings.EqualFold(column, "tag:"+key) {
+						return false
+					}
+					return slices.ContainsFunc(p.Sessions[i].Labels, func(label string) bool { return strings.EqualFold(label, query) })
+				})
+			}
+		}
 		q := strings.ToLower(query)
 		matches = func(text string) bool { return strings.Contains(strings.ToLower(text), q) }
 	} else if p.mode == mNormal {
@@ -1583,6 +1594,10 @@ func (p *picker) selectColumn(delta int) {
 }
 
 func (p *picker) enter(mode int) {
+	p.previewFocused = false
+	if p.contentMode() || mode == mContent {
+		p.resetContentSearch()
+	}
 	p.mode = mode
 	p.query = ""
 	p.committed = 0
@@ -1605,7 +1620,7 @@ func (p *picker) move(d int) {
 	}
 	p.cursor = clamp(p.cursor+d, 0, len(p.matches)-1)
 	p.fixScroll()
-	p.previewDirty = true
+	p.markPreviewDirty()
 }
 
 func (p *picker) fixScroll() {

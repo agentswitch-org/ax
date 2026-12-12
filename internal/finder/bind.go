@@ -54,10 +54,10 @@ func (p *picker) runBind(b config.Bind) bool {
 func expandBind(tpl string, s session.Session, file string) string {
 	file = config.ExpandHome(file)
 	return strings.NewReplacer(
-		"{id}", shell.QuotePosix(s.ID),
-		"{run}", shell.QuotePosix(s.Group),
-		"{dir}", shell.QuotePosix(s.Dir),
-		"{transcript}", shell.QuotePosix(s.File),
-		"{file}", shell.QuotePosix(file),
+		"{id}", shell.Quote(s.ID),
+		"{run}", shell.Quote(s.Group),
+		"{dir}", shell.Quote(s.Dir),
+		"{transcript}", shell.Quote(s.File),
+		"{file}", shell.Quote(file),
 	).Replace(tpl)
 }

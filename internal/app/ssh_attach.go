@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -67,7 +68,7 @@ func sshPane(panes []mux.Pane, s session.Session, pid int) (string, error) {
 	unknown := false
 	for _, p := range panes {
 		if p.SessionID != s.ID && (pid == 0 || pid != p.PID) {
-			if p.SessionID == "" && s.Dir != "" && p.Cwd == s.Dir && (p.Cmd == s.Harness || p.Agent == s.Harness) {
+			if p.SessionID == "" && sameWorkDir(p.Cwd, s.Dir) && (p.Cmd == s.Harness || p.Agent == s.Harness) {
 				unknown = true
 			}
 			continue
@@ -84,6 +85,13 @@ func sshPane(panes []mux.Pane, s session.Session, pid int) (string, error) {
 		return "", fmt.Errorf("cannot identify the running harness's tmux pane; refusing to start another process")
 	}
 	return target, nil
+}
+
+func sameWorkDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 func sshTmuxRoute(path string, persist bool, panes []mux.Pane, pid int, h config.Harness, s session.Session, override *string) ([]string, error) {

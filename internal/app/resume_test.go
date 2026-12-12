@@ -81,8 +81,21 @@ func TestResumeEmptyDirStaysUnquoted(t *testing.T) {
 	s := session.Session{Details: session.Details{ID: "abc", Dir: "", Model: "opus"}}
 	empty := ""
 	got := resumeCmd(h, s, &empty)
-	if strings.Contains(got, "cd ''") {
-		t.Fatalf("empty dir must not become cd '', got: %q", got)
+	if strings.Contains(got, "cd ''") || !strings.HasPrefix(got, "cd "+shell.Quote(".")+" && ") {
+		t.Fatalf("empty dir must preserve the current directory, got: %q", got)
+	}
+}
+
+func TestFillTemplateSubstitutesLiteralsOnce(t *testing.T) {
+	h := config.Harness{Resume: "cd {dir} && tool --model {model} {args}", Launch: "tool {dir} {newid}", Args: "--extra {dir}"}
+	s := session.Session{Details: session.Details{ID: "abc", Dir: "see {args}", Model: "see {dir}"}}
+	want := "cd " + shell.Quote(s.Dir) + " && tool --model " + shell.Quote(s.Model) + " " + h.Args
+	if got := resumeCmd(h, s, nil); got != want {
+		t.Fatalf("resume = %q, want %q", got, want)
+	}
+	want = "tool " + shell.Quote("/work/{id}") + " " + shell.Quote("id {args}") + " " + h.Args
+	if got := launchCmd(h, nil, "id {args}", "/work/{id}"); got != want {
+		t.Fatalf("launch = %q, want %q", got, want)
 	}
 }
 

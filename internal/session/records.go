@@ -11,11 +11,12 @@ import (
 )
 
 type recordDecoder[T any] struct {
-	reader  *bufio.Reader
-	readErr error
-	Err     error
-	Cursor  int
-	Record  T
+	reader    *bufio.Reader
+	readErr   error
+	retryLast bool
+	Err       error
+	Cursor    int
+	Record    T
 }
 
 func newRecordDecoder[T any](r io.Reader) *recordDecoder[T] {
@@ -50,6 +51,7 @@ func (d *recordDecoder[T]) Next() bool {
 				return false
 			}
 			d.Cursor++
+			d.retryLast = syntax != nil && errors.Is(d.readErr, io.EOF)
 			continue
 		}
 		d.Cursor++
@@ -58,6 +60,13 @@ func (d *recordDecoder[T]) Next() bool {
 	}
 	d.Err = d.readErr
 	return false
+}
+
+func (d *recordDecoder[T]) resumeCursor() int {
+	if d.retryLast {
+		return d.Cursor - 1
+	}
+	return d.Cursor
 }
 
 func parseRecords[T any](path string, consume func(*Session, *T)) *Session {

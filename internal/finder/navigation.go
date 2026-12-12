@@ -24,13 +24,7 @@ func (p *picker) resetView() {
 	p.marks = map[string]bool{}
 	p.clearVisual()
 	p.awaitingBind = false
-	for i := range p.searches {
-		s := &p.searches[i]
-		if s.timer != nil {
-			s.timer.Stop()
-		}
-		s.hits, s.query, s.again = nil, "", false
-	}
+	p.resetContentSearch()
 	p.saveCurrentPrefs()
 	p.recomputeKeeping(ref)
 	p.notice = "view reset: main sessions, including archived"

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
@@ -117,6 +118,9 @@ func Index(cfg config.Config) []Session {
 		}
 		for priority, store := range h.EffectiveStores() {
 			add := func(s Session) {
+				if axdir.ValidateSessionID(s.ID) != nil {
+					return
+				}
 				if prev, found := seenID[s.ID]; found {
 					if prev.store == priority && s.Last.After(out[prev.row].Last) {
 						out[prev.row] = inStore(s, h, store)
@@ -419,9 +423,9 @@ type codexRec struct {
 		Source                     json.RawMessage `json:"source"`
 		Content                    json.RawMessage `json:"content"`
 		CtxWindow                  int             `json:"model_context_window"`
-		Info                       struct {
-			Total codexTokUsage `json:"total_token_usage"`
-			Last  codexTokUsage `json:"last_token_usage"`
+		Info                       *struct {
+			Total *codexTokUsage `json:"total_token_usage"`
+			Last  *codexTokUsage `json:"last_token_usage"`
 		} `json:"info"`
 	} `json:"payload"`
 }
@@ -464,13 +468,15 @@ func parseCodex(path string) *Session {
 			if p.Type == "task_started" && p.CtxWindow > 0 {
 				s.CtxWindow = p.CtxWindow
 			}
-			if p.Type == "token_count" {
-				if in := p.Info.Total.Input - p.Info.Total.Cached; in > 0 {
-					s.InTok = in
+			if p.Type == "token_count" && p.Info != nil {
+				if total := p.Info.Total; total != nil {
+					s.InTok = max(0, total.Input-total.Cached)
+					s.CacheReadT = total.Cached
+					s.OutTok = total.Output
 				}
-				s.CacheReadT = p.Info.Total.Cached
-				s.OutTok = p.Info.Total.Output
-				s.CtxTok = p.Info.Last.Input
+				if p.Info.Last != nil {
+					s.CtxTok = p.Info.Last.Input
+				}
 			}
 		case "response_item":
 			txt := ""

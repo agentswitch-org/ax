@@ -31,6 +31,8 @@ func TestSSHAttachRequiresUnambiguousPane(t *testing.T) {
 		{"linked window", []mux.Pane{pane, pane}, 42, "%7", false},
 		{"live outside visible panes", nil, 42, "", true},
 		{"unidentified native harness in project", []mux.Pane{{ID: "%9", Cmd: "codex", Cwd: s.Dir}}, 0, "", true},
+		{"equivalent cwd", []mux.Pane{{ID: "%9", Cmd: "codex", Cwd: "/project/./"}}, 0, "", true},
+		{"different cwd", []mux.Pane{{ID: "%9", Cmd: "codex", Cwd: "/project "}}, 0, "", false},
 		{"unidentified interpreted harness in project", []mux.Pane{{ID: "%9", Cmd: "node", Agent: "codex", Cwd: s.Dir}}, 0, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

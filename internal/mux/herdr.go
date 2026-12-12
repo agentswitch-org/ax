@@ -468,6 +468,9 @@ func (h herdr) createWorkspace(name, dir string) (herdrCreated, error) {
 }
 
 func (h herdr) Open(dir, title, cmd, sessionID, target string, focus bool) error {
+	if strings.TrimSpace(cmd) == "" {
+		return errors.New("refusing to open an empty Herdr command")
+	}
 	snap, err := h.snapshot()
 	if err != nil {
 		return err
@@ -480,8 +483,14 @@ func (h herdr) Open(dir, title, cmd, sessionID, target string, focus bool) error
 			return err
 		}
 	}
-	_, err = h.launch(workspace, replaceTab, AgentPlacement{Agent: sessionID, Title: prefixName(title), Dir: dir, Command: cmd}, focus)
-	return err
+	pane, err := h.launch(workspace, replaceTab, AgentPlacement{Agent: sessionID, Title: prefixName(title), Dir: dir, Command: cmd}, focus)
+	if err != nil {
+		return err
+	}
+	if sessionID != "" {
+		rememberPane("herdr", "", pane.ID, sessionID)
+	}
+	return nil
 }
 
 func (h herdr) resolveWorkspace(snap herdrSnapshot, name, dir string) (string, string, error) {
@@ -535,6 +544,9 @@ func (h herdr) launch(workspace, replaceTab string, a AgentPlacement, focus bool
 		}
 	}
 	if err := h.call("layout.apply", params, &out); err != nil {
+		if replaceTab != "" {
+			return herdrPane{}, fmt.Errorf("Herdr launch unconfirmed in new workspace %s, tab %s. Check it before retrying: %w", workspace, replaceTab, err)
+		}
 		return herdrPane{}, err
 	}
 	pane := herdrPane{ID: out.Layout.Pane, Tab: out.Layout.Tab, Workspace: out.Layout.Workspace}
@@ -545,7 +557,6 @@ func (h herdr) launch(workspace, replaceTab string, a AgentPlacement, focus bool
 		if err := h.tag(pane.ID, a.Agent); err != nil {
 			return pane, fmt.Errorf("started Herdr pane %s in workspace %s, tab %s, but tagging failed: %w", pane.ID, pane.Workspace, pane.Tab, err)
 		}
-		rememberPane("herdr", "", pane.ID, a.Agent)
 	}
 	return pane, nil
 }
@@ -657,11 +668,13 @@ func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location,
 	}
 	workspace, replaceTab := dst.SessionID, ""
 	if workspace == "" && a.Pane == "" {
-		made, err := h.createWorkspace(dst.Session, a.Dir)
+		if strings.TrimSpace(a.Command) == "" {
+			return Location{}, errors.New("refusing to open an empty Herdr command")
+		}
+		workspace, replaceTab, err = h.resolveWorkspace(snap, dst.Session, a.Dir)
 		if err != nil {
 			return Location{}, err
 		}
-		workspace, replaceTab = made.Workspace.ID, made.Tab.ID
 	}
 	pane := herdrPane{ID: a.Pane}
 	if a.Pane == "" {
@@ -670,13 +683,35 @@ func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location,
 			return Location{}, err
 		}
 	}
+	if a.Pane != "" && workspace != "" && dst.WindowID == "" {
+		for _, src := range snap.Panes {
+			if src.ID != a.Pane || src.Workspace != workspace || src.Tab == "" {
+				continue
+			}
+			sole := true
+			for _, other := range snap.Panes {
+				if other.Workspace == workspace && other.Tab == src.Tab && other.ID != src.ID {
+					sole = false
+					break
+				}
+			}
+			if sole {
+				if tag := herdrSession(src.Tokens); tag != "" && a.Agent != "" && tag != a.Agent {
+					return Location{}, errors.New("Herdr pane belongs to another Session")
+				}
+				pane = src
+				dst.WindowID = src.Tab
+			}
+			break
+		}
+	}
 	if dst.WindowID != "" && pane.Tab != dst.WindowID {
 		staged := pane
 		pane, err = h.move(pane.ID, herdrParams{"type": "tab", "tab_id": dst.WindowID, "split": "right"}, focus)
 		if err != nil && a.Pane == "" {
 			pane, err = h.recoverStagedPane(staged, dst, focus, err)
 		}
-	} else if a.Pane != "" {
+	} else if a.Pane != "" && pane.Tab == "" {
 		destination := herdrParams{"type": "new_tab", "workspace_id": workspace, "label": a.Title}
 		if workspace == "" {
 			destination = herdrParams{"type": "new_workspace", "label": dst.Session, "tab_label": a.Title}

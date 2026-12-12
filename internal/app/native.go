@@ -105,7 +105,7 @@ func launchPlan(h config.Harness, dir, id, args string) (nativeCommand, error) {
 	if len(h.LaunchArgv) > 0 {
 		p.Argv = nativeArgv(h.LaunchArgv, map[string]string{"newid": id, "dir": dir}, args)
 	} else if strings.TrimSpace(h.Launch) != "" {
-		_, p.Argv = shell.ExecReplaceArgs(launchCmd(h, &args, id))
+		_, p.Argv = shell.ExecReplaceArgs(launchCmd(h, &args, id, dir))
 	} else {
 		return p, fmt.Errorf("harness %q has no launch command", h.Name)
 	}

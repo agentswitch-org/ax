@@ -38,6 +38,7 @@ printf '\n' >> "$AX_ZELLIJ_LOG"
 if [ "$1" = --session ]; then shift 2; fi
 if [ "$2" = "$AX_ZELLIJ_FAIL" ]; then printf 'fixture failure\n' >&2; exit 7; fi
 case "$1:$2" in
+ list-sessions:--short) printf 'fixture\nexited\n' ;;
  list-sessions:*) printf 'fixture [Created 1s ago]\nexited [Created 2s ago] (EXITED - attach to resurrect)\n' ;;
  action:list-panes) cat "$AX_ZELLIJ_PANES" ;;
  action:new-tab) printf 'fixture warning\n' >&2; printf '%s\n' "${AX_ZELLIJ_TAB-3}" ;;
@@ -205,6 +206,30 @@ func TestZellijOpenTargetsNewShellAndRollsBackFailures(t *testing.T) {
 	}
 	if err := z.Open("", "project", " \n", "chat", "", false); err == nil {
 		t.Fatal("empty command accepted")
+	}
+}
+
+func TestZellijPreservesSavedSession(t *testing.T) {
+	log, _ := fakeZellij(t)
+	z := zellij{}
+	if err := z.open("", "test", "cat", "chat", "exited", true, false); err == nil {
+		t.Fatal("accepted an exited session")
+	}
+	if _, err := z.createLocation(Location{}, "exited"); err == nil {
+		t.Fatal("recreated a saved session")
+	}
+	calls := readFile(t, log)
+	for _, cmd := range []string{"<attach>", "<rename-tab-by-id>", "<--in-place>", "<kill-session>"} {
+		if strings.Contains(calls, cmd) {
+			t.Fatal(calls)
+		}
+	}
+	t.Setenv("AX_ZELLIJ_FAIL", "list-panes")
+	if _, err := z.createLocation(Location{SessionID: "fixture", Session: "fixture"}, "new"); err == nil {
+		t.Fatal("ignored failed inventory")
+	}
+	if calls = readFile(t, log); !strings.Contains(calls, "<close-tab-by-id><3>") {
+		t.Fatal(calls)
 	}
 }
 

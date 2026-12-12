@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/axlog"
 )
 
 type Meta struct {
@@ -30,9 +31,30 @@ func readDir() string { return axdir.StatePath("meta") }
 
 func readPath(id string) string { return filepath.Join(readDir(), id+".json") }
 
+func readMeta(file string) (Meta, error) {
+	var m *Meta
+	if err := axdir.ReadJSON(file, &m); err != nil {
+		return Meta{}, err
+	}
+	if m == nil {
+		return Meta{}, fmt.Errorf("metadata must contain a JSON object")
+	}
+	return *m, nil
+}
+
 func Load(id string) Meta {
-	var m Meta
-	axdir.ReadJSON(readPath(id), &m)
+	if axdir.ValidateSessionID(id) != nil {
+		return Meta{}
+	}
+	m, err := readMeta(readPath(id))
+	if err != nil && !os.IsNotExist(err) {
+		axlog.Printf("read metadata %q: %v", id, err)
+		loadAll.Lock()
+		defer loadAll.Unlock()
+		if loadAll.dir == readDir() {
+			return loadAll.out[id]
+		}
+	}
 	return m
 }
 
@@ -52,16 +74,22 @@ func LoadAll() map[string]Meta {
 	loadAll.Lock()
 	defer loadAll.Unlock()
 	now := time.Now().UnixNano()
+	var mt int64
 	if fi, err := os.Stat(d); err == nil {
-		mt := fi.ModTime().UnixNano()
+		mt = fi.ModTime().UnixNano()
 		if loadAll.out != nil && loadAll.dir == d && loadAll.mtime == mt && mt <= loadAll.scanned-mtimeSlack {
 			return loadAll.out
 		}
-		defer func() { loadAll.dir, loadAll.mtime, loadAll.scanned = d, mt, now }()
 	}
 
 	es, err := os.ReadDir(d)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			axlog.Printf("read metadata directory: %v", err)
+			if loadAll.dir == d {
+				return loadAll.out
+			}
+		}
 		loadAll.out = nil
 		return map[string]Meta{}
 	}
@@ -71,15 +99,30 @@ func LoadAll() map[string]Meta {
 		if !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		var m Meta
-		axdir.ReadJSON(filepath.Join(d, name), &m)
-		out[strings.TrimSuffix(name, ".json")] = m
+		id := strings.TrimSuffix(name, ".json")
+		if axdir.ValidateSessionID(id) != nil {
+			continue
+		}
+		m, err := readMeta(filepath.Join(d, name))
+		if err != nil {
+			mt = 0
+			axlog.Printf("read metadata %q: %v", id, err)
+			if prev, ok := loadAll.out[id]; ok && loadAll.dir == d {
+				out[id] = prev
+			}
+			continue
+		}
+		out[id] = m
 	}
+	loadAll.dir, loadAll.mtime, loadAll.scanned = d, mt, now
 	loadAll.out = out
 	return out
 }
 
 func Save(id string, m Meta) error {
+	if err := axdir.ValidateSessionID(id); err != nil {
+		return err
+	}
 	m.Updated = time.Now()
 	if err := axdir.WriteJSON(path(id), m); err != nil {
 		return err
@@ -89,6 +132,9 @@ func Save(id string, m Meta) error {
 }
 
 func Update(id string, fn func(*Meta)) error {
+	if err := axdir.ValidateSessionID(id); err != nil {
+		return err
+	}
 	file := path(id)
 	lock, err := os.OpenFile(file+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -98,15 +144,12 @@ func Update(id string, fn func(*Meta)) error {
 	if err := axdir.Lock(lock, true); err != nil {
 		return err
 	}
-	m := new(Meta)
-	if err := axdir.ReadJSON(file, &m); err != nil && !os.IsNotExist(err) {
+	m, err := readMeta(file)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if m == nil {
-		return fmt.Errorf("metadata must contain a JSON object")
-	}
-	fn(m)
-	return Save(id, *m)
+	fn(&m)
+	return Save(id, m)
 }
 
 func SetArchived(id string, archived bool) error {
@@ -123,8 +166,6 @@ func SetArchived(id string, archived bool) error {
 func invalidateLoadAll() {
 	loadAll.Lock()
 	defer loadAll.Unlock()
-	loadAll.out = nil
-	loadAll.dir = ""
 	loadAll.mtime = 0
 	loadAll.scanned = 0
 }

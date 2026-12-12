@@ -308,17 +308,12 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 		dst.Instance = s.instance
 		dst.SessionID = "sp" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
-	if dst.WindowID == "" {
-		dst.WindowID = "tb" + strings.ReplaceAll(uuid.NewString(), "-", "")
-		dst.Window = a.Title
-	}
-	_, spaceExists := s.Windows[(Location{Instance: s.instance, SessionID: dst.SessionID}).Key()]
-	_, tabExists := s.Windows[dst.Key()]
-	newSpace, newTab := !spaceExists, !tabExists
-
 	id := a.Pane
 	if p, ok := SessionPane(s.Panes, a.Agent); ok {
 		if mode != moveDesktop {
+			if !p.Location.IsTarget() {
+				return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
+			}
 			if focus {
 				err = d.Focus(p.ID)
 			}
@@ -329,6 +324,27 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 		}
 		id = p.ID
 	}
+	if mode == moveDesktop && id != "" && dst.WindowID == "" {
+		if loc, ok := s.shown[id]; ok && loc.IsTarget() && loc.ParentKey() == dst.ParentKey() {
+			sole := true
+			for otherID, other := range s.shown {
+				if otherID != id && other.Key() == loc.Key() {
+					sole = false
+					break
+				}
+			}
+			if sole {
+				dst = loc
+			}
+		}
+	}
+	if dst.WindowID == "" {
+		dst.WindowID = "tb" + strings.ReplaceAll(uuid.NewString(), "-", "")
+		dst.Window = a.Title
+	}
+	_, spaceExists := s.Windows[(Location{Instance: s.instance, SessionID: dst.SessionID}).Key()]
+	_, tabExists := s.Windows[dst.Key()]
+	newSpace, newTab := !spaceExists, !tabExists
 	src := s.shown[id]
 	labels := map[string]string{"herdr.space": dst.SessionID, "herdr.tab": dst.WindowID, desktopAgent: a.Agent}
 	if id == "" {
@@ -384,7 +400,7 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 
 func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (string, error) {
 	for _, t := range s.terminals {
-		if a.Agent != "" && t.Labels[desktopAgent] == a.Agent && t.Foreground == nil {
+		if a.Agent != "" && t.Labels[desktopAgent] == a.Agent && (t.Foreground == nil || t.Labels[desktopPID] == "") {
 			return "", fmt.Errorf("terminal %s is already starting or recovering this conversation", t.Address)
 		}
 	}
@@ -409,10 +425,13 @@ func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (str
 	}
 	var t desktopTerminal
 	if err := desktopCore("terminal.run", args, &t); err != nil {
-		return "", err
+		return "", fmt.Errorf("Herdr Desktop launch unconfirmed. Check the Target before retrying: %w", err)
 	}
-	if !desktopAddress(t.Address) || t.State != "live" {
+	if !desktopAddress(t.Address) {
 		return "", errors.New("Herdr Core did not start a live local terminal")
+	}
+	if t.State != "live" {
+		return "", fmt.Errorf("Herdr Core did not confirm whether terminal %s is live", t.Address)
 	}
 	return t.Address, nil
 }

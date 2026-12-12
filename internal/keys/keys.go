@@ -119,7 +119,7 @@ var Defs = []Def{
 	{Move, "session", "move selected sessions to a target", []string{"M"}},
 	{OpenWin, "session", "reopen a target for the selected session and attach it", []string{"o"}},
 	{Open, "session", "resume the session with no extra flags", []string{"e"}},
-	{OpenArgs, "session", "resume the session, prompting for flags", []string{"E"}},
+	{OpenArgs, "session", "resume the session with configured flags", []string{"E"}},
 	{Kill, "session", "stop the selected sessions", []string{"x"}},
 	{New, "session", "start a new session with no extra flags", []string{"c", "ctrl-n"}},
 	{NewArgs, "session", "start a new session with configured flags", []string{"C"}},

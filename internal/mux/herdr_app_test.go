@@ -78,6 +78,14 @@ func TestDesktopPlacement(t *testing.T) {
 	if err != nil || p.Location != src || p.PID <= 0 {
 		t.Fatalf("cold placement: %+v, %v", p, err)
 	}
+	again, err := d.PlaceAgent(space, AgentPlacement{Agent: id, Pane: p.ID, Title: "source"})
+	if err != nil || again != src {
+		t.Fatalf("single terminal changed Target: %v -> %v %v", src, again, err)
+	}
+	retained, err := d.agent(id)
+	if err != nil || retained.PID != p.PID || retained.ID != p.ID {
+		t.Fatalf("terminal changed: %v %v", retained, err)
+	}
 	t.Setenv("HC_TERMINAL_ID", p.ID)
 	if !desktopCaller() || CurrentPane("herdr-app") != p.ID {
 		t.Fatal("inside Desktop auto detection failed")

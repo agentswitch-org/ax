@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
 // Keep this loader stable. If it must change, recognize the exact previous
@@ -21,6 +23,16 @@ var stub string
 
 //go:embed guide.md
 var guide string
+
+const previousStub = "---\n" +
+	"name: ax\n" +
+	"description: Use the AX CLI to find and check coding-agent sessions, switch to a session, organize or move sessions, or hand a task to another running agent.\n" +
+	"---\n" +
+	"<!-- Installed by ax skill setup. Remove with ax skill remove. -->\n" +
+	"\n" +
+	"Read the operating guide from the installed `ax` executable. Check `ax help` for\n" +
+	"`ax skill show`, then run `ax skill show`. If it isn't listed, use the commands\n" +
+	"in `ax help` instead. Don't open the interactive picker to inspect sessions.\n"
 
 const usage = `Usage:
   ax skill show                         Print the embedded operating guide
@@ -183,14 +195,26 @@ func manage(t target, cmd string, dry bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !st.Mode().IsRegular() || st.Size() != int64(len(stub)) {
+	if !st.Mode().IsRegular() || (st.Size() != int64(len(stub)) && st.Size() != int64(len(previousStub))) {
 		return "conflict", nil
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	if string(b) != stub {
+	switch string(b) {
+	case stub:
+	case previousStub:
+		if cmd == "status" {
+			return "outdated", nil
+		}
+		if cmd == "setup" {
+			if dry {
+				return "would-update", nil
+			}
+			return "updated", axdir.WriteFileAtomic(path, []byte(stub), 0600)
+		}
+	default:
 		return "conflict", nil
 	}
 	if cmd != "remove" {

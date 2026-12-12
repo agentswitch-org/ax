@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,14 +105,10 @@ func (zellij) createLocation(parent Location, name string) (Location, error) {
 		if strings.HasPrefix(name, "-") || strings.Contains(name, "://") {
 			return Location{}, fmt.Errorf("enter a local Zellij session name")
 		}
-		names, err := zellijSessions()
-		if err != nil {
+		if err := checkNewZellijSession(name); err != nil {
 			return Location{}, err
 		}
-		if slices.Contains(names, name) {
-			return Location{}, fmt.Errorf("session %q already exists", name)
-		}
-		if _, err = zellijOutput("", "attach", "--create-background", name); err != nil {
+		if _, err := zellijOutput("", "attach", "--create-background", name); err != nil {
 			return Location{}, err
 		}
 		owner = name
@@ -123,13 +118,16 @@ func (zellij) createLocation(parent Location, name string) (Location, error) {
 			return Location{}, err
 		}
 		tab, err = strconv.Atoi(out)
-		if err != nil {
+		if err != nil || tab < 0 {
 			return Location{}, fmt.Errorf("Zellij did not return a tab ID for %q", owner)
 		}
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		panes, err := zellijPanes(owner)
+		if err != nil && tab >= 0 {
+			return Location{}, rollbackZellijTab(owner, tab, err)
+		}
 		for _, p := range panes {
 			if tab < 0 {
 				return Location{SessionID: owner, Session: owner}, nil
@@ -142,7 +140,7 @@ func (zellij) createLocation(parent Location, name string) (Location, error) {
 			if err != nil {
 				return Location{}, err
 			}
-			return Location{}, fmt.Errorf("Zellij did not create %q; attach session %q before adding a tab", name, owner)
+			return Location{}, fmt.Errorf("Zellij did not confirm %q in session %q. Check the session before retrying", name, owner)
 		}
 		time.Sleep(35 * time.Millisecond)
 	}

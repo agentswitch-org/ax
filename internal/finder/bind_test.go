@@ -1,6 +1,7 @@
 package finder
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -24,7 +25,11 @@ func TestExpandBindFillsSessionAndFilePlaceholders(t *testing.T) {
 func TestExpandBindEscapesQuotesInValues(t *testing.T) {
 	s := session.Session{Details: session.Details{ID: "a'; rm -rf /", Dir: "/tmp"}}
 	got := expandBind("echo {id}", s, "")
-	if !strings.Contains(got, `'a'\''; rm -rf /'`) {
+	want := `'a'\''; rm -rf /'`
+	if runtime.GOOS == "windows" {
+		want = `'a''; rm -rf /'`
+	}
+	if got != "echo "+want {
 		t.Fatalf("expandBind(...) = %q, want a properly escaped single-quoted id", got)
 	}
 }

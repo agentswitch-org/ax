@@ -195,7 +195,7 @@ You can also drag column-header separators to resize; release saves the width.
 The picker honors `NO_COLOR` and uses `COLORFGBG`, when provided, to select its light palette.
 
 Cost is hidden from default columns and summaries; enable it in the column menu.
-The default columns are Harness, Session, Directory, and Updated; Window
+The default columns are Harness, Session, Directory, and Updated; Target
 appears last inside tmux or Zellij. Session uses its name, otherwise its title. Updated
 shows conversation activity and sorts newest first. The optional Last opened
 column records AX opens and shows `?` when unknown.
@@ -267,7 +267,9 @@ Custom harnesses specify `name`, `format` (`claude`, `codex`, `pi`, `opencode`, 
 extract an ID from filenames. Literal placeholders are `{id}`, `{transcript}`,
 `{session}`, `{dir}`, `{model}`, and `{newid}`; `{session}` is the transcript path
 for pi and the ID otherwise. `args` supplies flags for the picker's `C` / `E`
-actions. Explicit `resume` / `launch` shell templates override the native arrays. The optional `{isolation}` placeholder
+actions. Setting `resume` or `launch` replaces the corresponding inherited argv
+array. If you set both forms explicitly, `resume_argv` or `launch_argv` takes
+precedence. The optional `{isolation}` placeholder
 uses `isolation_arg` when a session requires a private native server.
 
 User commands run after the leader key (backtick):

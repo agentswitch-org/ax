@@ -48,12 +48,25 @@ func indexOpencode(dbPath string) []Session {
 			var model string
 			var cost sql.NullFloat64
 			var updated sql.NullInt64
-			if rows.Scan(&s.ID, &s.Dir, &s.Title, &model, &cost, &s.InTok, &s.OutTok, &s.CacheReadT, &s.CacheWriteT, &updated) != nil || seen[s.ID] {
+			if err := rows.Scan(&s.ID, &s.Dir, &s.Title, &model, &cost, &s.InTok, &s.OutTok, &s.CacheReadT, &s.CacheWriteT, &updated); err != nil {
+				axlog.Printf("opencode session scan: %v", err)
+				continue
+			}
+			if seen[s.ID] || axdir.ValidateSessionID(s.ID) != nil {
 				continue
 			}
 			s.Model, s.Cost, s.HasCost, s.Last = opencodeModel(model), cost.Float64, cost.Valid, opencodeTime(updated)
 			seen[s.ID], byID[s.ID] = true, len(out)
 			out = append(out, s)
+		}
+		if err := rows.Err(); err != nil {
+			axlog.Printf("opencode index: %v", err)
+			rows.Close()
+			for id := range byID {
+				delete(seen, id)
+			}
+			out = out[:start]
+			continue
 		}
 		rows.Close()
 		if rows, err := db.Query(`SELECT id, parent_id FROM ` + table.session + ` WHERE parent_id IS NOT NULL AND parent_id != ''`); err == nil {
@@ -78,17 +91,18 @@ func indexOpencode(dbPath string) []Session {
 			for rows.Next() {
 				var id string
 				var input, cache, created sql.NullInt64
-				if rows.Scan(&id, &input, &cache, &created) == nil {
-					if i, ok := byID[id]; ok {
-						out[i].CtxTok = int(input.Int64 + cache.Int64)
-					}
+				if err := rows.Scan(&id, &input, &cache, &created); err != nil {
+					axlog.Printf("opencode context scan: %v", err)
+				} else if i, ok := byID[id]; ok {
+					out[i].CtxTok = int(input.Int64 + cache.Int64)
 				}
+			}
+			if err := rows.Err(); err != nil {
+				axlog.Printf("opencode context: %v", err)
 			}
 			rows.Close()
 		}
-		for i := start; i < len(out); i++ {
-			out[i].File = ensureOpencodeSidecar(db, out[i])
-		}
+		activity := make([]time.Time, len(out)-start)
 		role := "json_extract(data,'$.role')"
 		if table.message == "session_message" {
 			role = "type"
@@ -97,21 +111,31 @@ func indexOpencode(dbPath string) []Session {
 			FROM ` + table.message + ` WHERE ` + role + ` IN ('user','assistant') GROUP BY session_id`)
 		if err != nil {
 			axlog.Printf("opencode activity: %v", err)
-			continue
-		}
-		for rows.Next() {
-			var id string
-			var stamp sql.NullInt64
-			if err := rows.Scan(&id, &stamp); err != nil {
-				axlog.Printf("opencode activity: %v", err)
-			} else if i, ok := byID[id]; ok && stamp.Valid {
-				out[i].Last = opencodeTime(stamp)
+		} else {
+			for rows.Next() {
+				var id string
+				var stamp sql.NullInt64
+				if err := rows.Scan(&id, &stamp); err != nil {
+					axlog.Printf("opencode activity: %v", err)
+				} else if i, ok := byID[id]; ok && stamp.Valid {
+					activity[i-start] = opencodeTime(stamp)
+				}
 			}
+			if err := rows.Err(); err != nil {
+				axlog.Printf("opencode activity: %v", err)
+			}
+			rows.Close()
 		}
-		if err := rows.Err(); err != nil {
-			axlog.Printf("opencode activity: %v", err)
+		for i := start; i < len(out); i++ {
+			fresh := out[i].Last
+			if at := activity[i-start]; !at.IsZero() {
+				out[i].Last = at
+				if at.After(fresh) {
+					fresh = at
+				}
+			}
+			out[i].File = ensureOpencodeSidecar(db, out[i], fresh)
 		}
-		rows.Close()
 	}
 	return out
 }
@@ -131,10 +155,10 @@ func opencodeModel(j string) string {
 	return m.ID
 }
 
-func ensureOpencodeSidecar(db *sql.DB, s Session) string {
+func ensureOpencodeSidecar(db *sql.DB, s Session, fresh time.Time) string {
 	key := sha256.Sum256([]byte(s.Database + "\x00" + s.ID))
 	path := filepath.Join(opencodeSidecarDir(), fmt.Sprintf("%x.txt", key))
-	if st, err := os.Stat(path); err == nil && !s.Last.After(st.ModTime()) {
+	if st, err := os.Stat(path); err == nil && !fresh.IsZero() && fresh.Equal(st.ModTime()) {
 		return path
 	}
 	query := `SELECT json_extract(data,'$.text') FROM part WHERE session_id=? AND json_extract(data,'$.type')='text' ORDER BY time_created`
@@ -152,16 +176,29 @@ func ensureOpencodeSidecar(db *sql.DB, s Session) string {
 	var b strings.Builder
 	for rows.Next() {
 		var text sql.NullString
-		if rows.Scan(&text) == nil && strings.TrimSpace(text.String) != "" {
+		if err := rows.Scan(&text); err != nil {
+			axlog.Printf("opencode text: %v", err)
+			return ""
+		}
+		if strings.TrimSpace(text.String) != "" {
 			b.WriteString(strings.TrimSpace(text.String))
 			b.WriteString("\n\n")
 		}
 	}
-	if rows.Err() != nil || os.MkdirAll(opencodeSidecarDir(), 0o700) != nil {
+	if err := rows.Err(); err != nil {
+		axlog.Printf("opencode text: %v", err)
+		return ""
+	}
+	if os.MkdirAll(opencodeSidecarDir(), 0o700) != nil {
 		return ""
 	}
 	if axdir.WriteFileAtomic(path, []byte(b.String()), 0o600) != nil {
 		return ""
+	}
+	if !fresh.IsZero() {
+		if err := os.Chtimes(path, fresh, fresh); err != nil {
+			axlog.Printf("opencode cache timestamp: %v", err)
+		}
 	}
 	return path
 }

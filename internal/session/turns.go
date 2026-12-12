@@ -36,6 +36,8 @@ func walkNormTurns(format, path string, since int, textOnly bool, emit func(Norm
 	}
 	defer f.Close()
 	switch format {
+	case "grok":
+		return grokTurns(f, path, since, emit)
 	case "antigravity":
 		return decodeTurns(f, since, textOnly, emit, func(r antigravityRecord) NormTurn { return r.turn() })
 	case "claude", "pi":
@@ -110,5 +112,5 @@ func decodeTurns[T any](r io.Reader, since int, textOnly bool, emit func(NormTur
 		turn.Seq = dec.Cursor
 		emit(turn)
 	}
-	return dec.Cursor
+	return dec.resumeCursor()
 }

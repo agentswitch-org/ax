@@ -11,15 +11,8 @@ import (
 
 const directPrefix = "direct:"
 
-func validID(id string) error {
-	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\\x00") {
-		return fmt.Errorf("invalid session ID %q", id)
-	}
-	return nil
-}
-
 func StartDirect(id string, pid int, command string) error {
-	if err := validID(id); err != nil {
+	if err := axdir.ValidateSessionID(id); err != nil {
 		return err
 	}
 	token := processStartToken(pid)

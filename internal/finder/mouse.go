@@ -173,7 +173,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			old := p.cursor
 			p.cursor = idx
 			p.fixScroll()
-			p.previewDirty = true
+			p.markPreviewDirty()
 			p.gesture = mouseGesture{target: "list", row: p.cursorRef(), index: idx, x: m.x, y: m.y}
 			if m.mods&16 != 0 {
 				if s, ok := p.cur(); ok {

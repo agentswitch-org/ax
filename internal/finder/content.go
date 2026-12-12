@@ -17,16 +17,29 @@ const (
 )
 
 type searchResult struct {
-	source int
-	query  string
-	hits   map[string]bool
+	generation uint64
+	source     int
+	query      string
+	hits       map[string]bool
 }
 
 type contentSearch struct {
+	generation      uint64
 	query           string
 	hits            map[string]bool
 	timer           *time.Timer
 	inFlight, again bool
+}
+
+func (p *picker) resetContentSearch() {
+	for i := range p.searches {
+		s := &p.searches[i]
+		s.generation++
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		s.hits, s.query, s.again = nil, "", false
+	}
 }
 
 func (p *picker) contentMode() bool {
@@ -54,8 +67,9 @@ func (p *picker) kickSearch(source int) {
 		all, cfg, searcher := slices.Clone(p.Sessions), p.Config, p.searcher
 		fetch = func(query string) map[string]bool { return findContent(cfg, all, searcher, done, query) }
 	}
+	generation := s.generation
 	go func() {
-		ready <- searchResult{source: source, query: q, hits: fetch(q)}
+		ready <- searchResult{generation: generation, source: source, query: q, hits: fetch(q)}
 	}()
 }
 
@@ -91,7 +105,7 @@ func findContent(cfg config.Config, all []session.Session, searcher search.Searc
 func (p *picker) applySearchResult(result searchResult) {
 	s := &p.searches[result.source]
 	s.inFlight = false
-	current := p.contentMode() && result.query == strings.TrimSpace(p.query)
+	current := result.generation == s.generation && p.contentMode() && result.query == strings.TrimSpace(p.query)
 	if current {
 		s.hits, s.query = result.hits, result.query
 		p.recompute()

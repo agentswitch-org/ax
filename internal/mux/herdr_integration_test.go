@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +181,40 @@ func TestHerdrPlacement(t *testing.T) {
 	}
 	dest, err := CreateLocation(currentHerdr(), target, "Destination")
 	if err != nil {
+		t.Fatal(err)
+	}
+	solo, err := h.PlaceAgent(target, AgentPlacement{Agent: "solo", Title: "Solo", Dir: root, Command: "exec /bin/cat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	single, err := h.agentPane("solo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := h.PlaceAgent(target, AgentPlacement{Agent: "solo", Pane: single.ID, Title: "Solo"})
+	if err != nil || again != solo {
+		t.Fatalf("single pane changed Target: %v -> %v %v", solo, again, err)
+	}
+	placed, err := h.PlaceAgent(dest, AgentPlacement{Agent: "review", Title: "Review", Dir: root, Command: "exec /bin/cat"})
+	if err != nil || placed != dest {
+		t.Fatal(placed, err)
+	}
+	history, err := EditLocationHistory(h.scope(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(history[dest.Key()].Agents, "review") {
+		t.Fatalf("missing destination history: %+v", history)
+	}
+	for _, row := range history {
+		if row.WindowID != dest.WindowID && slices.Contains(row.Agents, "review") {
+			t.Fatalf("recorded staging tab: %+v", row)
+		}
+	}
+	if err := h.CloseWindow("review"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.CloseWindow("solo"); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.Open(root, "Fixture", "exec /bin/cat", "fixture-id", "Source", false); err != nil {

@@ -9,7 +9,7 @@ import (
 )
 
 func Claim(id string) (func(), error) {
-	if err := validID(id); err != nil {
+	if err := axdir.ValidateSessionID(id); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(filepath.Join(axdir.State("claims"), id), os.O_CREATE|os.O_RDWR, 0600)

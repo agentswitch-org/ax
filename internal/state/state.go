@@ -10,6 +10,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 func hookStateDir() string { return axdir.State("hookstate") }
@@ -17,10 +18,18 @@ func hookStateDir() string { return axdir.State("hookstate") }
 func readHookStateDir() string { return axdir.StatePath("hookstate") }
 
 func WriteHook(id, s string) error {
+	if err := axdir.ValidateSessionID(id); err != nil {
+		return err
+	}
 	return axdir.WriteFileAtomic(filepath.Join(hookStateDir(), id), []byte(s), 0o600)
 }
 
-func RemoveHook(id string) { os.Remove(filepath.Join(readHookStateDir(), id)) }
+func RemoveHook(id string) {
+	if axdir.ValidateSessionID(id) != nil {
+		return
+	}
+	os.Remove(filepath.Join(readHookStateDir(), id))
+}
 
 func Blocked(id string) bool { return readHook(id).value == "blocked" }
 func Terminal(id string) bool {
@@ -34,6 +43,9 @@ type hookRecord struct {
 }
 
 func readHook(id string) hookRecord {
+	if axdir.ValidateSessionID(id) != nil {
+		return hookRecord{}
+	}
 	path := filepath.Join(readHookStateDir(), id)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -128,32 +140,26 @@ func DisplayPhase(r Runtime) string {
 
 func Ephemeral(parent string) bool { return parent != "" }
 
-var yoloFlags = []string{"--dangerously-", "--yolo", "--full-auto", "danger-full-access", "bypassPermissions"}
-
 func IsYolo(cmd string) bool {
-	cmd = stripQuoted(cmd)
-	for _, f := range yoloFlags {
-		if strings.Contains(cmd, f) {
-			return true
+	commands, err := shell.Commands(strings.TrimPrefix(cmd, "& "))
+	if err != nil {
+		return false
+	}
+	for _, argv := range commands {
+		for i := 1; i < len(argv) && argv[i] != "--"; i++ {
+			arg := argv[i]
+			switch arg {
+			case "--yolo", "--always-approve", "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
+				"--sandbox=danger-full-access", "-s=danger-full-access", "--permission-mode=bypassPermissions":
+				return true
+			case "--sandbox", "-s", "--permission-mode":
+				if i+1 < len(argv) && ((arg == "--permission-mode" && argv[i+1] == "bypassPermissions") || (arg != "--permission-mode" && argv[i+1] == "danger-full-access")) {
+					return true
+				}
+			}
 		}
 	}
 	return false
-}
-
-func stripQuoted(s string) string {
-	s = strings.ReplaceAll(s, `'\''`, "\x00")
-	var b strings.Builder
-	in := false
-	for _, r := range s {
-		if r == '\'' {
-			in = !in
-			continue
-		}
-		if !in {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }
 
 func ComputeAll(sessions []session.Session, locators map[string]string) map[string]Runtime {

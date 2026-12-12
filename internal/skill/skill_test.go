@@ -95,6 +95,37 @@ func TestLifecycle(t *testing.T) {
 	}
 }
 
+func TestPreviousStubUpgrade(t *testing.T) {
+	home := sandbox(t)
+	path := filepath.Join(home, ".agents", "skills", "ax", "SKILL.md")
+	run(t, 0, "setup")
+	for _, old := range []string{previousStub, "!" + previousStub[1:]} {
+		if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if old == previousStub {
+			if rows(t, 0, "status")[path] != "outdated" || rows(t, 0, "setup", "--dry-run")[path] != "would-update" {
+				t.Fatal("previous stub not recognized")
+			}
+			if b, err := os.ReadFile(path); err != nil || string(b) != old {
+				t.Fatalf("preview changed the file: %v", err)
+			}
+			if rows(t, 0, "setup")[path] != "updated" || rows(t, 0, "status")[path] != "current" {
+				t.Fatal("upgrade failed")
+			}
+		} else {
+			for _, cmd := range []string{"setup", "remove"} {
+				if rows(t, 1, cmd)[path] != "conflict" {
+					t.Fatal("accepted a modified previous stub")
+				}
+			}
+			if b, err := os.ReadFile(path); err != nil || string(b) != old {
+				t.Fatalf("edited stub lost: %v", err)
+			}
+		}
+	}
+}
+
 func TestDetectionViaPATH(t *testing.T) {
 	sandbox(t)
 	exe := "claude"
