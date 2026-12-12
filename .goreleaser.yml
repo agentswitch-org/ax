@@ -38,6 +38,8 @@ archives:
       - CHANGELOG.md
       - config.example.toml
       - tmux/ax.tmux
+      - herdr/navigation.lua
+      - herdr/navigation.zsh
       - LICENSE
       - THIRD-PARTY-NOTICES
 
@@ -61,6 +63,10 @@ nfpms:
         dst: /usr/share/doc/ax/LICENSE
       - src: tmux/ax.tmux
         dst: /usr/share/doc/ax/ax.tmux
+      - src: herdr/navigation.lua
+        dst: /usr/share/doc/ax/herdr/navigation.lua
+      - src: herdr/navigation.zsh
+        dst: /usr/share/doc/ax/herdr/navigation.zsh
 
 checksum:
   name_template: checksums.txt

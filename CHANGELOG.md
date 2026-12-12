@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Browse live and saved Sessions by Location in tmux, Zellij, Herdr TUI, and
+  Herdr Desktop. The header marks where AX opened while you browse elsewhere.
+- Create a Session in an exact Target, including an empty one, or name a new
+  Target before launching. Move Sessions to a Target in tmux or Herdr.
+- Rename the selected Session without renaming its Target. Use the live Pi
+  footer for model details when the transcript lacks them.
+- Distinguish delegated subagents from manual forks and sort conversations by
+  activity rather than incidental transcript updates.
+- Inspect tmux shortcuts and apply supported bindings to Herdr. Optional
+  Neovim and zsh helpers navigate between editor splits and Herdr panes.
+- Reconnect SSH attaches to the owning tmux pane. A failed remote launch in
+  a mux keeps its diagnostic visible until dismissed.
+- Use optional Vim filter modes in popups. `ax skill setup` installs discovery
+  for coding agents; `ax skill show` prints the guide from the running binary.
+
 ## 0.2.2 - 2026-12-10
 
 ### Added
