@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-12
 
 - Browse live and saved Sessions by Location in tmux, Zellij, Herdr TUI, and
   Herdr Desktop. The header marks where AX opened while you browse elsewhere.
