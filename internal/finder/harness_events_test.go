@@ -165,7 +165,7 @@ func TestVisitClearsDotWithoutAnsweringApproval(t *testing.T) {
 	p := mousePicker(t, "stacked")
 	p.openStamp = time.Now().Unix()
 	for _, host := range []string{"", "lab"} {
-		s := session.Session{Host: host, Details: session.Details{ID: "id", Harness: "codex"}, LastOpened: time.Now()}
+		s := session.Session{Host: host, Details: session.Details{ID: "id", Harness: "codex"}, LastOpened: time.Now().Add(-time.Second)}
 		key := session.Key(s)
 		loc := mux.Location{SessionID: "s", WindowID: "w"}
 		inv := &mux.Inventory{Scope: "tmux:fixture", Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}, LiveSessions: map[string]mux.Pane{key: {ID: "%1", Location: loc, ScreenInput: true}}}
@@ -176,7 +176,7 @@ func TestVisitClearsDotWithoutAnsweringApproval(t *testing.T) {
 		if !strings.Contains(p.rowLine(p.cursor, 80), "●") || p.locations.activity[loc.Key()] != locationNeedsInput {
 			t.Fatal("new approval not marked")
 		}
-		rows[0].LastOpened = time.Now()
+		rows[0].LastOpened = time.Now().Add(time.Second)
 		p.screenWait = loadPrefs().ScreenWait
 		p.applyReindex(HostUpdate{Config: p.Config, Sessions: rows, Meta: meta, Inventory: inv})
 		if !p.unread[key].IsZero() || strings.Contains(p.rowLine(p.cursor, 80), "●") || p.locations.activity[loc.Key()] != 0 || meta[key].Waiting != "input" {
