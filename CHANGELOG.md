@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0 - 2026-12-13
+
+- Add an opt-in external adapter plugin protocol (JSON-RPC 2.0 over stdio, v1)
+  for both coding-agent harnesses and multiplexers, configured via
+  `[[adapter]]` entries in `config.toml` and documented in `ADAPTERS.md` with
+  a zero-dependency reference plugin in `examples/ax-adapter-sample`.
+- Add `ax adapter list`, `ax adapter probe`, and `ax adapter check` to inspect
+  built-in and configured adapters and validate external plugin executables.
+- Refactor built-in harnesses (`claude`, `codex`, `pi`, `opencode`, `grok`,
+  `agy`) into vertical adapters behind a shared registry, decouple
+  `internal/mux` from harness-specific detection, and register `muxkeys`
+  backends cleanly.
+- Auto-prune empty closed Locations on complete snapshots across tmux, Zellij,
+  Herdr TUI, and Herdr Desktop while preserving live empty Locations and
+  closed Locations with Session history.
+- Add `make canary` CLI contract tests to detect upstream harness flag drift.
+- Fix Windows escape-sequence timeout (40ms), tmux double-quoted path
+  unescaping, and Windows CI path/clock handling.
+
 ## 0.4.0 - 2026-12-13
 
 - Toggle YOLO permission mode (`Y`) on verified local Sessions directly from
