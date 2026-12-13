@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -760,13 +761,24 @@ func (p *picker) kickReindex() {
 	update := HostUpdate{Sessions: append([]session.Session(nil), p.Sessions...), Config: p.Config, RemoteState: p.RemoteState, Hosts: p.Hosts}
 	revision := p.locations.revision
 	go func() {
-		if load != nil {
+		var preInv *mux.Inventory
+		var preInvErr error
+		inspector, canInspect := p.mx.(mux.Inspector)
+		if load != nil && canInspect && p.mx.Active() {
+			var wg sync.WaitGroup
+			wg.Go(func() { update = load() })
+			wg.Go(func() {
+				inv, err := inspector.Inventory()
+				preInv, preInvErr = &inv, err
+			})
+			wg.Wait()
+		} else if load != nil {
 			update = load()
 		}
 		if update.Err == nil {
 			var loc map[string]string
 			if p.mx != nil {
-				update.Sessions, loc, update.Inventory, update.InventoryErr = adopt.Discover(p.mx, update.Sessions, update.Config.HarnessNames())
+				update.Sessions, loc, update.Inventory, update.InventoryErr = adopt.DiscoverWithInventory(p.mx, update.Sessions, update.Config.HarnessNames(), preInv, preInvErr)
 				update.locationRevision = revision
 				if update.Inventory != nil && update.InventoryErr == nil {
 					update.rememberedLocations, update.rememberedLocationsErr = mux.RememberLocations(*update.Inventory)

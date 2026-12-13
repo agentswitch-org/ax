@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
@@ -767,7 +768,7 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 }
 
 func centerBadge(text string, width int) string {
-	return Pad(strings.Repeat(" ", max(0, (width-Width(text))/2))+text, width)
+	return Pad(spaces(max(0, (width-Width(text))/2))+text, width)
 }
 
 func dimRow(s string) string {
@@ -1401,20 +1402,231 @@ func HumanTok(n int) string {
 	}
 }
 
+const asciiSpaces = "                                                                " +
+	"                                                                " +
+	"                                                                " +
+	"                                                                "
+
+func spaces(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n <= len(asciiSpaces) {
+		return asciiSpaces[:n]
+	}
+	return strings.Repeat(" ", n)
+}
+
+func isPlainASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// isSafeWidth1Rune matches common standalone 1-cell UI glyphs that cannot
+// combine with adjacent characters or alter East Asian width.
+func isSafeWidth1Rune(r rune) bool {
+	switch r {
+	case '·', '…', '↻', '─', '│', '╭', '╮', '╰', '╯', '▌', '●', '▸', '▴', '▾', '✓', '✗', '❯':
+		return true
+	}
+	return r >= 0x2800 && r <= 0x28FF
+}
+
+// fastANSIWidth computes the terminal cell width when s contains only
+// printable ASCII, CSI escape sequences, and standalone 1-cell UI runes.
+func fastANSIWidth(s string) (int, bool) {
+	w := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b >= 0x20 && b <= 0x7e {
+			w++
+			i++
+			continue
+		}
+		if b == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
+				j++
+			}
+			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+				i = j + 1
+				continue
+			}
+			return 0, false
+		}
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if isSafeWidth1Rune(r) {
+				w++
+				i += size
+				continue
+			}
+		}
+		return 0, false
+	}
+	return w, true
+}
+
+// fastTruncate truncates s to n cells (with optional tail) when s contains
+// only printable ASCII, CSI sequences, and standalone 1-cell UI runes.
+func fastTruncate(s string, n int, tail string) (string, bool) {
+	if n == 0 {
+		return "", true
+	}
+	target := n
+	if tail != "" {
+		tw := Width(tail)
+		if tw > n {
+			return "", false
+		}
+		target = n - tw
+	}
+	w := 0
+	hasESC := false
+	cut := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b >= 0x20 && b <= 0x7e {
+			w++
+			i++
+			if w == target {
+				cut = i
+			}
+			continue
+		}
+		if b == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
+				j++
+			}
+			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+				hasESC = true
+				i = j + 1
+				continue
+			}
+			return "", false
+		}
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if isSafeWidth1Rune(r) {
+				w++
+				i += size
+				if w == target {
+					cut = i
+				}
+				continue
+			}
+		}
+		return "", false
+	}
+	if w <= n {
+		return s, true
+	}
+	if hasESC {
+		if target == 0 {
+			return "", false
+		}
+		return s[:cut] + tail + "\x1b[0m", true
+	}
+	return s[:cut] + tail, true
+}
+
+// fastNormalizedClip checks whether s needs no whitespace collapsing and
+// computes its cell width and clip offset in one pass.
+func fastNormalizedClip(s string, n int) (string, bool) {
+	if len(s) == 0 {
+		return "", true
+	}
+	if s[0] == ' ' || s[len(s)-1] == ' ' {
+		return "", false
+	}
+	w := 0
+	hasESC := false
+	cut := 0
+	target := n - 1
+	prevSpace := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b >= 0x20 && b <= 0x7e {
+			if b == ' ' {
+				if prevSpace {
+					return "", false
+				}
+				prevSpace = true
+			} else {
+				prevSpace = false
+			}
+			w++
+			i++
+			if w == target {
+				cut = i
+			}
+			continue
+		}
+		prevSpace = false
+		if b == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
+				j++
+			}
+			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+				hasESC = true
+				i = j + 1
+				continue
+			}
+			return "", false
+		}
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if isSafeWidth1Rune(r) {
+				w++
+				i += size
+				if w == target {
+					cut = i
+				}
+				continue
+			}
+		}
+		return "", false
+	}
+	if w <= n {
+		return s, true
+	}
+	if target <= 0 {
+		if hasESC {
+			return "", false
+		}
+		return "…", true
+	}
+	if hasESC {
+		return s[:cut] + "\x1b[0m…", true
+	}
+	return s[:cut] + "…", true
+}
+
 func Pad(s string, n int) string {
 	n = max(n, 0)
 	w := Width(s)
 	switch {
 	case w > n:
 		trimmed := Fit(s, n)
-		return trimmed + strings.Repeat(" ", max(0, n-Width(trimmed)))
+		return trimmed + spaces(max(0, n-Width(trimmed)))
 	case w < n:
-		return s + strings.Repeat(" ", n-w)
+		return s + spaces(n-w)
 	}
 	return s
 }
 
-func Width(s string) int { return terminal.StringWidth(s) }
+func Width(s string) int {
+	if w, ok := fastANSIWidth(s); ok {
+		return w
+	}
+	return terminal.StringWidth(s)
+}
 
 // ScreenText makes a mux capture safe to print in the picker or CLI.
 func ScreenText(screen string) string {
@@ -1438,10 +1650,13 @@ func StripANSI(s string) string {
 }
 
 func Clip(s string, n int) string {
-	s = strings.Join(strings.Fields(s), " ")
 	if n <= 0 {
 		return ""
 	}
+	if out, ok := fastNormalizedClip(s, n); ok {
+		return out
+	}
+	s = strings.Join(strings.Fields(s), " ")
 	if Width(s) <= n {
 		return s
 	}
@@ -1450,6 +1665,9 @@ func Clip(s string, n int) string {
 
 func Truncate(s string, n int, tail string) string {
 	n = max(n, 0)
+	if out, ok := fastTruncate(s, n, tail); ok {
+		return out
+	}
 	if Width(s) <= n {
 		return s
 	}
@@ -1473,6 +1691,12 @@ func CellWindow(s string, offset, width int) string {
 	}
 	if offset <= 0 {
 		return Fit(s, width)
+	}
+	if isPlainASCII(s) {
+		if offset >= len(s) {
+			return ""
+		}
+		return s[offset:min(len(s), offset+width)]
 	}
 	right := offset + width
 	prefix := ""
@@ -1622,6 +1846,12 @@ func winTarget(loc string, w int) string {
 func lastCells(s string, n int) string {
 	if n <= 0 {
 		return ""
+	}
+	if isPlainASCII(s) {
+		if len(s) <= n {
+			return s
+		}
+		return s[len(s)-n:]
 	}
 	total := Width(s)
 	if total <= n {

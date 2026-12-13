@@ -19,6 +19,12 @@ type transcriptFile struct {
 	usageSize    int64
 	updatesMTime int64
 	updatesSize  int64
+	byteOffset   int64
+	headHash     uint64
+	hasActivity  bool
+	unknownCost  bool
+	lastMsgID    string
+	lastMsgTok   NormTokens
 	info         os.FileInfo
 	cached       bool
 	sess         *Session
@@ -69,9 +75,22 @@ func readTranscript(h config.Harness, path string, cache map[string]cacheEntry) 
 		}
 	}
 	if e, ok := cache[path]; ok && e.UpdatesMTime == file.updatesMTime && e.UpdatesSize == file.updatesSize && e.UsageMTime == file.usageMTime && e.UsageSize == file.usageSize && e.MTime == info.ModTime().UnixNano() && e.Size == info.Size() && e.Format == h.Format && e.IDRe == h.IDRe {
-		file.sess, file.cached = &e.Sess, true
+		sess := e.Sess
+		file.sess, file.cached = &sess, true
+		file.byteOffset, file.headHash = e.ByteOffset, e.HeadHash
+		file.hasActivity, file.unknownCost = e.HasActivity, e.UnknownCost
+		file.lastMsgID, file.lastMsgTok = e.LastMsgID, e.LastMsgTok
 	} else {
-		file.sess = ParseByFormat(h.Format, path)
+		var prev *cacheEntry
+		if ok && e.Format == h.Format && e.IDRe == h.IDRe && info.Size() > e.Size && e.ByteOffset > 0 && e.ByteOffset <= info.Size() && e.HeadHash != 0 {
+			prevCopy := e
+			prev = &prevCopy
+		}
+		res := parseByFormatWithState(h.Format, path, prev)
+		file.sess = res.sess
+		file.byteOffset, file.headHash = res.byteOffset, res.headHash
+		file.hasActivity, file.unknownCost = res.hasActivity, res.unknownCost
+		file.lastMsgID, file.lastMsgTok = res.lastMsgID, res.lastMsgTok
 	}
 	if file.sess != nil {
 		file.sess.TranscriptAt = info.ModTime()

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"io"
 	"os"
 	"slices"
@@ -76,20 +77,48 @@ func (d *recordDecoder[T]) resumeCursor() int {
 	return d.Cursor
 }
 
+func hashHeadBytes(f *os.File) uint64 {
+	var buf [256]byte
+	n, _ := f.ReadAt(buf[:], 0)
+	if n == 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write(buf[:n])
+	return h.Sum64()
+}
+
 func parseRecords[T any](path string, consume func(*Session, *T)) *Session {
+	s, _, _ := parseRecordsWithState[T](path, 0, 0, func(bool) *Session { return &Session{File: path} }, consume)
+	return s
+}
+
+func parseRecordsWithState[T any](path string, offset int64, expectedHead uint64, init func(resumed bool) *Session, consume func(*Session, *T)) (*Session, int64, uint64) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, 0, 0
 	}
 	defer f.Close()
-	s := &Session{File: path}
+	head := hashHeadBytes(f)
+	resumed := false
+	if offset > 0 && expectedHead != 0 && head == expectedHead {
+		if _, err := f.Seek(offset, io.SeekStart); err == nil {
+			resumed = true
+		} else {
+			offset = 0
+		}
+	} else {
+		offset = 0
+	}
+	s := init(resumed)
 	dec := newRecordDecoder[T](f)
+	dec.Bytes = offset
 	for dec.Next() {
 		consume(s, &dec.Record)
 	}
 	if dec.Err != nil && !errors.Is(dec.Err, io.EOF) {
 		axlog.Printf("parse transcript %s: %v", path, dec.Err)
-		return nil
+		return nil, 0, 0
 	}
-	return s
+	return s, dec.Bytes, head
 }

@@ -119,6 +119,56 @@ func LoadAll() map[string]Meta {
 	return out
 }
 
+// LoadForIDs loads metadata only for the requested session IDs, avoiding
+// reading hundreds of orphaned metadata files on cold CLI starts.
+func LoadForIDs(ids []string) map[string]Meta {
+	if len(ids) == 0 {
+		return map[string]Meta{}
+	}
+	d := readDir()
+	loadAll.Lock()
+	if fi, err := os.Stat(d); err == nil {
+		mt := fi.ModTime().UnixNano()
+		if loadAll.out != nil && loadAll.dir == d && loadAll.mtime == mt && mt <= loadAll.scanned-mtimeSlack {
+			cached := loadAll.out
+			loadAll.Unlock()
+			return cached
+		}
+	}
+	loadAll.Unlock()
+
+	entries, err := os.ReadDir(d)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			axlog.Printf("read metadata directory: %v", err)
+		}
+		return map[string]Meta{}
+	}
+	present := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasSuffix(name, ".json") {
+			present[strings.TrimSuffix(name, ".json")] = struct{}{}
+		}
+	}
+	out := make(map[string]Meta, min(len(ids), len(present)))
+	for _, id := range ids {
+		if _, dup := out[id]; dup {
+			continue
+		}
+		if _, ok := present[id]; !ok || axdir.ValidateSessionID(id) != nil {
+			continue
+		}
+		m, err := readMeta(filepath.Join(d, id+".json"))
+		if err != nil {
+			axlog.Printf("read metadata %q: %v", id, err)
+			continue
+		}
+		out[id] = m
+	}
+	return out
+}
+
 func Save(id string, m Meta) error {
 	if err := axdir.ValidateSessionID(id); err != nil {
 		return err

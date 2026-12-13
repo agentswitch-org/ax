@@ -55,7 +55,23 @@ func (r antigravityRecord) turn() NormTurn {
 }
 
 func parseAntigravity(path string) *Session {
-	return parseRecords(path, func(s *Session, r *antigravityRecord) {
+	return parseAntigravityWithState(path, nil).sess
+}
+
+func parseAntigravityWithState(path string, prev *cacheEntry) parseResult {
+	var offset int64
+	var expectedHead uint64
+	if prev != nil && prev.ByteOffset > 0 && prev.HeadHash != 0 {
+		offset, expectedHead = prev.ByteOffset, prev.HeadHash
+	}
+	s, endOffset, headHash := parseRecordsWithState(path, offset, expectedHead, func(resumed bool) *Session {
+		if resumed && prev != nil {
+			base := prev.Sess
+			base.File = path
+			return &base
+		}
+		return &Session{File: path}
+	}, func(s *Session, r *antigravityRecord) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
 		s.recordTime(r.CreatedAt)
 		if r.Type == "USER_INPUT" && s.Title == "" {
@@ -71,88 +87,102 @@ func parseAntigravity(path string) *Session {
 			}
 		}
 	})
+	return parseResult{sess: s, byteOffset: endOffset, headHash: headHash}
 }
 
 func indexAntigravity(path string, transcript func(string) *Session) []Session {
-	if _, err := os.Stat(path); err != nil {
-		return nil
-	}
-	db, err := openDatabase(path)
-	if err != nil {
-		axlog.Printf("antigravity index: %v", err)
-		return nil
-	}
-	const columns = `SELECT conversation_id, title, preview, workspace_uris, last_modified_time, parent_conversation_id, `
-	const summaries = ` FROM conversation_summaries ORDER BY last_modified_time DESC`
-	rows, err := db.Query(columns + `COALESCE(status, '')` + summaries)
-	if err != nil { // Older stores have no run status.
-		rows, err = db.Query(columns + `''` + summaries)
-	}
-	if err != nil {
-		_ = db.Close()
-		axlog.Printf("antigravity index: %v", err)
-		return nil
-	}
-	type summaryRow struct {
-		id, title, preview, workspaces, modified, parent, status string
-	}
-	var rawRows []summaryRow
-	for rows.Next() {
-		var r summaryRow
-		if err := rows.Scan(&r.id, &r.title, &r.preview, &r.workspaces, &r.modified, &r.parent, &r.status); err != nil {
-			axlog.Printf("antigravity summary: %v", err)
-			continue
-		}
-		if axdir.ValidateSessionID(r.id) != nil {
-			continue
-		}
-		rawRows = append(rawRows, r)
-	}
-	if err := rows.Err(); err != nil {
-		axlog.Printf("antigravity summaries: %v", err)
-	}
-	_ = rows.Close()
+	sessions, _, _ := indexAntigravityCached(path, dbCacheEntry{}, transcript)
+	return sessions
+}
 
-	subagents := map[string]bool{}
-	if subRows, err := db.Query(`SELECT conversation_id FROM conversation_summaries WHERE nesting_depth > 0`); err == nil {
-		for subRows.Next() {
-			var id string
-			if err := subRows.Scan(&id); err != nil {
-				axlog.Printf("antigravity subagent: %v", err)
-			} else {
-				subagents[id] = true
-			}
-		}
-		if err := subRows.Err(); err != nil {
-			axlog.Printf("antigravity subagents: %v", err)
-		}
-		_ = subRows.Close()
-	} else {
-		axlog.Printf("antigravity subagent metadata unavailable: %v", err)
+func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(string) *Session) ([]Session, dbCacheEntry, bool) {
+	dbMTime, dbSize, walMTime, walSize, ok := dbFileStamp(path)
+	if !ok {
+		return nil, dbCacheEntry{}, false
 	}
-	// Release the SQLite handle before walking transcript files on disk.
-	_ = db.Close()
+	var rawRows []agySummaryRow
+	var subagents map[string]bool
+	updated := false
+	if cached.DBMTime == dbMTime && cached.DBSize == dbSize && cached.WALMTime == walMTime && cached.WALSize == walSize && (len(cached.AgyRows) > 0 || cached.AgySubagents != nil) {
+		rawRows = cached.AgyRows
+		subagents = cached.AgySubagents
+	} else {
+		db, err := openDatabase(path)
+		if err != nil {
+			axlog.Printf("antigravity index: %v", err)
+			return nil, dbCacheEntry{}, false
+		}
+		const columns = `SELECT conversation_id, title, preview, workspace_uris, last_modified_time, parent_conversation_id, `
+		const summaries = ` FROM conversation_summaries ORDER BY last_modified_time DESC`
+		rows, err := db.Query(columns + `COALESCE(status, '')` + summaries)
+		if err != nil { // Older stores have no run status.
+			rows, err = db.Query(columns + `''` + summaries)
+		}
+		if err != nil {
+			_ = db.Close()
+			axlog.Printf("antigravity index: %v", err)
+			return nil, dbCacheEntry{}, false
+		}
+		for rows.Next() {
+			var r agySummaryRow
+			if err := rows.Scan(&r.ID, &r.Title, &r.Preview, &r.Workspaces, &r.Modified, &r.Parent, &r.Status); err != nil {
+				axlog.Printf("antigravity summary: %v", err)
+				continue
+			}
+			if axdir.ValidateSessionID(r.ID) != nil {
+				continue
+			}
+			r.Title = clipIndexedTitle(r.Title)
+			r.Preview = clipIndexedTitle(r.Preview)
+			rawRows = append(rawRows, r)
+		}
+		if err := rows.Err(); err != nil {
+			axlog.Printf("antigravity summaries: %v", err)
+		}
+		_ = rows.Close()
+
+		subagents = map[string]bool{}
+		if subRows, err := db.Query(`SELECT conversation_id FROM conversation_summaries WHERE nesting_depth > 0`); err == nil {
+			for subRows.Next() {
+				var id string
+				if err := subRows.Scan(&id); err != nil {
+					axlog.Printf("antigravity subagent: %v", err)
+				} else {
+					subagents[id] = true
+				}
+			}
+			if err := subRows.Err(); err != nil {
+				axlog.Printf("antigravity subagents: %v", err)
+			}
+			_ = subRows.Close()
+		} else {
+			axlog.Printf("antigravity subagent metadata unavailable: %v", err)
+		}
+		// Release the SQLite handle before walking transcript files on disk.
+		_ = db.Close()
+		updated = true
+	}
 
 	out := make([]Session, 0, len(rawRows))
 	for _, r := range rawRows {
 		s := Session{}
 		for _, name := range []string{"transcript_full.jsonl", "transcript.jsonl"} {
-			file := filepath.Join(filepath.Dir(path), "brain", r.id, ".system_generated", "logs", name)
+			file := filepath.Join(filepath.Dir(path), "brain", r.ID, ".system_generated", "logs", name)
 			if parsed := transcript(file); parsed != nil {
 				s = *parsed
 				break
 			}
 		}
-		s.ID, s.Parent, s.Dir, s.Database = r.id, r.parent, antigravityWorkspace(r.workspaces), path
-		s.Subagent = subagents[r.id]
-		if r.title != "" {
-			s.Title = r.title
+		s.ID, s.Parent, s.Dir, s.Database = r.ID, r.Parent, antigravityWorkspace(r.Workspaces), path
+		s.Subagent = subagents[r.ID]
+		if r.Title != "" {
+			s.Title = r.Title
 		} else if s.Title == "" {
-			s.Title = r.preview
+			s.Title = r.Preview
 		}
-		stamp := parseTime(r.modified)
+		stamp := parseTime(r.Modified)
 		if stamp.IsZero() {
-			stamp, _ = time.Parse("2006-01-02 15:04:05.999999999-07:00", r.modified)
+			stamp, _ = time.Parse("2006-01-02 15:04:05.999999999-07:00", r.Modified)
 		}
 		if stamp.Year() <= 1 {
 			stamp = time.Time{}
@@ -163,13 +193,13 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 		if s.Last.IsZero() && s.TranscriptAt.IsZero() {
 			// A new conversation can have a year-one summary and no log yet.
 			// Its own directory is a clock; the shared database is not.
-			if dir, err := os.Stat(filepath.Join(filepath.Dir(path), "brain", r.id)); err == nil && dir.IsDir() {
+			if dir, err := os.Stat(filepath.Join(filepath.Dir(path), "brain", r.ID)); err == nil && dir.IsDir() {
 				s.Last = dir.ModTime()
 			}
 		}
 		// agy writes the new user message before updating the summary,
 		// and advances last_modified_time only when the turn finishes.
-		switch r.status {
+		switch r.Status {
 		case "CASCADE_RUN_STATUS_RUNNING":
 			s.recordTurn("working", s.Last)
 		case "CASCADE_RUN_STATUS_IDLE":
@@ -199,7 +229,11 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 			}
 		}
 	}
-	return out
+	entry := dbCacheEntry{
+		DBMTime: dbMTime, DBSize: dbSize, WALMTime: walMTime, WALSize: walSize,
+		AgyRows: rawRows, AgySubagents: subagents,
+	}
+	return out, entry, updated
 }
 
 func antigravityWorkspace(raw string) string {

@@ -199,51 +199,52 @@ func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 		return nil, nil
 	}
 	byID := make(map[string]CodexLoadedThread, len(order))
-	cursor = ""
-	for range 6 {
-		var r struct {
-			Data []struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
-				Cwd  string `json:"cwd"`
-			} `json:"data"`
-			NextCursor string `json:"nextCursor"`
-		}
-		params := map[string]any{"limit": 100}
-		if cursor != "" {
-			params["cursor"] = cursor
-		}
-		if err := c.call("thread/list", params, &r); err != nil {
-			break
-		}
-		for _, item := range r.Data {
-			if loaded[item.ID] {
-				byID[item.ID] = CodexLoadedThread{ID: item.ID, Name: strings.TrimSpace(item.Name), Cwd: item.Cwd}
+	const directReadLimit = 32
+	if len(order) <= directReadLimit {
+		// thread/read on just the loaded thread IDs is O(loaded) (~0.5ms each),
+		// whereas thread/list scans every historical rollout file on disk (~600ms+).
+		for _, id := range order {
+			var r struct {
+				Thread struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+					Cwd  string `json:"cwd"`
+				} `json:"thread"`
+			}
+			if err := c.call("thread/read", map[string]any{"threadId": id, "includeTurns": false}, &r); err == nil && r.Thread.ID == id {
+				byID[id] = CodexLoadedThread{ID: id, Name: strings.TrimSpace(r.Thread.Name), Cwd: r.Thread.Cwd}
 			}
 		}
-		if len(byID) == len(loaded) || r.NextCursor == "" {
-			break
-		}
-		cursor = r.NextCursor
 	}
-	reads := 0
-	for _, id := range order {
-		if _, ok := byID[id]; ok {
-			continue
-		}
-		if reads >= 16 {
-			break
-		}
-		reads++
-		var r struct {
-			Thread struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
-				Cwd  string `json:"cwd"`
-			} `json:"thread"`
-		}
-		if err := c.call("thread/read", map[string]any{"threadId": id, "includeTurns": false}, &r); err == nil && r.Thread.ID == id {
-			byID[id] = CodexLoadedThread{ID: id, Name: strings.TrimSpace(r.Thread.Name), Cwd: r.Thread.Cwd}
+	if len(byID) < len(order) {
+		cursor = ""
+		for range 6 {
+			var r struct {
+				Data []struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+					Cwd  string `json:"cwd"`
+				} `json:"data"`
+				NextCursor string `json:"nextCursor"`
+			}
+			params := map[string]any{"limit": 100}
+			if cursor != "" {
+				params["cursor"] = cursor
+			}
+			if err := c.call("thread/list", params, &r); err != nil {
+				break
+			}
+			for _, item := range r.Data {
+				if loaded[item.ID] {
+					if _, exists := byID[item.ID]; !exists {
+						byID[item.ID] = CodexLoadedThread{ID: item.ID, Name: strings.TrimSpace(item.Name), Cwd: item.Cwd}
+					}
+				}
+			}
+			if len(byID) == len(loaded) || r.NextCursor == "" {
+				break
+			}
+			cursor = r.NextCursor
 		}
 	}
 	out := make([]CodexLoadedThread, 0, len(byID))

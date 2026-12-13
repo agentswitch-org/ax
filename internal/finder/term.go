@@ -278,8 +278,18 @@ func (s *screen) render(lines []string) {
 	}
 }
 
+const (
+	syncUpdateBegin = "\x1b[?2026h"
+	syncUpdateEnd   = "\x1b[?2026l"
+)
+
 func (s *screen) draw(lines []string) {
 	var b strings.Builder
+	var numBuf [20]byte
+	if s.lastFrame == nil {
+		b.Grow(len(lines)*64 + 64)
+	}
+	b.WriteString(syncUpdateBegin)
 	if s.lastFrame == nil {
 		b.WriteString("\x1b[0m\x1b[H\x1b[2J")
 	}
@@ -287,19 +297,26 @@ func (s *screen) draw(lines []string) {
 		if i < len(s.lastFrame) && s.lastFrame[i] == ln {
 			continue
 		}
-		if s.cols > 0 {
+		w := view.Width(ln)
+		if s.cols > 0 && w > s.cols {
 			ln = view.Fit(ln, s.cols)
+			w = view.Width(ln)
 		}
-		b.WriteString("\x1b[" + strconv.Itoa(i+1) + ";1H\x1b[0m")
+		b.WriteString("\x1b[")
+		b.Write(strconv.AppendInt(numBuf[:0], int64(i+1), 10))
+		b.WriteString(";1H\x1b[0m")
 		b.WriteString(ln)
 		b.WriteString("\x1b[0m")
-		if s.cols <= 0 || view.Width(ln) < s.cols {
+		if s.cols <= 0 || w < s.cols {
 			b.WriteString("\x1b[K")
 		}
 	}
 	if len(lines) < len(s.lastFrame) && (s.rows <= 0 || len(lines) < s.rows) {
-		b.WriteString("\x1b[" + strconv.Itoa(len(lines)+1) + ";1H\x1b[0J")
+		b.WriteString("\x1b[")
+		b.Write(strconv.AppendInt(numBuf[:0], int64(len(lines)+1), 10))
+		b.WriteString(";1H\x1b[0J")
 	}
+	b.WriteString(syncUpdateEnd)
 	if n, err := s.out.WriteString(b.String()); err == nil && n == b.Len() {
 		s.lastFrame = append(s.lastFrame[:0], lines...)
 	} else {
@@ -326,7 +343,7 @@ func closeOutputForExec() {
 	sharedOut = nil
 }
 
-const escSeqTimeout = 40 * time.Millisecond
+const escSeqTimeout = 20 * time.Millisecond
 
 func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-chan struct{}) {
 	mode := ""

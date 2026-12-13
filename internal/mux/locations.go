@@ -14,6 +14,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 )
 
 type Location struct {
@@ -355,13 +356,30 @@ func locationScope(backend string) string {
 	return backend + ":" + socket
 }
 
+func identifyAgentPanes(panes []Pane, harnesses []config.Harness) {
+	var fdPIDs []int
+	for i := range panes {
+		p := &panes[i]
+		if p.PID <= 0 {
+			continue
+		}
+		if (p.Cmd == "agy" && !strings.Contains(p.Tag, "/")) || p.Agent == "codex" || p.Cmd == "codex" {
+			fdPIDs = append(fdPIDs, p.PID)
+		}
+	}
+	batch := live.BatchOpenFiles(fdPIDs)
+	for i := range panes {
+		panes[i].identifyAntigravityWithBatch(harnesses, batch)
+		panes[i].identifyClaude(harnesses)
+		panes[i].identifyCodexWithBatch(harnesses, batch)
+	}
+}
+
 func (i *Inventory) identify(panes []Pane, names map[string]bool, harnesses []config.Harness) {
 	for index, p := range panes {
 		panes[index].SessionID = paneSessionID(p, names, true)
-		panes[index].identifyAntigravity(harnesses)
-		panes[index].identifyClaude(harnesses)
-		panes[index].identifyCodex(harnesses)
 	}
+	identifyAgentPanes(panes, harnesses)
 	identifyGrokPanes(panes, config.Config{Harnesses: harnesses})
 	identifyPiPanes(panes)
 	i.indexPanes(panes)

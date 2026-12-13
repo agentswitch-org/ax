@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,36 @@ func openDatabase(path string) (*sql.DB, error) {
 	}
 	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(5000)", OmitHost: true}
 	return sql.Open("sqlite", uri.String())
+}
+
+func indexOpencodeCached(dbPath string, cached dbCacheEntry) ([]Session, dbCacheEntry, bool) {
+	dbMTime, dbSize, walMTime, walSize, ok := dbFileStamp(dbPath)
+	if !ok {
+		return nil, dbCacheEntry{}, false
+	}
+	if cached.DBMTime == dbMTime && cached.DBSize == dbSize && cached.WALMTime == walMTime && cached.WALSize == walSize && cached.Sessions != nil {
+		sidecarsOK := true
+		for _, s := range cached.Sessions {
+			if s.File != "" {
+				if _, err := os.Stat(s.File); err != nil {
+					sidecarsOK = false
+					break
+				}
+			}
+		}
+		if sidecarsOK {
+			return slices.Clone(cached.Sessions), cached, false
+		}
+	}
+	sessions := indexOpencode(dbPath)
+	if sessions == nil {
+		sessions = []Session{}
+	}
+	entry := dbCacheEntry{
+		DBMTime: dbMTime, DBSize: dbSize, WALMTime: walMTime, WALSize: walSize,
+		Sessions: slices.Clone(sessions),
+	}
+	return sessions, entry, true
 }
 
 func indexOpencode(dbPath string) []Session {
@@ -66,6 +97,7 @@ func indexOpencode(dbPath string) []Session {
 			if seen[s.ID] || axdir.ValidateSessionID(s.ID) != nil {
 				continue
 			}
+			s.Title = clipIndexedTitle(s.Title)
 			s.Model, s.Cost, s.HasCost, s.Last = opencodeModel(model), cost.Float64, cost.Valid, opencodeTime(updated)
 			seen[s.ID], byID[s.ID] = true, len(out)
 			out = append(out, s)

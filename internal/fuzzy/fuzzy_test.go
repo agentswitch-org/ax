@@ -282,3 +282,34 @@ func TestCompiledPatternMatches(t *testing.T) {
 		}
 	}
 }
+
+func TestASCIIFastPathMatchesUnicodeScore(t *testing.T) {
+	queries := []string{"parser", "Parser", "fb", "src/main", "aa", "HTTP", "z", "Dotfiles install HTTP errors"}
+	texts := []string{
+		"claude worker-1 /src/main.go refactor the parser",
+		"FooBar/src/main.go",
+		"Parser",
+		"parser",
+		"aaa",
+		"a",
+		"Dotfiles install HTTP errors",
+		"Dotfiles instructions for terminal sessions, files, HTTP requests, errors, and installation.",
+		"src/main/café",
+		"KELVIN \u212a test",
+	}
+	for _, q := range queries {
+		fast := Compile(q)
+		slow := Compile(q)
+		slow.asciiQuery = false
+		slow.queryBytes = nil
+		for _, txt := range texts {
+			if gm, wm := fast.Matches(txt), slow.Matches(txt); gm != wm {
+				t.Fatalf("Matches(%q, %q): fast=%v slow=%v", q, txt, gm, wm)
+			}
+			gs, ws := fast.score(txt), slow.score(txt)
+			if gs != ws && (gs-ws > 1e-12 || ws-gs > 1e-12) {
+				t.Fatalf("score(%q, %q): fast=%v slow=%v", q, txt, gs, ws)
+			}
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -175,6 +176,10 @@ func Snapshot(mx mux.Multiplexer, sessions []session.Session, harnesses map[stri
 	} else {
 		panes = mx.Panes()
 	}
+	return snapshotFromInventory(panes, inventory, err, sessions, harnesses)
+}
+
+func snapshotFromInventory(panes []mux.Pane, inventory *mux.Inventory, err error, sessions []session.Session, harnesses map[string]bool) (map[string]string, *mux.Inventory, error) {
 	loc := mux.Live(panes)
 	for k, p := range Match(panes, sessions, loc, harnesses, live.ProcessStartedAt) {
 		loc[k] = p.Locator
@@ -191,6 +196,26 @@ func Discover(mx mux.Multiplexer, sessions []session.Session, names map[string]b
 		return sessions, loc, inv, err
 	}
 	return reconcile(mx, sessions, names, inv, loc), loc, inv, nil
+}
+
+// DiscoverWithInventory runs the same matching and screen reconciliation as
+// Discover using a mux.Inventory fetched concurrently with session.Index.
+func DiscoverWithInventory(mx mux.Multiplexer, sessions []session.Session, names map[string]bool, inv *mux.Inventory, invErr error) ([]session.Session, map[string]string, *mux.Inventory, error) {
+	if mx == nil || !mx.Active() {
+		return sessions, nil, nil, nil
+	}
+	if inv == nil && invErr == nil {
+		return Discover(mx, sessions, names)
+	}
+	var panes []mux.Pane
+	if inv != nil {
+		panes = inv.Panes
+	}
+	loc, inventory, err := snapshotFromInventory(panes, inv, invErr, sessions, names)
+	if inventory == nil || err != nil {
+		return sessions, loc, inventory, err
+	}
+	return reconcile(mx, sessions, names, inventory, loc), loc, inventory, nil
 }
 
 // ReconcileHostRows joins asynchronous host reports to the same local pane
@@ -221,10 +246,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			claimed[locator] = key
 		}
 	}
-	md := meta.LoadAll()
 	inv.LiveSessions = map[string]mux.Pane{}
-	var codexLoaded []live.CodexLoadedThread
-	codexLoadedFetched := false
 	hasLocalCodex := false
 	for _, s := range rows {
 		if s.Host == "" && !s.Subagent && cmp.Or(s.Format, s.Harness) == "codex" {
@@ -232,6 +254,92 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			break
 		}
 	}
+
+	type screenTask struct {
+		paneIndex int
+		pane      mux.Pane
+		cacheKey  string
+		parser    string
+		changed   time.Time
+	}
+	var screenTasks []screenTask
+	var paneMetaIDs []string
+	needCodexLoaded := false
+	for paneIndex, p := range inv.Panes {
+		name := p.Harness(names)
+		key := claimed[p.Locator]
+		if name == "" && key == "" || p.Target() == "" || p.Locator == "" || p.Location.WindowID == "" {
+			continue
+		}
+		if key == "" {
+			if p.SessionID != "" {
+				paneMetaIDs = append(paneMetaIDs, p.SessionID)
+			}
+			paneMetaIDs = append(paneMetaIDs, nativeID(inv.Scope, p, name))
+		}
+		screenHarness := name
+		if p.Agent == "ssh" && p.Tag == p.SessionID && strings.Contains(p.SessionID, "/") {
+			screenHarness = "codex"
+		}
+		changed := p.StatusAt
+		if i, found := indexed[key]; found {
+			s := rows[i]
+			for _, at := range []time.Time{s.TurnAt, s.TranscriptAt, s.Last} {
+				if at.After(changed) {
+					changed = at
+				}
+			}
+		}
+		if mx != nil && (screenHarness == "codex" || screenHarness == "pi") {
+			parser := screenHarness
+			if p.Agent == "ssh" {
+				parser = "ssh"
+			}
+			if parser == "codex" && hasLocalCodex && p.Cwd != "" {
+				needCodexLoaded = true
+			}
+			screenTasks = append(screenTasks, screenTask{
+				paneIndex: paneIndex,
+				pane:      p,
+				cacheKey:  nativeID(inv.Scope, p, name) + ":" + p.SessionID,
+				parser:    parser,
+				changed:   changed,
+			})
+		}
+	}
+
+	samples := make(map[int]modelSample, len(screenTasks))
+	var codexLoaded []live.CodexLoadedThread
+	codexLoadedFetched := false
+	if len(screenTasks) > 0 {
+		results := make([]modelSample, len(screenTasks))
+		var wg sync.WaitGroup
+		if needCodexLoaded {
+			codexLoadedFetched = true
+			wg.Go(func() {
+				codexLoaded = codexLoadedThreadsFn()
+			})
+		}
+		if len(screenTasks) == 1 {
+			t := screenTasks[0]
+			results[0] = sampleScreen(mx, t.cacheKey, t.pane, t.parser, t.changed)
+		} else {
+			sem := make(chan struct{}, min(8, len(screenTasks)))
+			for ti, t := range screenTasks {
+				wg.Go(func() {
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					results[ti] = sampleScreen(mx, t.cacheKey, t.pane, t.parser, t.changed)
+				})
+			}
+		}
+		wg.Wait()
+		for ti, t := range screenTasks {
+			samples[t.paneIndex] = results[ti]
+		}
+	}
+	md := meta.LoadForIDs(paneMetaIDs)
+
 	for paneIndex, p := range inv.Panes {
 		name := p.Harness(names)
 		key := claimed[p.Locator]
@@ -254,12 +362,11 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 				}
 			}
 		}
-		if mx != nil && (screenHarness == "codex" || screenHarness == "pi") {
+		if sample, sampled := samples[paneIndex]; sampled {
 			parser := screenHarness
 			if p.Agent == "ssh" {
 				parser = "ssh"
 			}
-			sample := sampleScreen(mx, nativeID(inv.Scope, p, name)+":"+p.SessionID, p, parser, changed)
 			// A bare Codex client may share a daemon with other panes in this
 			// directory. Prefer its native thread-id footer, or match its exact
 			// footer thread title + cwd against a strictly unique loaded daemon

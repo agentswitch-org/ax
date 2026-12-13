@@ -17,10 +17,34 @@ func CodexOwnedSession(h config.Harness, pid int) string {
 	if h.Format != "codex" || pid <= 0 {
 		return ""
 	}
-	files, _ := ownerFiles(pid, "codex", func(path string) bool {
-		return strings.HasSuffix(path, ".lock") && filepath.Base(filepath.Dir(path)) == "thread-writer-locks" || strings.HasPrefix(filepath.Base(path), "rollout-") && strings.HasSuffix(path, ".jsonl")
-	})
+	files, _ := ownerFiles(pid, "codex", isCodexOwnerFile)
 	return codexFileOwner(h, files)
+}
+
+// CodexOwnedSessionFromBatch resolves an embedded Codex PID from pre-fetched FDs.
+func CodexOwnedSessionFromBatch(h config.Harness, pid int, batch map[int]ProcOpenFiles) string {
+	if h.Format != "codex" || pid <= 0 {
+		return ""
+	}
+	if batch == nil {
+		return CodexOwnedSession(h, pid)
+	}
+	proc, ok := batch[pid]
+	if !ok || proc.Comm != "codex" {
+		return ""
+	}
+	var files []string
+	for _, p := range proc.Files {
+		if isCodexOwnerFile(p) {
+			files = append(files, p)
+		}
+	}
+	return codexFileOwner(h, files)
+}
+
+func isCodexOwnerFile(path string) bool {
+	return strings.HasSuffix(path, ".lock") && filepath.Base(filepath.Dir(path)) == "thread-writer-locks" ||
+		strings.HasPrefix(filepath.Base(path), "rollout-") && strings.HasSuffix(path, ".jsonl")
 }
 func CodexWriterBusy(h config.Harness, file, id string) bool {
 	st, ok := h.TranscriptStore(file)

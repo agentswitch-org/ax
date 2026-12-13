@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -88,6 +89,26 @@ func Key(s Session) string {
 	return s.Host + "/" + s.ID
 }
 
+const maxIndexedTitleRunes = 512
+
+func clipIndexedTitle(s string) string {
+	if len(s) <= maxIndexedTitleRunes {
+		return s
+	}
+	count := 0
+	cut := 0
+	for i := range s {
+		if count == maxIndexedTitleRunes-1 {
+			cut = i
+		}
+		if count == maxIndexedTitleRunes {
+			return strings.TrimRightFunc(s[:cut], unicode.IsSpace) + "…"
+		}
+		count++
+	}
+	return s
+}
+
 func titleText(txt string) string {
 	t := strings.TrimSpace(txt)
 	if t == "/clear" || t == "/new" || strings.HasPrefix(t, "# AGENTS.md instructions") && strings.Contains(t, "<INSTRUCTIONS>") {
@@ -105,95 +126,151 @@ func titleText(txt string) string {
 }
 
 func Index(cfg config.Config) []Session {
-	cache := loadIndexCache()
-	seenPaths := make(map[string]struct{}, len(cache))
-	var changed map[string]cacheEntry
-	out := make([]Session, 0, len(cache))
-	for _, h := range cfg.Harnesses {
-		start := len(out)
-		var parents map[string]string
-		if h.Format == "pi" {
-			parents = make(map[string]string)
-		}
-		seenID := map[string]struct{ row, store int }{}
-		remember := func(file transcriptFile) *Session {
-			if file.sess == nil {
-				return nil
+	cache, dbCache := loadIndexCaches()
+	type harnessResult struct {
+		sessions  []Session
+		seenPaths []string
+		changed   map[string]cacheEntry
+		seenDBs   []string
+		dbChanged map[string]dbCacheEntry
+	}
+	results := make([]harnessResult, len(cfg.Harnesses))
+	var wg sync.WaitGroup
+	for hi, h := range cfg.Harnesses {
+		wg.Go(func() {
+			var res harnessResult
+			var parents map[string]string
+			if h.Format == "pi" {
+				parents = make(map[string]string)
 			}
-			seenPaths[file.path] = struct{}{}
-			if parents != nil {
-				parents[filepath.Clean(file.path)] = file.sess.ID
-			}
-			if !file.cached {
-				if changed == nil {
-					changed = make(map[string]cacheEntry, len(cache)+1)
+			seenID := map[string]struct{ row, store int }{}
+			remember := func(file transcriptFile) *Session {
+				if file.sess == nil {
+					return nil
 				}
-				changed[file.path] = cacheEntry{
-					UpdatesMTime: file.updatesMTime, UpdatesSize: file.updatesSize,
-					UsageMTime: file.usageMTime, UsageSize: file.usageSize,
-					MTime: file.info.ModTime().UnixNano(), Size: file.info.Size(),
-					Format: h.Format, IDRe: h.IDRe, Sess: *file.sess,
+				res.seenPaths = append(res.seenPaths, file.path)
+				if parents != nil {
+					parents[filepath.Clean(file.path)] = file.sess.ID
 				}
-			} else {
-				delete(changed, file.path)
-			}
-			return file.sess
-		}
-		re, err := regexp.Compile(h.IDRe)
-		reOK := err == nil
-		var idIdx int
-		if reOK {
-			idIdx = re.SubexpIndex("id")
-		}
-		for priority, store := range h.EffectiveStores() {
-			add := func(s Session) {
-				if axdir.ValidateSessionID(s.ID) != nil {
-					return
-				}
-				// Resolve missing clocks after merging any database summary, on
-				// both fresh reads and cache hits, before deduplication and sorting.
-				if s.Last.IsZero() {
-					s.Last = cmp.Or(s.TurnAt, s.TranscriptAt, s.Created)
-				}
-				if prev, found := seenID[s.ID]; found {
-					if prev.store == priority && s.Last.After(out[prev.row].Last) {
-						out[prev.row] = inStore(s, h, store)
+				if !file.cached {
+					if res.changed == nil {
+						res.changed = map[string]cacheEntry{}
 					}
-					return
+					cachedSess := *file.sess
+					cachedSess.Title = clipIndexedTitle(cachedSess.Title)
+					res.changed[file.path] = cacheEntry{
+						UpdatesMTime: file.updatesMTime, UpdatesSize: file.updatesSize,
+						UsageMTime: file.usageMTime, UsageSize: file.usageSize,
+						MTime: file.info.ModTime().UnixNano(), Size: file.info.Size(),
+						ByteOffset: file.byteOffset, HeadHash: file.headHash,
+						HasActivity: file.hasActivity, UnknownCost: file.unknownCost,
+						LastMsgID: file.lastMsgID, LastMsgTok: file.lastMsgTok,
+						Format: h.Format, IDRe: h.IDRe, Sess: cachedSess,
+					}
+				} else if res.changed != nil {
+					delete(res.changed, file.path)
 				}
-				seenID[s.ID] = struct{ row, store int }{len(out), priority}
-				out = append(out, inStore(s, h, store))
+				return file.sess
 			}
-			if store.DB != "" {
-				var sessions []Session
-				if h.Format == "antigravity" {
-					sessions = indexAntigravity(store.DB, func(path string) *Session { return remember(readTranscript(h, path, cache)) })
-				} else {
-					sessions = indexOpencode(store.DB)
+			re, err := regexp.Compile(h.IDRe)
+			reOK := err == nil
+			var idIdx int
+			if reOK {
+				idIdx = re.SubexpIndex("id")
+			}
+			for priority, store := range h.EffectiveStores() {
+				add := func(s Session) {
+					if axdir.ValidateSessionID(s.ID) != nil {
+						return
+					}
+					// Resolve missing clocks after merging any database summary, on
+					// both fresh reads and cache hits, before deduplication and sorting.
+					if s.Last.IsZero() {
+						s.Last = cmp.Or(s.TurnAt, s.TranscriptAt, s.Created)
+					}
+					if prev, found := seenID[s.ID]; found {
+						if prev.store == priority && s.Last.After(res.sessions[prev.row].Last) {
+							res.sessions[prev.row] = inStore(s, h, store)
+						}
+						return
+					}
+					seenID[s.ID] = struct{ row, store int }{len(res.sessions), priority}
+					res.sessions = append(res.sessions, inStore(s, h, store))
 				}
-				for _, s := range sessions {
-					add(s)
+				if store.DB != "" {
+					var sessions []Session
+					var entry dbCacheEntry
+					var dbKey string
+					var updated bool
+					if h.Format == "antigravity" {
+						dbKey = "agy:" + store.DB
+						sessions, entry, updated = indexAntigravityCached(store.DB, dbCache[dbKey], func(path string) *Session { return remember(readTranscript(h, path, cache)) })
+					} else {
+						dbKey = "oc:" + store.DB
+						sessions, entry, updated = indexOpencodeCached(store.DB, dbCache[dbKey])
+					}
+					if entry.DBMTime != 0 || entry.DBSize != 0 {
+						res.seenDBs = append(res.seenDBs, dbKey)
+						if updated {
+							if res.dbChanged == nil {
+								res.dbChanged = map[string]dbCacheEntry{}
+							}
+							res.dbChanged[dbKey] = entry
+						}
+					}
+					for _, s := range sessions {
+						add(s)
+					}
+					continue
 				}
-				continue
-			}
-			if !reOK {
-				continue
-			}
-			for _, file := range transcriptFiles(h, store.Glob, re, idIdx, cache) {
-				if s := remember(file); s != nil {
-					add(*s)
+				if !reOK {
+					continue
+				}
+				for _, file := range transcriptFiles(h, store.Glob, re, idIdx, cache) {
+					if s := remember(file); s != nil {
+						add(*s)
+					}
 				}
 			}
+			if h.Format == "pi" {
+				markPiSubagents(res.sessions, parents)
+			} else if h.Format == "grok" {
+				markGrokSubagents(res.sessions)
+				grokContextWindows(res.sessions)
+			}
+			results[hi] = res
+		})
+	}
+	wg.Wait()
+
+	seenPaths := make(map[string]struct{}, len(cache))
+	seenDBs := make(map[string]struct{}, len(dbCache))
+	var changed map[string]cacheEntry
+	var dbChanged map[string]dbCacheEntry
+	out := make([]Session, 0, len(cache))
+	for _, res := range results {
+		out = append(out, res.sessions...)
+		for _, p := range res.seenPaths {
+			seenPaths[p] = struct{}{}
 		}
-		if h.Format == "pi" {
-			markPiSubagents(out[start:], parents)
-		} else if h.Format == "grok" {
-			markGrokSubagents(out[start:])
-			grokContextWindows(out[start:])
+		for k, v := range res.changed {
+			if changed == nil {
+				changed = make(map[string]cacheEntry, len(cache)+len(res.changed))
+			}
+			changed[k] = v
+		}
+		for _, k := range res.seenDBs {
+			seenDBs[k] = struct{}{}
+		}
+		for k, v := range res.dbChanged {
+			if dbChanged == nil {
+				dbChanged = make(map[string]dbCacheEntry, len(dbCache)+len(res.dbChanged))
+			}
+			dbChanged[k] = v
 		}
 	}
 
-	if len(changed) > 0 || len(seenPaths) != len(cache) {
+	if len(changed) > 0 || len(seenPaths) != len(cache) || len(dbChanged) > 0 || len(seenDBs) != len(dbCache) {
 		fresh := changed
 		if fresh == nil {
 			fresh = make(map[string]cacheEntry, len(seenPaths))
@@ -203,7 +280,16 @@ func Index(cfg config.Config) []Session {
 				fresh[path] = cache[path]
 			}
 		}
-		saveIndexCache(fresh)
+		freshDB := dbChanged
+		if freshDB == nil {
+			freshDB = make(map[string]dbCacheEntry, len(seenDBs))
+		}
+		for k := range seenDBs {
+			if _, updated := freshDB[k]; !updated {
+				freshDB[k] = dbCache[k]
+			}
+		}
+		saveIndexCache(fresh, freshDB)
 	}
 
 	ApplyMetadata(out)
@@ -244,7 +330,13 @@ func markPiSubagents(sessions []Session, parents map[string]string) {
 }
 
 func ApplyMetadata(sessions []Session) {
-	md := meta.LoadAll()
+	ids := make([]string, 0, len(sessions))
+	for _, s := range sessions {
+		if s.Host == "" && s.ID != "" {
+			ids = append(ids, s.ID)
+		}
+	}
+	md := meta.LoadForIDs(ids)
 	for i := range sessions {
 		s := &sessions[i]
 		if m, ok := md[s.ID]; ok && s.Host == "" {
@@ -261,6 +353,7 @@ func (s *Session) ApplyMeta(m meta.Meta) {
 
 func inStore(s Session, h config.Harness, store config.Store) Session {
 	s.Harness, s.Store, s.Format = h.Name, store.Label, h.Format
+	s.Title = clipIndexedTitle(s.Title)
 	if s.CtxWindow == 0 && s.Model != "" {
 		s.CtxWindow = max(0, h.ContextWindows[s.Model])
 	}
@@ -374,12 +467,53 @@ func (r messageRecord) role(claude bool) string {
 	return ""
 }
 
+type parseResult struct {
+	sess        *Session
+	byteOffset  int64
+	headHash    uint64
+	hasActivity bool
+	unknownCost bool
+	lastMsgID   string
+	lastMsgTok  NormTokens
+}
+
 func parseMessages(path string, claude bool) *Session {
+	return parseMessagesWithState(path, claude, nil).sess
+}
+
+func parseMessagesWithState(path string, claude bool, prev *cacheEntry) parseResult {
 	unknownCost := false
 	seen := map[string]NormTokens{}
 	questions := map[string]bool{}
 	var activity time.Time
-	s := parseRecords(path, func(s *Session, r *messageRecord) {
+	var lastMsgID string
+	var lastMsgTok NormTokens
+	var offset int64
+	var expectedHead uint64
+	if prev != nil && prev.ByteOffset > 0 && prev.HeadHash != 0 && prev.Sess.TurnState != "blocked" {
+		offset, expectedHead = prev.ByteOffset, prev.HeadHash
+	}
+	s, endOffset, headHash := parseRecordsWithState(path, offset, expectedHead, func(resumed bool) *Session {
+		if resumed && prev != nil {
+			base := prev.Sess
+			base.File = path
+			unknownCost = prev.UnknownCost
+			if prev.HasActivity {
+				activity = base.Last
+			}
+			if claude && prev.LastMsgID != "" {
+				seen[prev.LastMsgID] = prev.LastMsgTok
+				lastMsgID, lastMsgTok = prev.LastMsgID, prev.LastMsgTok
+			}
+			return &base
+		}
+		unknownCost = false
+		clear(seen)
+		clear(questions)
+		activity = time.Time{}
+		lastMsgID, lastMsgTok = "", NormTokens{}
+		return &Session{File: path}
+	}, func(s *Session, r *messageRecord) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
 		stamp := s.recordTime(r.Timestamp)
 		if claude || r.Type == "session" {
@@ -465,18 +599,19 @@ func parseMessages(path string, claude bool) *Session {
 			s.CtxTok = ctx
 		}
 		if claude && m.ID != "" {
-			prev := seen[m.ID]
+			prevTok := seen[m.ID]
 			next := NormTokens{
-				In:         max(prev.In, u.In),
-				Out:        max(prev.Out, u.Out),
-				CacheRead:  max(prev.CacheRead, u.CacheRead),
-				CacheWrite: max(prev.CacheWrite, u.CacheWrite),
+				In:         max(prevTok.In, u.In),
+				Out:        max(prevTok.Out, u.Out),
+				CacheRead:  max(prevTok.CacheRead, u.CacheRead),
+				CacheWrite: max(prevTok.CacheWrite, u.CacheWrite),
 			}
-			s.InTok += next.In - prev.In
-			s.OutTok += next.Out - prev.Out
-			s.CacheReadT += next.CacheRead - prev.CacheRead
-			s.CacheWriteT += next.CacheWrite - prev.CacheWrite
+			s.InTok += next.In - prevTok.In
+			s.OutTok += next.Out - prevTok.Out
+			s.CacheReadT += next.CacheRead - prevTok.CacheRead
+			s.CacheWriteT += next.CacheWrite - prevTok.CacheWrite
 			seen[m.ID] = next
+			lastMsgID, lastMsgTok = m.ID, next
 		} else {
 			s.InTok += u.In
 			s.OutTok += u.Out
@@ -501,7 +636,11 @@ func parseMessages(path string, claude bool) *Session {
 		}
 		s.HasCost = s.HasCost && !unknownCost
 	}
-	return s
+	return parseResult{
+		sess: s, byteOffset: endOffset, headHash: headHash,
+		hasActivity: !activity.IsZero(), unknownCost: unknownCost,
+		lastMsgID: lastMsgID, lastMsgTok: lastMsgTok,
+	}
 }
 
 type codexPermissionsRecord struct {
@@ -558,9 +697,30 @@ type codexTokUsage struct {
 }
 
 func parseCodex(path string) *Session {
+	return parseCodexWithState(path, nil).sess
+}
+
+func parseCodexWithState(path string, prev *cacheEntry) parseResult {
 	var activity time.Time
 	inputCalls := map[string]bool{}
-	s := parseRecords(path, func(s *Session, r *codexRec) {
+	var offset int64
+	var expectedHead uint64
+	if prev != nil && prev.ByteOffset > 0 && prev.HeadHash != 0 && prev.Sess.TurnState != "blocked" {
+		offset, expectedHead = prev.ByteOffset, prev.HeadHash
+	}
+	s, endOffset, headHash := parseRecordsWithState(path, offset, expectedHead, func(resumed bool) *Session {
+		if resumed && prev != nil {
+			base := prev.Sess
+			base.File = path
+			if prev.HasActivity {
+				activity = base.Last
+			}
+			return &base
+		}
+		activity = time.Time{}
+		clear(inputCalls)
+		return &Session{File: path}
+	}, func(s *Session, r *codexRec) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
 		stamp := s.recordTime(r.Timestamp)
 		p := r.Payload
@@ -655,21 +815,25 @@ func parseCodex(path string) *Session {
 	if s != nil && !activity.IsZero() {
 		s.Last = activity
 	}
-	return s
+	return parseResult{sess: s, byteOffset: endOffset, headHash: headHash, hasActivity: !activity.IsZero()}
+}
+
+func parseByFormatWithState(format, path string, prev *cacheEntry) parseResult {
+	switch format {
+	case "claude", "pi":
+		return parseMessagesWithState(path, format == "claude", prev)
+	case "codex":
+		return parseCodexWithState(path, prev)
+	case "grok":
+		return parseResult{sess: parseGrok(path)}
+	case "antigravity":
+		return parseAntigravityWithState(path, prev)
+	}
+	return parseResult{}
 }
 
 func ParseByFormat(format, path string) *Session {
-	switch format {
-	case "claude", "pi":
-		return parseMessages(path, format == "claude")
-	case "codex":
-		return parseCodex(path)
-	case "grok":
-		return parseGrok(path)
-	case "antigravity":
-		return parseAntigravity(path)
-	}
-	return nil
+	return parseByFormatWithState(format, path, nil).sess
 }
 
 type Turn struct {

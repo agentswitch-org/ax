@@ -39,6 +39,104 @@ func AntigravityOpen(database, id string) bool {
 	return errors.Is(axdir.Lock(f, false), axdir.ErrLocked)
 }
 
+// ProcOpenFiles holds the command name and open file paths for a single PID,
+// populated in a single batched OS inspection instead of one subprocess per PID.
+type ProcOpenFiles struct {
+	Comm  string
+	Files []string
+}
+
+// BatchOpenFiles inspects open file descriptors for all given PIDs in one
+// batched OS call on Darwin (single lsof) or direct /proc reads on Linux.
+func BatchOpenFiles(pids []int) map[int]ProcOpenFiles {
+	if len(pids) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(pids))
+	uniq := make([]int, 0, len(pids))
+	for _, pid := range pids {
+		if pid > 0 {
+			if _, dup := seen[pid]; !dup {
+				seen[pid] = struct{}{}
+				uniq = append(uniq, pid)
+			}
+		}
+	}
+	if len(uniq) == 0 {
+		return nil
+	}
+	out := make(map[int]ProcOpenFiles, len(uniq))
+	switch runtime.GOOS {
+	case "linux":
+		for _, pid := range uniq {
+			root := filepath.Join("/proc", strconv.Itoa(pid))
+			name, err := os.ReadFile(filepath.Join(root, "comm"))
+			if err != nil {
+				continue
+			}
+			comm := strings.TrimSuffix(string(name), "\n")
+			dir := filepath.Join(root, "fd")
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			var files []string
+			for _, entry := range entries {
+				if p, err := os.Readlink(filepath.Join(dir, entry.Name())); err == nil {
+					files = append(files, p)
+				}
+			}
+			out[pid] = ProcOpenFiles{Comm: comm, Files: files}
+		}
+	case "darwin":
+		pidStrs := make([]string, len(uniq))
+		for i, pid := range uniq {
+			pidStrs[i] = strconv.Itoa(pid)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		raw, err := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-w", "-a", "-p", strings.Join(pidStrs, ","), "-Fpcn").Output()
+		if ctx.Err() != nil || (err != nil && len(raw) == 0) {
+			return nil
+		}
+		curPID := 0
+		var cur ProcOpenFiles
+		flush := func() {
+			if curPID > 0 {
+				out[curPID] = cur
+			}
+		}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			if len(line) < 2 {
+				continue
+			}
+			switch line[0] {
+			case 'p':
+				flush()
+				pid, perr := strconv.Atoi(line[1:])
+				if perr == nil && pid > 0 {
+					curPID = pid
+					cur = ProcOpenFiles{}
+				} else {
+					curPID = 0
+				}
+			case 'c':
+				if curPID > 0 {
+					cur.Comm = line[1:]
+				}
+			case 'n':
+				if curPID > 0 {
+					cur.Files = append(cur.Files, line[1:])
+				}
+			}
+		}
+		flush()
+	default:
+		return nil
+	}
+	return out
+}
+
 // AntigravitySession binds a foreground agy process to the one presence
 // file it has open in a configured store. /new and /resume can both change
 // this without changing the PID, startup arguments or mux tag.
@@ -47,6 +145,27 @@ func AntigravitySession(harnesses []config.Harness, pid int) string {
 		return ""
 	}
 	files, _ := agyPresenceFiles(pid)
+	return antigravityOwner(harnesses, files)
+}
+
+// AntigravitySessionFromBatch resolves an agy PID using pre-fetched open files.
+func AntigravitySessionFromBatch(harnesses []config.Harness, pid int, batch map[int]ProcOpenFiles) string {
+	if pid <= 0 {
+		return ""
+	}
+	if batch == nil {
+		return AntigravitySession(harnesses, pid)
+	}
+	proc, ok := batch[pid]
+	if !ok || proc.Comm != "agy" {
+		return ""
+	}
+	var files []string
+	for _, p := range proc.Files {
+		if strings.HasSuffix(p, ".lock") {
+			files = append(files, p)
+		}
+	}
 	return antigravityOwner(harnesses, files)
 }
 

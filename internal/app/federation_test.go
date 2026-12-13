@@ -188,3 +188,41 @@ func TestPickerFilteringPreservesFederationAndLocalSnapshots(t *testing.T) {
 		}
 	}
 }
+
+func TestFederationOfflineExponentialBackoffAndReset(t *testing.T) {
+	fed := newFederation([]config.Host{{Name: "remote"}})
+	var calls atomic.Int32
+	stateToReturn := view.HostOffline
+	stubFetchHost(t, func(config.Host) ([]session.Session, map[string]state.Runtime, string) {
+		calls.Add(1)
+		return nil, nil, stateToReturn
+	})
+
+	// 1st failure -> backoff 2*remoteRefreshInterval (10s).
+	fed.record("remote", hostResult{state: view.HostOffline})
+	fed.refresh(time.Now().Add(remoteRefreshInterval), nil).Wait()
+	if calls.Load() != 0 {
+		t.Fatalf("retried offline host too early after 1st failure: calls=%d", calls.Load())
+	}
+
+	// 2nd failure -> backoff 4*remoteRefreshInterval (20s).
+	fed.refresh(time.Now().Add(2*remoteRefreshInterval+time.Second), nil).Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 retry after 2x interval, got %d", calls.Load())
+	}
+	fed.refresh(time.Now().Add(3*remoteRefreshInterval), nil).Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("retried offline host too early after 2nd failure: calls=%d", calls.Load())
+	}
+
+	// Recovery resets backoff back to remoteRefreshInterval (5s).
+	stateToReturn = view.HostOnline
+	fed.refresh(time.Now().Add(4*remoteRefreshInterval+time.Second), nil).Wait()
+	if calls.Load() != 2 {
+		t.Fatalf("expected recovery fetch, got calls=%d", calls.Load())
+	}
+	fed.refresh(time.Now().Add(remoteRefreshInterval+time.Second), nil).Wait()
+	if calls.Load() != 3 {
+		t.Fatalf("online host did not reset to normal refresh interval: calls=%d", calls.Load())
+	}
+}

@@ -1,6 +1,7 @@
 package adopt
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -28,12 +29,15 @@ func TestPiFooterReadsOnlyCurrentStats(t *testing.T) {
 
 type modelScreenMux struct {
 	inventoryMux
+	mu     sync.Mutex
 	screen string
 	calls  int
 	read   string
 }
 
 func (m *modelScreenMux) ReadScreen(target string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.calls++
 	m.read = target
 	return m.screen, nil

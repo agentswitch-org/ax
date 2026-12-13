@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -25,6 +26,9 @@ type grokPermissions struct {
 }
 
 func (g *grokPermissions) consume(line []byte, id string) {
+	if !bytes.Contains(line, []byte("permission_")) && !bytes.Contains(line, []byte("turn_")) && !bytes.Contains(line, []byte("yolo_toggled")) {
+		return
+	}
 	var e struct {
 		Type, TS string
 		Session  string `json:"session_id"`

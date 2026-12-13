@@ -6,12 +6,16 @@ import (
 )
 
 func (p *Pane) identifyCodex(harnesses []config.Harness) {
+	p.identifyCodexWithBatch(harnesses, nil)
+}
+
+func (p *Pane) identifyCodexWithBatch(harnesses []config.Harness, batch map[int]live.ProcOpenFiles) {
 	if p.PID <= 0 || p.Agent != "codex" && p.Cmd != "codex" {
 		return
 	}
 	for _, h := range harnesses {
 		if h.Format == "codex" {
-			if id := live.CodexOwnedSession(h, p.PID); id != "" {
+			if id := live.CodexOwnedSessionFromBatch(h, p.PID, batch); id != "" {
 				p.SessionID = id
 				return
 			}

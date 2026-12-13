@@ -274,7 +274,21 @@ func (a App) loadPickView() finder.View {
 	cfg.Hosts = hostreg.Merge(cfg.Hosts)
 	db := models.Load()
 	base := cfg
-	sessions := pickerSessions(session.Index(cfg))
+	var sessions []session.Session
+	var preInv *mux.Inventory
+	var preInvErr error
+	inspector, hasLocations := a.mux.(mux.Inspector)
+	var initWG sync.WaitGroup
+	initWG.Go(func() {
+		sessions = pickerSessions(session.Index(cfg))
+	})
+	if hasLocations && a.mux.Active() {
+		initWG.Go(func() {
+			inv, err := inspector.Inventory()
+			preInv, preInvErr = &inv, err
+		})
+	}
+	initWG.Wait()
 	remoteState := map[string]state.Runtime{}
 	fed := newFederation(cfg.Hosts)
 	var hosts []view.HostStatus
@@ -292,13 +306,12 @@ func (a App) loadPickView() finder.View {
 		})
 		go func() { wg.Wait(); close(hostUpdates) }()
 	}
-	_, locations := a.mux.(mux.Inspector)
-	if len(sessions) == 0 && !hasHosts && !(locations && a.mux.Active()) {
+	if len(sessions) == 0 && !hasHosts && !(hasLocations && a.mux.Active()) {
 		return finder.View{}
 	}
 	cfg = composeCols(cfg, false)
 
-	sessions, loc, inv, invErr := adopt.Discover(a.mux, sessions, cfg.HarnessNames())
+	sessions, loc, inv, invErr := adopt.DiscoverWithInventory(a.mux, sessions, cfg.HarnessNames(), preInv, preInvErr)
 	meta := finder.BuildMeta(sessions, loc, remoteState, inv)
 	d := view.DefaultSortCol(cfg)
 	view.Sort(cfg, sessions, db, d, view.DefaultDescFor(cfg, d), meta)
@@ -1601,14 +1614,31 @@ func (a App) remoteSearch(hostByName map[string]config.Host, hosts []view.HostSt
 
 func (a App) listView(group string, arch retention.ArchiveFilter, federated bool) finder.View {
 	cfg := loadConfig()
-	sessions := session.Index(cfg)
+	var sessions []session.Session
+	var remote []session.Session
 	var remoteState map[string]state.Runtime
+	var preInv *mux.Inventory
+	var preInvErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		sessions = session.Index(cfg)
+	})
+	if inspector, ok := a.mux.(mux.Inspector); ok && a.mux.Active() {
+		wg.Go(func() {
+			inv, err := inspector.Inventory()
+			preInv, preInvErr = &inv, err
+		})
+	}
 	if federated {
-		var remote []session.Session
-		remote, remoteState = federatedHostsWithFilter(hostreg.Merge(cfg.Hosts), retention.All)
+		wg.Go(func() {
+			remote, remoteState = federatedHostsWithFilter(hostreg.Merge(cfg.Hosts), retention.All)
+		})
+	}
+	wg.Wait()
+	if len(remote) > 0 {
 		sessions = append(sessions, remote...)
 	}
-	sessions, loc, inv, invErr := adopt.Discover(a.mux, sessions, cfg.HarnessNames())
+	sessions, loc, inv, invErr := adopt.DiscoverWithInventory(a.mux, sessions, cfg.HarnessNames(), preInv, preInvErr)
 	sessions = retention.FilterSessions(sessions, arch)
 	if group != "" {
 		sessions = filterGroup(sessions, group)
@@ -1639,8 +1669,18 @@ func toWire(s session.Session, r state.Runtime) wire.Session {
 	return wire.Session{Details: s.Details, Runtime: r, Lifecycle: state.Lifecycle(r), Ephemeral: state.Ephemeral(s.Parent), IdleSince: s.Last, LastOpened: s.LastOpened}
 }
 
-const fanoutTimeout = 3 * time.Second
-const remoteRefreshInterval = 5 * time.Second
+const (
+	fanoutTimeout         = 3 * time.Second
+	remoteRefreshInterval = 5 * time.Second
+	remoteMaxBackoff      = 60 * time.Second
+)
+
+func remoteBackoff(fails int) time.Duration {
+	if fails <= 0 {
+		return remoteRefreshInterval
+	}
+	return min(remoteRefreshInterval<<min(fails, 4), remoteMaxBackoff)
+}
 
 type federation struct {
 	mu    sync.Mutex
@@ -1653,6 +1693,7 @@ type hostResult struct {
 	rt          map[string]state.Runtime
 	state       string
 	refreshing  bool
+	failCount   int
 	nextRefresh time.Time
 }
 
@@ -1684,7 +1725,12 @@ func (f *federation) hostMap() map[string]config.Host {
 func (f *federation) record(name string, r hostResult) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	r.nextRefresh = time.Now().Add(remoteRefreshInterval)
+	if r.state == view.HostOnline {
+		r.failCount = 0
+	} else {
+		r.failCount = f.got[name].failCount + 1
+	}
+	r.nextRefresh = time.Now().Add(remoteBackoff(r.failCount))
 	f.got[name] = r
 }
 

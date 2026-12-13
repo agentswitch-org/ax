@@ -522,11 +522,7 @@ func (tmux) Inventory() (Inventory, error) {
 		ttys = append(ttys, f[10])
 	}
 	inspectTmuxForegroundBatch(ps, ttys, names, hosts)
-	for i := range ps {
-		ps[i].identifyAntigravity(cfg.Harnesses)
-		ps[i].identifyClaude(cfg.Harnesses)
-		ps[i].identifyCodex(cfg.Harnesses)
-	}
+	identifyAgentPanes(ps, cfg.Harnesses)
 	identifyGrokPanes(ps, cfg)
 	identifyPiPanes(ps)
 	inv.indexPanes(ps)
