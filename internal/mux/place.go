@@ -474,7 +474,8 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 	}
 	args := []string{"break-pane", "-d", "-s", a.Pane, "-t", dst.SessionID + ":"}
 	if count != "1" {
-		args = append(args, "-n", tmuxLiteralName(a.Title))
+		// Unlike new-window -n, tmux break-pane -n treats the name literally.
+		args = append(args, "-n", a.Title)
 	}
 	err = runTmux(args...)
 	if seed != "" {
