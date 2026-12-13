@@ -2,9 +2,12 @@ package finder
 
 import (
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adapter"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -104,7 +107,8 @@ func (p *picker) choosePermissions() bool {
 		p.notice = h.Name + ": ☠︎ no built-in approval gate; there is nothing to toggle"
 		return false
 	}
-	if h.SkipPermissions == "" || len(h.ResumeArgv) == 0 {
+	extPerm := strings.HasPrefix(h.Format, "adapter:") && harness.ExternalHasCapability(p.Config, h, adapter.CapPermissionMode)
+	if !extPerm && (h.SkipPermissions == "" || len(h.ResumeArgv) == 0) {
 		p.notice = h.Name + " has no configured YOLO on/off modes"
 		return false
 	}

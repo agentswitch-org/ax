@@ -69,7 +69,8 @@ func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
 func (p Pane) Target() string { return cmp.Or(p.ID, p.Window, p.Locator) }
 
 func New(name string) Multiplexer {
-	switch EffectiveName(name) {
+	eff := EffectiveName(name)
+	switch eff {
 	case "zellij":
 		return zellij{}
 	case "herdr-app":
@@ -78,7 +79,15 @@ func New(name string) Multiplexer {
 		return currentHerdr()
 	case "tmux":
 		return tmux{}
+	case "none":
+		return none{}
 	default:
+		if fn := lookupFactory(eff); fn != nil {
+			return fn()
+		}
+		if a, ok := lookupMuxAdapter(eff); ok {
+			return newExternalMux(a)
+		}
 		return none{}
 	}
 }
@@ -93,6 +102,14 @@ func effectiveName(name, goos string) string {
 		return "none"
 	case "zellij", "none", "tmux", "herdr", "herdr-app":
 		return name
+	}
+	if name != "" {
+		if lookupFactory(name) != nil {
+			return name
+		}
+		if _, ok := lookupMuxAdapter(name); ok {
+			return name
+		}
 	}
 	if host := detectedName(goos); host != "" {
 		return host

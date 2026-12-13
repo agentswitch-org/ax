@@ -6,12 +6,14 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/agentswitch-org/ax/internal/adapter"
 	"github.com/agentswitch-org/ax/internal/app"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/dirs"
 	"github.com/agentswitch-org/ax/internal/finder"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/muxkeys"
 	"github.com/agentswitch-org/ax/internal/shell"
@@ -47,9 +49,13 @@ var retiredCommands = map[string]bool{
 }
 
 func main() {
+	defer adapter.CloseAll()
 	// Reading or installing the guide needs no AX config, mux, or session store.
 	if len(os.Args) > 1 && os.Args[1] == "skill" {
 		os.Exit(skill.Run(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 2 && os.Args[1] == "adapter" && os.Args[2] == "check" {
+		os.Exit(runAdapterCommand(config.Config{}, os.Args[2:], os.Stdout, os.Stderr))
 	}
 	rawArgs := os.Args[1:]
 	if len(rawArgs) == 1 && rawArgs[0] == "__ax_mux_refresh" {
@@ -86,6 +92,10 @@ func main() {
 	}
 
 	cfg, err := config.Load()
+	if err == nil {
+		harness.SetConfiguredAdapters(cfg.Adapters)
+		mux.SetConfiguredAdapters(cfg.Adapters)
+	}
 	if len(rawArgs) > 0 && rawArgs[0] == "__ax_permissions" {
 		if err == nil {
 			err = (app.App{}).ResumePermissions(cfg, rawArgs[1:])
@@ -158,6 +168,8 @@ func main() {
 		switch name {
 		case "pick":
 			a.Pick()
+		case "adapter":
+			os.Exit(runAdapterCommand(cfg, args, os.Stdout, os.Stderr))
 		case "bindings":
 			if err := bindingCommand(args); err != nil {
 				fmt.Fprintln(os.Stderr, "ax bindings:", err)
@@ -275,7 +287,7 @@ func nearVerb(cmd string) string {
 	for _, v := range []string{
 		"pick", "new", "list", "attach", "preview", "search", "kill",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
-		"metrics", "host", "config", "hook", "skill", "bindings",
+		"metrics", "host", "config", "hook", "skill", "adapter", "bindings",
 		"log", "models", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
@@ -308,7 +320,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
+	case "pick", "adapter", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -374,6 +386,8 @@ func usage() {
   ax config stores        show indexed stores and match counts
   ax config status [--host N|--all] [--json]
                           report remote versions and compatibility
+  ax adapter list|probe|check ...
+                          list, probe, or validate built-in and external adapters
   ax bindings [status|apply tmux|launcher TARGET|on|off]
                           inspect mux shortcuts or configure the Herdr picker
   ax log                  print the diagnostic log

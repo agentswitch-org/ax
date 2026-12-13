@@ -192,6 +192,16 @@ func (a App) changePermissions(c finder.Choice) error {
 	s := c.Picked[0]
 	cfg := c.Config
 	h := harnessByName(cfg.Harnesses)[s.Harness]
+	if strings.HasPrefix(h.Format, "adapter:") {
+		applied, err := harness.SetExternalPermissionMode(cfg, h, s, c.Permissions)
+		if err != nil {
+			return err
+		}
+		if applied {
+			live.ClearPermissionError(s.ID)
+			return nil
+		}
+	}
 	_, flags, err := permissionPlan(h, s, c.Permissions)
 	if err != nil {
 		return err

@@ -279,13 +279,38 @@ func observeExternalState(s session.Session, pid int, start time.Time) (StateOve
 	}, true
 }
 
+func resolveExternalHarness(cfg config.Config, adapterName string) (config.Adapter, bool) {
+	if len(cfg.Adapters) > 0 {
+		return cfg.AdapterByName(adapter.KindHarness, adapterName)
+	}
+	return lookupExternalAdapter(adapter.KindHarness, adapterName)
+}
+
+// ExternalHasCapability checks whether an external harness adapter advertises
+// the requested capability. Results rely on Client.Describe's cached handshake.
+func ExternalHasCapability(cfg config.Config, h config.Harness, want adapter.Capability) bool {
+	adapterName, ok := strings.CutPrefix(h.Format, "adapter:")
+	if !ok {
+		return false
+	}
+	a, ok := resolveExternalHarness(cfg, adapterName)
+	if !ok {
+		return false
+	}
+	desc, err := clientForAdapter(a).Describe(context.Background())
+	if err != nil {
+		return false
+	}
+	return hasCap(desc.Capabilities, want)
+}
+
 // PlanExternalLaunch asks an external harness adapter for launch argv/env.
 func PlanExternalLaunch(cfg config.Config, h config.Harness, dir, model string, yolo bool, extra []string) (adapter.LaunchPlan, bool, error) {
 	adapterName, ok := strings.CutPrefix(h.Format, "adapter:")
 	if !ok {
 		return adapter.LaunchPlan{}, false, nil
 	}
-	a, ok := cfg.AdapterByName(adapter.KindHarness, adapterName)
+	a, ok := resolveExternalHarness(cfg, adapterName)
 	if !ok {
 		return adapter.LaunchPlan{}, false, nil
 	}
@@ -311,7 +336,7 @@ func PlanExternalResume(cfg config.Config, h config.Harness, s session.Session, 
 	if !ok {
 		return adapter.LaunchPlan{}, false, nil
 	}
-	a, ok := cfg.AdapterByName(adapter.KindHarness, adapterName)
+	a, ok := resolveExternalHarness(cfg, adapterName)
 	if !ok {
 		return adapter.LaunchPlan{}, false, nil
 	}
@@ -338,7 +363,7 @@ func SetExternalPermissionMode(cfg config.Config, h config.Harness, s session.Se
 	if !ok {
 		return false, nil
 	}
-	a, ok := cfg.AdapterByName(adapter.KindHarness, adapterName)
+	a, ok := resolveExternalHarness(cfg, adapterName)
 	if !ok {
 		return false, nil
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -86,7 +87,44 @@ func resumeArgv(h config.Harness, s session.Session, override *string) []string 
 	return nativeArgv(openCodeArgv(h, h.ResumeArgv), resumeValues(h, s), argsFor(h, override))
 }
 
+func mapToEnvSlice(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+env[k])
+	}
+	return out
+}
+
 func resumePlan(h config.Harness, s session.Session, override *string) (nativeCommand, error) {
+	if strings.HasPrefix(h.Format, "adapter:") {
+		var extra []string
+		if raw := strings.TrimSpace(argsFor(h, override)); raw != "" {
+			if words, err := shell.SplitPosix(raw); err == nil {
+				extra = words
+			}
+		}
+		if extPlan, handled, err := harness.PlanExternalResume(config.Config{}, h, s, false, extra); handled {
+			if err != nil {
+				return nativeCommand{}, err
+			}
+			if len(extPlan.Argv) == 0 {
+				return nativeCommand{}, fmt.Errorf("external harness adapter %q returned empty resume argv", h.Name)
+			}
+			return nativeCommand{
+				Argv: extPlan.Argv,
+				Dir:  cmp.Or(extPlan.Dir, s.Dir),
+				Env:  mapToEnvSlice(extPlan.Env),
+			}, nil
+		}
+	}
 	p := nativeCommand{Dir: s.Dir}
 	if len(h.ResumeArgv) > 0 {
 		p.Argv = resumeArgv(h, s, override)
@@ -106,6 +144,27 @@ func resumePlan(h config.Harness, s session.Session, override *string) (nativeCo
 }
 
 func launchPlan(h config.Harness, dir, id, args string) (nativeCommand, error) {
+	if strings.HasPrefix(h.Format, "adapter:") {
+		var extra []string
+		if raw := strings.TrimSpace(args); raw != "" {
+			if words, err := shell.SplitPosix(raw); err == nil {
+				extra = words
+			}
+		}
+		if extPlan, handled, err := harness.PlanExternalLaunch(config.Config{}, h, dir, "", false, extra); handled {
+			if err != nil {
+				return nativeCommand{}, err
+			}
+			if len(extPlan.Argv) == 0 {
+				return nativeCommand{}, fmt.Errorf("external harness adapter %q returned empty launch argv", h.Name)
+			}
+			return nativeCommand{
+				Argv: extPlan.Argv,
+				Dir:  cmp.Or(extPlan.Dir, dir),
+				Env:  mapToEnvSlice(extPlan.Env),
+			}, nil
+		}
+	}
 	p := nativeCommand{Dir: dir}
 	if len(h.LaunchArgv) > 0 {
 		p.Argv = nativeArgv(openCodeArgv(h, h.LaunchArgv), map[string]string{"newid": id, "dir": dir}, args)
@@ -315,7 +374,21 @@ func (a App) LaunchNative(name string, args []string) {
 		id = uuid.NewString()
 	}
 	var plan nativeCommand
-	if len(h.LaunchArgv) > 0 {
+	if strings.HasPrefix(h.Format, "adapter:") {
+		if extPlan, handled, extErr := harness.PlanExternalLaunch(cfg, h, dir, "", false, args); handled {
+			err = extErr
+			if err == nil && len(extPlan.Argv) == 0 {
+				err = fmt.Errorf("external harness adapter %q returned empty launch argv", h.Name)
+			}
+			plan = nativeCommand{
+				Argv: extPlan.Argv,
+				Dir:  cmp.Or(extPlan.Dir, dir),
+				Env:  mapToEnvSlice(extPlan.Env),
+			}
+		} else {
+			err = fmt.Errorf("external harness adapter %q does not support launch", h.Name)
+		}
+	} else if len(h.LaunchArgv) > 0 {
 		plan, err = launchPlan(h, dir, id, "")
 		plan.Argv = append(plan.Argv, args...)
 	} else {

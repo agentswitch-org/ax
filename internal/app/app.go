@@ -1906,7 +1906,31 @@ func UpdateModels(cfg config.Config, args []string) {
 	fmt.Printf("updated %d models from models.dev\n", n)
 }
 
+func externalShellCommand(plan nativeCommand) string {
+	cmd := nativeShellCommand(plan.Argv)
+	if len(plan.Env) > 0 {
+		ops := make([]shell.Op, 0, len(plan.Env))
+		for _, kv := range plan.Env {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				ops = append(ops, shell.SetLiteral(k, v))
+			}
+		}
+		if len(ops) > 0 {
+			cmd = shell.InheritEnv(ops, cmd)
+		}
+	}
+	if plan.Dir != "" {
+		cmd = "cd " + shell.Quote(plan.Dir) + " && " + cmd
+	}
+	return cmd
+}
+
 func resumeCmd(h config.Harness, s session.Session, override *string) string {
+	if strings.HasPrefix(h.Format, "adapter:") {
+		if plan, err := resumePlan(h, s, override); err == nil && len(plan.Argv) > 0 {
+			return externalShellCommand(plan)
+		}
+	}
 	if len(h.ResumeArgv) > 0 {
 		cmd := nativeShellCommand(resumeArgv(h, s, override))
 		if s.Dir != "" {
@@ -1925,6 +1949,11 @@ func resumeCmd(h config.Harness, s session.Session, override *string) string {
 }
 
 func launchCmd(h config.Harness, override *string, newid, dir string) string {
+	if strings.HasPrefix(h.Format, "adapter:") {
+		if plan, err := launchPlan(h, dir, newid, argsFor(h, override)); err == nil && len(plan.Argv) > 0 {
+			return externalShellCommand(plan)
+		}
+	}
 	return fillTemplate(h.Launch, map[string]string{
 		"newid": newid, "args": argsFor(h, override), "dir": dir,
 	})
