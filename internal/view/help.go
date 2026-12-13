@@ -69,6 +69,10 @@ func Help(km keys.Map, rows, cols int) string {
 		{km.Key(keys.New), "new session in an existing or new Target"},
 		{"t", "create an empty mux location"},
 		{"g", "go to All Locations"},
+		{km.Key(keys.Visual), "select a Location range; repeat to mark"},
+		{km.Key(keys.Mark), "toggle a Location mark and move down"},
+		{"x", "forget marked closed Locations; Esc clears marks"},
+		{"g then x", "forget unused closed Locations with history shown"},
 	}
 	right = group(append(right, hItem{}), "preview")
 	right = group(append(right, hItem{}), "session", hItem{"enter", "open or resume the selection, no flags"})

@@ -1153,6 +1153,36 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	}
 	send("o")
 	wait("projects-ne… · closed", "projects-n… · closed")
+
+	// Observe three empty Targets before closing them. Forget two by range,
+	// then clean up the rest without losing the two Sessions under projects.
+	var unused []string
+	for _, name := range []string{"dust-a", "dust-b", "dust-c"} {
+		unused = append(unused, run("new-window", "-d", "-t", "other:", "-n", name, "-P", "-F", "#{window_id}", "cat"))
+	}
+	wait("dust-c")
+	for _, id := range unused {
+		run("kill-window", "-t", id)
+	}
+	wait("dust-c · closed")
+	find("dust-a")
+	wait("›  ├─ dust-a · closed")
+	send("v", "j", "x")
+	wait("Forget 2 closed Locations from history?")
+	send("Escape")
+	waitFrame("canceled forget with range intact", func(frame string) bool {
+		return !strings.Contains(frame, "from history?") && strings.Contains(frame, "x forget 2") && strings.Contains(frame, "dust-a · closed")
+	})
+	send("x", "y")
+	wait("Forgot 2 closed Locations")
+	send("g")
+	wait("x forget unused")
+	send("x")
+	wait("unused closed Location")
+	send("y")
+	waitFrame("only used history retained", func(frame string) bool {
+		return !strings.Contains(frame, "dust-") && strings.Contains(frame, "projects-n")
+	})
 	send("G")
 	wait("› No Location")
 	wait("1/3 sessions")

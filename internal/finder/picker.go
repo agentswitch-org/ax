@@ -1365,6 +1365,16 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		add("enter", "keep search")
 		add("esc", "clear")
 		add("↑/↓", "rows")
+	} else if p.locations.focused && p.locations.hasSelection() {
+		add("x", fmt.Sprintf("forget %d", len(p.locations.selection())))
+		add("esc", "clear selection")
+		if p.locations.visualKey != "" {
+			add(p.km.Key(keys.Visual), "mark range")
+		} else {
+			add(p.km.Key(keys.Visual), "select")
+		}
+		add(p.km.Key(keys.Mark), "mark")
+		add("j/k", "↓/↑")
 	} else if p.locations.focused {
 		enter := p.locationEnterAction()
 		if enter == enterFocus {
@@ -1382,8 +1392,15 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 				createIndex = len(parts)
 				add("t", label)
 			}
+			if p.locations.canForgetUnused() {
+				add("x", "forget unused")
+			}
 			if enter != enterFocus {
 				add(p.km.Key(keys.New), "new session")
+			}
+			if p.locations.selected.SessionID != "" && len(p.locations.visible) > 0 {
+				add(p.km.Key(keys.Visual), "select")
+				add(p.km.Key(keys.Mark), "mark")
 			}
 		}
 		if enter != enterFocus && (enter != enterNew || p.locations.typing || p.km.Key(keys.New) == "") {
@@ -1522,7 +1539,7 @@ func (p *picker) modeName() string {
 		return "LOADING"
 	case p.mode != mNormal:
 		return "INSERT"
-	case p.visual >= 0:
+	case p.visual >= 0 || p.locations.focused && p.locations.visualKey != "":
 		return "VISUAL"
 	}
 	return "NORMAL"

@@ -12,6 +12,7 @@ import (
 
 func (p *picker) resetView() {
 	ref := p.cursorRef()
+	p.locations.clearSelection()
 	p.locations.query, p.locations.typing = "", false
 	p.locations.filterRows()
 	p.locations.selectRow(locationRow{})

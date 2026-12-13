@@ -145,6 +145,11 @@ AX remembers the indexed Sessions it opened or observed in each window. Closed
 windows stay searchable. Moving a tmux window carries its history to its new Target instead of leaving a closed copy; a window linked in two tmux sessions still has two live addresses. Press `o` in either pane to show or hide closed history. In a Target or its parent, saved Sessions that are no longer running appear gray and remain selectable with Enter. **Live Locations** includes history only for Targets that still exist. **All Locations** remains the full Session library. State and archive filters still apply. AX remembers this preference. To create a location without starting an agent, press `t`. On **All Locations** or **Live Locations**, the hint names the parent it will create: a tmux or Zellij session, a Herdr workspace, or a Desktop space. On a parent or one of its children, the hint names the destination, e.g. `t new window in dev` or `t new tab in dev`. A child gets a sibling, not a split. Press `g` then `t` to create another parent.
 In Locations, `s` reverses name order, `R` renames,
 and `x` closes a live location or forgets a closed one after confirmation.
+
+To forget several closed Locations, press `v` and extend the range with `j`/`k` or the arrows. Press `v` again to mark the range, or `V` to toggle a single mark and move down. Press `x` to review the count and confirm. A marked closed parent includes its Targets. If any selected Location is live, AX refuses the whole batch. `Esc` clears the selection.
+
+To clear unused Locations, press `H` and make sure closed history is visible (`o` toggles it). With no marks, press `g` for **All Locations**, then `x` for **Forget unused**. AX shows the count before removing closed Locations with no recorded Sessions in this mux. It keeps live Locations, Targets with Session history, and their parents. Forgetting removes Location history only, not Session transcripts.
+
 For a tmux window, `M` moves it to another session and `S` swaps it with
 another window. For a Zellij or Herdr tab, `M` moves it left or right.
 

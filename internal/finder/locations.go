@@ -71,6 +71,8 @@ type locationSidebar struct {
 	query                                          string
 	typing                                         bool
 	selected                                       locationRow
+	visualKey                                      string
+	marks                                          map[string]bool
 	agents                                         map[string]bool
 	activity                                       map[string]locationActivity
 	records, live                                  map[string]mux.LocationRecord
@@ -217,12 +219,20 @@ func (l *locationSidebar) rebuild() {
 }
 
 func (l *locationSidebar) filterRows() {
+	var previous map[string]bool
+	if l.visualKey != "" {
+		previous = l.selection()
+	}
 	l.visible = l.rows
 	if l.query != "" {
 		l.visible = fuzzy.Rank(l.query, l.rows, 0, func(i int) string { return l.rows[i].path() })
 	}
 	if len(l.visible) > 0 {
 		l.selectRow(l.visible[l.index()])
+	}
+	// A refresh or sort must not silently add other rows to a range.
+	if previous != nil && !maps.Equal(previous, l.selection()) {
+		l.marks, l.visualKey = previous, ""
 	}
 }
 
@@ -276,6 +286,9 @@ func (p *picker) applyLocationsWithRecords(inv *mux.Inventory, err error, preloa
 		} else if p.Config.DefaultLocation != "all" {
 			l.selected = locationRow{liveOnly: true}
 		}
+	}
+	if l.scope != inv.Scope {
+		l.clearSelection()
 	}
 	l.scope = inv.Scope
 	if err != nil {
@@ -334,6 +347,7 @@ func (p *picker) toggleLocations() {
 	}
 	l.hidden = !l.hidden
 	if l.hidden {
+		l.clearSelection()
 		l.focused, l.typing = false, false
 		l.query = ""
 		l.filterRows()
@@ -415,6 +429,7 @@ func (p *picker) setSidebarWidth(width int) {
 func (p *picker) drawLocations(lines []string, w int) {
 	l := &p.locations
 	selected := l.index()
+	marked := l.selection()
 	first := l.firstRowY()
 	height := max(len(lines)-first, 1)
 	l.top = clamp(l.top, max(0, selected-height+1), selected)
@@ -443,11 +458,15 @@ func (p *picker) drawLocations(lines []string, w int) {
 			}
 			name := locationText(l.visible, i, max(0, w-3-view.Width(dot)), l.query != "", !l.unavailable)
 			name = rowWithSuffix(name, dot, w-3)
-			label = "  " + name
+			mark := " "
+			if marked[l.visible[i].Key()] {
+				mark = view.ANSI("1;35", "+")
+			}
+			label = " " + mark + name
 			if p.gesture.target == "move" && y == p.gesture.y && p.gesture.drop == l.visible[i] && p.dropProblem(p.gesture.drop) == "" {
 				label = view.HighlightRow(view.ANSI("1;32", "→")+" "+name, w-1, true)
 			} else if i == selected {
-				label = view.HighlightRow(view.ANSI("1;36", "›")+" "+name, w-1, l.focused)
+				label = view.HighlightRow(view.ANSI("1;36", "›")+mark+name, w-1, l.focused)
 			}
 		}
 		lines[y] = view.Pad(label, w-1) + view.ANSI(color, "│") + lines[y]
@@ -797,6 +816,7 @@ func (p *picker) focusShellTarget() bool {
 }
 
 func (p *picker) handleLocationKey(e ev) bool {
+	p.notice, p.flashText = "", ""
 	l := &p.locations
 	key := evToKey(e)
 	if e.t == evEnter {
@@ -888,7 +908,14 @@ func (p *picker) handleLocationKey(e ev) bool {
 		return false
 	case keys.New, keys.NewArgs, keys.Layout, keys.Columns:
 		return p.dispatch(action)
+	case keys.Visual:
+		l.toggleVisual()
+		return false
+	case keys.Mark:
+		p.toggleLocationMark()
+		return false
 	case keys.Filter:
+		l.clearSelection()
 		l.typing = true
 		l.filterRows()
 		p.recompute()
@@ -916,7 +943,9 @@ func (p *picker) handleLocationKey(e ev) bool {
 	case "ctrl-c":
 		return true
 	case "esc":
-		if l.query != "" {
+		if l.hasSelection() {
+			l.clearSelection()
+		} else if l.query != "" {
 			l.query = ""
 			l.filterRows()
 			p.recompute()
@@ -931,6 +960,7 @@ func (p *picker) handleLocationKey(e ev) bool {
 		p.moveLocation(l.index() + 1)
 	case "g":
 		if l.query != "" {
+			l.clearSelection()
 			l.query = ""
 			l.filterRows()
 		}
@@ -944,7 +974,11 @@ func (p *picker) handleLocationKey(e ev) bool {
 	case "t":
 		p.createLocation()
 	case "x":
-		p.editLocation("x")
+		if l.hasSelection() || l.canForgetUnused() {
+			p.forgetLocations()
+		} else {
+			p.editLocation("x")
+		}
 	case "R", "M", "S":
 		p.editLocation(key)
 	}
@@ -971,6 +1005,7 @@ func (p *picker) toggleClosed() {
 		return
 	}
 	prev := l.selected
+	l.clearSelection()
 	l.hideClosed = !l.hideClosed
 	l.rebuild()
 	if l.selected != prev || len(l.visible) == 0 {
@@ -1050,6 +1085,7 @@ func (p *picker) createLocation() {
 
 func (p *picker) selectCreatedLocation(loc mux.Location) {
 	l := &p.locations
+	l.clearSelection()
 	l.query, l.typing = "", false
 	l.selected = locationRow{Location: loc}
 	if p.refreshLocations() && l.selected.Key() != loc.Key() {
