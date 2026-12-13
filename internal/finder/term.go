@@ -343,8 +343,6 @@ func closeOutputForExec() {
 	sharedOut = nil
 }
 
-const escSeqTimeout = 20 * time.Millisecond
-
 func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-chan struct{}) {
 	mode := ""
 	pending := make([]byte, 0, 65)

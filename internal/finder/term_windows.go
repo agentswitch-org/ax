@@ -7,10 +7,15 @@ import (
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/term"
 )
+
+// Windows' default timer tick is ~15.6ms; keep the escape-sequence timeout well
+// above two ticks so multi-byte CSI sequences do not split under scheduler jitter.
+const escSeqTimeout = 40 * time.Millisecond
 
 var (
 	ttyOutMode   uint32

@@ -6,9 +6,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"golang.org/x/term"
 )
+
+const escSeqTimeout = 20 * time.Millisecond
 
 func openTTYOut() (*os.File, error) {
 	return os.OpenFile("/dev/tty", os.O_WRONLY, 0)
