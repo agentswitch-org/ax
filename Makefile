@@ -8,7 +8,7 @@ DATE   := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 PKG    := github.com/agentswitch-org/ax/internal/build
 LDFLAGS := -X $(PKG).Version=$(VERSION) -X $(PKG).Commit=$(COMMIT)$(DIRTY) -X $(PKG).Date=$(DATE)
 
-.PHONY: build install clean models linux deploy check
+.PHONY: build install clean models linux deploy check canary
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/ax
@@ -37,3 +37,6 @@ check:
 	@files=$$(git ls-files '*.go' | xargs gofmt -l); \
 	if [ -n "$$files" ]; then echo "gofmt: $$files"; exit 1; fi
 	go test -race ./...
+
+canary:
+	AX_TEST_CANARY=1 go test -count=1 -v ./internal/harness -run TestHarnessCanary
