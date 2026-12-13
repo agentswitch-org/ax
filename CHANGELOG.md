@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0 - 2026-12-13
+
+- Toggle YOLO permission mode (`Y`) on verified local Sessions directly from
+  the picker across Codex, Claude Code, Pi, Grok, OpenCode, and agy. Live
+  Codex threads update via the control socket; other harnesses stage safe
+  relaunches and report diagnostics in the preview pane.
+- Integrate Grok with session indexing, live process ownership, native
+  permission and turn signals, and context window reporting.
+- Track active OpenCode TUI conversations via a client-scoped v2 plugin and
+  opt-in hook, reading ordered v1/v2 SQLite turns and following WAL updates
+  live without reindexing.
+- Link active `agy` conversations to verified AX Targets via presence locks,
+  show `agy` consistently in the picker and menus, and route direct `ax pi`
+  launches to their active tmux Session across `/new`.
+- Translate mux keybindings bidirectionally across tmux, Zellij, Herdr TUI,
+  and Herdr Desktop.
+- Select and forget closed Locations in batches (`v`/`V`/`x`) or clear unused
+  closed Locations (`g` then `x`) with write-lock verification. Keep `tmux`
+  window names literal when breaking panes out of split Targets.
+- Speed up live discovery, indexing, search, and rendering: direct Codex
+  `thread/read` lookups, incremental append-only transcript parsing, versioned
+  index caching (`index-v22.json`), SQLite DB/WAL stamp caching, batched open
+  file descriptor checks, parallel discovery and screen sampling, ASCII/CSI
+  fast paths in fuzzy search and width calculation, DEC Mode 2026 synchronized
+  frame output, 20ms Escape timeout, and offline remote host backoff.
+
 ## 0.3.0 - 2026-12-12
 
 - Browse live and saved Sessions by Location in tmux, Zellij, Herdr TUI, and
