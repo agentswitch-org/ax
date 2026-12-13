@@ -162,6 +162,10 @@ func parseRawListKeys(raw string) []tmuxKey {
 // rules (single quotes, double quotes with backslash escapes, backslash
 // escapes outside quotes) without interpreting POSIX operators like | or &.
 func splitTmuxLine(line string) ([]string, error) {
+	return splitTmuxWords(line, true)
+}
+
+func splitTmuxWords(line string, allowComments bool) ([]string, error) {
 	var words []string
 	var cur strings.Builder
 	inToken := false
@@ -207,9 +211,10 @@ func splitTmuxLine(line string) ([]string, error) {
 				inToken = false
 			}
 		case '#':
-			if !inToken {
+			if allowComments && !inToken {
 				return words, nil
 			}
+			inToken = true
 			cur.WriteByte(c)
 		case '\'':
 			inSingle = true
@@ -636,7 +641,7 @@ func classify(command string) string {
 	if nav := classifyNavigator(command); nav != "" {
 		return nav
 	}
-	words, err := shell.SplitPosix(command)
+	words, err := splitTmuxWords(command, false)
 	if err != nil || len(words) == 0 {
 		verb, _, _ := strings.Cut(command, " ")
 		return "unsupported " + verb

@@ -197,6 +197,52 @@ bind 2 select-window -t :2
 	}
 }
 
+func TestTmuxPopupRoundTripWithTildeAndBackslashExecutable(t *testing.T) {
+	h := History{Prefix: "C-a"}
+	for _, exe := range []string{
+		`C:\Users\RUNNER~1\AppData\Local\Temp\ax.exe`,
+		`/tmp/user~1/bin/ax`,
+	} {
+		block, err := renderTmuxBlock(h, true, exe)
+		if err != nil {
+			t.Fatalf("renderTmuxBlock(%q): %v", exe, err)
+		}
+		parsed := parseTmuxConf(block)
+		found := false
+		for _, b := range parsed.ConfiguredBindings {
+			if b.Table == "prefix" && b.Key == "a" && b.Action == "ax pick" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("exe=%q: parsed bindings missing ax pick: %+v\nblock:\n%s", exe, parsed.ConfiguredBindings, block)
+		}
+	}
+	// Verify tmuxWord-escaped \~ and \\ survive splitTmuxWords verbatim (e.g.
+	// Windows 8.3 paths like C:\Users\RUNNER~1\...\muxkeys.test.exe).
+	const winTestExe = `C:\Users\RUNNER~1\AppData\Local\Temp\muxkeys.test.exe`
+	block, err := renderTmuxBlock(h, true, winTestExe)
+	if err != nil {
+		t.Fatalf("renderTmuxBlock(%q): %v", winTestExe, err)
+	}
+	var bindLine string
+	for _, line := range strings.Split(block, "\n") {
+		if strings.HasPrefix(line, "bind-key ") {
+			bindLine = line
+			break
+		}
+	}
+	k, ok := parseBindKeyLine(bindLine)
+	if !ok {
+		t.Fatalf("parseBindKeyLine failed on %q", bindLine)
+	}
+	words, err := splitTmuxWords(k.original, false)
+	if err != nil || len(words) == 0 || !strings.Contains(words[len(words)-1], "'"+winTestExe+"'") {
+		t.Fatalf("splitTmuxWords mangled Windows short path: err=%v words=%q", err, words)
+	}
+}
+
 func TestBinaryUpgradePreservesAXOwnershipAndVerification(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)

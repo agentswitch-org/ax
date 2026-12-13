@@ -14,8 +14,8 @@ func isAXBinary(raw string) bool {
 	if raw == "" {
 		return false
 	}
-	base := filepath.Base(raw)
-	if base == "ax" || base == "ax.exe" {
+	base := filepath.Base(strings.ReplaceAll(raw, `\`, "/"))
+	if strings.EqualFold(base, "ax") || strings.EqualFold(base, "ax.exe") {
 		return true
 	}
 	if cur, err := os.Executable(); err == nil && cur != "" && filepath.Clean(raw) == filepath.Clean(cur) {

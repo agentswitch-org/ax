@@ -59,11 +59,11 @@ func TestSnippetLinesStreaming(t *testing.T) {
 
 func TestStoreRootAndGrokBinarySharedHelpers(t *testing.T) {
 	root, ok := config.StoreRoot("claude", config.Store{Glob: "/home/u/.claude/projects/*/*.jsonl"})
-	if !ok || root != "/home/u/.claude" {
+	if !ok || filepath.ToSlash(root) != "/home/u/.claude" {
 		t.Fatalf("StoreRoot(claude) = %q, %v", root, ok)
 	}
 	root, ok = config.StoreRoot("codex", config.Store{Glob: "/home/u/.codex/archived_sessions/rollout-*.jsonl"})
-	if !ok || root != "/home/u/.codex" {
+	if !ok || filepath.ToSlash(root) != "/home/u/.codex" {
 		t.Fatalf("StoreRoot(codex archived) = %q, %v", root, ok)
 	}
 	if !live.IsGrokBinary("grok") || !live.IsGrokBinary("grok-1.2.3-macos-arm64") || live.IsGrokBinary("grok-wrapper") {

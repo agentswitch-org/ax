@@ -84,10 +84,17 @@ func TestNativeEventInvalidatesOlderScreen(t *testing.T) {
 		}
 		return inv.LiveSessions[s.ID]
 	}
-	if !read().ScreenInput {
+	first := read()
+	if !first.ScreenInput {
 		t.Fatal("approval missing")
 	}
+	for !time.Now().After(first.ScreenAt) {
+		time.Sleep(time.Millisecond)
+	}
 	s.TurnState, s.TurnAt = "stop", time.Now()
+	for !time.Now().After(s.TurnAt) {
+		time.Sleep(time.Millisecond)
+	}
 	m.screen = codexReady
 	if pane := read(); pane.ScreenInput || pane.ScreenModel != "gpt-6.3-astra" {
 		t.Fatal("cached approval survived a stop", pane)
