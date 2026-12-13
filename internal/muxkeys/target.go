@@ -2,7 +2,6 @@ package muxkeys
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -108,65 +107,41 @@ func validNavigator(action string) bool {
 }
 
 func Apply(target string, h History) error {
-	if !TargetSupported(target) {
-		return errors.New("open AX inside a supported destination multiplexer (tmux, herdr, herdr-app, zellij) to apply bindings")
+	b, ok := LookupBackend(target)
+	if !ok || b.Apply == nil {
+		return fmt.Errorf("open AX inside a supported destination multiplexer (%s) to apply bindings", strings.Join(SupportedBackends(), ", "))
 	}
 	if len(h.bindings()) == 0 {
 		src := cmp.Or(h.Source, "tmux")
 		return fmt.Errorf("no configured or observed %s bindings found", src)
 	}
-	switch target {
-	case "tmux":
-		return ApplyTmux(h, false)
-	case "herdr":
-		return ApplyHerdr(h, false)
-	case "herdr-app":
-		return applyDesktop(h, false)
-	case "zellij":
-		return ApplyZellij(h, false)
-	default:
-		return fmt.Errorf("unsupported target %q", target)
-	}
+	return b.Apply(h)
 }
 
 func Launcher(target string) error {
-	switch target {
-	case "tmux":
-		return TmuxLauncher()
-	case "herdr":
-		return ApplyHerdr(History{}, true)
-	case "herdr-app":
-		return applyDesktop(History{}, true)
-	case "zellij":
-		return ApplyZellij(History{}, true)
-	default:
+	b, ok := LookupBackend(target)
+	if !ok || b.Launcher == nil {
 		return fmt.Errorf("unsupported launcher %q", target)
 	}
+	return b.Launcher()
 }
 
-// LoadSource loads translatable keybindings from any supported source mux
-// ("tmux", "herdr", "herdr-app", "zellij"), reading static configuration and
-// merging observed usage history when available.
+// LoadSource loads translatable keybindings from any registered source mux,
+// reading static configuration and merging observed usage history when available.
 func LoadSource(source string) (History, error) {
-	switch source {
-	case "tmux":
-		return ReadTmux()
-	case "herdr":
-		return ReadHerdr()
-	case "herdr-app":
-		return ReadDesktop()
-	case "zellij":
-		return ReadZellij()
-	default:
-		return History{}, fmt.Errorf("unsupported binding source %q (use tmux, herdr, herdr-app, or zellij)", source)
+	b, ok := LookupBackend(source)
+	if !ok || b.Read == nil {
+		return History{}, fmt.Errorf("unsupported binding source %q (supported: %s)", source, strings.Join(SupportedBackends(), ", "))
 	}
+	return b.Read()
 }
 
-// AvailableSources returns all source muxes that have a detectable config file,
-// active server, or recorded binding history, excluding excludeTarget.
+// AvailableSources returns all registered source muxes that have a detectable
+// config file, active server, or recorded binding history, excluding excludeTarget.
 func AvailableSources(excludeTarget string) []string {
+	supported := SupportedBackends()
 	var out []string
-	for _, src := range allSupportedMuxes {
+	for _, src := range supported {
 		if src == excludeTarget {
 			continue
 		}
@@ -175,7 +150,7 @@ func AvailableSources(excludeTarget string) []string {
 		}
 	}
 	if len(out) == 0 {
-		for _, src := range allSupportedMuxes {
+		for _, src := range supported {
 			if src != excludeTarget {
 				out = append(out, src)
 			}
@@ -185,43 +160,11 @@ func AvailableSources(excludeTarget string) []string {
 }
 
 func sourceAvailable(source string) bool {
-	switch source {
-	case "tmux":
-		if os.Getenv("TMUX") != "" {
-			return true
-		}
-		if _, err := os.Stat(filepathJoinSafe(historyDir(), "tmux-current")); err == nil {
-			return true
-		}
-		if p, err := tmuxConfPath(); err == nil {
-			if _, err := os.Stat(p); err == nil {
-				return true
-			}
-		}
-		return false
-	case "herdr":
-		if p, err := herdrPathErr(); err == nil {
-			if _, err := os.Stat(p); err == nil {
-				return true
-			}
-		}
-		return false
-	case "herdr-app":
-		if p, err := desktopPath(); err == nil {
-			if _, err := os.Stat(p); err == nil {
-				return true
-			}
-		}
-		return false
-	case "zellij":
-		if p, err := zellijPath(); err == nil {
-			if _, err := os.Stat(p); err == nil {
-				return true
-			}
-		}
+	b, ok := LookupBackend(source)
+	if !ok || b.Available == nil {
 		return false
 	}
-	return false
+	return b.Available()
 }
 
 func filepathJoinSafe(dir, name string) string {

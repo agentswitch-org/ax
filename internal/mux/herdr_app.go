@@ -324,13 +324,9 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 				p.AgentName = piLaunchName(running[id].Cmd)
 			}
 		}
-		p.identifyAntigravity(cfg.Harnesses)
-		p.identifyClaude(cfg.Harnesses)
-		p.identifyCodex(cfg.Harnesses)
 		s.Panes = append(s.Panes, p)
 	}
-	identifyGrokPanes(s.Panes, cfg)
-	identifyPiPanes(s.Panes)
+	IdentifyPanes(s.Panes, cfg.Harnesses)
 	for _, p := range s.Panes {
 		s.Associate(p, p.SessionID)
 	}
@@ -340,6 +336,7 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 	if len(s.shown) > 0 && !matched {
 		return s, errDesktopCoreMismatch
 	}
+	s.Complete = true
 	return s, nil
 }
 

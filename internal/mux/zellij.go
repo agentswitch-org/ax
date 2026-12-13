@@ -336,7 +336,8 @@ func (zellij) Inventory() (Inventory, error) {
 				Tag: tag, Cmd: command, Start: start, Cwd: p.Cwd})
 		}
 	}
-	inv.identify(panes, harnesses, cfg.Harnesses)
+	inv.Finalize(panes, harnesses, cfg.Harnesses)
+	inv.Complete = firstErr == nil
 	return inv, firstErr
 }
 

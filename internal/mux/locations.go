@@ -14,7 +14,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/agentswitch-org/ax/internal/live"
 )
 
 type Location struct {
@@ -64,6 +63,7 @@ type LocationRecord struct {
 
 type Inventory struct {
 	completeTmux bool // authoritative list-panes -a; partial placement updates cannot prove a link disappeared
+	Complete     bool // authoritative full mux snapshot; allows auto-pruning empty closed Locations
 	Origin       Location
 	OriginPane   string // exact source terminal, not the temporary picker pane
 	Scope        string
@@ -147,7 +147,7 @@ func EditLocationHistory(scope string, edit func(map[string]LocationRecord) bool
 }
 
 func RememberLocations(inv Inventory) (map[string]LocationRecord, error) {
-	return EditLocationHistory(inv.Scope, func(records map[string]LocationRecord) bool {
+	persisted, err := EditLocationHistory(inv.Scope, func(records map[string]LocationRecord) bool {
 		changed := inv.completeTmux && followMovedWindows(records, inv.Windows)
 		observed := map[string]bool{}
 		for _, row := range inv.Windows {
@@ -167,6 +167,16 @@ func RememberLocations(inv Inventory) (map[string]LocationRecord, error) {
 		}
 		for k, next := range inv.Windows {
 			r, ok := records[k]
+			hasSessions := len(r.Agents) > 0 || len(r.Latest) > 0 || len(next.Agents) > 0 || len(next.Latest) > 0
+			if inv.Complete && !hasSessions {
+				// Live empty containers come directly from the mux; do not
+				// pollute persisted closed-Location history with plain shells.
+				if ok {
+					delete(records, k)
+					changed = true
+				}
+				continue
+			}
 			before := len(r.Agents)
 			for _, id := range next.Agents {
 				if !slices.Contains(r.Agents, id) {
@@ -189,8 +199,41 @@ func RememberLocations(inv Inventory) (map[string]LocationRecord, error) {
 				changed = true
 			}
 		}
+		if inv.Complete {
+			keepParents := map[string]bool{}
+			for k, r := range records {
+				if len(r.Agents) > 0 || len(r.Latest) > 0 {
+					parent := r.Location
+					parent.WindowID = ""
+					keepParents[parent.Key()] = true
+				} else if _, live := inv.Windows[k]; live {
+					parent := r.Location
+					parent.WindowID = ""
+					keepParents[parent.Key()] = true
+				}
+			}
+			for k, r := range records {
+				if len(r.Agents) == 0 && len(r.Latest) == 0 && !keepParents[k] {
+					delete(records, k)
+					changed = true
+				}
+			}
+		}
 		return changed
 	})
+	if err != nil {
+		return nil, err
+	}
+	merged := make(map[string]LocationRecord, len(persisted)+len(inv.Windows))
+	for k, r := range persisted {
+		merged[k] = r
+	}
+	for k, next := range inv.Windows {
+		if _, ok := merged[k]; !ok {
+			merged[k] = next
+		}
+	}
+	return merged, nil
 }
 
 // tmux keeps @window when moving it to another session. Do not manufacture a
@@ -356,32 +399,15 @@ func locationScope(backend string) string {
 	return backend + ":" + socket
 }
 
-func identifyAgentPanes(panes []Pane, harnesses []config.Harness) {
-	var fdPIDs []int
-	for i := range panes {
-		p := &panes[i]
-		if p.PID <= 0 {
-			continue
-		}
-		if (p.Cmd == "agy" && !strings.Contains(p.Tag, "/")) || p.Agent == "codex" || p.Cmd == "codex" {
-			fdPIDs = append(fdPIDs, p.PID)
-		}
-	}
-	batch := live.BatchOpenFiles(fdPIDs)
-	for i := range panes {
-		panes[i].identifyAntigravityWithBatch(harnesses, batch)
-		panes[i].identifyClaude(harnesses)
-		panes[i].identifyCodexWithBatch(harnesses, batch)
-	}
-}
-
-func (i *Inventory) identify(panes []Pane, names map[string]bool, harnesses []config.Harness) {
+// Finalize runs harness-layer pane identification (if registered) and indexes
+// panes into the inventory's Windows map.
+func (i *Inventory) Finalize(panes []Pane, names map[string]bool, harnesses []config.Harness) {
 	for index, p := range panes {
-		panes[index].SessionID = paneSessionID(p, names, true)
+		if p.SessionID == "" {
+			panes[index].SessionID = paneSessionID(p, names, true)
+		}
 	}
-	identifyAgentPanes(panes, harnesses)
-	identifyGrokPanes(panes, config.Config{Harnesses: harnesses})
-	identifyPiPanes(panes)
+	IdentifyPanes(panes, harnesses)
 	i.indexPanes(panes)
 }
 

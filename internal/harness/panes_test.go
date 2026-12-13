@@ -1,6 +1,7 @@
-package mux
+package harness
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/mux"
 )
 
 func TestDirectPiRoute(t *testing.T) {
@@ -27,10 +30,10 @@ func TestDirectPiRoute(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pi := Pane{ID: "%5", PID: pid, Cmd: "node", Agent: "pi", Start: "ax pi", Locator: "test:1.0"}
-	check := func(p Pane, want string) {
+	pi := mux.Pane{ID: "%5", PID: pid, Cmd: "node", Agent: "pi", Start: "ax pi", Locator: "test:1.0"}
+	check := func(p mux.Pane, want string) {
 		t.Helper()
-		panes := []Pane{p}
+		panes := []mux.Pane{p}
 		identifyPiPanes(panes)
 		if got := panes[0].SessionID; got != want {
 			t.Fatalf("Pi route = %q, want %q", got, want)
@@ -53,15 +56,15 @@ func TestDirectPiRoute(t *testing.T) {
 	if _, ok := live.Snapshot()[launch]; ok {
 		t.Fatal("old Session is still live after a switch")
 	}
-	other := Pane{ID: "%6", SessionID: next, Tag: next}
-	panes := []Pane{other, pi}
+	other := mux.Pane{ID: "%6", SessionID: next, Tag: next}
+	panes := []mux.Pane{other, pi}
 	identifyPiPanes(panes)
-	if _, ok := SessionPane(panes, next); ok {
+	if _, ok := mux.SessionPane(panes, next); ok {
 		t.Fatal("routed to one of two different panes")
 	}
-	panes = []Pane{pi, pi}
+	panes = []mux.Pane{pi, pi}
 	identifyPiPanes(panes)
-	if _, ok := SessionPane(panes, next); !ok {
+	if _, ok := mux.SessionPane(panes, next); !ok {
 		t.Fatal("rejected a linked window with one physical pane")
 	}
 	for _, id := range []string{"", "host/" + next, next + "x", "bad"} {
@@ -84,4 +87,38 @@ func TestDirectPiRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(pi, "")
+}
+
+func TestGrokActiveSessionPaneIdentification(t *testing.T) {
+	root := t.TempDir()
+	harnesses := []config.Harness{{Format: "grok", Glob: config.StringList{filepath.Join(root, "sessions", "*", "*", "summary.json")}}}
+	pid := os.Getpid()
+	start := live.ProcessStartedAt(pid).UnixMicro()
+	if start <= 0 {
+		t.Skip("no process birth token")
+	}
+	const a = "11111111-2222-4333-8444-555555555555"
+	const b = "21111111-2222-4333-8444-555555555555"
+	entry := func(id string, stamp int64) string {
+		return fmt.Sprintf(`{"session_id":%q,"pid":%d,"pid_start":%d}`, id, pid, stamp)
+	}
+	for _, tc := range []struct {
+		rows, id string
+		running  bool
+	}{{entry(a, start), a, true}, {entry(b, start), b, false}, {entry(a, start-1), "", false}, {entry(a, start) + "," + entry(b, start), "", true}, {"", "", false}} {
+		if err := os.WriteFile(filepath.Join(root, "active_sessions.json"), []byte("["+tc.rows+"]"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ps := []mux.Pane{{Agent: "grok", PID: pid, ID: "%3", Locator: "owner:1.0", SessionID: a, Tag: a}}
+		mux.IdentifyPanes(ps, harnesses)
+		if ps[0].SessionID != tc.id || live.ReadGrokOwners(harnesses).Running(a) != tc.running {
+			t.Fatal(tc, ps)
+		}
+		if tc.id != "" {
+			p, ok := mux.SessionPane(ps, tc.id)
+			if !ok || p.ID != "%3" {
+				t.Fatal(p, ok)
+			}
+		}
+	}
 }

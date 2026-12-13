@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -661,16 +660,18 @@ func selectWindowIndex(action string) (int, bool) {
 	return n, err == nil
 }
 
-// allSupportedMuxes is the canonical list of multiplexers supported for
+// allSupportedMuxes is the default built-in list of multiplexers supported for
 // bidirectional keybinding import/export.
 var allSupportedMuxes = []string{"tmux", "herdr", "herdr-app", "zellij"}
 
 func SourceSupported(source string) bool {
-	return slices.Contains(allSupportedMuxes, source)
+	b, ok := LookupBackend(source)
+	return ok && b.Read != nil
 }
 
 func TargetSupported(target string) bool {
-	return slices.Contains(allSupportedMuxes, target)
+	b, ok := LookupBackend(target)
+	return ok && b.Apply != nil
 }
 
 func targetActionFor(target string, spec actionTarget) string {
@@ -695,21 +696,8 @@ func formatPrefixForTarget(target, prefix string) string {
 	if !ok {
 		return prefix
 	}
-	switch target {
-	case "herdr":
-		if s, ok := FormatHerdrChord(c); ok {
-			return s
-		}
-	case "herdr-app":
-		if s, ok := FormatDesktopChord(c); ok {
-			return s
-		}
-	case "zellij":
-		if s, ok := FormatZellijChord(c); ok {
-			return s
-		}
-	case "tmux":
-		if s, ok := FormatTmuxChord(c); ok {
+	if b, ok := LookupBackend(target); ok && b.FormatChord != nil {
+		if s, ok := b.FormatChord(c); ok {
 			return s
 		}
 	}

@@ -215,7 +215,8 @@ func (h herdr) Inventory() (Inventory, error) {
 		}
 		panes = append(panes, pane)
 	}
-	inv.identify(panes, names, cfg.Harnesses)
+	inv.Finalize(panes, names, cfg.Harnesses)
+	inv.Complete = inspectErr == nil
 	return inv, inspectErr
 }
 

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	_ "github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
