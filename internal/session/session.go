@@ -139,6 +139,27 @@ func Index(cfg config.Config) []Session {
 	for hi, h := range cfg.Harnesses {
 		wg.Go(func() {
 			var res harnessResult
+			if adapterName, ok := strings.CutPrefix(h.Format, "adapter:"); ok {
+				seenID := map[string]int{}
+				for _, s := range indexExternalHarness(cfg, adapterName, h) {
+					if axdir.ValidateSessionID(s.ID) != nil {
+						continue
+					}
+					if s.Last.IsZero() {
+						s.Last = cmp.Or(s.TurnAt, s.TranscriptAt, s.Created)
+					}
+					if prev, found := seenID[s.ID]; found {
+						if s.Last.After(res.sessions[prev].Last) {
+							res.sessions[prev] = inStore(s, h, config.Store{})
+						}
+						continue
+					}
+					seenID[s.ID] = len(res.sessions)
+					res.sessions = append(res.sessions, inStore(s, h, config.Store{}))
+				}
+				results[hi] = res
+				return
+			}
 			var parents map[string]string
 			if h.Format == "pi" {
 				parents = make(map[string]string)
@@ -840,6 +861,19 @@ type Turn struct {
 	Role string
 	Text string
 	Time time.Time
+}
+
+func RecentTextForSession(format, id, path string, n int, includeTools ...bool) []Turn {
+	if n <= 0 {
+		return nil
+	}
+	if adapterName, ok := strings.CutPrefix(format, "adapter:"); ok {
+		tools := len(includeTools) > 0 && includeTools[0]
+		if turns, handled := readExternalTurns(adapterName, id, path, n, tools); handled {
+			return turns
+		}
+	}
+	return RecentText(format, path, n, includeTools...)
 }
 
 func RecentText(format, path string, n int, includeTools ...bool) []Turn {

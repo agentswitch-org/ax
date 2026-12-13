@@ -40,6 +40,19 @@ type Host struct {
 	Shell     string `toml:"shell"`
 }
 
+// Adapter configures an explicitly enabled external harness or mux plugin
+// executable speaking AX's versioned JSON-RPC 2.0 stdio protocol.
+type Adapter struct {
+	Name      string            `toml:"name"`
+	Kind      string            `toml:"kind"` // "harness" or "mux"
+	Exec      []string          `toml:"exec"`
+	Enabled   *bool             `toml:"enabled"`
+	Env       map[string]string `toml:"env"`
+	TimeoutMS int               `toml:"timeout_ms"`
+}
+
+func (a Adapter) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
+
 type Config struct {
 	LargeSkullFont    bool                  `toml:"large_skull_font"` // opt in only with the generated AX Badge terminal face
 	PopupVim          *bool                 `toml:"popup_vim"`
@@ -48,6 +61,7 @@ type Config struct {
 	DefaultLocation   string                `toml:"default_location"`
 	Mouse             *bool                 `toml:"mouse"`
 	Harnesses         []Harness             `toml:"harness"`
+	Adapters          []Adapter             `toml:"adapter"`
 	Hosts             []Host                `toml:"host"`
 	Columns           []string              `toml:"columns"`
 	ColumnDefaults    []ColumnDefault       `toml:"column"`
@@ -70,6 +84,31 @@ func (c Config) PopupVimOn() bool { return c.PopupVim == nil || *c.PopupVim }
 
 func (c Config) AutoStoresOn() bool {
 	return c.AutoStores == nil || *c.AutoStores
+}
+
+// EnabledAdapters returns explicitly configured and enabled external adapters
+// matching kind ("harness" or "mux", or all when kind is empty).
+func (c Config) EnabledAdapters(kind string) []Adapter {
+	var out []Adapter
+	for _, a := range c.Adapters {
+		if !a.IsEnabled() {
+			continue
+		}
+		if kind == "" || a.Kind == kind {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// AdapterByName returns the enabled external adapter matching name and kind.
+func (c Config) AdapterByName(kind, name string) (Adapter, bool) {
+	for _, a := range c.Adapters {
+		if a.IsEnabled() && a.Kind == kind && a.Name == name {
+			return a, true
+		}
+	}
+	return Adapter{}, false
 }
 
 type ColumnDefault struct {
@@ -205,6 +244,39 @@ func Load() (Config, error) {
 	}
 	if cfg.DefaultHarness == "antigravity" && !slices.ContainsFunc(cfg.Harnesses, func(h Harness) bool { return h.Name == "antigravity" }) {
 		cfg.DefaultHarness = "agy"
+	}
+	seenAdapters := map[string]bool{}
+	for i := range cfg.Adapters {
+		a := &cfg.Adapters[i]
+		a.Name = strings.TrimSpace(a.Name)
+		a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
+		if a.Name == "" {
+			return cfg, fmt.Errorf("adapter entry must have a non-empty name")
+		}
+		if a.Kind != "harness" && a.Kind != "mux" {
+			return cfg, fmt.Errorf("adapter %q kind must be \"harness\" or \"mux\", got %q", a.Name, a.Kind)
+		}
+		if len(a.Exec) == 0 || strings.TrimSpace(a.Exec[0]) == "" {
+			return cfg, fmt.Errorf("adapter %q must specify a non-empty exec argv", a.Name)
+		}
+		a.Exec[0] = ExpandHome(strings.TrimSpace(a.Exec[0]))
+		key := a.Kind + ":" + a.Name
+		if seenAdapters[key] {
+			return cfg, fmt.Errorf("duplicate %s adapter %q", a.Kind, a.Name)
+		}
+		seenAdapters[key] = true
+		if a.IsEnabled() && a.Kind == "harness" {
+			format := "adapter:" + a.Name
+			idx := slices.IndexFunc(cfg.Harnesses, func(h Harness) bool { return h.Name == a.Name })
+			if idx >= 0 {
+				cfg.Harnesses[idx].Format = format
+			} else {
+				cfg.Harnesses = append(cfg.Harnesses, Harness{
+					Name:   a.Name,
+					Format: format,
+				})
+			}
+		}
 	}
 	ResolveStores(&cfg, userStores)
 	return cfg, nil

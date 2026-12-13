@@ -23,7 +23,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/dirs"
 	"github.com/agentswitch-org/ax/internal/finder"
-	_ "github.com/agentswitch-org/ax/internal/harness"
+	"github.com/agentswitch-org/ax/internal/harness"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
@@ -235,14 +235,8 @@ func localAttachPreflight(h config.Harness, s session.Session, cmd string) error
 	if err := resumeSupported(h, s); err != nil {
 		return err
 	}
-	if h.Format == "opencode" && s.Isolated && live.OpenCodeSessions()[s.ID] {
-		return errors.New("OpenCode has this Session open but no Target was verified; refusing to launch a duplicate")
-	}
-	if h.Format == "antigravity" && live.AntigravityOpen(s.Database, s.ID) {
-		return errors.New("Antigravity has this Session open but no pane was verified; refusing to launch a duplicate")
-	}
-	if h.Format == "grok" && live.ReadGrokOwners([]config.Harness{h}).Running(s.ID) {
-		return errors.New("Grok has this Session open but no unique pane was verified; refusing to launch a duplicate")
+	if err := harness.CheckAttachBusy(h, s); err != nil {
+		return err
 	}
 	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
 		return fmt.Errorf("session is live in another terminal; no multiplexer pane was found, refusing to open a duplicate")
@@ -254,13 +248,7 @@ func localAttachPreflight(h config.Harness, s session.Session, cmd string) error
 }
 
 func resumeSupported(h config.Harness, s session.Session) error {
-	if h.Format == "claude" && s.Subagent {
-		if s.Parent == "" {
-			return fmt.Errorf("Claude subagent %s must be resumed from its parent session; the transcript does not identify the parent", s.ID)
-		}
-		return fmt.Errorf("Claude subagents resume within their parent session; open %s and ask Claude to resume agent %s", s.Parent, s.ID)
-	}
-	return nil
+	return harness.ResumeSupported(h, s)
 }
 
 func reportAttachError(id, action string, err error) {

@@ -1,0 +1,70 @@
+package harness
+
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/agentswitch-org/ax/internal/adapter"
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/mux"
+)
+
+type piAdapter struct{}
+
+func (piAdapter) Name() string   { return "pi" }
+func (piAdapter) Format() string { return "pi" }
+func (piAdapter) Capabilities() []adapter.Capability {
+	return []adapter.Capability{
+		adapter.CapDiscover, adapter.CapTurns, adapter.CapLaunch,
+		adapter.CapResume, adapter.CapIdentifyPanes,
+	}
+}
+
+func (piAdapter) MatchBinary(argv0 string) bool {
+	return strings.EqualFold(strings.TrimSuffix(filepath.Base(argv0), ".exe"), "pi")
+}
+
+func (piAdapter) NeedsOpenFDs(mux.Pane) bool { return false }
+
+func (piAdapter) IdentifyPanes(panes []mux.Pane, _ []config.Harness, _ map[int]live.ProcOpenFiles) {
+	identifyPiPanes(panes)
+}
+
+func identifyPiPanes(panes []mux.Pane) {
+	routes := map[string]string{}
+	for i := range panes {
+		p := &panes[i]
+		if p.Agent != "pi" || strings.Contains(p.Tag, "/") {
+			continue
+		}
+		launch, active := live.PiRoute(p.PID)
+		if launch == "" {
+			continue // No AX extension: leave existing explicit resume routes alone.
+		}
+		p.SessionID = ""
+		if active == "" || (p.Tag != "" && p.Tag != launch) {
+			continue
+		}
+		if active != launch && live.LaunchPendingOrRunning(active) {
+			continue // Another AX process already owns the selected Session.
+		}
+		p.SessionID = active
+		routes[active] = p.ID
+	}
+	if len(routes) == 0 {
+		return
+	}
+	// Two clients may select the same conversation. A linked tmux window
+	// has multiple addresses but the same pane ID; that is not a conflict.
+	for _, p := range panes {
+		if pane, ok := routes[p.SessionID]; ok && pane != p.ID {
+			routes[p.SessionID] = ""
+		}
+	}
+	for i, p := range panes {
+		if pane, ok := routes[p.SessionID]; ok && pane == "" {
+			panes[i].SessionID = ""
+		}
+	}
+}

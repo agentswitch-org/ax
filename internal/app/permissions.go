@@ -15,6 +15,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -127,23 +128,7 @@ func unwrapLiteralArgv(cmd string) ([]string, bool) {
 }
 
 func matchesExpectedHarnessArgv0(argv0 string, h config.Harness) bool {
-	base := filepath.Base(argv0)
-	trimmed := strings.TrimSuffix(base, ".exe")
-	if len(h.ResumeArgv) > 0 {
-		want := strings.TrimSuffix(filepath.Base(h.ResumeArgv[0]), ".exe")
-		if strings.EqualFold(trimmed, want) {
-			return true
-		}
-	}
-	switch h.Format {
-	case "grok":
-		return live.IsGrokBinary(base)
-	case "antigravity":
-		return strings.EqualFold(trimmed, "agy")
-	case "claude", "codex", "opencode":
-		return strings.EqualFold(trimmed, h.Format)
-	}
-	return false
+	return harness.MatchBinary(argv0, h)
 }
 
 // Refuse to silently discard restrictive or unrecognized launch options (e.g.
@@ -196,149 +181,8 @@ func preservedPermissionArgs(h config.Harness, s session.Session, e live.Entry) 
 	return filterPermissionLaunchArgs(h.Format, argv[1:], skipWords, guardedWords)
 }
 
-func matchFlagValue(args []string, i int, names ...string) (val string, next int, matched bool) {
-	a := args[i]
-	for _, name := range names {
-		if a == name {
-			if i+1 < len(args) {
-				return args[i+1], i + 2, true
-			}
-			return "", i, false
-		}
-		if v, ok := strings.CutPrefix(a, name+"="); ok {
-			return v, i + 1, true
-		}
-	}
-	return "", i, false
-}
-
-func matchExactSequence(args []string, i int, seq []string) bool {
-	if len(seq) == 0 || i+len(seq) > len(args) {
-		return false
-	}
-	return slices.Equal(args[i:i+len(seq)], seq)
-}
-
 func filterPermissionLaunchArgs(format string, args, skipWords, guardedWords []string) ([]string, bool) {
-	var preserved []string
-	i := 0
-	if format == "codex" && len(args) > 0 && args[0] == "resume" {
-		i = 1
-		if i < len(args) && !strings.HasPrefix(args[i], "-") {
-			i++
-		}
-	}
-	for i < len(args) {
-		if matchExactSequence(args, i, skipWords) {
-			i += len(skipWords)
-			continue
-		}
-		if matchExactSequence(args, i, guardedWords) {
-			i += len(guardedWords)
-			continue
-		}
-		a := args[i]
-		// Identity and previous permission-mode flags are replaced cleanly by permissionPlan.
-		switch format {
-		case "claude":
-			if _, next, ok := matchFlagValue(args, i, "--resume", "-r", "--session-id", "--permission-mode"); ok {
-				i = next
-				continue
-			}
-			switch a {
-			case "--continue", "-c", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions":
-				i++
-				continue
-			}
-		case "codex":
-			if v, next, ok := matchFlagValue(args, i, "-c", "--config"); ok && strings.HasPrefix(v, "tui.status_line=") {
-				i = next
-				continue
-			}
-			if _, next, ok := matchFlagValue(args, i, "--sandbox", "-s", "--ask-for-approval", "-a"); ok {
-				i = next
-				continue
-			}
-			switch a {
-			case "--dangerously-bypass-approvals-and-sandbox", "--approve-for-me", "--last":
-				i++
-				continue
-			}
-		case "grok":
-			if _, next, ok := matchFlagValue(args, i, "--resume", "-r", "--session-id", "-s", "--permission-mode"); ok {
-				i = next
-				continue
-			}
-			switch a {
-			case "--continue", "-c", "--always-approve":
-				i++
-				continue
-			}
-		case "antigravity":
-			if _, next, ok := matchFlagValue(args, i, "--conversation", "--resume", "-r"); ok {
-				i = next
-				continue
-			}
-			if v, next, ok := matchFlagValue(args, i, "--mode"); ok && v == "plan" {
-				i = next
-				continue
-			}
-			switch a {
-			case "--continue", "-c", "--dangerously-skip-permissions", "--dangerously-skip-permissions=true", "--dangerously-skip-permissions=false":
-				i++
-				continue
-			}
-		case "opencode":
-			if _, next, ok := matchFlagValue(args, i, "--session", "-s"); ok {
-				i = next
-				continue
-			}
-			switch a {
-			case "--continue", "-c", "--standalone", "--auto", "--auto=true", "--auto=false":
-				i++
-				continue
-			}
-		}
-
-		// Preserve known safe interactive flags so options like --model or
-		// --reasoning-effort are carried across the permission toggle.
-		if _, next, ok := matchFlagValue(args, i,
-			"--model", "-m",
-			"--effort", "--reasoning-effort",
-			"--agent", "--add-dir", "--tools",
-			"--allowedTools", "--allowed-tools", "--allow",
-			"--project",
-		); ok {
-			preserved = append(preserved, args[i:next]...)
-			i = next
-			continue
-		}
-		if format == "grok" {
-			if _, next, ok := matchFlagValue(args, i, "--sandbox"); ok {
-				preserved = append(preserved, args[i:next]...)
-				i = next
-				continue
-			}
-		}
-		switch a {
-		case "--no-memory", "--no-subagents", "--disable-web-search", "--no-plan",
-			"--search", "--no-alt-screen", "--no-daemon", "--worktree",
-			"--debug", "--verbose":
-			preserved = append(preserved, a)
-			i++
-			continue
-		case "--sandbox":
-			if format == "antigravity" {
-				preserved = append(preserved, a)
-				i++
-				continue
-			}
-		}
-		// Any unrecognized flag (including --deny, --disallowedTools, --profile,
-		// custom --config, etc.) or positional argument refuses automatic restart.
-		return nil, false
-	}
-	return preserved, true
+	return harness.FilterPermissionArgs(format, args, skipWords, guardedWords)
 }
 
 func (a App) changePermissions(c finder.Choice) error {

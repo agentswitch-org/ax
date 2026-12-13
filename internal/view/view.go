@@ -1051,7 +1051,7 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 	b.WriteString(previewHeader(s, db) + "\n")
 	b.WriteString(ANSI("90", strings.Repeat("─", 60)) + "\n")
 	date := ""
-	for _, t := range session.RecentText(format, s.File, 12, true) {
+	for _, t := range session.RecentTextForSession(format, s.ID, s.File, 12, true) {
 		who, style := cmp.Or(t.Role, "?"), "2"
 		switch t.Role {
 		case "user":

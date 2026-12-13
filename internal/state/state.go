@@ -234,21 +234,25 @@ func ComputeWithOwners(sessions []session.Session, locators map[string]string, p
 		if !running && pid > 0 && locators[s.ID] != "" {
 			r.Yolo = r.Yolo || yoloArgv(live.ForegroundPermissionArgs(pid, format))
 		}
-		// A loaded Codex thread may have no separately identifiable pane.
-		// Show its last recorded setting, not a claim of process ownership. If
-		// we know the owner, don't apply a record from an earlier process.
-		if format == "codex" && !s.BypassAt.IsZero() {
-			if pid == 0 {
-				r.Yolo = s.Bypass
-			} else if !start.IsZero() && !s.BypassAt.Before(start) {
-				r.Yolo = s.Bypass
+		// Consult the registered harness adapter for harness-specific runtime
+		// signals (e.g. Codex bypass records, Grok permission streams, external
+		// adapter live state). Fall back to direct built-in checks when internal/state
+		// tests run without importing internal/harness.
+		overlay, hasOverlay := observeRuntime(s, pid, start)
+		if !hasOverlay && format == "codex" && !s.BypassAt.IsZero() {
+			if pid == 0 || (!start.IsZero() && !s.BypassAt.Before(start)) {
+				overlay = RuntimeOverlay{HasYolo: true, Yolo: s.Bypass}
+				hasOverlay = true
 			}
+		}
+		if hasOverlay && overlay.HasYolo && format == "codex" {
+			r.Yolo = overlay.Yolo
 		}
 		hook := hooks[s.ID]
 		if s.Isolated && openCode == nil {
 			openCode = live.OpenCodeSessions()
 		}
-		if running || locators[s.ID] != "" || s.Isolated && openCode[s.ID] {
+		if running || locators[s.ID] != "" || s.Isolated && openCode[s.ID] || (hasOverlay && overlay.IsLiveIsolated) {
 			if hook.modified.Before(start) && hook.value != doneState && hook.value != failedState {
 				hook = hookRecord{}
 			}
@@ -256,19 +260,30 @@ func ComputeWithOwners(sessions []session.Session, locators map[string]string, p
 			// change or a token-count update is not a new turn or an input wait.
 			turn, at := s.TurnState, s.TurnAt
 			legacyIdle := hook.value == "blocked" && (format == "claude" || format == "grok") && turn == "stop"
-			if format == "grok" {
+			if !hasOverlay && format == "grok" {
 				status, event, mode := session.GrokTurnSignal(s)
 				if !start.IsZero() && !mode.At.Before(start) {
-					r.Yolo = mode.Enabled
+					overlay.HasYolo, overlay.Yolo, hasOverlay = true, mode.Enabled, true
 				}
-				if hook.value == "blocked" && status != "" && !event.Before(start) {
+				if status != "" && !event.Before(start) {
+					overlay.ClearLegacyBlock = true
+					overlay.HasTurn, overlay.TurnState, overlay.TurnAt = true, status, event
+					overlay.PendingPermission = status == "blocked"
+					hasOverlay = true
+				}
+			}
+			if hasOverlay {
+				if overlay.HasYolo && format != "codex" {
+					r.Yolo = overlay.Yolo
+				}
+				if overlay.ClearLegacyBlock && hook.value == "blocked" {
 					legacyIdle = true
 				}
 				// A parallel tool can keep streaming while a permission is
 				// outstanding. Only its answer or a later turn end clears it.
-				if status != "" && !event.Before(start) && (!event.Before(at) || status == "blocked" && turn != "stop") {
-					turn, at = status, event
-					r.PendingPermission = status == "blocked"
+				if overlay.HasTurn && (!overlay.TurnAt.Before(at) || overlay.TurnState == "blocked" && turn != "stop") {
+					turn, at = overlay.TurnState, overlay.TurnAt
+					r.PendingPermission = overlay.PendingPermission
 				}
 			}
 			if turn != "" && !at.Before(start) && (r.PendingPermission || at.After(hook.modified) || legacyIdle || hook.value == Idle && turn == "blocked") {
