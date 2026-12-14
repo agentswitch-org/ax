@@ -319,3 +319,33 @@ func TestServeSSELiveEvents(t *testing.T) {
 		t.Fatalf("second SSE event = %q, want %q", ev, service.EventSessionNeedsInput)
 	}
 }
+
+func TestWebUITaxonomyPurge(t *testing.T) {
+	assets := map[string]string{
+		"index.html": string(uiHTML),
+		"app.js":     string(appJS),
+	}
+	banned := []string{
+		"Multiplexer workspaces",
+		"Collapse all workspaces",
+		"Expand all workspaces",
+		"Create new workspace",
+		"Live workspace",
+		"Closed workspace",
+		"Multiplexer workspace",
+		"Default workspace",
+		`meta: "workspace"`,
+		"Target Canvas",
+		"TARGET CANVAS",
+		"no other live parents",
+		"parent Location",
+		"empty parent or Target",
+	}
+	for name, body := range assets {
+		for _, term := range banned {
+			if strings.Contains(body, term) {
+				t.Errorf("%s still contains banned mux/internal term %q", name, term)
+			}
+		}
+	}
+}

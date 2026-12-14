@@ -312,7 +312,7 @@ func Controls(backend string) LocationControls {
 	case "tmux":
 		return LocationControls{ParentName: "tmux session", ChildName: "window", Swap: true, Restore: true, DirectoryRecovery: true}
 	case "composite":
-		return LocationControls{ParentName: "workspace", ChildName: "target", Restore: true}
+		return LocationControls{ParentName: "Location", ChildName: "Target", Restore: true}
 	default:
 		if ctrl, ok := externalLocationControls(backend); ok {
 			return ctrl

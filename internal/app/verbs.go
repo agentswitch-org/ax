@@ -282,7 +282,7 @@ func (a App) Move(args []string) {
 		moved++
 	}
 	if moved == 0 {
-		exitf(1, "ax move: nothing moved (no open windows matched)")
+		exitf(1, "ax move: nothing moved (no live Sessions matched)")
 		return
 	}
 	if failed > 0 {

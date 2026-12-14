@@ -112,8 +112,8 @@ func externalLocationControls(backend string) (LocationControls, bool) {
 	}
 	if _, ok := lookupMuxAdapter(backend); ok {
 		return LocationControls{
-			ParentName: "workspace",
-			ChildName:  "tab",
+			ParentName: "Location",
+			ChildName:  "Target",
 			Restore:    true,
 		}, true
 	}
@@ -196,8 +196,8 @@ func (e *externalMux) Inventory() (Inventory, error) {
 		return Inventory{}, err
 	}
 	ctrl := LocationControls{
-		ParentName: cmp.Or(resp.ParentName, "workspace"),
-		ChildName:  cmp.Or(resp.ChildName, "tab"),
+		ParentName: cmp.Or(resp.ParentName, "Location"),
+		ChildName:  cmp.Or(resp.ChildName, "Target"),
 		Restore:    e.hasCap(adapter.CapPlace),
 	}
 	extControlsMu.Lock()

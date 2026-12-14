@@ -198,7 +198,7 @@ func (s *Service) ResolvePaneStream(ctx context.Context, loc mux.Location, paneI
 func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowID, paneID string) error {
 	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, "-u", "list-panes", "-t", windowID, "-F", "#{session_id}\t#{window_id}\t#{pane_id}")
 	if err != nil {
-		return fmt.Errorf("%w: target window %s unavailable", ErrNotFound, windowID)
+		return fmt.Errorf("%w: Target %s unavailable", ErrNotFound, windowID)
 	}
 	foundWindow := false
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -218,9 +218,9 @@ func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowI
 		}
 	}
 	if !foundWindow {
-		return fmt.Errorf("%w: target window %s does not belong to session %s", ErrNotFound, windowID, sessionID)
+		return fmt.Errorf("%w: Target %s does not belong to Location %s", ErrNotFound, windowID, sessionID)
 	}
-	return fmt.Errorf("%w: pane %s does not belong to target %s/%s", ErrNotFound, paneID, sessionID, windowID)
+	return fmt.Errorf("%w: pane %s does not belong to Target %s/%s", ErrNotFound, paneID, sessionID, windowID)
 }
 
 // SessionTargetLayout resolves a Session to its enclosing live Mux Target

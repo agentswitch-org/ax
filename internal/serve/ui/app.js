@@ -26,7 +26,7 @@
     { key: "cost",      label: "Cost",        width: 8,  desc: true,  help: "dollars spent so far" },
     { key: "tokens",    label: "Tokens",      width: 9,  desc: true,  help: "tokens in / out" },
     { key: "dir",       label: "Dir",         width: 24, desc: false, help: "working directory" },
-    { key: "win",       label: "Target",      width: 14, desc: false, help: "mux address of the session pane" },
+    { key: "win",       label: "Target",      width: 14, desc: false, help: "mux Target address of the Session" },
     { key: "title",     label: "Title",       width: 60, desc: false, help: "latest turn summary" },
     { key: "id",        label: "ID",          width: 8,  desc: false, help: "session id (first 8 chars)" },
   ];
@@ -62,7 +62,7 @@
     theme: localStorage.getItem("ax_ui_theme") || "dark",
     muxFilter: "", // "" = all active muxes, or specific mux name
 
-    // Spatial AX Target Canvas state (multi-pane Mux Target Location)
+    // Multi-pane Mux Target state (Pretty / PTY panes)
     target: null, // { layout, activePaneId, paneModes, paneTurns, ptyMap, tileEls, prefix, prefixTimer, resizeUntil, pollTimer, layoutRefreshing, dormantSession }
     openSeq: 0,
     lastEntered: null, // { kind: "session", id } | { kind: "location", loc, label }
@@ -999,7 +999,7 @@
       : "";
 
     const parts = [
-      `<span class="brand-mark" title="AgentSwitch (AX) — Unified agent session and target switcher"><span class="ax-tile">ax</span>${snap.version ? `<span class="brand-ver" title="AX build version: ${esc(snap.version)}">${esc(snap.version)}</span>` : ""}</span>`,
+      `<span class="brand-mark" title="AgentSwitch (AX) — Agent Session and Target switcher"><span class="ax-tile">ax</span>${snap.version ? `<span class="brand-ver" title="AX build version: ${esc(snap.version)}">${esc(snap.version)}</span>` : ""}</span>`,
       `<span class="bar-sep"></span>`,
       modeBadge,
       `<span class="nav-pill" id="nav-state" title="Filter sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
@@ -1037,7 +1037,7 @@
       S.readOnly ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Read-only server mode (mutations disabled)">Read-only</span>` : "",
       connWarn,
       `<span class="bar-sep"></span>`,
-      !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" title="Launch new agent or shell session (c)" style="height:28px"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
+      !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" title="New Session (c)" style="height:28px"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
       `<button type="button" class="nav-pill icon-btn" id="nav-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}">${themeIcon}</button>`,
     ];
     $("nav-right").innerHTML = right.filter(Boolean).join("");
@@ -1110,26 +1110,26 @@
 
       const foldBtn = r.kind === "parent" && !filtering
         ? (r.childCount > 0
-            ? `<button type="button" class="loc-fold-btn" data-fold-i="${i}" title="${r.collapsed ? `Expand ${r.childCount} target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${r.collapsed ? "▸" : "▾"}</button>`
+            ? `<button type="button" class="loc-fold-btn" data-fold-i="${i}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${r.collapsed ? "▸" : "▾"}</button>`
             : `<span class="loc-fold-spacer"></span>`)
         : "";
       const countTag = r.kind === "parent" && r.collapsed && r.childCount > 0 && !filtering
-        ? `<button type="button" class="loc-count-tag" data-fold-i="${i}" title="Expand ${r.childCount} collapsed target${r.childCount === 1 ? "" : "s"}">${r.childCount}</button>`
+        ? `<button type="button" class="loc-count-tag" data-fold-i="${i}" title="Expand ${r.childCount} collapsed Target${r.childCount === 1 ? "" : "s"}">${r.childCount}</button>`
         : "";
 
       let suffix = "";
       if (r.origin) suffix += `<span class="c-cyan mono" style="font-size:11px" title="Origin Target">←</span>`;
       if (r.attn === 2) suffix += `<span class="attn-dot red" title="Session waiting for input"></span>`;
-      else if (r.attn === 1) suffix += `<span class="attn-dot yellow" title="Updated session"></span>`;
+      else if (r.attn === 1) suffix += `<span class="attn-dot yellow" title="Updated Session"></span>`;
 
       let rowTip = r.path || r.label || "";
-      if (r.kind === "all") rowTip = "Show sessions across all Locations";
-      else if (r.kind === "live") rowTip = "Show live sessions in active Locations";
-      else if (r.kind === "none") rowTip = "Show sessions without a mux Location";
+      if (r.kind === "all") rowTip = "Show Sessions across all Locations";
+      else if (r.kind === "live") rowTip = "Show live Sessions in active Locations";
+      else if (r.kind === "none") rowTip = "Show Sessions without a mux Location";
       else if (r.kind === "parent") {
-        rowTip = `${r.path} · ${r.live ? "Live workspace" : "Closed workspace"}${r.childCount ? ` (${r.childCount} target${r.childCount === 1 ? "" : "s"} · Space to ${r.collapsed ? "expand" : "collapse"})` : ""}`;
+        rowTip = `${r.path} · ${r.live ? "Live Location" : "Closed Location"}${r.childCount ? ` (${r.childCount} Target${r.childCount === 1 ? "" : "s"} · Space to ${r.collapsed ? "expand" : "collapse"})` : ""}`;
       } else if (r.kind === "target") {
-        rowTip = `${r.path} · ${r.live ? (r.shellOnly ? "Live shell Target (Enter or double-click to open)" : "Live Target (click to filter sessions)") : "Closed Target history"}`;
+        rowTip = `${r.path} · ${r.live ? (r.shellOnly ? "Live shell Target (Enter or double-click to open)" : "Live Target (click to filter Sessions)") : "Closed Target (history)"}`;
       }
 
       const sepBefore = (r.kind === "none" || (i === 2 && r.kind === "parent")) ? `<div class="loc-sep"></div>` : "";
@@ -1143,7 +1143,7 @@
         ${closedTag}
         ${suffix ? `<span class="loc-suffix">${suffix}</span>` : ""}
       </div>`;
-    }).join("") || `<div class="loc-row c-dim">No matching locations</div>`;
+    }).join("") || `<div class="loc-row c-dim">No matching Locations</div>`;
 
     if (list._lastHTML !== html) {
       list._lastHTML = html;
@@ -1333,23 +1333,23 @@
       add(left, "↑/↓", "rows", () => moveSessionCursor(S.cursor + 1));
     } else if (S.focus === "locations") {
       const r = selectedLocRow();
-      const ctrl = (S.snap && S.snap.controls) || { ParentName: "workspace", ChildName: "target" };
+      const ctrl = (S.snap && S.snap.controls) || { ParentName: "Location", ChildName: "Target" };
       if (r.kind === "target" && r.live && r.shellOnly) {
         add(left, "enter", "focus", activateLocationEnter);
       } else {
-        add(left, "enter", "show sessions", activateLocationEnter);
+        add(left, "enter", "show Sessions", activateLocationEnter);
       }
       if (!S.readOnly && (r.kind === "all" || r.kind === "live" || ((r.kind === "parent" || r.kind === "target") && r.live))) {
         const createLbl = (r.kind === "all" || r.kind === "live")
-          ? `new ${ctrl.ParentName || "workspace"}`
-          : `new ${ctrl.ChildName || "target"} in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
+          ? "new Location"
+          : `new Target in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
         add(left, "t", createLbl, openCreateLocationModal);
       }
-      if (!S.readOnly) add(left, keyFor("new", "c"), "new session", () => openNewSessionModal(false));
+      if (!S.readOnly) add(left, keyFor("new", "c"), "new Session", () => openNewSessionModal(false));
       if ((r.kind === "parent" && r.childCount > 0) || r.kind === "target") {
         add(left, "space", r.kind === "parent" && r.collapsed ? "expand" : "collapse", toggleFold);
       }
-      add(left, "/ · i", "filter locations", startLocationFilter);
+      add(left, "i", "filter Locations", startLocationFilter);
       if (!S.readOnly && (r.kind === "parent" || r.kind === "target")) {
         add(left, "x", r.closed ? "forget" : "close", confirmLocationCloseOrForget);
         if (!r.closed) add(left, "R", "rename", openRenameLocationModal);
@@ -1472,10 +1472,10 @@
     ].filter(Boolean).map((m) => `<span title="${esc(m.tip)}">${esc(m.txt)}</span>`).join("");
 
     const quickBtns = S.readOnly ? "" : `<div class="pv-head-actions">
-      <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target Canvas for this session (Enter)">Open Session</button>
+      <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target for this Session (Enter)">Open Session</button>
       <button type="button" class="term-btn sm yolo-icon-btn${s.yolo ? " active-yolo" : ""}" id="pv-yolo-btn" title="${s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">☠︎</button>
-      <button type="button" class="term-btn sm" id="pv-rename-btn" title="Rename this session (R)">Rename</button>
-      ${s.state === "live" ? `<button type="button" class="term-btn sm danger" id="pv-stop-btn" title="Stop live session and close its pane (x)">Stop</button>` : ""}
+      <button type="button" class="term-btn sm" id="pv-rename-btn" title="Rename this Session (R)">Rename</button>
+      ${s.state === "live" ? `<button type="button" class="term-btn sm danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
     </div>`;
 
     const headHTML = `<div class="pv-head-bar">
@@ -2219,7 +2219,7 @@
       tileEls: {},
       prefix: false,
       prefixTimer: null,
-      modalChord: "", // "" | "root" | "pane" | "resize" | "window"
+      modalChord: "", // "" | "root" | "pane" | "resize" | "target"
       resizeUntil: 0,
       layoutSeq: 0,
       pollTimer: null,
@@ -2529,7 +2529,7 @@
           ["Esc", "Finish"],
         ],
       },
-      window: {
+      target: {
         title: "Target",
         hint: "Esc close",
         items: [
@@ -2668,17 +2668,17 @@
     const splitHSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>`;
 
     const tabsHTML = siblings.length > 0
-      ? `<span class="target-parent-lbl" title="Multiplexer workspace: ${esc(parentName)}">${esc(parentName)}</span><span class="target-sep">/</span><div class="target-tabs">${
+      ? `<span class="target-parent-lbl" title="Location: ${esc(parentName)}">${esc(parentName)}</span><span class="target-sep">/</span><div class="target-tabs">${
           siblings.map((sb, idx) => {
-            const cnt = sb.agents > 0 ? `<span class="tab-cnt" title="${sb.agents} agent session${sb.agents === 1 ? "" : "s"} in this Target">${sb.agents}</span>` : "";
-            const sbTip = `${sb.active ? "Active Target" : "Switch to Target"}: ${sb.label}${sb.agents > 0 ? ` (${sb.agents} agent${sb.agents === 1 ? "" : "s"})` : ""} · Ctrl-s n/p`;
+            const cnt = sb.agents > 0 ? `<span class="tab-cnt" title="${sb.agents} agent Session${sb.agents === 1 ? "" : "s"} in this Target">${sb.agents}</span>` : "";
+            const sbTip = `${sb.active ? "Active Target" : "Switch to Target"}: ${sb.label}${sb.agents > 0 ? ` (${sb.agents} Session${sb.agents === 1 ? "" : "s"})` : ""} · Ctrl-s n/p`;
             return `<button type="button" class="target-tab${sb.active ? " active" : ""}" data-sib-idx="${idx}" title="${esc(sbTip)}">${esc(sb.label)}${cnt}</button>`;
           }).join("")
-        }${layout.controllable && !S.readOnly ? `<button type="button" class="target-tab" id="tb-new-target" title="Create new Target in ${esc(parentName)} (Ctrl-s c)" aria-label="New Target">${plusSvg}</button>` : ""}</div>`
+        }${layout.controllable && !S.readOnly ? `<button type="button" class="target-tab" id="tb-new-target" title="New Target in ${esc(parentName)} (Ctrl-s c)" aria-label="New Target">${plusSvg}</button>` : ""}</div>`
       : `<span class="c-bold" style="overflow:hidden;text-overflow:ellipsis" title="${esc(layout.label || "Target")}">${esc(layout.label || "Target")}</span>`;
 
     $("term-bar-left").innerHTML = [
-      `<button type="button" class="term-btn" id="tb-detach" title="Return to Sessions list (Ctrl-s a or Esc)">${backSvg}<span>Sessions</span></button>`,
+      `<button type="button" class="term-btn" id="tb-detach" title="Return to Sessions (Ctrl-s a or Esc)">${backSvg}<span>Sessions</span></button>`,
       tabsHTML,
     ].join("");
 
@@ -2690,7 +2690,7 @@
         : T.modalChord
           ? `<span class="mode-badge" style="background:var(--yellow-soft);color:var(--yellow)" title="Modal command menu active (Esc to cancel)">${esc(T.modalChord)} …</span>`
           : resizing
-            ? `<span class="mode-badge" style="background:var(--row-sel);color:var(--cyan)" title="Quick resize window active — tap H/J/K/L to continue resizing">Resize H/J/K/L</span>`
+            ? `<span class="mode-badge" style="background:var(--row-sel);color:var(--cyan)" title="Quick resize active — tap H/J/K/L to continue resizing">Resize H/J/K/L</span>`
             : "";
     const zoomBadge = layout.zoomed
       ? `<button type="button" class="term-btn primary" id="tb-unzoom" title="Unzoom active pane to restore split layout (Ctrl-s z)">Zoomed</button>`
@@ -3776,10 +3776,10 @@
     const right = [
       sec("LOCATIONS", [
         ["enter", "show Sessions; focus shell Target"],
-        ["space / h / l", "collapse / expand parent Location"],
+        ["space / h / l", "collapse / expand Location"],
         ["- / =", "collapse / expand all Locations"],
-        ["/ or i", "filter Locations by name"],
-        ["t", "create empty parent or Target"],
+        ["i", "filter Locations by name"],
+        ["t", "new Location or Target"],
         ["R", "rename selected Location"],
         ["x", "close live or forget closed Location"],
         ["g / G", "All Locations / end of list"],
@@ -3788,10 +3788,10 @@
         ["J / K", "scroll preview down / up"],
         ["ctrl-d/u", "preview half page down / up"],
         ["ctrl-g/e", "preview oldest / newest"],
-        [":", "send text or ^C to live session"],
+        [":", "send text or ^C to live Session"],
       ]),
-      sec("TARGET CANVAS & SPLITS", [
-        ["enter", "open Target Location (Pretty view)"],
+      sec("TARGET & PANES", [
+        ["enter", "open Target (Pretty view)"],
         ["Ctrl-s % / \"", "split pane side-by-side / stacked"],
         ["Ctrl-s h/j/k/l", "focus neighbor pane in Target"],
         ["Ctrl-s Space p r", "resize mode (h/j/k/l, Esc done)"],
@@ -3800,15 +3800,15 @@
         ["Ctrl-s n / p / c", "next / prev / new Target"],
         ["Ctrl-s t / t", "toggle pane between Pretty & PTY"],
         ["Ctrl-s a / q", "back to Sessions / return to last"],
-        ["f", "focus session on host mux"],
-        ["c / C", "new session (Vim modal) / with args"],
+        ["f", "focus Session on host mux"],
+        ["c / C", "new Session / with args"],
         ["O / E", "reopen / resume with args"],
         ["M", "move selected to Target"],
         ["Y", "toggle YOLO permission mode"],
-        ["R / T", "rename / tag session"],
+        ["R / T", "rename / tag Session"],
         ["v / V", "visual range / mark row"],
-        ["D / x", "archive / stop live session"],
-        ["y", "yank session id to clipboard"],
+        ["D / x", "archive / stop live Session"],
+        ["y", "yank Session ID to clipboard"],
       ]),
     ].join("");
     showModal(`ax ${(S.snap && S.snap.version) || ""}`, "Keybindings",
@@ -3942,8 +3942,8 @@
     allLocs.forEach((l) => (l.dirs || []).forEach(addLocalDir));
     const localDirs = Array.from(localDirSet).slice(0, 60);
 
-    // Seed destination choices (default + live mux parents and exact child Targets).
-    const targetChoices = [{ value: "", label: "(default mux target)", meta: "", loc: null }];
+    // Seed destination choices (default + live Locations and exact Targets).
+    const targetChoices = [{ value: "", label: "(default Target)", meta: "", loc: null }];
     const allLocRows = (S.allLocRows && S.allLocRows.length) ? S.allLocRows : S.locRows;
     for (const r of allLocRows) {
       if (!r.live || !r.loc) continue;
@@ -3951,14 +3951,14 @@
         targetChoices.push({
           value: r.path,
           label: r.label,
-          meta: "workspace",
+          meta: "Location",
           loc: serializeLocation(r.loc),
         });
       } else if (r.kind === "target") {
         targetChoices.push({
           value: r.path,
           label: r.path,
-          meta: "target",
+          meta: "Target",
           loc: serializeLocation(r.loc),
         });
       }
@@ -3979,7 +3979,6 @@
     const hasDefLoc = (selLoc.kind === "target" || selLoc.kind === "parent") && selLoc.live && selLoc.loc;
     const defTarget = hasDefLoc ? selLoc.path : "";
     const defLoc = hasDefLoc ? serializeLocation(selLoc.loc) : null;
-    const ctrl = (S.snap && S.snap.controls) || { ParentName: "workspace" };
     const hasRemoteHosts = hosts.length > 1;
     const fields = hasRemoteHosts
       ? ["host", "harness", "dir", "target", "model", "args", "yolo", "launch"]
@@ -3989,7 +3988,6 @@
     S.modal = {
       type: "new_session",
       withArgs: !!withArgs,
-      parentLabel: ctrl.ParentName || "Target",
       fields,
       cursor: withArgs ? argsIdx : 0,
       mode: withArgs ? "insert" : "normal", // "normal" | "insert" | "dropdown" | "dropdown_filter"
@@ -4249,7 +4247,7 @@
       ${rowHTML("host", "Host", hostVal, { caret: true })}
       ${rowHTML("harness", "Harness", hVal, { caret: true })}
       ${rowHTML("dir", "Directory", makeTextCtrl("dir", dirPlaceholder), { caret: true })}
-      ${rowHTML("target", m.parentLabel.charAt(0).toUpperCase() + m.parentLabel.slice(1), makeTextCtrl("target", "Default workspace"), { caret: true })}
+      ${rowHTML("target", "Target", makeTextCtrl("target", "Default Target"), { caret: true })}
       ${rowHTML("model", "Model", makeTextCtrl("model", "Harness default"), { caret: true })}
       ${rowHTML("args", "Arguments", makeTextCtrl("args", "Optional CLI flags"))}
       ${rowHTML("yolo", "Permissions", yoloCtrl)}
@@ -4578,14 +4576,13 @@
   function openCreateLocationModal() {
     if (S.readOnly) { flash("read-only mode", true); return; }
     const r = selectedLocRow();
-    const ctrl = (S.snap && S.snap.controls) || { ParentName: "workspace", ChildName: "target" };
-    let parent = {}, label = ctrl.ParentName || "workspace", title = `New ${label}`;
+    let parent = {}, label = "Location", title = "New Location";
     if ((r.kind === "parent" || r.kind === "target") && r.live) {
       parent = { instance: r.loc.instance, session_id: r.loc.session_id, session: r.loc.session };
-      label = ctrl.ChildName || "target";
-      title = `New ${label} in ${r.loc.session || r.loc.session_id}`;
+      label = "Target";
+      title = `New Target in ${r.loc.session || r.loc.session_id}`;
     } else if (r.kind !== "all" && r.kind !== "live") {
-      flash(`Cannot create here; select All Locations, Live Locations, or a live ${ctrl.ParentName}`, true);
+      flash("Cannot create here; select All Locations, Live Locations, or a live Location", true);
       return;
     }
     openSimpleInputModal(title, label, "", "enter name", async (val) => {
@@ -4601,7 +4598,7 @@
     if (S.readOnly) { flash("read-only mode", true); return; }
     const r = selectedLocRow();
     if (!r.loc || r.closed) return;
-    openSimpleInputModal("Rename location", "name", r.label, "new name", async (val) => {
+    openSimpleInputModal("Rename Location", "name", r.label, "new name", async (val) => {
       if (!val.trim()) return;
       try {
         await api("/api/v1/locations/action", {
@@ -4622,7 +4619,7 @@
         flash("cannot batch-forget: selection includes live Locations", true);
         return;
       }
-      openConfirmModal("Forget closed locations", `Forget history for ${markedRows.length} marked closed Location${markedRows.length === 1 ? "" : "s"}?`, "forget", async () => {
+      openConfirmModal("Forget closed Locations", `Forget history for ${markedRows.length} marked closed Location${markedRows.length === 1 ? "" : "s"}?`, "forget", async () => {
         try {
           for (const item of markedRows) {
             await api("/api/v1/locations/action", {
@@ -4631,7 +4628,7 @@
             });
           }
           clearSelection();
-          flash(`forgot ${markedRows.length} location${markedRows.length === 1 ? "" : "s"}`);
+          flash(`forgot ${markedRows.length} Location${markedRows.length === 1 ? "" : "s"}`);
         } catch (err) { flash(err.message, true); }
       });
       return;
@@ -4639,7 +4636,7 @@
     const r = selectedLocRow();
     if (!r.loc) return;
     const verb = r.closed ? "forget" : "close";
-    openConfirmModal(r.closed ? "Forget closed location" : "Close live location",
+    openConfirmModal(r.closed ? "Forget closed Location" : "Close live Location",
       `${r.closed ? "Forget history for" : "Close"} ${r.path}?`, verb, async () => {
         try {
           await api("/api/v1/locations/action", {
@@ -4661,7 +4658,7 @@
       return r.kind === "parent" && r.parentKey !== src.parentKey;
     });
     if (!candidates.length) {
-      flash(verb === "swap" ? "no other live Targets to swap with" : "no other live parents to move into", true);
+      flash(verb === "swap" ? "no other live Targets to swap with" : "no other live Locations to move into", true);
       return;
     }
     S.modal = { type: "loc_action", verb, src: src.loc, srcPath: src.path, cursor: 0, filter: "", typing: false, all: candidates };
@@ -4870,7 +4867,7 @@
       }
       if (T.modalChord === "root") {
         if (kl === "p") { setTargetModalChord("pane"); return; }
-        if (kl === "w") { setTargetModalChord("window"); return; }
+        if (kl === "w") { setTargetModalChord("target"); return; }
         setTargetModalChord("");
         if (kl === "l") { runTargetAction("next_layout"); return; }
         if (kl === "t") { toggleActivePaneMode(); return; }
@@ -4908,7 +4905,7 @@
         setTargetModalChord("");
         return;
       }
-      if (T.modalChord === "window") {
+      if (T.modalChord === "target") {
         setTargetModalChord("");
         if (kl === "c") { runTargetAction("new_target"); return; }
         if (kl === "n") { runTargetAction("next_target"); return; }
@@ -5176,7 +5173,7 @@
       return;
     }
 
-    // 2. Active Spatial AX Target Canvas (multi-pane Surface / PTY navigation)
+    // 2. Active Mux Target view (multi-pane Pretty / PTY navigation)
     if (S.target) {
       const T = S.target;
       const ap = activeTargetPane();

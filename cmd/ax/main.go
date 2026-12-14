@@ -389,7 +389,7 @@ func usage() {
   ax tag <id> [--name N] [--run R|--group R] [--add-label k=v] [--rm-label k=v]
                           rename, group, or tag sessions
   ax move --tag k=v | --run R | <id>... [--to NAME]
-                          move windows into a tmux session
+                          move live Sessions into a mux Location
   ax metrics [--json|--prom]
                           report session cost, tokens, and duration
   ax host register --name N --transport T [--ax PATH]
@@ -408,7 +408,7 @@ func usage() {
                           start the authenticated HTTP + SSE API and web UI
   ax mcp [--read-only]    run the Model Context Protocol stdio server
   ax bindings [status|apply tmux|launcher TARGET|on|off]
-                          inspect mux shortcuts or configure the Herdr picker
+                          inspect mux shortcuts or configure mux launchers
   ax log                  print the diagnostic log
   ax models update        refresh model prices and context sizes
   ax version              print the build version

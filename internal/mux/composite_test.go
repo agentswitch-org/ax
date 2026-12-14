@@ -312,7 +312,7 @@ func TestNewForConfigAndEffectiveMuxName(t *testing.T) {
 		t.Fatalf("multi Muxes = %q", got)
 	}
 	ctrl := Controls("composite")
-	if ctrl.ParentName == "" || ctrl.ChildName == "" || !ctrl.Restore {
+	if ctrl.ParentName != "Location" || ctrl.ChildName != "Target" || !ctrl.Restore {
 		t.Fatalf("unexpected composite controls: %+v", ctrl)
 	}
 	if m := NewForConfig(config.Config{Muxes: []string{"tmux", "zellij"}}); m == nil {

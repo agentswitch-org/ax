@@ -80,7 +80,7 @@ func Help(km keys.Map, rows, cols int) string {
 		hItem{"click", "cycle state/group; select rows; sort headers"},
 		hItem{"double-click", "open the selected session"},
 		hItem{"drag", "resize column edges/panes; select rows"},
-		hItem{"→ Locations", "drag Sessions to move (tmux or Herdr)"},
+		hItem{"→ Locations", "drag Sessions to move to Target"},
 		hItem{"wheel", "move rows or scroll the preview"})
 	right = group(append(right, hItem{}), "quit")
 

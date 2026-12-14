@@ -606,7 +606,7 @@ func (c *compositeMux) createLocation(parent Location, name string) (Location, e
 		var found bool
 		m, found = c.memberByName(owner)
 		if !found {
-			return Location{}, fmt.Errorf("unknown multiplexer %q for parent %q", owner, parent.DisplayPath())
+			return Location{}, fmt.Errorf("unknown multiplexer %q for Location %q", owner, parent.DisplayPath())
 		}
 	} else {
 		var found bool
