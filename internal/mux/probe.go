@@ -1,0 +1,317 @@
+package mux
+
+import (
+	"cmp"
+	"context"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/adapter"
+	"github.com/agentswitch-org/ax/internal/config"
+)
+
+const probeTTL = 5 * time.Second
+
+type probeCache struct {
+	mu      sync.Mutex
+	checked time.Time
+	ok      bool
+	detail  string
+}
+
+func (p *probeCache) get(fn func() (bool, string)) (bool, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.checked.IsZero() && time.Since(p.checked) < probeTTL {
+		return p.ok, p.detail
+	}
+	ok, detail := fn()
+	p.ok = ok
+	p.detail = detail
+	p.checked = time.Now()
+	return ok, detail
+}
+
+// ExpandAutoMuxes expands "auto" / "all" entries into all built-in local
+// multiplexers (putting the detected host mux first as the default target)
+// plus any discovered external ax-mux-* plugins.
+func ExpandAutoMuxes(names []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(n string) {
+		n = strings.TrimSpace(n)
+		if n == "" || n == "none" || seen[n] {
+			return
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	for _, raw := range names {
+		raw = strings.TrimSpace(raw)
+		switch strings.ToLower(raw) {
+		case "":
+			continue
+		case "auto", "all":
+			if host := DetectedName(); host != "" && host != "none" {
+				add(host)
+			}
+			for _, b := range []string{"tmux", "herdr", "herdr-app", "zellij"} {
+				add(b)
+			}
+			for _, name := range configuredMuxAdapterNames() {
+				add(name)
+			}
+		default:
+			add(EffectiveName(raw))
+		}
+	}
+	return out
+}
+
+func configuredMuxAdapterNames() []string {
+	extAdaptersMu.RLock()
+	set := extAdaptersSet
+	list := extAdaptersList
+	extAdaptersMu.RUnlock()
+	if !set {
+		if cfg, err := config.Load(); err == nil {
+			list = cfg.Adapters
+		}
+	}
+	var out []string
+	for _, a := range list {
+		if a.IsEnabled() && a.Kind == adapter.KindMux && strings.TrimSpace(a.Name) != "" {
+			out = append(out, strings.TrimSpace(a.Name))
+		}
+	}
+	return out
+}
+
+func hasAutoMuxToken(names []string) bool {
+	for _, n := range names {
+		switch strings.ToLower(strings.TrimSpace(n)) {
+		case "auto", "all":
+			return true
+		}
+	}
+	return false
+}
+
+// ActiveMembers returns the names of currently active backends for m.
+func ActiveMembers(m Multiplexer, cfg config.Config) []string {
+	if m == nil {
+		return nil
+	}
+	if comp, ok := m.(*compositeMux); ok {
+		return comp.ActiveMembers()
+	}
+	if !m.Active() {
+		return nil
+	}
+	if eff := EffectiveMuxName(cfg); eff != "" && eff != "none" {
+		return []string{eff}
+	}
+	return nil
+}
+
+// probeBackend wraps a named multiplexer for composite multi-mux mode so that
+// running local servers (tmux, Herdr TUI, Herdr Desktop) are discovered even
+// when ax was launched from a different terminal or outside the mux.
+func probeBackend(name string) Multiplexer {
+	switch name {
+	case "tmux":
+		return &probedTmux{}
+	case "herdr":
+		return &probedHerdr{}
+	case "herdr-app":
+		return &probedDesktop{}
+	default:
+		return New(name)
+	}
+}
+
+// --- probedTmux ---
+
+type probedTmux struct {
+	tmux
+	cache probeCache
+}
+
+func (p *probedTmux) Active() bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	if p.tmux.Active() {
+		return true
+	}
+	ok, _ := p.cache.get(func() (bool, string) {
+		if _, err := exec.LookPath("tmux"); err != nil {
+			return false, ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer cancel()
+		err := exec.CommandContext(ctx, "tmux", "list-sessions", "-F", "#{session_id}").Run()
+		return err == nil, ""
+	})
+	return ok
+}
+
+// --- probedHerdr ---
+
+type probedHerdr struct {
+	cache probeCache
+}
+
+var (
+	_ Multiplexer     = (*probedHerdr)(nil)
+	_ Inspector       = (*probedHerdr)(nil)
+	_ WindowActions   = (*probedHerdr)(nil)
+	_ AgentPlacer     = (*probedHerdr)(nil)
+	_ ScreenReader    = (*probedHerdr)(nil)
+	_ locationManager = (*probedHerdr)(nil)
+)
+
+func (p *probedHerdr) resolve() herdr {
+	cur := currentHerdr()
+	if cur.Active() {
+		return cur
+	}
+	ok, sock := p.cache.get(func() (bool, string) {
+		if runtime.GOOS == "windows" {
+			return false, ""
+		}
+		for _, candidate := range herdrSocketCandidates() {
+			if probeUnixSocket(candidate) {
+				return true, candidate
+			}
+		}
+		return false, ""
+	})
+	if ok && sock != "" {
+		return herdr{socket: sock}
+	}
+	return cur
+}
+
+func (p *probedHerdr) Active() bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	h := p.resolve()
+	return h.socket != "" && (h.Active() || probeUnixSocket(h.socket))
+}
+
+func (p *probedHerdr) HasWindows() bool                         { return true }
+func (p *probedHerdr) Panes() []Pane                            { return p.resolve().Panes() }
+func (p *probedHerdr) Inventory() (Inventory, error)            { return p.resolve().Inventory() }
+func (p *probedHerdr) Focus(window string) error                { return p.resolve().Focus(window) }
+func (p *probedHerdr) Send(id, text string, enter bool) error   { return p.resolve().Send(id, text, enter) }
+func (p *probedHerdr) Interrupt(id string) error                { return p.resolve().Interrupt(id) }
+func (p *probedHerdr) PaneTail(id string, lines int) string     { return p.resolve().PaneTail(id, lines) }
+func (p *probedHerdr) MoveWindow(id, target string) error       { return p.resolve().MoveWindow(id, target) }
+func (p *probedHerdr) CloseWindow(id string) error              { return p.resolve().CloseWindow(id) }
+func (p *probedHerdr) Open(d, t, c, s, tgt string, f bool) error {
+	return p.resolve().Open(d, t, c, s, tgt, f)
+}
+func (p *probedHerdr) ReadScreen(target string) (string, error) {
+	return p.resolve().ReadScreen(target)
+}
+func (p *probedHerdr) FocusLocation(loc Location) (string, error) {
+	return p.resolve().FocusLocation(loc)
+}
+func (p *probedHerdr) NewPane(dst Location, cmd string) error {
+	return p.resolve().NewPane(dst, cmd)
+}
+func (p *probedHerdr) PlaceAgent(dst Location, l AgentPlacement) (Location, error) {
+	return p.resolve().PlaceAgent(dst, l)
+}
+func (p *probedHerdr) createLocation(parent Location, name string) (Location, error) {
+	return p.resolve().createLocation(parent, name)
+}
+func (p *probedHerdr) changeLocation(loc Location, verb, name string, dst Location) error {
+	return p.resolve().changeLocation(loc, verb, name, dst)
+}
+
+func herdrSocketCandidates() []string {
+	var list []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !slices.Contains(list, p) {
+			list = append(list, p)
+		}
+	}
+	add(os.Getenv("HERDR_SOCKET_PATH"))
+	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" {
+		add(filepath.Join(rt, "herdr.sock"))
+		add(filepath.Join(rt, "herdr", "herdr.sock"))
+	}
+	if st := os.Getenv("XDG_STATE_HOME"); st != "" {
+		add(filepath.Join(st, "herdr", "herdr.sock"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".local", "state", "herdr", "herdr.sock"))
+		add(filepath.Join(home, ".config", "herdr", "herdr.sock"))
+		add(filepath.Join(home, "Library", "Application Support", "herdr", "herdr.sock"))
+	}
+	add("/tmp/herdr.sock")
+	if matches, err := filepath.Glob("/tmp/herdr-*.sock"); err == nil {
+		for _, m := range matches {
+			add(m)
+		}
+	}
+	return list
+}
+
+func probeUnixSocket(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	if !ownedByCurrentUser(info) {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", path, 150*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// --- probedDesktop (herdr-app) ---
+
+type probedDesktop struct {
+	desktop
+	cache probeCache
+}
+
+func (p *probedDesktop) Active() bool {
+	if desktopCaller() {
+		return true
+	}
+	ok, _ := p.cache.get(func() (bool, string) {
+		if _, err := exec.LookPath("herdr-app"); err != nil {
+			return false, ""
+		}
+		if sock := cmp.Or(os.Getenv("HC_SOCKET"), os.Getenv("HC_TERMINAL_SOCKET")); sock != "" {
+			if probeUnixSocket(sock) {
+				return true, sock
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		defer cancel()
+		_, err := desktopCommand(ctx, nil, "herdr-app", "state")
+		return err == nil, ""
+	})
+	return ok
+}

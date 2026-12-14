@@ -103,6 +103,8 @@ type modelSample struct {
 	context     string
 	model       string
 	input       bool
+	screenHash  string
+	hasScreen   bool
 	at          time.Time
 }
 
@@ -111,7 +113,7 @@ var screenSamples = struct {
 	byPane map[string]modelSample
 }{byPane: make(map[string]modelSample)}
 
-// Cache only the parsed indicators, including misses, never terminal text.
+// Cache only the parsed indicators and visible-content hash, never terminal text.
 func sampleScreen(mx mux.Multiplexer, key string, p mux.Pane, harness string, changed time.Time) modelSample {
 	reader, ok := mx.(mux.ScreenReader)
 	if !ok || (harness == "pi" && p.Shell() && p.Agent != "pi") {
@@ -121,7 +123,7 @@ func sampleScreen(mx mux.Multiplexer, key string, p mux.Pane, harness string, ch
 	screenSamples.Lock()
 	sample := screenSamples.byPane[key]
 	screenSamples.Unlock()
-	if !sample.at.Before(changed) && time.Since(sample.at) < ttl {
+	if !sample.at.IsZero() && !sample.at.Before(changed) && time.Since(sample.at) < ttl {
 		return sample
 	}
 	at := time.Now()
@@ -137,6 +139,8 @@ func sampleScreen(mx mux.Multiplexer, key string, p mux.Pane, harness string, ch
 				sample.working, sample.context = piIndicators(text)
 			}
 		}
+		sample.screenHash = hashVisibleScreen(text)
+		sample.hasScreen = true
 	}
 	sample.at = at
 	screenSamples.Lock()

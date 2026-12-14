@@ -199,7 +199,11 @@ func (p *picker) frameLines() []string {
 		if r == g.preview.h-1 {
 			line = view.Fit(p.footerLine(), g.preview.w)
 		} else if idx >= 0 && idx < len(p.preview) {
-			line = " " + view.CellWindow(p.preview[idx], p.previewLeft, max(g.preview.w-1, 0))
+			text := p.preview[idx]
+			if idx == 1 && p.isPreviewLoading() && strings.HasPrefix(text, "  ") {
+				text = "  " + view.ANSI("36", loadSpinner[p.frame%len(loadSpinner)]) + " " + strings.TrimPrefix(text, "  ")
+			}
+			line = " " + view.CellWindow(text, p.previewLeft, max(g.preview.w-1, 0))
 		}
 		if g.sideBySide {
 			line = view.Pad(lines[y], g.list.w) + separator + line

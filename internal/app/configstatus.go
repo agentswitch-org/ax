@@ -37,8 +37,8 @@ func capabilityReport(cfg config.Config) *wire.Capability {
 		Harnesses:   names,
 		OS:          runtime.GOOS,
 		Shell:       cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
-		Mux:         mux.EffectiveName(cfg.Mux),
-		Headless:    cfg.Mux == "none",
+		Mux:         mux.EffectiveMuxName(cfg),
+		Headless:    mux.EffectiveMuxName(cfg) == "none",
 	}
 }
 

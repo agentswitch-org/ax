@@ -247,6 +247,18 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			claimed[locator] = key
 		}
 	}
+	// If the same physical pane ID appears in multiple tmux sessions (e.g. a
+	// linked window), never synthesize a duplicate live Session for it once it
+	// is already claimed by an indexed Session or another native entry.
+	claimedPaneID := map[string]string{}
+	for _, p := range inv.Panes {
+		if p.ID == "" {
+			continue
+		}
+		if key := claimed[p.Locator]; key != "" && claimedPaneID[p.ID] == "" {
+			claimedPaneID[p.ID] = key
+		}
+	}
 	inv.LiveSessions = map[string]mux.Pane{}
 	hasLocalCodex := false
 	for _, s := range rows {
@@ -266,13 +278,20 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	var screenTasks []screenTask
 	var paneMetaIDs []string
 	needCodexLoaded := false
+	seenTaskPaneID := map[string]bool{}
 	for paneIndex, p := range inv.Panes {
 		name := p.Harness(names)
 		key := claimed[p.Locator]
 		if name == "" && key == "" || p.Target() == "" || p.Locator == "" || p.Location.WindowID == "" {
 			continue
 		}
+		if key == "" && p.ID != "" && (claimedPaneID[p.ID] != "" || seenTaskPaneID[p.ID]) {
+			continue
+		}
 		if key == "" {
+			if p.ID != "" {
+				seenTaskPaneID[p.ID] = true
+			}
 			if p.SessionID != "" {
 				paneMetaIDs = append(paneMetaIDs, p.SessionID)
 			}
@@ -291,10 +310,15 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 				}
 			}
 		}
-		if mx != nil && (screenHarness == "codex" || screenHarness == "pi") {
-			parser := screenHarness
-			if p.Agent == "ssh" {
-				parser = "ssh"
+		needScreen := screenHarness == "codex" || screenHarness == "pi"
+		needNativeHash := key == "" && p.StatusAt.IsZero() && !p.OutputAt.IsZero()
+		if mx != nil && (needScreen || needNativeHash) {
+			parser := "native"
+			if needScreen {
+				parser = screenHarness
+				if p.Agent == "ssh" {
+					parser = "ssh"
+				}
 			}
 			if parser == "codex" && hasLocalCodex && p.Cwd != "" {
 				needCodexLoaded = true
@@ -341,10 +365,14 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	}
 	md := meta.LoadForIDs(paneMetaIDs)
 
+	seenNativePaneID := map[string]bool{}
 	for paneIndex, p := range inv.Panes {
 		name := p.Harness(names)
 		key := claimed[p.Locator]
 		if name == "" && key == "" || p.Target() == "" || p.Locator == "" || p.Location.WindowID == "" {
+			continue
+		}
+		if key == "" && p.ID != "" && (claimedPaneID[p.ID] != "" || seenNativePaneID[p.ID]) {
 			continue
 		}
 		// A verified SSH attach may be carrying a Codex TUI whose remote AX
@@ -424,8 +452,16 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 				return r
 			}, cmp.Or(p.AgentName, p.Location.Window, name))
 			// Only an unlinked live Session uses terminal output as its clock.
-			// Redraws must never displace a saved conversation's last turn.
-			row := session.Session{Details: session.Details{ID: key, Harness: name, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: cmp.Or(p.StatusAt, p.OutputAt)}, LivePane: p.Target()}
+			// When a ScreenReader is available and there is no structured StatusAt,
+			// hold the timestamp steady across identical-screen redraws (e.g. cursor
+			// blinks or idle status ticks in TUIs like Muse).
+			lastAt := cmp.Or(p.StatusAt, p.OutputAt)
+			if p.StatusAt.IsZero() {
+				if sample, ok := samples[paneIndex]; ok && sample.hasScreen {
+					lastAt = resolveNativeActivity(key, sample.screenHash, p.OutputAt)
+				}
+			}
+			row := session.Session{Details: session.Details{ID: key, Harness: name, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: lastAt}, LivePane: p.Target()}
 			if name == screenHarness {
 				row.Model = p.ScreenModel
 			}
@@ -441,6 +477,9 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			}
 			rows = append(rows, row)
 			loc[key] = p.Locator
+			if p.ID != "" {
+				seenNativePaneID[p.ID] = true
+			}
 		} else {
 			s := &rows[indexed[key]]
 			if s.Harness == screenHarness && p.ScreenModel != "" {

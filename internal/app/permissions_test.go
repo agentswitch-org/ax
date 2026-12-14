@@ -7,6 +7,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
@@ -127,5 +128,19 @@ func TestPreservedPermissionArgsUnwrapsLegacyShellAndKeepsSafeOptions(t *testing
 	}
 	if _, ok := preservedPermissionArgs(grok, s, live.Entry{Cmd: `'grok' '--resume' 'id' '--disallowed-tools' 'bash'`}); ok {
 		t.Fatal("disallowed-tools restriction should be rejected")
+	}
+}
+
+func TestSetSessionPermissionsRefusesServerExecWithoutMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := config.Default()
+	dir := t.TempDir()
+	s := session.Session{
+		Details: session.Details{ID: "dormant-1", Harness: "claude", Dir: dir},
+		Format:  "claude",
+	}
+	err := SetSessionPermissions(cfg, mux.New("none"), s, "on")
+	if err == nil || !strings.Contains(err.Error(), "server mode") {
+		t.Fatalf("SetSessionPermissions without window mux = %v, want server-mode refusal error", err)
 	}
 }

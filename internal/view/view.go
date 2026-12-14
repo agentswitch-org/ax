@@ -744,7 +744,7 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 		v := c.cell(s, db, m, c.width, frame)
 		if c.key == "yolo" && v != "" {
 			if cfg.LargeSkullFont && c.width >= 2 {
-				// The local badge font slices one 1.2x outline across whole
+				// The local badge font slices one scaled monochrome outline across whole
 				// cells. Use two tiles for even widths and three for odd widths
 				// so neither the center nor the cell advance is rounded away.
 				glyph := "\U0010ed20\U0010ed21"

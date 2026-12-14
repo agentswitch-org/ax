@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
@@ -157,8 +158,19 @@ func TestMouseSelectOpenAndDrag(t *testing.T) {
 			if click(p, 4, g.list.y+2) || p.cursor != 2 {
 				t.Fatal("single click must select without opening")
 			}
+			// Tolerate slight horizontal pointer drift on the same row during double-click.
+			pointer(p, mouseDown, 4, g.list.y+2)
+			if !pointer(p, mouseUp, 6, g.list.y+2) || len(p.choice.Picked) != 1 || p.choice.Picked[0].ID != "2" {
+				t.Fatal("double click with minor horizontal drift did not open selected session")
+			}
+			// Clicking an already-selected row should open it even after the double-click window expires.
+			p = mousePicker(t, layout)
+			if click(p, 4, g.list.y+2) || p.cursor != 2 {
+				t.Fatal("first click on unselected row must only select")
+			}
+			p.lastClickTime = time.Now().Add(-5 * time.Second)
 			if !click(p, 4, g.list.y+2) || len(p.choice.Picked) != 1 || p.choice.Picked[0].ID != "2" {
-				t.Fatal("double click did not open selected session")
+				t.Fatal("clicking an already-selected row did not open it")
 			}
 			p = mousePicker(t, layout)
 			pointer(p, mouseDown, 4, g.list.y+1)

@@ -14,17 +14,20 @@ from fontTools.ttLib import TTCollection, TTFont
 
 FAMILY = 'AX Badge Mono'
 FIRST = 0x10ED20
+DEFAULT_SCALE = 1.56
 
 
-def badge(font, source, upem):
-    # Keep the source artwork, scale around its vertical center, and center
-    # its ink (not the source advance) in the requested group of terminal cells.
+def badge(font, source, upem, scale_factor=DEFAULT_SCALE):
+    # Keep the source artwork, scale it around the optical line center, and
+    # center its ink (not the source advance) across the requested group of
+    # terminal cells.
     cell = font['hmtx']['space'][0]
     font_upem = font['head'].unitsPerEm
     x0, y0, x1, y1 = source.bounds
     ratio = font_upem / upem
-    scale = 1.20 * ratio
-    dy = (ratio - scale) * (y1 + y0) / 2
+    scale = scale_factor * ratio
+    target_cy = 0.34 * font_upem
+    dy = target_cy - scale * (y1 + y0) / 2
     code = FIRST
     for count in (2, 3):
         dx = (cell * count - scale * (x0 + x1)) / 2
@@ -53,6 +56,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base-dir', type=Path, default=Path.home() / 'Library/Fonts')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--scale', type=float, default=DEFAULT_SCALE,
+                        help=f'glyph scale multiplier relative to Menlo U+2620 (default: {DEFAULT_SCALE})')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     menlo = next(f for f in TTCollection('/System/Library/Fonts/Menlo.ttc').fonts
@@ -62,10 +67,10 @@ def main():
     for style in ('Regular', 'Bold', 'Italic', 'BoldItalic'):
         base = args.base_dir / f'JetBrainsMonoNerdFont-{style}.ttf'
         with TTFont(base) as font:
-            badge(font, source, menlo['head'].unitsPerEm)
+            badge(font, source, menlo['head'].unitsPerEm, args.scale)
             style_name = style.replace('BoldItalic', 'Bold Italic')
             ps = 'AXBadgeMono-' + style
-            ids = {1: FAMILY, 2: style_name, 3: ps + '-1.20', 4: FAMILY + ' ' + style_name,
+            ids = {1: FAMILY, 2: style_name, 3: f'{ps}-{args.scale:.2f}', 4: FAMILY + ' ' + style_name,
                    6: ps, 16: FAMILY, 17: style_name, 21: FAMILY, 22: style_name}
             for entry in font['name'].names:
                 if entry.nameID in ids:

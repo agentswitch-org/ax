@@ -60,6 +60,7 @@ func TestCodexVisibleControls(t *testing.T) {
 		input         bool
 	}{
 		{codexReady, "gpt-6.3-astra", false}, {codexApproval, "", true},
+		{"Update available! 0.1.0 -> 0.2.0\n\n› 1. Update now\n  2. Skip\n  3. Skip until next version\n\nPress enter to continue", "", true},
 		{"the last model was GPT-6.3-Astra xhigh", "", false},
 		{codexReady + "\nordinary output", "", false},
 		{codexApproval + "\n\n" + codexReady, "gpt-6.3-astra", false},

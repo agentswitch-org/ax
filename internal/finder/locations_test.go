@@ -750,3 +750,50 @@ func TestLiveLocationsWithUnwritableHistory(t *testing.T) {
 		t.Fatal("agentless live tab lost or populated with session rows")
 	}
 }
+
+func TestCollapsibleParentLocations(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := mousePicker(t, "stacked")
+	w1 := mux.Location{Instance: "1:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "api"}
+	w2 := mux.Location{Instance: "1:1", SessionID: "$1", Session: "work", WindowID: "@2", Window: "web"}
+	p.applyLocations(&mux.Inventory{
+		Scope: "tmux:test",
+		Windows: map[string]mux.LocationRecord{
+			w1.Key(): {Location: w1},
+			w2.Key(): {Location: w2},
+		},
+	}, nil)
+	p.locations.focused = true
+
+	parent := locationRow{Location: mux.Location{Instance: "1:1", SessionID: "$1", Session: "work"}}
+	p.chooseLocation(parent)
+	initialVis := len(p.locations.visible)
+	if initialVis < 5 {
+		t.Fatalf("expected parent + 2 children visible, got %d rows", initialVis)
+	}
+
+	// Space collapses parent and hides its two child Targets.
+	p.handleLocationKey(ev{t: evRune, r: ' '})
+	if len(p.locations.visible) != initialVis-2 {
+		t.Fatalf("collapse should hide 2 children: got %d, want %d", len(p.locations.visible), initialVis-2)
+	}
+	if saved := loadPrefs(); len(saved.CollapsedLocations) != 1 {
+		t.Fatalf("expected collapsed parent persisted in ui.json, got %+v", saved.CollapsedLocations)
+	}
+
+	// Filtering still finds collapsed children.
+	p.locations.query = "web"
+	p.locations.filterRows()
+	if len(p.locations.visible) != 1 || p.locations.visible[0].Window != "web" {
+		t.Fatalf("filter must surface collapsed child Target, got %+v", p.locations.visible)
+	}
+
+	// Clearing filter returns to collapsed state; Space expands again.
+	p.locations.query = ""
+	p.locations.filterRows()
+	p.chooseLocation(parent)
+	p.handleLocationKey(ev{t: evRune, r: ' '})
+	if len(p.locations.visible) != initialVis {
+		t.Fatalf("expand should restore all %d rows, got %d", initialVis, len(p.locations.visible))
+	}
+}

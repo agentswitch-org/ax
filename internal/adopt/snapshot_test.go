@@ -124,3 +124,48 @@ func TestNamedPiBeforeAndAfterIndexing(t *testing.T) {
 		t.Fatal("indexed Pi duplicated or detached from live tab")
 	}
 }
+
+func TestNativePaneRedrawDoesNotBumpUpdatedWhenScreenUnchanged(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	first := time.Unix(1700000000, 0).UTC()
+	later := first.Add(5 * time.Minute)
+	p := mux.Pane{
+		ID:       "%9",
+		PID:      4242,
+		Cmd:      "muse",
+		Locator:  "muse:1.1",
+		OutputAt: first,
+		Location: mux.Location{SessionID: "$1", WindowID: "@1", Window: "muse"},
+	}
+	m := &modelScreenMux{
+		inventoryMux: inventoryMux{inv: mux.Inventory{Scope: "tmux:redraw-test", Panes: []mux.Pane{p}}},
+		screen:       "Muse v1.4.28\nSubscription required",
+	}
+	names := map[string]bool{"muse": true}
+
+	rows, _, _, err := Discover(m, nil, names)
+	if err != nil || len(rows) != 1 || !rows[0].Last.Equal(first) {
+		t.Fatalf("initial discovery = %+v, err=%v", rows, err)
+	}
+
+	// Simulate an idle TUI redraw bumping PTY mtime without changing visible text.
+	screenSamples.Lock()
+	clear(screenSamples.byPane)
+	screenSamples.Unlock()
+	m.inv.Panes[0].OutputAt = later
+	rows, _, _, err = Discover(m, nil, names)
+	if err != nil || len(rows) != 1 || !rows[0].Last.Equal(first) {
+		t.Fatalf("identical-screen redraw bumped Last from %v to %v", first, rows[0].Last)
+	}
+
+	// When visible screen content actually changes, Last advances.
+	screenSamples.Lock()
+	clear(screenSamples.byPane)
+	screenSamples.Unlock()
+	m.screen = "Muse v1.4.28\nNew response arrived"
+	m.inv.Panes[0].OutputAt = later
+	rows, _, _, err = Discover(m, nil, names)
+	if err != nil || len(rows) != 1 || !rows[0].Last.Equal(later) {
+		t.Fatalf("changed screen should advance Last to %v, got %+v", later, rows)
+	}
+}

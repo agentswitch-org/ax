@@ -328,6 +328,7 @@ func killStrayWindow(stray string) {
 
 func SessionPane(panes []Pane, id string) (Pane, bool) {
 	var fallback Pane
+	var idFallback Pane
 	if id == "" {
 		return fallback, false
 	}
@@ -339,9 +340,16 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			if fallback.Locator == "" {
 				fallback = p
 			}
+			continue
+		}
+		if (p.ID == id || (p.SessionID == "" && p.Tag == id && !isInteractiveShell(p.Cmd))) && idFallback.Locator == "" {
+			idFallback = p
 		}
 	}
-	return fallback, fallback.Locator != ""
+	if fallback.Locator != "" {
+		return fallback, true
+	}
+	return idFallback, idFallback.Locator != ""
 }
 
 func isInteractiveShell(cmd string) bool {
@@ -478,7 +486,7 @@ func (tmux) Inventory() (Inventory, error) {
 	// SSH need not forward a UTF-8 locale. Without -u, tmux can replace
 	// the tab separators in this machine-readable format with underscores.
 	out, err := tmuxStdout("-u", "list-panes", "-a", "-F",
-		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}")
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}")
 	if err != nil {
 		return inv, err
 	}
@@ -492,9 +500,12 @@ func (tmux) Inventory() (Inventory, error) {
 	var ttys []string
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-		fields := strings.SplitN(line, "\t", 15)
-		if len(fields) != 15 {
+		fields := strings.SplitN(line, "\t", 16)
+		if len(fields) < 15 {
 			return inv, fmt.Errorf("invalid tmux pane inventory")
+		}
+		if len(fields) >= 16 && strings.TrimSpace(fields[15]) == "1" {
+			continue
 		}
 		f := fields[3:]
 		loc := Location{Instance: fields[0], SessionID: fields[1], Session: f[1], WindowID: f[4], Window: fields[2]}

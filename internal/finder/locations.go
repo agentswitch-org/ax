@@ -2,6 +2,7 @@ package finder
 
 import (
 	"cmp"
+	"fmt"
 	"maps"
 	"math"
 	"path/filepath"
@@ -73,6 +74,8 @@ type locationSidebar struct {
 	selected                                       locationRow
 	visualKey                                      string
 	marks                                          map[string]bool
+	collapsed                                      map[string]bool
+	childCounts                                    map[string]int
 	agents                                         map[string]bool
 	activity                                       map[string]locationActivity
 	records, live                                  map[string]mux.LocationRecord
@@ -203,9 +206,12 @@ func (l *locationSidebar) rebuild() {
 	}
 	slices.SortFunc(groups, order)
 	l.rows = []locationRow{{}, {liveOnly: true}}
+	l.childCounts = make(map[string]int, len(groups))
 	for _, parent := range groups {
-		group := children[parent.ParentKey()]
+		pk := parent.ParentKey()
+		group := children[pk]
 		slices.SortFunc(group, order)
+		l.childCounts[pk] = len(group)
 		l.rows = append(l.rows, parent)
 		l.rows = append(l.rows, group...)
 	}
@@ -223,9 +229,22 @@ func (l *locationSidebar) filterRows() {
 	if l.visualKey != "" {
 		previous = l.selection()
 	}
-	l.visible = l.rows
 	if l.query != "" {
 		l.visible = fuzzy.Rank(l.query, l.rows, 0, func(i int) string { return l.rows[i].path() })
+	} else if len(l.collapsed) > 0 {
+		vis := make([]locationRow, 0, len(l.rows))
+		for _, r := range l.rows {
+			if r.WindowID != "" && l.collapsed[r.ParentKey()] {
+				continue
+			}
+			vis = append(vis, r)
+		}
+		l.visible = vis
+		if l.selected.WindowID != "" && l.collapsed[l.selected.ParentKey()] {
+			l.selected.WindowID, l.selected.Window = "", ""
+		}
+	} else {
+		l.visible = l.rows
 	}
 	if len(l.visible) > 0 {
 		l.selectRow(l.visible[l.index()])
@@ -385,6 +404,10 @@ func (p *picker) boundedSidebarWidth(width int) int {
 }
 
 func locationText(rows []locationRow, i, width int, qualified, showClosed bool) string {
+	return locationTextFold(rows, i, width, qualified, showClosed, nil, nil)
+}
+
+func locationTextFold(rows []locationRow, i, width int, qualified, showClosed bool, collapsed map[string]bool, childCounts map[string]int) string {
 	r := rows[i]
 	name := r.label()
 	var prefix, style, suffix string
@@ -392,7 +415,18 @@ func locationText(rows []locationRow, i, width int, qualified, showClosed bool) 
 	case r.SessionID == "":
 		return view.Truncate(name, width, "…")
 	case r.WindowID == "":
-		prefix, style = "▦ ", "1;36"
+		style = "1;36"
+		nChildren := childCounts[r.ParentKey()]
+		if !qualified && nChildren > 0 {
+			if collapsed[r.ParentKey()] {
+				prefix = "▸ "
+				suffix = fmt.Sprintf(" (%d)", nChildren)
+			} else {
+				prefix = "▾ "
+			}
+		} else {
+			prefix = "▦ "
+		}
 	case qualified:
 		prefix = "▫ "
 	default:
@@ -407,7 +441,13 @@ func locationText(rows []locationRow, i, width int, qualified, showClosed bool) 
 		if room < view.Width(suffix)+4 {
 			suffix = " ◌"
 		}
-		room = max(0, room-view.Width(suffix))
+	}
+	if suffix != "" {
+		if room < view.Width(suffix)+4 {
+			suffix = ""
+		} else {
+			room = max(0, room-view.Width(suffix))
+		}
 	}
 	if qualified && r.WindowID != "" && room >= 8 {
 		parent := view.Truncate(r.parentLabel(), max(room/3, room-view.Width(name)-3), "…")
@@ -456,7 +496,7 @@ func (p *picker) drawLocations(lines []string, w int) {
 			if l.origin.WindowID != "" && l.visible[i].Key() == l.origin.Key() {
 				dot = view.ANSI("36", " ←") + dot
 			}
-			name := locationText(l.visible, i, max(0, w-3-view.Width(dot)), l.query != "", !l.unavailable)
+			name := locationTextFold(l.visible, i, max(0, w-3-view.Width(dot)), l.query != "", !l.unavailable, l.collapsed, l.childCounts)
 			name = rowWithSuffix(name, dot, w-3)
 			mark := " "
 			if marked[l.visible[i].Key()] {
@@ -895,7 +935,7 @@ func (p *picker) handleLocationKey(e ev) bool {
 		} else {
 			width := view.Width(l.query) + 4
 			for i := range l.visible {
-				name := locationText(l.visible, i, math.MaxInt, l.query != "", !l.unavailable)
+				name := locationTextFold(l.visible, i, math.MaxInt, l.query != "", !l.unavailable, l.collapsed, l.childCounts)
 				width = max(width, view.Width(name)+view.Width(l.activityDot(l.visible[i]))+3)
 			}
 			l.fitWidth = p.boundedSidebarWidth(width)
@@ -927,7 +967,20 @@ func (p *picker) handleLocationKey(e ev) bool {
 	case keys.ToggleClosed:
 		p.toggleClosed()
 		return false
+	case keys.Fold:
+		p.toggleLocationFold()
+		return false
+	case keys.CollapseAll:
+		p.setLocationsCollapsedAll(true)
+		return false
+	case keys.ExpandAll:
+		p.setLocationsCollapsedAll(false)
+		return false
 	case keys.FocusSessions:
+		if l.selected.SessionID != "" && l.selected.WindowID == "" && l.collapsed[l.selected.ParentKey()] {
+			p.toggleLocationFold()
+			return false
+		}
 		l.focused = false
 		return false
 	case keys.Help:
@@ -952,8 +1005,22 @@ func (p *picker) handleLocationKey(e ev) bool {
 		} else {
 			l.focused = false
 		}
+	case "left", "h":
+		if l.selected.SessionID != "" {
+			if l.selected.WindowID == "" && !l.collapsed[l.selected.ParentKey()] && l.childCounts[l.selected.ParentKey()] > 0 {
+				p.toggleLocationFold()
+			} else if l.selected.WindowID != "" {
+				parent := l.selected
+				parent.WindowID, parent.Window = "", ""
+				p.chooseLocation(parent)
+			}
+		}
 	case "right":
-		l.focused = false
+		if l.selected.SessionID != "" && l.selected.WindowID == "" && l.collapsed[l.selected.ParentKey()] {
+			p.toggleLocationFold()
+		} else {
+			l.focused = false
+		}
 	case "up", "k":
 		p.moveLocation(l.index() - 1)
 	case "down", "j":
@@ -990,6 +1057,46 @@ func (p *picker) moveLocation(i int) {
 	if len(l.visible) > 0 {
 		p.chooseLocation(l.visible[clamp(i, 0, len(l.visible)-1)])
 	}
+}
+
+func (p *picker) toggleLocationFold() {
+	l := &p.locations
+	if l.selected.SessionID == "" {
+		return
+	}
+	pk := l.selected.ParentKey()
+	if l.childCounts[pk] == 0 {
+		return
+	}
+	if l.collapsed == nil {
+		l.collapsed = map[string]bool{}
+	}
+	if l.collapsed[pk] {
+		delete(l.collapsed, pk)
+	} else {
+		l.collapsed[pk] = true
+	}
+	l.filterRows()
+	p.saveCurrentPrefs()
+	p.recompute()
+}
+
+func (p *picker) setLocationsCollapsedAll(collapse bool) {
+	l := &p.locations
+	if l.collapsed == nil {
+		l.collapsed = map[string]bool{}
+	}
+	clear(l.collapsed)
+	if collapse {
+		for pk, n := range l.childCounts {
+			if n > 0 {
+				l.collapsed[pk] = true
+			}
+		}
+	}
+	l.filterRows()
+	p.saveCurrentPrefs()
+	p.recompute()
 }
 
 func (l *locationSidebar) closedHint() string {

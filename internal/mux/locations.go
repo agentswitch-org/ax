@@ -311,6 +311,8 @@ func Controls(backend string) LocationControls {
 		return LocationControls{ParentName: "Zellij session", ChildName: "tab", Reorder: true, NamedParentID: true}
 	case "tmux":
 		return LocationControls{ParentName: "tmux session", ChildName: "window", Swap: true, Restore: true, DirectoryRecovery: true}
+	case "composite":
+		return LocationControls{ParentName: "workspace", ChildName: "target", Restore: true}
 	default:
 		if ctrl, ok := externalLocationControls(backend); ok {
 			return ctrl

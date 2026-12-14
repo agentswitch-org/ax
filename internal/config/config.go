@@ -2,10 +2,13 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/agentswitch-org/ax/internal/notify"
@@ -53,6 +56,69 @@ type Adapter struct {
 
 func (a Adapter) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
 
+// ServerConfig configures the optional `ax serve` HTTP/SSE API and Web Companion.
+type ServerConfig struct {
+	Listen         string          `toml:"listen"`
+	Unix           string          `toml:"unix"`
+	AllowRemote    bool            `toml:"allow_remote"`
+	ReadOnly       bool            `toml:"read_only"`
+	NoTerminal     bool            `toml:"no_terminal"`
+	NoUI           bool            `toml:"no_ui"`
+	Poll           string          `toml:"poll"`
+	PublicURL      string          `toml:"public_url"`
+	TrustedProxies []string        `toml:"trusted_proxies"`
+	TrustedOrigins []string        `toml:"trusted_origins"`
+	TokenAuth      *bool           `toml:"token_auth"`
+	Users          []ServerUser    `toml:"user"`
+	SSO            ServerSSOConfig `toml:"sso"`
+}
+
+// TokenAuthOn reports whether bearer/query token authentication is enabled
+// (defaults to true unless explicitly set to false).
+func (s ServerConfig) TokenAuthOn() bool { return s.TokenAuth == nil || *s.TokenAuth }
+
+// ServerUser defines a local username + PBKDF2-SHA256 password hash entry for
+// `ax serve` (`[[server.user]]`).
+type ServerUser struct {
+	Username     string `toml:"username"`
+	PasswordHash string `toml:"password_hash"`
+	ReadOnly     bool   `toml:"read_only"`
+}
+
+// ServerSSOConfig configures SSO for `ax serve` (`[server.sso]`), supporting
+// reverse-proxy trusted headers (such as oauth2-proxy + Entra ID or Tailscale)
+// and/or direct OAuth2/OIDC Authorization Code + PKCE callback login.
+type ServerSSOConfig struct {
+	Label           string   `toml:"label"`
+	Header          string   `toml:"header"`
+	LoginURL        string   `toml:"login_url"`
+	LogoutURL       string   `toml:"logout_url"`
+	AllowedUsers    []string `toml:"allowed_users"`
+	ReadOnlyUsers   []string `toml:"read_only_users"`
+	IssuerURL       string   `toml:"issuer_url"`
+	AuthorizeURL    string   `toml:"authorize_url"`
+	TokenURL        string   `toml:"token_url"`
+	UserInfoURL     string   `toml:"userinfo_url"`
+	ClientID        string   `toml:"client_id"`
+	ClientSecret    string   `toml:"client_secret"`
+	ClientSecretEnv string   `toml:"client_secret_env"`
+	CallbackURL     string   `toml:"callback_url"`
+	Scopes          []string `toml:"scopes"`
+}
+
+// HasOIDC reports whether direct OAuth2/OIDC callback login is configured.
+func (s ServerSSOConfig) HasOIDC() bool {
+	return strings.TrimSpace(s.IssuerURL) != "" ||
+		strings.TrimSpace(s.AuthorizeURL) != "" ||
+		strings.TrimSpace(s.TokenURL) != "" ||
+		strings.TrimSpace(s.ClientID) != ""
+}
+
+// HasHeader reports whether reverse-proxy trusted-header SSO is configured.
+func (s ServerSSOConfig) HasHeader() bool {
+	return strings.TrimSpace(s.Header) != ""
+}
+
 type Config struct {
 	LargeSkullFont    bool                  `toml:"large_skull_font"` // opt in only with the generated AX Badge terminal face
 	PopupVim          *bool                 `toml:"popup_vim"`
@@ -69,7 +135,9 @@ type Config struct {
 	Keys              map[string]StringList `toml:"keys"`
 	Shell             string                `toml:"shell"`
 	Notify            notify.Config         `toml:"notify"`
+	Server            ServerConfig          `toml:"server"`
 	Mux               string                `toml:"mux"`
+	Muxes             []string              `toml:"muxes"`
 	MuxPrefix         string                `toml:"mux_prefix"`
 	MuxGroup          string                `toml:"mux_group"`
 	TmuxCloseOnExit   bool                  `toml:"tmux_close_on_exit"`
@@ -278,8 +346,158 @@ func Load() (Config, error) {
 			}
 		}
 	}
+	if len(cfg.Muxes) > 0 {
+		cleaned := make([]string, 0, len(cfg.Muxes))
+		for _, m := range cfg.Muxes {
+			m = strings.TrimSpace(m)
+			if m == "" || slices.Contains(cleaned, m) {
+				continue
+			}
+			cleaned = append(cleaned, m)
+		}
+		cfg.Muxes = cleaned
+	}
 	ResolveStores(&cfg, userStores)
 	return cfg, nil
+}
+
+// Validate validates the optional [server] configuration block. It is invoked
+// by `ax serve` so typos in optional server settings never block ordinary CLI
+// or TUI commands.
+func (s *ServerConfig) Validate() error {
+	s.Listen = strings.TrimSpace(s.Listen)
+	s.Unix = strings.TrimSpace(s.Unix)
+	s.Poll = strings.TrimSpace(s.Poll)
+	s.PublicURL = strings.TrimRight(strings.TrimSpace(s.PublicURL), "/")
+	if s.Poll != "" {
+		d, err := time.ParseDuration(s.Poll)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("server.poll must be a positive duration, got %q", s.Poll)
+		}
+	}
+	if s.PublicURL != "" {
+		u, err := url.Parse(s.PublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("server.public_url must be a valid http(s) URL, got %q", s.PublicURL)
+		}
+	}
+	for i, raw := range s.TrustedProxies {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return fmt.Errorf("server.trusted_proxies[%d] must not be empty", i)
+		}
+		if _, err := netip.ParsePrefix(entry); err != nil {
+			if _, err2 := netip.ParseAddr(entry); err2 != nil {
+				return fmt.Errorf("server.trusted_proxies[%d] must be an IP or CIDR, got %q", i, raw)
+			}
+		}
+		s.TrustedProxies[i] = entry
+	}
+	for i, raw := range s.TrustedOrigins {
+		origin := strings.TrimRight(strings.TrimSpace(raw), "/")
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" {
+			return fmt.Errorf("server.trusted_origins[%d] must be an origin like https://host, got %q", i, raw)
+		}
+		s.TrustedOrigins[i] = origin
+	}
+	seenUsers := map[string]bool{}
+	for i := range s.Users {
+		u := &s.Users[i]
+		u.Username = strings.TrimSpace(u.Username)
+		u.PasswordHash = strings.TrimSpace(u.PasswordHash)
+		if u.Username == "" {
+			return fmt.Errorf("server.user[%d] must have a non-empty username", i)
+		}
+		if u.PasswordHash == "" {
+			return fmt.Errorf("server.user %q must have a non-empty password_hash", u.Username)
+		}
+		key := strings.ToLower(u.Username)
+		if seenUsers[key] {
+			return fmt.Errorf("duplicate server.user %q", u.Username)
+		}
+		seenUsers[key] = true
+	}
+	sso := &s.SSO
+	sso.Label = strings.TrimSpace(sso.Label)
+	sso.Header = strings.TrimSpace(sso.Header)
+	sso.LoginURL = strings.TrimSpace(sso.LoginURL)
+	sso.LogoutURL = strings.TrimSpace(sso.LogoutURL)
+	sso.IssuerURL = strings.TrimRight(strings.TrimSpace(sso.IssuerURL), "/")
+	sso.AuthorizeURL = strings.TrimSpace(sso.AuthorizeURL)
+	sso.TokenURL = strings.TrimSpace(sso.TokenURL)
+	sso.UserInfoURL = strings.TrimSpace(sso.UserInfoURL)
+	sso.ClientID = strings.TrimSpace(sso.ClientID)
+	sso.ClientSecret = strings.TrimSpace(sso.ClientSecret)
+	sso.ClientSecretEnv = strings.TrimSpace(sso.ClientSecretEnv)
+	sso.CallbackURL = strings.TrimSpace(sso.CallbackURL)
+	if sso.HasHeader() && len(s.TrustedProxies) == 0 {
+		return fmt.Errorf("server.sso.header requires explicit server.trusted_proxies CIDRs/IPs")
+	}
+	for _, pair := range []struct{ name, val string }{
+		{"login_url", sso.LoginURL},
+		{"logout_url", sso.LogoutURL},
+	} {
+		if pair.val == "" {
+			continue
+		}
+		if !isSafeAuthRedirectURL(pair.val) {
+			return fmt.Errorf("server.sso.%s must be a safe relative path or http(s) URL, got %q", pair.name, pair.val)
+		}
+	}
+	if sso.HasOIDC() {
+		if sso.ClientID == "" {
+			return fmt.Errorf("server.sso requires client_id when OIDC/OAuth2 is configured")
+		}
+		if sso.IssuerURL == "" && (sso.AuthorizeURL == "" || sso.TokenURL == "") {
+			return fmt.Errorf("server.sso requires issuer_url or both authorize_url and token_url")
+		}
+		for _, pair := range []struct{ name, val string }{
+			{"issuer_url", sso.IssuerURL},
+			{"authorize_url", sso.AuthorizeURL},
+			{"token_url", sso.TokenURL},
+			{"userinfo_url", sso.UserInfoURL},
+			{"callback_url", sso.CallbackURL},
+		} {
+			if pair.val == "" {
+				continue
+			}
+			if !isSecureOrLoopbackURL(pair.val) {
+				return fmt.Errorf("server.sso.%s must be an https:// URL (or loopback http:// for local dev), got %q", pair.name, pair.val)
+			}
+		}
+	}
+	return nil
+}
+
+func isSafeAuthRedirectURL(raw string) bool {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return false
+	}
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") && !strings.HasPrefix(raw, "/\\") {
+		return true
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func isSecureOrLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
 }
 
 func ExpandHome(p string) string {

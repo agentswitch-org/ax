@@ -185,7 +185,51 @@ func filterPermissionLaunchArgs(format string, args, skipWords, guardedWords []s
 	return harness.FilterPermissionArgs(format, args, skipWords, guardedWords)
 }
 
-func (a App) changePermissions(c finder.Choice) error {
+// SetSessionPermissions applies a YOLO permission mode change ("on" or "off")
+// for a single local Session, trying native harness controls (external adapter
+// RPC or Codex control socket) before staging a safe multiplexer relaunch.
+func SetSessionPermissions(cfg config.Config, m mux.Multiplexer, s session.Session, mode string) error {
+	h := harnessByName(cfg.Harnesses)[s.Harness]
+	if h.Format == "codex" {
+		if applied, err := codexPermissions(h, s, mode); err != nil {
+			return err
+		} else if applied {
+			live.ClearPermissionError(s.ID)
+			return nil
+		}
+	}
+	sessions := session.Index(cfg)
+	_, _, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
+	if err != nil {
+		return err
+	}
+	choice := finder.Choice{
+		Config:          cfg,
+		Sessions:        sessions,
+		Picked:          []session.Session{s},
+		Permissions:     mode,
+		ResumeLocations: map[string]mux.Location{},
+	}
+	if inv != nil {
+		if p, ok := inv.LiveSessions[s.ID]; ok {
+			e := live.PermissionOwner(h, s.ID, p.PID)
+			if live.Running(e) && e.PID > 0 {
+				choice.OwnerPID = e.PID
+				choice.OwnerStart = e.StartToken
+				if p.Location.IsTarget() {
+					choice.ResumeLocations[s.ID] = p.Location
+				}
+			}
+		}
+	}
+	return (App{mux: m}).changePermissions(choice, false)
+}
+
+func (a App) changePermissions(c finder.Choice, allowExec ...bool) error {
+	canExec := true
+	if len(allowExec) > 0 {
+		canExec = allowExec[0]
+	}
 	if len(c.Picked) != 1 {
 		return errors.New("select exactly one Session")
 	}
@@ -236,6 +280,9 @@ func (a App) changePermissions(c finder.Choice) error {
 		if c.OwnerPID != 0 {
 			return errors.New("no live Target; nothing stopped")
 		}
+		if !canExec {
+			return errors.New("permission relaunch without an active window-capable multiplexer is unsupported in server mode")
+		}
 		return a.ResumePermissions(cfg, args)
 	}
 	cmd, err := nativeWindowCommand(append([]string{self(), "__ax_permissions"}, args...), "")
@@ -264,7 +311,7 @@ func (a App) changePermissions(c finder.Choice) error {
 		}
 		return r.RestoreWindow(dst, mux.AgentPlacement{Dir: s.Dir, Title: dst.Window, Agent: s.ID, Command: cmd}, true)
 	}
-	return a.mux.Open(s.Dir, view.WindowTitle(s, mux.EffectiveName(cfg.Mux)), cmd, s.ID, muxTargetFor(s.Labels, cfg.MuxGroup), true)
+	return a.mux.Open(s.Dir, view.WindowTitle(s, mux.EffectiveMuxName(cfg)), cmd, s.ID, muxTargetFor(s.Labels, cfg.MuxGroup), true)
 }
 
 // Do not interrupt a turn that the harness still reports as running or
@@ -364,7 +411,7 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 		}
 		mx := a.mux
 		if mx == nil {
-			mx = mux.New(cfg.Mux)
+			mx = mux.NewForConfig(cfg)
 		}
 		_, _, inv, err := adopt.Discover(mx, []session.Session{s}, cfg.HarnessNames())
 		if err != nil {

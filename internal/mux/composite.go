@@ -1,0 +1,657 @@
+package mux
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/agentswitch-org/ax/internal/axlog"
+	"github.com/agentswitch-org/ax/internal/config"
+)
+
+const compositeSep = "::"
+
+// NewForConfig returns the Multiplexer configured by cfg. When cfg.Muxes lists
+// two or more backends (or "auto"/"all", or cfg.Mux == "all"), it returns a
+// composite multiplexer that aggregates live Targets across all active backends
+// and routes actions to each Target's owning backend.
+func NewForConfig(cfg config.Config) Multiplexer {
+	if strings.EqualFold(strings.TrimSpace(cfg.Mux), "all") && len(cfg.Muxes) == 0 {
+		return NewComposite(ExpandAutoMuxes([]string{"all"}))
+	}
+	if hasAutoMuxToken(cfg.Muxes) {
+		return NewComposite(ExpandAutoMuxes(cfg.Muxes))
+	}
+	switch len(cfg.Muxes) {
+	case 0:
+		return New(cfg.Mux)
+	case 1:
+		return New(cfg.Muxes[0])
+	default:
+		return NewComposite(cfg.Muxes)
+	}
+}
+
+// EffectiveMuxName returns the resolved multiplexer name for cfg, or
+// "composite" when multiple backends are configured via cfg.Muxes or mux = "all".
+func EffectiveMuxName(cfg config.Config) string {
+	if strings.EqualFold(strings.TrimSpace(cfg.Mux), "all") && len(cfg.Muxes) == 0 {
+		return "composite"
+	}
+	if hasAutoMuxToken(cfg.Muxes) {
+		return "composite"
+	}
+	switch len(cfg.Muxes) {
+	case 0:
+		return EffectiveName(cfg.Mux)
+	case 1:
+		return EffectiveName(cfg.Muxes[0])
+	default:
+		return "composite"
+	}
+}
+
+type compositeMember struct {
+	name    string
+	backend Multiplexer
+}
+
+type compositeMux struct {
+	members []compositeMember
+
+	mu           sync.RWMutex
+	sessionOwner map[string]string
+}
+
+var (
+	_ Multiplexer     = (*compositeMux)(nil)
+	_ Inspector       = (*compositeMux)(nil)
+	_ WindowActions   = (*compositeMux)(nil)
+	_ AgentPlacer     = (*compositeMux)(nil)
+	_ WindowRestorer  = (*compositeMux)(nil)
+	_ ScreenReader    = (*compositeMux)(nil)
+	_ locationManager = (*compositeMux)(nil)
+)
+
+// NewComposite aggregates multiple named multiplexer backends (built-in or
+// external plugins) under a single Multiplexer/Inspector facade.
+func NewComposite(names []string) Multiplexer {
+	expanded := names
+	if hasAutoMuxToken(names) {
+		expanded = ExpandAutoMuxes(names)
+	}
+	var members []compositeMember
+	seen := map[string]bool{}
+	for _, raw := range expanded {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		eff := EffectiveName(raw)
+		if eff == "none" || seen[eff] {
+			continue
+		}
+		seen[eff] = true
+		members = append(members, compositeMember{
+			name:    eff,
+			backend: probeBackend(eff),
+		})
+	}
+	if len(members) == 0 {
+		return none{}
+	}
+	if len(members) == 1 {
+		return members[0].backend
+	}
+	return &compositeMux{
+		members:      members,
+		sessionOwner: map[string]string{},
+	}
+}
+
+func newCompositeMembers(members []compositeMember) *compositeMux {
+	return &compositeMux{
+		members:      members,
+		sessionOwner: map[string]string{},
+	}
+}
+
+func wrapComposite(owner, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return owner + compositeSep + raw
+}
+
+func unwrapComposite(value string) (owner, raw string, ok bool) {
+	owner, raw, ok = strings.Cut(value, compositeSep)
+	if !ok || owner == "" {
+		return "", value, false
+	}
+	return owner, raw, true
+}
+
+func wrapCompositeLocation(owner string, loc Location) Location {
+	loc.Instance = owner + compositeSep + loc.Instance
+	return loc
+}
+
+func unwrapCompositeLocation(loc Location) (owner string, raw Location, ok bool) {
+	owner, inst, ok := strings.Cut(loc.Instance, compositeSep)
+	if !ok || owner == "" {
+		return "", loc, false
+	}
+	loc.Instance = inst
+	return owner, loc, true
+}
+
+func (c *compositeMux) memberByName(name string) (compositeMember, bool) {
+	for _, m := range c.members {
+		if m.name == name {
+			return m, true
+		}
+	}
+	return compositeMember{}, false
+}
+
+func (c *compositeMux) primaryActive() (compositeMember, bool) {
+	for _, m := range c.members {
+		if m.backend.Active() && m.backend.HasWindows() {
+			return m, true
+		}
+	}
+	for _, m := range c.members {
+		if m.backend.Active() {
+			return m, true
+		}
+	}
+	return compositeMember{}, false
+}
+
+func (c *compositeMux) Active() bool {
+	for _, m := range c.members {
+		if m.backend.Active() {
+			return true
+		}
+	}
+	return false
+}
+
+// ActiveMembers returns the names of currently active member multiplexers.
+func (c *compositeMux) ActiveMembers() []string {
+	var out []string
+	for _, m := range c.members {
+		if m.backend.Active() {
+			out = append(out, m.name)
+		}
+	}
+	return out
+}
+
+func (c *compositeMux) HasWindows() bool {
+	for _, m := range c.members {
+		if m.backend.Active() && m.backend.HasWindows() {
+			return true
+		}
+	}
+	for _, m := range c.members {
+		if m.backend.HasWindows() {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *compositeMux) Open(dir, title, cmd, sessionID, target string, focus bool) error {
+	if owner, rawTarget, ok := unwrapComposite(target); ok {
+		m, found := c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q in target %q", owner, target)
+		}
+		if !m.backend.Active() {
+			return fmt.Errorf("multiplexer %q is not active", owner)
+		}
+		return m.backend.Open(dir, title, cmd, sessionID, rawTarget, focus)
+	}
+	m, ok := c.primaryActive()
+	if !ok {
+		return errNoMux
+	}
+	return m.backend.Open(dir, title, cmd, sessionID, target, focus)
+}
+
+func (c *compositeMux) Inventory() (Inventory, error) {
+	type result struct {
+		member compositeMember
+		active bool
+		inv    Inventory
+		err    error
+	}
+
+	results := make([]result, len(c.members))
+	var wg sync.WaitGroup
+	for i, m := range c.members {
+		wg.Add(1)
+		go func(idx int, member compositeMember) {
+			defer wg.Done()
+			if !member.backend.Active() {
+				results[idx] = result{member: member, active: false}
+				return
+			}
+			var sub Inventory
+			var err error
+			if insp, ok := member.backend.(Inspector); ok {
+				sub, err = insp.Inventory()
+			} else {
+				panes := member.backend.Panes()
+				sub = Inventory{
+					Scope:    member.name + ":",
+					Windows:  map[string]LocationRecord{},
+					Complete: false,
+				}
+				sub.indexPanes(panes)
+			}
+			results[idx] = result{member: member, active: true, inv: sub, err: err}
+		}(i, m)
+	}
+	wg.Wait()
+
+	merged := Inventory{
+		Windows: map[string]LocationRecord{},
+	}
+	var allNames []string
+	var allPanes []Pane
+	var firstErr error
+	activeOK := 0
+	allComplete := true
+	owners := map[string]string{}
+
+	for _, res := range results {
+		allNames = append(allNames, res.member.name)
+		if !res.active {
+			continue
+		}
+		if res.err != nil {
+			axlog.Printf("composite mux %q inventory: %v", res.member.name, res.err)
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			allComplete = false
+			continue
+		}
+		activeOK++
+		if !res.inv.Complete {
+			allComplete = false
+		}
+		if merged.OriginPane == "" && !merged.Origin.IsTarget() && (res.inv.OriginPane != "" || res.inv.Origin.IsTarget()) {
+			merged.Origin = wrapCompositeLocation(res.member.name, res.inv.Origin)
+			merged.OriginPane = wrapComposite(res.member.name, res.inv.OriginPane)
+		}
+		for _, rec := range res.inv.Windows {
+			wrappedLoc := wrapCompositeLocation(res.member.name, rec.Location)
+			key := wrappedLoc.Key()
+			rec.Location = wrappedLoc
+			rec.Agents = slices.Clone(rec.Agents)
+			rec.Latest = slices.Clone(rec.Latest)
+			rec.Dirs = slices.Clone(rec.Dirs)
+			merged.Windows[key] = rec
+		}
+		for _, p := range res.inv.Panes {
+			wp := p
+			wp.Location = wrapCompositeLocation(res.member.name, p.Location)
+			wp.ID = wrapComposite(res.member.name, p.ID)
+			wp.Window = wrapComposite(res.member.name, p.Window)
+			if p.Locator != "" {
+				wp.Locator = res.member.name + ":" + p.Locator
+			} else if rawTarget := p.Target(); rawTarget != "" {
+				wp.Locator = res.member.name + ":" + rawTarget
+			}
+			if wp.SessionID != "" {
+				owners[wp.SessionID] = res.member.name
+			}
+			allPanes = append(allPanes, wp)
+		}
+	}
+
+	// Use the configured member list (not activeNames) so one backend going
+	// offline never changes the composite Scope, native session IDs, or history
+	// file path for sessions owned by other backends.
+	merged.Scope = "composite:" + strings.Join(allNames, "+")
+	merged.Panes = allPanes
+	merged.Complete = activeOK > 0 && allComplete
+
+	c.mu.Lock()
+	c.sessionOwner = owners
+	c.mu.Unlock()
+
+	if activeOK == 0 && firstErr != nil {
+		return merged, firstErr
+	}
+	return merged, nil
+}
+
+func (c *compositeMux) Panes() []Pane {
+	inv, _ := c.Inventory()
+	return inv.Panes
+}
+
+func (c *compositeMux) Focus(window string) error {
+	if owner, raw, ok := unwrapComposite(window); ok {
+		m, found := c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q for target %q", owner, window)
+		}
+		return m.backend.Focus(raw)
+	}
+	if owner, raw, ok := strings.Cut(window, ":"); ok && owner != "" && raw != "" {
+		if m, found := c.memberByName(owner); found {
+			return m.backend.Focus(raw)
+		}
+	}
+	var lastErr error
+	for _, m := range c.members {
+		if !m.backend.Active() {
+			continue
+		}
+		if err := m.backend.Focus(window); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return errNoMux
+}
+
+func (c *compositeMux) FocusLocation(loc Location) (string, error) {
+	owner, rawLoc, ok := unwrapCompositeLocation(loc)
+	var m compositeMember
+	if ok {
+		var found bool
+		m, found = c.memberByName(owner)
+		if !found {
+			return "", fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
+		}
+	} else {
+		var found bool
+		m, found = c.primaryActive()
+		if !found {
+			return "", errNoMux
+		}
+		owner = m.name
+	}
+	wa, ok := m.backend.(WindowActions)
+	if !ok {
+		return "", fmt.Errorf("multiplexer %q does not support focusing locations", m.name)
+	}
+	paneID, err := wa.FocusLocation(rawLoc)
+	if err != nil {
+		return "", err
+	}
+	return wrapComposite(owner, paneID), nil
+}
+
+func (c *compositeMux) NewPane(loc Location, cmd string) error {
+	owner, rawLoc, ok := unwrapCompositeLocation(loc)
+	var m compositeMember
+	if ok {
+		var found bool
+		m, found = c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
+		}
+	} else {
+		var found bool
+		m, found = c.primaryActive()
+		if !found {
+			return errNoMux
+		}
+	}
+	wa, ok := m.backend.(WindowActions)
+	if !ok {
+		return fmt.Errorf("multiplexer %q does not support opening panes in locations", m.name)
+	}
+	return wa.NewPane(rawLoc, cmd)
+}
+
+func (c *compositeMux) PlaceAgent(dst Location, req AgentPlacement) (Location, error) {
+	owner, rawDst, ok := unwrapCompositeLocation(dst)
+	var m compositeMember
+	if ok {
+		var found bool
+		m, found = c.memberByName(owner)
+		if !found {
+			return Location{}, fmt.Errorf("unknown multiplexer %q for destination %q", owner, dst.DisplayPath())
+		}
+	} else {
+		var found bool
+		m, found = c.primaryActive()
+		if !found {
+			return Location{}, errNoMux
+		}
+		owner = m.name
+	}
+	placer, ok := m.backend.(AgentPlacer)
+	if !ok {
+		return Location{}, fmt.Errorf("multiplexer %q does not support placing sessions", m.name)
+	}
+	if pOwner, rawPane, hasPrefix := unwrapComposite(req.Pane); hasPrefix {
+		if pOwner == owner {
+			req.Pane = rawPane
+		} else {
+			return Location{}, fmt.Errorf("cannot move live pane across multiplexers (%s -> %s)", pOwner, owner)
+		}
+	}
+	placed, err := placer.PlaceAgent(rawDst, req)
+	if err != nil {
+		return Location{}, err
+	}
+	return wrapCompositeLocation(owner, placed), nil
+}
+
+func (c *compositeMux) RestoreWindow(saved Location, req AgentPlacement, focus bool) error {
+	owner, rawSaved, ok := unwrapCompositeLocation(saved)
+	var m compositeMember
+	if ok {
+		var found bool
+		m, found = c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q for saved location %q", owner, saved.DisplayPath())
+		}
+	} else {
+		var found bool
+		m, found = c.primaryActive()
+		if !found {
+			return errNoMux
+		}
+		owner = m.name
+	}
+	restorer, ok := m.backend.(WindowRestorer)
+	if !ok {
+		return fmt.Errorf("multiplexer %q cannot restore a location", m.name)
+	}
+	if pOwner, rawPane, hasPrefix := unwrapComposite(req.Pane); hasPrefix && pOwner == owner {
+		req.Pane = rawPane
+	}
+	return restorer.RestoreWindow(rawSaved, req, focus)
+}
+
+func (c *compositeMux) ReadScreen(target string) (string, error) {
+	if owner, raw, ok := unwrapComposite(target); ok {
+		m, found := c.memberByName(owner)
+		if !found {
+			return "", fmt.Errorf("unknown multiplexer %q for target %q", owner, target)
+		}
+		sr, ok := m.backend.(ScreenReader)
+		if !ok {
+			return "", fmt.Errorf("multiplexer %q does not support reading screen contents", owner)
+		}
+		return sr.ReadScreen(raw)
+	}
+	if owner, raw, ok := strings.Cut(target, ":"); ok && owner != "" && raw != "" {
+		if m, found := c.memberByName(owner); found {
+			sr, ok := m.backend.(ScreenReader)
+			if !ok {
+				return "", fmt.Errorf("multiplexer %q does not support reading screen contents", owner)
+			}
+			return sr.ReadScreen(raw)
+		}
+	}
+	for _, m := range c.members {
+		if !m.backend.Active() {
+			continue
+		}
+		if sr, ok := m.backend.(ScreenReader); ok {
+			if out, err := sr.ReadScreen(target); err == nil {
+				return out, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no active multiplexer could read screen for target %q", target)
+}
+
+func (c *compositeMux) ownerForSession(sessionID string) (compositeMember, bool) {
+	c.mu.RLock()
+	cached := c.sessionOwner[sessionID]
+	c.mu.RUnlock()
+	if cached != "" {
+		if m, ok := c.memberByName(cached); ok && m.backend.Active() {
+			if _, live := SessionPane(m.backend.Panes(), sessionID); live {
+				return m, true
+			}
+		}
+	}
+	for _, m := range c.members {
+		if !m.backend.Active() {
+			continue
+		}
+		if _, live := SessionPane(m.backend.Panes(), sessionID); live {
+			c.mu.Lock()
+			c.sessionOwner[sessionID] = m.name
+			c.mu.Unlock()
+			return m, true
+		}
+	}
+	return compositeMember{}, false
+}
+
+func (c *compositeMux) Send(sessionID, text string, enter bool) error {
+	if owner, raw, ok := unwrapComposite(sessionID); ok {
+		m, found := c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q for session %q", owner, sessionID)
+		}
+		return m.backend.Send(raw, text, enter)
+	}
+	m, ok := c.ownerForSession(sessionID)
+	if !ok {
+		return fmt.Errorf("session %q not open in any active multiplexer", sessionID)
+	}
+	return m.backend.Send(sessionID, text, enter)
+}
+
+func (c *compositeMux) Interrupt(sessionID string) error {
+	if owner, raw, ok := unwrapComposite(sessionID); ok {
+		m, found := c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q for session %q", owner, sessionID)
+		}
+		return m.backend.Interrupt(raw)
+	}
+	m, ok := c.ownerForSession(sessionID)
+	if !ok {
+		return fmt.Errorf("session %q not open in any active multiplexer", sessionID)
+	}
+	return m.backend.Interrupt(sessionID)
+}
+
+func (c *compositeMux) PaneTail(sessionID string, lines int) string {
+	m, ok := c.ownerForSession(sessionID)
+	if !ok {
+		return ""
+	}
+	return m.backend.PaneTail(sessionID, lines)
+}
+
+func (c *compositeMux) MoveWindow(sessionID, target string) error {
+	m, ok := c.ownerForSession(sessionID)
+	if !ok {
+		return fmt.Errorf("no window running %s", sessionID)
+	}
+	if owner, rawTarget, hasPrefix := unwrapComposite(target); hasPrefix {
+		if owner != m.name {
+			return fmt.Errorf("cannot move session %s across multiplexers (%s -> %s)", sessionID, m.name, owner)
+		}
+		target = rawTarget
+	}
+	return m.backend.MoveWindow(sessionID, target)
+}
+
+func (c *compositeMux) CloseWindow(sessionID string) error {
+	m, ok := c.ownerForSession(sessionID)
+	if !ok {
+		return fmt.Errorf("no window running %s", sessionID)
+	}
+	return m.backend.CloseWindow(sessionID)
+}
+
+func (c *compositeMux) createLocation(parent Location, name string) (Location, error) {
+	owner, rawParent, ok := unwrapCompositeLocation(parent)
+	var m compositeMember
+	if ok {
+		var found bool
+		m, found = c.memberByName(owner)
+		if !found {
+			return Location{}, fmt.Errorf("unknown multiplexer %q for parent %q", owner, parent.DisplayPath())
+		}
+	} else {
+		var found bool
+		m, found = c.primaryActive()
+		if !found {
+			return Location{}, errNoMux
+		}
+		owner = m.name
+	}
+	mgr, ok := m.backend.(locationManager)
+	if !ok {
+		return Location{}, fmt.Errorf("multiplexer %q does not support creating locations", m.name)
+	}
+	created, err := mgr.createLocation(rawParent, name)
+	if err != nil {
+		return Location{}, err
+	}
+	return wrapCompositeLocation(owner, created), nil
+}
+
+func (c *compositeMux) changeLocation(loc Location, verb, value string, dest Location) error {
+	owner, rawLoc, ok := unwrapCompositeLocation(loc)
+	if !ok {
+		m, found := c.primaryActive()
+		if !found {
+			return errNoMux
+		}
+		owner = m.name
+		rawLoc = loc
+	}
+	m, found := c.memberByName(owner)
+	if !found {
+		return fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
+	}
+	rawDest := dest
+	if dest.Instance != "" {
+		destOwner, unwrappedDest, hasOwner := unwrapCompositeLocation(dest)
+		if hasOwner && destOwner != owner {
+			return fmt.Errorf("cannot %s location across different multiplexers (%s -> %s)", cmp.Or(verb, "edit"), owner, destOwner)
+		}
+		rawDest = unwrappedDest
+	}
+	mgr, ok := m.backend.(locationManager)
+	if !ok {
+		return fmt.Errorf("multiplexer %q does not support editing locations", m.name)
+	}
+	return mgr.changeLocation(rawLoc, verb, value, rawDest)
+}

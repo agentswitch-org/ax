@@ -12,6 +12,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -159,17 +160,52 @@ func (p *picker) clearPreview() {
 	p.shownPreview = previewID{}
 }
 
+func (p *picker) isPreviewLoading() bool {
+	if p.shownPreview != (previewID{}) || len(p.fetching) == 0 {
+		return false
+	}
+	cur, ok := p.cur()
+	if !ok {
+		return false
+	}
+	return p.fetching[previewID{key: session.Key(cur), query: p.previewQuery()}]
+}
+
+func (p *picker) kickLivePreviewRefresh() {
+	if p.loading || p.previewReady == nil || p.mx == nil {
+		return
+	}
+	cur, ok := p.cur()
+	if !ok {
+		return
+	}
+	key, query := session.Key(cur), p.previewQuery()
+	if cur.LivePane != "" && p.Meta[key].State == state.Live {
+		var inv *mux.Inventory
+		if p.Inventory != nil && p.InventoryErr == nil {
+			inv = p.Inventory
+		}
+		p.kickPreviewFetch(cur, query, inv)
+		return
+	}
+	if cur.File != "" && cur.Host == "" && p.Meta[key].State == state.Live {
+		if cached, ok := p.previewCache[previewID{key: key, query: query}]; ok && !cached.rev.same(cur) {
+			p.kickPreviewFetch(cur, query, nil)
+		}
+	}
+}
+
 func (p *picker) loadingPreview(s session.Session, query string) {
 	p.shownPreview = previewID{}
 	p.previewStick = query == ""
-	label := "  loading preview"
+	label := "loading preview"
 	if query != "" {
-		label = "  loading search preview"
+		label = "loading search preview"
 	}
 	if s.Host != "" && p.RemotePreview != nil {
 		label += " from " + s.Host
 	}
-	p.preview, p.matchLines = []string{"", label + " …"}, nil
+	p.preview, p.matchLines = []string{"", "  " + label + " …"}, nil
 	p.previewTop = 0
 }
 

@@ -29,6 +29,25 @@ func codexScreen(screen string) modelSample {
 		}
 		return modelSample{input: yes && no}
 	}
+	// Detect Codex startup update / interactive choice modals (e.g. "Update available!"
+	// with numbered options and "Press enter to continue") so AX flags the pane as
+	// awaiting input instead of stalling or appearing idle.
+	if strings.EqualFold(last, "Press enter to continue") || strings.Contains(strings.ToLower(last), "press enter to confirm") {
+		hasUpdate, numbered := false, 0
+		for _, l := range lines[max(0, len(lines)-14) : len(lines)-1] {
+			tl := strings.TrimSpace(l)
+			if strings.Contains(strings.ToLower(tl), "update available") || strings.Contains(strings.ToLower(tl), "do you want to update") {
+				hasUpdate = true
+			}
+			option := strings.TrimSpace(strings.TrimPrefix(tl, "›"))
+			if number, _, ok := strings.Cut(option, ". "); ok && len(number) == 1 && number[0] >= '1' && number[0] <= '9' {
+				numbered++
+			}
+		}
+		if hasUpdate && numbered >= 2 {
+			return modelSample{input: true}
+		}
+	}
 	composer := len(lines) - 1
 	for ; composer >= max(0, len(lines)-7); composer-- {
 		if strings.HasPrefix(strings.TrimSpace(lines[composer]), "›") {

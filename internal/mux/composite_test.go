@@ -1,0 +1,360 @@
+package mux
+
+import (
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/agentswitch-org/ax/internal/config"
+)
+
+type stubCompositeMux struct {
+	mu           sync.Mutex
+	active       bool
+	hasWindows   bool
+	inv          Inventory
+	invErr       error
+	focused      []string
+	focusedLocs  []Location
+	sent         []string
+	interrupted  []string
+	closed       []string
+	opened       []string
+	created      []string
+	changed      []string
+	screenByPane map[string]string
+}
+
+func (s *stubCompositeMux) Active() bool     { return s.active }
+func (s *stubCompositeMux) HasWindows() bool { return s.hasWindows }
+func (s *stubCompositeMux) Panes() []Pane    { return s.inv.Panes }
+func (s *stubCompositeMux) Inventory() (Inventory, error) {
+	if s.invErr != nil {
+		return Inventory{}, s.invErr
+	}
+	return s.inv, nil
+}
+func (s *stubCompositeMux) Open(dir, title, cmd, sessionID, target string, focus bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.opened = append(s.opened, target+"|"+title+"|"+cmd)
+	return nil
+}
+func (s *stubCompositeMux) Focus(window string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.focused = append(s.focused, window)
+	return nil
+}
+func (s *stubCompositeMux) FocusLocation(loc Location) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.focusedLocs = append(s.focusedLocs, loc)
+	return "focused-" + loc.WindowID, nil
+}
+func (s *stubCompositeMux) NewPane(loc Location, cmd string) error { return nil }
+func (s *stubCompositeMux) Send(sessionID, text string, enter bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sent = append(s.sent, sessionID+":"+text)
+	return nil
+}
+func (s *stubCompositeMux) Interrupt(sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.interrupted = append(s.interrupted, sessionID)
+	return nil
+}
+func (s *stubCompositeMux) PaneTail(sessionID string, lines int) string {
+	return "tail:" + sessionID
+}
+func (s *stubCompositeMux) MoveWindow(sessionID, target string) error { return nil }
+func (s *stubCompositeMux) CloseWindow(sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = append(s.closed, sessionID)
+	return nil
+}
+func (s *stubCompositeMux) ReadScreen(target string) (string, error) {
+	if out, ok := s.screenByPane[target]; ok {
+		return out, nil
+	}
+	return "screen:" + target, nil
+}
+func (s *stubCompositeMux) PlaceAgent(dst Location, req AgentPlacement) (Location, error) {
+	return Location{
+		Instance:  dst.Instance,
+		SessionID: dst.SessionID,
+		Session:   dst.Session,
+		WindowID:  "placed-" + req.Title,
+		Window:    req.Title,
+	}, nil
+}
+func (s *stubCompositeMux) RestoreWindow(saved Location, req AgentPlacement, focus bool) error {
+	return nil
+}
+func (s *stubCompositeMux) createLocation(parent Location, name string) (Location, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.created = append(s.created, parent.SessionID+":"+name)
+	return Location{
+		Instance:  parent.Instance,
+		SessionID: parent.SessionID,
+		Session:   parent.Session,
+		WindowID:  "w-" + name,
+		Window:    name,
+	}, nil
+}
+func (s *stubCompositeMux) changeLocation(loc Location, verb, value string, dest Location) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.changed = append(s.changed, verb+":"+loc.WindowID+"->"+value)
+	return nil
+}
+
+func TestCompositeMuxAggregatesAndRoutes(t *testing.T) {
+	locA := Location{Instance: "srv1", SessionID: "$1", Session: "dev", WindowID: "@1", Window: "api"}
+	locB := Location{Instance: "gui0", SessionID: "ws-1", Session: "desktop", WindowID: "win-42", Window: "Browser"}
+
+	muxA := &stubCompositeMux{
+		active:     true,
+		hasWindows: true,
+		inv: Inventory{
+			Complete:   true,
+			Scope:      "tmux:srv1",
+			Origin:     locA,
+			OriginPane: "%1",
+			Windows: map[string]LocationRecord{
+				locA.Key(): {Location: locA, Agents: []string{"sess-a"}},
+			},
+			Panes: []Pane{{
+				Location:  locA,
+				ID:        "%1",
+				Window:    "@1",
+				Locator:   "dev:1.0",
+				SessionID: "sess-a",
+				Cmd:       "claude",
+			}},
+		},
+		screenByPane: map[string]string{"%1": "tmux output"},
+	}
+
+	muxB := &stubCompositeMux{
+		active:     true,
+		hasWindows: true,
+		inv: Inventory{
+			Complete: true,
+			Scope:    "desktop:gui0",
+			Windows: map[string]LocationRecord{
+				locB.Key(): {Location: locB, Agents: []string{"sess-b"}},
+			},
+			Panes: []Pane{{
+				Location:  locB,
+				ID:        "win-42",
+				Window:    "win-42",
+				Locator:   "ws-1/win-42",
+				SessionID: "sess-b",
+				Cmd:       "codex",
+			}},
+		},
+		screenByPane: map[string]string{"win-42": "desktop output"},
+	}
+
+	muxInactive := &stubCompositeMux{active: false, hasWindows: true}
+
+	comp := newCompositeMembers([]compositeMember{
+		{name: "tmux", backend: muxA},
+		{name: "desktop", backend: muxB},
+		{name: "wezterm", backend: muxInactive},
+	})
+
+	if !comp.Active() || !comp.HasWindows() {
+		t.Fatalf("expected active composite mux with windows")
+	}
+
+	inv, err := comp.Inventory()
+	if err != nil {
+		t.Fatalf("Inventory error: %v", err)
+	}
+	if !inv.Complete {
+		t.Fatalf("expected Complete=true when all active backends are complete")
+	}
+	// Scope stays stable across configured backends even when one is offline.
+	if inv.Scope != "composite:tmux+desktop+wezterm" {
+		t.Fatalf("unexpected scope: %q", inv.Scope)
+	}
+	if inv.OriginPane != "tmux::%1" {
+		t.Fatalf("unexpected OriginPane: %q", inv.OriginPane)
+	}
+	if len(inv.Panes) != 2 || len(inv.Windows) != 2 {
+		t.Fatalf("expected 2 panes and 2 windows, got %d panes / %d windows", len(inv.Panes), len(inv.Windows))
+	}
+
+	// Verify namespaced targets and locators.
+	byID := map[string]Pane{}
+	for _, p := range inv.Panes {
+		byID[p.SessionID] = p
+	}
+	if byID["sess-a"].Target() != "tmux::%1" || byID["sess-a"].Locator != "tmux:dev:1.0" {
+		t.Fatalf("unexpected pane A: %+v", byID["sess-a"])
+	}
+	if byID["sess-b"].Target() != "desktop::win-42" || byID["sess-b"].Locator != "desktop:ws-1/win-42" {
+		t.Fatalf("unexpected pane B: %+v", byID["sess-b"])
+	}
+	if _, err := comp.PlaceAgent(byID["sess-b"].Location, AgentPlacement{Pane: byID["sess-a"].ID, Agent: "sess-a"}); err == nil {
+		t.Fatalf("expected cross-backend live pane move to fail")
+	}
+
+	// Focus routes via :: target AND via : locator.
+	if err := comp.Focus("desktop::win-42"); err != nil {
+		t.Fatalf("Focus desktop target: %v", err)
+	}
+	if err := comp.Focus("tmux:dev:1.0"); err != nil {
+		t.Fatalf("Focus tmux locator: %v", err)
+	}
+	if len(muxB.focused) != 1 || muxB.focused[0] != "win-42" {
+		t.Fatalf("expected desktop focused [win-42], got %v", muxB.focused)
+	}
+	if len(muxA.focused) != 1 || muxA.focused[0] != "dev:1.0" {
+		t.Fatalf("expected tmux focused [dev:1.0], got %v", muxA.focused)
+	}
+
+	// FocusLocation unwraps instance and wraps returned pane ID.
+	paneID, err := comp.FocusLocation(byID["sess-b"].Location)
+	if err != nil {
+		t.Fatalf("FocusLocation: %v", err)
+	}
+	if paneID != "desktop::focused-win-42" {
+		t.Fatalf("unexpected FocusLocation paneID: %q", paneID)
+	}
+	if len(muxB.focusedLocs) != 1 || muxB.focusedLocs[0].Instance != "gui0" {
+		t.Fatalf("expected unwrapped instance gui0, got %+v", muxB.focusedLocs)
+	}
+
+	// ReadScreen routes to owning backend.
+	out, err := comp.ReadScreen("desktop::win-42")
+	if err != nil || out != "desktop output" {
+		t.Fatalf("ReadScreen desktop = %q, %v", out, err)
+	}
+	out, err = comp.ReadScreen("tmux::%1")
+	if err != nil || out != "tmux output" {
+		t.Fatalf("ReadScreen tmux = %q, %v", out, err)
+	}
+
+	// Send / Interrupt / PaneTail / CloseWindow route by owning session.
+	if err := comp.Send("sess-b", "hello", true); err != nil {
+		t.Fatalf("Send sess-b: %v", err)
+	}
+	if err := comp.Interrupt("sess-a"); err != nil {
+		t.Fatalf("Interrupt sess-a: %v", err)
+	}
+	if tail := comp.PaneTail("sess-b", 10); tail != "tail:sess-b" {
+		t.Fatalf("unexpected PaneTail: %q", tail)
+	}
+	if err := comp.CloseWindow("sess-b"); err != nil {
+		t.Fatalf("CloseWindow sess-b: %v", err)
+	}
+	if len(muxB.sent) != 1 || muxB.sent[0] != "sess-b:hello" {
+		t.Fatalf("unexpected desktop sent: %v", muxB.sent)
+	}
+	if len(muxA.interrupted) != 1 || muxA.interrupted[0] != "sess-a" {
+		t.Fatalf("unexpected tmux interrupted: %v", muxA.interrupted)
+	}
+	if len(muxB.closed) != 1 || muxB.closed[0] != "sess-b" {
+		t.Fatalf("unexpected desktop closed: %v", muxB.closed)
+	}
+
+	// Open routes explicit owner::target to desktop, unprefixed to primary (tmux).
+	if err := comp.Open("/tmp", "t1", "claude", "s1", "desktop::ws-1", true); err != nil {
+		t.Fatalf("Open desktop: %v", err)
+	}
+	if err := comp.Open("/tmp", "t2", "codex", "s2", "dev", true); err != nil {
+		t.Fatalf("Open primary: %v", err)
+	}
+	if len(muxB.opened) != 1 || !strings.HasPrefix(muxB.opened[0], "ws-1|t1|") {
+		t.Fatalf("unexpected desktop opened: %v", muxB.opened)
+	}
+	if len(muxA.opened) != 1 || !strings.HasPrefix(muxA.opened[0], "dev|t2|") {
+		t.Fatalf("unexpected tmux opened: %v", muxA.opened)
+	}
+
+	// Location creation & cross-mux move rejection.
+	created, err := CreateLocation(comp, byID["sess-b"].Location, "notes")
+	if err != nil {
+		t.Fatalf("CreateLocation: %v", err)
+	}
+	if created.Instance != "desktop::gui0" || created.WindowID != "w-notes" {
+		t.Fatalf("unexpected created location: %+v", created)
+	}
+	if err := ChangeLocation(comp, byID["sess-a"].Location, "move", "", byID["sess-b"].Location); err == nil {
+		t.Fatalf("expected error moving across different multiplexers")
+	}
+	if err := ChangeLocation(comp, byID["sess-a"].Location, "rename", "backend", Location{}); err != nil {
+		t.Fatalf("ChangeLocation rename: %v", err)
+	}
+	if len(muxA.changed) != 1 || muxA.changed[0] != "rename:@1->backend" {
+		t.Fatalf("unexpected tmux changed: %v", muxA.changed)
+	}
+}
+
+func TestNewForConfigAndEffectiveMuxName(t *testing.T) {
+	if got := EffectiveMuxName(config.Config{Mux: "tmux"}); got != "tmux" {
+		t.Fatalf("single Mux = %q", got)
+	}
+	if got := EffectiveMuxName(config.Config{Muxes: []string{"zellij"}}); got != "zellij" {
+		t.Fatalf("single Muxes = %q", got)
+	}
+	if got := EffectiveMuxName(config.Config{Muxes: []string{"tmux", "zellij"}}); got != "composite" {
+		t.Fatalf("multi Muxes = %q", got)
+	}
+	ctrl := Controls("composite")
+	if ctrl.ParentName == "" || ctrl.ChildName == "" || !ctrl.Restore {
+		t.Fatalf("unexpected composite controls: %+v", ctrl)
+	}
+	if m := NewForConfig(config.Config{Muxes: []string{"tmux", "zellij"}}); m == nil {
+		t.Fatalf("expected non-nil composite mux")
+	}
+	if got := EffectiveMuxName(config.Config{Mux: "all"}); got != "composite" {
+		t.Fatalf("mux=all -> %q, want composite", got)
+	}
+	if got := EffectiveMuxName(config.Config{Muxes: []string{"auto"}}); got != "composite" {
+		t.Fatalf("muxes=[auto] -> %q, want composite", got)
+	}
+	expanded := ExpandAutoMuxes([]string{"auto"})
+	for _, want := range []string{"tmux", "herdr", "herdr-app", "zellij"} {
+		if !slices.Contains(expanded, want) {
+			t.Fatalf("ExpandAutoMuxes missing %q: %v", want, expanded)
+		}
+	}
+}
+
+func TestProbedHerdrDetectsListeningSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "axh-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "h.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skipf("unix socket listen unavailable in sandbox: %v", err)
+	}
+	defer ln.Close()
+	t.Setenv("HERDR_SOCKET_PATH", sock)
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("HERDR_ACTIVE_PANE_ID", "")
+
+	// Standard herdr.Active() requires HERDR_PANE_ID (inside Herdr), while
+	// probedHerdr detects the live socket even when launched from tmux.
+	if currentHerdr().Active() {
+		t.Fatalf("expected currentHerdr().Active() == false without HERDR_PANE_ID")
+	}
+	p := &probedHerdr{}
+	if !p.Active() {
+		t.Fatalf("expected probedHerdr.Active() == true for listening socket %s", sock)
+	}
+}

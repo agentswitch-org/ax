@@ -45,7 +45,7 @@ const (
 	scopeInMux
 )
 
-const tick = 150 * time.Millisecond
+const tick = 80 * time.Millisecond
 
 const reindexInterval = 900 * time.Millisecond
 
@@ -184,6 +184,12 @@ func (p *picker) run(act func(Choice) error) error {
 	p.locations.hidden = prefs.HideLocations
 	p.locations.hideClosed = prefs.HideClosedLocations
 	p.locations.desc = prefs.LocationsDescending
+	if len(prefs.CollapsedLocations) > 0 {
+		p.locations.collapsed = make(map[string]bool, len(prefs.CollapsedLocations))
+		for _, pk := range prefs.CollapsedLocations {
+			p.locations.collapsed[pk] = true
+		}
+	}
 	if prefs.LastOpen > 0 {
 		p.prevOpen = time.Unix(prefs.LastOpen, 0)
 	}
@@ -286,10 +292,13 @@ func (p *picker) run(act func(Choice) error) error {
 			p.applySearchResult(sr)
 		case <-t.C:
 			ticks++
-			if ticks%7 == 0 {
+			if ticks%12 == 0 {
 				p.kickReindex()
 			}
-			redraw = p.working || p.loading
+			if ticks%10 == 0 {
+				p.kickLivePreviewRefresh()
+			}
+			redraw = p.working || p.loading || p.isPreviewLoading()
 			if p.flashText != "" && !time.Now().Before(p.flashUntil) {
 				p.flashText = ""
 				redraw = true
@@ -367,6 +376,7 @@ func (p *picker) saveCurrentPrefs() bool {
 		LocationsWidth: p.locations.width, LocationsDescending: p.locations.desc,
 		StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent,
 		GroupBy: cmp.Or(p.groupBy, "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false),
+		CollapsedLocations: groupKeys(p.locations.collapsed, true),
 		Columns: p.colPrefs, LastOpen: p.openStamp, LastSession: p.lastSession, LastTargets: p.lastTargets,
 		Unread: p.unread, ScreenWait: p.screenWait,
 	}); err != nil {

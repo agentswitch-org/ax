@@ -581,7 +581,7 @@ func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.
 		}
 		err = restorer.RestoreWindow(location, mux.AgentPlacement{Agent: key, Dir: dir, Command: cmd, Title: location.Window}, focus)
 	} else {
-		title := view.WindowTitle(s, mux.EffectiveName(cfg.Mux))
+		title := view.WindowTitle(s, mux.EffectiveMuxName(cfg))
 		err = a.mux.Open(dir, title, cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), focus)
 	}
 	if err == nil && focus && (s.Host != "" || len(client) != 0) {
@@ -635,7 +635,7 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 	harnesses, hosts := harnessByName(cfg.Harnesses), hostsByName(cfg.Hosts)
 	running := live.Snapshot()
 	wasSession := dst.WindowID == ""
-	backend := mux.EffectiveName(cfg.Mux)
+	backend := mux.EffectiveMuxName(cfg)
 	var placed mux.Location
 	empty := ""
 	for _, s := range picked {
@@ -1084,7 +1084,7 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst s
 			return err
 		}
 		target := muxTargetFor(seedProjectLabel(nil, dir), cfg.MuxGroup)
-		title := view.NewWindowTitle(dir, harness.Name, mux.EffectiveName(cfg.Mux))
+		title := view.NewWindowTitle(dir, harness.Name, mux.EffectiveMuxName(cfg))
 		if dst.specified() {
 			return a.openNewAt(dst, mux.AgentPlacement{Title: title, Command: cmd, Dir: dir, Agent: newid})
 		}
@@ -1133,7 +1133,7 @@ func (a App) openNewAt(dst sessionDestination, launch mux.AgentPlacement) error 
 }
 
 func (a App) newSession(cfg config.Config, choice finder.Choice) error {
-	dst := sessionDestination{Location: choice.NewLocation, owners: choice.TargetOwners, controls: mux.Controls(mux.EffectiveName(cfg.Mux))}
+	dst := sessionDestination{Location: choice.NewLocation, owners: choice.TargetOwners, controls: mux.Controls(mux.EffectiveMuxName(cfg))}
 	if choice.NewTarget || dst.specified() {
 		if !muxHasWindows(a.mux) || dst.controls.ChildName == "" {
 			return errors.New("selected location is not available")
@@ -1151,10 +1151,18 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 		}
 	}
 	var names []string
+	stateByName := map[string]string{}
 	for _, h := range choice.Hosts {
+		stateByName[h.Name] = h.State
 		if h.State == view.HostLocal || h.State == view.HostOnline || h.State == view.HostPending {
 			names = append(names, h.Name)
 		}
+	}
+	// If the chosen Location's parent/window name references a configured host
+	// (e.g. tmux session "Lab cx-001"), put that host first as the default.
+	if inferred := inferHostFromLocation(dst.Location, names); inferred != "" {
+		names = slices.DeleteFunc(names, func(n string) bool { return n == inferred })
+		names = append([]string{inferred}, names...)
 	}
 	host := ""
 	if len(names) > 1 {
@@ -1167,16 +1175,26 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 	if host == "" || host == "local" {
 		return a.newLocalSession("", choice.NewArgs, nil, dst)
 	}
+	h, ok := hostsByName(cfg.Hosts)[host]
+	if !ok {
+		return fmt.Errorf("unknown host %q", host)
+	}
+	// Verify pending remote hosts are actually reachable before creating a Target
+	// or opening a remote SSH pane so offline hosts never leave orphaned panes.
+	if stateByName[host] != view.HostOnline {
+		if _, st, _ := fetchHostReportFn(h); st != view.HostOnline {
+			if st == view.HostNoAx {
+				return fmt.Errorf("host %q is reachable, but ax is not installed on it", host)
+			}
+			return fmt.Errorf("host %q is offline or unreachable", host)
+		}
+	}
 	args := []string{"new"}
 	if cfg.PopupVim != nil {
 		args = append(args, fmt.Sprintf("--popup-vim=%t", *cfg.PopupVim))
 	}
 	if choice.NewArgs {
 		args = append(args, "--with-args")
-	}
-	h, ok := hostsByName(cfg.Hosts)[host]
-	if !ok {
-		return fmt.Errorf("unknown host %q", host)
 	}
 	cmd, err := remoteInteractiveCommand(h, args...)
 	if err != nil {
@@ -1198,6 +1216,28 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 	}
 	execRemoteNewFn(cmd)
 	return nil
+}
+
+// inferHostFromLocation checks whether a mux Location's parent or window label
+// references a configured remote host name (for example "Lab cx-001" -> "cx-001").
+func inferHostFromLocation(loc mux.Location, hosts []string) string {
+	haystack := strings.ToLower(strings.TrimSpace(loc.Session + " " + loc.Window))
+	if haystack == "" {
+		return ""
+	}
+	tokens := strings.FieldsFunc(haystack, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '\t' || r == '|'
+	})
+	for _, name := range hosts {
+		if name == "" || name == "local" {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if slices.Contains(tokens, lower) {
+			return name
+		}
+	}
+	return ""
 }
 
 func (a App) pickDir(cfg config.Config, harness string) (string, error) {

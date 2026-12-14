@@ -390,3 +390,96 @@ func TestHarnessNamesIncludeNativeExecutables(t *testing.T) {
 		t.Fatalf("native harness names = %v", names)
 	}
 }
+
+func TestLoadServerConfigAndValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	raw := `
+auto_stores = false
+
+[server]
+listen = "0.0.0.0:7742"
+allow_remote = true
+read_only = false
+poll = "2s"
+public_url = "https://ax.zng.ninja/"
+trusted_proxies = ["127.0.0.1/32", "10.0.0.5", "100.64.0.0/10"]
+trusted_origins = ["https://ax.zng.ninja/"]
+token_auth = false
+
+[[server.user]]
+username = "noah"
+password_hash = "pbkdf2-sha256$210000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA"
+read_only = false
+
+[[server.user]]
+username = "viewer"
+password_hash = "pbkdf2-sha256$210000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA"
+read_only = true
+
+[server.sso]
+label = "Entra SSO"
+header = "X-Auth-Request-Email"
+login_url = "/oauth2/start?rd=/"
+logout_url = "/oauth2/sign_out"
+issuer_url = "https://login.microsoftonline.com/tenant/v2.0/"
+client_id = "app-client-id"
+client_secret_env = "AX_SSO_SECRET"
+allowed_users = ["noah@zng.ninja"]
+read_only_users = ["viewer@zng.ninja"]
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if err := cfg.Server.Validate(); err != nil {
+		t.Fatalf("Server.Validate() error = %v", err)
+	}
+	sc := cfg.Server
+	if sc.Listen != "0.0.0.0:7742" || !sc.AllowRemote || sc.TokenAuthOn() {
+		t.Fatalf("unexpected server basics: %+v", sc)
+	}
+	if sc.PublicURL != "https://ax.zng.ninja" {
+		t.Fatalf("public_url trailing slash not trimmed: %q", sc.PublicURL)
+	}
+	if len(sc.TrustedProxies) != 3 || len(sc.TrustedOrigins) != 1 || sc.TrustedOrigins[0] != "https://ax.zng.ninja" {
+		t.Fatalf("unexpected proxy/origin lists: %+v %+v", sc.TrustedProxies, sc.TrustedOrigins)
+	}
+	if len(sc.Users) != 2 || sc.Users[0].Username != "noah" || !sc.Users[1].ReadOnly {
+		t.Fatalf("unexpected server users: %+v", sc.Users)
+	}
+	if !sc.SSO.HasHeader() || !sc.SSO.HasOIDC() || sc.SSO.IssuerURL != "https://login.microsoftonline.com/tenant/v2.0" {
+		t.Fatalf("unexpected server SSO: %+v", sc.SSO)
+	}
+
+	for name, bad := range map[string]string{
+		"bad_poll":           "[server]\npoll = 'nope'\n",
+		"bad_public_url":     "[server]\npublic_url = 'ftp://ax.local'\n",
+		"bad_proxy":          "[server]\ntrusted_proxies = ['not-an-ip']\n",
+		"bad_origin":         "[server]\ntrusted_origins = ['https://ax.local/path']\n",
+		"dup_user":           "[[server.user]]\nusername='a'\npassword_hash='h'\n[[server.user]]\nusername='A'\npassword_hash='h'\n",
+		"header_no_proxies":  "[server.sso]\nheader = 'X-Auth-Request-Email'\n",
+		"bad_login_url":      "[server]\ntrusted_proxies=['127.0.0.1/32']\n[server.sso]\nheader='X-User'\nlogin_url='javascript:alert(1)'\n",
+		"oidc_http_remote":   "[server.sso]\nissuer_url='http://idp.example.com'\nclient_id='abc'\n",
+		"oidc_no_client":     "[server.sso]\nissuer_url = 'https://idp.example.com'\n",
+		"oidc_no_endpoint":   "[server.sso]\nclient_id = 'abc'\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(p, []byte("auto_stores=false\n"+bad), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AX_CONFIG", p)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("case %s: ordinary Load() must not fail on invalid [server]: %v", name, err)
+			}
+			if err := cfg.Server.Validate(); err == nil {
+				t.Fatalf("case %s: expected Server.Validate() error, got nil", name)
+			}
+		})
+	}
+}

@@ -112,3 +112,30 @@ func TestMatchUsesLatestCopyOfSession(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileDoesNotDuplicateLinkedPaneSessions(t *testing.T) {
+	realSess := session.Session{Details: session.Details{ID: "e883061d", Harness: "agy", Dir: "/proj", Title: "App Code Review"}}
+	loc1 := mux.Location{Instance: "1:1", SessionID: "$1", Session: "main", WindowID: "@2", Window: "Review"}
+	loc2 := mux.Location{Instance: "1:1", SessionID: "$9", Session: "linked", WindowID: "@2", Window: "Review"}
+	inv := &mux.Inventory{
+		Scope: "tmux:test",
+		Windows: map[string]mux.LocationRecord{
+			loc1.Key(): {Location: loc1},
+			loc2.Key(): {Location: loc2},
+		},
+		Panes: []mux.Pane{
+			{ID: "%7", Location: loc1, Window: "@2", Locator: "main:2.1", SessionID: "e883061d", Tag: "e883061d", Cmd: "agy", Cwd: "/proj", PID: 42},
+			{ID: "%7", Location: loc2, Window: "@2", Locator: "linked:2.1", SessionID: "e883061d", Tag: "e883061d", Cmd: "agy", Cwd: "/proj", PID: 42},
+			{ID: "%8", Location: loc1, Window: "@3", Locator: "main:3.1", Cmd: "agy", Cwd: "/proj", PID: 99},
+			{ID: "%8", Location: loc2, Window: "@3", Locator: "linked:3.1", Cmd: "agy", Cwd: "/proj", PID: 99},
+		},
+	}
+	loc := map[string]string{"e883061d": "main:2.1"}
+	got := reconcile(nil, []session.Session{realSess}, map[string]bool{"agy": true}, inv, loc)
+	if len(got) != 2 {
+		t.Fatalf("expected 1 claimed + 1 unique native session (2 total), got %d: %+v", len(got), got)
+	}
+	if got[0].ID != "e883061d" || got[1].LivePane != "%8" {
+		t.Fatalf("unexpected reconciled rows: %+v", got)
+	}
+}

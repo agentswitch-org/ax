@@ -59,9 +59,10 @@ type mouseGesture struct {
 	previewTop int
 	column     string
 	width      int
-	event      ev
-	dragged    bool
-	scope      string
+	event       ev
+	dragged     bool
+	wasSelected bool
+	scope       string
 	drop       locationRow
 	dropTop    int
 }
@@ -315,7 +316,11 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			p.toggleVisual()
 			return false
 		}
-		if m.x != gesture.x || m.y != gesture.y || p.cursorRef() != gesture.row {
+		dx := m.x - gesture.x
+		if dx < 0 {
+			dx = -dx
+		}
+		if dx > 2 || m.y != gesture.y || p.cursorRef() != gesture.row {
 			p.lastClickKey = ""
 			return false
 		}
@@ -329,7 +334,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		}
 		key := session.Key(s)
 		now := time.Now()
-		if key == p.lastClickKey && now.Sub(p.lastClickTime) < 400*time.Millisecond {
+		if gesture.wasSelected || (key == p.lastClickKey && now.Sub(p.lastClickTime) < 500*time.Millisecond) {
 			p.lastClickKey = ""
 			return p.open()
 		}
@@ -343,8 +348,9 @@ func (p *picker) pressListRow(m mouseEvent, g paneGeometry) {
 	if idx >= len(p.matches) {
 		return
 	}
-	p.previewFocused = false
 	row := p.refAt(idx)
+	wasSelected := idx == p.cursor && p.cursorRef() == row && len(p.marks) == 0 && p.visual < 0
+	p.previewFocused = false
 	ctrl, shift := m.mods&16 != 0, m.mods&4 != 0
 	if ctrl || shift {
 		old := p.cursor
@@ -372,7 +378,7 @@ func (p *picker) pressListRow(m mouseEvent, g paneGeometry) {
 		clear(p.marks)
 	}
 	p.move(idx - p.cursor)
-	p.gesture = mouseGesture{target: "list", row: row, index: idx, x: m.x, y: m.y, scope: p.locations.scope}
+	p.gesture = mouseGesture{target: "list", row: row, index: idx, x: m.x, y: m.y, wasSelected: wasSelected, scope: p.locations.scope}
 }
 
 func (p *picker) dropProblem(dest locationRow) string {

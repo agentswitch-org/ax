@@ -17,6 +17,7 @@ type uiPrefs struct {
 	GroupBy               string               `json:"groupBy,omitempty"`
 	Collapsed             []string             `json:"collapsed,omitempty"`
 	Expanded              []string             `json:"expanded,omitempty"`
+	CollapsedLocations    []string             `json:"collapsedLocations,omitempty"`
 	LastSession           string               `json:"lastSession,omitempty"`
 	LastTargets           map[string]string    `json:"lastTargets,omitempty"` // mux scope → selected Target key
 	LastOpen              int64                `json:"lastOpen,omitempty"`

@@ -624,3 +624,43 @@ func TestTmuxSessionName(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionPaneIDFallbackRejectsStaleShellTag(t *testing.T) {
+	panes := []Pane{
+		{ID: "%1", Cmd: "zsh", Tag: "stale-sid", Locator: "main:1.0"},
+		{ID: "%2", Cmd: "agy", Locator: "main:2.0"},
+		{ID: "%3", Cmd: "claude", Tag: "fresh-tag", Locator: "main:3.0"},
+	}
+	if p, ok := SessionPane(panes, "stale-sid"); ok {
+		t.Fatalf("stale interactive shell tag must not match: %+v", p)
+	}
+	if p, ok := SessionPane(panes, "%2"); !ok || p.ID != "%2" {
+		t.Fatalf("explicit pane ID match failed: pane=%+v ok=%v", p, ok)
+	}
+	if p, ok := SessionPane(panes, "fresh-tag"); !ok || p.ID != "%3" {
+		t.Fatalf("live non-shell tag fallback failed: pane=%+v ok=%v", p, ok)
+	}
+}
+
+func TestTmuxInventorySkipsTaggedWebViewerSessionsOnly(t *testing.T) {
+	installFakeTmux(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	id := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
+	t.Setenv("TMUX_FAKE_PANES",
+		"100:1\t$1\tReview\t%7\tmain\t2\t1\t@2\t"+id+"\tagy\t/project\t100\t0\t/dev/tty-test\tagy\t\n"+
+			"100:1\t$8\tNotes\t%8\tax-web-notes\t1\t1\t@3\t\tbash\t/project\t101\t0\t/dev/tty-test\tbash\t\n"+
+			"100:1\t$9\tReview\t%7\tax-web-809074fe\t2\t1\t@2\t"+id+"\tagy\t/project\t100\t0\t/dev/tty-test\tagy\t1\n")
+
+	inv, err := (tmux{}).Inventory()
+	if err != nil {
+		t.Fatalf("Inventory error: %v", err)
+	}
+	if len(inv.Panes) != 2 {
+		t.Fatalf("expected real main + untagged user ax-web-notes panes, got %+v", inv.Panes)
+	}
+	for _, rec := range inv.Windows {
+		if rec.SessionID == "$9" {
+			t.Fatalf("tagged @ax_viewer=1 viewer session leaked into Windows: %+v", rec)
+		}
+	}
+}
