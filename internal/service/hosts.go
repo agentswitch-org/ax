@@ -1,0 +1,556 @@
+package service
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/shell"
+	"github.com/agentswitch-org/ax/internal/wire"
+)
+
+const remoteProbeTimeout = 4 * time.Second
+
+// HostCheckResult reports whether a local or configured remote host is
+// reachable and what harnesses, home directory, and recent directories it has.
+type HostCheckResult struct {
+	Host       string   `json:"host"`
+	Local      bool     `json:"local"`
+	Online     bool     `json:"online"`
+	LatencyMS  int64    `json:"latency_ms,omitempty"`
+	OS         string   `json:"os,omitempty"`
+	Shell      string   `json:"shell,omitempty"`
+	Home       string   `json:"home,omitempty"`
+	Harnesses  []string `json:"harnesses,omitempty"`
+	RecentDirs []string `json:"recent_dirs,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+// HostDirsResult lists browsable directories on a verified local or remote host.
+type HostDirsResult struct {
+	Host       string   `json:"host"`
+	Local      bool     `json:"local"`
+	Online     bool     `json:"online"`
+	Home       string   `json:"home,omitempty"`
+	Prefix     string   `json:"prefix,omitempty"`
+	Exists     bool     `json:"exists"`
+	Dirs       []string `json:"dirs"`
+	RecentDirs []string `json:"recent_dirs,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+// Overridable in tests so remote transport probes run cleanly without SSH.
+var remoteHostExec = defaultRemoteHostExec
+
+func defaultRemoteHostExec(ctx context.Context, argv []string) ([]byte, error) {
+	if len(argv) == 0 || argv[0] == "" {
+		return nil, errors.New("empty remote command")
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	return cmd.Output()
+}
+
+// ListHosts returns "local" followed by all configured remote host names.
+func (s *Service) ListHosts(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cfg, _, err := s.configAndMux()
+	if err != nil {
+		return nil, err
+	}
+	return configuredHostNames(cfg), nil
+}
+
+func configuredHostNames(cfg config.Config) []string {
+	hosts := hostreg.Merge(cfg.Hosts)
+	out := make([]string, 0, len(hosts)+1)
+	out = append(out, "local")
+	for _, h := range hosts {
+		name := strings.TrimSpace(h.Name)
+		if name != "" && !strings.EqualFold(name, "local") && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func findConfiguredHost(cfg config.Config, name string) (config.Host, bool) {
+	name = strings.TrimSpace(name)
+	for _, h := range hostreg.Merge(cfg.Hosts) {
+		if h.Name == name {
+			return h, true
+		}
+	}
+	return config.Host{}, false
+}
+
+// CheckHost verifies connectivity to hostName ("local" or a configured [[host]])
+// and returns its available harnesses, home directory, and recent directories.
+func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResult, error) {
+	if err := ctx.Err(); err != nil {
+		return HostCheckResult{}, err
+	}
+	cfg, _, err := s.configAndMux()
+	if err != nil {
+		return HostCheckResult{}, err
+	}
+	hostName = strings.TrimSpace(hostName)
+	if hostName == "" || strings.EqualFold(hostName, "local") {
+		home, _ := os.UserHomeDir()
+		harnesses := make([]string, 0, len(cfg.Harnesses))
+		for _, h := range cfg.Harnesses {
+			if h.Name != "" {
+				harnesses = append(harnesses, h.Name)
+			}
+		}
+		var recent []string
+		seen := map[string]bool{}
+		for _, sess := range s.indexFn(cfg) {
+			if sess.Host != "" || strings.TrimSpace(sess.Dir) == "" {
+				continue
+			}
+			d := strings.TrimSpace(sess.Dir)
+			if !seen[d] {
+				seen[d] = true
+				recent = append(recent, d)
+			}
+		}
+		return HostCheckResult{
+			Host:       "local",
+			Local:      true,
+			Online:     true,
+			OS:         runtime.GOOS,
+			Shell:      cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
+			Home:       home,
+			Harnesses:  harnesses,
+			RecentDirs: recent,
+		}, nil
+	}
+
+	h, ok := findConfiguredHost(cfg, hostName)
+	if !ok {
+		return HostCheckResult{}, fmt.Errorf("%w: unknown host %q", ErrNotFound, hostName)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, remoteProbeTimeout)
+	defer cancel()
+
+	start := time.Now()
+	argv, err := remoteAXArgv(h, false, "list", "--json")
+	if err != nil {
+		return HostCheckResult{Host: h.Name, Online: false, Error: err.Error()}, nil
+	}
+	out, err := remoteHostExec(probeCtx, argv)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		msg := "host unreachable"
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() == 127 {
+			msg = "ax is not installed on remote host"
+		} else if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+			msg = "connection timed out"
+		}
+		return HostCheckResult{
+			Host:      h.Name,
+			Online:    false,
+			LatencyMS: latency,
+			Error:     msg,
+		}, nil
+	}
+	var rep wire.Report
+	if err := json.Unmarshal(out, &rep); err != nil {
+		return HostCheckResult{
+			Host:      h.Name,
+			Online:    false,
+			LatencyMS: latency,
+			Error:     "remote ax returned invalid JSON",
+		}, nil
+	}
+	res := HostCheckResult{
+		Host:      h.Name,
+		Online:    true,
+		LatencyMS: latency,
+	}
+	if rep.Capability != nil {
+		res.OS = rep.Capability.OS
+		res.Shell = rep.Capability.Shell
+		for _, hn := range rep.Capability.Harnesses {
+			if hn == "antigravity" {
+				hn = "agy"
+			}
+			if hn != "" && !slices.Contains(res.Harnesses, hn) {
+				res.Harnesses = append(res.Harnesses, hn)
+			}
+		}
+	}
+	seenDir := map[string]bool{}
+	for _, sess := range rep.Sessions {
+		d := strings.TrimSpace(sess.Dir)
+		if d != "" && !seenDir[d] {
+			seenDir[d] = true
+			res.RecentDirs = append(res.RecentDirs, d)
+		}
+	}
+	if home, _, _, err := remoteListDirs(probeCtx, h, "~"); err == nil && home != "" {
+		res.Home = home
+	}
+	return res, nil
+}
+
+// BrowseHostDirs lists subdirectories matching prefix on hostName ("local" or
+// a configured remote host). Remote queries verify transport connectivity and
+// run directory inspection on the target machine rather than the local host.
+func (s *Service) BrowseHostDirs(ctx context.Context, hostName, query string) (HostDirsResult, error) {
+	if err := ctx.Err(); err != nil {
+		return HostDirsResult{}, err
+	}
+	if strings.ContainsAny(query, "\x00\r\n") {
+		return HostDirsResult{}, fmt.Errorf("%w: invalid directory query", ErrInvalidInput)
+	}
+	cfg, _, err := s.configAndMux()
+	if err != nil {
+		return HostDirsResult{}, err
+	}
+	hostName = strings.TrimSpace(hostName)
+	query = strings.TrimSpace(query)
+	if hostName == "" || strings.EqualFold(hostName, "local") {
+		return browseLocalHostDirs(cfg, s.indexFn(cfg), query), nil
+	}
+	h, ok := findConfiguredHost(cfg, hostName)
+	if !ok {
+		return HostDirsResult{}, fmt.Errorf("%w: unknown host %q", ErrNotFound, hostName)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, remoteProbeTimeout)
+	defer cancel()
+
+	q := query
+	if q == "" {
+		q = "~"
+	}
+	home, resolved, dirs, err := remoteListDirs(probeCtx, h, q)
+	if err != nil {
+		msg := err.Error()
+		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+			msg = "connection timed out"
+		}
+		return HostDirsResult{
+			Host:   h.Name,
+			Online: false,
+			Prefix: query,
+			Dirs:   []string{},
+			Error:  msg,
+		}, nil
+	}
+	return HostDirsResult{
+		Host:   h.Name,
+		Online: true,
+		Home:   home,
+		Prefix: resolved,
+		Exists: resolved != "",
+		Dirs:   dirs,
+	}, nil
+}
+
+func browseLocalHostDirs(cfg config.Config, sessions []session.Session, query string) HostDirsResult {
+	home, _ := os.UserHomeDir()
+	var recent []string
+	seen := map[string]bool{}
+	for _, sess := range sessions {
+		if sess.Host != "" {
+			continue
+		}
+		d := strings.TrimSpace(sess.Dir)
+		if d != "" && !seen[d] {
+			seen[d] = true
+			recent = append(recent, d)
+		}
+	}
+	prefix := query
+	if prefix == "" || prefix == "~" {
+		prefix = home
+	} else {
+		prefix = config.ExpandHome(prefix)
+	}
+	parent := prefix
+	leaf := ""
+	exists := false
+	if fi, err := os.Stat(prefix); err == nil && fi.IsDir() {
+		exists = true
+	} else if query != "" {
+		parent = filepath.Dir(prefix)
+		leaf = strings.ToLower(filepath.Base(prefix))
+	}
+	var dirs []string
+	if entries, err := os.ReadDir(parent); err == nil {
+		showHidden := strings.HasPrefix(leaf, ".")
+		for _, e := range entries {
+			name := e.Name()
+			if !showHidden && strings.HasPrefix(name, ".") {
+				continue
+			}
+			isDir := e.IsDir()
+			if !isDir && e.Type()&os.ModeSymlink != 0 {
+				if fi, sErr := os.Stat(filepath.Join(parent, name)); sErr == nil && fi.IsDir() {
+					isDir = true
+				}
+			}
+			if !isDir {
+				continue
+			}
+			if leaf != "" && !strings.HasPrefix(strings.ToLower(name), leaf) {
+				continue
+			}
+			dirs = append(dirs, filepath.Join(parent, name))
+		}
+		sort.Strings(dirs)
+	}
+	if len(dirs) > 120 {
+		dirs = dirs[:120]
+	}
+	return HostDirsResult{
+		Host:       "local",
+		Local:      true,
+		Online:     true,
+		Home:       home,
+		Prefix:     prefix,
+		Exists:     exists,
+		Dirs:       dirs,
+		RecentDirs: recent,
+	}
+}
+
+func stripInteractiveAndInjectSSHOpts(fields []string) []string {
+	fields = slices.DeleteFunc(append([]string(nil), fields...), func(f string) bool {
+		return f == "-t" || f == "-tt"
+	})
+	lower := strings.ToLower(strings.Join(fields, " "))
+	var opts []string
+	if !strings.Contains(lower, "batchmode=") {
+		opts = append(opts, "-o", "BatchMode=yes")
+	}
+	if !strings.Contains(lower, "connecttimeout=") {
+		opts = append(opts, "-o", "ConnectTimeout=4")
+	}
+	if len(opts) == 0 || len(fields) == 0 {
+		return fields
+	}
+	return slices.Insert(fields, 1, opts...)
+}
+
+func remoteAXArgv(h config.Host, interactive bool, args ...string) ([]string, error) {
+	fields, isSSH, err := h.TransportFields(interactive)
+	if err != nil {
+		return nil, err
+	}
+	if isSSH && !interactive {
+		fields = stripInteractiveAndInjectSSHOpts(fields)
+	}
+	words := h.AXWords(args...)
+	if h.RawArgv {
+		return append(fields, words...), nil
+	}
+	if isSSH {
+		return append(fields, strings.Join(words, " ")), nil
+	}
+	return append(fields, words...), nil
+}
+
+func remoteShellArgv(h config.Host, interactive bool, script string) ([]string, error) {
+	fields, isSSH, err := h.TransportFields(interactive)
+	if err != nil {
+		return nil, err
+	}
+	if isSSH && !interactive {
+		fields = stripInteractiveAndInjectSSHOpts(fields)
+	}
+	if h.RawArgv {
+		if h.Shell == "pwsh" {
+			return append(fields, "pwsh", "-NoProfile", "-Command", script), nil
+		}
+		return append(fields, "sh", "-c", script), nil
+	}
+	if isSSH {
+		return append(fields, script), nil
+	}
+	if h.Shell == "pwsh" {
+		return append(fields, "pwsh", "-NoProfile", "-Command", script), nil
+	}
+	return append(fields, "sh", "-c", script), nil
+}
+
+// remoteListDirs lists subdirectories on a remote host without interpolating
+// untrusted query text into shell syntax.
+func remoteListDirs(ctx context.Context, h config.Host, query string) (home, resolved string, dirs []string, err error) {
+	if h.Shell == "pwsh" {
+		return remoteListDirsPwsh(ctx, h, query)
+	}
+	// Pass query strictly via positional parameter $1 inside single-quoted sh -c.
+	const posixScript = `
+q="$1"
+printf 'HOME:%s\n' "$HOME"
+case "$q" in
+  ""|"~") target="$HOME" ;;
+  "~"/*) target="$HOME/${q#~/}" ;;
+  *) target="$q" ;;
+esac
+leaf=""
+if [ -d "$target" ]; then
+  parent="$target"
+  printf 'EXISTS:1\n'
+  printf 'PREFIX:%s\n' "$(cd "$target" 2>/dev/null && pwd || printf '%s' "$target")"
+else
+  parent="$(dirname -- "$target")"
+  leaf="$(basename -- "$target")"
+  printf 'EXISTS:0\n'
+  printf 'PREFIX:%s\n' "$parent"
+fi
+if [ -d "$parent" ]; then
+  base="$(cd "$parent" 2>/dev/null && pwd || printf '%s' "$parent")"
+  for entry in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+    [ -d "$entry" ] || continue
+    name="$(basename -- "$entry")"
+    case "$leaf" in
+      .*) ;;
+      *) case "$name" in .*) continue ;; esac ;;
+    esac
+    if [ -n "$leaf" ]; then
+      case "$name" in "$leaf"*) ;; *) continue ;; esac
+    fi
+    printf 'DIR:%s\n' "$entry"
+  done
+fi
+`
+	cmd := "sh -c " + shell.QuotePosix(posixScript) + " _ " + shell.QuotePosix(query)
+	argv, err := remoteShellArgv(h, false, cmd)
+	if err != nil {
+		return "", "", nil, err
+	}
+	out, err := remoteHostExec(ctx, argv)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("remote host %q unreachable", h.Name)
+	}
+	return parseRemoteDirOutput(string(out))
+}
+
+func remoteListDirsPwsh(ctx context.Context, h config.Host, query string) (home, resolved string, dirs []string, err error) {
+	script := fmt.Sprintf(`$q = %s; $homeDir = $HOME; Write-Output ("HOME:" + $homeDir); if (-not $q -or $q -eq "~") { $target = $homeDir } elseif ($q.StartsWith("~/") -or $q.StartsWith("~\")) { $target = Join-Path $homeDir $q.Substring(2) } else { $target = $q }; $leaf = ""; if (Test-Path -LiteralPath $target -PathType Container) { $parent = (Resolve-Path -LiteralPath $target).Path; Write-Output "EXISTS:1"; Write-Output ("PREFIX:" + $parent) } else { $parent = Split-Path -Parent $target; $leaf = Split-Path -Leaf $target; Write-Output "EXISTS:0"; Write-Output ("PREFIX:" + $parent) }; if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) { Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue | ForEach-Object { if (-not $leaf -or $_.Name.StartsWith($leaf, [System.StringComparison]::OrdinalIgnoreCase)) { Write-Output ("DIR:" + $_.FullName) } } }`,
+		shell.QuotePwsh(query))
+	argv, err := remoteShellArgv(h, false, script)
+	if err != nil {
+		return "", "", nil, err
+	}
+	out, err := remoteHostExec(ctx, argv)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("remote host %q unreachable", h.Name)
+	}
+	return parseRemoteDirOutput(string(out))
+}
+
+func parseRemoteDirOutput(raw string) (home, resolved string, dirs []string, err error) {
+	dirs = []string{}
+	exists := false
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(line, "HOME:"):
+			home = strings.TrimSpace(strings.TrimPrefix(line, "HOME:"))
+		case strings.HasPrefix(line, "EXISTS:"):
+			exists = strings.TrimSpace(strings.TrimPrefix(line, "EXISTS:")) == "1"
+		case strings.HasPrefix(line, "PREFIX:"):
+			resolved = strings.TrimSpace(strings.TrimPrefix(line, "PREFIX:"))
+		case strings.HasPrefix(line, "DIR:"):
+			if d := strings.TrimSpace(strings.TrimPrefix(line, "DIR:")); d != "" {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	sort.Strings(dirs)
+	if len(dirs) > 120 {
+		dirs = dirs[:120]
+	}
+	if !exists {
+		resolved = ""
+	}
+	return home, resolved, dirs, nil
+}
+
+// verifyRemoteDir checks that dir exists on remote host h and returns its
+// resolved remote path.
+func verifyRemoteDir(ctx context.Context, h config.Host, dir string) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, remoteProbeTimeout)
+	defer cancel()
+	_, resolved, _, err := remoteListDirs(probeCtx, h, dir)
+	if err != nil {
+		return "", fmt.Errorf("remote host %q is unavailable: %w", h.Name, err)
+	}
+	if resolved == "" {
+		return "", fmt.Errorf("%w: directory %q does not exist on host %q", ErrInvalidInput, dir, h.Name)
+	}
+	return resolved, nil
+}
+
+// buildRemoteLaunchCommand constructs an interactive SSH/transport command that
+// changes into the verified remote dir and runs the requested harness (or shell)
+// via the remote host's ax executable.
+func buildRemoteLaunchCommand(h config.Host, harnessName, remoteDir, model string, yolo bool, extra []string) (string, error) {
+	if h.Shell == "pwsh" {
+		var inner string
+		if strings.EqualFold(harnessName, "shell") {
+			inner = fmt.Sprintf("Set-Location -LiteralPath %s; pwsh", shell.QuotePwsh(remoteDir))
+		} else {
+			axArgs := []string{harnessName}
+			if m := strings.TrimSpace(model); m != "" && !hasModelFlag(extra) {
+				axArgs = append(axArgs, "--model", m)
+			}
+			axArgs = append(axArgs, extra...)
+			inner = fmt.Sprintf("Set-Location -LiteralPath %s; %s",
+				shell.QuotePwsh(remoteDir),
+				strings.Join(h.AXWords(axArgs...), " "))
+		}
+		argv, err := remoteShellArgv(h, true, inner)
+		if err != nil {
+			return "", err
+		}
+		return renderArgvCommand(argv, nil), nil
+	}
+
+	var inner string
+	if strings.EqualFold(harnessName, "shell") {
+		inner = fmt.Sprintf("cd %s && exec \"${SHELL:-/bin/sh}\" -l", shell.QuotePosix(remoteDir))
+	} else {
+		axArgs := []string{harnessName}
+		if m := strings.TrimSpace(model); m != "" && !hasModelFlag(extra) {
+			axArgs = append(axArgs, "--model", m)
+		}
+		if yolo {
+			// Pass standard bypass flag for known harnesses when launching remotely.
+			switch strings.ToLower(harnessName) {
+			case "claude":
+				axArgs = append(axArgs, "--dangerously-skip-permissions")
+			case "codex":
+				axArgs = append(axArgs, "--dangerously-bypass-approvals-and-sandbox")
+			case "agy", "antigravity":
+				axArgs = append(axArgs, "--yolo")
+			}
+		}
+		axArgs = append(axArgs, extra...)
+		inner = fmt.Sprintf("cd %s && %s", shell.QuotePosix(remoteDir), strings.Join(h.AXWords(axArgs...), " "))
+	}
+	argv, err := remoteShellArgv(h, true, inner)
+	if err != nil {
+		return "", err
+	}
+	return renderArgvCommand(argv, nil), nil
+}

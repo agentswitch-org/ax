@@ -1,0 +1,291 @@
+package service
+
+import (
+	"context"
+	"slices"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/state"
+)
+
+// Event types emitted by Service.Subscribe for SSE and live clients.
+const (
+	EventSnapshot          = "snapshot"
+	EventSessionUpdated    = "session.updated"
+	EventSessionNeedsInput = "session.needs_input"
+	EventSessionCompleted  = "session.completed"
+	EventSessionRemoved    = "session.removed"
+	EventLocationUpdated   = "location.updated"
+)
+
+// Event is a structured live update broadcast to subscribed clients.
+type Event struct {
+	Type      string       `json:"type"`
+	Time      time.Time    `json:"time"`
+	SessionID string       `json:"session_id,omitempty"`
+	Session   *SessionView `json:"session,omitempty"`
+	Snapshot  *Snapshot    `json:"snapshot,omitempty"`
+}
+
+// Subscribe registers a live event listener. The subscriber receives an initial
+// EventSnapshot immediately, followed by incremental session/location diff
+// events whenever state changes. Background polling runs only while at least
+// one subscriber is active.
+func (s *Service) Subscribe(ctx context.Context) (<-chan Event, func()) {
+	ch := make(chan Event, 32)
+	s.hubMu.Lock()
+	cached := s.last
+	if cached != nil {
+		// Enqueue initial snapshot BEFORE adding ch to s.subs so no newer poll
+		// delta can overtake the initial snapshot.
+		snapCopy := *cached
+		ch <- Event{Type: EventSnapshot, Time: snapCopy.GeneratedAt, Snapshot: &snapCopy}
+	}
+	s.subs[ch] = struct{}{}
+	needPoller := s.stopPol == nil
+	if needPoller {
+		pollCtx, cancel := context.WithCancel(context.Background())
+		s.stopPol = cancel
+		go s.pollLoop(pollCtx)
+	}
+	s.hubMu.Unlock()
+
+	if cached == nil {
+		// Trigger a single coalesced poll so the poller itself emits the initial
+		// snapshot strictly in order before any subsequent deltas.
+		s.NotifyRefresh()
+	}
+
+	var stopOnce bool
+	unsubscribe := func() {
+		s.hubMu.Lock()
+		if stopOnce {
+			s.hubMu.Unlock()
+			return
+		}
+		stopOnce = true
+		delete(s.subs, ch)
+		if len(s.subs) == 0 && s.stopPol != nil {
+			s.stopPol()
+			s.stopPol = nil
+			s.last = nil
+		}
+		s.hubMu.Unlock()
+	}
+
+	go func() {
+		<-ctx.Done()
+		unsubscribe()
+	}()
+
+	return ch, unsubscribe
+}
+
+// NotifyRefresh triggers a coalesced poll diff for active subscribers after a
+// mutating action (e.g. send, permissions toggle, archive, kill).
+func (s *Service) NotifyRefresh() {
+	s.hubMu.Lock()
+	active := len(s.subs) > 0
+	if !active {
+		s.hubMu.Unlock()
+		return
+	}
+	if s.pollRunning {
+		s.pollDirty = true
+		s.hubMu.Unlock()
+		return
+	}
+	s.pollRunning = true
+	s.hubMu.Unlock()
+	go s.runCoalescedPoll(context.Background())
+}
+
+func (s *Service) pollLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.pollEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.triggerPoll(ctx)
+		}
+	}
+}
+
+func (s *Service) triggerPoll(ctx context.Context) {
+	s.hubMu.Lock()
+	if len(s.subs) == 0 {
+		s.hubMu.Unlock()
+		return
+	}
+	if s.pollRunning {
+		s.pollDirty = true
+		s.hubMu.Unlock()
+		return
+	}
+	s.pollRunning = true
+	s.hubMu.Unlock()
+	s.runCoalescedPoll(ctx)
+}
+
+func (s *Service) runCoalescedPoll(ctx context.Context) {
+	for {
+		s.pollOnce(ctx)
+		s.hubMu.Lock()
+		if !s.pollDirty || len(s.subs) == 0 || ctx.Err() != nil {
+			s.pollDirty = false
+			s.pollRunning = false
+			s.hubMu.Unlock()
+			return
+		}
+		s.pollDirty = false
+		s.hubMu.Unlock()
+	}
+}
+
+func (s *Service) pollOnce(ctx context.Context) {
+	snap, err := s.Snapshot(ctx, ListOptions{IncludeArchived: true})
+	if err != nil {
+		return
+	}
+	s.hubMu.Lock()
+	prev := s.last
+	copySnap := snap
+	s.last = &copySnap
+	subs := make([]chan Event, 0, len(s.subs))
+	for ch := range s.subs {
+		subs = append(subs, ch)
+	}
+	s.hubMu.Unlock()
+
+	if len(subs) == 0 {
+		return
+	}
+	events := diffSnapshots(prev, &snap)
+	if len(events) == 0 {
+		return
+	}
+	for _, ch := range subs {
+		lagged := false
+		for _, ev := range events {
+			select {
+			case ch <- ev:
+			default:
+				lagged = true
+			}
+		}
+		if lagged {
+			// Drain stale buffered deltas and enqueue a full resync snapshot so
+			// lagging subscribers never miss state transitions silently.
+			for {
+				select {
+				case <-ch:
+				default:
+					goto sendResync
+				}
+			}
+		sendResync:
+			resync := snap
+			select {
+			case ch <- Event{Type: EventSnapshot, Time: snap.GeneratedAt, Snapshot: &resync}:
+			default:
+			}
+		}
+	}
+}
+
+func diffSnapshots(prev, curr *Snapshot) []Event {
+	if prev == nil {
+		copySnap := *curr
+		return []Event{{Type: EventSnapshot, Time: curr.GeneratedAt, Snapshot: &copySnap}}
+	}
+	var events []Event
+	prevByID := make(map[string]SessionView, len(prev.Sessions))
+	for _, sv := range prev.Sessions {
+		prevByID[sv.ID] = sv
+	}
+	currByID := make(map[string]SessionView, len(curr.Sessions))
+	for _, sv := range curr.Sessions {
+		currByID[sv.ID] = sv
+		old, existed := prevByID[sv.ID]
+		if !existed {
+			svCopy := sv
+			events = append(events, Event{
+				Type:      EventSessionUpdated,
+				Time:      curr.GeneratedAt,
+				SessionID: sv.ID,
+				Session:   &svCopy,
+			})
+			continue
+		}
+		if !sessionViewEqual(old, sv) {
+			evType := EventSessionUpdated
+			switch {
+			case old.Waiting == "" && sv.Waiting != "":
+				evType = EventSessionNeedsInput
+			case (!old.Done && sv.Done) || (old.Activity == state.Working && sv.Activity == state.Idle && sv.Waiting == ""):
+				evType = EventSessionCompleted
+			}
+			svCopy := sv
+			events = append(events, Event{
+				Type:      evType,
+				Time:      curr.GeneratedAt,
+				SessionID: sv.ID,
+				Session:   &svCopy,
+			})
+		}
+	}
+	for id := range prevByID {
+		if _, exists := currByID[id]; !exists {
+			events = append(events, Event{
+				Type:      EventSessionRemoved,
+				Time:      curr.GeneratedAt,
+				SessionID: id,
+			})
+		}
+	}
+	if !locationsEqual(prev.Locations, curr.Locations) {
+		copySnap := *curr
+		events = append(events, Event{
+			Type:     EventLocationUpdated,
+			Time:     curr.GeneratedAt,
+			Snapshot: &copySnap,
+		})
+	}
+	return events
+}
+
+func sessionViewEqual(a, b SessionView) bool {
+	return a.State == b.State &&
+		a.Activity == b.Activity &&
+		a.Waiting == b.Waiting &&
+		a.Yolo == b.Yolo &&
+		a.Done == b.Done &&
+		a.Failed == b.Failed &&
+		a.Title == b.Title &&
+		a.Name == b.Name &&
+		a.Group == b.Group &&
+		a.Archived == b.Archived &&
+		a.LocationKey == b.LocationKey &&
+		a.PaneID == b.PaneID &&
+		a.Last.Equal(b.Last) &&
+		a.CtxPct == b.CtxPct &&
+		slices.Equal(a.Labels, b.Labels)
+}
+
+func locationsEqual(a, b []LocationView) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Key != b[i].Key ||
+			a[i].DisplayName != b[i].DisplayName ||
+			a[i].Live != b[i].Live ||
+			a[i].Origin != b[i].Origin ||
+			!slices.Equal(a[i].Agents, b[i].Agents) {
+			return false
+		}
+	}
+	return true
+}
