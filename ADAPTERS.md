@@ -27,7 +27,22 @@ AIDER_HOME = "~/.aider"
 ```
 
 - An enabled `kind = "harness"` adapter automatically registers a harness named `<name>` with `format = "adapter:<name>"`. If a `[[harness]]` entry with the same name already exists, its `format` is switched to `"adapter:<name>"` while retaining any fallback settings.
-- An enabled `kind = "mux"` adapter can be selected via `mux = "<name>"` in `config.toml`.
+- An enabled `kind = "mux"` adapter can be selected via `mux = "<name>"` in `config.toml`, or aggregated alongside built-in multiplexers using `muxes = ["tmux", "wezterm", "desktop"]`.
+
+## Multi-Mux Aggregation (`muxes`)
+
+Set `muxes = [...]` in `config.toml` to aggregate live Targets across multiple active Layer-2 multiplexers simultaneously (for example, `tmux` plus `wezterm` or a desktop window manager):
+
+```toml
+muxes = ["tmux", "desktop"]
+
+[[adapter]]
+name = "desktop"
+kind = "mux"
+exec = ["~/.local/bin/ax-mux-desktop", "--backend", "auto"]
+```
+
+AX queries all active configured backends in parallel, namespaces every Location instance and Target by its owning backend, and routes `focus`, `send`, `readScreen`, `close`, and location actions back to the owning backend. Inactive backends (for example, a desktop WM when connected over headless SSH) are skipped cleanly. Moving a window between two different multiplexers is rejected explicitly rather than faked.
 
 ## Transport & Lifecycle
 
@@ -117,4 +132,20 @@ ax adapter list
 ax adapter probe
 ```
 
-See `examples/ax-adapter-sample/main.go` for a complete, zero-dependency reference plugin in Go.
+## Reference Plugins
+
+Three zero-dependency Go reference plugins live under `examples/`:
+
+- `examples/ax-adapter-sample`: minimal dual-kind (`harness` + `mux`) scaffold demonstrating every v1 protocol method.
+- `examples/ax-mux-wezterm`: Layer-2 mux adapter driving WezTerm over `wezterm cli` IPC (`inventory`, `focus`, `open`, `place`, `locations`, `readScreen`, `send`, `close`).
+- `examples/ax-mux-desktop`: Layer-2 mux adapter treating desktop window managers and GUI terminals as multiplexers — supports Hyprland (`hyprctl`), Sway/i3 (`swaymsg`/`i3-msg`), macOS AeroSpace (`aerospace`), and Windows Terminal (`wt`). Advertises capabilities honestly (`inventory`, `focus`, `open`, `close` for tiling WMs; `open` only for `wt`) and never fabricates `readScreen` or `send`.
+
+Build and validate any of them directly:
+
+```sh
+go build -o ~/.local/bin/ax-mux-wezterm ./examples/ax-mux-wezterm
+ax adapter check ~/.local/bin/ax-mux-wezterm
+
+go build -o ~/.local/bin/ax-mux-desktop ./examples/ax-mux-desktop
+ax adapter check ~/.local/bin/ax-mux-desktop
+```

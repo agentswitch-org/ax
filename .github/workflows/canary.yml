@@ -1,0 +1,47 @@
+name: Canary & Adapter Conformance
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 13:00 UTC check of adapter protocol conformance & harness CLI contracts.
+    - cron: '0 13 * * 1'
+
+jobs:
+  conformance:
+    name: adapter conformance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: adapter & reference plugin conformance (race)
+        run: go test -race -count=1 -v ./internal/adapter ./examples/...
+
+      - name: harness CLI canary contracts
+        env:
+          AX_TEST_CANARY: "1"
+        run: go test -count=1 -v ./internal/harness -run TestHarnessCanary
+
+  conformance-windows:
+    name: adapter conformance (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: build reference plugins
+        run: go build ./examples/...
+
+      - name: adapter & reference plugin conformance
+        run: go test -count=1 -v ./internal/adapter ./examples/...

@@ -222,7 +222,7 @@ Press `Y` once on one highlighted local Session to enable YOLO; press `Y` again 
 
 The built-ins use Grok always-approve / ask, Claude bypass / manual, Codex bypass / workspace-write with on-request approval, and Antigravity bypass / plan. Pi has no native approval gate: its rows show ☠︎ and `Y` explains why there’s no switch. This describes stock Pi, not an extension or an outer sandbox. Set `always_yolo = false` on a guarded Pi adapter. OpenCode can ask for approval and does not get a skull merely because AX has no built-in toggle. An adapter needs `resume_argv`, `skip_permissions`, and `guarded_permissions` to offer both choices. A bold, centered `☠︎` in the YOLO column marks a detected bypass. For a saved Codex thread without a verified process, it shows the last recorded setting, not whether the thread is running. A blank cell is not proof of sandboxing. Press `\` to show or resize the column.
 
-**Larger monochrome badge on macOS:** With the AX Badge terminal font, `large_skull_font = true` in the top level of the AX config renders the same skull 20% larger, centered even in a two-cell column. At one cell there isn’t room, so AX uses the plain glyph. To build the optional font locally, run `tools/macos-badge-font.py` with Python as described in its docstring. It uses the installed Menlo and JetBrains Mono Nerd Font faces; no fonts ship with AX. Install the generated faces and select **AX Badge Mono** in the terminal profile before enabling the setting. Leave it off in terminals without that font.
+**Larger monochrome badge on macOS:** With the AX Badge terminal font, `large_skull_font = true` in the top level of the AX config renders the same monochrome skull ~56% larger (30% bigger than the initial 1.2× face, tunable via `--scale`), centered cleanly across both even and odd column widths. At one cell there isn’t room, so AX uses the plain glyph. To build the optional font locally, run `tools/macos-badge-font.py` with Python as described in its docstring. It uses the installed Menlo and JetBrains Mono Nerd Font faces; no fonts ship with AX. Install the generated faces and select **AX Badge Mono** in the terminal profile before enabling the setting. Leave it off in terminals without that font.
 
 **Ctx%** (`ctx`) shows the latest context use as a whole percentage, such as `19%`. Press `\` to enable **Ctx ratio** (`ctx_ratio`) for tokens used versus the window size, such as `21K/128K`. You can show either column or both. Cells stay blank when the value is unknown or too wide to fit. Press `z` to fit the column.
 
@@ -403,6 +403,84 @@ to run `ax pick`. In iTerm2, assign an AX profile to **New Tab with Profile**.
 Windows Terminal's `newTab` action can run `ax.exe pick` or
 `wsl.exe -d Debian --exec ax pick`. Use an absolute executable path if necessary.
 AX does not intercept keys after handing off to the harness.
+
+## HTTP API, Web Companion, and MCP Server
+
+AX stays zero-daemon by default: ordinary CLI and picker commands run directly and exit. When you want a browser companion, phone dashboard over Tailscale, or structured agent tooling over MCP, opt into either optional server:
+
+### `ax serve` (HTTP/SSE API + embedded Web UI)
+
+```sh
+ax serve                                 # http://127.0.0.1:7742 + embedded web UI
+ax serve --read-only                     # browse, search, preview, SSE events only
+ax serve --no-terminal                   # API/UI mutations without browser PTY attach
+ax serve --unix ~/.local/state/ax/api.sock
+ax serve --listen 0.0.0.0:7742 --allow-remote
+```
+
+`ax serve` binds loopback (`127.0.0.1:7742`) by default and refuses non-loopback addresses without `--allow-remote` (or `[server].allow_remote = true`). All `/api/v1/*` routes (except `/api/v1/health` and the OIDC login/callback routes) require authentication: a 256-bit Bearer token stored at `~/.local/state/ax/serve-token` (`0600`), a local `[[server.user]]` PBKDF2-SHA256 account, a reverse-proxy trusted header (`oauth2-proxy`, Tailscale, Authelia, Authentik), or direct OAuth2/OIDC Authorization Code + PKCE SSO. Browser sign-ins exchange credentials for an `HttpOnly; SameSite=Strict` revocable signed session cookie (`serve-session-key`). Mutating endpoints and interactive PTY WebSockets enforce same-origin checks, per-identity write authorization, and return `403` in `--read-only` mode.
+
+Configure defaults, reverse proxies, local users, and SSO in `~/.config/ax/config.toml` under `[server]` (CLI flags override config values):
+
+```toml
+[server]
+listen = "127.0.0.1:7742"
+public_url = "https://ax.example.com"
+trusted_proxies = ["127.0.0.1/32", "::1/128"] # CIDRs/IPs trusted for X-Forwarded-* and SSO headers
+token_auth = true                             # set false once password or SSO auth is configured
+
+# Local username + PBKDF2-SHA256 password accounts (`ax serve hash-password`)
+[[server.user]]
+username = "noah"
+password_hash = "pbkdf2-sha256$210000$..."
+read_only = false
+
+# Option A: Reverse-proxy SSO (e.g. oauth2-proxy + Microsoft Entra ID or Tailscale)
+[server.sso]
+label = "Entra SSO"
+header = "X-Auth-Request-Email"
+login_url = "/oauth2/start?rd=/"
+logout_url = "/oauth2/sign_out"
+allowed_users = ["noah@example.com"]
+read_only_users = []
+
+# Option B: Direct OIDC / OAuth2 Authorization Code + PKCE callback
+# Register <public_url>/api/v1/auth/callback as your IdP redirect URI:
+# [server.sso]
+# label = "Entra SSO"
+# issuer_url = "https://login.microsoftonline.com/<tenant-id>/v2.0"
+# client_id = "<app-client-id>"
+# client_secret_env = "AX_SSO_CLIENT_SECRET"
+# allowed_users = ["noah@example.com"]
+```
+
+Endpoints cover session snapshots (`GET /api/v1/sessions`), transcript turns (`GET /api/v1/sessions/{id}/turns`), transcript search (`GET /api/v1/search`), locations (`GET /api/v1/locations`), live Server-Sent Events (`GET /api/v1/events`), live Target layout and actions (`GET /api/v1/sessions/{id}/target`, `GET /api/v1/targets/layout`, `POST /api/v1/targets/action`), interactive PTY WebSockets (`GET /api/v1/sessions/{id}/terminal`, `GET /api/v1/locations/terminal`, `GET /api/v1/targets/pane-stream`), OIDC login/callback (`GET /api/v1/auth/sso/login`, `GET /api/v1/auth/callback`), adapters, metrics, and actions (`launch`, `focus`, `resume`, `send`, `permissions`, `move`, `convert`, `metadata`, `kill`). Opening `/` serves an embedded offline AX Web viewport (`index.html`, `app.css`, `app.js`, `markdown.js`, and vendored `xterm.js` under strict `script-src 'self'` CSP): pressing `Enter` or clicking a selected session opens its enclosing mux Target — agent panes open in the structured Pretty view with one-key toggle (`t` / `Ctrl-s t`) to raw PTY streaming, shell panes stream live via tmux control mode or an `@ax_viewer`-tagged grouped viewer session, and `Ctrl-s a` returns to the Sessions list without disturbing your desktop tmux window.
+
+### `ax mcp` (MCP JSON-RPC stdio server)
+
+```sh
+ax mcp                # full toolset over stdio
+ax mcp --read-only    # read-only inspection tools only
+```
+
+`ax mcp` speaks Model Context Protocol (`2024-11-05`) over newline-delimited JSON-RPC 2.0 on stdio. Read tools expose `ax_list_sessions`, `ax_search_transcripts`, `ax_read_turns`, `ax_list_locations`, `ax_list_adapters`, and `ax_metrics`. Without `--read-only`, it also exposes `ax_focus_session`, `ax_send_message`, and `ax_update_metadata`.
+
+## External Adapters & Multi-Mux Aggregation
+
+AX separates coding harnesses (Layer 1) from multiplexers and window managers (Layer 2) via an opt-in JSON-RPC 2.0 stdio adapter protocol. Register external harness or mux plugins explicitly with `[[adapter]]` in `~/.config/ax/config.toml` and verify them with `ax adapter check`, `ax adapter list`, and `ax adapter probe`.
+
+To aggregate live Targets across multiple multiplexers simultaneously (for example `tmux` plus WezTerm or a desktop window manager), list them in `muxes`:
+
+```toml
+muxes = ["tmux", "desktop"]
+
+[[adapter]]
+name = "desktop"
+kind = "mux"
+exec = ["~/.local/bin/ax-mux-desktop", "--backend", "auto"]
+```
+
+See [ADAPTERS.md](ADAPTERS.md) for the v1 protocol specification and the reference Go plugins under `examples/` (`ax-adapter-sample`, `ax-mux-wezterm`, and `ax-mux-desktop` for Hyprland, Sway/i3, AeroSpace, and Windows Terminal).
 
 ## Upgrading
 
