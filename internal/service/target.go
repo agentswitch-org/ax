@@ -196,7 +196,11 @@ func (s *Service) ResolvePaneStream(ctx context.Context, loc mux.Location, paneI
 // (when paneID != "") that paneID is a member of that exact (sessionID, windowID)
 // Target.
 func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowID, paneID string) error {
-	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, "-u", "list-panes", "-t", windowID, "-F", "#{session_id}\t#{window_id}\t#{pane_id}")
+	target := windowID
+	if sessionID != "" {
+		target = sessionID + ":" + windowID
+	}
+	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, "-u", "list-panes", "-t", target, "-F", "#{session_id}\t#{window_id}\t#{pane_id}")
 	if err != nil {
 		return fmt.Errorf("%w: Target %s unavailable", ErrNotFound, windowID)
 	}

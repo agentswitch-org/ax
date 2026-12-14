@@ -1,0 +1,1382 @@
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageClass, ageOf, api, applyHighlight, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
+import { buildLocationRows, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
+import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
+import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
+
+// --- Sessions Filtering, Sorting & Grouping ---
+export function recomputeRows() {
+  buildLocationRows();
+  const all = (S.snap && S.snap.sessions) || [];
+  const locs = (S.snap && S.snap.locations) || [];
+  const locByKey = Object.fromEntries(locs.map((l) => [l.key, l]));
+  const selLoc = selectedLocRow();
+
+  // Build agent-to-locations membership for stopped history rows
+  const agentsInLoc = new Map();
+  const agentsInParent = new Map();
+  const agentsInLiveTargets = new Set();
+  const agentsAnywhere = new Set();
+  for (const l of locs) {
+    const ids = new Set([...(l.agents || []), ...(l.latest || [])]);
+    if (!ids.size) continue;
+    for (const id of ids) {
+      agentsAnywhere.add(id);
+      if (l.live) agentsInLiveTargets.add(id);
+    }
+    agentsInLoc.set(l.key, ids);
+    const pSet = agentsInParent.get(l.parent_key) || new Set();
+    ids.forEach((id) => pSet.add(id));
+    agentsInParent.set(l.parent_key, pSet);
+  }
+
+  const activeFilterMode = S.mode !== "normal" ? S.mode : S.committedMode;
+  const q = S.query.trim().toLowerCase();
+
+  let list = [];
+  for (const s of all) {
+    // State filter
+    if (S.stateFilter === "archived") {
+      if (!s.archived) continue;
+    } else {
+      if (s.archived) continue;
+      if (S.stateFilter === "live" && s.state !== "live") continue;
+      if (S.stateFilter === "needs you" && !s.waiting) continue;
+      if (S.stateFilter === "working" && !(s.state === "live" && s.activity === "working")) continue;
+      if (S.stateFilter === "idle" && !(s.state === "live" && s.activity !== "working" && !s.waiting)) continue;
+    }
+
+    // Optional multi-mux filter when multiple muxes are active
+    if (S.muxFilter) {
+      const sLoc = locByKey[s.location_key];
+      const owner = sLoc && (sLoc.instance || "").includes("::")
+        ? sLoc.instance.split("::")[0]
+        : ((s.locator || "").includes(":") && (S.snap.active_muxes || []).includes((s.locator || "").split(":")[0]) ? s.locator.split(":")[0] : "");
+      if (s.state === "live" && owner && owner !== S.muxFilter) continue;
+      if (s.state !== "live" && !selLoc.locKey && selLoc.kind === "live") continue;
+    }
+
+    // Location filter
+    let historyDim = false;
+    if (selLoc.kind === "live") {
+      if (s.state !== "live") {
+        if (!S.locHideClosed && agentsInLiveTargets.has(s.id)) {
+          historyDim = true;
+        } else {
+          continue;
+        }
+      }
+    } else if (selLoc.kind === "none") {
+      if (s.location_key || agentsAnywhere.has(s.id)) continue;
+    } else if (selLoc.kind === "parent") {
+      const sLoc = locByKey[s.location_key];
+      const liveInParent = s.state === "live" && sLoc && sLoc.parent_key === selLoc.parentKey;
+      const histInParent = (agentsInParent.get(selLoc.parentKey) || new Set()).has(s.id);
+      if (!liveInParent) {
+        if (!S.locHideClosed && histInParent) historyDim = true;
+        else continue;
+      }
+    } else if (selLoc.kind === "target") {
+      const liveInTarget = s.state === "live" && s.location_key === selLoc.locKey;
+      const histInTarget = (agentsInLoc.get(selLoc.locKey) || new Set()).has(s.id);
+      if (!liveInTarget) {
+        if (!S.locHideClosed && histInTarget) historyDim = true;
+        else continue;
+      }
+    }
+
+    // Search / Filter query
+    if (q) {
+      if (activeFilterMode === "search") {
+        if (S.searchHits && !S.searchHits.has(s.id)) continue;
+      } else if (activeFilterMode === "filter_col" && S.filterColKey) {
+        if (!cellPlainText(S.filterColKey, s).toLowerCase().includes(q)) continue;
+      } else if (activeFilterMode === "filter") {
+        const hay = [
+          s.harness, s.name, s.title, s.dir, s.model, s.id,
+          s.locator, s.location_path, s.group, (s.labels || []).join(" "), s.host
+        ].join(" ").toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+    }
+
+    list.push({ s, historyDim });
+  }
+
+  // Sort by S.sortColKey / S.sortDesc
+  const sortKey = S.sortColKey || "age";
+  const desc = S.sortDesc;
+  const val = (item) => {
+    const s = item.s;
+    switch (sortKey) {
+      case "status": return statusRank(s);
+      case "state": return s.state === "live" ? 0 : s.state === "crash" ? 1 : 2;
+      case "activity": case "spin": return s.activity === "working" ? 0 : s.state === "live" ? 1 : 2;
+      case "yolo": return s.yolo ? 0 : 1;
+      case "archived": return s.archived ? 0 : 1;
+      case "opened": return s.last_opened ? new Date(s.last_opened).getTime() : 0;
+      case "age": return new Date(s.last || s.created || 0).getTime();
+      case "ctx": return s.ctx_pct || 0;
+      case "ctx_ratio": return s.ctx_window ? (s.ctx_tok / s.ctx_window) : 0;
+      case "cost": return s.has_cost ? s.cost : -1;
+      case "tokens": return (s.in_tok || 0) + (s.out_tok || 0);
+      default: return cellPlainText(sortKey, s).toLowerCase();
+    }
+  };
+  list.sort((a, b) => {
+    const av = val(a), bv = val(b);
+    let c = av < bv ? -1 : av > bv ? 1 : 0;
+    if (desc) c = -c;
+    return c || (a.s.id < b.s.id ? -1 : 1);
+  });
+
+  // Optional grouping
+  if (S.groupBy === "none") {
+    S.rows = list.map((it) => ({ kind: "session", s: it.s, historyDim: it.historyDim }));
+  } else {
+    const groups = new Map();
+    for (const it of list) {
+      const s = it.s;
+      let gk = "(none)";
+      if (S.groupBy === "harness") gk = s.harness || "(unknown)";
+      else if (S.groupBy === "dir") gk = tildeTail(s.dir, 0) || "(no dir)";
+      else if (S.groupBy === "location") gk = s.location_path || "(no location)";
+      else if (S.groupBy === "model") gk = shortModel(s.model);
+      else if (S.groupBy === "run") gk = s.group || "(no run)";
+      else if (S.groupBy === "state") gk = s.waiting ? "needs you" : s.activity === "working" ? "working" : s.state || "stopped";
+      const arr = groups.get(gk) || [];
+      arr.push(it);
+      groups.set(gk, arr);
+    }
+    const out = [];
+    for (const [label, members] of groups.entries()) {
+      let working = 0, waiting = 0, live = 0, cost = 0, latest = 0;
+      for (const it of members) {
+        if (it.s.waiting) waiting++;
+        else if (it.s.activity === "working") working++;
+        if (it.s.state === "live") live++;
+        if (it.s.has_cost) cost += it.s.cost;
+        const t = new Date(it.s.last || it.s.created || 0).getTime();
+        if (t > latest) latest = t;
+      }
+      const collapsed = S.collapsedGroups.has(label);
+      out.push({ kind: "group", label, count: members.length, working, waiting, live, cost, latest, collapsed });
+      if (!collapsed) {
+        for (const it of members) out.push({ kind: "session", s: it.s, historyDim: it.historyDim });
+      }
+    }
+    S.rows = out;
+  }
+
+  // Preserve cursor on previously selected session if still visible
+  if (S.selectedSessionId) {
+    const idx = S.rows.findIndex((r) => r.kind === "session" && r.s.id === S.selectedSessionId);
+    if (idx >= 0) S.cursor = idx;
+  }
+  if (S.rows.length === 0) {
+    S.cursor = 0;
+    S.selectedSessionId = "";
+  } else {
+    S.cursor = Math.max(0, Math.min(S.rows.length - 1, S.cursor));
+    const cur = S.rows[S.cursor];
+    if (cur.kind === "session") S.selectedSessionId = cur.s.id;
+  }
+}
+
+export function currentRow() {
+  return S.rows[S.cursor] || null;
+}
+
+export function currentSession() {
+  const r = currentRow();
+  return r && r.kind === "session" ? r.s : null;
+}
+
+export function selectedSessionIDs() {
+  const ids = new Set(S.marks);
+  if (S.visualAnchor >= 0 && S.rows.length) {
+    const lo = Math.min(S.visualAnchor, S.cursor);
+    const hi = Math.max(S.visualAnchor, S.cursor);
+    for (let i = lo; i <= hi; i++) {
+      if (S.rows[i] && S.rows[i].kind === "session") ids.add(S.rows[i].s.id);
+    }
+  }
+  if (!ids.size) {
+    const cur = currentSession();
+    if (cur) ids.add(cur.id);
+  }
+  return Array.from(ids);
+}
+
+export function inVisual(i) {
+  if (S.visualAnchor < 0) return false;
+  const lo = Math.min(S.visualAnchor, S.cursor);
+  const hi = Math.max(S.visualAnchor, S.cursor);
+  return i >= lo && i <= hi;
+}
+
+
+export function renderMobileFilterBar() {
+  const bar = $("mobile-filter-bar");
+  if (!bar) return;
+  const mob = isMobile();
+  bar.hidden = !mob;
+  if (!mob) return;
+
+  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived);
+  const liveN = all.filter((s) => s.state === "live").length;
+  const needN = all.filter((s) => s.waiting === "input" || s.waiting === "auth").length;
+  const workN = all.filter((s) => s.state === "live" && s.activity === "working").length;
+
+  const pills = [
+    { key: "all", label: "All", count: all.length },
+    { key: "live", label: "Live", count: liveN },
+    ...(needN > 0 || S.stateFilter === "needs you" ? [{ key: "needs you", label: "Needs you", count: needN, alert: needN > 0 }] : []),
+    { key: "working", label: "Working", count: workN },
+    { key: "idle", label: "Idle", count: Math.max(0, liveN - workN) },
+  ];
+  const host = $("mobile-filter-pills");
+  const html = pills.map((p) => {
+    const act = S.stateFilter === p.key ? " active" : "";
+    const al = p.alert ? " alert" : "";
+    return `<button type="button" class="mob-chip${act}${al}" data-mstate="${esc(p.key)}">${esc(p.label)}${p.count > 0 ? `<span class="mob-chip-cnt">${p.count}</span>` : ""}</button>`;
+  }).join("");
+  if (host._lastHTML !== html) {
+    host._lastHTML = html;
+    host.innerHTML = html;
+  }
+
+  const inp = $("mobile-search-input");
+  const clr = $("mobile-search-clear");
+  if (inp && document.activeElement !== inp) inp.value = S.query;
+  if (clr) clr.hidden = !S.query;
+}
+
+export function renderNavbar() {
+  const snap = S.snap || {};
+  const all = (snap.sessions || []).filter((s) => !s.archived);
+  const visSessions = S.rows.filter((r) => r.kind === "session").length;
+  const liveN = all.filter((s) => s.state === "live").length;
+  const needN = all.filter((s) => s.waiting === "input" || s.waiting === "auth").length;
+  const totalCost = all.reduce((acc, s) => acc + (s.has_cost ? s.cost : 0), 0);
+  const themeIcon = themeToggleIconSVG();
+
+  if (isMobile()) {
+    const curLoc = selectedLocRow();
+    const locFiltered = curLoc && curLoc.kind !== "all" && curLoc.kind !== "live";
+    const drawerSvg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h7"/></svg>`;
+    const locLbl = locFiltered ? `<button type="button" class="mob-loc-badge" id="nav-mob-loc" title="Filtered by Location: ${esc(curLoc.path)}">${esc(curLoc.label)}</button>` : "";
+    $("nav-left").innerHTML = [
+      `<button type="button" class="nav-pill icon-btn mob-nav-btn${locFiltered ? " has-dot" : ""}" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
+      `<span class="brand-mark"><span class="ax-tile">ax</span></span>`,
+      locLbl,
+    ].filter(Boolean).join("");
+
+    const connBadge = S.conn !== "live"
+      ? `<span class="nav-pill" style="color:var(--yellow);cursor:default;height:30px;padding:0 7px">${esc(S.conn)}…</span>`
+      : "";
+    $("nav-right").innerHTML = [
+      needN > 0 ? `<button type="button" class="nav-pill alert" id="nav-need" style="height:30px;padding:0 8px" aria-label="${needN} sessions need you">⚑ ${needN}</button>` : "",
+      connBadge,
+      !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" style="height:30px;padding:0 10px" aria-label="New session"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
+      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-theme" aria-label="Toggle theme">${themeIcon}</button>`,
+    ].filter(Boolean).join("");
+
+    $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
+    $("nav-mob-loc")?.addEventListener("click", () => setMobileDrawer(true));
+    $("nav-need")?.addEventListener("click", () => { S.stateFilter = S.stateFilter === "needs you" ? "all" : "needs you"; recomputeAndRender(); });
+    $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
+    $("nav-theme")?.addEventListener("click", toggleTheme);
+    renderMobileFilterBar();
+    return;
+  }
+
+  renderMobileFilterBar();
+
+  let modeBadge = "";
+  if (S.mode !== "normal" || S.locTyping) modeBadge = `<span class="mode-badge mode-insert" title="Typing in filter or search input (Enter to commit, Esc to exit)">INSERT</span>`;
+  else if (S.visualAnchor >= 0 || S.locVisualAnchor) modeBadge = `<span class="mode-badge mode-visual" title="Visual range selection active (v to mark range, Esc to clear)">VISUAL</span>`;
+
+  const activeMuxes = (snap.active_muxes || []).filter(Boolean);
+  if (S.muxFilter && !activeMuxes.includes(S.muxFilter)) S.muxFilter = "";
+  const muxFilterPill = activeMuxes.length > 1
+    ? `<span class="nav-pill" id="nav-mux-flt" title="Filter by active multiplexer: ${esc(S.muxFilter || "all")} (click to cycle)"><span class="c-dim">Mux</span> <b>${esc(S.muxFilter || "all")}</b> <span class="c-dim">▾</span></span>`
+    : "";
+
+  const parts = [
+    `<span class="brand-mark" title="AgentSwitch (AX) — Agent Session and Target switcher"><span class="ax-tile">ax</span>${snap.version ? `<span class="brand-ver" title="AX build version: ${esc(snap.version)}">${esc(snap.version)}</span>` : ""}</span>`,
+    `<span class="bar-sep"></span>`,
+    modeBadge,
+    `<span class="nav-pill" id="nav-state" title="Filter sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
+    `<span class="nav-pill" id="nav-group" title="Group sessions by: ${esc(S.groupBy)} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(S.groupBy)}</b> <span class="c-dim">▾</span></span>`,
+    muxFilterPill,
+  ];
+  if (needN > 0) {
+    parts.push(`<span class="nav-pill alert" id="nav-need" title="${needN} session${needN === 1 ? "" : "s"} waiting for your input — click to filter">⚑ ${needN} need${needN === 1 ? "s" : ""} you</span>`);
+  }
+  if (S.committedMode === "filter" && S.query) {
+    parts.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active session filter — click or press Esc to clear">filter: ${esc(S.query)} ×</span>`);
+  } else if (S.committedMode === "filter_col" && S.query) {
+    parts.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active column filter on ${esc(colLabel(S.filterColKey))} — click or press Esc to clear">${esc(colLabel(S.filterColKey))}: ${esc(S.query)} ×</span>`);
+  } else if (S.committedMode === "search" && S.query) {
+    parts.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active transcript search — click or press Esc to clear">search: ${esc(S.query)} ×</span>`);
+  }
+  if (S.visualAnchor >= 0) {
+    parts.push(`<span class="nav-pill active-filter" title="Visual range active — press v to mark, Esc to clear">${selectedSessionIDs().length} in range</span>`);
+  }
+  if (S.marks.size > 0) {
+    parts.push(`<span class="nav-pill" style="color:var(--magenta);border-color:color-mix(in srgb,var(--magenta) 40%,transparent)" title="${S.marks.size} marked session${S.marks.size === 1 ? "" : "s"} for batch actions (Esc to clear)">${S.marks.size} marked</span>`);
+  }
+  $("nav-left").innerHTML = parts.filter(Boolean).join("");
+
+  const countStr = visSessions !== all.length ? `${visSessions}/${all.length} sessions` : `${all.length} sessions`;
+  const liveStr = liveN > 0 ? ` · ${liveN} live` : "";
+  const costPart = totalCost > 0 && S.columns.includes("cost") ? ` · ${costShort(totalCost)}` : "";
+  const muxBadgeText = activeMuxes.length > 1 ? activeMuxes.join(" + ") : (snap.mux || "");
+  const connWarn = S.conn !== "live"
+    ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Live event stream status: ${esc(S.conn)}">${esc(S.conn)}…</span>`
+    : "";
+  const right = [
+    `<span class="nav-pill muted mono" title="${visSessions} visible of ${all.length} non-archived sessions (${liveN} live)">${esc(countStr + liveStr + costPart)}</span>`,
+    muxBadgeText ? `<span class="nav-pill muted mono" title="Active multiplexer backend: ${esc(muxBadgeText)}">${esc(muxBadgeText)}</span>` : "",
+    S.readOnly ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Read-only server mode (mutations disabled)">Read-only</span>` : "",
+    connWarn,
+    `<span class="bar-sep"></span>`,
+    !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" title="New Session (c)" style="height:28px"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
+    `<button type="button" class="nav-pill icon-btn" id="nav-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}">${themeIcon}</button>`,
+  ];
+  $("nav-right").innerHTML = right.filter(Boolean).join("");
+
+  $("nav-state")?.addEventListener("click", () => { cycleState(); });
+  $("nav-group")?.addEventListener("click", () => { cycleGroup(); });
+  $("nav-mux-flt")?.addEventListener("click", () => {
+    const order = ["", ...activeMuxes];
+    S.muxFilter = order[(order.indexOf(S.muxFilter) + 1) % order.length];
+    recomputeAndRender();
+  });
+  $("nav-need")?.addEventListener("click", () => { S.stateFilter = "needs you"; recomputeAndRender(); });
+  $("nav-clear-flt")?.addEventListener("click", clearFilter);
+  $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
+  $("nav-theme")?.addEventListener("click", toggleTheme);
+}
+
+
+export function syncSpinGlyphs(root) {
+  if (!root) return;
+  const glyph = SPINNER[S.frame % SPINNER.length];
+  const nodes = root.querySelectorAll(".spin-glyph");
+  for (let i = 0; i < nodes.length; i++) nodes[i].textContent = glyph;
+}
+
+export function renderColumnsHeader() {
+  const selCol = S.focus === "sessions" ? S.selCol : -1;
+  const arrow = S.sortDesc ? "▾" : "▴";
+  let html = `<span class="col-gutter-h" title="Session status indicator"></span>`;
+  S.columns.forEach((key, i) => {
+    const wPx = colWidthPx(key);
+    const lab = colLabel(key);
+    const colInfo = COL_BY_KEY[key];
+    const colHelp = colInfo ? colInfo.help : `Tag column (${lab})`;
+    const sortNote = (key === "yolo" || key === "spin") ? "" : " · Click to select/sort (s)";
+    const sortArrow = (key === S.sortColKey && key !== "yolo" && key !== "spin")
+      ? `<span class="c-cyan">${arrow}</span>` : "";
+    html += `<span class="col-h ${i === selCol ? "selected" : ""}" style="width:${wPx}px;flex:0 0 ${wPx}px" data-col="${i}" title="${esc((lab || key) + " — " + colHelp + sortNote)}">
+      <span class="col-h-label">${esc(lab)}${sortArrow}</span>
+      <span class="col-h-sep" data-resize-col="${i}" title="Drag to resize ${esc(lab || key)} column ([ / ])"></span>
+    </span>`;
+  });
+  const hdr = $("col-header");
+  if (hdr._lastHTML !== html) {
+    hdr._lastHTML = html;
+    hdr.innerHTML = html;
+  }
+}
+
+export function renderSessions() {
+  renderColumnsHeader();
+  const list = $("sessions-list");
+  if (!S.rows.length) {
+    const hasActiveFilter = !!(S.query || S.committedMode || S.stateFilter !== "all" || S.muxFilter);
+    const emptyHTML = `<div class="empty-state">
+      <div>No matching sessions</div>
+      <div style="display:flex;align-items:center;gap:8px">
+        ${hasActiveFilter ? `<button type="button" class="term-btn sm" id="empty-reset" title="Reset active filters (Ctrl-r)">Clear filters</button>` : ""}
+        ${!S.readOnly ? `<button type="button" class="term-btn sm primary" id="empty-new" title="Launch new session (${esc(keyFor("new", "c"))})">New session (${esc(keyFor("new", "c"))})</button>` : ""}
+      </div>
+    </div>`;
+    if (list._lastHTML !== emptyHTML) {
+      list._lastHTML = emptyHTML;
+      list.innerHTML = emptyHTML;
+      $("empty-reset")?.addEventListener("click", resetView);
+      $("empty-new")?.addEventListener("click", () => openNewSessionModal(false));
+    }
+    return;
+  }
+
+  const mob = isMobile();
+  const html = S.rows.map((r, i) => {
+    const isCur = i === S.cursor;
+    if (r.kind === "group") {
+      const cls = isCur ? (S.focus === "sessions" ? "selected-focus" : "selected-blur") : "";
+      const arr = r.collapsed ? "▸" : "▾";
+      const info = [`${r.count} session${r.count === 1 ? "" : "s"}`];
+      const ph = [];
+      if (r.working) ph.push(`<span class="c-green">${r.working} working</span>`);
+      if (r.waiting) ph.push(`<span class="c-red">${r.waiting} waiting</span>`);
+      if (ph.length) info.push(ph.join(" · "));
+      else if (r.live) info.push(`<span class="c-green">${r.live} live</span>`);
+      if (r.cost > 0 && S.columns.includes("cost")) info.push(costShort(r.cost));
+      if (r.latest) info.push(ageOf(new Date(r.latest).toISOString()));
+      return `<div class="group-row ${cls}" data-ri="${i}" data-row-key="${esc("g:" + r.label)}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
+        <span class="c-cyan-b">${arr} ${esc(r.label)}</span>
+        <span class="c-dim mono" style="font-size:11.5px">${info.join(" · ")}</span>
+      </div>`;
+    }
+
+    const s = r.s;
+    const marked = S.marks.has(s.id) || inVisual(i);
+    const selCls = isCur ? (S.focus === "sessions" ? "selected-focus" : "selected-blur") : (marked ? "marked" : "");
+    const extraCls = (s.archived ? " archived" : "") + (r.historyDim ? " history-dim" : "");
+
+    let gutter = "";
+    const needRed = s.waiting === "input" || s.waiting === "auth";
+    const needYel = !needRed && (s.done || s.failed);
+    if (marked) gutter = `<span class="c-mag-b" title="Marked for batch action">+</span>`;
+    else if (needRed) gutter = `<span class="attn-dot red" title="Waiting for your input"></span>`;
+    else if (needYel) gutter = `<span class="attn-dot yellow" title="Unread update / finished"></span>`;
+    else if (s.state === "live" && s.activity === "working") gutter = `<span class="c-green mono spin-glyph" title="Agent is actively working">${SPINNER[0]}</span>`;
+    else if (s.state === "live") gutter = `<span style="width:6px;height:6px;border-radius:99px;background:var(--green);opacity:0.55;display:inline-block" title="Live session (idle)"></span>`;
+
+    if (mob) {
+      const ts = s.last || s.created;
+      const age = ageOf(ts) || "";
+      const subMeta = [];
+      const stHTML = statusHTML(s, false);
+      if (stHTML) subMeta.push(stHTML);
+      if (s.location_path) subMeta.push(`<span class="c-dim">${esc(s.location_path)}</span>`);
+      else if (s.dir) subMeta.push(`<span class="c-dim">${esc(tildeTail(s.dir, 0))}</span>`);
+      if (s.ctx_pct >= 60) {
+        const ctxCls = s.ctx_pct >= 85 ? "c-red-b" : "c-yellow";
+        subMeta.push(`<span class="${ctxCls}">${s.ctx_pct}%</span>`);
+      }
+      const yoloMark = s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">☠︎</span>` : "";
+      const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="${i}" aria-label="Session actions">⋯</button>` : "";
+      return `<div class="sess-card ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc("s:" + s.id)}">
+        <div class="sess-card-gutter">${gutter || `<span class="mob-idle-dot"></span>`}</div>
+        <div class="sess-card-body">
+          <div class="sess-card-top">
+            <span class="sess-card-title">${esc(displayName(s))}</span>
+            ${yoloMark}
+            <span class="sess-card-age ${ageClass(ts)}">${esc(age)}</span>
+          </div>
+          <div class="sess-card-sub">
+            <span class="h-badge ${harnessClass(s.harness)}">${esc(s.harness || "")}</span>
+            <span class="sess-card-meta">${subMeta.join(`<span class="c-dimmer"> · </span>`)}</span>
+          </div>
+        </div>
+        ${actBtn}
+      </div>`;
+    }
+
+    const cells = S.columns.map((key) => {
+      const w = colWidth(key);
+      const wPx = colWidthPx(key);
+      const cls = [
+        "sess-cell",
+        TABULAR_COLS.has(key) ? "mono-cell" : "",
+        key === "name" ? "name-cell" : "",
+        key === "yolo" ? "yolo-cell" : "",
+        key === "spin" ? "center" : "",
+      ].filter(Boolean).join(" ");
+      const tip = cellTooltip(key, s);
+      return `<span class="${cls}" style="width:${wPx}px;flex:0 0 ${wPx}px"${tip ? ` title="${esc(tip)}"` : ""}><span class="cell-clip">${cellHTML(key, s, w)}</span></span>`;
+    }).join("");
+
+    return `<div class="sess-row ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc("s:" + s.id)}">
+      <span class="sess-gutter">${gutter}</span>${cells}
+    </div>`;
+  }).join("");
+
+  if (list._lastHTML !== html) {
+    list._lastHTML = html;
+    list.innerHTML = html;
+    syncSpinGlyphs(list);
+  }
+
+  if (S.cursor !== S.lastScrolledCursor) {
+    S.lastScrolledCursor = S.cursor;
+    const curEl = list.querySelector(`[data-ri="${S.cursor}"]`);
+    if (curEl) curEl.scrollIntoView({ block: "nearest" });
+  }
+}
+
+export function renderPromptAndHints() {
+  const pBar = $("prompt-bar");
+  const typing = S.mode !== "normal";
+  pBar.hidden = !typing;
+  if (typing) {
+    let lbl = "filter all ❯";
+    if (S.mode === "filter_col") lbl = `filter ${colLabel(S.filterColKey)} ❯`;
+    else if (S.mode === "search") lbl = "search ❯";
+    $("prompt-label").textContent = lbl;
+    if (document.activeElement !== $("prompt-input")) {
+      $("prompt-input").value = S.query;
+    }
+  }
+
+  const left = [];
+  const right = [];
+  const add = (arr, key, lbl, fn) => {
+    if (!key || !lbl) return;
+    arr.push({ key, lbl, fn });
+  };
+
+  if (typing) {
+    add(left, "enter", "keep search", commitPrompt);
+    add(left, "esc", "clear", cancelPrompt);
+    add(left, "↑/↓", "rows", () => moveSessionCursor(S.cursor + 1));
+  } else if (S.focus === "locations") {
+    const r = selectedLocRow();
+    const isRemote = !!(r.loc && r.loc.remote);
+    const ctrl = (S.snap && S.snap.controls) || { ParentName: "Location", ChildName: "Target" };
+    if (r.kind === "target" && r.live && r.shellOnly && !isRemote) {
+      add(left, "enter", "focus", activateLocationEnter);
+    } else {
+      add(left, "enter", "show Sessions", activateLocationEnter);
+    }
+    if (!S.readOnly && !isRemote && (r.kind === "all" || r.kind === "live" || ((r.kind === "parent" || r.kind === "target") && r.live))) {
+      const createLbl = (r.kind === "all" || r.kind === "live")
+        ? "new Location"
+        : `new Target in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
+      add(left, "t", createLbl, openCreateLocationModal);
+    }
+    if (!S.readOnly) add(left, keyFor("new", "c"), "new Session", () => openNewSessionModal(false));
+    if ((r.kind === "parent" && r.childCount > 0) || r.kind === "target") {
+      add(left, "space", r.kind === "parent" && r.collapsed ? "expand" : "collapse", toggleFold);
+    }
+    add(left, "i", "filter Locations", startLocationFilter);
+    if (!S.readOnly && !isRemote && (r.kind === "parent" || r.kind === "target")) {
+      add(left, "x", r.closed ? "forget" : "close", confirmLocationCloseOrForget);
+      if (!r.closed) add(left, "R", "rename", openRenameLocationModal);
+      if (r.kind === "target" && !r.closed) {
+        add(left, "M", "move", () => openMoveOrSwapLocationModal("move"));
+        if (ctrl.Swap) add(left, "S", "swap", () => openMoveOrSwapLocationModal("swap"));
+      }
+    }
+    add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "show closed" : "hide closed", toggleClosedHistory);
+    add(left, "g/G", "all/end", () => selectLocByIndex(0));
+    add(left, "[/]", "width", () => { S.sidebarWidthCh = Math.min(60, S.sidebarWidthCh + 3); renderLocations(); });
+    add(left, "z", "fit", fitSidebarWidth);
+    add(left, "s", "sort", () => { S.locDesc = !S.locDesc; recomputeAndRender(); });
+    add(left, keyFor("locations", "B"), "hide", toggleLocations);
+    add(right, keyFor("help", "?"), "help", openHelpModal);
+  } else {
+    add(left, "j/k", "↓/↑", () => moveSessionCursor(S.cursor + 1));
+    add(left, "h/l", "←/→", () => selectColDelta(1));
+    add(left, keyFor("visual", "v"), "select", toggleVisual);
+    const cur = currentSession();
+    add(left, "enter", cur && cur.state === "live" ? "focus" : "open", activateSessionEnter);
+    if (S.visualAnchor >= 0 || S.marks.size > 0) {
+      add(left, "esc", "clear selection", clearSelection);
+    } else if (S.committedMode) {
+      add(left, "esc", "clear filter", clearFilter);
+    }
+    add(left, keyFor("filter", "i"), "filter", () => startPrompt("filter"));
+    add(left, keyFor("search", "/"), "search", () => startPrompt("search"));
+    if (!S.readOnly) {
+      add(left, keyFor("new", "c"), "new session", () => openNewSessionModal(false));
+      if (cur) add(left, keyFor("move", "M"), "move to target", openMoveSessionModal);
+    }
+    add(left, keyFor("group_by", "b"), "group", cycleGroup);
+    add(left, keyFor("scope", "t"), "state", cycleState);
+    add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "history" : "hide closed", toggleClosedHistory);
+    if (!S.readOnly) {
+      add(left, keyFor("toggle_archived", "D"), "archive", toggleArchiveSelected);
+      add(left, keyFor("permissions", "Y"), "yolo", toggleYoloCurrent);
+    }
+    add(right, keyFor("layout", "|"), "layout", toggleLayout);
+    add(right, keyFor("columns", "\\"), "columns", openColumnsModal);
+    add(right, keyFor("quit", "q"), "back", returnToLastOrLatestSession);
+    add(right, keyFor("help", "?"), "help", openHelpModal);
+  }
+
+  const mount = (el, items) => {
+    el.innerHTML = items.map((it, i) =>
+      `<span class="hint-item" data-hi="${i}" title="${esc(`Shortcut ${it.key} — ${it.lbl}`)}"><kbd class="kbd">${esc(it.key)}</kbd><span class="hint-lbl">${esc(it.lbl)}</span></span>`
+    ).join("");
+    el.querySelectorAll(".hint-item").forEach((node) => {
+      node.addEventListener("click", () => items[Number(node.dataset.hi)].fn());
+    });
+  };
+  mount($("hints-left"), left);
+  mount($("hints-right"), right);
+}
+
+
+export function renderPreview() {
+  const sc = $("preview-scroll");
+  const s = currentSession();
+  const div = $("pane-divider");
+  div.className = (S.layout === "side-by-side" ? "v-divider" : "h-divider") + (S.focus === "preview" ? " active" : "");
+
+  if (!s) {
+    const emptyHTML = `<div class="empty-state">Select a Session to preview its conversation.</div>`;
+    if (sc._emptyHTML !== emptyHTML) {
+      sc._emptyHTML = emptyHTML;
+      sc.innerHTML = emptyHTML;
+    }
+    $("send-bar").hidden = true;
+    renderFooter();
+    return;
+  }
+  sc._emptyHTML = null;
+
+  let headHost = sc.querySelector("#pv-head-host");
+  let bodyHost = sc.querySelector("#pv-body-host");
+  if (!headHost || !bodyHost) {
+    sc.innerHTML = `<div id="pv-head-host"></div><div id="pv-body-host" class="pv-body"></div>`;
+    headHost = sc.querySelector("#pv-head-host");
+    bodyHost = sc.querySelector("#pv-body-host");
+  }
+
+  const q = ((S.mode === "search" || S.committedMode === "search") ? S.query.trim() : "");
+  const title = esc(displayName(s));
+  const hPill = `<span class="h-badge ${harnessClass(s.harness)}" title="Harness: ${esc(s.harness || "")}">${esc(s.harness)}</span>`;
+  const modelChip = s.model ? `<span class="pv-model-chip" title="Model: ${esc(s.model)}">${esc(s.model)}</span>` : "";
+  const yoloChip = s.yolo ? `<span class="pv-yolo-chip" title="YOLO permission bypass enabled (press Y to toggle)"><span class="c-yolo-inline">☠︎</span> YOLO</span>` : "";
+  const tagChips = (s.labels || []).map((l) => `<span class="pv-tag-chip" title="Tag: ${esc(l)} (press T to edit tags)">${esc(l)}</span>`).join("");
+
+  const lastAge = ageOf(s.last || s.created);
+  const lastStr = !lastAge ? "no output yet" : (lastAge === "now" ? "active now" : `last ${lastAge} ago`);
+  const metaItems = [
+    { txt: lastStr, tip: (s.last || s.created) ? `Last activity: ${new Date(s.last || s.created).toLocaleString()}` : "No output yet" },
+    { txt: `in ${humanTok(s.in_tok)} / out ${humanTok(s.out_tok)}`, tip: `Tokens: ${(s.in_tok || 0).toLocaleString()} input / ${(s.out_tok || 0).toLocaleString()} output` },
+    s.ctx_pct ? { txt: `ctx ${s.ctx_pct}%`, tip: `Context window usage: ${s.ctx_pct}%${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)}/${humanTok(s.ctx_window)})` : ""}` } : null,
+    s.has_cost ? { txt: costStr(s), tip: `Estimated session cost: $${s.cost.toFixed(4)}` } : null,
+    s.location_path ? { txt: s.location_path, tip: `Mux Target Location: ${s.location_path}` } : null,
+    s.dir ? { txt: tildeTail(s.dir, 0), tip: `Working directory: ${s.dir}` } : null,
+    { txt: (s.id || "").slice(0, 12), tip: `Full session ID: ${s.id || ""} (press y to copy)` },
+  ].filter(Boolean).map((m) => `<span title="${esc(m.tip)}">${esc(m.txt)}</span>`).join("");
+
+  const quickBtns = S.readOnly ? "" : `<div class="pv-head-actions">
+    <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target for this Session (Enter)">Open Session</button>
+    <button type="button" class="term-btn sm yolo-icon-btn${s.yolo ? " active-yolo" : ""}" id="pv-yolo-btn" title="${s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">☠︎</button>
+    <button type="button" class="term-btn sm" id="pv-rename-btn" title="Rename this Session (R)">Rename</button>
+    ${s.state === "live" ? `<button type="button" class="term-btn sm danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
+  </div>`;
+
+  const headHTML = `<div class="pv-head-bar">
+    <div class="pv-head-main">
+      <div class="pv-title-row">${hPill}<span class="pv-title">${title}</span>${modelChip}${yoloChip}${tagChips}</div>
+      <div class="pv-meta-line">${metaItems}</div>
+    </div>
+    ${quickBtns}
+  </div>`;
+
+  let turnsHTML = "";
+  if (S.previewLoading && S.previewId === s.id && !S.previewTurns.length) {
+    turnsHTML = `<div class="c-dim"><span class="c-cyan spin-glyph">${SPINNER[0]}</span> Loading conversation…</div>`;
+  } else if (S.previewError && S.previewId === s.id && !S.previewTurns.length) {
+    turnsHTML = `<div class="c-red">${esc(S.previewError)}</div>`;
+  } else if (S.previewTurns.length) {
+    let prevDay = "";
+    turnsHTML = S.previewTurns.map((t) => {
+      const role = t.Role || t.role || "?";
+      const text = t.Text || t.text || "";
+      const ts = t.Time || t.time || "";
+      let whoLbl = role, whoCls = "c-dim", turnCls = "";
+      if (role === "user") { whoLbl = "You"; whoCls = "c-cyan"; turnCls = "user"; }
+      else if (role === "assistant") { whoLbl = "Agent"; whoCls = "c-bold"; turnCls = "assistant"; }
+      else if (role === "screen") { whoLbl = "Screen capture"; whoCls = "c-dim"; turnCls = "pv-screen"; }
+      else if (role === "tool" || role === "toolResult") { whoLbl = "Tool"; whoCls = "c-dim"; turnCls = "pv-tool"; }
+      let stamp = "";
+      if (ts) {
+        const d = new Date(ts);
+        if (!isNaN(d.getTime())) {
+          const day = d.toISOString().slice(0, 10);
+          const hm = d.toTimeString().slice(0, 5);
+          stamp = day !== prevDay ? `${day.slice(5)} ${hm}` : hm;
+          prevDay = day;
+        }
+      }
+      const formatted = (turnCls === "pv-tool" || turnCls === "pv-screen") ? applyHighlight(text, q) : renderMarkdown(text, q);
+      return `<div class="pv-turn ${turnCls}">
+        <div class="pv-turn-head"><span class="pv-role ${whoCls}">${esc(whoLbl)}</span>${stamp ? `<span class="pv-stamp">${esc(stamp)}</span>` : ""}</div>
+        <div class="pv-turn-body">${formatted}</div>
+      </div>`;
+    }).join("");
+  } else {
+    turnsHTML = `<div class="c-dim">No transcript turns recorded yet.</div>`;
+  }
+
+  const wasAtBottom = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 24;
+  const prevTop = sc.scrollTop;
+  const sessionSwitched = bodyHost._sessionId !== s.id;
+  bodyHost._sessionId = s.id;
+
+  if (headHost._lastHTML !== headHTML) {
+    headHost._lastHTML = headHTML;
+    headHost.innerHTML = headHTML;
+  }
+  const bodyChanged = bodyHost._lastHTML !== turnsHTML;
+  if (bodyChanged) {
+    bodyHost._lastHTML = turnsHTML;
+    bodyHost.innerHTML = turnsHTML;
+    syncSpinGlyphs(bodyHost);
+  }
+
+  if (q) {
+    const hits = sc.querySelectorAll("mark.pv-hit");
+    if (hits.length) {
+      if (S.matchIdx < 0 || S.matchIdx >= hits.length) S.matchIdx = 0;
+      hits[S.matchIdx].classList.add("cur");
+      if (bodyChanged || sessionSwitched) hits[S.matchIdx].scrollIntoView({ block: "center" });
+    }
+  } else if (bodyChanged || sessionSwitched) {
+    if (sessionSwitched || wasAtBottom) {
+      sc.scrollTop = sc.scrollHeight;
+    } else {
+      sc.scrollTop = prevTop;
+    }
+  }
+
+  $("send-bar").hidden = !(S.sendOpen && !S.readOnly && s.state === "live");
+  renderFooter();
+}
+
+export function renderFooter() {
+  const fl = $("footer-left");
+  const fr = $("footer-right");
+  if (S.flashText) {
+    fl.innerHTML = `<span class="${S.flashIsErr ? "c-red-b" : "c-green"}">${esc(S.flashText)}</span>`;
+  } else {
+    const s = currentSession();
+    if (!s) {
+      fl.innerHTML = "";
+    } else {
+      const age = ageOf(s.last || s.created);
+      const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
+      fl.innerHTML = `${statusHTML(s, true)}<span class="c-dim"> · ${esc(outStr)}</span>`;
+    }
+  }
+
+  const s = currentSession();
+  if (!s || S.readOnly) {
+    fr.innerHTML = "";
+    return;
+  }
+  const acts = [];
+  if (s.state === "live") {
+    acts.push({ key: ":", lbl: "send", fn: openSendBar });
+    acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
+    acts.push({ key: "x", lbl: "stop", fn: confirmKillSelected });
+  } else {
+    acts.push({ key: "O", lbl: "open", fn: () => openSessionWorkspace(s, { yolo: false, args: "" }) });
+  }
+  acts.push({ key: "Y", lbl: s.yolo ? "yolo:on" : "yolo:off", fn: toggleYoloCurrent });
+  acts.push({ key: "R", lbl: "rename", fn: openRenameSessionModal });
+  acts.push({ key: "T", lbl: "tag", fn: openTagSessionModal });
+  fr.innerHTML = acts.map((a, i) =>
+    `<span class="hint-item" data-fa="${i}" title="${esc(`Shortcut ${a.key} — ${a.lbl}`)}"><kbd class="kbd">${esc(a.key)}</kbd><span class="hint-lbl">${esc(a.lbl)}</span></span>`
+  ).join("");
+  fr.querySelectorAll(".hint-item").forEach((el) => {
+    el.addEventListener("click", () => acts[Number(el.dataset.fa)].fn());
+  });
+}
+
+export function applyLayoutDOM() {
+  const ws = $("workspace");
+  ws.className = S.layout === "side-by-side" ? "side-by-side" : "stacked";
+  $("sessions-area").style.flex = isMobile()
+    ? "1 1 0"
+    : (S.layout === "side-by-side"
+        ? `0 0 ${S.sideSplit}%`
+        : `0 0 ${S.stackedSplit}%`);
+  $("pane-divider").className = (S.layout === "side-by-side" ? "v-divider" : "h-divider") + (S.focus === "preview" ? " active" : "");
+}
+
+export function render() {
+  applyLayoutDOM();
+  renderNavbar();
+  renderLocations();
+  renderSessions();
+  renderPromptAndHints();
+  renderPreview();
+}
+
+export function recomputeAndRender() {
+  const prevId = S.selectedSessionId;
+  recomputeRows();
+  render();
+  const cur = currentSession();
+  if (cur && cur.id !== prevId) loadPreview(cur.id);
+  else if (!cur) { S.previewId = ""; S.previewTurns = []; renderPreview(); }
+}
+
+
+export async function loadPreview(id, force = false, silent = false) {
+  if (!id) return;
+  if (!force && S.previewId === id && S.previewTurns.length) return;
+  const switched = S.previewId !== id;
+  S.previewId = id;
+  if (switched) S.previewTurns = [];
+  if (!silent || switched) {
+    S.previewLoading = true;
+    S.previewError = "";
+    S.matchIdx = -1;
+    renderPreview();
+  }
+  try {
+    const data = await api(`/api/v1/sessions/${encodeURIComponent(id)}/turns?limit=24&tools=1`);
+    if (S.previewId !== id) return;
+    const nextTurns = data.turns || [];
+    const changed = switched || S.previewLoading || S.previewError || turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
+    S.previewTurns = nextTurns;
+    S.previewLoading = false;
+    S.previewError = "";
+    if (changed) renderPreview();
+  } catch (err) {
+    if (S.previewId !== id) return;
+    S.previewLoading = false;
+    if (S.previewTurns.length > 0) {
+      // Keep existing preview visible during transient background failures.
+      return;
+    }
+    if (isTransientFetchErr(err)) {
+      setTimeout(() => { if (S.previewId === id && !S.previewTurns.length) loadPreview(id, true, true); }, 900);
+      return;
+    }
+    if (!silent || switched) {
+      S.previewError = err.message;
+      renderPreview();
+    }
+  }
+}
+
+// --- Navigation & View Actions ---
+export function syncRowSelectionInPlace() {
+  const list = $("sessions-list");
+  if (!list || S.visualAnchor >= 0) return false;
+  const rows = list.querySelectorAll("[data-ri]");
+  if (rows.length !== S.rows.length) return false;
+  const focusCls = S.focus === "sessions" ? "selected-focus" : "selected-blur";
+  for (let i = 0; i < rows.length; i++) {
+    const el = rows[i];
+    const ri = Number(el.dataset.ri);
+    el.classList.remove("selected-focus", "selected-blur");
+    if (ri === S.cursor) {
+      el.classList.remove("marked");
+      el.classList.add(focusCls);
+    } else {
+      const r = S.rows[ri];
+      if (r && r.kind === "session" && S.marks.has(r.s.id)) el.classList.add("marked");
+    }
+  }
+  list._lastHTML = null;
+  if (S.cursor !== S.lastScrolledCursor) {
+    S.lastScrolledCursor = S.cursor;
+    const curEl = list.querySelector(`[data-ri="${S.cursor}"]`);
+    if (curEl) curEl.scrollIntoView({ block: "nearest" });
+  }
+  const locList = $("locations-list");
+  if (locList) {
+    const activeLoc = locList.querySelector(".loc-row.selected-focus, .loc-row.selected-blur");
+    if (activeLoc) {
+      activeLoc.classList.remove("selected-focus", "selected-blur");
+      activeLoc.classList.add(S.focus === "locations" ? "selected-focus" : "selected-blur");
+      locList._lastHTML = null;
+    }
+  }
+  renderColumnsHeader();
+  return true;
+}
+
+export function moveSessionCursor(idx) {
+  if (!S.rows.length) return;
+  S.cursor = Math.max(0, Math.min(S.rows.length - 1, idx));
+  const cur = S.rows[S.cursor];
+  const changed = !!(cur && cur.kind === "session" && cur.s.id !== S.selectedSessionId);
+  if (cur && cur.kind === "session") S.selectedSessionId = cur.s.id;
+  if (syncRowSelectionInPlace()) {
+    renderNavbar();
+    renderPromptAndHints();
+    renderPreview();
+  } else {
+    render();
+  }
+  if (changed && cur && cur.kind === "session") loadPreview(cur.s.id);
+}
+
+export function pageRowsCount() {
+  const sc = $("table-scroll");
+  return Math.max(3, Math.floor((sc.clientHeight - 29) / 30 / 2));
+}
+
+export function selectColDelta(delta) {
+  if (!S.columns.length) return;
+  const next = S.selCol + delta;
+  if (next < 0 && !S.sidebarHidden) {
+    S.focus = "locations";
+    render();
+    return;
+  }
+  S.selCol = Math.max(0, Math.min(S.columns.length - 1, next));
+  render();
+  const h = $("col-header").querySelector(`.col-h[data-col="${S.selCol}"]`);
+  if (h) h.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+export function sortBySelectedCol() {
+  const key = S.columns[S.selCol];
+  if (!key) return;
+  if (S.sortColKey === key) S.sortDesc = !S.sortDesc;
+  else {
+    S.sortColKey = key;
+    S.sortDesc = !!(COL_BY_KEY[key] && COL_BY_KEY[key].desc);
+  }
+  recomputeAndRender();
+}
+
+export function adjustSelectedColWidth(delta) {
+  if (S.focus === "locations") {
+    S.sidebarFitPrev = 0;
+    S.sidebarWidthCh = Math.max(14, Math.min(60, S.sidebarWidthCh + delta));
+    saveSplits();
+    renderLocations();
+    return;
+  }
+  const key = S.columns[S.selCol];
+  if (!key) return;
+  delete S.colSnapPrev[key];
+  S.colWidths[key] = Math.max(3, Math.min(90, colWidth(key) + delta));
+  renderSessions();
+}
+
+export function snapSelectedColWidth() {
+  if (S.focus === "locations") { fitSidebarWidth(); return; }
+  const key = S.columns[S.selCol];
+  if (!key) return;
+  if (S.colSnapPrev[key]) {
+    S.colWidths[key] = S.colSnapPrev[key];
+    delete S.colSnapPrev[key];
+  } else {
+    S.colSnapPrev[key] = colWidth(key);
+    let maxLen = colLabel(key).length + 2;
+    for (const r of S.rows) {
+      if (r.kind === "session") maxLen = Math.max(maxLen, cellPlainText(key, r.s).length + 1);
+    }
+    S.colWidths[key] = Math.max(4, Math.min(80, maxLen));
+  }
+  renderSessions();
+}
+
+
+export function toggleLayout() {
+  S.layout = S.layout === "side-by-side" ? "stacked" : "side-by-side";
+  render();
+}
+
+export function cycleState() {
+  const i = STATE_CYCLE.indexOf(S.stateFilter);
+  S.stateFilter = STATE_CYCLE[(i + 1) % STATE_CYCLE.length];
+  recomputeAndRender();
+}
+
+export function cycleGroup() {
+  const i = GROUP_CYCLE.indexOf(S.groupBy);
+  S.groupBy = GROUP_CYCLE[(i + 1) % GROUP_CYCLE.length];
+  S.collapsedGroups.clear();
+  recomputeAndRender();
+}
+
+
+export function toggleFold() {
+  if (S.focus === "locations") {
+    const r = selectedLocRow();
+    if (r.kind === "parent" && r.childCount > 0) {
+      toggleLocParentFold(r.parentKey);
+    } else if (r.kind === "target" && r.parentKey) {
+      S.locCollapsed.add(r.parentKey);
+      S.locSelectedKey = "parent:" + r.parentKey;
+      saveLocCollapsed();
+      recomputeAndRender();
+    }
+    return;
+  }
+  const r = currentRow();
+  if (!r || r.kind !== "group") return;
+  if (S.collapsedGroups.has(r.label)) S.collapsedGroups.delete(r.label);
+  else S.collapsedGroups.add(r.label);
+  recomputeAndRender();
+}
+
+export function collapseAllGroups(collapse) {
+  if (S.focus === "locations") {
+    setAllLocParentsCollapsed(collapse);
+    return;
+  }
+  if (S.groupBy === "none") return;
+  if (!collapse) S.collapsedGroups.clear();
+  else {
+    for (const r of S.rows) if (r.kind === "group") S.collapsedGroups.add(r.label);
+  }
+  recomputeAndRender();
+}
+
+export function toggleVisual() {
+  if (S.focus === "locations") {
+    const r = selectedLocRow();
+    if (S.locVisualAnchor) {
+      const a = S.locRows.findIndex((x) => x.key === S.locVisualAnchor);
+      const b = locIndex();
+      if (a >= 0) {
+        for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+          if (S.locRows[i].kind === "parent" || S.locRows[i].kind === "target") S.locMarks.add(S.locRows[i].key);
+        }
+      }
+      S.locVisualAnchor = "";
+    } else if (r.kind === "parent" || r.kind === "target") {
+      S.locVisualAnchor = r.key;
+    }
+    render();
+    return;
+  }
+  if (S.visualAnchor >= 0) {
+    const lo = Math.min(S.visualAnchor, S.cursor);
+    const hi = Math.max(S.visualAnchor, S.cursor);
+    for (let i = lo; i <= hi; i++) {
+      if (S.rows[i] && S.rows[i].kind === "session") S.marks.add(S.rows[i].s.id);
+    }
+    S.visualAnchor = -1;
+  } else if (S.rows.length) {
+    S.visualAnchor = S.cursor;
+  }
+  render();
+}
+
+export function toggleMarkAndAdvance() {
+  if (S.focus === "locations") {
+    const r = selectedLocRow();
+    if (r.kind === "parent" || r.kind === "target") {
+      if (S.locMarks.has(r.key)) S.locMarks.delete(r.key); else S.locMarks.add(r.key);
+    }
+    selectLocByIndex(locIndex() + 1);
+    return;
+  }
+  const cur = currentSession();
+  if (cur) {
+    if (S.marks.has(cur.id)) S.marks.delete(cur.id); else S.marks.add(cur.id);
+  }
+  moveSessionCursor(S.cursor + 1);
+}
+
+export function clearSelection() {
+  S.visualAnchor = -1;
+  S.marks.clear();
+  S.locVisualAnchor = "";
+  S.locMarks.clear();
+  render();
+}
+
+export function clearFilter() {
+  S.mode = "normal";
+  S.committedMode = "";
+  S.query = "";
+  S.searchHits = null;
+  S.matchIdx = -1;
+  recomputeAndRender();
+}
+
+export function resetView() {
+  S.stateFilter = "all";
+  S.groupBy = "none";
+  S.collapsedGroups.clear();
+  S.locQuery = "";
+  S.locTyping = false;
+  S.locSelectedKey = "__all__";
+  clearSelection();
+  clearFilter();
+  refreshSnapshot();
+  flash("view reset");
+}
+
+export function toggleTheme() {
+  S.theme = S.theme === "light" ? "dark" : "light";
+  localStorage.setItem("ax_ui_theme", S.theme);
+  if (S.theme === "light") document.documentElement.setAttribute("data-theme", "light");
+  else document.documentElement.removeAttribute("data-theme");
+  syncThemeMeta();
+  applyTermTheme();
+  renderNavbar();
+  if (S.target) renderTargetBar();
+}
+
+// --- Prompts (Filter / Column Filter / Transcript Search / Location Filter) ---
+export function startPrompt(mode) {
+  S.focus = "sessions";
+  S.mode = mode;
+  if (mode === "filter_col") S.filterColKey = S.columns[S.selCol] || "name";
+  renderPromptAndHints();
+  renderNavbar();
+  const inp = $("prompt-input");
+  inp.value = S.query;
+  inp.focus();
+  inp.setSelectionRange(inp.value.length, inp.value.length);
+}
+
+export function commitPrompt() {
+  S.committedMode = S.query.trim() ? S.mode : "";
+  S.mode = "normal";
+  $("prompt-input").blur();
+  recomputeAndRender();
+}
+
+export function cancelPrompt() {
+  S.mode = "normal";
+  S.committedMode = "";
+  S.query = "";
+  S.searchHits = null;
+  $("prompt-input").value = "";
+  $("prompt-input").blur();
+  recomputeAndRender();
+}
+
+
+export function runTranscriptSearch(q) {
+  clearTimeout(S.searchTimer);
+  if (!q.trim()) {
+    S.searchHits = null;
+    recomputeAndRender();
+    return;
+  }
+  S.searchTimer = setTimeout(async () => {
+    try {
+      const res = await api(`/api/v1/search?q=${encodeURIComponent(q.trim())}&limit=120`);
+      S.searchHits = new Set((res.hits || []).map((h) => h.id));
+      S.matchIdx = 0;
+      recomputeAndRender();
+    } catch (err) {
+      flash("search: " + err.message, true);
+    }
+  }, 160);
+}
+
+export function jumpMatch(delta) {
+  const hits = $("preview-scroll").querySelectorAll("mark.pv-hit");
+  if (!hits.length) return;
+  hits.forEach((h) => h.classList.remove("cur"));
+  S.matchIdx = (S.matchIdx + delta + hits.length) % hits.length;
+  hits[S.matchIdx].classList.add("cur");
+  hits[S.matchIdx].scrollIntoView({ block: "center" });
+  flash(`match ${S.matchIdx + 1}/${hits.length}`);
+}
+
+export function scrollPreview(deltaPx) {
+  const sc = $("preview-scroll");
+  sc.scrollTop += deltaPx;
+}
+
+// --- Server Actions ---
+export async function refreshSnapshot() {
+  try {
+    S.snap = await api("/api/v1/sessions?archived=1");
+    recomputeAndRender();
+  } catch (err) {
+    flash("refresh: " + err.message, true);
+  }
+}
+
+
+export async function activateLocationEnter() {
+  const r = selectedLocRow();
+  if (r.kind === "target" && r.live && r.shellOnly && !S.readOnly) {
+    if (S.terminalEnabled && r.loc && stripCompositeJS(r.loc.session_id).startsWith("$") && stripCompositeJS(r.loc.window_id).startsWith("@")) {
+      openLocationTerminal(r.loc, r.path);
+      return;
+    }
+    try {
+      await api("/api/v1/locations/focus", { method: "POST", body: JSON.stringify({ location: serializeLocation(r.loc) }) });
+      flash(`focused ${r.path}`);
+    } catch (err) {
+      flash(err.message, true);
+    }
+    return;
+  }
+  if (S.stateFilter !== "all" || S.query || S.committedMode) {
+    S.stateFilter = "all";
+    S.query = "";
+    S.committedMode = "";
+    S.searchHitIDs = null;
+    const mi = $("mobile-search-input");
+    if (mi) mi.value = "";
+    const clr = $("mobile-search-clear");
+    if (clr) clr.hidden = true;
+  }
+  S.focus = "sessions";
+  recomputeAndRender();
+}
+
+export async function activateSessionEnter() {
+  const r = currentRow();
+  if (!r) return;
+  if (r.kind === "group") { toggleFold(); return; }
+  const s = r.s;
+  openSessionWorkspace(s, { yolo: false, args: "" });
+}
+
+export async function focusHostSession(s) {
+  if (!s || S.readOnly) return;
+  try {
+    await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/focus`, { method: "POST" });
+    flash(`focused ${displayName(s)} on host`);
+  } catch (err) {
+    flash(err.message, true);
+  }
+}
+
+
+export async function toggleYoloBySession(s) {
+  if (!s || S.readOnly) return;
+  const mode = s.yolo ? "off" : "on";
+  try {
+    await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/permissions`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    });
+    flash(`YOLO → ${mode}`);
+    await refreshSnapshot();
+    if (S.target) renderTargetCanvas();
+  } catch (err) {
+    flash(err.message, true);
+  }
+}
+
+export function returnToLastOrLatestSession() {
+  if (S.readOnly) { flash("read-only mode", true); return; }
+  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived);
+  if (S.lastEntered && S.lastEntered.kind === "location" && S.lastEntered.loc) {
+    openLocationTerminal(S.lastEntered.loc, S.lastEntered.label, {
+      paneId: S.lastEntered.paneId || "",
+      harness: S.lastEntered.harness || "shell",
+    });
+    return;
+  }
+  let prevId = S.lastEntered && S.lastEntered.kind === "session" ? S.lastEntered.id : "";
+  if (!prevId) {
+    try { prevId = sessionStorage.getItem("ax_last_entered_id") || ""; } catch {}
+  }
+  let target = prevId ? all.find((s) => s.id === prevId) : null;
+  if (!target) {
+    const score = (s) => Math.max(
+      s.last ? new Date(s.last).getTime() : 0,
+      s.last_opened ? new Date(s.last_opened).getTime() : 0,
+      s.created ? new Date(s.created).getTime() : 0
+    );
+    const live = all.filter((s) => s.state === "live").sort((a, b) => score(b) - score(a));
+    const pool = live.length ? live : [...all].sort((a, b) => score(b) - score(a));
+    target = pool[0] || null;
+  }
+  if (!target) {
+    flash("no sessions available", true);
+    return;
+  }
+  S.selectedSessionId = target.id;
+  openSessionWorkspace(target, { yolo: false, args: "" });
+}
+
+export async function resumeSession(id, yolo, args) {
+  if (S.readOnly) { flash("read-only mode", true); return; }
+  try {
+    await api(`/api/v1/sessions/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+      body: JSON.stringify({ yolo: !!yolo, args: args || "" }),
+    });
+    flash("opened session");
+  } catch (err) {
+    flash(err.message, true);
+  }
+}
+
+export async function toggleYoloCurrent() {
+  if (S.readOnly) { flash("read-only mode", true); return; }
+  const s = currentSession();
+  if (!s) return;
+  const mode = s.yolo ? "off" : "on";
+  try {
+    await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/permissions`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    });
+    flash(`YOLO → ${mode}`);
+  } catch (err) {
+    flash(err.message, true);
+  }
+}
+
+export async function toggleArchiveSelected() {
+  if (S.readOnly) { flash("read-only mode", true); return; }
+  const ids = selectedSessionIDs();
+  if (!ids.length) return;
+  const all = (S.snap && S.snap.sessions) || [];
+  const first = all.find((x) => x.id === ids[0]);
+  const nextArch = first ? !first.archived : true;
+  try {
+    await Promise.all(ids.map((id) =>
+      api(`/api/v1/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ archived: nextArch }) })
+    ));
+    clearSelection();
+    flash(`${nextArch ? "archived" : "restored"} ${ids.length} session${ids.length === 1 ? "" : "s"}`);
+  } catch (err) {
+    flash(err.message, true);
+  }
+}
+
+export async function yankSessionID() {
+  const s = currentSession();
+  if (!s) return;
+  try {
+    await navigator.clipboard.writeText(s.id);
+    flash(`copied ${s.id.slice(0, 12)}`);
+  } catch {
+    flash(s.id);
+  }
+}
+
+export function openSendBar() {
+  const s = currentSession();
+  if (!s || S.readOnly || s.state !== "live") {
+    flash("select a live session to send input", true);
+    return;
+  }
+  S.sendOpen = true;
+  renderPreview();
+  $("send-input").focus();
+}
+
+
+export function openMobileSessionActions(ri) {
+  const r = S.rows[ri];
+  if (!r || r.kind !== "session") return;
+  moveSessionCursor(ri);
+  const s = r.s;
+  const acts = [
+    { id: "open", label: "Open conversation", cls: "primary", fn: () => activateSessionEnter() },
+    { id: "yolo", label: s.yolo ? "Disable YOLO (☠︎)" : "Enable YOLO (☠︎)", cls: "", fn: () => toggleYoloCurrent() },
+    { id: "rename", label: "Rename session", cls: "", fn: () => openRenameSessionModal() },
+    ...(s.state === "live" ? [
+      { id: "focus", label: "Focus on host mux", cls: "", fn: () => focusHostSession(s) },
+      { id: "stop", label: "Stop live session", cls: "danger", fn: () => confirmKillSelected() },
+    ] : []),
+  ];
+  S.modal = { type: "plain" };
+  const btns = acts.map((a, idx) =>
+    `<button type="button" class="term-btn mob-sheet-btn ${a.cls}" data-mact="${idx}">${esc(a.label)}</button>`
+  ).join("");
+  showModal(displayName(s), s.harness || "", `<div class="mob-sheet-list">${btns}</div>`, "", 420);
+  $("modal-backdrop").querySelectorAll("[data-mact]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = acts[Number(btn.dataset.mact)];
+      closeModal();
+      if (act) act.fn();
+    });
+  });
+}

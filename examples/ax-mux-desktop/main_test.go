@@ -159,6 +159,12 @@ func TestHyprlandInventoryFocusClose(t *testing.T) {
 		!slices.Contains(fake.calls, "hyprctl dispatch closewindow address:0x55a2") {
 		t.Fatalf("unexpected hyprctl calls: %v", fake.calls)
 	}
+
+	// Open with an explicit target must fail explicitly rather than silently ignoring target.
+	targetedOpen, _ := json.Marshal(map[string]any{"command": "claude", "target": "code"})
+	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("4"), Method: "mux/open", Params: targetedOpen}); resp.Error == nil {
+		t.Fatalf("expected explicit error when desktop open receives unsupported target")
+	}
 }
 
 func TestSwayInventoryAndFocus(t *testing.T) {

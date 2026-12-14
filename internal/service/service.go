@@ -24,6 +24,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/harness"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
@@ -57,6 +58,7 @@ type Options struct {
 	Mux            mux.Multiplexer
 	IndexSessions  func(config.Config) []session.Session
 	SetPermissions PermissionToggleFunc
+	FetchPeer      PeerReportFetcher
 	PollInterval   time.Duration
 }
 
@@ -68,11 +70,13 @@ type sessionLockEntry struct {
 // Service provides goroutine-safe access to AX sessions, locations, search,
 // turns, metrics, adapters, and live event streaming.
 type Service struct {
-	loadCfg   func() (config.Config, error)
-	fixedMux  mux.Multiplexer
-	indexFn   func(config.Config) []session.Session
-	permFn    PermissionToggleFunc
-	pollEvery time.Duration
+	loadCfg     func() (config.Config, error)
+	fixedMux    mux.Multiplexer
+	indexFn     func(config.Config) []session.Session
+	permFn      PermissionToggleFunc
+	fetchPeerFn PeerReportFetcher
+	peers       *peerCache
+	pollEvery   time.Duration
 
 	hubMu       sync.Mutex
 	subs        map[chan Event]struct{}
@@ -81,8 +85,9 @@ type Service struct {
 	pollRunning bool
 	pollDirty   bool
 
-	sessLockMu sync.Mutex
-	sessLocks  map[string]*sessionLockEntry
+	sessLockMu  sync.Mutex
+	sessLocks   map[string]*sessionLockEntry
+	recentOpens map[string]time.Time
 }
 
 // lockSession serializes concurrent mutating operations targeting the same
@@ -131,12 +136,14 @@ func New(opts Options) *Service {
 		pollEvery = 1500 * time.Millisecond
 	}
 	return &Service{
-		loadCfg:   loadCfg,
-		fixedMux:  opts.Mux,
-		indexFn:   indexFn,
-		permFn:    opts.SetPermissions,
-		pollEvery: pollEvery,
-		subs:      map[chan Event]struct{}{},
+		loadCfg:     loadCfg,
+		fixedMux:    opts.Mux,
+		indexFn:     indexFn,
+		permFn:      opts.SetPermissions,
+		fetchPeerFn: opts.FetchPeer,
+		peers:       &peerCache{entries: map[string]*peerSnapshot{}},
+		pollEvery:   pollEvery,
+		subs:        map[chan Event]struct{}{},
 	}
 }
 
@@ -197,6 +204,8 @@ type LocationView struct {
 	Window      string   `json:"window,omitempty"`
 	DisplayName string   `json:"display_name"`
 	DisplayPath string   `json:"display_path"`
+	Host        string   `json:"host,omitempty"`
+	Remote      bool     `json:"remote,omitempty"`
 	Live        bool     `json:"live"`
 	Origin      bool     `json:"origin,omitempty"`
 	ShellOnly   bool     `json:"shell_only,omitempty"`
@@ -220,6 +229,7 @@ type Snapshot struct {
 	ColWidths       map[string]int       `json:"col_widths,omitempty"`
 	Harnesses       []string             `json:"harnesses,omitempty"`
 	Hosts           []string             `json:"hosts,omitempty"`
+	PeerStatus      map[string]string    `json:"peer_status,omitempty"`
 	Keys            map[string][]string  `json:"keys,omitempty"`
 	Controls        mux.LocationControls `json:"controls"`
 	Sessions        []SessionView        `json:"sessions"`
@@ -271,6 +281,23 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	}
 	runtimes := state.ComputeWithOwners(sessions, locators, panePIDs)
 	db := models.Load()
+
+	// Merge 1-hop peer node Sessions and Locations (non-blocking, independent
+	// peer graph — no central daemon and no transitive peer forwarding).
+	peerHosts := hostreg.Merge(cfg.Hosts)
+	peerSessions, peerRT, peerLocs, peerStatus := s.peerSnapshot(peerHosts)
+	peerLocByAgent := map[string]LocationView{}
+	if len(peerSessions) > 0 {
+		sessions = append(sessions, peerSessions...)
+		for k, v := range peerRT {
+			runtimes[k] = v
+		}
+	}
+	for _, pl := range peerLocs {
+		for _, aid := range pl.Agents {
+			peerLocByAgent[aid] = pl
+		}
+	}
 
 	// Remember and merge live + retained closed Locations.
 	var locViews []LocationView
@@ -332,6 +359,9 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			})
 		}
 	}
+	if len(peerLocs) > 0 {
+		locViews = append(locViews, peerLocs...)
+	}
 
 	// Build enriched SessionViews.
 	views := make([]SessionView, 0, len(sessions))
@@ -385,12 +415,15 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			DirExists:    rt.DirExists,
 			Locator:      locators[key],
 		}
-		if p, ok := paneBySession[sess.ID]; ok {
+		if p, ok := paneBySession[sess.ID]; ok && sess.Host == "" {
 			sv.PaneID = p.ID
 			if p.Location.IsTarget() {
 				sv.LocationKey = p.Location.Key()
 				sv.LocationPath = p.Location.DisplayPath()
 			}
+		} else if pl, ok := peerLocByAgent[key]; ok {
+			sv.LocationKey = pl.Key
+			sv.LocationPath = pl.DisplayPath
 		}
 		if opts.LocationKey != "" && sv.LocationKey != opts.LocationKey {
 			continue
@@ -466,6 +499,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		ColWidths:       resolvedWidths,
 		Harnesses:       harnessList,
 		Hosts:           configuredHostNames(cfg),
+		PeerStatus:      peerStatus,
 		Keys:            keyMap,
 		Controls:        mux.Controls(muxName),
 		Sessions:        views,
@@ -843,6 +877,14 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		if win == "" {
 			win = locators[key]
 		}
+		if win == "" && inv != nil && s.wasRecentlyOpened(sess.ID) {
+			for _, p := range inv.Panes {
+				if p.Tag == sess.ID {
+					win = p.Target()
+					break
+				}
+			}
+		}
 		if win != "" {
 			if opts.NoFocus {
 				return nil
@@ -870,12 +912,49 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 	if err := harness.CheckAttachBusy(h, sess); err != nil {
 		return err
 	}
+	if err := live.CheckIdle(sess.ID); err != nil {
+		return err
+	}
 	cmd, err := buildResumeCommand(cfg, h, sess, opts.Yolo, opts.Args)
 	if err != nil {
 		return err
 	}
 	title := view.WindowTitle(sess, mux.EffectiveMuxName(cfg))
-	return m.Open(sess.Dir, title, cmd, sess.ID, cfg.MuxGroup, !opts.NoFocus)
+	if err := m.Open(sess.Dir, title, cmd, sess.ID, cfg.MuxGroup, !opts.NoFocus); err != nil {
+		return err
+	}
+	s.markRecentlyOpened(sess.ID)
+	return nil
+}
+
+const recentOpenGrace = 3 * time.Second
+
+func (s *Service) markRecentlyOpened(id string) {
+	if id == "" {
+		return
+	}
+	s.sessLockMu.Lock()
+	if s.recentOpens == nil {
+		s.recentOpens = map[string]time.Time{}
+	}
+	now := time.Now()
+	s.recentOpens[id] = now
+	for k, t := range s.recentOpens {
+		if now.Sub(t) > recentOpenGrace*2 {
+			delete(s.recentOpens, k)
+		}
+	}
+	s.sessLockMu.Unlock()
+}
+
+func (s *Service) wasRecentlyOpened(id string) bool {
+	if id == "" {
+		return false
+	}
+	s.sessLockMu.Lock()
+	t, ok := s.recentOpens[id]
+	s.sessLockMu.Unlock()
+	return ok && time.Since(t) < recentOpenGrace
 }
 
 // LaunchOptions controls starting a new Session inside the active multiplexer.
@@ -1276,9 +1355,12 @@ func (s *Service) FocusLocation(ctx context.Context, loc mux.Location) (string, 
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	_, m, err := s.configAndMux()
+	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return "", err
+	}
+	if isRemoteLocation(loc, hostreg.Merge(cfg.Hosts)) {
+		return "", fmt.Errorf("%w: cannot focus remote peer Location on local multiplexer", ErrInvalidInput)
 	}
 	if m == nil || !m.Active() {
 		return "", ErrNoMux
@@ -1298,9 +1380,12 @@ func (s *Service) CreateLocation(ctx context.Context, parent mux.Location, name 
 	if strings.TrimSpace(name) == "" {
 		return mux.Location{}, fmt.Errorf("%w: location name is required", ErrInvalidInput)
 	}
-	_, m, err := s.configAndMux()
+	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return mux.Location{}, err
+	}
+	if isRemoteLocation(parent, hostreg.Merge(cfg.Hosts)) {
+		return mux.Location{}, fmt.Errorf("%w: remote peer Locations are read-only from this node", ErrInvalidInput)
 	}
 	if m == nil || !m.Active() {
 		return mux.Location{}, ErrNoMux
@@ -1342,9 +1427,13 @@ func (s *Service) ChangeLocation(ctx context.Context, scope string, loc mux.Loca
 		})
 		return err
 	}
-	_, m, err := s.configAndMux()
+	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return err
+	}
+	hosts := hostreg.Merge(cfg.Hosts)
+	if isRemoteLocation(loc, hosts) || isRemoteLocation(dest, hosts) {
+		return fmt.Errorf("%w: remote peer Locations are read-only from this node", ErrInvalidInput)
 	}
 	if m == nil || !m.Active() {
 		return ErrNoMux
@@ -1363,6 +1452,9 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return mux.Location{}, err
+	}
+	if isRemoteLocation(dst, hostreg.Merge(cfg.Hosts)) {
+		return mux.Location{}, fmt.Errorf("%w: cannot move a local Session into a remote peer Location", ErrInvalidInput)
 	}
 	if m == nil || !m.Active() {
 		return mux.Location{}, ErrNoMux
@@ -1551,159 +1643,46 @@ func resolveColumnLayout(cfg config.Config) ([]string, map[string]int) {
 }
 
 func lookupHarness(harnesses []config.Harness, name string) (config.Harness, bool) {
-	for _, h := range harnesses {
-		if h.Name == name {
-			return h, true
-		}
-	}
-	if name == "antigravity" {
-		for _, h := range harnesses {
-			if h.Format == "antigravity" {
-				return h, true
-			}
-		}
-	}
-	return config.Harness{}, false
+	return harness.LookupConfig(harnesses, name)
 }
 
 func buildLaunchCommand(cfg config.Config, h config.Harness, dir, newID, model string, yolo bool, extra []string) (string, error) {
-	if strings.HasPrefix(h.Format, "adapter:") {
-		plan, handled, err := harness.PlanExternalLaunch(cfg, h, dir, model, yolo, extra)
-		if handled {
-			if err != nil {
-				return "", err
-			}
-			return renderArgvCommand(plan.Argv, plan.Env), nil
-		}
+	plan, err := harness.PlanLaunch(cfg, h, harness.LaunchPlanOptions{
+		Dir:   dir,
+		NewID: newID,
+		Model: model,
+		Yolo:  yolo,
+		Args:  extra,
+	})
+	if err != nil {
+		return "", err
 	}
-	var argv []string
-	if len(h.LaunchArgv) > 0 {
-		repl := strings.NewReplacer("{newid}", newID, "{dir}", dir)
-		for _, w := range h.LaunchArgv {
-			argv = append(argv, repl.Replace(w))
-		}
-		if mName := strings.TrimSpace(model); mName != "" && !hasModelFlag(extra) {
-			argv = append(argv, "--model", mName)
-		}
-		if yolo && strings.TrimSpace(h.SkipPermissions) != "" {
-			if words, err := shell.SplitPosix(h.SkipPermissions); err == nil {
-				argv = append(argv, words...)
-			}
-		}
-		argv = append(argv, extra...)
-		return renderArgvCommand(argv, nil), nil
-	}
-	if strings.TrimSpace(h.Launch) == "" {
-		return "", fmt.Errorf("harness %q has no launch command", h.Name)
-	}
-	var quotedExtra []string
-	if mName := strings.TrimSpace(model); mName != "" && !hasModelFlag(extra) {
-		quotedExtra = append(quotedExtra, "--model", shell.Quote(mName))
-	}
-	if yolo && strings.TrimSpace(h.SkipPermissions) != "" {
-		if words, err := shell.SplitPosix(h.SkipPermissions); err == nil {
-			for _, w := range words {
-				quotedExtra = append(quotedExtra, shell.Quote(w))
-			}
-		}
-	}
-	for _, a := range extra {
-		quotedExtra = append(quotedExtra, shell.Quote(a))
-	}
-	extraStr := strings.Join(quotedExtra, " ")
-	cmd := strings.NewReplacer("{newid}", shell.Quote(newID), "{dir}", shell.Quote(dir), "{args}", extraStr).Replace(h.Launch)
-	return strings.TrimSpace(cmd), nil
-}
-
-func hasModelFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--model" || a == "-m" || strings.HasPrefix(a, "--model=") {
-			return true
-		}
-	}
-	return false
+	return harness.RenderShellCommand(plan, newID), nil
 }
 
 func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, yolo bool, extraStr string) (string, error) {
-	var extra []string
-	if strings.TrimSpace(extraStr) != "" {
-		if words, err := shell.SplitPosix(extraStr); err == nil {
-			extra = words
-		}
+	plan, err := harness.PlanResume(cfg, h, s, harness.ResumePlanOptions{
+		Yolo: yolo,
+		Args: extraStr,
+	})
+	if err != nil {
+		return "", err
 	}
-	if strings.HasPrefix(h.Format, "adapter:") {
-		plan, handled, err := harness.PlanExternalResume(cfg, h, s, yolo, extra)
-		if handled {
-			if err != nil {
-				return "", err
-			}
-			return renderArgvCommand(plan.Argv, plan.Env), nil
-		}
-	}
-	transcript := cmp.Or(s.File, s.ID)
-	target := s.ID
-	if h.Format == "pi" {
-		target = transcript
-	}
-	isolation := ""
-	if s.Isolated {
-		isolation = h.IsolationArg
-	}
-	if len(h.ResumeArgv) > 0 {
-		repl := strings.NewReplacer("{id}", s.ID, "{session}", target, "{transcript}", transcript, "{dir}", s.Dir, "{isolation}", isolation)
-		var argv []string
-		for _, w := range h.ResumeArgv {
-			if w == "{isolation}" && isolation == "" {
-				continue
-			}
-			argv = append(argv, repl.Replace(w))
-		}
-		if yolo && strings.TrimSpace(h.SkipPermissions) != "" {
-			if words, err := shell.SplitPosix(h.SkipPermissions); err == nil {
-				argv = append(argv, words...)
-			}
-		}
-		argv = append(argv, extra...)
-		return renderArgvCommand(argv, nil), nil
-	}
-	if strings.TrimSpace(h.Resume) == "" {
-		return "", fmt.Errorf("harness %q has no resume command", h.Name)
-	}
-	if yolo && h.SkipPermissions != "" {
-		extraStr = strings.TrimSpace(h.SkipPermissions + " " + extraStr)
-	}
-	cmd := strings.NewReplacer(
-		"{id}", shell.Quote(s.ID),
-		"{session}", shell.Quote(target),
-		"{transcript}", shell.Quote(transcript),
-		"{dir}", shell.Quote(cmp.Or(s.Dir, ".")),
-		"{isolation}", isolation,
-		"{args}", extraStr,
-	).Replace(h.Resume)
-	return strings.TrimSpace(cmd), nil
+	return harness.RenderShellCommand(plan, s.ID), nil
 }
 
 func renderArgvCommand(argv []string, env map[string]string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	words := make([]string, len(argv))
-	words[0] = shell.Invoke(argv[0])
-	for i := 1; i < len(argv); i++ {
-		words[i] = shell.Quote(argv[i])
-	}
-	cmd := strings.Join(words, " ")
+	var envSlice []string
 	if len(env) > 0 {
 		keys := make([]string, 0, len(env))
 		for k := range env {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		ops := make([]shell.Op, 0, len(keys))
+		envSlice = make([]string, 0, len(keys))
 		for _, k := range keys {
-			ops = append(ops, shell.SetLiteral(k, env[k]))
+			envSlice = append(envSlice, k+"="+env[k])
 		}
-		cmd = shell.InheritEnv(ops, cmd)
 	}
-	return cmd
+	return harness.RenderShellCommand(harness.CommandPlan{Argv: argv, Env: envSlice}, "")
 }

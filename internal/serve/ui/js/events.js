@@ -1,0 +1,1346 @@
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, setMobileDrawer } from "./state.js";
+import { locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderSessions, resetView, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, liveSessionById, loadPaneTurns, openSessionWorkspace, refreshTargetLayout, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeLocActionModal, executeMoveModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderLocActionModal, renderMoveModal, renderNewSessionModal, reorderColumnInModal, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+
+// --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
+let activeDragEnd = null;
+export function startDrag(opts) {
+  if (activeDragEnd) activeDragEnd();
+  const { captureEl, pointerId, cursor, onMove, onEnd } = opts;
+  if (captureEl && pointerId != null) {
+    try { captureEl.setPointerCapture(pointerId); } catch {}
+  }
+  const prevSelect = document.body.style.userSelect;
+  const prevCursor = document.body.style.cursor;
+  document.body.classList.add("dragging");
+  document.body.style.userSelect = "none";
+  if (cursor) document.body.style.cursor = cursor;
+
+  let done = false;
+  const end = () => {
+    if (done) return;
+    done = true;
+    activeDragEnd = null;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", end);
+    window.removeEventListener("pointercancel", end);
+    window.removeEventListener("mouseup", end);
+    window.removeEventListener("blur", end);
+    window.removeEventListener("keydown", onKey);
+    document.body.classList.remove("dragging");
+    document.body.style.userSelect = prevSelect;
+    document.body.style.cursor = prevCursor;
+    if (captureEl && pointerId != null) {
+      try {
+        if (captureEl.hasPointerCapture(pointerId)) captureEl.releasePointerCapture(pointerId);
+      } catch {}
+    }
+    $("loc-divider").classList.remove("active");
+    $("pane-divider").classList.remove("active");
+    if (onEnd) onEnd();
+  };
+  const move = (ev) => {
+    if (pointerId != null && ev.pointerId !== pointerId) return;
+    if (ev.buttons === 0) { end(); return; }
+    onMove(ev);
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") { ev.preventDefault(); end(); }
+  };
+  activeDragEnd = end;
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
+  window.addEventListener("mouseup", end);
+  window.addEventListener("blur", end);
+  window.addEventListener("keydown", onKey);
+}
+
+
+export function startColResize(e, ci) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const key = S.columns[ci];
+  const startX = e.clientX;
+  const startW = colWidth(key);
+  startDrag({
+    pointerId: e.pointerId,
+    cursor: "col-resize",
+    onMove: (ev) => {
+      const deltaCh = Math.round((ev.clientX - startX) / 7.8);
+      S.colWidths[key] = Math.max(3, Math.min(90, startW + deltaCh));
+      renderSessions();
+    },
+  });
+}
+
+
+export function flushDeferredRecompute() {
+  clearTimeout(S.pendingRecomputeTimer);
+  S.pendingRecomputeTimer = null;
+  if (!S.pendingRecompute) return;
+  const waitMs = S.pointerDown ? 120 : Math.max(0, S.pointerHoldUntil - Date.now());
+  if (waitMs > 0) {
+    S.pendingRecomputeTimer = setTimeout(flushDeferredRecompute, waitMs + 16);
+    return;
+  }
+  S.pendingRecompute = false;
+  recomputeAndRender();
+}
+
+export function scheduleLiveRecompute() {
+  if (S.pointerDown || Date.now() < S.pointerHoldUntil) {
+    S.pendingRecompute = true;
+    if (!S.pendingRecomputeTimer) {
+      const waitMs = Math.max(16, S.pointerHoldUntil - Date.now() + 16);
+      S.pendingRecomputeTimer = setTimeout(flushDeferredRecompute, waitMs);
+    }
+    return;
+  }
+  recomputeAndRender();
+}
+
+
+let listDownPt = null;
+
+export function wasDragSelect(e) {
+  if (!listDownPt) return false;
+  const dist = Math.hypot(e.clientX - listDownPt.x, e.clientY - listDownPt.y);
+  if (dist > 14) return true;
+  if (dist > 5) {
+    const sel = window.getSelection ? window.getSelection().toString().trim() : "";
+    return sel.length > 0;
+  }
+  return false;
+}
+
+
+// --- Auth Splash (extensible across token, password, trusted header, and oauth2) ---
+export function showAuthGate(methods) {
+  if (S.es) { S.es.close(); S.es = null; }
+  closeWorkspace(false);
+  const list = (Array.isArray(methods) && methods.length)
+    ? methods
+    : [{ type: "token", label: "Access token" }];
+  S.authMethods = list;
+
+  const host = $("auth-methods-host");
+  const blocks = [];
+  for (const m of list) {
+    if (m.type === "oauth2" && isSafeAuthURL(m.login_url)) {
+      blocks.push(`<a class="auth-oauth-btn" href="${esc(m.login_url)}">${esc(m.label || "Continue with SSO")}</a>`);
+    } else if (m.type === "password") {
+      blocks.push(`<form class="auth-stack" data-auth-method="password">
+        <div class="auth-field">
+          <label for="auth-user">Username</label>
+          <input id="auth-user" class="term-input" type="text" autocomplete="username" required>
+        </div>
+        <div class="auth-field">
+          <label for="auth-pass">Password</label>
+          <input id="auth-pass" class="term-input" type="password" autocomplete="current-password" required>
+        </div>
+        <button class="term-btn primary" type="submit">Sign in</button>
+      </form>`);
+    } else if (m.type === "token") {
+      blocks.push(`<p>Enter the token printed by <code>ax serve</code> (saved in <code>~/.local/state/ax/serve-token</code>), or open the tokenized URL directly.</p>
+      <form class="term-input-row" data-auth-method="token">
+        <input id="token-input" class="term-input" type="password" placeholder="Paste access token" autocomplete="off" required>
+        <button class="term-btn primary" type="submit">Sign in</button>
+      </form>`);
+    } else if (m.type === "header") {
+      blocks.push(`<p>Sign in through your configured reverse proxy (${esc(m.label || "trusted header")}) to access AX.</p>`);
+    }
+  }
+  host.innerHTML = `<div class="auth-stack">${blocks.join('<div class="auth-divider">or</div>')}</div>`;
+  $("auth-err").textContent = "";
+
+  host.querySelectorAll("form[data-auth-method]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("auth-err").textContent = "";
+      const method = form.dataset.authMethod;
+      const payload = method === "password"
+        ? { method: "password", username: form.querySelector("#auth-user").value, password: form.querySelector("#auth-pass").value }
+        : { method: "token", token: form.querySelector("#token-input").value };
+      try {
+        await api("/api/v1/auth", { method: "POST", body: JSON.stringify(payload) });
+        boot();
+      } catch (err) {
+        $("auth-err").textContent = err.message;
+      }
+    });
+  });
+
+  $("auth-gate").hidden = false;
+  $("shell").hidden = true;
+  const firstInput = host.querySelector("input");
+  if (firstInput) firstInput.focus();
+}
+
+// --- SSE Live Stream ---
+export function connectSSE() {
+  if (S.es) S.es.close();
+  const es = new EventSource("/api/v1/events");
+  S.es = es;
+  es.onopen = async () => {
+    const reconnected = S.wasConnected;
+    S.wasConnected = true;
+    S.conn = "live";
+    renderNavbar();
+    if (reconnected) {
+      if (S.target && S.target.layout) {
+        (S.target.layout.panes || []).forEach((p) => {
+          if (effectivePaneMode(p) === "surface" && p.session_id) loadPaneTurns(p, false);
+        });
+      }
+      try {
+        const h = await api("/api/v1/health");
+        if (!h.authenticated) {
+          showAuthGate(h.auth_methods);
+          return;
+        }
+        if (h.boot_id && S.bootId && h.boot_id !== S.bootId) {
+          if (!S.target) {
+            location.reload();
+            return;
+          }
+          S.bootId = h.boot_id;
+          S.needsReload = true;
+          renderTargetBar();
+          flash("ax serve rebuilt — reload UI or return to Sessions to update");
+        }
+      } catch {}
+    }
+  };
+  es.onerror = () => { S.conn = "reconnecting"; renderNavbar(); };
+  es.addEventListener("snapshot", (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.snapshot) {
+      S.snap = ev.snapshot;
+      scheduleLiveRecompute();
+      if (S.target && S.target.layout) {
+        const panes = S.target.layout.panes || [];
+        panes.forEach((p) => {
+          const tile = S.target.tileEls[p.pane_id];
+          if (tile) renderPaneFoot(tile, p, effectivePaneMode(p), panes.length);
+          if (effectivePaneMode(p) === "surface") renderPaneSurface(p);
+        });
+        renderTargetBar();
+      }
+    }
+  });
+  const onSessionEv = (e) => {
+    const ev = JSON.parse(e.data);
+    if (!S.snap || !ev.session) return;
+    const list = S.snap.sessions || [];
+    const idx = list.findIndex((x) => x.id === ev.session.id);
+    if (idx >= 0) list[idx] = ev.session; else list.unshift(ev.session);
+    scheduleLiveRecompute();
+    if (ev.type === "session.needs_input") {
+      flash(`⚑ needs you: ${displayName(ev.session)}`, true);
+    }
+    if (ev.session.id === S.selectedSessionId && !S.pointerDown) loadPreview(S.selectedSessionId, true, true);
+    if (S.target && S.target.layout) {
+      const panes = S.target.layout.panes || [];
+      panes.forEach((p) => {
+        if (p.session_id === ev.session.id) {
+          p.session = ev.session;
+          const tile = S.target.tileEls[p.pane_id];
+          if (tile) renderPaneFoot(tile, p, effectivePaneMode(p), panes.length);
+          if (effectivePaneMode(p) === "surface") loadPaneTurns(p, false);
+        }
+      });
+    }
+  };
+  es.addEventListener("session.updated", onSessionEv);
+  es.addEventListener("session.needs_input", onSessionEv);
+  es.addEventListener("session.completed", onSessionEv);
+  es.addEventListener("session.removed", (e) => {
+    const ev = JSON.parse(e.data);
+    if (!S.snap) return;
+    S.snap.sessions = (S.snap.sessions || []).filter((x) => x.id !== ev.session_id);
+    scheduleLiveRecompute();
+  });
+  es.addEventListener("location.updated", (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.snapshot) {
+      S.snap = ev.snapshot;
+      scheduleLiveRecompute();
+      if (S.target) refreshTargetLayout(true);
+    }
+  });
+}
+
+// Smooth 12.5fps spinner ticker: mutates only .spin-glyph text nodes in-place
+// so it never tears down row/footer DOM or interrupts mouse clicks/text selection.
+
+// --- Boot ---
+export async function boot() {
+  try {
+    const health = await api("/api/v1/health");
+    S.bootId = health.boot_id || "";
+    S.readOnly = !!health.read_only;
+    S.terminalEnabled = !!health.terminal_enabled;
+    S.authMethods = health.auth_methods || [];
+    if (!health.authenticated) {
+      showAuthGate(health.auth_methods);
+      return;
+    }
+    $("auth-gate").hidden = true;
+    $("shell").hidden = false;
+
+    const snap = await api("/api/v1/sessions?archived=1");
+    S.snap = snap;
+    buildKeymap(snap.keys);
+    if (snap.layout === "side-by-side" || snap.layout === "stacked") S.layout = snap.layout;
+    const alias = (k) => k === "updated" ? "age" : k === "group" ? "run" : k;
+    if (snap.columns && snap.columns.length) {
+      S.columns = snap.columns.map(alias).filter((c) => COL_BY_KEY[c] || c.startsWith("tag:"));
+    }
+    if (snap.col_widths && typeof snap.col_widths === "object") {
+      S.colWidths = {};
+      for (const [k, w] of Object.entries(snap.col_widths)) {
+        const ck = alias(k);
+        if (typeof w === "number" && w > 0) S.colWidths[ck] = w;
+      }
+    }
+    if (!S.columns.length) S.columns = ["harness", "name", "dir", "age", "ctx", "win"];
+    S.selCol = Math.min(1, S.columns.length - 1);
+    S.locSelectedKey = snap.default_location === "all" ? "__all__" : "__live__";
+    if (!snap.locations || !snap.locations.length) {
+      S.locSelectedKey = "__all__";
+    }
+
+    recomputeAndRender();
+    const cur = currentSession();
+    if (cur) loadPreview(cur.id);
+    connectSSE();
+  } catch (err) {
+    S.conn = "reconnecting";
+    renderNavbar();
+    if (isTransientFetchErr(err)) {
+      setTimeout(() => boot(), 1200);
+    } else {
+      S.conn = "offline";
+      renderNavbar();
+      flash("offline: " + err.message, true);
+    }
+  }
+}
+
+export function initEvents() {
+  $("loc-divider").addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const div = $("loc-divider");
+    div.classList.add("active");
+    startDrag({
+      captureEl: div,
+      pointerId: e.pointerId,
+      cursor: "col-resize",
+      onMove: (ev) => {
+        S.sidebarFitPrev = 0;
+        S.sidebarWidthCh = Math.max(18, Math.min(58, Math.round(ev.clientX / 8.6)));
+        renderLocations();
+      },
+      onEnd: saveSplits,
+    });
+  });
+
+  $("pane-divider").addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const div = $("pane-divider");
+    div.classList.add("active");
+    const rect = $("workspace").getBoundingClientRect();
+    startDrag({
+      captureEl: div,
+      pointerId: e.pointerId,
+      cursor: S.layout === "side-by-side" ? "col-resize" : "row-resize",
+      onMove: (ev) => {
+        if (S.layout === "side-by-side") {
+          S.sideSplit = Math.max(20, Math.min(80, Math.round(((ev.clientX - rect.left) / rect.width) * 100)));
+        } else {
+          S.stackedSplit = Math.max(15, Math.min(85, Math.round(((ev.clientY - rect.top) / rect.height) * 100)));
+        }
+        applyLayoutDOM();
+      },
+      onEnd: saveSplits,
+    });
+  });
+
+  // --- Universal Multiplexer Controls (Ctrl-s prefix works across EVERY tile: Surface, Command Input, AND Live PTY) ---
+  window.addEventListener("keydown", (e) => {
+    if (!$("auth-gate").hidden || S.modal || !S.target) return;
+    const T = S.target;
+
+    // Universal prefix trigger: Ctrl-s
+    const isCtrlS = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s";
+    if (isCtrlS) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (T.prefix) {
+        clearTargetPrefix();
+        const ap = activeTargetPane();
+        const ptySt = ap && T.ptyMap[ap.pane_id];
+        if (ptySt && effectivePaneMode(ap) === "pty") ptySt.sendBytes(new Uint8Array([0x13]));
+      } else {
+        T.resizeUntil = 0;
+        if (T.modalChord) setTargetModalChord("");
+        T.prefix = true;
+        renderTargetBar();
+        T.prefixTimer = setTimeout(() => {
+          clearTargetPrefix();
+        }, 1400);
+      }
+      return;
+    }
+
+    // Active modal which-key chord (Ctrl-s Space -> p -> r -> h/j/k/l)
+    if (T.modalChord) {
+      if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const k = e.key;
+      const kl = k.toLowerCase();
+      if (k === "Escape" || (T.modalChord === "resize" && (k === "Enter" || kl === "q"))) {
+        setTargetModalChord("");
+        return;
+      }
+      if (T.modalChord === "root") {
+        if (kl === "p") { setTargetModalChord("pane"); return; }
+        if (kl === "w") { setTargetModalChord("target"); return; }
+        setTargetModalChord("");
+        if (kl === "l") { runTargetAction("next_layout"); return; }
+        if (kl === "t") { toggleActivePaneMode(); return; }
+        if (kl === "a") { closeWorkspace(true); return; }
+        return;
+      }
+      if (T.modalChord === "pane") {
+        if (kl === "r") { setTargetModalChord("resize"); return; }
+        setTargetModalChord("");
+        if (k === "h" || k === "ArrowLeft") { runTargetAction("focus_pane", { direction: "left" }); return; }
+        if (k === "j" || k === "ArrowDown") { runTargetAction("focus_pane", { direction: "down" }); return; }
+        if (k === "k" || k === "ArrowUp") { runTargetAction("focus_pane", { direction: "up" }); return; }
+        if (k === "l" || k === "ArrowRight") { runTargetAction("focus_pane", { direction: "right" }); return; }
+        if (kl === "v" || k === "%" || k === "|") { runTargetAction("split_h"); return; }
+        if (kl === "s" || k === "\"" || k === "-") { runTargetAction("split_v"); return; }
+        if (kl === "z") { runTargetAction("zoom_pane"); return; }
+        if (kl === "x") { runTargetAction("close_pane"); return; }
+        if (k === "{") { runTargetAction("swap_pane", { direction: "up" }); return; }
+        if (k === "}") { runTargetAction("swap_pane", { direction: "down" }); return; }
+        if (kl === "t") { toggleActivePaneMode(); return; }
+        return;
+      }
+      if (T.modalChord === "resize") {
+        const stepMap = {
+          h: ["left", 5], ArrowLeft: ["left", 5], H: ["left", 10],
+          j: ["down", 3], ArrowDown: ["down", 3], J: ["down", 6],
+          k: ["up", 3], ArrowUp: ["up", 3], K: ["up", 6],
+          l: ["right", 5], ArrowRight: ["right", 5], L: ["right", 10],
+        };
+        if (stepMap[k]) {
+          const [direction, amount] = stepMap[k];
+          runTargetAction("resize_pane", { direction, amount });
+          return;
+        }
+        setTargetModalChord("");
+        return;
+      }
+      if (T.modalChord === "target") {
+        setTargetModalChord("");
+        if (kl === "c") { runTargetAction("new_target"); return; }
+        if (kl === "n") { runTargetAction("next_target"); return; }
+        if (kl === "p") { runTargetAction("prev_target"); return; }
+        if (kl === "l") { runTargetAction("next_layout"); return; }
+        return;
+      }
+      setTargetModalChord("");
+      return;
+    }
+
+    // Active Ctrl-s prefix command dispatch
+    if (T.prefix) {
+      if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      clearTargetPrefix();
+      const k = e.key;
+      const kl = k.toLowerCase();
+      if (k === "Escape") return;
+      if (k === " ") { setTargetModalChord("root"); return; }
+      if (kl === "a") { closeWorkspace(true); return; }
+      if (k === "%" || k === "|") { runTargetAction("split_h"); return; }
+      if (k === "\"" || k === "-") { runTargetAction("split_v"); return; }
+      if (k === "h" || k === "ArrowLeft") { runTargetAction("focus_pane", { direction: "left" }); return; }
+      if (k === "j" || k === "ArrowDown") { runTargetAction("focus_pane", { direction: "down" }); return; }
+      if (k === "k" || k === "ArrowUp") { runTargetAction("focus_pane", { direction: "up" }); return; }
+      if (k === "l" || k === "ArrowRight") { runTargetAction("focus_pane", { direction: "right" }); return; }
+      if (k === "H" || k === "J" || k === "K" || k === "L") {
+        const dirMap = { H: ["left", 5], J: ["down", 3], K: ["up", 3], L: ["right", 5] };
+        const [direction, amount] = dirMap[k];
+        T.resizeUntil = Date.now() + 750;
+        renderTargetBar();
+        runTargetAction("resize_pane", { direction, amount });
+        return;
+      }
+      if (kl === "z") { runTargetAction("zoom_pane"); return; }
+      if (kl === "x") { runTargetAction("close_pane"); return; }
+      if (k === "{") { runTargetAction("swap_pane", { direction: "up" }); return; }
+      if (k === "}") { runTargetAction("swap_pane", { direction: "down" }); return; }
+      if (kl === "c") { runTargetAction("new_target"); return; }
+      if (kl === "n") { runTargetAction("next_target"); return; }
+      if (kl === "p") { runTargetAction("prev_target"); return; }
+      if (kl === "t") { toggleActivePaneMode(); return; }
+      return;
+    }
+
+    // Repeatable resize window right after Ctrl-s H/J/K/L (never sticks: auto-expires in 750ms or on any other key)
+    if (T.resizeUntil && Date.now() < T.resizeUntil) {
+      const dirMap = {
+        H: ["left", 5], J: ["down", 3], K: ["up", 3], L: ["right", 5],
+        ArrowLeft: ["left", 5], ArrowDown: ["down", 3], ArrowUp: ["up", 3], ArrowRight: ["right", 5],
+      };
+      if (dirMap[e.key]) {
+        e.preventDefault();
+        e.stopPropagation();
+        const [direction, amount] = dirMap[e.key];
+        T.resizeUntil = Date.now() + 750;
+        runTargetAction("resize_pane", { direction, amount });
+        return;
+      }
+      T.resizeUntil = 0;
+      renderTargetBar();
+    } else if (T.resizeUntil) {
+      T.resizeUntil = 0;
+      renderTargetBar();
+    }
+  }, true);
+
+  // --- Global Keyboard Engine (Exact AX Keybindings) ---
+  document.addEventListener("keydown", (e) => {
+    // Allow auth gate native typing
+    if (!$("auth-gate").hidden) return;
+
+    // 1. Active modal handling (follows AGENTS.md Vim popup rules)
+    if (S.modal) {
+      const m = S.modal;
+      if (e.ctrlKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        closeModal();
+        return;
+      }
+      if (m.type === "new_session") {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          submitNewSessionModal();
+          return;
+        }
+        const f = m.fields[m.cursor];
+        if (m.mode === "dropdown_filter") {
+          if (e.key === "Escape") { e.preventDefault(); m.mode = "dropdown"; renderNewSessionModal(); return; }
+          if (e.key === "Enter") { e.preventDefault(); commitNewSessionDropdown(); return; }
+          if (e.key === "ArrowDown") { e.preventDefault(); m.ddCursor = Math.min((m.ddItems || []).length - 1, m.ddCursor + 1); renderNewSessionModal(); return; }
+          if (e.key === "ArrowUp") { e.preventDefault(); m.ddCursor = Math.max(0, m.ddCursor - 1); renderNewSessionModal(); return; }
+          return;
+        }
+        if (m.mode === "dropdown") {
+          if (e.key === "Escape") { e.preventDefault(); m.mode = "normal"; m.ddFilter = ""; renderNewSessionModal(); return; }
+          if (e.key === "i" || e.key === "/") { e.preventDefault(); m.mode = "dropdown_filter"; renderNewSessionModal(); return; }
+          if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); m.ddCursor = Math.min((m.ddItems || []).length - 1, m.ddCursor + 1); renderNewSessionModal(); return; }
+          if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); m.ddCursor = Math.max(0, m.ddCursor - 1); renderNewSessionModal(); return; }
+          if (e.key === "Enter") { e.preventDefault(); commitNewSessionDropdown(); return; }
+          return;
+        }
+        if (m.mode === "insert") {
+          if (e.key === "Escape") { e.preventDefault(); m.mode = "normal"; renderNewSessionModal(); return; }
+          if (e.key === "Enter") {
+            e.preventDefault();
+            m.mode = "normal";
+            m.cursor = Math.min(m.fields.length - 1, m.cursor + 1);
+            renderNewSessionModal();
+            return;
+          }
+          if (e.key === "Tab") {
+            e.preventDefault();
+            m.mode = "normal";
+            m.cursor = (m.cursor + (e.shiftKey ? -1 : 1) + m.fields.length) % m.fields.length;
+            renderNewSessionModal();
+            return;
+          }
+          return;
+        }
+        // NORMAL mode in New Session modal
+        if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
+        if (e.key === "j" || e.key === "ArrowDown" || (e.key === "Tab" && !e.shiftKey)) {
+          e.preventDefault();
+          m.cursor = (m.cursor + 1) % m.fields.length;
+          renderNewSessionModal();
+          return;
+        }
+        if (e.key === "k" || e.key === "ArrowUp" || (e.key === "Tab" && e.shiftKey)) {
+          e.preventDefault();
+          m.cursor = (m.cursor - 1 + m.fields.length) % m.fields.length;
+          renderNewSessionModal();
+          return;
+        }
+        if (e.key === "h" || e.key === "ArrowLeft" || e.key === "l" || e.key === "ArrowRight") {
+          const dir = (e.key === "l" || e.key === "ArrowRight") ? 1 : -1;
+          if (f === "host" && m.hosts && m.hosts.length > 1) {
+            e.preventDefault();
+            const hi = m.hosts.indexOf(m.values.host);
+            const nextHost = m.hosts[(hi + dir + m.hosts.length) % m.hosts.length];
+            m.hostTouched = true;
+            verifyNewSessionHost(m, nextHost, true);
+            return;
+          }
+          if (f === "harness") {
+            e.preventDefault();
+            const hi = m.harnesses.indexOf(m.values.harness);
+            m.values.harness = m.harnesses[(hi + dir + m.harnesses.length) % m.harnesses.length];
+            renderNewSessionModal();
+            return;
+          }
+          if (f === "yolo") {
+            e.preventDefault();
+            m.values.yolo = !m.values.yolo;
+            renderNewSessionModal();
+            return;
+          }
+        }
+        if (e.key === " ") {
+          e.preventDefault();
+          if (f === "yolo") { m.values.yolo = !m.values.yolo; renderNewSessionModal(); return; }
+          if (f === "host" || f === "harness" || f === "dir" || f === "target" || f === "model") {
+            m.mode = "dropdown"; m.ddFilter = ""; m.ddCursor = 0;
+            if (f === "dir") browseNewSessionDirs(m, m.values.dir || m.hostState.home || "~", false);
+            renderNewSessionModal();
+            return;
+          }
+          if (f === "launch") { submitNewSessionModal(); return; }
+        }
+        if (e.key === "i") {
+          e.preventDefault();
+          if (f === "dir" || f === "target" || f === "model" || f === "args") {
+            m.mode = "insert"; renderNewSessionModal(); return;
+          }
+          if (f === "host" || f === "harness") {
+            m.mode = "dropdown_filter"; m.ddFilter = ""; m.ddCursor = 0; renderNewSessionModal(); return;
+          }
+        }
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (f === "launch") { submitNewSessionModal(); return; }
+          if (f === "yolo") { m.values.yolo = !m.values.yolo; renderNewSessionModal(); return; }
+          if (f === "host" || f === "harness" || f === "target" || f === "dir" || (f === "model" && (m.modelsByHarness[m.values.harness] || new Set()).size)) {
+            m.mode = "dropdown"; m.ddFilter = ""; m.ddCursor = 0;
+            if (f === "dir") browseNewSessionDirs(m, m.values.dir || m.hostState.home || "~", false);
+            renderNewSessionModal();
+            return;
+          }
+          m.mode = "insert";
+          renderNewSessionModal();
+          return;
+        }
+        return;
+      }
+      if (m.type === "help") {
+        if (e.key === "Escape" || e.key === "?" || e.key === "q") {
+          e.preventDefault();
+          closeModal();
+        }
+        return;
+      }
+      if (m.type === "confirm") {
+        if (e.key === "Escape" || e.key === "n" || e.key === "N") { e.preventDefault(); closeModal(); }
+        else if (e.key === "Enter" || e.key === "y" || e.key === "Y") { e.preventDefault(); const fn = m.onConfirm; closeModal(); fn(); }
+        return;
+      }
+      if (m.type === "plain") {
+        if (e.key === "Escape") { e.preventDefault(); closeModal(); }
+        return;
+      }
+      // Vim filterable popups (columns / move / loc_action)
+      if (m.type === "columns" || m.type === "move" || m.type === "loc_action") {
+        const redraw = () => {
+          if (m.type === "columns") renderColumnsModal();
+          else if (m.type === "move") renderMoveModal();
+          else renderLocActionModal();
+        };
+        if (m.typing) {
+          if (e.key === "Escape" || e.key === "Enter") {
+            e.preventDefault();
+            m.typing = false;
+            redraw();
+          }
+          return;
+        }
+        if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
+        if (e.key === "i" || e.key === "/") {
+          e.preventDefault();
+          m.typing = true;
+          redraw();
+          return;
+        }
+        if (e.key === "j" || e.key === "ArrowDown") {
+          e.preventDefault();
+          m.cursor = Math.min((m.items || []).length - 1, m.cursor + 1);
+          redraw();
+          return;
+        }
+        if (e.key === "k" || e.key === "ArrowUp") {
+          e.preventDefault();
+          m.cursor = Math.max(0, m.cursor - 1);
+          redraw();
+          return;
+        }
+        if (m.type === "columns") {
+          if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggleColumnInModal(); return; }
+          if (e.key === "J") { e.preventDefault(); reorderColumnInModal(1); return; }
+          if (e.key === "K") { e.preventDefault(); reorderColumnInModal(-1); return; }
+        } else if (m.type === "move" && e.key === "Enter") {
+          e.preventDefault();
+          executeMoveModal();
+          return;
+        } else if (m.type === "loc_action" && e.key === "Enter") {
+          e.preventDefault();
+          executeLocActionModal();
+          return;
+        }
+      }
+      return;
+    }
+
+    // 2. Active Mux Target view (multi-pane Pretty / PTY navigation)
+    if (S.target) {
+      const T = S.target;
+      const ap = activeTargetPane();
+      if (!ap) return;
+      const tile = T.tileEls[ap.pane_id];
+      const mode = effectivePaneMode(ap);
+
+      // Inside a live PTY pane
+      if (mode === "pty" || (document.activeElement && tile && tile.querySelector(".pane-pty-wrap")?.contains(document.activeElement))) {
+        const ps = T.ptyMap[ap.pane_id];
+        if (ps && ps.exited) {
+          if ((e.key === "r" || e.key === "R") && ps.reconnect) {
+            e.preventDefault();
+            ps.reconnect();
+          } else if (e.key === "Escape" || e.key === "Enter" || e.key === "q") {
+            e.preventDefault();
+            closeWorkspace(true);
+          }
+        }
+        return;
+      }
+
+      const st = ensurePaneTurnState(ap);
+      const searchIn = tile ? tile.querySelector(".surf-search-in") : null;
+      const cmdIn = tile ? tile.querySelector(".surf-cmd-in") : null;
+      const sc = tile ? tile.querySelector(".surf-scroll") : null;
+
+      // Active pane search input
+      if (searchIn && document.activeElement === searchIn) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          st.searchOpen = false;
+          st.searchQuery = "";
+          st.searchIdx = -1;
+          searchIn.blur();
+          renderPaneSurface(ap);
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          st.searchIdx++;
+          searchIn.blur();
+          renderPaneSurface(ap);
+        }
+        return;
+      }
+
+      // Active pane command input (handled by textarea listener; don't steal typing)
+      if (cmdIn && document.activeElement === cmdIn) return;
+
+      // Surface NORMAL mode navigation & pane controls
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (st.searchQuery) {
+          st.searchOpen = false; st.searchQuery = ""; st.searchIdx = -1; renderPaneSurface(ap);
+        } else {
+          closeWorkspace(true);
+        }
+        return;
+      }
+      if (e.key === "q") { e.preventDefault(); closeWorkspace(true); return; }
+      if (sc) {
+        if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); sc.scrollTop += 64; return; }
+        if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); sc.scrollTop -= 64; return; }
+        if (e.ctrlKey && e.key.toLowerCase() === "d") { e.preventDefault(); sc.scrollTop += Math.max(180, sc.clientHeight * 0.5); return; }
+        if (e.ctrlKey && e.key.toLowerCase() === "u") { e.preventDefault(); sc.scrollTop -= Math.max(180, sc.clientHeight * 0.5); return; }
+        if (e.key === "g") { e.preventDefault(); sc.scrollTop = 0; return; }
+        if (e.key === "G") { e.preventDefault(); sc.scrollTop = sc.scrollHeight; return; }
+      }
+      if (e.key === "/" && searchIn) {
+        e.preventDefault();
+        st.searchOpen = true;
+        renderPaneSurface(ap);
+        searchIn.focus();
+        return;
+      }
+      if (e.key === "n" && st.searchQuery) { e.preventDefault(); st.searchIdx++; renderPaneSurface(ap); return; }
+      if (e.key === "N" && st.searchQuery) { e.preventDefault(); st.searchIdx--; renderPaneSurface(ap); return; }
+      if ((e.key === "i" || e.key === "a") && !S.readOnly && cmdIn) {
+        e.preventDefault();
+        cmdIn.focus();
+        return;
+      }
+      if (e.key === "t" && S.terminalEnabled) {
+        e.preventDefault();
+        toggleActivePaneMode();
+        return;
+      }
+      if (e.key === "r") {
+        e.preventDefault();
+        refreshTargetLayout(true);
+        loadPaneTurns(ap, true);
+        return;
+      }
+      if (e.key === "Y" && !S.readOnly) {
+        e.preventDefault();
+        const sess = (ap.session_id ? liveSessionById(ap.session_id) : null) || ap.session;
+        if (sess) toggleYoloBySession(sess);
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "c" && !S.readOnly) {
+        e.preventDefault();
+        interruptPane(ap);
+        return;
+      }
+      return;
+    }
+
+    // 2. Send bar input
+    if (document.activeElement === $("send-input")) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        S.sendOpen = false;
+        $("send-input").blur();
+        renderPreview();
+      }
+      return;
+    }
+
+    // 3. Locations filter input (INSERT)
+    if (S.locTyping) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        S.locTyping = false;
+        S.locQuery = "";
+        $("loc-filter-input").blur();
+        recomputeAndRender();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        S.locTyping = false;
+        $("loc-filter-input").blur();
+        recomputeAndRender();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        selectLocByIndex(locIndex() + 1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        selectLocByIndex(locIndex() - 1);
+      }
+      return;
+    }
+
+    // 4. Sessions filter / search input (INSERT)
+    if (S.mode !== "normal") {
+      if (e.key === "Escape") { e.preventDefault(); cancelPrompt(); return; }
+      if (e.key === "Enter") { e.preventDefault(); commitPrompt(); return; }
+      if (e.key === "ArrowDown") { e.preventDefault(); moveSessionCursor(S.cursor + 1); return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); moveSessionCursor(S.cursor - 1); return; }
+      return;
+    }
+
+    // Ignore if user is typing in any unexpected input
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+    const nk = normKeyEvent(e);
+    if (!nk) return;
+
+    // Esc in NORMAL mode
+    if (nk === "esc") {
+      e.preventDefault();
+      if (S.sendOpen) { S.sendOpen = false; renderPreview(); return; }
+      if (S.visualAnchor >= 0 || S.marks.size > 0 || S.locVisualAnchor || S.locMarks.size > 0) {
+        clearSelection();
+        return;
+      }
+      if (S.focus === "locations" && S.locQuery) {
+        S.locQuery = "";
+        recomputeAndRender();
+        return;
+      }
+      if (S.committedMode) {
+        clearFilter();
+        return;
+      }
+      if (S.focus === "preview") {
+        S.focus = "sessions";
+        render();
+        return;
+      }
+      if (S.focus === "sessions" && !S.sidebarHidden) {
+        S.focus = "locations";
+        render();
+        return;
+      }
+      return;
+    }
+
+    // Enter
+    if (nk === "enter") {
+      e.preventDefault();
+      if (S.focus === "locations") activateLocationEnter();
+      else activateSessionEnter();
+      return;
+    }
+
+    // Send bar shortcut ':' and host-focus shortcut 'f'
+    if (nk === ":") {
+      e.preventDefault();
+      openSendBar();
+      return;
+    }
+    if (nk === "f" && S.focus === "sessions") {
+      e.preventDefault();
+      focusHostSession(currentSession());
+      return;
+    }
+
+    // Direct arrow keys always work regardless of overrides
+    if (nk === "down") {
+      e.preventDefault();
+      if (S.focus === "locations") selectLocByIndex(locIndex() + 1);
+      else moveSessionCursor(S.cursor + 1);
+      return;
+    }
+    if (nk === "up") {
+      e.preventDefault();
+      if (S.focus === "locations") selectLocByIndex(locIndex() - 1);
+      else moveSessionCursor(S.cursor - 1);
+      return;
+    }
+
+    // Locations-specific keys when Locations has focus
+    if (S.focus === "locations") {
+      const curLoc = selectedLocRow();
+      if (nk === "/") { e.preventDefault(); startPrompt("search"); return; }
+      if (nk === "space") { e.preventDefault(); toggleFold(); return; }
+      if (nk === "-") { e.preventDefault(); setAllLocParentsCollapsed(true); return; }
+      if (nk === "=" || nk === "+") { e.preventDefault(); setAllLocParentsCollapsed(false); return; }
+      if (nk === "left" || nk === "h") {
+        e.preventDefault();
+        if (curLoc.kind === "parent" && curLoc.childCount > 0 && !curLoc.collapsed) {
+          toggleLocParentFold(curLoc.parentKey);
+        } else if (curLoc.kind === "target" && curLoc.parentKey) {
+          S.locSelectedKey = "parent:" + curLoc.parentKey;
+          recomputeAndRender();
+        }
+        return;
+      }
+      if (nk === "right" || nk === "l") {
+        e.preventDefault();
+        if (curLoc.kind === "parent" && curLoc.childCount > 0 && curLoc.collapsed) {
+          toggleLocParentFold(curLoc.parentKey);
+        } else {
+          S.focus = "sessions";
+          render();
+        }
+        return;
+      }
+      if (nk === "t") { e.preventDefault(); openCreateLocationModal(); return; }
+      if (nk === "R") { e.preventDefault(); openRenameLocationModal(); return; }
+      if (nk === "x") { e.preventDefault(); confirmLocationCloseOrForget(); return; }
+      if (nk === "M") { e.preventDefault(); openMoveOrSwapLocationModal("move"); return; }
+      if (nk === "S") { e.preventDefault(); openMoveOrSwapLocationModal("swap"); return; }
+      if (nk === "s") { e.preventDefault(); S.locDesc = !S.locDesc; recomputeAndRender(); return; }
+      if (nk === "g") { e.preventDefault(); selectLocByIndex(0); return; }
+      if (nk === "G") { e.preventDefault(); selectLocByIndex(S.locRows.length - 1); return; }
+    }
+
+    const act = S.keyToAction[nk];
+    if (!act) return;
+    e.preventDefault();
+
+    switch (act) {
+      case "down":
+        if (S.focus === "locations") selectLocByIndex(locIndex() + 1);
+        else if (S.focus === "preview") scrollPreview(24);
+        else moveSessionCursor(S.cursor + 1);
+        break;
+      case "up":
+        if (S.focus === "locations") selectLocByIndex(locIndex() - 1);
+        else if (S.focus === "preview") scrollPreview(-24);
+        else moveSessionCursor(S.cursor - 1);
+        break;
+      case "top":
+        if (S.focus === "locations") selectLocByIndex(0);
+        else if (S.focus === "preview") $("preview-scroll").scrollTop = 0;
+        else moveSessionCursor(0);
+        break;
+      case "bottom":
+        if (S.focus === "locations") selectLocByIndex(S.locRows.length - 1);
+        else if (S.focus === "preview") $("preview-scroll").scrollTop = $("preview-scroll").scrollHeight;
+        else moveSessionCursor(S.rows.length - 1);
+        break;
+      case "half_down":
+        if (S.focus === "locations") selectLocByIndex(locIndex() + 8);
+        else if (S.focus === "preview") scrollPreview(Math.max(120, $("preview-scroll").clientHeight / 2));
+        else moveSessionCursor(S.cursor + pageRowsCount());
+        break;
+      case "half_up":
+        if (S.focus === "locations") selectLocByIndex(locIndex() - 8);
+        else if (S.focus === "preview") scrollPreview(-Math.max(120, $("preview-scroll").clientHeight / 2));
+        else moveSessionCursor(S.cursor - pageRowsCount());
+        break;
+      case "col_prev": selectColDelta(-1); break;
+      case "col_next": selectColDelta(1); break;
+      case "sort": sortBySelectedCol(); break;
+      case "col_narrow": adjustSelectedColWidth(-3); break;
+      case "col_widen": adjustSelectedColWidth(3); break;
+      case "col_expand": snapSelectedColWidth(); break;
+      case "locations": toggleLocations(); break;
+      case "focus_locations":
+        if (S.sidebarHidden) S.sidebarHidden = false;
+        S.focus = "locations";
+        render();
+        break;
+      case "focus_sessions": S.focus = "sessions"; render(); break;
+      case "layout": toggleLayout(); break;
+      case "columns": openColumnsModal(); break;
+      case "scope": cycleState(); break;
+      case "group_by": cycleGroup(); break;
+      case "fold": toggleFold(); break;
+      case "collapse_all": collapseAllGroups(true); break;
+      case "expand_all": collapseAllGroups(false); break;
+      case "toggle_closed": toggleClosedHistory(); break;
+      case "reset_view": resetView(); break;
+      case "filter":
+        if (S.focus === "locations") startLocationFilter();
+        else startPrompt("filter");
+        break;
+      case "filter_col": startPrompt("filter_col"); break;
+      case "search": startPrompt("search"); break;
+      case "next_match": jumpMatch(1); break;
+      case "prev_match": jumpMatch(-1); break;
+      case "preview_down": scrollPreview(24); break;
+      case "preview_up": scrollPreview(-24); break;
+      case "preview_half_down": scrollPreview(Math.max(120, $("preview-scroll").clientHeight / 2)); break;
+      case "preview_half_up": scrollPreview(-Math.max(120, $("preview-scroll").clientHeight / 2)); break;
+      case "preview_top": $("preview-scroll").scrollTop = 0; break;
+      case "preview_bottom": $("preview-scroll").scrollTop = $("preview-scroll").scrollHeight; break;
+      case "visual": toggleVisual(); break;
+      case "mark": toggleMarkAndAdvance(); break;
+      case "yank": yankSessionID(); break;
+      case "permissions": toggleYoloCurrent(); break;
+      case "toggle_archived": toggleArchiveSelected(); break;
+      case "rename": openRenameSessionModal(); break;
+      case "label": openTagSessionModal(); break;
+      case "move": openMoveSessionModal(); break;
+      case "new": openNewSessionModal(false); break;
+      case "new_args": openNewSessionModal(true); break;
+      case "open_window": {
+        const cur = currentSession();
+        if (cur) openSessionWorkspace(cur, { yolo: false, args: "" });
+        break;
+      }
+      case "open_args": openResumeArgsModal(); break;
+      case "kill": confirmKillSelected(); break;
+      case "help": openHelpModal(); break;
+      case "quit": returnToLastOrLatestSession(); break;
+    }
+  });
+
+  // Live input listeners
+  $("prompt-input").addEventListener("input", () => {
+    S.query = $("prompt-input").value;
+    if (S.mode === "search") runTranscriptSearch(S.query);
+    else recomputeAndRender();
+  });
+
+  $("loc-filter-input").addEventListener("input", () => {
+    S.locQuery = $("loc-filter-input").value;
+    recomputeAndRender();
+  });
+  $("loc-filter-input").addEventListener("focus", () => {
+    S.focus = "locations";
+    S.locTyping = true;
+    renderLocations();
+    renderNavbar();
+  });
+  $("loc-filter-input").addEventListener("blur", () => {
+    S.locTyping = false;
+    renderLocations();
+    renderNavbar();
+  });
+  $("loc-filter-clear")?.addEventListener("click", () => {
+    S.locQuery = "";
+    S.locTyping = false;
+    $("loc-filter-input").value = "";
+    recomputeAndRender();
+  });
+  $("loc-collapse-all")?.addEventListener("click", () => {
+    S.focus = "locations";
+    setAllLocParentsCollapsed(true);
+  });
+  $("loc-expand-all")?.addEventListener("click", () => {
+    S.focus = "locations";
+    setAllLocParentsCollapsed(false);
+  });
+  $("loc-add-btn")?.addEventListener("click", () => {
+    S.focus = "locations";
+    openCreateLocationModal();
+  });
+
+  $("send-bar").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const s = currentSession();
+    const text = $("send-input").value;
+    if (!s || !text.trim()) return;
+    $("send-input").value = "";
+    try {
+      await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/send`, {
+        method: "POST",
+        body: JSON.stringify({ text, enter: true }),
+      });
+      flash("sent");
+    } catch (err) { flash(err.message, true); }
+  });
+
+  $("send-int-btn").addEventListener("click", async () => {
+    const s = currentSession();
+    if (!s) return;
+    try {
+      await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/send`, {
+        method: "POST",
+        body: JSON.stringify({ interrupt: true }),
+      });
+      flash("sent ^C");
+    } catch (err) { flash(err.message, true); }
+  });
+
+  // Delegated actions for column header sort/resize, preview buttons, markdown code/file copy.
+  $("col-header").addEventListener("click", (e) => {
+    if (e.target.closest(".col-h-sep")) return;
+    const el = e.target.closest(".col-h[data-col]");
+    if (!el) return;
+    const ci = Number(el.dataset.col);
+    S.focus = "sessions";
+    if (S.selCol === ci) {
+      sortBySelectedCol();
+    } else {
+      S.selCol = ci;
+      render();
+    }
+  });
+  $("col-header").addEventListener("pointerdown", (e) => {
+    const sep = e.target.closest(".col-h-sep[data-resize-col]");
+    if (sep) startColResize(e, Number(sep.dataset.resizeCol));
+  });
+
+  $("preview-scroll").addEventListener("click", (e) => {
+    if (e.target.closest("#pv-enter-btn")) { activateSessionEnter(); return; }
+    if (e.target.closest("#pv-yolo-btn")) { toggleYoloCurrent(); return; }
+    if (e.target.closest("#pv-rename-btn")) { openRenameSessionModal(); return; }
+    if (e.target.closest("#pv-stop-btn")) { confirmKillSelected(); return; }
+    if (e.target.closest("button, a")) return;
+    if (S.focus !== "preview") { S.focus = "preview"; render(); }
+  });
+
+  document.addEventListener("click", async (e) => {
+    const copyBtn = e.target.closest(".chat-code-copy[data-copy-b64]");
+    if (copyBtn) {
+      e.stopPropagation();
+      try {
+        const decoded = decodeURIComponent(escape(atob(copyBtn.dataset.copyB64 || "")));
+        await navigator.clipboard.writeText(decoded);
+        copyBtn.textContent = "Copied";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
+      } catch {
+        copyBtn.textContent = "Failed";
+      }
+      return;
+    }
+    const fileChip = e.target.closest(".md-file-link[data-copy-path]");
+    if (fileChip) {
+      e.stopPropagation();
+      const targetPath = fileChip.dataset.copyPath || "";
+      if (!targetPath) return;
+      try {
+        await navigator.clipboard.writeText(targetPath);
+        fileChip.classList.add("copied");
+        flash(`copied ${targetPath}`);
+        setTimeout(() => fileChip.classList.remove("copied"), 900);
+      } catch {
+        flash("copy failed", true);
+      }
+    }
+  });
+
+  // Pointer & double-click deferral: prevent live SSE updates from detaching or
+  // re-sorting DOM rows while a pointer is pressed or mid double-click.
+
+  window.addEventListener("pointerdown", (e) => {
+    if (e.button === 0) {
+      S.pointerDown = true;
+      listDownPt = { x: e.clientX, y: e.clientY };
+    }
+  }, true);
+  const releasePointer = () => {
+    if (!S.pointerDown) return;
+    S.pointerDown = false;
+    if (S.pendingRecompute) {
+      setTimeout(flushDeferredRecompute, 0);
+    }
+  };
+  window.addEventListener("pointerup", releasePointer, true);
+  window.addEventListener("pointercancel", releasePointer, true);
+  window.addEventListener("blur", () => {
+    S.pointerDown = false;
+    S.pointerHoldUntil = 0;
+    if (S.pendingRecompute) flushDeferredRecompute();
+  });
+
+  $("loc-drawer-backdrop")?.addEventListener("click", () => setMobileDrawer(false));
+  $("loc-drawer-close")?.addEventListener("click", () => setMobileDrawer(false));
+  $("mobile-filter-pills")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".mob-chip[data-mstate]");
+    if (!btn) return;
+    S.stateFilter = btn.dataset.mstate;
+    recomputeAndRender();
+  });
+  $("mobile-search-input")?.addEventListener("input", (e) => {
+    S.query = e.target.value;
+    S.committedMode = S.query.trim() ? "filter" : "";
+    S.mode = "normal";
+    const clr = $("mobile-search-clear");
+    if (clr) clr.hidden = !S.query;
+    recomputeAndRender();
+  });
+  $("mobile-search-clear")?.addEventListener("click", () => {
+    const inp = $("mobile-search-input");
+    if (inp) inp.value = "";
+    clearFilter();
+  });
+
+  $("sessions-list").addEventListener("click", (e) => {
+    const mobActBtn = e.target.closest(".mob-card-more[data-mob-act]");
+    if (mobActBtn) {
+      e.stopPropagation();
+      openMobileSessionActions(Number(mobActBtn.dataset.mobAct));
+      return;
+    }
+    if (e.target.closest("button")) return;
+    if (wasDragSelect(e)) return;
+    const rowEl = e.target.closest("[data-ri]");
+    if (!rowEl) return;
+    const ri = Number(rowEl.dataset.ri);
+    const row = S.rows[ri];
+    const rowKey = rowEl.dataset.rowKey || String(ri);
+    const now = Date.now();
+    const alreadySelected = ri === S.cursor && (!row || row.kind !== "session" || row.s.id === S.selectedSessionId);
+    const isDouble = S.lastSessClick.key === rowKey && (now - S.lastSessClick.at) < 550;
+    S.focus = "sessions";
+    if (isMobile() || alreadySelected || isDouble) {
+      S.lastSessClick = { key: "", at: 0 };
+      S.pointerHoldUntil = 0;
+      try { window.getSelection()?.removeAllRanges(); } catch {}
+      moveSessionCursor(ri);
+      activateSessionEnter();
+      return;
+    }
+    S.lastSessClick = { key: rowKey, at: now };
+    S.pointerHoldUntil = now + 520;
+    moveSessionCursor(ri);
+  });
+
+  $("locations-list").addEventListener("click", (e) => {
+    const foldBtn = e.target.closest("[data-fold-i]");
+    if (foldBtn) {
+      e.stopPropagation();
+      const fi = Number(foldBtn.dataset.foldI);
+      const row = S.locRows[fi];
+      if (row && row.parentKey) {
+        S.focus = "locations";
+        toggleLocParentFold(row.parentKey);
+      }
+      return;
+    }
+    if (wasDragSelect(e)) return;
+    const rowEl = e.target.closest(".loc-row[data-i]");
+    if (!rowEl) return;
+    const idx = Number(rowEl.dataset.i);
+    const row = S.locRows[idx];
+    const locKey = (row && row.key) || String(idx);
+    const now = Date.now();
+    const isDouble = S.lastLocClick.key === locKey && (now - S.lastLocClick.at) < 550;
+    S.focus = "locations";
+    if (isMobile()) {
+      selectLocByIndex(idx);
+      setMobileDrawer(false);
+      if (row && row.kind === "target" && row.live && row.shellOnly) {
+        activateLocationEnter();
+      }
+      return;
+    }
+    if (isDouble) {
+      S.lastLocClick = { key: "", at: 0 };
+      S.pointerHoldUntil = 0;
+      try { window.getSelection()?.removeAllRanges(); } catch {}
+      selectLocByIndex(idx);
+      activateLocationEnter();
+      return;
+    }
+    S.lastLocClick = { key: locKey, at: now };
+    S.pointerHoldUntil = now + 520;
+    selectLocByIndex(idx);
+  });
+
+  $("modal-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("modal-backdrop")) closeModal();
+  });
+
+  // Auth form
+
+  setInterval(() => {
+    if (!$("auth-gate").hidden) return;
+    const nodes = document.querySelectorAll(".spin-glyph");
+    if (!nodes.length) return;
+    S.frame = (S.frame + 1) % SPINNER.length;
+    const glyph = SPINNER[S.frame];
+    for (let i = 0; i < nodes.length; i++) nodes[i].textContent = glyph;
+  }, 80);
+
+  // Keep preview transcript fresh when viewing a working live session.
+  setInterval(() => {
+    if (!S.snap || !$("auth-gate").hidden || S.target) return;
+    const cur = currentSession();
+    if (cur && cur.state === "live" && cur.activity === "working") {
+      loadPreview(cur.id, true, true);
+    }
+  }, 1500);
+}
+

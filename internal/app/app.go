@@ -1685,7 +1685,96 @@ func listReport(v finder.View) wire.Report {
 		rep.Sessions[i] = toWire(s, v.Meta[session.Key(s)].Runtime)
 		rep.Sessions[i].ID = session.Key(s)
 	}
+	// Only export live local mux Locations belonging to this node (never
+	// transitively re-broadcasting peer Locations from other hosts).
+	if v.Inventory != nil && v.Inventory.Scope != "" {
+		rep.ActiveMuxes = reportActiveMuxes(v.Inventory)
+		rep.Locations = reportLocalLocations(v.Inventory)
+	}
 	return rep
+}
+
+func reportActiveMuxes(inv *mux.Inventory) []string {
+	if inv == nil || inv.Scope == "" {
+		return nil
+	}
+	backend, _, _ := strings.Cut(inv.Scope, ":")
+	if backend != "composite" {
+		if backend == "" || backend == "none" {
+			return nil
+		}
+		return []string{backend}
+	}
+	seen := map[string]bool{}
+	var out []string
+	addInst := func(inst string) {
+		if owner, _, ok := strings.Cut(inst, "::"); ok && owner != "" && !seen[owner] {
+			seen[owner] = true
+			out = append(out, owner)
+		}
+	}
+	for _, rec := range inv.Windows {
+		addInst(rec.Instance)
+	}
+	for _, p := range inv.Panes {
+		addInst(p.Location.Instance)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func reportLocalLocations(inv *mux.Inventory) []wire.Location {
+	if inv == nil || len(inv.Windows) == 0 {
+		return nil
+	}
+	panesByLoc := map[string][]mux.Pane{}
+	for _, p := range inv.Panes {
+		if p.Location.IsTarget() {
+			k := p.Location.Key()
+			panesByLoc[k] = append(panesByLoc[k], p)
+		}
+	}
+	keys := make([]string, 0, len(inv.Windows))
+	for k := range inv.Windows {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]wire.Location, 0, len(keys))
+	for _, k := range keys {
+		rec := inv.Windows[k]
+		shellOnly := false
+		if rec.IsTarget() {
+			ps := panesByLoc[k]
+			if len(ps) > 0 {
+				shellOnly = true
+				for _, p := range ps {
+					if !p.Shell() || p.SessionID != "" {
+						shellOnly = false
+						break
+					}
+				}
+			}
+		}
+		var localAgents []string
+		for _, id := range rec.Agents {
+			if id != "" && !strings.Contains(id, "/") {
+				localAgents = append(localAgents, id)
+			}
+		}
+		out = append(out, wire.Location{
+			Instance:    rec.Instance,
+			SessionID:   rec.SessionID,
+			Session:     rec.Session,
+			WindowID:    rec.WindowID,
+			Window:      rec.Window,
+			DisplayName: rec.DisplayName(),
+			DisplayPath: rec.DisplayPath(),
+			ShellOnly:   shellOnly,
+			Agents:      localAgents,
+			Dirs:        slices.Clone(rec.Dirs),
+		})
+	}
+	return out
 }
 
 func encodeReport(rep any) {
@@ -1898,12 +1987,16 @@ func fetchHost(h config.Host) ([]session.Session, map[string]state.Runtime, stri
 	if rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
 		return nil, nil, view.HostStale
 	}
-	sessions := make([]session.Session, len(rep.Sessions))
+	sessions := make([]session.Session, 0, len(rep.Sessions))
 	rt := make(map[string]state.Runtime, len(rep.Sessions))
-	for i, ws := range rep.Sessions {
-		sessions[i] = fromWire(ws, h.Name)
-
-		rt[session.Key(sessions[i])] = ws.Runtime
+	for _, ws := range rep.Sessions {
+		// Enforce strict 1-hop peer graph: ignore sessions forwarded from another host.
+		if strings.Contains(ws.ID, "/") {
+			continue
+		}
+		s := fromWire(ws, h.Name)
+		sessions = append(sessions, s)
+		rt[session.Key(s)] = ws.Runtime
 	}
 	return sessions, rt, view.HostOnline
 }

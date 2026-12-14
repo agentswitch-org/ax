@@ -14,8 +14,26 @@ type Report struct {
 	SchemaVersion int         `json:"schema_version"`
 	Hostname      string      `json:"hostname"`
 	GeneratedAt   time.Time   `json:"generated_at"`
+	ActiveMuxes   []string    `json:"active_muxes,omitempty"`
+	Locations     []Location  `json:"locations,omitempty"`
 	Sessions      []Session   `json:"sessions"`
 	Capability    *Capability `json:"capability,omitempty"`
+}
+
+// Location describes a live local multiplexer Location or Target owned by the
+// reporting peer node. Peer nodes only report their own local Locations — never
+// Locations forwarded from other peers (strict 1-hop peer graph).
+type Location struct {
+	Instance    string   `json:"instance,omitempty"`
+	SessionID   string   `json:"session_id,omitempty"`
+	Session     string   `json:"session,omitempty"`
+	WindowID    string   `json:"window_id,omitempty"`
+	Window      string   `json:"window,omitempty"`
+	DisplayName string   `json:"display_name,omitempty"`
+	DisplayPath string   `json:"display_path,omitempty"`
+	ShellOnly   bool     `json:"shell_only,omitempty"`
+	Agents      []string `json:"agents,omitempty"`
+	Dirs        []string `json:"dirs,omitempty"`
 }
 
 type Capability struct {

@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -356,5 +357,50 @@ func TestProbedHerdrDetectsListeningSocket(t *testing.T) {
 	p := &probedHerdr{}
 	if !p.Active() {
 		t.Fatalf("expected probedHerdr.Active() == true for listening socket %s", sock)
+	}
+}
+
+func TestProbedZellijDetectsLiveSessionsOutOfBand(t *testing.T) {
+	t.Setenv("ZELLIJ", "")
+	orig := zellijListProbe
+	t.Cleanup(func() { zellijListProbe = orig })
+
+	// Only EXITED sessions -> inactive.
+	zellijListProbe = func(context.Context) (string, error) {
+		return "ax-smoke [Created 5d ago] (EXITED - attach to resurrect)\n", nil
+	}
+	p := &probedZellij{}
+	if p.Active() {
+		t.Fatalf("expected probedZellij.Active() == false when only EXITED sessions exist")
+	}
+
+	// Live session present -> active even without $ZELLIJ.
+	zellijListProbe = func(context.Context) (string, error) {
+		return "ax-smoke [Created 5d ago] (EXITED - attach to resurrect)\ndev [Created 2m ago]\n", nil
+	}
+	p2 := &probedZellij{}
+	if !p2.Active() {
+		t.Fatalf("expected probedZellij.Active() == true when a live Zellij session exists")
+	}
+}
+
+func TestProbedDesktopUsesHerdrAppLS(t *testing.T) {
+	dir := t.TempDir()
+	herdrApp := filepath.Join(dir, "herdr-app")
+	hc := filepath.Join(dir, "hc")
+	if err := os.WriteFile(herdrApp, []byte("#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then printf '{\"spaces\":[]}'; exit 0; fi\nexit 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hc, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HC_SOCKET", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+
+	p := &probedDesktop{}
+	if !p.Active() {
+		t.Fatalf("expected probedDesktop.Active() == true when herdr-app ls returns spaces JSON")
 	}
 }

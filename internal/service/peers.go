@@ -1,0 +1,261 @@
+package service
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/wire"
+)
+
+const (
+	peerRefreshInterval = 10 * time.Second
+	peerMaxBackoff      = 60 * time.Second
+	peerFetchTimeout    = 4 * time.Second
+)
+
+type peerSnapshot struct {
+	sessions    []session.Session
+	runtimes    map[string]state.Runtime
+	locations   []LocationView
+	status      string
+	refreshing  bool
+	failCount   int
+	nextRefresh time.Time
+}
+
+type peerCache struct {
+	mu      sync.Mutex
+	entries map[string]*peerSnapshot
+}
+
+// PeerReportFetcher fetches a single direct peer node's 1-hop wire.Report.
+// Overridable in tests via Options.FetchPeer.
+type PeerReportFetcher func(ctx context.Context, h config.Host) (wire.Report, error)
+
+func defaultFetchPeer(ctx context.Context, h config.Host) (wire.Report, error) {
+	pctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
+	defer cancel()
+	// Deliberately omit --federated so each peer reports ONLY its own local
+	// Sessions and local mux Locations (strict 1-hop peer graph, no forwarding).
+	argv, err := remoteAXArgv(h, false, "list", "--json", "--all")
+	if err != nil {
+		return wire.Report{}, err
+	}
+	out, err := remoteHostExec(pctx, argv)
+	if err != nil {
+		return wire.Report{}, err
+	}
+	var rep wire.Report
+	if err := json.Unmarshal(out, &rep); err != nil {
+		return wire.Report{}, err
+	}
+	return rep, nil
+}
+
+func peerBackoff(fails int) time.Duration {
+	if fails <= 0 {
+		return peerRefreshInterval
+	}
+	return min(peerRefreshInterval<<min(fails, 3), peerMaxBackoff)
+}
+
+func (s *Service) peerSnapshot(hosts []config.Host) ([]session.Session, map[string]state.Runtime, []LocationView, map[string]string) {
+	if len(hosts) == 0 {
+		return nil, nil, nil, nil
+	}
+	if s.peers == nil {
+		return nil, nil, nil, nil
+	}
+	now := time.Now()
+	keep := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		keep[h.Name] = struct{}{}
+	}
+
+	var toRefresh []config.Host
+	var allSessions []session.Session
+	allRT := map[string]state.Runtime{}
+	var allLocs []LocationView
+	statuses := make(map[string]string, len(hosts))
+
+	s.peers.mu.Lock()
+	if s.peers.entries == nil {
+		s.peers.entries = map[string]*peerSnapshot{}
+	}
+	for name := range s.peers.entries {
+		if _, ok := keep[name]; !ok {
+			delete(s.peers.entries, name)
+		}
+	}
+	for _, h := range hosts {
+		e, ok := s.peers.entries[h.Name]
+		if !ok {
+			e = &peerSnapshot{status: "checking"}
+			s.peers.entries[h.Name] = e
+		}
+		if !e.refreshing && (e.nextRefresh.IsZero() || !now.Before(e.nextRefresh)) {
+			e.refreshing = true
+			toRefresh = append(toRefresh, h)
+		}
+		statuses[h.Name] = e.status
+		allSessions = append(allSessions, e.sessions...)
+		maps.Copy(allRT, e.runtimes)
+		allLocs = append(allLocs, e.locations...)
+	}
+	s.peers.mu.Unlock()
+
+	if len(toRefresh) > 0 {
+		for _, h := range toRefresh {
+			go s.refreshPeerAsync(h)
+		}
+	}
+	return allSessions, allRT, allLocs, statuses
+}
+
+func (s *Service) refreshPeerAsync(h config.Host) {
+	fetch := s.fetchPeerFn
+	if fetch == nil {
+		fetch = defaultFetchPeer
+	}
+	rep, err := fetch(context.Background(), h)
+	now := time.Now()
+
+	s.peers.mu.Lock()
+	if s.peers.entries == nil {
+		s.peers.entries = map[string]*peerSnapshot{}
+	}
+	e, ok := s.peers.entries[h.Name]
+	if !ok {
+		e = &peerSnapshot{}
+		s.peers.entries[h.Name] = e
+	}
+	e.refreshing = false
+	if err != nil {
+		e.failCount++
+		e.status = "offline"
+		e.nextRefresh = now.Add(peerBackoff(e.failCount))
+		s.peers.mu.Unlock()
+		return
+	}
+	if rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
+		e.failCount++
+		e.status = "stale"
+		e.nextRefresh = now.Add(peerBackoff(e.failCount))
+		s.peers.mu.Unlock()
+		return
+	}
+	sessions, rt, locs := unpackPeerReport(h.Name, rep)
+	e.sessions = sessions
+	e.runtimes = rt
+	e.locations = locs
+	e.status = "online"
+	e.failCount = 0
+	e.nextRefresh = now.Add(peerRefreshInterval)
+	s.peers.mu.Unlock()
+
+	s.NotifyRefresh()
+}
+
+// unpackPeerReport converts a peer node's 1-hop wire.Report into local
+// Session/Runtime/LocationView records. Strictly rejects any session or
+// location that appears forwarded from a third node (contains "/").
+func unpackPeerReport(host string, rep wire.Report) ([]session.Session, map[string]state.Runtime, []LocationView) {
+	sessions := make([]session.Session, 0, len(rep.Sessions))
+	rt := make(map[string]state.Runtime, len(rep.Sessions))
+	for _, ws := range rep.Sessions {
+		if ws.ID == "" || strings.Contains(ws.ID, "/") {
+			continue
+		}
+		opened := meta.OpenedAt(host + "/" + ws.ID)
+		if ws.LastOpened.After(opened) {
+			opened = ws.LastOpened
+		}
+		if ws.Last.IsZero() {
+			ws.Last = ws.IdleSince
+		}
+		format := ""
+		if ws.Harness == "antigravity" {
+			ws.Harness = "agy"
+			format = "antigravity"
+		} else if ws.Harness == "agy" {
+			format = "antigravity"
+		}
+		sess := session.Session{
+			Details:    ws.Details,
+			Host:       host,
+			Format:     format,
+			LastOpened: opened,
+		}
+		sessions = append(sessions, sess)
+		rt[session.Key(sess)] = ws.Runtime
+	}
+
+	locs := make([]LocationView, 0, len(rep.Locations))
+	for _, wl := range rep.Locations {
+		if wl.SessionID == "" && wl.Session == "" {
+			continue
+		}
+		ml := mux.Location{
+			Instance:  host + "::" + cmp.Or(wl.Instance, "mux"),
+			SessionID: wl.SessionID,
+			Session:   wl.Session,
+			WindowID:  wl.WindowID,
+			Window:    wl.Window,
+		}
+		var agents []string
+		for _, id := range wl.Agents {
+			if id == "" || strings.Contains(id, "/") {
+				continue
+			}
+			agents = append(agents, host+"/"+id)
+		}
+		displayName := cmp.Or(wl.DisplayName, ml.DisplayName())
+		displayPath := cmp.Or(wl.DisplayPath, ml.DisplayPath())
+		locs = append(locs, LocationView{
+			Key:         ml.Key(),
+			ParentKey:   ml.ParentKey(),
+			Instance:    ml.Instance,
+			SessionID:   ml.SessionID,
+			Session:     ml.Session,
+			WindowID:    ml.WindowID,
+			Window:      ml.Window,
+			DisplayName: displayName,
+			DisplayPath: displayPath,
+			Host:        host,
+			Remote:      true,
+			Live:        true,
+			ShellOnly:   wl.ShellOnly,
+			Agents:      agents,
+			Latest:      slices.Clone(agents),
+			Dirs:        slices.Clone(wl.Dirs),
+		})
+	}
+	return sessions, rt, locs
+}
+
+func isRemoteLocation(loc mux.Location, hosts []config.Host) bool {
+	if loc.Instance == "" || len(hosts) == 0 {
+		return false
+	}
+	prefix, _, ok := strings.Cut(loc.Instance, "::")
+	if !ok || prefix == "" {
+		return false
+	}
+	for _, h := range hosts {
+		if h.Name == prefix {
+			return true
+		}
+	}
+	return false
+}

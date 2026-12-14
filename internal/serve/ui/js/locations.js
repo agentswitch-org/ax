@@ -1,0 +1,290 @@
+import { $, LOC_ICONS, S, esc, isMobile, saveLocCollapsed, saveSplits } from "./state.js";
+import { recomputeAndRender, renderNavbar } from "./sessions.js";
+
+export function toggleLocParentFold(parentKey) {
+  if (!parentKey) return;
+  if (S.locCollapsed.has(parentKey)) S.locCollapsed.delete(parentKey);
+  else S.locCollapsed.add(parentKey);
+  saveLocCollapsed();
+  recomputeAndRender();
+}
+
+export function setAllLocParentsCollapsed(collapse) {
+  if (!collapse) {
+    S.locCollapsed.clear();
+  } else {
+    for (const r of (S.allLocRows || [])) {
+      if (r.kind === "parent" && r.childCount > 0) S.locCollapsed.add(r.parentKey);
+    }
+  }
+  saveLocCollapsed();
+  recomputeAndRender();
+}
+
+
+// --- Locations Model (matching internal/finder/locations.go) ---
+export function buildLocationRows() {
+  const snap = S.snap;
+  const locs = (snap && snap.locations) || [];
+  const sessions = (snap && snap.sessions) || [];
+
+  // Map unread/attention by location_key and parent_key
+  const attnByLoc = {};
+  const attnByParent = {};
+  const locObjByKey = {};
+  for (const l of locs) locObjByKey[l.key] = l;
+  for (const s of sessions) {
+    if (s.archived) continue;
+    const lvl = (s.waiting === "input" || s.waiting === "auth") ? 2 : (s.done || s.failed) ? 1 : 0;
+    if (!lvl || !s.location_key) continue;
+    attnByLoc[s.location_key] = Math.max(attnByLoc[s.location_key] || 0, lvl);
+    const l = locObjByKey[s.location_key];
+    if (l) attnByParent[l.parent_key] = Math.max(attnByParent[l.parent_key] || 0, lvl);
+  }
+
+  const parents = new Map();
+  const children = new Map();
+  for (const l of locs) {
+    if (!l.session_id) continue;
+    if (S.locHideClosed && !l.live) continue;
+    if (S.muxFilter) {
+      const owner = (l.instance || "").includes("::") ? l.instance.split("::")[0] : (snap.mux || "");
+      if (owner !== S.muxFilter) continue;
+    }
+    if (!l.window_id) {
+      if (!parents.has(l.parent_key) || (!parents.get(l.parent_key).live && l.live)) {
+        parents.set(l.parent_key, { ...l, isParent: true });
+      }
+      continue;
+    }
+    const list = children.get(l.parent_key) || [];
+    list.push(l);
+    children.set(l.parent_key, list);
+    if (!parents.has(l.parent_key) || (!parents.get(l.parent_key).live && l.live)) {
+      parents.set(l.parent_key, {
+        key: l.parent_key, parent_key: l.parent_key, instance: l.instance,
+        session_id: l.session_id, session: l.session || l.session_id,
+        window_id: "", window: "", display_name: l.session || l.session_id,
+        display_path: l.session || l.session_id, live: l.live, isParent: true,
+        host: l.host || "", remote: !!l.remote,
+      });
+    }
+  }
+
+  const cmpLoc = (a, b) => {
+    if (!!a.live !== !!b.live) return a.live ? -1 : 1;
+    if (!!a.remote !== !!b.remote) return a.remote ? 1 : -1;
+    if (a.host !== b.host) return (a.host || "") < (b.host || "") ? -1 : 1;
+    const an = (a.display_name || "").toLowerCase();
+    const bn = (b.display_name || "").toLowerCase();
+    let c = an < bn ? -1 : an > bn ? 1 : 0;
+    if (S.locDesc) c = -c;
+    return c || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  };
+
+  const sortedParents = Array.from(parents.values()).sort(cmpLoc);
+  const rows = [
+    { kind: "all", key: "__all__", label: "All Locations", path: "All Locations", live: true },
+    { kind: "live", key: "__live__", label: "Live Locations", path: "Live Locations", live: true },
+  ];
+  for (const p of sortedParents) {
+    const kids = (children.get(p.parent_key) || []).sort(cmpLoc);
+    const collapsed = kids.length > 0 && S.locCollapsed.has(p.parent_key);
+    rows.push({
+      kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key,
+      label: p.session || p.session_id, path: p.session || p.session_id,
+      live: p.live, closed: !p.live, loc: p, attn: attnByParent[p.parent_key] || 0,
+      childCount: kids.length, collapsed,
+    });
+    kids.forEach((k, idx) => {
+      rows.push({
+        kind: "target", key: "loc:" + k.key, locKey: k.key, parentKey: k.parent_key,
+        label: k.window || k.window_id, path: k.display_path,
+        live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only,
+        lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc[k.key] || 0,
+        hiddenByFold: collapsed,
+      });
+    });
+  }
+  rows.push({ kind: "none", key: "__none__", label: "No Location", path: "No Location", live: true });
+
+  S.allLocRows = rows;
+  const q = S.locQuery.trim().toLowerCase();
+  S.locRows = q
+    ? rows.filter((r) => r.path.toLowerCase().includes(q) || r.label.toLowerCase().includes(q))
+    : rows.filter((r) => !r.hiddenByFold);
+  if (!S.locRows.some((r) => r.key === S.locSelectedKey)) {
+    const hidden = rows.find((r) => r.key === S.locSelectedKey);
+    if (hidden && hidden.parentKey && S.locRows.some((r) => r.key === "parent:" + hidden.parentKey)) {
+      S.locSelectedKey = "parent:" + hidden.parentKey;
+    } else {
+      S.locSelectedKey = S.locRows.length ? S.locRows[0].key : "__all__";
+    }
+  }
+}
+
+export function selectedLocRow() {
+  return S.locRows.find((r) => r.key === S.locSelectedKey) || S.locRows[0] || { kind: "all", key: "__all__" };
+}
+
+export function locIndex() {
+  const i = S.locRows.findIndex((r) => r.key === S.locSelectedKey);
+  return i >= 0 ? i : 0;
+}
+
+export function selectLocByIndex(idx) {
+  if (!S.locRows.length) return;
+  idx = Math.max(0, Math.min(S.locRows.length - 1, idx));
+  S.locSelectedKey = S.locRows[idx].key;
+  recomputeAndRender();
+}
+
+
+export function renderLocations() {
+  const pane = $("locations-pane");
+  const div = $("loc-divider");
+  const mob = isMobile();
+  const hide = !mob && S.sidebarHidden;
+  pane.hidden = hide;
+  div.hidden = hide || mob;
+  if (hide) return;
+  if (mob) {
+    pane.style.width = "";
+    pane.classList.toggle("drawer-open", !!S.mobileDrawerOpen);
+    const bd = $("loc-drawer-backdrop");
+    if (bd) bd.hidden = !S.mobileDrawerOpen;
+  } else {
+    pane.classList.remove("drawer-open");
+    pane.style.width = Math.round(S.sidebarWidthCh * 8.6) + "px";
+    const bd = $("loc-drawer-backdrop");
+    if (bd) bd.hidden = true;
+  }
+
+  const filterRow = $("loc-filter-row");
+  const filterIn = $("loc-filter-input");
+  const filterClr = $("loc-filter-clear");
+  const addBtn = $("loc-add-btn");
+  if (addBtn) addBtn.hidden = !!S.readOnly;
+  filterRow.classList.toggle("active", !!(S.locTyping || S.locQuery));
+  if (filterClr) filterClr.hidden = !S.locQuery;
+  if (document.activeElement !== filterIn) {
+    filterIn.value = S.locQuery;
+  }
+
+  const filtering = !!S.locQuery.trim();
+  const list = $("locations-list");
+  const idx = locIndex();
+  const html = S.locRows.map((r, i) => {
+    const sel = i === idx;
+    const marked = S.locMarks.has(r.key);
+    const cls = [
+      "loc-row",
+      r.kind === "parent" ? "is-parent" : "",
+      r.kind === "target" ? "is-child" : "",
+      sel ? (S.focus === "locations" ? "selected-focus" : "selected-blur") : "",
+      marked ? "marked" : "",
+    ].filter(Boolean).join(" ");
+
+    const icon = LOC_ICONS[r.kind] || LOC_ICONS.target;
+    const isRemote = !!(r.loc && r.loc.remote);
+    const closedTag = r.closed ? `<span class="loc-closed-tag" title="Closed mux Location (history)">closed</span>` : "";
+    const multiMux = ((S.snap && S.snap.active_muxes) || []).length > 1;
+    const peerHostTag = isRemote && r.kind === "parent" && r.loc.host
+      ? `<span class="loc-mux-tag" title="Peer host: ${esc(r.loc.host)}">${esc(r.loc.host)}</span>`
+      : "";
+    const muxOwner = !isRemote && multiMux && r.kind === "parent" && r.loc && (r.loc.instance || "").includes("::")
+      ? `<span class="loc-mux-tag" title="Multiplexer: ${esc(r.loc.instance.split("::")[0])}">${esc(r.loc.instance.split("::")[0])}</span>`
+      : "";
+    const lblCls = r.closed ? "c-dim" : "";
+
+    const foldBtn = r.kind === "parent" && !filtering
+      ? (r.childCount > 0
+          ? `<button type="button" class="loc-fold-btn" data-fold-i="${i}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${r.collapsed ? "▸" : "▾"}</button>`
+          : `<span class="loc-fold-spacer"></span>`)
+      : "";
+    const countTag = r.kind === "parent" && r.collapsed && r.childCount > 0 && !filtering
+      ? `<button type="button" class="loc-count-tag" data-fold-i="${i}" title="Expand ${r.childCount} collapsed Target${r.childCount === 1 ? "" : "s"}">${r.childCount}</button>`
+      : "";
+
+    let suffix = "";
+    if (r.origin) suffix += `<span class="c-cyan mono" style="font-size:11px" title="Origin Target">←</span>`;
+    if (r.attn === 2) suffix += `<span class="attn-dot red" title="Session waiting for input"></span>`;
+    else if (r.attn === 1) suffix += `<span class="attn-dot yellow" title="Updated Session"></span>`;
+
+    let rowTip = r.path || r.label || "";
+    const hostPrefix = isRemote && r.loc.host ? `Peer ${r.loc.host} · ` : "";
+    if (r.kind === "all") rowTip = "Show Sessions across all Locations";
+    else if (r.kind === "live") rowTip = "Show live Sessions in active Locations";
+    else if (r.kind === "none") rowTip = "Show Sessions without a mux Location";
+    else if (r.kind === "parent") {
+      rowTip = `${hostPrefix}${r.path} · ${r.live ? "Live Location" : "Closed Location"}${r.childCount ? ` (${r.childCount} Target${r.childCount === 1 ? "" : "s"} · Space to ${r.collapsed ? "expand" : "collapse"})` : ""}`;
+    } else if (r.kind === "target") {
+      rowTip = `${hostPrefix}${r.path} · ${r.live ? (r.shellOnly && !isRemote ? "Live shell Target (Enter or double-click to open)" : "Live Target (click to filter Sessions)") : "Closed Target (history)"}`;
+    }
+
+    const sepBefore = (r.kind === "none" || (i === 2 && r.kind === "parent")) ? `<div class="loc-sep"></div>` : "";
+
+    return `${sepBefore}<div class="${cls}" data-i="${i}" title="${esc(rowTip)}">
+      ${foldBtn}
+      <span class="loc-icon" style="${r.kind === "live" ? "color:var(--green)" : ""}">${marked ? `<span class="c-mag-b">+</span>` : icon}</span>
+      <span class="loc-label ${lblCls}">${esc(r.label)}</span>
+      ${countTag}
+      ${peerHostTag}
+      ${muxOwner}
+      ${closedTag}
+      ${suffix ? `<span class="loc-suffix">${suffix}</span>` : ""}
+    </div>`;
+  }).join("") || `<div class="loc-row c-dim">No matching Locations</div>`;
+
+  if (list._lastHTML !== html) {
+    list._lastHTML = html;
+    list.innerHTML = html;
+  }
+
+  if (S.locSelectedKey !== S.lastScrolledLocKey) {
+    S.lastScrolledLocKey = S.locSelectedKey;
+    const activeEl = list.querySelector(`.loc-row[data-i="${idx}"]`);
+    if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+  }
+}
+
+
+export function fitSidebarWidth() {
+  if (S.sidebarFitPrev) {
+    S.sidebarWidthCh = S.sidebarFitPrev;
+    S.sidebarFitPrev = 0;
+  } else {
+    S.sidebarFitPrev = S.sidebarWidthCh;
+    let w = 16;
+    for (const r of S.locRows) w = Math.max(w, r.label.length + 10);
+    S.sidebarWidthCh = Math.min(48, w);
+  }
+  saveSplits();
+  renderLocations();
+}
+
+export function toggleLocations() {
+  S.sidebarHidden = !S.sidebarHidden;
+  if (S.sidebarHidden) {
+    S.focus = "sessions";
+    S.locSelectedKey = "__all__";
+  }
+  recomputeAndRender();
+}
+
+
+export function toggleClosedHistory() {
+  S.locHideClosed = !S.locHideClosed;
+  recomputeAndRender();
+}
+
+
+export function startLocationFilter() {
+  S.focus = "locations";
+  S.locTyping = true;
+  renderLocations();
+  renderNavbar();
+  const inp = $("loc-filter-input");
+  inp.value = S.locQuery;
+  inp.focus();
+}

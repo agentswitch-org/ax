@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -36,6 +38,8 @@ func hashVisibleScreen(text string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+const maxNativeActivityEntries = 256
+
 // resolveNativeActivity returns the last time visible screen content actually
 // changed for an unlinked native pane. Raw PTY mtime (outputAt) bumps on every
 // cursor blink, status tick, or idle TUI redraw; hashing the visible screen
@@ -65,42 +69,77 @@ func resolveNativeActivity(paneKey, screenHash string, outputAt time.Time) time.
 	}
 
 	changedAt := cmp.Or(outputAt, time.Now().UTC())
-	if len(nativeActivityStore.entries) >= 256 {
-		pruneNativeActivityLocked()
-	}
-	nativeActivityStore.entries[paneKey] = nativeActivityEntry{
+	updated := nativeActivityEntry{
 		Hash:      screenHash,
 		ChangedAt: changedAt,
 	}
-	if path != "" {
-		_ = axdir.WriteJSON(path, nativeActivityStore.entries)
+	if path == "" {
+		nativeActivityStore.entries[paneKey] = updated
+		pruneNativeActivityMap(nativeActivityStore.entries, paneKey)
+		return changedAt
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	if err := axdir.WithLock(path+".lock", func() error {
+		merged := map[string]nativeActivityEntry{}
+		var disk map[string]nativeActivityEntry
+		if axdir.ReadJSON(path, &disk) == nil && disk != nil {
+			for k, v := range disk {
+				merged[k] = v
+			}
+		}
+		for k, v := range nativeActivityStore.entries {
+			if cur, exists := merged[k]; !exists || v.ChangedAt.After(cur.ChangedAt) {
+				merged[k] = v
+			}
+		}
+		if cur, exists := merged[paneKey]; exists && cur.Hash == screenHash && !cur.ChangedAt.IsZero() {
+			changedAt = cur.ChangedAt
+		} else {
+			merged[paneKey] = updated
+		}
+		pruneNativeActivityMap(merged, paneKey)
+		nativeActivityStore.entries = merged
+		return axdir.WriteJSON(path, merged)
+	}); err != nil {
+		// Fall back to in-memory cache if state dir isn't writable.
+		nativeActivityStore.entries[paneKey] = updated
+		pruneNativeActivityMap(nativeActivityStore.entries, paneKey)
 	}
 	return changedAt
 }
 
-func pruneNativeActivityLocked() {
+func pruneNativeActivityMap(entries map[string]nativeActivityEntry, keepKey string) {
+	if len(entries) <= maxNativeActivityEntries {
+		return
+	}
 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
-	for k, v := range nativeActivityStore.entries {
-		if v.ChangedAt.Before(cutoff) {
-			delete(nativeActivityStore.entries, k)
+	for k, v := range entries {
+		if k != keepKey && v.ChangedAt.Before(cutoff) {
+			delete(entries, k)
 		}
 	}
-	if len(nativeActivityStore.entries) < 256 {
+	if len(entries) <= maxNativeActivityEntries {
 		return
 	}
 	type item struct {
 		key string
 		at  time.Time
 	}
-	items := make([]item, 0, len(nativeActivityStore.entries))
-	for k, v := range nativeActivityStore.entries {
+	items := make([]item, 0, len(entries))
+	for k, v := range entries {
+		if k == keepKey {
+			continue
+		}
 		items = append(items, item{key: k, at: v.ChangedAt})
 	}
 	slices.SortFunc(items, func(a, b item) int {
-		return a.at.Compare(b.at)
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		return strings.Compare(a.key, b.key)
 	})
-	evict := len(items) / 2
-	for i := 0; i < evict; i++ {
-		delete(nativeActivityStore.entries, items[i].key)
+	excess := len(entries) - maxNativeActivityEntries
+	for i := 0; i < excess && i < len(items); i++ {
+		delete(entries, items[i].key)
 	}
 }

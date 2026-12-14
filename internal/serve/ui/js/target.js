@@ -1,0 +1,1500 @@
+import { $, S, SPINNER, api, applyHighlight, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
+import { refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
+import { startDrag } from "./events.js";
+
+export function xtermTheme() {
+  // Always use a dark slate terminal canvas with Nerd Font fallback so dark-hardcoded
+  // ANSI and custom tmux headers (e.g. Catppuccin) stay crisp in both AX themes.
+  return {
+    background: "#0a0c10", foreground: "#dce2ec", cursor: "#a8e67a",
+    selectionBackground: "#263628",
+    black: "#131720", red: "#f47272", green: "#52d282", yellow: "#f2c464",
+    blue: "#7cb9f2", magenta: "#cfa3ff", cyan: "#6ae0d6", white: "#dce2ec",
+    brightBlack: "#5a6475", brightRed: "#ff9999", brightGreen: "#b2e986", brightYellow: "#fde08d",
+    brightBlue: "#9cd0ff", brightMagenta: "#e2c2ff", brightCyan: "#8ef0e8", brightWhite: "#f5f7fa",
+  };
+}
+
+export function applyTermTheme() {
+  const th = xtermTheme();
+  if (S.target && S.target.ptyMap) {
+    Object.values(S.target.ptyMap).forEach((p) => {
+      if (p && p.xterm) p.xterm.options.theme = th;
+    });
+  }
+}
+
+export function liveSessionById(id) {
+  if (!id || !S.snap) return null;
+  return (S.snap.sessions || []).find((x) => x.id === id) || null;
+}
+
+export function targetPaneById(paneId) {
+  const T = S.target;
+  if (!T || !T.layout || !T.layout.panes) return null;
+  return T.layout.panes.find((p) => p.pane_id === paneId) || null;
+}
+
+export function activeTargetPane() {
+  const T = S.target;
+  if (!T || !T.layout || !T.layout.panes || !T.layout.panes.length) return null;
+  return targetPaneById(T.activePaneId) || T.layout.panes.find((p) => p.active) || T.layout.panes[0];
+}
+
+export function effectivePaneMode(pane) {
+  const T = S.target;
+  if (!pane) return "surface";
+  if (T && T.paneModes && T.paneModes[pane.pane_id]) {
+    if (T.paneModes[pane.pane_id] === "pty" && !S.terminalEnabled) return "surface";
+    return T.paneModes[pane.pane_id];
+  }
+  if (pane.kind === "shell" && S.terminalEnabled) return "pty";
+  return "surface";
+}
+
+export function clearTargetPrefix() {
+  const T = S.target;
+  if (!T) return;
+  clearTimeout(T.prefixTimer);
+  T.prefixTimer = null;
+  if (T.prefix) {
+    T.prefix = false;
+    renderTargetBar();
+  }
+}
+
+export function disposePanePTY(paneId) {
+  const T = S.target;
+  if (!T || !T.ptyMap || !T.ptyMap[paneId]) return;
+  const st = T.ptyMap[paneId];
+  delete T.ptyMap[paneId];
+  if (st.roRaf) cancelAnimationFrame(st.roRaf);
+  try { if (st.cleanupMouse) st.cleanupMouse(); } catch {}
+  try { if (st.ro) st.ro.disconnect(); } catch {}
+  try {
+    if (st.ws && (st.ws.readyState === WebSocket.OPEN || st.ws.readyState === WebSocket.CONNECTING)) {
+      st.ws.close(1000, "detach");
+    }
+  } catch {}
+  try { st.xterm.dispose(); } catch {}
+}
+
+export function closeWorkspace(reloadIfNeeded = true) {
+  S.openSeq++;
+  const T = S.target;
+  if (T) {
+    clearTimeout(T.prefixTimer);
+    if (T.pollTimer) clearInterval(T.pollTimer);
+    Object.keys(T.ptyMap || {}).forEach(disposePanePTY);
+    Object.values(T.tileEls || {}).forEach((el) => {
+      const sc = el.querySelector && el.querySelector(".surf-scroll");
+      if (sc && sc._ro) { try { sc._ro.disconnect(); } catch {} }
+      el.remove();
+    });
+    S.target = null;
+  }
+  $("target-canvas")?.querySelectorAll(".canvas-seam").forEach((el) => el.remove());
+  $("target-drag-guide").hidden = true;
+  const badge = $("target-drag-badge");
+  if (badge) badge.hidden = true;
+  $("target-whichkey").hidden = true;
+  const mps = $("mobile-pane-strip");
+  if (mps) mps.hidden = true;
+  $("term-overlay").hidden = true;
+  if (reloadIfNeeded && S.needsReload) {
+    location.reload();
+    return;
+  }
+  if (reloadIfNeeded) refreshSnapshot();
+}
+
+export function createTargetState(layout, opts = {}) {
+  return {
+    layout,
+    activePaneId: opts.preferPaneId || layout.active_pane_id || (layout.panes[0] ? layout.panes[0].pane_id : ""),
+    paneModes: opts.paneModes || {},
+    paneTurns: {},
+    ptyMap: {},
+    tileEls: {},
+    prefix: false,
+    prefixTimer: null,
+    modalChord: "", // "" | "root" | "pane" | "resize" | "target"
+    resizeUntil: 0,
+    layoutSeq: 0,
+    pollTimer: null,
+    layoutRefreshing: false,
+    dormantSession: opts.dormantSession || null,
+    termOpts: { yolo: !!opts.yolo, args: opts.args || "" },
+  };
+}
+
+export async function openSessionWorkspace(s, opts = {}) {
+  if (!s) return;
+  closeWorkspace(false);
+  S.lastEntered = { kind: "session", id: s.id };
+  try { sessionStorage.setItem("ax_last_entered_id", s.id); } catch {}
+
+  // Immediate synthetic placeholder so opening feels instantaneous while the
+  // real multi-pane Mux Target Layout loads from /api/v1/sessions/{id}/target.
+  const synthPaneId = s.pane_id ? stripCompositeJS(s.pane_id) : ("dormant:" + s.id);
+  const synthLayout = {
+    location: { session_id: "", window_id: "" },
+    label: s.location_path || displayName(s),
+    mux: (S.snap && S.snap.mux) || "tmux",
+    live: s.state === "live",
+    controllable: false,
+    window_width: 120,
+    window_height: 40,
+    zoomed: false,
+    active_pane_id: synthPaneId,
+    panes: [{
+      pane_id: synthPaneId,
+      left: 0, top: 0, width: 120, height: 40,
+      active: true,
+      cmd: s.harness || "",
+      cwd: s.dir || "",
+      title: displayName(s),
+      kind: s.harness === "shell" ? "shell" : "agent",
+      session_id: s.id,
+      harness: s.harness || "",
+      session: s,
+    }],
+    siblings: [],
+  };
+  const initModes = {};
+  if (opts.forceTerminal && S.terminalEnabled) initModes[synthPaneId] = "pty";
+
+  const T = createTargetState(synthLayout, {
+    preferPaneId: synthPaneId,
+    paneModes: initModes,
+    dormantSession: s,
+    yolo: opts.yolo,
+    args: opts.args,
+  });
+  S.target = T;
+  $("term-overlay").hidden = false;
+  renderTargetCanvas();
+  startTargetPoll();
+
+  const openSeq = S.openSeq;
+  try {
+    const realLayout = await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/target`);
+    if (S.openSeq !== openSeq || S.target !== T) return;
+    if (opts.forceTerminal && S.terminalEnabled && realLayout.active_pane_id) {
+      T.paneModes[realLayout.active_pane_id] = "pty";
+    }
+    applyNewTargetLayout(realLayout, { preserveActive: false });
+  } catch {
+    // Keep synthetic single-pane surface if target lookup fails.
+  }
+}
+
+export async function openLocationTerminal(loc, label, extra = {}) {
+  if (!loc) return;
+  closeWorkspace(false);
+  const openSeq = S.openSeq;
+  S.lastEntered = { kind: "location", loc: serializeLocation(loc), label, paneId: extra.paneId || "", harness: extra.harness || "shell" };
+
+  const q = new URLSearchParams();
+  if (loc.instance) q.set("instance", loc.instance);
+  if (loc.session_id) q.set("session_id", loc.session_id);
+  if (loc.session) q.set("session", loc.session);
+  if (loc.window_id) q.set("window_id", loc.window_id);
+  if (loc.window) q.set("window", loc.window);
+
+  try {
+    const layout = await api(`/api/v1/targets/layout?${q.toString()}`);
+    if (S.openSeq !== openSeq) return;
+    const T = createTargetState(layout, { preferPaneId: stripCompositeJS(extra.paneId || "") || layout.active_pane_id });
+    S.target = T;
+    $("term-overlay").hidden = false;
+    renderTargetCanvas();
+    startTargetPoll();
+  } catch (err) {
+    if (S.openSeq === openSeq) flash(err.message, true);
+  }
+}
+
+
+export function applyNewTargetLayout(layout, opts = {}) {
+  const T = S.target;
+  if (!T || !layout) return;
+  if (layout.closed) {
+    closeWorkspace(true);
+    return;
+  }
+  const prevActive = T.activePaneId;
+  T.layout = layout;
+  if (opts.preserveActive && prevActive && (layout.panes || []).some((p) => p.pane_id === prevActive)) {
+    T.activePaneId = prevActive;
+  } else if (layout.active_pane_id && (layout.panes || []).some((p) => p.pane_id === layout.active_pane_id)) {
+    T.activePaneId = layout.active_pane_id;
+  } else if (layout.panes && layout.panes.length) {
+    T.activePaneId = layout.panes[0].pane_id;
+  }
+  if (layout.location && layout.location.session_id && layout.location.window_id) {
+    S.lastEntered = { kind: "location", loc: layout.location, label: layout.label || "", paneId: T.activePaneId };
+  }
+  renderTargetCanvas();
+}
+
+export async function refreshTargetLayout(preserveActive = true) {
+  const T = S.target;
+  if (!T || T.layoutRefreshing) return;
+  T.layoutRefreshing = true;
+  try {
+    let nextLayout = null;
+    const loc = T.layout && T.layout.location;
+    if (loc && loc.session_id && loc.window_id) {
+      const q = new URLSearchParams();
+      if (loc.instance) q.set("instance", loc.instance);
+      q.set("session_id", loc.session_id);
+      if (loc.session) q.set("session", loc.session);
+      q.set("window_id", loc.window_id);
+      if (loc.window) q.set("window", loc.window);
+      nextLayout = await api(`/api/v1/targets/layout?${q.toString()}`);
+    } else if (T.dormantSession && T.dormantSession.id) {
+      nextLayout = await api(`/api/v1/sessions/${encodeURIComponent(T.dormantSession.id)}/target`);
+    }
+    if (S.target !== T || !nextLayout) return;
+    applyNewTargetLayout(nextLayout, { preserveActive });
+  } catch {
+    // Ignore transient poll errors while pane closes or reloads.
+  } finally {
+    if (T) T.layoutRefreshing = false;
+  }
+}
+
+export async function runTargetAction(action, extra = {}) {
+  const T = S.target;
+  if (!T || S.readOnly) return;
+  const ap = activeTargetPane();
+  const loc = (T.layout && T.layout.location) || {};
+  const seq = ++T.layoutSeq;
+  const body = {
+    location: serializeLocation(loc),
+    session_id: (ap && ap.session_id) || (T.dormantSession && T.dormantSession.id) || "",
+    pane_id: extra.pane_id || (ap ? ap.pane_id : ""),
+    action,
+    direction: extra.direction || "",
+    amount: extra.amount || 0,
+    dir: extra.dir || (ap && ap.cwd) || "",
+    harness: extra.harness || "",
+  };
+  try {
+    const next = await api("/api/v1/targets/action", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (S.target !== T) return;
+    if (seq < T.layoutSeq) return; // newer action superseded this response
+    if (next.closed) {
+      closeWorkspace(true);
+      return;
+    }
+    // If we switched Targets (new/next/prev), clear old PTY sockets cleanly.
+    const prevWin = loc.window_id || "";
+    const nextWin = (next.location && next.location.window_id) || "";
+    if (prevWin && nextWin && prevWin !== nextWin) {
+      Object.keys(T.ptyMap).forEach(disposePanePTY);
+      Object.values(T.tileEls).forEach((el) => el.remove());
+      T.tileEls = {};
+      T.paneTurns = {};
+    }
+    applyNewTargetLayout(next, { preserveActive: false });
+    focusActivePaneInputOrPTY(action === "split_h" || action === "split_v" || action === "focus_pane" || action === "new_target");
+  } catch (err) {
+    flash(err.message, true);
+  }
+}
+
+export async function switchTargetSibling(loc) {
+  const T = S.target;
+  if (!T || !loc) return;
+  const q = new URLSearchParams();
+  if (loc.instance) q.set("instance", loc.instance);
+  if (loc.session_id) q.set("session_id", loc.session_id);
+  if (loc.session) q.set("session", loc.session);
+  if (loc.window_id) q.set("window_id", loc.window_id);
+  if (loc.window) q.set("window", loc.window);
+  try {
+    const next = await api(`/api/v1/targets/layout?${q.toString()}`);
+    if (S.target !== T) return;
+    Object.keys(T.ptyMap).forEach(disposePanePTY);
+    Object.values(T.tileEls).forEach((el) => el.remove());
+    T.tileEls = {};
+    T.paneTurns = {};
+    applyNewTargetLayout(next, { preserveActive: false });
+  } catch (err) {
+    flash(err.message, true);
+  }
+}
+
+export function focusActivePaneInputOrPTY(shouldFocusPTY = false) {
+  const T = S.target;
+  if (!T) return;
+  const ap = activeTargetPane();
+  if (!ap) return;
+  if (effectivePaneMode(ap) === "pty") {
+    const ptySt = T.ptyMap[ap.pane_id];
+    if (shouldFocusPTY && ptySt && ptySt.xterm) {
+      requestAnimationFrame(() => { try { ptySt.xterm.focus(); } catch {} });
+    }
+  }
+}
+
+export function togglePaneMode(paneId) {
+  const T = S.target;
+  if (!T || !S.terminalEnabled) return;
+  const pane = targetPaneById(paneId);
+  if (!pane) return;
+  const cur = effectivePaneMode(pane);
+  const next = cur === "surface" ? "pty" : "surface";
+  if (next === "surface" && pane.kind === "shell" && !pane.session_id) {
+    flash("shell pane has no Pretty view", true);
+    return;
+  }
+  T.paneModes[paneId] = next;
+  if (next === "surface") {
+    disposePanePTY(paneId);
+  }
+  renderTargetCanvas();
+  if (next === "pty") {
+    focusActivePaneInputOrPTY(true);
+  }
+}
+
+export function toggleActivePaneMode() {
+  const ap = activeTargetPane();
+  if (ap) togglePaneMode(ap.pane_id);
+}
+
+export function setTargetModalChord(chord) {
+  const T = S.target;
+  if (!T) return;
+  T.modalChord = chord || "";
+  renderTargetBar();
+  renderWhichKey();
+}
+
+export function renderWhichKey() {
+  const el = $("target-whichkey");
+  const T = S.target;
+  const chord = T ? T.modalChord : "";
+  if (!el || !chord) {
+    if (el) el.hidden = true;
+    return;
+  }
+  const menus = {
+    root: {
+      title: "Menu",
+      hint: "Esc close",
+      items: [
+        ["p", "Pane"],
+        ["w", "Target"],
+        ["l", "Cycle layout"],
+        ["t", "Pretty / PTY"],
+        ["a", "Sessions"],
+      ],
+    },
+    pane: {
+      title: "Pane",
+      hint: "Esc close",
+      items: [
+        ["r", "Resize (h/j/k/l)"],
+        ["h/j/k/l", "Focus pane"],
+        ["v / %", "Split right"],
+        ["s / \"", "Split down"],
+        ["z", "Zoom"],
+        ["x", "Close pane"],
+        ["{ / }", "Swap pane"],
+        ["t", "Pretty / PTY"],
+      ],
+    },
+    resize: {
+      title: "Resize Pane",
+      hint: "Esc / Enter done",
+      items: [
+        ["h / ←", "Shrink / Left"],
+        ["l / →", "Grow / Right"],
+        ["j / ↓", "Down"],
+        ["k / ↑", "Up"],
+        ["H/J/K/L", "Large step"],
+        ["Esc", "Finish"],
+      ],
+    },
+    target: {
+      title: "Target",
+      hint: "Esc close",
+      items: [
+        ["c", "New Target"],
+        ["n", "Next Target"],
+        ["p", "Prev Target"],
+        ["l", "Cycle layout"],
+      ],
+    },
+  };
+  const m = menus[chord];
+  if (!m) { el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = `<div class="wk-head"><span>${esc(m.title)}</span><span class="c-dim" style="font-weight:400;font-size:11px">${esc(m.hint)}</span></div>
+    <div class="wk-grid">${m.items.map(([k, lbl]) => `<div class="wk-item"><span class="wk-key">${esc(k)}</span><span>${esc(lbl)}</span></div>`).join("")}</div>`;
+}
+
+export function selectTargetPane(paneId, syncMux = true) {
+  const T = S.target;
+  if (!T || !paneId) return;
+  if (T.modalChord) setTargetModalChord("");
+  const changed = T.activePaneId !== paneId;
+  T.activePaneId = paneId;
+  if (changed) {
+    const singlePane = isMobile() || !!(T.layout && T.layout.zoomed);
+    Object.entries(T.tileEls).forEach(([pid, el]) => {
+      el.classList.toggle("active", pid === paneId);
+      if (singlePane) el.hidden = pid !== paneId;
+    });
+    renderTargetBar();
+    renderMobilePaneStrip();
+    const ptySt = T.ptyMap && T.ptyMap[paneId];
+    if (ptySt && ptySt.fit) {
+      requestAnimationFrame(() => { try { ptySt.fit.fit(); } catch {} });
+    }
+  }
+  if (syncMux && T.layout && T.layout.controllable && !S.readOnly && paneId.startsWith("%")) {
+    api("/api/v1/targets/action", {
+      method: "POST",
+      body: JSON.stringify({
+        location: serializeLocation(T.layout.location),
+        pane_id: paneId,
+        action: "focus_pane",
+      }),
+    }).catch(() => {});
+  }
+}
+
+export function startTargetPoll() {
+  const T = S.target;
+  if (!T) return;
+  if (T.pollTimer) clearInterval(T.pollTimer);
+  T.pollTimer = setInterval(() => {
+    if (S.target !== T || !T.layout) return;
+    (T.layout.panes || []).forEach((pane) => {
+      if (effectivePaneMode(pane) === "surface" && pane.session_id) {
+        const liveSess = liveSessionById(pane.session_id) || pane.session;
+        if (!liveSess || liveSess.state === "live") {
+          loadPaneTurns(pane, false);
+        }
+      }
+    });
+  }, 2000);
+}
+
+export function ensurePaneTurnState(pane) {
+  const T = S.target;
+  if (!T) return null;
+  let st = T.paneTurns[pane.pane_id];
+  if (!st || st.sessionId !== pane.session_id) {
+    st = {
+      sessionId: pane.session_id || "",
+      turns: [],
+      sig: "",
+      loading: false,
+      error: "",
+      failCount: 0,
+      searchOpen: false,
+      searchQuery: "",
+      searchIdx: -1,
+      stickToBottom: true,
+    };
+    T.paneTurns[pane.pane_id] = st;
+  }
+  return st;
+}
+
+export async function loadPaneTurns(pane, showSpinner = false) {
+  const T = S.target;
+  if (!T || !pane || !pane.session_id) return;
+  const st = ensurePaneTurnState(pane);
+  if (showSpinner && !st.turns.length) {
+    st.loading = true;
+    st.error = "";
+    renderPaneSurface(pane);
+  }
+  try {
+    const data = await api(`/api/v1/sessions/${encodeURIComponent(pane.session_id)}/turns?limit=80&tools=1`);
+    if (S.target !== T) return;
+    st.turns = data.turns || [];
+    st.loading = false;
+    st.error = "";
+    st.failCount = 0;
+    renderPaneSurface(pane);
+  } catch (err) {
+    if (S.target !== T) return;
+    st.loading = false;
+    st.failCount = (st.failCount || 0) + 1;
+    if (st.turns.length > 0) {
+      // Never wipe a visible conversation on a transient restart/network blip;
+      // surface a non-blocking banner only after repeated failures.
+      st.error = st.failCount >= 3 ? err.message : "";
+      renderPaneSurface(pane);
+      return;
+    }
+    if (isTransientFetchErr(err) && st.failCount < 3) {
+      setTimeout(() => { if (S.target === T) loadPaneTurns(pane, false); }, 700);
+      return;
+    }
+    st.error = err.message;
+    renderPaneSurface(pane);
+  }
+}
+
+export function renderTargetBar() {
+  const T = S.target;
+  if (!T || !T.layout) return;
+  const layout = T.layout;
+  const loc = layout.location || {};
+  const parentName = loc.session || loc.session_id || "";
+  const siblings = layout.siblings || [];
+
+  const backSvg = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`;
+  const plusSvg = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>`;
+  const splitVSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>`;
+  const splitHSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>`;
+
+  const tabsHTML = siblings.length > 0
+    ? `<span class="target-parent-lbl" title="Location: ${esc(parentName)}">${esc(parentName)}</span><span class="target-sep">/</span><div class="target-tabs">${
+        siblings.map((sb, idx) => {
+          const cnt = sb.agents > 0 ? `<span class="tab-cnt" title="${sb.agents} agent Session${sb.agents === 1 ? "" : "s"} in this Target">${sb.agents}</span>` : "";
+          const sbTip = `${sb.active ? "Active Target" : "Switch to Target"}: ${sb.label}${sb.agents > 0 ? ` (${sb.agents} Session${sb.agents === 1 ? "" : "s"})` : ""} · Ctrl-s n/p`;
+          return `<button type="button" class="target-tab${sb.active ? " active" : ""}" data-sib-idx="${idx}" title="${esc(sbTip)}">${esc(sb.label)}${cnt}</button>`;
+        }).join("")
+      }${layout.controllable && !S.readOnly ? `<button type="button" class="target-tab" id="tb-new-target" title="New Target in ${esc(parentName)} (Ctrl-s c)" aria-label="New Target">${plusSvg}</button>` : ""}</div>`
+    : `<span class="c-bold" style="overflow:hidden;text-overflow:ellipsis" title="${esc(layout.label || "Target")}">${esc(layout.label || "Target")}</span>`;
+
+  $("term-bar-left").innerHTML = [
+    `<button type="button" class="term-btn" id="tb-detach" title="Return to Sessions (Ctrl-s a or Esc)">${backSvg}<span>Sessions</span></button>`,
+    tabsHTML,
+  ].join("");
+
+  const resizing = T.modalChord === "resize" || Date.now() < (T.resizeUntil || 0);
+  const prefBadge = T.prefix
+    ? `<span class="mode-badge" style="background:var(--yellow-soft);color:var(--yellow)" title="Mux prefix active — press Space for menu, % or &quot; to split, h/j/k/l to navigate, a for Sessions">Ctrl-s …</span>`
+    : T.modalChord === "resize"
+      ? `<span class="mode-badge" style="background:var(--row-sel);color:var(--cyan)" title="Resize mode active — press h/j/k/l or arrows to resize active pane, Esc to finish">Resize h/j/k/l · Esc done</span>`
+      : T.modalChord
+        ? `<span class="mode-badge" style="background:var(--yellow-soft);color:var(--yellow)" title="Modal command menu active (Esc to cancel)">${esc(T.modalChord)} …</span>`
+        : resizing
+          ? `<span class="mode-badge" style="background:var(--row-sel);color:var(--cyan)" title="Quick resize active — tap H/J/K/L to continue resizing">Resize H/J/K/L</span>`
+          : "";
+  const zoomBadge = layout.zoomed
+    ? `<button type="button" class="term-btn primary" id="tb-unzoom" title="Unzoom active pane to restore split layout (Ctrl-s z)">Zoomed</button>`
+    : "";
+  const splitBtns = !isMobile() && (layout.controllable || !layout.live) && !S.readOnly
+    ? `<button type="button" class="target-icon-btn" id="tb-split-h" title="Split active pane side-by-side (Ctrl-s %)" aria-label="Split side-by-side">${splitVSvg}</button>` +
+      `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>`
+    : "";
+  const themeBtn = `<button type="button" class="target-icon-btn" id="tb-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}">${themeToggleIconSVG()}</button>`;
+  const reloadBtn = S.needsReload
+    ? `<button type="button" class="term-btn" id="tb-reload" title="Reload page to load newly rebuilt AX Web UI">Reload</button>`
+    : "";
+
+  $("term-bar-right").innerHTML = [
+    prefBadge,
+    zoomBadge,
+    splitBtns,
+    (splitBtns || zoomBadge) ? `<span class="bar-sep"></span>` : "",
+    themeBtn,
+    reloadBtn,
+  ].filter(Boolean).join("");
+
+  $("tb-detach")?.addEventListener("click", () => closeWorkspace(true));
+  $("tb-reload")?.addEventListener("click", () => location.reload());
+  $("tb-theme")?.addEventListener("click", toggleTheme);
+  $("tb-unzoom")?.addEventListener("click", () => runTargetAction("zoom_pane"));
+  $("tb-split-h")?.addEventListener("click", () => runTargetAction("split_h"));
+  $("tb-split-v")?.addEventListener("click", () => runTargetAction("split_v"));
+  $("tb-new-target")?.addEventListener("click", () => runTargetAction("new_target"));
+  $("term-bar-left").querySelectorAll(".target-tab[data-sib-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sb = siblings[Number(btn.dataset.sibIdx)];
+      if (sb && sb.location && !sb.active) switchTargetSibling(sb.location);
+    });
+  });
+}
+
+export function renderMobilePaneStrip() {
+  const strip = $("mobile-pane-strip");
+  if (!strip) return;
+  const T = S.target;
+  const panes = (T && T.layout && T.layout.panes) || [];
+  if (!isMobile() || panes.length <= 1) {
+    strip.hidden = true;
+    return;
+  }
+  strip.hidden = false;
+  strip.innerHTML = panes.map((p, idx) => {
+    const act = p.pane_id === T.activePaneId ? " active" : "";
+    const sess = (p.session_id ? liveSessionById(p.session_id) : null) || p.session || null;
+    const lbl = sess ? displayName(sess) : (p.title || p.cmd || `Pane ${idx + 1}`);
+    const h = (sess && sess.harness) || p.harness || (p.kind === "shell" ? "shell" : "");
+    return `<button type="button" class="mob-pane-tab${act}" data-mpid="${esc(p.pane_id)}">${h ? `<span class="mob-pane-h ${harnessClass(h)}">${esc(h)}</span>` : ""}<span class="mob-pane-lbl">${esc(lbl)}</span></button>`;
+  }).join("");
+  strip.querySelectorAll(".mob-pane-tab[data-mpid]").forEach((btn) => {
+    btn.addEventListener("click", () => selectTargetPane(btn.dataset.mpid, true));
+  });
+}
+
+export function renderTargetCanvas() {
+  const T = S.target;
+  if (!T || !T.layout) return;
+  renderTargetBar();
+  renderMobilePaneStrip();
+
+  const canvas = $("target-canvas");
+  const layout = T.layout;
+  const panes = layout.panes || [];
+  const liveIds = new Set(panes.map((p) => p.pane_id));
+  const singlePane = layout.zoomed || isMobile();
+
+  // Dispose tiles & PTY sockets for panes that were closed.
+  Object.keys(T.tileEls).forEach((pid) => {
+    if (!liveIds.has(pid)) {
+      disposePanePTY(pid);
+      delete T.paneTurns[pid];
+      delete T.paneModes[pid];
+      T.tileEls[pid].remove();
+      delete T.tileEls[pid];
+    }
+  });
+
+  const winW = Math.max(1, layout.window_width || 120);
+  const winH = Math.max(1, layout.window_height || 40);
+  const denomX = winW + 1;
+  const denomY = winH + 1;
+
+  // Rebuild unclipped canvas-level split seam handles cleanly on each layout pass.
+  canvas.querySelectorAll(".canvas-seam").forEach((el) => el.remove());
+
+  for (const pane of panes) {
+    const pid = pane.pane_id;
+    const isActive = pid === T.activePaneId;
+    let tile = T.tileEls[pid];
+    if (!tile) {
+      tile = document.createElement("section");
+      tile.className = "ax-pane";
+      tile.dataset.paneId = pid;
+      tile.innerHTML = `<div class="pane-body"></div><div class="pane-foot"></div>`;
+      tile.addEventListener("mousedown", () => selectTargetPane(pid, true));
+      canvas.appendChild(tile);
+      T.tileEls[pid] = tile;
+    }
+
+    tile.classList.toggle("active", isActive);
+    const leftPct = (pane.left / denomX) * 100;
+    const topPct = (pane.top / denomY) * 100;
+    const widthPct = ((pane.width + 1) / denomX) * 100;
+    const heightPct = ((pane.height + 1) / denomY) * 100;
+    if (singlePane) {
+      tile.hidden = !isActive;
+      tile.style.left = "0%";
+      tile.style.top = "0%";
+      tile.style.width = "100%";
+      tile.style.height = "100%";
+    } else {
+      tile.hidden = false;
+      tile.style.left = leftPct.toFixed(4) + "%";
+      tile.style.top = topPct.toFixed(4) + "%";
+      tile.style.width = widthPct.toFixed(4) + "%";
+      tile.style.height = heightPct.toFixed(4) + "%";
+    }
+
+    // Mount unclipped, generous 14px seam resize handles directly on #target-canvas
+    // so overflow:hidden on .ax-pane never clips the grab zone.
+    if (layout.controllable && !singlePane && panes.length > 1 && !S.readOnly) {
+      const hasRightNeighbor = pane.left + pane.width < winW;
+      const hasBottomNeighbor = pane.top + pane.height < winH;
+      if (hasRightNeighbor) {
+        const seamV = document.createElement("div");
+        seamV.className = "canvas-seam canvas-seam-v";
+        seamV.style.left = (((pane.left + pane.width + 1) / denomX) * 100).toFixed(4) + "%";
+        seamV.style.top = topPct.toFixed(4) + "%";
+        seamV.style.height = heightPct.toFixed(4) + "%";
+        seamV.title = "Drag to resize split width (or Ctrl-s Space p r h/l)";
+        seamV.addEventListener("mousedown", (ev) => ev.stopPropagation());
+        seamV.addEventListener("pointerdown", (ev) => startPaneEdgeResize(ev, pane, "x", seamV));
+        canvas.appendChild(seamV);
+      }
+      if (hasBottomNeighbor) {
+        const seamH = document.createElement("div");
+        seamH.className = "canvas-seam canvas-seam-h";
+        seamH.style.left = leftPct.toFixed(4) + "%";
+        seamH.style.top = (((pane.top + pane.height + 1) / denomY) * 100).toFixed(4) + "%";
+        seamH.style.width = widthPct.toFixed(4) + "%";
+        seamH.title = "Drag to resize split height (or Ctrl-s Space p r j/k)";
+        seamH.addEventListener("mousedown", (ev) => ev.stopPropagation());
+        seamH.addEventListener("pointerdown", (ev) => startPaneEdgeResize(ev, pane, "y", seamH));
+        canvas.appendChild(seamH);
+      }
+    }
+
+    const mode = effectivePaneMode(pane);
+    renderPaneFoot(tile, pane, mode, panes.length);
+
+    const body = tile.querySelector(".pane-body");
+    const prevMode = body.dataset.mode || "";
+    if (mode === "pty") {
+      if (prevMode !== "pty") {
+        body.dataset.mode = "pty";
+        body.innerHTML = `<div class="pane-pty-shell"><div class="pane-pty-wrap"></div><div class="pty-touch-bar" data-pty-pid="${esc(pid)}">
+          <button type="button" class="pty-key" data-seq="esc">Esc</button>
+          <button type="button" class="pty-key" data-seq="tab">Tab</button>
+          <button type="button" class="pty-key" data-seq="ctrl-c">^C</button>
+          <button type="button" class="pty-key" data-seq="ctrl-d">^D</button>
+          <button type="button" class="pty-key" data-seq="up">↑</button>
+          <button type="button" class="pty-key" data-seq="down">↓</button>
+          <button type="button" class="pty-key" data-seq="left">←</button>
+          <button type="button" class="pty-key" data-seq="right">→</button>
+          <button type="button" class="pty-key primary" data-seq="enter">↵</button>
+        </div></div>`;
+        const touchBar = body.querySelector(".pty-touch-bar");
+        const TOUCH_SEQS = {
+          esc: "\x1b",
+          tab: "\t",
+          "ctrl-c": "\x03",
+          "ctrl-d": "\x04",
+          up: "\x1b[A",
+          down: "\x1b[B",
+          left: "\x1b[D",
+          right: "\x1b[C",
+          enter: "\r",
+        };
+        touchBar?.addEventListener("pointerdown", (ev) => {
+          const btn = ev.target.closest(".pty-key[data-seq]");
+          if (!btn) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          const seq = TOUCH_SEQS[btn.dataset.seq];
+          const st = S.target && S.target.ptyMap && S.target.ptyMap[pid];
+          if (seq && st && st.sendBytes) {
+            st.sendBytes(new TextEncoder().encode(seq));
+            if (st.xterm) st.xterm.focus();
+          }
+        });
+        mountPanePTY(pane, body.querySelector(".pane-pty-wrap"));
+      } else if (T.ptyMap[pid] && T.ptyMap[pid].fit && !tile.hidden) {
+        requestAnimationFrame(() => {
+          try { T.ptyMap[pid].fit.fit(); } catch {}
+        });
+      }
+    } else {
+      if (T.ptyMap[pid]) disposePanePTY(pid);
+      const st = ensurePaneTurnState(pane);
+      const remounted = prevMode !== "surface";
+      if (remounted) {
+        body.dataset.mode = "surface";
+        buildPaneSurfaceDOM(body, pane);
+        if (st) st.sig = "";
+      }
+      renderPaneSurface(pane);
+      if (pane.session_id && ((!st.turns.length && !st.loading && !st.error) || remounted)) {
+        loadPaneTurns(pane, !st.turns.length);
+      }
+    }
+  }
+}
+
+export function startPaneEdgeResize(e, pane, axis, seamEl) {
+  if (e.button !== 0 || !S.target || !S.target.layout) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const canvas = $("target-canvas");
+  const guide = $("target-drag-guide");
+  const badge = $("target-drag-badge");
+  const rect = canvas.getBoundingClientRect();
+  const layout = S.target.layout;
+  const winW = Math.max(1, layout.window_width || 120);
+  const winH = Math.max(1, layout.window_height || 40);
+  const startX = e.clientX;
+  const startY = e.clientY;
+  let lastX = startX;
+  let lastY = startY;
+
+  if (seamEl) seamEl.classList.add("dragging");
+  guide.hidden = false;
+  if (badge) badge.hidden = false;
+
+  const positionGuide = (cx, cy) => {
+    if (axis === "x") {
+      const px = Math.max(40, Math.min(rect.width - 40, cx - rect.left));
+      guide.style.left = (px - 1.5) + "px";
+      guide.style.top = ((pane.top / (winH + 1)) * 100) + "%";
+      guide.style.width = "3px";
+      guide.style.height = (((pane.height + 1) / (winH + 1)) * 100) + "%";
+      if (badge) {
+        const dc = Math.round(((cx - startX) / Math.max(1, rect.width)) * winW);
+        badge.textContent = dc === 0 ? "↔ Drag to resize" : `↔ ${dc > 0 ? "+" : ""}${dc} cols`;
+        badge.style.left = Math.max(12, Math.min(rect.width - 120, px + 10)) + "px";
+        badge.style.top = Math.max(12, Math.min(rect.height - 34, cy - rect.top - 12)) + "px";
+      }
+    } else {
+      const py = Math.max(40, Math.min(rect.height - 40, cy - rect.top));
+      guide.style.left = ((pane.left / (winW + 1)) * 100) + "%";
+      guide.style.top = (py - 1.5) + "px";
+      guide.style.width = (((pane.width + 1) / (winW + 1)) * 100) + "%";
+      guide.style.height = "3px";
+      if (badge) {
+        const dr = Math.round(((cy - startY) / Math.max(1, rect.height)) * winH);
+        badge.textContent = dr === 0 ? "↕ Drag to resize" : `↕ ${dr > 0 ? "+" : ""}${dr} rows`;
+        badge.style.left = Math.max(12, Math.min(rect.width - 120, cx - rect.left + 12)) + "px";
+        badge.style.top = Math.max(12, Math.min(rect.height - 34, py - 28)) + "px";
+      }
+    }
+  };
+  positionGuide(startX, startY);
+
+  startDrag({
+    captureEl: e.currentTarget,
+    pointerId: e.pointerId,
+    cursor: axis === "x" ? "col-resize" : "row-resize",
+    onMove: (ev) => {
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      positionGuide(lastX, lastY);
+    },
+    onEnd: () => {
+      if (seamEl) seamEl.classList.remove("dragging");
+      guide.hidden = true;
+      if (badge) badge.hidden = true;
+      if (axis === "x") {
+        const deltaCols = Math.round(((lastX - startX) / Math.max(1, rect.width)) * winW);
+        if (Math.abs(deltaCols) >= 1) {
+          runTargetAction("resize_pane", {
+            pane_id: pane.pane_id,
+            direction: deltaCols > 0 ? "right" : "left",
+            amount: Math.abs(deltaCols),
+          });
+        }
+      } else {
+        const deltaRows = Math.round(((lastY - startY) / Math.max(1, rect.height)) * winH);
+        if (Math.abs(deltaRows) >= 1) {
+          runTargetAction("resize_pane", {
+            pane_id: pane.pane_id,
+            direction: deltaRows > 0 ? "down" : "up",
+            amount: Math.abs(deltaRows),
+          });
+        }
+      }
+    },
+  });
+}
+
+export function renderPaneFoot(tile, pane, mode, paneCount) {
+  const foot = tile.querySelector(".pane-foot");
+  if (!foot) return;
+  const sess = (pane.session_id ? liveSessionById(pane.session_id) : null) || pane.session || null;
+  const harness = (sess && sess.harness) || pane.harness || (pane.kind === "shell" ? "shell" : "");
+  const title = (sess ? displayName(sess) : "") || pane.title || pane.cmd || pane.pane_id;
+  const cwd = (sess && sess.dir) || pane.cwd || "";
+  const hBadge = harness ? `<span class="h-badge ${harnessClass(harness)}" title="Harness: ${esc(harness)}">${esc(harness)}</span>` : "";
+
+  let statusDot = "";
+  if (mode === "pty" && S.target && S.target.ptyMap[pane.pane_id]) {
+    const ps = S.target.ptyMap[pane.pane_id];
+    if (ps.status === "connecting") statusDot = `<span class="sse-dot warn" title="Connecting live PTY stream…"></span>`;
+    else if (ps.exited || ps.status === "closed") statusDot = `<span class="c-red" style="font-size:11px" title="PTY disconnected — press r to reconnect">closed</span>`;
+    else statusDot = `<span class="sse-dot live" title="Live PTY terminal stream"></span>`;
+  } else if (sess) {
+    statusDot = `<span title="Session status: ${esc(cellPlainText("status", sess) || "inactive")}">${statusHTML(sess, true)}</span>`;
+  }
+
+  const ctxPct = (sess && sess.ctx_pct) || 0;
+  const ctxCls = ctxPct >= 85 ? "crit" : ctxPct >= 60 ? "warn" : "";
+  const ctxDetail = sess && sess.ctx_tok && sess.ctx_window ? ` (${humanTok(sess.ctx_tok)} / ${humanTok(sess.ctx_window)} tokens)` : "";
+  const ctxWidget = ctxPct > 0
+    ? `<span class="chat-ctx-bar" title="Context window usage: ${ctxPct}%${esc(ctxDetail)}"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span>`
+    : "";
+  const modelChip = sess && sess.model ? `<span class="pv-model-chip" title="Active model: ${esc(sess.model)}">${esc(sess.model)}</span>` : "";
+  const yoloBtn = sess && pane.kind === "agent" && !S.readOnly
+    ? `<button type="button" class="pane-chip yolo-icon-btn${sess.yolo ? " active-yolo" : ""}" data-act="yolo" title="${sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">☠︎</button>`
+    : "";
+  const modeBtn = S.terminalEnabled && (pane.kind === "agent" || pane.session_id)
+    ? `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : "Return pane to Pretty view (Ctrl-s t)"}">${mode === "surface" ? "PTY" : "Pretty"}</button>`
+    : "";
+  const closeBtn = paneCount > 1 && S.target && S.target.layout && S.target.layout.controllable && !S.readOnly
+    ? `<button type="button" class="pane-chip danger" data-act="close" title="Close this pane (Ctrl-s x)">×</button>`
+    : "";
+
+  foot.innerHTML = `<div class="pane-foot-left">
+      ${hBadge}
+      <span class="pane-title" title="${esc(title)}">${esc(title)}</span>
+      ${statusDot}
+      ${cwd ? `<span class="pane-cwd" title="Working directory: ${esc(cwd)}">${esc(tildeTail(cwd, 0))}</span>` : ""}
+    </div>
+    <div class="pane-foot-right">
+      ${modelChip}
+      ${ctxWidget}
+      ${yoloBtn}
+      ${modeBtn}
+      ${closeBtn}
+    </div>`;
+
+  foot.querySelector('[data-act="yolo"]')?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (sess) toggleYoloBySession(sess);
+  });
+  foot.querySelector('[data-act="flip"]')?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    selectTargetPane(pane.pane_id, false);
+    togglePaneMode(pane.pane_id);
+  });
+  foot.querySelector('[data-act="close"]')?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    runTargetAction("close_pane", { pane_id: pane.pane_id });
+  });
+}
+
+export function pinSurfaceBottom(sc, wrap, st) {
+  if (!sc) return;
+  if (st) st.stickToBottom = true;
+  const jumpBtn = wrap && wrap.querySelector(".surf-jump-btn");
+  if (jumpBtn) jumpBtn.hidden = true;
+  sc._pinning = true;
+  sc.scrollTop = sc.scrollHeight;
+  requestAnimationFrame(() => {
+    if (!sc.isConnected) return;
+    sc.scrollTop = sc.scrollHeight;
+    requestAnimationFrame(() => {
+      sc._pinning = false;
+    });
+  });
+}
+
+export function buildPaneSurfaceDOM(body, pane) {
+  const pid = pane.pane_id;
+  body.innerHTML = `<div class="surf-wrap">
+    <div class="surf-search" hidden>
+      <span class="c-cyan-b">/</span>
+      <input class="surf-search-in" type="text" title="Search output in this pane (Enter next match, Esc close)" placeholder="search output (Enter jump, Esc close)" autocomplete="off" spellcheck="false">
+      <span class="surf-search-cnt c-dim mono" style="font-size:11px"></span>
+    </div>
+    <div class="surf-alert" hidden></div>
+    <div class="surf-scroll"></div>
+    <button type="button" class="surf-jump-btn" title="Jump to latest output" hidden>↓ Latest</button>
+    <form class="surf-cmd"${S.readOnly ? " hidden" : ""}>
+      <div class="surf-cmd-box">
+        <span class="surf-cmd-glyph">›</span>
+        <textarea class="surf-cmd-in" rows="1" title="Send command or prompt to this session (Enter sends · Shift+Enter newline · Esc exits)" placeholder="Command or prompt… (Enter run · Shift+Enter newline · Ctrl-s % split)" autocomplete="off"></textarea>
+        <div class="surf-cmd-actions">
+          <button type="button" class="pane-chip" data-act="int" title="Interrupt running agent (^C)" hidden>^C</button>
+          <button type="submit" class="term-btn sm primary" title="Send prompt (Enter)">↵</button>
+        </div>
+      </div>
+    </form>
+  </div>`;
+
+  const wrap = body.querySelector(".surf-wrap");
+  const sc = body.querySelector(".surf-scroll");
+  const jumpBtn = body.querySelector(".surf-jump-btn");
+
+  const syncStickyFromScroll = () => {
+    if (sc._pinning) return;
+    const p = targetPaneById(pid);
+    if (!p) return;
+    const st = ensurePaneTurnState(p);
+    if (!st) return;
+    const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+    st.stickToBottom = gap <= 72;
+    if (jumpBtn) jumpBtn.hidden = st.stickToBottom || sc.scrollHeight <= sc.clientHeight + 80;
+  };
+  sc.addEventListener("scroll", syncStickyFromScroll, { passive: true });
+  jumpBtn?.addEventListener("click", () => {
+    const p = targetPaneById(pid);
+    const st = p ? ensurePaneTurnState(p) : null;
+    pinSurfaceBottom(sc, wrap, st);
+  });
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => {
+      if (!sc.isConnected) { ro.disconnect(); return; }
+      const p = targetPaneById(pid);
+      if (!p) return;
+      const st = ensurePaneTurnState(p);
+      if (st && st.stickToBottom && !(st.searchQuery || "").trim()) {
+        pinSurfaceBottom(sc, wrap, st);
+      }
+    });
+    ro.observe(sc);
+    sc._ro = ro;
+  }
+
+  const searchIn = body.querySelector(".surf-search-in");
+  searchIn.addEventListener("input", () => {
+    const p = targetPaneById(pid);
+    if (!p) return;
+    const st = ensurePaneTurnState(p);
+    st.searchQuery = searchIn.value;
+    st.searchIdx = 0;
+    renderPaneSurface(p);
+  });
+
+  const ta = body.querySelector(".surf-cmd-in");
+  const autoSize = () => {
+    ta.style.height = "auto";
+    ta.style.height = Math.min(160, Math.max(24, ta.scrollHeight)) + "px";
+    const p = targetPaneById(pid);
+    const st = p ? ensurePaneTurnState(p) : null;
+    if (st && st.stickToBottom && !(st.searchQuery || "").trim()) {
+      pinSurfaceBottom(sc, wrap, st);
+    }
+  };
+  ta.addEventListener("input", autoSize);
+  ta.addEventListener("focus", () => {
+    selectTargetPane(pid, true);
+    const p = targetPaneById(pid);
+    const st = p ? ensurePaneTurnState(p) : null;
+    if (st && st.stickToBottom && !(st.searchQuery || "").trim()) {
+      pinSurfaceBottom(sc, wrap, st);
+    }
+  });
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      ta.blur();
+    } else if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      body.querySelector(".surf-cmd").requestSubmit();
+    }
+  });
+
+  body.querySelector(".surf-cmd").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = ta.value;
+    if (!text.trim() || S.readOnly) return;
+    const p = targetPaneById(pid);
+    if (!p || !p.session_id) return;
+    ta.value = "";
+    autoSize();
+    await sendPaneCommand(p, text, ta, autoSize);
+  });
+
+  body.querySelector('[data-act="int"]').addEventListener("click", () => {
+    const p = targetPaneById(pid);
+    if (p) interruptPane(p);
+  });
+}
+
+export async function sendPaneCommand(pane, text, ta, autoSize) {
+  const T = S.target;
+  if (!T || !pane || !pane.session_id) return;
+  const sess = liveSessionById(pane.session_id) || pane.session;
+  const st = ensurePaneTurnState(pane);
+  try {
+    let resumedFromDormant = false;
+    if (sess && sess.state !== "live") {
+      await api(`/api/v1/sessions/${encodeURIComponent(pane.session_id)}/resume`, {
+        method: "POST",
+        body: JSON.stringify({ no_focus: true }),
+      });
+      resumedFromDormant = true;
+      await new Promise((r) => setTimeout(r, 900));
+    }
+    await api(`/api/v1/sessions/${encodeURIComponent(pane.session_id)}/send`, {
+      method: "POST",
+      body: JSON.stringify({ text, enter: true }),
+    });
+    st.stickToBottom = true;
+    st.turns.push({ role: "user", text, time: new Date().toISOString() });
+    renderPaneSurface(pane);
+    setTimeout(() => {
+      if (S.target === T) {
+        loadPaneTurns(pane, false);
+        if (resumedFromDormant) refreshTargetLayout(false);
+      }
+    }, 700);
+  } catch (err) {
+    if (ta) { ta.value = text; if (autoSize) autoSize(); }
+    flash(err.message, true);
+  }
+}
+
+export async function interruptPane(pane) {
+  if (!pane || !pane.session_id || S.readOnly) return;
+  try {
+    await api(`/api/v1/sessions/${encodeURIComponent(pane.session_id)}/send`, {
+      method: "POST",
+      body: JSON.stringify({ interrupt: true }),
+    });
+    flash("sent ^C");
+  } catch (err) {
+    flash(err.message, true);
+  }
+}
+
+export function renderPaneSurface(pane) {
+  const T = S.target;
+  if (!T || !pane) return;
+  const tile = T.tileEls[pane.pane_id];
+  if (!tile) return;
+  const wrap = tile.querySelector(".surf-wrap");
+  if (!wrap) return;
+
+  const sess = (pane.session_id ? liveSessionById(pane.session_id) : null) || pane.session || null;
+  const st = ensurePaneTurnState(pane);
+
+  // Waiting prompt escalation strip
+  const alertEl = wrap.querySelector(".surf-alert");
+  if (sess && (sess.waiting === "input" || sess.waiting === "auth")) {
+    alertEl.hidden = false;
+    alertEl.innerHTML = `<span>⚑ Waiting for interactive ${esc(sess.waiting)} (approval, login, or TUI prompt).</span>
+      ${S.terminalEnabled ? `<button type="button" class="term-btn sm primary" data-act="open-pty" title="Switch pane to raw PTY to answer this prompt (t)">Open PTY (t)</button>` : ""}`;
+    alertEl.querySelector('[data-act="open-pty"]')?.addEventListener("click", () => togglePaneMode(pane.pane_id));
+  } else if (st.error && st.turns.length > 0) {
+    alertEl.hidden = false;
+    alertEl.innerHTML = `<span><span class="spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span> Reconnecting… (${esc(st.error)})</span>`;
+  } else {
+    alertEl.hidden = true;
+  }
+
+  // In-pane search bar
+  const sb = wrap.querySelector(".surf-search");
+  const sin = wrap.querySelector(".surf-search-in");
+  sb.hidden = !st.searchOpen;
+  if (st.searchOpen && document.activeElement !== sin) sin.value = st.searchQuery;
+
+  // Interrupt button visibility
+  const intBtn = wrap.querySelector('[data-act="int"]');
+  if (intBtn) intBtn.hidden = !sess || sess.state !== "live";
+
+  const sc = wrap.querySelector(".surf-scroll");
+  const q = (st.searchQuery || "").trim();
+  const lastTurn = st.turns.length ? st.turns[st.turns.length - 1] : null;
+  const lastTxt = lastTurn ? (lastTurn.Text || lastTurn.text || "") : "";
+  const isWorking = !!(sess && sess.state === "live" && sess.activity === "working");
+  const sig = [
+    pane.session_id || "",
+    st.loading ? "L" : "",
+    st.error || "",
+    st.turns.length,
+    lastTxt.length,
+    lastTxt.slice(-48),
+    lastTurn ? (lastTurn.Time || lastTurn.time || "") : "",
+    isWorking ? "W" : "",
+    q,
+    st.searchIdx,
+  ].join("|");
+
+  if (sig === st.sig) return;
+  st.sig = sig;
+
+  const shouldStick = st.stickToBottom !== false;
+  const prevTop = sc.scrollTop;
+
+  let streamHTML = "";
+  if (st.loading && !st.turns.length) {
+    streamHTML = `<div class="c-dim" style="padding:12px 4px"><span class="c-cyan spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span> Loading output…</div>`;
+  } else if (st.error && !st.turns.length) {
+    streamHTML = `<div class="c-red" style="padding:12px 4px">${esc(st.error)}</div>`;
+  } else if (!st.turns.length) {
+    streamHTML = `<div class="empty-state"><div>Ready — enter a command or prompt below.</div></div>`;
+  } else {
+    const blocks = [];
+    let toolBatch = [];
+    const flushTools = () => {
+      if (!toolBatch.length) return;
+      const firstLine = (toolBatch[0].text || "").split("\n")[0].slice(0, 76);
+      const lbl = toolBatch.length === 1
+        ? `▸ ${firstLine || "action"}`
+        : `▸ ${toolBatch.length} actions · ${firstLine || "expand"}`;
+      const body = toolBatch.map((it) => `<div class="chat-tool-item">${applyHighlight(it.text, q)}</div>`).join("");
+      blocks.push(`<details class="surf-tools"${q ? " open" : ""}><summary title="Click to expand or collapse tool output">${esc(lbl)}</summary>${body}</details>`);
+      toolBatch = [];
+    };
+
+    let prevDay = "";
+    for (const t of st.turns) {
+      const role = t.Role || t.role || "?";
+      const text = t.Text || t.text || "";
+      const ts = t.Time || t.time || "";
+      if (role === "tool" || role === "toolResult") {
+        toolBatch.push({ role, text, ts });
+        continue;
+      }
+      flushTools();
+      let stamp = "";
+      if (ts) {
+        const d = new Date(ts);
+        if (!isNaN(d.getTime())) {
+          const day = d.toISOString().slice(0, 10);
+          const hm = d.toTimeString().slice(0, 5);
+          stamp = day !== prevDay ? `${day.slice(5)} ${hm}` : hm;
+          prevDay = day;
+        }
+      }
+      if (role === "user") {
+        blocks.push(`<div class="surf-prompt">
+          <span class="surf-prompt-glyph">›</span>
+          <div class="surf-prompt-body">${renderMarkdown(text, q)}</div>
+          ${stamp ? `<span class="surf-stamp">${esc(stamp)}</span>` : ""}
+        </div>`);
+      } else if (role === "screen") {
+        blocks.push(`<div class="surf-screen"><div class="surf-screen-head">Screen capture</div><pre>${applyHighlight(text, q)}</pre></div>`);
+      } else {
+        blocks.push(`<div class="surf-output">${renderMarkdown(text, q)}</div>`);
+      }
+    }
+    flushTools();
+
+    if (isWorking) {
+      blocks.push(`<div class="surf-working"><span class="spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span><span>working…</span></div>`);
+    }
+    streamHTML = `<div class="surf-stream">${blocks.join("")}</div>`;
+  }
+
+  sc.innerHTML = streamHTML;
+
+  const cntEl = wrap.querySelector(".surf-search-cnt");
+  if (q) {
+    const hits = sc.querySelectorAll("mark.pv-hit");
+    if (cntEl) cntEl.textContent = hits.length ? `${Math.max(1, st.searchIdx + 1)}/${hits.length}` : "0/0";
+    if (hits.length) {
+      st.searchIdx = ((st.searchIdx % hits.length) + hits.length) % hits.length;
+      hits[st.searchIdx].classList.add("cur");
+      hits[st.searchIdx].scrollIntoView({ block: "center" });
+    }
+  } else {
+    if (cntEl) cntEl.textContent = "";
+    if (shouldStick) {
+      pinSurfaceBottom(sc, wrap, st);
+    } else {
+      sc._pinning = true;
+      sc.scrollTop = prevTop;
+      requestAnimationFrame(() => { sc._pinning = false; });
+      const jumpBtn = wrap.querySelector(".surf-jump-btn");
+      if (jumpBtn) jumpBtn.hidden = sc.scrollHeight <= sc.clientHeight + 80;
+    }
+  }
+}
+
+export function mountPanePTY(pane, mount) {
+  const T = S.target;
+  if (!T || !mount) return;
+  const pid = pane.pane_id;
+  disposePanePTY(pid);
+  if (typeof window.Terminal !== "function" || !window.FitAddon) {
+    mount.innerHTML = `<div class="c-red" style="padding:12px">xterm assets failed to load</div>`;
+    return;
+  }
+
+  mount.innerHTML = "";
+  const th = xtermTheme();
+  mount.style.background = th.background;
+
+  const xterm = new window.Terminal({
+    cursorBlink: false,
+    macOptionIsMeta: true,
+    fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono").trim() || "monospace",
+    fontSize: 13,
+    lineHeight: 1.2,
+    scrollback: 5000,
+    theme: th,
+    allowProposedApi: false,
+  });
+  const fit = new window.FitAddon.FitAddon();
+  xterm.loadAddon(fit);
+  xterm.open(mount);
+  try { fit.fit(); } catch {}
+
+  const cols = Math.max(20, xterm.cols || 100);
+  const rows = Math.max(5, xterm.rows || 32);
+  const loc = (T.layout && T.layout.location) || {};
+  const isLiveTmuxPane = loc.session_id && stripCompositeJS(loc.session_id).startsWith("$") && pid.startsWith("%");
+
+  let wsPath = "";
+  const params = new URLSearchParams();
+  if (isLiveTmuxPane) {
+    wsPath = "/api/v1/targets/pane-stream";
+    if (loc.instance) params.set("instance", loc.instance);
+    params.set("session_id", loc.session_id);
+    if (loc.window_id) params.set("window_id", loc.window_id);
+    params.set("pane_id", pid);
+  } else if (pane.session_id) {
+    wsPath = `/api/v1/sessions/${encodeURIComponent(pane.session_id)}/terminal`;
+    params.set("status", "off");
+    if (T.termOpts && T.termOpts.yolo) params.set("yolo", "1");
+    if (T.termOpts && T.termOpts.args) params.set("args", T.termOpts.args);
+  } else {
+    mount.innerHTML = `<div class="c-dim" style="padding:12px">Unable to stream non-tmux pane</div>`;
+    return;
+  }
+  params.set("cols", String(cols));
+  params.set("rows", String(rows));
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}${wsPath}?${params.toString()}`);
+  ws.binaryType = "arraybuffer";
+
+  const encoder = new TextEncoder();
+  const pState = {
+    paneId: pid,
+    xterm, fit, ws, ro: null, roRaf: 0,
+    cleanupMouse: null,
+    reconnect: () => mountPanePTY(pane, mount),
+    status: "connecting",
+    exited: false,
+    exitCode: 0,
+    inFlightWrites: 0,
+    lastCols: cols,
+    lastRows: rows,
+    sendBytes: (bytes) => { if (ws.readyState === WebSocket.OPEN) ws.send(bytes); },
+  };
+  T.ptyMap[pid] = pState;
+
+  // Guard against stuck SGR mouse drags.
+  let mousePressed = false, mouseBtn = 0, lastMX = 0, lastMY = 0;
+  const releaseStuckMouse = () => {
+    if (!mousePressed) return;
+    mousePressed = false;
+    try {
+      document.dispatchEvent(new MouseEvent("mouseup", {
+        bubbles: true, cancelable: true, button: mouseBtn, buttons: 0,
+        clientX: lastMX, clientY: lastMY,
+      }));
+    } catch {}
+  };
+  const onMouseDown = (ev) => {
+    selectTargetPane(pid, true);
+    mousePressed = true; mouseBtn = ev.button; lastMX = ev.clientX; lastMY = ev.clientY;
+  };
+  const onDocMove = (ev) => {
+    if (!mousePressed) return;
+    lastMX = ev.clientX; lastMY = ev.clientY;
+    if (ev.buttons === 0) releaseStuckMouse();
+  };
+  const onDocUp = () => { mousePressed = false; };
+  const onWinBlur = () => { releaseStuckMouse(); };
+  mount.addEventListener("mousedown", onMouseDown, true);
+  document.addEventListener("mousemove", onDocMove, true);
+  document.addEventListener("mouseup", onDocUp, true);
+  window.addEventListener("blur", onWinBlur);
+  pState.cleanupMouse = () => {
+    mousePressed = false;
+    mount.removeEventListener("mousedown", onMouseDown, true);
+    document.removeEventListener("mousemove", onDocMove, true);
+    document.removeEventListener("mouseup", onDocUp, true);
+    window.removeEventListener("blur", onWinBlur);
+  };
+
+  const ARROW_CSI = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D" };
+  xterm.attachCustomKeyEventHandler((ev) => {
+    if (ev.type !== "keydown") return true;
+    // Universal Ctrl-s prefix & modal chords are intercepted at window capture phase.
+    if (S.target && (S.target.prefix || S.target.modalChord || Date.now() < (S.target.resizeUntil || 0))) return false;
+    if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "s") return false;
+    if (pState.exited) {
+      if (ev.key === "r" || ev.key === "R") {
+        ev.preventDefault();
+        pState.reconnect();
+        return false;
+      }
+      return false;
+    }
+    if (ev.repeat && (pState.inFlightWrites >= 2 || ws.bufferedAmount > 0)) {
+      ev.preventDefault();
+      return false;
+    }
+    const arrowCode = ARROW_CSI[ev.key];
+    if (arrowCode && !ev.metaKey && ev.altKey) {
+      ev.preventDefault();
+      const mod = 1 + (ev.shiftKey ? 1 : 0) + (ev.altKey ? 2 : 0) + (ev.ctrlKey ? 4 : 0);
+      pState.sendBytes(encoder.encode(`\x1b[1;${mod}${arrowCode}`));
+      return false;
+    }
+    return true;
+  });
+
+  xterm.onData((data) => {
+    if (!pState.exited) pState.sendBytes(encoder.encode(data));
+  });
+  xterm.onBinary((data) => {
+    if (pState.exited) return;
+    const arr = new Uint8Array(data.length);
+    for (let i = 0; i < data.length; i++) arr[i] = data.charCodeAt(i) & 0xff;
+    pState.sendBytes(arr);
+  });
+
+  const ro = new ResizeObserver(() => {
+    if (!S.target || S.target.ptyMap[pid] !== pState) return;
+    if (pState.roRaf) cancelAnimationFrame(pState.roRaf);
+    pState.roRaf = requestAnimationFrame(() => {
+      pState.roRaf = 0;
+      if (!S.target || S.target.ptyMap[pid] !== pState) return;
+      try {
+        fit.fit();
+        if (!isLiveTmuxPane && ws.readyState === WebSocket.OPEN && (xterm.cols !== pState.lastCols || xterm.rows !== pState.lastRows)) {
+          pState.lastCols = xterm.cols;
+          pState.lastRows = xterm.rows;
+          ws.send(JSON.stringify({ type: "resize", cols: xterm.cols, rows: xterm.rows }));
+        }
+      } catch {}
+    });
+  });
+  ro.observe(mount);
+  pState.ro = ro;
+
+  const updateFoot = () => {
+    const tile = S.target && S.target.tileEls[pid];
+    const curPane = targetPaneById(pid) || pane;
+    if (tile && curPane) renderPaneFoot(tile, curPane, effectivePaneMode(curPane), (S.target.layout.panes || []).length);
+  };
+
+  ws.onopen = () => {
+    if (!S.target || S.target.ptyMap[pid] !== pState) return;
+    pState.status = "connected";
+    updateFoot();
+    try { fit.fit(); } catch {}
+    if (S.target.activePaneId === pid) xterm.focus();
+  };
+  ws.onmessage = (ev) => {
+    if (!S.target || S.target.ptyMap[pid] !== pState) return;
+    if (ev.data instanceof ArrayBuffer) {
+      pState.inFlightWrites++;
+      xterm.write(new Uint8Array(ev.data), () => {
+        pState.inFlightWrites = Math.max(0, pState.inFlightWrites - 1);
+      });
+      return;
+    }
+    if (typeof ev.data === "string") {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "layout_changed") {
+          refreshTargetLayout(true);
+        } else if (msg.type === "exit") {
+          pState.exited = true;
+          pState.exitCode = msg.code || 0;
+          pState.status = "exited";
+          xterm.write(`\r\n\x1b[2m[pane closed — press r to reconnect, or Ctrl-s a for Sessions]\x1b[0m\r\n`);
+          updateFoot();
+          refreshTargetLayout(true);
+        } else if (msg.type === "error") {
+          pState.exited = true;
+          pState.status = "closed";
+          xterm.write(`\r\n\x1b[31m[pty error: ${msg.message || "unknown"}]\x1b[0m\r\n`);
+          updateFoot();
+        }
+      } catch {}
+    }
+  };
+  ws.onerror = () => {
+    if (!S.target || S.target.ptyMap[pid] !== pState) return;
+    if (!pState.exited) { pState.status = "closed"; updateFoot(); }
+  };
+  ws.onclose = () => {
+    if (!S.target || S.target.ptyMap[pid] !== pState) return;
+    pState.inFlightWrites = 0;
+    if (!pState.exited) {
+      pState.exited = true;
+      pState.status = "closed";
+      xterm.write("\r\n\x1b[2m[disconnected — press r to reconnect]\x1b[0m\r\n");
+      updateFoot();
+    }
+  };
+}

@@ -148,6 +148,20 @@ func TestWezTermAdapterOperations(t *testing.T) {
 	if closeResp.Error != nil {
 		t.Fatalf("close error: %+v", closeResp.Error)
 	}
+
+	// Place contract: refuse moving live panes, refuse missing command, refuse missing tab (no silent fallback).
+	movePaneParams, _ := json.Marshal(map[string]any{"pane": "42", "destination": muxLocation{SessionID: "work", WindowID: "tab-11"}})
+	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("7"), Method: "mux/place", Params: movePaneParams}); resp.Error == nil {
+		t.Fatalf("expected error when attempting to move existing live pane in WezTerm")
+	}
+	missingTabParams, _ := json.Marshal(map[string]any{"command": "claude", "destination": muxLocation{SessionID: "work", WindowID: "tab-999"}})
+	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("8"), Method: "mux/place", Params: missingTabParams}); resp.Error == nil {
+		t.Fatalf("expected error when destination tab does not exist (must not silently spawn)")
+	}
+	emptyCmdParams, _ := json.Marshal(map[string]any{"destination": muxLocation{SessionID: "work"}})
+	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("9"), Method: "mux/place", Params: emptyCmdParams}); resp.Error == nil {
+		t.Fatalf("expected error when place command is empty")
+	}
 }
 
 func TestWezTermHelperProcess(t *testing.T) {

@@ -454,7 +454,7 @@ read_only_users = []
 # allowed_users = ["noah@example.com"]
 ```
 
-Endpoints cover session snapshots (`GET /api/v1/sessions`), transcript turns (`GET /api/v1/sessions/{id}/turns`), transcript search (`GET /api/v1/search`), locations (`GET /api/v1/locations`), live Server-Sent Events (`GET /api/v1/events`), live Target layout and actions (`GET /api/v1/sessions/{id}/target`, `GET /api/v1/targets/layout`, `POST /api/v1/targets/action`), interactive PTY WebSockets (`GET /api/v1/sessions/{id}/terminal`, `GET /api/v1/locations/terminal`, `GET /api/v1/targets/pane-stream`), OIDC login/callback (`GET /api/v1/auth/sso/login`, `GET /api/v1/auth/callback`), adapters, metrics, and actions (`launch`, `focus`, `resume`, `send`, `permissions`, `move`, `convert`, `metadata`, `kill`). Opening `/` serves an embedded offline AX Web viewport (`index.html`, `app.css`, `app.js`, `markdown.js`, and vendored `xterm.js` under strict `script-src 'self'` CSP): pressing `Enter` or clicking a selected session opens its enclosing mux Target — agent panes open in the structured Pretty view with one-key toggle (`t` / `Ctrl-s t`) to raw PTY streaming, shell panes stream live via tmux control mode or an `@ax_viewer`-tagged grouped viewer session, and `Ctrl-s a` returns to the Sessions list without disturbing your desktop tmux window.
+Endpoints cover session snapshots (`GET /api/v1/sessions`), transcript turns (`GET /api/v1/sessions/{id}/turns`), transcript search (`GET /api/v1/search`), locations (`GET /api/v1/locations`), live Server-Sent Events (`GET /api/v1/events`), live Target layout and actions (`GET /api/v1/sessions/{id}/target`, `GET /api/v1/targets/layout`, `POST /api/v1/targets/action`), interactive PTY WebSockets (`GET /api/v1/sessions/{id}/terminal`, `GET /api/v1/locations/terminal`, `GET /api/v1/targets/pane-stream`), OIDC login/callback (`GET /api/v1/auth/sso/login`, `GET /api/v1/auth/callback`), adapters, metrics, and actions (`launch`, `focus`, `resume`, `send`, `permissions`, `move`, `convert`, `metadata`, `kill`). Opening `/` serves an embedded offline AX Web viewport (`index.html`, `app.css`, ES modules under `js/*.js`, `markdown.js`, and vendored `xterm.js` under strict `script-src 'self'` CSP): pressing `Enter` or clicking a selected session opens its enclosing mux Target — agent panes open in the structured Pretty view with one-key toggle (`t` / `Ctrl-s t`) to raw PTY streaming, shell panes stream live via tmux control mode or an `@ax_viewer`-tagged grouped viewer session, and `Ctrl-s a` returns to the Sessions list without disturbing your desktop tmux window. When SSH `[[host]]` peers are configured, each AX node remains completely independent (no central controller daemon) and queries direct peers 1-hop without transitive forwarding, displaying peer Sessions and read-only peer Locations alongside local Targets.
 
 ### `ax mcp` (MCP JSON-RPC stdio server)
 
@@ -469,10 +469,10 @@ ax mcp --read-only    # read-only inspection tools only
 
 AX separates coding harnesses (Layer 1) from multiplexers and window managers (Layer 2) via an opt-in JSON-RPC 2.0 stdio adapter protocol. Register external harness or mux plugins explicitly with `[[adapter]]` in `~/.config/ax/config.toml` and verify them with `ax adapter check`, `ax adapter list`, and `ax adapter probe`.
 
-To aggregate live Targets across multiple multiplexers simultaneously (for example `tmux` plus WezTerm or a desktop window manager), list them in `muxes`:
+To automatically discover and aggregate live Targets across all running local multiplexers (`tmux`, Herdr TUI, Herdr Desktop, Zellij, and enabled external mux plugins) even when `ax` was launched inside only one of them, set `mux = "all"` (or `muxes = ["auto"]`). Or list explicit backends in `muxes`:
 
 ```toml
-muxes = ["tmux", "desktop"]
+mux = "all"   # or muxes = ["tmux", "herdr-app", "desktop"]
 
 [[adapter]]
 name = "desktop"

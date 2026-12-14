@@ -386,9 +386,12 @@ func (s *server) place(ctx context.Context, raw json.RawMessage) (map[string]any
 	if strings.TrimSpace(req.Pane) != "" {
 		return nil, errors.New("wezterm adapter cannot move an existing live pane between tabs/workspaces")
 	}
+	if strings.TrimSpace(req.Command) == "" {
+		return nil, errors.New("wezterm place: command is required")
+	}
 	ws := cmp.Or(req.Destination.Session, req.Destination.SessionID, "default")
 	if req.Destination.WindowID != "" {
-		// Split an existing pane inside the destination tab.
+		// Split an existing pane inside the exact requested destination tab.
 		panes, err := s.listPanes(ctx)
 		if err != nil {
 			return nil, err
@@ -400,34 +403,31 @@ func (s *server) place(ctx context.Context, raw json.RawMessage) (map[string]any
 				break
 			}
 		}
-		if targetPane != "" {
-			args := []string{"cli", "split-pane", "--pane-id", targetPane}
-			if req.Dir != "" {
-				args = append(args, "--cwd", req.Dir)
-			}
-			if strings.TrimSpace(req.Command) != "" {
-				args = append(args, "--")
-				args = append(args, s.shellCommand(req.Command)...)
-			}
-			out, err := s.run.Run(ctx, "", args...)
-			if err != nil {
-				return nil, err
-			}
-			return map[string]any{
-				"location": req.Destination,
-				"pane_id":  strings.TrimSpace(out),
-			}, nil
+		if targetPane == "" {
+			return nil, fmt.Errorf("wezterm place: destination tab %q not found", req.Destination.WindowID)
 		}
+		args := []string{"cli", "split-pane", "--pane-id", targetPane}
+		if req.Dir != "" {
+			args = append(args, "--cwd", req.Dir)
+		}
+		args = append(args, "--")
+		args = append(args, s.shellCommand(req.Command)...)
+		out, err := s.run.Run(ctx, "", args...)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"location": req.Destination,
+			"pane_id":  strings.TrimSpace(out),
+		}, nil
 	}
 
 	args := []string{"cli", "spawn", "--workspace", ws}
 	if req.Dir != "" {
 		args = append(args, "--cwd", req.Dir)
 	}
-	if strings.TrimSpace(req.Command) != "" {
-		args = append(args, "--")
-		args = append(args, s.shellCommand(req.Command)...)
-	}
+	args = append(args, "--")
+	args = append(args, s.shellCommand(req.Command)...)
 	out, err := s.run.Run(ctx, "", args...)
 	if err != nil {
 		return nil, err

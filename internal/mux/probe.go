@@ -1,8 +1,8 @@
 package mux
 
 import (
-	"cmp"
 	"context"
+	"encoding/json"
 	"net"
 	"os"
 	"os/exec"
@@ -122,8 +122,8 @@ func ActiveMembers(m Multiplexer, cfg config.Config) []string {
 }
 
 // probeBackend wraps a named multiplexer for composite multi-mux mode so that
-// running local servers (tmux, Herdr TUI, Herdr Desktop) are discovered even
-// when ax was launched from a different terminal or outside the mux.
+// running local servers (tmux, Herdr TUI, Herdr Desktop, Zellij) are discovered
+// even when ax was launched from a different terminal or outside the mux.
 func probeBackend(name string) Multiplexer {
 	switch name {
 	case "tmux":
@@ -132,6 +132,8 @@ func probeBackend(name string) Multiplexer {
 		return &probedHerdr{}
 	case "herdr-app":
 		return &probedDesktop{}
+	case "zellij":
+		return &probedZellij{}
 	default:
 		return New(name)
 	}
@@ -303,15 +305,73 @@ func (p *probedDesktop) Active() bool {
 		if _, err := exec.LookPath("herdr-app"); err != nil {
 			return false, ""
 		}
-		if sock := cmp.Or(os.Getenv("HC_SOCKET"), os.Getenv("HC_TERMINAL_SOCKET")); sock != "" {
-			if probeUnixSocket(sock) {
-				return true, sock
-			}
+		if _, err := exec.LookPath("hc"); err != nil {
+			return false, ""
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 		defer cancel()
-		_, err := desktopCommand(ctx, nil, "herdr-app", "state")
-		return err == nil, ""
+		out, err := desktopCommand(ctx, nil, "herdr-app", "ls")
+		if err != nil {
+			return false, ""
+		}
+		var layout struct {
+			Spaces []json.RawMessage `json:"spaces"`
+		}
+		if err := json.Unmarshal(out, &layout); err != nil || layout.Spaces == nil {
+			return false, ""
+		}
+		return true, ""
+	})
+	return ok
+}
+
+// --- probedZellij ---
+
+type probedZellij struct {
+	zellij
+	cache probeCache
+}
+
+var zellijListProbe = func(ctx context.Context) (string, error) {
+	if _, err := exec.LookPath("zellij"); err != nil {
+		return "", err
+	}
+	out, err := exec.CommandContext(ctx, "zellij", "list-sessions", "--no-formatting").Output()
+	return string(out), err
+}
+
+func parseLiveZellijSessions(raw string) []string {
+	var sessions []string
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		i := strings.LastIndex(line, " [Created ")
+		if i <= 0 {
+			continue
+		}
+		if !strings.Contains(line[i:], "EXITED") {
+			sessions = append(sessions, line[:i])
+		}
+	}
+	return sessions
+}
+
+func (p *probedZellij) Active() bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	if p.zellij.Active() {
+		return true
+	}
+	ok, _ := p.cache.get(func() (bool, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		out, err := zellijListProbe(ctx)
+		if err != nil {
+			return false, ""
+		}
+		return len(parseLiveZellijSessions(out)) > 0, ""
 	})
 	return ok
 }

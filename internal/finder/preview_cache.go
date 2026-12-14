@@ -180,7 +180,20 @@ func (p *picker) kickLivePreviewRefresh() {
 		return
 	}
 	key, query := session.Key(cur), p.previewQuery()
+	if p.fetching[previewID{key: key, query: query}] {
+		return
+	}
 	if cur.LivePane != "" && p.Meta[key].State == state.Live {
+		now := time.Now()
+		interval := livePreviewIdleEvery
+		if p.Meta[key].Activity == state.Working {
+			interval = livePreviewWorkEvery
+		}
+		if p.lastLivePreviewKey == key && !p.lastLivePreviewAt.IsZero() && now.Sub(p.lastLivePreviewAt) < interval {
+			return
+		}
+		p.lastLivePreviewKey = key
+		p.lastLivePreviewAt = now
 		var inv *mux.Inventory
 		if p.Inventory != nil && p.InventoryErr == nil {
 			inv = p.Inventory

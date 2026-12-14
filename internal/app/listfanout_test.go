@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/retention"
@@ -260,5 +261,42 @@ func TestRemoteLastOpenedUsesNativeReportAndClientFocus(t *testing.T) {
 	}
 	if got := fromWire(row, "other"); !got.LastOpened.IsZero() {
 		t.Fatalf("unknown remote opening inherited another host's timestamp: %+v", got)
+	}
+}
+
+func TestListReportExportsLocalLocationsOnly(t *testing.T) {
+	loc := mux.Location{
+		Instance:  "tmux::default",
+		SessionID: "$1",
+		Session:   "work",
+		WindowID:  "@2",
+		Window:    "editor",
+	}
+	inv := &mux.Inventory{
+		Scope: "composite:tmux,herdr-app",
+		Windows: map[string]mux.LocationRecord{
+			loc.Key(): {
+				Location: loc,
+				Agents:   []string{"local-1", "other-peer/forwarded-2"},
+				Dirs:     []string{"/tmp/proj"},
+			},
+		},
+		Panes: []mux.Pane{
+			{Location: loc, ID: "%1", SessionID: "local-1"},
+		},
+	}
+	rep := listReport(finder.View{
+		Inventory: inv,
+		Sessions:  []session.Session{{Details: session.Details{ID: "local-1", Harness: "claude"}}},
+		Meta:      map[string]view.RowMeta{},
+	})
+	if len(rep.ActiveMuxes) != 1 || rep.ActiveMuxes[0] != "tmux" {
+		t.Fatalf("ActiveMuxes = %v, want [tmux]", rep.ActiveMuxes)
+	}
+	if len(rep.Locations) != 1 {
+		t.Fatalf("Locations len = %d, want 1", len(rep.Locations))
+	}
+	if len(rep.Locations[0].Agents) != 1 || rep.Locations[0].Agents[0] != "local-1" {
+		t.Fatalf("Locations[0].Agents = %v, want [local-1] (must strip forwarded peer IDs)", rep.Locations[0].Agents)
 	}
 }

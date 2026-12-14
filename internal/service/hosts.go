@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
@@ -511,7 +512,7 @@ func buildRemoteLaunchCommand(h config.Host, harnessName, remoteDir, model strin
 			inner = fmt.Sprintf("Set-Location -LiteralPath %s; pwsh", shell.QuotePwsh(remoteDir))
 		} else {
 			axArgs := []string{harnessName}
-			if m := strings.TrimSpace(model); m != "" && !hasModelFlag(extra) {
+			if m := strings.TrimSpace(model); m != "" && !harness.HasModelFlag(extra) {
 				axArgs = append(axArgs, "--model", m)
 			}
 			axArgs = append(axArgs, extra...)
@@ -531,7 +532,7 @@ func buildRemoteLaunchCommand(h config.Host, harnessName, remoteDir, model strin
 		inner = fmt.Sprintf("cd %s && exec \"${SHELL:-/bin/sh}\" -l", shell.QuotePosix(remoteDir))
 	} else {
 		axArgs := []string{harnessName}
-		if m := strings.TrimSpace(model); m != "" && !hasModelFlag(extra) {
+		if m := strings.TrimSpace(model); m != "" && !harness.HasModelFlag(extra) {
 			axArgs = append(axArgs, "--model", m)
 		}
 		if yolo {

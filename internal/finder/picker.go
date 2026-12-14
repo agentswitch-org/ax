@@ -45,9 +45,13 @@ const (
 	scopeInMux
 )
 
-const tick = 80 * time.Millisecond
-
-const reindexInterval = 900 * time.Millisecond
+const (
+	tick                   = 80 * time.Millisecond
+	idleTick               = 400 * time.Millisecond
+	reindexInterval        = 900 * time.Millisecond
+	livePreviewWorkEvery   = 800 * time.Millisecond
+	livePreviewIdleEvery   = 2500 * time.Millisecond
+)
 
 type archiveEdit struct {
 	archived   bool
@@ -77,6 +81,8 @@ type picker struct {
 	gesture                                   mouseGesture
 	lastClickKey                              string
 	lastClickTime                             time.Time
+	lastLivePreviewKey                        string
+	lastLivePreviewAt                         time.Time
 
 	mx mux.Multiplexer
 	sc *screen
@@ -211,19 +217,29 @@ func (p *picker) run(act func(Choice) error) error {
 		p.applyInitialLoad(p.View, false)
 	}
 
-	t := time.NewTicker(tick)
+	currentTick := tick
+	t := time.NewTicker(currentTick)
 	defer t.Stop()
 
 	pv := time.NewTimer(time.Hour)
 	pv.Stop()
 	defer pv.Stop()
 	previewArmed := false
-	ticks := 0
+	nextReindex := time.Now().Add(reindexInterval)
+	nextPreviewRefresh := time.Now().Add(livePreviewWorkEvery)
 	redraw := true
 	for {
 		if redraw {
 			p.sc.setMouse(p.mouseEnabled())
 			p.sc.render(p.frameLines())
+		}
+		wantTick := idleTick
+		if p.working || p.loading || p.isPreviewLoading() || p.flashText != "" {
+			wantTick = tick
+		}
+		if wantTick != currentTick {
+			currentTick = wantTick
+			t.Reset(currentTick)
 		}
 		redraw = true
 		select {
@@ -291,15 +307,17 @@ func (p *picker) run(act func(Choice) error) error {
 		case sr := <-p.searchReady:
 			p.applySearchResult(sr)
 		case <-t.C:
-			ticks++
-			if ticks%12 == 0 {
+			now := time.Now()
+			if !now.Before(nextReindex) {
+				nextReindex = now.Add(reindexInterval)
 				p.kickReindex()
 			}
-			if ticks%10 == 0 {
+			if !now.Before(nextPreviewRefresh) {
+				nextPreviewRefresh = now.Add(livePreviewWorkEvery)
 				p.kickLivePreviewRefresh()
 			}
 			redraw = p.working || p.loading || p.isPreviewLoading()
-			if p.flashText != "" && !time.Now().Before(p.flashUntil) {
+			if p.flashText != "" && !now.Before(p.flashUntil) {
 				p.flashText = ""
 				redraw = true
 			}

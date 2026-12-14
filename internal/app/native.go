@@ -19,12 +19,7 @@ import (
 	"github.com/google/uuid"
 )
 
-type nativeCommand struct {
-	Argv     []string
-	Dir      string
-	Env      []string
-	UnsetEnv []string
-}
+type nativeCommand = harness.CommandPlan
 
 var execSessionFn = execSession
 var execNativeFn = execNative
@@ -104,76 +99,20 @@ func mapToEnvSlice(env map[string]string) []string {
 }
 
 func resumePlan(h config.Harness, s session.Session, override *string) (nativeCommand, error) {
-	if strings.HasPrefix(h.Format, "adapter:") {
-		var extra []string
-		if raw := strings.TrimSpace(argsFor(h, override)); raw != "" {
-			if words, err := shell.SplitPosix(raw); err == nil {
-				extra = words
-			}
-		}
-		if extPlan, handled, err := harness.PlanExternalResume(config.Config{}, h, s, false, extra); handled {
-			if err != nil {
-				return nativeCommand{}, err
-			}
-			if len(extPlan.Argv) == 0 {
-				return nativeCommand{}, fmt.Errorf("external harness adapter %q returned empty resume argv", h.Name)
-			}
-			return nativeCommand{
-				Argv: extPlan.Argv,
-				Dir:  cmp.Or(extPlan.Dir, s.Dir),
-				Env:  mapToEnvSlice(extPlan.Env),
-			}, nil
-		}
-	}
-	p := nativeCommand{Dir: s.Dir}
-	if len(h.ResumeArgv) > 0 {
-		p.Argv = resumeArgv(h, s, override)
-	} else if strings.TrimSpace(h.Resume) != "" {
-		_, p.Argv = shell.ExecReplaceArgs(resumeCmd(h, s, override))
-	} else {
-		return p, fmt.Errorf("harness %q has no resume command", h.Name)
-	}
-	if name, root := h.TranscriptEnv(cmp.Or(s.Database, s.File)); name != "" {
-		if root == "" {
-			p.UnsetEnv = []string{name}
-		} else {
-			p.Env = []string{name + "=" + root}
-		}
-	}
-	return p, nil
+	return harness.PlanResume(config.Config{}, h, s, harness.ResumePlanOptions{
+		Args:      argsFor(h, override),
+		LegacyCmd: resumeCmd,
+		Override:  override,
+	})
 }
 
 func launchPlan(h config.Harness, dir, id, args string) (nativeCommand, error) {
-	if strings.HasPrefix(h.Format, "adapter:") {
-		var extra []string
-		if raw := strings.TrimSpace(args); raw != "" {
-			if words, err := shell.SplitPosix(raw); err == nil {
-				extra = words
-			}
-		}
-		if extPlan, handled, err := harness.PlanExternalLaunch(config.Config{}, h, dir, "", false, extra); handled {
-			if err != nil {
-				return nativeCommand{}, err
-			}
-			if len(extPlan.Argv) == 0 {
-				return nativeCommand{}, fmt.Errorf("external harness adapter %q returned empty launch argv", h.Name)
-			}
-			return nativeCommand{
-				Argv: extPlan.Argv,
-				Dir:  cmp.Or(extPlan.Dir, dir),
-				Env:  mapToEnvSlice(extPlan.Env),
-			}, nil
-		}
-	}
-	p := nativeCommand{Dir: dir}
-	if len(h.LaunchArgv) > 0 {
-		p.Argv = nativeArgv(openCodeArgv(h, h.LaunchArgv), map[string]string{"newid": id, "dir": dir}, args)
-	} else if strings.TrimSpace(h.Launch) != "" {
-		_, p.Argv = shell.ExecReplaceArgs(launchCmd(h, &args, id, dir))
-	} else {
-		return p, fmt.Errorf("harness %q has no launch command", h.Name)
-	}
-	return p, nil
+	return harness.PlanLaunch(config.Config{}, h, harness.LaunchPlanOptions{
+		Dir:       dir,
+		NewID:     id,
+		RawArgs:   args,
+		LegacyCmd: launchCmd,
+	})
 }
 
 func execSession(h config.Harness, s session.Session, override *string) error {

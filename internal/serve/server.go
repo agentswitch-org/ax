@@ -5,14 +5,16 @@ package serve
 import (
 	"context"
 	"crypto/rand"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -30,8 +32,8 @@ var uiHTML []byte
 //go:embed ui/app.css
 var appCSS []byte
 
-//go:embed ui/app.js
-var appJS []byte
+//go:embed ui/js/*.js
+var uiJSFS embed.FS
 
 //go:embed ui/markdown.js
 var markdownJS []byte
@@ -202,7 +204,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /manifest.webmanifest", serveAppAsset("application/manifest+json; charset=utf-8", manifestJSON))
 		s.mux.HandleFunc("GET /assets/icon.svg", serveAppAsset("image/svg+xml", iconSVG))
 		s.mux.HandleFunc("GET /assets/app.css", serveAppAsset("text/css; charset=utf-8", appCSS))
-		s.mux.HandleFunc("GET /assets/app.js", serveAppAsset("application/javascript; charset=utf-8", appJS))
+		s.mux.HandleFunc("GET /assets/js/{file}", serveJSModule)
 		s.mux.HandleFunc("GET /assets/markdown.js", serveAppAsset("application/javascript; charset=utf-8", markdownJS))
 		s.mux.HandleFunc("GET /assets/xterm.js", serveAsset("application/javascript; charset=utf-8", xtermJS))
 		s.mux.HandleFunc("GET /assets/xterm.css", serveAsset("text/css; charset=utf-8", xtermCSS))
@@ -307,6 +309,22 @@ func serveAppAsset(contentType string, data []byte) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(data)
 	}
+}
+
+func serveJSModule(w http.ResponseWriter, r *http.Request) {
+	name := path.Clean(strings.TrimSpace(r.PathValue("file")))
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "..") || !strings.HasSuffix(name, ".js") {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(uiJSFS, "ui/js/"+name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
 }
 
 const uiCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"

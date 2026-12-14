@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -323,7 +324,23 @@ func TestServeSSELiveEvents(t *testing.T) {
 func TestWebUITaxonomyPurge(t *testing.T) {
 	assets := map[string]string{
 		"index.html": string(uiHTML),
-		"app.js":     string(appJS),
+	}
+	entries, err := fs.ReadDir(uiJSFS, "ui/js")
+	if err != nil {
+		t.Fatalf("read embedded ui/js: %v", err)
+	}
+	if len(entries) < 5 {
+		t.Fatalf("expected modular ES files under ui/js, got %d", len(entries))
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".js") {
+			continue
+		}
+		b, err := fs.ReadFile(uiJSFS, "ui/js/"+e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		assets["js/"+e.Name()] = string(b)
 	}
 	banned := []string{
 		"Multiplexer workspaces",
@@ -346,6 +363,27 @@ func TestWebUITaxonomyPurge(t *testing.T) {
 			if strings.Contains(body, term) {
 				t.Errorf("%s still contains banned mux/internal term %q", name, term)
 			}
+		}
+	}
+}
+
+func TestServeModularJSAssets(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, false)
+	for _, p := range []string{"/assets/js/main.js", "/assets/js/state.js", "/assets/js/locations.js", "/assets/js/sessions.js", "/assets/js/target.js", "/assets/js/modals.js", "/assets/js/events.js"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest("GET", p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", p, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+			t.Fatalf("GET %s Content-Type = %q", p, ct)
+		}
+	}
+	for _, bad := range []string{"/assets/js/missing.js", "/assets/js/..%2Findex.html", "/assets/js/app.css"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest("GET", bad, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", bad, rec.Code)
 		}
 	}
 }
