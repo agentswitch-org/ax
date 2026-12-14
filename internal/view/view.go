@@ -141,8 +141,25 @@ type column struct {
 	help  string
 }
 
-// Request the monochrome text glyph, even in terminals with an emoji font.
-const yoloSkull = "☠︎" // U+2620, VS15 (text presentation)
+// Request monochrome glyphs only (never color emojis).
+const (
+	yoloSkull     = "☠︎"      // U+2620, VS15 (portable monochrome text presentation)
+	yoloSkullNerd = "\uEF0E" // Nerd Font v3 fa-skull_crossbones (full-height monochrome, 1-cell advance)
+	yoloSkullAlt  = "\uEE15" // Nerd Font v3 fa-skull (full-height monochrome, 1-cell advance)
+)
+
+func yoloGlyph(cfg config.Config) string {
+	switch strings.ToLower(strings.TrimSpace(cfg.YoloIcon)) {
+	case "", "plain", "default":
+		return yoloSkull
+	case "nerd", "nf", "nerdfont":
+		return yoloSkullNerd
+	case "skull":
+		return yoloSkullAlt
+	default:
+		return strings.TrimSpace(cfg.YoloIcon)
+	}
+}
 
 var registry = []column{
 	{"host", "Host", 8, false, "machine the session runs on (blank for local)"},
@@ -684,7 +701,11 @@ func ColumnIndex(cfg config.Config, key string) int {
 }
 
 func ColumnNaturalWidth(cfg config.Config, db models.DB, s session.Session, m RowMeta, col int) int {
-	return Width(columnAt(cfg, col).cell(s, db, m, 4096, 0))
+	c := columnAt(cfg, col)
+	if c.key == "yolo" && m.Yolo {
+		return max(3, Width(yoloGlyph(cfg))+2)
+	}
+	return Width(c.cell(s, db, m, 4096, 0))
 }
 
 func ColumnLabel(cfg config.Config, col int) string { return colDisplayLabel(columnAt(cfg, col)) }
@@ -751,6 +772,8 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 				if c.width%2 == 1 {
 					glyph = "\U0010ed22\U0010ed23\U0010ed24"
 				}
+				v = ANSI("1;93", glyph)
+			} else if glyph := yoloGlyph(cfg); glyph != yoloSkull {
 				v = ANSI("1;93", glyph)
 			}
 			v = centerBadge(v, c.width)

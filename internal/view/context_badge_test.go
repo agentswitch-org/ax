@@ -38,6 +38,27 @@ func TestYOLOSkullCenteredAtCellWidth(t *testing.T) {
 	}
 }
 
+func TestYoloIconPresetsCenterCleanly(t *testing.T) {
+	cases := []struct {
+		setting string
+		width   int
+		want    string
+	}{
+		{"nerd", 3, " " + yoloSkullNerd + " "},
+		{"nerd", 4, " " + yoloSkullNerd + "  "},
+		{"skull", 3, " " + yoloSkullAlt + " "},
+		{"plain", 3, " " + yoloSkull + " "},
+		{"*", 3, " * "},
+	}
+	for _, tc := range cases {
+		cfg := config.Config{Columns: []string{"yolo"}, ColWidths: map[string]int{"yolo": tc.width}, YoloIcon: tc.setting}
+		got := StripANSI(Row(cfg, nil, session.Session{}, RowMeta{Runtime: state.Runtime{Yolo: true}}, 0))
+		if got != tc.want || Width(got) != tc.width {
+			t.Errorf("yolo_icon=%q width=%d: got %q (w=%d), want %q", tc.setting, tc.width, got, Width(got), tc.want)
+		}
+	}
+}
+
 func TestContextColumnsKeepTheirFormat(t *testing.T) {
 	db := models.DB{"m": {Context: 8000}}
 	cfg := config.Config{Columns: []string{"ctx", "ctx_ratio"}}
