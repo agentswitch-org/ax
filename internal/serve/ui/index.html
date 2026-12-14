@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#111318" id="meta-theme-color">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="AX">
+<title>ax</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
+<link rel="apple-touch-icon" href="/assets/icon.svg">
+<link rel="stylesheet" href="/assets/xterm.css">
+<script src="/assets/xterm.js"></script>
+<script src="/assets/addon-fit.js"></script>
+<script src="/assets/markdown.js"></script>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+
+<section id="auth-gate" hidden>
+  <div class="term-box">
+    <div class="term-box-title">
+      <span class="brand-mark"><span class="ax-tile">ax</span><span class="brand-sub">AgentSwitch</span></span>
+      <span class="c-dim" style="font-size:12px">Sign in</span>
+    </div>
+    <div id="auth-methods-host"></div>
+    <div id="auth-err" class="term-err"></div>
+  </div>
+</section>
+
+<div id="shell" hidden>
+  <header id="navbar">
+    <div id="nav-left"></div>
+    <div id="nav-right"></div>
+  </header>
+
+  <div id="mobile-filter-bar" hidden>
+    <div id="mobile-filter-pills"></div>
+    <div id="mobile-search-wrap">
+      <input id="mobile-search-input" type="search" placeholder="Filter sessions…" autocomplete="off" spellcheck="false" aria-label="Filter sessions">
+      <button type="button" id="mobile-search-clear" aria-label="Clear filter" hidden>×</button>
+    </div>
+  </div>
+
+  <div id="body">
+    <div id="loc-drawer-backdrop" hidden></div>
+    <aside id="locations-pane">
+      <div id="loc-header">
+        <span class="loc-header-title" title="Multiplexer workspaces and Targets">Locations</span>
+        <div class="loc-header-actions">
+          <button type="button" class="rail-icon-btn" id="loc-collapse-all" title="Collapse all workspaces (-)" aria-label="Collapse all workspaces">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.5L8 9.5l5-4"/><path d="M3 10.5h10"/></svg>
+          </button>
+          <button type="button" class="rail-icon-btn" id="loc-expand-all" title="Expand all workspaces (=)" aria-label="Expand all workspaces">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L8 6.5l5 4"/><path d="M3 5.5h10"/></svg>
+          </button>
+          <button type="button" class="rail-icon-btn" id="loc-add-btn" title="Create new workspace or Target (t)" aria-label="Create new workspace or Target">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>
+          </button>
+          <button type="button" class="rail-icon-btn mobile-only" id="loc-drawer-close" title="Close Locations" aria-label="Close Locations">×</button>
+        </div>
+      </div>
+      <div id="loc-filter-row" title="Filter locations by name (press / or i when Locations has focus)">
+        <span class="c-cyan" style="font-size:12px">/</span>
+        <input id="loc-filter-input" type="text" placeholder="Filter locations…" title="Filter locations (/ or i)" autocomplete="off" spellcheck="false">
+        <button type="button" id="loc-filter-clear" title="Clear location filter (Esc)" hidden>×</button>
+      </div>
+      <div id="locations-list"></div>
+    </aside>
+    <div id="loc-divider" class="v-divider" title="Drag to resize Locations sidebar ([ / ])"></div>
+
+    <main id="workspace" class="stacked">
+      <section id="sessions-area">
+        <div id="table-scroll">
+          <div id="col-header"></div>
+          <div id="sessions-list"></div>
+        </div>
+        <div id="prompt-bar" hidden>
+          <span id="prompt-label" class="c-cyan-b"></span>
+          <input id="prompt-input" type="text" title="Type filter or search query (Enter keeps, Esc clears)" autocomplete="off" spellcheck="false">
+        </div>
+        <div id="hint-bar">
+          <div id="hints-left"></div>
+          <div id="hints-right"></div>
+        </div>
+      </section>
+
+      <div id="pane-divider" class="h-divider" title="Drag to resize Sessions / Preview split"></div>
+
+      <section id="preview-area">
+        <div id="preview-scroll"></div>
+        <form id="send-bar" hidden>
+          <span class="c-cyan-b">send ❯</span>
+          <input id="send-input" type="text" title="Send text to live session (Enter sends, Esc closes)" placeholder="message running session (Enter sends, Esc closes)" autocomplete="off">
+          <button id="send-int-btn" class="term-btn" type="button" title="Send Ctrl-C interrupt to running session">^C</button>
+          <button class="term-btn primary" type="submit" title="Send message (Enter)">send</button>
+        </form>
+        <div id="footer-bar">
+          <div id="footer-left"></div>
+          <div id="footer-right"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="term-overlay" hidden>
+  <div id="term-bar">
+    <div id="term-bar-left"></div>
+    <div id="term-bar-right"></div>
+  </div>
+  <div id="mobile-pane-strip" hidden></div>
+  <div id="target-canvas">
+    <div id="target-drag-guide" hidden></div>
+    <div id="target-drag-badge" hidden></div>
+    <div id="target-whichkey" hidden></div>
+  </div>
+</div>
+
+<div id="modal-backdrop" hidden></div>
+
+<noscript>JavaScript is required to use ax serve.</noscript>
+<script src="/assets/app.js"></script>
+</body>
+</html>

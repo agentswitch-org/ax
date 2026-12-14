@@ -1,0 +1,36 @@
+root = "."
+testdata_dir = "testdata"
+tmp_dir = "tmp"
+
+[build]
+  cmd = "go build -o ./tmp/ax-dev ./cmd/ax"
+  entrypoint = ["./tmp/ax-dev", "serve"]
+  delay = 300
+  include_dir = ["cmd", "internal"]
+  include_ext = ["go", "html", "css", "js"]
+  exclude_dir = ["tmp", "dist", "testdata", "examples", "internal/serve/ui/vendor"]
+  exclude_regex = ["_test\\.go$"]
+  exclude_unchanged = true
+  send_interrupt = true
+  kill_delay = "500ms"
+  log = "build-errors.log"
+  stop_on_error = true
+
+[color]
+  app = ""
+  build = "yellow"
+  main = "magenta"
+  runner = "green"
+  watcher = "cyan"
+
+[log]
+  main_only = false
+  silent = false
+  time = true
+
+[misc]
+  clean_on_exit = true
+
+[screen]
+  clear_on_rebuild = false
+  keep_scroll = true

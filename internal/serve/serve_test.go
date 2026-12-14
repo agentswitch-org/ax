@@ -1,0 +1,321 @@
+package serve
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
+	"github.com/agentswitch-org/ax/internal/session"
+)
+
+type stubMux struct {
+	mu          sync.Mutex
+	inv         mux.Inventory
+	focused     []string
+	focusedLocs []mux.Location
+	opened      []string
+	sent        []string
+	closed      []string
+	moved       []string
+}
+
+func (f *stubMux) Active() bool     { return true }
+func (f *stubMux) HasWindows() bool { return true }
+func (f *stubMux) Panes() []mux.Pane {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.inv.Panes)
+}
+func (f *stubMux) Inventory() (mux.Inventory, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inv, nil
+}
+func (f *stubMux) Focus(w string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.focused = append(f.focused, w)
+	return nil
+}
+func (f *stubMux) Open(_, _, cmd, sessionID, _ string, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.opened = append(f.opened, sessionID+":"+cmd)
+	return nil
+}
+func (f *stubMux) Send(id, text string, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, id+":"+text)
+	return nil
+}
+func (f *stubMux) Interrupt(string) error      { return nil }
+func (f *stubMux) PaneTail(string, int) string { return "" }
+func (f *stubMux) MoveWindow(id, target string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.moved = append(f.moved, id+"->"+target)
+	return nil
+}
+func (f *stubMux) FocusLocation(loc mux.Location) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.focusedLocs = append(f.focusedLocs, loc)
+	return "%9", nil
+}
+func (f *stubMux) NewPane(mux.Location, string) error { return nil }
+func (f *stubMux) CloseWindow(id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = append(f.closed, id)
+	return nil
+}
+
+func newTestServer(t *testing.T, readOnly bool) (*Server, *stubMux, *sync.Mutex, *[]session.Session) {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	workDir := t.TempDir()
+	transcript := filepath.Join(workDir, "s1.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"hello api"},"timestamp":"2026-12-13T10:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	var mu sync.Mutex
+	sessions := []session.Session{{
+		Details:   session.Details{ID: "s1", Harness: "claude", Title: "HTTP API Test", Dir: workDir, Last: now},
+		Format:    "claude",
+		File:      transcript,
+		TurnState: "working",
+		TurnAt:    now,
+	}}
+	loc := mux.Location{Instance: "1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "api"}
+	fm := &stubMux{
+		inv: mux.Inventory{
+			Scope:    "tmux:serve-test",
+			Complete: true,
+			Origin:   loc,
+			Windows:  map[string]mux.LocationRecord{loc.Key(): {Location: loc, Agents: []string{"s1"}}},
+			Panes:    []mux.Pane{{ID: "%1", SessionID: "s1", Locator: "work:1.0", Location: loc, Cmd: "claude"}},
+			LiveSessions: map[string]mux.Pane{
+				"s1": {ID: "%1", SessionID: "s1", Locator: "work:1.0", Location: loc, Cmd: "claude"},
+			},
+		},
+	}
+	svc := service.New(service.Options{
+		LoadConfig: func() (config.Config, error) {
+			cfg := config.Default()
+			cfg.Mux = "tmux"
+			return cfg, nil
+		},
+		Mux: fm,
+		IndexSessions: func(config.Config) []session.Session {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(sessions)
+		},
+		SetPermissions: func(_ context.Context, _ config.Config, _ mux.Multiplexer, _ session.Session, _ string) error {
+			return nil
+		},
+		PollInterval: 30 * time.Millisecond,
+	})
+	srv, err := New(Options{
+		Service:   svc,
+		Token:     "test-secret-token-0123456789abcdef",
+		ReadOnly:  readOnly,
+		EnableUI:  true,
+		PingEvery: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, fm, &mu, &sessions
+}
+
+func TestIsLoopbackAddr(t *testing.T) {
+	for _, ok := range []string{"127.0.0.1:7742", "localhost:7742", "[::1]:7742"} {
+		if !IsLoopbackAddr(ok) {
+			t.Errorf("IsLoopbackAddr(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"0.0.0.0:7742", ":7742", "100.64.0.10:7742", "192.168.1.5:7742"} {
+		if IsLoopbackAddr(bad) {
+			t.Errorf("IsLoopbackAddr(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestServeAuthOriginReadOnlyAndEndpoints(t *testing.T) {
+	srv, fm, _, _ := newTestServer(t, false)
+	const tok = "test-secret-token-0123456789abcdef"
+
+	// UI shell serves at / without auth (never leaks session data).
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "ax serve") || !strings.Contains(body, `id="locations-pane"`) || !strings.Contains(body, `id="col-header"`) {
+		t.Fatalf("GET / = %d", rec.Code)
+	}
+
+	// Unauthenticated API request must fail with 401.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/sessions", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/v1/sessions = %d, want 401", rec.Code)
+	}
+
+	// Cookie auth flow via POST /api/v1/auth.
+	authReq := httptest.NewRequest("POST", "/api/v1/auth", strings.NewReader(`{"token":"`+tok+`"}`))
+	authRec := httptest.NewRecorder()
+	srv.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookies := authRec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != authCookieName || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly auth cookie, got %+v", cookies)
+	}
+
+	// Authenticated GET /api/v1/sessions via cookie.
+	req := httptest.NewRequest("GET", "/api/v1/sessions", nil)
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/sessions = %d: %s", rec.Code, rec.Body.String())
+	}
+	var snap service.Snapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil || len(snap.Sessions) != 1 {
+		t.Fatalf("unexpected sessions payload: %s (err=%v)", rec.Body.String(), err)
+	}
+	if len(snap.Keys) == 0 || len(snap.Columns) == 0 || len(snap.Harnesses) == 0 {
+		t.Fatalf("expected Snapshot UI metadata (keys/columns/harnesses), got %+v", snap)
+	}
+
+	// Cross-origin CSRF mutation must be rejected with 403.
+	csrfReq := httptest.NewRequest("POST", "http://127.0.0.1:7742/api/v1/sessions/s1/send", strings.NewReader(`{"text":"pwn"}`))
+	csrfReq.Header.Set("Authorization", "Bearer "+tok)
+	csrfReq.Header.Set("Origin", "https://evil.example")
+	csrfRec := httptest.NewRecorder()
+	srv.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin POST = %d, want 403", csrfRec.Code)
+	}
+
+	// Valid Bearer mutation endpoints succeed.
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://127.0.0.1:7742"+path, bytes.NewBufferString(body))
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("Origin", "http://127.0.0.1:7742")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+
+	if w := do("GET", "/api/v1/sessions/s1/turns?limit=5", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "hello api") {
+		t.Fatalf("turns = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/v1/search?q=hello", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "s1") {
+		t.Fatalf("search = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/v1/locations", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "work / api") {
+		t.Fatalf("locations = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/v1/adapters", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "claude") {
+		t.Fatalf("adapters = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("POST", "/api/v1/sessions/s1/focus", ""); w.Code != http.StatusOK || len(fm.focused) != 1 {
+		t.Fatalf("focus = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("POST", "/api/v1/sessions/s1/send", `{"text":"go ahead","enter":true}`); w.Code != http.StatusOK || len(fm.sent) != 1 {
+		t.Fatalf("send = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("POST", "/api/v1/sessions/s1/permissions", `{"mode":"on"}`); w.Code != http.StatusOK {
+		t.Fatalf("permissions = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("PATCH", "/api/v1/sessions/s1", `{"name":"API Renamed"}`); w.Code != http.StatusOK {
+		t.Fatalf("patch = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("POST", "/api/v1/sessions/s1/move", `{"destination":{"instance":"1","session_id":"$2","session":"other"}}`); w.Code != http.StatusOK || len(fm.moved) != 1 {
+		t.Fatalf("move = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("POST", "/api/v1/locations/focus", `{"location":{"instance":"1","session_id":"$1","window_id":"@1"}}`); w.Code != http.StatusOK || len(fm.focusedLocs) != 1 {
+		t.Fatalf("focus location = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("POST", "/api/v1/locations/action", `{"scope":"tmux:serve-test","location":{"instance":"1","session_id":"$1","window_id":"@1"},"verb":"forget"}`); w.Code != http.StatusOK {
+		t.Fatalf("forget location = %d: %s", w.Code, w.Body.String())
+	}
+	if w := do("DELETE", "/api/v1/sessions/s1", ""); w.Code != http.StatusOK || len(fm.closed) != 1 {
+		t.Fatalf("delete = %d: %s", w.Code, w.Body.String())
+	}
+
+	// Read-only server must reject mutations with 403 while allowing reads.
+	roSrv, _, _, _ := newTestServer(t, true)
+	roReq := httptest.NewRequest("POST", "http://127.0.0.1:7742/api/v1/sessions/s1/send", strings.NewReader(`{"text":"nope"}`))
+	roReq.Header.Set("Authorization", "Bearer "+tok)
+	roRec := httptest.NewRecorder()
+	roSrv.ServeHTTP(roRec, roReq)
+	if roRec.Code != http.StatusForbidden {
+		t.Fatalf("read-only mutation = %d, want 403", roRec.Code)
+	}
+}
+
+func TestServeSSELiveEvents(t *testing.T) {
+	srv, _, mu, sessions := newTestServer(t, false)
+	const tok = "test-secret-token-0123456789abcdef"
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", ts.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("unexpected SSE response: status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	readEvent := func() string {
+		for sc.Scan() {
+			line := sc.Text()
+			if ev, ok := strings.CutPrefix(line, "event: "); ok {
+				return ev
+			}
+		}
+		return ""
+	}
+	if ev := readEvent(); ev != service.EventSnapshot {
+		t.Fatalf("first SSE event = %q, want %q", ev, service.EventSnapshot)
+	}
+
+	mu.Lock()
+	(*sessions)[0].TurnState = "blocked"
+	(*sessions)[0].TurnAt = time.Now().UTC().Add(time.Second)
+	mu.Unlock()
+	srv.svc.NotifyRefresh()
+
+	if ev := readEvent(); ev != service.EventSessionNeedsInput {
+		t.Fatalf("second SSE event = %q, want %q", ev, service.EventSessionNeedsInput)
+	}
+}

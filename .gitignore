@@ -3,6 +3,7 @@
 /ax-linux-*
 /main
 /dist/
+/tmp/
 
 .coordinator/
 CLAUDE.md

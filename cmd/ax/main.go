@@ -54,8 +54,14 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "skill" {
 		os.Exit(skill.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
-	if len(os.Args) > 2 && os.Args[1] == "adapter" && os.Args[2] == "check" {
+	if len(os.Args) > 2 && os.Args[1] == "adapter" && (os.Args[2] == "check" || os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
 		os.Exit(runAdapterCommand(config.Config{}, os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 2 && os.Args[1] == "serve" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help" || os.Args[2] == "hash-password") {
+		os.Exit(runServeCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 2 && os.Args[1] == "mcp" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
+		os.Exit(runMCPCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	rawArgs := os.Args[1:]
 	if len(rawArgs) == 1 && rawArgs[0] == "__ax_mux_refresh" {
@@ -123,7 +129,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "ax: mux binding history:", err)
 		}
 	}
-	m := mux.New(cfg.Mux)
+	m := mux.NewForConfig(cfg)
 	popupVim := cfg.PopupVimOn()
 	// The initiating picker can override this one remote `new` invocation.
 	if name == "new" && len(args) > 0 && (args[0] == "--popup-vim=false" || args[0] == "--popup-vim=true") {
@@ -168,8 +174,18 @@ func main() {
 		switch name {
 		case "pick":
 			a.Pick()
+		case "serve":
+			code := runServeCommand(args, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
+		case "mcp":
+			code := runMCPCommand(args, os.Stdin, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
 		case "adapter":
-			os.Exit(runAdapterCommand(cfg, args, os.Stdout, os.Stderr))
+			code := runAdapterCommand(cfg, args, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
 		case "bindings":
 			if err := bindingCommand(args); err != nil {
 				fmt.Fprintln(os.Stderr, "ax bindings:", err)
@@ -287,7 +303,7 @@ func nearVerb(cmd string) string {
 	for _, v := range []string{
 		"pick", "new", "list", "attach", "preview", "search", "kill",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
-		"metrics", "host", "config", "hook", "skill", "adapter", "bindings",
+		"metrics", "host", "config", "hook", "skill", "adapter", "serve", "mcp", "bindings",
 		"log", "models", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
@@ -320,7 +336,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "adapter", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
+	case "pick", "adapter", "serve", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -388,6 +404,9 @@ func usage() {
                           report remote versions and compatibility
   ax adapter list|probe|check ...
                           list, probe, or validate built-in and external adapters
+  ax serve [--listen ADDR|--unix PATH] [--read-only]
+                          start the authenticated HTTP + SSE API and web UI
+  ax mcp [--read-only]    run the Model Context Protocol stdio server
   ax bindings [status|apply tmux|launcher TARGET|on|off]
                           inspect mux shortcuts or configure the Herdr picker
   ax log                  print the diagnostic log

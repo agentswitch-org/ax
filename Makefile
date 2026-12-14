@@ -8,7 +8,7 @@ DATE   := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 PKG    := github.com/agentswitch-org/ax/internal/build
 LDFLAGS := -X $(PKG).Version=$(VERSION) -X $(PKG).Commit=$(COMMIT)$(DIRTY) -X $(PKG).Date=$(DATE)
 
-.PHONY: build install clean models linux deploy check canary
+.PHONY: build install clean models linux deploy check canary dev
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/ax
@@ -40,3 +40,6 @@ check:
 
 canary:
 	AX_TEST_CANARY=1 go test -count=1 -v ./internal/harness -run TestHarnessCanary
+
+dev:
+	air
