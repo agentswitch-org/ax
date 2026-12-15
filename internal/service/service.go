@@ -221,6 +221,7 @@ type Snapshot struct {
 	GeneratedAt     time.Time                       `json:"generated_at"`
 	Version         string                          `json:"version"`
 	Mux             string                          `json:"mux"`
+	HostMux         string                          `json:"host_mux,omitempty"`
 	MuxActive       bool                            `json:"mux_active"`
 	ActiveMuxes     []string                        `json:"active_muxes,omitempty"`
 	Scope           string                          `json:"scope,omitempty"`
@@ -502,6 +503,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		GeneratedAt:     time.Now().UTC(),
 		Version:         build.Display(),
 		Mux:             muxName,
+		HostMux:         mux.DetectedName(),
 		MuxActive:       m != nil && m.Active(),
 		ActiveMuxes:     active,
 		Scope:           scope,
@@ -1689,141 +1691,15 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 }
 
 type uiPrefsColumns struct {
-	Columns []uiColPref `json:"columns,omitempty"`
+	Columns []view.ColumnPreference `json:"columns,omitempty"`
 }
 
-type uiColPref struct {
-	Key     string `json:"key"`
-	Visible bool   `json:"visible"`
-	Width   int    `json:"width"`
-}
-
-// resolveColumnLayout mirrors internal/finder/columns.go so AX Web and API
-// consumers inherit the exact same saved columns and widths as the AX TUI:
-//  1. Saved column prefs in ~/.local/state/ax/ui.json
-//  2. [[column]] presets in ~/.config/ax/config.toml
-//  3. columns = [...] or view.WithDefaultColumns(cfg)
+// resolveColumnLayout shares view.ResolveColumns with internal/finder so AX Web
+// and API consumers inherit the exact same saved columns and widths as the TUI.
 func resolveColumnLayout(cfg config.Config) ([]string, map[string]int) {
-	colsCfg := view.WithDefaultColumns(cfg)
-	if len(cfg.Hosts) > 0 {
-		colsCfg = view.WithHostColumn(colsCfg)
-	}
-
 	var prefs uiPrefsColumns
 	_ = axdir.ReadJSON(axdir.StatePath("ui.json"), &prefs)
-
-	// Ensure any custom tag:* keys from ui.json or [[column]] are present in the
-	// column universe returned by view.AllColumns.
-	universeCfg := colsCfg
-	extraCols := append([]string(nil), universeCfg.Columns...)
-	for _, p := range prefs.Columns {
-		if k := view.ColKey(p.Key); strings.HasPrefix(k, "tag:") && !slices.Contains(extraCols, k) {
-			extraCols = append(extraCols, k)
-		}
-	}
-	for _, cd := range cfg.ColumnDefaults {
-		if k := view.ColKey(cd.Key); strings.HasPrefix(k, "tag:") && !slices.Contains(extraCols, k) {
-			extraCols = append(extraCols, k)
-		}
-	}
-	universeCfg.Columns = extraCols
-
-	universe := view.AllColumns(universeCfg)
-	info := make(map[string]view.ColInfo, len(universe))
-	for _, ci := range universe {
-		info[ci.Key] = ci
-	}
-
-	clampW := func(w int) int { return min(max(w, 2), 240) }
-
-	buildFromOrder := func(order []string, settings func(view.ColInfo) (bool, int)) ([]string, map[string]int) {
-		seen := make(map[string]bool, len(universe))
-		keys := make([]string, 0, len(order)+len(universe))
-		keys = append(keys, order...)
-		for _, ci := range universe {
-			keys = append(keys, ci.Key)
-		}
-		var cols []string
-		widths := make(map[string]int, len(universe))
-		for _, raw := range keys {
-			k := view.ColKey(raw)
-			if seen[k] {
-				continue
-			}
-			ci, ok := info[k]
-			if !ok {
-				continue
-			}
-			seen[k] = true
-			vis, w := settings(ci)
-			if w <= 0 {
-				w = ci.Width
-			}
-			widths[ci.Key] = clampW(w)
-			if vis {
-				cols = append(cols, ci.Key)
-			}
-		}
-		return cols, widths
-	}
-
-	if len(prefs.Columns) > 0 {
-		saved := make(map[string]uiColPref, len(prefs.Columns))
-		order := make([]string, 0, len(prefs.Columns))
-		for _, p := range prefs.Columns {
-			k := view.ColKey(p.Key)
-			if _, exists := saved[k]; !exists {
-				saved[k] = p
-				order = append(order, k)
-			}
-		}
-		cols, widths := buildFromOrder(order, func(ci view.ColInfo) (bool, int) {
-			if p, ok := saved[ci.Key]; ok {
-				return p.Visible, p.Width
-			}
-			return ci.DefaultVisible, ci.Width
-		})
-		if len(cfg.Hosts) > 0 && !slices.Contains(cols, "host") {
-			if _, explicit := saved["host"]; !explicit {
-				cols = append([]string{"host"}, cols...)
-			}
-		}
-		return cols, widths
-	}
-
-	if len(cfg.ColumnDefaults) > 0 {
-		overrides := make(map[string]config.ColumnDefault, len(cfg.ColumnDefaults))
-		order := make([]string, 0, len(cfg.ColumnDefaults))
-		for _, cd := range cfg.ColumnDefaults {
-			k := view.ColKey(cd.Key)
-			overrides[k] = cd
-			order = append(order, k)
-		}
-		cols, widths := buildFromOrder(order, func(ci view.ColInfo) (bool, int) {
-			vis, w := ci.DefaultVisible, ci.Width
-			if ov, ok := overrides[ci.Key]; ok {
-				if ov.Visible != nil {
-					vis = *ov.Visible
-				}
-				if ov.Width > 0 {
-					w = ov.Width
-				}
-			}
-			return vis, w
-		})
-		if len(cfg.Hosts) > 0 && !slices.Contains(cols, "host") {
-			if ov, explicit := overrides["host"]; !explicit || ov.Visible == nil {
-				cols = append([]string{"host"}, cols...)
-			}
-		}
-		return cols, widths
-	}
-
-	cols := make([]string, 0, len(colsCfg.Columns))
-	for _, k := range colsCfg.Columns {
-		cols = append(cols, view.ColKey(k))
-	}
-	return cols, nil
+	return view.ResolveColumns(cfg, prefs.Columns, len(cfg.Hosts) > 0)
 }
 
 func lookupHarness(harnesses []config.Harness, name string) (config.Harness, bool) {

@@ -1,6 +1,8 @@
 package finder
 
 import (
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/view"
@@ -107,16 +109,36 @@ func originBadge(r locationRow, width int) string {
 	return view.ANSI("36", "← "+path)
 }
 
+func (p *picker) muxControlLabel() string {
+	if p.locations.muxFilter != "" {
+		return p.locations.muxFilter
+	}
+	muxes := p.locations.activeMuxes()
+	if len(muxes) <= 1 {
+		return ""
+	}
+	primary := muxes[0]
+	if p.hostMux != "" && slices.Contains(muxes, p.hostMux) {
+		primary = p.hostMux
+	}
+	return primary + " +" + strconv.Itoa(len(muxes)-1)
+}
+
 func (p *picker) navbarParts() (string, string) {
 	width := p.sc.cols
 	suffix := originBadge(locationRow{Location: p.locations.origin}, width/3)
-	backend := p.locations.backend()
-	if backend == "" {
-		backend = p.hostMux
-	}
-	if backend == "composite" {
-		if muxes := p.locations.activeMuxes(); len(muxes) > 0 {
-			backend = strings.Join(muxes, "+")
+	backend := ""
+	// When the unified mux switcher is already rendered in statusSegment, omit
+	// the duplicate right-hand mux list.
+	if p.muxControlLabel() == "" {
+		backend = p.locations.backend()
+		if backend == "" || backend == "composite" {
+			backend = p.hostMux
+		}
+		if backend == "" {
+			if muxes := p.locations.activeMuxes(); len(muxes) > 0 {
+				backend = muxes[0]
+			}
 		}
 	}
 	if backend != "" && width-view.Width(suffix)-view.Width(backend) >= 68 {

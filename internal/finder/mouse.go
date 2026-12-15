@@ -1,7 +1,6 @@
 package finder
 
 import (
-	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -486,8 +485,8 @@ func (p *picker) navControlAt(x int) string {
 		{"state", "↻ " + view.Pad(p.stateLabel(), stateLabelWidth)},
 		{"group", "Group: ↻ " + view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9)},
 	}
-	if len(p.locations.activeMuxes()) > 1 || p.locations.muxFilter != "" {
-		controls = append(controls, struct{ key, label string }{"mux", "Mux: ↻ " + cmp.Or(p.locations.muxFilter, "all")})
+	if label := p.muxControlLabel(); label != "" {
+		controls = append(controls, struct{ key, label string }{"mux", "↻ " + label})
 	}
 	for _, control := range controls {
 		if at := strings.Index(line, control.label); at >= 0 {

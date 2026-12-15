@@ -895,18 +895,22 @@ func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
 			"1": {ID: "tab1", Location: herdrLoc},
 		},
 	}
+	p.hostMux = "tmux"
 	p.applyLocations(inv, nil)
 	p.recompute()
 
-	// Default Live Locations shows both live Sessions and both muxes.
+	// Default Live Locations shows both live Sessions and elevates the active host mux concisely.
 	if got := len(p.matches); got != 2 {
 		t.Fatalf("unfiltered Live Locations: got %d sessions, want 2", got)
 	}
 	frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
-	for _, want := range []string{"Mux: ↻ all", "herdr-app+tmux", "tmux", "herdr-app"} {
+	for _, want := range []string{"↻ tmux +1", "tmux", "herdr-app"} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("frame missing %q:\n%s", want, frame)
 		}
+	}
+	if strings.Contains(frame, "herdr-app+tmux") {
+		t.Errorf("frame still shows redundant spelled-out mux list:\n%s", frame)
 	}
 
 	// Focus Locations: X mux:all hint is visible right in the Locations hint bar.
@@ -954,9 +958,9 @@ func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
 	// Clicking Mux navbar control cycles tmux -> all.
 	body, _ := p.navbarParts()
 	plainNav := view.StripANSI(body)
-	at := strings.Index(plainNav, "Mux: ↻ tmux")
+	at := strings.Index(plainNav, "↻ tmux")
 	if at < 0 {
-		t.Fatalf("navbar missing Mux: ↻ tmux: %q", plainNav)
+		t.Fatalf("navbar missing ↻ tmux: %q", plainNav)
 	}
 	if ctrl := p.navControlAt(view.Width(plainNav[:at]) + 2); ctrl != "mux" {
 		t.Fatalf("navControlAt = %q, want mux", ctrl)

@@ -456,16 +456,16 @@ read_only_users = ["viewer@zng.ninja"]
 	}
 
 	for name, bad := range map[string]string{
-		"bad_poll":           "[server]\npoll = 'nope'\n",
-		"bad_public_url":     "[server]\npublic_url = 'ftp://ax.local'\n",
-		"bad_proxy":          "[server]\ntrusted_proxies = ['not-an-ip']\n",
-		"bad_origin":         "[server]\ntrusted_origins = ['https://ax.local/path']\n",
-		"dup_user":           "[[server.user]]\nusername='a'\npassword_hash='h'\n[[server.user]]\nusername='A'\npassword_hash='h'\n",
-		"header_no_proxies":  "[server.sso]\nheader = 'X-Auth-Request-Email'\n",
-		"bad_login_url":      "[server]\ntrusted_proxies=['127.0.0.1/32']\n[server.sso]\nheader='X-User'\nlogin_url='javascript:alert(1)'\n",
-		"oidc_http_remote":   "[server.sso]\nissuer_url='http://idp.example.com'\nclient_id='abc'\n",
-		"oidc_no_client":     "[server.sso]\nissuer_url = 'https://idp.example.com'\n",
-		"oidc_no_endpoint":   "[server.sso]\nclient_id = 'abc'\n",
+		"bad_poll":          "[server]\npoll = 'nope'\n",
+		"bad_public_url":    "[server]\npublic_url = 'ftp://ax.local'\n",
+		"bad_proxy":         "[server]\ntrusted_proxies = ['not-an-ip']\n",
+		"bad_origin":        "[server]\ntrusted_origins = ['https://ax.local/path']\n",
+		"dup_user":          "[[server.user]]\nusername='a'\npassword_hash='h'\n[[server.user]]\nusername='A'\npassword_hash='h'\n",
+		"header_no_proxies": "[server.sso]\nheader = 'X-Auth-Request-Email'\n",
+		"bad_login_url":     "[server]\ntrusted_proxies=['127.0.0.1/32']\n[server.sso]\nheader='X-User'\nlogin_url='javascript:alert(1)'\n",
+		"oidc_http_remote":  "[server.sso]\nissuer_url='http://idp.example.com'\nclient_id='abc'\n",
+		"oidc_no_client":    "[server.sso]\nissuer_url = 'https://idp.example.com'\n",
+		"oidc_no_endpoint":  "[server.sso]\nclient_id = 'abc'\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "config.toml")

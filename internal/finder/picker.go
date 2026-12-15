@@ -1337,11 +1337,13 @@ func (p *picker) statusSegment() string {
 			segs = append(segs, m)
 		}
 	}
-	if muxes := p.locations.activeMuxes(); len(muxes) > 1 || p.locations.muxFilter != "" {
-		if p.locations.muxFilter == "" {
-			segs = append(segs, view.ANSI("2", "Mux: ")+view.ANSI("36", "↻ ")+"all")
+	if label := p.muxControlLabel(); label != "" {
+		if p.locations.muxFilter != "" {
+			segs = append(segs, view.ANSI("36", "↻ ")+view.ANSI("1;36", label))
+		} else if primary, extra, ok := strings.Cut(label, " +"); ok {
+			segs = append(segs, view.ANSI("36", "↻ ")+view.ANSI("1", primary)+view.ANSI("2", " +"+extra))
 		} else {
-			segs = append(segs, view.ANSI("2", "Mux: ")+view.ANSI("36", "↻ ")+view.ANSI("1;36", p.locations.muxFilter))
+			segs = append(segs, view.ANSI("36", "↻ ")+label)
 		}
 	}
 	if p.groupFilter != "" {

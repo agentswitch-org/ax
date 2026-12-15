@@ -237,13 +237,19 @@ export function renderNavbar() {
   const activeMuxes = (snap.active_muxes || []).filter(Boolean);
   if (S.muxFilter && !activeMuxes.includes(S.muxFilter)) S.muxFilter = "";
 
+	const primaryMux = (snap.host_mux && activeMuxes.includes(snap.host_mux))
+    ? snap.host_mux
+    : (activeMuxes[0] || (snap.mux && snap.mux !== "composite" ? snap.mux : ""));
+  const otherMuxes = activeMuxes.filter((m) => m !== primaryMux);
+
   if (isMobile()) {
     const curLoc = selectedLocRow();
     const locFiltered = curLoc && curLoc.kind !== "all" && curLoc.kind !== "live";
     const drawerSvg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h7"/></svg>`;
     const locLbl = locFiltered ? `<button type="button" class="mob-loc-badge" id="nav-mob-loc" title="Filtered by Location: ${esc(curLoc.path)}">${esc(curLoc.label)}</button>` : "";
+    const mobMuxLabel = S.muxFilter || (activeMuxes.length > 1 ? `${primaryMux} +${activeMuxes.length - 1}` : "");
     const mobMuxBtn = activeMuxes.length > 1
-      ? `<button type="button" class="mob-loc-badge" id="nav-mob-mux" title="Cycle active multiplexer (X)">${esc(S.muxFilter || "all mux")}</button>`
+      ? `<button type="button" class="mob-loc-badge" id="nav-mob-mux" title="Active multiplexer: ${esc(activeMuxes.join(", "))} (X to cycle)">${esc(mobMuxLabel)}</button>`
       : "";
     $("nav-left").innerHTML = [
       `<button type="button" class="nav-pill icon-btn mob-nav-btn${locFiltered ? " has-dot" : ""}" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
@@ -281,21 +287,30 @@ export function renderNavbar() {
   const hostList = availableHosts();
   if (S.hostFilter && !hostList.includes(S.hostFilter)) S.hostFilter = "";
   const hostFilterPill = (hostList.length > 1 || S.hostFilter)
-    ? `<span class="nav-pill" id="nav-host-flt" title="Filter sessions by machine: ${esc(S.hostFilter || "all")} (click or press ${esc(keyFor("machines", "m") || "m")} to cycle)"><span class="c-dim">Host</span> <b>${esc(S.hostFilter || "all")}</b> <span class="c-dim">▾</span></span>`
+    ? `<span class="nav-pill${S.hostFilter ? " active-filter" : ""}" id="nav-host-flt" title="Filter sessions by machine: ${esc(S.hostFilter || "all")} (click or press ${esc(keyFor("machines", "m") || "m")} to cycle)"><span class="c-dim">Host</span> <b>${esc(S.hostFilter || "all")}</b> <span class="c-dim">▾</span></span>`
     : "";
 
-  const muxFilterPill = activeMuxes.length > 1
-    ? `<span class="nav-pill" id="nav-mux-flt" title="Filter by active multiplexer: ${esc(S.muxFilter || "all")} (click or press ${esc(keyFor("mux_filter", "X") || "X")} to cycle)"><span class="c-dim">Mux</span> <b>${esc(S.muxFilter || "all")}</b> <span class="c-dim">▾</span></span>`
-    : "";
+  let muxControlPill = "";
+  if (activeMuxes.length > 1 || S.muxFilter) {
+    const muxTip = S.muxFilter
+      ? `Filtered to ${S.muxFilter} · active: ${activeMuxes.join(", ")} (click or press ${keyFor("mux_filter", "X") || "X"} to cycle)`
+      : `Active mux: ${primaryMux}${otherMuxes.length ? ` (+${otherMuxes.length} more: ${otherMuxes.join(", ")})` : ""} (click or press ${keyFor("mux_filter", "X") || "X"} to cycle)`;
+    const muxInner = S.muxFilter
+      ? `<b>${esc(S.muxFilter)}</b> <span class="c-dim">▾</span>`
+      : `<b>${esc(primaryMux)}</b> <span class="c-dim">+${activeMuxes.length - 1} ▾</span>`;
+    muxControlPill = `<span class="nav-pill mono${S.muxFilter ? " active-filter" : ""}" id="nav-mux-flt" title="${esc(muxTip)}">${muxInner}</span>`;
+  } else if (primaryMux) {
+    muxControlPill = `<span class="nav-pill muted mono" title="Active multiplexer: ${esc(primaryMux)}">${esc(primaryMux)}</span>`;
+  }
 
   const parts = [
     `<span class="brand-mark" title="AgentSwitch (AX) — Agent Session and Target switcher"><span class="ax-tile">ax</span>${snap.version ? `<span class="brand-ver" title="AX build version: ${esc(snap.version)}">${esc(snap.version)}</span>` : ""}</span>`,
     `<span class="bar-sep"></span>`,
     modeBadge,
-    `<span class="nav-pill" id="nav-state" title="Filter sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
-    `<span class="nav-pill" id="nav-group" title="Group sessions by: ${esc(S.groupBy)} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(S.groupBy)}</b> <span class="c-dim">▾</span></span>`,
+    `<span class="nav-pill${S.stateFilter !== "all" ? " active-filter" : ""}" id="nav-state" title="Filter sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
+    `<span class="nav-pill${S.groupBy !== "none" ? " active-filter" : ""}" id="nav-group" title="Group sessions by: ${esc(S.groupBy)} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(S.groupBy)}</b> <span class="c-dim">▾</span></span>`,
     hostFilterPill,
-    muxFilterPill,
+    muxControlPill,
   ];
   if (needN > 0) {
     parts.push(`<span class="nav-pill alert" id="nav-need" title="${needN} session${needN === 1 ? "" : "s"} waiting for your input — click to filter">⚑ ${needN} need${needN === 1 ? "s" : ""} you</span>`);
@@ -318,13 +333,11 @@ export function renderNavbar() {
   const countStr = visSessions !== all.length ? `${visSessions}/${all.length} sessions` : `${all.length} sessions`;
   const liveStr = liveN > 0 ? ` · ${liveN} live` : "";
   const costPart = totalCost > 0 && S.columns.includes("cost") ? ` · ${costShort(totalCost)}` : "";
-  const muxBadgeText = activeMuxes.length > 1 ? activeMuxes.join(" + ") : (snap.mux || "");
   const connWarn = S.conn !== "live"
     ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Live event stream status: ${esc(S.conn)}">${esc(S.conn)}…</span>`
     : "";
   const right = [
     `<span class="nav-pill muted mono" title="${visSessions} visible of ${all.length} non-archived sessions (${liveN} live)">${esc(countStr + liveStr + costPart)}</span>`,
-    muxBadgeText ? `<span class="nav-pill muted mono" title="Active multiplexer backend: ${esc(muxBadgeText)}">${esc(muxBadgeText)}</span>` : "",
     S.readOnly ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Read-only server mode (mutations disabled)">Read-only</span>` : "",
     connWarn,
     `<span class="bar-sep"></span>`,
