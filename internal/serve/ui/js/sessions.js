@@ -1,7 +1,7 @@
 import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageClass, ageOf, api, applyHighlight, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
-import { buildLocationRows, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
+import { buildLocationRows, fitSidebarWidth, locIndex, locSelection, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
-import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
+import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
 export function recomputeRows() {
@@ -11,8 +11,22 @@ export function recomputeRows() {
   const locByKey = Object.fromEntries(locs.map((l) => [l.key, l]));
   const selLoc = selectedLocRow();
 
-  // Build agent-to-locations membership for stopped history rows
+  if (selLoc.kind === "empty") {
+    S.rows = [];
+    S.cursor = 0;
+    S.selectedSessionId = "";
+    return;
+  }
+
+  // Build stopped-history membership matching TUI locations.go: never mark a
+  // currently running Session as dimmed history under an old Target, and prefer
+  // `latest` over older `agents` entries.
   const activeMuxes = ((S.snap && S.snap.active_muxes) || []).filter(Boolean);
+  const liveSessionIDs = new Set(all.filter((s) => s.state === "live").map((s) => s.id));
+  const hasLatest = new Set();
+  for (const l of locs) {
+    for (const id of (l.latest || [])) hasLatest.add(id);
+  }
   const locOwner = (l) => {
     if (!l || l.remote) return "";
     return (l.instance || "").includes("::") ? l.instance.split("::")[0] : ((S.snap && S.snap.mux) || "");
@@ -24,22 +38,29 @@ export function recomputeRows() {
   const agentsInLiveMuxTargets = new Set();
   const agentsAnywhere = new Set();
   for (const l of locs) {
-    const ids = new Set([...(l.agents || []), ...(l.latest || [])]);
-    if (!ids.size) continue;
+    const rawIds = new Set([...(l.agents || []), ...(l.latest || [])]);
+    if (!rawIds.size) continue;
+    const latestSet = new Set(l.latest || []);
     const owner = locOwner(l);
     const matchesMux = !S.muxFilter || owner === S.muxFilter;
-    for (const id of ids) {
+    const histIds = new Set();
+    for (const id of rawIds) {
       agentsAnywhere.add(id);
+      if (liveSessionIDs.has(id)) continue;
+      if (hasLatest.has(id) && !latestSet.has(id)) continue;
+      histIds.add(id);
       if (l.live) agentsInLiveTargets.add(id);
       if (S.muxFilter && matchesMux) {
         agentsInMux.add(id);
         if (l.live) agentsInLiveMuxTargets.add(id);
       }
     }
-    agentsInLoc.set(l.key, ids);
-    const pSet = agentsInParent.get(l.parent_key) || new Set();
-    ids.forEach((id) => pSet.add(id));
-    agentsInParent.set(l.parent_key, pSet);
+    if (histIds.size) {
+      agentsInLoc.set(l.key, histIds);
+      const pSet = agentsInParent.get(l.parent_key) || new Set();
+      histIds.forEach((id) => pSet.add(id));
+      agentsInParent.set(l.parent_key, pSet);
+    }
   }
 
   const activeFilterMode = S.mode !== "normal" ? S.mode : S.committedMode;
@@ -56,6 +77,12 @@ export function recomputeRows() {
       if (S.stateFilter === "needs you" && !s.waiting) continue;
       if (S.stateFilter === "working" && !(s.state === "live" && s.activity === "working")) continue;
       if (S.stateFilter === "idle" && !(s.state === "live" && s.activity !== "working" && !s.waiting)) continue;
+    }
+
+    // Machine / host filter (m)
+    if (S.hostFilter) {
+      const hostLbl = s.host || "local";
+      if (hostLbl !== S.hostFilter) continue;
     }
 
     // Optional multi-mux filter when multiple local muxes are active
@@ -179,8 +206,11 @@ export function recomputeRows() {
       }
       const collapsed = S.collapsedGroups.has(label);
       out.push({ kind: "group", label, count: members.length, working, waiting, live, cost, latest, collapsed });
-      if (!collapsed) {
-        for (const it of members) out.push({ kind: "session", s: it.s, historyDim: it.historyDim });
+      for (const it of members) {
+        const mustSurface = it.s.waiting === "input" || it.s.waiting === "auth" || it.s.waiting === "children";
+        if (!collapsed || mustSurface) {
+          out.push({ kind: "session", s: it.s, historyDim: it.historyDim });
+        }
       }
     }
     S.rows = out;
@@ -323,8 +353,14 @@ export function renderNavbar() {
   if (S.mode !== "normal" || S.locTyping) modeBadge = `<span class="mode-badge mode-insert" title="Typing in filter or search input (Enter to commit, Esc to exit)">INSERT</span>`;
   else if (S.visualAnchor >= 0 || S.locVisualAnchor) modeBadge = `<span class="mode-badge mode-visual" title="Visual range selection active (v to mark range, Esc to clear)">VISUAL</span>`;
 
+  const hostList = availableHosts();
+  if (S.hostFilter && !hostList.includes(S.hostFilter)) S.hostFilter = "";
+  const hostFilterPill = (hostList.length > 1 || S.hostFilter)
+    ? `<span class="nav-pill" id="nav-host-flt" title="Filter sessions by machine: ${esc(S.hostFilter || "all")} (click or press ${esc(keyFor("machines", "m") || "m")} to cycle)"><span class="c-dim">Host</span> <b>${esc(S.hostFilter || "all")}</b> <span class="c-dim">▾</span></span>`
+    : "";
+
   const muxFilterPill = activeMuxes.length > 1
-    ? `<span class="nav-pill" id="nav-mux-flt" title="Filter by active multiplexer: ${esc(S.muxFilter || "all")} (click or press ${esc(keyFor("mux_filter", "X"))} to cycle)"><span class="c-dim">Mux</span> <b>${esc(S.muxFilter || "all")}</b> <span class="c-dim">▾</span></span>`
+    ? `<span class="nav-pill" id="nav-mux-flt" title="Filter by active multiplexer: ${esc(S.muxFilter || "all")} (click or press ${esc(keyFor("mux_filter", "X") || "X")} to cycle)"><span class="c-dim">Mux</span> <b>${esc(S.muxFilter || "all")}</b> <span class="c-dim">▾</span></span>`
     : "";
 
   const parts = [
@@ -333,6 +369,7 @@ export function renderNavbar() {
     modeBadge,
     `<span class="nav-pill" id="nav-state" title="Filter sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
     `<span class="nav-pill" id="nav-group" title="Group sessions by: ${esc(S.groupBy)} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(S.groupBy)}</b> <span class="c-dim">▾</span></span>`,
+    hostFilterPill,
     muxFilterPill,
   ];
   if (needN > 0) {
@@ -373,6 +410,7 @@ export function renderNavbar() {
 
   $("nav-state")?.addEventListener("click", () => { cycleState(); });
   $("nav-group")?.addEventListener("click", () => { cycleGroup(); });
+  $("nav-host-flt")?.addEventListener("click", () => { cycleHostFilter(); });
   $("nav-mux-flt")?.addEventListener("click", () => { cycleMuxFilter(); });
   $("nav-need")?.addEventListener("click", () => { S.stateFilter = "needs you"; recomputeAndRender(); });
   $("nav-clear-flt")?.addEventListener("click", clearFilter);
@@ -555,50 +593,105 @@ export function renderPromptAndHints() {
     add(left, "enter", "keep search", commitPrompt);
     add(left, "esc", "clear", cancelPrompt);
     add(left, "↑/↓", "rows", () => moveSessionCursor(S.cursor + 1));
+  } else if (S.locTyping) {
+    add(left, "enter", "keep filter", () => {
+      S.locTyping = false;
+      $("loc-filter-input")?.blur();
+      recomputeAndRender();
+    });
+    add(left, "esc", "clear", () => {
+      S.locTyping = false;
+      S.locQuery = "";
+      $("loc-filter-input")?.blur();
+      recomputeAndRender();
+    });
+    add(left, "↑/↓", "Locations", () => selectLocByIndex(locIndex() + 1));
   } else if (S.focus === "locations") {
-    const r = selectedLocRow();
-    const isRemote = !!(r.loc && r.loc.remote);
-    const ctrl = (S.snap && S.snap.controls) || { ParentName: "Location", ChildName: "Target" };
-    if (r.kind === "target" && r.live && r.shellOnly && !isRemote) {
-      add(left, "enter", "focus", activateLocationEnter);
+    const locSel = locSelection();
+    if (locSel.length > 0) {
+      add(left, "x", `forget ${locSel.length}`, confirmLocationCloseOrForget);
+      add(left, "esc", "clear selection", clearSelection);
+      add(left, keyFor("visual", "v"), S.locVisualAnchor ? "mark range" : "select", toggleVisual);
+      add(left, keyFor("mark", "V"), "mark", toggleMarkAndAdvance);
+      add(left, "j/k", "↓/↑", () => selectLocByIndex(locIndex() + 1));
+      add(right, keyFor("help", "?"), "help", openHelpModal);
     } else {
-      add(left, "enter", "show Sessions", activateLocationEnter);
-    }
-    if (!S.readOnly && !isRemote && (r.kind === "all" || r.kind === "live" || ((r.kind === "parent" || r.kind === "target") && r.live))) {
-      const createLbl = (r.kind === "all" || r.kind === "live")
-        ? "new Location"
-        : `new Target in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
-      add(left, "t", createLbl, openCreateLocationModal);
-    }
-    if (!S.readOnly) add(left, keyFor("new", "c"), "new Session", () => openNewSessionModal(false));
-    if ((r.kind === "parent" && r.childCount > 0) || r.kind === "target") {
-      add(left, "space", r.kind === "parent" && r.collapsed ? "expand" : "collapse", toggleFold);
-    }
-    add(left, "i", "filter Locations", startLocationFilter);
-    if (!S.readOnly && !isRemote && (r.kind === "parent" || r.kind === "target")) {
-      add(left, "x", r.closed ? "forget" : "close", confirmLocationCloseOrForget);
-      if (!r.closed) add(left, "R", "rename", openRenameLocationModal);
-      if (r.kind === "target" && !r.closed) {
-        add(left, "M", "move", () => openMoveOrSwapLocationModal("move"));
-        if (ctrl.Swap) add(left, "S", "swap", () => openMoveOrSwapLocationModal("swap"));
+      const r = selectedLocRow();
+      const isRemote = !!(r.loc && r.loc.remote);
+      const ctrl = (S.snap && S.snap.controls) || { ParentName: "Location", ChildName: "Target" };
+      if (r.kind === "target" && r.live && r.shellOnly && !isRemote) {
+        add(left, "enter", "focus", activateLocationEnter);
+      } else {
+        add(left, "enter", "show Sessions", activateLocationEnter);
       }
+      if (!S.readOnly && !isRemote && (r.kind === "all" || r.kind === "live" || ((r.kind === "parent" || r.kind === "target") && r.live))) {
+        const createLbl = (r.kind === "all" || r.kind === "live")
+          ? "new Location"
+          : `new Target in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
+        add(left, "t", createLbl, openCreateLocationModal);
+      }
+      if (!S.readOnly && unusedClosedLocations().length > 0) {
+        add(left, "x", "forget unused", confirmLocationCloseOrForget);
+      }
+      if (!S.readOnly) add(left, keyFor("new", "c"), "new Session", () => openNewSessionModal(false));
+      if (!S.locQuery.trim() && ((r.kind === "parent" && r.childCount > 0) || r.kind === "target")) {
+        add(left, keyFor("fold", "space"), r.kind === "parent" && r.collapsed ? "expand" : "collapse", toggleFold);
+      }
+      if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
+        add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
+      }
+      add(left, keyFor("filter", "i"), "filter Locations", startLocationFilter);
+      add(left, keyFor("search", "/"), "search", () => startPrompt("search"));
+      const hasFoldable = (S.allLocRows || []).some((row) => row.kind === "parent" && row.childCount > 0);
+      if (hasFoldable && !S.locQuery.trim()) {
+        const ck = keyFor("collapse_all", "-");
+        const ek = keyFor("expand_all", "=");
+        if (ck || ek) add(left, [ck, ek].filter(Boolean).join("/"), "fold all", () => setAllLocParentsCollapsed(true));
+      }
+      if (r.kind === "parent" || r.kind === "target") {
+        add(left, keyFor("visual", "v"), "select", toggleVisual);
+        add(left, keyFor("mark", "V"), "mark", toggleMarkAndAdvance);
+      }
+      if (!S.readOnly && !isRemote && (r.kind === "parent" || r.kind === "target")) {
+        add(left, "x", r.closed ? "forget" : "close", confirmLocationCloseOrForget);
+        if (!r.closed) add(left, "R", "rename", openRenameLocationModal);
+        if (r.kind === "target" && !r.closed) {
+          add(left, "M", "move", () => openMoveOrSwapLocationModal("move"));
+          if (ctrl.Swap) add(left, "S", "swap", () => openMoveOrSwapLocationModal("swap"));
+        }
+      }
+      add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "show closed" : "hide closed", toggleClosedHistory);
+      add(left, "g/G", "all/end", () => { S.locQuery = ""; selectLocByIndex(0); });
+      const nw = keyFor("col_narrow", "["), ww = keyFor("col_widen", "]");
+      if (nw || ww) add(left, [nw, ww].filter(Boolean).join("/"), "width", () => adjustSelectedColWidth(3));
+      add(left, keyFor("col_expand", "z"), "fit", fitSidebarWidth);
+      add(left, "s", "sort", () => { S.locDesc = !S.locDesc; recomputeAndRender(); });
+      add(left, keyFor("locations", "B"), "hide", toggleLocations);
+      add(right, keyFor("help", "?"), "help", openHelpModal);
     }
-    add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "show closed" : "hide closed", toggleClosedHistory);
-    if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
-      add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
-    }
-    add(left, "g/G", "all/end", () => selectLocByIndex(0));
-    add(left, "[/]", "width", () => { S.sidebarWidthCh = Math.min(60, S.sidebarWidthCh + 3); renderLocations(); });
-    add(left, "z", "fit", fitSidebarWidth);
-    add(left, "s", "sort", () => { S.locDesc = !S.locDesc; recomputeAndRender(); });
-    add(left, keyFor("locations", "B"), "hide", toggleLocations);
+  } else if (S.focus === "preview") {
+    add(left, "j/k", "scroll", () => scrollPreview(24));
+    add(left, "d/u", "half page", () => scrollPreview(Math.max(120, $("preview-scroll").clientHeight / 2)));
+    add(left, "g/G", "top/bottom", () => { $("preview-scroll").scrollTop = 0; });
+    const cur = currentSession();
+    if (cur && cur.state === "live" && !S.readOnly) add(left, ":", "send", openSendBar);
+    add(left, "esc", "Sessions", () => { S.focus = "sessions"; render(); });
     add(right, keyFor("help", "?"), "help", openHelpModal);
   } else {
-    add(left, "j/k", "↓/↑", () => moveSessionCursor(S.cursor + 1));
-    add(left, "h/l", "←/→", () => selectColDelta(1));
+    const dk = keyFor("down", "j"), uk = keyFor("up", "k");
+    if (dk || uk) add(left, [dk, uk].filter(Boolean).join("/"), "↓/↑", () => moveSessionCursor(S.cursor + 1));
+    const pk = keyFor("col_prev", "h"), nk = keyFor("col_next", "l");
+    if (pk || nk) add(left, [pk, nk].filter(Boolean).join("/"), "←/→", () => selectColDelta(1));
     add(left, keyFor("visual", "v"), "select", toggleVisual);
+    const curRow = currentRow();
     const cur = currentSession();
-    add(left, "enter", cur && cur.state === "live" ? "focus" : "open", activateSessionEnter);
+    if (S.visualAnchor >= 0) {
+      add(left, "enter", "mark selection", activateSessionEnter);
+    } else if (curRow && curRow.kind === "group") {
+      add(left, "enter", curRow.collapsed ? "expand group" : "collapse group", activateSessionEnter);
+    } else {
+      add(left, "enter", cur && cur.state === "live" ? "focus" : "open", activateSessionEnter);
+    }
     if (S.visualAnchor >= 0 || S.marks.size > 0) {
       add(left, "esc", "clear selection", clearSelection);
     } else if (S.committedMode) {
@@ -612,6 +705,9 @@ export function renderPromptAndHints() {
     }
     add(left, keyFor("group_by", "b"), "group", cycleGroup);
     add(left, keyFor("scope", "t"), "state", cycleState);
+    if (availableHosts().length > 1 || S.hostFilter) {
+      add(left, keyFor("machines", "m"), `host:${S.hostFilter || "all"}`, cycleHostFilter);
+    }
     if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
       add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
     }
@@ -787,7 +883,7 @@ export function renderFooter() {
   }
 
   const s = currentSession();
-  if (!s || S.readOnly) {
+  if (!s || S.readOnly || S.focus === "locations") {
     fr.innerHTML = "";
     return;
   }
@@ -795,13 +891,18 @@ export function renderFooter() {
   if (s.state === "live") {
     acts.push({ key: ":", lbl: "send", fn: openSendBar });
     acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
-    acts.push({ key: "x", lbl: "stop", fn: confirmKillSelected });
+    const kk = keyFor("kill", "x");
+    if (kk) acts.push({ key: kk, lbl: "stop", fn: confirmKillSelected });
   } else {
-    acts.push({ key: "O", lbl: "open", fn: () => openSessionWorkspace(s, { yolo: false, args: "" }) });
+    const ok = keyFor("open_window", "O");
+    if (ok) acts.push({ key: ok, lbl: "open", fn: () => openSessionWorkspace(s, { yolo: false, args: "" }) });
   }
-  acts.push({ key: "Y", lbl: s.yolo ? "yolo:on" : "yolo:off", fn: toggleYoloCurrent });
-  acts.push({ key: "R", lbl: "rename", fn: openRenameSessionModal });
-  acts.push({ key: "T", lbl: "tag", fn: openTagSessionModal });
+  const yk = keyFor("permissions", "Y");
+  if (yk) acts.push({ key: yk, lbl: s.yolo ? "yolo:on" : "yolo:off", fn: toggleYoloCurrent });
+  const rk = keyFor("rename", "R");
+  if (rk) acts.push({ key: rk, lbl: "rename", fn: openRenameSessionModal });
+  const tk = keyFor("label", "T");
+  if (tk) acts.push({ key: tk, lbl: "tag", fn: openTagSessionModal });
   fr.innerHTML = acts.map((a, i) =>
     `<span class="hint-item" data-fa="${i}" title="${esc(`Shortcut ${a.key} — ${a.lbl}`)}"><kbd class="kbd">${esc(a.key)}</kbd><span class="hint-lbl">${esc(a.lbl)}</span></span>`
   ).join("");
@@ -1015,6 +1116,36 @@ export function cycleGroup() {
   recomputeAndRender();
 }
 
+export function availableHosts() {
+  const seen = new Set();
+  const out = [];
+  const add = (h) => {
+    const name = h || "local";
+    if (!seen.has(name)) { seen.add(name); out.push(name); }
+  };
+  for (const s of ((S.snap && S.snap.sessions) || [])) add(s.host);
+  for (const h of ((S.snap && S.snap.hosts) || [])) if (h && h.name) add(h.name);
+  return out;
+}
+
+export function cycleHostFilter() {
+  const hosts = availableHosts();
+  if (hosts.length < 2) {
+    if (S.hostFilter) {
+      S.hostFilter = "";
+      recomputeAndRender();
+    }
+    flash("Only one host available");
+    return;
+  }
+  const order = ["", ...hosts];
+  S.hostFilter = order[(order.indexOf(S.hostFilter) + 1) % order.length];
+  S.marks.clear();
+  S.visualAnchor = -1;
+  recomputeAndRender();
+  flash(S.hostFilter ? `Host: ${S.hostFilter}` : "Host: all");
+}
+
 export function cycleMuxFilter() {
   const activeMuxes = ((S.snap && S.snap.active_muxes) || []).filter(Boolean);
   if (activeMuxes.length < 2) {
@@ -1027,6 +1158,8 @@ export function cycleMuxFilter() {
   }
   const order = ["", ...activeMuxes];
   S.muxFilter = order[(order.indexOf(S.muxFilter) + 1) % order.length];
+  S.marks.clear();
+  S.visualAnchor = -1;
   const curLoc = selectedLocRow();
   if (S.muxFilter && (curLoc.kind === "parent" || curLoc.kind === "target")) {
     const locObj = curLoc.loc;
@@ -1137,6 +1270,7 @@ export function clearFilter() {
 
 export function resetView() {
   S.stateFilter = "all";
+  S.hostFilter = "";
   S.groupBy = "none";
   S.muxFilter = "";
   S.collapsedGroups.clear();
@@ -1193,19 +1327,22 @@ export function cancelPrompt() {
 
 export function runTranscriptSearch(q) {
   clearTimeout(S.searchTimer);
-  if (!q.trim()) {
+  const seq = ++S.searchSeq;
+  const trimmed = q.trim();
+  if (!trimmed) {
     S.searchHits = null;
     recomputeAndRender();
     return;
   }
   S.searchTimer = setTimeout(async () => {
     try {
-      const res = await api(`/api/v1/search?q=${encodeURIComponent(q.trim())}&limit=120`);
+      const res = await api(`/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=120`);
+      if (seq !== S.searchSeq || S.query.trim() !== trimmed) return;
       S.searchHits = new Set((res.hits || []).map((h) => h.id));
       S.matchIdx = 0;
       recomputeAndRender();
     } catch (err) {
-      flash("search: " + err.message, true);
+      if (seq === S.searchSeq) flash("search: " + err.message, true);
     }
   }, 160);
 }
@@ -1266,6 +1403,10 @@ export async function activateLocationEnter() {
 }
 
 export async function activateSessionEnter() {
+  if (S.visualAnchor >= 0) {
+    toggleVisual();
+    return;
+  }
   const r = currentRow();
   if (!r) return;
   if (r.kind === "group") { toggleFold(); return; }
@@ -1367,17 +1508,39 @@ export async function toggleArchiveSelected() {
   const ids = selectedSessionIDs();
   if (!ids.length) return;
   const all = (S.snap && S.snap.sessions) || [];
-  const first = all.find((x) => x.id === ids[0]);
-  const nextArch = first ? !first.archived : true;
-  try {
-    await Promise.all(ids.map((id) =>
-      api(`/api/v1/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ archived: nextArch }) })
-    ));
-    clearSelection();
-    flash(`${nextArch ? "archived" : "restored"} ${ids.length} session${ids.length === 1 ? "" : "s"}`);
-  } catch (err) {
-    flash(err.message, true);
+  const changes = ids
+    .map((id) => all.find((x) => x.id === id))
+    .filter(Boolean)
+    .map((s) => ({ s, nextArchived: !s.archived }));
+  if (!changes.length) return;
+  const archN = changes.filter((c) => c.nextArchived).length;
+  const unarchN = changes.length - archN;
+  const liveN = changes.filter((c) => c.nextArchived && c.s.state === "live").length;
+  let title = "Archive session", msg = "", verb = "archive";
+  if (archN > 0 && unarchN === 0) {
+    msg = `Archive ${archN} session${archN === 1 ? "" : "s"}?${liveN ? ` (${liveN} live)` : ""}`;
+  } else if (unarchN > 0 && archN === 0) {
+    title = "Unarchive session";
+    verb = "unarchive";
+    msg = `Unarchive ${unarchN} session${unarchN === 1 ? "" : "s"}?`;
+  } else {
+    title = "Toggle archive state";
+    verb = "apply";
+    msg = `Toggle archive state for ${changes.length} sessions (${archN} archive, ${unarchN} unarchive)?`;
   }
+  openConfirmModal(title, msg, verb, async () => {
+    try {
+      await Promise.all(changes.map((c) =>
+        api(`/api/v1/sessions/${encodeURIComponent(c.s.id)}`, { method: "PATCH", body: JSON.stringify({ archived: c.nextArchived }) })
+      ));
+      clearSelection();
+      if (archN > 0 && unarchN === 0) flash(`archived ${archN} session${archN === 1 ? "" : "s"}`);
+      else if (unarchN > 0 && archN === 0) flash(`unarchived ${unarchN} session${unarchN === 1 ? "" : "s"}`);
+      else flash(`archived ${archN} · unarchived ${unarchN}`);
+    } catch (err) {
+      flash(err.message, true);
+    }
+  });
 }
 
 export async function yankSessionID() {

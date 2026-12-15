@@ -1,5 +1,5 @@
-import { $, COL_BY_KEY, S, api, colWidth, esc, flash, harnessClass, keyFor, serializeLocation, tildeTail } from "./state.js";
-import { selectedLocRow } from "./locations.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, api, colWidth, esc, flash, harnessClass, keyFor, serializeLocation, tildeTail } from "./state.js";
+import { locSelection, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { clearSelection, currentSession, refreshSnapshot, render, resumeSession, selectedSessionIDs } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 
@@ -29,71 +29,108 @@ export function openHelpModal() {
 }
 
 function helpGridData() {
+  const pair = (a, b, fbA, fbB) => [keyFor(a, fbA), keyFor(b, fbB)].filter(Boolean).join(" / ");
+  const kRow = (act, fb, desc) => {
+    const k = keyFor(act, fb);
+    return k ? [k, desc] : null;
+  };
+  const pRow = (a, b, fbA, fbB, desc) => {
+    const k = pair(a, b, fbA, fbB);
+    return k ? [k, desc] : null;
+  };
+  const clean = (arr) => arr.filter(Boolean);
   return {
     left: [
       {
         title: "MOVE",
-        rows: [
-          ["j / k", "move selection down / up"],
-          ["g / G", "jump to top / bottom"],
-          ["d / u", "scroll half page down / up"],
-          ["h / l", "select left / right column"],
-        ],
+        rows: clean([
+          pRow("down", "up", "j", "k", "move selection down / up"),
+          pRow("top", "bottom", "g", "G", "jump to top / bottom"),
+          pRow("half_down", "half_up", "d", "u", "scroll half page down / up"),
+          pRow("col_prev", "col_next", "h", "l", "select left / right column"),
+        ]),
       },
       {
         title: "SORT & VIEW",
-        rows: [
-          ["s", "sort by selected column (flip)"],
-          ["[ / ]", "narrow / widen column or sidebar"],
-          ["z", "snap column or sidebar to content"],
-          ["B / H", "hide/show / focus Locations"],
-          ["|", "toggle stacked / side-by-side"],
-          ["\\", "show, hide, reorder columns"],
-          ["t / b", "cycle state / cycle group-by"],
-          ["space/-/+", "fold / collapse all / expand all"],
-          ["o", "toggle closed Locations history"],
-          [keyFor("mux_filter", "X"), "cycle active multiplexer filter"],
-          ["ctrl-r", "reset filters & refresh"],
-        ],
+        rows: clean([
+          kRow("sort", "s", "sort by selected column (flip)"),
+          pRow("col_narrow", "col_widen", "[", "]", "narrow / widen column or sidebar"),
+          kRow("col_expand", "z", "snap column or sidebar to content"),
+          pRow("locations", "focus_locations", "B", "H", "hide/show / focus Locations"),
+          kRow("layout", "|", "toggle stacked / side-by-side"),
+          kRow("columns", "\\", "show, hide, reorder columns"),
+          pRow("scope", "group_by", "t", "b", "cycle state / cycle group-by"),
+          kRow("machines", "m", "filter by machine"),
+          [ [keyFor("fold", "space"), keyFor("collapse_all", "-"), keyFor("expand_all", "=")].filter(Boolean).join(" / "), "fold / collapse all / expand all" ],
+          kRow("toggle_closed", "o", "toggle closed Locations history"),
+          kRow("mux_filter", "X", "cycle active multiplexer filter"),
+          kRow("reset_view", "ctrl-r", "reset filters & refresh"),
+        ]).filter(([k]) => !!k),
       },
       {
         title: "SEARCH",
+        rows: clean([
+          pRow("filter", "filter_col", "i", "I", "filter all columns / selected column"),
+          kRow("search", "/", "search transcript text"),
+          pRow("next_match", "prev_match", "n", "N", "next / previous search match"),
+          ["esc", "clear selection, filter, or switch focus"],
+        ]),
+      },
+      {
+        title: "MOUSE",
         rows: [
-          ["i / I", "filter all columns / selected column"],
-          ["/", "search transcript text"],
-          ["n / N", "next / previous search match"],
-          ["esc", "clear selection, filter, or back"],
+          ["click", "select row, sort header, or cycle navbar filter"],
+          ["click selected / dblclick", "open Session or shell Target"],
+          ["drag", "resize sidebar, split divider, or column edge"],
         ],
       },
     ],
     right: [
       {
         title: "LOCATIONS",
-        rows: [
+        rows: clean([
           ["enter", "show Sessions; focus shell Target"],
-          ["space / h / l", "collapse / expand Location"],
-          ["- / =", "collapse / expand all Locations"],
-          ["i", "filter Locations by name"],
+          [[keyFor("fold", "space"), "h / l"].filter(Boolean).join(" / "), "collapse / expand Location; focus Sessions"],
+          pRow("collapse_all", "expand_all", "-", "=", "collapse / expand all Locations"),
+          kRow("filter", "i", "filter Locations by name"),
           ["t", "new Location or Target"],
-          [keyFor("mux_filter", "X"), "cycle active multiplexer filter"],
+          kRow("mux_filter", "X", "cycle active multiplexer filter"),
           ["R", "rename selected Location"],
-          ["x", "close live or forget closed Location"],
-          ["g / G", "All Locations / end of list"],
-        ],
+          ["M / S", "move or swap live Target"],
+          pRow("visual", "mark", "v", "V", "select Location range / mark row"),
+          ["x", "close live or forget marked closed Locations"],
+          ["g then x", "forget unused closed Locations with history shown"],
+          ["g / G", "All Locations (clear filter) / end of list"],
+        ]),
       },
       {
         title: "PREVIEW",
-        rows: [
-          ["J / K", "scroll preview down / up"],
-          ["ctrl-d/u", "preview half page down / up"],
-          ["ctrl-g/e", "preview oldest / newest"],
+        rows: clean([
+          pRow("preview_down", "preview_up", "J", "K", "scroll preview down / up"),
+          pRow("preview_half_down", "preview_half_up", "ctrl-d", "ctrl-u", "preview half page down / up"),
+          pRow("preview_top", "preview_bottom", "ctrl-g", "ctrl-e", "preview oldest / newest"),
           [":", "send text or ^C to live Session"],
-        ],
+        ]),
       },
       {
-        title: "TARGET & PANES",
+        title: "SESSIONS",
+        rows: clean([
+          ["enter", "open Target (Pretty view); commit visual range"],
+          ["f", "focus Session on host mux"],
+          pRow("new", "new_args", "c", "C", "new Session / with args"),
+          pRow("open_window", "open_args", "O", "E", "open / resume with args"),
+          kRow("move", "M", "move selected to Target"),
+          kRow("permissions", "Y", "toggle YOLO permission mode"),
+          pRow("rename", "label", "R", "T", "rename / tag Session"),
+          pRow("visual", "mark", "v", "V", "visual range / mark row"),
+          pRow("toggle_archived", "kill", "D", "x", "archive / stop live Session"),
+          kRow("yank", "y", "yank Session ID to clipboard"),
+          kRow("quit", "q", "return to last or latest Session"),
+        ]),
+      },
+      {
+        title: "BROWSER TARGET VIEWPORT",
         rows: [
-          ["enter", "open Target (Pretty view)"],
           ["Ctrl-s % / \"", "split pane side-by-side / stacked"],
           ["Ctrl-s h/j/k/l", "focus neighbor pane in Target"],
           ["Ctrl-s Space p r", "resize mode (h/j/k/l, Esc done)"],
@@ -101,16 +138,7 @@ function helpGridData() {
           ["Ctrl-s z / x", "zoom pane / close pane"],
           ["Ctrl-s n / p / c", "next / prev / new Target"],
           ["Ctrl-s t / t", "toggle pane between Pretty & PTY"],
-          ["Ctrl-s a / q", "back to Sessions / return to last"],
-          ["f", "focus Session on host mux"],
-          ["c / C", "new Session / with args"],
-          ["O / E", "reopen / resume with args"],
-          ["M", "move selected to Target"],
-          ["Y", "toggle YOLO permission mode"],
-          ["R / T", "rename / tag Session"],
-          ["v / V", "visual range / mark row"],
-          ["D / x", "archive / stop live Session"],
-          ["y", "yank Session ID to clipboard"],
+          ["Ctrl-s a", "return to Sessions list"],
         ],
       },
     ],
@@ -899,16 +927,22 @@ export function openSimpleInputModal(title, label, initial, placeholder, onSubmi
 }
 
 export function openConfirmModal(title, message, dangerLabel, onConfirm) {
-  S.modal = { type: "confirm", onConfirm };
-  showModal(title, "",
-    `<p style="margin:4px 0 12px">${esc(message)}</p>
+  S.modal = { type: "confirm", title, message, dangerLabel, onConfirm, choice: false };
+  renderConfirmModal();
+}
+
+export function renderConfirmModal() {
+  const m = S.modal;
+  if (!m || m.type !== "confirm") return;
+  showModal(m.title, "",
+    `<p style="margin:4px 0 12px">${esc(m.message)}</p>
     <div style="display:flex;justify-content:flex-end;gap:8px">
-      <button type="button" class="term-btn" id="cf-no">cancel (esc)</button>
-      <button type="button" class="term-btn danger" id="cf-yes">${esc(dangerLabel)} (y/enter)</button>
+      <button type="button" class="term-btn${!m.choice ? " primary" : ""}" id="cf-no">no (esc)</button>
+      <button type="button" class="term-btn danger${m.choice ? " primary" : ""}" id="cf-yes">${esc(m.dangerLabel)} (y)</button>
     </div>`,
-    `<span><b class="c-bold">y / enter</b> confirm  <b class="c-bold">n / esc</b> cancel</span>`, 460);
+    `<span><b class="c-bold">←/→</b> choose  <b class="c-bold">enter</b> ${m.choice ? esc(m.dangerLabel) : "cancel"}  <b class="c-bold">y</b> confirm  <b class="c-bold">n / esc</b> cancel</span>`, 460);
   $("cf-no").addEventListener("click", closeModal);
-  $("cf-yes").addEventListener("click", async () => { closeModal(); await onConfirm(); });
+  $("cf-yes").addEventListener("click", async () => { const fn = m.onConfirm; closeModal(); await fn(); });
 }
 
 export function openRenameSessionModal() {
@@ -1014,23 +1048,41 @@ export function openRenameLocationModal() {
 
 export function confirmLocationCloseOrForget() {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  if (S.locMarks.size > 0) {
-    const markedRows = S.locRows.filter((x) => S.locMarks.has(x.key) && x.loc);
-    if (!markedRows.length) return;
-    if (markedRows.some((x) => !x.closed)) {
+  const selected = locSelection();
+  if (selected.length > 0) {
+    if (selected.some((x) => !x.closed)) {
       flash("cannot batch-forget: selection includes live Locations", true);
       return;
     }
-    openConfirmModal("Forget closed Locations", `Forget history for ${markedRows.length} marked closed Location${markedRows.length === 1 ? "" : "s"}?`, "forget", async () => {
+    if (selected.some((x) => x.loc && x.loc.remote)) {
+      flash("remote peer Locations are read-only from this node", true);
+      return;
+    }
+    openConfirmModal("Forget closed Locations", `Forget history for ${selected.length} selected closed Location${selected.length === 1 ? "" : "s"}?`, "forget", async () => {
       try {
-        for (const item of markedRows) {
+        for (const item of selected) {
           await api("/api/v1/locations/action", {
             method: "POST",
             body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
           });
         }
         clearSelection();
-        flash(`forgot ${markedRows.length} Location${markedRows.length === 1 ? "" : "s"}`);
+        flash(`forgot ${selected.length} Location${selected.length === 1 ? "" : "s"}`);
+      } catch (err) { flash(err.message, true); }
+    });
+    return;
+  }
+  const unused = unusedClosedLocations();
+  if (unused.length > 0) {
+    openConfirmModal("Forget unused Locations", `Forget ${unused.length} unused closed Location${unused.length === 1 ? "" : "s"} with no recorded Sessions?`, "forget", async () => {
+      try {
+        for (const item of unused) {
+          await api("/api/v1/locations/action", {
+            method: "POST",
+            body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
+          });
+        }
+        flash(`forgot ${unused.length} unused Location${unused.length === 1 ? "" : "s"}`);
       } catch (err) { flash(err.message, true); }
     });
     return;

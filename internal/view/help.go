@@ -128,18 +128,26 @@ func HelpFiltered(km keys.Map, rows, cols int, query string) string {
 		groupSec("view"),
 		searchSec,
 	}
+	collapseAllKey := km.Key(keys.CollapseAll)
+	expandAllKey := km.Key(keys.ExpandAll)
+	foldAllKey := strings.Trim(collapseAllKey+" / "+expandAllKey, " /")
 	rightSections := []hSection{
 		{title: "LOCATIONS", items: []hItem{
 			{"← marker", "Target where this picker opened"},
 			{"Enter", "show Sessions; focus a shell-only Target"},
 			{"Esc", "back from Sessions"},
+			{km.Key(keys.Fold), "collapse or expand selected Location"},
+			{"h / l", "collapse or expand Location; switch to Sessions"},
+			{foldAllKey, "collapse or expand all Locations"},
 			{km.Key(keys.New), "new session in an existing or new Target"},
 			{"t", "create an empty mux location"},
 			{km.Key(keys.MuxFilter), "cycle active multiplexer filter"},
-			{"g", "go to All Locations"},
+			{"R", "rename selected Location"},
+			{"M / S", "move or swap live Target"},
+			{"g / G", "All Locations / end of list"},
 			{km.Key(keys.Visual), "select a Location range; repeat to mark"},
 			{km.Key(keys.Mark), "toggle a Location mark and move down"},
-			{"x", "forget marked closed Locations; Esc clears marks"},
+			{"x", "close live or forget marked closed Locations"},
 			{"g then x", "forget unused closed Locations with history shown"},
 		}},
 		groupSec("preview"),

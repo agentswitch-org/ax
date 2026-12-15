@@ -1048,6 +1048,12 @@ func (p *picker) handleLocationKey(e ev) bool {
 	case keys.ExpandAll:
 		p.setLocationsCollapsedAll(false)
 		return false
+	case keys.HalfDown:
+		p.moveLocation(l.index() + max(1, p.listHeight()/2))
+		return false
+	case keys.HalfUp:
+		p.moveLocation(l.index() - max(1, p.listHeight()/2))
+		return false
 	case keys.FocusSessions:
 		if l.selected.SessionID != "" && l.selected.WindowID == "" && l.collapsed[l.selected.ParentKey()] {
 			p.toggleLocationFold()
@@ -1087,7 +1093,7 @@ func (p *picker) handleLocationKey(e ev) bool {
 				p.chooseLocation(parent)
 			}
 		}
-	case "right":
+	case "right", "l":
 		if l.selected.SessionID != "" && l.selected.WindowID == "" && l.collapsed[l.selected.ParentKey()] {
 			p.toggleLocationFold()
 		} else {
@@ -1169,6 +1175,30 @@ func (p *picker) setLocationsCollapsedAll(collapse bool) {
 	l.filterRows()
 	p.saveCurrentPrefs()
 	p.recompute()
+}
+
+func (l *locationSidebar) hasFoldableParents() bool {
+	for _, n := range l.childCounts {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *locationSidebar) foldHint() string {
+	r := l.selected
+	if r.SessionID == "" || l.query != "" {
+		return ""
+	}
+	pk := r.ParentKey()
+	if l.childCounts[pk] == 0 {
+		return ""
+	}
+	if r.WindowID == "" && l.collapsed[pk] {
+		return "expand"
+	}
+	return "collapse"
 }
 
 func (l *locationSidebar) closedHint() string {

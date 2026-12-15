@@ -38,7 +38,7 @@ export const DEFAULT_KEYS = {
   preview_down: ["J"], preview_up: ["K"], preview_half_down: ["ctrl-d"], preview_half_up: ["ctrl-u"],
   preview_top: ["ctrl-g"], preview_bottom: ["ctrl-e"], next_match: ["n"], prev_match: ["N"],
   col_prev: ["h", "left"], col_next: ["l", "right"], sort: ["s"], col_expand: ["z"],
-  col_narrow: ["["], col_widen: ["]"], scope: ["t"], group_by: ["b"], columns: ["\\"],
+  col_narrow: ["["], col_widen: ["]"], scope: ["t"], machines: ["m"], group_by: ["b"], columns: ["\\"],
   fold: ["space"], collapse_all: ["-"], expand_all: ["="], filter: ["i"], filter_col: ["I"],
   yank: ["y"], search: ["/"], mark: ["V"], visual: ["v"], label: ["T"], rename: ["R"],
   toggle_archived: ["D"], move: ["M"], toggle_closed: ["o"], mux_filter: ["X"], open_window: ["O"],
@@ -116,6 +116,7 @@ export const S = {
   pendingRecompute: false,
   pendingRecomputeTimer: null,
   stateFilter: "all",
+  hostFilter: "",
   groupBy: "none",
   collapsedGroups: new Set(),
   marks: new Set(),
@@ -128,6 +129,8 @@ export const S = {
   query: "",
   searchHits: null, // Set of session IDs from /api/v1/search
   searchTimer: null,
+  searchSeq: 0,
+  keysFromServer: false,
 
   // Preview & matches
   previewId: "",
@@ -223,7 +226,9 @@ export function normKeyEvent(e) {
 }
 
 export function buildKeymap(serverKeys) {
-  const src = { ...DEFAULT_KEYS, ...(serverKeys || {}) };
+  const hasServer = !!(serverKeys && typeof serverKeys === "object" && Object.keys(serverKeys).length > 0);
+  S.keysFromServer = hasServer;
+  const src = hasServer ? serverKeys : DEFAULT_KEYS;
   const k2a = {};
   const a2k = {};
   for (const [act, ks] of Object.entries(src)) {
@@ -240,7 +245,8 @@ export function buildKeymap(serverKeys) {
 
 export function keyFor(act, fallback = "") {
   const ks = S.actionToKeys[act];
-  return ks && ks.length ? ks[0] : fallback;
+  if (ks !== undefined) return ks.length ? ks[0] : "";
+  return S.keysFromServer ? "" : fallback;
 }
 
 export function flash(msg, isErr = false) {
@@ -411,9 +417,11 @@ export function cellPlainText(colKey, s) {
     case "id": return (s.id || "").slice(0, 8);
     default:
       if (colKey.startsWith("tag:")) {
-        const pref = colKey.slice(4) + ":";
-        const hit = (s.labels || []).find((l) => l.startsWith(pref));
-        return hit ? hit.slice(pref.length) : "";
+        const key = colKey.slice(4);
+        const eqPref = key + "=";
+        const colPref = key + ":";
+        const hit = (s.labels || []).find((l) => l.startsWith(eqPref) || l.startsWith(colPref));
+        return hit ? hit.slice(key.length + 1) : "";
       }
       return "";
   }

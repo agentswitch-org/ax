@@ -1445,6 +1445,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			if enter != enterFocus {
 				add(p.km.Key(keys.New), "new session")
 			}
+			if foldLbl := p.locations.foldHint(); foldLbl != "" {
+				add(p.km.Key(keys.Fold), foldLbl)
+			}
 			if p.locations.selected.SessionID != "" && len(p.locations.visible) > 0 {
 				add(p.km.Key(keys.Visual), "select")
 				add(p.km.Key(keys.Mark), "mark")
@@ -1461,6 +1464,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			}
 			add(p.km.Key(keys.Filter), "filter")
 			add(p.km.Key(keys.Search), "search")
+			if p.locations.hasFoldableParents() && p.locations.query == "" {
+				add(pair(keys.CollapseAll, keys.ExpandAll), "fold all")
+			}
 			r := p.locations.selected
 			if r.SessionID != "" && len(p.locations.visible) > 0 {
 				if r.closed {

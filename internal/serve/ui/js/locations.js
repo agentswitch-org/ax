@@ -1,5 +1,5 @@
 import { $, LOC_ICONS, S, esc, isMobile, saveLocCollapsed, saveSplits } from "./state.js";
-import { recomputeAndRender, renderNavbar } from "./sessions.js";
+import { recomputeAndRender, renderNavbar, renderPromptAndHints } from "./sessions.js";
 
 export function toggleLocParentFold(parentKey) {
   if (!parentKey) return;
@@ -114,18 +114,62 @@ export function buildLocationRows() {
   S.locRows = q
     ? rows.filter((r) => r.path.toLowerCase().includes(q) || r.label.toLowerCase().includes(q))
     : rows.filter((r) => !r.hiddenByFold);
-  if (!S.locRows.some((r) => r.key === S.locSelectedKey)) {
+  if (S.locRows.length && !S.locRows.some((r) => r.key === S.locSelectedKey)) {
     const hidden = rows.find((r) => r.key === S.locSelectedKey);
     if (hidden && hidden.parentKey && S.locRows.some((r) => r.key === "parent:" + hidden.parentKey)) {
       S.locSelectedKey = "parent:" + hidden.parentKey;
     } else {
-      S.locSelectedKey = S.locRows.length ? S.locRows[0].key : "__all__";
+      S.locSelectedKey = S.locRows[0].key;
     }
   }
 }
 
 export function selectedLocRow() {
-  return S.locRows.find((r) => r.key === S.locSelectedKey) || S.locRows[0] || { kind: "all", key: "__all__" };
+  if (!S.locRows.length) {
+    if (S.locQuery.trim()) return { kind: "empty", key: "__empty__" };
+    return { kind: "all", key: "__all__" };
+  }
+  return S.locRows.find((r) => r.key === S.locSelectedKey) || S.locRows[0];
+}
+
+// Resolve committed Location marks plus any pending visual range by stable keys
+// against S.allLocRows so filtering never silently drops or mis-targets rows.
+export function locSelection() {
+  const keys = new Set(S.locMarks);
+  if (S.locVisualAnchor && S.locRows.length) {
+    const a = S.locRows.findIndex((x) => x.key === S.locVisualAnchor);
+    const b = locIndex();
+    if (a >= 0) {
+      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+        const row = S.locRows[i];
+        if (row && (row.kind === "parent" || row.kind === "target")) keys.add(row.key);
+      }
+    }
+  }
+  if (!keys.size) return [];
+  const all = S.allLocRows && S.allLocRows.length ? S.allLocRows : S.locRows;
+  return all.filter((r) => keys.has(r.key) && r.loc);
+}
+
+// Closed non-remote Locations with no recorded Sessions (for `g` then `x` cleanup).
+export function unusedClosedLocations() {
+  if (S.locHideClosed || locSelection().length > 0) return [];
+  const cur = selectedLocRow();
+  if (cur.kind !== "all") return [];
+  const all = S.allLocRows && S.allLocRows.length ? S.allLocRows : S.locRows;
+  const parentsWithSessions = new Set();
+  for (const r of all) {
+    if (r.kind === "target" && r.loc && (((r.loc.agents || []).length > 0) || ((r.loc.latest || []).length > 0))) {
+      parentsWithSessions.add(r.parentKey);
+    }
+  }
+  return all.filter((r) => {
+    if (!r.closed || !r.loc || r.loc.remote) return false;
+    const hasSess = ((r.loc.agents || []).length > 0) || ((r.loc.latest || []).length > 0);
+    if (r.kind === "target") return !hasSess;
+    if (r.kind === "parent") return !hasSess && !parentsWithSessions.has(r.parentKey);
+    return false;
+  });
 }
 
 export function locIndex() {
@@ -136,7 +180,12 @@ export function locIndex() {
 export function selectLocByIndex(idx) {
   if (!S.locRows.length) return;
   idx = Math.max(0, Math.min(S.locRows.length - 1, idx));
-  S.locSelectedKey = S.locRows[idx].key;
+  const nextKey = S.locRows[idx].key;
+  if (nextKey !== S.locSelectedKey) {
+    S.marks.clear();
+    S.visualAnchor = -1;
+  }
+  S.locSelectedKey = nextKey;
   recomputeAndRender();
 }
 
@@ -175,9 +224,10 @@ export function renderLocations() {
   const filtering = !!S.locQuery.trim();
   const list = $("locations-list");
   const idx = locIndex();
+  const selectedKeys = new Set(locSelection().map((x) => x.key));
   const html = S.locRows.map((r, i) => {
     const sel = i === idx;
-    const marked = S.locMarks.has(r.key);
+    const marked = S.locMarks.has(r.key) || selectedKeys.has(r.key);
     const cls = [
       "loc-row",
       r.kind === "parent" ? "is-parent" : "",
@@ -276,6 +326,10 @@ export function toggleLocations() {
 
 export function toggleClosedHistory() {
   S.locHideClosed = !S.locHideClosed;
+  S.marks.clear();
+  S.visualAnchor = -1;
+  S.locMarks.clear();
+  S.locVisualAnchor = "";
   recomputeAndRender();
 }
 
@@ -285,6 +339,7 @@ export function startLocationFilter() {
   S.locTyping = true;
   renderLocations();
   renderNavbar();
+  renderPromptAndHints();
   const inp = $("loc-filter-input");
   inp.value = S.locQuery;
   inp.focus();

@@ -792,9 +792,20 @@ func TestCollapsibleParentLocations(t *testing.T) {
 	p.locations.query = ""
 	p.locations.filterRows()
 	p.chooseLocation(parent)
-	p.handleLocationKey(ev{t: evRune, r: ' '})
-	if len(p.locations.visible) != initialVis {
-		t.Fatalf("expand should restore all %d rows, got %d", initialVis, len(p.locations.visible))
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "space expand") {
+		t.Fatalf("collapsed parent hint missing space expand: %q", hint)
+	}
+	// Lowercase `l` expands a collapsed parent first, then focuses Sessions on the next press.
+	p.handleLocationKey(ev{t: evRune, r: 'l'})
+	if len(p.locations.visible) != initialVis || !p.locations.focused {
+		t.Fatalf("first l on collapsed parent should expand and stay focused: rows=%d focused=%v", len(p.locations.visible), p.locations.focused)
+	}
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "space collapse") {
+		t.Fatalf("expanded parent hint missing space collapse: %q", hint)
+	}
+	p.handleLocationKey(ev{t: evRune, r: 'l'})
+	if p.locations.focused {
+		t.Fatal("second l on expanded parent should focus Sessions")
 	}
 }
 

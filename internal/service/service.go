@@ -473,9 +473,11 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	km := keys.Build(cfg.Keys)
 	keyMap := make(map[string][]string, len(keys.Defs))
 	for _, d := range keys.Defs {
-		if ks := km.Keys(d.Action); len(ks) > 0 {
-			keyMap[string(d.Action)] = ks
+		ks := km.Keys(d.Action)
+		if ks == nil {
+			ks = []string{}
 		}
+		keyMap[string(d.Action)] = ks
 	}
 	layout := cfg.Layout
 	if layout == "" {
