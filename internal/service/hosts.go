@@ -62,10 +62,7 @@ type remoteCmd struct {
 }
 
 func (c remoteCmd) argv() []string {
-	out := make([]string, 0, 1+len(c.args))
-	out = append(out, c.bin)
-	out = append(out, c.args...)
-	return out
+	return append([]string{c.bin}, c.args...)
 }
 
 // Overridable in tests so remote transport probes run cleanly without SSH.
