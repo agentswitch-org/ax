@@ -1310,7 +1310,7 @@ func Cost(s session.Session, db models.DB) float64 {
 	if s.HasCost {
 		return s.Cost
 	}
-	info, ok := db[s.Model]
+	info, ok := db.Lookup(s.Model)
 	if !ok {
 		return -1
 	}

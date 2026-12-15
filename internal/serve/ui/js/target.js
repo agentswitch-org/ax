@@ -949,10 +949,11 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     statusDot = `<span title="Session status: ${esc(cellPlainText("status", sess) || "inactive")}">${statusHTML(sess, "pane")}</span>`;
   }
 
+  const hasCtx = Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
   const ctxPct = (sess && sess.ctx_pct) || 0;
   const ctxCls = ctxPct >= 85 ? "crit" : ctxPct >= 60 ? "warn" : "";
   const ctxDetail = sess && sess.ctx_tok && sess.ctx_window ? ` (${humanTok(sess.ctx_tok)} / ${humanTok(sess.ctx_window)} tokens)` : "";
-  const ctxWidget = ctxPct > 0
+  const ctxWidget = hasCtx
     ? `<span class="chat-ctx-bar" title="Context window usage: ${ctxPct}%${esc(ctxDetail)}"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span>`
     : "";
   const modelChip = sess && sess.model ? `<span class="pv-model-chip" title="Active model: ${esc(sess.model)}">${esc(sess.model)}</span>` : "";

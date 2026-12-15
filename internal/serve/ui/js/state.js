@@ -493,7 +493,7 @@ export function cellPlainText(colKey, s) {
     case "effort": return s.effort || "";
     case "opened": return s.last_opened ? ageOf(s.last_opened) : "?";
     case "age": return ageOf(s.last || s.created);
-    case "ctx": return s.ctx_pct ? s.ctx_pct + "%" : "";
+    case "ctx": return (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) ? (s.ctx_pct || 0) + "%" : "";
     case "ctx_ratio": return (s.ctx_tok && s.ctx_window) ? `${humanTok(s.ctx_tok)}/${humanTok(s.ctx_window)}` : "";
     case "cost": return costStr(s);
     case "tokens": return (s.in_tok || s.out_tok) ? `${humanTok(s.in_tok)}/${humanTok(s.out_tok)}` : "-";
@@ -553,9 +553,10 @@ export function cellHTML(colKey, s, w) {
       return `<span class="${ageClass(ts)}">${esc(ageOf(ts) || "?")}</span>`;
     }
     case "ctx": {
-      if (!s.ctx_pct) return "";
-      const cls = s.ctx_pct >= 85 ? "c-red-b" : s.ctx_pct >= 60 ? "c-yellow" : "";
-      return `<span class="${cls}">${s.ctx_pct}%</span>`;
+      if (!(s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0))) return "";
+      const pct = s.ctx_pct || 0;
+      const cls = pct >= 85 ? "c-red-b" : pct >= 60 ? "c-yellow" : "";
+      return `<span class="${cls}">${pct}%</span>`;
     }
     case "ctx_ratio": {
       if (!s.ctx_tok || !s.ctx_window) return "";
@@ -630,9 +631,12 @@ export function cellTooltip(colKey, s) {
       return ts ? `Last activity: ${new Date(ts).toLocaleString()}` : "";
     }
     case "ctx":
-    case "ctx_ratio":
-      if (!s.ctx_pct && !s.ctx_tok) return "";
-      return `Context window: ${s.ctx_pct ? s.ctx_pct + "%" : ""}${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)} / ${humanTok(s.ctx_window)} tokens)` : ""}`.trim();
+    case "ctx_ratio": {
+      const hasCtx = Boolean(s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0));
+      if (!hasCtx && !s.ctx_tok) return "";
+      const pct = hasCtx ? `${s.ctx_pct || 0}%` : "";
+      return `Context window: ${pct}${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)} / ${humanTok(s.ctx_window)} tokens)` : ""}`.trim();
+    }
     case "cost": return s.has_cost ? `Total cost: $${s.cost.toFixed(4)}` : "No cost reported";
     case "tokens": return (s.in_tok || s.out_tok) ? `Tokens: ${s.in_tok.toLocaleString()} in / ${s.out_tok.toLocaleString()} out` : "No token usage reported";
     case "dir": return s.dir ? `Directory: ${s.dir}${s.dir_exists === false ? " (missing on disk)" : ""}` : "";

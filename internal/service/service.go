@@ -191,6 +191,7 @@ type SessionView struct {
 	Failed       bool      `json:"failed,omitempty"`
 	DirExists    bool      `json:"dir_exists"`
 	CtxPct       int       `json:"ctx_pct,omitempty"`
+	HasCtx       bool      `json:"has_ctx,omitempty"`
 	LocationKey  string    `json:"location_key,omitempty"`
 	LocationPath string    `json:"location_path,omitempty"`
 	PaneID       string    `json:"pane_id,omitempty"`
@@ -427,8 +428,10 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			DirExists:    rt.DirExists,
 			Locator:      locators[key],
 		}
+		var screenCtx string
 		if p, ok := paneBySession[sess.ID]; ok && sess.Host == "" {
 			sv.PaneID = p.ID
+			screenCtx = p.ScreenContext
 			if p.Location.IsTarget() {
 				sv.LocationKey = p.Location.Key()
 				sv.LocationPath = p.Location.DisplayPath()
@@ -444,17 +447,17 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			sv.Cost = cost
 			sv.HasCost = true
 		}
-		if sess.CtxTok > 0 {
-			win := sess.CtxWindow
-			if win <= 0 {
-				if h, ok := lookupHarness(cfg.Harnesses, sess.Harness); ok && h.ContextWindows[sess.Model] > 0 {
-					win = h.ContextWindows[sess.Model]
-				} else if info, ok := db[sess.Model]; ok && info.Context > 0 {
-					win = info.Context
-				}
+		ctxSess := sess
+		if ctxSess.CtxWindow <= 0 {
+			if h, ok := lookupHarness(cfg.Harnesses, sess.Harness); ok && h.ContextWindows[sess.Model] > 0 {
+				ctxSess.CtxWindow = h.ContextWindows[sess.Model]
 			}
+		}
+		if pct, win, ok := view.ContextUsage(ctxSess, db, view.RowMeta{ScreenContext: screenCtx}); ok {
+			sv.CtxPct = pct
+			sv.HasCtx = true
 			if win > 0 {
-				sv.CtxPct = min(100, (sess.CtxTok*100)/win)
+				sv.CtxWindow = win
 			}
 		}
 		views = append(views, sv)

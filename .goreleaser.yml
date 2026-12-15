@@ -100,7 +100,7 @@ homebrew_casks:
     repository:
       owner: agentswitch-org
       name: ax-homebrew
-      token: '{{ index .Env "TAP_GITHUB_TOKEN" }}'
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
     skip_upload: '{{ if index .Env "TAP_GITHUB_TOKEN" }}false{{ else }}true{{ end }}'
     directory: Casks
     homepage: https://github.com/agentswitch-org/ax

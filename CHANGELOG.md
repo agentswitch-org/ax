@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1 - 2026-12-15
+
+- Resolve context-window pressure (`Ctx%` / `ctx_ratio`), cost, and reasoning
+  effort for Antigravity (`agy`) effort-suffixed models (such as
+  `gemini-4-neon-xhigh` and `gemini-4-hydrogen-high`), refresh the embedded
+  `models.json` catalog, and overlay user state snapshots on top of embedded
+  defaults so newly bundled models are always available.
+- Share `view.ContextUsage` between TUI and `ax serve`, exposing resolved
+  `ctx_window` and zero-percent context readings cleanly in AX Web.
+- Fix Windows PowerShell quoted `-EncodedCommand` test decoding and GoReleaser
+  Homebrew cask `token` syntax.
+
 ## 0.6.0 - 2026-12-15
 
 - Add `ax serve` with an authenticated, mobile-friendly Web UI, HTTP API, SSE

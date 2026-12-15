@@ -79,6 +79,9 @@ func parseAntigravityWithState(path string, prev *cacheEntry) parseResult {
 		}
 		if r.Type == "PLANNER_RESPONSE" {
 			s.setModel(r.Model)
+			if r.Model != "" {
+				s.Effort = antigravityModelEffort(r.Model)
+			}
 			s.InTok += r.Input
 			s.OutTok += r.Output
 			s.CacheReadT += r.CacheRead
@@ -175,6 +178,9 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 		}
 		s.ID, s.Parent, s.Dir, s.Database = r.ID, r.Parent, antigravityWorkspace(r.Workspaces), path
 		s.Subagent = subagents[r.ID]
+		if s.Effort == "" && s.Model != "" {
+			s.Effort = antigravityModelEffort(s.Model)
+		}
 		if r.Title != "" {
 			s.Title = r.Title
 		} else if s.Title == "" {
@@ -234,6 +240,15 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 		AgyRows: rawRows, AgySubagents: subagents,
 	}
 	return out, entry, updated
+}
+
+func antigravityModelEffort(model string) string {
+	for _, tier := range []string{"minimal", "low", "medium", "high", "xhigh"} {
+		if base, ok := strings.CutSuffix(model, "-"+tier); ok && base != "" {
+			return tier
+		}
+	}
+	return ""
 }
 
 func antigravityWorkspace(raw string) string {

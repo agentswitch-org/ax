@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -28,16 +29,53 @@ type Info struct {
 type DB map[string]Info
 
 func Load() DB {
-	var db DB
-	if axdir.ReadJSON(statePath(), &db) == nil && len(db) > 0 {
-		return db
-	}
-	db = nil
-	json.Unmarshal(embedded, &db)
-	if db == nil {
-		db = DB{}
+	db := DB{}
+	_ = json.Unmarshal(embedded, &db)
+	var stateDB DB
+	if axdir.ReadJSON(statePath(), &stateDB) == nil && len(stateDB) > 0 {
+		maps.Copy(db, stateDB)
 	}
 	return db
+}
+
+// effortSuffixes are reasoning-effort tiers appended to base model IDs by
+// harnesses such as Antigravity (e.g. "gemini-4-neon-xhigh").
+var effortSuffixes = []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"}
+
+// Lookup resolves model metadata by exact ID first, then falls back to
+// stripping reasoning-effort suffixes and provider prefixes when the catalog
+// indexes the base model.
+func (db DB) Lookup(model string) (Info, bool) {
+	if model == "" || len(db) == 0 {
+		return Info{}, false
+	}
+	if info, ok := db[model]; ok {
+		return info, true
+	}
+	if info, ok := db.lookupWithoutEffort(model); ok {
+		return info, true
+	}
+	if i := strings.LastIndexByte(model, '/'); i >= 0 && i+1 < len(model) {
+		short := model[i+1:]
+		if info, ok := db[short]; ok {
+			return info, true
+		}
+		if info, ok := db.lookupWithoutEffort(short); ok {
+			return info, true
+		}
+	}
+	return Info{}, false
+}
+
+func (db DB) lookupWithoutEffort(model string) (Info, bool) {
+	for _, sfx := range effortSuffixes {
+		if base, ok := strings.CutSuffix(model, sfx); ok && base != "" {
+			if info, ok := db[base]; ok {
+				return info, true
+			}
+		}
+	}
+	return Info{}, false
 }
 
 func statePath() string {

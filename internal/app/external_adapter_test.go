@@ -198,11 +198,15 @@ func TestIndexOnlyAdapterLegacyTemplates(t *testing.T) {
 }
 
 func decodeEncodedPowerShell(cmd string) string {
-	_, b64, ok := strings.Cut(cmd, "-EncodedCommand ")
-	if !ok {
+	idx := strings.Index(cmd, "-EncodedCommand")
+	if idx < 0 {
 		return cmd
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	rest := strings.TrimLeft(cmd[idx+len("-EncodedCommand"):], "'\" \t")
+	if i := strings.IndexAny(rest, "'\" \t"); i >= 0 {
+		rest = rest[:i]
+	}
+	raw, err := base64.StdEncoding.DecodeString(rest)
 	if err != nil || len(raw)%2 != 0 {
 		return cmd
 	}
@@ -211,4 +215,17 @@ func decodeEncodedPowerShell(cmd string) string {
 		u16[i] = binary.LittleEndian.Uint16(raw[i*2:])
 	}
 	return string(utf16.Decode(u16))
+}
+
+func TestDecodeEncodedPowerShellQuotedAndUnquoted(t *testing.T) {
+	const b64 = "bABlAGcAYQBjAHkAIABzAHQAYQByAHQAIAAnAG4AZQB3AC0AaQBkACcAIAAtAC0AZgBhAHMAdAA="
+	const want = "legacy start 'new-id' --fast"
+	for _, cmd := range []string{
+		`pwsh.exe -NoProfile -EncodedCommand ` + b64,
+		`cd 'C:\Temp\dir' && & 'C:\Program Files\PowerShell\7\pwsh.exe' '-NoProfile' '-EncodedCommand' '` + b64 + `'`,
+	} {
+		if got := decodeEncodedPowerShell(cmd); got != want {
+			t.Fatalf("decodeEncodedPowerShell(%q) = %q, want %q", cmd, got, want)
+		}
+	}
 }

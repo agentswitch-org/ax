@@ -89,7 +89,68 @@ func TestUpdatePreservesProviderPriority(t *testing.T) {
 		t.Fatalf("update = %d, %v", count, err)
 	}
 	got := Load()
-	if len(got) != 3 || got["shared"] != (Info{}) || got["fallback"].Context != 200 || got["unique"].Context != 300 {
-		t.Fatalf("provider priority changed: %+v", got)
+	var saved DB
+	data, err := os.ReadFile(statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 3 || saved["shared"] != (Info{}) || saved["fallback"].Context != 200 || saved["unique"].Context != 300 {
+		t.Fatalf("provider priority changed in saved snapshot: %+v", saved)
+	}
+	if got["shared"] != (Info{}) || got["fallback"].Context != 200 || got["unique"].Context != 300 {
+		t.Fatalf("Load did not preserve updated snapshot entries: %+v", got)
+	}
+}
+
+func TestLoadOverlaysStateSnapshotOverEmbedded(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(statePath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	override := DB{
+		"gemini-4-neon": {Context: 999999},
+		"custom-model":  {Context: 64000},
+	}
+	data, err := json.Marshal(override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db := Load()
+	if got, ok := db.Lookup("gemini-4-neon"); !ok || got.Context != 999999 {
+		t.Fatalf("state snapshot override lost: got=%+v ok=%v", got, ok)
+	}
+	if got, ok := db.Lookup("custom-model"); !ok || got.Context != 64000 {
+		t.Fatalf("state-only model lost: got=%+v ok=%v", got, ok)
+	}
+	// Newly embedded models absent from an older state snapshot remain available.
+	if got, ok := db.Lookup("gemini-4-hydrogen"); !ok || got.Context <= 0 {
+		t.Fatalf("embedded fallback model missing behind partial state snapshot: got=%+v ok=%v", got, ok)
+	}
+}
+
+func TestLookupResolvesEffortSuffixAndProviderPrefix(t *testing.T) {
+	db := DB{
+		"gemini-4-neon":     {Context: 1048576, Input: 3, Output: 15, CacheRead: 0.15},
+		"gemini-4-hydrogen": {Context: 1048576, Input: 1.5, Output: 7.5},
+		"exact-model-high":  {Context: 32768},
+		"exact-model":       {Context: 128000},
+	}
+	if got, ok := db.Lookup("gemini-4-neon-xhigh"); !ok || got.Context != 1048576 {
+		t.Fatalf("Lookup effort-suffixed model = (%+v, %v), want 1048576", got, ok)
+	}
+	if got, ok := db.Lookup("google/gemini-4-hydrogen-high"); !ok || got.Context != 1048576 {
+		t.Fatalf("Lookup provider+effort model = (%+v, %v), want 1048576", got, ok)
+	}
+	if got, ok := db.Lookup("exact-model-high"); !ok || got.Context != 32768 {
+		t.Fatalf("Lookup exact match overridden = (%+v, %v), want 32768", got, ok)
+	}
+	if _, ok := db.Lookup("unknown-model-xhigh"); ok {
+		t.Fatal("Lookup unexpectedly matched unknown model")
 	}
 }

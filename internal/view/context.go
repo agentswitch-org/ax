@@ -29,11 +29,31 @@ func readContext(s session.Session, db models.DB, m RowMeta) contextReading {
 			}
 		}
 	}
-	limit := cmp.Or(s.CtxWindow, screenLimit, db[s.Model].Context)
+	modelLimit := 0
+	if info, ok := db.Lookup(s.Model); ok {
+		modelLimit = info.Context
+	}
+	limit := cmp.Or(s.CtxWindow, screenLimit, modelLimit)
 	if s.CtxTok <= 0 || limit <= 0 {
 		return contextReading{pressure: -1}
 	}
 	return contextReading{used: s.CtxTok, limit: limit, pressure: float64(s.CtxTok) / float64(limit)}
+}
+
+// ContextUsage returns the rounded context-window percentage (0..100) and
+// resolved token window for s, matching the TUI ctx and ctx_ratio columns.
+func ContextUsage(s session.Session, db models.DB, m RowMeta) (pct, limit int, ok bool) {
+	r := readContext(s, db, m)
+	if r.pressure < 0 {
+		return 0, 0, false
+	}
+	p := int(math.Round(100 * r.pressure))
+	if p < 0 {
+		p = 0
+	} else if p > 100 {
+		p = 100
+	}
+	return p, r.limit, true
 }
 
 func parseContextWindow(text string) int {

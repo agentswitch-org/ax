@@ -316,6 +316,23 @@ func TestAntigravityDirectoryInheritance(t *testing.T) {
 	}
 }
 
+func TestAntigravityModelEffortExtraction(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	raw := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-15T01:00:00Z","content":"hi"}
+{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-15T01:00:01Z","model":"gemini-4-neon-xhigh","input_tokens":10000,"cache_read_tokens":500000,"output_tokens":200,"content":"hello"}
+`
+	if err := os.WriteFile(f, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := parseAntigravity(f)
+	if s == nil {
+		t.Fatal("parseAntigravity returned nil")
+	}
+	if s.Model != "gemini-4-neon-xhigh" || s.Effort != "xhigh" || s.CtxTok != 510000 {
+		t.Fatalf("parsed antigravity = (model=%q effort=%q ctx=%d), want (gemini-4-neon-xhigh, xhigh, 510000)", s.Model, s.Effort, s.CtxTok)
+	}
+}
+
 func BenchmarkAntigravityIndexNested(b *testing.B) {
 	for _, n := range []int{100, 1000, 5000} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {

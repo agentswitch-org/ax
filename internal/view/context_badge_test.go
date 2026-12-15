@@ -131,3 +131,33 @@ func TestPreviewContextOmitsUnavailableMeasurements(t *testing.T) {
 		t.Fatalf("missing context percent in preview: %q", got)
 	}
 }
+
+func TestContextAndCostResolveEffortSuffixedAntigravityModels(t *testing.T) {
+	db := models.DB{
+		"gemini-4-neon": {Context: 1048576, Input: 3, Output: 15, CacheRead: 0.15},
+	}
+	s := session.Session{
+		Details: session.Details{
+			Harness:    "agy",
+			Model:      "gemini-4-neon-xhigh",
+			InTok:      100000,
+			OutTok:     20000,
+			CacheReadT: 400000,
+			CtxTok:     500000,
+		},
+	}
+	pct, limit, ok := ContextUsage(s, db, RowMeta{})
+	if !ok || pct != 48 || limit != 1048576 {
+		t.Fatalf("ContextUsage = (%d, %d, %v), want (48, 1048576, true)", pct, limit, ok)
+	}
+	cfg := config.Config{Columns: []string{"ctx", "ctx_ratio"}}
+	if got := StripANSI(columnAt(cfg, 0).cell(s, db, RowMeta{}, 8, 0)); got != "48%" {
+		t.Fatalf("ctx cell = %q, want 48%%", got)
+	}
+	if got := StripANSI(columnAt(cfg, 1).cell(s, db, RowMeta{}, 16, 0)); got != "500K/1049K" {
+		t.Fatalf("ctx_ratio cell = %q, want 500K/1049K", got)
+	}
+	if got := Cost(s, db); got <= 0 {
+		t.Fatalf("Cost = %v, want > 0", got)
+	}
+}

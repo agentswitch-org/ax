@@ -705,7 +705,7 @@ export function renderPreview() {
   const metaItems = [
     { txt: lastStr, tip: (s.last || s.created) ? `Last activity: ${new Date(s.last || s.created).toLocaleString()}` : "No output yet" },
     { txt: `in ${humanTok(s.in_tok)} / out ${humanTok(s.out_tok)}`, tip: `Tokens: ${(s.in_tok || 0).toLocaleString()} input / ${(s.out_tok || 0).toLocaleString()} output` },
-    s.ctx_pct ? { txt: `ctx ${s.ctx_pct}%`, tip: `Context window usage: ${s.ctx_pct}%${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)}/${humanTok(s.ctx_window)})` : ""}` } : null,
+    (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) ? { txt: `ctx ${s.ctx_pct || 0}%`, tip: `Context window usage: ${s.ctx_pct || 0}%${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)}/${humanTok(s.ctx_window)})` : ""}` } : null,
     s.has_cost ? { txt: costStr(s), tip: `Estimated session cost: $${s.cost.toFixed(4)}` } : null,
     s.location_path ? { txt: s.location_path, tip: `Mux Target Location: ${s.location_path}` } : null,
     s.dir ? { txt: tildeTail(s.dir, 0), tip: `Working directory: ${s.dir}` } : null,

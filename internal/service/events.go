@@ -278,6 +278,9 @@ func sessionViewEqual(a, b SessionView) bool {
 		a.PaneID == b.PaneID &&
 		a.Last.Equal(b.Last) &&
 		a.CtxPct == b.CtxPct &&
+		a.HasCtx == b.HasCtx &&
+		a.CtxTok == b.CtxTok &&
+		a.CtxWindow == b.CtxWindow &&
 		slices.Equal(a.Labels, b.Labels)
 }
 

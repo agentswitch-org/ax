@@ -817,3 +817,45 @@ func TestServiceHonorsExternalAdapterDirectory(t *testing.T) {
 		t.Fatal(m.dirs)
 	}
 }
+
+func TestListSessionsResolvesAntigravityContextWindowAndCost(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := config.Config{Harnesses: []config.Harness{{Name: "agy", Format: "antigravity"}}}
+	svc := New(Options{
+		Mux:        &fakeMux{active: false},
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{
+				{
+					Details: session.Details{
+						ID:         "agy-1",
+						Harness:    "agy",
+						Model:      "gemini-4-neon-xhigh",
+						InTok:      100000,
+						OutTok:     10000,
+						CacheReadT: 400000,
+						CtxTok:     500000,
+					},
+					Effort: "xhigh",
+				},
+			}
+		},
+	})
+	resp, err := svc.Snapshot(t.Context(), ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Sessions) != 1 {
+		t.Fatalf("sessions = %+v", resp.Sessions)
+	}
+	sv := resp.Sessions[0]
+	if !sv.HasCtx || sv.CtxPct != 48 || sv.CtxWindow != 1048576 {
+		t.Fatalf("agy context = (has_ctx=%v pct=%d win=%d), want (true, 48, 1048576)", sv.HasCtx, sv.CtxPct, sv.CtxWindow)
+	}
+	if !sv.HasCost || sv.Cost <= 0 {
+		t.Fatalf("agy cost = (has_cost=%v cost=%v), want > 0", sv.HasCost, sv.Cost)
+	}
+	if sv.Effort != "xhigh" {
+		t.Fatalf("agy effort = %q, want xhigh", sv.Effort)
+	}
+}
