@@ -172,8 +172,12 @@ export function setMobileDrawer(open) {
 }
 
 export function syncVisualViewport() {
-  const h = window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight;
-  if (h > 0) document.documentElement.style.setProperty("--vvh", h + "px");
+  const vv = window.visualViewport;
+  if (vv && vv.scale !== 1) return;
+  const style = document.documentElement.style;
+  const h = Math.round(vv ? vv.height : window.innerHeight);
+  if (h > 0) style.setProperty("--vvh", h + "px");
+  style.setProperty("--vv-top", Math.round(vv?.offsetTop || 0) + "px");
 }
 
 export function saveSplits() {
@@ -418,7 +422,8 @@ export function statusRank(s) {
   return 6;
 }
 
-export function statusHTML(s, forFooter = false) {
+export function statusHTML(s, context = "row") {
+  const forFooter = context !== "row";
   if (s.waiting === "input") return `<span class="c-red-b">${forFooter ? "needs input" : "needs you"}</span>`;
   if (s.waiting === "auth") return `<span class="c-yellow-b">needs auth</span>`;
   if (s.waiting === "done") return `<span class="c-green-b">${forFooter ? "✓ review ready" : "✓ review"}</span>`;
@@ -426,7 +431,7 @@ export function statusHTML(s, forFooter = false) {
   if (s.failed) return `<span class="c-red-b">${forFooter ? "failed" : "✗ failed"}</span>`;
   if (s.done) return `<span class="c-cyan-b">${forFooter ? "done" : "✓ done"}</span>`;
   if (s.activity === "working") {
-    const sp = forFooter ? `<span class="spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span> ` : "";
+    const sp = context === "pane" ? `<span class="spin-glyph">${SPINNER[S.frame]}</span> ` : "";
     return `<span class="c-green">${sp}working</span>`;
   }
   if (s.state === "live") return `<span class="c-dim">idle</span>`;
@@ -475,7 +480,7 @@ export function cellPlainText(colKey, s) {
 export function cellHTML(colKey, s, w) {
   switch (colKey) {
     case "host": return esc(s.host || "");
-    case "status": return statusHTML(s, false);
+    case "status": return statusHTML(s);
     case "lifecycle": {
       const p = s.display_phase || "";
       const cls = p.includes("working") ? "c-green-b" : p.includes("waiting") || p.includes("done") ? "c-cyan-b" : p === "crashed" ? "c-yellow-b" : "c-dim";
@@ -494,9 +499,9 @@ export function cellHTML(colKey, s, w) {
     case "spin": {
       const level = attentionLevel(s);
       if (level) return `<span class="attn-dot ${level === 2 ? "red" : "yellow"}"></span>`;
-      return s.activity === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[0]}</span>` : "";
+      return cellPlainText("status", s) === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[0]}</span>` : "";
     }
-    case "activity": return statusHTML(s, false);
+    case "activity": return statusHTML(s);
     case "yolo": return s.yolo ? `<span class="c-yolo">☠︎</span>` : "";
     case "name": return esc(displayName(s));
     case "run": return esc(s.group || "");
@@ -574,7 +579,7 @@ export function cellTooltip(colKey, s) {
       const level = attentionLevel(s);
       if (level === 2) return s.waiting === "auth" ? "Needs authorization" : "Needs your input";
       if (level === 1) return s.failed ? "Unread failure" : "Unread update";
-      return s.activity === "working" ? "Agent is actively working" : "";
+      return cellPlainText("status", s) === "working" ? "Agent is actively working" : "";
     }
     case "activity": return `Activity: ${cellPlainText("activity", s) || "idle"}`;
     case "yolo": return s.yolo ? "YOLO permission bypass enabled (press Y to toggle)" : "Standard permissions (press Y to toggle YOLO)";

@@ -275,7 +275,7 @@ export function renderLocations() {
 
     const foldBtn = r.kind === "parent" && !filtering
       ? (r.childCount > 0
-          ? `<button type="button" class="loc-fold-btn" data-fold-i="${i}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${r.collapsed ? "▸" : "▾"}</button>`
+          ? `<button type="button" class="loc-fold-btn" data-fold-i="${i}" aria-expanded="${!r.collapsed}" aria-label="${r.collapsed ? "Expand" : "Collapse"} ${esc(r.label)}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${r.collapsed ? "▸" : "▾"}</button>`
           : `<span class="loc-fold-spacer"></span>`)
       : "";
     const countTag = r.kind === "parent" && r.collapsed && r.childCount > 0 && !filtering

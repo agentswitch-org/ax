@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, keyFor, serializeLocation, sessionPath, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, isMobile, keyFor, serializeLocation, sessionPath, tildeTail } from "./state.js";
 import { locSelection, locationControls, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { availableHosts, clearSelection, currentSession, mutableSelection, refreshSnapshot, render, resumeSession } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
@@ -10,16 +10,19 @@ export function closeModal() {
   $("modal-backdrop").innerHTML = "";
 }
 
-export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640) {
+export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640, actions = "") {
   const bd = $("modal-backdrop");
-  bd.innerHTML = `<div class="modal-box" style="width:min(${widthPx}px, calc(100vw - 24px))">
+  bd.innerHTML = `<div class="modal-box" role="dialog" aria-label="${esc(title)}" style="width:min(${widthPx}px, calc(100vw - 24px))">
     <div class="modal-head">
       <span class="c-cyan-b">${esc(title)}</span>
       <span class="c-dim">${esc(subtitle || "")}</span>
+      ${actions ? "" : '<button type="button" class="mobile-only rail-icon-btn modal-close" aria-label="Close">×</button>'}
     </div>
     <div class="modal-body">${bodyHTML}</div>
+    ${actions ? `<div class="modal-actions">${actions}</div>` : ""}
     <div class="modal-foot">${footHTML || '<span><kbd class="kbd">esc</kbd> close</span>'}</div>
   </div>`;
+  bd.querySelector(".modal-close")?.addEventListener("click", closeModal);
   bd.hidden = false;
 }
 
@@ -211,7 +214,7 @@ export function renderHelpModal() {
 
   const filterHTML = `<div class="modal-filter">
     <span id="help-filter-prefix" class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
-    <input id="help-filter-in" type="text" value="${esc(m.filter)}" placeholder="/ to search keys or descriptions…" ${m.typing ? "" : "readonly"}>
+    <input id="help-filter-in" type="text" value="${esc(m.filter)}" placeholder="${isMobile() ? "Search keybindings" : "/ to search keys or descriptions…"}" ${m.typing ? "" : "readonly"}>
     <span id="help-match-count" class="c-dim mono" style="font-size:11px;margin-left:auto">${m.filter.trim() ? `${total} match${total === 1 ? "" : "es"}` : ""}</span>
   </div>`;
 
@@ -261,7 +264,7 @@ export function renderColumnsModal() {
 
   const filterHTML = `<div class="modal-filter">
     <span class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
-    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="i to filter columns" ${m.typing ? "" : "readonly"}>
+    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="Filter columns" ${m.typing ? "" : "readonly"}>
   </div>`;
   const rowsHTML = items.map((c, i) => {
     const on = S.columns.includes(c.key);
@@ -284,12 +287,7 @@ export function renderColumnsModal() {
       toggleColumnInModal();
     });
   });
-  const fin = $("pop-filter-in");
-  if (m.typing && fin) {
-    fin.focus();
-    fin.setSelectionRange(fin.value.length, fin.value.length);
-    fin.addEventListener("input", () => { m.filter = fin.value; renderColumnsModal(); });
-  }
+  bindPopupFilter(m, renderColumnsModal);
 }
 
 export function toggleColumnInModal() {
@@ -660,10 +658,10 @@ export function renderNewSessionModal() {
           : `<span class="mono" style="font-size:12.5px">${esc(it.label)}</span>`;
         return `<div class="pop-row ${sel ? "selected" : ""}" data-nsdd="${di}">
           ${lbl}
-          ${it.meta ? `<span class="c-dim mono" style="margin-left:auto;font-size:11px;overflow:hidden;text-overflow:ellipsis">${esc(it.meta)}</span>` : ""}
+          ${it.meta && !(isMobile() && it.isHarness) ? `<span class="c-dim mono" style="margin-left:auto;font-size:11px;overflow:hidden;text-overflow:ellipsis">${esc(it.meta)}</span>` : ""}
         </div>`;
       }).join("") || `<div class="pop-row c-dim">${emptyText}</div>`;
-      const filterPH = key === "dir"
+      const filterPH = isMobile() ? (key === "dir" ? "Directory path" : "Filter") : key === "dir"
         ? `type / or ~/ to browse ${m.values.host} directories`
         : "i to filter or type custom value";
       ddHTML = `<div class="ns-dd">
@@ -715,11 +713,10 @@ export function renderNewSessionModal() {
     ${rowHTML("model", "Model", makeTextCtrl("model", "Harness default"), { caret: true })}
     ${rowHTML("args", "Arguments", makeTextCtrl("args", "Optional CLI flags"))}
     ${rowHTML("yolo", "Permissions", yoloCtrl)}
-    <div class="ns-actions">
-      <button type="button" class="term-btn" id="ns-cancel">Cancel</button>
-      <button type="button" class="term-btn primary ${m.cursor === launchIdx ? "selected" : ""}" id="ns-launch" ${launchDisabled ? "disabled" : ""} style="${m.cursor === launchIdx ? "outline:2px solid var(--border-focus);outline-offset:2px" : ""}">${hs.status === "checking" ? "Checking…" : "Launch"}</button>
-    </div>
   </div>`;
+  const actions = `
+      <button type="button" class="term-btn" id="ns-cancel">Cancel</button>
+      <button type="button" class="term-btn primary ${m.cursor === launchIdx ? "selected" : ""}" id="ns-launch" ${launchDisabled ? "disabled" : ""} style="${m.cursor === launchIdx ? "outline:2px solid var(--border-focus);outline-offset:2px" : ""}">${hs.status === "checking" ? "Checking…" : "Launch"}</button>`;
 
   const footHTML = ddOpen
     ? `<span><kbd class="kbd">j/k</kbd> select · <kbd class="kbd">i</kbd> filter · <kbd class="kbd">enter</kbd> choose · <kbd class="kbd">esc</kbd> back</span>`
@@ -727,11 +724,12 @@ export function renderNewSessionModal() {
       ? `<span><kbd class="kbd">enter</kbd> next · <kbd class="kbd">ctrl+enter</kbd> launch · <kbd class="kbd">esc</kbd> done editing</span>`
       : `<span><kbd class="kbd">j/k</kbd> move · <kbd class="kbd">enter</kbd> edit · <kbd class="kbd">space</kbd> toggle · <kbd class="kbd">ctrl+enter</kbd> launch</span>`;
 
-  showModal(m.withArgs ? "New Session (with args)" : "New Session", "", bodyHTML, footHTML, 540);
+  showModal(m.withArgs ? "New Session (with args)" : "New Session", "", bodyHTML, footHTML, 540, actions);
 
   const bd = $("modal-backdrop");
   bd.querySelectorAll(".ns-row[data-nsf]").forEach((el) => {
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (event) => {
+      if (event.target === $("ns-edit-in")) return;
       const idx = Number(el.dataset.nsf);
       const f = m.fields[idx];
       m.cursor = idx;
@@ -739,7 +737,7 @@ export function renderNewSessionModal() {
         m.values.yolo = !m.values.yolo;
         m.mode = "normal";
       } else if (f === "host" || f === "harness" || f === "target" || f === "dir" || (f === "model" && (m.modelsByHarness[m.values.harness] || new Set()).size)) {
-        m.mode = (m.mode === "dropdown" && activeField === f) ? "normal" : "dropdown";
+        m.mode = (ddOpen && activeField === f) ? "normal" : "dropdown";
         m.ddFilter = "";
         m.ddCursor = 0;
         if (f === "dir" && m.mode === "dropdown") {
@@ -775,6 +773,13 @@ export function renderNewSessionModal() {
     });
   }
   const ddIn = $("ns-dd-in");
+  if (ddIn && m.mode === "dropdown") {
+    ddIn.addEventListener("click", () => {
+      m.mode = "dropdown_filter";
+      renderNewSessionModal();
+    });
+    if (isMobile()) bd.querySelector(".ns-dd").scrollIntoView({ block: "nearest" });
+  }
   if (ddIn && m.mode === "dropdown_filter") {
     ddIn.focus();
     ddIn.setSelectionRange(ddIn.value.length, ddIn.value.length);
@@ -941,7 +946,7 @@ export function openMoveSessionModal() {
   if (!selected) return;
   const liveLocs = (S.allLocRows.length ? S.allLocRows : S.locRows).filter((r) => r.live && r.loc && !r.loc.remote);
   if (!liveLocs.length) { flash("no live Targets available", true); return; }
-  openDestinationModal(`Move to target (${selected.length})`, "move", liveLocs, async (dest) => {
+  openDestinationModal(`Move to Target (${selected.length})`, "move", liveLocs, async (dest) => {
     for (const s of selected) {
       await api(sessionPath(s, "/move"), {
         method: "POST",
@@ -965,7 +970,7 @@ export function renderDestinationModal() {
   m.cursor = Math.max(0, Math.min(m.items.length - 1, m.cursor));
   const filterHTML = `<div class="modal-filter">
     <span class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
-    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="i to filter" ${m.typing ? "" : "readonly"}>
+    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="Filter Locations" ${m.typing ? "" : "readonly"}>
   </div>`;
   const rowsHTML = m.items.map((r, i) => {
     const sel = i === m.cursor;
@@ -981,12 +986,18 @@ export function renderDestinationModal() {
   $("modal-backdrop").querySelectorAll(".pop-row[data-mi]").forEach((el) => {
     el.addEventListener("click", () => { m.cursor = Number(el.dataset.mi); executeDestinationModal(); });
   });
+  bindPopupFilter(m, renderDestinationModal);
+}
+
+function bindPopupFilter(m, redraw) {
   const fin = $("pop-filter-in");
-  if (m.typing && fin) {
-    fin.focus();
-    fin.setSelectionRange(fin.value.length, fin.value.length);
-    fin.addEventListener("input", () => { m.filter = fin.value; renderDestinationModal(); });
+  if (!m.typing) {
+    fin.addEventListener("click", () => { m.typing = true; redraw(); });
+    return;
   }
+  fin.focus();
+  fin.setSelectionRange(fin.value.length, fin.value.length);
+  fin.addEventListener("input", () => { m.filter = fin.value; redraw(); });
 }
 
 export async function executeDestinationModal() {
@@ -1032,12 +1043,10 @@ export function renderConfirmModal() {
   const m = S.modal;
   if (!m || m.type !== "confirm") return;
   showModal(m.title, "",
-    `<p style="margin:4px 0 12px">${esc(m.message)}</p>
-    <div style="display:flex;justify-content:flex-end;gap:8px">
-      <button type="button" class="term-btn${!m.choice ? " primary" : ""}" id="cf-no">no (esc)</button>
-      <button type="button" class="term-btn danger${m.choice ? " primary" : ""}" id="cf-yes">${esc(m.dangerLabel)} (y)</button>
-    </div>`,
-    `<span><b class="c-bold">←/→</b> choose  <b class="c-bold">enter</b> ${m.choice ? esc(m.dangerLabel) : "cancel"}  <b class="c-bold">y</b> confirm  <b class="c-bold">n / esc</b> cancel</span>`, 460);
+    `<p style="margin:4px 0">${esc(m.message)}</p>`,
+    `<span><b class="c-bold">←/→</b> choose  <b class="c-bold">enter</b> ${m.choice ? esc(m.dangerLabel) : "cancel"}  <b class="c-bold">y</b> confirm  <b class="c-bold">n / esc</b> cancel</span>`, 460,
+    `<button type="button" class="term-btn${!m.choice ? " primary" : ""}" id="cf-no">${isMobile() ? "Cancel" : "no (esc)"}</button>
+     <button type="button" class="term-btn danger${m.choice ? " primary" : ""}" id="cf-yes">${esc(m.dangerLabel)}${isMobile() ? "" : " (y)"}</button>`);
   $("cf-no").addEventListener("click", closeModal);
   $("cf-yes").addEventListener("click", async () => { const fn = m.onConfirm; closeModal(); await fn(); });
 }
@@ -1046,7 +1055,7 @@ export function openRenameSessionModal() {
   if (S.readOnly) { flash("read-only mode", true); return; }
   const s = currentSession();
   if (!canMutateSession(s)) return;
-  openSimpleInputModal("Rename session", "name", s.name || "", s.title || s.id, async (val) => {
+  openSimpleInputModal("Rename Session", "name", s.name || "", s.title || s.id, async (val) => {
     try {
       await api(sessionPath(s), { method: "PATCH", body: JSON.stringify({ name: val.trim() }) });
       flash("renamed session");
@@ -1092,7 +1101,7 @@ export function confirmKillSelected() {
   if (!selected) return;
   const live = selected.filter((s) => s.state === "live");
   if (!live.length) { flash("no live sessions selected", true); return; }
-  openConfirmModal("Stop session", `Stop ${live.length} running session${live.length === 1 ? "" : "s"} and close pane?`, "stop", async () => {
+  openConfirmModal("Stop Session", `Stop ${live.length} running Session${live.length === 1 ? "" : "s"} and close pane?`, "Stop", async () => {
     try {
       await Promise.all(live.map((s) => api(sessionPath(s), { method: "DELETE" })));
       clearSelection();
@@ -1218,6 +1227,6 @@ export function openMoveOrSwapLocationModal(verb) {
       method: "POST",
       body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(src.loc), verb, destination: serializeLocation(dest.loc) }),
     });
-    flash(`${verb === "swap" ? "swapped" : "moved"} ${src.path} ↔ ${dest.path}`);
+    flash(`${verb === "swap" ? "swapped" : "moved"} ${src.path} ↔︎ ${dest.path}`);
   });
 }

@@ -1,4 +1,4 @@
-import { $, S, SPINNER, api, applyHighlight, canMutateSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
+import { $, S, api, applyHighlight, canMutateSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 
@@ -427,7 +427,6 @@ export function selectTargetPane(paneId, syncMux = true) {
       if (singlePane) el.hidden = pid !== paneId;
     });
     renderTargetBar();
-    renderMobilePaneStrip();
     const ptySt = T.ptyMap && T.ptyMap[paneId];
     if (ptySt && ptySt.fit) {
       requestAnimationFrame(() => { try { ptySt.fit.fit(); } catch {} });
@@ -527,6 +526,7 @@ export function renderTargetBar() {
   if (!T || !T.layout) return;
   const layout = T.layout;
   const loc = layout.location || {};
+  renderMobilePaneStrip();
   const parentName = loc.session || loc.session_id || "";
   const siblings = layout.siblings || [];
 
@@ -535,20 +535,50 @@ export function renderTargetBar() {
   const splitVSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>`;
   const splitHSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>`;
 
-  const tabsHTML = siblings.length > 0
-    ? `<span class="target-parent-lbl" title="Location: ${esc(parentName)}">${esc(parentName)}</span><span class="target-sep">/</span><div class="target-tabs">${
-        siblings.map((sb, idx) => {
-          const cnt = sb.agents > 0 ? `<span class="tab-cnt" title="${sb.agents} agent Session${sb.agents === 1 ? "" : "s"} in this Target">${sb.agents}</span>` : "";
-          const sbTip = `${sb.active ? "Active Target" : "Switch to Target"}: ${sb.label}${sb.agents > 0 ? ` (${sb.agents} Session${sb.agents === 1 ? "" : "s"})` : ""} · Ctrl-s n/p`;
-          return `<button type="button" class="target-tab${sb.active ? " active" : ""}" data-sib-idx="${idx}" title="${esc(sbTip)}">${esc(sb.label)}${cnt}</button>`;
-        }).join("")
-      }${layout.controllable && !S.readOnly ? `<button type="button" class="target-tab" id="tb-new-target" title="New Target in ${esc(parentName)} (Ctrl-s c)" aria-label="New Target">${plusSvg}</button>` : ""}</div>`
-    : `<span class="c-bold" style="overflow:hidden;text-overflow:ellipsis" title="${esc(layout.label || "Target")}">${esc(layout.label || "Target")}</span>`;
+  const label = layout.label || "Target";
+  const newTarget = layout.controllable && !S.readOnly && siblings.length
+    ? `<button type="button" class="target-tab" id="tb-new-target" title="New Target in ${esc(parentName)} (Ctrl-s c)" aria-label="New Target">${plusSvg}</button>` : "";
+  let tabsHTML = `<span class="c-bold target-label" title="${esc(label)}">${esc(label)}</span>`;
+  if (isMobile()) {
+    if (siblings.length > 1) {
+      const options = siblings.map((sb, idx) => `<option value="${idx}"${sb.active ? " selected" : ""}>${esc(sb.label)}</option>`).join("");
+      const active = siblings.some((sb) => sb.active);
+      tabsHTML = `<select id="tb-target" aria-label="Target">${active ? "" : `<option selected disabled value="">${esc(label)}</option>`}${options}</select>`;
+    }
+    tabsHTML += newTarget;
+  } else if (siblings.length) {
+    const tabs = siblings.map((sb, idx) => {
+      const cnt = sb.agents > 0 ? `<span class="tab-cnt" title="${sb.agents} agent Session${sb.agents === 1 ? "" : "s"} in this Target">${sb.agents}</span>` : "";
+      const sbTip = `${sb.active ? "Active Target" : "Switch to Target"}: ${sb.label}${sb.agents > 0 ? ` (${sb.agents} Session${sb.agents === 1 ? "" : "s"})` : ""} · Ctrl-s n/p`;
+      return `<button type="button" class="target-tab${sb.active ? " active" : ""}" data-sib-idx="${idx}" title="${esc(sbTip)}">${esc(sb.label)}${cnt}</button>`;
+    }).join("");
+    tabsHTML = `<span class="target-parent-lbl" title="Location: ${esc(parentName)}">${esc(parentName)}</span><span class="target-sep">/</span><div class="target-tabs">${tabs}${newTarget}</div>`;
+  }
 
-  $("term-bar-left").innerHTML = [
-    `<button type="button" class="term-btn" id="tb-detach" title="Return to Sessions (Ctrl-s a or Esc)">${backSvg}<span>Sessions</span></button>`,
+  const left = $("term-bar-left");
+  const leftHTML = [
+    `<button type="button" class="term-btn" id="tb-detach" aria-label="Return to Sessions" title="Return to Sessions (Ctrl-s a or Esc)">${backSvg}<span>Sessions</span></button>`,
     tabsHTML,
   ].join("");
+
+  if (left._lastHTML !== leftHTML || left._siblings !== siblings) {
+    left._lastHTML = leftHTML;
+    left._siblings = siblings;
+    left.innerHTML = leftHTML;
+    $("tb-detach")?.addEventListener("click", () => closeWorkspace(true));
+    $("tb-new-target")?.addEventListener("click", () => runTargetAction("new_target"));
+    $("tb-target")?.addEventListener("change", (event) => {
+      const sb = siblings[event.target.value];
+      event.target.selectedIndex = Math.max(0, siblings.findIndex((item) => item.active));
+      if (sb?.location && !sb.active) switchTargetSibling(sb.location);
+    });
+    left.querySelectorAll(".target-tab[data-sib-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sb = siblings[Number(btn.dataset.sibIdx)];
+        if (sb && sb.location && !sb.active) switchTargetSibling(sb.location);
+      });
+    });
+  }
 
   const resizing = T.modalChord === "resize" || Date.now() < (T.resizeUntil || 0);
   const prefBadge = T.prefix
@@ -563,7 +593,7 @@ export function renderTargetBar() {
   const zoomBadge = layout.zoomed
     ? `<button type="button" class="term-btn primary" id="tb-unzoom" title="Unzoom active pane to restore split layout (Ctrl-s z)">Zoomed</button>`
     : "";
-  const splitBtns = !isMobile() && (layout.controllable || !layout.live) && !S.readOnly
+  const splitBtns = (layout.controllable || !layout.live) && !S.readOnly
     ? `<button type="button" class="target-icon-btn" id="tb-split-h" title="Split active pane side-by-side (Ctrl-s %)" aria-label="Split side-by-side">${splitVSvg}</button>` +
       `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>`
     : "";
@@ -581,19 +611,11 @@ export function renderTargetBar() {
     reloadBtn,
   ].filter(Boolean).join("");
 
-  $("tb-detach")?.addEventListener("click", () => closeWorkspace(true));
   $("tb-reload")?.addEventListener("click", () => location.reload());
   $("tb-theme")?.addEventListener("click", toggleTheme);
   $("tb-unzoom")?.addEventListener("click", () => runTargetAction("zoom_pane"));
   $("tb-split-h")?.addEventListener("click", () => runTargetAction("split_h"));
   $("tb-split-v")?.addEventListener("click", () => runTargetAction("split_v"));
-  $("tb-new-target")?.addEventListener("click", () => runTargetAction("new_target"));
-  $("term-bar-left").querySelectorAll(".target-tab[data-sib-idx]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sb = siblings[Number(btn.dataset.sibIdx)];
-      if (sb && sb.location && !sb.active) switchTargetSibling(sb.location);
-    });
-  });
 }
 
 export function renderMobilePaneStrip() {
@@ -606,13 +628,17 @@ export function renderMobilePaneStrip() {
     return;
   }
   strip.hidden = false;
-  strip.innerHTML = panes.map((p, idx) => {
+  const html = panes.map((p, idx) => {
     const act = p.pane_id === T.activePaneId ? " active" : "";
     const sess = paneSession(p);
     const lbl = sess ? displayName(sess) : (p.title || p.cmd || `Pane ${idx + 1}`);
     const h = (sess && sess.harness) || p.harness || (p.kind === "shell" ? "shell" : "");
     return `<button type="button" class="mob-pane-tab${act}" data-mpid="${esc(p.pane_id)}">${h ? `<span class="mob-pane-h ${harnessClass(h)}">${esc(h)}</span>` : ""}<span class="mob-pane-lbl">${esc(lbl)}</span></button>`;
   }).join("");
+  if (strip._lastHTML === html) return;
+  strip._lastHTML = html;
+  strip.innerHTML = html;
+  strip.querySelector(".mob-pane-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   strip.querySelectorAll(".mob-pane-tab[data-mpid]").forEach((btn) => {
     btn.addEventListener("click", () => selectTargetPane(btn.dataset.mpid, true));
   });
@@ -622,7 +648,6 @@ export function renderTargetCanvas() {
   const T = S.target;
   if (!T || !T.layout) return;
   renderTargetBar();
-  renderMobilePaneStrip();
 
   const canvas = $("target-canvas");
   const layout = T.layout;
@@ -806,7 +831,7 @@ export function startPaneEdgeResize(e, pane, axis, seamEl) {
       guide.style.height = (((pane.height + 1) / (winH + 1)) * 100) + "%";
       if (badge) {
         const dc = Math.round(((cx - startX) / Math.max(1, rect.width)) * winW);
-        badge.textContent = dc === 0 ? "↔ Drag to resize" : `↔ ${dc > 0 ? "+" : ""}${dc} cols`;
+        badge.textContent = dc === 0 ? "↔︎ Drag to resize" : `↔︎ ${dc > 0 ? "+" : ""}${dc} cols`;
         badge.style.left = Math.max(12, Math.min(rect.width - 120, px + 10)) + "px";
         badge.style.top = Math.max(12, Math.min(rect.height - 34, cy - rect.top - 12)) + "px";
       }
@@ -818,7 +843,7 @@ export function startPaneEdgeResize(e, pane, axis, seamEl) {
       guide.style.height = "3px";
       if (badge) {
         const dr = Math.round(((cy - startY) / Math.max(1, rect.height)) * winH);
-        badge.textContent = dr === 0 ? "↕ Drag to resize" : `↕ ${dr > 0 ? "+" : ""}${dr} rows`;
+        badge.textContent = dr === 0 ? "↕︎ Drag to resize" : `↕︎ ${dr > 0 ? "+" : ""}${dr} rows`;
         badge.style.left = Math.max(12, Math.min(rect.width - 120, cx - rect.left + 12)) + "px";
         badge.style.top = Math.max(12, Math.min(rect.height - 34, py - 28)) + "px";
       }
@@ -878,7 +903,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     else if (ps.exited || ps.status === "closed") statusDot = `<span class="c-red" style="font-size:11px" title="PTY disconnected — press r to reconnect">closed</span>`;
     else statusDot = `<span class="sse-dot live" title="Live PTY terminal stream"></span>`;
   } else if (sess) {
-    statusDot = `<span title="Session status: ${esc(cellPlainText("status", sess) || "inactive")}">${statusHTML(sess, true)}</span>`;
+    statusDot = `<span title="Session status: ${esc(cellPlainText("status", sess) || "inactive")}">${statusHTML(sess, "pane")}</span>`;
   }
 
   const ctxPct = (sess && sess.ctx_pct) || 0;
@@ -891,11 +916,14 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
   const yoloBtn = sess && pane.kind === "agent" && !S.readOnly
     ? `<button type="button" class="pane-chip yolo-icon-btn${sess.yolo ? " active-yolo" : ""}" data-act="yolo" title="${sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">☠︎</button>`
     : "";
-  const modeBtn = S.terminalEnabled && (pane.kind === "agent" || pane.session_id)
-    ? `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : "Return pane to Pretty view (Ctrl-s t)"}">${mode === "surface" ? "PTY" : "Pretty"}</button>`
-    : "";
+  let modeBtn = "";
+  if (S.terminalEnabled && (pane.kind === "agent" || pane.session_id)) {
+    modeBtn = isMobile()
+      ? ["surface", "pty"].map((view) => `<button type="button" class="pane-chip${mode === view ? " on" : ""}" data-act="flip" aria-pressed="${mode === view}">${view === "surface" ? "Pretty" : "PTY"}</button>`).join("")
+      : `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : "Return pane to Pretty view (Ctrl-s t)"}">${mode === "surface" ? "PTY" : "Pretty"}</button>`;
+  }
   const closeBtn = paneCount > 1 && S.target && S.target.layout && S.target.layout.controllable && !S.readOnly
-    ? `<button type="button" class="pane-chip danger" data-act="close" title="Close this pane (Ctrl-s x)">×</button>`
+    ? `<button type="button" class="pane-chip danger" data-act="close" aria-label="Close pane" title="Close this pane (Ctrl-s x)">×</button>`
     : "";
 
   foot.innerHTML = `<div class="pane-foot-left">
@@ -916,7 +944,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     e.stopPropagation();
     if (sess) toggleYoloBySession(sess);
   });
-  foot.querySelector('[data-act="flip"]')?.addEventListener("click", (e) => {
+  foot.querySelector('[data-act="flip"]:not([aria-pressed="true"])')?.addEventListener("click", (e) => {
     e.stopPropagation();
     selectTargetPane(pane.pane_id, false);
     togglePaneMode(pane.pane_id);
@@ -927,20 +955,17 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
   });
 }
 
-export function pinSurfaceBottom(sc, wrap, st) {
-  if (!sc) return;
-  if (st) st.stickToBottom = true;
-  const jumpBtn = wrap && wrap.querySelector(".surf-jump-btn");
-  if (jumpBtn) jumpBtn.hidden = true;
-  sc._pinning = true;
+function syncSurfacePosition(sc, st) {
+  if (!sc.clientHeight) return;
+  const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+  st.stickToBottom = gap <= 48;
+  sc.parentElement.querySelector(".surf-jump-btn").inert = st.stickToBottom;
+}
+
+function pinSurfaceBottom(sc, st) {
+  st.stickToBottom = true;
+  sc.parentElement.querySelector(".surf-jump-btn").inert = true;
   sc.scrollTop = sc.scrollHeight;
-  requestAnimationFrame(() => {
-    if (!sc.isConnected) return;
-    sc.scrollTop = sc.scrollHeight;
-    requestAnimationFrame(() => {
-      sc._pinning = false;
-    });
-  });
 }
 
 export function buildPaneSurfaceDOM(body, pane) {
@@ -952,48 +977,48 @@ export function buildPaneSurfaceDOM(body, pane) {
       <span class="surf-search-cnt c-dim mono" style="font-size:11px"></span>
     </div>
     <div class="surf-alert" hidden></div>
-    <div class="surf-scroll"></div>
-    <button type="button" class="surf-jump-btn" title="Jump to latest output" hidden>↓ Latest</button>
+    <div class="surf-body">
+      <div class="surf-scroll"></div>
+      <button type="button" class="surf-jump-btn" title="Jump to latest output" inert>↓ Latest</button>
+    </div>
     <form class="surf-cmd"${S.readOnly ? " hidden" : ""}>
       <div class="surf-cmd-box">
         <span class="surf-cmd-glyph">›</span>
-        <textarea class="surf-cmd-in" rows="1" title="Send command or prompt to this session (Enter sends · Shift+Enter newline · Esc exits)" placeholder="Command or prompt… (Enter run · Shift+Enter newline · Ctrl-s % split)" autocomplete="off"></textarea>
+        <textarea class="surf-cmd-in" rows="1" aria-label="Command or prompt" title="Send command or prompt to this Session (Enter sends · Shift+Enter newline · Esc exits)" placeholder="Command or prompt…${isMobile() ? "" : " (Enter run · Shift+Enter newline · Ctrl-s % split)"}" autocomplete="off"></textarea>
         <div class="surf-cmd-actions">
           <button type="button" class="pane-chip" data-act="int" title="Interrupt running agent (^C)" hidden>^C</button>
-          <button type="submit" class="term-btn sm primary" title="Send prompt (Enter)">↵</button>
+          <button type="submit" class="term-btn sm primary" aria-label="Send prompt" title="Send prompt (Enter)">↵</button>
         </div>
       </div>
     </form>
   </div>`;
 
-  const wrap = body.querySelector(".surf-wrap");
   const sc = body.querySelector(".surf-scroll");
   const jumpBtn = body.querySelector(".surf-jump-btn");
 
+  let observedHeight = sc.clientHeight;
   const syncStickyFromScroll = () => {
-    if (sc._pinning) return;
+    if (sc._ro && sc.clientHeight !== observedHeight) return;
     const p = targetPaneById(pid);
-    if (!p) return;
-    const st = ensurePaneTurnState(p);
-    if (!st) return;
-    const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-    st.stickToBottom = gap <= 72;
-    if (jumpBtn) jumpBtn.hidden = st.stickToBottom || sc.scrollHeight <= sc.clientHeight + 80;
+    if (p) syncSurfacePosition(sc, ensurePaneTurnState(p));
   };
   sc.addEventListener("scroll", syncStickyFromScroll, { passive: true });
-  jumpBtn?.addEventListener("click", () => {
+  sc.addEventListener("toggle", syncStickyFromScroll, true);
+  jumpBtn.addEventListener("click", () => {
     const p = targetPaneById(pid);
-    const st = p ? ensurePaneTurnState(p) : null;
-    pinSurfaceBottom(sc, wrap, st);
+    if (p) pinSurfaceBottom(sc, ensurePaneTurnState(p));
   });
   if (typeof ResizeObserver === "function") {
     const ro = new ResizeObserver(() => {
       if (!sc.isConnected) { ro.disconnect(); return; }
+      observedHeight = sc.clientHeight;
       const p = targetPaneById(pid);
       if (!p) return;
       const st = ensurePaneTurnState(p);
-      if (st && st.stickToBottom && !(st.searchQuery || "").trim()) {
-        pinSurfaceBottom(sc, wrap, st);
+      if (st.stickToBottom && !st.searchQuery.trim()) {
+        pinSurfaceBottom(sc, st);
+      } else {
+        syncSurfacePosition(sc, st);
       }
     });
     ro.observe(sc);
@@ -1013,22 +1038,10 @@ export function buildPaneSurfaceDOM(body, pane) {
   const ta = body.querySelector(".surf-cmd-in");
   const autoSize = () => {
     ta.style.height = "auto";
-    ta.style.height = Math.min(160, Math.max(24, ta.scrollHeight)) + "px";
-    const p = targetPaneById(pid);
-    const st = p ? ensurePaneTurnState(p) : null;
-    if (st && st.stickToBottom && !(st.searchQuery || "").trim()) {
-      pinSurfaceBottom(sc, wrap, st);
-    }
+    ta.style.height = ta.scrollHeight + "px";
   };
   ta.addEventListener("input", autoSize);
-  ta.addEventListener("focus", () => {
-    selectTargetPane(pid, true);
-    const p = targetPaneById(pid);
-    const st = p ? ensurePaneTurnState(p) : null;
-    if (st && st.stickToBottom && !(st.searchQuery || "").trim()) {
-      pinSurfaceBottom(sc, wrap, st);
-    }
-  });
+  ta.addEventListener("focus", () => selectTargetPane(pid, true));
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -1121,12 +1134,14 @@ export function renderPaneSurface(pane) {
   const alertEl = wrap.querySelector(".surf-alert");
   if (sess && (sess.waiting === "input" || sess.waiting === "auth")) {
     alertEl.hidden = false;
-    alertEl.innerHTML = `<span>⚑ Waiting for interactive ${esc(sess.waiting)} (approval, login, or TUI prompt).</span>
-      ${S.terminalEnabled ? `<button type="button" class="term-btn sm primary" data-act="open-pty" title="Switch pane to raw PTY to answer this prompt (t)">Open PTY (t)</button>` : ""}`;
+    const waiting = isMobile() ? (sess.waiting === "auth" ? "Authentication required" : "Input required")
+      : `⚑ Waiting for interactive ${esc(sess.waiting)} (approval, login, or TUI prompt).`;
+    alertEl.innerHTML = `<span>${waiting}</span>
+      ${S.terminalEnabled ? `<button type="button" class="term-btn sm primary" data-act="open-pty" title="Switch pane to raw PTY to answer this prompt (t)">Open PTY${isMobile() ? "" : " (t)"}</button>` : ""}`;
     alertEl.querySelector('[data-act="open-pty"]')?.addEventListener("click", () => togglePaneMode(pane.pane_id));
   } else if (st.error && st.turns.length > 0) {
     alertEl.hidden = false;
-    alertEl.innerHTML = `<span><span class="spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span> Reconnecting… (${esc(st.error)})</span>`;
+    alertEl.innerHTML = `<span>Reconnecting… (${esc(st.error)})</span>`;
   } else {
     alertEl.hidden = true;
   }
@@ -1145,7 +1160,6 @@ export function renderPaneSurface(pane) {
   const q = (st.searchQuery || "").trim();
   const lastTurn = st.turns.length ? st.turns[st.turns.length - 1] : null;
   const lastTxt = lastTurn ? (lastTurn.Text || lastTurn.text || "") : "";
-  const isWorking = !!(sess && sess.state === "live" && sess.activity === "working");
   const sig = [
     sessionKey(sess),
     st.loading ? "L" : "",
@@ -1154,7 +1168,6 @@ export function renderPaneSurface(pane) {
     lastTxt.length,
     lastTxt.slice(-48),
     lastTurn ? (lastTurn.Time || lastTurn.time || "") : "",
-    isWorking ? "W" : "",
     q,
     st.searchIdx,
   ].join("|");
@@ -1167,7 +1180,7 @@ export function renderPaneSurface(pane) {
 
   let streamHTML = "";
   if (st.loading && !st.turns.length) {
-    streamHTML = `<div class="c-dim" style="padding:12px 4px"><span class="c-cyan spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span> Loading output…</div>`;
+    streamHTML = `<div class="c-dim" style="padding:12px 4px">Loading output…</div>`;
   } else if (st.error && !st.turns.length) {
     streamHTML = `<div class="c-red" style="padding:12px 4px">${esc(st.error)}</div>`;
   } else if (!st.turns.length) {
@@ -1220,9 +1233,6 @@ export function renderPaneSurface(pane) {
     }
     flushTools();
 
-    if (isWorking) {
-      blocks.push(`<div class="surf-working"><span class="spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span><span>working…</span></div>`);
-    }
     streamHTML = `<div class="surf-stream">${blocks.join("")}</div>`;
   }
 
@@ -1240,13 +1250,10 @@ export function renderPaneSurface(pane) {
   } else {
     if (cntEl) cntEl.textContent = "";
     if (shouldStick) {
-      pinSurfaceBottom(sc, wrap, st);
+      pinSurfaceBottom(sc, st);
     } else {
-      sc._pinning = true;
       sc.scrollTop = prevTop;
-      requestAnimationFrame(() => { sc._pinning = false; });
-      const jumpBtn = wrap.querySelector(".surf-jump-btn");
-      if (jumpBtn) jumpBtn.hidden = sc.scrollHeight <= sc.clientHeight + 80;
+      syncSurfacePosition(sc, st);
     }
   }
 }

@@ -1,7 +1,7 @@
 import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, sessionKey, sessionPath, setMobileDrawer } from "./state.js";
 import { locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
+import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
 import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, reorderColumnInModal, selectNewSessionHarness, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
@@ -245,6 +245,7 @@ export function connectSSE() {
     }
     if (key === S.selectedSessionKey && !S.pointerDown) loadPreview(ev.session, true, true);
     if (S.target && S.target.layout) {
+      renderMobilePaneStrip();
       const panes = S.target.layout.panes || [];
       panes.forEach((p) => {
         if (sessionKey(paneSession(p)) === key) {
@@ -804,6 +805,8 @@ export function initEvents() {
       const tile = T.tileEls[ap.pane_id];
       const mode = effectivePaneMode(ap);
 
+      if (e.target === $("tb-target")) return;
+
       // Inside a live PTY pane
       if (mode === "pty" || (document.activeElement && tile && tile.querySelector(".pane-pty-wrap")?.contains(document.activeElement))) {
         const ps = T.ptyMap[ap.pane_id];
@@ -926,8 +929,10 @@ export function initEvents() {
         e.preventDefault();
         S.locTyping = false;
         $("loc-filter-input").blur();
-        if (S.locRows.length > 0) activateLocationEnter();
-        else recomputeAndRender();
+        if (S.locRows.length > 0) {
+          if (isMobile()) setMobileDrawer(false);
+          activateLocationEnter();
+        } else recomputeAndRender();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
         selectLocByIndex(locIndex() + 1);
@@ -1359,6 +1364,11 @@ export function initEvents() {
     if (!btn) return;
     S.stateFilter = btn.dataset.mstate;
     recomputeAndRender();
+  });
+  $("mobile-search-input")?.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.stopPropagation();
+    e.target.blur();
   });
   $("mobile-search-input")?.addEventListener("input", (e) => {
     S.query = e.target.value;

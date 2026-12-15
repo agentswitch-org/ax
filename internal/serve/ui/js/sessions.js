@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageClass, ageOf, api, applyHighlight, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
 import { buildLocationRows, fitSidebarWidth, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
@@ -197,22 +197,20 @@ export function renderMobileFilterBar() {
   if (!mob) return;
 
   const all = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived);
-  const liveN = all.filter((s) => s.state === "live").length;
   const needN = all.filter((s) => s.waiting === "input" || s.waiting === "auth").length;
-  const workN = all.filter((s) => s.state === "live" && s.activity === "working").length;
 
   const pills = [
     { key: "all", label: "All", count: all.length },
-    { key: "live", label: "Live", count: liveN },
+    { key: "live", label: "Live" },
     ...(needN > 0 || S.stateFilter === "needs you" ? [{ key: "needs you", label: "Needs you", count: needN, alert: needN > 0 }] : []),
-    { key: "working", label: "Working", count: workN },
-    { key: "idle", label: "Idle", count: Math.max(0, liveN - workN) },
+    { key: "working", label: "Working" },
+    { key: "idle", label: "Idle" },
   ];
   const host = $("mobile-filter-pills");
   const html = pills.map((p) => {
     const act = S.stateFilter === p.key ? " active" : "";
     const al = p.alert ? " alert" : "";
-    return `<button type="button" class="mob-chip${act}${al}" data-mstate="${esc(p.key)}">${esc(p.label)}${p.count > 0 ? `<span class="mob-chip-cnt">${p.count}</span>` : ""}</button>`;
+    return `<button type="button" class="mob-chip${act}${al}" data-mstate="${esc(p.key)}" aria-pressed="${!!act}">${esc(p.label)}${p.count > 0 ? `<span class="mob-chip-cnt">${p.count}</span>` : ""}</button>`;
   }).join("");
   if (host._lastHTML !== html) {
     host._lastHTML = html;
@@ -244,7 +242,7 @@ export function renderNavbar() {
 
   if (isMobile()) {
     const curLoc = selectedLocRow();
-    const locFiltered = curLoc && curLoc.kind !== "all" && curLoc.kind !== "live";
+    const locFiltered = curLoc && !["all", "live", "empty"].includes(curLoc.kind);
     const drawerSvg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h7"/></svg>`;
     const locLbl = locFiltered ? `<button type="button" class="mob-loc-badge" id="nav-mob-loc" title="Filtered by Location: ${esc(curLoc.path)}">${esc(curLoc.label)}</button>` : "";
     const mobMuxLabel = S.muxFilter || (activeMuxes.length > 1 ? `${primaryMux} +${activeMuxes.length - 1}` : "");
@@ -252,26 +250,24 @@ export function renderNavbar() {
       ? `<button type="button" class="mob-loc-badge" id="nav-mob-mux" title="Active multiplexer: ${esc(activeMuxes.join(", "))} (X to cycle)">${esc(mobMuxLabel)}</button>`
       : "";
     $("nav-left").innerHTML = [
-      `<button type="button" class="nav-pill icon-btn mob-nav-btn${locFiltered ? " has-dot" : ""}" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
+      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
       `<span class="brand-mark"><span class="ax-tile">ax</span></span>`,
       locLbl,
       mobMuxBtn,
     ].filter(Boolean).join("");
 
     const connBadge = S.conn !== "live"
-      ? `<span class="nav-pill" style="color:var(--yellow);cursor:default;height:30px;padding:0 7px">${esc(S.conn)}…</span>`
+      ? `<span class="c-yellow">${esc(S.conn)}…</span>`
       : "";
     $("nav-right").innerHTML = [
-      needN > 0 ? `<button type="button" class="nav-pill alert" id="nav-need" style="height:30px;padding:0 8px" aria-label="${needN} sessions need you">⚑ ${needN}</button>` : "",
       connBadge,
-      !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" style="height:30px;padding:0 10px" aria-label="New session"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
+      !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" aria-label="New Session"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
       `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-theme" aria-label="Toggle theme">${themeIcon}</button>`,
     ].filter(Boolean).join("");
 
     $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
     $("nav-mob-loc")?.addEventListener("click", () => setMobileDrawer(true));
     $("nav-mob-mux")?.addEventListener("click", () => cycleMuxFilter());
-    $("nav-need")?.addEventListener("click", () => { S.stateFilter = S.stateFilter === "needs you" ? "all" : "needs you"; recomputeAndRender(); });
     $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
     $("nav-theme")?.addEventListener("click", toggleTheme);
     renderMobileFilterBar();
@@ -389,15 +385,16 @@ export function renderColumnsHeader() {
 }
 
 export function renderSessions() {
-  renderColumnsHeader();
+  const mob = isMobile();
+  if (!mob) renderColumnsHeader();
   const list = $("sessions-list");
   if (!S.rows.length) {
     const hasActiveFilter = !!(S.query || S.committedMode || S.stateFilter !== "all" || S.muxFilter);
     const emptyHTML = `<div class="empty-state">
-      <div>No matching sessions</div>
+      <div>No matching Sessions</div>
       <div style="display:flex;align-items:center;gap:8px">
         ${hasActiveFilter ? `<button type="button" class="term-btn sm" id="empty-reset" title="Reset active filters (Ctrl-r)">Clear filters</button>` : ""}
-        ${!S.readOnly ? `<button type="button" class="term-btn sm primary" id="empty-new" title="Launch new session (${esc(keyFor("new", "c"))})">New session (${esc(keyFor("new", "c"))})</button>` : ""}
+        ${!S.readOnly ? `<button type="button" class="term-btn sm primary" id="empty-new" title="Launch new Session (${esc(keyFor("new", "c"))})">New Session${mob ? "" : ` (${esc(keyFor("new", "c"))})`}</button>` : ""}
       </div>
     </div>`;
     if (list._lastHTML !== emptyHTML) {
@@ -409,7 +406,7 @@ export function renderSessions() {
     return;
   }
 
-  const mob = isMobile();
+  const targetSelected = mob && selectedLocRow().kind === "target";
   const html = S.rows.map((r, i) => {
     const isCur = i === S.cursor;
     if (r.kind === "group") {
@@ -425,7 +422,7 @@ export function renderSessions() {
       if (r.latest) info.push(ageOf(new Date(r.latest).toISOString()));
       return `<div class="group-row ${cls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
         <span class="c-cyan-b">${arr} ${esc(r.label)}</span>
-        <span class="c-dim mono" style="font-size:11.5px">${info.join(" · ")}</span>
+        <span class="c-dim mono" style="font-size:11.5px">${mob ? info[0] : info.join(" · ")}</span>
       </div>`;
     }
 
@@ -442,28 +439,21 @@ export function renderSessions() {
     if (mob) {
       const ts = s.last || s.created;
       const age = ageOf(ts) || "";
-      const subMeta = [];
-      const stHTML = statusHTML(s, false);
-      if (stHTML) subMeta.push(stHTML);
-      if (s.location_path) subMeta.push(`<span class="c-dim">${esc(s.location_path)}</span>`);
-      else if (s.dir) subMeta.push(`<span class="c-dim">${esc(tildeTail(s.dir, 0))}</span>`);
-      if (s.ctx_pct >= 60) {
-        const ctxCls = s.ctx_pct >= 85 ? "c-red-b" : "c-yellow";
-        subMeta.push(`<span class="${ctxCls}">${s.ctx_pct}%</span>`);
-      }
+      const path = targetSelected ? "" : s.location_path || tildeTail(s.dir, 0);
       const yoloMark = s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">☠︎</span>` : "";
       const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="${i}" aria-label="Session actions">⋯</button>` : "";
       return `<div class="sess-card ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}">
-        <div class="sess-card-gutter">${indicator || mark}</div>
         <div class="sess-card-body">
           <div class="sess-card-top">
+            ${mark}
             <span class="sess-card-title">${esc(displayName(s))}</span>
             ${yoloMark}
-            <span class="sess-card-age ${ageClass(ts)}">${esc(age)}</span>
+            <span class="sess-card-age">${esc(age)}</span>
           </div>
           <div class="sess-card-sub">
-            <span class="h-badge ${harnessClass(s.harness)}">${esc(s.harness || "")}</span>
-            <span class="sess-card-meta">${subMeta.join(`<span class="c-dimmer"> · </span>`)}</span>
+            ${s.harness ? `<span class="h-badge ${harnessClass(s.harness)}">${esc(s.harness)}</span>` : ""}
+            <span class="sess-card-status">${indicator}${statusHTML(s)}</span>
+            <span class="sess-card-meta c-dimmer">${esc(path)}</span>
           </div>
         </div>
         ${actBtn}
@@ -731,7 +721,7 @@ export function renderPreview() {
 
   let turnsHTML = "";
   if (S.previewLoading && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
-    turnsHTML = `<div class="c-dim"><span class="c-cyan spin-glyph">${SPINNER[0]}</span> Loading conversation…</div>`;
+    turnsHTML = `<div class="c-dim">Loading conversation…</div>`;
   } else if (S.previewError && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
     turnsHTML = `<div class="c-red">${esc(S.previewError)}</div>`;
   } else if (S.previewKey === sessionKey(s) && S.previewTurns.length) {
@@ -778,7 +768,6 @@ export function renderPreview() {
   if (bodyChanged) {
     bodyHost._lastHTML = turnsHTML;
     bodyHost.innerHTML = turnsHTML;
-    syncSpinGlyphs(bodyHost);
   }
 
   if (q) {
@@ -812,7 +801,7 @@ export function renderFooter() {
     } else {
       const age = ageOf(s.last || s.created);
       const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
-      fl.innerHTML = `${statusHTML(s, true)}<span class="c-dim"> · ${esc(outStr)}</span>`;
+      fl.innerHTML = `${statusHTML(s, "preview")}<span class="c-dim"> · ${esc(outStr)}</span>`;
     }
   }
 
@@ -1496,12 +1485,12 @@ export function openMobileSessionActions(ri) {
   moveSessionCursor(ri);
   const s = r.s;
   const acts = [
-    { id: "open", label: "Open conversation", cls: "primary", fn: () => activateSessionEnter() },
-    { id: "yolo", label: s.yolo ? "Disable YOLO (☠︎)" : "Enable YOLO (☠︎)", cls: "", fn: () => toggleYoloCurrent() },
-    { id: "rename", label: "Rename session", cls: "", fn: () => openRenameSessionModal() },
+    { id: "open", label: "Open Session", cls: "primary", fn: () => activateSessionEnter() },
+    { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: () => toggleYoloCurrent() },
+    { id: "rename", label: "Rename Session", cls: "", fn: () => openRenameSessionModal() },
     ...(s.state === "live" ? [
-      { id: "focus", label: "Focus on host mux", cls: "", fn: () => focusHostSession(s) },
-      { id: "stop", label: "Stop live session", cls: "danger", fn: () => confirmKillSelected() },
+      { id: "focus", label: "Focus on host", cls: "", fn: () => focusHostSession(s) },
+      { id: "stop", label: "Stop Session", cls: "danger", fn: () => confirmKillSelected() },
     ] : []),
   ];
   S.modal = { type: "plain" };
