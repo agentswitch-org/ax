@@ -43,7 +43,8 @@ func TestViewSummaryTracksFilterGroupAndRefresh(t *testing.T) {
 	p.handle(ev{t: evEsc})
 	check("cancelled filter", 3, 2, 6, true, false, 1)
 	p.resetView()
-	check("reset", 3, 2, 6, true, true, 1)
+	check("reset", 2, 2, 3, true, true, 1)
+	p.Sessions[2].Archived = false
 	p.applyReindex(HostUpdate{Config: p.Config, Sessions: p.Sessions, Meta: map[string]view.RowMeta{
 		"a": {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
 		"b": {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},

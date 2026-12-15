@@ -124,28 +124,24 @@ func (p *picker) muxControlLabel() string {
 	return primary + " +" + strconv.Itoa(len(muxes)-1)
 }
 
+func (p *picker) singleMuxLabel() string {
+	if p.muxControlLabel() != "" {
+		return ""
+	}
+	backend := p.locations.backend()
+	if backend == "" || backend == "composite" {
+		if muxes := p.locations.activeMuxes(); len(muxes) > 0 {
+			backend = muxes[0]
+		} else {
+			backend = p.hostMux
+		}
+	}
+	return backend
+}
+
 func (p *picker) navbarParts() (string, string) {
 	width := p.sc.cols
 	suffix := originBadge(locationRow{Location: p.locations.origin}, width/3)
-	backend := ""
-	// When the unified mux switcher is already rendered in statusSegment, omit
-	// the duplicate right-hand mux list.
-	if p.muxControlLabel() == "" {
-		backend = p.locations.backend()
-		if backend == "" || backend == "composite" {
-			if muxes := p.locations.activeMuxes(); len(muxes) > 0 {
-				backend = muxes[0]
-			} else {
-				backend = p.hostMux
-			}
-		}
-	}
-	if backend != "" && width-view.Width(suffix)-view.Width(backend) >= 68 {
-		if suffix != "" {
-			suffix = "  " + suffix
-		}
-		suffix = view.ANSI("90", backend) + suffix
-	}
 	if suffix != "" {
 		suffix = "  " + suffix
 	}

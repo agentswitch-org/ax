@@ -81,18 +81,21 @@ func testMatchIDs(p *picker) []string {
 func TestStateSelection(t *testing.T) {
 	p := newTestPicker([]session.Session{
 		{Details: session.Details{ID: "work"}},
+		{Details: session.Details{ID: "need"}},
 		{Details: session.Details{ID: "idle"}},
 		{Details: session.Details{ID: "dead"}},
+		{Details: session.Details{ID: "sub", Subagent: true}},
 		{Details: session.Details{ID: "old", Archived: true}},
 	}, map[string]view.RowMeta{
 		"work": {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+		"need": {Runtime: state.Runtime{State: state.Live, Waiting: "input"}},
 		"idle": {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
 	})
 	for _, tc := range []struct {
 		label string
 		count int
 	}{
-		{"All", 4}, {"All + subagents", 4}, {"Running", 2}, {"Working", 1}, {"Unarchived", 3}, {"Archived", 1}, {"All + subagents", 4},
+		{"All", 4}, {"Live", 3}, {"Needs you", 1}, {"Working", 1}, {"Idle", 1}, {"All + subagents", 5}, {"Archived", 1},
 	} {
 		chooseViewForTest(t, p, keys.Scope, tc.label)
 		if ids := testMatchIDs(p); len(ids) != tc.count || p.stateLabel() != tc.label {
@@ -255,19 +258,19 @@ func TestArchiveFilterCycle(t *testing.T) {
 	if got := ids(); len(got) != 1 || got[0] != "active" {
 		t.Fatalf("default archive filter should show active only, got %v", got)
 	}
-	chooseViewForTest(t, p, keys.Archive, "All + subagents")
-	if p.archive != retention.All {
-		t.Fatalf("after one archive cycle, got %v", p.archive)
-	}
-	if got := ids(); len(got) != 2 {
-		t.Fatalf("all archive filter should show both rows, got %v", got)
-	}
 	chooseViewForTest(t, p, keys.Archive, "Archived")
 	if p.archive != retention.ArchivedOnly {
-		t.Fatalf("after two archive cycles, got %v", p.archive)
+		t.Fatalf("after archive cycle, got %v", p.archive)
 	}
 	if got := ids(); len(got) != 1 || got[0] != "archived" {
 		t.Fatalf("archived-only filter should show archived row, got %v", got)
+	}
+	chooseViewForTest(t, p, keys.Archive, "All")
+	if p.archive != retention.ActiveOnly {
+		t.Fatalf("returning to All should restore active-only filter, got %v", p.archive)
+	}
+	if got := ids(); len(got) != 1 || got[0] != "active" {
+		t.Fatalf("All should show active row only, got %v", got)
 	}
 }
 
@@ -275,9 +278,18 @@ func TestStateHeaderMatchesMenu(t *testing.T) {
 	p := newTestPicker(nil, nil)
 	for _, choice := range stateChoices {
 		chooseViewForTest(t, p, keys.Scope, choice.label)
-		if got := view.StripANSI(p.statusSegment()); got != "↻ "+view.Pad(choice.label, stateLabelWidth)+"  Group: ↻ "+view.Pad("None", 9) {
-			t.Fatalf("selected %s: header %s", choice.label, got)
+		want := "State: ↻ " + choice.label + "  Group: ↻ None"
+		if got := view.StripANSI(p.statusSegment()); got != want {
+			t.Fatalf("selected %s: header %q, want %q", choice.label, got, want)
 		}
+		if strings.Contains(view.StripANSI(p.statusSegment()), "…") {
+			t.Fatalf("header truncated option %s with ellipsis: %q", choice.label, view.StripANSI(p.statusSegment()))
+		}
+	}
+	// Long group labels must not be truncated with an ellipsis either.
+	p.groupBy = "tag:environment"
+	if got := view.StripANSI(p.statusSegment()); !strings.Contains(got, "Group: ↻ Tag: environment") || strings.Contains(got, "…") {
+		t.Fatalf("group header truncated: %q", got)
 	}
 }
 

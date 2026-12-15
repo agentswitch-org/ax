@@ -996,8 +996,8 @@ func TestTmuxLocationsPicker(t *testing.T) {
 		t.Fatal("session filter rendered in the Locations sidebar")
 	}
 	send("t")
-	wait("In this mux")
-	send("i", "mux", "Enter")
+	wait("Live")
+	send("i", "live", "Enter")
 	wait("1/3 sessions")
 	send("t", "i", "all", "Enter")
 	wait("Sample conversation 3")

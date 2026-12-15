@@ -922,6 +922,7 @@ func (p *picker) locationEnterAction() string {
 
 func (p *picker) revealLocationSessions() {
 	var members []int
+	hasActive, hasArchived := false, false
 	for i, s := range p.Sessions {
 		key := session.Key(s)
 		m := p.Meta[key]
@@ -929,11 +930,13 @@ func (p *picker) revealLocationSessions() {
 			continue
 		}
 		members = append(members, i)
+		if s.Archived {
+			hasArchived = true
+		} else {
+			hasActive = true
+		}
 		if !p.inScope(s, m) {
 			p.scope = scopeAll
-		}
-		if !p.inArchive(s) {
-			p.archive = retention.All
 		}
 		if p.hostFilter != "" && p.hostFilter != view.HostLabel(s.Host) {
 			p.hostFilter = ""
@@ -941,6 +944,13 @@ func (p *picker) revealLocationSessions() {
 		if p.groupFilter != "" && p.groupFilter != s.Group {
 			p.groupFilter = ""
 		}
+	}
+	if hasArchived && !hasActive && p.archive != retention.ArchivedOnly && p.archive != retention.All {
+		p.scope, p.archive = scopeAll, retention.ArchivedOnly
+	} else if hasArchived && hasActive && p.archive != retention.All {
+		p.archive = retention.All
+	} else if hasActive && !hasArchived && p.archive == retention.ArchivedOnly {
+		p.archive = retention.ActiveOnly
 	}
 	if len(members) == p.summary.Sessions {
 		return

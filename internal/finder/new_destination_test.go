@@ -185,7 +185,7 @@ func TestHeaderReadsControlsThenCountsThenOrigin(t *testing.T) {
 	p.summary = view.Metrics{Sessions: 6, Total: 181, Live: 6}
 	line := view.StripANSI(p.navbar())
 	last := -1
-	for _, label := range []string{" ax", p.stateLabel(), "Group:", "6/181 sessions", "6 live", "herdr-app", "← AgentSwitch / ax-pi"} {
+	for _, label := range []string{" ax", "Mux: herdr-app", "State: ↻ " + p.stateLabel(), "Group: ↻ None", "6/181 sessions", "6 live", "← AgentSwitch / ax-pi"} {
 		i := strings.Index(line, label)
 		if i <= last {
 			t.Fatalf("%q missing or out of order: %q", label, line)

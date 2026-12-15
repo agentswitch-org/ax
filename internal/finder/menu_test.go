@@ -98,7 +98,7 @@ func TestStatePopupMouseSelection(t *testing.T) {
 	}
 	p.sc.events <- ev{t: evEsc}
 	p.chooseState()
-	if p.stateLabel() != "Running" {
+	if p.stateLabel() != "Needs you" {
 		t.Fatalf("state=%s", p.stateLabel())
 	}
 }

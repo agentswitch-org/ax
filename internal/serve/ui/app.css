@@ -391,6 +391,8 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   border: 1px solid var(--border-strong);
   font-size: 12px;
   color: var(--fg);
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
 }

@@ -44,7 +44,11 @@ func click(p *picker, x, y int) bool {
 
 func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 	p := mousePicker(t, "stacked")
+	p.sc.cols = 120
 	p.hostMux = "tmux"
+	p.locations = locationSidebar{scope: "composite:fixture", muxNames: []string{"herdr", "tmux"}}
+	p.locations.rebuild()
+	p.Hosts = []view.HostStatus{{Name: "local"}, {Name: "cx-001"}}
 	p.scope, p.archive = stateChoices[0].scope, stateChoices[0].archive
 	findControl := func(name string) int {
 		t.Helper()
@@ -53,23 +57,31 @@ func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 				return x + 2
 			}
 		}
-		t.Fatalf("missing %s control", name)
+		t.Fatalf("missing %s control in %q", name, view.StripANSI(p.frameLines()[0]))
 		return -1
 	}
-	x := findControl("state")
+	// Uniform left-to-right order: Mux, State, Group, Host.
+	xm, xs, xg, xh := findControl("mux"), findControl("state"), findControl("group"), findControl("host")
+	if !(xm < xs && xs < xg && xg < xh) {
+		t.Fatalf("header controls out of order: mux=%d state=%d group=%d host=%d (%q)", xm, xs, xg, xh, view.StripANSI(p.frameLines()[0]))
+	}
 	for i := 1; i <= len(stateChoices); i++ {
-		click(p, x, 0)
+		click(p, findControl("state"), 0)
 		if want := stateChoices[i%len(stateChoices)].label; p.stateLabel() != want {
 			t.Fatalf("state=%s, want %s", p.stateLabel(), want)
 		}
 	}
-	x = findControl("group")
 	for _, want := range []string{"dir", "host", ""} {
-		click(p, x, 0)
+		click(p, findControl("group"), 0)
 		if p.groupBy != want || loadPrefs().groupBy() != want {
 			t.Fatalf("group=%s, saved=%s, want %s", p.groupBy, loadPrefs().groupBy(), want)
 		}
 	}
+	click(p, findControl("host"), 0)
+	if p.hostFilter == "" {
+		t.Fatal("clicking host control did not cycle host filter")
+	}
+	x := findControl("group")
 	pointer(p, mouseDown, x, 0)
 	pointer(p, mouseUp, x, 3)
 	if p.groupBy != "" {
@@ -83,8 +95,9 @@ func TestClippedMuxControlClicks(t *testing.T) {
 	p.locations = locationSidebar{scope: "composite:fixture", muxNames: []string{"herdr", "tmux"}}
 	p.locations.rebuild()
 	p.hostFilter = "界"
-	for _, prefix := range []string{"↻", "↻ t", "↻ tmux", "↻ tmux +"} {
-		p.sc.cols = view.Width(" ax  "+view.StripANSI(p.statusSegment())) - view.Width("↻ tmux +1") + view.Width(prefix)
+	// Mux is leftmost in statusSegment; verify partial clipping of Mux itself on very narrow screens.
+	for _, prefix := range []string{"Mux: ↻", "Mux: ↻ t", "Mux: ↻ tmux", "Mux: ↻ tmux +"} {
+		p.sc.cols = view.Width(" ax  ") + view.Width(prefix)
 		line := view.StripANSI(p.frameLines()[0])
 		if !strings.HasSuffix(line, prefix) {
 			t.Fatalf("expected clipped prefix %q: %q", prefix, line)
@@ -104,11 +117,12 @@ func TestClippedMuxControlClicks(t *testing.T) {
 	if p.locations.muxFilter != "herdr" {
 		t.Fatalf("click did not cycle the mux filter: %q", p.locations.muxFilter)
 	}
-	p.locations.origin = mux.Location{SessionID: "s", Session: "dev", WindowID: "w", Window: "↻ herdr"}
-	p.sc.cols = view.Width(" ax  "+p.statusSegment()+"  ← dev / ↻ herdr") - view.Width("erdr")
+	// Verify Target origin suffix is never treated as a clickable control.
+	p.locations.origin = mux.Location{SessionID: "s", Session: "dev", WindowID: "w", Window: "Mux: ↻ herdr"}
+	p.sc.cols = 90
 	body, suffix := p.navbarParts()
-	if !strings.HasSuffix(view.StripANSI(body), "↻ h") || !strings.Contains(view.StripANSI(suffix), "↻ herdr") {
-		t.Fatalf("expected clipped mux beside the Target: %q", view.StripANSI(body+suffix))
+	if !strings.Contains(view.StripANSI(suffix), "Mux: ↻ herdr") {
+		t.Fatalf("expected Target suffix beside navbar: %q", view.StripANSI(body+suffix))
 	}
 	for x := view.Width(body); x < p.sc.cols; x++ {
 		if p.navControlAt(x) != "" {

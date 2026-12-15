@@ -23,22 +23,22 @@ func TestDefaultViewHidesDelegationButKeepsForks(t *testing.T) {
 		{Details: session.Details{ID: "remote-child", Parent: "remote-root", Subagent: true}, Host: "remote"},
 		{Details: session.Details{ID: "old", Archived: true}},
 	}, nil)
-	p.archive = retention.All
+	p.archive = retention.ActiveOnly
 	p.recompute()
-	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork", "old"}) || p.stateLabel() != "All" {
-		t.Fatalf("default includes delegation or hides forks: %v, %s", got, p.stateLabel())
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork"}) || p.stateLabel() != "All" {
+		t.Fatalf("default includes delegation, archived, or hides forks: %v, %s", got, p.stateLabel())
 	}
 	chooseViewForTest(t, p, keys.Scope, "All + subagents")
-	if got := testMatchIDs(p); len(got) != 5 {
+	if got := testMatchIDs(p); len(got) != 4 {
 		t.Fatalf("All + subagents hid local or remote subagents: %v", got)
 	}
 	p.resetView()
-	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork", "old"}) || p.stateLabel() != "All" {
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork"}) || p.stateLabel() != "All" {
 		t.Fatalf("reset did not restore default view: %v", got)
 	}
 	p.cycleNavControl("state")
-	if len(testMatchIDs(p)) != 5 || p.stateLabel() != "All + subagents" {
-		t.Fatal("mouse state cycle did not reveal subagents")
+	if p.stateLabel() != "Live" {
+		t.Fatalf("mouse state cycle did not advance to Live: %s", p.stateLabel())
 	}
 }
 
@@ -107,10 +107,10 @@ func TestResetViewRevealsHistoryAndKeepsLayout(t *testing.T) {
 	if p.handle(ev{t: evCtrl, r: 'r'}) {
 		t.Fatal("reset closed the picker")
 	}
-	if got := testMatchIDs(p); len(got) != 3 {
-		t.Fatalf("reset did not reveal local, remote, and archived sessions: %v", got)
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"live", "remote"}) {
+		t.Fatalf("reset did not reveal local and remote active sessions: %v", got)
 	}
-	if p.mode != mNormal || p.committed != 0 || p.query != "" || p.hostFilter != "" || p.groupFilter != "" || p.scope != scopeMain || p.archive != retention.All {
+	if p.mode != mNormal || p.committed != 0 || p.query != "" || p.hostFilter != "" || p.groupFilter != "" || p.scope != scopeMain || p.archive != retention.ActiveOnly {
 		t.Fatal("reset left narrowing filters behind")
 	}
 	if p.visual != -1 || len(p.marks) != 0 {
@@ -129,15 +129,15 @@ func TestResetViewRevealsHistoryAndKeepsLayout(t *testing.T) {
 		t.Fatalf("reset recovery was not persisted with the layout: %+v", prefs)
 	}
 	reopened := newTestPicker(p.Sessions, p.Meta)
-	reopened.scope, reopened.archive = scopeMain, retention.All
+	reopened.scope, reopened.archive = scopeMain, retention.ActiveOnly
 	reopened.groupBy, reopened.collapsed = prefs.groupBy(), prefs.collapsedFor(prefs.groupBy())
 	reopened.recompute()
-	if len(testMatchIDs(reopened)) != 3 {
+	if len(testMatchIDs(reopened)) != 2 {
 		t.Fatal("reopening hid completed run members after reset")
 	}
 
 	p.applySearchResult(searchResult{source: localSearch, query: "missing phrase", hits: map[string]bool{"live": true}})
-	if len(testMatchIDs(p)) != 3 || p.query != "" {
+	if len(testMatchIDs(p)) != 2 || p.query != "" {
 		t.Fatal("a stale search result undid reset")
 	}
 }
@@ -175,7 +175,7 @@ func TestResetShortcutRespectsExistingOverrides(t *testing.T) {
 		t.Fatal("full key map ignored the custom reset key")
 	}
 	p.handle(ev{t: evCtrl, r: 'y'})
-	if p.scope != scopeMain || p.archive != retention.All {
+	if p.scope != scopeMain || p.archive != retention.ActiveOnly {
 		t.Fatal("custom reset shortcut did not reset the view")
 	}
 }
@@ -264,21 +264,24 @@ func TestEmptyViewShowsActiveFilterAndSearchState(t *testing.T) {
 
 func TestHeaderKeepsCountsAndFiltersOnNarrowScreen(t *testing.T) {
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "a"}}, {Details: session.Details{ID: "b"}}}, map[string]view.RowMeta{"a": {Runtime: state.Runtime{State: state.Live}}})
-	p.scope, p.archive = scopeLive, retention.All
+	p.scope, p.archive = scopeLive, retention.ActiveOnly
 	p.recompute()
 	p.sc = &screen{cols: 80, rows: 24}
 	p.hostMux = "herdr-app"
 	header := view.StripANSI(p.frameLines()[0])
-	for _, want := range []string{"1/2 sessions", "Running", "Group: ↻ None"} {
-		if !strings.Contains(header, want) {
-			t.Fatalf("80-column header clipped %q: %q", want, header)
+	last := -1
+	for _, want := range []string{"Mux: herdr-app", "State: ↻ Live", "Group: ↻ None", "1/2 sessions"} {
+		idx := strings.Index(header, want)
+		if idx <= last {
+			t.Fatalf("80-column header missing or out of order %q: %q", want, header)
 		}
+		last = idx
 	}
 	for _, width := range []int{80, 40} {
 		p.sc.cols = width
 		header = view.StripANSI(p.frameLines()[0])
-		if view.Width(header) != width || strings.Contains(header, "herdr-app") != (width == 80) {
-			t.Fatalf("mux label should yield to controls on very narrow screens (%d): %q", width, header)
+		if view.Width(header) != width {
+			t.Fatalf("header width mismatch (%d): %q", width, header)
 		}
 	}
 }
@@ -350,19 +353,22 @@ func runViewKeys(t *testing.T, p *picker, open string, input ...string) string {
 }
 
 func TestStateHotkeyCyclesAndPreviews(t *testing.T) {
-	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one"}}, {Details: session.Details{ID: "two"}}}, nil)
-	p.scope, p.archive, p.cursor = scopeMain, retention.All, 1
+	p := newTestPicker(
+		[]session.Session{{Details: session.Details{ID: "one"}}, {Details: session.Details{ID: "two"}}},
+		map[string]view.RowMeta{"one": {Runtime: state.Runtime{State: state.Live}}, "two": {Runtime: state.Runtime{State: state.Live}}},
+	)
+	p.scope, p.archive, p.cursor = scopeMain, retention.ActiveOnly, 1
 	frame := runViewKeys(t, p, "t", "esc")
-	for _, want := range []string{"↻ All + subagents", "› All + subagents", "t cycle", "i search", "Esc close"} {
+	for _, want := range []string{"State: ↻ Live", "› Live", "t cycle", "i search", "Esc close"} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("opening toggle missing %q:\n%s", want, frame)
 		}
 	}
-	if p.stateLabel() != "All + subagents" {
+	if p.stateLabel() != "Live" {
 		t.Fatalf("Esc lost opening toggle: %s", p.stateLabel())
 	}
-	// Cycle through empty Running/Working views and wrap without losing the cursor.
-	runViewKeys(t, p, "t", "t", "t", "t", "t", "esc")
+	// Cycle through empty Needs you/Working/Archived views and wrap without losing the cursor.
+	runViewKeys(t, p, "t", "t", "t", "t", "t", "t", "esc")
 	if p.stateLabel() != "All" || p.cursor != 1 {
 		t.Fatalf("after wrap: state=%s cursor=%d", p.stateLabel(), p.cursor)
 	}
@@ -370,11 +376,11 @@ func TestStateHotkeyCyclesAndPreviews(t *testing.T) {
 	p.scope, p.archive = scopeAll, retention.ArchivedOnly
 	p.km = keys.Build(map[string][]string{"scope": {"j"}, "archive": {"ctrl-y"}})
 	frame = runViewKeys(t, p, "ctrl-y", "t", "esc")
-	if p.stateLabel() != "In this mux" || !strings.Contains(frame, "j cycle") {
-		t.Fatalf("custom bindings or mux state missing:\n%s", frame)
+	if p.stateLabel() != "All" || !strings.Contains(frame, "j cycle") {
+		t.Fatalf("custom bindings or wrap missing:\n%s", frame)
 	}
 	runViewKeys(t, p, "j", "j", "ctrl-y", "esc")
-	if p.stateLabel() != "Running" {
+	if p.stateLabel() != "Working" {
 		t.Fatalf("remapped cycle keys: %s", p.stateLabel())
 	}
 }
@@ -404,7 +410,7 @@ func TestGroupHotkeyCyclesAndSearches(t *testing.T) {
 func TestPlainViewPopupKeepsTypeAhead(t *testing.T) {
 	p := newTestPicker(nil, nil)
 	p.Config.PopupVim = new(bool)
-	p.scope, p.archive = scopeMain, retention.All
+	p.scope, p.archive = scopeMain, retention.ActiveOnly
 	runViewKeys(t, p, "t", "esc")
 	if p.stateLabel() != "All" {
 		t.Fatal("plain popup toggled on cancel")

@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
 import { buildLocationRows, fitSidebarWidth, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
@@ -22,6 +22,7 @@ export function recomputeRows(enterLocation = false) {
 
   let list = [];
   const archived = [];
+  const subagents = [];
   for (const s of all) {
     const key = sessionKey(s);
     const places = membership.get(key);
@@ -44,17 +45,23 @@ export function recomputeRows(enterLocation = false) {
       if (!enterLocation) continue;
       S.hostFilter = "";
     }
-    if (S.stateFilter === "archived") {
+    const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
+    const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
+    if (S.stateFilter === "Archived") {
       if (!s.archived) continue;
     } else {
       if (s.archived) {
         if (enterLocation) archived.push({ s, historyDim });
         continue;
       }
-      if (S.stateFilter === "live" && stopped) continue;
-      if (S.stateFilter === "needs you" && !s.waiting) continue;
-      if (S.stateFilter === "working" && (stopped || s.activity !== "working")) continue;
-      if (S.stateFilter === "idle" && (stopped || s.activity === "working" || s.waiting)) continue;
+      if (S.stateFilter === "All" && s.subagent) {
+        if (enterLocation) subagents.push({ s, historyDim });
+        continue;
+      }
+      if (S.stateFilter === "Live" && stopped) continue;
+      if (S.stateFilter === "Needs you" && !isNeedsYou) continue;
+      if (S.stateFilter === "Working" && !isWorking) continue;
+      if (S.stateFilter === "Idle" && (stopped || isWorking || isNeedsYou)) continue;
     }
 
     // Search / Filter query
@@ -74,8 +81,11 @@ export function recomputeRows(enterLocation = false) {
 
     list.push({ s, historyDim });
   }
-  if (!list.length && archived.length) {
-    S.stateFilter = "archived";
+  if (!list.length && subagents.length) {
+    S.stateFilter = "All + subagents";
+    list = subagents;
+  } else if (!list.length && archived.length) {
+    S.stateFilter = "Archived";
     list = archived;
   }
 
@@ -204,15 +214,17 @@ export function renderMobileFilterBar() {
   bar.hidden = !mob;
   if (!mob) return;
 
-  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived);
-  const needN = all.filter((s) => s.waiting === "input" || s.waiting === "auth").length;
+  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived && !s.subagent);
+  const needN = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done")).length;
 
   const pills = [
-    { key: "all", label: "All", count: all.length },
-    { key: "live", label: "Live" },
-    ...(needN > 0 || S.stateFilter === "needs you" ? [{ key: "needs you", label: "Needs you", count: needN, alert: needN > 0 }] : []),
-    { key: "working", label: "Working" },
-    { key: "idle", label: "Idle" },
+    { key: "All", label: "All", count: all.length },
+    { key: "Live", label: "Live" },
+    ...(needN > 0 || S.stateFilter === "Needs you" ? [{ key: "Needs you", label: "Needs you", count: needN, alert: needN > 0 }] : []),
+    { key: "Working", label: "Working" },
+    { key: "Idle", label: "Idle" },
+    ...(S.stateFilter === "All + subagents" ? [{ key: "All + subagents", label: "All + subagents" }] : []),
+    ...(S.stateFilter === "Archived" ? [{ key: "Archived", label: "Archived" }] : []),
   ];
   const host = $("mobile-filter-pills");
   const html = pills.map((p) => {
@@ -233,10 +245,10 @@ export function renderMobileFilterBar() {
 
 export function renderNavbar() {
   const snap = S.snap || {};
-  const all = (snap.sessions || []).filter((s) => !s.archived);
+  const all = (snap.sessions || []).filter((s) => !s.archived && (S.stateFilter === "All + subagents" || !s.subagent));
   const visSessions = S.rows.filter((r) => r.kind === "session").length;
   const liveN = all.filter((s) => s.state === "live").length;
-  const needN = all.filter((s) => s.waiting === "input" || s.waiting === "auth").length;
+  const needN = (snap.sessions || []).filter((s) => !s.archived && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done")).length;
   const totalCost = all.reduce((acc, s) => acc + (s.has_cost ? s.cost : 0), 0);
   const themeIcon = themeToggleIconSVG();
 
@@ -291,7 +303,7 @@ export function renderNavbar() {
   const hostList = availableHosts();
   if (S.hostFilter && !hostList.includes(S.hostFilter)) S.hostFilter = "";
   const hostFilterPill = (hostList.length > 1 || S.hostFilter)
-    ? `<span class="nav-pill${S.hostFilter ? " active-filter" : ""}" id="nav-host-flt" title="Filter sessions by machine: ${esc(S.hostFilter || "all")} (click or press ${esc(keyFor("machines", "m") || "m")} to cycle)"><span class="c-dim">Host</span> <b>${esc(S.hostFilter || "all")}</b> <span class="c-dim">▾</span></span>`
+    ? `<span class="nav-pill${S.hostFilter ? " active-filter" : ""}" id="nav-host-flt" title="Filter sessions by machine: ${esc(S.hostFilter || "All")} (click or press ${esc(keyFor("machines", "m") || "m")} to cycle)"><span class="c-dim">Host</span> <b>${esc(S.hostFilter || "All")}</b> <span class="c-dim">▾</span></span>`
     : "";
 
   let muxControlPill = "";
@@ -300,21 +312,22 @@ export function renderNavbar() {
       ? `Filtered to ${S.muxFilter} · active: ${activeMuxes.join(", ")} (click or press ${keyFor("mux_filter", "X") || "X"} to cycle)`
       : `Active mux: ${primaryMux}${otherMuxes.length ? ` (+${otherMuxes.length} more: ${otherMuxes.join(", ")})` : ""} (click or press ${keyFor("mux_filter", "X") || "X"} to cycle)`;
     const muxInner = S.muxFilter
-      ? `<b>${esc(S.muxFilter)}</b> <span class="c-dim">▾</span>`
-      : `<b>${esc(primaryMux)}</b> <span class="c-dim">+${activeMuxes.length - 1} ▾</span>`;
+      ? `<span class="c-dim">Mux</span> <b>${esc(S.muxFilter)}</b> <span class="c-dim">▾</span>`
+      : `<span class="c-dim">Mux</span> <b>${esc(primaryMux)}</b> <span class="c-dim">+${activeMuxes.length - 1} ▾</span>`;
     muxControlPill = `<span class="nav-pill mono${S.muxFilter ? " active-filter" : ""}" id="nav-mux-flt" title="${esc(muxTip)}">${muxInner}</span>`;
   } else if (primaryMux) {
-    muxControlPill = `<span class="nav-pill muted mono" title="Active multiplexer: ${esc(primaryMux)}">${esc(primaryMux)}</span>`;
+    muxControlPill = `<span class="nav-pill muted mono" title="Active multiplexer: ${esc(primaryMux)}"><span class="c-dim">Mux</span> <b>${esc(primaryMux)}</b></span>`;
   }
 
+  // Uniform left-to-right control order matching TUI: Mux, State, Group, Host.
   const parts = [
     `<span class="brand-mark" title="AgentSwitch (AX) — Agent Session and Target switcher"><span class="ax-tile">ax</span>${snap.version ? `<span class="brand-ver" title="AX build version: ${esc(snap.version)}">${esc(snap.version)}</span>` : ""}</span>`,
     `<span class="bar-sep"></span>`,
     modeBadge,
-    `<span class="nav-pill${S.stateFilter !== "all" ? " active-filter" : ""}" id="nav-state" title="Filter sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
-    `<span class="nav-pill${S.groupBy !== "none" ? " active-filter" : ""}" id="nav-group" title="Group sessions by: ${esc(S.groupBy)} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(S.groupBy)}</b> <span class="c-dim">▾</span></span>`,
-    hostFilterPill,
     muxControlPill,
+    `<span class="nav-pill${S.stateFilter !== "All" ? " active-filter" : ""}" id="nav-state" title="Filter sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
+    `<span class="nav-pill${S.groupBy !== "none" ? " active-filter" : ""}" id="nav-group" title="Group sessions by: ${esc(groupLabel(S.groupBy))} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(groupLabel(S.groupBy))}</b> <span class="c-dim">▾</span></span>`,
+    hostFilterPill,
   ];
   if (needN > 0) {
     parts.push(`<span class="nav-pill alert" id="nav-need" title="${needN} session${needN === 1 ? "" : "s"} waiting for your input — click to filter">⚑ ${needN} need${needN === 1 ? "s" : ""} you</span>`);
@@ -354,7 +367,7 @@ export function renderNavbar() {
   $("nav-group")?.addEventListener("click", () => { cycleGroup(); });
   $("nav-host-flt")?.addEventListener("click", () => { cycleHostFilter(); });
   $("nav-mux-flt")?.addEventListener("click", () => { cycleMuxFilter(); });
-  $("nav-need")?.addEventListener("click", () => { S.stateFilter = "needs you"; recomputeAndRender(); });
+  $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
   $("nav-clear-flt")?.addEventListener("click", clearFilter);
   $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
   $("nav-theme")?.addEventListener("click", toggleTheme);
@@ -397,7 +410,7 @@ export function renderSessions() {
   if (!mob) renderColumnsHeader();
   const list = $("sessions-list");
   if (!S.rows.length) {
-    const hasActiveFilter = !!(S.query || S.committedMode || S.stateFilter !== "all" || S.muxFilter);
+    const hasActiveFilter = !!(S.query || S.committedMode || S.stateFilter !== "All" || S.muxFilter);
     const emptyHTML = `<div class="empty-state">
       <div>No matching Sessions</div>
       <div style="display:flex;align-items:center;gap:8px">
@@ -1084,7 +1097,7 @@ export function cycleHostFilter() {
   S.marks.clear();
   S.visual = null;
   recomputeAndRender();
-  flash(S.hostFilter ? `Host: ${S.hostFilter}` : "Host: all");
+  flash(S.hostFilter ? `Host: ${S.hostFilter}` : "Host: All");
 }
 
 export function cycleMuxFilter() {
@@ -1106,7 +1119,7 @@ export function cycleMuxFilter() {
     if (locationOwner(curLoc.loc) !== S.muxFilter) S.locSelectedKey = "__live__";
   }
   recomputeAndRender();
-  flash(S.muxFilter ? `Mux: ${S.muxFilter}` : `Mux: all (${activeMuxes.join(" + ")})`);
+  flash(S.muxFilter ? `Mux: ${S.muxFilter}` : `Mux: All (${activeMuxes.join(" + ")})`);
 }
 
 
@@ -1206,7 +1219,7 @@ export function clearFilter({ enterLocation = false } = {}) {
 }
 
 export function resetView() {
-  S.stateFilter = "all";
+  S.stateFilter = "All";
   S.hostFilter = "";
   S.groupBy = "none";
   S.muxFilter = "";
@@ -1311,7 +1324,7 @@ export async function refreshSnapshot() {
 
 
 export async function activateLocationEnter() {
-  S.stateFilter = "all";
+  S.stateFilter = "All";
   clearFilter({ enterLocation: true });
   const r = selectedLocRow();
   if (S.focus !== "locations") return;

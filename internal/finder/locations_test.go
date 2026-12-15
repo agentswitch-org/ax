@@ -777,9 +777,9 @@ func TestLiveSessionFollowsItsMuxTarget(t *testing.T) {
 			t.Errorf("selected %v: want %v", tc.row, tc.want)
 		}
 	}
-	p := picker{scope: scopeInMux, locations: l}
-	if !p.inScope(session.Session{Details: session.Details{ID: "running"}}, view.RowMeta{}) || p.inScope(session.Session{Details: session.Details{ID: "saved"}}, view.RowMeta{}) {
-		t.Fatal("In this mux must include only sessions with a live pane")
+	l.selectRow(locationRow{Location: next})
+	if !l.matches("running") || l.matches("saved") {
+		t.Fatal("live target must match only its running session")
 	}
 }
 
@@ -951,7 +951,7 @@ func TestMuxHeaderCountsLiveOwnersWhileBrowsingHistory(t *testing.T) {
 	}
 	l.muxNames = nil
 	p.hostMux = "herdr"
-	if header := view.StripANSI(p.navbar()); strings.Contains(header, "tmux +") || !strings.HasSuffix(header, "tmux") {
+	if header := view.StripANSI(p.navbar()); strings.Contains(header, "tmux +") || !strings.Contains(header, "Mux: tmux") {
 		t.Errorf("only tmux is active: %q", header)
 	}
 	p.handle(ev{t: evRune, r: 'X'})

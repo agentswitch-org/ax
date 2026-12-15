@@ -46,8 +46,21 @@ export const DEFAULT_KEYS = {
   quit: ["q"], help: ["?"],
 };
 
-export const STATE_CYCLE = ["all", "live", "needs you", "working", "idle", "archived"];
-export const GROUP_CYCLE = ["none", "host", "harness", "dir", "location", "model", "run", "state"];
+export const STATE_CYCLE = ["All", "Live", "Needs you", "Working", "Idle", "All + subagents", "Archived"];
+export const GROUP_CYCLE = ["none", "dir", "host", "harness", "location", "model", "run", "state"];
+export function groupLabel(g) {
+  switch (g) {
+    case "none": case "": return "None";
+    case "dir": return "Directory";
+    case "host": return "Host";
+    case "harness": return "Harness";
+    case "location": return "Location";
+    case "model": return "Model";
+    case "run": return "Run";
+    case "state": return "State";
+    default: return g;
+  }
+}
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export const S = {
@@ -116,7 +129,7 @@ export const S = {
   pointerHoldUntil: 0,
   pendingRecompute: false,
   pendingRecomputeTimer: null,
-  stateFilter: "all",
+  stateFilter: "All",
   hostFilter: "",
   groupBy: "none",
   collapsedGroups: new Set(),

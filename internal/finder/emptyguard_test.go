@@ -16,9 +16,10 @@ func TestEmptyStateFilterDoesNotBroadenResults(t *testing.T) {
 		archive  retention.ArchiveFilter
 		archived bool
 	}{
-		{"Running", scopeLive, retention.All, false},
-		{"Working", scopeWorking, retention.All, false},
-		{"Unarchived", scopeAll, retention.ActiveOnly, true},
+		{"Live", scopeLive, retention.ActiveOnly, false},
+		{"Needs you", scopeNeedsYou, retention.ActiveOnly, false},
+		{"Working", scopeWorking, retention.ActiveOnly, false},
+		{"Idle", scopeIdle, retention.ActiveOnly, false},
 		{"Archived", scopeAll, retention.ArchivedOnly, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

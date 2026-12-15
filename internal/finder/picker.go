@@ -41,8 +41,9 @@ const (
 	scopeMain scopeMode = iota
 	scopeAll
 	scopeLive
+	scopeNeedsYou
 	scopeWorking
-	scopeInMux
+	scopeIdle
 )
 
 const (
@@ -200,7 +201,7 @@ func (p *picker) run(act func(Choice) error) error {
 		p.prevOpen = time.Unix(prefs.LastOpen, 0)
 	}
 	p.openStamp = time.Now().Unix()
-	p.scope, p.archive = scopeMain, retention.All
+	p.scope, p.archive = scopeMain, retention.ActiveOnly
 	p.groupBy = prefs.groupBy()
 	p.collapsed = prefs.collapsedFor(p.groupBy)
 	p.stackedPreviewPercent, p.sidePreviewPercent = prefs.StackedPreviewPercent, prefs.SidePreviewPercent
@@ -638,13 +639,14 @@ func (p *picker) inScope(s session.Session, m view.RowMeta) bool {
 	switch p.scope {
 	case scopeMain:
 		return !s.Subagent
-	case scopeInMux:
-		pane, present := p.locations.native[session.Key(s)]
-		return present && p.locations.paneMatchesMux(pane) && !p.locations.unavailable
 	case scopeLive:
 		return m.State == state.Live
+	case scopeNeedsYou:
+		return m.State == state.Live && needsAttention(m.Waiting)
 	case scopeWorking:
 		return isWorking(m)
+	case scopeIdle:
+		return m.State == state.Live && !isWorking(m) && !needsAttention(m.Waiting)
 	}
 	return true
 }
@@ -1312,6 +1314,23 @@ func (p *picker) promptLine() string {
 	return p.hintLine()
 }
 
+func (p *picker) hostControlSegment() string {
+	if len(p.Hosts) <= 1 && p.hostFilter == "" {
+		return ""
+	}
+	if p.hostFilter == "" {
+		return view.ANSI("2", "Host: ") + view.ANSI("36", "↻ ") + "All"
+	}
+	val := view.ANSI("1;36", p.hostFilter)
+	for _, h := range p.Hosts {
+		if h.Name == p.hostFilter {
+			val = view.MachineTag(h)
+			break
+		}
+	}
+	return view.ANSI("2", "Host: ") + view.ANSI("36", "↻ ") + val
+}
+
 func (p *picker) statusSegment() string {
 	if p.loading {
 		if !p.loadingSince.IsZero() && time.Since(p.loadingSince) < tick {
@@ -1320,31 +1339,27 @@ func (p *picker) statusSegment() string {
 		return view.ANSI("36", loadSpinner[p.frame%len(loadSpinner)]) + " " + view.ANSI("2", "loading sessions…")
 	}
 	var segs []string
-	segs = append(segs, view.ANSI("36", "↻ ")+view.Pad(p.stateLabel(), stateLabelWidth), view.ANSI("2", "Group: ")+view.ANSI("36", "↻ ")+view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9))
-	if n := p.attention; n > 0 {
-		segs = append(segs, view.ANSI("1;31", "⚑ "+strconv.Itoa(n)+" need"+singularS(n)+" you"))
-	}
-	if len(p.Hosts) > 1 || p.hostFilter != "" {
-		if p.hostFilter == "" {
-			segs = append(segs, view.ANSI("2", "Host: all"))
-		} else {
-			m := view.ANSI("1;36", "▸") + " " + p.hostFilter
-			for _, h := range p.Hosts {
-				if h.Name == p.hostFilter {
-					m = view.MachineTag(h)
-				}
-			}
-			segs = append(segs, m)
-		}
-	}
+	// Uniform left-to-right control order: Mux, State, Group, Host.
 	if label := p.muxControlLabel(); label != "" {
 		if p.locations.muxFilter != "" {
-			segs = append(segs, view.ANSI("36", "↻ ")+view.ANSI("1;36", label))
+			segs = append(segs, view.ANSI("2", "Mux: ")+view.ANSI("36", "↻ ")+view.ANSI("1;36", label))
 		} else if primary, extra, ok := strings.Cut(label, " +"); ok {
-			segs = append(segs, view.ANSI("36", "↻ ")+view.ANSI("1", primary)+view.ANSI("2", " +"+extra))
+			segs = append(segs, view.ANSI("2", "Mux: ")+view.ANSI("36", "↻ ")+view.ANSI("1", primary)+view.ANSI("2", " +"+extra))
 		} else {
-			segs = append(segs, view.ANSI("36", "↻ ")+label)
+			segs = append(segs, view.ANSI("2", "Mux: ")+view.ANSI("36", "↻ ")+label)
 		}
+	} else if backend := p.singleMuxLabel(); backend != "" {
+		segs = append(segs, view.ANSI("2", "Mux: "+backend))
+	}
+	segs = append(segs,
+		view.ANSI("2", "State: ")+view.ANSI("36", "↻ ")+p.stateLabel(),
+		view.ANSI("2", "Group: ")+view.ANSI("36", "↻ ")+groupLabel(p.groupBy),
+	)
+	if hostSeg := p.hostControlSegment(); hostSeg != "" {
+		segs = append(segs, hostSeg)
+	}
+	if n := p.attention; n > 0 {
+		segs = append(segs, view.ANSI("1;31", "⚑ "+strconv.Itoa(n)+" need"+singularS(n)+" you"))
 	}
 	if p.groupFilter != "" {
 		segs = append(segs, view.ANSI("1;35", "group:"+p.groupFilter))

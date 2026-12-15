@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -294,7 +295,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		if gesture.dragged {
 			p.resizeColumn(0)
 		}
-	case "state", "group", "mux":
+	case "mux", "state", "group", "host", "needs_you":
 		if m.y == 0 && p.navControlAt(m.x) == gesture.target {
 			p.cycleNavControl(gesture.target)
 		}
@@ -481,18 +482,35 @@ func (p *picker) columnBoundaryAt(x int) int {
 func (p *picker) navControlAt(x int) string {
 	body, _ := p.navbarParts()
 	line := view.StripANSI(body)
-	prefix, _, found := strings.Cut(line, "↻")
-	if !found || x >= view.Width(line) {
+	status := view.StripANSI(p.statusSegment())
+	if status == "" || x < 0 || x >= view.Width(line) {
+		return ""
+	}
+	anchor := "State: "
+	if strings.HasPrefix(status, "Mux: ") {
+		anchor = "Mux: "
+	}
+	prefix, _, found := strings.Cut(line, anchor)
+	if !found {
 		return ""
 	}
 	x -= view.Width(prefix)
-	status := view.StripANSI(p.statusSegment())
-	controls := []struct{ key, label string }{
-		{"state", "↻ " + view.Pad(p.stateLabel(), stateLabelWidth)},
-		{"group", "Group: ↻ " + view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9)},
+	if x < 0 {
+		return ""
 	}
+	var controls []struct{ key, label string }
 	if label := p.muxControlLabel(); label != "" {
-		controls = append(controls, struct{ key, label string }{"mux", "↻ " + label})
+		controls = append(controls, struct{ key, label string }{"mux", "Mux: ↻ " + label})
+	}
+	controls = append(controls,
+		struct{ key, label string }{"state", "State: ↻ " + p.stateLabel()},
+		struct{ key, label string }{"group", "Group: ↻ " + groupLabel(p.groupBy)},
+	)
+	if hostSeg := view.StripANSI(p.hostControlSegment()); hostSeg != "" {
+		controls = append(controls, struct{ key, label string }{"host", hostSeg})
+	}
+	if n := p.attention; n > 0 {
+		controls = append(controls, struct{ key, label string }{"needs_you", fmt.Sprintf("⚑ %d need%s you", n, singularS(n))})
 	}
 	for _, control := range controls {
 		if at := strings.Index(status, control.label); at >= 0 {
@@ -510,6 +528,11 @@ func (p *picker) cycleNavControl(control string) {
 	case "mux":
 		p.cycleMuxFilter()
 		return
+	case "host":
+		p.cycleFilter(p.machineNames(), &p.hostFilter)
+		return
+	case "needs_you":
+		p.scope, p.archive = scopeNeedsYou, retention.ActiveOnly
 	case "state":
 		choices := p.sessionStates()
 		index := 0

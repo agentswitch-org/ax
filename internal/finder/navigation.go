@@ -19,7 +19,7 @@ func (p *picker) resetView() {
 	p.locations.selectRow(locationRow{})
 	p.mode, p.committed = mNormal, 0
 	p.query, p.hostFilter, p.groupFilter = "", "", ""
-	p.scope, p.archive = scopeMain, retention.All
+	p.scope, p.archive = scopeMain, retention.ActiveOnly
 	p.filterCol, p.filterKey = p.selCol, view.ColumnKey(p.Config, p.selCol)
 	p.expandGroups()
 	p.marks = map[string]bool{}
@@ -28,7 +28,7 @@ func (p *picker) resetView() {
 	p.resetContentSearch()
 	p.saveCurrentPrefs()
 	p.recomputeKeeping(ref)
-	p.notice = "view reset: all sessions (hiding subagents)"
+	p.notice = "view reset: all active sessions"
 }
 
 func (p *picker) expandGroups() {
@@ -41,8 +41,6 @@ func (p *picker) expandGroups() {
 	}
 }
 
-const stateLabelWidth = 15
-
 type stateChoice struct {
 	label   string
 	scope   scopeMode
@@ -50,30 +48,32 @@ type stateChoice struct {
 }
 
 var stateChoices = []stateChoice{
-	{"All", scopeMain, retention.All},
-	{"All + subagents", scopeAll, retention.All},
-	{"Running", scopeLive, retention.All},
-	{"Working", scopeWorking, retention.All},
-	{"Unarchived", scopeAll, retention.ActiveOnly},
+	{"All", scopeMain, retention.ActiveOnly},
+	{"Live", scopeLive, retention.ActiveOnly},
+	{"Needs you", scopeNeedsYou, retention.ActiveOnly},
+	{"Working", scopeWorking, retention.ActiveOnly},
+	{"Idle", scopeIdle, retention.ActiveOnly},
+	{"All + subagents", scopeAll, retention.ActiveOnly},
 	{"Archived", scopeAll, retention.ArchivedOnly},
 }
 
-var muxStateChoices = append(slices.Clone(stateChoices), stateChoice{"In this mux", scopeInMux, retention.All})
-
 func (p *picker) sessionStates() []stateChoice {
-	if p.locations.scope != "" {
-		return muxStateChoices
-	}
 	return stateChoices
 }
 
 func (p *picker) stateLabel() string {
-	for _, choice := range p.sessionStates() {
+	for _, choice := range stateChoices {
 		if choice.scope == p.scope && choice.archive == p.archive {
 			return choice.label
 		}
 	}
-	return "Filtered sessions"
+	if p.archive == retention.All {
+		if p.scope == scopeAll {
+			return "All + archived"
+		}
+		return "All"
+	}
+	return "Filtered"
 }
 
 func (p *picker) chooseState() {
