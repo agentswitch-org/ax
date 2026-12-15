@@ -2,6 +2,7 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: ax-gateway
+  namespace: ax
   labels:
     app.kubernetes.io/name: ax-gateway
   annotations:

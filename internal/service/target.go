@@ -187,29 +187,30 @@ func (s *Service) verifiedTmuxTarget(ctx context.Context, loc mux.Location, pane
 	if err != nil {
 		return PaneStreamConfig{}, fmt.Errorf("tmux not found in PATH: %w", err)
 	}
-	if err := verifyPaneInTarget(ctx, tmuxBin, sock, loc.SessionID, loc.WindowID, pid); err != nil {
+	canonSession, canonWindow, canonPane, err := verifyPaneInTarget(ctx, tmuxBin, sock, loc.SessionID, loc.WindowID, pid)
+	if err != nil {
 		return PaneStreamConfig{}, err
 	}
 	return PaneStreamConfig{
 		TmuxBin:   tmuxBin,
 		Socket:    sock,
-		SessionID: loc.SessionID,
-		WindowID:  loc.WindowID,
-		PaneID:    pid,
+		SessionID: canonSession,
+		WindowID:  canonWindow,
+		PaneID:    canonPane,
 	}, nil
 }
 
 // verifyPaneInTarget confirms that windowID belongs to sessionID in tmux and
 // (when paneID != "") that paneID is a member of that exact (sessionID, windowID)
 // Target.
-func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowID, paneID string) error {
+func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowID, paneID string) (string, string, string, error) {
 	target := windowID
 	if sessionID != "" {
 		target = sessionID + ":" + windowID
 	}
 	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, "-u", "list-panes", "-t", target, "-F", "#{session_id}\t#{window_id}\t#{pane_id}")
 	if err != nil {
-		return fmt.Errorf("%w: Target %s unavailable", ErrNotFound, windowID)
+		return "", "", "", fmt.Errorf("%w: Target %s unavailable", ErrNotFound, windowID)
 	}
 	foundWindow := false
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -224,14 +225,17 @@ func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowI
 			continue
 		}
 		foundWindow = true
-		if paneID == "" || f[2] == paneID {
-			return nil
+		if paneID == "" {
+			return f[0], f[1], "", nil
+		}
+		if f[2] == paneID {
+			return f[0], f[1], f[2], nil
 		}
 	}
 	if !foundWindow {
-		return fmt.Errorf("%w: Target %s does not belong to Location %s", ErrNotFound, windowID, sessionID)
+		return "", "", "", fmt.Errorf("%w: Target %s does not belong to Location %s", ErrNotFound, windowID, sessionID)
 	}
-	return fmt.Errorf("%w: pane %s does not belong to Target %s/%s", ErrNotFound, paneID, sessionID, windowID)
+	return "", "", "", fmt.Errorf("%w: pane %s does not belong to Target %s/%s", ErrNotFound, paneID, sessionID, windowID)
 }
 
 // SessionTargetLayout resolves a Session to its enclosing live Mux Target
@@ -370,7 +374,7 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 		if err != nil {
 			return TargetLayout{}, err
 		}
-		rawPanes, err := queryTmuxWindowPanes(ctx, target.TmuxBin, target.Socket, normLoc.SessionID+":"+normLoc.WindowID)
+		rawPanes, err := queryTmuxWindowPanes(ctx, target.TmuxBin, target.Socket, target.SessionID+":"+target.WindowID)
 		if err != nil || len(rawPanes) == 0 {
 			return TargetLayout{}, fmt.Errorf("%w: target %q is closed", ErrNotFound, label)
 		}

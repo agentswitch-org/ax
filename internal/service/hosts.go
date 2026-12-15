@@ -56,17 +56,36 @@ type HostDirsResult struct {
 	Error      string   `json:"error,omitempty"`
 }
 
+type remoteCmd struct {
+	bin  string
+	args []string
+}
+
+func (c remoteCmd) argv() []string {
+	out := make([]string, 0, 1+len(c.args))
+	out = append(out, c.bin)
+	out = append(out, c.args...)
+	return out
+}
+
 // Overridable in tests so remote transport probes run cleanly without SSH.
 var (
 	remoteHostExecMu sync.RWMutex
-	remoteHostExec   = defaultRemoteHostExec
+	remoteHostExec   func(context.Context, []string) ([]byte, error)
 )
 
-func execRemoteHost(ctx context.Context, argv []string) ([]byte, error) {
+func execRemoteHost(ctx context.Context, cmd remoteCmd) ([]byte, error) {
 	remoteHostExecMu.RLock()
 	fn := remoteHostExec
 	remoteHostExecMu.RUnlock()
-	return fn(ctx, argv)
+	if fn != nil {
+		return fn(ctx, cmd.argv())
+	}
+	if cmd.bin == "" {
+		return nil, errors.New("empty remote command")
+	}
+	c := exec.CommandContext(ctx, cmd.bin, cmd.args...)
+	return c.Output()
 }
 
 func setRemoteHostExec(fn func(context.Context, []string) ([]byte, error)) func() {
@@ -79,14 +98,6 @@ func setRemoteHostExec(fn func(context.Context, []string) ([]byte, error)) func(
 		remoteHostExec = prev
 		remoteHostExecMu.Unlock()
 	}
-}
-
-func defaultRemoteHostExec(ctx context.Context, argv []string) ([]byte, error) {
-	if len(argv) == 0 || argv[0] == "" {
-		return nil, errors.New("empty remote command")
-	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	return cmd.Output()
 }
 
 // ListHosts returns "local" followed by all configured remote host names.
@@ -197,11 +208,11 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 	defer cancel()
 
 	start := time.Now()
-	argv, err := remoteAXArgv(h, false, "list", "--json")
+	cmd, err := remoteAXCommand(h, false, "list", "--json")
 	if err != nil {
 		return HostCheckResult{Host: h.Name, Online: false, Error: err.Error()}, nil
 	}
-	out, err := execRemoteHost(probeCtx, argv)
+	out, err := execRemoteHost(probeCtx, cmd)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		msg := "host unreachable"
@@ -406,36 +417,49 @@ func browseLocalHostDirs(cfg config.Config, sessions []session.Session, query st
 	}
 }
 
-func remoteAXArgv(h config.Host, interactive bool, args ...string) ([]string, error) {
+func remoteTransport(h config.Host, interactive bool) (string, []string, bool, error) {
 	fields, isSSH, err := h.TransportFields(interactive)
 	if err != nil {
-		return nil, err
+		return "", nil, false, err
 	}
 	if isSSH && !interactive {
 		fields = config.SSHReadOptions(fields, 4)
+	}
+	return fields[0], slices.Clone(fields[1:]), isSSH, nil
+}
+
+func remoteAXCommand(h config.Host, interactive bool, args ...string) (remoteCmd, error) {
+	bin, baseArgs, isSSH, err := remoteTransport(h, interactive)
+	if err != nil {
+		return remoteCmd{}, err
 	}
 	words := h.AXWords(args...)
 	if isSSH {
-		return append(fields, strings.Join(words, " ")), nil
+		return remoteCmd{bin: bin, args: append(baseArgs, strings.Join(words, " "))}, nil
 	}
-	return append(fields, words...), nil
+	return remoteCmd{bin: bin, args: append(baseArgs, words...)}, nil
 }
 
-func remoteShellArgv(h config.Host, interactive bool, script string) ([]string, error) {
-	fields, isSSH, err := h.TransportFields(interactive)
+func remoteAXArgv(h config.Host, interactive bool, args ...string) ([]string, error) {
+	cmd, err := remoteAXCommand(h, interactive, args...)
 	if err != nil {
 		return nil, err
 	}
-	if isSSH && !interactive {
-		fields = config.SSHReadOptions(fields, 4)
+	return cmd.argv(), nil
+}
+
+func remoteShellCommand(h config.Host, interactive bool, script string) (remoteCmd, error) {
+	bin, baseArgs, isSSH, err := remoteTransport(h, interactive)
+	if err != nil {
+		return remoteCmd{}, err
 	}
 	if isSSH {
-		return append(fields, script), nil
+		return remoteCmd{bin: bin, args: append(baseArgs, script)}, nil
 	}
 	if h.Shell == "pwsh" {
-		return append(fields, "pwsh", "-NoProfile", "-Command", script), nil
+		return remoteCmd{bin: bin, args: append(baseArgs, "pwsh", "-NoProfile", "-Command", script)}, nil
 	}
-	return append(fields, "sh", "-c", script), nil
+	return remoteCmd{bin: bin, args: append(baseArgs, "sh", "-c", script)}, nil
 }
 
 // remoteListDirs lists subdirectories on a remote host without interpolating
@@ -480,12 +504,17 @@ if [ -d "$parent" ]; then
   done
 fi
 `
-	cmd := "sh -c " + shell.QuotePosix(posixScript) + " _ " + shell.QuotePosix(query)
-	argv, err := remoteShellArgv(h, false, cmd)
+	bin, baseArgs, isSSH, err := remoteTransport(h, false)
 	if err != nil {
 		return "", "", nil, err
 	}
-	out, err := execRemoteHost(ctx, argv)
+	var cmd remoteCmd
+	if isSSH {
+		cmd = remoteCmd{bin: bin, args: append(baseArgs, "sh -c "+shell.QuotePosix(posixScript)+" _ "+shell.QuotePosix(query))}
+	} else {
+		cmd = remoteCmd{bin: bin, args: append(baseArgs, "sh", "-c", posixScript, "_", query)}
+	}
+	out, err := execRemoteHost(ctx, cmd)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("remote host %q unreachable", h.Name)
 	}
@@ -495,11 +524,11 @@ fi
 func remoteListDirsPwsh(ctx context.Context, h config.Host, query string) (home, resolved string, dirs []string, err error) {
 	script := fmt.Sprintf(`$q = %s; $homeDir = $HOME; Write-Output ("HOME:" + $homeDir); if (-not $q -or $q -eq "~") { $target = $homeDir } elseif ($q.StartsWith("~/") -or $q.StartsWith("~\")) { $target = Join-Path $homeDir $q.Substring(2) } else { $target = $q }; $leaf = ""; if (Test-Path -LiteralPath $target -PathType Container) { $parent = (Resolve-Path -LiteralPath $target).Path; Write-Output "EXISTS:1"; Write-Output ("PREFIX:" + $parent) } else { $parent = Split-Path -Parent $target; $leaf = Split-Path -Leaf $target; Write-Output "EXISTS:0"; Write-Output ("PREFIX:" + $parent) }; if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) { Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue | ForEach-Object { if (-not $leaf -or $_.Name.StartsWith($leaf, [System.StringComparison]::OrdinalIgnoreCase)) { Write-Output ("DIR:" + $_.FullName) } } }`,
 		shell.QuotePwsh(query))
-	argv, err := remoteShellArgv(h, false, script)
+	cmd, err := remoteShellCommand(h, false, script)
 	if err != nil {
 		return "", "", nil, err
 	}
-	out, err := execRemoteHost(ctx, argv)
+	out, err := execRemoteHost(ctx, cmd)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("remote host %q unreachable", h.Name)
 	}

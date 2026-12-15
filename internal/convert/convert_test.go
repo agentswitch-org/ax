@@ -450,3 +450,24 @@ func TestConversionCollisionPreservesExistingTranscript(t *testing.T) {
 		t.Fatalf("collision left temporary output: %v, %v", files, err)
 	}
 }
+
+func TestWriteFileExclusiveInRootBlocksTraversalAndSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := writeFileExclusiveInRoot(root, "../escape.jsonl", []byte("bad"), 0o600); err == nil {
+		t.Fatal("expected traversal path to fail")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	linkDir := filepath.Join(root, "projects")
+	if err := os.Symlink(outside, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileExclusiveInRoot(root, filepath.Join("projects", "p", "escape.jsonl"), []byte("bad"), 0o600); err == nil {
+		t.Fatal("expected symlink escape outside root to fail")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "p", "escape.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink escape created outside file: %v", err)
+	}
+}

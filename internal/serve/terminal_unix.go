@@ -148,7 +148,7 @@ func (s *Server) webSocketStream(r *http.Request, conn *websocket.Conn) (context
 }
 
 func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan service.TerminalPlan) {
-	if !plan.NeedsTmuxResume && len(plan.Argv) == 0 {
+	if !plan.NeedsTmuxResume && strings.TrimSpace(plan.Bin) == "" {
 		writeError(w, http.StatusInternalServerError, "empty terminal command")
 		return
 	}
@@ -180,12 +180,12 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		_ = writer.text(map[string]any{"type": "error", "message": err.Error()})
 		return
 	}
-	if len(plan.Argv) == 0 || strings.TrimSpace(plan.Argv[0]) == "" || strings.ContainsAny(plan.Argv[0], "\x00\r\n") {
+	if strings.TrimSpace(plan.Bin) == "" || strings.ContainsAny(plan.Bin, "\x00\r\n") {
 		_ = writer.text(map[string]any{"type": "error", "message": "empty terminal command"})
 		return
 	}
 
-	cmd := exec.CommandContext(ctx, plan.Argv[0], plan.Argv[1:]...)
+	cmd := exec.CommandContext(ctx, plan.Bin, plan.Args...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGHUP) }
 	cmd.WaitDelay = 800 * time.Millisecond
 	if plan.Dir != "" {

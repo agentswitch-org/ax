@@ -20,6 +20,8 @@ import (
 // TerminalPlan describes the command and environment to run inside a server-side
 // PTY for an interactive browser terminal session.
 type TerminalPlan struct {
+	Bin             string            `json:"-"`
+	Args            []string          `json:"-"`
 	Argv            []string          `json:"argv"`
 	Env             map[string]string `json:"env,omitempty"`
 	UnsetEnv        []string          `json:"unset_env,omitempty"`
@@ -95,6 +97,8 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 		if entry, ok := live.Snapshot()[sess.ID]; ok {
 			if argv, err := mux.HerdrAttachClient(sess.ID, entry); err == nil && len(argv) > 0 {
 				return TerminalPlan{
+					Bin:       argv[0],
+					Args:      argv[1:],
 					Argv:      argv,
 					Env:       defaultTermEnv(),
 					Label:     label,
@@ -233,11 +237,14 @@ func (s *Service) PlanLocationTerminalWithOptions(ctx context.Context, loc mux.L
 	if err != nil {
 		return TerminalPlan{}, err
 	}
-	argv := buildTmuxViewerArgv(target.TmuxBin, target.Socket, target.SessionID, target.WindowID, target.PaneID, opts.HideStatus)
+	args := buildTmuxViewerArgs(target.Socket, target.SessionID, target.WindowID, target.PaneID, opts.HideStatus)
+	argv := append([]string{target.TmuxBin}, args...)
 	return TerminalPlan{
 		location: loc,
 		paneID:   target.PaneID,
 		Options:  opts,
+		Bin:      target.TmuxBin,
+		Args:     args,
 		Argv:     argv,
 		Env:      defaultTermEnv(),
 		UnsetEnv: []string{"TMUX", "TMUX_PANE"},
@@ -304,28 +311,32 @@ func (s *Service) planTmuxViewerForPane(ctx context.Context, p mux.Pane, id, lab
 	return plan, nil
 }
 
-func buildTmuxViewerArgv(tmuxBin, socket, sessionID, windowID, paneID string, hideStatus bool) []string {
+func buildTmuxViewerArgs(socket, sessionID, windowID, paneID string, hideStatus bool) []string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	viewerName := "ax-web-" + hex.EncodeToString(b[:])
 
-	argv := []string{tmuxBin}
+	var args []string
 	if socket != "" {
-		argv = append(argv, "-S", socket)
+		args = append(args, "-S", socket)
 	}
-	argv = append(argv,
+	args = append(args,
 		"new-session", "-t", sessionID, "-s", viewerName,
 		";", "set-option", "destroy-unattached", "on",
 		";", "set-option", "@ax_viewer", "1",
 	)
 	if hideStatus {
-		argv = append(argv, ";", "set-option", "status", "off")
+		args = append(args, ";", "set-option", "status", "off")
 	}
-	argv = append(argv, ";", "select-window", "-t", windowID)
+	args = append(args, ";", "select-window", "-t", windowID)
 	if paneID != "" {
-		argv = append(argv, ";", "select-pane", "-t", paneID)
+		args = append(args, ";", "select-pane", "-t", paneID)
 	}
-	return argv
+	return args
+}
+
+func buildTmuxViewerArgv(tmuxBin, socket, sessionID, windowID, paneID string, hideStatus bool) []string {
+	return append([]string{tmuxBin}, buildTmuxViewerArgs(socket, sessionID, windowID, paneID, hideStatus)...)
 }
 
 func isAllASCIIUint(s string) bool {

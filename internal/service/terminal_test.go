@@ -74,3 +74,11 @@ func TestStripCompositePrefix(t *testing.T) {
 		t.Fatalf("got %q, want %%4", got)
 	}
 }
+
+func TestRemoteCmdSeparatesBinFromArgs(t *testing.T) {
+	cmd := remoteCmd{bin: "ssh", args: []string{"-t", "worker-a", "'ax' 'attach' 's1'"}}
+	argv := cmd.argv()
+	if cmd.bin != "ssh" || len(argv) != 4 || argv[0] != "ssh" || argv[3] != "'ax' 'attach' 's1'" {
+		t.Fatalf("unexpected remoteCmd argv: %+v -> %q", cmd, argv)
+	}
+}

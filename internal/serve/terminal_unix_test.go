@@ -23,6 +23,8 @@ func TestServeTerminalWebSocketInteractivePTY(t *testing.T) {
 	srv, _, _, _ := newTestServer(t, false)
 	srv.planSessionTerm = func(_ context.Context, id string, _ service.TerminalOptions) (service.TerminalPlan, error) {
 		return service.TerminalPlan{
+			Bin:      "/bin/sh",
+			Args:     []string{"-c", `echo "READY:$TERM"; read line; echo "ECHO:$line"; exit 0`},
 			Argv:     []string{"/bin/sh", "-c", `echo "READY:$TERM"; read line; echo "ECHO:$line"; exit 0`},
 			Env:      map[string]string{"TERM": "xterm-256color"},
 			UnsetEnv: []string{"TMUX", "TMUX_PANE"},

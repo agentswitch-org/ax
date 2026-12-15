@@ -2,6 +2,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: ax-gateway-ingress-only
+  namespace: ax
   labels:
     app.kubernetes.io/name: ax-gateway
 spec:

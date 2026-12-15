@@ -2,6 +2,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: ax-gateway
+  namespace: ax
   labels:
     app.kubernetes.io/name: ax-gateway
 spec:

@@ -66,11 +66,11 @@ func defaultFetchPeer(ctx context.Context, h config.Host) (wire.Report, error) {
 	defer cancel()
 	// Deliberately omit --federated so each peer reports ONLY its own local
 	// Sessions and local mux Locations (strict 1-hop peer graph, no forwarding).
-	argv, err := remoteAXArgv(h, false, "list", "--json", "--all")
+	cmd, err := remoteAXCommand(h, false, "list", "--json", "--all")
 	if err != nil {
 		return wire.Report{}, err
 	}
-	out, err := execRemoteHost(pctx, argv)
+	out, err := execRemoteHost(pctx, cmd)
 	if err != nil {
 		return wire.Report{}, err
 	}
@@ -159,13 +159,13 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 	if !ok || !validPeerSessionID(id) {
 		return nil, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
 	}
-	argv, err := remoteAXArgv(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
+	cmd, err := remoteAXCommand(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
 	defer cancel()
-	out, err := execRemoteHost(ctx, argv)
+	out, err := execRemoteHost(ctx, cmd)
 	if err != nil {
 		return nil, peerExecErr("read peer Session", host, err)
 	}
@@ -206,19 +206,19 @@ func peerSend(ctx context.Context, cfg config.Config, host, id string, opts Send
 	if opts.Text != "" {
 		args = append(args, "--", opts.Text)
 	}
-	argv, err := remoteAXArgv(h, false, args...)
+	cmd, err := remoteAXCommand(h, false, args...)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
-	if _, err := execRemoteHost(pctx, argv); err != nil {
+	if _, err := execRemoteHost(pctx, cmd); err != nil {
 		return peerExecErr("send to peer Session", host, err)
 	}
 	return nil
 }
 
-func peerLaunchArgv(h config.Host, harnessName, resolvedDir, model, target string, loc *TargetLocation, yolo bool, extra []string) ([]string, error) {
+func peerLaunchCommand(h config.Host, harnessName, resolvedDir, model, target string, loc *TargetLocation, yolo bool, extra []string) (remoteCmd, error) {
 	args := []string{"new", "--detach", "--dir=" + resolvedDir, "--json"}
 	if m := strings.TrimSpace(model); m != "" {
 		args = append(args, "--model="+m)
@@ -229,7 +229,7 @@ func peerLaunchArgv(h config.Host, harnessName, resolvedDir, model, target strin
 	if loc != nil {
 		raw, err := json.Marshal(loc)
 		if err != nil {
-			return nil, err
+			return remoteCmd{}, err
 		}
 		args = append(args, "--location-json="+string(raw))
 	} else if t := strings.TrimSpace(target); t != "" {
@@ -237,7 +237,15 @@ func peerLaunchArgv(h config.Host, harnessName, resolvedDir, model, target strin
 	}
 	args = append(args, "--", harnessName)
 	args = append(args, extra...)
-	return remoteAXArgv(h, false, args...)
+	return remoteAXCommand(h, false, args...)
+}
+
+func peerLaunchArgv(h config.Host, harnessName, resolvedDir, model, target string, loc *TargetLocation, yolo bool, extra []string) ([]string, error) {
+	cmd, err := peerLaunchCommand(h, harnessName, resolvedDir, model, target, loc, yolo, extra)
+	if err != nil {
+		return nil, err
+	}
+	return cmd.argv(), nil
 }
 
 func peerLaunch(ctx context.Context, cfg config.Config, hostName string, opts LaunchOptions) (LaunchResult, error) {
@@ -305,13 +313,13 @@ func peerLaunch(ctx context.Context, cfg config.Config, hostName string, opts La
 	if err != nil {
 		return LaunchResult{}, err
 	}
-	argv, err := peerLaunchArgv(rh, hName, resolvedDir, model, target, workerLoc, opts.Yolo, opts.Args)
+	cmd, err := peerLaunchCommand(rh, hName, resolvedDir, model, target, workerLoc, opts.Yolo, opts.Args)
 	if err != nil {
 		return LaunchResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	pctx, cancel := context.WithTimeout(ctx, peerLaunchTimeout)
 	defer cancel()
-	out, err := execRemoteHost(pctx, argv)
+	out, err := execRemoteHost(pctx, cmd)
 	if err != nil {
 		return LaunchResult{}, peerExecErr("launch peer Session", rh.Name, err)
 	}
@@ -355,13 +363,13 @@ func peerResume(ctx context.Context, cfg config.Config, host, id string, opts Re
 		args = append(args, "--args="+extra)
 	}
 	args = append(args, "--", id)
-	argv, err := remoteAXArgv(h, false, args...)
+	cmd, err := remoteAXCommand(h, false, args...)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
-	if _, err := execRemoteHost(pctx, argv); err != nil {
+	if _, err := execRemoteHost(pctx, cmd); err != nil {
 		return peerExecErr("resume peer Session", host, err)
 	}
 	return nil
@@ -372,13 +380,13 @@ func peerKill(ctx context.Context, cfg config.Config, host, id string) error {
 	if !ok || !validPeerSessionID(id) {
 		return fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
 	}
-	argv, err := remoteAXArgv(h, false, "kill", id)
+	cmd, err := remoteAXCommand(h, false, "kill", id)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
-	if _, err := execRemoteHost(pctx, argv); err != nil {
+	if _, err := execRemoteHost(pctx, cmd); err != nil {
 		return peerExecErr("kill peer Session", host, err)
 	}
 	return nil
@@ -422,12 +430,12 @@ func peerUpdateMeta(ctx context.Context, cfg config.Config, host, id string, pat
 		for _, l := range patch.RemoveLabels {
 			args = append(args, "--rm-label="+l)
 		}
-		argv, err := remoteAXArgv(h, false, args...)
+		cmd, err := remoteAXCommand(h, false, args...)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
 		pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
-		_, err = execRemoteHost(pctx, argv)
+		_, err = execRemoteHost(pctx, cmd)
 		cancel()
 		if err != nil {
 			return peerExecErr("update peer Session metadata", host, err)
@@ -440,12 +448,12 @@ func peerUpdateMeta(ctx context.Context, cfg config.Config, host, id string, pat
 		} else {
 			args = []string{"unarchive", id}
 		}
-		argv, err := remoteAXArgv(h, false, args...)
+		cmd, err := remoteAXCommand(h, false, args...)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
 		pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
-		_, err = execRemoteHost(pctx, argv)
+		_, err = execRemoteHost(pctx, cmd)
 		cancel()
 		if err != nil {
 			return peerExecErr("update peer Session archive state", host, err)
@@ -462,13 +470,13 @@ func peerSetPermissions(ctx context.Context, cfg config.Config, host, id, mode s
 	if mode != "on" && mode != "off" {
 		return fmt.Errorf("%w: mode must be \"on\" or \"off\"", ErrInvalidInput)
 	}
-	argv, err := remoteAXArgv(h, false, "permissions", id, mode)
+	cmd, err := remoteAXCommand(h, false, "permissions", id, mode)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
-	if _, err := execRemoteHost(pctx, argv); err != nil {
+	if _, err := execRemoteHost(pctx, cmd); err != nil {
 		return peerExecErr("update peer Session permissions", host, err)
 	}
 	return nil
@@ -490,7 +498,7 @@ func peerSearch(ctx context.Context, hosts []config.Host, query string) ([]Searc
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			argv, err := remoteAXArgv(h, false, "search", "--json", "--", query)
+			cmd, err := remoteAXCommand(h, false, "search", "--json", "--", query)
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
@@ -501,7 +509,7 @@ func peerSearch(ctx context.Context, hosts []config.Host, query string) ([]Searc
 			}
 			pctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
 			defer cancel()
-			out, err := execRemoteHost(pctx, argv)
+			out, err := execRemoteHost(pctx, cmd)
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
@@ -671,16 +679,24 @@ func peerTerminalPlan(cfg config.Config, host, id string, opts TerminalOptions) 
 	// so the worker starts/updates the harness in persistent tmux first, then
 	// attach a viewer-only SSH PTY.
 	needsResume := opts.Yolo || strings.TrimSpace(opts.Args) != ""
-	var argv []string
+	var (
+		bin  string
+		args []string
+		argv []string
+	)
 	if !needsResume {
-		var err error
-		argv, err = remoteAXArgv(h, true, "attach", id)
+		cmd, err := remoteAXCommand(h, true, "attach", id)
 		if err != nil {
 			return TerminalPlan{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
+		bin = cmd.bin
+		args = cmd.args
+		argv = cmd.argv()
 	}
 	key := host + "/" + id
 	return TerminalPlan{
+		Bin:             bin,
+		Args:            args,
 		Argv:            argv,
 		Env:             defaultTermEnv(),
 		UnsetEnv:        []string{"TMUX", "TMUX_PANE"},

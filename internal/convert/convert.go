@@ -2,8 +2,11 @@ package convert
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -16,7 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
@@ -242,35 +244,58 @@ func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error
 		}
 		return '-'
 	}, c.Source.Dir)
+	var relPath string
 	switch target.Format {
 	case "claude":
-		result.Path = filepath.Join(root, "projects", project, result.ID+".jsonl")
+		relPath = filepath.Join("projects", project, result.ID+".jsonl")
 	case "pi":
 		project = "--" + strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(strings.TrimLeft(c.Source.Dir, "/\\")) + "--"
-		result.Path = filepath.Join(root, "sessions", project, now.Format("2006-01-02T15-04-05.000Z")+"_"+result.ID+".jsonl")
+		if !filepath.IsLocal(project) || strings.ContainsAny(project, "/\\\x00") {
+			return result, fmt.Errorf("destination path escapes destination store root")
+		}
+		relPath = filepath.Join("sessions", project, now.Format("2006-01-02T15-04-05.000Z")+"_"+result.ID+".jsonl")
 	case "codex":
-		result.Path = filepath.Join(root, "sessions", now.Format("2006/01/02"), "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+result.ID+".jsonl")
+		relPath = filepath.Join("sessions", now.Format("2006/01/02"), "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+result.ID+".jsonl")
+	default:
+		return result, fmt.Errorf("conversion to %q is not supported", target.Format)
 	}
-	if err := ensureWithinRoot(root, result.Path); err != nil {
-		return result, err
-	}
-	return result, axdir.WriteFileExclusive(result.Path, data, 0o600)
+	result.Path = filepath.Join(root, relPath)
+	return result, writeFileExclusiveInRoot(root, relPath, data, 0o600)
 }
 
-func ensureWithinRoot(root, target string) error {
-	cleanRoot, err := filepath.Abs(filepath.Clean(root))
-	if err != nil {
-		return fmt.Errorf("invalid destination root: %w", err)
-	}
-	cleanTarget, err := filepath.Abs(filepath.Clean(target))
-	if err != nil {
-		return fmt.Errorf("invalid destination path: %w", err)
-	}
-	rel, err := filepath.Rel(cleanRoot, cleanTarget)
-	if err != nil || rel == "" || rel == "." || !filepath.IsLocal(rel) {
+func writeFileExclusiveInRoot(root, relPath string, data []byte, perm os.FileMode) error {
+	if !filepath.IsLocal(relPath) || strings.ContainsRune(relPath, '\x00') {
 		return fmt.Errorf("destination path escapes destination store root")
 	}
-	return nil
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	dir := filepath.Dir(relPath)
+	if dir != "." {
+		if err := r.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmpRel := filepath.Join(dir, ".ax-"+hex.EncodeToString(suffix[:]))
+	f, err := r.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	defer r.Remove(tmpRel)
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return r.Link(tmpRel, relPath)
 }
 
 func targetRoot(h config.Harness) (string, error) {
