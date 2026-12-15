@@ -25,19 +25,19 @@ func TestDefaultViewHidesDelegationButKeepsForks(t *testing.T) {
 	}, nil)
 	p.archive = retention.All
 	p.recompute()
-	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork", "old"}) || p.stateLabel() != "Main sessions" {
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork", "old"}) || p.stateLabel() != "All" {
 		t.Fatalf("default includes delegation or hides forks: %v, %s", got, p.stateLabel())
 	}
-	chooseViewForTest(t, p, keys.Scope, "All sessions")
+	chooseViewForTest(t, p, keys.Scope, "All + subagents")
 	if got := testMatchIDs(p); len(got) != 5 {
-		t.Fatalf("All sessions hid local or remote subagents: %v", got)
+		t.Fatalf("All + subagents hid local or remote subagents: %v", got)
 	}
 	p.resetView()
-	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork", "old"}) || p.stateLabel() != "Main sessions" {
-		t.Fatalf("reset did not restore main sessions: %v", got)
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork", "old"}) || p.stateLabel() != "All" {
+		t.Fatalf("reset did not restore default view: %v", got)
 	}
 	p.cycleNavControl("state")
-	if len(testMatchIDs(p)) != 5 || p.stateLabel() != "All sessions" {
+	if len(testMatchIDs(p)) != 5 || p.stateLabel() != "All + subagents" {
 		t.Fatal("mouse state cycle did not reveal subagents")
 	}
 }
@@ -353,17 +353,17 @@ func TestStateHotkeyCyclesAndPreviews(t *testing.T) {
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one"}}, {Details: session.Details{ID: "two"}}}, nil)
 	p.scope, p.archive, p.cursor = scopeMain, retention.All, 1
 	frame := runViewKeys(t, p, "t", "esc")
-	for _, want := range []string{"↻ All sessions", "› All sessions", "t cycle", "i search", "Esc close"} {
+	for _, want := range []string{"↻ All + subagents", "› All + subagents", "t cycle", "i search", "Esc close"} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("opening toggle missing %q:\n%s", want, frame)
 		}
 	}
-	if p.stateLabel() != "All sessions" {
+	if p.stateLabel() != "All + subagents" {
 		t.Fatalf("Esc lost opening toggle: %s", p.stateLabel())
 	}
 	// Cycle through empty Running/Working views and wrap without losing the cursor.
 	runViewKeys(t, p, "t", "t", "t", "t", "t", "esc")
-	if p.stateLabel() != "Main sessions" || p.cursor != 1 {
+	if p.stateLabel() != "All" || p.cursor != 1 {
 		t.Fatalf("after wrap: state=%s cursor=%d", p.stateLabel(), p.cursor)
 	}
 	p.locations.scope = "tmux:test"
@@ -406,7 +406,7 @@ func TestPlainViewPopupKeepsTypeAhead(t *testing.T) {
 	p.Config.PopupVim = new(bool)
 	p.scope, p.archive = scopeMain, retention.All
 	runViewKeys(t, p, "t", "esc")
-	if p.stateLabel() != "Main sessions" {
+	if p.stateLabel() != "All" {
 		t.Fatal("plain popup toggled on cancel")
 	}
 	runViewKeys(t, p, "t", "w", "o", "enter")

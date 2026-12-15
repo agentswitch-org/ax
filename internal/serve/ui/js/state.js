@@ -47,7 +47,7 @@ export const DEFAULT_KEYS = {
 };
 
 export const STATE_CYCLE = ["all", "live", "needs you", "working", "idle", "archived"];
-export const GROUP_CYCLE = ["none", "harness", "dir", "location", "model", "run", "state"];
+export const GROUP_CYCLE = ["none", "host", "harness", "dir", "location", "model", "run", "state"];
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export const S = {

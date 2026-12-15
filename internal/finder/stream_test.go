@@ -1,6 +1,7 @@
 package finder
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/keys"
@@ -177,5 +178,35 @@ func TestConfirmedEmptyRefreshRemovesUnavailableRemoteSessions(t *testing.T) {
 	}
 	if p.Hosts[0].State != view.HostOffline {
 		t.Fatal("lost offline host state")
+	}
+}
+
+func TestLiveLocationsIncludesDetachedLiveRemotePeerSessions(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	local := session.Session{Details: session.Details{ID: "local-live", Harness: "codex"}}
+	p := newTestPicker([]session.Session{local}, nil)
+	dst := mux.Location{Instance: "tmux::server", SessionID: "$1", Session: "Work", WindowID: "@1"}
+	inv := &mux.Inventory{
+		Scope:   "composite:test",
+		Windows: map[string]mux.LocationRecord{dst.Key(): {Location: dst}},
+		Panes:   []mux.Pane{{Location: dst, ID: "%1", Locator: "Work:1.1", PID: 123, Agent: "codex", SessionID: "local-live"}},
+	}
+	p.applyLocations(inv, nil)
+	p.chooseLocation(locationRow{liveOnly: true})
+	p.applyHostUpdate(HostUpdate{
+		Config: p.Config,
+		Sessions: []session.Session{
+			local,
+			{Host: "cx-001", Details: session.Details{ID: "remote-live", Harness: "pi"}},
+			{Host: "cx-001", Details: session.Details{ID: "remote-idle", Harness: "codex"}},
+		},
+		RemoteState: map[string]state.Runtime{
+			"cx-001/remote-live": {State: state.Live},
+			"cx-001/remote-idle": {},
+		},
+	})
+	got := testMatchIDs(p)
+	if !slices.Contains(got, "local-live") || !slices.Contains(got, "remote-live") || slices.Contains(got, "remote-idle") {
+		t.Fatalf("Live Locations = %v, want local-live and remote-live only", got)
 	}
 }

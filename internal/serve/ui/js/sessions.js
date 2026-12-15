@@ -113,7 +113,8 @@ export function recomputeRows(enterLocation = false) {
     for (const it of list) {
       const s = it.s;
       let gk = "(none)";
-      if (S.groupBy === "harness") gk = s.harness || "(unknown)";
+      if (S.groupBy === "host") gk = sessionHost(s) || "local";
+      else if (S.groupBy === "harness") gk = s.harness || "(unknown)";
       else if (S.groupBy === "dir") gk = tildeTail(s.dir, 0) || "(no dir)";
       else if (S.groupBy === "location") gk = s.location_path || "(no location)";
       else if (S.groupBy === "model") gk = shortModel(s.model);

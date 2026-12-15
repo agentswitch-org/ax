@@ -165,7 +165,7 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 		waitOutput("Updated")
 		waitOutput("Session")
 		waitOutput("recent popup session")
-		waitOutput("Main sessions")
+		waitOutput("↻ All")
 		t.Logf("popup rows ready in %s", time.Since(started))
 		if _, err := terminal.Write([]byte{18}); err != nil {
 			t.Fatal(err)
@@ -1182,7 +1182,7 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	}
 	send("B", "q")
 	ui = open()
-	wait("Main sessions")
+	wait("↻ All")
 	if frame := run("capture-pane", "-p", "-t", ui); strings.Contains(frame, "› All Locations") {
 		t.Fatal("hidden sidebar reopened")
 	}

@@ -28,7 +28,7 @@ func (p *picker) resetView() {
 	p.resetContentSearch()
 	p.saveCurrentPrefs()
 	p.recomputeKeeping(ref)
-	p.notice = "view reset: main sessions, including archived"
+	p.notice = "view reset: all sessions (hiding subagents)"
 }
 
 func (p *picker) expandGroups() {
@@ -41,7 +41,7 @@ func (p *picker) expandGroups() {
 	}
 }
 
-const stateLabelWidth = 13
+const stateLabelWidth = 15
 
 type stateChoice struct {
 	label   string
@@ -50,8 +50,8 @@ type stateChoice struct {
 }
 
 var stateChoices = []stateChoice{
-	{"Main sessions", scopeMain, retention.All},
-	{"All sessions", scopeAll, retention.All},
+	{"All", scopeMain, retention.All},
+	{"All + subagents", scopeAll, retention.All},
 	{"Running", scopeLive, retention.All},
 	{"Working", scopeWorking, retention.All},
 	{"Unarchived", scopeAll, retention.ActiveOnly},

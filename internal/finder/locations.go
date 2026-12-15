@@ -218,6 +218,9 @@ func (l *locationSidebar) historyRow(key string) bool {
 }
 
 func (p *picker) includeLocationRow(key string, m view.RowMeta) bool {
+	if p.locations.selected.liveOnly && !p.locations.unavailable && p.locations.muxFilter == "" && strings.Contains(key, "/") && m.State == state.Live {
+		return true
+	}
 	return p.locations.matches(key) && (!p.locations.historyRow(key) || !p.locations.hideClosed && m.State != state.Live)
 }
 

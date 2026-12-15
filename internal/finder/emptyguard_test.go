@@ -41,7 +41,7 @@ func TestEmptyStateFilterDoesNotBroadenResults(t *testing.T) {
 				t.Fatal("empty table shows reset instructions")
 			}
 			p.resetView()
-			if len(p.matches) != 1 || p.stateLabel() != "Main sessions" {
+			if len(p.matches) != 1 || p.stateLabel() != "All" {
 				t.Fatal("reset did not restore all sessions")
 			}
 		})

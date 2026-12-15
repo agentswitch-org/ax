@@ -92,7 +92,7 @@ func TestStateSelection(t *testing.T) {
 		label string
 		count int
 	}{
-		{"Main sessions", 4}, {"All sessions", 4}, {"Running", 2}, {"Working", 1}, {"Unarchived", 3}, {"Archived", 1}, {"All sessions", 4},
+		{"All", 4}, {"All + subagents", 4}, {"Running", 2}, {"Working", 1}, {"Unarchived", 3}, {"Archived", 1}, {"All + subagents", 4},
 	} {
 		chooseViewForTest(t, p, keys.Scope, tc.label)
 		if ids := testMatchIDs(p); len(ids) != tc.count || p.stateLabel() != tc.label {
@@ -255,7 +255,7 @@ func TestArchiveFilterCycle(t *testing.T) {
 	if got := ids(); len(got) != 1 || got[0] != "active" {
 		t.Fatalf("default archive filter should show active only, got %v", got)
 	}
-	chooseViewForTest(t, p, keys.Archive, "All sessions")
+	chooseViewForTest(t, p, keys.Archive, "All + subagents")
 	if p.archive != retention.All {
 		t.Fatalf("after one archive cycle, got %v", p.archive)
 	}
@@ -275,7 +275,7 @@ func TestStateHeaderMatchesMenu(t *testing.T) {
 	p := newTestPicker(nil, nil)
 	for _, choice := range stateChoices {
 		chooseViewForTest(t, p, keys.Scope, choice.label)
-		if got := view.StripANSI(p.statusSegment()); got != "↻ "+view.Pad(choice.label, 13)+"  Group: ↻ "+view.Pad("None", 9) {
+		if got := view.StripANSI(p.statusSegment()); got != "↻ "+view.Pad(choice.label, stateLabelWidth)+"  Group: ↻ "+view.Pad("None", 9) {
 			t.Fatalf("selected %s: header %s", choice.label, got)
 		}
 	}

@@ -181,8 +181,7 @@ Press `?` for the complete key map; `ax help` documents the CLI.
 | `o`, `O` | Toggle closed history; reopen a Target for the selected Session |
 | `q` | Quit |
 
-The picker opens with Main sessions, including manual forks and archived sessions.
-Delegated subagents are hidden. Press `t` once to switch to All sessions.
+The picker opens with **All** (top-level sessions, including manual forks and archived sessions; delegated subagents are hidden). Press `t` once to switch to **All + subagents**.
 
 In Sessions, `t` (State) and `b` (Group) open a popup and switch to the next
 choice. Repeat the key to cycle, then press `Esc` to keep the change and close.

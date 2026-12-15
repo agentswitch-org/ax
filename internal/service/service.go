@@ -1248,28 +1248,34 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 				return LaunchResult{}, fmt.Errorf("%w: multiplexer cannot place a session into the selected Target", ErrInvalidInput)
 			}
 		} else if dst.SessionID != "" || dst.Session != "" {
-			if placer, ok := m.(mux.AgentPlacer); ok {
-				placed, pErr := placer.PlaceAgent(dst, mux.AgentPlacement{
-					Dir:     placeDir,
-					Title:   title,
-					Agent:   newID,
-					Command: cmd,
-				})
+			req := mux.AgentPlacement{
+				Dir:     placeDir,
+				Title:   title,
+				Agent:   newID,
+				Command: cmd,
+			}
+			if w := strings.TrimSpace(dst.Window); w != "" {
+				req.Title = w
+				req.ExactTitle = true
+			}
+			if launcher, ok := m.(mux.ParentLauncher); ok && (req.ExactTitle || dst.SessionID == "") {
+				if pErr := launcher.LaunchInParent(dst, req); pErr != nil {
+					return LaunchResult{}, pErr
+				}
+			} else if placer, ok := m.(mux.AgentPlacer); ok {
+				placed, pErr := placer.PlaceAgent(dst, req)
 				if pErr != nil {
 					return LaunchResult{}, pErr
 				}
 				placedLoc = placed
 			} else {
 				target := cmp.Or(dst.Session, dst.SessionID, opts.Target, cfg.MuxGroup)
-				if err := m.Open(placeDir, title, cmd, newID, target, opts.Focus); err != nil {
+				if err := m.Open(placeDir, req.Title, cmd, newID, target, opts.Focus); err != nil {
 					return LaunchResult{}, err
 				}
 			}
 		} else {
-			target := cmp.Or(opts.Target, cfg.MuxGroup)
-			if err := m.Open(placeDir, title, cmd, newID, target, opts.Focus); err != nil {
-				return LaunchResult{}, err
-			}
+			return LaunchResult{}, fmt.Errorf("%w: target location requires a parent session or space", ErrInvalidInput)
 		}
 	} else {
 		target := cmp.Or(opts.Target, cfg.MuxGroup)
