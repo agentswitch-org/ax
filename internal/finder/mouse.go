@@ -1,6 +1,7 @@
 package finder
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -51,20 +52,20 @@ func emitMouse(out chan<- ev, stop <-chan struct{}, code, x, y int, released boo
 }
 
 type mouseGesture struct {
-	geometry   paneGeometry
-	target     string
-	x, y       int
-	row        rowRef
-	index      int
-	previewTop int
-	column     string
-	width      int
+	geometry    paneGeometry
+	target      string
+	x, y        int
+	row         rowRef
+	index       int
+	previewTop  int
+	column      string
+	width       int
 	event       ev
 	dragged     bool
 	wasSelected bool
 	scope       string
-	drop       locationRow
-	dropTop    int
+	drop        locationRow
+	dropTop     int
 }
 
 func (p *picker) mouseEnabled() bool { return p.Config.Mouse == nil || *p.Config.Mouse }
@@ -294,7 +295,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		if gesture.dragged {
 			p.resizeColumn(0)
 		}
-	case "state", "group":
+	case "state", "group", "mux":
 		if m.y == 0 && p.navControlAt(m.x) == gesture.target {
 			p.cycleNavControl(gesture.target)
 		}
@@ -481,9 +482,14 @@ func (p *picker) columnBoundaryAt(x int) int {
 func (p *picker) navControlAt(x int) string {
 	body, _ := p.navbarParts()
 	line := view.StripANSI(body) // Target names are not controls.
-	for _, control := range []struct{ key, label string }{
-		{"state", "↻ " + view.Pad(p.stateLabel(), stateLabelWidth)}, {"group", "Group: ↻ " + view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9)},
-	} {
+	controls := []struct{ key, label string }{
+		{"state", "↻ " + view.Pad(p.stateLabel(), stateLabelWidth)},
+		{"group", "Group: ↻ " + view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9)},
+	}
+	if len(p.locations.activeMuxes()) > 1 || p.locations.muxFilter != "" {
+		controls = append(controls, struct{ key, label string }{"mux", "Mux: ↻ " + cmp.Or(p.locations.muxFilter, "all")})
+	}
+	for _, control := range controls {
 		if at := strings.Index(line, control.label); at >= 0 {
 			left := view.Width(line[:at])
 			if x >= left && x < left+view.Width(control.label) {
@@ -495,7 +501,11 @@ func (p *picker) navControlAt(x int) string {
 }
 
 func (p *picker) cycleNavControl(control string) {
-	if control == "state" {
+	switch control {
+	case "mux":
+		p.cycleMuxFilter()
+		return
+	case "state":
 		choices := p.sessionStates()
 		index := 0
 		for i, choice := range choices {
@@ -505,7 +515,7 @@ func (p *picker) cycleNavControl(control string) {
 			}
 		}
 		p.scope, p.archive = choices[index].scope, choices[index].archive
-	} else {
+	default:
 		p.groupBy = cycleNext(p.groupByDims(), p.groupBy)
 		p.collapsed = map[string]bool{}
 		p.saveCurrentPrefs()

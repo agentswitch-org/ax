@@ -1,6 +1,6 @@
 import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, setMobileDrawer } from "./state.js";
 import { locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
-import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderSessions, resetView, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderSessions, resetView, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, liveSessionById, loadPaneTurns, openSessionWorkspace, refreshTargetLayout, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
 import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeLocActionModal, executeMoveModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderLocActionModal, renderMoveModal, renderNewSessionModal, reorderColumnInModal, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
@@ -1037,6 +1037,7 @@ export function initEvents() {
       case "collapse_all": collapseAllGroups(true); break;
       case "expand_all": collapseAllGroups(false); break;
       case "toggle_closed": toggleClosedHistory(); break;
+      case "mux_filter": cycleMuxFilter(); break;
       case "reset_view": resetView(); break;
       case "filter":
         if (S.focus === "locations") startLocationFilter();

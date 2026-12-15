@@ -68,6 +68,7 @@ func Help(km keys.Map, rows, cols int) string {
 		{"Esc", "back from Sessions"},
 		{km.Key(keys.New), "new session in an existing or new Target"},
 		{"t", "create an empty mux location"},
+		{km.Key(keys.MuxFilter), "cycle active multiplexer filter"},
 		{"g", "go to All Locations"},
 		{km.Key(keys.Visual), "select a Location range; repeat to mark"},
 		{km.Key(keys.Mark), "toggle a Location mark and move down"},

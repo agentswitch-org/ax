@@ -65,6 +65,8 @@ const (
 
 type locationSidebar struct {
 	scope                                          string
+	muxFilter                                      string
+	muxNames                                       []string
 	origin                                         mux.Location
 	hidden, focused, desc, unavailable, hideClosed bool
 	revision, top, width, fitWidth                 int
@@ -83,6 +85,46 @@ type locationSidebar struct {
 }
 
 func (l *locationSidebar) backend() string { name, _, _ := strings.Cut(l.scope, ":"); return name }
+
+func locationOwner(loc mux.Location) string {
+	owner, _, ok := strings.Cut(loc.Instance, "::")
+	if !ok {
+		return ""
+	}
+	return owner
+}
+
+func (l *locationSidebar) activeMuxes() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, name := range l.muxNames {
+		add(name)
+	}
+	for _, rec := range l.live {
+		add(locationOwner(rec.Location))
+	}
+	if !l.hideClosed || l.unavailable {
+		for _, rec := range l.records {
+			add(locationOwner(rec.Location))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (l *locationSidebar) paneMatchesMux(pane mux.Pane) bool {
+	return l.muxFilter == "" || locationOwner(pane.Location) == l.muxFilter
+}
+
+func (l *locationSidebar) recordMatchesMux(loc mux.Location) bool {
+	return l.muxFilter == "" || locationOwner(loc) == l.muxFilter
+}
 
 func (l *locationSidebar) markActivity(key string, activity locationActivity) {
 	pane, ok := l.native[key]
@@ -116,12 +158,15 @@ func (l *locationSidebar) activityDot(row locationRow) string {
 func (l *locationSidebar) selectRow(r locationRow) {
 	l.selected = r
 	l.agents = nil
-	if r.SessionID == "" && !r.unlocated && !r.liveOnly {
+	if r.SessionID == "" && !r.unlocated && !r.liveOnly && l.muxFilter == "" {
 		return
 	}
 	l.agents = map[string]bool{}
+	allInMux := r.SessionID == "" && !r.unlocated && !r.liveOnly && l.muxFilter != ""
 	for key, pane := range l.native {
-		if r.unlocated || r.liveOnly || r.includes(pane.Location) {
+		if r.unlocated {
+			l.agents[key] = true
+		} else if (allInMux || r.liveOnly || r.includes(pane.Location)) && l.paneMatchesMux(pane) {
 			l.agents[key] = true
 		}
 	}
@@ -133,7 +178,10 @@ func (l *locationSidebar) selectRow(r locationRow) {
 	}
 	for k, record := range l.records {
 		_, live := l.live[k]
-		if r.unlocated || r.includes(record.Location) || r.liveOnly && live && record.IsTarget() {
+		if !r.unlocated && !l.recordMatchesMux(record.Location) {
+			continue
+		}
+		if r.unlocated || allInMux || r.includes(record.Location) || r.liveOnly && live && record.IsTarget() {
 			for _, id := range record.Agents {
 				if _, running := l.native[id]; !running && (!latest[id] || slices.Contains(record.Latest, id)) {
 					l.agents[id] = true
@@ -159,8 +207,8 @@ func (l *locationSidebar) matches(key string) bool {
 		return false
 	}
 	if l.selected.liveOnly {
-		_, running := l.native[key]
-		return !l.unavailable && (running || !l.hideClosed && l.agents[key])
+		pane, running := l.native[key]
+		return !l.unavailable && (running && l.paneMatchesMux(pane) || !l.hideClosed && l.agents[key])
 	}
 	if l.selected.unlocated {
 		return !l.unavailable && !l.agents[key]
@@ -169,11 +217,20 @@ func (l *locationSidebar) matches(key string) bool {
 }
 
 func (l *locationSidebar) rebuild() {
+	if l.muxFilter != "" && !slices.Contains(l.activeMuxes(), l.muxFilter) {
+		l.muxFilter = ""
+	}
+	if l.muxFilter != "" && l.selected.SessionID != "" && locationOwner(l.selected.Location) != l.muxFilter {
+		l.selected = locationRow{liveOnly: true}
+	}
 	parents := map[string]locationRow{}
 	children := map[string][]locationRow{}
 	for k, record := range l.records {
 		_, live := l.live[k]
 		if l.hideClosed && !l.unavailable && !live {
+			continue
+		}
+		if !l.recordMatchesMux(record.Location) {
 			continue
 		}
 		child := locationRow{Location: record.Location, closed: !live}
@@ -310,6 +367,11 @@ func (p *picker) applyLocationsWithRecords(inv *mux.Inventory, err error, preloa
 		l.clearSelection()
 	}
 	l.scope = inv.Scope
+	if cm, ok := p.mx.(interface{ ActiveMembers() []string }); ok {
+		l.muxNames = cm.ActiveMembers()
+	} else {
+		l.muxNames = nil
+	}
 	if err != nil {
 		if l.records == nil {
 			var readErr error
@@ -478,6 +540,7 @@ func (p *picker) drawLocations(lines []string, w int) {
 	if p.gesture.target == "locations-divider" {
 		color = "36"
 	}
+	multiMux := len(l.activeMuxes()) > 1
 	for y := 1; y < len(lines); y++ {
 		label := ""
 		i := top + y - first
@@ -492,18 +555,24 @@ func (p *picker) drawLocations(lines []string, w int) {
 		case len(l.visible) == 0 && l.query != "" && y == first:
 			label = view.ANSI("2", " No matches")
 		case i >= 0 && i < len(l.visible):
-			dot := l.activityDot(l.visible[i])
-			if l.origin.WindowID != "" && l.visible[i].Key() == l.origin.Key() {
+			row := l.visible[i]
+			dot := l.activityDot(row)
+			if l.origin.WindowID != "" && row.Key() == l.origin.Key() {
 				dot = view.ANSI("36", " ←") + dot
+			}
+			if multiMux && l.muxFilter == "" && row.SessionID != "" && row.WindowID == "" {
+				if owner := locationOwner(row.Location); owner != "" && w-3-view.Width(dot)-view.Width(owner)-1 >= 8 {
+					dot = view.ANSI("2", " "+owner) + dot
+				}
 			}
 			name := locationTextFold(l.visible, i, max(0, w-3-view.Width(dot)), l.query != "", !l.unavailable, l.collapsed, l.childCounts)
 			name = rowWithSuffix(name, dot, w-3)
 			mark := " "
-			if marked[l.visible[i].Key()] {
+			if marked[row.Key()] {
 				mark = view.ANSI("1;35", "+")
 			}
 			label = " " + mark + name
-			if p.gesture.target == "move" && y == p.gesture.y && p.gesture.drop == l.visible[i] && p.dropProblem(p.gesture.drop) == "" {
+			if p.gesture.target == "move" && y == p.gesture.y && p.gesture.drop == row && p.dropProblem(p.gesture.drop) == "" {
 				label = view.HighlightRow(view.ANSI("1;32", "→")+" "+name, w-1, true)
 			} else if i == selected {
 				label = view.HighlightRow(view.ANSI("1;36", "›")+mark+name, w-1, l.focused)
@@ -967,6 +1036,9 @@ func (p *picker) handleLocationKey(e ev) bool {
 	case keys.ToggleClosed:
 		p.toggleClosed()
 		return false
+	case keys.MuxFilter:
+		p.cycleMuxFilter()
+		return false
 	case keys.Fold:
 		p.toggleLocationFold()
 		return false
@@ -1128,6 +1200,38 @@ func (p *picker) toggleClosed() {
 	}
 	p.recompute()
 	p.saveCurrentPrefs()
+}
+
+func (p *picker) cycleMuxFilter() {
+	l := &p.locations
+	muxes := l.activeMuxes()
+	if len(muxes) < 2 {
+		if l.muxFilter != "" {
+			l.muxFilter = ""
+			l.rebuild()
+			p.recompute()
+		}
+		if len(muxes) == 1 {
+			p.flash("Only one multiplexer active (" + muxes[0] + ")")
+		} else {
+			p.flash("No multiple multiplexers active")
+		}
+		return
+	}
+	l.clearSelection()
+	l.muxFilter = cycleNext(muxes, l.muxFilter)
+	if l.muxFilter != "" && l.selected.SessionID != "" && locationOwner(l.selected.Location) != l.muxFilter {
+		l.selected = locationRow{liveOnly: true}
+	}
+	l.rebuild()
+	clear(p.marks)
+	p.clearVisual()
+	p.recompute()
+	if l.muxFilter == "" {
+		p.flash("Mux: all (" + strings.Join(muxes, " + ") + ")")
+	} else {
+		p.flash("Mux: " + l.muxFilter)
+	}
 }
 
 func (p *picker) refreshLocations() bool {

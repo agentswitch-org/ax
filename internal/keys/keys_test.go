@@ -120,6 +120,12 @@ func TestToggleArchivedDefaultKey(t *testing.T) {
 	if k := m.Key(ToggleArchived); k != "D" {
 		t.Fatalf("Key(ToggleArchived) = %q, want D", k)
 	}
+	if a := m.Lookup("X"); a != MuxFilter {
+		t.Fatalf(`Lookup("X") = %q, want MuxFilter`, a)
+	}
+	if k := m.Key(MuxFilter); k != "X" {
+		t.Fatalf("Key(MuxFilter) = %q, want X", k)
+	}
 }
 
 func TestDisplayedKeysExcludeShadowedDefaults(t *testing.T) {

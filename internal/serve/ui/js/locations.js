@@ -48,6 +48,7 @@ export function buildLocationRows() {
     if (!l.session_id) continue;
     if (S.locHideClosed && !l.live) continue;
     if (S.muxFilter) {
+      if (l.remote) continue;
       const owner = (l.instance || "").includes("::") ? l.instance.split("::")[0] : (snap.mux || "");
       if (owner !== S.muxFilter) continue;
     }
@@ -192,7 +193,7 @@ export function renderLocations() {
     const peerHostTag = isRemote && r.kind === "parent" && r.loc.host
       ? `<span class="loc-mux-tag" title="Peer host: ${esc(r.loc.host)}">${esc(r.loc.host)}</span>`
       : "";
-    const muxOwner = !isRemote && multiMux && r.kind === "parent" && r.loc && (r.loc.instance || "").includes("::")
+    const muxOwner = !isRemote && multiMux && !S.muxFilter && r.kind === "parent" && r.loc && (r.loc.instance || "").includes("::")
       ? `<span class="loc-mux-tag" title="Multiplexer: ${esc(r.loc.instance.split("::")[0])}">${esc(r.loc.instance.split("::")[0])}</span>`
       : "";
     const lblCls = r.closed ? "c-dim" : "";

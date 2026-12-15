@@ -172,6 +172,7 @@ Press `?` for the complete key map; `ax help` documents the CLI.
 | `h` / `l`, `s`, `\` | Select column, sort, configure columns |
 | `t`, `b` | Cycle Session state or grouping |
 | `m` | Cycle machines |
+| `X` | Cycle active multiplexer filter (when multiple multiplexers are active) |
 | `M` | Move selected Sessions to a Target (tmux or Herdr). |
 | `v`, `V` | Select a visual range; mark or unmark one row and advance |
 | `T`, `D`, `x` | Tag, archive / unarchive, stop |
@@ -246,9 +247,11 @@ Built-in harnesses work without a config file. Copy
 | `auto_stores = false` | Use only configured transcript paths |
 | `shell = "zsh -lic"` | Explicit shell environment for harness commands |
 | `mux = "none"` | Disable multiplexer integration |
+| `mux = "all"` | Auto-discover and aggregate all active local multiplexers (`X` cycles them) |
 | `mux = "zellij"` | Select Zellij explicitly; detected automatically inside Zellij |
 | `mux = "herdr-app"` | Select Herdr Desktop. AX auto-detects Desktop terminals and manages local spaces and tabs in the open window. Requires `herdr-app` and `hc` on PATH. Draft-only send (`--no-enter`) is unavailable. |
 | `mux = "herdr"` | Select Herdr TUI explicitly; auto-detected inside Herdr TUI on Unix |
+| `yolo_icon = "nerd"` | Monochrome YOLO glyph preset (`"nerd"`, `"skull"`, `"plain"`, or a literal monochrome glyph) |
 | `mux_prefix = "off"` | Disable AX window prefixes |
 | `mux_group = "project"` | Group native windows or tabs by project label |
 | `mux_close_on_exit = true` | Close AX-created panes when the harness exits; default is shell return |

@@ -4,3 +4,54 @@ default_location = "live"
 mouse = true
 popup_vim = true
 mux_binding_history = true
+
+# Aggregate live Targets across every active local multiplexer (tmux, Herdr TUI,
+# Herdr Desktop, Zellij, and enabled external mux adapters). Press X in the TUI
+# or Web UI to cycle between active multiplexers.
+# mux = "all"
+# muxes = ["tmux", "herdr-app"]
+
+# YOLO column glyph preset (monochrome only; never color emojis):
+#   "plain" -> U+2620+FE0E (default)
+#   "nerd"  -> U+EF0E (full-height centered Nerd Font skull-and-crossbones)
+#   "skull" -> U+EE15 (Nerd Font skull)
+# yolo_icon = "nerd"
+
+# Independent 1-hop SSH peers (no central controller daemon).
+# [[host]]
+# name = "homelab"
+# transport = "ssh homelab"
+# shell = "posix"
+
+# Optional HTTP/SSE API and offline Web/Mobile companion (`ax serve`).
+# [server]
+# listen = "127.0.0.1:7742"
+# allow_remote = false
+# read_only = false
+# public_url = "https://ax.example.com"
+# trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# token_auth = true
+#
+# Local username + PBKDF2-SHA256 password accounts (`ax serve hash-password`):
+# [[server.user]]
+# username = "alice"
+# password_hash = "pbkdf2-sha256$210000$..."
+# read_only = false
+#
+# Reverse-proxy SSO (e.g. oauth2-proxy + Entra ID or Tailscale):
+# [server.sso]
+# label = "Entra SSO"
+# header = "X-Auth-Request-Email"
+# login_url = "/oauth2/start?rd=/"
+# logout_url = "/oauth2/sign_out"
+# allowed_users = ["alice@example.com"]
+# read_only_users = []
+#
+# Or direct OAuth2/OIDC Authorization Code + PKCE callback
+# (register <public_url>/api/v1/auth/callback with your IdP):
+# [server.sso]
+# label = "Entra SSO"
+# issuer_url = "https://login.microsoftonline.com/<tenant-id>/v2.0"
+# client_id = "<app-client-id>"
+# client_secret_env = "AX_SSO_CLIENT_SECRET"
+# allowed_users = ["alice@example.com"]

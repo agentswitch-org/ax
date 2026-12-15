@@ -13,8 +13,9 @@ import (
 func (p *picker) resetView() {
 	ref := p.cursorRef()
 	p.locations.clearSelection()
+	p.locations.muxFilter = ""
 	p.locations.query, p.locations.typing = "", false
-	p.locations.filterRows()
+	p.locations.rebuild()
 	p.locations.selectRow(locationRow{})
 	p.mode, p.committed = mNormal, 0
 	p.query, p.hostFilter, p.groupFilter = "", "", ""

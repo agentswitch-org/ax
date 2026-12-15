@@ -12,16 +12,29 @@ export function recomputeRows() {
   const selLoc = selectedLocRow();
 
   // Build agent-to-locations membership for stopped history rows
+  const activeMuxes = ((S.snap && S.snap.active_muxes) || []).filter(Boolean);
+  const locOwner = (l) => {
+    if (!l || l.remote) return "";
+    return (l.instance || "").includes("::") ? l.instance.split("::")[0] : ((S.snap && S.snap.mux) || "");
+  };
   const agentsInLoc = new Map();
   const agentsInParent = new Map();
   const agentsInLiveTargets = new Set();
+  const agentsInMux = new Set();
+  const agentsInLiveMuxTargets = new Set();
   const agentsAnywhere = new Set();
   for (const l of locs) {
     const ids = new Set([...(l.agents || []), ...(l.latest || [])]);
     if (!ids.size) continue;
+    const owner = locOwner(l);
+    const matchesMux = !S.muxFilter || owner === S.muxFilter;
     for (const id of ids) {
       agentsAnywhere.add(id);
       if (l.live) agentsInLiveTargets.add(id);
+      if (S.muxFilter && matchesMux) {
+        agentsInMux.add(id);
+        if (l.live) agentsInLiveMuxTargets.add(id);
+      }
     }
     agentsInLoc.set(l.key, ids);
     const pSet = agentsInParent.get(l.parent_key) || new Set();
@@ -45,21 +58,27 @@ export function recomputeRows() {
       if (S.stateFilter === "idle" && !(s.state === "live" && s.activity !== "working" && !s.waiting)) continue;
     }
 
-    // Optional multi-mux filter when multiple muxes are active
-    if (S.muxFilter) {
+    // Optional multi-mux filter when multiple local muxes are active
+    if (S.muxFilter && selLoc.kind !== "none") {
+      if (s.host) continue;
       const sLoc = locByKey[s.location_key];
-      const owner = sLoc && (sLoc.instance || "").includes("::")
-        ? sLoc.instance.split("::")[0]
-        : ((s.locator || "").includes(":") && (S.snap.active_muxes || []).includes((s.locator || "").split(":")[0]) ? s.locator.split(":")[0] : "");
-      if (s.state === "live" && owner && owner !== S.muxFilter) continue;
-      if (s.state !== "live" && !selLoc.locKey && selLoc.kind === "live") continue;
+      const owner = sLoc
+        ? locOwner(sLoc)
+        : ((s.locator || "").includes(":") && activeMuxes.includes((s.locator || "").split(":")[0]) ? s.locator.split(":")[0] : "");
+      if (selLoc.kind === "all") {
+        if (owner !== S.muxFilter && !agentsInMux.has(s.id)) continue;
+      } else if (selLoc.kind === "live") {
+        if (s.state === "live" && owner !== S.muxFilter) continue;
+        if (s.state !== "live" && (S.locHideClosed || !agentsInLiveMuxTargets.has(s.id))) continue;
+      }
     }
 
     // Location filter
     let historyDim = false;
     if (selLoc.kind === "live") {
       if (s.state !== "live") {
-        if (!S.locHideClosed && agentsInLiveTargets.has(s.id)) {
+        const liveHist = S.muxFilter ? agentsInLiveMuxTargets.has(s.id) : agentsInLiveTargets.has(s.id);
+        if (!S.locHideClosed && liveHist) {
           historyDim = true;
         } else {
           continue;
@@ -260,15 +279,22 @@ export function renderNavbar() {
   const totalCost = all.reduce((acc, s) => acc + (s.has_cost ? s.cost : 0), 0);
   const themeIcon = themeToggleIconSVG();
 
+  const activeMuxes = (snap.active_muxes || []).filter(Boolean);
+  if (S.muxFilter && !activeMuxes.includes(S.muxFilter)) S.muxFilter = "";
+
   if (isMobile()) {
     const curLoc = selectedLocRow();
     const locFiltered = curLoc && curLoc.kind !== "all" && curLoc.kind !== "live";
     const drawerSvg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h7"/></svg>`;
     const locLbl = locFiltered ? `<button type="button" class="mob-loc-badge" id="nav-mob-loc" title="Filtered by Location: ${esc(curLoc.path)}">${esc(curLoc.label)}</button>` : "";
+    const mobMuxBtn = activeMuxes.length > 1
+      ? `<button type="button" class="mob-loc-badge" id="nav-mob-mux" title="Cycle active multiplexer (X)">${esc(S.muxFilter || "all mux")}</button>`
+      : "";
     $("nav-left").innerHTML = [
       `<button type="button" class="nav-pill icon-btn mob-nav-btn${locFiltered ? " has-dot" : ""}" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
       `<span class="brand-mark"><span class="ax-tile">ax</span></span>`,
       locLbl,
+      mobMuxBtn,
     ].filter(Boolean).join("");
 
     const connBadge = S.conn !== "live"
@@ -283,6 +309,7 @@ export function renderNavbar() {
 
     $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
     $("nav-mob-loc")?.addEventListener("click", () => setMobileDrawer(true));
+    $("nav-mob-mux")?.addEventListener("click", () => cycleMuxFilter());
     $("nav-need")?.addEventListener("click", () => { S.stateFilter = S.stateFilter === "needs you" ? "all" : "needs you"; recomputeAndRender(); });
     $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
     $("nav-theme")?.addEventListener("click", toggleTheme);
@@ -296,10 +323,8 @@ export function renderNavbar() {
   if (S.mode !== "normal" || S.locTyping) modeBadge = `<span class="mode-badge mode-insert" title="Typing in filter or search input (Enter to commit, Esc to exit)">INSERT</span>`;
   else if (S.visualAnchor >= 0 || S.locVisualAnchor) modeBadge = `<span class="mode-badge mode-visual" title="Visual range selection active (v to mark range, Esc to clear)">VISUAL</span>`;
 
-  const activeMuxes = (snap.active_muxes || []).filter(Boolean);
-  if (S.muxFilter && !activeMuxes.includes(S.muxFilter)) S.muxFilter = "";
   const muxFilterPill = activeMuxes.length > 1
-    ? `<span class="nav-pill" id="nav-mux-flt" title="Filter by active multiplexer: ${esc(S.muxFilter || "all")} (click to cycle)"><span class="c-dim">Mux</span> <b>${esc(S.muxFilter || "all")}</b> <span class="c-dim">▾</span></span>`
+    ? `<span class="nav-pill" id="nav-mux-flt" title="Filter by active multiplexer: ${esc(S.muxFilter || "all")} (click or press ${esc(keyFor("mux_filter", "X"))} to cycle)"><span class="c-dim">Mux</span> <b>${esc(S.muxFilter || "all")}</b> <span class="c-dim">▾</span></span>`
     : "";
 
   const parts = [
@@ -348,11 +373,7 @@ export function renderNavbar() {
 
   $("nav-state")?.addEventListener("click", () => { cycleState(); });
   $("nav-group")?.addEventListener("click", () => { cycleGroup(); });
-  $("nav-mux-flt")?.addEventListener("click", () => {
-    const order = ["", ...activeMuxes];
-    S.muxFilter = order[(order.indexOf(S.muxFilter) + 1) % order.length];
-    recomputeAndRender();
-  });
+  $("nav-mux-flt")?.addEventListener("click", () => { cycleMuxFilter(); });
   $("nav-need")?.addEventListener("click", () => { S.stateFilter = "needs you"; recomputeAndRender(); });
   $("nav-clear-flt")?.addEventListener("click", clearFilter);
   $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
@@ -563,6 +584,9 @@ export function renderPromptAndHints() {
       }
     }
     add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "show closed" : "hide closed", toggleClosedHistory);
+    if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
+      add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
+    }
     add(left, "g/G", "all/end", () => selectLocByIndex(0));
     add(left, "[/]", "width", () => { S.sidebarWidthCh = Math.min(60, S.sidebarWidthCh + 3); renderLocations(); });
     add(left, "z", "fit", fitSidebarWidth);
@@ -588,6 +612,9 @@ export function renderPromptAndHints() {
     }
     add(left, keyFor("group_by", "b"), "group", cycleGroup);
     add(left, keyFor("scope", "t"), "state", cycleState);
+    if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
+      add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
+    }
     add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "history" : "hide closed", toggleClosedHistory);
     if (!S.readOnly) {
       add(left, keyFor("toggle_archived", "D"), "archive", toggleArchiveSelected);
@@ -988,6 +1015,28 @@ export function cycleGroup() {
   recomputeAndRender();
 }
 
+export function cycleMuxFilter() {
+  const activeMuxes = ((S.snap && S.snap.active_muxes) || []).filter(Boolean);
+  if (activeMuxes.length < 2) {
+    if (S.muxFilter) {
+      S.muxFilter = "";
+      recomputeAndRender();
+    }
+    flash(activeMuxes.length === 1 ? `Only one multiplexer active (${activeMuxes[0]})` : "No multiple multiplexers active");
+    return;
+  }
+  const order = ["", ...activeMuxes];
+  S.muxFilter = order[(order.indexOf(S.muxFilter) + 1) % order.length];
+  const curLoc = selectedLocRow();
+  if (S.muxFilter && (curLoc.kind === "parent" || curLoc.kind === "target")) {
+    const locObj = curLoc.loc;
+    const owner = locObj && !locObj.remote && (locObj.instance || "").includes("::") ? locObj.instance.split("::")[0] : "";
+    if (owner !== S.muxFilter) S.locSelectedKey = "__live__";
+  }
+  recomputeAndRender();
+  flash(S.muxFilter ? `Mux: ${S.muxFilter}` : `Mux: all (${activeMuxes.join(" + ")})`);
+}
+
 
 export function toggleFold() {
   if (S.focus === "locations") {
@@ -1089,6 +1138,7 @@ export function clearFilter() {
 export function resetView() {
   S.stateFilter = "all";
   S.groupBy = "none";
+  S.muxFilter = "";
   S.collapsedGroups.clear();
   S.locQuery = "";
   S.locTyping = false;

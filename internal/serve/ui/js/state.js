@@ -41,7 +41,7 @@ export const DEFAULT_KEYS = {
   col_narrow: ["["], col_widen: ["]"], scope: ["t"], group_by: ["b"], columns: ["\\"],
   fold: ["space"], collapse_all: ["-"], expand_all: ["="], filter: ["i"], filter_col: ["I"],
   yank: ["y"], search: ["/"], mark: ["V"], visual: ["v"], label: ["T"], rename: ["R"],
-  toggle_archived: ["D"], move: ["M"], toggle_closed: ["o"], open_window: ["O"],
+  toggle_archived: ["D"], move: ["M"], toggle_closed: ["o"], mux_filter: ["X"], open_window: ["O"],
   open_args: ["E"], kill: ["x"], permissions: ["Y"], new: ["c"], new_args: ["C"],
   quit: ["q"], help: ["?"],
 };

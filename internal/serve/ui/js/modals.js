@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, S, api, colWidth, esc, flash, harnessClass, serializeLocation, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, S, api, colWidth, esc, flash, harnessClass, keyFor, serializeLocation, tildeTail } from "./state.js";
 import { selectedLocRow } from "./locations.js";
 import { clearSelection, currentSession, refreshSnapshot, render, resumeSession, selectedSessionIDs } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
@@ -44,6 +44,7 @@ export function openHelpModal() {
       ["t / b", "cycle state / cycle group-by"],
       ["space/-/+", "fold / collapse all / expand all"],
       ["o", "toggle closed Locations history"],
+      [keyFor("mux_filter", "X"), "cycle active multiplexer filter"],
       ["ctrl-r", "reset filters & refresh"],
     ]),
     sec("SEARCH", [
@@ -60,6 +61,7 @@ export function openHelpModal() {
       ["- / =", "collapse / expand all Locations"],
       ["i", "filter Locations by name"],
       ["t", "new Location or Target"],
+      [keyFor("mux_filter", "X"), "cycle active multiplexer filter"],
       ["R", "rename selected Location"],
       ["x", "close live or forget closed Location"],
       ["g / G", "All Locations / end of list"],

@@ -46,11 +46,11 @@ const (
 )
 
 const (
-	tick                   = 80 * time.Millisecond
-	idleTick               = 400 * time.Millisecond
-	reindexInterval        = 900 * time.Millisecond
-	livePreviewWorkEvery   = 800 * time.Millisecond
-	livePreviewIdleEvery   = 2500 * time.Millisecond
+	tick                 = 80 * time.Millisecond
+	idleTick             = 400 * time.Millisecond
+	reindexInterval      = 900 * time.Millisecond
+	livePreviewWorkEvery = 800 * time.Millisecond
+	livePreviewIdleEvery = 2500 * time.Millisecond
 )
 
 type archiveEdit struct {
@@ -395,7 +395,7 @@ func (p *picker) saveCurrentPrefs() bool {
 		StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent,
 		GroupBy: cmp.Or(p.groupBy, "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false),
 		CollapsedLocations: groupKeys(p.locations.collapsed, true),
-		Columns: p.colPrefs, LastOpen: p.openStamp, LastSession: p.lastSession, LastTargets: p.lastTargets,
+		Columns:            p.colPrefs, LastOpen: p.openStamp, LastSession: p.lastSession, LastTargets: p.lastTargets,
 		Unread: p.unread, ScreenWait: p.screenWait,
 	}); err != nil {
 		p.notice = "Cannot save view: " + err.Error()
@@ -638,8 +638,8 @@ func (p *picker) inScope(s session.Session, m view.RowMeta) bool {
 	case scopeMain:
 		return !s.Subagent
 	case scopeInMux:
-		_, present := p.locations.native[session.Key(s)]
-		return present && !p.locations.unavailable
+		pane, present := p.locations.native[session.Key(s)]
+		return present && p.locations.paneMatchesMux(pane) && !p.locations.unavailable
 	case scopeLive:
 		return m.State == state.Live
 	case scopeWorking:
@@ -1339,6 +1339,13 @@ func (p *picker) statusSegment() string {
 			segs = append(segs, m)
 		}
 	}
+	if muxes := p.locations.activeMuxes(); len(muxes) > 1 || p.locations.muxFilter != "" {
+		if p.locations.muxFilter == "" {
+			segs = append(segs, view.ANSI("2", "Mux: ")+view.ANSI("36", "↻ ")+"all")
+		} else {
+			segs = append(segs, view.ANSI("2", "Mux: ")+view.ANSI("36", "↻ ")+view.ANSI("1;36", p.locations.muxFilter))
+		}
+	}
 	if p.groupFilter != "" {
 		segs = append(segs, view.ANSI("1;35", "group:"+p.groupFilter))
 	}
@@ -1449,6 +1456,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		if p.locations.typing {
 			add("esc", "clear")
 		} else {
+			if len(p.locations.activeMuxes()) > 1 || p.locations.muxFilter != "" {
+				add(p.km.Key(keys.MuxFilter), "mux:"+cmp.Or(p.locations.muxFilter, "all"))
+			}
 			add(p.km.Key(keys.Filter), "filter")
 			add(p.km.Key(keys.Search), "search")
 			r := p.locations.selected
@@ -1498,6 +1508,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		add(p.km.Key(keys.Scope), "state")
 		if p.locations.scope != "" {
 			add(p.km.Key(keys.ToggleClosed), p.locations.closedHint())
+		}
+		if len(p.locations.activeMuxes()) > 1 || p.locations.muxFilter != "" {
+			add(p.km.Key(keys.MuxFilter), "mux:"+cmp.Or(p.locations.muxFilter, "all"))
 		}
 		add(p.km.Key(keys.ToggleArchived), "archive")
 	}
@@ -1814,6 +1827,7 @@ var pickerActions = map[keys.Action]func(*picker){
 	keys.Move:            (*picker).moveSelected,
 	keys.OpenWin:         (*picker).reopenWindows,
 	keys.ToggleClosed:    (*picker).toggleClosed,
+	keys.MuxFilter:       (*picker).cycleMuxFilter,
 	keys.GroupBy:         (*picker).chooseGroupBy,
 	keys.Columns:         (*picker).columnEditor,
 	keys.Help:            (*picker).showHelp,

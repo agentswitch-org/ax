@@ -114,6 +114,11 @@ func (p *picker) navbarParts() (string, string) {
 	if backend == "" {
 		backend = p.hostMux
 	}
+	if backend == "composite" {
+		if muxes := p.locations.activeMuxes(); len(muxes) > 0 {
+			backend = strings.Join(muxes, "+")
+		}
+	}
 	if backend != "" && width-view.Width(suffix)-view.Width(backend) >= 68 {
 		if suffix != "" {
 			suffix = "  " + suffix

@@ -797,3 +797,102 @@ func TestCollapsibleParentLocations(t *testing.T) {
 		t.Fatalf("expand should restore all %d rows, got %d", initialVis, len(p.locations.visible))
 	}
 }
+
+func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := mousePicker(t, "stacked")
+	// mousePicker creates Sessions with IDs "0", "1", "2", ...
+	tmuxLoc := mux.Location{Instance: "tmux::1:1", SessionID: "$1", Session: "dev", WindowID: "@1", Window: "api"}
+	herdrLoc := mux.Location{Instance: "herdr-app::core", SessionID: "sp1", Session: "studio", WindowID: "tab1", Window: "ui"}
+	inv := &mux.Inventory{
+		Scope: "composite:herdr-app+tmux",
+		Windows: map[string]mux.LocationRecord{
+			tmuxLoc.Key():  {Location: tmuxLoc, Agents: []string{"0"}, Latest: []string{"0"}},
+			herdrLoc.Key(): {Location: herdrLoc, Agents: []string{"1"}, Latest: []string{"1"}},
+		},
+		LiveSessions: map[string]mux.Pane{
+			"0": {ID: "%1", Location: tmuxLoc},
+			"1": {ID: "tab1", Location: herdrLoc},
+		},
+	}
+	p.applyLocations(inv, nil)
+	p.recompute()
+
+	// Default Live Locations shows both live Sessions and both muxes.
+	if got := len(p.matches); got != 2 {
+		t.Fatalf("unfiltered Live Locations: got %d sessions, want 2", got)
+	}
+	frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
+	for _, want := range []string{"Mux: ↻ all", "herdr-app+tmux", "tmux", "herdr-app"} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("frame missing %q:\n%s", want, frame)
+		}
+	}
+
+	// Focus Locations: X mux:all hint is visible right in the Locations hint bar.
+	p.locations.focused = true
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "X mux:all") {
+		t.Fatalf("Locations hint missing X mux:all: %q", hint)
+	}
+
+	// Press X in Locations: cycles all -> herdr-app.
+	p.handle(ev{t: evRune, r: 'X'})
+	if p.locations.muxFilter != "herdr-app" {
+		t.Fatalf("first X in Locations: muxFilter = %q, want herdr-app", p.locations.muxFilter)
+	}
+	if len(p.matches) != 1 || session.Key(p.Sessions[p.matches[0]]) != "1" {
+		t.Fatalf("herdr-app filter sessions = %v, want only session 1", p.matches)
+	}
+	for _, r := range p.locations.visible {
+		if r.SessionID != "" && locationOwner(r.Location) != "herdr-app" {
+			t.Fatalf("unexpected non-herdr-app location visible: %+v", r)
+		}
+	}
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "X mux:herdr-app") {
+		t.Fatalf("Locations hint missing X mux:herdr-app: %q", hint)
+	}
+
+	// Unfocus Locations (Sessions focus) and press X: cycles herdr-app -> tmux.
+	p.locations.focused = false
+	p.handle(ev{t: evRune, r: 'X'})
+	if p.locations.muxFilter != "tmux" {
+		t.Fatalf("second X in Sessions: muxFilter = %q, want tmux", p.locations.muxFilter)
+	}
+	if len(p.matches) != 1 || session.Key(p.Sessions[p.matches[0]]) != "0" {
+		t.Fatalf("tmux filter sessions = %v, want only session 0", p.matches)
+	}
+
+	// No Location must still exclude located sessions from BOTH muxes.
+	p.chooseLocation(locationRow{unlocated: true})
+	for _, i := range p.matches {
+		k := session.Key(p.Sessions[i])
+		if k == "0" || k == "1" {
+			t.Fatalf("located session %q leaked into No Location while muxFilter=tmux", k)
+		}
+	}
+
+	// Clicking Mux navbar control cycles tmux -> all.
+	body, _ := p.navbarParts()
+	plainNav := view.StripANSI(body)
+	at := strings.Index(plainNav, "Mux: ↻ tmux")
+	if at < 0 {
+		t.Fatalf("navbar missing Mux: ↻ tmux: %q", plainNav)
+	}
+	if ctrl := p.navControlAt(view.Width(plainNav[:at]) + 2); ctrl != "mux" {
+		t.Fatalf("navControlAt = %q, want mux", ctrl)
+	}
+	p.cycleNavControl("mux")
+	if p.locations.muxFilter != "" {
+		t.Fatalf("third cycle: muxFilter = %q, want empty", p.locations.muxFilter)
+	}
+
+	// Ctrl-r resets an active mux filter back to all.
+	p.handle(ev{t: evRune, r: 'X'})
+	if p.locations.muxFilter == "" {
+		t.Fatal("expected muxFilter set before Ctrl-r")
+	}
+	p.handle(ev{t: evCtrl, r: 'r'})
+	if p.locations.muxFilter != "" {
+		t.Fatalf("Ctrl-r did not clear muxFilter: got %q", p.locations.muxFilter)
+	}
+}
