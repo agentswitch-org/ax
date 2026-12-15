@@ -25,8 +25,38 @@ type ParentLauncher interface {
 	LaunchInParent(Location, AgentPlacement) error
 }
 
+// LaunchInParent dispatches a parent launch through the destination's owning
+// ParentLauncher backend (including through a composite multiplexer). It
+// returns handled=false when the owning backend uses AgentPlacer/CreateLocation
+// instead so callers preserve their exact-child placement checks.
+func LaunchInParent(m Multiplexer, dst Location, a AgentPlacement) (handled bool, err error) {
+	if c, ok := m.(*compositeMux); ok {
+		member, rawDst, err := c.locationOwner(dst)
+		if err != nil {
+			return true, err
+		}
+		launcher, ok := member.backend.(ParentLauncher)
+		if !ok {
+			return false, nil
+		}
+		return true, launcher.LaunchInParent(rawDst, a)
+	}
+	launcher, ok := m.(ParentLauncher)
+	if !ok {
+		return false, nil
+	}
+	return true, launcher.LaunchInParent(dst, a)
+}
+
 type AgentPlacer interface {
 	PlaceAgent(Location, AgentPlacement) (Location, error)
+}
+
+// PanePlacer is an optional extension of AgentPlacer that also reports the
+// newly created pane ID directly, allowing shell launches to return their pane
+// ID without tagging the shell as an agent Session.
+type PanePlacer interface {
+	PlaceAgentPane(Location, AgentPlacement) (Location, string, error)
 }
 
 func (l Location) tmuxTarget() string { return l.SessionID + ":" + l.WindowID }
@@ -100,6 +130,9 @@ func (tmux) createLocation(parent Location, name string) (Location, error) {
 }
 
 func (z zellij) createLocation(parent Location, name string) (Location, error) {
+	if parent.Instance != "" {
+		return Location{}, fmt.Errorf("location belongs to another multiplexer instance %q", parent.Instance)
+	}
 	owner := parent.Session
 	tab := -1
 	pair := parent.SessionID == "" && parent.Session != ""
@@ -166,16 +199,21 @@ func (z zellij) createLocation(parent Location, name string) (Location, error) {
 }
 
 func (t tmux) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
+	loc, _, err := t.PlaceAgentPane(dst, a)
+	return loc, err
+}
+
+func (t tmux) PlaceAgentPane(dst Location, a AgentPlacement) (Location, string, error) {
 	if dst.SessionID != "" {
 		if _, err := tmuxDestination(dst); err != nil {
-			return Location{}, err
+			return Location{}, "", err
 		}
 	} else if dst.Session == "" || tmuxSessionName(dst.Session) != dst.Session || dst.WindowID != "" {
-		return Location{}, fmt.Errorf("invalid new tmux session name %q", dst.Session)
+		return Location{}, "", fmt.Errorf("invalid new tmux session name %q", dst.Session)
 	}
 	cfg, err := config.Load()
 	if err != nil {
-		return Location{}, err
+		return Location{}, "", err
 	}
 	if dst.WindowID == "" && !a.ExactTitle {
 		a.Title = prefixedName(a.Title, cfg.MuxPrefix, "")
@@ -187,10 +225,11 @@ func (t tmux) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
 		err = movePaneToLocation(dst, a)
 	}
 	if err != nil {
-		return Location{}, err
+		return Location{}, "", err
 	}
 
-	return rememberPlacedPane(dst, pane, a.Agent)
+	loc, err := rememberPlacedPane(dst, pane, a.Agent)
+	return loc, pane, err
 }
 
 func (t tmux) FocusLocation(dst Location) (string, error) {

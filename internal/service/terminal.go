@@ -252,6 +252,21 @@ func findLaunchedPane(inv *mux.Inventory, id string) (mux.Pane, bool) {
 	return mux.Pane{}, false
 }
 
+func findLaunchedShellPane(inv *mux.Inventory, before map[string]bool, placedLoc mux.Location) (mux.Pane, bool) {
+	for _, p := range inv.Panes {
+		if !p.Location.IsTarget() || before[p.ID] {
+			continue
+		}
+		if placedLoc.IsTarget() && p.Location.Key() != placedLoc.Key() {
+			continue
+		}
+		if p.SessionID == "" && p.Tag == "" {
+			return p, true
+		}
+	}
+	return mux.Pane{}, false
+}
+
 func (s *Service) planTmuxViewerForPane(ctx context.Context, p mux.Pane, id, label, harnessName string, hideStatus bool) (TerminalPlan, error) {
 	if p.ID == "" {
 		return TerminalPlan{}, fmt.Errorf("%w: missing tmux pane ID", ErrInvalidInput)

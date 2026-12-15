@@ -595,6 +595,9 @@ func (tmux) changeLocation(loc Location, verb, value string, dest Location) erro
 }
 
 func (zellij) changeLocation(loc Location, verb, value string, _ Location) error {
+	if loc.Instance != "" {
+		return fmt.Errorf("location belongs to another multiplexer instance %q", loc.Instance)
+	}
 	if loc.Session == "" {
 		return fmt.Errorf("missing Zellij session name")
 	}

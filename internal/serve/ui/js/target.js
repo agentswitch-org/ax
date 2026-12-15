@@ -229,10 +229,14 @@ export async function openLocationTerminal(loc, label, extra = {}) {
 
   return fetchLayout(locationPath(loc), {}, (layout) => {
     if (layout.closed) { flash("Target is closed", true); return; }
-    S.target = createTargetState(layout, { preferPaneId: stripCompositeJS(extra.paneId || "") || layout.active_pane_id });
+    const wantedPane = stripCompositeJS(extra.paneId || "");
+    const hasWanted = !!wantedPane && (layout.panes || []).some((p) => p.pane_id === wantedPane);
+    const activePane = hasWanted ? wantedPane : layout.active_pane_id;
+    S.target = createTargetState(layout, { preferPaneId: activePane });
     $("term-overlay").hidden = false;
     renderTargetCanvas();
     startTargetPoll();
+    if (extra.harness === "shell" && !hasWanted) return;
     return visitActivePane();
   });
 }
@@ -264,8 +268,10 @@ export function applyNewTargetLayout(layout, opts = {}) {
     T.activePaneId = layout.panes[0].pane_id;
   }
   const current = paneSession(activeTargetPane());
-  if (to?.session_id && to.window_id && !sessionHost(current)) {
+  if (layout.controllable && to?.session_id && to.window_id && !sessionHost(current)) {
     S.lastEntered = { kind: "location", loc: layout.location, label: layout.label || "", paneId: T.activePaneId };
+  } else if (current && sessionKey(current)) {
+    S.lastEntered = { kind: "session", key: sessionKey(current) };
   }
   renderTargetCanvas();
   if (opts.visit || (!opts.preserveActive && sessionKey(current) !== prevKey)) return visitActivePane();
@@ -275,9 +281,15 @@ export async function refreshTargetLayout(preserveActive = true) {
   const T = S.target;
   if (!T || T.layoutRefreshing === S.navGen) return;
   const loc = T.layout?.location;
-  const path = loc?.session_id && loc.window_id && !sessionHost(T.dormantSession)
+  const sess = paneSession(activeTargetPane()) || T.dormantSession;
+  const useLocation = !!T.layout?.controllable && loc?.session_id && loc.window_id && !sessionHost(sess);
+  const path = useLocation
     ? locationPath(loc)
-    : T.dormantSession && sessionPath(T.dormantSession, "/target");
+    : sess && sessionKey(sess)
+      ? sessionPath(sess, "/target")
+      : loc?.session_id && loc.window_id && !sessionHost(T.dormantSession)
+        ? locationPath(loc)
+        : null;
   if (path) return fetchLayout(path, {}, (next) => applyNewTargetLayout(next, { preserveActive }), true);
 }
 

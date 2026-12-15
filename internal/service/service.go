@@ -180,6 +180,8 @@ type SessionView struct {
 	Effort       string    `json:"effort,omitempty"`
 	Created      time.Time `json:"created,omitzero"`
 	LastOpened   time.Time `json:"last_opened,omitzero"`
+	StoppedAt    time.Time `json:"stopped_at,omitzero"`
+	TerminalAt   time.Time `json:"terminal_at,omitzero"`
 	State        string    `json:"state"`
 	Activity     string    `json:"activity"`
 	DisplayPhase string    `json:"display_phase"`
@@ -413,6 +415,8 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			Effort:       sess.Effort,
 			Created:      sess.Created,
 			LastOpened:   sess.LastOpened,
+			StoppedAt:    rt.StoppedAt,
+			TerminalAt:   rt.TerminalAt,
 			State:        rt.State,
 			Activity:     rt.Activity,
 			DisplayPhase: phase,
@@ -1224,21 +1228,42 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 			title = h.Name + ":" + filepath.Base(dir)
 		}
 	}
-	var placedLoc mux.Location
+	placementAgent := newID
+	if hName == "shell" {
+		placementAgent = ""
+	}
+	var beforePanes map[string]bool
+	if hName == "shell" {
+		if inspector, ok := m.(mux.Inspector); ok {
+			if inv, invErr := inspector.Inventory(); invErr == nil {
+				beforePanes = make(map[string]bool, len(inv.Panes))
+				for _, p := range inv.Panes {
+					beforePanes[p.ID] = true
+				}
+			}
+		}
+	}
+	var (
+		placedLoc    mux.Location
+		placedPaneID string
+	)
 	if opts.Location != nil {
-		dst := opts.Location.ToMux()
+		dst, dErr := validateLocalDestination(cfg, m, opts.Location.ToMux())
+		if dErr != nil {
+			return LaunchResult{}, dErr
+		}
 		if dst.IsTarget() {
-			if placer, ok := m.(mux.AgentPlacer); ok {
-				placed, pErr := placer.PlaceAgent(dst, mux.AgentPlacement{
-					Dir:     placeDir,
-					Title:   title,
-					Agent:   newID,
-					Command: cmd,
-				})
+			req := mux.AgentPlacement{
+				Dir:     placeDir,
+				Title:   title,
+				Agent:   placementAgent,
+				Command: cmd,
+			}
+			if placed, pid, handled, pErr := placeWithPane(m, dst, req); handled {
 				if pErr != nil {
 					return LaunchResult{}, pErr
 				}
-				placedLoc = placed
+				placedLoc, placedPaneID = placed, pid
 			} else if wa, ok := m.(mux.WindowActions); ok {
 				if pErr := wa.NewPane(dst, "cd "+shell.QuotePosix(placeDir)+" && "+cmd); pErr != nil {
 					return LaunchResult{}, pErr
@@ -1251,26 +1276,25 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 			req := mux.AgentPlacement{
 				Dir:     placeDir,
 				Title:   title,
-				Agent:   newID,
+				Agent:   placementAgent,
 				Command: cmd,
 			}
 			if w := strings.TrimSpace(dst.Window); w != "" {
 				req.Title = w
 				req.ExactTitle = true
 			}
-			if launcher, ok := m.(mux.ParentLauncher); ok && (req.ExactTitle || dst.SessionID == "") {
-				if pErr := launcher.LaunchInParent(dst, req); pErr != nil {
-					return LaunchResult{}, pErr
-				}
-			} else if placer, ok := m.(mux.AgentPlacer); ok {
-				placed, pErr := placer.PlaceAgent(dst, req)
+			if handled, pErr := mux.LaunchInParent(m, dst, req); handled {
 				if pErr != nil {
 					return LaunchResult{}, pErr
 				}
-				placedLoc = placed
+			} else if placed, pid, ok, pErr := placeWithPane(m, dst, req); ok {
+				if pErr != nil {
+					return LaunchResult{}, pErr
+				}
+				placedLoc, placedPaneID = placed, pid
 			} else {
 				target := cmp.Or(dst.Session, dst.SessionID, opts.Target, cfg.MuxGroup)
-				if err := m.Open(placeDir, req.Title, cmd, newID, target, opts.Focus); err != nil {
+				if err := m.Open(placeDir, req.Title, cmd, placementAgent, target, opts.Focus); err != nil {
 					return LaunchResult{}, err
 				}
 			}
@@ -1279,12 +1303,12 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		}
 	} else {
 		target := cmp.Or(opts.Target, cfg.MuxGroup)
-		if err := m.Open(placeDir, title, cmd, newID, target, opts.Focus); err != nil {
+		if err := m.Open(placeDir, title, cmd, placementAgent, target, opts.Focus); err != nil {
 			return LaunchResult{}, err
 		}
 	}
 
-	res := LaunchResult{ID: newID, Harness: hName, Dir: dir}
+	res := LaunchResult{ID: newID, Harness: hName, Dir: dir, PaneID: placedPaneID}
 	if isRemote {
 		res.Host = hostName
 	}
@@ -1292,21 +1316,32 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		locCopy := toTargetLocation(placedLoc)
 		res.Location = &locCopy
 	}
-	if inspector, ok := m.(mux.Inspector); ok {
-		deadline := time.Now().Add(1200 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			if inv, invErr := inspector.Inventory(); invErr == nil {
-				if p, found := findLaunchedPane(&inv, newID); found {
-					res.PaneID = p.ID
-					locCopy := toTargetLocation(p.Location)
-					res.Location = &locCopy
-					break
+	if (res.PaneID == "" || res.Location == nil) && m != nil {
+		if inspector, ok := m.(mux.Inspector); ok {
+			deadline := time.Now().Add(1200 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if inv, invErr := inspector.Inventory(); invErr == nil {
+					var (
+						p     mux.Pane
+						found bool
+					)
+					if hName == "shell" {
+						p, found = findLaunchedShellPane(&inv, beforePanes, placedLoc)
+					} else {
+						p, found = findLaunchedPane(&inv, newID)
+					}
+					if found {
+						res.PaneID = p.ID
+						locCopy := toTargetLocation(p.Location)
+						res.Location = &locCopy
+						break
+					}
 				}
-			}
-			select {
-			case <-ctx.Done():
-				return res, nil
-			case <-time.After(60 * time.Millisecond):
+				select {
+				case <-ctx.Done():
+					return res, nil
+				case <-time.After(60 * time.Millisecond):
+				}
 			}
 		}
 	}
@@ -1571,21 +1606,41 @@ func (s *Service) CreateLocation(ctx context.Context, parent mux.Location, name 
 	if err != nil {
 		return mux.Location{}, err
 	}
-	if isRemoteLocation(parent, hostreg.Merge(cfg.Hosts)) {
+	parent, err = validateLocalDestination(cfg, m, parent)
+	if err != nil {
+		return mux.Location{}, err
+	}
+	return mux.CreateLocation(m, parent, name)
+}
+
+func validateLocalDestination(cfg config.Config, m mux.Multiplexer, loc mux.Location) (mux.Location, error) {
+	if isRemoteLocation(loc, hostreg.Merge(cfg.Hosts)) {
 		return mux.Location{}, fmt.Errorf("%w: remote peer Locations are read-only from this node", ErrInvalidInput)
 	}
 	if m == nil || !m.Active() {
 		return mux.Location{}, ErrNoMux
 	}
-	if owner, raw, tagged := strings.Cut(parent.Instance, "::"); tagged {
+	if owner, raw, tagged := strings.Cut(loc.Instance, "::"); tagged {
 		if !slices.Contains(mux.ActiveMembers(m, cfg), owner) {
 			return mux.Location{}, fmt.Errorf("%w: inactive multiplexer %q", ErrInvalidInput, owner)
 		}
 		if mux.BackendName(m, cfg) != "composite" {
-			parent.Instance = raw
+			loc.Instance = raw
 		}
 	}
-	return mux.CreateLocation(m, parent, name)
+	return loc, nil
+}
+
+func placeWithPane(m mux.Multiplexer, dst mux.Location, req mux.AgentPlacement) (mux.Location, string, bool, error) {
+	if pp, ok := m.(mux.PanePlacer); ok {
+		loc, paneID, err := pp.PlaceAgentPane(dst, req)
+		return loc, paneID, true, err
+	}
+	if placer, ok := m.(mux.AgentPlacer); ok {
+		loc, err := placer.PlaceAgent(dst, req)
+		return loc, "", true, err
+	}
+	return mux.Location{}, "", false, nil
 }
 
 // ChangeLocation performs a Location edit verb ("rename", "close", "move",
@@ -1626,12 +1681,18 @@ func (s *Service) ChangeLocation(ctx context.Context, scope string, loc mux.Loca
 	if err != nil {
 		return err
 	}
-	hosts := hostreg.Merge(cfg.Hosts)
-	if isRemoteLocation(loc, hosts) || isRemoteLocation(dest, hosts) {
+	if isRemoteLocation(loc, hostreg.Merge(cfg.Hosts)) || isRemoteLocation(dest, hostreg.Merge(cfg.Hosts)) {
 		return fmt.Errorf("%w: remote peer Locations are read-only from this node", ErrInvalidInput)
 	}
-	if m == nil || !m.Active() {
-		return ErrNoMux
+	loc, err = validateLocalDestination(cfg, m, loc)
+	if err != nil {
+		return err
+	}
+	if dest.Instance != "" || dest.SessionID != "" || dest.Session != "" {
+		dest, err = validateLocalDestination(cfg, m, dest)
+		if err != nil {
+			return err
+		}
 	}
 	return mux.ChangeLocation(m, loc, verb, value, dest)
 }
@@ -1651,11 +1712,9 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 	if err != nil {
 		return mux.Location{}, err
 	}
-	if isRemoteLocation(dst, hostreg.Merge(cfg.Hosts)) {
-		return mux.Location{}, fmt.Errorf("%w: cannot move a local Session into a remote peer Location", ErrInvalidInput)
-	}
-	if m == nil || !m.Active() {
-		return mux.Location{}, ErrNoMux
+	dst, err = validateLocalDestination(cfg, m, dst)
+	if err != nil {
+		return mux.Location{}, err
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if err != nil {

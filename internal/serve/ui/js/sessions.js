@@ -31,7 +31,8 @@ export function recomputeRows(enterLocation = false) {
     if (selLoc.kind === "none" && places.length) continue;
     if (selLoc.kind === "parent" && !places.some((l) => l.parent_key === selLoc.parentKey)) continue;
     if (selLoc.kind === "target" && !places.some((l) => l.key === selLoc.locKey)) continue;
-    if (selLoc.kind === "live" && !places.some((l) => l.live && l.window_id && (!S.muxFilter || locationOwner(l) === S.muxFilter))) continue;
+    const liveRemoteUnlocated = !stopped && !S.muxFilter && !!sessionHost(s);
+    if (selLoc.kind === "live" && !liveRemoteUnlocated && !places.some((l) => l.live && l.window_id && (!S.muxFilter || locationOwner(l) === S.muxFilter))) continue;
     if (S.muxFilter && selLoc.kind !== "none") {
       if (s.host) continue;
       const prefix = (s.locator || "").split(":")[0];

@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -322,5 +323,160 @@ esac
 	got, err := svc.CreateLocation(t.Context(), mux.Location{Instance: "zellij::", SessionID: "fixture", Session: "fixture"}, "work")
 	if err != nil || got.WindowID != "3" || !strings.HasPrefix(got.Instance, "zellij::") {
 		t.Fatal(got, err)
+	}
+}
+
+func TestLaunchRejectsPeerTargetAndCompositeZellijParentWorks(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "proj")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(root, "zellij.log")
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("AX_CONFIG", filepath.Join(root, "absent.toml"))
+	t.Setenv("ZELLIJ", "0")
+	t.Setenv("ZELLIJ_SESSION_NAME", "fixture")
+	t.Setenv("ZELLIJ_PANE_ID", "terminal_1")
+	for _, k := range []string{"TMUX", "TMUX_PANE", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HC_SOCKET", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("PATH", root+":"+os.Getenv("PATH"))
+	zellijScript := `#!/bin/sh
+printf '%s\n' "$*" >> "` + logFile + `"
+case "$*" in
+  "action new-pane --help") echo "--pane-id --no-focus --tab-id --close-on-exit" ;;
+  list-sessions*) echo 'fixture [Created 1m ago]' ;;
+  "--session fixture action new-tab"*) echo 4 ;;
+  "--session fixture action new-pane"*) echo terminal_9 ;;
+  "--session fixture action list-panes"*) echo '[{"id":1,"tab_id":3,"tab_name":"work","pane_command":"sh","pane_cwd":"` + workDir + `","is_focused":true},{"id":8,"tab_id":4,"tab_name":"feat","pane_command":"sh","pane_cwd":"` + workDir + `","is_focused":true}]' ;;
+  "--session fixture action focus-pane-id"*) exit 0 ;;
+  *) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(root, "zellij"), []byte(zellijScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "tmux"), []byte("#!/bin/sh\ncase \"$*\" in\n  list-sessions*|\"-u list-panes\"*) exit 0 ;;\n  *) exit 1 ;;\nesac\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Single-mux Zellij must reject a peer Target before issuing any local zellij command.
+	singleCfg := config.Default()
+	singleCfg.Mux = "zellij"
+	singleCfg.Hosts = []config.Host{{Name: "peer", Transport: "ssh peer"}}
+	svcSingle := New(Options{
+		LoadConfig:    func() (config.Config, error) { return singleCfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	_, err := svcSingle.Launch(t.Context(), LaunchOptions{
+		Harness: "codex",
+		Dir:     workDir,
+		Location: &TargetLocation{
+			Instance:  "peer::mux",
+			SessionID: "fixture",
+			Session:   "fixture",
+			WindowID:  "3",
+			Window:    "work",
+		},
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Launch into peer Target = %v, want ErrInvalidInput", err)
+	}
+	if raw, _ := os.ReadFile(logFile); strings.Contains(string(raw), "new-pane") || strings.Contains(string(raw), "focus-pane") {
+		t.Fatalf("peer Target Launch ran local zellij mutations:\n%s", string(raw))
+	}
+
+	// 2. Composite ["tmux", "zellij"] must launch a named new tab under a live Zellij parent.
+	compCfg := config.Default()
+	compCfg.Muxes = []string{"tmux", "zellij"}
+	svcComp := New(Options{
+		LoadConfig:    func() (config.Config, error) { return compCfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	if _, err := svcComp.Launch(t.Context(), LaunchOptions{
+		Harness: "codex",
+		Dir:     workDir,
+		Location: &TargetLocation{
+			Instance:  "zellij::",
+			SessionID: "fixture",
+			Session:   "fixture",
+			Window:    "feat",
+		},
+	}); err != nil {
+		t.Fatalf("composite Zellij parent Launch failed: %v", err)
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "--session fixture action new-tab --no-focus --name feat") {
+		t.Fatalf("expected zellij new-tab for named child under parent, got:\n%s", string(raw))
+	}
+}
+
+func TestLaunchShellIntoAgentTargetReturnsNewPaneWithoutTaggingSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	_, run := startEphemeralTmux(t)
+
+	metaOut := run("list-panes", "-t", "work:main", "-F", "#{session_id}\t#{window_id}\t#{pane_id}\t#{pid}:#{start_time}")
+	parts := strings.Split(metaOut, "\t")
+	if len(parts) != 4 {
+		t.Fatalf("unexpected tmux pane metadata: %q", metaOut)
+	}
+	sid, wid, agentPane, inst := parts[0], parts[1], parts[2], parts[3]
+	run("set-option", "-p", "-t", agentPane, "@ax_session", "agent-0")
+
+	cfg := config.Default()
+	cfg.Mux = "tmux"
+	cfg.Shell = "/bin/sh"
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{Details: session.Details{ID: "agent-0", Harness: "codex", Title: "Existing agent"}}}
+		},
+	})
+	workDir := t.TempDir()
+	res, err := svc.Launch(t.Context(), LaunchOptions{
+		Harness: "shell",
+		Dir:     workDir,
+		Location: &TargetLocation{
+			Instance:  inst,
+			SessionID: sid,
+			Session:   "work",
+			WindowID:  wid,
+			Window:    "main",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Launch(shell) failed: %v", err)
+	}
+	if res.PaneID == "" || res.PaneID == agentPane {
+		t.Fatalf("Launch(shell) PaneID = %q, want new pane distinct from %q", res.PaneID, agentPane)
+	}
+	if res.Location == nil || res.Location.WindowID != wid {
+		t.Fatalf("Launch(shell) Location = %+v, want window %q", res.Location, wid)
+	}
+	// The new shell pane must not be tagged with @ax_session (a shell is not a Session).
+	tag := run("display-message", "-p", "-t", res.PaneID, "#{@ax_session}")
+	if tag != "" {
+		t.Fatalf("shell pane %s was tagged with @ax_session=%q", res.PaneID, tag)
+	}
+	// TargetLayout must include the new shell pane as kind=shell with empty session_id.
+	layout, err := svc.TargetLayout(t.Context(), mux.Location{Instance: inst, SessionID: sid, Session: "work", WindowID: wid, Window: "main"})
+	if err != nil {
+		t.Fatalf("TargetLayout: %v", err)
+	}
+	foundShell := false
+	for _, p := range layout.Panes {
+		if p.PaneID == res.PaneID {
+			foundShell = true
+			if p.Kind != "shell" || p.SessionID != "" {
+				t.Fatalf("new shell pane misclassified: %+v", p)
+			}
+		}
+	}
+	if !foundShell {
+		t.Fatalf("new shell pane %s missing from TargetLayout: %+v", res.PaneID, layout.Panes)
 	}
 }

@@ -483,6 +483,32 @@ func (c *compositeMux) PlaceAgent(dst Location, req AgentPlacement) (Location, e
 	return wrapCompositeLocation(m.name, placed), nil
 }
 
+func (c *compositeMux) PlaceAgentPane(dst Location, req AgentPlacement) (Location, string, error) {
+	m, rawDst, err := c.locationOwner(dst)
+	if err != nil {
+		return Location{}, "", err
+	}
+	if pOwner, rawPane, hasPrefix := unwrapComposite(req.Pane); hasPrefix {
+		if pOwner == m.name {
+			req.Pane = rawPane
+		} else {
+			return Location{}, "", fmt.Errorf("cannot move live pane across multiplexers (%s -> %s)", pOwner, m.name)
+		}
+	}
+	if pp, ok := m.backend.(PanePlacer); ok {
+		placed, paneID, err := pp.PlaceAgentPane(rawDst, req)
+		if err != nil {
+			return Location{}, "", err
+		}
+		if paneID != "" {
+			paneID = wrapComposite(m.name, paneID)
+		}
+		return wrapCompositeLocation(m.name, placed), paneID, nil
+	}
+	placed, err := c.PlaceAgent(dst, req)
+	return placed, "", err
+}
+
 func (c *compositeMux) RestoreWindow(saved Location, req AgentPlacement, focus bool) error {
 	m, rawSaved, err := c.locationOwner(saved)
 	if err != nil {

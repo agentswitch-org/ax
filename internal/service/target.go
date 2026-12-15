@@ -265,7 +265,7 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 	if matched != nil && matched.LocationKey != "" {
 		for _, lv := range snap.Locations {
 			if lv.Key == matched.LocationKey && lv.Live && lv.Host == matched.Host {
-				preferred := stripCompositePrefix(matched.PaneID)
+				preferred := cmp.Or(stripCompositePrefix(matched.PaneID), matched.Key)
 				if lv.Remote {
 					preferred = matched.Key
 				}
@@ -388,9 +388,10 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 		}
 		svCopy := sv
 		pid := cmp.Or(stripCompositePrefix(sv.PaneID), sv.Key)
-		if chosen == nil || (preferPaneID != "" && pid == preferPaneID) {
+		exactMatch := preferPaneID != "" && (pid == preferPaneID || sv.Key == preferPaneID)
+		if chosen == nil || exactMatch {
 			chosen = &svCopy
-			if preferPaneID != "" && pid == preferPaneID {
+			if exactMatch {
 				break
 			}
 		}

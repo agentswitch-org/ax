@@ -62,6 +62,10 @@ nfpms:
         dst: /usr/share/doc/ax/README.md
       - src: LICENSE
         dst: /usr/share/doc/ax/LICENSE
+      - src: THIRD-PARTY-NOTICES
+        dst: /usr/share/doc/ax/THIRD-PARTY-NOTICES
+      - src: internal/serve/ui/vendor/LICENSE.xterm
+        dst: /usr/share/doc/ax/LICENSE.xterm
       - src: tmux/ax.tmux
         dst: /usr/share/doc/ax/ax.tmux
       - src: herdr/navigation.lua
@@ -96,8 +100,8 @@ homebrew_casks:
     repository:
       owner: agentswitch-org
       name: ax-homebrew
-      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
-    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}false{{ else }}true{{ end }}"
+      token: '{{ index .Env "TAP_GITHUB_TOKEN" }}'
+    skip_upload: '{{ if index .Env "TAP_GITHUB_TOKEN" }}false{{ else }}true{{ end }}'
     directory: Casks
     homepage: https://github.com/agentswitch-org/ax
     description: Session switcher for LLM CLI agents

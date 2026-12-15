@@ -1005,7 +1005,7 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	if err := state.WriteHook(agent, "blocked"); err != nil {
 		t.Fatal(err)
 	}
-	wait(view.Pad("  ▦ work", 23) + " • │")
+	wait(view.Pad("  ▾ work", 23) + " • │")
 	wait(view.Pad("   └─ projects", 23) + " • │")
 	if err := state.WriteHook(agent, state.Working); err != nil {
 		t.Fatal(err)
@@ -1034,7 +1034,7 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	// Moving over work must leave the cursor on All, so Down selects Live.
 	// Only a click should select work and filter the Sessions.
 	frame := strings.Split(run("capture-pane", "-p", "-t", ui), "\n")
-	y := slices.IndexFunc(frame, func(line string) bool { return strings.Contains(line, "▦ work") })
+	y := slices.IndexFunc(frame, func(line string) bool { return strings.Contains(line, "▾ work") })
 	if y < 0 {
 		t.Fatal("missing work row")
 	}
@@ -1056,7 +1056,7 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	send("t")
 	wait("New tmux session ")
 	send("review", "Enter")
-	wait("› ▦ review")
+	wait("› ▾ review")
 	wait("t new window in review")
 	send("t")
 	wait("New window ")
@@ -1351,7 +1351,7 @@ resume_argv=['/bin/sh',%q,'--session','{transcript}']
 	send("M")
 	wait("Move to target")
 	send("batch-destination", "Enter")
-	wait("› ▦ batch-destination")
+	wait("› ▾ batch-destination")
 	windows := run("list-windows", "-t", "=batch-destination:", "-F", "#{window_name} #{window_panes}")
 	for _, name := range []string{filepath.Base(root) + "-pi", "Old pi #{pane_id}"} {
 		if !slices.Contains(strings.Split(windows, "\n"), name+" 1") {

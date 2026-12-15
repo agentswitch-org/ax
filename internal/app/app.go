@@ -1110,8 +1110,10 @@ func (a App) openNewAt(dst sessionDestination, launch mux.AgentPlacement) error 
 	var loc mux.Location
 	var err error
 	launch.Title, launch.ExactTitle = dst.newTargetName, true
-	if launcher, ok := a.mux.(mux.ParentLauncher); ok && (launch.Command != "" || dst.SessionID == "") {
-		return launcher.LaunchInParent(dst.Location, launch)
+	if launch.Command != "" || dst.SessionID == "" {
+		if handled, err := mux.LaunchInParent(a.mux, dst.Location, launch); handled {
+			return err
+		}
 	}
 	if launch.Command == "" { // Shell: the new Target's initial terminal is enough.
 		loc, err = mux.CreateLocation(a.mux, dst.Location, dst.newTargetName)

@@ -11,6 +11,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 )
 
 func TestParseAndAssembleTmuxTargetLayout(t *testing.T) {
@@ -276,5 +277,96 @@ func TestStaleTmuxOwnershipRejectedBeforeQuery(t *testing.T) {
 	}
 	if _, err := svc.FinalizeSessionTerminal(ctx, TerminalPlan{location: loc, paneID: "%4"}); err == nil {
 		t.Fatal("closed during upgrade")
+	}
+}
+
+func TestNonControllableMultiSessionTargetLayoutPreservesRequestedSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	tab := mux.Location{SessionID: "dev", Session: "dev", WindowID: "1", Window: "main"}
+	now := time.Now().UTC().Truncate(time.Second)
+	fm := &fakeMux{
+		active: true,
+		inv: mux.Inventory{
+			Scope:    "zellij:",
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				tab.Key(): {Location: tab, Agents: []string{"sess-a", "sess-b"}},
+			},
+			Panes: []mux.Pane{
+				{ID: "dev/terminal_1", Locator: "dev:main.1", Location: tab, SessionID: "sess-a", Tag: "sess-a", Cmd: "claude"},
+				{ID: "dev/terminal_2", Locator: "dev:main.2", Location: tab, SessionID: "sess-b", Tag: "sess-b", Cmd: "claude"},
+			},
+			LiveSessions: map[string]mux.Pane{
+				"sess-a": {ID: "dev/terminal_1", Locator: "dev:main.1", Location: tab, SessionID: "sess-a", Tag: "sess-a", Cmd: "claude"},
+				"sess-b": {ID: "dev/terminal_2", Locator: "dev:main.2", Location: tab, SessionID: "sess-b", Tag: "sess-b", Cmd: "claude"},
+			},
+		},
+	}
+	svc := New(Options{
+		Mux:        fm,
+		LoadConfig: func() (config.Config, error) { return config.Default(), nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{
+				{Details: session.Details{ID: "sess-a", Harness: "claude", Title: "Alpha", Last: now}},
+				{Details: session.Details{ID: "sess-b", Harness: "claude", Title: "Beta", Last: now}},
+			}
+		},
+	})
+	layout, err := svc.SessionTargetLayout(t.Context(), "sess-b")
+	if err != nil {
+		t.Fatalf("SessionTargetLayout(sess-b): %v", err)
+	}
+	if layout.Controllable {
+		t.Fatalf("expected non-controllable layout for zellij tab")
+	}
+	if layout.ActivePaneID != "dev/terminal_2" || len(layout.Panes) != 1 || layout.Panes[0].SessionID != "sess-b" {
+		t.Fatalf("SessionTargetLayout(sess-b) switched session: %+v", layout)
+	}
+}
+
+func TestSnapshotExposesHookEventTimestampsAndUnread(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t0 := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	t1 := t0.Add(30 * time.Second)
+	tab := mux.Location{SessionID: "dev", Session: "dev", WindowID: "1", Window: "main"}
+	fm := &fakeMux{
+		active: true,
+		inv: mux.Inventory{
+			Scope:    "zellij:",
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				tab.Key(): {Location: tab, Agents: []string{"sess-hook"}},
+			},
+			Panes: []mux.Pane{
+				{ID: "dev/terminal_1", Locator: "dev:main.1", Location: tab, SessionID: "sess-hook", Tag: "sess-hook", Cmd: "claude"},
+			},
+			LiveSessions: map[string]mux.Pane{
+				"sess-hook": {ID: "dev/terminal_1", Locator: "dev:main.1", Location: tab, SessionID: "sess-hook", Tag: "sess-hook", Cmd: "claude"},
+			},
+		},
+	}
+	if err := state.WriteHook("sess-hook", "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(Options{
+		Mux:        fm,
+		LoadConfig: func() (config.Config, error) { return config.Default(), nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{
+				Details:    session.Details{ID: "sess-hook", Harness: "claude", Title: "Needs input", Last: t0},
+				LastOpened: t1,
+			}}
+		},
+	})
+	snap, err := svc.Snapshot(t.Context(), ListOptions{})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snap.Sessions) != 1 {
+		t.Fatalf("got %d sessions, want 1", len(snap.Sessions))
+	}
+	sv := snap.Sessions[0]
+	if !sv.Unread || sv.Waiting != "input" || sv.StoppedAt.IsZero() || !sv.StoppedAt.After(sv.LastOpened) {
+		t.Fatalf("expected unread waiting=input with stopped_at > last_opened, got %+v", sv)
 	}
 }

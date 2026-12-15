@@ -1,16 +1,20 @@
 # Changelog
 
-## v0.6.0
+## 0.6.0 - 2026-12-15
 
-- Add `ax serve` with an authenticated Web UI, HTTP API, SSE updates, Pretty
-  transcripts and PTY access to live Targets. Add `ax mcp` for stdio clients.
-- Discover Locations across active multiplexers and show direct peer Sessions
-  alongside local Sessions. Route actions to the owning mux and reuse the
-  latest remembered Target when restoring a Session.
-- Verify Codex pane ownership before attach, send and kill. Show unread
-  indicators for requests and terminal events, and acknowledge them on visit.
-- Preserve literal arguments in `ax new` and working directories selected by
-  external harness adapters.
+- Add `ax serve` with an authenticated, mobile-friendly Web UI, HTTP API, SSE
+  updates, Pretty transcripts, host grouping, and live PTY access to Targets.
+  Add `ax mcp` for stdio clients.
+- Discover Locations across active multiplexers (`mux = "all"` or `muxes = [...]`)
+  with a compact active-mux header switcher, collapsible Location trees, and
+  direct peer Sessions in Live Locations. Route actions to the owning mux and
+  reuse the latest remembered Target when restoring a Session.
+- Unify unread attention dots and animated working spinners in a single status
+  column across TUI and Web, add searchable `?` help, and acknowledge unread
+  events on Session visit.
+- Verify Codex pane ownership before attach, send, and kill; use harness-aware
+  remote directory defaults; preserve literal arguments in `ax new` and working
+  directories selected by external harness adapters.
 
 ## 0.5.0 - 2026-12-13
 

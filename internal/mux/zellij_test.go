@@ -793,3 +793,52 @@ func TestCompositeZellijPlacesOnlyNewSessionsInExactTarget(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+
+func TestCompositeZellijLaunchInParentAndRejectsForeignInstance(t *testing.T) {
+	log, file := fakeZellij(t)
+	writeZellijPanes(t, file, []zellijPane{{ID: 7, TabID: 3, TabName: "work", Focused: true, Cwd: "/work"}})
+
+	// Direct Zellij operations must reject foreign/peer instances before invoking zellij.
+	var z zellij
+	foreignTarget := Location{Instance: "peer::mux", Session: "fixture", SessionID: "fixture", WindowID: "3", Window: "work"}
+	foreignParent := Location{Instance: "peer::mux", Session: "fixture", SessionID: "fixture"}
+	if err := z.NewPane(foreignTarget, "exec fixture"); err == nil {
+		t.Fatal("zellij.NewPane accepted foreign instance")
+	}
+	if _, err := z.FocusLocation(foreignTarget); err == nil {
+		t.Fatal("zellij.FocusLocation accepted foreign instance")
+	}
+	if err := z.LaunchInParent(foreignParent, AgentPlacement{Title: "feat", ExactTitle: true, Dir: "/work", Command: "exec fixture"}); err == nil {
+		t.Fatal("zellij.LaunchInParent accepted foreign instance")
+	}
+	if _, err := CreateLocation(z, foreignParent, "feat"); err == nil {
+		t.Fatal("zellij.CreateLocation accepted foreign instance")
+	}
+	if err := ChangeLocation(z, foreignTarget, "rename", "other", Location{}); err == nil {
+		t.Fatal("zellij.ChangeLocation accepted foreign instance")
+	}
+	if raw, err := os.ReadFile(log); err == nil && len(raw) > 0 {
+		t.Fatalf("foreign instance triggered zellij commands:\n%s", string(raw))
+	}
+
+	// Composite LaunchInParent routes named new child launches to Zellij's ParentLauncher.
+	c := NewComposite([]string{"tmux", "zellij"})
+	parent := Location{Instance: "zellij::", Session: "fixture", SessionID: "fixture"}
+	handled, err := LaunchInParent(c, parent, AgentPlacement{
+		Agent:      "sess-parent",
+		Dir:        "/work",
+		Title:      "feat",
+		ExactTitle: true,
+		Command:    "exec fixture",
+	})
+	if !handled || err != nil {
+		t.Fatalf("LaunchInParent(composite zellij) = (%v, %v), want (true, nil)", handled, err)
+	}
+	calls := readFile(t, log)
+	if !strings.Contains(calls, "<--session><fixture><action><new-tab><--no-focus><--name><feat>") {
+		t.Fatalf("expected zellij new-tab call in composite parent launch:\n%s", calls)
+	}
+	if !strings.Contains(calls, "<--name><ax-session:sess-parent>") {
+		t.Fatalf("expected zellij new-pane agent launch in composite parent launch:\n%s", calls)
+	}
+}

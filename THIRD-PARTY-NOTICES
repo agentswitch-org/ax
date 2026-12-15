@@ -79,6 +79,10 @@ github.com/ncruces/go-strftime v1.0.0
 License: MIT
 Source:  https://github.com/ncruces/go-strftime/blob/v1.0.0/LICENSE
 
+github.com/pelletier/go-toml/v2 v2.4.4-0.20260711175649-3da5640b4846
+License: MIT
+Source:  https://github.com/pelletier/go-toml/blob/3da5640b4846/LICENSE
+
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec
 License: BSD-3-Clause
 Source:  https://github.com/remyoudompheng/bigfft/blob/24d4a6f8daec/LICENSE

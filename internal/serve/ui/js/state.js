@@ -391,12 +391,13 @@ export function sessionEventTime(s) {
 
 export function attentionLevel(s) {
   const needs = s.waiting === "input" || s.waiting === "auth";
-  if (!needs && (s.activity === "working" || s.unread === false)) return 0;
+  if (!needs && s.activity === "working") return 0;
+  if (s.unread === false) return 0;
   if (!needs && s.unread !== true && !(s.done || s.failed || s.waiting === "done")) return 0;
   const ack = S.ackedAt[sessionKey(s)];
   const last = sessionEventTime(s);
-  if (ack && ack >= last) return 0;
-  if (!needs && s.unread === true) return 1;
+  if (ack && ack >= last && (last > 0 || s.unread !== true)) return 0;
+  if (s.unread === true) return needs ? 2 : 1;
   if (Date.parse(s.last_opened) >= last) return 0;
   return needs ? 2 : 1;
 }

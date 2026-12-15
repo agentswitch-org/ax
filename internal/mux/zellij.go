@@ -153,6 +153,9 @@ func (z zellij) Open(dir, title, command, sessionID, target string, focus bool) 
 }
 
 func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
+	if parent.Instance != "" {
+		return fmt.Errorf("location belongs to another multiplexer instance %q", parent.Instance)
+	}
 	if parent.SessionID == "" && parent.Session != "" && a.ExactTitle && parent.WindowID == "" {
 		return z.launchNewPath(parent.Session, a, true)
 	}
@@ -374,6 +377,9 @@ func focusZellijPane(owner, pane string) error {
 }
 
 func zellijLocationPane(dst Location) (zellijPane, error) {
+	if dst.Instance != "" {
+		return zellijPane{}, fmt.Errorf("location belongs to another multiplexer instance %q", dst.Instance)
+	}
 	if os.Getenv("ZELLIJ_SESSION_NAME") == "" || dst.SessionID == "" || dst.WindowID == "" {
 		return zellijPane{}, fmt.Errorf("missing Zellij session or tab")
 	}
