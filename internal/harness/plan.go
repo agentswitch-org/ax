@@ -110,7 +110,7 @@ func PlanLaunch(cfg config.Config, h config.Harness, opts LaunchPlanOptions) (Co
 	if len(h.LaunchArgv) > 0 {
 		template := ResolveOpenCodeArgv(h, h.LaunchArgv)
 		values := map[string]string{"newid": opts.NewID, "dir": opts.Dir}
-		argv := expandArgvTemplate(template, values, "")
+		argv := ExpandArgvTemplate(template, values, "")
 		if mName := strings.TrimSpace(opts.Model); mName != "" && !HasModelFlag(extra) {
 			argv = append(argv, "--model", mName)
 		}
@@ -133,8 +133,12 @@ func PlanLaunch(cfg config.Config, h config.Harness, opts LaunchPlanOptions) (Co
 	if strings.TrimSpace(h.Launch) == "" {
 		return p, fmt.Errorf("harness %q has no launch command", h.Name)
 	}
-	if opts.LegacyCmd != nil && len(opts.Args) == 0 && !opts.Yolo && strings.TrimSpace(opts.Model) == "" {
-		raw := opts.RawArgs
+	if opts.LegacyCmd != nil && !opts.Yolo && strings.TrimSpace(opts.Model) == "" {
+		words := make([]string, 0, len(opts.Args)+1)
+		for _, arg := range opts.Args {
+			words = append(words, shell.Quote(arg))
+		}
+		raw := strings.TrimSpace(strings.Join(append(words, opts.RawArgs), " "))
 		_, p.Argv = shell.ExecReplaceArgs(opts.LegacyCmd(h, &raw, opts.NewID, opts.Dir))
 		return p, nil
 	}
@@ -195,18 +199,18 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 	p := CommandPlan{Dir: s.Dir}
 	if len(h.ResumeArgv) > 0 {
 		template := ResolveOpenCodeArgv(h, h.ResumeArgv)
-		values := resumeTemplateValues(h, s)
+		values := ResumeTemplateValues(h, s)
 		raw := extraStr
 		if opts.Yolo && strings.TrimSpace(h.SkipPermissions) != "" {
 			raw = strings.TrimSpace(h.SkipPermissions + " " + raw)
 		}
-		p.Argv = expandArgvTemplate(template, values, raw)
+		p.Argv = ExpandArgvTemplate(template, values, raw)
 		appendCodexNoUpdateCheck(h, &p)
 	} else if strings.TrimSpace(h.Resume) != "" {
 		if opts.LegacyCmd != nil && !opts.Yolo {
 			_, p.Argv = shell.ExecReplaceArgs(opts.LegacyCmd(h, s, opts.Override))
 		} else {
-			vals := resumeTemplateValues(h, s)
+			vals := ResumeTemplateValues(h, s)
 			raw := extraStr
 			if opts.Yolo && strings.TrimSpace(h.SkipPermissions) != "" {
 				raw = strings.TrimSpace(h.SkipPermissions + " " + raw)
@@ -242,6 +246,10 @@ func appendCodexNoUpdateCheck(h config.Harness, p *CommandPlan) {
 		return
 	}
 	for i := 1; i < len(p.Argv); i++ {
+		switch p.Argv[i] {
+		case "-h", "--help", "-V", "--version":
+			return
+		}
 		if p.Argv[i] == "--" {
 			break
 		}
@@ -309,7 +317,7 @@ func RenderShellCommand(plan CommandPlan, sessionID string) string {
 	return cmd
 }
 
-func resumeTemplateValues(h config.Harness, s session.Session) map[string]string {
+func ResumeTemplateValues(h config.Harness, s session.Session) map[string]string {
 	transcript := cmp.Or(s.File, s.ID)
 	target := s.ID
 	if h.Format == "pi" {
@@ -329,7 +337,7 @@ func resumeTemplateValues(h config.Harness, s session.Session) map[string]string
 	}
 }
 
-func expandArgvTemplate(template []string, values map[string]string, rawArgs string) []string {
+func ExpandArgvTemplate(template []string, values map[string]string, rawArgs string) []string {
 	argv := make([]string, 0, len(template))
 	pairs := make([]string, 0, len(values)*2)
 	for k, v := range values {

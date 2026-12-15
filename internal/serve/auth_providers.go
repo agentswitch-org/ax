@@ -372,9 +372,8 @@ type SessionCookies struct {
 	mu      sync.RWMutex
 	revoked map[string]int64 // nonce -> expiry unix seconds
 
-	streamsMu sync.Mutex
-	nextSID   uint64
-	streams   map[string]map[uint64]context.CancelFunc // nonce -> streamID -> cancel
+	nextSID uint64
+	streams map[string]map[uint64]context.CancelFunc // nonce -> streamID -> cancel
 }
 
 type sessionCookiePayload struct {
@@ -465,37 +464,29 @@ func (sc *SessionCookies) RegisterStream(nonce string, cancel context.CancelFunc
 	if sc == nil || nonce == "" || cancel == nil {
 		return func() {}
 	}
-	sc.streamsMu.Lock()
+	sc.mu.Lock()
+	if _, revoked := sc.revoked[nonce]; revoked {
+		sc.mu.Unlock()
+		cancel()
+		return func() {}
+	}
 	sc.nextSID++
 	sid := sc.nextSID
 	if sc.streams[nonce] == nil {
 		sc.streams[nonce] = map[uint64]context.CancelFunc{}
 	}
 	sc.streams[nonce][sid] = cancel
-	sc.streamsMu.Unlock()
+	sc.mu.Unlock()
 
 	return func() {
-		sc.streamsMu.Lock()
+		sc.mu.Lock()
 		if m := sc.streams[nonce]; m != nil {
 			delete(m, sid)
 			if len(m) == 0 {
 				delete(sc.streams, nonce)
 			}
 		}
-		sc.streamsMu.Unlock()
-	}
-}
-
-func (sc *SessionCookies) cancelStreams(nonce string) {
-	if sc == nil || nonce == "" {
-		return
-	}
-	sc.streamsMu.Lock()
-	m := sc.streams[nonce]
-	delete(sc.streams, nonce)
-	sc.streamsMu.Unlock()
-	for _, cancel := range m {
-		cancel()
+		sc.mu.Unlock()
 	}
 }
 
@@ -624,11 +615,9 @@ func (sc *SessionCookies) AuthenticateWithMeta(r *http.Request) (Identity, strin
 // configured), cancels any active SSE/WebSocket streams bound to that cookie,
 // and instructs the browser to delete it.
 func (sc *SessionCookies) Clear(w http.ResponseWriter, r *http.Request) {
-	var revokedNonce string
 	if r != nil {
 		if c, err := r.Cookie(authCookieName); err == nil {
 			if p, ok := sc.decodeSession(c.Value); ok {
-				revokedNonce = p.Nonce
 				now := sc.now().Unix()
 				sc.mu.Lock()
 				for k, exp := range sc.revoked {
@@ -637,13 +626,17 @@ func (sc *SessionCookies) Clear(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				sc.revoked[p.Nonce] = p.Exp
+				streams := sc.streams[p.Nonce]
+				delete(sc.streams, p.Nonce)
+				sc.mu.Unlock()
+				for _, cancel := range streams {
+					cancel()
+				}
+				sc.mu.Lock()
 				sc.persistRevokedLocked()
 				sc.mu.Unlock()
 			}
 		}
-	}
-	if revokedNonce != "" {
-		sc.cancelStreams(revokedNonce)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     authCookieName,

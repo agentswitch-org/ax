@@ -359,36 +359,15 @@ func browseLocalHostDirs(cfg config.Config, sessions []session.Session, query st
 	}
 }
 
-func stripInteractiveAndInjectSSHOpts(fields []string) []string {
-	fields = slices.DeleteFunc(append([]string(nil), fields...), func(f string) bool {
-		return f == "-t" || f == "-tt"
-	})
-	lower := strings.ToLower(strings.Join(fields, " "))
-	var opts []string
-	if !strings.Contains(lower, "batchmode=") {
-		opts = append(opts, "-o", "BatchMode=yes")
-	}
-	if !strings.Contains(lower, "connecttimeout=") {
-		opts = append(opts, "-o", "ConnectTimeout=4")
-	}
-	if len(opts) == 0 || len(fields) == 0 {
-		return fields
-	}
-	return slices.Insert(fields, 1, opts...)
-}
-
 func remoteAXArgv(h config.Host, interactive bool, args ...string) ([]string, error) {
 	fields, isSSH, err := h.TransportFields(interactive)
 	if err != nil {
 		return nil, err
 	}
 	if isSSH && !interactive {
-		fields = stripInteractiveAndInjectSSHOpts(fields)
+		fields = config.SSHReadOptions(fields, 4)
 	}
 	words := h.AXWords(args...)
-	if h.RawArgv {
-		return append(fields, words...), nil
-	}
 	if isSSH {
 		return append(fields, strings.Join(words, " ")), nil
 	}
@@ -401,13 +380,7 @@ func remoteShellArgv(h config.Host, interactive bool, script string) ([]string, 
 		return nil, err
 	}
 	if isSSH && !interactive {
-		fields = stripInteractiveAndInjectSSHOpts(fields)
-	}
-	if h.RawArgv {
-		if h.Shell == "pwsh" {
-			return append(fields, "pwsh", "-NoProfile", "-Command", script), nil
-		}
-		return append(fields, "sh", "-c", script), nil
+		fields = config.SSHReadOptions(fields, 4)
 	}
 	if isSSH {
 		return append(fields, script), nil
@@ -430,7 +403,7 @@ q="$1"
 printf 'HOME:%s\n' "$HOME"
 case "$q" in
   ""|"~") target="$HOME" ;;
-  "~"/*) target="$HOME/${q#~/}" ;;
+  "~"/*) target="$HOME/${q#*/}" ;;
   *) target="$q" ;;
 esac
 leaf=""
@@ -532,31 +505,12 @@ func verifyRemoteDir(ctx context.Context, h config.Host, dir string) (string, er
 // changes into the verified remote dir and runs the requested harness (or shell)
 // via the remote host's ax executable.
 func buildRemoteLaunchCommand(h config.Host, harnessName, remoteDir, model string, yolo bool, extra []string) (string, error) {
-	if h.Shell == "pwsh" {
-		var inner string
-		if strings.EqualFold(harnessName, "shell") {
-			inner = fmt.Sprintf("Set-Location -LiteralPath %s; pwsh", shell.QuotePwsh(remoteDir))
-		} else {
-			axArgs := []string{harnessName}
-			if m := strings.TrimSpace(model); m != "" && !harness.HasModelFlag(extra) {
-				axArgs = append(axArgs, "--model", m)
-			}
-			axArgs = append(axArgs, extra...)
-			inner = fmt.Sprintf("Set-Location -LiteralPath %s; %s",
-				shell.QuotePwsh(remoteDir),
-				strings.Join(h.AXWords(axArgs...), " "))
-		}
-		argv, err := remoteShellArgv(h, true, inner)
-		if err != nil {
-			return "", err
-		}
-		return renderArgvCommand(argv, nil), nil
+	pwsh := h.Shell == "pwsh"
+	inner := `exec "${SHELL:-/bin/sh}" -l`
+	if pwsh {
+		inner = "pwsh"
 	}
-
-	var inner string
-	if strings.EqualFold(harnessName, "shell") {
-		inner = fmt.Sprintf("cd %s && exec \"${SHELL:-/bin/sh}\" -l", shell.QuotePosix(remoteDir))
-	} else {
+	if !strings.EqualFold(harnessName, "shell") {
 		axArgs := []string{harnessName}
 		if m := strings.TrimSpace(model); m != "" && !harness.HasModelFlag(extra) {
 			axArgs = append(axArgs, "--model", m)
@@ -572,12 +526,16 @@ func buildRemoteLaunchCommand(h config.Host, harnessName, remoteDir, model strin
 				axArgs = append(axArgs, "--yolo")
 			}
 		}
-		axArgs = append(axArgs, extra...)
-		inner = fmt.Sprintf("cd %s && %s", shell.QuotePosix(remoteDir), strings.Join(h.AXWords(axArgs...), " "))
+		inner = h.AXShellCommand(append(axArgs, extra...)...)
+	}
+	if pwsh {
+		inner = "Set-Location -LiteralPath " + shell.QuotePwsh(remoteDir) + " -ErrorAction Stop; " + inner
+	} else {
+		inner = "cd " + shell.QuotePosix(remoteDir) + " && " + inner
 	}
 	argv, err := remoteShellArgv(h, true, inner)
 	if err != nil {
 		return "", err
 	}
-	return renderArgvCommand(argv, nil), nil
+	return harness.RenderShellCommand(harness.CommandPlan{Argv: argv}, ""), nil
 }

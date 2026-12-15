@@ -634,6 +634,13 @@ func TestCookieRevocationPersistsAcrossRestartAndCredentialRotation(t *testing.T
 		t.Fatalf("logout did not cancel active stream bound to revoked cookie")
 	}
 
+	var rejected atomic.Bool
+	remove := c1.RegisterStream(id.SessionNonce, func() { rejected.Store(true) })
+	if !rejected.Load() {
+		t.Fatal("stream registered after logout")
+	}
+	remove()
+
 	// Brand-new SessionCookies after restart loads revPath and still rejects cookie.
 	c2 := NewSessionCookies(key, proxy, time.Hour)
 	c2.SetRevokedFile(revPath)

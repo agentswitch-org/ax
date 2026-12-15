@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -142,5 +143,80 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 	}
 	if _, err := svc.MoveSession(context.Background(), "local-1", remMuxLoc); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("MoveSession into remote peer = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestPeerFailureExpiresInventoryAndEmitsDeltas(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	h := config.Host{Name: "peer"}
+	var fail error
+	report := wire.Report{SchemaVersion: wire.SchemaVersion, Sessions: []wire.Session{{Details: session.Details{ID: "dup"}, Runtime: state.Runtime{State: state.Live}}}, Locations: []wire.Location{{SessionID: "$1", WindowID: "@1", Agents: []string{"dup"}}}}
+	s := New(Options{FetchPeer: func(context.Context, config.Host) (wire.Report, error) { return report, fail }})
+	for _, status := range []string{"offline", "stale"} {
+		fail = nil
+		report.SchemaVersion = wire.SchemaVersion
+		s.refreshPeerAsync(h)
+		if status == "offline" {
+			fail = errors.New("unreachable")
+		} else {
+			report.SchemaVersion = wire.SchemaVersion + 1
+		}
+		s.refreshPeerAsync(h)
+		rows, rt, locs, states := s.peerSnapshot([]config.Host{h})
+		if len(rows)+len(rt)+len(locs) != 0 || states[h.Name] != status {
+			t.Fatal(rows, rt, locs, states)
+		}
+	}
+	local := SessionView{Key: "dup", Details: session.Details{ID: "dup"}}
+	peer := local
+	peer.Host, peer.Key = "peer", "peer/dup"
+	prev := Snapshot{Sessions: []SessionView{peer, local}}
+	peer.Unread = true
+	curr := Snapshot{Sessions: []SessionView{peer, local}}
+	diff := diffSnapshots(&prev, &curr)
+	if len(diff) != 1 || diff[0].SessionID != peer.Key || diff[0].Type != EventSessionUpdated {
+		t.Fatal(diff)
+	}
+	diff = diffSnapshots(&prev, &Snapshot{Sessions: []SessionView{local}})
+	if len(diff) != 1 || diff[0].SessionID != peer.Key || diff[0].Type != EventSessionRemoved {
+		t.Fatal(diff)
+	}
+	base := Snapshot{Locations: []LocationView{{}}}
+	for _, next := range []Snapshot{
+		{Locations: base.Locations, PeerStatus: map[string]string{"peer": "offline"}},
+		{Locations: []LocationView{{ShellOnly: true}}}, {Locations: []LocationView{{Latest: []string{"dup"}}}}, {Locations: []LocationView{{DisplayPath: "work"}}},
+	} {
+		if got := diffSnapshots(&base, &next); len(got) != 1 || got[0].Type != EventLocationUpdated || got[0].Snapshot == nil {
+			t.Fatal(next, got)
+		}
+	}
+}
+
+func TestPeerTurnsRouteOnlyToNamedOwner(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "fixture", Transport: "ssh -tt fixture"}
+	cfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
+	svc := New(Options{LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: "shared"}}}
+	}, FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+		return wire.Report{SchemaVersion: wire.SchemaVersion, Sessions: []wire.Session{{Details: session.Details{ID: "shared"}}}}, nil
+	}})
+	svc.refreshPeerAsync(host)
+	orig := remoteHostExec
+	t.Cleanup(func() { remoteHostExec = orig })
+	remoteHostExec = func(_ context.Context, argv []string) ([]byte, error) {
+		if !slices.Equal(argv, []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "fixture", "'ax' 'read' 'shared' '--limit' '2' '--format' 'json'"}) {
+			t.Fatalf("unexpected peer request %q", argv)
+		}
+		return []byte("{\"id\":\"shared\",\"turns\":[{\"role\":\"assistant\",\"text\":\"peer\"},{\"role\":\"tool\",\"text\":\"tool\"}]}"), nil
+	}
+	for _, id := range []string{"fixture/shared", "fixture/sha"} {
+		turns, err := svc.Turns(t.Context(), id, 2, false)
+		if err != nil || len(turns) != 1 || turns[0].Text != "peer" {
+			t.Fatal(id, turns, err)
+		}
+	}
+	if _, err := svc.Turns(t.Context(), "fixture/other/shared", 2, true); !errors.Is(err, ErrInvalidInput) {
+		t.Fatal(err)
 	}
 }

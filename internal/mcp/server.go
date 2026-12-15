@@ -191,7 +191,7 @@ func (s *Server) tools() []toolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"id":            map[string]any{"type": "string", "description": "Session ID or unique prefix."},
+					"id":            map[string]any{"type": "string", "description": "Session key (host/id for peers) or unique local ID prefix."},
 					"limit":         map[string]any{"type": "integer", "description": "Number of recent turns (default 20)."},
 					"include_tools": map[string]any{"type": "boolean", "description": "Include tool outputs (default true)."},
 				},
@@ -222,7 +222,7 @@ func (s *Server) tools() []toolDef {
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"id": map[string]any{"type": "string", "description": "Session ID or unique prefix."},
+						"id": map[string]any{"type": "string", "description": "Local Session key or unique ID prefix."},
 					},
 					"required": []string{"id"},
 				},
@@ -233,7 +233,7 @@ func (s *Server) tools() []toolDef {
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"id":        map[string]any{"type": "string", "description": "Session ID or unique prefix."},
+						"id":        map[string]any{"type": "string", "description": "Local Session key or unique ID prefix."},
 						"text":      map[string]any{"type": "string", "description": "Text to send."},
 						"enter":     map[string]any{"type": "boolean", "description": "Press Enter after sending text (default true)."},
 						"interrupt": map[string]any{"type": "boolean", "description": "Send Ctrl-C interrupt first."},
@@ -247,7 +247,7 @@ func (s *Server) tools() []toolDef {
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"id":            map[string]any{"type": "string"},
+						"id":            map[string]any{"type": "string", "description": "Local Session key or unique ID prefix."},
 						"name":          map[string]any{"type": "string"},
 						"group":         map[string]any{"type": "string"},
 						"add_labels":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},

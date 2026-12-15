@@ -157,21 +157,6 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 	}
 }
 
-// A pane's root PID and tmux's shortened command may both describe a shell,
-// rather than its foreground client. Match the configured attach route, not an
-// ID in the shell wrapper, a window title, or a host with a similar name.
-func inspectTmuxForeground(p *Pane, tty string, names map[string]bool, hosts []config.Host) {
-	attach, needPS := prepareTmuxForeground(p, names, hosts)
-	if !needPS || !strings.HasPrefix(tty, "/dev/") {
-		return
-	}
-	out, err := runPSForTTYs([]string{strings.TrimPrefix(tty, "/dev/")}, false)
-	if err != nil {
-		return
-	}
-	applyTmuxForegroundListing(p, out, names, attach)
-}
-
 // ps renders argv with spaces. The SSH match uses the exact configured
 // endpoint and quoted remote executable, verb and ID generated for launch.
 func foregroundClient(listing, paneCmd string, names map[string]bool, attach string) (int, string) {

@@ -41,8 +41,7 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		Window:    q.Get("window"),
 	}
 	paneID := q.Get("pane_id")
-	cfg, err := s.svc.ResolvePaneStream(r.Context(), loc, paneID)
-	if err != nil {
+	if _, err := s.svc.ResolvePaneStream(r.Context(), loc, paneID); err != nil {
 		writeServiceErr(w, err)
 		return
 	}
@@ -56,41 +55,17 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
-
-	s.serveTmuxPaneStream(r, conn, cfg)
-}
-
-func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg service.PaneStreamConfig) {
-	ctx := r.Context()
-	var writeMu sync.Mutex
-	writeText := func(v any) error {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return conn.WriteMessage(websocket.TextMessage, b)
+	runCtx, cancel, writer := s.webSocketStream(r, conn)
+	defer cancel()
+	if runCtx.Err() != nil {
+		return
 	}
-	writeBinary := func(b []byte) error {
-		if len(b) == 0 {
-			return nil
-		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return conn.WriteMessage(websocket.BinaryMessage, b)
+	cfg, err := s.svc.ResolvePaneStream(runCtx, loc, paneID)
+	if err != nil {
+		_ = writer.text(map[string]any{"type": "error", "message": err.Error()})
+		return
 	}
-	writePing := func() error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return conn.WriteMessage(websocket.PingMessage, nil)
-	}
-
-	_ = writeText(map[string]any{
+	_ = writer.text(map[string]any{
 		"type":    "meta",
 		"pane_id": cfg.PaneID,
 		"mode":    "tmux-pane-stream",
@@ -99,8 +74,6 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 	// 1. Attach tmux control-mode (-C) FIRST so no output emitted during the
 	//    initial screen capture is lost; buffer early %output until the initial
 	//    ANSI snapshot is sent.
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	argv := make([]string, 0, 8)
 	if cfg.Socket != "" {
@@ -112,16 +85,16 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		_ = writeText(map[string]any{"type": "error", "message": "stdin pipe: " + err.Error()})
+		_ = writer.text(map[string]any{"type": "error", "message": "stdin pipe: " + err.Error()})
 		return
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		_ = writeText(map[string]any{"type": "error", "message": "stdout pipe: " + err.Error()})
+		_ = writer.text(map[string]any{"type": "error", "message": "stdout pipe: " + err.Error()})
 		return
 	}
 	if err := cmd.Start(); err != nil {
-		_ = writeText(map[string]any{"type": "error", "message": "start tmux control mode: " + err.Error()})
+		_ = writer.text(map[string]any{"type": "error", "message": "start tmux control mode: " + err.Error()})
 		return
 	}
 
@@ -146,26 +119,6 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	})
 
-	done := make(chan struct{})
-	var closeOnce sync.Once
-	finish := func() {
-		closeOnce.Do(func() {
-			close(done)
-			cancel()
-			if uc := conn.UnderlyingConn(); uc != nil {
-				_ = uc.SetReadDeadline(time.Now())
-			}
-		})
-	}
-	if id, ok := IdentityFromContext(ctx); ok && id.SessionNonce != "" && s.cookies != nil {
-		unregister := s.cookies.RegisterStream(id.SessionNonce, finish)
-		defer unregister()
-	}
-	go func() {
-		<-runCtx.Done()
-		finish()
-	}()
-
 	// Gate live %output delivery until initial screen snapshot is written.
 	var (
 		snapMu      sync.Mutex
@@ -180,38 +133,16 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 			return nil
 		}
 		snapMu.Unlock()
-		return writeBinary(chunk)
+		return writer.write(websocket.BinaryMessage, chunk)
 	}
-
-	// Ping ticker keeps idle connections alive across proxies and enforces session revocation.
-	go func() {
-		t := time.NewTicker(s.pingEvery)
-		defer t.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-t.C:
-				if _, ok := s.authenticate(r); !ok {
-					finish()
-					return
-				}
-				if err := writePing(); err != nil {
-					finish()
-					return
-				}
-			}
-		}
-	}()
 
 	// Control-mode stdout -> WebSocket binary frames for cfg.PaneID + layout signals.
 	outputPrefix := "%output " + cfg.PaneID + " "
 	go func() {
-		defer finish()
+		defer cancel()
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		var lastLayoutEmit time.Time
-		cleanExit := false
 		for sc.Scan() {
 			line := sc.Text()
 			if raw, ok := strings.CutPrefix(line, outputPrefix); ok {
@@ -227,26 +158,21 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 				strings.HasPrefix(line, "%window-add ") {
 				if time.Since(lastLayoutEmit) >= 120*time.Millisecond {
 					lastLayoutEmit = time.Now()
-					_ = writeText(map[string]any{"type": "layout_changed"})
+					_ = writer.text(map[string]any{"type": "layout_changed"})
 				}
 				continue
 			}
 			if strings.HasPrefix(line, "%exit") {
-				cleanExit = true
-				_ = writeText(map[string]any{"type": "exit", "code": 0})
+				_ = writer.text(map[string]any{"type": "exit", "code": 0})
 				return
 			}
 		}
 		if err := sc.Err(); err != nil && runCtx.Err() == nil {
-			_ = writeText(map[string]any{"type": "error", "message": "tmux stream read error: " + err.Error()})
-			_ = writeText(map[string]any{"type": "exit", "code": 1})
-			return
+			_ = writer.text(map[string]any{"type": "error", "message": "tmux stream read error: " + err.Error()})
 		}
-		if !cleanExit && runCtx.Err() == nil {
-			_ = writeText(map[string]any{"type": "exit", "code": 1})
-			return
+		if runCtx.Err() == nil {
+			_ = writer.text(map[string]any{"type": "exit", "code": 1})
 		}
-		_ = writeText(map[string]any{"type": "exit", "code": 0})
 	}()
 
 	// 2. Capture and emit initial visible ANSI grid + cursor position, then flush
@@ -256,11 +182,11 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 	snapMu.Lock()
 	var flushErr error
 	if len(initBytes) > 0 {
-		flushErr = writeBinary(initBytes)
+		flushErr = writer.write(websocket.BinaryMessage, initBytes)
 	}
 	if flushErr == nil {
 		for _, chunk := range bufferedOut {
-			if err := writeBinary(chunk); err != nil {
+			if err := writer.write(websocket.BinaryMessage, chunk); err != nil {
 				flushErr = err
 				break
 			}
@@ -270,7 +196,7 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 	snapReady = true
 	snapMu.Unlock()
 	if flushErr != nil {
-		finish()
+		cancel()
 		return
 	}
 
@@ -278,7 +204,7 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 	for {
 		msgType, data, err := conn.ReadMessage()
 		if err != nil {
-			finish()
+			cancel()
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -288,7 +214,7 @@ func (s *Server) serveTmuxPaneStream(r *http.Request, conn *websocket.Conn, cfg 
 				continue
 			}
 			if err := sendHexKeys(sendCmd, cfg.PaneID, data); err != nil {
-				finish()
+				cancel()
 				return
 			}
 		case websocket.TextMessage:

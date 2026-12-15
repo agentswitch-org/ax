@@ -32,6 +32,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/remap"
 	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/search"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/state"
@@ -2010,7 +2011,7 @@ func fetchHost(h config.Host) ([]session.Session, map[string]state.Runtime, stri
 	rt := make(map[string]state.Runtime, len(rep.Sessions))
 	for _, ws := range rep.Sessions {
 		// Enforce strict 1-hop peer graph: ignore sessions forwarded from another host.
-		if strings.Contains(ws.ID, "/") {
+		if ws.ID == "" || strings.Contains(ws.ID, "/") {
 			continue
 		}
 		s := fromWire(ws, h.Name)
@@ -2021,21 +2022,7 @@ func fetchHost(h config.Host) ([]session.Session, map[string]state.Runtime, stri
 }
 
 func fromWire(ws wire.Session, host string) session.Session {
-	opened := meta.OpenedAt(host + "/" + ws.ID)
-	if ws.LastOpened.After(opened) {
-		opened = ws.LastOpened
-	}
-	if ws.Last.IsZero() {
-		ws.Last = ws.IdleSince
-	}
-	format := ""
-	if ws.Harness == "antigravity" {
-		ws.Harness = "agy"
-		format = "antigravity"
-	} else if ws.Harness == "agy" {
-		format = "antigravity"
-	}
-	return session.Session{Details: ws.Details, Host: host, Format: format, LastOpened: opened}
+	return service.PeerSession(ws, host)
 }
 
 func composeCols(cfg config.Config, hasRemote bool) config.Config {
@@ -2091,7 +2078,11 @@ func resumeCmd(h config.Harness, s session.Session, override *string) string {
 		return transcriptCommand(h, cmp.Or(s.Database, s.File), cmd)
 	}
 
-	values := resumeValues(h, s)
+	return legacyResumeCmd(h, s, override)
+}
+
+func legacyResumeCmd(h config.Harness, s session.Session, override *string) string {
+	values := harness.ResumeTemplateValues(h, s)
 	if strings.HasPrefix(values["model"], "<") {
 		values["model"] = ""
 	}
@@ -2106,6 +2097,10 @@ func launchCmd(h config.Harness, override *string, newid, dir string) string {
 			return externalShellCommand(plan)
 		}
 	}
+	return legacyLaunchCmd(h, override, newid, dir)
+}
+
+func legacyLaunchCmd(h config.Harness, override *string, newid, dir string) string {
 	return fillTemplate(h.Launch, map[string]string{
 		"newid": newid, "args": argsFor(h, override), "dir": dir,
 	})

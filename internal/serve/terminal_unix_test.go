@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
+	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/gorilla/websocket"
 )
 
@@ -140,5 +142,63 @@ func TestServeTerminalWebSocketInteractivePTY(t *testing.T) {
 	}
 	if len(fm.opened) != 0 {
 		t.Fatalf("failed WebSocket upgrade resumed dormant session: opened=%v", fm.opened)
+	}
+}
+
+func TestLogoutDuringDeferredTerminalResume(t *testing.T) {
+	srv, fm, _, _ := newTestServer(t, false)
+	fm.inv.Panes = nil
+	fm.inv.LiveSessions = nil
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	srv.planSessionTerm = func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error) {
+		return service.TerminalPlan{SessionID: "saved", NeedsTmuxResume: true}, nil
+	}
+	srv.svc = service.New(service.Options{Mux: fm, LoadConfig: func() (config.Config, error) { cfg := config.Default(); cfg.Mux = "tmux"; return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
+		close(started)
+		<-release
+		return []session.Session{{Details: session.Details{ID: "saved", Harness: "claude"}}}
+	}})
+	login := httptest.NewRecorder()
+	srv.ServeHTTP(login, httptest.NewRequest("POST", "/api/v1/auth", strings.NewReader("{\"token\":\"test-secret-token-0123456789abcdef\"}")))
+	cookie := login.Result().Cookies()[0]
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(finished); srv.ServeHTTP(w, r) }))
+	defer ts.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/sessions/saved/terminal", http.Header{"Cookie": []string{cookie.String()}, "Origin": []string{ts.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("resume did not start")
+	}
+	logout := httptest.NewRequest("POST", "/api/v1/auth/logout", nil)
+	logout.AddCookie(cookie)
+	out := httptest.NewRecorder()
+	srv.ServeHTTP(out, logout)
+	if out.Code != 200 {
+		t.Fatal(out.Code)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, _, err = conn.ReadMessage()
+	if err == nil || strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("socket remained open during logout: %v", err)
+	}
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not exit")
+	}
+	if len(fm.opened) > 0 {
+		t.Fatal("logout allowed dormant resume")
 	}
 }

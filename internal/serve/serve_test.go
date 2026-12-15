@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -385,5 +386,62 @@ func TestServeModularJSAssets(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("GET %s = %d, want 404", bad, rec.Code)
 		}
+	}
+}
+
+type restoringMux struct {
+	*stubMux
+	saved mux.Location
+	req   mux.AgentPlacement
+	focus bool
+}
+
+func (m *restoringMux) RestoreWindow(loc mux.Location, req mux.AgentPlacement, focus bool) error {
+	m.saved, m.req, m.focus = loc, req, focus
+	return nil
+}
+
+func TestSessionKeyVisitRestoreAndOwnerHTTP(t *testing.T) {
+	srv, fm, _, _ := newTestServer(t, false)
+	do := func(method, path, body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	do("POST", "sessions/peer%2Fs1/visit", "", 400)
+	do("POST", "sessions/s1/send?host=peer", "{}", 400)
+	do("DELETE", "sessions/peer%2Fs1", "", 400)
+	do("GET", "sessions/s1/target?host=peer", "", 404)
+	do("POST", "locations", "{\"mux\":\"missing\",\"name\":\"work\"}", 400)
+	if !meta.OpenedAt("s1").IsZero() || len(fm.sent)+len(fm.closed) != 0 {
+		t.Fatal("mutated local Session")
+	}
+	do("POST", "sessions/s1/visit", "", 200)
+	if meta.OpenedAt("s1").IsZero() {
+		t.Fatal("visit not recorded")
+	}
+
+	m := &restoringMux{stubMux: fm}
+	fm.inv.Panes = nil
+	fm.inv.LiveSessions = nil
+	srv.svc = service.New(service.Options{Mux: m, LoadConfig: func() (config.Config, error) { return config.Default(), nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: "saved", Harness: "claude"}}}
+	}})
+	dst := mux.Location{Instance: "old", SessionID: "$1", Session: "work", WindowID: "@7", Window: "saved"}
+	_, err := mux.EditLocationHistory(fm.inv.Scope, func(records map[string]mux.LocationRecord) bool {
+		records[dst.Key()] = mux.LocationRecord{Location: dst, Agents: []string{"saved"}, Latest: []string{"saved"}}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	do("POST", "sessions/saved/resume", "{\"restore_target\":true,\"no_focus\":true}", 200)
+	if m.saved != dst || m.req.Agent != "saved" || m.req.Command == "" || m.focus || len(fm.opened) != 0 {
+		t.Fatal(m.saved, m.req, m.focus)
 	}
 }

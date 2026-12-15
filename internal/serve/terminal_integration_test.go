@@ -61,7 +61,7 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = runTmux("kill-server") })
 
-	metaOut, err := runTmux("list-panes", "-t", "work:main", "-F", "#{session_id}\t#{window_id}\t#{pane_id}")
+	metaOut, err := runTmux("list-panes", "-t", "work:main", "-F", "#{session_id}\t#{window_id}\t#{pane_id}\t#{pid}:#{start_time}")
 	if err != nil {
 		t.Fatalf("list-panes: %v (%s)", err, metaOut)
 	}
@@ -88,6 +88,7 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	defer ts.Close()
 
 	q := url.Values{}
+	q.Set("instance", parts[3])
 	q.Set("session_id", sid)
 	q.Set("session", "work")
 	q.Set("window_id", wid)
@@ -181,5 +182,51 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	}
 	if paneCheck, err := runTmux("list-panes", "-t", "work:main", "-F", "#{pane_id}"); err != nil || !strings.Contains(paneCheck, pid) {
 		t.Fatalf("original pane %s did not survive browser disconnect: %q (%v)", pid, paneCheck, err)
+	}
+
+	login := httptest.NewRecorder()
+	srv.ServeHTTP(login, httptest.NewRequest("POST", "/api/v1/auth", strings.NewReader(`{"token":"`+tok+`"}`)))
+	cookie := login.Result().Cookies()[0]
+	q.Set("pane_id", pid)
+	streamURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/targets/pane-stream?" + q.Encode()
+	stream, _, err := websocket.DefaultDialer.Dial(streamURL, http.Header{"Cookie": []string{cookie.String()}, "Origin": []string{ts.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	_ = stream.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		kind, _, err := stream.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == websocket.BinaryMessage {
+			break
+		}
+	}
+	logout := httptest.NewRequest("POST", "/api/v1/auth/logout", nil)
+	logout.AddCookie(cookie)
+	srv.ServeHTTP(httptest.NewRecorder(), logout)
+	for {
+		if _, _, err := stream.ReadMessage(); err != nil {
+			if strings.Contains(err.Error(), "timeout") {
+				t.Fatal("logout left pane stream open")
+			}
+			break
+		}
+	}
+	if got, err := runTmux("list-panes", "-t", "work:main", "-F", "#{pane_id}"); err != nil || got != pid {
+		t.Fatal("logout interrupted underlying pane", got, err)
+	}
+
+	create := httptest.NewRequest("POST", "/api/v1/locations", strings.NewReader(`{"mux":"tmux","name":"filtered"}`))
+	create.Header.Set("Authorization", "Bearer "+tok)
+	result := httptest.NewRecorder()
+	srv.ServeHTTP(result, create)
+	if result.Code != http.StatusCreated {
+		t.Fatal(result.Code, result.Body.String())
+	}
+	if got, err := runTmux("display-message", "-p", "-t", "filtered:", "#{session_name}"); err != nil || got != "filtered" {
+		t.Fatal("missing parent", got, err)
 	}
 }

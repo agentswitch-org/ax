@@ -8,7 +8,7 @@ import (
 )
 
 func (s *Server) handleSessionTarget(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	id := requestSessionKey(r)
 	layout, err := s.svc.SessionTargetLayout(r.Context(), id)
 	if err != nil {
 		writeServiceErr(w, err)

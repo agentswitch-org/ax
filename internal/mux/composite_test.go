@@ -2,6 +2,7 @@ package mux
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
@@ -522,5 +524,56 @@ func TestCompositeRememberAndEditPreservesNativeMemberClosedHistory(t *testing.T
 	}
 	if _, exists := nativeHerdr[closedHerdr.Key()]; !exists {
 		t.Fatalf("unrelated closed herdr-app location was lost")
+	}
+}
+
+func TestCompositeCreateFilteredParent(t *testing.T) {
+	primary, other := &stubCompositeMux{active: true}, &stubCompositeMux{active: true}
+	m := newCompositeMembers([]compositeMember{{"tmux", primary}, {"herdr", other}})
+	got, err := CreateLocation(m, Location{Instance: "herdr::"}, "work")
+	if err != nil || got.Instance != "herdr::" || len(primary.created) != 0 || !slices.Equal(other.created, []string{":work"}) {
+		t.Fatal(got, err, primary.created, other.created)
+	}
+	if err := m.RestoreWindow(got, AgentPlacement{Pane: "tmux::%1"}, false); err == nil {
+		t.Fatal("cross-mux restore accepted")
+	}
+	other.active = false
+	if _, err := CreateLocation(m, Location{Instance: "herdr::"}, "inactive"); err == nil || len(primary.created) != 0 {
+		t.Fatal("inactive owner fell back to primary")
+	}
+}
+
+func TestCompositeHistoryLocksAllMembersThroughEdit(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	members := map[string]string{"one": "scope-z", "two": "scope-a"}
+	loc := Location{Instance: "a", SessionID: "s", WindowID: "w"}
+	_, err := EditLocationHistory(members["one"], func(records map[string]LocationRecord) bool {
+		records[loc.Key()] = LocationRecord{Location: loc, Agents: []string{"before"}}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = editCompositeLocationHistory(members, func(records map[string]LocationRecord) bool {
+		for _, scope := range members {
+			f, err := os.OpenFile(locationHistoryPath(scope)+".lock", os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = axdir.Lock(f, false)
+			f.Close()
+			if !errors.Is(err, axdir.ErrLocked) {
+				t.Fatalf("member %s unlocked during edit: %v", scope, err)
+			}
+		}
+		records[wrapCompositeLocation("one", loc).Key()].Agents[0] = "after"
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := EditLocationHistory(members["one"], nil)
+	if err != nil || !slices.Equal(records[loc.Key()].Agents, []string{"after"}) {
+		t.Fatal(records, err)
 	}
 }

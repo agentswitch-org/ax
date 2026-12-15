@@ -173,6 +173,8 @@ type ListOptions struct {
 // state, cost/context estimates, and Location ownership.
 type SessionView struct {
 	session.Details
+	Key          string    `json:"key"`
+	Unread       bool      `json:"unread,omitempty"`
 	Host         string    `json:"host,omitempty"`
 	LivePane     string    `json:"live_pane,omitempty"`
 	Effort       string    `json:"effort,omitempty"`
@@ -216,24 +218,25 @@ type LocationView struct {
 
 // Snapshot is a complete point-in-time view of AX sessions and Layer-2 Locations.
 type Snapshot struct {
-	GeneratedAt     time.Time            `json:"generated_at"`
-	Version         string               `json:"version"`
-	Mux             string               `json:"mux"`
-	MuxActive       bool                 `json:"mux_active"`
-	ActiveMuxes     []string             `json:"active_muxes,omitempty"`
-	Scope           string               `json:"scope,omitempty"`
-	OriginPath      string               `json:"origin_path,omitempty"`
-	Layout          string               `json:"layout,omitempty"`
-	DefaultLocation string               `json:"default_location,omitempty"`
-	Columns         []string             `json:"columns,omitempty"`
-	ColWidths       map[string]int       `json:"col_widths,omitempty"`
-	Harnesses       []string             `json:"harnesses,omitempty"`
-	Hosts           []string             `json:"hosts,omitempty"`
-	PeerStatus      map[string]string    `json:"peer_status,omitempty"`
-	Keys            map[string][]string  `json:"keys,omitempty"`
-	Controls        mux.LocationControls `json:"controls"`
-	Sessions        []SessionView        `json:"sessions"`
-	Locations       []LocationView       `json:"locations"`
+	GeneratedAt     time.Time                       `json:"generated_at"`
+	Version         string                          `json:"version"`
+	Mux             string                          `json:"mux"`
+	MuxActive       bool                            `json:"mux_active"`
+	ActiveMuxes     []string                        `json:"active_muxes,omitempty"`
+	Scope           string                          `json:"scope,omitempty"`
+	OriginPath      string                          `json:"origin_path,omitempty"`
+	Layout          string                          `json:"layout,omitempty"`
+	DefaultLocation string                          `json:"default_location,omitempty"`
+	Columns         []string                        `json:"columns,omitempty"`
+	ColWidths       map[string]int                  `json:"col_widths,omitempty"`
+	Harnesses       []string                        `json:"harnesses,omitempty"`
+	Hosts           []string                        `json:"hosts,omitempty"`
+	PeerStatus      map[string]string               `json:"peer_status,omitempty"`
+	Keys            map[string][]string             `json:"keys,omitempty"`
+	MuxControls     map[string]mux.LocationControls `json:"mux_controls,omitempty"`
+	Controls        mux.LocationControls            `json:"controls"`
+	Sessions        []SessionView                   `json:"sessions"`
+	Locations       []LocationView                  `json:"locations"`
 }
 
 // Snapshot loads sessions and mux inventory in parallel and merges runtime
@@ -400,6 +403,8 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 
 		sv := SessionView{
 			Details:      sess.Details,
+			Key:          key,
+			Unread:       sessionUnread(sess, rt),
 			Host:         sess.Host,
 			LivePane:     sess.LivePane,
 			Effort:       sess.Effort,
@@ -461,7 +466,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		if !views[i].Last.Equal(views[j].Last) {
 			return views[i].Last.After(views[j].Last)
 		}
-		return views[i].ID < views[j].ID
+		return views[i].Key < views[j].Key
 	})
 
 	muxName := mux.EffectiveMuxName(cfg)
@@ -487,12 +492,18 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	if defLoc == "" {
 		defLoc = "live"
 	}
+	active := mux.ActiveMembers(m, cfg)
+	controls := make(map[string]mux.LocationControls, len(active))
+	for _, name := range active {
+		controls[name] = mux.Controls(name)
+	}
 	return Snapshot{
+		MuxControls:     controls,
 		GeneratedAt:     time.Now().UTC(),
 		Version:         build.Display(),
 		Mux:             muxName,
 		MuxActive:       m != nil && m.Active(),
-		ActiveMuxes:     mux.ActiveMembers(m, cfg),
+		ActiveMuxes:     active,
 		Scope:           scope,
 		OriginPath:      originPath,
 		Layout:          layout,
@@ -509,28 +520,95 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	}, nil
 }
 
+func sessionUnread(sess session.Session, rt state.Runtime) bool {
+	if rt.Activity == state.Working && rt.Waiting == "" && !rt.Done && !rt.Failed {
+		return false
+	}
+	return cmp.Or(rt.TerminalAt, rt.StoppedAt, sess.Last).After(sess.LastOpened)
+}
+
+func localKey(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%w: empty session id", ErrInvalidInput)
+	}
+	if strings.Contains(id, "/") {
+		return fmt.Errorf("%w: remote peer Sessions cannot be controlled locally", ErrInvalidInput)
+	}
+	return nil
+}
+
+func matchSession[T any](rows []T, id string, key func(T) string) (*T, error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: empty session id", ErrInvalidInput)
+	}
+	if host, remoteID, remote := strings.Cut(id, "/"); remote && (host == "" || remoteID == "" || strings.Contains(remoteID, "/")) {
+		return nil, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+	}
+	var match *T
+	count := 0
+	for i, row := range rows {
+		k := key(row)
+		if k == id {
+			return &rows[i], nil
+		}
+		if strings.HasPrefix(k, id) && !strings.Contains(k[len(id):], "/") {
+			match = &rows[i]
+			count++
+		}
+	}
+	if count > 1 {
+		return nil, fmt.Errorf("%w: %q matches %d sessions", ErrAmbiguousID, id, count)
+	}
+	if match == nil {
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	return match, nil
+}
+
+func (s *Service) resolveLocalSession(cfg config.Config, id string) (session.Session, []session.Session, error) {
+	if err := localKey(id); err != nil {
+		return session.Session{}, nil, err
+	}
+	return s.resolveSession(cfg, id)
+}
+
 func (s *Service) resolveSession(cfg config.Config, id string) (session.Session, []session.Session, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
-		return session.Session{}, nil, fmt.Errorf("%w: empty session id", ErrInvalidInput)
-	}
 	sessions := s.indexFn(cfg)
-	var prefixMatches []session.Session
-	for _, sess := range sessions {
-		if sess.ID == id || session.Key(sess) == id {
-			return sess, sessions, nil
+	if host, _, remote := strings.Cut(id, "/"); remote {
+		if _, ok := findConfiguredHost(cfg, host); ok {
+			s.peers.mu.Lock()
+			if peer := s.peers.entries[host]; peer != nil {
+				sessions = append(slices.Clip(sessions), peer.sessions...)
+			}
+			s.peers.mu.Unlock()
 		}
-		if strings.HasPrefix(sess.ID, id) {
-			prefixMatches = append(prefixMatches, sess)
+	}
+	sess, err := matchSession(sessions, id, session.Key)
+	if err != nil {
+		return session.Session{}, sessions, err
+	}
+	return *sess, sessions, nil
+}
+
+func (s *Service) Touch(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cfg, m, err := s.configAndMux()
+	if err != nil {
+		return err
+	}
+	sess, _, err := s.resolveLocalSession(cfg, id)
+	if errors.Is(err, ErrNotFound) && adopt.IsNativeID(id) {
+		if _, ok := findLivePaneByTagOrNative(m, cfg.HarnessNames(), id); ok {
+			return meta.SaveOpened(id, time.Now())
 		}
 	}
-	if len(prefixMatches) == 1 {
-		return prefixMatches[0], sessions, nil
+	if err != nil {
+		return err
 	}
-	if len(prefixMatches) > 1 {
-		return session.Session{}, sessions, fmt.Errorf("%w: %q matches %d sessions", ErrAmbiguousID, id, len(prefixMatches))
-	}
-	return session.Session{}, sessions, fmt.Errorf("%w: %q", ErrNotFound, id)
+	return meta.SaveOpened(session.Key(sess), time.Now())
 }
 
 // Turns returns recent conversation turns for the specified Session.
@@ -548,10 +626,21 @@ func (s *Service) Turns(ctx context.Context, id string, limit int, includeTools 
 	if err != nil {
 		return nil, err
 	}
+	id = strings.TrimSpace(id)
 	if !adopt.IsNativeID(id) {
-		if sess, _, resErr := s.resolveSession(cfg, id); resErr == nil {
+		sess, _, err := s.resolveSession(cfg, id)
+		if err == nil {
+			if sess.Host != "" {
+				return peerTurns(ctx, cfg, sess.Host, sess.ID, limit, includeTools)
+			}
 			format := cmp.Or(sess.Format, sess.Harness)
 			return session.RecentTextForSession(format, sess.ID, sess.File, limit, includeTools), nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+		if host, remoteID, remote := strings.Cut(id, "/"); remote {
+			return peerTurns(ctx, cfg, host, remoteID, limit, includeTools)
 		}
 	}
 	// Live unlinked pane or newly launched session before its first saved turn.
@@ -790,6 +879,9 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := localKey(id); err != nil {
+		return err
+	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return err
@@ -800,7 +892,7 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 	if adopt.IsNativeID(id) {
 		return adopt.FocusNative(m, id, cfg.HarnessNames())
 	}
-	sess, sessions, err := s.resolveSession(cfg, id)
+	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if err != nil {
 		return err
 	}
@@ -826,15 +918,20 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 
 // ResumeOptions controls resuming a saved Session inside the active multiplexer.
 type ResumeOptions struct {
-	ID      string `json:"id"`
-	Yolo    bool   `json:"yolo,omitempty"`
-	Args    string `json:"args,omitempty"`
-	NoFocus bool   `json:"no_focus,omitempty"`
+	ID            string `json:"id"`
+	Yolo          bool   `json:"yolo,omitempty"`
+	Args          string `json:"args,omitempty"`
+	NoFocus       bool   `json:"no_focus,omitempty"`
+	RestoreTarget bool   `json:"restore_target,omitempty"`
+	tmuxViewer    bool
 }
 
 // Resume focuses a running Session or opens its native resume command in the mux.
 func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := localKey(opts.ID); err != nil {
 		return err
 	}
 	cfg, m, err := s.configAndMux()
@@ -844,7 +941,7 @@ func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
 	if m == nil || !m.Active() || !m.HasWindows() {
 		return ErrNoMux
 	}
-	sess, sessions, err := s.resolveSession(cfg, opts.ID)
+	sess, sessions, err := s.resolveLocalSession(cfg, opts.ID)
 	if err != nil {
 		return err
 	}
@@ -860,9 +957,6 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 	h, ok := lookupHarness(cfg.Harnesses, sess.Harness)
 	if !ok {
 		return fmt.Errorf("unknown harness %q", sess.Harness)
-	}
-	if err := harness.ResumeSupported(h, sess); err != nil {
-		return err
 	}
 	_, locators, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
 	if err != nil {
@@ -911,22 +1005,73 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 			return fmt.Errorf("%w: session %s is already live; toggle YOLO permissions instead of launching a duplicate", ErrInvalidInput, sess.ID)
 		}
 	}
-	if err := harness.CheckAttachBusy(h, sess); err != nil {
-		return err
-	}
-	if err := live.CheckIdle(sess.ID); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	cmd, err := buildResumeCommand(cfg, h, sess, opts.Yolo, opts.Args)
 	if err != nil {
 		return err
 	}
-	title := view.WindowTitle(sess, mux.EffectiveMuxName(cfg))
-	if err := m.Open(sess.Dir, title, cmd, sess.ID, cfg.MuxGroup, !opts.NoFocus); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if opts.RestoreTarget {
+		dst, err := rememberedTarget(inv, sess.ID)
+		if err != nil {
+			return err
+		}
+		restorer, ok := m.(mux.WindowRestorer)
+		if !ok {
+			return fmt.Errorf("%w: multiplexer cannot restore a Target", ErrInvalidInput)
+		}
+		if err := restorer.RestoreWindow(dst, mux.AgentPlacement{Agent: sess.ID, Dir: sess.Dir, Title: dst.Window, Command: cmd}, !opts.NoFocus); err != nil {
+			return err
+		}
+	} else {
+		target := cfg.MuxGroup
+		if opts.tmuxViewer && inv != nil && strings.HasPrefix(inv.Scope, "composite:") {
+			_, group, tagged := strings.Cut(target, "::")
+			if tagged {
+				target = group
+			}
+			target = "tmux::" + target
+		}
+		if err := m.Open(sess.Dir, view.WindowTitle(sess, mux.EffectiveMuxName(cfg)), cmd, sess.ID, target, !opts.NoFocus); err != nil {
+			return err
+		}
 	}
 	s.markRecentlyOpened(sess.ID)
 	return nil
+}
+
+func rememberedTarget(inv *mux.Inventory, id string) (mux.Location, error) {
+	if inv == nil || inv.Scope == "" {
+		return mux.Location{}, fmt.Errorf("%w: location history unavailable", ErrInvalidInput)
+	}
+	records, err := mux.EditLocationHistory(inv.Scope, nil)
+	if err != nil {
+		return mux.Location{}, err
+	}
+	var best mux.Location
+	var latest, ambiguous bool
+	for k, rec := range records {
+		if _, live := inv.Windows[k]; live || !rec.IsTarget() || !slices.Contains(rec.Agents, id) {
+			continue
+		}
+		recent := slices.Contains(rec.Latest, id)
+		if !best.IsTarget() || recent && !latest {
+			best, latest, ambiguous = rec.Location, recent, false
+		} else if recent == latest {
+			ambiguous = true
+		}
+	}
+	if ambiguous {
+		return mux.Location{}, fmt.Errorf("%w: multiple remembered Targets for %q", ErrInvalidInput, id)
+	}
+	if !best.IsTarget() {
+		return mux.Location{}, fmt.Errorf("%w: no remembered closed Target for %q", ErrNotFound, id)
+	}
+	return best, nil
 }
 
 const recentOpenGrace = 3 * time.Second
@@ -1154,6 +1299,9 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := localKey(opts.ID); err != nil {
+		return err
+	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return err
@@ -1161,22 +1309,38 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	if m == nil || !m.Active() {
 		return ErrNoMux
 	}
-	targetID := ""
-	if !adopt.IsNativeID(opts.ID) {
-		if sess, _, resErr := s.resolveSession(cfg, opts.ID); resErr == nil {
-			targetID = sess.ID
-		}
+	id := strings.TrimSpace(opts.ID)
+	sess, sessions, err := s.resolveLocalSession(cfg, id)
+	if err == nil {
+		id = sess.ID
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
 	}
-	if targetID == "" {
-		if p, ok := findLivePaneByTagOrNative(m, cfg.HarnessNames(), opts.ID); ok {
-			targetID = cmp.Or(p.SessionID, p.Tag, p.ID)
-		}
-	}
-	if targetID == "" {
-		return fmt.Errorf("%w: session %q", ErrNotFound, opts.ID)
-	}
-	unlock := s.lockSession(targetID)
+	unlock := s.lockSession(id)
 	defer unlock()
+	_, locators, inv, discoverErr := adopt.Discover(m, sessions, cfg.HarnessNames())
+	if discoverErr != nil {
+		return discoverErr
+	}
+	targetID := id
+	if inv != nil {
+		p, linked := inv.LiveSessions[id]
+		if !linked {
+			for _, pane := range inv.Panes {
+				if (pane.SessionID == id || pane.Tag == id && pane.SessionID == "") && !pane.Shell() {
+					p, linked = pane, true
+					break
+				}
+			}
+		}
+		if linked && p.ID != "" {
+			targetID = p.ID
+		} else if locators[id] == "" {
+			return fmt.Errorf("%w: session %q has no live pane", ErrNotFound, id)
+		}
+	} else if err != nil && locators[id] == "" {
+		return err
+	}
 	if opts.Interrupt {
 		if err := m.Interrupt(targetID); err != nil {
 			return err
@@ -1203,7 +1367,7 @@ func (s *Service) SetPermissions(ctx context.Context, id, mode string) error {
 	if err != nil {
 		return err
 	}
-	sess, _, err := s.resolveSession(cfg, id)
+	sess, _, err := s.resolveLocalSession(cfg, id)
 	if err != nil {
 		return err
 	}
@@ -1246,7 +1410,7 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 	if err != nil {
 		return err
 	}
-	sess, _, err := s.resolveSession(cfg, id)
+	sess, _, err := s.resolveLocalSession(cfg, id)
 	if err != nil {
 		return err
 	}
@@ -1301,7 +1465,7 @@ func (s *Service) Convert(ctx context.Context, opts ConvertOptions) (convert.Res
 	if !ok {
 		return convert.Result{}, fmt.Errorf("%w: unknown destination harness %q", ErrInvalidInput, opts.To)
 	}
-	sess, _, err := s.resolveSession(cfg, opts.ID)
+	sess, _, err := s.resolveLocalSession(cfg, opts.ID)
 	if err != nil {
 		return convert.Result{}, err
 	}
@@ -1329,7 +1493,7 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	sess, _, err := s.resolveSession(cfg, id)
+	sess, _, err := s.resolveLocalSession(cfg, id)
 	if err != nil {
 		return err
 	}
@@ -1392,6 +1556,14 @@ func (s *Service) CreateLocation(ctx context.Context, parent mux.Location, name 
 	if m == nil || !m.Active() {
 		return mux.Location{}, ErrNoMux
 	}
+	if owner, raw, tagged := strings.Cut(parent.Instance, "::"); tagged {
+		if !slices.Contains(mux.ActiveMembers(m, cfg), owner) {
+			return mux.Location{}, fmt.Errorf("%w: inactive multiplexer %q", ErrInvalidInput, owner)
+		}
+		if mux.EffectiveMuxName(cfg) != "composite" {
+			parent.Instance = raw
+		}
+	}
 	return mux.CreateLocation(m, parent, name)
 }
 
@@ -1451,6 +1623,9 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 	if dst.SessionID == "" && dst.Session == "" {
 		return mux.Location{}, fmt.Errorf("%w: destination location is required", ErrInvalidInput)
 	}
+	if err := localKey(id); err != nil {
+		return mux.Location{}, err
+	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return mux.Location{}, err
@@ -1461,13 +1636,13 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 	if m == nil || !m.Active() {
 		return mux.Location{}, ErrNoMux
 	}
-	sess, sessions, err := s.resolveSession(cfg, id)
+	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if err != nil {
 		return mux.Location{}, err
 	}
 	unlock := s.lockSession(sess.ID)
 	defer unlock()
-	_, _, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
+	_, locators, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
 	if err != nil {
 		return mux.Location{}, err
 	}
@@ -1485,6 +1660,9 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 			Dir:       sess.Dir,
 		}
 		if livePane.ID == "" {
+			if locators[key] != "" || s.wasRecentlyOpened(key) {
+				return mux.Location{}, fmt.Errorf("%w: session %q already has an owner but no movable pane", ErrInvalidInput, key)
+			}
 			h, ok := lookupHarness(cfg.Harnesses, sess.Harness)
 			if !ok {
 				return mux.Location{}, fmt.Errorf("unknown harness %q", sess.Harness)
@@ -1495,7 +1673,11 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 			}
 			req.Command = cmd
 		}
-		return placer.PlaceAgent(dst, req)
+		placed, err := placer.PlaceAgent(dst, req)
+		if err == nil && req.Command != "" {
+			s.markRecentlyOpened(key)
+		}
+		return placed, err
 	}
 	if livePane.ID != "" {
 		if err := m.MoveWindow(sess.ID, cmp.Or(dst.Session, dst.SessionID)); err != nil {
@@ -1663,6 +1845,15 @@ func buildLaunchCommand(cfg config.Config, h config.Harness, dir, newID, model s
 }
 
 func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, yolo bool, extraStr string) (string, error) {
+	if err := harness.ResumeSupported(h, s); err != nil {
+		return "", err
+	}
+	if err := harness.CheckAttachBusy(h, s); err != nil {
+		return "", err
+	}
+	if err := live.CheckIdle(s.ID); err != nil {
+		return "", err
+	}
 	plan, err := harness.PlanResume(cfg, h, s, harness.ResumePlanOptions{
 		Yolo: yolo,
 		Args: extraStr,
@@ -1671,20 +1862,4 @@ func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, 
 		return "", err
 	}
 	return harness.RenderShellCommand(plan, s.ID), nil
-}
-
-func renderArgvCommand(argv []string, env map[string]string) string {
-	var envSlice []string
-	if len(env) > 0 {
-		keys := make([]string, 0, len(env))
-		for k := range env {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		envSlice = make([]string, 0, len(keys))
-		for _, k := range keys {
-			envSlice = append(envSlice, k+"="+env[k])
-		}
-	}
-	return harness.RenderShellCommand(harness.CommandPlan{Argv: argv, Env: envSlice}, "")
 }

@@ -83,9 +83,9 @@ func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	_, run := startEphemeralTmux(t)
 
-	metaOut := run("list-panes", "-t", "work:main", "-F", "#{session_id}\t#{window_id}\t#{pane_id}")
+	metaOut := run("list-panes", "-t", "work:main", "-F", "#{session_id}\t#{window_id}\t#{pane_id}\t#{pid}:#{start_time}")
 	parts := strings.Split(metaOut, "\t")
-	if len(parts) != 3 {
+	if len(parts) != 4 {
 		t.Fatalf("unexpected tmux pane metadata: %q", metaOut)
 	}
 	sid, wid, pid := parts[0], parts[1], parts[2]
@@ -100,7 +100,7 @@ func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
 		IndexSessions: func(config.Config) []session.Session { return nil },
 	})
 
-	loc := mux.Location{SessionID: sid, Session: "work", WindowID: wid, Window: "main"}
+	loc := mux.Location{Instance: parts[3], SessionID: sid, Session: "work", WindowID: wid, Window: "main"}
 	ctx := context.Background()
 
 	// 1. Initial single-pane layout
@@ -218,5 +218,45 @@ func TestRealTmuxConcurrentResumeDoesNotDuplicateWindow(t *testing.T) {
 	afterWins := len(strings.Split(run("list-windows", "-a", "-F", "#{window_id}"), "\n"))
 	if afterWins != beforeWins+1 {
 		t.Fatalf("concurrent Resume opened %d windows (before=%d after=%d), want exactly 1", afterWins-beforeWins, beforeWins, afterWins)
+	}
+}
+
+func TestRealTmuxAllDormantBrowserResume(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("ZELLIJ", "")
+	socket, run := startEphemeralTmux(t)
+	cfg := config.Default()
+	cfg.Mux = "all"
+	cfg.Harnesses = []config.Harness{{Name: "sleep", Format: "custom", ResumeArgv: []string{"sleep", "30"}}}
+	dir := t.TempDir()
+	const id = "11331111-2222-4333-8444-555555555555"
+	svc := New(Options{Mux: mux.NewComposite([]string{"tmux", "zellij"}), LoadConfig: func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{Details: session.Details{ID: id, Harness: "sleep", Dir: dir}}}
+		}})
+	plan, err := svc.PlanSessionTerminal(t.Context(), id, TerminalOptions{})
+	if err != nil || !plan.NeedsTmuxResume {
+		t.Fatal(plan, err)
+	}
+	ready, err := svc.FinalizeSessionTerminal(t.Context(), plan)
+	if err != nil || ready.NeedsTmuxResume || ready.Mode != "tmux-viewer" || len(ready.Argv) < 3 || ready.Argv[2] != socket {
+		t.Fatal(ready, err)
+	}
+	if got := run("list-panes", "-a", "-F", "#{@ax_session}"); strings.Count(got, id) != 1 {
+		t.Fatal("wrong Session count", got)
+	}
+	if _, err := svc.TargetLayout(t.Context(), ready.location); err != nil {
+		t.Fatal(err)
+	}
+	stale := ready.location
+	stale.Instance = "tmux::1:1"
+	if _, err := svc.TargetAction(t.Context(), TargetActionOptions{Location: toTargetLocation(stale), Action: "close_pane", PaneID: ready.paneID}); err == nil {
+		t.Fatal("stale instance accepted")
+	}
+	if err := svc.ChangeLocation(t.Context(), "", stale, "rename", "stale", mux.Location{}); err == nil {
+		t.Fatal("stale rename accepted")
+	}
+	if got := run("list-panes", "-a", "-F", "#{@ax_session}"); strings.Count(got, id) != 1 {
+		t.Fatal("stale action closed the Session")
 	}
 }

@@ -199,3 +199,24 @@ func nativeCommandText(t *testing.T, argv []string) string {
 	}
 	return string(utf16.Decode(units))
 }
+
+func TestLaunchNativeCodexRespectsCLI(t *testing.T) {
+	writeAppCfg(t, "")
+	for _, k := range []string{"TMUX", "HC_TERMINAL_ID", "ZELLIJ"} {
+		t.Setenv(k, "")
+	}
+	old := execNativeFn
+	t.Cleanup(func() { execNativeFn = old })
+	var got []string
+	execNativeFn = func(_ string, p nativeCommand) error { got = p.Argv; return nil }
+	for _, args := range [][]string{{"exec", "run this"}, {"--help"}, {"--version"}, {"-c", "check_for_update_on_startup=true"}, {"--config=check_for_update_on_startup=true"}} {
+		App{}.LaunchNative("codex", args)
+		if !slices.Equal(got, append([]string{"codex"}, args...)) {
+			t.Fatalf("args %q became %q", args, got)
+		}
+	}
+	App{}.LaunchNative("codex", nil)
+	if !slices.Equal(got, []string{"codex", "-c", "check_for_update_on_startup=false"}) {
+		t.Fatal(got)
+	}
+}

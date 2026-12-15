@@ -34,6 +34,10 @@ func TestAppExternalHarnessHelperProcess(t *testing.T) {
 		}
 		switch req.Method {
 		case adapter.MethodDescribe:
+			caps := []adapter.Capability{adapter.CapLaunch, adapter.CapResume, adapter.CapPermissionMode}
+			if os.Getenv("AX_INDEX_ONLY") == "1" {
+				caps = []adapter.Capability{adapter.CapDiscover}
+			}
 			_ = enc.Encode(map[string]any{
 				"jsonrpc": "2.0", "id": req.ID,
 				"result": adapter.DescribeResponse{
@@ -41,7 +45,7 @@ func TestAppExternalHarnessHelperProcess(t *testing.T) {
 					Name:            "appext",
 					Version:         "1.0.0",
 					Kinds:           []string{adapter.KindHarness},
-					Capabilities:    []adapter.Capability{adapter.CapLaunch, adapter.CapResume, adapter.CapPermissionMode},
+					Capabilities:    caps,
 				},
 			})
 		case adapter.MethodProbe:
@@ -153,5 +157,37 @@ func TestExternalHarnessLaunchResumeAndPermissions(t *testing.T) {
 		Permissions: "on",
 	}); err != nil {
 		t.Fatalf("changePermissions native external toggle failed: %v", err)
+	}
+}
+
+func TestIndexOnlyAdapterLegacyTemplates(t *testing.T) {
+	t.Cleanup(func() { adapter.CloseAll(); harness.ClearConfiguredAdapters() })
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness.SetConfiguredAdapters([]config.Adapter{{
+		Name: "appext", Kind: adapter.KindHarness,
+		Exec: []string{exe, "-test.run=TestAppExternalHarnessHelperProcess"},
+		Env:  map[string]string{"AX_APP_EXT_HARNESS_HELPER": "1", "AX_INDEX_ONLY": "1"},
+	}})
+	h := config.Harness{Name: "appext", Format: "adapter:appext", Launch: "legacy start {newid} {args}", Resume: "legacy resume {id} {args}"}
+	s := session.Session{Details: session.Details{ID: "saved", Harness: h.Name, Dir: t.TempDir()}}
+	args := "--fast"
+	lp, err := launchPlan(h, s.Dir, "new-id", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp, err := resumePlan(h, s, &args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ cmd, id string }{
+		{strings.Join(lp.Argv, " "), "new-id"}, {strings.Join(rp.Argv, " "), "saved"},
+		{launchCmd(h, &args, "new-id", s.Dir), "new-id"}, {resumeCmd(h, s, &args), "saved"},
+	} {
+		if !strings.Contains(tc.cmd, "legacy") || !strings.Contains(tc.cmd, tc.id) || strings.Count(tc.cmd, args) != 1 {
+			t.Fatalf("bad template fallback %q", tc.cmd)
+		}
 	}
 }

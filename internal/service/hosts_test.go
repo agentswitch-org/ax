@@ -4,6 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -196,5 +201,55 @@ func TestSecurityBoundariesAndDoubleLaunchGuards(t *testing.T) {
 	}
 	if permCalled != 1 || len(fm.opened) != 0 {
 		t.Fatalf("Resume(Yolo) on live session: permCalled=%d opened=%v, want permCalled=1 opened=[]", permCalled, fm.opened)
+	}
+}
+
+func TestRawTransportShellBoundaries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX outer transport")
+	}
+	t.Setenv("POWERSHELL_TELEMETRY_OPTOUT", "1")
+	t.Setenv("POWERSHELL_UPDATECHECK", "Off")
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, "project")
+	if err := os.MkdirAll(filepath.Join(dir, "subdir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ax := filepath.Join(home, "ax's test")
+	if err := os.WriteFile(ax, []byte("#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	h := config.Host{Name: "fixture", Ax: ax, RawArgv: true, Transport: "env"}
+	_, resolved, dirs, err := remoteListDirs(t.Context(), h, "~/project")
+	if err != nil || resolved != dir || !slices.Equal(dirs, []string{filepath.Join(dir, "subdir")}) {
+		t.Fatal(resolved, dirs, err)
+	}
+	extra := []string{"one two", "a'b", "$(echo bad); echo bad", "$HOME"}
+	for _, sh := range []string{"posix", "pwsh"} {
+		t.Run(sh, func(t *testing.T) {
+			if sh == "pwsh" {
+				if _, err := exec.LookPath("pwsh"); err != nil {
+					t.Skip("pwsh unavailable")
+				}
+			}
+			h.Shell = sh
+			raw, err := remoteAXArgv(h, false, extra...)
+			if err != nil || !slices.Equal(raw, append([]string{"env", ax}, extra...)) {
+				t.Fatal(raw, err)
+			}
+			command, err := buildRemoteLaunchCommand(h, "codex", dir, "model test", true, extra)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command("sh", "-c", command).CombinedOutput()
+			want := append([]string{dir, "codex", "--model", "model test", "--dangerously-bypass-approvals-and-sandbox"}, extra...)
+			if err != nil || !slices.Equal(strings.Split(strings.TrimSpace(string(out)), "\n"), want) {
+				t.Fatalf("%s returned %q %v", sh, out, err)
+			}
+		})
 	}
 }

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"time"
 
@@ -203,18 +204,18 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 	var events []Event
 	prevByID := make(map[string]SessionView, len(prev.Sessions))
 	for _, sv := range prev.Sessions {
-		prevByID[sv.ID] = sv
+		prevByID[sv.Key] = sv
 	}
 	currByID := make(map[string]SessionView, len(curr.Sessions))
 	for _, sv := range curr.Sessions {
-		currByID[sv.ID] = sv
-		old, existed := prevByID[sv.ID]
+		currByID[sv.Key] = sv
+		old, existed := prevByID[sv.Key]
 		if !existed {
 			svCopy := sv
 			events = append(events, Event{
 				Type:      EventSessionUpdated,
 				Time:      curr.GeneratedAt,
-				SessionID: sv.ID,
+				SessionID: sv.Key,
 				Session:   &svCopy,
 			})
 			continue
@@ -231,7 +232,7 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 			events = append(events, Event{
 				Type:      evType,
 				Time:      curr.GeneratedAt,
-				SessionID: sv.ID,
+				SessionID: sv.Key,
 				Session:   &svCopy,
 			})
 		}
@@ -245,7 +246,7 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 			})
 		}
 	}
-	if !locationsEqual(prev.Locations, curr.Locations) {
+	if !maps.Equal(prev.PeerStatus, curr.PeerStatus) || !maps.Equal(prev.MuxControls, curr.MuxControls) || !locationsEqual(prev.Locations, curr.Locations) {
 		copySnap := *curr
 		events = append(events, Event{
 			Type:     EventLocationUpdated,
@@ -257,7 +258,9 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 }
 
 func sessionViewEqual(a, b SessionView) bool {
-	return a.State == b.State &&
+	return a.Unread == b.Unread &&
+		a.LastOpened.Equal(b.LastOpened) &&
+		a.State == b.State &&
 		a.Activity == b.Activity &&
 		a.Waiting == b.Waiting &&
 		a.Yolo == b.Yolo &&
@@ -282,6 +285,9 @@ func locationsEqual(a, b []LocationView) bool {
 		if a[i].Key != b[i].Key ||
 			a[i].DisplayName != b[i].DisplayName ||
 			a[i].Live != b[i].Live ||
+			a[i].DisplayPath != b[i].DisplayPath ||
+			a[i].ShellOnly != b[i].ShellOnly ||
+			!slices.Equal(a[i].Latest, b[i].Latest) ||
 			a[i].Origin != b[i].Origin ||
 			!slices.Equal(a[i].Agents, b[i].Agents) {
 			return false

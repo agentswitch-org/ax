@@ -76,6 +76,31 @@ type Inventory struct {
 	LiveSessions   map[string]Pane
 }
 
+func (i Inventory) TmuxSocket(loc Location) (string, bool) {
+	rec, ok := i.Windows[loc.Key()]
+	if !ok || !loc.IsTarget() || rec.Instance != loc.Instance || rec.SessionID != loc.SessionID || rec.WindowID != loc.WindowID {
+		return "", false
+	}
+	scope := i.Scope
+	owner, raw, wrapped := unwrapCompositeLocation(loc)
+	if strings.HasPrefix(scope, "composite:") {
+		if !wrapped || owner != "tmux" {
+			return "", false
+		}
+		scope = i.memberScopes[owner]
+	} else if wrapped {
+		return "", false
+	}
+	if raw.Instance == "" || !strings.HasPrefix(scope, "tmux:") {
+		return "", false
+	}
+	socket := strings.TrimPrefix(scope, "tmux:")
+	if filepath.IsAbs(raw.Instance) && raw.Instance != socket {
+		return "", false
+	}
+	return socket, filepath.IsAbs(socket)
+}
+
 type Inspector interface {
 	Inventory() (Inventory, error)
 }
@@ -192,81 +217,79 @@ func EditLocationHistory(scope string, edit func(map[string]LocationRecord) bool
 	return editSingleLocationHistory(scope, edit)
 }
 
-func editSingleLocationHistory(scope string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
-	path := locationHistoryPath(scope)
-	var records map[string]LocationRecord
-	err := axdir.WithLock(path+".lock", func() error {
-		records = map[string]LocationRecord{}
-		if err := axdir.ReadJSON(path+".json", &records); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if records == nil {
-			return fmt.Errorf("invalid location history")
-		}
-		if edit != nil && edit(records) {
-			if err := axdir.WriteJSON(path+".json", records); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
+func readLocationHistory(scope string) (map[string]LocationRecord, error) {
+	records := map[string]LocationRecord{}
+	if err := axdir.ReadJSON(locationHistoryPath(scope)+".json", &records); err != nil && !os.IsNotExist(err) {
 		return nil, err
+	}
+	if records == nil {
+		return nil, fmt.Errorf("invalid location history")
 	}
 	return records, nil
 }
 
+func editSingleLocationHistory(scope string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
+	path := locationHistoryPath(scope)
+	var records map[string]LocationRecord
+	err := axdir.WithLock(path+".lock", func() error {
+		var err error
+		records, err = readLocationHistory(scope)
+		if err == nil && edit != nil && edit(records) {
+			return axdir.WriteJSON(path+".json", records)
+		}
+		return err
+	})
+	return records, err
+}
+
 func editCompositeLocationHistory(members map[string]string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
 	combined := map[string]LocationRecord{}
-	beforeByOwner := make(map[string]map[string]LocationRecord, len(members))
-	owners := slices.Sorted(maps.Keys(members))
-	for _, owner := range owners {
-		subScope := members[owner]
-		sub, err := editSingleLocationHistory(subScope, nil)
-		if err != nil {
-			return nil, err
+	scopes := slices.Compact(slices.Sorted(maps.Values(members)))
+	before := make(map[string]map[string]LocationRecord, len(scopes))
+	next := make(map[string]map[string]LocationRecord, len(scopes))
+	var lock func(int) error
+	lock = func(i int) error {
+		if i < len(scopes) {
+			return axdir.WithLock(locationHistoryPath(scopes[i])+".lock", func() error { return lock(i + 1) })
 		}
-		beforeByOwner[owner] = sub
-		for _, rec := range sub {
-			wrapped := rec
-			wrapped.Location = wrapCompositeLocation(owner, rec.Location)
-			combined[wrapped.Key()] = wrapped
+		for _, scope := range scopes {
+			records, err := readLocationHistory(scope)
+			if err != nil {
+				return err
+			}
+			before[scope] = records
+			next[scope] = map[string]LocationRecord{}
 		}
+		for owner, scope := range members {
+			for _, rec := range before[scope] {
+				rec.Location = wrapCompositeLocation(owner, rec.Location)
+				rec.Agents = slices.Clone(rec.Agents)
+				rec.Latest = slices.Clone(rec.Latest)
+				rec.Dirs = slices.Clone(rec.Dirs)
+				combined[rec.Key()] = rec
+			}
+		}
+		if edit == nil || !edit(combined) {
+			return nil
+		}
+		for _, rec := range combined {
+			owner, raw, ok := unwrapCompositeLocation(rec.Location)
+			if scope, known := members[owner]; ok && known {
+				rec.Location = raw
+				next[scope][raw.Key()] = rec
+			}
+		}
+		for _, scope := range scopes {
+			if !locationRecordMapsEqual(before[scope], next[scope]) {
+				if err := axdir.WriteJSON(locationHistoryPath(scope)+".json", next[scope]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
-	if edit == nil {
-		return combined, nil
-	}
-	if !edit(combined) {
-		return combined, nil
-	}
-	afterByOwner := make(map[string]map[string]LocationRecord, len(members))
-	for _, owner := range owners {
-		afterByOwner[owner] = map[string]LocationRecord{}
-	}
-	for _, rec := range combined {
-		owner, rawLoc, ok := unwrapCompositeLocation(rec.Location)
-		if !ok {
-			continue
-		}
-		if _, known := afterByOwner[owner]; !known {
-			continue
-		}
-		rawRec := rec
-		rawRec.Location = rawLoc
-		afterByOwner[owner][rawRec.Key()] = rawRec
-	}
-	for _, owner := range owners {
-		next := afterByOwner[owner]
-		if locationRecordMapsEqual(beforeByOwner[owner], next) {
-			continue
-		}
-		if _, err := editSingleLocationHistory(members[owner], func(records map[string]LocationRecord) bool {
-			clear(records)
-			maps.Copy(records, next)
-			return true
-		}); err != nil {
-			return nil, err
-		}
+	if err := lock(0); err != nil {
+		return nil, err
 	}
 	return combined, nil
 }
@@ -532,6 +555,14 @@ func Controls(backend string) LocationControls {
 func (tmux) changeLocation(loc Location, verb, value string, dest Location) error {
 	if loc.SessionID == "" {
 		return fmt.Errorf("missing tmux session ID")
+	}
+	if _, err := tmuxDestination(loc); err != nil {
+		return err
+	}
+	if verb == "move" || verb == "swap" {
+		if _, err := tmuxDestination(dest); err != nil {
+			return err
+		}
 	}
 	target := loc.SessionID
 	if loc.WindowID != "" {

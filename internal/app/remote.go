@@ -194,30 +194,14 @@ func transportArgv(h config.Host, mode transportMode, axArgs ...string) ([]strin
 		return nil, err
 	}
 	if ssh {
-		if mode != transportInteractive {
+		if mode == transportRead {
+			fields = config.SSHReadOptions(fields, 8)
+		} else if mode == transportStream {
 			fields = slices.DeleteFunc(fields, func(field string) bool { return field == "-t" || field == "-tt" })
-			if mode == transportRead {
-				fields = injectSSHOpts(fields)
-			}
 		}
 		warnMissingShell(h)
 	}
 	return append(fields, h.AXWords(axArgs...)...), nil
-}
-
-func injectSSHOpts(fields []string) []string {
-	lower := strings.ToLower(strings.Join(fields, " "))
-	var opts []string
-	if !strings.Contains(lower, "batchmode=") {
-		opts = append(opts, "-o", "BatchMode=yes")
-	}
-	if !strings.Contains(lower, "connecttimeout=") {
-		opts = append(opts, "-o", "ConnectTimeout=8")
-	}
-	if len(opts) == 0 {
-		return fields
-	}
-	return slices.Concat(fields[:1], opts, fields[1:])
 }
 
 func remoteArgv(h config.Host, verb string, args []string, streaming bool) ([]string, error) {

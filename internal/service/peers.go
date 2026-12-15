@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +63,42 @@ func defaultFetchPeer(ctx context.Context, h config.Host) (wire.Report, error) {
 		return wire.Report{}, err
 	}
 	return rep, nil
+}
+
+func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit int, includeTools bool) ([]session.Turn, error) {
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok || id == "" || strings.HasPrefix(id, "-") || strings.ContainsAny(id, "/\\\x00") {
+		return nil, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+	}
+	argv, err := remoteAXArgv(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
+	defer cancel()
+	out, err := remoteHostExec(ctx, argv)
+	if err != nil {
+		return nil, fmt.Errorf("read peer Session: %w", err)
+	}
+	var row struct {
+		ID    string             `json:"id"`
+		Turns []session.NormTurn `json:"turns"`
+	}
+	if err := json.Unmarshal(out, &row); err != nil {
+		return nil, err
+	}
+	if row.ID != id {
+		return nil, fmt.Errorf("%w: peer returned a different Session", ErrNotFound)
+	}
+	turns := make([]session.Turn, 0, len(row.Turns))
+	for _, turn := range row.Turns {
+		if !includeTools && turn.Role == "tool" {
+			continue
+		}
+		at, _ := time.Parse(time.RFC3339Nano, turn.Ts)
+		turns = append(turns, session.Turn{Role: turn.Role, Text: turn.Text, Time: at})
+	}
+	return turns, nil
 }
 
 func peerBackoff(fails int) time.Duration {
@@ -141,18 +179,16 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 		s.peers.entries[h.Name] = e
 	}
 	e.refreshing = false
-	if err != nil {
+	if err != nil || rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
+		e.sessions, e.runtimes, e.locations = nil, nil, nil
 		e.failCount++
 		e.status = "offline"
+		if err == nil {
+			e.status = "stale"
+		}
 		e.nextRefresh = now.Add(peerBackoff(e.failCount))
 		s.peers.mu.Unlock()
-		return
-	}
-	if rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
-		e.failCount++
-		e.status = "stale"
-		e.nextRefresh = now.Add(peerBackoff(e.failCount))
-		s.peers.mu.Unlock()
+		s.NotifyRefresh()
 		return
 	}
 	sessions, rt, locs := unpackPeerReport(h.Name, rep)
@@ -167,6 +203,24 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 	s.NotifyRefresh()
 }
 
+func PeerSession(ws wire.Session, host string) session.Session {
+	opened := meta.OpenedAt(host + "/" + ws.ID)
+	if ws.LastOpened.After(opened) {
+		opened = ws.LastOpened
+	}
+	if ws.Last.IsZero() {
+		ws.Last = ws.IdleSince
+	}
+	format := ""
+	if ws.Harness == "antigravity" {
+		ws.Harness = "agy"
+		format = "antigravity"
+	} else if ws.Harness == "agy" {
+		format = "antigravity"
+	}
+	return session.Session{Details: ws.Details, Host: host, Format: format, LastOpened: opened}
+}
+
 // unpackPeerReport converts a peer node's 1-hop wire.Report into local
 // Session/Runtime/LocationView records. Strictly rejects any session or
 // location that appears forwarded from a third node (contains "/").
@@ -177,26 +231,7 @@ func unpackPeerReport(host string, rep wire.Report) ([]session.Session, map[stri
 		if ws.ID == "" || strings.Contains(ws.ID, "/") {
 			continue
 		}
-		opened := meta.OpenedAt(host + "/" + ws.ID)
-		if ws.LastOpened.After(opened) {
-			opened = ws.LastOpened
-		}
-		if ws.Last.IsZero() {
-			ws.Last = ws.IdleSince
-		}
-		format := ""
-		if ws.Harness == "antigravity" {
-			ws.Harness = "agy"
-			format = "antigravity"
-		} else if ws.Harness == "agy" {
-			format = "antigravity"
-		}
-		sess := session.Session{
-			Details:    ws.Details,
-			Host:       host,
-			Format:     format,
-			LastOpened: opened,
-		}
+		sess := PeerSession(ws, host)
 		sessions = append(sessions, sess)
 		rt[session.Key(sess)] = ws.Runtime
 	}

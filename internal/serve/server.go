@@ -240,6 +240,7 @@ func (s *Server) routes() {
 	// Authenticated mutating endpoints (enforce Origin check + !readOnly).
 	s.mux.HandleFunc("POST /api/v1/targets/action", s.requireWrite(s.handleTargetAction))
 	s.mux.HandleFunc("POST /api/v1/sessions", s.requireWrite(s.handleLaunch))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/visit", s.requireWrite(s.handleVisit))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/focus", s.requireWrite(s.handleFocus))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/resume", s.requireWrite(s.handleResume))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/send", s.requireWrite(s.handleSend))
@@ -418,8 +419,26 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
+func requestSessionKey(r *http.Request) string {
 	id := r.PathValue("id")
+	host := strings.TrimSpace(r.URL.Query().Get("host"))
+	if host == "" || host == "local" || strings.Contains(id, "/") {
+		return id
+	}
+	return host + "/" + id
+}
+
+func (s *Server) handleVisit(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.Touch(r.Context(), requestSessionKey(r)); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	s.svc.NotifyRefresh()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
+	id := requestSessionKey(r)
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit <= 0 {
@@ -565,7 +584,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFocus(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.Focus(r.Context(), r.PathValue("id")); err != nil {
+	if err := s.svc.Focus(r.Context(), requestSessionKey(r)); err != nil {
 		writeServiceErr(w, err)
 		return
 	}
@@ -580,7 +599,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	opts.ID = r.PathValue("id")
+	opts.ID = requestSessionKey(r)
 	if err := s.svc.Resume(r.Context(), opts); err != nil {
 		writeServiceErr(w, err)
 		return
@@ -604,7 +623,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		enter = *body.Enter
 	}
 	err := s.svc.Send(r.Context(), service.SendOptions{
-		ID:        r.PathValue("id"),
+		ID:        requestSessionKey(r),
 		Text:      body.Text,
 		Enter:     enter,
 		Interrupt: body.Interrupt,
@@ -625,7 +644,7 @@ func (s *Server) handlePermissions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.svc.SetPermissions(r.Context(), r.PathValue("id"), body.Mode); err != nil {
+	if err := s.svc.SetPermissions(r.Context(), requestSessionKey(r), body.Mode); err != nil {
 		writeServiceErr(w, err)
 		return
 	}
@@ -639,7 +658,7 @@ func (s *Server) handlePatchMeta(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.svc.UpdateMeta(r.Context(), r.PathValue("id"), patch); err != nil {
+	if err := s.svc.UpdateMeta(r.Context(), requestSessionKey(r), patch); err != nil {
 		writeServiceErr(w, err)
 		return
 	}
@@ -653,7 +672,7 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	opts.ID = r.PathValue("id")
+	opts.ID = requestSessionKey(r)
 	res, err := s.svc.Convert(r.Context(), opts)
 	if err != nil {
 		writeServiceErr(w, err)
@@ -664,7 +683,7 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.Kill(r.Context(), r.PathValue("id")); err != nil {
+	if err := s.svc.Kill(r.Context(), requestSessionKey(r)); err != nil {
 		writeServiceErr(w, err)
 		return
 	}
@@ -698,7 +717,7 @@ func (s *Server) handleMoveSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	placed, err := s.svc.MoveSession(r.Context(), r.PathValue("id"), body.Destination.toMux())
+	placed, err := s.svc.MoveSession(r.Context(), requestSessionKey(r), body.Destination.toMux())
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -719,13 +738,24 @@ func (s *Server) handleMoveSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateLocation(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Parent locationPayload `json:"parent"`
+		Mux    string          `json:"mux"`
 		Name   string          `json:"name"`
 	}
 	if err := s.decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	loc, err := s.svc.CreateLocation(r.Context(), body.Parent.toMux(), body.Name)
+	parent := body.Parent.toMux()
+	if owner := strings.TrimSpace(body.Mux); owner != "" {
+		if strings.Contains(owner, "::") || parent.Instance != "" && !strings.HasPrefix(parent.Instance, owner+"::") {
+			writeError(w, http.StatusBadRequest, "invalid or conflicting Location owner")
+			return
+		}
+		if parent.Instance == "" {
+			parent.Instance = owner + "::"
+		}
+	}
+	loc, err := s.svc.CreateLocation(r.Context(), parent, body.Name)
 	if err != nil {
 		writeServiceErr(w, err)
 		return

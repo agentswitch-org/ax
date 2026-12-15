@@ -39,7 +39,7 @@ func (s *Server) handleSessionTerminal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "cross-origin terminal request rejected")
 		return
 	}
-	sessID := r.PathValue("id")
+	sessID := requestSessionKey(r)
 	opts := service.TerminalOptions{
 		Yolo:       r.URL.Query().Get("yolo") == "1" || r.URL.Query().Get("yolo") == "true",
 		Args:       r.URL.Query().Get("args"),
@@ -98,6 +98,55 @@ func (s *Server) handleLocationTerminal(w http.ResponseWriter, r *http.Request) 
 	s.servePTYWebSocket(w, r, plan)
 }
 
+type frameWriter struct {
+	mu   sync.Mutex
+	conn *websocket.Conn
+}
+
+func (w *frameWriter) write(kind int, data []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	return w.conn.WriteMessage(kind, data)
+}
+
+func (w *frameWriter) text(v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return w.write(websocket.TextMessage, data)
+}
+
+func (s *Server) webSocketStream(r *http.Request, conn *websocket.Conn) (context.Context, context.CancelFunc, *frameWriter) {
+	ctx, cancel := context.WithCancel(r.Context())
+	writer := &frameWriter{conn: conn}
+	id, _ := IdentityFromContext(ctx)
+	unregister := s.cookies.RegisterStream(id.SessionNonce, cancel)
+	context.AfterFunc(ctx, func() { _ = conn.Close() })
+	go func() {
+		ticker := time.NewTicker(s.pingEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, ok := s.authenticate(r); !ok || writer.write(websocket.PingMessage, nil) != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		unregister()
+	}, writer
+}
+
 func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan service.TerminalPlan) {
 	if !plan.NeedsTmuxResume && len(plan.Argv) == 0 {
 		writeError(w, http.StatusInternalServerError, "empty terminal command")
@@ -115,21 +164,24 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 	if err != nil {
 		return
 	}
-	defer conn.Close()
-
-	if plan.NeedsTmuxResume {
-		plan, err = s.svc.FinalizeSessionTerminal(r.Context(), plan)
-		if err != nil {
-			_ = conn.WriteJSON(map[string]any{"type": "error", "message": err.Error()})
-			return
-		}
-		if len(plan.Argv) == 0 {
-			_ = conn.WriteJSON(map[string]any{"type": "error", "message": "empty terminal command"})
-			return
-		}
+	ctx, cancel, writer := s.webSocketStream(r, conn)
+	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	plan, err = s.svc.FinalizeSessionTerminal(ctx, plan)
+	if err != nil {
+		_ = writer.text(map[string]any{"type": "error", "message": err.Error()})
+		return
+	}
+	if len(plan.Argv) == 0 {
+		_ = writer.text(map[string]any{"type": "error", "message": "empty terminal command"})
+		return
 	}
 
-	cmd := exec.Command(plan.Argv[0], plan.Argv[1:]...)
+	cmd := exec.CommandContext(ctx, plan.Argv[0], plan.Argv[1:]...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGHUP) }
+	cmd.WaitDelay = 800 * time.Millisecond
 	if plan.Dir != "" {
 		if info, err := os.Stat(plan.Dir); err == nil && info.IsDir() {
 			cmd.Dir = plan.Dir
@@ -142,35 +194,11 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		Cols: uint16(cols),
 	})
 	if err != nil {
-		_ = conn.WriteJSON(map[string]any{"type": "error", "message": "start pty: " + err.Error()})
+		_ = writer.text(map[string]any{"type": "error", "message": "start pty: " + err.Error()})
 		return
 	}
 
-	var writeMu sync.Mutex
-	writeText := func(v any) error {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return conn.WriteMessage(websocket.TextMessage, b)
-	}
-	writeBinary := func(b []byte) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return conn.WriteMessage(websocket.BinaryMessage, b)
-	}
-	writePing := func() error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return conn.WriteMessage(websocket.PingMessage, nil)
-	}
-
-	_ = writeText(map[string]any{
+	_ = writer.text(map[string]any{
 		"type":    "meta",
 		"mode":    plan.Mode,
 		"label":   plan.Label,
@@ -178,29 +206,11 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		"target":  plan.Target,
 	})
 
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	if id, ok := IdentityFromContext(r.Context()); ok && id.SessionNonce != "" && s.cookies != nil {
-		unregister := s.cookies.RegisterStream(id.SessionNonce, func() {
-			cancel()
-			if uc := conn.UnderlyingConn(); uc != nil {
-				_ = uc.SetReadDeadline(time.Now())
-			}
-		})
-		defer unregister()
-	}
-	go func() {
-		<-ctx.Done()
-		if uc := conn.UnderlyingConn(); uc != nil {
-			_ = uc.SetReadDeadline(time.Now())
-		}
-	}()
-
 	// Reap child process exactly once.
-	waitDone := make(chan int, 1)
+	waitDone := make(chan struct{})
+	var code int
 	go func() {
 		waitErr := cmd.Wait()
-		code := 0
 		if waitErr != nil {
 			var ee *exec.ExitError
 			if errors.As(waitErr, &ee) {
@@ -209,79 +219,26 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 				code = 1
 			}
 		}
-		waitDone <- code
 		close(waitDone)
 	}()
 
-	var closePTYOnce sync.Once
-	closePTY := func() {
-		closePTYOnce.Do(func() {
-			_ = ptmx.Close()
-		})
-	}
-	var stopChildOnce sync.Once
-	stopChild := func() {
-		stopChildOnce.Do(func() {
-			cancel()
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGHUP)
-			}
-			closePTY()
-			// Wait briefly for graceful detach/exit, then escalate so we never leak viewers.
-			select {
-			case <-waitDone:
-			case <-time.After(500 * time.Millisecond):
-				if cmd.Process != nil {
-					_ = cmd.Process.Signal(syscall.SIGTERM)
-				}
-				select {
-				case <-waitDone:
-				case <-time.After(300 * time.Millisecond):
-					if cmd.Process != nil {
-						_ = cmd.Process.Kill()
-					}
-					<-waitDone
-				}
-			}
-		})
-	}
+	ptyDone := make(chan struct{})
 	defer func() {
-		stopChild()
+		cancel()
+		_ = ptmx.Close()
+		<-waitDone
+		<-ptyDone
 		s.svc.NotifyRefresh()
 	}()
 
-	// Ping ticker to keep Tailscale/proxy connections healthy.
-	go func() {
-		ticker := time.NewTicker(s.pingEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if _, ok := s.authenticate(r); !ok {
-					cancel()
-					return
-				}
-				if err := writePing(); err != nil {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-
 	// PTY stdout -> WebSocket binary frames.
-	ptyDone := make(chan struct{})
 	go func() {
 		defer close(ptyDone)
 		buf := make([]byte, 16*1024)
 		for {
 			n, readErr := ptmx.Read(buf)
 			if n > 0 {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				if err := writeBinary(chunk); err != nil {
+				if err := writer.write(websocket.BinaryMessage, buf[:n]); err != nil {
 					cancel()
 					return
 				}
@@ -290,30 +247,13 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 				break
 			}
 		}
-		// Child closed PTY; report exit status to client if WS is still open.
-		code := 0
 		select {
-		case c, ok := <-waitDone:
-			if ok {
-				code = c
-			}
-		case <-time.After(300 * time.Millisecond):
+		case <-waitDone:
+			_ = writer.text(map[string]any{"type": "exit", "code": code})
+			_ = writer.write(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "process exited"))
+		case <-ctx.Done():
 		}
-		_ = writeText(map[string]any{"type": "exit", "code": code})
-		writeMu.Lock()
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "process exited"))
-		writeMu.Unlock()
 		cancel()
-	}()
-
-	// Unblock WS read loop cleanly when PTY finishes using the underlying
-	// concurrency-safe net.Conn deadline instead of Gorilla's single-reader API.
-	go func() {
-		<-ctx.Done()
-		if uc := conn.UnderlyingConn(); uc != nil {
-			_ = uc.SetReadDeadline(time.Now())
-		}
 	}()
 
 	// WebSocket -> PTY stdin / resize.
@@ -342,8 +282,6 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 			}
 		}
 	}
-	stopChild()
-	<-ptyDone
 }
 
 func buildChildEnv(set map[string]string, unset []string) []string {

@@ -24,28 +24,6 @@ type nativeCommand = harness.CommandPlan
 var execSessionFn = execSession
 var execNativeFn = execNative
 
-func nativeArgv(template []string, values map[string]string, args string) []string {
-	argv := make([]string, 0, len(template))
-	pairs := make([]string, 0, len(values)*2)
-	for k, v := range values {
-		pairs = append(pairs, "{"+k+"}", v)
-	}
-	replace := strings.NewReplacer(pairs...)
-	for _, word := range template {
-		if word != "{isolation}" || values["isolation"] != "" {
-			argv = append(argv, replace.Replace(word))
-		}
-	}
-	if strings.TrimSpace(args) != "" {
-		if words, err := shell.SplitPosix(args); err == nil && len(words) > 0 {
-			argv = append(argv, words...)
-		} else {
-			_, argv = shell.ExecReplaceArgs(nativeExecCommand(argv) + " " + args)
-		}
-	}
-	return argv
-}
-
 func nativeShellCommand(argv []string) string {
 	if len(argv) == 0 {
 		return ""
@@ -65,43 +43,14 @@ func nativeExecCommand(argv []string) string {
 	return command
 }
 
-func resumeValues(h config.Harness, s session.Session) map[string]string {
-	transcript := cmp.Or(s.File, s.ID)
-	target := s.ID
-	if h.Format == "pi" {
-		target = transcript
-	}
-	isolation := ""
-	if s.Isolated {
-		isolation = h.IsolationArg
-	}
-	return map[string]string{"isolation": isolation, "id": s.ID, "session": target, "transcript": transcript, "dir": s.Dir, "model": s.Model}
-}
-
 func resumeArgv(h config.Harness, s session.Session, override *string) []string {
-	return nativeArgv(openCodeArgv(h, h.ResumeArgv), resumeValues(h, s), argsFor(h, override))
-}
-
-func mapToEnvSlice(env map[string]string) []string {
-	if len(env) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+env[k])
-	}
-	return out
+	return harness.ExpandArgvTemplate(harness.ResolveOpenCodeArgv(h, h.ResumeArgv), harness.ResumeTemplateValues(h, s), argsFor(h, override))
 }
 
 func resumePlan(h config.Harness, s session.Session, override *string) (nativeCommand, error) {
 	return harness.PlanResume(config.Config{}, h, s, harness.ResumePlanOptions{
 		Args:      argsFor(h, override),
-		LegacyCmd: resumeCmd,
+		LegacyCmd: legacyResumeCmd,
 		Override:  override,
 	})
 }
@@ -111,7 +60,7 @@ func launchPlan(h config.Harness, dir, id, args string) (nativeCommand, error) {
 		Dir:       dir,
 		NewID:     id,
 		RawArgs:   args,
-		LegacyCmd: launchCmd,
+		LegacyCmd: legacyLaunchCmd,
 	})
 }
 
@@ -312,31 +261,9 @@ func (a App) LaunchNative(name string, args []string) {
 	if strings.Contains(h.Launch+strings.Join(h.LaunchArgv, " "), "{newid}") {
 		id = uuid.NewString()
 	}
-	var plan nativeCommand
-	if strings.HasPrefix(h.Format, "adapter:") {
-		if extPlan, handled, extErr := harness.PlanExternalLaunch(cfg, h, dir, "", false, args); handled {
-			err = extErr
-			if err == nil && len(extPlan.Argv) == 0 {
-				err = fmt.Errorf("external harness adapter %q returned empty launch argv", h.Name)
-			}
-			plan = nativeCommand{
-				Argv: extPlan.Argv,
-				Dir:  cmp.Or(extPlan.Dir, dir),
-				Env:  mapToEnvSlice(extPlan.Env),
-			}
-		} else {
-			err = fmt.Errorf("external harness adapter %q does not support launch", h.Name)
-		}
-	} else if len(h.LaunchArgv) > 0 {
-		plan, err = launchPlan(h, dir, id, "")
-		plan.Argv = append(plan.Argv, args...)
-	} else {
-		words := make([]string, len(args))
-		for i, arg := range args {
-			words[i] = shell.Quote(arg)
-		}
-		plan, err = launchPlan(h, dir, id, strings.Join(words, " "))
-	}
+	plan, err := harness.PlanLaunch(cfg, h, harness.LaunchPlanOptions{
+		Dir: dir, NewID: id, Args: args, LegacyCmd: legacyLaunchCmd,
+	})
 	exitOnError(err, 1, "ax:")
 	prepareOpenCode(h, &plan)
 	prepareCodexIdentity(h, &plan)

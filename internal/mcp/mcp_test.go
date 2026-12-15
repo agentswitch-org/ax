@@ -94,6 +94,12 @@ func TestMCPServerInitializeListAndCall(t *testing.T) {
 	if len(fm.sent) != 1 || fm.sent[0] != "mcp-s1:hi from mcp" {
 		t.Fatalf("ax_send_message did not deliver: %v (resp=%s)", fm.sent, lines[3])
 	}
+	for _, name := range []string{"ax_send_message", "ax_focus_session", "ax_update_metadata"} {
+		got, failed := srv.callTool(t.Context(), name, json.RawMessage(`{"id":"peer/mcp-s1","text":"unsafe"}`))
+		if !failed || !strings.Contains(got, service.ErrInvalidInput.Error()) || len(fm.sent) != 1 {
+			t.Fatalf("%s peer key: %s %v", name, got, fm.sent)
+		}
+	}
 	if r5["error"] == nil {
 		t.Fatalf("expected JSON-RPC error for unknown method: %s", lines[4])
 	}

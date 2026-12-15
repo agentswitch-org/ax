@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
@@ -434,5 +437,145 @@ func TestServiceLockSessionSerializesSameIDAndCleansUp(t *testing.T) {
 	svc.sessLockMu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("lock map leaked %d entries after unlock", remaining)
+	}
+}
+
+func TestCanonicalSessionMutationsAndVisits(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ctx := t.Context()
+	const id = "shared"
+	local := session.Session{Details: session.Details{ID: id, Harness: "claude", Last: time.Now().Add(-time.Minute)}}
+	peer := local
+	peer.Host = "peer"
+	peer.Title = "remote"
+	fm := &fakeMux{active: true}
+	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { cfg := config.Default(); cfg.Mux = "tmux"; return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			local.LastOpened = meta.OpenedAt(id)
+			return []session.Session{peer, local}
+		},
+		SetPermissions: func(_ context.Context, _ config.Config, _ mux.Multiplexer, s session.Session, _ string) error {
+			if s.Host != "" {
+				t.Fatal("bare ID resolved to peer")
+			}
+			return nil
+		},
+	})
+	if err := svc.SetPermissions(ctx, id, "on"); err != nil {
+		t.Fatal(err)
+	}
+	key := session.Key(peer)
+	_, moveErr := svc.MoveSession(ctx, key, mux.Location{SessionID: "$1"})
+	_, convertErr := svc.Convert(ctx, ConvertOptions{ID: key, To: "codex"})
+	_, termErr := svc.PlanSessionTerminal(ctx, key, TerminalOptions{})
+	for name, err := range map[string]error{
+		"kill": svc.Kill(ctx, key), "focus": svc.Focus(ctx, key), "send": svc.Send(ctx, SendOptions{ID: key, Text: "bad"}),
+		"permissions": svc.SetPermissions(ctx, key, "on"), "update": svc.UpdateMeta(ctx, key, MetaPatch{}),
+		"resume": svc.Resume(ctx, ResumeOptions{ID: key}), "visit": svc.Touch(ctx, key),
+		"convert": convertErr, "terminal": termErr, "move": moveErr,
+	} {
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if len(fm.closed)+len(fm.placed)+len(fm.opened)+len(fm.sent) != 0 || !meta.OpenedAt(id).IsZero() {
+		t.Fatal("mutated local Session")
+	}
+	layout, err := svc.SessionTargetLayout(ctx, key)
+	if err != nil || layout.Controllable || layout.Panes[0].SessionID != key || layout.Label != "remote" {
+		t.Fatal(layout, err)
+	}
+	if err := state.WriteHook(id, "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Touch(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := svc.Snapshot(ctx, ListOptions{})
+	if err != nil || len(snap.Sessions) != 2 || !state.Blocked(id) || snap.MuxControls["tmux"] != mux.Controls("tmux") {
+		t.Fatal(snap, err)
+	}
+	for _, sv := range snap.Sessions {
+		if sv.Host == "" && (sv.Key != id || sv.Unread || sv.LastOpened.IsZero()) || sv.Host != "" && (sv.Key != key || !sv.Unread) {
+			t.Fatal(sv)
+		}
+	}
+}
+
+func TestUnreadEventPrecedence(t *testing.T) {
+	now := time.Now()
+	sess := session.Session{Details: session.Details{Last: now.Add(-time.Minute)}, LastOpened: now}
+	for _, tc := range []struct {
+		rt   state.Runtime
+		want bool
+	}{
+		{state.Runtime{TerminalAt: now.Add(time.Second), Done: true}, true},
+		{state.Runtime{StoppedAt: now.Add(time.Second), Waiting: "input"}, true},
+		{state.Runtime{TerminalAt: now, StoppedAt: now.Add(time.Second)}, false},
+		{state.Runtime{Activity: state.Working, TerminalAt: now.Add(time.Second)}, false},
+		{state.Runtime{Activity: state.Working, Failed: true, TerminalAt: now.Add(time.Second)}, true},
+	} {
+		if sessionUnread(sess, tc.rt) != tc.want {
+			t.Fatal(tc)
+		}
+	}
+}
+
+func TestMoveSessionRequiresUnownedWriter(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	fm := &fakeMux{active: true}
+	sess := session.Session{Details: session.Details{ID: "saved", Harness: "claude", Subagent: true}}
+	root := t.TempDir()
+	t.Setenv("GROK_HOME", root)
+	cfg := config.Default()
+	config.ResolveStores(&cfg, nil)
+	svc := New(Options{
+		Mux:           fm,
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return []session.Session{sess} },
+	})
+	dst := mux.Location{SessionID: "$1", WindowID: "@1"}
+	reject := func() {
+		t.Helper()
+		if _, err := svc.MoveSession(t.Context(), sess.ID, dst); err == nil || len(fm.placed) > 0 {
+			t.Fatal("placed a duplicate", err)
+		}
+	}
+	reject()
+	sess.Subagent = false
+	fm.inv.Panes = []mux.Pane{{SessionID: sess.ID, Locator: "work:0.0"}}
+	reject()
+	fm.inv.Panes = nil
+	if err := live.StartDirect(sess.ID, os.Getpid(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	reject()
+	sess.ID, sess.Harness = "11111111-2222-4333-8444-555555555555", "grok"
+	pid := os.Getpid()
+	owner := fmt.Sprintf(`[{"session_id":%q,"pid":%d,"pid_start":%d}]`, sess.ID, pid, live.ProcessStartedAt(pid).UnixMicro())
+	path := filepath.Join(root, "active_sessions.json")
+	if err := os.WriteFile(path, []byte(owner), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.MoveSession(t.Context(), sess.ID, dst); err != nil || len(fm.placed) != 1 {
+		t.Fatal("unowned Session was not placed", err)
+	}
+}
+
+func TestSendUsesCodexFooterPane(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "01a26931-327c-79f2-8e36-31915f0a477d"
+	loc := mux.Location{SessionID: "$0", WindowID: "@1"}
+	p := mux.Pane{ID: "tmux::%4", Agent: "codex", Locator: "tmux:work:1.0", Location: loc}
+	fm := &fakeMux{active: true, inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{p}}, screens: map[string]string{p.ID: "› prompt\n\n──────────────\n  " + id + " · fixture-model default"}}
+	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { return config.Default(), nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: id, Harness: "codex"}}}
+	}})
+	if err := svc.Send(t.Context(), SendOptions{ID: id, Text: "status", Interrupt: true}); err != nil || !slices.Equal(fm.interrup, []string{p.ID}) || !slices.Equal(fm.sent, []string{p.ID + ":status"}) {
+		t.Fatal(err, fm.interrup, fm.sent)
 	}
 }

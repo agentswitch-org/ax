@@ -4,13 +4,9 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
-	"slices"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
@@ -46,25 +42,6 @@ func installOpenCodeHook() error {
 		return fmt.Errorf("not overwriting an existing plugin at %s", path)
 	}
 	return nil
-}
-
-// Mux hotkeys may run with a PATH that predates OpenCode's installer.
-// Respect an existing executable, absolute paths and custom harness wrappers.
-func openCodeArgv(h config.Harness, argv []string) []string {
-	if h.Format != "opencode" || runtime.GOOS == "windows" || len(argv) == 0 || argv[0] != "opencode" {
-		return argv
-	}
-	if _, err := exec.LookPath("opencode"); !errors.Is(err, exec.ErrNotFound) {
-		return argv
-	}
-	path := config.ExpandHome("~/.opencode/bin/opencode")
-	if filepath.IsAbs(path) {
-		if _, err := exec.LookPath(path); err == nil {
-			argv = slices.Clone(argv)
-			argv[0] = path
-		}
-	}
-	return argv
 }
 
 // The CLI inline plugin array replaces the user's array. Never shadow their

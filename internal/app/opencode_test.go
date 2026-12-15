@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 )
 
 func TestOpenCodeInlinePluginAndGlobalHook(t *testing.T) {
@@ -86,7 +87,7 @@ func TestOpenCodeInstallerPathForMuxHotkeys(t *testing.T) {
 		t.Fatalf("installer lookup: %v %v", plan.Argv, err)
 	}
 	t.Setenv("PATH", filepath.Dir(binary))
-	if got := openCodeArgv(h, h.LaunchArgv)[0]; got != "opencode" {
+	if got := harness.ResolveOpenCodeArgv(h, h.LaunchArgv)[0]; got != "opencode" {
 		t.Fatalf("PATH command overridden with %q", got)
 	}
 }

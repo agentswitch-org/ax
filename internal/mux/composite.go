@@ -386,22 +386,29 @@ func (c *compositeMux) Focus(window string) error {
 	return errNoMux
 }
 
+func (c *compositeMux) locationOwner(loc Location) (compositeMember, Location, error) {
+	owner, raw, explicit := unwrapCompositeLocation(loc)
+	if !explicit {
+		m, ok := c.primaryActive()
+		if !ok {
+			return compositeMember{}, Location{}, errNoMux
+		}
+		return m, raw, nil
+	}
+	m, ok := c.memberByName(owner)
+	if !ok {
+		return compositeMember{}, Location{}, fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
+	}
+	if !m.backend.Active() {
+		return compositeMember{}, Location{}, fmt.Errorf("multiplexer %q is not active", owner)
+	}
+	return m, raw, nil
+}
+
 func (c *compositeMux) FocusLocation(loc Location) (string, error) {
-	owner, rawLoc, ok := unwrapCompositeLocation(loc)
-	var m compositeMember
-	if ok {
-		var found bool
-		m, found = c.memberByName(owner)
-		if !found {
-			return "", fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
-		}
-	} else {
-		var found bool
-		m, found = c.primaryActive()
-		if !found {
-			return "", errNoMux
-		}
-		owner = m.name
+	m, rawLoc, err := c.locationOwner(loc)
+	if err != nil {
+		return "", err
 	}
 	wa, ok := m.backend.(WindowActions)
 	if !ok {
@@ -411,24 +418,13 @@ func (c *compositeMux) FocusLocation(loc Location) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return wrapComposite(owner, paneID), nil
+	return wrapComposite(m.name, paneID), nil
 }
 
 func (c *compositeMux) NewPane(loc Location, cmd string) error {
-	owner, rawLoc, ok := unwrapCompositeLocation(loc)
-	var m compositeMember
-	if ok {
-		var found bool
-		m, found = c.memberByName(owner)
-		if !found {
-			return fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
-		}
-	} else {
-		var found bool
-		m, found = c.primaryActive()
-		if !found {
-			return errNoMux
-		}
+	m, rawLoc, err := c.locationOwner(loc)
+	if err != nil {
+		return err
 	}
 	wa, ok := m.backend.(WindowActions)
 	if !ok {
@@ -438,20 +434,9 @@ func (c *compositeMux) NewPane(loc Location, cmd string) error {
 }
 
 func (c *compositeMux) StagePane(loc Location, cmd string) error {
-	owner, rawLoc, ok := unwrapCompositeLocation(loc)
-	var m compositeMember
-	if ok {
-		var found bool
-		m, found = c.memberByName(owner)
-		if !found {
-			return fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
-		}
-	} else {
-		var found bool
-		m, found = c.primaryActive()
-		if !found {
-			return errNoMux
-		}
+	m, rawLoc, err := c.locationOwner(loc)
+	if err != nil {
+		return err
 	}
 	if stager, ok := m.backend.(interface{ StagePane(Location, string) error }); ok {
 		return stager.StagePane(rawLoc, cmd)
@@ -464,62 +449,41 @@ func (c *compositeMux) StagePane(loc Location, cmd string) error {
 }
 
 func (c *compositeMux) PlaceAgent(dst Location, req AgentPlacement) (Location, error) {
-	owner, rawDst, ok := unwrapCompositeLocation(dst)
-	var m compositeMember
-	if ok {
-		var found bool
-		m, found = c.memberByName(owner)
-		if !found {
-			return Location{}, fmt.Errorf("unknown multiplexer %q for destination %q", owner, dst.DisplayPath())
-		}
-	} else {
-		var found bool
-		m, found = c.primaryActive()
-		if !found {
-			return Location{}, errNoMux
-		}
-		owner = m.name
+	m, rawDst, err := c.locationOwner(dst)
+	if err != nil {
+		return Location{}, err
 	}
 	placer, ok := m.backend.(AgentPlacer)
 	if !ok {
 		return Location{}, fmt.Errorf("multiplexer %q does not support placing sessions", m.name)
 	}
 	if pOwner, rawPane, hasPrefix := unwrapComposite(req.Pane); hasPrefix {
-		if pOwner == owner {
+		if pOwner == m.name {
 			req.Pane = rawPane
 		} else {
-			return Location{}, fmt.Errorf("cannot move live pane across multiplexers (%s -> %s)", pOwner, owner)
+			return Location{}, fmt.Errorf("cannot move live pane across multiplexers (%s -> %s)", pOwner, m.name)
 		}
 	}
 	placed, err := placer.PlaceAgent(rawDst, req)
 	if err != nil {
 		return Location{}, err
 	}
-	return wrapCompositeLocation(owner, placed), nil
+	return wrapCompositeLocation(m.name, placed), nil
 }
 
 func (c *compositeMux) RestoreWindow(saved Location, req AgentPlacement, focus bool) error {
-	owner, rawSaved, ok := unwrapCompositeLocation(saved)
-	var m compositeMember
-	if ok {
-		var found bool
-		m, found = c.memberByName(owner)
-		if !found {
-			return fmt.Errorf("unknown multiplexer %q for saved location %q", owner, saved.DisplayPath())
-		}
-	} else {
-		var found bool
-		m, found = c.primaryActive()
-		if !found {
-			return errNoMux
-		}
-		owner = m.name
+	m, rawSaved, err := c.locationOwner(saved)
+	if err != nil {
+		return err
 	}
 	restorer, ok := m.backend.(WindowRestorer)
 	if !ok {
 		return fmt.Errorf("multiplexer %q cannot restore a location", m.name)
 	}
-	if pOwner, rawPane, hasPrefix := unwrapComposite(req.Pane); hasPrefix && pOwner == owner {
+	if pOwner, rawPane, hasPrefix := unwrapComposite(req.Pane); hasPrefix {
+		if pOwner != m.name {
+			return fmt.Errorf("cannot restore live pane across multiplexers (%s -> %s)", pOwner, m.name)
+		}
 		req.Pane = rawPane
 	}
 	return restorer.RestoreWindow(rawSaved, req, focus)
@@ -645,21 +609,9 @@ func (c *compositeMux) CloseWindow(sessionID string) error {
 }
 
 func (c *compositeMux) createLocation(parent Location, name string) (Location, error) {
-	owner, rawParent, ok := unwrapCompositeLocation(parent)
-	var m compositeMember
-	if ok {
-		var found bool
-		m, found = c.memberByName(owner)
-		if !found {
-			return Location{}, fmt.Errorf("unknown multiplexer %q for Location %q", owner, parent.DisplayPath())
-		}
-	} else {
-		var found bool
-		m, found = c.primaryActive()
-		if !found {
-			return Location{}, errNoMux
-		}
-		owner = m.name
+	m, rawParent, err := c.locationOwner(parent)
+	if err != nil {
+		return Location{}, err
 	}
 	mgr, ok := m.backend.(locationManager)
 	if !ok {
@@ -669,28 +621,19 @@ func (c *compositeMux) createLocation(parent Location, name string) (Location, e
 	if err != nil {
 		return Location{}, err
 	}
-	return wrapCompositeLocation(owner, created), nil
+	return wrapCompositeLocation(m.name, created), nil
 }
 
 func (c *compositeMux) changeLocation(loc Location, verb, value string, dest Location) error {
-	owner, rawLoc, ok := unwrapCompositeLocation(loc)
-	if !ok {
-		m, found := c.primaryActive()
-		if !found {
-			return errNoMux
-		}
-		owner = m.name
-		rawLoc = loc
-	}
-	m, found := c.memberByName(owner)
-	if !found {
-		return fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
+	m, rawLoc, err := c.locationOwner(loc)
+	if err != nil {
+		return err
 	}
 	rawDest := dest
 	if dest.Instance != "" {
 		destOwner, unwrappedDest, hasOwner := unwrapCompositeLocation(dest)
-		if hasOwner && destOwner != owner {
-			return fmt.Errorf("cannot %s location across different multiplexers (%s -> %s)", cmp.Or(verb, "edit"), owner, destOwner)
+		if hasOwner && destOwner != m.name {
+			return fmt.Errorf("cannot %s location across different multiplexers (%s -> %s)", cmp.Or(verb, "edit"), m.name, destOwner)
 		}
 		rawDest = unwrappedDest
 	}

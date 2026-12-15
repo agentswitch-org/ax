@@ -504,7 +504,7 @@ func (tmux) Inventory() (Inventory, error) {
 		if len(fields) < 15 {
 			return inv, fmt.Errorf("invalid tmux pane inventory")
 		}
-		if inv.Scope == "tmux:" && len(fields) >= 17 {
+		if len(fields) >= 17 {
 			if sock := strings.TrimSpace(fields[16]); sock != "" {
 				inv.Scope = "tmux:" + sock
 			}

@@ -86,7 +86,7 @@ func TestTargetActionDispatchAndDormantFallback(t *testing.T) {
 	fm := &fakeMux{
 		active: true,
 		inv: mux.Inventory{
-			Scope:    "tmux:test",
+			Scope:    "tmux:/test/mux",
 			Complete: true,
 			Windows:  map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
 			Panes:    []mux.Pane{{ID: "%10", SessionID: "sess-1", Locator: "main:5.0", Location: loc, Cmd: "claude"}},
@@ -193,16 +193,17 @@ func TestResolvePaneStreamAndClosePaneRejectInvalidOrForeignPanes(t *testing.T) 
 		return []byte(""), nil
 	}
 
+	loc := mux.Location{Instance: "1", SessionID: "$1", Session: "main", WindowID: "@5", Window: "dev"}
 	svc := New(Options{
 		LoadConfig: func() (config.Config, error) {
 			cfg := config.Default()
 			cfg.Mux = "tmux"
 			return cfg, nil
 		},
-		Mux:           &fakeMux{active: true},
+		Mux:           &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:/test/mux", Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}}},
 		IndexSessions: func(config.Config) []session.Session { return nil },
 	})
-	loc := mux.Location{Instance: "1", SessionID: "$1", Session: "main", WindowID: "@5", Window: "dev"}
+
 	ctx := context.Background()
 
 	// Control-mode command injection payloads must be rejected.
@@ -230,5 +231,49 @@ func TestResolvePaneStreamAndClosePaneRejectInvalidOrForeignPanes(t *testing.T) 
 	}
 	if killed {
 		t.Fatalf("kill-pane executed for unverified foreign pane")
+	}
+}
+
+func TestStaleTmuxOwnershipRejectedBeforeQuery(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("TMUX", "/foreign,1,0")
+	oldRun, oldLook := tmuxQueryRunner, tmuxLookPath
+	t.Cleanup(func() { tmuxQueryRunner, tmuxLookPath = oldRun, oldLook })
+	tmuxLookPath = func(string) (string, error) { return "tmux", nil }
+	tmuxQueryRunner = func(context.Context, string, string, ...string) ([]byte, error) {
+		t.Fatal("unverified tmux query")
+		return nil, nil
+	}
+	loc := mux.Location{SessionID: "$1", WindowID: "@1", Instance: "42:100"}
+	fm := &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:/verified", Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}}}
+	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { return config.Default(), nil }, IndexSessions: func(config.Config) []session.Session { return nil }})
+	ctx := t.Context()
+	for _, inst := range []string{"", "42:99", "tmux::42:100", "/foreign", "herdr::42:100", "/verified"} {
+		stale := loc
+		stale.Instance = inst
+		if _, err := svc.TargetLayout(ctx, stale); err == nil {
+			t.Fatal("layout accepted", inst)
+		}
+		if _, err := svc.ResolvePaneStream(ctx, stale, "%4"); err == nil {
+			t.Fatal("stream accepted", inst)
+		}
+		if _, err := svc.PlanLocationTerminal(ctx, stale); err == nil {
+			t.Fatal("PTY accepted", inst)
+		}
+		for _, action := range []string{"split_h", "close_pane", "resize_pane", "zoom_pane", "focus_pane", "swap_pane", "next_layout", "new_target"} {
+			if _, err := svc.TargetAction(ctx, TargetActionOptions{Location: toTargetLocation(stale), Action: action, Direction: "right", PaneID: "%4"}); err == nil {
+				t.Fatal(action, inst)
+			}
+		}
+	}
+	if _, err := svc.ResolvePaneStream(ctx, loc, "other::%4"); err == nil {
+		t.Fatal("foreign pane owner")
+	}
+	delete(fm.inv.Windows, loc.Key())
+	if _, err := svc.TargetLayout(ctx, loc); err == nil {
+		t.Fatal("closed target")
+	}
+	if _, err := svc.FinalizeSessionTerminal(ctx, TerminalPlan{location: loc, paneID: "%4"}); err == nil {
+		t.Fatal("closed during upgrade")
 	}
 }

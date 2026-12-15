@@ -109,20 +109,20 @@ func ActiveMembers(m Multiplexer, cfg config.Config) []string {
 	if m == nil {
 		return nil
 	}
-	if comp, ok := m.(*compositeMux); ok {
+	if comp, ok := m.(interface{ ActiveMembers() []string }); ok {
 		return comp.ActiveMembers()
 	}
 	if !m.Active() {
 		return nil
 	}
 	switch m.(type) {
-	case *probedTmux:
+	case tmux, *probedTmux:
 		return []string{"tmux"}
-	case *probedHerdr:
+	case herdr, *probedHerdr:
 		return []string{"herdr"}
-	case *probedDesktop:
+	case desktop, *probedDesktop:
 		return []string{"herdr-app"}
-	case *probedZellij:
+	case zellij, *probedZellij:
 		return []string{"zellij"}
 	}
 	if eff := EffectiveMuxName(cfg); eff != "" && eff != "none" {
