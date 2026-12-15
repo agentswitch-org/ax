@@ -725,7 +725,7 @@ func (a App) resolveDir(cfg config.Config, s session.Session) (string, error) {
 		return s.Dir, nil
 	}
 	var cands []string
-	for _, d := range a.candidateDirs(cfg) {
+	for _, d := range a.candidateDirs(cfg, s.Harness) {
 		if config.DirExists(d) {
 			cands = append(cands, d)
 		}
@@ -1241,7 +1241,7 @@ func inferHostFromLocation(loc mux.Location, hosts []string) string {
 }
 
 func (a App) pickDir(cfg config.Config, harness string) (string, error) {
-	cands := a.candidateDirs(cfg)
+	cands := a.candidateDirs(cfg, harness)
 	browse := func(query string) []string { return browseDirs(query, cands) }
 	sel, key, err := a.find.ChooseDir(harness+" dir❯ ",
 		"enter: use directory   ctrl-n: make a subdir   type / or ~ to browse", browse, []string{"ctrl-n"})
@@ -1342,7 +1342,7 @@ func lastPathSeparator(s string) int {
 	return strings.LastIndexAny(s, `/\`)
 }
 
-func (a App) candidateDirs(cfg config.Config) []string {
+func (a App) candidateDirs(cfg config.Config, harnessName string) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(d string) {
@@ -1353,7 +1353,25 @@ func (a App) candidateDirs(cfg config.Config) []string {
 		seen[d] = true
 		out = append(out, d)
 	}
-	for _, s := range session.Index(cfg) {
+	sessions := session.Index(cfg)
+	// Prefer directories previously used by this harness first.
+	if harnessName != "" {
+		for _, s := range sessions {
+			if s.Harness == harnessName {
+				add(s.Dir)
+			}
+		}
+	}
+	// Next prefer the current working directory and home directory so a harness
+	// with no prior sessions (e.g. a fresh remote host) doesn't inherit another
+	// harness's project directory as its default.
+	if wd, err := os.Getwd(); err == nil {
+		add(wd)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		add(home)
+	}
+	for _, s := range sessions {
 		add(s.Dir)
 	}
 	for _, d := range a.dirs.Candidates() {

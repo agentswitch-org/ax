@@ -28,16 +28,17 @@ const remoteProbeTimeout = 4 * time.Second
 // HostCheckResult reports whether a local or configured remote host is
 // reachable and what harnesses, home directory, and recent directories it has.
 type HostCheckResult struct {
-	Host       string   `json:"host"`
-	Local      bool     `json:"local"`
-	Online     bool     `json:"online"`
-	LatencyMS  int64    `json:"latency_ms,omitempty"`
-	OS         string   `json:"os,omitempty"`
-	Shell      string   `json:"shell,omitempty"`
-	Home       string   `json:"home,omitempty"`
-	Harnesses  []string `json:"harnesses,omitempty"`
-	RecentDirs []string `json:"recent_dirs,omitempty"`
-	Error      string   `json:"error,omitempty"`
+	Host                string              `json:"host"`
+	Local               bool                `json:"local"`
+	Online              bool                `json:"online"`
+	LatencyMS           int64               `json:"latency_ms,omitempty"`
+	OS                  string              `json:"os,omitempty"`
+	Shell               string              `json:"shell,omitempty"`
+	Home                string              `json:"home,omitempty"`
+	Harnesses           []string            `json:"harnesses,omitempty"`
+	RecentDirs          []string            `json:"recent_dirs,omitempty"`
+	RecentDirsByHarness map[string][]string `json:"recent_dirs_by_harness,omitempty"`
+	Error               string              `json:"error,omitempty"`
 }
 
 // HostDirsResult lists browsable directories on a verified local or remote host.
@@ -120,6 +121,7 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 		}
 		var recent []string
 		seen := map[string]bool{}
+		byHarness := map[string][]string{}
 		for _, sess := range s.indexFn(cfg) {
 			if sess.Host != "" || strings.TrimSpace(sess.Dir) == "" {
 				continue
@@ -129,16 +131,21 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 				seen[d] = true
 				recent = append(recent, d)
 			}
+			hn := normalizeHostHarnessName(sess.Harness)
+			if hn != "" && !slices.Contains(byHarness[hn], d) {
+				byHarness[hn] = append(byHarness[hn], d)
+			}
 		}
 		return HostCheckResult{
-			Host:       "local",
-			Local:      true,
-			Online:     true,
-			OS:         runtime.GOOS,
-			Shell:      cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
-			Home:       home,
-			Harnesses:  harnesses,
-			RecentDirs: recent,
+			Host:                "local",
+			Local:               true,
+			Online:              true,
+			OS:                  runtime.GOOS,
+			Shell:               cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
+			Home:                home,
+			Harnesses:           harnesses,
+			RecentDirs:          recent,
+			RecentDirsByHarness: byHarness,
 		}, nil
 	}
 
@@ -198,17 +205,36 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 		}
 	}
 	seenDir := map[string]bool{}
+	byHarness := map[string][]string{}
 	for _, sess := range rep.Sessions {
 		d := strings.TrimSpace(sess.Dir)
-		if d != "" && !seenDir[d] {
+		if d == "" {
+			continue
+		}
+		if !seenDir[d] {
 			seenDir[d] = true
 			res.RecentDirs = append(res.RecentDirs, d)
 		}
+		hn := normalizeHostHarnessName(sess.Harness)
+		if hn != "" && !slices.Contains(byHarness[hn], d) {
+			byHarness[hn] = append(byHarness[hn], d)
+		}
+	}
+	if len(byHarness) > 0 {
+		res.RecentDirsByHarness = byHarness
 	}
 	if home, _, _, err := remoteListDirs(probeCtx, h, "~"); err == nil && home != "" {
 		res.Home = home
 	}
 	return res, nil
+}
+
+func normalizeHostHarnessName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "antigravity" {
+		return "agy"
+	}
+	return name
 }
 
 // BrowseHostDirs lists subdirectories matching prefix on hostName ("local" or

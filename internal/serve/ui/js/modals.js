@@ -348,12 +348,15 @@ export function openNewSessionModal(withArgs) {
   const allSessions = (S.snap && S.snap.sessions) || [];
   const allLocs = (S.snap && S.snap.locations) || [];
 
-  // Determine intended host: highlighted remote session -> selected remote peer Location -> location name match -> local.
+  // Determine intended host: remote peer Location -> focused local Location name match -> highlighted remote session -> Location name match -> local.
   let defHost = "local";
-  if (cur && cur.host && hosts.includes(cur.host)) {
-    defHost = cur.host;
-  } else if (selLoc.loc && selLoc.loc.remote && selLoc.loc.host && hosts.includes(selLoc.loc.host)) {
+  if (selLoc.loc && selLoc.loc.remote && selLoc.loc.host && hosts.includes(selLoc.loc.host)) {
     defHost = selLoc.loc.host;
+  } else if (S.focus === "locations" && (selLoc.kind === "parent" || selLoc.kind === "target")) {
+    const inferred = inferHostFromText(selLoc.path || selLoc.label || "", hosts);
+    if (inferred) defHost = inferred;
+  } else if (cur && cur.host && hosts.includes(cur.host)) {
+    defHost = cur.host;
   } else {
     const inferred = inferHostFromText(selLoc.path || selLoc.label || "", hosts);
     if (inferred) defHost = inferred;
@@ -426,6 +429,9 @@ export function openNewSessionModal(withArgs) {
     harnesses: baseHarnesses.slice(),
     localDirs,
     dirChoices: defHost === "local" ? localDirs.slice() : [],
+    recentDirsAll: [],
+    recentDirsByHarness: {},
+    dirTouched: false,
     browsedDirs: [],
     dirBrowseTimer: null,
     dirBrowseSeq: 0,
@@ -450,13 +456,39 @@ export function openNewSessionModal(withArgs) {
   verifyNewSessionHost(S.modal, defHost, false);
 }
 
+function rebuildNewSessionDirChoices(m) {
+  const dirs = [];
+  const seen = new Set();
+  const pushDir = (d) => { if (d && !seen.has(d)) { seen.add(d); dirs.push(d); } };
+  const h = (m.values.harness || "").trim();
+  const byH = (m.recentDirsByHarness || {})[h] || [];
+  byH.forEach(pushDir);
+  if (m.hostState && m.hostState.home) pushDir(m.hostState.home);
+  (m.recentDirsAll || []).forEach(pushDir);
+  if (m.values.host === "local") (m.localDirs || []).forEach(pushDir);
+  m.dirChoices = dirs;
+}
+
+function defaultDirForNewSession(m) {
+  const h = (m.values.harness || "").trim();
+  const byH = (m.recentDirsByHarness || {})[h] || [];
+  if (byH.length) return byH[0];
+  if (m.values.host !== "local") {
+    return (m.hostState && m.hostState.home) || (m.dirChoices || [])[0] || "~";
+  }
+  return (m.dirChoices || [])[0] || (m.hostState && m.hostState.home) || "";
+}
+
 export async function verifyNewSessionHost(m, hostName, resetDir) {
   if (!m || S.modal !== m) return;
   const seq = ++m.hostSeq;
   m.values.host = hostName;
   if (resetDir) {
     m.values.dir = "";
+    m.dirTouched = false;
     m.dirChoices = [];
+    m.recentDirsAll = [];
+    m.recentDirsByHarness = {};
     m.browsedDirs = [];
   }
   m.hostState = {
@@ -486,15 +518,13 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
       } else {
         m.harnesses = m.baseHarnesses.slice();
       }
-      const dirs = [];
-      const seen = new Set();
-      const pushDir = (d) => { if (d && !seen.has(d)) { seen.add(d); dirs.push(d); } };
-      (info.recent_dirs || []).forEach(pushDir);
-      if (hostName === "local") (m.localDirs || []).forEach(pushDir);
-      if (info.home) pushDir(info.home);
-      m.dirChoices = dirs;
-      if (resetDir || !m.values.dir) {
-        m.values.dir = dirs[0] || info.home || (hostName === "local" ? "" : "~");
+      m.recentDirsAll = Array.isArray(info.recent_dirs) ? info.recent_dirs.slice() : [];
+      m.recentDirsByHarness = (info.recent_dirs_by_harness && typeof info.recent_dirs_by_harness === "object")
+        ? info.recent_dirs_by_harness
+        : {};
+      rebuildNewSessionDirChoices(m);
+      if (resetDir || !m.values.dir || (!m.dirTouched && hostName !== "local")) {
+        m.values.dir = defaultDirForNewSession(m);
       }
       renderNewSessionModal();
       browseNewSessionDirs(m, m.values.dir || info.home || "~", true);
@@ -732,7 +762,10 @@ export function renderNewSessionModal() {
     editIn.addEventListener("input", () => {
       m.values[activeField] = editIn.value;
       if (activeField === "target") m.selectedLocation = null;
-      if (activeField === "dir") scheduleBrowseNewSessionDirs(m, editIn.value);
+      if (activeField === "dir") {
+        m.dirTouched = true;
+        scheduleBrowseNewSessionDirs(m, editIn.value);
+      }
     });
   }
   const ddIn = $("ns-dd-in");
@@ -763,6 +796,17 @@ export function commitNewSessionDropdown() {
       if (picked.value !== prevHost) {
         verifyNewSessionHost(m, picked.value, true);
         return;
+      }
+    } else if (f === "dir") {
+      m.dirTouched = true;
+    } else if (f === "harness") {
+      rebuildNewSessionDirChoices(m);
+      if (!m.dirTouched && m.values.host !== "local") {
+        const nextDir = defaultDirForNewSession(m);
+        if (nextDir && nextDir !== m.values.dir) {
+          m.values.dir = nextDir;
+          browseNewSessionDirs(m, nextDir, true);
+        }
       }
     } else if (f === "target") {
       m.selectedLocation = picked.loc || null;

@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -194,5 +196,51 @@ func TestSessionTargetDialogDefersNamedLaunch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type stubDirs []string
+
+func (s stubDirs) Candidates() []string { return s }
+
+func TestCandidateDirsPrefersHarnessThenWorkdir(t *testing.T) {
+	root := t.TempDir()
+	codexDir := filepath.Join(root, "projects")
+	piDir := filepath.Join(root, "general-research")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(piDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexFile := filepath.Join(root, "codex-1.jsonl")
+	if err := os.WriteFile(codexFile, []byte(`{"type":"session_meta","payload":{"id":"codex-1","cwd":"`+filepath.ToSlash(codexDir)+`"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		Harnesses: []config.Harness{
+			{Name: "codex", Format: "codex", Glob: []string{codexFile}},
+			{Name: "pi", Format: "pi", Glob: []string{filepath.Join(root, "pi-*.jsonl")}},
+		},
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := App{dirs: stubDirs{piDir}}
+
+	// When picking for codex, codex's own recent directory comes first.
+	codexCands := a.candidateDirs(cfg, "codex")
+	if len(codexCands) == 0 || codexCands[0] != filepath.ToSlash(codexDir) {
+		t.Fatalf("codex candidateDirs = %v, want %q first", codexCands, filepath.ToSlash(codexDir))
+	}
+
+	// When picking for pi with no prior pi sessions, wd/$HOME comes before codex's dir.
+	piCands := a.candidateDirs(cfg, "pi")
+	if len(piCands) == 0 || piCands[0] != wd {
+		t.Fatalf("pi candidateDirs = %v, want current wd %q first (not codex dir)", piCands, wd)
+	}
+	if slices.Index(piCands, wd) >= slices.Index(piCands, filepath.ToSlash(codexDir)) {
+		t.Fatalf("pi candidateDirs put codex dir ahead of wd: %v", piCands)
 	}
 }

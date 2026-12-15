@@ -65,6 +65,12 @@ func TestRemoteHostCheckBrowseDirsAndLaunch(t *testing.T) {
 	if !chk.Online || chk.OS != "linux" || chk.Home != "/home/worker" || len(chk.RecentDirs) != 1 || chk.RecentDirs[0] != "/home/worker/src/lab-api" {
 		t.Fatalf("unexpected CheckHost result: %+v", chk)
 	}
+	if dirs := chk.RecentDirsByHarness["codex"]; len(dirs) != 1 || dirs[0] != "/home/worker/src/lab-api" {
+		t.Fatalf("CheckHost RecentDirsByHarness[codex] = %v, want [/home/worker/src/lab-api]", dirs)
+	}
+	if len(chk.RecentDirsByHarness["pi"]) != 0 {
+		t.Fatalf("CheckHost RecentDirsByHarness[pi] = %v, want empty", chk.RecentDirsByHarness["pi"])
+	}
 
 	off, err := svc.CheckHost(context.Background(), "offline-box")
 	if err != nil {
