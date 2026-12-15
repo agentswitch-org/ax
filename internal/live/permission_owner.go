@@ -83,7 +83,8 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 		return Entry{}
 	}
 	recorded := Snapshot()[id]
-	if Running(recorded) && recorded.PID != pid {
+	recordedMatchesPID := Running(recorded) && (recorded.PID == pid || IsAncestorPID(recorded.PID, pid))
+	if Running(recorded) && !recordedMatchesPID {
 		return Entry{}
 	}
 	birth := ProcessStartedAt(pid)
@@ -95,6 +96,9 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 	switch h.Format {
 	case "codex":
 		owner = CodexOwnedSession(h, pid)
+		if owner == "" && recordedMatchesPID && codexArgvResumesID(processArgv(pid), id) {
+			owner = id
+		}
 	case "grok":
 		owners := ReadGrokOwners([]config.Harness{h})
 		owner = owners.SessionFor(pid, birth.UnixMicro())
@@ -126,7 +130,7 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 	if owner != id || owner == "" {
 		return Entry{}
 	}
-	if Running(recorded) {
+	if Running(recorded) && recorded.PID == pid {
 		return recorded
 	}
 	argv := processArgv(pid)
@@ -194,4 +198,22 @@ func ForceStopPermissionOwner(h config.Harness, id string, expected Entry) error
 		return errors.New("Session owner changed; nothing stopped")
 	}
 	return terminateForce(expected.PID)
+}
+
+func codexArgvResumesID(argv []string, id string) bool {
+	if len(argv) < 3 || uuid.Validate(id) != nil {
+		return false
+	}
+	if _, ok := matchesHarnessBinary(argv[0], "codex"); !ok {
+		return false
+	}
+	for i := 1; i+1 < len(argv); i++ {
+		if argv[i] == "--" {
+			break
+		}
+		if argv[i] == "resume" && argv[i+1] == id {
+			return true
+		}
+	}
+	return false
 }

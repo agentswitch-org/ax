@@ -277,6 +277,8 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 	activeOK := 0
 	allComplete := true
 	owners := map[string]string{}
+	memberScopes := map[string]string{}
+	memberComplete := map[string]bool{}
 
 	for _, res := range results {
 		allNames = append(allNames, res.member.name)
@@ -292,6 +294,10 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 			continue
 		}
 		activeOK++
+		if res.inv.Scope != "" {
+			memberScopes[res.member.name] = res.inv.Scope
+		}
+		memberComplete[res.member.name] = res.inv.Complete
 		if !res.inv.Complete {
 			allComplete = false
 		}
@@ -331,6 +337,9 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 	merged.Scope = "composite:" + strings.Join(allNames, "+")
 	merged.Panes = allPanes
 	merged.Complete = activeOK > 0 && allComplete
+	merged.memberScopes = memberScopes
+	merged.memberComplete = memberComplete
+	registerCompositeScopes(merged.Scope, memberScopes)
 
 	c.mu.Lock()
 	c.sessionOwner = owners
@@ -424,6 +433,32 @@ func (c *compositeMux) NewPane(loc Location, cmd string) error {
 	wa, ok := m.backend.(WindowActions)
 	if !ok {
 		return fmt.Errorf("multiplexer %q does not support opening panes in locations", m.name)
+	}
+	return wa.NewPane(rawLoc, cmd)
+}
+
+func (c *compositeMux) StagePane(loc Location, cmd string) error {
+	owner, rawLoc, ok := unwrapCompositeLocation(loc)
+	var m compositeMember
+	if ok {
+		var found bool
+		m, found = c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q for location %q", owner, loc.DisplayPath())
+		}
+	} else {
+		var found bool
+		m, found = c.primaryActive()
+		if !found {
+			return errNoMux
+		}
+	}
+	if stager, ok := m.backend.(interface{ StagePane(Location, string) error }); ok {
+		return stager.StagePane(rawLoc, cmd)
+	}
+	wa, ok := m.backend.(WindowActions)
+	if !ok {
+		return fmt.Errorf("multiplexer %q does not support staging panes in locations", m.name)
 	}
 	return wa.NewPane(rawLoc, cmd)
 }

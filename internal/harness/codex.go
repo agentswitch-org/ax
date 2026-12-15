@@ -69,7 +69,7 @@ func (codexAdapter) StripPermissionPrefix(args []string) int {
 }
 
 func (codexAdapter) StripPermissionArg(args []string, i int) (int, bool) {
-	if v, next, ok := matchFlagValue(args, i, "-c", "--config"); ok && strings.HasPrefix(v, "tui.status_line=") {
+	if v, next, ok := matchFlagValue(args, i, "-c", "--config"); ok && (strings.HasPrefix(v, "tui.status_line=") || strings.HasPrefix(v, "check_for_update_on_startup=")) {
 		return next, true
 	}
 	if _, next, ok := matchFlagValue(args, i, "--sandbox", "-s", "--ask-for-approval", "-a"); ok {

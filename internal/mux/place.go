@@ -10,6 +10,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 )
 
 type AgentPlacement struct {
@@ -217,19 +218,38 @@ func (t tmux) StagePane(dst Location, command string) error {
 }
 
 // DisarmTmuxPaneExit clears AX's remain-on-exit respawn hook on paneID when
-// its root process is expectedPID, so replacing an AX-launched pane closes
-// cleanly instead of leaving a stray shell split. Returns a restore func if
-// the caller aborts before stopping the process.
+// its root process is expectedPID (or a non-shell wrapper ancestor such as a
+// node launcher spawning a native harness binary), so replacing an AX-launched
+// pane closes cleanly instead of leaving a stray shell split. Returns a restore
+// func if the caller aborts before stopping the process.
 func DisarmTmuxPaneExit(paneID string, expectedPID int) func() {
-	if paneID == "" || expectedPID <= 0 || os.Getenv("TMUX") == "" {
+	if owner, raw, ok := unwrapComposite(paneID); ok {
+		if owner != "tmux" {
+			return nil
+		}
+		paneID = raw
+	}
+	if !strings.HasPrefix(paneID, "%") || expectedPID <= 0 {
 		return nil
 	}
-	out, err := tmuxOutput("display-message", "-p", "-t", paneID, "#{pane_pid}\t#{remain-on-exit}")
+	out, err := tmuxOutput("display-message", "-p", "-t", paneID, "#{pane_pid}\t#{remain-on-exit}\t#{pane_current_command}")
 	if err != nil {
 		return nil
 	}
-	pidText, remain, ok := strings.Cut(out, "\t")
-	if !ok || pidText != strconv.Itoa(expectedPID) || (remain != "on" && remain != "1") {
+	parts := strings.SplitN(out, "\t", 3)
+	if len(parts) < 2 {
+		return nil
+	}
+	panePID, err := strconv.Atoi(parts[0])
+	remain := parts[1]
+	paneCmd := ""
+	if len(parts) == 3 {
+		paneCmd = parts[2]
+	}
+	if err != nil || panePID <= 0 || (remain != "on" && remain != "1") {
+		return nil
+	}
+	if panePID != expectedPID && (isInteractiveShell(paneCmd) || !live.IsAncestorPID(panePID, expectedPID)) {
 		return nil
 	}
 	oldHook, _ := tmuxOutput("show-hooks", "-pv", "-t", paneID, "pane-died")
@@ -246,7 +266,13 @@ func DisarmTmuxPaneExit(paneID string, expectedPID int) func() {
 // ArmTmuxPaneExit configures a freshly staged replacement pane with the same
 // @ax_session tag and shell-respawn hook used by normal AX launches.
 func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
-	if paneID == "" || os.Getenv("TMUX") == "" {
+	if owner, raw, ok := unwrapComposite(paneID); ok {
+		if owner != "tmux" {
+			return
+		}
+		paneID = raw
+	}
+	if !strings.HasPrefix(paneID, "%") {
 		return
 	}
 	if sessionID != "" {

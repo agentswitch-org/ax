@@ -21,6 +21,9 @@ func TestPermissionPlans(t *testing.T) {
 			s := session.Session{Details: session.Details{Harness: name, ID: "conversation", Dir: t.TempDir()}, File: "session file"}
 			empty := ""
 			base := resumeArgv(h, s, &empty)
+			if h.Format == "codex" {
+				base = append(base, "-c", "check_for_update_on_startup=false")
+			}
 			for _, mode := range []string{"on", "off"} {
 				plan, flags, err := permissionPlan(h, s, mode)
 				if err != nil {

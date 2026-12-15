@@ -20,7 +20,7 @@ func prepareCodexIdentity(h config.Harness, p *nativeCommand) {
 	if h.Format != "codex" || len(p.Argv) == 0 || !strings.EqualFold(strings.TrimSuffix(filepath.Base(p.Argv[0]), ".exe"), "codex") || (os.Getenv("TMUX") == "" && os.Getenv("HC_TERMINAL_ID") == "" && os.Getenv("ZELLIJ") == "") {
 		return
 	}
-	if len(p.Argv) != 1 && !(len(p.Argv) == 3 && p.Argv[1] == "resume" && uuid.Validate(p.Argv[2]) == nil) {
+	if !isCodexInteractiveBaseArgv(p.Argv) {
 		return
 	}
 	root := os.Getenv("CODEX_HOME")
@@ -76,4 +76,23 @@ func prepareCodexIdentity(h config.Harness, p *nativeCommand) {
 	items = append([]string{"thread-id"}, items...)
 	b, _ := json.Marshal(items)
 	p.Argv = append(p.Argv, "-c", "tui.status_line="+string(b))
+}
+
+func isCodexInteractiveBaseArgv(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	var stripped []string
+	stripped = append(stripped, argv[0])
+	for i := 1; i < len(argv); i++ {
+		if (argv[i] == "-c" || argv[i] == "--config") && i+1 < len(argv) && argv[i+1] == "check_for_update_on_startup=false" {
+			i++
+			continue
+		}
+		if argv[i] == "-c=check_for_update_on_startup=false" || argv[i] == "--config=check_for_update_on_startup=false" {
+			continue
+		}
+		stripped = append(stripped, argv[i])
+	}
+	return len(stripped) == 1 || (len(stripped) == 3 && stripped[1] == "resume" && uuid.Validate(stripped[2]) == nil)
 }

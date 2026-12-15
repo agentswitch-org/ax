@@ -2606,14 +2606,26 @@ func (p *picker) confirmBox(msg string, yes bool, menu *menuState) []string {
 
 func (p *picker) showHelp() {
 	top := 0
-	menu := &menuState{hints: []menuControl{{"↑", ev{t: evUp}}, {"↓", ev{t: evDown}}, {"scroll", ev{t: evDown}}, {"esc close", ev{t: evEsc}}}}
+	query := ""
+	searching := false
+	menu := &menuState{}
 	for {
-		lines := strings.Split(view.Help(p.km, p.sc.rows, p.sc.cols), "\n")
+		lines := strings.Split(view.HelpFiltered(p.km, p.sc.rows, p.sc.cols, query), "\n")
 		height := max(p.sc.rows-1, 1)
 		top = clamp(top, 0, max(len(lines)-height, 0))
 		frame := make([]string, height+1)
 		copy(frame, lines[top:min(top+height, len(lines))])
-		frame[height] = view.Fit("  "+hintKey("↑/↓", "scroll", true)+"  "+hintKey("esc", "close", true), p.sc.cols)
+		switch {
+		case searching:
+			menu.hints = []menuControl{{"enter keep", ev{t: evEnter}}, {"esc done", ev{t: evEsc}}}
+			frame[height] = view.Fit("  "+view.ANSI("1;36", "/ ")+query+"\x1b[7m \x1b[0m  "+hintKey("enter", "keep", true)+"  "+hintKey("esc", "done", true)+"  "+hintKey("ctrl-u", "clear", true), p.sc.cols)
+		case query != "":
+			menu.hints = []menuControl{{"/ edit", ev{t: evRune, r: '/'}}, {"↑", ev{t: evUp}}, {"↓", ev{t: evDown}}, {"esc clear", ev{t: evEsc}}, {"q close", ev{t: evRune, r: 'q'}}}
+			frame[height] = view.Fit("  "+view.ANSI("36", "/"+query)+"  "+hintKey("/", "edit", true)+"  "+hintKey("↑/↓", "scroll", true)+"  "+hintKey("esc", "clear", true)+"  "+hintKey("q", "close", true), p.sc.cols)
+		default:
+			menu.hints = []menuControl{{"/ search", ev{t: evRune, r: '/'}}, {"↑", ev{t: evUp}}, {"↓", ev{t: evDown}}, {"scroll", ev{t: evDown}}, {"esc close", ev{t: evEsc}}}
+			frame[height] = view.Fit("  "+hintKey("/", "search", true)+"  "+hintKey("↑/↓", "scroll", true)+"  "+hintKey("esc", "close", true), p.sc.cols)
+		}
 		menu.hintLine, menu.hintArea = frame[height], paneRect{0, height, p.sc.cols, 1}
 		p.sc.render(frame)
 		e, ok := <-p.sc.events
@@ -2633,7 +2645,33 @@ func (p *picker) showHelp() {
 		} else if e.t != evMouse {
 			menu.held = false
 		}
+		if searching {
+			switch {
+			case e.t == evCtrlC:
+				return
+			case e.t == evEsc || e.t == evEnter:
+				searching = false
+			case e.t == evBack || (e.t == evCtrl && e.r == 'h'):
+				query = dropLastRune(query)
+				top = 0
+			case e.t == evCtrl && e.r == 'u':
+				query = ""
+				top = 0
+			case e.t == evRune:
+				query += string(e.r)
+				top = 0
+			case e.t == evDown:
+				top++
+			case e.t == evUp:
+				top--
+			case e.t == evMouse && e.m.action == mouseWheel && e.m.button < 2:
+				top += 6*e.m.button - 3
+			}
+			continue
+		}
 		switch {
+		case e.t == evRune && (e.r == '/' || e.r == 'i'):
+			searching = true
 		case e.t == evDown || e.t == evRune && e.r == 'j':
 			top++
 		case e.t == evUp || e.t == evRune && e.r == 'k':
@@ -2646,6 +2684,13 @@ func (p *picker) showHelp() {
 			top = 0
 		case e.t == evRune && e.r == 'G':
 			top = len(lines)
+		case e.t == evEsc:
+			if query != "" {
+				query = ""
+				top = 0
+			} else {
+				return
+			}
 		case e.t == evMouse:
 			if e.m.action == mouseWheel && e.m.button < 2 {
 				top += 6*e.m.button - 3

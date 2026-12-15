@@ -2,7 +2,7 @@ import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, colWidth, displayName, esc
 import { locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderSessions, resetView, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, liveSessionById, loadPaneTurns, openSessionWorkspace, refreshTargetLayout, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
-import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeLocActionModal, executeMoveModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderLocActionModal, renderMoveModal, renderNewSessionModal, reorderColumnInModal, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeLocActionModal, executeMoveModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderHelpModal, renderLocActionModal, renderMoveModal, renderNewSessionModal, reorderColumnInModal, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -657,9 +657,58 @@ export function initEvents() {
         return;
       }
       if (m.type === "help") {
-        if (e.key === "Escape" || e.key === "?" || e.key === "q") {
+        if (m.typing) {
+          if (e.ctrlKey && e.key.toLowerCase() === "c") {
+            e.preventDefault();
+            closeModal();
+            return;
+          }
+          if (e.ctrlKey && e.key.toLowerCase() === "u") {
+            e.preventDefault();
+            m.filter = "";
+            renderHelpModal();
+            return;
+          }
+          if (e.key === "Escape" || e.key === "Enter") {
+            e.preventDefault();
+            m.typing = false;
+            renderHelpModal();
+            return;
+          }
+          return;
+        }
+        if (e.key === "/" || e.key === "i") {
+          e.preventDefault();
+          m.typing = true;
+          renderHelpModal();
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          if (m.filter) {
+            m.filter = "";
+            renderHelpModal();
+          } else {
+            closeModal();
+          }
+          return;
+        }
+        if (e.key === "?" || e.key === "q") {
           e.preventDefault();
           closeModal();
+          return;
+        }
+        if (e.key === "j" || e.key === "ArrowDown") {
+          e.preventDefault();
+          const body = $("modal-backdrop").querySelector(".modal-body");
+          if (body) body.scrollTop += 32;
+          return;
+        }
+        if (e.key === "k" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const body = $("modal-backdrop").querySelector(".modal-body");
+          if (body) body.scrollTop -= 32;
+          return;
         }
         return;
       }

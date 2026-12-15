@@ -24,79 +24,195 @@ export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640) {
 }
 
 export function openHelpModal() {
-  S.modal = { type: "help" };
-  const sec = (t, rows) => `<div class="help-sec">${esc(t)}</div>` +
-    rows.map(([k, d]) => `<div class="help-row"><span class="help-k"><kbd class="kbd">${esc(k)}</kbd></span><span class="help-d">${esc(d)}</span></div>`).join("");
-  const left = [
-    sec("MOVE", [
-      ["j / k", "move selection down / up"],
-      ["g / G", "jump to top / bottom"],
-      ["d / u", "scroll half page down / up"],
-      ["h / l", "select left / right column"],
-    ]),
-    sec("SORT & VIEW", [
-      ["s", "sort by selected column (flip)"],
-      ["[ / ]", "narrow / widen column or sidebar"],
-      ["z", "snap column or sidebar to content"],
-      ["B / H", "hide/show / focus Locations"],
-      ["|", "toggle stacked / side-by-side"],
-      ["\\", "show, hide, reorder columns"],
-      ["t / b", "cycle state / cycle group-by"],
-      ["space/-/+", "fold / collapse all / expand all"],
-      ["o", "toggle closed Locations history"],
-      [keyFor("mux_filter", "X"), "cycle active multiplexer filter"],
-      ["ctrl-r", "reset filters & refresh"],
-    ]),
-    sec("SEARCH", [
-      ["i / I", "filter all columns / selected column"],
-      ["/", "search transcript text"],
-      ["n / N", "next / previous search match"],
-      ["esc", "clear selection, filter, or back"],
-    ]),
-  ].join("");
-  const right = [
-    sec("LOCATIONS", [
-      ["enter", "show Sessions; focus shell Target"],
-      ["space / h / l", "collapse / expand Location"],
-      ["- / =", "collapse / expand all Locations"],
-      ["i", "filter Locations by name"],
-      ["t", "new Location or Target"],
-      [keyFor("mux_filter", "X"), "cycle active multiplexer filter"],
-      ["R", "rename selected Location"],
-      ["x", "close live or forget closed Location"],
-      ["g / G", "All Locations / end of list"],
-    ]),
-    sec("PREVIEW", [
-      ["J / K", "scroll preview down / up"],
-      ["ctrl-d/u", "preview half page down / up"],
-      ["ctrl-g/e", "preview oldest / newest"],
-      [":", "send text or ^C to live Session"],
-    ]),
-    sec("TARGET & PANES", [
-      ["enter", "open Target (Pretty view)"],
-      ["Ctrl-s % / \"", "split pane side-by-side / stacked"],
-      ["Ctrl-s h/j/k/l", "focus neighbor pane in Target"],
-      ["Ctrl-s Space p r", "resize mode (h/j/k/l, Esc done)"],
-      ["Ctrl-s H/J/K/L", "quick resize active pane"],
-      ["Ctrl-s z / x", "zoom pane / close pane"],
-      ["Ctrl-s n / p / c", "next / prev / new Target"],
-      ["Ctrl-s t / t", "toggle pane between Pretty & PTY"],
-      ["Ctrl-s a / q", "back to Sessions / return to last"],
-      ["f", "focus Session on host mux"],
-      ["c / C", "new Session / with args"],
-      ["O / E", "reopen / resume with args"],
-      ["M", "move selected to Target"],
-      ["Y", "toggle YOLO permission mode"],
-      ["R / T", "rename / tag Session"],
-      ["v / V", "visual range / mark row"],
-      ["D / x", "archive / stop live Session"],
-      ["y", "yank Session ID to clipboard"],
-    ]),
-  ].join("");
+  S.modal = { type: "help", filter: "", typing: false };
+  renderHelpModal();
+}
+
+function helpGridData() {
+  return {
+    left: [
+      {
+        title: "MOVE",
+        rows: [
+          ["j / k", "move selection down / up"],
+          ["g / G", "jump to top / bottom"],
+          ["d / u", "scroll half page down / up"],
+          ["h / l", "select left / right column"],
+        ],
+      },
+      {
+        title: "SORT & VIEW",
+        rows: [
+          ["s", "sort by selected column (flip)"],
+          ["[ / ]", "narrow / widen column or sidebar"],
+          ["z", "snap column or sidebar to content"],
+          ["B / H", "hide/show / focus Locations"],
+          ["|", "toggle stacked / side-by-side"],
+          ["\\", "show, hide, reorder columns"],
+          ["t / b", "cycle state / cycle group-by"],
+          ["space/-/+", "fold / collapse all / expand all"],
+          ["o", "toggle closed Locations history"],
+          [keyFor("mux_filter", "X"), "cycle active multiplexer filter"],
+          ["ctrl-r", "reset filters & refresh"],
+        ],
+      },
+      {
+        title: "SEARCH",
+        rows: [
+          ["i / I", "filter all columns / selected column"],
+          ["/", "search transcript text"],
+          ["n / N", "next / previous search match"],
+          ["esc", "clear selection, filter, or back"],
+        ],
+      },
+    ],
+    right: [
+      {
+        title: "LOCATIONS",
+        rows: [
+          ["enter", "show Sessions; focus shell Target"],
+          ["space / h / l", "collapse / expand Location"],
+          ["- / =", "collapse / expand all Locations"],
+          ["i", "filter Locations by name"],
+          ["t", "new Location or Target"],
+          [keyFor("mux_filter", "X"), "cycle active multiplexer filter"],
+          ["R", "rename selected Location"],
+          ["x", "close live or forget closed Location"],
+          ["g / G", "All Locations / end of list"],
+        ],
+      },
+      {
+        title: "PREVIEW",
+        rows: [
+          ["J / K", "scroll preview down / up"],
+          ["ctrl-d/u", "preview half page down / up"],
+          ["ctrl-g/e", "preview oldest / newest"],
+          [":", "send text or ^C to live Session"],
+        ],
+      },
+      {
+        title: "TARGET & PANES",
+        rows: [
+          ["enter", "open Target (Pretty view)"],
+          ["Ctrl-s % / \"", "split pane side-by-side / stacked"],
+          ["Ctrl-s h/j/k/l", "focus neighbor pane in Target"],
+          ["Ctrl-s Space p r", "resize mode (h/j/k/l, Esc done)"],
+          ["Ctrl-s H/J/K/L", "quick resize active pane"],
+          ["Ctrl-s z / x", "zoom pane / close pane"],
+          ["Ctrl-s n / p / c", "next / prev / new Target"],
+          ["Ctrl-s t / t", "toggle pane between Pretty & PTY"],
+          ["Ctrl-s a / q", "back to Sessions / return to last"],
+          ["f", "focus Session on host mux"],
+          ["c / C", "new Session / with args"],
+          ["O / E", "reopen / resume with args"],
+          ["M", "move selected to Target"],
+          ["Y", "toggle YOLO permission mode"],
+          ["R / T", "rename / tag Session"],
+          ["v / V", "visual range / mark row"],
+          ["D / x", "archive / stop live Session"],
+          ["y", "yank Session ID to clipboard"],
+        ],
+      },
+    ],
+  };
+}
+
+function buildHelpGridHTML(filterText) {
+  const tokens = (filterText || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const filterSections = (sections) => {
+    let count = 0;
+    const html = sections.map((sec) => {
+      const matched = tokens.length === 0
+        ? sec.rows
+        : sec.rows.filter(([k, d]) => {
+            const hay = `${sec.title} ${k} ${d}`.toLowerCase();
+            return tokens.every((tok) => hay.includes(tok));
+          });
+      if (!matched.length) return "";
+      count += matched.length;
+      return `<div class="help-sec">${esc(sec.title)}</div>` +
+        matched.map(([k, d]) => `<div class="help-row"><span class="help-k"><kbd class="kbd">${esc(k)}</kbd></span><span class="help-d">${esc(d)}</span></div>`).join("");
+    }).filter(Boolean).join("");
+    return { html, count };
+  };
+  const data = helpGridData();
+  const L = filterSections(data.left);
+  const R = filterSections(data.right);
+  const total = L.count + R.count;
+  if (tokens.length && total === 0) {
+    return {
+      total: 0,
+      html: `<div class="c-dim" style="padding:18px 4px;text-align:center">No keybindings match "${esc(filterText.trim())}"</div>`,
+    };
+  }
+  const cols = [L.html, R.html].filter(Boolean);
+  return {
+    total,
+    html: cols.length === 1
+      ? `<div class="help-grid" style="grid-template-columns:1fr"><div>${cols[0]}</div></div>`
+      : `<div class="help-grid"><div>${L.html}</div><div>${R.html}</div></div>`,
+  };
+}
+
+export function renderHelpModal() {
+  const m = S.modal;
+  if (!m || m.type !== "help") return;
+  const { total, html } = buildHelpGridHTML(m.filter);
+  const existingIn = $("help-filter-in");
+  const existingHost = $("help-grid-host");
+  if (existingIn && existingHost) {
+    const prefix = $("help-filter-prefix");
+    if (prefix) prefix.textContent = m.typing ? "INSERT /" : "/";
+    existingIn.readOnly = !m.typing;
+    if (document.activeElement !== existingIn) existingIn.value = m.filter;
+    const cnt = $("help-match-count");
+    if (cnt) cnt.textContent = m.filter.trim() ? `${total} match${total === 1 ? "" : "es"}` : "";
+    existingHost.innerHTML = html;
+    const foot = $("help-modal-foot");
+    if (foot) {
+      foot.innerHTML = `<kbd class="kbd">/</kbd> search  <kbd class="kbd">esc</kbd> ${m.typing ? "done" : (m.filter ? "clear" : "close")}  <kbd class="kbd">?</kbd> <kbd class="kbd">q</kbd> close`;
+    }
+    if (m.typing) {
+      existingIn.focus();
+      existingIn.setSelectionRange(existingIn.value.length, existingIn.value.length);
+    } else if (document.activeElement === existingIn) {
+      existingIn.blur();
+    }
+    return;
+  }
+
+  const filterHTML = `<div class="modal-filter">
+    <span id="help-filter-prefix" class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
+    <input id="help-filter-in" type="text" value="${esc(m.filter)}" placeholder="/ to search keys or descriptions…" ${m.typing ? "" : "readonly"}>
+    <span id="help-match-count" class="c-dim mono" style="font-size:11px;margin-left:auto">${m.filter.trim() ? `${total} match${total === 1 ? "" : "es"}` : ""}</span>
+  </div>`;
+
   showModal(`ax ${(S.snap && S.snap.version) || ""}`, "Keybindings",
-    `<div class="help-grid"><div>${left}</div><div>${right}</div></div>`,
-    `<span><kbd class="kbd">esc</kbd> <kbd class="kbd">?</kbd> <kbd class="kbd">q</kbd> close</span><span class="c-dim">Mirrors ~/.config/ax/config.toml</span>`,
+    `${filterHTML}<div id="help-grid-host">${html}</div>`,
+    `<span id="help-modal-foot"><kbd class="kbd">/</kbd> search  <kbd class="kbd">esc</kbd> ${m.filter ? "clear" : "close"}  <kbd class="kbd">?</kbd> <kbd class="kbd">q</kbd> close</span><span class="c-dim">Mirrors ~/.config/ax/config.toml</span>`,
     860);
+
+  const inp = $("help-filter-in");
+  if (inp) {
+    inp.addEventListener("click", () => {
+      if (!m.typing) {
+        m.typing = true;
+        renderHelpModal();
+      }
+    });
+    inp.addEventListener("input", () => {
+      m.filter = inp.value;
+      const updated = buildHelpGridHTML(m.filter);
+      const host = $("help-grid-host");
+      if (host) host.innerHTML = updated.html;
+      const cnt = $("help-match-count");
+      if (cnt) cnt.textContent = m.filter.trim() ? `${updated.total} match${updated.total === 1 ? "" : "es"}` : "";
+    });
+    if (m.typing) {
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+  }
 }
 
 export function openColumnsModal() {

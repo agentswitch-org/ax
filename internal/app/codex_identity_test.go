@@ -22,7 +22,7 @@ func TestCodexIdentityKeepsConfiguredItems(t *testing.T) {
 		conf string
 		argv []string
 		want bool
-	}{{"[tui]\nstatus_line=['model','context-used']", []string{"codex"}, true}, {"[tui]\nstatus_line=[]", []string{"codex"}, false}, {"", []string{"codex", "exec", "hello"}, false}, {"", []string{"codex", "-c", "tui.status_line=[]"}, false}} {
+	}{{"[tui]\nstatus_line=['model','context-used']", []string{"codex"}, true}, {"[tui]\nstatus_line=['model','context-used']", []string{"codex", "-c", "check_for_update_on_startup=false"}, true}, {"[tui]\nstatus_line=[]", []string{"codex"}, false}, {"", []string{"codex", "exec", "hello"}, false}, {"", []string{"codex", "-c", "tui.status_line=[]"}, false}} {
 		if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte(tc.conf), 0600); err != nil {
 			t.Fatal(err)
 		}

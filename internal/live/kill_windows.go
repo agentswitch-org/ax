@@ -37,3 +37,6 @@ func processStartToken(pid int) string {
 	}
 	return "winfiletime:" + strconv.FormatInt(creation.Nanoseconds(), 10)
 }
+
+// IsAncestorPID is a no-op on Windows.
+func IsAncestorPID(ancestor, pid int) bool { return false }

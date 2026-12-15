@@ -105,3 +105,37 @@ func TestHelpKeepsVersionInCompactHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestHelpFilteredMatchesDescriptionsAndKeys(t *testing.T) {
+	km := keys.Build[[]string](nil)
+
+	yolo := StripANSI(HelpFiltered(km, 40, 140, "yolo"))
+	if !strings.Contains(yolo, "toggle YOLO") || !strings.Contains(yolo, "1 match") {
+		t.Fatalf("expected yolo filter match:\n%s", yolo)
+	}
+	if strings.Contains(yolo, "MOVE") {
+		t.Fatalf("unmatched section MOVE should be omitted:\n%s", yolo)
+	}
+
+	muxOut := StripANSI(HelpFiltered(km, 40, 140, "multiplexer"))
+	if !strings.Contains(muxOut, "cycle active multiplexer filter") || !strings.Contains(muxOut, "multiplexer keybindings") {
+		t.Fatalf("expected multiplexer filter matches:\n%s", muxOut)
+	}
+
+	closedLoc := StripANSI(HelpFiltered(km, 40, 140, "closed location"))
+	if !strings.Contains(closedLoc, "show or hide closed Locations") {
+		t.Fatalf("expected multi-token closed location match:\n%s", closedLoc)
+	}
+
+	none := StripANSI(HelpFiltered(km, 40, 140, "zzzznonexistent"))
+	if !strings.Contains(none, `No keybindings match "zzzznonexistent"`) {
+		t.Fatalf("expected empty-match message:\n%s", none)
+	}
+	box := helpBoxLines(none)
+	wantW := Width(box[0])
+	for i, l := range box {
+		if w := Width(l); w != wantW {
+			t.Fatalf("empty-match box line %d width %d != %d: %q", i, w, wantW, l)
+		}
+	}
+}

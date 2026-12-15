@@ -52,8 +52,12 @@ func TestNativeResumePreservesArgumentsAndStore(t *testing.T) {
 			if h.Name == "pi" || h.Name == "claude" {
 				want = s.File
 			}
-			if !reflect.DeepEqual(p.Argv, []string{h.ResumeArgv[0], h.ResumeArgv[1], want}) {
-				t.Fatalf("argv = %q", p.Argv)
+			wantArgv := []string{h.ResumeArgv[0], h.ResumeArgv[1], want}
+			if h.Format == "codex" {
+				wantArgv = append(wantArgv, "-c", "check_for_update_on_startup=false")
+			}
+			if !reflect.DeepEqual(p.Argv, wantArgv) {
+				t.Fatalf("argv = %q, want %q", p.Argv, wantArgv)
 			}
 			if p.Dir != s.Dir {
 				t.Fatalf("cwd = %q", p.Dir)

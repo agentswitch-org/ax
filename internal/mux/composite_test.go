@@ -426,3 +426,101 @@ func TestProbeForInventoryRespectsExplicitNoneAndTestDoubles(t *testing.T) {
 		t.Fatalf("ProbeForInventory replaced already-active backend with %T", got)
 	}
 }
+
+func TestCompositeRememberAndEditPreservesNativeMemberClosedHistory(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	// Seed pre-existing closed history in each member's native scope (as when
+	// the user previously ran single-mux tmux or herdr-app before enabling mux="all").
+	closedTmux := Location{Instance: "srv1", SessionID: "$9", Session: "legacy", WindowID: "@9", Window: "old-api"}
+	if _, err := RememberLocations(Inventory{
+		Scope: "tmux:/tmp/srv1",
+		Windows: map[string]LocationRecord{
+			closedTmux.Key(): {Location: closedTmux, Agents: []string{"s-old-tmux"}, Latest: []string{"s-old-tmux"}},
+		},
+	}); err != nil {
+		t.Fatalf("seed tmux history: %v", err)
+	}
+	closedHerdr := Location{Instance: "core1", SessionID: "sp9", Session: "Dotfiles", WindowID: "tab9", Window: "nvim"}
+	if _, err := RememberLocations(Inventory{
+		Scope: "herdr-app:core1",
+		Windows: map[string]LocationRecord{
+			closedHerdr.Key(): {Location: closedHerdr, Agents: []string{"s-old-herdr"}, Latest: []string{"s-old-herdr"}},
+		},
+	}); err != nil {
+		t.Fatalf("seed herdr-app history: %v", err)
+	}
+
+	liveTmux := Location{Instance: "srv1", SessionID: "$1", Session: "dev", WindowID: "@1", Window: "api"}
+	liveHerdr := Location{Instance: "core1", SessionID: "sp1", Session: "Studio", WindowID: "tab1", Window: "ui"}
+	comp := newCompositeMembers([]compositeMember{
+		{
+			name: "tmux",
+			backend: &stubCompositeMux{
+				active:     true,
+				hasWindows: true,
+				inv: Inventory{
+					Scope:    "tmux:/tmp/srv1",
+					Complete: true,
+					Windows: map[string]LocationRecord{
+						liveTmux.Key(): {Location: liveTmux, Agents: []string{"s-live-tmux"}, Latest: []string{"s-live-tmux"}},
+					},
+				},
+			},
+		},
+		{
+			name: "herdr-app",
+			backend: &stubCompositeMux{
+				active:     true,
+				hasWindows: true,
+				inv: Inventory{
+					Scope:    "herdr-app:core1",
+					Complete: true,
+					Windows: map[string]LocationRecord{
+						liveHerdr.Key(): {Location: liveHerdr, Agents: []string{"s-live-herdr"}, Latest: []string{"s-live-herdr"}},
+					},
+				},
+			},
+		},
+	})
+
+	inv, err := comp.Inventory()
+	if err != nil {
+		t.Fatalf("composite Inventory: %v", err)
+	}
+	recs, err := RememberLocations(inv)
+	if err != nil {
+		t.Fatalf("composite RememberLocations: %v", err)
+	}
+	wantClosedTmuxKey := wrapCompositeLocation("tmux", closedTmux).Key()
+	wantClosedHerdrKey := wrapCompositeLocation("herdr-app", closedHerdr).Key()
+	if _, ok := recs[wantClosedTmuxKey]; !ok {
+		t.Fatalf("missing closed tmux history record %q in composite RememberLocations (got %d records)", wantClosedTmuxKey, len(recs))
+	}
+	if _, ok := recs[wantClosedHerdrKey]; !ok {
+		t.Fatalf("missing closed herdr-app history record %q in composite RememberLocations (got %d records)", wantClosedHerdrKey, len(recs))
+	}
+
+	// Forgetting a closed location via composite EditLocationHistory must persist
+	// back to the owning member's native history file.
+	if _, err := EditLocationHistory(inv.Scope, func(m map[string]LocationRecord) bool {
+		delete(m, wantClosedTmuxKey)
+		return true
+	}); err != nil {
+		t.Fatalf("composite EditLocationHistory: %v", err)
+	}
+	nativeTmux, err := EditLocationHistory("tmux:/tmp/srv1", nil)
+	if err != nil {
+		t.Fatalf("read native tmux history: %v", err)
+	}
+	if _, exists := nativeTmux[closedTmux.Key()]; exists {
+		t.Fatalf("forgotten closed tmux location survived in native history")
+	}
+	nativeHerdr, err := EditLocationHistory("herdr-app:core1", nil)
+	if err != nil {
+		t.Fatalf("read native herdr-app history: %v", err)
+	}
+	if _, exists := nativeHerdr[closedHerdr.Key()]; !exists {
+		t.Fatalf("unrelated closed herdr-app location was lost")
+	}
+}

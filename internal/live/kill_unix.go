@@ -70,3 +70,51 @@ func procStatStartToken(pid int) string {
 	}
 	return fields[19]
 }
+
+// IsAncestorPID reports whether ancestor is a parent process of pid within a
+// bounded depth (e.g., an npm/node wrapper spawning a native harness binary).
+func IsAncestorPID(ancestor, pid int) bool {
+	if ancestor <= 1 || pid <= 1 || ancestor == pid {
+		return false
+	}
+	cur := pid
+	for range 6 {
+		ppid := parentPID(cur)
+		if ppid <= 1 || ppid == cur {
+			return false
+		}
+		if ppid == ancestor {
+			return true
+		}
+		cur = ppid
+	}
+	return false
+}
+
+func parentPID(pid int) int {
+	if runtime.GOOS == "linux" {
+		if data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat")); err == nil {
+			stat := string(data)
+			if end := strings.LastIndex(stat, ") "); end >= 0 {
+				fields := strings.Fields(stat[end+2:])
+				if len(fields) > 1 {
+					if ppid, err := strconv.Atoi(fields[1]); err == nil {
+						return ppid
+					}
+				}
+			}
+		}
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0
+	}
+	ppid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return 0
+	}
+	return ppid
+}

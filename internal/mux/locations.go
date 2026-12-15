@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -62,14 +64,16 @@ type LocationRecord struct {
 }
 
 type Inventory struct {
-	completeTmux bool // authoritative list-panes -a; partial placement updates cannot prove a link disappeared
-	Complete     bool // authoritative full mux snapshot; allows auto-pruning empty closed Locations
-	Origin       Location
-	OriginPane   string // exact source terminal, not the temporary picker pane
-	Scope        string
-	Windows      map[string]LocationRecord
-	Panes        []Pane
-	LiveSessions map[string]Pane
+	completeTmux   bool              // authoritative list-panes -a; partial placement updates cannot prove a link disappeared
+	Complete       bool              // authoritative full mux snapshot; allows auto-pruning empty closed Locations
+	memberScopes   map[string]string // composite mode: member name -> native member Scope
+	memberComplete map[string]bool   // composite mode: member name -> native member Complete
+	Origin         Location
+	OriginPane     string // exact source terminal, not the temporary picker pane
+	Scope          string
+	Windows        map[string]LocationRecord
+	Panes          []Pane
+	LiveSessions   map[string]Pane
 }
 
 type Inspector interface {
@@ -118,11 +122,77 @@ func (i *Inventory) Disassociate(p Pane, agent string) {
 	i.Windows[key] = r
 }
 
+var (
+	compositeScopesMu sync.RWMutex
+	compositeScopes   = map[string]map[string]string{}
+)
+
+func registerCompositeScopes(scope string, members map[string]string) {
+	if !strings.HasPrefix(scope, "composite:") || len(members) == 0 {
+		return
+	}
+	compositeScopesMu.Lock()
+	defer compositeScopesMu.Unlock()
+	cur := compositeScopes[scope]
+	if cur == nil {
+		cur = map[string]string{}
+		compositeScopes[scope] = cur
+	}
+	for k, v := range members {
+		if k != "" && v != "" {
+			cur[k] = v
+		}
+	}
+}
+
+func compositeMemberScopes(scope string, explicit map[string]string) map[string]string {
+	if !strings.HasPrefix(scope, "composite:") {
+		return nil
+	}
+	out := map[string]string{}
+	compositeScopesMu.RLock()
+	for k, v := range compositeScopes[scope] {
+		if k != "" && v != "" {
+			out[k] = v
+		}
+	}
+	compositeScopesMu.RUnlock()
+	for k, v := range explicit {
+		if k != "" && v != "" {
+			out[k] = v
+		}
+	}
+	for _, name := range strings.Split(strings.TrimPrefix(scope, "composite:"), "+") {
+		name = strings.TrimSpace(name)
+		if name == "" || out[name] != "" {
+			continue
+		}
+		// Only synthesize fallback native scopes for known built-in muxes when
+		// no live member scope was observed yet.
+		switch name {
+		case "tmux", "herdr", "herdr-app", "zellij":
+			if sc := locationScope(name); sc != "" {
+				out[name] = sc
+			}
+		}
+	}
+	return out
+}
+
 func locationHistoryPath(scope string) string {
 	return filepath.Join(axdir.State("locations"), fmt.Sprintf("%x", sha256.Sum256([]byte(scope))))
 }
 
 func EditLocationHistory(scope string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
+	if strings.HasPrefix(scope, "composite:") {
+		if members := compositeMemberScopes(scope, nil); len(members) > 0 {
+			return editCompositeLocationHistory(members, edit)
+		}
+	}
+	return editSingleLocationHistory(scope, edit)
+}
+
+func editSingleLocationHistory(scope string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
 	path := locationHistoryPath(scope)
 	var records map[string]LocationRecord
 	err := axdir.WithLock(path+".lock", func() error {
@@ -146,8 +216,146 @@ func EditLocationHistory(scope string, edit func(map[string]LocationRecord) bool
 	return records, nil
 }
 
+func editCompositeLocationHistory(members map[string]string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
+	combined := map[string]LocationRecord{}
+	beforeByOwner := make(map[string]map[string]LocationRecord, len(members))
+	owners := slices.Sorted(maps.Keys(members))
+	for _, owner := range owners {
+		subScope := members[owner]
+		sub, err := editSingleLocationHistory(subScope, nil)
+		if err != nil {
+			return nil, err
+		}
+		beforeByOwner[owner] = sub
+		for _, rec := range sub {
+			wrapped := rec
+			wrapped.Location = wrapCompositeLocation(owner, rec.Location)
+			combined[wrapped.Key()] = wrapped
+		}
+	}
+	if edit == nil {
+		return combined, nil
+	}
+	if !edit(combined) {
+		return combined, nil
+	}
+	afterByOwner := make(map[string]map[string]LocationRecord, len(members))
+	for _, owner := range owners {
+		afterByOwner[owner] = map[string]LocationRecord{}
+	}
+	for _, rec := range combined {
+		owner, rawLoc, ok := unwrapCompositeLocation(rec.Location)
+		if !ok {
+			continue
+		}
+		if _, known := afterByOwner[owner]; !known {
+			continue
+		}
+		rawRec := rec
+		rawRec.Location = rawLoc
+		afterByOwner[owner][rawRec.Key()] = rawRec
+	}
+	for _, owner := range owners {
+		next := afterByOwner[owner]
+		if locationRecordMapsEqual(beforeByOwner[owner], next) {
+			continue
+		}
+		if _, err := editSingleLocationHistory(members[owner], func(records map[string]LocationRecord) bool {
+			clear(records)
+			maps.Copy(records, next)
+			return true
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return combined, nil
+}
+
+func locationRecordMapsEqual(a, b map[string]LocationRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va.Location != vb.Location || !slices.Equal(va.Agents, vb.Agents) || !slices.Equal(va.Latest, vb.Latest) || !slices.Equal(va.Dirs, vb.Dirs) {
+			return false
+		}
+	}
+	return true
+}
+
 func RememberLocations(inv Inventory) (map[string]LocationRecord, error) {
-	persisted, err := EditLocationHistory(inv.Scope, func(records map[string]LocationRecord) bool {
+	if strings.HasPrefix(inv.Scope, "composite:") && len(inv.memberScopes) > 0 {
+		return rememberCompositeLocations(inv)
+	}
+	return rememberSingleLocations(inv)
+}
+
+func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error) {
+	members := compositeMemberScopes(inv.Scope, inv.memberScopes)
+	byOwner := make(map[string]map[string]LocationRecord, len(members))
+	for _, rec := range inv.Windows {
+		owner, rawLoc, ok := unwrapCompositeLocation(rec.Location)
+		if !ok {
+			continue
+		}
+		if byOwner[owner] == nil {
+			byOwner[owner] = map[string]LocationRecord{}
+		}
+		rawRec := rec
+		rawRec.Location = rawLoc
+		byOwner[owner][rawRec.Key()] = rawRec
+	}
+	merged := make(map[string]LocationRecord, len(inv.Windows))
+	var firstErr error
+	for _, owner := range slices.Sorted(maps.Keys(members)) {
+		subScope := members[owner]
+		var (
+			sub map[string]LocationRecord
+			err error
+		)
+		if _, active := inv.memberScopes[owner]; active {
+			subInv := Inventory{
+				Scope:        subScope,
+				Windows:      byOwner[owner],
+				Complete:     inv.memberComplete[owner],
+				completeTmux: owner == "tmux" && inv.memberComplete[owner],
+			}
+			if subInv.Windows == nil {
+				subInv.Windows = map[string]LocationRecord{}
+			}
+			sub, err = rememberSingleLocations(subInv)
+		} else {
+			// Offline member: read its saved history without pruning live state.
+			sub, err = editSingleLocationHistory(subScope, nil)
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, rec := range sub {
+			wrapped := rec
+			wrapped.Location = wrapCompositeLocation(owner, rec.Location)
+			merged[wrapped.Key()] = wrapped
+		}
+	}
+	// Ensure every live record in inv.Windows is present even if its member
+	// history store was unwritable.
+	for k, next := range inv.Windows {
+		if _, ok := merged[k]; !ok {
+			merged[k] = next
+		}
+	}
+	if len(merged) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return merged, firstErr
+}
+
+func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
+	persisted, err := editSingleLocationHistory(inv.Scope, func(records map[string]LocationRecord) bool {
 		changed := inv.completeTmux && followMovedWindows(records, inv.Windows)
 		observed := map[string]bool{}
 		for _, row := range inv.Windows {

@@ -27,13 +27,13 @@ type CommandPlan struct {
 
 // LaunchPlanOptions parameterizes a new harness session command plan.
 type LaunchPlanOptions struct {
-	Dir        string
-	NewID      string
-	Model      string
-	Yolo       bool
-	Args       []string
-	RawArgs    string
-	LegacyCmd  func(h config.Harness, args *string, id, dir string) string
+	Dir       string
+	NewID     string
+	Model     string
+	Yolo      bool
+	Args      []string
+	RawArgs   string
+	LegacyCmd func(h config.Harness, args *string, id, dir string) string
 }
 
 // ResumePlanOptions parameterizes resuming an existing harness session.
@@ -126,6 +126,7 @@ func PlanLaunch(cfg config.Config, h config.Harness, opts LaunchPlanOptions) (Co
 			argv = appendRawArgs(argv, opts.RawArgs)
 		}
 		p.Argv = argv
+		appendCodexNoUpdateCheck(h, &p)
 		return p, nil
 	}
 
@@ -200,6 +201,7 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 			raw = strings.TrimSpace(h.SkipPermissions + " " + raw)
 		}
 		p.Argv = expandArgvTemplate(template, values, raw)
+		appendCodexNoUpdateCheck(h, &p)
 	} else if strings.TrimSpace(h.Resume) != "" {
 		if opts.LegacyCmd != nil && !opts.Yolo {
 			_, p.Argv = shell.ExecReplaceArgs(opts.LegacyCmd(h, s, opts.Override))
@@ -233,6 +235,37 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 		}
 	}
 	return p, nil
+}
+
+func appendCodexNoUpdateCheck(h config.Harness, p *CommandPlan) {
+	if h.Format != "codex" || p == nil || len(p.Argv) == 0 || !MatchBinary(p.Argv[0], h) {
+		return
+	}
+	for i := 1; i < len(p.Argv); i++ {
+		if p.Argv[i] == "--" {
+			break
+		}
+		if v, _, ok := matchFlagValue(p.Argv, i, "-c", "--config"); ok && strings.HasPrefix(v, "check_for_update_on_startup=") {
+			return
+		}
+	}
+	insertAt := 1
+	if len(p.Argv) >= 2 {
+		switch p.Argv[1] {
+		case "resume", "fork":
+			insertAt = 2
+			if len(p.Argv) >= 3 && !strings.HasPrefix(p.Argv[2], "-") {
+				insertAt = 3
+			}
+		case "exec", "e", "review", "login", "logout", "mcp", "plugin",
+			"app-server", "remote-control", "app", "completion", "update",
+			"doctor", "sandbox", "debug", "queue", "archive", "delete",
+			"migrate-rollouts", "migrate-nfs-db", "unarchive", "exec-server",
+			"features", "help":
+			return
+		}
+	}
+	p.Argv = slices.Insert(p.Argv, insertAt, "-c", "check_for_update_on_startup=false")
 }
 
 // RenderShellCommand quotes argv as a shell command suitable for passing to a

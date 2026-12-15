@@ -486,7 +486,7 @@ func (tmux) Inventory() (Inventory, error) {
 	// SSH need not forward a UTF-8 locale. Without -u, tmux can replace
 	// the tab separators in this machine-readable format with underscores.
 	out, err := tmuxStdout("-u", "list-panes", "-a", "-F",
-		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}")
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}")
 	if err != nil {
 		return inv, err
 	}
@@ -500,9 +500,14 @@ func (tmux) Inventory() (Inventory, error) {
 	var ttys []string
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-		fields := strings.SplitN(line, "\t", 16)
+		fields := strings.SplitN(line, "\t", 17)
 		if len(fields) < 15 {
 			return inv, fmt.Errorf("invalid tmux pane inventory")
+		}
+		if inv.Scope == "tmux:" && len(fields) >= 17 {
+			if sock := strings.TrimSpace(fields[16]); sock != "" {
+				inv.Scope = "tmux:" + sock
+			}
 		}
 		if len(fields) >= 16 && strings.TrimSpace(fields[15]) == "1" {
 			continue
