@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
 import { buildLocationRows, fitSidebarWidth, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
@@ -1486,7 +1486,7 @@ export async function yankSessionID() {
 
 export function openSendBar() {
   const s = currentSession();
-  if (s && !canMutateSession(s)) return;
+  if (s && !canInteractSession(s)) return;
   if (!s || s.state !== "live") {
     flash("select a live session to send input", true);
     return;

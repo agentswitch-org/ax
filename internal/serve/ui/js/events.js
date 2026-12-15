@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, sessionKey, sessionPath, setMobileDrawer } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, sessionKey, sessionPath, setMobileDrawer } from "./state.js";
 import { locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
@@ -1242,7 +1242,7 @@ export function initEvents() {
     e.preventDefault();
     const s = currentSession();
     const text = $("send-input").value;
-    if (!text.trim() || !canMutateSession(s) || S.sendOpen !== sessionKey(s)) return;
+    if (!text.trim() || !canInteractSession(s) || S.sendOpen !== sessionKey(s)) return;
     $("send-input").value = "";
     try {
       await api(sessionPath(s, "/send"), {
@@ -1255,7 +1255,7 @@ export function initEvents() {
 
   $("send-int-btn").addEventListener("click", async () => {
     const s = currentSession();
-    if (!canMutateSession(s) || S.sendOpen !== sessionKey(s)) return;
+    if (!canInteractSession(s) || S.sendOpen !== sessionKey(s)) return;
     try {
       await api(sessionPath(s, "/send"), {
         method: "POST",
@@ -1447,9 +1447,21 @@ export function initEvents() {
     selectLocByIndex(idx);
   });
 
-  $("modal-backdrop").addEventListener("click", (e) => {
-    if (e.target === $("modal-backdrop")) closeModal();
+  let modalBackdropDown = false;
+  $("modal-backdrop").addEventListener("mousedown", (e) => {
+    modalBackdropDown = e.target === $("modal-backdrop");
   });
+  $("modal-backdrop").addEventListener("click", (e) => {
+    const sel = String(window.getSelection?.() || "");
+    if (modalBackdropDown && e.target === $("modal-backdrop") && !sel) closeModal();
+    modalBackdropDown = false;
+  });
+
+  // Pause auto-dismiss while hovering over error toasts or the status footer so users can copy text.
+  for (const el of [$("flash-error"), $("footer-bar")]) {
+    el?.addEventListener("mouseenter", () => { S.flashHover = true; });
+    el?.addEventListener("mouseleave", () => { S.flashHover = false; });
+  }
 
   // Auth form
 

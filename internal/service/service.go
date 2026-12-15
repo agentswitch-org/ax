@@ -1383,22 +1383,26 @@ type SendOptions struct {
 	Interrupt bool   `json:"interrupt,omitempty"`
 }
 
-// Send delivers text or Ctrl-C to a running Session through its multiplexer.
+// Send delivers text or Ctrl-C to a running Session through its multiplexer
+// (or forwards over SSH for a configured remote peer Session).
 func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := localKey(opts.ID); err != nil {
-		return err
-	}
+	id := strings.TrimSpace(opts.ID)
 	cfg, m, err := s.configAndMux()
 	if err != nil {
+		return err
+	}
+	if host, remoteID, isPeer := strings.Cut(id, "/"); isPeer {
+		return peerSend(ctx, cfg, host, remoteID, opts)
+	}
+	if err := localKey(id); err != nil {
 		return err
 	}
 	if m == nil || !m.Active() {
 		return ErrNoMux
 	}
-	id := strings.TrimSpace(opts.ID)
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if err == nil {
 		id = sess.ID

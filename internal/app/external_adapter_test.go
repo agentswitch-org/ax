@@ -186,7 +186,8 @@ func TestIndexOnlyAdapterLegacyTemplates(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ cmd, id string }{
-		{strings.Join(lp.Argv, " "), "new-id"}, {strings.Join(rp.Argv, " "), "saved"},
+		{decodeEncodedPowerShell(strings.Join(lp.Argv, " ")), "new-id"},
+		{decodeEncodedPowerShell(strings.Join(rp.Argv, " ")), "saved"},
 		{decodeEncodedPowerShell(launchCmd(h, &args, "new-id", s.Dir)), "new-id"},
 		{decodeEncodedPowerShell(resumeCmd(h, s, &args)), "saved"},
 	} {

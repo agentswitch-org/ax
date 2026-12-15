@@ -65,9 +65,13 @@ func defaultFetchPeer(ctx context.Context, h config.Host) (wire.Report, error) {
 	return rep, nil
 }
 
+func validPeerSessionID(id string) bool {
+	return id != "" && !strings.HasPrefix(id, "-") && !strings.ContainsAny(id, "/\\\x00")
+}
+
 func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit int, includeTools bool) ([]session.Turn, error) {
 	h, ok := findConfiguredHost(cfg, host)
-	if !ok || id == "" || strings.HasPrefix(id, "-") || strings.ContainsAny(id, "/\\\x00") {
+	if !ok || !validPeerSessionID(id) {
 		return nil, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
 	}
 	argv, err := remoteAXArgv(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
@@ -99,6 +103,63 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 		turns = append(turns, session.Turn{Role: turn.Role, Text: turn.Text, Time: at})
 	}
 	return turns, nil
+}
+
+func peerSend(ctx context.Context, cfg config.Config, host, id string, opts SendOptions) error {
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok || !validPeerSessionID(id) {
+		return fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+	}
+	args := []string{"send"}
+	if opts.Interrupt {
+		args = append(args, "--interrupt")
+	}
+	if !opts.Enter {
+		args = append(args, "--no-enter")
+	}
+	args = append(args, id)
+	if opts.Text != "" {
+		args = append(args, "--", opts.Text)
+	}
+	argv, err := remoteAXArgv(h, false, args...)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := remoteHostExec(pctx, argv); err != nil {
+		return fmt.Errorf("send to peer Session: %w", err)
+	}
+	return nil
+}
+
+func peerTerminalPlan(cfg config.Config, host, id string, opts TerminalOptions) (TerminalPlan, error) {
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok || !validPeerSessionID(id) {
+		return TerminalPlan{}, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+	}
+	args := []string{"attach", id}
+	if opts.Yolo {
+		args = append(args, "--yolo")
+	}
+	if extra := strings.TrimSpace(opts.Args); extra != "" {
+		args = append(args, "--args", extra)
+	}
+	argv, err := remoteAXArgv(h, true, args...)
+	if err != nil {
+		return TerminalPlan{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	key := host + "/" + id
+	return TerminalPlan{
+		Argv:      argv,
+		Env:       defaultTermEnv(),
+		UnsetEnv:  []string{"TMUX", "TMUX_PANE"},
+		Label:     key,
+		Target:    host,
+		Mode:      "remote-ssh",
+		SessionID: key,
+		Options:   opts,
+	}, nil
 }
 
 func peerBackoff(fails int) time.Duration {

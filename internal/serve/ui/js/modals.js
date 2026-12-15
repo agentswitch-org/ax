@@ -283,6 +283,7 @@ export function renderColumnsModal() {
   const bd = $("modal-backdrop");
   bd.querySelectorAll(".pop-row[data-pi]").forEach((el) => {
     el.addEventListener("click", () => {
+      if (String(window.getSelection?.() || "")) return;
       m.cursor = Number(el.dataset.pi);
       toggleColumnInModal();
     });
@@ -784,7 +785,7 @@ export function renderNewSessionModal() {
   const bd = $("modal-backdrop");
   bd.querySelectorAll(".ns-row[data-nsf]").forEach((el) => {
     el.addEventListener("click", (event) => {
-      if (event.target === $("ns-edit-in")) return;
+      if (event.target === $("ns-edit-in") || String(window.getSelection?.() || "")) return;
       const idx = Number(el.dataset.nsf);
       const f = m.fields[idx];
       m.cursor = idx;
@@ -806,6 +807,7 @@ export function renderNewSessionModal() {
   });
   bd.querySelectorAll("[data-nsdd]").forEach((el) => {
     el.addEventListener("click", (ev) => {
+      if (String(window.getSelection?.() || "")) return;
       ev.stopPropagation();
       m.ddCursor = Number(el.dataset.nsdd);
       commitNewSessionDropdown();
@@ -1048,7 +1050,11 @@ export function renderDestinationModal() {
     `<span><b class="c-bold">enter</b> ${esc(m.verb)}  <b class="c-bold">i</b> filter  <b class="c-bold">esc</b> cancel</span>`, 540);
 
   $("modal-backdrop").querySelectorAll(".pop-row[data-mi]").forEach((el) => {
-    el.addEventListener("click", () => { m.cursor = Number(el.dataset.mi); executeDestinationModal(); });
+    el.addEventListener("click", () => {
+      if (String(window.getSelection?.() || "")) return;
+      m.cursor = Number(el.dataset.mi);
+      executeDestinationModal();
+    });
   });
   bindPopupFilter(m, renderDestinationModal);
 }

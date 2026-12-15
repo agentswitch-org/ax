@@ -255,18 +255,45 @@ export function keyFor(act, fallback = "") {
   return S.keysFromServer ? "" : fallback;
 }
 
-export function flash(msg, isErr = false) {
+export function clearFlash() {
+  clearTimeout(S.flashTimer);
+  S.flashTimer = null;
   const alert = $("flash-error");
-  if (alert) alert.textContent = isErr && (S.target || S.modal || isMobile()) ? msg : "";
-  S.flashText = msg;
-  S.flashIsErr = isErr;
+  if (alert) alert.innerHTML = "";
+  S.flashText = "";
+  S.flashIsErr = false;
+  renderFooter();
+}
+
+function scheduleFlashClear(delayMs) {
   clearTimeout(S.flashTimer);
   S.flashTimer = setTimeout(() => {
-    if (alert) alert.textContent = "";
-    S.flashText = "";
-    S.flashIsErr = false;
-    renderFooter();
-  }, isErr ? 4000 : 1600);
+    const sel = typeof window !== "undefined" && window.getSelection ? String(window.getSelection() || "") : "";
+    if (S.flashHover || sel.length > 0) {
+      scheduleFlashClear(1500);
+      return;
+    }
+    clearFlash();
+  }, delayMs);
+}
+
+export function flash(msg, isErr = false) {
+  const alert = $("flash-error");
+  if (alert) {
+    if (isErr && msg) {
+      alert.innerHTML = `<span class="flash-msg">${esc(msg)}</span><button type="button" class="flash-close" aria-label="Dismiss error" title="Dismiss">×</button>`;
+      alert.querySelector(".flash-close")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        S.flashHover = false;
+        clearFlash();
+      });
+    } else {
+      alert.innerHTML = "";
+    }
+  }
+  S.flashText = msg;
+  S.flashIsErr = isErr;
+  scheduleFlashClear(isErr ? 8000 : 2000);
   renderFooter();
 }
 
@@ -377,10 +404,19 @@ export function sessionPath(s, suffix = "") {
   return `/api/v1/sessions/${encodeURIComponent(sessionKey(s))}${suffix}${host}`;
 }
 
+export function canInteractSession(s) {
+  if (!sessionKey(s)) return false;
+  if (S.readOnly) {
+    flash("read-only mode", true);
+    return false;
+  }
+  return true;
+}
+
 export function canMutateSession(s) {
   if (!sessionKey(s)) return false;
   if (S.readOnly) flash("read-only mode", true);
-  else if (sessionHost(s)) flash("Remote peer Session actions are not supported from this node", true);
+  else if (sessionHost(s)) flash("This action is only available for local Sessions (open the Session to send prompts or attach PTY)", true);
   else return true;
   return false;
 }

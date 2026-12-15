@@ -14,6 +14,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/google/uuid"
 )
 
@@ -290,22 +291,27 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 		return TargetLayout{}, matchErr
 	}
 
-	// Dormant session: present as a clean single-pane Target surface.
+	// Dormant or remote unlocated session: present as a clean single-pane Target surface.
 	label := cmp.Or(matched.Name, matched.Title, matched.Key)
 	paneKind := "agent"
 	if matched.Harness == "shell" {
 		paneKind = "shell"
 	}
+	isLive := matched.State == state.Live
+	paneID := "dormant:" + matched.Key
+	if isLive && matched.Host != "" {
+		paneID = "remote:" + matched.Key
+	}
 	return TargetLayout{
 		Label:        label,
 		Mux:          snap.Mux,
-		Live:         false,
+		Live:         isLive,
 		Controllable: false,
 		WindowWidth:  120,
 		WindowHeight: 40,
-		ActivePaneID: "dormant:" + matched.Key,
+		ActivePaneID: paneID,
 		Panes: []TargetPane{{
-			PaneID:    "dormant:" + matched.Key,
+			PaneID:    paneID,
 			Left:      0,
 			Top:       0,
 			Width:     120,

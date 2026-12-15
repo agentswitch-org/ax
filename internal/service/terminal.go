@@ -54,11 +54,14 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 		return TerminalPlan{}, err
 	}
 	id = strings.TrimSpace(id)
-	if err := localKey(id); err != nil {
-		return TerminalPlan{}, err
-	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {
+		return TerminalPlan{}, err
+	}
+	if host, remoteID, isPeer := strings.Cut(id, "/"); isPeer {
+		return peerTerminalPlan(cfg, host, remoteID, opts)
+	}
+	if err := localKey(id); err != nil {
 		return TerminalPlan{}, err
 	}
 
@@ -180,10 +183,10 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 			return TerminalPlan{}, err
 		}
 		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), sess.ID)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return TerminalPlan{}, err
 		}
-		if p.ID != "" {
+		if err == nil && p.ID != "" {
 			return s.planTmuxViewerForPane(ctx, p, sess.ID, plan.Label, sess.Harness, plan.Options.HideStatus)
 		}
 		select {

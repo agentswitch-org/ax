@@ -461,8 +461,12 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 					lastAt = resolveNativeActivity(key, sample.screenHash, p.OutputAt)
 				}
 			}
-			row := session.Session{Details: session.Details{ID: key, Harness: name, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: lastAt}, LivePane: p.Target()}
-			if name == screenHarness {
+			rowHarness := name
+			if name == "ssh" {
+				rowHarness = inferSSHPaneHarness(p, names)
+			}
+			row := session.Session{Details: session.Details{ID: key, Harness: rowHarness, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: lastAt}, LivePane: p.Target()}
+			if name == screenHarness || (name == "ssh" && rowHarness == screenHarness) {
 				row.Model = p.ScreenModel
 			}
 			row.LastOpened = meta.OpenedAt(key)
@@ -492,6 +496,27 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 		inv.LiveSessions[key] = p
 	}
 	return rows
+}
+
+func inferSSHPaneHarness(p mux.Pane, names map[string]bool) string {
+	win := strings.TrimSpace(p.Location.Window)
+	if win != "" {
+		// view.WindowTitle formats remote windows as "[prefix]host:dir·harness"
+		// and Service.Launch formats them as "host:harness:dir".
+		if i := strings.LastIndex(win, "·"); i >= 0 {
+			cand := strings.TrimSpace(win[i+len("·"):])
+			if names[cand] {
+				return cand
+			}
+		}
+		for _, part := range strings.Split(win, ":") {
+			cand := strings.TrimSpace(part)
+			if names[cand] {
+				return cand
+			}
+		}
+	}
+	return ""
 }
 
 func nativeID(scope string, p mux.Pane, name string) string {

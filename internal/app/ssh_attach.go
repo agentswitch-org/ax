@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -48,7 +49,71 @@ func (a App) sshTmuxCommand(name string, h config.Harness, s session.Session, ov
 	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
 		pid = e.PID
 	}
-	return sshTmuxRoute(path, persist, inv.Panes, pid, h, s, override)
+	argv, err := sshTmuxRoute(path, persist, inv.Panes, pid, h, s, override)
+	if err != nil || len(argv) < 4 || argv[1] != "attach-session" {
+		return argv, err
+	}
+	// Harnesses wrapped in isolated PTY runners (e.g. systemd-run --pty with
+	// PrivatePIDs=yes) have no controlling tty in the host namespace, so kernel
+	// TIOCSWINSZ updates the PTY size without delivering SIGWINCH. Forward
+	// SIGWINCH on attach and future client resizes so the TUI always fills the
+	// attached viewport.
+	if pids := findSessionSignalPIDs(s.ID, pid); len(pids) > 0 {
+		target := argv[3]
+		var parts []string
+		for _, p := range pids {
+			parts = append(parts, strconv.Itoa(p))
+		}
+		winch := "kill -WINCH " + strings.Join(parts, " ") + " 2>/dev/null || true"
+		_ = exec.Command(path, "set-hook", "-t", target, "client-resized", "run-shell -b '"+winch+"'").Run()
+		_ = exec.Command(path, "run-shell", "-b", "sleep 0.15; "+winch).Run()
+	}
+	return argv, nil
+}
+
+// findSessionSignalPIDs locates running processes owned by the current user
+// that belong to session id (including harnesses running inside PrivatePIDs
+// systemd-run transient units where the live-state PID is the root sudo wrapper).
+func findSessionSignalPIDs(sessionID string, fallbackPID int) []int {
+	var out []int
+	seen := map[int]bool{}
+	add := func(p int) {
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if runtime.GOOS == "linux" && sessionID != "" {
+		selfPID := os.Getpid()
+		entries, err := os.ReadDir("/proc")
+		if err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					continue
+				}
+				p, err := strconv.Atoi(ent.Name())
+				if err != nil || p <= 1 || p == selfPID {
+					continue
+				}
+				raw, err := os.ReadFile(filepath.Join("/proc", ent.Name(), "cmdline"))
+				if err != nil || len(raw) == 0 {
+					continue
+				}
+				cmdline := strings.ReplaceAll(string(raw), "\x00", " ")
+				if !strings.Contains(cmdline, sessionID) {
+					continue
+				}
+				base := filepath.Base(strings.SplitN(string(raw), "\x00", 2)[0])
+				switch base {
+				case "ax", "tmux", "ssh", "sshd", "sh", "bash", "zsh", "sudo", "systemd-run":
+					continue
+				}
+				add(p)
+			}
+		}
+	}
+	add(fallbackPID)
+	return out
 }
 
 // tmux list-panes exits 1 both for an absent server and for real failures

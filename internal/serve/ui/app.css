@@ -117,8 +117,17 @@ html, body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   user-select: text;
+  -webkit-user-select: text;
 }
-body.dragging, body.dragging * { user-select: none !important; }
+#header, #header *, #target-bar, #target-bar *, #footer-bar, #footer-bar *,
+#modal-backdrop, .modal-box, .modal-box *, #flash-error, #flash-error *,
+.surf-alert, .surf-alert *, .pane-foot, .pane-foot *, .empty-state, .empty-state *,
+.sess-row, .sess-row *, .loc-row, .loc-row *, .preview-body, .preview-body *,
+.pop-row, .pop-row *, .help-row, .help-row *, .ns-row, .ns-row * {
+  user-select: text;
+  -webkit-user-select: text;
+}
+body.dragging, body.dragging * { user-select: none !important; -webkit-user-select: none !important; }
 [hidden] { display: none !important; }
 button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .target-icon-btn:focus-visible,
 .pane-chip:focus-visible, .loc-fold-btn:focus-visible, .rail-icon-btn:focus-visible {
@@ -1222,17 +1231,45 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
 /* Bottom Status Footer */
 #flash-error:not(:empty) {
   position: fixed;
-  z-index: 50;
+  z-index: 60;
   bottom: max(12px, env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
   width: max-content;
-  max-width: 95vw;
+  max-width: min(680px, 95vw);
   padding: 8px 12px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--red);
+  border-radius: 4px;
   background: var(--surface-1);
-  pointer-events: none;
+  color: var(--red);
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
 }
+#flash-error .flash-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#flash-error .flash-close {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+#flash-error .flash-close:hover { color: var(--bright); }
 #footer-bar {
   height: 28px;
   padding: 0 12px;
@@ -2046,7 +2083,6 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   color: var(--cyan);
   font-weight: 700;
   flex: 0 0 auto;
-  user-select: none;
 }
 .surf-prompt-body {
   flex: 1 1 0;
@@ -2468,7 +2504,6 @@ strong > .md-code { font-weight: 600; }
   font-weight: 700;
   color: var(--dim);
   flex: 0 0 auto;
-  user-select: none;
 }
 .surf-cmd:focus-within .surf-cmd-glyph { color: var(--cyan); }
 .surf-cmd-in {

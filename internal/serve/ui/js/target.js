@@ -1,4 +1,4 @@
-import { $, S, api, applyHighlight, canMutateSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
+import { $, S, api, applyHighlight, canInteractSession, canMutateSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 
@@ -46,7 +46,7 @@ export function activeTargetPane() {
 
 export function effectivePaneMode(pane) {
   const T = S.target;
-  if (!pane || sessionHost(paneSession(pane))) return "surface";
+  if (!pane) return "surface";
   if (T && T.paneModes && T.paneModes[pane.pane_id]) {
     if (T.paneModes[pane.pane_id] === "pty" && !S.terminalEnabled) return "surface";
     return T.paneModes[pane.pane_id];
@@ -342,7 +342,7 @@ export function togglePaneMode(paneId) {
   const pane = targetPaneById(paneId);
   if (!pane) return;
   const sess = paneSession(pane);
-  if (sess && !canMutateSession(sess)) return;
+  if (sess && !canInteractSession(sess)) return;
   const cur = effectivePaneMode(pane);
   const next = cur === "surface" ? "pty" : "surface";
   if (next === "surface" && pane.kind === "shell" && !pane.session_id) {
@@ -956,7 +956,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     ? `<span class="chat-ctx-bar" title="Context window usage: ${ctxPct}%${esc(ctxDetail)}"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span>`
     : "";
   const modelChip = sess && sess.model ? `<span class="pv-model-chip" title="Active model: ${esc(sess.model)}">${esc(sess.model)}</span>` : "";
-  const yoloBtn = sess && pane.kind === "agent" && !S.readOnly
+  const yoloBtn = sess && pane.kind === "agent" && !S.readOnly && !sessionHost(sess)
     ? `<button type="button" class="pane-chip yolo-icon-btn${sess.yolo ? " active-yolo" : ""}" data-act="yolo" title="${sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">☠︎</button>`
     : "";
   let modeBtn = "";
@@ -1114,13 +1114,18 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   const T = S.target;
   if (!T || !pane || !pane.session_id) return;
   const sess = paneSession(pane);
-  if (!canMutateSession(sess)) return;
+  if (!canInteractSession(sess)) return;
+  const remote = !!sessionHost(sess);
+  if (remote && sess.state !== "live") {
+    flash("Remote Session is stopped — switch to PTY (t) to resume on the remote host", true);
+    return;
+  }
   if (ta) { ta.value = ""; autoSize?.(); }
   const st = ensurePaneTurnState(pane);
   const gen = S.navGen;
   try {
     let resumedFromDormant = false;
-    if (sess.state !== "live" && (pane.session || sess.state !== undefined)) {
+    if (!remote && sess.state !== "live" && (pane.session || sess.state !== undefined)) {
       await api(sessionPath(sess, "/resume"), {
         method: "POST",
         body: JSON.stringify({ no_focus: true }),
@@ -1150,7 +1155,7 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
 
 export async function interruptPane(pane) {
   const sess = paneSession(pane);
-  if (!canMutateSession(sess)) return;
+  if (!canInteractSession(sess)) return;
   try {
     await api(sessionPath(sess, "/send"), {
       method: "POST",
@@ -1305,7 +1310,7 @@ export function mountPanePTY(pane, mount) {
   const T = S.target;
   if (!T || !mount) return;
   const sess = paneSession(pane);
-  if (sess && !canMutateSession(sess)) return;
+  if (sess && !canInteractSession(sess)) return;
   const pid = pane.pane_id;
   disposePanePTY(pid);
   if (typeof window.Terminal !== "function" || !window.FitAddon) {
@@ -1335,7 +1340,7 @@ export function mountPanePTY(pane, mount) {
   const cols = Math.max(20, xterm.cols || 100);
   const rows = Math.max(5, xterm.rows || 32);
   const loc = (T.layout && T.layout.location) || {};
-  const isLiveTmuxPane = loc.session_id && stripCompositeJS(loc.session_id).startsWith("$") && pid.startsWith("%");
+  const isLiveTmuxPane = !sessionHost(sess) && loc.session_id && stripCompositeJS(loc.session_id).startsWith("$") && pid.startsWith("%");
 
   let wsPath = "";
   const params = new URLSearchParams();
@@ -1358,7 +1363,8 @@ export function mountPanePTY(pane, mount) {
   params.set("rows", String(rows));
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}${wsPath}?${params.toString()}`);
+  const sep = wsPath.includes("?") ? "&" : "?";
+  const ws = new WebSocket(`${proto}//${location.host}${wsPath}${sep}${params.toString()}`);
   ws.binaryType = "arraybuffer";
 
   const encoder = new TextEncoder();

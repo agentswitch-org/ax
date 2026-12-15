@@ -242,3 +242,54 @@ func TestSharedPeerTargetSelectsExactSession(t *testing.T) {
 		t.Fatal(layout, err)
 	}
 }
+
+func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "cx-001", Transport: "ssh cx-001", Ax: "/home/worker/.local/bin/ax"}
+	cfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
+	svc := New(Options{
+		Mux:        mux.New("none"),
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return nil
+		},
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{SchemaVersion: wire.SchemaVersion, Sessions: []wire.Session{
+				{Details: session.Details{ID: "qwen-1", Harness: "pi", Title: "Qwen 4"}, Runtime: state.Runtime{State: state.Live}},
+			}}, nil
+		},
+	})
+	svc.refreshPeerAsync(host)
+
+	// Unlocated live remote peer session must still report Live: true in SessionTargetLayout.
+	layout, err := svc.SessionTargetLayout(t.Context(), "cx-001/qwen-1")
+	if err != nil || !layout.Live || layout.ActivePaneID != "remote:cx-001/qwen-1" {
+		t.Fatalf("unexpected remote SessionTargetLayout: %+v err=%v", layout, err)
+	}
+
+	// Send forwards cleanly to configured remote host via SSH ax send.
+	orig := remoteHostExec
+	t.Cleanup(func() { remoteHostExec = orig })
+	var gotArgv []string
+	remoteHostExec = func(_ context.Context, argv []string) ([]byte, error) {
+		gotArgv = slices.Clone(argv)
+		return nil, nil
+	}
+	if err := svc.Send(t.Context(), SendOptions{ID: "cx-001/qwen-1", Text: "hello qwen", Enter: true}); err != nil {
+		t.Fatalf("Send(peer) failed: %v", err)
+	}
+	wantSend := []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "cx-001", "'/home/worker/.local/bin/ax' 'send' 'qwen-1' '--' 'hello qwen'"}
+	if !slices.Equal(gotArgv, wantSend) {
+		t.Fatalf("Send(peer) argv = %q, want %q", gotArgv, wantSend)
+	}
+
+	// PlanSessionTerminal builds an interactive SSH attach plan without requiring a local mux.
+	plan, err := svc.PlanSessionTerminal(t.Context(), "cx-001/qwen-1", TerminalOptions{})
+	if err != nil {
+		t.Fatalf("PlanSessionTerminal(peer) failed: %v", err)
+	}
+	wantTerm := []string{"ssh", "-t", "cx-001", "'/home/worker/.local/bin/ax' 'attach' 'qwen-1'"}
+	if plan.Mode != "remote-ssh" || !slices.Equal(plan.Argv, wantTerm) {
+		t.Fatalf("PlanSessionTerminal(peer) = %+v, want Mode=remote-ssh Argv=%q", plan, wantTerm)
+	}
+}
