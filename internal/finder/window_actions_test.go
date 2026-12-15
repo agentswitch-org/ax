@@ -61,7 +61,7 @@ func TestPlacementHints(t *testing.T) {
 		t.Fatalf("unexpected Locations hints: %q", line)
 	}
 	help := view.StripANSI(view.Help(p.km, p.sc.rows, p.sc.cols))
-	if !strings.Contains(help, "create an empty mux location") {
+	if !strings.Contains(strings.Join(strings.Fields(help), " "), "│ t create an empty Location") {
 		t.Fatal("context-aware creation shortcut missing from help")
 	}
 }

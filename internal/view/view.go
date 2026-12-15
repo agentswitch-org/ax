@@ -170,7 +170,7 @@ var registry = []column{
 	{"archived", "Arch", 4, false, "archived session marker"},
 	{"harness", "Harness", 11, false, "the agent tool (claude, codex, ...)"},
 	{"state", "State", 5, false, "live / idle / crashed marker"},
-	{"spin", "", 1, false, "status indicator: needs-you / unread / working"},
+	{"spin", "", spinColumnWidth, false, "status indicator: needs-you / unread / working"},
 	{"activity", "Act", 10, false, "what the session is doing right now"},
 	{"yolo", "", 3, false, "YOLO: permission bypass reported or requested at launch"},
 	{"name", "Session", 36, false, "session name, or transcript title when unnamed"},

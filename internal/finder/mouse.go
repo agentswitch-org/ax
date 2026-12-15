@@ -224,7 +224,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			p.gesture = mouseGesture{}
 			return false
 		}
-		width := clampColW(gesture.width + m.x - gesture.x)
+		width := view.ClampColumnWidthFor(gesture.column, gesture.width+m.x-gesture.x)
 		if width != view.ColumnWidth(p.Config, gesture.index) {
 			if !p.gesture.dragged {
 				p.Config.ColWidths = maps.Clone(p.Config.ColWidths)
@@ -480,7 +480,13 @@ func (p *picker) columnBoundaryAt(x int) int {
 
 func (p *picker) navControlAt(x int) string {
 	body, _ := p.navbarParts()
-	line := view.StripANSI(body) // Target names are not controls.
+	line := view.StripANSI(body)
+	prefix, _, found := strings.Cut(line, "↻")
+	if !found || x >= view.Width(line) {
+		return ""
+	}
+	x -= view.Width(prefix)
+	status := view.StripANSI(p.statusSegment())
 	controls := []struct{ key, label string }{
 		{"state", "↻ " + view.Pad(p.stateLabel(), stateLabelWidth)},
 		{"group", "Group: ↻ " + view.Pad(view.Clip(groupLabel(p.groupBy), 9), 9)},
@@ -489,8 +495,8 @@ func (p *picker) navControlAt(x int) string {
 		controls = append(controls, struct{ key, label string }{"mux", "↻ " + label})
 	}
 	for _, control := range controls {
-		if at := strings.Index(line, control.label); at >= 0 {
-			left := view.Width(line[:at])
+		if at := strings.Index(status, control.label); at >= 0 {
+			left := view.Width(status[:at])
 			if x >= left && x < left+view.Width(control.label) {
 				return control.key
 			}

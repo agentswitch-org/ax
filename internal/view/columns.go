@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	ColumnWidthMin = 2
-	ColumnWidthMax = 240
+	spinColumnWidth = 1
+	ColumnWidthMin  = 2
+	ColumnWidthMax  = 240
 )
 
 type ColumnPreference struct {
@@ -23,8 +24,12 @@ type ColumnSetting struct {
 	Visible bool
 }
 
-func ClampColumnWidth(w int) int {
-	return min(max(w, ColumnWidthMin), ColumnWidthMax)
+func ClampColumnWidthFor(key string, w int) int {
+	minimum := ColumnWidthMin
+	if ColKey(key) == "spin" {
+		minimum = spinColumnWidth
+	}
+	return min(max(w, minimum), ColumnWidthMax)
 }
 
 func ConfiguredColumns(cfg config.Config) []ColumnSetting {
@@ -72,7 +77,7 @@ func ColumnSettings(cfg config.Config, prefs []ColumnPreference, hasRemoteHosts 
 		if override.Width > 0 {
 			ci.Width = override.Width
 		}
-		ci.Width = ClampColumnWidth(ci.Width)
+		ci.Width = ClampColumnWidthFor(ci.Key, ci.Width)
 		rows = append(rows, ColumnSetting{ci, visible})
 	}
 	return rows

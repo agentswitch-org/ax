@@ -133,11 +133,10 @@ func (p *picker) navbarParts() (string, string) {
 	if p.muxControlLabel() == "" {
 		backend = p.locations.backend()
 		if backend == "" || backend == "composite" {
-			backend = p.hostMux
-		}
-		if backend == "" {
 			if muxes := p.locations.activeMuxes(); len(muxes) > 0 {
 				backend = muxes[0]
+			} else {
+				backend = p.hostMux
 			}
 		}
 	}

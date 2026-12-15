@@ -10,11 +10,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-const (
-	colWidthMin  = view.ColumnWidthMin
-	colWidthMax  = view.ColumnWidthMax
-	colWidthStep = 2
-)
+const colWidthStep = 2
 
 type colRow struct {
 	key     string
@@ -22,10 +18,6 @@ type colRow struct {
 	help    string
 	visible bool
 	width   int
-}
-
-func clampColW(w int) int {
-	return view.ClampColumnWidth(w)
 }
 
 func (p *picker) columnPreferences() []view.ColumnPreference {
@@ -52,7 +44,7 @@ func (p *picker) currentColRows() []colRow {
 	rows := p.savedColRows()
 	for i, row := range rows {
 		if w := p.Config.ColWidths[row.key]; w > 0 {
-			rows[i].width = clampColW(w)
+			rows[i].width = view.ClampColumnWidthFor(row.key, w)
 		}
 	}
 	return rows
@@ -76,7 +68,7 @@ func (p *picker) setColLayout(rows []colRow) {
 		if r.visible {
 			cols = append(cols, r.key)
 		}
-		widths[r.key] = clampColW(r.width)
+		widths[r.key] = view.ClampColumnWidthFor(r.key, r.width)
 	}
 	p.Config.Columns = cols
 	p.Config.ColWidths = widths
@@ -92,7 +84,7 @@ func (p *picker) applyColRows(rows []colRow) bool {
 	previous := p.colPrefs
 	p.colPrefs = make([]colPref, 0, len(rows))
 	for _, r := range rows {
-		p.colPrefs = append(p.colPrefs, colPref{Key: r.key, Visible: r.visible, Width: clampColW(r.width)})
+		p.colPrefs = append(p.colPrefs, colPref{Key: r.key, Visible: r.visible, Width: view.ClampColumnWidthFor(r.key, r.width)})
 	}
 	if !p.saveCurrentPrefs() {
 		p.colPrefs = previous
@@ -119,7 +111,7 @@ func (p *picker) resizeColumn(delta int) {
 	rows := p.baseColRows()
 	for i := range rows {
 		if rows[i].key == key {
-			rows[i].width = clampColW(view.ColumnWidth(p.Config, p.selCol) + delta)
+			rows[i].width = view.ClampColumnWidthFor(key, view.ColumnWidth(p.Config, p.selCol)+delta)
 			delete(p.expandedCols, key)
 			if !p.applyColRows(rows) {
 				return
@@ -276,7 +268,7 @@ func (p *picker) columnEditor() {
 					if strings.ContainsRune("-<_", e.r) {
 						d = -d
 					}
-					rows[i].width = clampColW(rows[i].width + d)
+					rows[i].width = view.ClampColumnWidthFor(rows[i].key, rows[i].width+d)
 					delete(expanded, rows[i].key)
 				}
 			default:

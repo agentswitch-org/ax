@@ -239,6 +239,60 @@ func TestFilteredLocationCreation(t *testing.T) {
 	}
 }
 
+func TestCompositeLocationControlsFollowSelectedOwner(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc.out, p.sc.cols = out, 360
+	tab := mux.Location{Instance: "herdr::fixture", SessionID: "s", Session: "studio", WindowID: "t", Window: "editor"}
+	window := mux.Location{Instance: "tmux::fixture", SessionID: "$1", Session: "dev", WindowID: "@1", Window: "api"}
+	other := mux.Location{Instance: "tmux::fixture", SessionID: "$2", Session: "tools", WindowID: "@2", Window: "log"}
+	live := map[string]mux.LocationRecord{tab.Key(): {Location: tab}, window.Key(): {Location: window}, other.Key(): {Location: other}}
+	p.locations = locationSidebar{scope: "composite:fixture", focused: true, live: live, records: live}
+	p.locations.rebuild()
+	popup := func(key rune) string {
+		t.Helper()
+		p.sc.lastFrame = nil
+		p.sc.events = make(chan ev, 1)
+		p.sc.events <- ev{t: evCtrlC}
+		p.handle(ev{t: evRune, r: key})
+		var body []string
+		for _, line := range p.sc.lastFrame {
+			body = append(body, ansiSkip(line, p.sidebarWidth()))
+		}
+		return view.StripANSI(strings.Join(body, "\n"))
+	}
+	p.chooseLocation(locationRow{Location: tab})
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "t new tab in studio") || !strings.Contains(hint, "M reorder") || strings.Contains(hint, "S swap") {
+		t.Errorf("Herdr hints: %q", hint)
+	}
+	if !strings.Contains(popup('t'), "New tab ") {
+		t.Error("expected the Herdr tab prompt")
+	}
+	if frame := popup('M'); !strings.Contains(frame, "Reorder tab") || !strings.Contains(frame, "Left") || !strings.Contains(frame, "Right") {
+		t.Error("Herdr did not offer native left/right reorder")
+	}
+	if popup('S') != "" || !strings.Contains(p.flashText, "does not support swapping Targets") {
+		t.Error("Herdr did not reject swap")
+	}
+	p.chooseLocation(locationRow{Location: window})
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "t new window in dev") || !strings.Contains(hint, "M move") || !strings.Contains(hint, "S swap") {
+		t.Errorf("tmux hints: %q", hint)
+	}
+	if !strings.Contains(popup('t'), "New window ") {
+		t.Error("expected the tmux window prompt")
+	}
+	for _, key := range "MS" {
+		frame := popup(key)
+		if !strings.Contains(frame, "tools") || strings.Contains(frame, "studio") || strings.Contains(frame, "log") != (key == 'S') {
+			t.Errorf("%c should offer only tmux destinations", key)
+		}
+	}
+}
+
 func TestLocationCloseKeysRequireConfirmation(t *testing.T) {
 	p := mousePicker(t, "stacked")
 	for _, closed := range []bool{false, true} {
@@ -875,6 +929,38 @@ func TestCollapsibleParentLocations(t *testing.T) {
 	p.handleLocationKey(ev{t: evRune, r: 'l'})
 	if p.locations.focused {
 		t.Fatal("second l on expanded parent should focus Sessions")
+	}
+}
+
+func TestMuxHeaderCountsLiveOwnersWhileBrowsingHistory(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.hostMux = "tmux"
+	tmuxLoc := mux.Location{Instance: "tmux::fixture", SessionID: "work", WindowID: "1"}
+	offline := mux.Location{Instance: "herdr::fixture", SessionID: "studio", WindowID: "2"}
+	l := &p.locations
+	*l = locationSidebar{
+		scope: "composite:fixture", focused: true, hideClosed: true,
+		muxNames: []string{"tmux", "zellij"},
+		live:     map[string]mux.LocationRecord{tmuxLoc.Key(): {Location: tmuxLoc}},
+		records:  map[string]mux.LocationRecord{tmuxLoc.Key(): {Location: tmuxLoc}, offline.Key(): {Location: offline}},
+	}
+	l.rebuild()
+	p.handle(ev{t: evRune, r: 'o'})
+	if l.hideClosed || p.muxControlLabel() != "tmux +1" {
+		t.Errorf("showing closed Locations changed the active mux count: %q", view.StripANSI(p.navbar()))
+	}
+	l.muxNames = nil
+	p.hostMux = "herdr"
+	if header := view.StripANSI(p.navbar()); strings.Contains(header, "tmux +") || !strings.HasSuffix(header, "tmux") {
+		t.Errorf("only tmux is active: %q", header)
+	}
+	p.handle(ev{t: evRune, r: 'X'})
+	if l.muxFilter != "herdr" || len(l.visible) != 5 || l.visible[3].Location != offline || !l.visible[3].closed {
+		t.Fatalf("offline history not browsable: %q %+v", l.muxFilter, l.visible)
+	}
+	p.handle(ev{t: evRune, r: 'o'})
+	if l.muxFilter != "" || !l.hideClosed {
+		t.Fatal("hiding closed Locations retained the history-only filter")
 	}
 }
 

@@ -1459,7 +1459,7 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		if p.locations.typing {
 			add("esc", "clear")
 		} else {
-			if len(p.locations.activeMuxes()) > 1 || p.locations.muxFilter != "" {
+			if len(p.locations.browsableMuxes()) > 1 || p.locations.muxFilter != "" {
 				add(p.km.Key(keys.MuxFilter), "mux:"+cmp.Or(p.locations.muxFilter, "all"))
 			}
 			add(p.km.Key(keys.Filter), "filter")
@@ -1487,8 +1487,13 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			}
 			add("s", "sort")
 			if r.WindowID != "" && !r.closed {
-				add("M", "move")
-				if mux.Controls(p.locations.backend()).Swap {
+				controls := p.locations.selectedControls()
+				if controls.Reorder {
+					add("M", "reorder "+controls.ChildName)
+				} else {
+					add("M", "move")
+				}
+				if controls.Swap {
 					add("S", "swap")
 				}
 			}
@@ -1515,7 +1520,7 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		if p.locations.scope != "" {
 			add(p.km.Key(keys.ToggleClosed), p.locations.closedHint())
 		}
-		if len(p.locations.activeMuxes()) > 1 || p.locations.muxFilter != "" {
+		if len(p.locations.browsableMuxes()) > 1 || p.locations.muxFilter != "" {
 			add(p.km.Key(keys.MuxFilter), "mux:"+cmp.Or(p.locations.muxFilter, "all"))
 		}
 		add(p.km.Key(keys.ToggleArchived), "archive")

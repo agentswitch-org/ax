@@ -7,6 +7,25 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
+func TestResolveSpinWidth(t *testing.T) {
+	visible := true
+	cfg := config.Config{ColumnDefaults: []config.ColumnDefault{{Key: "spin", Visible: &visible}}}
+	for _, tc := range []struct {
+		prefs []ColumnPreference
+		want  int
+	}{
+		{nil, 1},
+		{[]ColumnPreference{{Key: " Spin ", Visible: true, Width: 1}}, 1},
+		{[]ColumnPreference{{Key: "spin", Visible: true, Width: 3}}, 3},
+		{[]ColumnPreference{{Key: "spin", Visible: true, Width: 300}}, ColumnWidthMax},
+	} {
+		cols, widths := ResolveColumns(cfg, tc.prefs, false)
+		if !slices.Contains(cols, "spin") || widths["spin"] != tc.want {
+			t.Errorf("prefs %v: columns %v, spin width %d, want %d", tc.prefs, cols, widths["spin"], tc.want)
+		}
+	}
+}
+
 func TestResolveColumns(t *testing.T) {
 	t.Setenv("TMUX", "")
 	t.Setenv("ZELLIJ", "")

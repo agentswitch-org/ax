@@ -184,13 +184,47 @@ func TestColumnResizeKeysPersistAndKeepAutoFitIndependent(t *testing.T) {
 	if reopened.Config.ColWidths["title"] != 52 || reopened.Config.ColWidths["dir"] != baseWidth {
 		t.Fatalf("reopen lost manual widths or persisted auto-fit: %v", reopened.Config.ColWidths)
 	}
-	p.resizeColumn(colWidthMax * 2)
-	if p.Config.ColWidths["title"] != colWidthMax {
+	p.resizeColumn(view.ColumnWidthMax * 2)
+	if p.Config.ColWidths["title"] != view.ColumnWidthMax {
 		t.Fatal("widen exceeded maximum")
 	}
-	p.resizeColumn(-colWidthMax * 2)
-	if p.Config.ColWidths["title"] != colWidthMin {
+	p.resizeColumn(-view.ColumnWidthMax * 2)
+	if p.Config.ColWidths["title"] != view.ColumnWidthMin {
 		t.Fatal("narrow exceeded minimum")
+	}
+}
+
+func TestSpinWidthSurvivesColumnEditorAndResize(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.Config.Columns = []string{"spin", "name"}
+	p.selCol, p.sortCol = 0, 1
+	for _, input := range []string{"\r", "+--\r"} {
+		runColumnKeys(t, p, decodeString(t, input)...)
+		if header := view.StripANSI(p.sc.lastFrame[1]); !strings.HasPrefix(header, "   │Session") {
+			t.Errorf("Columns preview widened spin: %q", header)
+		}
+		saved := loadPrefs().Columns
+		if len(saved) == 0 || saved[0] != (colPref{Key: "spin", Visible: true, Width: 1}) || view.ColumnWidth(p.Config, 0) != 1 {
+			t.Fatalf("Columns saved spin incorrectly: %+v, widths %v", saved, p.Config.ColWidths)
+		}
+		p.colPrefs = saved
+		p.applySavedColLayout()
+		if view.ColumnWidth(p.Config, 0) != 1 {
+			t.Fatalf("spin after reload: %v", p.Config.ColWidths)
+		}
+	}
+	p.handle(ev{t: evRune, r: '['})
+	if view.ColumnWidth(p.Config, 0) != 1 {
+		t.Fatal("keyboard resize widened spin")
+	}
+	pointer(p, mouseDown, 3, 1)
+	pointer(p, mouseDrag, 6, 1)
+	if view.ColumnWidth(p.Config, 0) != 4 {
+		t.Fatal("drag did not widen spin")
+	}
+	pointer(p, mouseUp, 2, 1)
+	if view.ColumnWidth(p.Config, 0) != 1 || loadPrefs().Columns[0].Width != 1 {
+		t.Fatal("drag did not restore the one-cell minimum")
 	}
 }
 
@@ -363,18 +397,21 @@ func TestColumnWidthAdjustsRenderAndClamps(t *testing.T) {
 	base := view.StripANSI(view.Columns(p.Config, 0, 0, false))
 
 	rows := p.currentColRows()
-	rows[0].width = clampColW(rows[0].width + colWidthStep)
+	rows[0].width += colWidthStep
 	p.setColLayout(rows)
 	wide := view.StripANSI(view.Columns(p.Config, 0, 0, false))
 	if len(wide) != len(base)+colWidthStep {
 		t.Fatalf("header width delta = %d, want %d", len(wide)-len(base), colWidthStep)
 	}
 
-	if clampColW(colWidthMax+100) != colWidthMax {
-		t.Fatalf("over-max not clamped: %d", clampColW(colWidthMax+100))
+	rows[0].width = view.ColumnWidthMax + 100
+	rows[1].width = view.ColumnWidthMin - 100
+	p.setColLayout(rows)
+	if got := view.ColumnWidth(p.Config, 0); got != view.ColumnWidthMax {
+		t.Fatalf("over-max not clamped: %d", got)
 	}
-	if clampColW(colWidthMin-100) != colWidthMin {
-		t.Fatalf("under-min not clamped: %d", clampColW(colWidthMin-100))
+	if got := view.ColumnWidth(p.Config, 1); got != view.ColumnWidthMin {
+		t.Fatalf("under-min not clamped: %d", got)
 	}
 }
 

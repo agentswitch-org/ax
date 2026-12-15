@@ -95,7 +95,23 @@ func locationOwner(loc mux.Location) string {
 	return owner
 }
 
+func (l *locationSidebar) selectedControls() mux.LocationControls {
+	owner := locationOwner(l.selected.Location)
+	if l.selected.SessionID == "" {
+		owner = l.muxFilter
+	}
+	return mux.Controls(cmp.Or(owner, l.backend()))
+}
+
 func (l *locationSidebar) activeMuxes() []string {
+	return l.muxes(false)
+}
+
+func (l *locationSidebar) browsableMuxes() []string {
+	return l.muxes(!l.hideClosed || l.unavailable)
+}
+
+func (l *locationSidebar) muxes(includeHistory bool) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(name string) {
@@ -107,10 +123,12 @@ func (l *locationSidebar) activeMuxes() []string {
 	for _, name := range l.muxNames {
 		add(name)
 	}
-	for _, rec := range l.live {
-		add(locationOwner(rec.Location))
+	if !l.unavailable {
+		for _, rec := range l.live {
+			add(locationOwner(rec.Location))
+		}
 	}
-	if !l.hideClosed || l.unavailable {
+	if includeHistory {
 		for _, rec := range l.records {
 			add(locationOwner(rec.Location))
 		}
@@ -218,7 +236,7 @@ func (l *locationSidebar) matches(key string) bool {
 }
 
 func (l *locationSidebar) rebuild() {
-	if l.muxFilter != "" && !slices.Contains(l.activeMuxes(), l.muxFilter) {
+	if l.muxFilter != "" && !slices.Contains(l.browsableMuxes(), l.muxFilter) {
 		l.muxFilter = ""
 	}
 	if l.muxFilter != "" && l.selected.SessionID != "" && locationOwner(l.selected.Location) != l.muxFilter {
@@ -541,7 +559,7 @@ func (p *picker) drawLocations(lines []string, w int) {
 	if p.gesture.target == "locations-divider" {
 		color = "36"
 	}
-	multiMux := len(l.activeMuxes()) > 1
+	multiMux := len(l.browsableMuxes()) > 1
 	for y := 1; y < len(lines); y++ {
 		label := ""
 		i := top + y - first
@@ -1268,7 +1286,7 @@ func (p *picker) toggleClosed() {
 
 func (p *picker) cycleMuxFilter() {
 	l := &p.locations
-	muxes := l.activeMuxes()
+	muxes := l.browsableMuxes()
 	if len(muxes) < 2 {
 		if l.muxFilter != "" {
 			l.muxFilter = ""
@@ -1323,7 +1341,7 @@ func (l *locationSidebar) creation() (parent mux.Location, kind string) {
 	if l.unavailable || len(l.visible) == 0 || l.selected.unlocated {
 		return
 	}
-	controls := mux.Controls(cmp.Or(l.muxFilter, l.backend()))
+	controls := l.selectedControls()
 	if l.selected.SessionID == "" {
 		if l.muxFilter != "" {
 			parent.Instance = l.muxFilter + "::"
@@ -1342,7 +1360,7 @@ func (l *locationSidebar) creation() (parent mux.Location, kind string) {
 func (p *picker) createLocation() {
 	parent, kind := p.locations.creation()
 	if kind == "" {
-		p.notice = "Cannot create here; select All Locations, Live Locations, or a live " + mux.Controls(cmp.Or(p.locations.muxFilter, p.locations.backend())).ParentName
+		p.notice = "Cannot create here; select All Locations, Live Locations, or a live " + p.locations.selectedControls().ParentName
 		return
 	}
 	header := ""
@@ -1377,7 +1395,7 @@ func (p *picker) editLocation(key string) {
 	if r.SessionID == "" || len(l.visible) == 0 {
 		return
 	}
-	backend := l.backend()
+	controls := l.selectedControls()
 	verb, value := "", ""
 	var dest locationRow
 	switch key {
@@ -1401,11 +1419,12 @@ func (p *picker) editLocation(key string) {
 		if r.closed || r.WindowID == "" {
 			return
 		}
-		if mux.Controls(backend).Reorder {
-			if key != "M" {
-				return
-			}
-			choice := p.chooseView("Move target", []string{"Left", "Right"})
+		if key == "S" && !controls.Swap {
+			p.flash("This multiplexer does not support swapping Targets")
+			return
+		}
+		if key == "M" && controls.Reorder {
+			choice := p.chooseView("Reorder "+controls.ChildName, []string{"Left", "Right"})
 			if choice < 0 {
 				return
 			}
@@ -1415,9 +1434,10 @@ func (p *picker) editLocation(key string) {
 			if key == "S" {
 				verb = "swap"
 			}
+			owner := locationOwner(r.Location)
 			var choices []locationRow
 			for _, d := range l.rows {
-				if d.closed || d.SessionID == "" {
+				if d.closed || d.SessionID == "" || locationOwner(d.Location) != owner {
 					continue
 				}
 				if verb == "move" && d.WindowID == "" && d.ParentKey() != r.ParentKey() || verb == "swap" && d.WindowID != "" && d.Key() != r.Key() {
@@ -1466,7 +1486,7 @@ func (p *picker) editLocation(key string) {
 						record.Window = value
 					} else {
 						record.Session = value
-						if mux.Controls(backend).NamedParentID && !r.closed {
+						if controls.NamedParentID && !r.closed {
 							delete(records, k)
 							record.SessionID = value
 						}
@@ -1481,7 +1501,7 @@ func (p *picker) editLocation(key string) {
 			return
 		}
 	}
-	if !r.closed && mux.Controls(backend).NamedParentID && verb == "rename" && r.WindowID == "" {
+	if !r.closed && controls.NamedParentID && verb == "rename" && r.WindowID == "" {
 		l.selected.SessionID = value
 	}
 	p.refreshLocations()

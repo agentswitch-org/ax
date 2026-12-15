@@ -9,6 +9,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -73,6 +74,46 @@ func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 	pointer(p, mouseUp, x, 3)
 	if p.groupBy != "" {
 		t.Fatal("releasing outside a control activated it")
+	}
+}
+
+func TestClippedMuxControlClicks(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.hostMux = "tmux"
+	p.locations = locationSidebar{scope: "composite:fixture", muxNames: []string{"herdr", "tmux"}}
+	p.locations.rebuild()
+	p.hostFilter = "界"
+	for _, prefix := range []string{"↻", "↻ t", "↻ tmux", "↻ tmux +"} {
+		p.sc.cols = view.Width(" ax  "+view.StripANSI(p.statusSegment())) - view.Width("↻ tmux +1") + view.Width(prefix)
+		line := view.StripANSI(p.frameLines()[0])
+		if !strings.HasSuffix(line, prefix) {
+			t.Fatalf("expected clipped prefix %q: %q", prefix, line)
+		}
+		left := p.sc.cols - view.Width(prefix)
+		if p.navControlAt(left-1) == "mux" || p.navControlAt(p.sc.cols) == "mux" {
+			t.Errorf("mux hit extends past %q", prefix)
+		}
+		for x := left; x < p.sc.cols; x++ {
+			if p.navControlAt(x) != "mux" {
+				t.Errorf("mux miss at cell %d of %q", x, line)
+				break
+			}
+		}
+	}
+	click(p, p.sc.cols-1, 0)
+	if p.locations.muxFilter != "herdr" {
+		t.Fatalf("click did not cycle the mux filter: %q", p.locations.muxFilter)
+	}
+	p.locations.origin = mux.Location{SessionID: "s", Session: "dev", WindowID: "w", Window: "↻ herdr"}
+	p.sc.cols = view.Width(" ax  "+p.statusSegment()+"  ← dev / ↻ herdr") - view.Width("erdr")
+	body, suffix := p.navbarParts()
+	if !strings.HasSuffix(view.StripANSI(body), "↻ h") || !strings.Contains(view.StripANSI(suffix), "↻ herdr") {
+		t.Fatalf("expected clipped mux beside the Target: %q", view.StripANSI(body+suffix))
+	}
+	for x := view.Width(body); x < p.sc.cols; x++ {
+		if p.navControlAt(x) != "" {
+			t.Fatalf("Target suffix was treated as a control at cell %d", x)
+		}
 	}
 }
 

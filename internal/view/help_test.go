@@ -69,6 +69,24 @@ func TestHelpShowsEveryBinding(t *testing.T) {
 	}
 }
 
+func TestLocationHelpSeparatesReorderAndSwap(t *testing.T) {
+	km := keys.Build[[]string](nil)
+	out := StripANSI(HelpFiltered(km, 40, 90, "locations"))
+	_, locations, _ := strings.Cut(out, "LOCATIONS")
+	locations = strings.Join(strings.Fields(locations), " ")
+	for _, want := range []string{
+		"t create an empty Location",
+		"M move Target or reorder tab left/right",
+		"S swap Targets in tmux",
+		"s reverse Location sort order",
+		"o show or hide closed Locations",
+	} {
+		if !strings.Contains(locations, want) {
+			t.Errorf("missing %q in Location help:\n%s", want, out)
+		}
+	}
+}
+
 func TestHelpKeyColumnAligned(t *testing.T) {
 	km := keys.Build[[]string](nil)
 	out := Help(km, 60, 200)
