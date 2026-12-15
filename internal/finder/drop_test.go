@@ -42,17 +42,18 @@ func TestSessionDropPreviewsWithoutFiltering(t *testing.T) {
 				}
 				return got, nil
 			}
-			p.marks["7"] = true // starting outside a selection moves just the pressed row
+			p.marks["7"] = true                 // starting outside a selection moves just the pressed row
+			dstY := p.locations.firstRowY() + 3 // All(0), Live(1), work(2), api(3)
 			pointer(p, mouseDown, g.list.x+8, g.list.y+1)
 			pointer(p, mouseDrag, g.list.x+2, g.list.y+5)
-			pointer(p, mouseDrag, 4, 4)
+			pointer(p, mouseDrag, 4, dstY)
 			if calls != 0 || p.locations.focused || p.locations.selected != (locationRow{}) || len(p.matches) != 40 || p.visual >= 0 || p.cursor != 1 {
 				t.Fatal("drag committed early, filtered the list, or kept a diagonal range")
 			}
-			if frame := p.frameLines(); !strings.HasPrefix(view.StripANSI(frame[4]), "→ ") || !strings.Contains(view.StripANSI(p.footerLine()), "Move 1 → work / api") {
+			if frame := p.frameLines(); !strings.HasPrefix(view.StripANSI(frame[dstY]), "→ ") || !strings.Contains(view.StripANSI(p.footerLine()), "Move 1 → work / api") {
 				t.Fatal("missing destination preview")
 			}
-			if pointer(p, mouseUp, 4, 4) || calls != 1 || p.locations.selected.Location != dst || p.gesture.target != "" || len(p.marks) != 0 || p.lastClickKey != "" {
+			if pointer(p, mouseUp, 4, dstY) || calls != 1 || p.locations.selected.Location != dst || p.gesture.target != "" || len(p.marks) != 0 || p.lastClickKey != "" {
 				t.Fatalf("drop did not finish in the destination: %d calls, %q", calls, p.notice)
 			}
 		})
@@ -68,10 +69,11 @@ func TestSessionDragKeepsMarkedRowsUntilRelease(t *testing.T) {
 	pointer(p, mouseUp, x, y+2)
 	p.handleMouse(mouseEvent{action: mouseDown, x: x, y: y + 5, mods: 16})
 	pointer(p, mouseUp, x, y+5)
+	dstY := p.locations.firstRowY() + 3
 	pointer(p, mouseDown, x, y+2)
-	pointer(p, mouseDrag, 4, 4)
+	pointer(p, mouseDrag, 4, dstY)
 	p.handle(ev{t: evEsc})
-	pointer(p, mouseUp, 4, 4)
+	pointer(p, mouseUp, 4, dstY)
 	if !slices.Equal(ids(p.selection()), []string{"1", "2", "5"}) || p.locations.focused {
 		t.Fatalf("Esc lost the selection: %v", p.marks)
 	}
@@ -83,7 +85,7 @@ func TestSessionDragKeepsMarkedRowsUntilRelease(t *testing.T) {
 	}
 	// A terminal can coalesce all intermediate motion before the release.
 	pointer(p, mouseDown, x, y+5)
-	pointer(p, mouseUp, 4, 4)
+	pointer(p, mouseUp, 4, dstY)
 	if p.locations.selected.Location != dst || len(p.marks) != 0 {
 		t.Fatal("marked drop failed:", p.notice)
 	}
@@ -101,13 +103,14 @@ func TestSessionDropSelectionAndPartialFailure(t *testing.T) {
 		}
 		return parent, map[string]error{"4": errors.New("cannot move")}
 	}
+	parentY := p.locations.firstRowY() + 2
 	pointer(p, mouseDown, g.list.x+6, g.list.y+4)
 	pointer(p, mouseDrag, g.list.x+1, g.list.y)
-	pointer(p, mouseDrag, 3, 3)
+	pointer(p, mouseDrag, 3, parentY)
 	if !strings.Contains(view.StripANSI(p.footerLine()), "separate Targets in work") {
 		t.Fatal("missing separate Target hint")
 	}
-	pointer(p, mouseUp, 3, 3)
+	pointer(p, mouseUp, 3, parentY)
 	if !strings.Contains(p.notice, "4: cannot move") || len(p.marks) != 1 || !p.marks["4"] || p.visual >= 0 {
 		t.Fatalf("failed Session not retained: %v, %s", p.marks, p.notice)
 	}
@@ -150,16 +153,17 @@ func TestSessionDropRejectsInvalidOrChangedLocations(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			p, mx, dst := sessionDropPicker(t, "stacked")
 			g := p.geometry()
-			x, y := 4, 4
+			first := p.locations.firstRowY()
+			x, y := 4, first+3
 			switch scenario {
 			case "all":
-				y = 1
+				y = first
 			case "live":
-				y = 2
+				y = first + 1
 			case "unlocated":
-				y = 5
+				y = first + 4
 			case "blank":
-				y = 6
+				y = first + 5
 			case "closed":
 				delete(mx.inv.Windows, dst.Key())
 				p.applyLocations(&mx.inv, nil)

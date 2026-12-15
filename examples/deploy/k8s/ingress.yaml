@@ -1,0 +1,32 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ax-gateway
+  labels:
+    app.kubernetes.io/name: ax-gateway
+  annotations:
+    # Long-lived SSE (/api/v1/events) and WebSocket PTY (/api/v1/sessions/*/terminal) streams.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    # Uncomment if authenticating through oauth2-proxy (e.g. Microsoft Entra ID):
+    # nginx.ingress.kubernetes.io/auth-url: "https://$host/oauth2/auth"
+    # nginx.ingress.kubernetes.io/auth-signin: "https://$host/oauth2/start?rd=$escaped_request_uri"
+    # nginx.ingress.kubernetes.io/auth-response-headers: "X-Auth-Request-Email,X-Auth-Request-User"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - ax.example.com
+      secretName: ax-example-com-tls
+  rules:
+    - host: ax.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ax-gateway
+                port:
+                  name: http

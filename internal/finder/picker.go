@@ -366,7 +366,7 @@ type groupRow struct {
 }
 
 func (p *picker) groupByDims() []string {
-	dims := []string{"", "dir", "host"}
+	dims := []string{"", "host", "dir", "harness", "location", "model", "run", "state"}
 	for _, k := range session.LabelKeys(p.Sessions) {
 		dims = append(dims, "tag:"+k)
 	}
@@ -417,20 +417,48 @@ func groupKeys(m map[string]bool, folded bool) []string {
 }
 
 func (p *picker) pivotKey(s session.Session) (string, string) {
+	key := session.Key(s)
 	switch {
-	case p.groupBy == "dir":
-		return cmp.Or(s.Dir, "\x00nodir"), view.TildePath(s.Dir)
-	case p.groupBy == "run":
-		if s.Group == "" {
-			return "\x00solo:" + session.Key(s), "(no run)"
-		}
-		return s.Group, s.Group
 	case p.groupBy == "host":
 		return cmp.Or(s.Host, "\x00local"), view.HostLabel(s.Host)
+	case p.groupBy == "dir":
+		return cmp.Or(s.Dir, "\x00nodir"), view.TildePath(s.Dir)
+	case p.groupBy == "harness":
+		return cmp.Or(s.Harness, "\x00unknown"), cmp.Or(s.Harness, "(unknown)")
+	case p.groupBy == "location":
+		loc := p.Meta[key].Locator
+		if loc == "" {
+			return "\x00noloc", "(no location)"
+		}
+		return loc, loc
+	case p.groupBy == "model":
+		if s.Model == "" {
+			return "\x00nomodel", "(unknown model)"
+		}
+		return s.Model, s.Model
+	case p.groupBy == "run":
+		if s.Group == "" {
+			return "\x00solo:" + key, "(no run)"
+		}
+		return s.Group, s.Group
+	case p.groupBy == "state":
+		m := p.Meta[key]
+		switch {
+		case needsAttention(m.Waiting):
+			return "0:needs", "Needs you"
+		case isWorking(m):
+			return "1:working", "Working"
+		case m.State == state.Live:
+			return "2:live", "Live"
+		case m.State == state.Crash:
+			return "3:crash", "Crash"
+		default:
+			return "4:stopped", "Stopped"
+		}
 	case strings.HasPrefix(p.groupBy, "tag:"):
-		key := strings.TrimPrefix(p.groupBy, "tag:")
-		if v := session.LabelValue(s.Labels, key); v != "" {
-			return v, key + "=" + v
+		tk := strings.TrimPrefix(p.groupBy, "tag:")
+		if v := session.LabelValue(s.Labels, tk); v != "" {
+			return v, tk + "=" + v
 		}
 		return "\x00untagged", "(untagged)"
 	}
@@ -1338,8 +1366,12 @@ func (p *picker) statusSegment() string {
 		}
 		return view.ANSI("36", loadSpinner[p.frame%len(loadSpinner)]) + " " + view.ANSI("2", "loading sessions…")
 	}
+	// Global scope bar: Host + Mux scope filters (narrowing both Locations & Sessions)
+	// plus attention alert and active mode badges.
 	var segs []string
-	// Uniform left-to-right control order: Mux, State, Group, Host.
+	if hostSeg := p.hostControlSegment(); hostSeg != "" {
+		segs = append(segs, hostSeg)
+	}
 	if label := p.muxControlLabel(); label != "" {
 		if p.locations.muxFilter != "" {
 			segs = append(segs, view.ANSI("2", "Mux: ")+view.ANSI("36", "↻ ")+view.ANSI("1;36", label))
@@ -1351,15 +1383,30 @@ func (p *picker) statusSegment() string {
 	} else if backend := p.singleMuxLabel(); backend != "" {
 		segs = append(segs, view.ANSI("2", "Mux: "+backend))
 	}
-	segs = append(segs,
-		view.ANSI("2", "State: ")+view.ANSI("36", "↻ ")+p.stateLabel(),
-		view.ANSI("2", "Group: ")+view.ANSI("36", "↻ ")+groupLabel(p.groupBy),
-	)
-	if hostSeg := p.hostControlSegment(); hostSeg != "" {
-		segs = append(segs, hostSeg)
-	}
 	if n := p.attention; n > 0 {
 		segs = append(segs, view.ANSI("1;31", "⚑ "+strconv.Itoa(n)+" need"+singularS(n)+" you"))
+	}
+	if p.visual >= 0 {
+		segs = append(segs, view.ANSI("1;33", "visual:"+strconv.Itoa(len(p.visualSessions()))))
+	}
+	if n := len(p.marks); n > 0 {
+		segs = append(segs, view.ANSI("1;35", "sel:"+strconv.Itoa(n)))
+	}
+	if p.awaitingBind {
+		segs = append(segs, view.ANSI("1;33", "bind▸"))
+	}
+	return strings.Join(segs, "  ")
+}
+
+// sessionsToolbarSegment renders Session-pane view controls (State filter +
+// Group organization + active Session query/fold indicators) on row y=1.
+func (p *picker) sessionsToolbarSegment() string {
+	if p.loading {
+		return ""
+	}
+	segs := []string{
+		view.ANSI("2", "State: ") + view.ANSI("36", "↻ ") + p.stateLabel(),
+		view.ANSI("2", "Group: ") + view.ANSI("36", "↻ ") + groupLabel(p.groupBy),
 	}
 	if p.groupFilter != "" {
 		segs = append(segs, view.ANSI("1;35", "group:"+p.groupFilter))
@@ -1372,7 +1419,7 @@ func (p *picker) statusSegment() string {
 			}
 		}
 		if folded > 0 {
-			segs = append(segs, view.ANSI("2", fmt.Sprintf("%d groups folded", folded)))
+			segs = append(segs, view.ANSI("2", fmt.Sprintf("%d folded", folded)))
 		}
 	}
 	switch p.committed {
@@ -1381,16 +1428,15 @@ func (p *picker) statusSegment() string {
 	case mContent:
 		segs = append(segs, view.ANSI("1;36", "search:"+p.query))
 	}
-	if p.visual >= 0 {
-		segs = append(segs, view.ANSI("1;33", "visual:"+strconv.Itoa(len(p.visualSessions()))))
-	}
-	if n := len(p.marks); n > 0 {
-		segs = append(segs, view.ANSI("1;35", "sel:"+strconv.Itoa(n)))
-	}
-	if p.awaitingBind {
-		segs = append(segs, view.ANSI("1;33", "bind▸"))
-	}
 	return strings.Join(segs, "  ")
+}
+
+func (p *picker) sessionsToolbarLine(w int) string {
+	seg := p.sessionsToolbarSegment()
+	if seg == "" {
+		return ""
+	}
+	return view.Fit("  "+seg, w)
 }
 
 func isWorking(m view.RowMeta) bool {
@@ -1841,23 +1887,30 @@ var pickerActions = map[keys.Action]func(*picker){
 	keys.ColNarrow:       func(p *picker) { p.resizeColumn(-colWidthStep) },
 	keys.ColWiden:        func(p *picker) { p.resizeColumn(colWidthStep) },
 	keys.ResetView:       (*picker).resetView,
-	keys.Machines:        func(p *picker) { p.cycleFilter(p.machineNames(), &p.hostFilter) },
-	keys.Groups:          func(p *picker) { p.cycleFilter(p.groupNames(), &p.groupFilter) },
-	keys.Filter:          (*picker).enterAllFilter,
-	keys.Yank:            (*picker).yankSel,
-	keys.Mark:            (*picker).toggleMark,
-	keys.Visual:          (*picker).toggleVisual,
-	keys.Label:           (*picker).labelEditor,
-	keys.Rename:          (*picker).renameRow,
-	keys.ToggleArchived:  (*picker).toggleArchived,
-	keys.Move:            (*picker).moveSelected,
-	keys.OpenWin:         (*picker).reopenWindows,
-	keys.ToggleClosed:    (*picker).toggleClosed,
-	keys.MuxFilter:       (*picker).cycleMuxFilter,
-	keys.GroupBy:         (*picker).chooseGroupBy,
-	keys.Columns:         (*picker).columnEditor,
-	keys.Help:            (*picker).showHelp,
-	keys.MuxBindings:     (*picker).muxBindings,
+	keys.Machines: func(p *picker) {
+		p.cycleFilter(p.machineNames(), &p.hostFilter)
+		if p.locations.hostFilter != p.hostFilter {
+			p.locations.hostFilter = p.hostFilter
+			p.locations.rebuild()
+			p.recompute()
+		}
+	},
+	keys.Groups:         func(p *picker) { p.cycleFilter(p.groupNames(), &p.groupFilter) },
+	keys.Filter:         (*picker).enterAllFilter,
+	keys.Yank:           (*picker).yankSel,
+	keys.Mark:           (*picker).toggleMark,
+	keys.Visual:         (*picker).toggleVisual,
+	keys.Label:          (*picker).labelEditor,
+	keys.Rename:         (*picker).renameRow,
+	keys.ToggleArchived: (*picker).toggleArchived,
+	keys.Move:           (*picker).moveSelected,
+	keys.OpenWin:        (*picker).reopenWindows,
+	keys.ToggleClosed:   (*picker).toggleClosed,
+	keys.MuxFilter:      (*picker).cycleMuxFilter,
+	keys.GroupBy:        (*picker).chooseGroupBy,
+	keys.Columns:        (*picker).columnEditor,
+	keys.Help:           (*picker).showHelp,
+	keys.MuxBindings:    (*picker).muxBindings,
 }
 
 func (p *picker) dispatch(a keys.Action) bool {

@@ -37,6 +37,7 @@ archives:
       - README.md
       - CHANGELOG.md
       - config.example.toml
+      - man/ax.1
       - tmux/ax.tmux
       - herdr/navigation.lua
       - herdr/navigation.zsh
@@ -60,6 +61,8 @@ nfpms:
     contents:
       - src: README.md
         dst: /usr/share/doc/ax/README.md
+      - src: man/ax.1
+        dst: /usr/share/man/man1/ax.1
       - src: LICENSE
         dst: /usr/share/doc/ax/LICENSE
       - src: THIRD-PARTY-NOTICES
@@ -110,6 +113,8 @@ homebrew_casks:
       To teach your coding agents to use AX, run `ax skill setup` as your user.
     binaries:
       - ax
+    manpages:
+      - man/ax.1
     hooks:
       post:
         install: |

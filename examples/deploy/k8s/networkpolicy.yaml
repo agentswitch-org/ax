@@ -1,0 +1,32 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ax-gateway-ingress-only
+  labels:
+    app.kubernetes.io/name: ax-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ax-gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    # Restrict port 7742 strictly to the ingress controller pods (both
+    # namespaceSelector AND podSelector in the SAME `from` entry so unrelated
+    # pods in the ingress namespace cannot spoof identity headers). Adjust
+    # labels to match your cluster's ingress controller / oauth2-proxy.
+    #
+    # Note: Most CNIs (Cilium, Calico, Flannel) allow host kubelet probes
+    # implicitly. If your CNI applies NetworkPolicy to kubelet probes, add a
+    # separate `from: [{ ipBlock: { cidr: <node-cidr> } }]` rule for probes.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+              app.kubernetes.io/component: controller
+      ports:
+        - protocol: TCP
+          port: 7742

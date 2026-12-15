@@ -1,4 +1,4 @@
-import { $, LOC_ICONS, S, attentionLevel, esc, isMobile, saveLocCollapsed, saveSplits, sessionKey } from "./state.js";
+import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, saveLocCollapsed, saveLocGroupBy, saveSplits, sessionKey } from "./state.js";
 import { recomputeAndRender, renderNavbar, renderPromptAndHints } from "./sessions.js";
 
 export function toggleLocParentFold(parentKey) {
@@ -39,10 +39,56 @@ export function locationControls(loc) {
   };
 }
 
+export function locGroupLabel(g) {
+  if (g === "host") return "Host";
+  if (g === "mux") return "Mux";
+  return "None";
+}
+
+export function availableLocGroups() {
+  const locs = (S.snap && S.snap.locations) || [];
+  const hosts = new Set();
+  const muxes = new Set();
+  for (const l of locs) {
+    if (!l.session_id) continue;
+    const h = l.remote ? (l.host || "remote") : "local";
+    if (S.hostFilter && h !== S.hostFilter) continue;
+    hosts.add(h);
+    if (!l.remote) {
+      const m = locationOwner(l);
+      if (m) muxes.add(m);
+    }
+  }
+  const dims = ["none"];
+  if (hosts.size > 1) dims.push("host");
+  if (muxes.size > 1 && !S.muxFilter) dims.push("mux");
+  return dims;
+}
+
+export function cycleLocGroup() {
+  const dims = availableLocGroups();
+  if (dims.length <= 1) {
+    if (S.locGroupBy !== "none") {
+      S.locGroupBy = "none";
+      saveLocGroupBy();
+      recomputeAndRender();
+    }
+    return;
+  }
+  const i = dims.indexOf(S.locGroupBy);
+  S.locGroupBy = dims[(i + 1) % dims.length];
+  saveLocGroupBy();
+  recomputeAndRender();
+  flash(`Locations group: ${locGroupLabel(S.locGroupBy)}`);
+}
+
 export function buildLocationRows() {
   const snap = S.snap;
   const locs = (snap && snap.locations) || [];
   const sessions = (snap && snap.sessions) || [];
+
+  const dims = availableLocGroups();
+  const activeLocGroup = dims.includes(S.locGroupBy) ? S.locGroupBy : "none";
 
   const byKey = new Map(locs.map((l) => [l.key, l]));
   const latest = new Map(), history = new Map(), membership = new Map();
@@ -77,7 +123,9 @@ export function buildLocationRows() {
   for (const l of locs) {
     if (!l.session_id) continue;
     if (S.locHideClosed && !l.live) continue;
-    if (S.muxFilter && locationOwner(l) !== S.muxFilter) continue;
+    const hostName = l.remote ? (l.host || "") : "local";
+    if (S.hostFilter && hostName !== S.hostFilter) continue;
+    if (S.muxFilter && (l.remote || locationOwner(l) !== S.muxFilter)) continue;
     if (!l.window_id) {
       if (!parents.has(l.parent_key) || (!parents.get(l.parent_key).live && l.live)) {
         parents.set(l.parent_key, { ...l, isParent: true });
@@ -98,10 +146,27 @@ export function buildLocationRows() {
     }
   }
 
+  const groupHeaderFor = (loc) => {
+    if (activeLocGroup === "host") return loc.remote ? (loc.host || "remote") : "local";
+    if (activeLocGroup === "mux") return loc.remote ? (loc.host || "remote") : (locationOwner(loc) || "mux");
+    return "";
+  };
+
   const cmpLoc = (a, b) => {
     if (!!a.live !== !!b.live) return a.live ? -1 : 1;
-    if (!!a.remote !== !!b.remote) return a.remote ? 1 : -1;
-    if (a.host !== b.host) return (a.host || "") < (b.host || "") ? -1 : 1;
+    if (activeLocGroup === "host" || activeLocGroup === "mux") {
+      const ga = groupHeaderFor(a), gb = groupHeaderFor(b);
+      if (ga !== gb) {
+        if (activeLocGroup === "host") {
+          if (ga === "local") return -1;
+          if (gb === "local") return 1;
+        }
+        return ga < gb ? -1 : 1;
+      }
+    } else {
+      if (!!a.remote !== !!b.remote) return a.remote ? 1 : -1;
+      if (a.host !== b.host) return (a.host || "") < (b.host || "") ? -1 : 1;
+    }
     const an = (a.display_name || "").toLowerCase();
     const bn = (b.display_name || "").toLowerCase();
     let c = an < bn ? -1 : an > bn ? 1 : 0;
@@ -121,7 +186,7 @@ export function buildLocationRows() {
       kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key,
       label: p.session || p.session_id, path: p.session || p.session_id,
       live: p.live, closed: !p.live, loc: p, attn: attnByParent.get(p.parent_key) || 0,
-      childCount: kids.length, collapsed,
+      childCount: kids.length, collapsed, groupHeader: groupHeaderFor(p),
     });
     kids.forEach((k, idx) => {
       rows.push({
@@ -242,6 +307,15 @@ export function renderLocations() {
   const filterClr = $("loc-filter-clear");
   const addBtn = $("loc-add-btn");
   if (addBtn) addBtn.hidden = !!S.readOnly;
+  const grpBtn = $("loc-group-btn");
+  const grpDims = availableLocGroups();
+  const activeLocGroup = grpDims.includes(S.locGroupBy) ? S.locGroupBy : "none";
+  if (grpBtn) {
+    grpBtn.hidden = grpDims.length <= 1;
+    grpBtn.classList.toggle("active-filter", activeLocGroup !== "none");
+    grpBtn.innerHTML = `<span class="c-dim">Grp</span> <b>${esc(locGroupLabel(activeLocGroup))}</b>`;
+    grpBtn.title = `Group Locations by ${locGroupLabel(activeLocGroup)} (click or press b to cycle)`;
+  }
   filterRow.classList.toggle("active", !!(S.locTyping || S.locQuery));
   if (filterClr) filterClr.hidden = !S.locQuery;
   if (document.activeElement !== filterIn) {
@@ -252,6 +326,7 @@ export function renderLocations() {
   const list = $("locations-list");
   const idx = locIndex();
   const selectedKeys = new Set(locSelection().map((x) => x.key));
+  let lastGroupHdr = "";
   const html = S.locRows.map((r, i) => {
     const sel = i === idx;
     const marked = S.locMarks.has(r.key) || selectedKeys.has(r.key);
@@ -267,10 +342,10 @@ export function renderLocations() {
     const isRemote = !!(r.loc && r.loc.remote);
     const closedTag = r.closed ? `<span class="loc-closed-tag" title="Closed mux Location (history)">closed</span>` : "";
     const multiMux = ((S.snap && S.snap.active_muxes) || []).length > 1;
-    const peerHostTag = isRemote && r.kind === "parent" && r.loc.host
+    const peerHostTag = isRemote && activeLocGroup !== "host" && r.kind === "parent" && r.loc.host
       ? `<span class="loc-mux-tag" title="Peer host: ${esc(r.loc.host)}">${esc(r.loc.host)}</span>`
       : "";
-    const muxOwner = !isRemote && multiMux && !S.muxFilter && r.kind === "parent" && r.loc && (r.loc.instance || "").includes("::")
+    const muxOwner = !isRemote && multiMux && !S.muxFilter && activeLocGroup !== "mux" && r.kind === "parent" && r.loc && (r.loc.instance || "").includes("::")
       ? `<span class="loc-mux-tag" title="Multiplexer: ${esc(r.loc.instance.split("::")[0])}">${esc(r.loc.instance.split("::")[0])}</span>`
       : "";
     const lblCls = r.closed ? "c-dim" : "";
@@ -301,8 +376,13 @@ export function renderLocations() {
     }
 
     const sepBefore = (r.kind === "none" || (i === 2 && r.kind === "parent")) ? `<div class="loc-sep"></div>` : "";
+    let groupHdr = "";
+    if (!filtering && activeLocGroup !== "none" && r.kind === "parent" && r.groupHeader && r.groupHeader !== lastGroupHdr) {
+      lastGroupHdr = r.groupHeader;
+      groupHdr = `<div class="loc-group-hdr">${esc(r.groupHeader)}</div>`;
+    }
 
-    return `${sepBefore}<div class="${cls}" data-i="${i}" title="${esc(rowTip)}">
+    return `${sepBefore}${groupHdr}<div class="${cls}" data-i="${i}" title="${esc(rowTip)}">
       ${foldBtn}
       <span class="loc-icon" style="${r.kind === "live" ? "color:var(--green)" : ""}">${marked ? `<span class="c-mag-b">+</span>` : icon}</span>
       <span class="loc-label ${lblCls}">${esc(r.label)}</span>

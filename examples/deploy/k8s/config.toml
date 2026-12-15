@@ -1,0 +1,54 @@
+# Stateless AX Web / Mobile Gateway configuration for Kubernetes or Docker.
+#
+# No coding-agent Sessions or multiplexers run inside this container (`mux = "none"`).
+# Every action forwards over strict 1-hop SSH to the configured [[host]] workers.
+# Store this file in a Kubernetes Secret (`ax-config`), never a plain ConfigMap.
+
+mux = "none"
+layout = "stacked"
+default_location = "live"
+
+[server]
+listen = "0.0.0.0:7742"
+allow_remote = true
+read_only = false
+public_url = "https://ax.example.com"
+# Restrict trusted_proxies strictly to your ingress controller / oauth2-proxy CIDR.
+# Never list broad cluster/LAN ranges when [server.sso] header auth is enabled.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+token_auth = false
+
+# Default (safe out of the box): AX-managed PBKDF2-SHA256 user account.
+# Generate password_hash with: ax serve hash-password
+[[server.user]]
+username = "you"
+password_hash = "pbkdf2-sha256$210000$<replace-with-ax-serve-hash-password>"
+read_only = false
+
+# Optional: Reverse-proxy SSO (e.g. oauth2-proxy + Microsoft Entra ID).
+# SECURITY: ONLY uncomment [server.sso] after:
+#   1. Enabling the oauth2-proxy auth annotations in ingress.yaml
+#   2. Setting trusted_proxies above to your ingress controller pod CIDR ONLY
+#   3. Applying networkpolicy.yaml so only the ingress controller reaches port 7742
+# [server.sso]
+# label = "Entra SSO"
+# header = "X-Auth-Request-Email"
+# login_url = "/oauth2/start?rd=/"
+# logout_url = "/oauth2/sign_out"
+# allowed_users = ["you@example.com"]
+# read_only_users = []
+
+# Direct 1-hop SSH worker nodes. The initContainer copies Secret keys into
+# /run/ax-ssh (tmpfs owned by UID 1000, mode 0400) so OpenSSH accepts them
+# cleanly inside a non-root read-only container. Always pin known_hosts.
+[[host]]
+name = "worker-a"
+transport = "ssh -i /run/ax-ssh/id_ed25519 -o UserKnownHostsFile=/run/ax-ssh/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes agent@worker-a.example.internal"
+ax = "/home/agent/.local/bin/ax"
+shell = "posix"
+
+[[host]]
+name = "worker-b"
+transport = "ssh -i /run/ax-ssh/id_ed25519 -o UserKnownHostsFile=/run/ax-ssh/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes agent@worker-b.example.internal"
+ax = "/home/agent/.local/bin/ax"
+shell = "posix"

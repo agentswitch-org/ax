@@ -58,7 +58,10 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 	if err != nil {
 		return TerminalPlan{}, err
 	}
-	if host, remoteID, isPeer := strings.Cut(id, "/"); isPeer {
+	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+		if pErr != nil {
+			return TerminalPlan{}, pErr
+		}
 		return peerTerminalPlan(cfg, host, remoteID, opts)
 	}
 	if err := localKey(id); err != nil {
@@ -154,6 +157,25 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return TerminalPlan{}, err
+	}
+	if plan.Mode == "remote-ssh" {
+		host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, plan.SessionID)
+		if pErr != nil {
+			return TerminalPlan{}, pErr
+		}
+		if !isPeer {
+			return TerminalPlan{}, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+		}
+		if err := peerResume(ctx, cfg, host, remoteID, ResumeOptions{
+			ID:      plan.SessionID,
+			Yolo:    plan.Options.Yolo,
+			Args:    plan.Options.Args,
+			NoFocus: true,
+		}); err != nil {
+			return TerminalPlan{}, err
+		}
+		s.invalidatePeer(cfg, host)
+		return peerTerminalPlan(cfg, host, remoteID, TerminalOptions{HideStatus: plan.Options.HideStatus})
 	}
 	if !slices.Contains(mux.ActiveMembers(m, cfg), "tmux") {
 		return TerminalPlan{}, ErrNoMux

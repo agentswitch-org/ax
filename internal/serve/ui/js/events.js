@@ -1,6 +1,6 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, sessionKey, sessionPath, setMobileDrawer } from "./state.js";
-import { locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
-import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, hasTextSelection, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, sessionKey, sessionPath, setMobileDrawer } from "./state.js";
+import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
 import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, reorderColumnInModal, selectNewSessionHarness, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
@@ -59,6 +59,9 @@ export function startDrag(opts) {
 }
 
 
+let lastEdgeClick = { target: "", at: 0 };
+let lastEdgeSnapAt = 0;
+
 export function startColResize(e, ci) {
   if (e.button !== 0) return;
   e.preventDefault();
@@ -66,13 +69,32 @@ export function startColResize(e, ci) {
   const key = S.columns[ci];
   const startX = e.clientX;
   const startW = colWidth(key);
+  let moved = false;
   startDrag({
     pointerId: e.pointerId,
     cursor: "col-resize",
     onMove: (ev) => {
+      if (Math.abs(ev.clientX - startX) < 2 && !moved) return;
+      moved = true;
+      delete S.colSnapPrev[key];
       const deltaCh = Math.round((ev.clientX - startX) / 7.8);
       S.colWidths[key] = Math.max(key === "spin" ? 1 : 3, Math.min(90, startW + deltaCh));
       renderSessions();
+    },
+    onEnd: () => {
+      if (moved) {
+        lastEdgeClick = { target: "", at: 0 };
+        return;
+      }
+      const now = Date.now();
+      const target = "col:" + ci;
+      if (lastEdgeClick.target === target && now - lastEdgeClick.at < 480 && now - lastEdgeSnapAt > 120) {
+        lastEdgeClick = { target: "", at: 0 };
+        lastEdgeSnapAt = now;
+        snapColWidth(ci);
+      } else {
+        lastEdgeClick = { target, at: now };
+      }
     },
   });
 }
@@ -339,17 +361,45 @@ export function initEvents() {
     e.preventDefault();
     const div = $("loc-divider");
     div.classList.add("active");
+    const startX = e.clientX;
+    let moved = false;
     startDrag({
       captureEl: div,
       pointerId: e.pointerId,
       cursor: "col-resize",
       onMove: (ev) => {
+        if (Math.abs(ev.clientX - startX) < 2 && !moved) return;
+        moved = true;
         S.sidebarFitPrev = 0;
         S.sidebarWidthCh = Math.max(18, Math.min(58, Math.round(ev.clientX / 8.6)));
         renderLocations();
       },
-      onEnd: saveSplits,
+      onEnd: () => {
+        if (moved) {
+          lastEdgeClick = { target: "", at: 0 };
+          saveSplits();
+          return;
+        }
+        const now = Date.now();
+        if (lastEdgeClick.target === "loc-divider" && now - lastEdgeClick.at < 480 && now - lastEdgeSnapAt > 120) {
+          lastEdgeClick = { target: "", at: 0 };
+          lastEdgeSnapAt = now;
+          fitSidebarWidth();
+        } else {
+          lastEdgeClick = { target: "loc-divider", at: now };
+        }
+      },
     });
+  });
+  $("loc-divider").addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const now = Date.now();
+    if (now - lastEdgeSnapAt > 120) {
+      lastEdgeSnapAt = now;
+      lastEdgeClick = { target: "", at: 0 };
+      fitSidebarWidth();
+    }
   });
 
   $("pane-divider").addEventListener("pointerdown", (e) => {
@@ -1054,7 +1104,9 @@ export function initEvents() {
         case "visual": e.preventDefault(); toggleVisual(); return;
         case "mark": e.preventDefault(); toggleMarkAndAdvance(); return;
         case "filter": e.preventDefault(); startLocationFilter(); return;
-        case "search": e.preventDefault(); startPrompt("search"); return;
+        case "search": e.preventDefault(); startLocationFilter(); return;
+        case "group_by": e.preventDefault(); cycleLocGroup(); return;
+        case "machines": e.preventDefault(); cycleHostFilter(); return;
         case "toggle_closed": e.preventDefault(); toggleClosedHistory(); return;
         case "mux_filter": e.preventDefault(); cycleMuxFilter(); return;
         case "fold": e.preventDefault(); toggleFold(); return;
@@ -1225,15 +1277,23 @@ export function initEvents() {
     $("loc-filter-input").value = "";
     recomputeAndRender();
   });
-  $("loc-collapse-all")?.addEventListener("click", () => {
+  $("loc-group-btn")?.addEventListener("click", (e) => {
+    if (hasTextSelection(e.currentTarget)) return;
+    S.focus = "locations";
+    cycleLocGroup();
+  });
+  $("loc-collapse-all")?.addEventListener("click", (e) => {
+    if (hasTextSelection(e.currentTarget)) return;
     S.focus = "locations";
     setAllLocParentsCollapsed(true);
   });
-  $("loc-expand-all")?.addEventListener("click", () => {
+  $("loc-expand-all")?.addEventListener("click", (e) => {
+    if (hasTextSelection(e.currentTarget)) return;
     S.focus = "locations";
     setAllLocParentsCollapsed(false);
   });
-  $("loc-add-btn")?.addEventListener("click", () => {
+  $("loc-add-btn")?.addEventListener("click", (e) => {
+    if (hasTextSelection(e.currentTarget)) return;
     S.focus = "locations";
     openCreateLocationModal();
   });
@@ -1268,6 +1328,7 @@ export function initEvents() {
   // Delegated actions for column header sort/resize, preview buttons, markdown code/file copy.
   $("col-header").addEventListener("click", (e) => {
     if (e.target.closest(".col-h-sep")) return;
+    if (hasTextSelection(e.currentTarget)) return;
     const el = e.target.closest(".col-h[data-col]");
     if (!el) return;
     const ci = Number(el.dataset.col);
@@ -1283,12 +1344,28 @@ export function initEvents() {
     const sep = e.target.closest(".col-h-sep[data-resize-col]");
     if (sep) startColResize(e, Number(sep.dataset.resizeCol));
   });
+  $("col-header").addEventListener("dblclick", (e) => {
+    const sep = e.target.closest(".col-h-sep[data-resize-col]");
+    if (!sep) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const now = Date.now();
+    if (now - lastEdgeSnapAt > 120) {
+      lastEdgeSnapAt = now;
+      lastEdgeClick = { target: "", at: 0 };
+      snapColWidth(Number(sep.dataset.resizeCol));
+    }
+  });
 
   $("preview-scroll").addEventListener("click", (e) => {
-    if (e.target.closest("#pv-enter-btn")) { activateSessionEnter(); return; }
-    if (e.target.closest("#pv-yolo-btn")) { toggleYoloCurrent(); return; }
-    if (e.target.closest("#pv-rename-btn")) { openRenameSessionModal(); return; }
-    if (e.target.closest("#pv-stop-btn")) { confirmKillSelected(); return; }
+    const enterBtn = e.target.closest("#pv-enter-btn");
+    if (enterBtn) { if (!hasTextSelection(enterBtn)) activateSessionEnter(); return; }
+    const yoloBtn = e.target.closest("#pv-yolo-btn");
+    if (yoloBtn) { if (!hasTextSelection(yoloBtn)) toggleYoloCurrent(); return; }
+    const renameBtn = e.target.closest("#pv-rename-btn");
+    if (renameBtn) { if (!hasTextSelection(renameBtn)) openRenameSessionModal(); return; }
+    const stopBtn = e.target.closest("#pv-stop-btn");
+    if (stopBtn) { if (!hasTextSelection(stopBtn)) confirmKillSelected(); return; }
     if (e.target.closest("button, a")) return;
     if (S.focus !== "preview") { S.focus = "preview"; render(); }
   });

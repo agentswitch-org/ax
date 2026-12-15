@@ -1,5 +1,5 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
-import { buildLocationRows, fitSidebarWidth, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, hasTextSelection, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveLocGroupBy, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
+import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
 
@@ -130,7 +130,17 @@ export function recomputeRows(enterLocation = false) {
       else if (S.groupBy === "location") gk = s.location_path || "(no location)";
       else if (S.groupBy === "model") gk = shortModel(s.model);
       else if (S.groupBy === "run") gk = s.group || "(no run)";
-      else if (S.groupBy === "state") gk = s.waiting ? "needs you" : s.activity === "working" ? "working" : s.state || "stopped";
+      else if (S.groupBy === "state") {
+        const stopped = s.state !== "live";
+        const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
+        const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
+        gk = isNeedsYou ? "Needs you" : isWorking ? "Working" : s.state === "live" ? "Live" : s.state === "crash" ? "Crash" : "Stopped";
+      }
+      else if (S.groupBy.startsWith("tag:")) {
+        const tk = S.groupBy.slice(4);
+        const match = (s.labels || []).find((l) => l.startsWith(tk + "="));
+        gk = match ? match : "(untagged)";
+      }
       const arr = groups.get(gk) || [];
       arr.push(it);
       groups.set(gk, arr);
@@ -191,6 +201,16 @@ export function mutableSelection() {
     return null;
   }
   return selected.length && selected.every(canMutateSession) ? selected : null;
+}
+
+export function localMutableSelection() {
+  const keys = new Set(selectedSessionKeys());
+  const selected = (S.snap?.sessions || []).filter((s) => keys.has(sessionKey(s)));
+  if (selected.length !== keys.size) {
+    flash("Selection changed. Clear it and select Sessions again.", true);
+    return null;
+  }
+  return selected.length && selected.every(canMutateLocalSession) ? selected : null;
 }
 
 function rowKey(r) {
@@ -281,8 +301,8 @@ export function renderNavbar() {
       : "";
     $("nav-right").innerHTML = [
       connBadge,
-      !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" aria-label="New Session"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
-      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-theme" aria-label="Toggle theme">${themeIcon}</button>`,
+      !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" title="New Session" aria-label="New Session"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
+      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="Toggle theme">${themeIcon}</button>`,
     ].filter(Boolean).join("");
 
     $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
@@ -319,25 +339,16 @@ export function renderNavbar() {
     muxControlPill = `<span class="nav-pill muted mono" title="Active multiplexer: ${esc(primaryMux)}"><span class="c-dim">Mux</span> <b>${esc(primaryMux)}</b></span>`;
   }
 
-  // Uniform left-to-right control order matching TUI: Mux, State, Group, Host.
+  // Global Scope Bar (narrows both Locations & Sessions): Host, Mux, attention, and selection state.
   const parts = [
     `<span class="brand-mark" title="AgentSwitch (AX) — Agent Session and Target switcher"><span class="ax-tile">ax</span>${snap.version ? `<span class="brand-ver" title="AX build version: ${esc(snap.version)}">${esc(snap.version)}</span>` : ""}</span>`,
     `<span class="bar-sep"></span>`,
     modeBadge,
-    muxControlPill,
-    `<span class="nav-pill${S.stateFilter !== "All" ? " active-filter" : ""}" id="nav-state" title="Filter sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
-    `<span class="nav-pill${S.groupBy !== "none" ? " active-filter" : ""}" id="nav-group" title="Group sessions by: ${esc(groupLabel(S.groupBy))} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(groupLabel(S.groupBy))}</b> <span class="c-dim">▾</span></span>`,
     hostFilterPill,
+    muxControlPill,
   ];
   if (needN > 0) {
     parts.push(`<span class="nav-pill alert" id="nav-need" title="${needN} session${needN === 1 ? "" : "s"} waiting for your input — click to filter">⚑ ${needN} need${needN === 1 ? "s" : ""} you</span>`);
-  }
-  if (S.committedMode === "filter" && S.query) {
-    parts.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active session filter — click or press Esc to clear">filter: ${esc(S.query)} ×</span>`);
-  } else if (S.committedMode === "filter_col" && S.query) {
-    parts.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active column filter on ${esc(colLabel(S.filterColKey))} — click or press Esc to clear">${esc(colLabel(S.filterColKey))}: ${esc(S.query)} ×</span>`);
-  } else if (S.committedMode === "search" && S.query) {
-    parts.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active transcript search — click or press Esc to clear">search: ${esc(S.query)} ×</span>`);
   }
   if (S.visual) {
     parts.push(`<span class="nav-pill active-filter" title="Visual range active — press v to mark, Esc to clear">${selectedSessionKeys().length} in range</span>`);
@@ -363,14 +374,49 @@ export function renderNavbar() {
   ];
   $("nav-right").innerHTML = right.filter(Boolean).join("");
 
-  $("nav-state")?.addEventListener("click", () => { cycleState(); });
-  $("nav-group")?.addEventListener("click", () => { cycleGroup(); });
-  $("nav-host-flt")?.addEventListener("click", () => { cycleHostFilter(); });
-  $("nav-mux-flt")?.addEventListener("click", () => { cycleMuxFilter(); });
-  $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
-  $("nav-clear-flt")?.addEventListener("click", clearFilter);
-  $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
+  $("nav-host-flt")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) cycleHostFilter(); });
+  $("nav-mux-flt")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) cycleMuxFilter(); });
+  $("nav-need")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) { S.stateFilter = "Needs you"; recomputeAndRender(); } });
+  $("nav-new")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) openNewSessionModal(false); });
   $("nav-theme")?.addEventListener("click", toggleTheme);
+  renderSessionsToolbar();
+}
+
+export function renderSessionsToolbar() {
+  const bar = $("sessions-toolbar");
+  if (!bar) return;
+  if (isMobile()) {
+    bar.innerHTML = "";
+    return;
+  }
+  const dims = availableGroupDims();
+  if (S.groupBy !== "none" && !dims.includes(S.groupBy)) S.groupBy = "none";
+
+  const left = [
+    `<span class="nav-pill${S.stateFilter !== "All" ? " active-filter" : ""}" id="nav-state" title="Filter Sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
+    `<span class="nav-pill${S.groupBy !== "none" ? " active-filter" : ""}" id="nav-group" title="Group Sessions by: ${esc(groupLabel(S.groupBy))} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(groupLabel(S.groupBy))}</b> <span class="c-dim">▾</span></span>`,
+  ];
+  if (S.committedMode === "filter" && S.query) {
+    left.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active Session filter — click or press Esc to clear">filter: ${esc(S.query)} ×</span>`);
+  } else if (S.committedMode === "filter_col" && S.query) {
+    left.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active column filter on ${esc(colLabel(S.filterColKey))} — click or press Esc to clear">${esc(colLabel(S.filterColKey))}: ${esc(S.query)} ×</span>`);
+  } else if (S.committedMode === "search" && S.query) {
+    left.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active transcript search — click or press Esc to clear">search: ${esc(S.query)} ×</span>`);
+  }
+  const curLoc = selectedLocRow();
+  const right = [];
+  if (curLoc && !["all", "live", "empty"].includes(curLoc.kind)) {
+    right.push(`<span class="nav-pill muted" id="toolbar-loc-clr" title="Filtered by Location ${esc(curLoc.path)} — click to show All Locations"><span class="c-dim">in</span> <b>${esc(curLoc.path)}</b> <span class="c-dim">×</span></span>`);
+  }
+  bar.innerHTML = `<div class="toolbar-left">${left.join("")}</div><div class="toolbar-right">${right.join("")}</div>`;
+  $("nav-state")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) cycleState(); });
+  $("nav-group")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) cycleGroup(); });
+  $("nav-clear-flt")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) clearFilter(); });
+  $("toolbar-loc-clr")?.addEventListener("click", (e) => {
+    if (hasTextSelection(e.currentTarget)) return;
+    S.locSelectedKey = "__all__";
+    recomputeAndRender();
+  });
 }
 
 
@@ -395,7 +441,7 @@ export function renderColumnsHeader() {
       ? `<span class="c-cyan">${arrow}</span>` : "";
     html += `<span class="col-h ${i === selCol ? "selected" : ""}" style="width:${wPx}px;flex:0 0 ${wPx}px" data-col="${i}" title="${esc((lab || key) + " — " + colHelp + sortNote)}">
       <span class="col-h-label">${esc(lab)}${sortArrow}</span>
-      <span class="col-h-sep" data-resize-col="${i}" title="Drag to resize ${esc(lab || key)} column ([ / ])"></span>
+      <span class="col-h-sep" data-resize-col="${i}" title="Drag to resize ${esc(lab || key)} column · double-click to auto-fit ([ / ])"></span>
     </span>`;
   });
   const hdr = $("col-header");
@@ -462,7 +508,7 @@ export function renderSessions() {
       const age = ageOf(ts) || "";
       const path = targetSelected ? "" : s.location_path || tildeTail(s.dir, 0);
       const yoloMark = s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">☠︎</span>` : "";
-      const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="${i}" aria-label="Session actions">⋯</button>` : "";
+      const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="${i}" title="Session actions" aria-label="Session actions">⋯</button>` : "";
       return `<div class="sess-card ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}">
         <div class="sess-card-body">
           <div class="sess-card-top">
@@ -585,8 +631,10 @@ export function renderPromptAndHints() {
       if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
         add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
       }
-      add(left, keyFor("filter", "i"), "filter Locations", startLocationFilter);
-      add(left, keyFor("search", "/"), "search", () => startPrompt("search"));
+      if (availableLocGroups().length > 1) {
+        add(left, keyFor("group_by", "b"), `group:${locGroupLabel(S.locGroupBy).toLowerCase()}`, cycleLocGroup);
+      }
+      add(left, [keyFor("search", "/"), keyFor("filter", "i")].filter(Boolean).join("/"), "filter Locations", startLocationFilter);
       const hasFoldable = (S.allLocRows || []).some((row) => row.kind === "parent" && row.childCount > 0);
       if (hasFoldable && !S.locQuery.trim()) {
         const ck = keyFor("collapse_all", "-");
@@ -656,7 +704,7 @@ export function renderPromptAndHints() {
     if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
       add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
     }
-    add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "history" : "hide closed", toggleClosedHistory);
+    add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "show closed" : "hide closed", toggleClosedHistory);
     if (!S.readOnly) {
       add(left, keyFor("toggle_archived", "D"), "archive", toggleArchiveSelected);
       add(left, keyFor("permissions", "Y"), "yolo", toggleYoloCurrent);
@@ -672,7 +720,7 @@ export function renderPromptAndHints() {
       `<span class="hint-item" data-hi="${i}" title="${esc(`Shortcut ${it.key} — ${it.lbl}`)}"><kbd class="kbd">${esc(it.key)}</kbd><span class="hint-lbl">${esc(it.lbl)}</span></span>`
     ).join("");
     el.querySelectorAll(".hint-item").forEach((node) => {
-      node.addEventListener("click", () => items[Number(node.dataset.hi)].fn());
+      node.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) items[Number(node.dataset.hi)].fn(); });
     });
   };
   mount($("hints-left"), left);
@@ -822,7 +870,7 @@ export function renderFooter() {
     } else {
       const age = ageOf(s.last || s.created);
       const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
-      fl.innerHTML = `${statusHTML(s, "preview")}<span class="c-dim"> · ${esc(outStr)}</span>`;
+      fl.innerHTML = `<span title="${esc(cellTooltip("status", s) || outStr)}">${statusHTML(s, "preview")}<span class="c-dim"> · ${esc(outStr)}</span></span>`;
     }
   }
 
@@ -851,7 +899,7 @@ export function renderFooter() {
     `<span class="hint-item" data-fa="${i}" title="${esc(`Shortcut ${a.key} — ${a.lbl}`)}"><kbd class="kbd">${esc(a.key)}</kbd><span class="hint-lbl">${esc(a.lbl)}</span></span>`
   ).join("");
   fr.querySelectorAll(".hint-item").forEach((el) => {
-    el.addEventListener("click", () => acts[Number(el.dataset.fa)].fn());
+    el.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) acts[Number(el.dataset.fa)].fn(); });
   });
 }
 
@@ -1031,9 +1079,8 @@ export function adjustSelectedColWidth(delta) {
   renderSessions();
 }
 
-export function snapSelectedColWidth() {
-  if (S.focus === "locations") { fitSidebarWidth(); return; }
-  const key = S.columns[S.selCol];
+export function snapColWidth(ci) {
+  const key = S.columns[ci];
   if (!key) return;
   if (S.colSnapPrev[key]) {
     S.colWidths[key] = S.colSnapPrev[key];
@@ -1053,6 +1100,23 @@ export function snapSelectedColWidth() {
   renderSessions();
 }
 
+export function snapSelectedColWidth() {
+  if (S.focus === "locations") { fitSidebarWidth(); return; }
+  snapColWidth(S.selCol);
+}
+
+export function availableGroupDims() {
+  const dims = [...GROUP_CYCLE];
+  const tagKeys = new Set();
+  for (const s of (S.snap?.sessions || [])) {
+    for (const lbl of (s.labels || [])) {
+      const eq = lbl.indexOf("=");
+      if (eq > 0) tagKeys.add(lbl.slice(0, eq));
+    }
+  }
+  for (const k of [...tagKeys].sort()) dims.push("tag:" + k);
+  return dims;
+}
 
 export function toggleLayout() {
   S.layout = S.layout === "side-by-side" ? "stacked" : "side-by-side";
@@ -1066,18 +1130,21 @@ export function cycleState() {
 }
 
 export function cycleGroup() {
-  const i = GROUP_CYCLE.indexOf(S.groupBy);
-  S.groupBy = GROUP_CYCLE[(i + 1) % GROUP_CYCLE.length];
+  const dims = availableGroupDims();
+  const i = dims.indexOf(S.groupBy);
+  S.groupBy = dims[(i + 1) % dims.length];
   S.collapsedGroups.clear();
   recomputeAndRender();
 }
 
 export function availableHosts() {
+  const peerStatus = S.snap?.peer_status || {};
+  const suppressed = (name) => peerStatus[name] === "self" || peerStatus[name] === "duplicate";
   const hosts = new Set(["local"]);
-  for (const s of S.snap?.sessions || []) if (s.host) hosts.add(s.host);
+  for (const s of S.snap?.sessions || []) if (s.host && !suppressed(s.host)) hosts.add(s.host);
   for (const h of S.snap?.hosts || []) {
     const name = typeof h === "string" ? h : h?.name;
-    if (name) hosts.add(name);
+    if (name && !suppressed(name)) hosts.add(name);
   }
   return [...hosts];
 }
@@ -1223,6 +1290,8 @@ export function resetView() {
   S.hostFilter = "";
   S.groupBy = "none";
   S.muxFilter = "";
+  S.locGroupBy = "none";
+  saveLocGroupBy();
   S.collapsedGroups.clear();
   S.locQuery = "";
   S.locTyping = false;
@@ -1343,7 +1412,7 @@ export async function acknowledgeSession(s) {
   const key = sessionKey(s);
   if (!key) return;
   const eventTime = sessionEventTime(s) || Date.now();
-  if (!S.readOnly && !sessionHost(s)) {
+  if (!S.readOnly) {
     try {
       await api(sessionPath(s, "/visit"), { method: "POST" });
     } catch (err) {
@@ -1369,7 +1438,7 @@ export async function activateSessionEnter() {
 }
 
 export async function focusHostSession(s) {
-  if (!canMutateSession(s)) return;
+  if (!canMutateLocalSession(s)) return;
   try {
     await api(sessionPath(s, "/focus"), { method: "POST" });
     flash(`focused ${displayName(s)} on host`);
@@ -1520,7 +1589,7 @@ export function openMobileSessionActions(ri) {
     { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: () => toggleYoloCurrent() },
     { id: "rename", label: "Rename Session", cls: "", fn: () => openRenameSessionModal() },
     ...(s.state === "live" ? [
-      { id: "focus", label: "Focus on host", cls: "", fn: () => focusHostSession(s) },
+      ...(!sessionHost(s) ? [{ id: "focus", label: "Focus on host", cls: "", fn: () => focusHostSession(s) }] : []),
       { id: "stop", label: "Stop Session", cls: "danger", fn: () => confirmKillSelected() },
     ] : []),
   ];

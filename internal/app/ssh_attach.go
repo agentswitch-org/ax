@@ -185,3 +185,53 @@ func sshTmuxRoute(path string, persist bool, panes []mux.Pane, pid int, h config
 	// directory to tmux as a format string. Use sh regardless of default-shell.
 	return append(argv, "--", "sh", "-c", `tmux set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(s.ID)+" || exit 1; "+cmd), nil
 }
+
+// sshAttachLivePane attaches over SSH to a newly launched or untitled tmux pane
+// tagged with @ax_session == id before its harness has written a transcript file.
+func (a App) sshAttachLivePane(name, id string) ([]string, error) {
+	if runtime.GOOS == "windows" || os.Getenv("SSH_TTY") == "" || os.Getenv("TMUX") != "" || mux.EffectiveName(name) != "tmux" {
+		return nil, nil
+	}
+	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+		return nil, nil
+	}
+	path, err := exec.LookPath("tmux")
+	if err != nil {
+		return nil, nil
+	}
+	inspector, ok := a.mux.(mux.Inspector)
+	if !ok {
+		return nil, nil
+	}
+	inv, err := inspector.Inventory()
+	if err != nil {
+		if noTmuxServer(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var target string
+	for _, p := range inv.Panes {
+		if !(p.SessionID == id || (p.SessionID == "" && p.Tag == id)) {
+			continue
+		}
+		pid := p.ID
+		if owner, raw, ok := strings.Cut(pid, "::"); ok {
+			if owner != "tmux" {
+				continue
+			}
+			pid = raw
+		}
+		if !strings.HasPrefix(pid, "%") {
+			continue
+		}
+		if target != "" && target != pid {
+			return nil, fmt.Errorf("multiple tmux panes match %q; refusing to choose one", id)
+		}
+		target = pid
+	}
+	if target == "" {
+		return nil, nil
+	}
+	return []string{path, "attach-session", "-t", target}, nil
+}

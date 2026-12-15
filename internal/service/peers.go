@@ -4,8 +4,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,16 +27,29 @@ const (
 	peerRefreshInterval = 10 * time.Second
 	peerMaxBackoff      = 60 * time.Second
 	peerFetchTimeout    = 4 * time.Second
+	peerActionTimeout   = 15 * time.Second
+	peerLaunchTimeout   = 20 * time.Second
+	pendingLaunchTTL    = 15 * time.Second
 )
 
+type pendingPeerLaunch struct {
+	sess      session.Session
+	rt        state.Runtime
+	expiresAt time.Time
+}
+
 type peerSnapshot struct {
-	sessions    []session.Session
-	runtimes    map[string]state.Runtime
-	locations   []LocationView
-	status      string
-	refreshing  bool
-	failCount   int
-	nextRefresh time.Time
+	nodeID          string
+	sessions        []session.Session
+	runtimes        map[string]state.Runtime
+	locations       []LocationView
+	pendingLaunches map[string]pendingPeerLaunch
+	status          string
+	suppressed      string // "", "self", or "duplicate"
+	refreshing      bool
+	dirty           bool
+	failCount       int
+	nextRefresh     time.Time
 }
 
 type peerCache struct {
@@ -54,7 +70,7 @@ func defaultFetchPeer(ctx context.Context, h config.Host) (wire.Report, error) {
 	if err != nil {
 		return wire.Report{}, err
 	}
-	out, err := remoteHostExec(pctx, argv)
+	out, err := execRemoteHost(pctx, argv)
 	if err != nil {
 		return wire.Report{}, err
 	}
@@ -66,7 +82,76 @@ func defaultFetchPeer(ctx context.Context, h config.Host) (wire.Report, error) {
 }
 
 func validPeerSessionID(id string) bool {
-	return id != "" && !strings.HasPrefix(id, "-") && !strings.ContainsAny(id, "/\\\x00")
+	return id != "" && !strings.HasPrefix(id, "-") && !strings.ContainsAny(id, "/\\\x00\r\n")
+}
+
+func noControlChars(s string) bool {
+	return !strings.ContainsAny(s, "\x00\r\n")
+}
+
+// splitPeerKey parses a strict 1-hop "host/id" Session key. Multi-hop keys
+// ("a/b/c"), empty host/ID segments, leading dashes, or control characters
+// are rejected with ErrInvalidInput.
+func splitPeerKey(id string) (host, remoteID string, isPeer bool, err error) {
+	id = strings.TrimSpace(id)
+	host, remoteID, isPeer = strings.Cut(id, "/")
+	if !isPeer {
+		return "", id, false, nil
+	}
+	if host == "" || strings.HasPrefix(host, "-") || !noControlChars(host) || !validPeerSessionID(remoteID) {
+		return "", "", true, fmt.Errorf("%w: invalid peer Session key %q", ErrInvalidInput, id)
+	}
+	return host, remoteID, true, nil
+}
+
+func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID string, isPeer bool, err error) {
+	host, remoteID, isPeer, err = splitPeerKey(id)
+	if !isPeer || err != nil {
+		return host, remoteID, isPeer, err
+	}
+	if _, ok := findConfiguredHost(cfg, host); !ok {
+		return "", "", true, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
+	}
+	sess, _, rErr := s.resolveSession(cfg, host+"/"+remoteID)
+	if rErr == nil && sess.Host == host && validPeerSessionID(sess.ID) {
+		return host, sess.ID, true, nil
+	}
+	if rErr != nil && !errors.Is(rErr, ErrNotFound) {
+		return "", "", true, rErr
+	}
+	return host, remoteID, true, nil
+}
+
+func peerExecErr(action, host string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s on %s: connection timed out", action, host)
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		detail := strings.TrimSpace(string(ee.Stderr))
+		detail = strings.ReplaceAll(detail, "\r\n", "\n")
+		detail = strings.Join(strings.FieldsFunc(detail, func(r rune) bool { return r == '\n' }), "; ")
+		if len(detail) > 240 {
+			detail = detail[:240] + "..."
+		}
+		upgradeHint := ""
+		if strings.Contains(detail, `unknown flag "--detach"`) || strings.Contains(detail, `unknown command "permissions"`) {
+			upgradeHint = fmt.Sprintf(" (upgrade ax on %s to v0.6.2+)", host)
+		}
+		if detail != "" {
+			if ee.ExitCode() == 2 {
+				return fmt.Errorf("%w: %s on %s: %s%s", ErrInvalidInput, action, host, detail, upgradeHint)
+			}
+			return fmt.Errorf("%s on %s: %s%s", action, host, detail, upgradeHint)
+		}
+		if ee.ExitCode() == 2 {
+			return fmt.Errorf("%w: %s on %s: %v", ErrInvalidInput, action, host, err)
+		}
+	}
+	return fmt.Errorf("%s on %s: %w", action, host, err)
 }
 
 func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit int, includeTools bool) ([]session.Turn, error) {
@@ -80,9 +165,9 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 	}
 	ctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
 	defer cancel()
-	out, err := remoteHostExec(ctx, argv)
+	out, err := execRemoteHost(ctx, argv)
 	if err != nil {
-		return nil, fmt.Errorf("read peer Session: %w", err)
+		return nil, peerExecErr("read peer Session", host, err)
 	}
 	var row struct {
 		ID    string             `json:"id"`
@@ -125,12 +210,454 @@ func peerSend(ctx context.Context, cfg config.Config, host, id string, opts Send
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
-	if _, err := remoteHostExec(pctx, argv); err != nil {
-		return fmt.Errorf("send to peer Session: %w", err)
+	if _, err := execRemoteHost(pctx, argv); err != nil {
+		return peerExecErr("send to peer Session", host, err)
 	}
 	return nil
+}
+
+func peerLaunchArgv(h config.Host, harnessName, resolvedDir, model, target string, loc *TargetLocation, yolo bool, extra []string) ([]string, error) {
+	args := []string{"new", "--detach", "--dir=" + resolvedDir, "--json"}
+	if m := strings.TrimSpace(model); m != "" {
+		args = append(args, "--model="+m)
+	}
+	if yolo {
+		args = append(args, "--yolo")
+	}
+	if loc != nil {
+		raw, err := json.Marshal(loc)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--location-json="+string(raw))
+	} else if t := strings.TrimSpace(target); t != "" {
+		args = append(args, "--target="+t)
+	}
+	args = append(args, "--", harnessName)
+	args = append(args, extra...)
+	return remoteAXArgv(h, false, args...)
+}
+
+func peerLaunch(ctx context.Context, cfg config.Config, hostName string, opts LaunchOptions) (LaunchResult, error) {
+	rh, ok := findConfiguredHost(cfg, hostName)
+	if !ok {
+		return LaunchResult{}, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, hostName)
+	}
+	dir := strings.TrimSpace(opts.Dir)
+	if dir == "" || !noControlChars(dir) {
+		return LaunchResult{}, fmt.Errorf("%w: valid dir is required", ErrInvalidInput)
+	}
+	hName := cmp.Or(strings.TrimSpace(opts.Harness), cfg.DefaultHarness)
+	if hName == "" && len(cfg.Harnesses) > 0 {
+		hName = cfg.Harnesses[0].Name
+	}
+	if hName == "" || strings.HasPrefix(hName, "-") || !noControlChars(hName) {
+		return LaunchResult{}, fmt.Errorf("%w: invalid harness %q", ErrInvalidInput, hName)
+	}
+	if strings.EqualFold(hName, "shell") {
+		return LaunchResult{}, fmt.Errorf("%w: plain shell launch is only supported on local multiplexer Targets; choose an agent harness for remote hosts", ErrInvalidInput)
+	}
+	model := strings.TrimSpace(opts.Model)
+	if !noControlChars(model) {
+		return LaunchResult{}, fmt.Errorf("%w: invalid model", ErrInvalidInput)
+	}
+	target := strings.TrimSpace(opts.Target)
+	var workerLoc *TargetLocation
+	if opts.Location != nil {
+		inst := strings.TrimSpace(opts.Location.Instance)
+		if inst != "" {
+			prefix, rawInst, tagged := strings.Cut(inst, "::")
+			if !tagged || prefix != rh.Name {
+				return LaunchResult{}, fmt.Errorf("%w: target location does not belong to host %q", ErrInvalidInput, rh.Name)
+			}
+			inst = rawInst
+		}
+		locCopy := TargetLocation{
+			Instance:  inst,
+			SessionID: strings.TrimSpace(opts.Location.SessionID),
+			Session:   strings.TrimSpace(opts.Location.Session),
+			WindowID:  strings.TrimSpace(opts.Location.WindowID),
+			Window:    strings.TrimSpace(opts.Location.Window),
+		}
+		for _, field := range []string{locCopy.Instance, locCopy.SessionID, locCopy.Session, locCopy.WindowID, locCopy.Window} {
+			if !noControlChars(field) {
+				return LaunchResult{}, fmt.Errorf("%w: invalid target location", ErrInvalidInput)
+			}
+		}
+		if locCopy.SessionID == "" && locCopy.Session == "" {
+			return LaunchResult{}, fmt.Errorf("%w: target location requires a parent session or space", ErrInvalidInput)
+		}
+		workerLoc = &locCopy
+		target = ""
+	}
+	if !noControlChars(target) {
+		return LaunchResult{}, fmt.Errorf("%w: invalid target", ErrInvalidInput)
+	}
+	for _, a := range opts.Args {
+		if !noControlChars(a) {
+			return LaunchResult{}, fmt.Errorf("%w: invalid launch argument", ErrInvalidInput)
+		}
+	}
+
+	resolvedDir, err := verifyRemoteDir(ctx, rh, dir)
+	if err != nil {
+		return LaunchResult{}, err
+	}
+	argv, err := peerLaunchArgv(rh, hName, resolvedDir, model, target, workerLoc, opts.Yolo, opts.Args)
+	if err != nil {
+		return LaunchResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	pctx, cancel := context.WithTimeout(ctx, peerLaunchTimeout)
+	defer cancel()
+	out, err := execRemoteHost(pctx, argv)
+	if err != nil {
+		return LaunchResult{}, peerExecErr("launch peer Session", rh.Name, err)
+	}
+	var res LaunchResult
+	if err := json.Unmarshal(out, &res); err != nil {
+		return LaunchResult{}, fmt.Errorf("launch peer Session on %s: invalid JSON response: %w", rh.Name, err)
+	}
+	if !validPeerSessionID(res.ID) {
+		return LaunchResult{}, fmt.Errorf("launch peer Session on %s: invalid returned Session id %q", rh.Name, res.ID)
+	}
+	res.Host = rh.Name
+	res.Harness = cmp.Or(res.Harness, hName)
+	res.Dir = cmp.Or(res.Dir, resolvedDir)
+	res.PaneID = "remote:" + rh.Name + "/" + res.ID
+	if res.Location != nil {
+		inst := strings.TrimSpace(res.Location.Instance)
+		if !strings.HasPrefix(inst, rh.Name+"::") {
+			res.Location.Instance = rh.Name + "::" + cmp.Or(inst, "tmux")
+		}
+	}
+	return res, nil
+}
+
+func peerResume(ctx context.Context, cfg config.Config, host, id string, opts ResumeOptions) error {
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok || !validPeerSessionID(id) {
+		return fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+	}
+	extra := strings.TrimSpace(opts.Args)
+	if !noControlChars(extra) {
+		return fmt.Errorf("%w: invalid resume arguments", ErrInvalidInput)
+	}
+	args := []string{"attach", "--detach"}
+	if opts.Yolo {
+		args = append(args, "--yolo")
+	}
+	if opts.RestoreTarget {
+		args = append(args, "--restore-target")
+	}
+	if extra != "" {
+		args = append(args, "--args="+extra)
+	}
+	args = append(args, "--", id)
+	argv, err := remoteAXArgv(h, false, args...)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
+	defer cancel()
+	if _, err := execRemoteHost(pctx, argv); err != nil {
+		return peerExecErr("resume peer Session", host, err)
+	}
+	return nil
+}
+
+func peerKill(ctx context.Context, cfg config.Config, host, id string) error {
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok || !validPeerSessionID(id) {
+		return fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+	}
+	argv, err := remoteAXArgv(h, false, "kill", id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
+	defer cancel()
+	if _, err := execRemoteHost(pctx, argv); err != nil {
+		return peerExecErr("kill peer Session", host, err)
+	}
+	return nil
+}
+
+func peerUpdateMeta(ctx context.Context, cfg config.Config, host, id string, patch MetaPatch) error {
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok || !validPeerSessionID(id) {
+		return fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+	}
+	if _, _, err := h.TransportFields(false); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if patch.Name != nil && !noControlChars(*patch.Name) {
+		return fmt.Errorf("%w: invalid name", ErrInvalidInput)
+	}
+	if patch.Group != nil && !noControlChars(*patch.Group) {
+		return fmt.Errorf("%w: invalid group", ErrInvalidInput)
+	}
+	for _, l := range patch.AddLabels {
+		if !noControlChars(l) {
+			return fmt.Errorf("%w: invalid label", ErrInvalidInput)
+		}
+	}
+	for _, l := range patch.RemoveLabels {
+		if !noControlChars(l) {
+			return fmt.Errorf("%w: invalid label", ErrInvalidInput)
+		}
+	}
+	if patch.Name != nil || patch.Group != nil || len(patch.AddLabels) > 0 || len(patch.RemoveLabels) > 0 {
+		args := []string{"tag", id}
+		if patch.Name != nil {
+			args = append(args, "--name="+*patch.Name)
+		}
+		if patch.Group != nil {
+			args = append(args, "--group="+*patch.Group)
+		}
+		for _, l := range patch.AddLabels {
+			args = append(args, "--add-label="+l)
+		}
+		for _, l := range patch.RemoveLabels {
+			args = append(args, "--rm-label="+l)
+		}
+		argv, err := remoteAXArgv(h, false, args...)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
+		_, err = execRemoteHost(pctx, argv)
+		cancel()
+		if err != nil {
+			return peerExecErr("update peer Session metadata", host, err)
+		}
+	}
+	if patch.Archived != nil {
+		var args []string
+		if *patch.Archived {
+			args = []string{"archive", "--force", id}
+		} else {
+			args = []string{"unarchive", id}
+		}
+		argv, err := remoteAXArgv(h, false, args...)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
+		_, err = execRemoteHost(pctx, argv)
+		cancel()
+		if err != nil {
+			return peerExecErr("update peer Session archive state", host, err)
+		}
+	}
+	return nil
+}
+
+func peerSetPermissions(ctx context.Context, cfg config.Config, host, id, mode string) error {
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok || !validPeerSessionID(id) {
+		return fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+	}
+	if mode != "on" && mode != "off" {
+		return fmt.Errorf("%w: mode must be \"on\" or \"off\"", ErrInvalidInput)
+	}
+	argv, err := remoteAXArgv(h, false, "permissions", id, mode)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
+	defer cancel()
+	if _, err := execRemoteHost(pctx, argv); err != nil {
+		return peerExecErr("update peer Session permissions", host, err)
+	}
+	return nil
+}
+
+func peerSearch(ctx context.Context, hosts []config.Host, query string) ([]SearchHit, int, error) {
+	if len(hosts) == 0 || query == "" || !noControlChars(query) {
+		return nil, 0, nil
+	}
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		hits     []SearchHit
+		okCount  int
+		firstErr error
+	)
+	for _, h := range hosts {
+		h := h
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			argv, err := remoteAXArgv(h, false, "search", "--json", "--", query)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("search on %s: %w", h.Name, err)
+				}
+				mu.Unlock()
+				return
+			}
+			pctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
+			defer cancel()
+			out, err := execRemoteHost(pctx, argv)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = peerExecErr("search peer Sessions", h.Name, err)
+				}
+				mu.Unlock()
+				return
+			}
+			var payload struct {
+				Results []struct {
+					ID      string `json:"id"`
+					Harness string `json:"harness"`
+					Title   string `json:"title"`
+					Name    string `json:"name"`
+					Dir     string `json:"dir"`
+					Hits    int    `json:"hits"`
+				} `json:"results"`
+			}
+			if err := json.Unmarshal(out, &payload); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("search on %s: invalid JSON response: %w", h.Name, err)
+				}
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			okCount++
+			for _, r := range payload.Results {
+				if !validPeerSessionID(r.ID) {
+					continue
+				}
+				m := r.Hits
+				if m < 1 {
+					m = 1
+				}
+				hits = append(hits, SearchHit{
+					ID:      r.ID,
+					Host:    h.Name,
+					Harness: r.Harness,
+					Title:   r.Title,
+					Name:    r.Name,
+					Dir:     r.Dir,
+					Matches: m,
+				})
+			}
+		}()
+	}
+	wg.Wait()
+	return hits, okCount, firstErr
+}
+
+func (s *Service) invalidatePeer(cfg config.Config, host string) {
+	if s.peers == nil {
+		return
+	}
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok {
+		return
+	}
+	start := false
+	s.peers.mu.Lock()
+	if s.peers.entries == nil {
+		s.peers.entries = map[string]*peerSnapshot{}
+	}
+	e, ok := s.peers.entries[h.Name]
+	if !ok {
+		e = &peerSnapshot{status: "checking"}
+		s.peers.entries[h.Name] = e
+	}
+	e.nextRefresh = time.Time{}
+	if e.refreshing {
+		e.dirty = true
+	} else {
+		e.refreshing = true
+		start = true
+	}
+	s.peers.mu.Unlock()
+	if start {
+		go s.refreshPeerAsync(h)
+	}
+	s.NotifyRefresh()
+}
+
+func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
+	if s.peers == nil || host == "" || !validPeerSessionID(res.ID) {
+		return
+	}
+	key := host + "/" + res.ID
+	s.markRecentlyOpened(key)
+	now := time.Now().UTC()
+	sess := session.Session{
+		Details: session.Details{
+			ID:      res.ID,
+			Harness: res.Harness,
+			Title:   filepath.Base(res.Dir),
+			Dir:     res.Dir,
+			Last:    now,
+		},
+		Host:       host,
+		LastOpened: now,
+	}
+	s.peers.mu.Lock()
+	if s.peers.entries == nil {
+		s.peers.entries = map[string]*peerSnapshot{}
+	}
+	e, ok := s.peers.entries[host]
+	if !ok {
+		e = &peerSnapshot{status: "online"}
+		s.peers.entries[host] = e
+	}
+	if e.status == "" || e.status == "checking" {
+		e.status = "online"
+	}
+	if e.pendingLaunches == nil {
+		e.pendingLaunches = map[string]pendingPeerLaunch{}
+	}
+	e.pendingLaunches[res.ID] = pendingPeerLaunch{
+		sess:      sess,
+		rt:        state.Runtime{State: state.Live, Activity: state.Working},
+		expiresAt: now.Add(pendingLaunchTTL),
+	}
+	s.peers.mu.Unlock()
+}
+
+func (s *Service) searchablePeerHosts(hosts []config.Host) ([]config.Host, []session.Session, int) {
+	if len(hosts) == 0 {
+		return nil, nil, 0
+	}
+	if s.peers == nil {
+		return hosts, nil, 0
+	}
+	now := time.Now()
+	var (
+		eligible       []config.Host
+		cached         []session.Session
+		skippedOffline int
+	)
+	s.peers.mu.Lock()
+	for _, h := range hosts {
+		e := s.peers.entries[h.Name]
+		if e != nil && (e.suppressed == "self" || e.suppressed == "duplicate") {
+			continue
+		}
+		if e != nil && len(e.sessions) > 0 {
+			cached = append(cached, e.sessions...)
+		}
+		if e != nil && (e.status == "offline" || e.status == "stale") && now.Before(e.nextRefresh) {
+			skippedOffline++
+			continue
+		}
+		eligible = append(eligible, h)
+	}
+	s.peers.mu.Unlock()
+	return eligible, cached, skippedOffline
 }
 
 func peerTerminalPlan(cfg config.Config, host, id string, opts TerminalOptions) (TerminalPlan, error) {
@@ -138,27 +665,31 @@ func peerTerminalPlan(cfg config.Config, host, id string, opts TerminalOptions) 
 	if !ok || !validPeerSessionID(id) {
 		return TerminalPlan{}, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
 	}
-	args := []string{"attach", id}
-	if opts.Yolo {
-		args = append(args, "--yolo")
-	}
-	if extra := strings.TrimSpace(opts.Args); extra != "" {
-		args = append(args, "--args", extra)
-	}
-	argv, err := remoteAXArgv(h, true, args...)
-	if err != nil {
-		return TerminalPlan{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	// Never pass --yolo or --args into interactive SSH `ax attach`: that path
+	// skips tmux and runs the harness directly inside the browser-owned SSH PTY.
+	// When Yolo or Args are requested, defer detached resume to FinalizeSessionTerminal
+	// so the worker starts/updates the harness in persistent tmux first, then
+	// attach a viewer-only SSH PTY.
+	needsResume := opts.Yolo || strings.TrimSpace(opts.Args) != ""
+	var argv []string
+	if !needsResume {
+		var err error
+		argv, err = remoteAXArgv(h, true, "attach", id)
+		if err != nil {
+			return TerminalPlan{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
 	}
 	key := host + "/" + id
 	return TerminalPlan{
-		Argv:      argv,
-		Env:       defaultTermEnv(),
-		UnsetEnv:  []string{"TMUX", "TMUX_PANE"},
-		Label:     key,
-		Target:    host,
-		Mode:      "remote-ssh",
-		SessionID: key,
-		Options:   opts,
+		Argv:            argv,
+		Env:             defaultTermEnv(),
+		UnsetEnv:        []string{"TMUX", "TMUX_PANE"},
+		Label:           key,
+		Target:          host,
+		Mode:            "remote-ssh",
+		NeedsTmuxResume: needsResume,
+		SessionID:       key,
+		Options:         opts,
 	}, nil
 }
 
@@ -169,7 +700,7 @@ func peerBackoff(fails int) time.Duration {
 	return min(peerRefreshInterval<<min(fails, 3), peerMaxBackoff)
 }
 
-func (s *Service) peerSnapshot(hosts []config.Host) ([]session.Session, map[string]state.Runtime, []LocationView, map[string]string) {
+func (s *Service) peerSnapshot(hosts []config.Host, localNodeID string) ([]session.Session, map[string]state.Runtime, []LocationView, map[string]string) {
 	if len(hosts) == 0 {
 		return nil, nil, nil, nil
 	}
@@ -187,6 +718,7 @@ func (s *Service) peerSnapshot(hosts []config.Host) ([]session.Session, map[stri
 	allRT := map[string]state.Runtime{}
 	var allLocs []LocationView
 	statuses := make(map[string]string, len(hosts))
+	seenNodeIDs := map[string]string{}
 
 	s.peers.mu.Lock()
 	if s.peers.entries == nil {
@@ -197,6 +729,8 @@ func (s *Service) peerSnapshot(hosts []config.Host) ([]session.Session, map[stri
 			delete(s.peers.entries, name)
 		}
 	}
+	// Pass 1: let online non-self aliases claim each physical node_id first so an
+	// earlier offline alias pointing at the same node never hides the online one.
 	for _, h := range hosts {
 		e, ok := s.peers.entries[h.Name]
 		if !ok {
@@ -207,9 +741,48 @@ func (s *Service) peerSnapshot(hosts []config.Host) ([]session.Session, map[stri
 			e.refreshing = true
 			toRefresh = append(toRefresh, h)
 		}
+		if e.nodeID != "" && e.status == "online" && (localNodeID == "" || e.nodeID != localNodeID) {
+			if _, exists := seenNodeIDs[e.nodeID]; !exists {
+				seenNodeIDs[e.nodeID] = h.Name
+			}
+		}
+	}
+	// Pass 2: classify self/duplicate aliases and collect canonical peer data.
+	for _, h := range hosts {
+		e := s.peers.entries[h.Name]
+		e.suppressed = ""
+		if e.nodeID != "" {
+			if localNodeID != "" && e.nodeID == localNodeID {
+				e.suppressed = "self"
+				statuses[h.Name] = "self"
+				continue
+			}
+			if prevHost, dup := seenNodeIDs[e.nodeID]; dup && prevHost != h.Name {
+				e.suppressed = "duplicate"
+				statuses[h.Name] = "duplicate"
+				continue
+			}
+			if _, exists := seenNodeIDs[e.nodeID]; !exists {
+				seenNodeIDs[e.nodeID] = h.Name
+			}
+		}
 		statuses[h.Name] = e.status
-		allSessions = append(allSessions, e.sessions...)
+		present := make(map[string]bool, len(e.sessions))
+		for _, sess := range e.sessions {
+			present[sess.ID] = true
+			allSessions = append(allSessions, sess)
+		}
 		maps.Copy(allRT, e.runtimes)
+		for id, pending := range e.pendingLaunches {
+			if now.After(pending.expiresAt) {
+				delete(e.pendingLaunches, id)
+				continue
+			}
+			if !present[id] {
+				allSessions = append(allSessions, pending.sess)
+				allRT[session.Key(pending.sess)] = pending.rt
+			}
+		}
 		allLocs = append(allLocs, e.locations...)
 	}
 	s.peers.mu.Unlock()
@@ -227,41 +800,60 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 	if fetch == nil {
 		fetch = defaultFetchPeer
 	}
-	rep, err := fetch(context.Background(), h)
-	now := time.Now()
+	for {
+		rep, err := fetch(context.Background(), h)
+		now := time.Now()
 
-	s.peers.mu.Lock()
-	if s.peers.entries == nil {
-		s.peers.entries = map[string]*peerSnapshot{}
-	}
-	e, ok := s.peers.entries[h.Name]
-	if !ok {
-		e = &peerSnapshot{}
-		s.peers.entries[h.Name] = e
-	}
-	e.refreshing = false
-	if err != nil || rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
-		e.sessions, e.runtimes, e.locations = nil, nil, nil
-		e.failCount++
-		e.status = "offline"
-		if err == nil {
-			e.status = "stale"
+		again := false
+		s.peers.mu.Lock()
+		if s.peers.entries == nil {
+			s.peers.entries = map[string]*peerSnapshot{}
 		}
-		e.nextRefresh = now.Add(peerBackoff(e.failCount))
+		e, ok := s.peers.entries[h.Name]
+		if !ok {
+			e = &peerSnapshot{}
+			s.peers.entries[h.Name] = e
+		}
+		for id, pending := range e.pendingLaunches {
+			if now.After(pending.expiresAt) {
+				delete(e.pendingLaunches, id)
+			}
+		}
+		if err != nil || rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
+			e.sessions, e.runtimes, e.locations = nil, nil, nil
+			e.failCount++
+			e.status = "offline"
+			if err == nil {
+				e.status = "stale"
+			}
+			e.nextRefresh = now.Add(peerBackoff(e.failCount))
+		} else {
+			sessions, rt, locs := unpackPeerReport(h.Name, rep)
+			for _, cur := range sessions {
+				delete(e.pendingLaunches, cur.ID)
+			}
+			e.nodeID = strings.TrimSpace(rep.NodeID)
+			e.sessions = sessions
+			e.runtimes = rt
+			e.locations = locs
+			e.status = "online"
+			e.failCount = 0
+			e.nextRefresh = now.Add(peerRefreshInterval)
+		}
+		if e.dirty {
+			e.dirty = false
+			e.refreshing = true
+			again = true
+		} else {
+			e.refreshing = false
+		}
 		s.peers.mu.Unlock()
-		s.NotifyRefresh()
-		return
-	}
-	sessions, rt, locs := unpackPeerReport(h.Name, rep)
-	e.sessions = sessions
-	e.runtimes = rt
-	e.locations = locs
-	e.status = "online"
-	e.failCount = 0
-	e.nextRefresh = now.Add(peerRefreshInterval)
-	s.peers.mu.Unlock()
 
-	s.NotifyRefresh()
+		s.NotifyRefresh()
+		if !again {
+			return
+		}
+	}
 }
 
 func PeerSession(ws wire.Session, host string) session.Session {

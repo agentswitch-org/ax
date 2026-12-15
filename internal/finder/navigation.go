@@ -14,6 +14,8 @@ func (p *picker) resetView() {
 	ref := p.cursorRef()
 	p.locations.clearSelection()
 	p.locations.muxFilter = ""
+	p.locations.groupBy = ""
+	p.locations.hostFilter = ""
 	p.locations.query, p.locations.typing = "", false
 	p.locations.rebuild()
 	p.locations.selectRow(locationRow{})
@@ -89,16 +91,35 @@ func (p *picker) chooseState() {
 
 func groupLabel(group string) string {
 	switch group {
-	case "":
+	case "", "none":
 		return "None"
-	case "dir":
-		return "Directory"
 	case "host":
 		return "Host"
+	case "dir":
+		return "Directory"
+	case "harness":
+		return "Harness"
+	case "location":
+		return "Location"
+	case "model":
+		return "Model"
 	case "run":
-		return "Group"
+		return "Run"
+	case "state":
+		return "State"
 	default:
 		return "Tag: " + strings.TrimPrefix(group, "tag:")
+	}
+}
+
+func locGroupLabel(group string) string {
+	switch group {
+	case "host":
+		return "Host"
+	case "mux":
+		return "Mux"
+	default:
+		return "None"
 	}
 }
 

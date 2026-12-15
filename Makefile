@@ -14,8 +14,9 @@ build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/ax
 
 install: build
-	install -d $(PREFIX)/bin
+	install -d $(PREFIX)/bin $(PREFIX)/share/man/man1
 	install -m 0755 $(BIN) $(PREFIX)/bin/$(BIN)
+	install -m 0644 man/ax.1 $(PREFIX)/share/man/man1/ax.1
 
 ARCH ?= amd64
 linux:

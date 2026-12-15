@@ -128,7 +128,7 @@ func TestGroupByTagAndCycle(t *testing.T) {
 	p := pivotPicker()
 	dims := p.groupByDims()
 
-	want := []string{"", "dir", "host", "tag:workstream"}
+	want := []string{"", "host", "dir", "harness", "location", "model", "run", "state", "tag:workstream"}
 	if len(dims) != len(want) {
 		t.Fatalf("dims = %v", dims)
 	}

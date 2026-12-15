@@ -122,8 +122,8 @@ func TestColumnPopupPreviewsBeforeSaving(t *testing.T) {
 			p.applyColRows(p.currentColRows())
 			before, prefs := p.Config, loadPrefs()
 			runColumnKeys(t, p, append(decodeString(t, tc.input), ev{t: evEsc})...)
-			header := view.StripANSI(p.sc.lastFrame[1])
-			base := view.StripANSI(p.frameLines()[1])
+			header := view.StripANSI(p.sc.lastFrame[p.geometry().header.y])
+			base := view.StripANSI(p.frameLines()[p.geometry().header.y])
 			if header == base || strings.Contains(header, "╭") {
 				t.Fatalf("background header did not preview %s: %q", tc.name, header)
 			}
@@ -200,7 +200,7 @@ func TestSpinWidthSurvivesColumnEditorAndResize(t *testing.T) {
 	p.selCol, p.sortCol = 0, 1
 	for _, input := range []string{"\r", "+--\r"} {
 		runColumnKeys(t, p, decodeString(t, input)...)
-		if header := view.StripANSI(p.sc.lastFrame[1]); !strings.HasPrefix(header, "   │Session") {
+		if header := view.StripANSI(p.sc.lastFrame[p.geometry().header.y]); !strings.HasPrefix(header, "   │Session") {
 			t.Errorf("Columns preview widened spin: %q", header)
 		}
 		saved := loadPrefs().Columns
@@ -217,12 +217,13 @@ func TestSpinWidthSurvivesColumnEditorAndResize(t *testing.T) {
 	if view.ColumnWidth(p.Config, 0) != 1 {
 		t.Fatal("keyboard resize widened spin")
 	}
-	pointer(p, mouseDown, 3, 1)
-	pointer(p, mouseDrag, 6, 1)
+	hy := p.geometry().header.y
+	pointer(p, mouseDown, 3, hy)
+	pointer(p, mouseDrag, 6, hy)
 	if view.ColumnWidth(p.Config, 0) != 4 {
 		t.Fatal("drag did not widen spin")
 	}
-	pointer(p, mouseUp, 2, 1)
+	pointer(p, mouseUp, 2, hy)
 	if view.ColumnWidth(p.Config, 0) != 1 || loadPrefs().Columns[0].Width != 1 {
 		t.Fatal("drag did not restore the one-cell minimum")
 	}

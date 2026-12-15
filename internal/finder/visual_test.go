@@ -44,8 +44,8 @@ func TestEnterCommitsFilter(t *testing.T) {
 	if len(p.matches) != 2 {
 		t.Fatalf("committed filter lost: matches = %v", p.matches)
 	}
-	if seg := view.StripANSI(p.statusSegment()); !strings.Contains(seg, "filter:Title:blog") {
-		t.Fatalf("header missing committed filter: %q", seg)
+	if seg := view.StripANSI(p.sessionsToolbarSegment()); !strings.Contains(seg, "filter:Title:blog") {
+		t.Fatalf("toolbar missing committed filter: %q", seg)
 	}
 
 	p.handle(ev{t: evEsc})

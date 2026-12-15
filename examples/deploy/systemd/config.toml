@@ -1,0 +1,48 @@
+# Worker-hosted AX Web / Mobile Viewport configuration (Option 2).
+#
+# Run `ax serve` directly on a Linux worker (for example worker-a) where local
+# coding-agent Sessions live inside tmux, and connect sibling workers (worker-b)
+# as 1-hop SSH peers. Expose behind a K8s Ingress, Caddy, or NGINX reverse proxy.
+
+mux = "tmux"
+layout = "stacked"
+default_location = "live"
+
+[server]
+listen = "0.0.0.0:7742"
+allow_remote = true
+read_only = false
+public_url = "https://ax.example.com"
+# Restrict trusted_proxies strictly to your reverse-proxy IP/CIDR:
+# - Loopback-only (["127.0.0.1/32", "::1/128"]) for Caddy/NGINX on this same VM.
+# - Add your Kubernetes ingress-nginx controller pod/node IP (for example
+#   "198.51.100.15/32") when using Option A (k8s-proxy.yaml) so X-Forwarded-Proto
+#   is honored and session cookies get the Secure attribute.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+token_auth = false
+
+# Default: AX-managed local PBKDF2-SHA256 account (safe behind any reverse proxy
+# or WireGuard). Generate password_hash with: ax serve hash-password
+[[server.user]]
+username = "you"
+password_hash = "pbkdf2-sha256$210000$<replace-with-ax-serve-hash-password>"
+read_only = false
+
+# Optional: Reverse-proxy SSO (e.g. oauth2-proxy + Microsoft Entra ID).
+# ONLY enable [server.sso] when your reverse proxy enforces authentication and
+# strips/overwrites the configured header on every request, and trusted_proxies
+# contains only your authenticating proxy IP/CIDR.
+# [server.sso]
+# label = "Entra SSO"
+# header = "X-Auth-Request-Email"
+# login_url = "/oauth2/start?rd=/"
+# logout_url = "/oauth2/sign_out"
+# allowed_users = ["you@example.com"]
+# read_only_users = []
+
+# Sibling 1-hop SSH worker nodes.
+[[host]]
+name = "worker-b"
+transport = "ssh -o StrictHostKeyChecking=yes agent@worker-b.example.internal"
+ax = "/home/agent/.local/bin/ax"
+shell = "posix"

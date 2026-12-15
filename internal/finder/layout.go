@@ -15,9 +15,9 @@ func (r paneRect) contains(x, y int) bool {
 }
 
 type paneGeometry struct {
-	header, list, divider, preview paneRect
-	promptY                        int
-	sideBySide                     bool
+	toolbar, header, list, divider, preview paneRect
+	promptY                                 int
+	sideBySide                              bool
 }
 
 func (p *picker) layoutMode() string {
@@ -45,12 +45,12 @@ func (p *picker) geometry() paneGeometry {
 		pw := clamp((w-1)*clamp(percent, 1, 99)/100, 32, w-1-40)
 		lw := w - 1 - pw
 		return paneGeometry{
-			header: paneRect{left, 1, lw, 1}, list: paneRect{left, 2, lw, h - 2 - helpRows},
+			toolbar: paneRect{left, 1, lw, 1}, header: paneRect{left, 2, lw, 1}, list: paneRect{left, 3, lw, max(h-3-helpRows, 0)},
 			divider: paneRect{left + lw, 1, 1, h - 1 - helpRows}, preview: paneRect{left + lw + 1, 1, pw, h - 1 - helpRows},
 			promptY: h - helpRows, sideBySide: true,
 		}
 	}
-	available := max(h-3-helpRows, 0)
+	available := max(h-4-helpRows, 0)
 	percent := p.stackedPreviewPercent
 	if percent == 0 {
 		percent = 55
@@ -58,9 +58,9 @@ func (p *picker) geometry() paneGeometry {
 	ph := clamp(available*clamp(percent, 1, 99)/100, min(3, available), max(available-3, min(3, available)))
 	lh := max(available-ph, 0)
 	return paneGeometry{
-		header: paneRect{left, 1, w, 1}, list: paneRect{left, 2, w, lh},
-		divider: paneRect{left, lh + 2 + helpRows, w, 1}, preview: paneRect{left, lh + 3 + helpRows, w, ph},
-		promptY: lh + 2,
+		toolbar: paneRect{left, 1, w, 1}, header: paneRect{left, 2, w, 1}, list: paneRect{left, 3, w, lh},
+		divider: paneRect{left, lh + 3 + helpRows, w, 1}, preview: paneRect{left, lh + 4 + helpRows, w, ph},
+		promptY: lh + 3,
 	}
 }
 
@@ -175,6 +175,7 @@ func (p *picker) frameLines() []string {
 		}
 	}
 	put(0, p.navbar())
+	put(g.toolbar.y, p.sessionsToolbarLine(g.toolbar.w))
 	selected := p.selCol
 	if p.previewFocused || p.locations.focused {
 		selected = -1

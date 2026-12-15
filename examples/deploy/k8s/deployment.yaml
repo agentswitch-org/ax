@@ -1,0 +1,129 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ax-gateway
+  labels:
+    app.kubernetes.io/name: ax-gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ax-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ax-gateway
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Kubernetes Secret volumes are owned by root:<fsGroup> and OpenSSH
+        # rejects group-readable private keys (0440). Copy the mounted Secret
+        # into a memory-backed emptyDir owned by UID 1000 with mode 0400.
+        - name: init-ssh
+          image: ghcr.io/agentswitch-org/ax:v0.6.2
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              cp /etc/ax-ssh-secret/id_ed25519 /run/ax-ssh/id_ed25519
+              cp /etc/ax-ssh-secret/known_hosts /run/ax-ssh/known_hosts
+              chmod 0400 /run/ax-ssh/id_ed25519
+              chmod 0444 /run/ax-ssh/known_hosts
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: ssh-secret
+              mountPath: /etc/ax-ssh-secret
+              readOnly: true
+            - name: ssh-runtime
+              mountPath: /run/ax-ssh
+      containers:
+        - name: ax
+          # Pin to a release tag (or switch imagePullPolicy to Always if tracking :latest).
+          image: ghcr.io/agentswitch-org/ax:v0.6.2
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --allow-remote
+            - --listen
+            - 0.0.0.0:7742
+          ports:
+            - name: http
+              containerPort: 7742
+              protocol: TCP
+          env:
+            - name: AX_CONFIG
+              value: /etc/ax/config.toml
+            - name: XDG_STATE_HOME
+              value: /var/lib/ax
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 30
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ax
+              readOnly: true
+            - name: ssh-runtime
+              mountPath: /run/ax-ssh
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/ax
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          secret:
+            secretName: ax-config
+            defaultMode: 0440
+        - name: ssh-secret
+          secret:
+            secretName: ax-ssh
+            defaultMode: 0440
+        - name: ssh-runtime
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: state
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

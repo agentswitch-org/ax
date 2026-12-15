@@ -47,8 +47,9 @@ export const DEFAULT_KEYS = {
 };
 
 export const STATE_CYCLE = ["All", "Live", "Needs you", "Working", "Idle", "All + subagents", "Archived"];
-export const GROUP_CYCLE = ["none", "dir", "host", "harness", "location", "model", "run", "state"];
+export const GROUP_CYCLE = ["none", "host", "dir", "harness", "location", "model", "run", "state"];
 export function groupLabel(g) {
+  if (g && g.startsWith("tag:")) return "Tag: " + g.slice(4);
   switch (g) {
     case "none": case "": return "None";
     case "dir": return "Directory";
@@ -105,6 +106,7 @@ export const S = {
   locSelectedKey: "__live__", // "__all__", "__live__", "__none__", "parent:<pk>", "loc:<key>"
   locHideClosed: true,
   locDesc: false,
+  locGroupBy: localStorage.getItem("ax_loc_group_by") || "none",
   locQuery: "",
   locTyping: false,
   locMarks: new Set(),
@@ -207,6 +209,26 @@ export function saveLocCollapsed() {
   try {
     localStorage.setItem("ax_loc_collapsed", JSON.stringify(Array.from(S.locCollapsed)));
   } catch {}
+}
+
+export function saveLocGroupBy() {
+  try {
+    localStorage.setItem("ax_loc_group_by", S.locGroupBy || "none");
+  } catch {}
+}
+
+export function hasTextSelection(el = null) {
+  try {
+    const sel = window.getSelection && window.getSelection();
+    if (!sel || !sel.toString().trim()) return false;
+    if (!el || typeof el.contains !== "function") return true;
+    return !!(
+      (sel.anchorNode && el.contains(sel.anchorNode)) ||
+      (sel.focusNode && el.contains(sel.focusNode))
+    );
+  } catch {
+    return false;
+  }
 }
 
 
@@ -413,8 +435,10 @@ export function sessionHost(s) {
 
 export function sessionPath(s, suffix = "") {
   const peer = sessionHost(s);
+  const key = sessionKey(s);
+  const rawId = peer && key.startsWith(peer + "/") ? key.slice(peer.length + 1) : (s?.id || key);
   const host = peer ? `${suffix.includes("?") ? "&" : "?"}host=${encodeURIComponent(peer)}` : "";
-  return `/api/v1/sessions/${encodeURIComponent(sessionKey(s))}${suffix}${host}`;
+  return `/api/v1/sessions/${encodeURIComponent(rawId)}${suffix}${host}`;
 }
 
 export function canInteractSession(s) {
@@ -428,8 +452,17 @@ export function canInteractSession(s) {
 
 export function canMutateSession(s) {
   if (!sessionKey(s)) return false;
+  if (S.readOnly) {
+    flash("read-only mode", true);
+    return false;
+  }
+  return true;
+}
+
+export function canMutateLocalSession(s) {
+  if (!sessionKey(s)) return false;
   if (S.readOnly) flash("read-only mode", true);
-  else if (sessionHost(s)) flash("This action is only available for local Sessions (open the Session to send prompts or attach PTY)", true);
+  else if (sessionHost(s)) flash("This action is only available for local multiplexer Sessions", true);
   else return true;
   return false;
 }

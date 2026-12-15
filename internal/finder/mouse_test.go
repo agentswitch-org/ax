@@ -50,40 +50,58 @@ func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 	p.locations.rebuild()
 	p.Hosts = []view.HostStatus{{Name: "local"}, {Name: "cx-001"}}
 	p.scope, p.archive = stateChoices[0].scope, stateChoices[0].archive
-	findControl := func(name string) int {
+	g := p.geometry()
+	findNavControl := func(name string) int {
 		t.Helper()
 		for x := 0; x < p.sc.cols; x++ {
 			if p.navControlAt(x) == name {
 				return x + 2
 			}
 		}
-		t.Fatalf("missing %s control in %q", name, view.StripANSI(p.frameLines()[0]))
+		t.Fatalf("missing %s nav control in %q", name, view.StripANSI(p.frameLines()[0]))
 		return -1
 	}
-	// Uniform left-to-right order: Mux, State, Group, Host.
-	xm, xs, xg, xh := findControl("mux"), findControl("state"), findControl("group"), findControl("host")
-	if !(xm < xs && xs < xg && xg < xh) {
-		t.Fatalf("header controls out of order: mux=%d state=%d group=%d host=%d (%q)", xm, xs, xg, xh, view.StripANSI(p.frameLines()[0]))
+	findToolbarControl := func(name string) int {
+		t.Helper()
+		for x := g.toolbar.x; x < g.toolbar.x+g.toolbar.w; x++ {
+			if p.toolbarControlAt(x, g) == name {
+				return x + 2
+			}
+		}
+		t.Fatalf("missing %s toolbar control in %q", name, view.StripANSI(p.frameLines()[g.toolbar.y]))
+		return -1
+	}
+	// Global scope bar (row 0): Host then Mux.
+	xh, xm := findNavControl("host"), findNavControl("mux")
+	if !(xh < xm) {
+		t.Fatalf("global scope controls out of order: host=%d mux=%d (%q)", xh, xm, view.StripANSI(p.frameLines()[0]))
+	}
+	// Sessions pane toolbar (row 1): State then Group.
+	xs, xg := findToolbarControl("state"), findToolbarControl("group")
+	if !(xs < xg) {
+		t.Fatalf("sessions toolbar controls out of order: state=%d group=%d (%q)", xs, xg, view.StripANSI(p.frameLines()[g.toolbar.y]))
 	}
 	for i := 1; i <= len(stateChoices); i++ {
-		click(p, findControl("state"), 0)
+		click(p, findToolbarControl("state"), g.toolbar.y)
 		if want := stateChoices[i%len(stateChoices)].label; p.stateLabel() != want {
 			t.Fatalf("state=%s, want %s", p.stateLabel(), want)
 		}
 	}
-	for _, want := range []string{"dir", "host", ""} {
-		click(p, findControl("group"), 0)
+	dims := p.groupByDims()
+	for i := 1; i <= len(dims); i++ {
+		want := dims[i%len(dims)]
+		click(p, findToolbarControl("group"), g.toolbar.y)
 		if p.groupBy != want || loadPrefs().groupBy() != want {
 			t.Fatalf("group=%s, saved=%s, want %s", p.groupBy, loadPrefs().groupBy(), want)
 		}
 	}
-	click(p, findControl("host"), 0)
+	click(p, findNavControl("host"), 0)
 	if p.hostFilter == "" {
 		t.Fatal("clicking host control did not cycle host filter")
 	}
-	x := findControl("group")
-	pointer(p, mouseDown, x, 0)
-	pointer(p, mouseUp, x, 3)
+	x := findToolbarControl("group")
+	pointer(p, mouseDown, x, g.toolbar.y)
+	pointer(p, mouseUp, x, g.list.y+2)
 	if p.groupBy != "" {
 		t.Fatal("releasing outside a control activated it")
 	}
@@ -94,8 +112,7 @@ func TestClippedMuxControlClicks(t *testing.T) {
 	p.hostMux = "tmux"
 	p.locations = locationSidebar{scope: "composite:fixture", muxNames: []string{"herdr", "tmux"}}
 	p.locations.rebuild()
-	p.hostFilter = "界"
-	// Mux is leftmost in statusSegment; verify partial clipping of Mux itself on very narrow screens.
+	// Single-host mode: Mux is leftmost in statusSegment; verify partial clipping of Mux on very narrow screens.
 	for _, prefix := range []string{"Mux: ↻", "Mux: ↻ t", "Mux: ↻ tmux", "Mux: ↻ tmux +"} {
 		p.sc.cols = view.Width(" ax  ") + view.Width(prefix)
 		line := view.StripANSI(p.frameLines()[0])
@@ -116,6 +133,17 @@ func TestClippedMuxControlClicks(t *testing.T) {
 	click(p, p.sc.cols-1, 0)
 	if p.locations.muxFilter != "herdr" {
 		t.Fatalf("click did not cycle the mux filter: %q", p.locations.muxFilter)
+	}
+	// Multi-host with wide CJK host name: verify both Host and clipped Mux hit-test accurately.
+	p.locations.muxFilter = ""
+	p.hostFilter = "界"
+	muxPrefix := "Host: ↻ 界  Mux: ↻ t"
+	p.sc.cols = view.Width(" ax  ") + view.Width(muxPrefix)
+	if got := p.navControlAt(p.sc.cols - 1); got != "mux" {
+		t.Fatalf("clipped mux after CJK host: got %q, want mux (%q)", got, view.StripANSI(p.frameLines()[0]))
+	}
+	if got := p.navControlAt(view.Width(" ax  ")); got != "host" {
+		t.Fatalf("CJK host control miss: got %q, want host", got)
 	}
 	// Verify Target origin suffix is never treated as a clickable control.
 	p.locations.origin = mux.Location{SessionID: "s", Session: "dev", WindowID: "w", Window: "Mux: ↻ herdr"}
@@ -169,13 +197,45 @@ func TestDragColumnPreviewsAndSavesOnRelease(t *testing.T) {
 
 func TestColumnDragSurvivesRefresh(t *testing.T) {
 	p := mousePicker(t, "stacked")
+	hy := p.geometry().header.y
 	width := view.ColumnWidth(p.Config, 0)
 	x := 2 + width
-	pointer(p, mouseDown, x, 1)
-	pointer(p, mouseDrag, x+5, 1)
+	pointer(p, mouseDown, x, hy)
+	pointer(p, mouseDrag, x+5, hy)
 	p.applyReindex(HostUpdate{Config: p.Config, Sessions: p.Sessions})
 	if view.ColumnWidth(p.Config, 0) != width+5 || p.gesture.target != "" || loadPrefs().Columns[0].Width != width+5 {
 		t.Fatal("refresh reset an in-progress width or retained a stale drag")
+	}
+}
+
+func TestDoubleClickColumnEdgeAutoFits(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.Config.Columns = []string{"title", "harness"}
+	p.selCol = 0
+	p.resizeColumn(-60) // narrow saved width from default 80 -> 20
+	longTitle := "a very long session title that exceeds twenty cells cleanly"
+	p.Sessions[0].Title = longTitle
+	hy := p.geometry().header.y
+	origW := view.ColumnWidth(p.Config, 0)
+	if origW != 20 {
+		t.Fatalf("origW=%d want 20", origW)
+	}
+	edge := 2 + origW
+	click(p, edge, hy)
+	if view.ColumnWidth(p.Config, 0) != origW {
+		t.Fatal("single click on column boundary resized immediately")
+	}
+	click(p, edge, hy)
+	expandedW := view.ColumnWidth(p.Config, 0)
+	if expandedW != len(longTitle) {
+		t.Fatalf("double-click on column edge did not auto-fit: before=%d after=%d want=%d", origW, expandedW, len(longTitle))
+	}
+	// Second double-click on the new edge restores the saved width.
+	edge2 := 2 + expandedW
+	click(p, edge2, hy)
+	click(p, edge2, hy)
+	if got := view.ColumnWidth(p.Config, 0); got != origW {
+		t.Fatalf("second double-click did not restore original width: got %d want %d", got, origW)
 	}
 }
 
@@ -338,7 +398,7 @@ func TestMouseColumnSortAndHorizontalScroll(t *testing.T) {
 	p := mousePicker(t, "side-by-side")
 	p.Config.Columns = []string{"title", "opened", "harness"}
 	p.sortCol, p.selCol = 2, 2
-	click(p, 3, 1)
+	click(p, 3, p.geometry().header.y)
 	if p.sortCol != 0 || p.selCol != 0 {
 		t.Fatal("header did not select/sort clicked column")
 	}
@@ -508,11 +568,12 @@ func TestHintClickFollowsRemappedKey(t *testing.T) {
 
 func TestDragShowsGuideAndLiveWidth(t *testing.T) {
 	p := mousePicker(t, "stacked")
+	g := p.geometry()
 	x := 2 + view.ColumnWidth(p.Config, 0)
-	pointer(p, mouseDown, x, 1)
-	pointer(p, mouseDrag, x+6, 1)
+	pointer(p, mouseDown, x, g.header.y)
+	pointer(p, mouseDrag, x+6, g.header.y)
 	frame := p.frameLines()
-	for _, y := range []int{1, 2, p.geometry().list.y + p.geometry().list.h - 1} {
+	for _, y := range []int{g.header.y, g.list.y, g.list.y + g.list.h - 1} {
 		if got := view.StripANSI(view.CellWindow(frame[y], x+6, 1)); got != "│" {
 			t.Fatalf("missing guide at row %d: %q", y, got)
 		}
@@ -520,8 +581,8 @@ func TestDragShowsGuideAndLiveWidth(t *testing.T) {
 	if !strings.Contains(view.StripANSI(p.footerLine()), "Harness width 17") {
 		t.Fatal("drag has no live width")
 	}
-	pointer(p, mouseUp, x+6, 1)
-	if strings.Contains(view.StripANSI(p.frameLines()[2]), "│") {
+	pointer(p, mouseUp, x+6, g.header.y)
+	if strings.Contains(view.StripANSI(p.frameLines()[g.list.y]), "│") {
 		t.Fatal("guide remained after release")
 	}
 }

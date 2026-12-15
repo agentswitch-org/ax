@@ -22,10 +22,7 @@ import (
 func TestRemoteHostCheckBrowseDirsAndLaunch(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 
-	origExec := remoteHostExec
-	t.Cleanup(func() { remoteHostExec = origExec })
-
-	remoteHostExec = func(_ context.Context, argv []string) ([]byte, error) {
+	t.Cleanup(setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
 		joined := strings.Join(argv, " ")
 		if strings.Contains(joined, "offline-box") {
 			return nil, errors.New("ssh: connect to host offline-box: Connection refused")
@@ -39,20 +36,34 @@ func TestRemoteHostCheckBrowseDirsAndLaunch(t *testing.T) {
 					Harnesses: []string{"claude", "codex", "antigravity"},
 				},
 				Sessions: []wire.Session{
-					{Details: session.Details{ID: "r1", Harness: "codex", Dir: "/home/worker/src/lab-api"}},
+					{Details: session.Details{ID: "r1", Harness: "codex", Dir: "/home/agent/src/demo-api"}},
 				},
 			}
 			return json.Marshal(rep)
 		}
-		if strings.Contains(joined, "/does/not/exist") {
-			return []byte("HOME:/home/worker\nEXISTS:0\nPREFIX:/does/not\n"), nil
+		if strings.Contains(joined, "new") && strings.Contains(joined, "--detach") {
+			return json.Marshal(LaunchResult{
+				ID:      "rem-launched-1",
+				Harness: "codex",
+				Dir:     "/home/agent/src/demo-api",
+				Location: &TargetLocation{
+					Instance:  "tmux:default",
+					SessionID: "$4",
+					Session:   "ax",
+					WindowID:  "@9",
+					Window:    "codex:demo-api",
+				},
+			})
 		}
-		return []byte("HOME:/home/worker\nEXISTS:1\nPREFIX:/home/worker/src/lab-api\nDIR:/home/worker/src/lab-api/cmd\nDIR:/home/worker/src/lab-api/internal\n"), nil
-	}
+		if strings.Contains(joined, "/does/not/exist") {
+			return []byte("HOME:/home/agent\nEXISTS:0\nPREFIX:/does/not\n"), nil
+		}
+		return []byte("HOME:/home/agent\nEXISTS:1\nPREFIX:/home/agent/src/demo-api\nDIR:/home/agent/src/demo-api/cmd\nDIR:/home/agent/src/demo-api/internal\n"), nil
+	}))
 
 	cfg := config.Default()
 	cfg.Hosts = []config.Host{
-		{Name: "cx-001", Transport: "ssh -t cx-001", Shell: "posix", Ax: "/home/worker/.local/bin/ax"},
+		{Name: "worker-a", Transport: "ssh -t worker-a", Shell: "posix", Ax: "/home/agent/.local/bin/ax"},
 		{Name: "offline-box", Transport: "ssh offline-box", Shell: "posix"},
 	}
 	fm := &fakeMux{active: true}
@@ -60,18 +71,21 @@ func TestRemoteHostCheckBrowseDirsAndLaunch(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           fm,
 		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{SchemaVersion: wire.SchemaVersion}, nil
+		},
 	})
 
 	// 1. CheckHost verifies remote connectivity, harnesses, home, and recent dirs.
-	chk, err := svc.CheckHost(context.Background(), "cx-001")
+	chk, err := svc.CheckHost(context.Background(), "worker-a")
 	if err != nil {
-		t.Fatalf("CheckHost(cx-001): %v", err)
+		t.Fatalf("CheckHost(worker-a): %v", err)
 	}
-	if !chk.Online || chk.OS != "linux" || chk.Home != "/home/worker" || len(chk.RecentDirs) != 1 || chk.RecentDirs[0] != "/home/worker/src/lab-api" {
+	if !chk.Online || chk.OS != "linux" || chk.Home != "/home/agent" || len(chk.RecentDirs) != 1 || chk.RecentDirs[0] != "/home/agent/src/demo-api" {
 		t.Fatalf("unexpected CheckHost result: %+v", chk)
 	}
-	if dirs := chk.RecentDirsByHarness["codex"]; len(dirs) != 1 || dirs[0] != "/home/worker/src/lab-api" {
-		t.Fatalf("CheckHost RecentDirsByHarness[codex] = %v, want [/home/worker/src/lab-api]", dirs)
+	if dirs := chk.RecentDirsByHarness["codex"]; len(dirs) != 1 || dirs[0] != "/home/agent/src/demo-api" {
+		t.Fatalf("CheckHost RecentDirsByHarness[codex] = %v, want [/home/agent/src/demo-api]", dirs)
 	}
 	if len(chk.RecentDirsByHarness["pi"]) != 0 {
 		t.Fatalf("CheckHost RecentDirsByHarness[pi] = %v, want empty", chk.RecentDirsByHarness["pi"])
@@ -86,17 +100,17 @@ func TestRemoteHostCheckBrowseDirsAndLaunch(t *testing.T) {
 	}
 
 	// 2. BrowseHostDirs inspects the remote machine, not the local filesystem.
-	dirsRes, err := svc.BrowseHostDirs(context.Background(), "cx-001", "/home/worker/src/lab-api")
+	dirsRes, err := svc.BrowseHostDirs(context.Background(), "worker-a", "/home/agent/src/demo-api")
 	if err != nil {
-		t.Fatalf("BrowseHostDirs(cx-001): %v", err)
+		t.Fatalf("BrowseHostDirs(worker-a): %v", err)
 	}
-	if !dirsRes.Online || !dirsRes.Exists || len(dirsRes.Dirs) != 2 || dirsRes.Dirs[0] != "/home/worker/src/lab-api/cmd" {
+	if !dirsRes.Online || !dirsRes.Exists || len(dirsRes.Dirs) != 2 || dirsRes.Dirs[0] != "/home/agent/src/demo-api/cmd" {
 		t.Fatalf("unexpected BrowseHostDirs result: %+v", dirsRes)
 	}
 
 	// 3. Launch rejects a missing remote directory BEFORE modifying local mux.
 	if _, err := svc.Launch(context.Background(), LaunchOptions{
-		Host:    "cx-001",
+		Host:    "worker-a",
 		Harness: "codex",
 		Dir:     "/does/not/exist",
 	}); !errors.Is(err, ErrInvalidInput) {
@@ -106,20 +120,44 @@ func TestRemoteHostCheckBrowseDirsAndLaunch(t *testing.T) {
 		t.Fatalf("failed remote launch mutated local mux: placed=%v opened=%v", fm.placed, fm.opened)
 	}
 
-	// 4. Launch verifies remote directory and places interactive SSH command in local Target.
-	dst := TargetLocation{Instance: "1", SessionID: "$1", Session: "Lab cx-001", WindowID: "@2", Window: "work"}
-	res, err := svc.Launch(context.Background(), LaunchOptions{
-		Host:     "cx-001",
+	// 4. Launch verifies remote directory and spawns directly inside the peer's
+	// multiplexer over SSH (never mutating the local multiplexer), forwarding
+	// exact remote Location while rejecting mismatched-host Locations.
+	mismatchedDst := TargetLocation{Instance: "1", SessionID: "$1", Session: "Work A", WindowID: "@2", Window: "work"}
+	if _, err := svc.Launch(context.Background(), LaunchOptions{
+		Host:     "worker-a",
 		Harness:  "codex",
-		Dir:      "/home/worker/src/lab-api",
+		Dir:      "/home/agent/src/demo-api",
+		Location: &mismatchedDst,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Launch(worker-a with local location) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.Launch(context.Background(), LaunchOptions{
+		Host:    "worker-a",
+		Harness: "shell",
+		Dir:     "/home/agent/src/demo-api",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Launch(worker-a shell) = %v, want ErrInvalidInput", err)
+	}
+	dst := TargetLocation{Instance: "worker-a::tmux:default", SessionID: "$4", Session: "Work A", WindowID: "@9", Window: "work"}
+	res, err := svc.Launch(context.Background(), LaunchOptions{
+		Host:     "worker-a",
+		Harness:  "codex",
+		Dir:      "/home/agent/src/demo-api",
 		Model:    "gpt-5.4",
 		Location: &dst,
 	})
 	if err != nil {
-		t.Fatalf("Launch(cx-001): %v", err)
+		t.Fatalf("Launch(worker-a): %v", err)
 	}
-	if res.Host != "cx-001" || res.Dir != "/home/worker/src/lab-api" || len(fm.placed) != 1 || fm.placed[0].WindowID != "@2" {
-		t.Fatalf("unexpected remote Launch result: res=%+v placed=%+v", res, fm.placed)
+	if res.Host != "worker-a" || res.ID != "rem-launched-1" || res.Dir != "/home/agent/src/demo-api" || res.PaneID != "remote:worker-a/rem-launched-1" {
+		t.Fatalf("unexpected remote Launch result: res=%+v", res)
+	}
+	if len(fm.placed) != 0 || len(fm.opened) != 0 {
+		t.Fatalf("remote Launch should not mutate local mux: placed=%v opened=%v", fm.placed, fm.opened)
+	}
+	if res.Location == nil || res.Location.Instance != "worker-a::tmux:default" {
+		t.Fatalf("remote Launch Location = %+v, want worker-a:: prefix", res.Location)
 	}
 }
 
@@ -241,14 +279,15 @@ func TestRawTransportShellBoundaries(t *testing.T) {
 			if err != nil || !slices.Equal(raw, append([]string{"env", ax}, extra...)) {
 				t.Fatal(raw, err)
 			}
-			command, err := buildRemoteLaunchCommand(h, "codex", dir, "model test", true, extra)
+			launchArgv, err := peerLaunchArgv(h, "codex", dir, "model test", "work", nil, true, extra)
 			if err != nil {
 				t.Fatal(err)
 			}
-			out, err := exec.Command("sh", "-c", command).CombinedOutput()
-			want := append([]string{dir, "codex", "--model", "model test", "--dangerously-bypass-approvals-and-sandbox"}, extra...)
-			if err != nil || !slices.Equal(strings.Split(strings.TrimSpace(string(out)), "\n"), want) {
-				t.Fatalf("%s returned %q %v", sh, out, err)
+			out, err := exec.Command(launchArgv[0], launchArgv[1:]...).CombinedOutput()
+			want := append([]string{"new", "--detach", "--dir=" + dir, "--json", "--model=model test", "--yolo", "--target=work", "--", "codex"}, extra...)
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			if err != nil || len(lines) < 1 || !slices.Equal(lines[1:], want) {
+				t.Fatalf("%s returned %q %v (want args %q)", sh, out, err, want)
 			}
 		})
 	}

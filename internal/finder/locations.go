@@ -23,6 +23,7 @@ type locationRow struct {
 	mux.Location
 	closed, unlocated, liveOnly bool
 	action                      string // synthetic menu row; never a mux address
+	sectionHeader               string // non-selectable Locations group header
 }
 
 // A live parent requests a separate Target for each Session, just as in M.
@@ -67,6 +68,8 @@ const (
 type locationSidebar struct {
 	scope                                          string
 	muxFilter                                      string
+	hostFilter                                     string
+	groupBy                                        string // "", "host", "mux"
 	muxNames                                       []string
 	origin                                         mux.Location
 	hidden, focused, desc, unavailable, hideClosed bool
@@ -238,32 +241,46 @@ func (l *locationSidebar) matches(key string) bool {
 	return l.agents == nil || l.agents[key]
 }
 
+func (l *locationSidebar) groupDims() []string {
+	dims := []string{""}
+	if len(l.browsableMuxes()) > 1 {
+		dims = append(dims, "mux")
+	}
+	return dims
+}
+
 func (l *locationSidebar) rebuild() {
 	if l.muxFilter != "" && !slices.Contains(l.browsableMuxes(), l.muxFilter) {
 		l.muxFilter = ""
+	}
+	if l.groupBy != "" && !slices.Contains(l.groupDims(), l.groupBy) {
+		l.groupBy = ""
 	}
 	if l.muxFilter != "" && l.selected.SessionID != "" && locationOwner(l.selected.Location) != l.muxFilter {
 		l.selected = locationRow{liveOnly: true}
 	}
 	parents := map[string]locationRow{}
 	children := map[string][]locationRow{}
-	for k, record := range l.records {
-		_, live := l.live[k]
-		if l.hideClosed && !l.unavailable && !live {
-			continue
-		}
-		if !l.recordMatchesMux(record.Location) {
-			continue
-		}
-		child := locationRow{Location: record.Location, closed: !live}
-		pk := child.ParentKey()
-		if child.WindowID != "" {
-			children[pk] = append(children[pk], child)
-		}
-		if prev, ok := parents[pk]; !ok || prev.closed && live {
-			parent := child
-			parent.WindowID, parent.Window = "", ""
-			parents[pk] = parent
+	localExcluded := l.hostFilter != "" && l.hostFilter != "local"
+	if !localExcluded {
+		for k, record := range l.records {
+			_, live := l.live[k]
+			if l.hideClosed && !l.unavailable && !live {
+				continue
+			}
+			if !l.recordMatchesMux(record.Location) {
+				continue
+			}
+			child := locationRow{Location: record.Location, closed: !live}
+			pk := child.ParentKey()
+			if child.WindowID != "" {
+				children[pk] = append(children[pk], child)
+			}
+			if prev, ok := parents[pk]; !ok || prev.closed && live {
+				parent := child
+				parent.WindowID, parent.Window = "", ""
+				parents[pk] = parent
+			}
 		}
 	}
 	order := func(a, b locationRow) int {
@@ -272,6 +289,11 @@ func (l *locationSidebar) rebuild() {
 				return 1
 			}
 			return -1
+		}
+		if l.groupBy == "mux" {
+			if oa, ob := locationOwner(a.Location), locationOwner(b.Location); oa != ob {
+				return strings.Compare(oa, ob)
+			}
 		}
 		c := strings.Compare(strings.ToLower(a.label()), strings.ToLower(b.label()))
 		if l.desc {
@@ -286,7 +308,15 @@ func (l *locationSidebar) rebuild() {
 	slices.SortFunc(groups, order)
 	l.rows = []locationRow{{}, {liveOnly: true}}
 	l.childCounts = make(map[string]int, len(groups))
+	lastSection := ""
 	for _, parent := range groups {
+		if l.groupBy == "mux" {
+			sec := cmp.Or(locationOwner(parent.Location), l.backend(), "mux")
+			if sec != lastSection {
+				lastSection = sec
+				l.rows = append(l.rows, locationRow{sectionHeader: sec})
+			}
+		}
 		pk := parent.ParentKey()
 		group := children[pk]
 		slices.SortFunc(group, order)
@@ -309,7 +339,13 @@ func (l *locationSidebar) filterRows() {
 		previous = l.selection()
 	}
 	if l.query != "" {
-		l.visible = fuzzy.Rank(l.query, l.rows, 0, func(i int) string { return l.rows[i].path() })
+		var searchable []locationRow
+		for _, r := range l.rows {
+			if r.sectionHeader == "" {
+				searchable = append(searchable, r)
+			}
+		}
+		l.visible = fuzzy.Rank(l.query, searchable, 0, func(i int) string { return searchable[i].path() })
 	} else if len(l.collapsed) > 0 {
 		vis := make([]locationRow, 0, len(l.rows))
 		for _, r := range l.rows {
@@ -326,7 +362,16 @@ func (l *locationSidebar) filterRows() {
 		l.visible = l.rows
 	}
 	if len(l.visible) > 0 {
-		l.selectRow(l.visible[l.index()])
+		idx := l.index()
+		if l.visible[idx].sectionHeader != "" {
+			for j := idx; j < len(l.visible); j++ {
+				if l.visible[j].sectionHeader == "" {
+					idx = j
+					break
+				}
+			}
+		}
+		l.selectRow(l.visible[idx])
 	}
 	// A refresh or sort must not silently add other rows to a range.
 	if previous != nil && !maps.Equal(previous, l.selection()) {
@@ -335,11 +380,8 @@ func (l *locationSidebar) filterRows() {
 }
 
 func (l *locationSidebar) firstRowY() int {
-	first := 1
+	first := 2 // row 0 is global navbar; row 1 is always the Locations filter/group toolbar
 	if l.unavailable && l.hideClosed {
-		first++
-	}
-	if l.typing || l.query != "" {
 		first++
 	}
 	return first
@@ -347,7 +389,7 @@ func (l *locationSidebar) firstRowY() int {
 
 func (l *locationSidebar) index() int {
 	return max(0, slices.IndexFunc(l.visible, func(r locationRow) bool {
-		return r.liveOnly == l.selected.liveOnly && r.unlocated == l.selected.unlocated && r.Key() == l.selected.Key()
+		return r.sectionHeader == "" && r.liveOnly == l.selected.liveOnly && r.unlocated == l.selected.unlocated && r.Key() == l.selected.Key()
 	}))
 }
 
@@ -567,22 +609,41 @@ func (p *picker) drawLocations(lines []string, w int) {
 		label := ""
 		i := top + y - first
 		switch {
-		case l.unavailable && l.hideClosed && y == 1:
-			label = view.ANSI("2", " Locations unavailable")
-		case y < first:
-			label = view.ANSI("36", " /") + l.query
+		case y == 1:
+			var filterPart string
 			if l.typing {
-				label += view.ANSI("7", " ")
+				filterPart = view.ANSI("36", " /") + l.query + view.ANSI("7", " ")
+			} else if l.query != "" {
+				filterPart = view.ANSI("36", " /") + l.query
+			} else {
+				filterPart = view.ANSI("2", " /Filter")
 			}
+			if !l.typing && len(l.groupDims()) > 1 {
+				gChip := view.ANSI("2", "Grp:") + view.ANSI("36", "↻") + locGroupLabel(l.groupBy)
+				if view.Width(filterPart)+1+view.Width(gChip) <= w-2 {
+					gap := max(1, (w-2)-view.Width(filterPart)-view.Width(gChip))
+					label = filterPart + strings.Repeat(" ", gap) + gChip
+				} else {
+					label = filterPart
+				}
+			} else {
+				label = filterPart
+			}
+		case l.unavailable && l.hideClosed && y == 2:
+			label = view.ANSI("2", " Locations unavailable")
 		case len(l.visible) == 0 && l.query != "" && y == first:
 			label = view.ANSI("2", " No matches")
 		case i >= 0 && i < len(l.visible):
 			row := l.visible[i]
+			if row.sectionHeader != "" {
+				label = "  " + view.ANSI("1;36", row.sectionHeader)
+				break
+			}
 			dot := l.activityDot(row)
 			if l.origin.WindowID != "" && row.Key() == l.origin.Key() {
 				dot = view.ANSI("36", " ←") + dot
 			}
-			if multiMux && l.muxFilter == "" && row.SessionID != "" && row.WindowID == "" {
+			if multiMux && l.muxFilter == "" && l.groupBy != "mux" && row.SessionID != "" && row.WindowID == "" {
 				if owner := locationOwner(row.Location); owner != "" && w-3-view.Width(dot)-view.Width(owner)-1 >= 8 {
 					dot = view.ANSI("2", " "+owner) + dot
 				}
@@ -940,6 +1001,10 @@ func (p *picker) revealLocationSessions() {
 		}
 		if p.hostFilter != "" && p.hostFilter != view.HostLabel(s.Host) {
 			p.hostFilter = ""
+			if p.locations.hostFilter != "" {
+				p.locations.hostFilter = ""
+				p.locations.rebuild()
+			}
 		}
 		if p.groupFilter != "" && p.groupFilter != s.Group {
 			p.groupFilter = ""
@@ -1064,16 +1129,7 @@ func (p *picker) handleLocationKey(e ev) bool {
 		p.saveCurrentPrefs()
 		return false
 	case keys.ColExpand:
-		if l.fitWidth != 0 {
-			l.fitWidth = 0
-		} else {
-			width := view.Width(l.query) + 4
-			for i := range l.visible {
-				name := locationTextFold(l.visible, i, math.MaxInt, l.query != "", !l.unavailable, l.collapsed, l.childCounts)
-				width = max(width, view.Width(name)+view.Width(l.activityDot(l.visible[i]))+3)
-			}
-			l.fitWidth = p.boundedSidebarWidth(width)
-		}
+		p.toggleLocationsFit()
 		return false
 	case keys.Locations:
 		p.toggleLocations()
@@ -1088,21 +1144,28 @@ func (p *picker) handleLocationKey(e ev) bool {
 	case keys.Mark:
 		p.toggleLocationMark()
 		return false
-	case keys.Filter:
+	case keys.Filter, keys.Search:
 		l.clearSelection()
 		l.typing = true
 		l.filterRows()
 		p.recompute()
 		return false
-	case keys.Search:
-		l.focused = false
-		p.enter(mContent)
+	case keys.GroupBy:
+		p.cycleLocationGroup()
 		return false
 	case keys.ToggleClosed:
 		p.toggleClosed()
 		return false
 	case keys.MuxFilter:
 		p.cycleMuxFilter()
+		return false
+	case keys.Machines:
+		p.cycleFilter(p.machineNames(), &p.hostFilter)
+		if p.locations.hostFilter != p.hostFilter {
+			p.locations.hostFilter = p.hostFilter
+			p.locations.rebuild()
+			p.recompute()
+		}
 		return false
 	case keys.Fold:
 		p.toggleLocationFold()
@@ -1195,10 +1258,61 @@ func (p *picker) handleLocationKey(e ev) bool {
 	return false
 }
 
+func (p *picker) toggleLocationsFit() {
+	l := &p.locations
+	if l.fitWidth != 0 {
+		l.fitWidth = 0
+		return
+	}
+	width := view.Width(l.query) + 4
+	for i := range l.visible {
+		if l.visible[i].sectionHeader != "" {
+			width = max(width, view.Width(l.visible[i].sectionHeader)+4)
+			continue
+		}
+		name := locationTextFold(l.visible, i, math.MaxInt, l.query != "", !l.unavailable, l.collapsed, l.childCounts)
+		width = max(width, view.Width(name)+view.Width(l.activityDot(l.visible[i]))+3)
+	}
+	l.fitWidth = p.boundedSidebarWidth(width)
+}
+
+func (p *picker) cycleLocationGroup() {
+	l := &p.locations
+	dims := l.groupDims()
+	if len(dims) <= 1 {
+		return
+	}
+	l.groupBy = cycleNext(dims, l.groupBy)
+	l.rebuild()
+	p.recompute()
+}
+
 func (p *picker) moveLocation(i int) {
 	l := &p.locations
-	if len(l.visible) > 0 {
-		p.chooseLocation(l.visible[clamp(i, 0, len(l.visible)-1)])
+	if len(l.visible) == 0 {
+		return
+	}
+	cur := l.index()
+	target := clamp(i, 0, len(l.visible)-1)
+	if l.visible[target].sectionHeader != "" {
+		dir := 1
+		if target < cur {
+			dir = -1
+		}
+		for target+dir >= 0 && target+dir < len(l.visible) && l.visible[target].sectionHeader != "" {
+			target += dir
+		}
+		if l.visible[target].sectionHeader != "" {
+			for j := range l.visible {
+				if l.visible[j].sectionHeader == "" {
+					target = j
+					break
+				}
+			}
+		}
+	}
+	if l.visible[target].sectionHeader == "" {
+		p.chooseLocation(l.visible[target])
 	}
 }
 

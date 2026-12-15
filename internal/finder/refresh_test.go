@@ -101,8 +101,8 @@ func TestStateSelection(t *testing.T) {
 		if ids := testMatchIDs(p); len(ids) != tc.count || p.stateLabel() != tc.label {
 			t.Fatalf("selected %s: state %s, rows %v", tc.label, p.stateLabel(), ids)
 		}
-		if !strings.Contains(view.StripANSI(p.frameLines()[0]), tc.label) {
-			t.Fatalf("header does not identify %s", tc.label)
+		if !strings.Contains(view.StripANSI(p.frameLines()[p.geometry().toolbar.y]), tc.label) {
+			t.Fatalf("toolbar does not identify %s", tc.label)
 		}
 	}
 }
@@ -279,17 +279,17 @@ func TestStateHeaderMatchesMenu(t *testing.T) {
 	for _, choice := range stateChoices {
 		chooseViewForTest(t, p, keys.Scope, choice.label)
 		want := "State: ↻ " + choice.label + "  Group: ↻ None"
-		if got := view.StripANSI(p.statusSegment()); got != want {
-			t.Fatalf("selected %s: header %q, want %q", choice.label, got, want)
+		if got := view.StripANSI(p.sessionsToolbarSegment()); got != want {
+			t.Fatalf("selected %s: toolbar %q, want %q", choice.label, got, want)
 		}
-		if strings.Contains(view.StripANSI(p.statusSegment()), "…") {
-			t.Fatalf("header truncated option %s with ellipsis: %q", choice.label, view.StripANSI(p.statusSegment()))
+		if strings.Contains(view.StripANSI(p.sessionsToolbarSegment()), "…") {
+			t.Fatalf("toolbar truncated option %s with ellipsis: %q", choice.label, view.StripANSI(p.sessionsToolbarSegment()))
 		}
 	}
 	// Long group labels must not be truncated with an ellipsis either.
 	p.groupBy = "tag:environment"
-	if got := view.StripANSI(p.statusSegment()); !strings.Contains(got, "Group: ↻ Tag: environment") || strings.Contains(got, "…") {
-		t.Fatalf("group header truncated: %q", got)
+	if got := view.StripANSI(p.sessionsToolbarSegment()); !strings.Contains(got, "Group: ↻ Tag: environment") || strings.Contains(got, "…") {
+		t.Fatalf("group toolbar truncated: %q", got)
 	}
 }
 

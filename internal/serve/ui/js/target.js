@@ -1,4 +1,4 @@
-import { $, S, api, applyHighlight, canInteractSession, canMutateSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
+import { $, S, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, hasTextSelection, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 
@@ -299,7 +299,7 @@ export async function runTargetAction(action, extra = {}) {
   const ap = activeTargetPane();
   const loc = (T.layout && T.layout.location) || {};
   const sess = paneSession(ap) || T.dormantSession;
-  if (sess && !canMutateSession(sess)) return;
+  if (sess && !canMutateLocalSession(sess)) return;
   S.navGen++;
   const body = {
     location: serializeLocation(loc),
@@ -957,7 +957,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     ? `<span class="chat-ctx-bar" title="Context window usage: ${ctxPct}%${esc(ctxDetail)}"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span>`
     : "";
   const modelChip = sess && sess.model ? `<span class="pv-model-chip" title="Active model: ${esc(sess.model)}">${esc(sess.model)}</span>` : "";
-  const yoloBtn = sess && pane.kind === "agent" && !S.readOnly && !sessionHost(sess)
+  const yoloBtn = sess && pane.kind === "agent" && !S.readOnly
     ? `<button type="button" class="pane-chip yolo-icon-btn${sess.yolo ? " active-yolo" : ""}" data-act="yolo" title="${sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">☠︎</button>`
     : "";
   let modeBtn = "";
@@ -986,15 +986,18 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
 
   foot.querySelector('[data-act="yolo"]')?.addEventListener("click", (e) => {
     e.stopPropagation();
+    if (hasTextSelection(e.currentTarget)) return;
     if (sess) toggleYoloBySession(sess);
   });
   foot.querySelector('[data-act="flip"]:not([aria-pressed="true"])')?.addEventListener("click", (e) => {
     e.stopPropagation();
+    if (hasTextSelection(e.currentTarget)) return;
     selectTargetPane(pane.pane_id, false);
     togglePaneMode(pane.pane_id);
   });
   foot.querySelector('[data-act="close"]')?.addEventListener("click", (e) => {
     e.stopPropagation();
+    if (hasTextSelection(e.currentTarget)) return;
     runTargetAction("close_pane", { pane_id: pane.pane_id });
   });
 }
@@ -1116,17 +1119,12 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   if (!T || !pane || !pane.session_id) return;
   const sess = paneSession(pane);
   if (!canInteractSession(sess)) return;
-  const remote = !!sessionHost(sess);
-  if (remote && sess.state !== "live") {
-    flash("Remote Session is stopped — switch to PTY (t) to resume on the remote host", true);
-    return;
-  }
   if (ta) { ta.value = ""; autoSize?.(); }
   const st = ensurePaneTurnState(pane);
   const gen = S.navGen;
   try {
     let resumedFromDormant = false;
-    if (!remote && sess.state !== "live" && (pane.session || sess.state !== undefined)) {
+    if (sess.state !== "live" && (pane.session || sess.state !== undefined)) {
       await api(sessionPath(sess, "/resume"), {
         method: "POST",
         body: JSON.stringify({ no_focus: true }),
@@ -1341,7 +1339,7 @@ export function mountPanePTY(pane, mount) {
   const cols = Math.max(20, xterm.cols || 100);
   const rows = Math.max(5, xterm.rows || 32);
   const loc = (T.layout && T.layout.location) || {};
-  const isLiveTmuxPane = !sessionHost(sess) && loc.session_id && stripCompositeJS(loc.session_id).startsWith("$") && pid.startsWith("%");
+  const isLiveTmuxPane = !sessionHost(sess) && loc.session_id && stripCompositeJS(loc.session_id).startsWith("$") && stripCompositeJS(pid).startsWith("%");
 
   let wsPath = "";
   const params = new URLSearchParams();

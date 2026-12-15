@@ -1,0 +1,67 @@
+# Kubernetes External-Backend Service + EndpointSlice + Ingress for Option 2
+# (pointing https://ax.example.com to `ax serve` running natively on a worker VM).
+#
+# Replace 198.51.100.101 with your worker host's IP (for example worker-a.example.internal).
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ax-worker-proxy
+  labels:
+    app.kubernetes.io/name: ax-worker-proxy
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 7742
+      targetPort: 7742
+      protocol: TCP
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: ax-worker-proxy-1
+  labels:
+    kubernetes.io/service-name: ax-worker-proxy
+addressType: IPv4
+ports:
+  - name: http
+    protocol: TCP
+    port: 7742
+endpoints:
+  - addresses:
+      - "198.51.100.101"
+    conditions:
+      ready: true
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ax-worker-proxy
+  labels:
+    app.kubernetes.io/name: ax-worker-proxy
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    # Uncomment ONLY when enabling [server.sso] header auth in config.toml:
+    # nginx.ingress.kubernetes.io/auth-url: "https://$host/oauth2/auth"
+    # nginx.ingress.kubernetes.io/auth-signin: "https://$host/oauth2/start?rd=$escaped_request_uri"
+    # nginx.ingress.kubernetes.io/auth-response-headers: "X-Auth-Request-Email,X-Auth-Request-User"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - ax.example.com
+      secretName: ax-example-com-tls
+  rules:
+    - host: ax.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ax-worker-proxy
+                port:
+                  name: http

@@ -1,7 +1,9 @@
 package mux
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -662,5 +664,20 @@ func TestTmuxInventorySkipsTaggedWebViewerSessionsOnly(t *testing.T) {
 		if rec.SessionID == "$9" {
 			t.Fatalf("tagged @ax_viewer=1 viewer session leaked into Windows: %+v", rec)
 		}
+	}
+}
+
+func TestIsNoTmuxServerErrChecksExitErrorStderr(t *testing.T) {
+	exitErr := &exec.ExitError{Stderr: []byte("no server running on /tmp/tmux-1000/default\n")}
+	if !isNoTmuxServerErr(exitErr) {
+		t.Fatal("expected ExitError with no-server stderr to match")
+	}
+	wrapped := fmt.Errorf("tmux list-panes: %w", exitErr)
+	if !isNoTmuxServerErr(wrapped) {
+		t.Fatal("expected wrapped ExitError with no-server stderr to match")
+	}
+	otherErr := &exec.ExitError{Stderr: []byte("can't find session: foo\n")}
+	if isNoTmuxServerErr(otherErr) {
+		t.Fatal("unrelated ExitError stderr must not match no-server")
 	}
 }

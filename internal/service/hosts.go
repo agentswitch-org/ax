@@ -13,10 +13,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/agentswitch-org/ax/internal/harness"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
@@ -29,6 +30,7 @@ const remoteProbeTimeout = 4 * time.Second
 // reachable and what harnesses, home directory, and recent directories it has.
 type HostCheckResult struct {
 	Host                string              `json:"host"`
+	NodeID              string              `json:"node_id,omitempty"`
 	Local               bool                `json:"local"`
 	Online              bool                `json:"online"`
 	LatencyMS           int64               `json:"latency_ms,omitempty"`
@@ -55,7 +57,29 @@ type HostDirsResult struct {
 }
 
 // Overridable in tests so remote transport probes run cleanly without SSH.
-var remoteHostExec = defaultRemoteHostExec
+var (
+	remoteHostExecMu sync.RWMutex
+	remoteHostExec   = defaultRemoteHostExec
+)
+
+func execRemoteHost(ctx context.Context, argv []string) ([]byte, error) {
+	remoteHostExecMu.RLock()
+	fn := remoteHostExec
+	remoteHostExecMu.RUnlock()
+	return fn(ctx, argv)
+}
+
+func setRemoteHostExec(fn func(context.Context, []string) ([]byte, error)) func() {
+	remoteHostExecMu.Lock()
+	prev := remoteHostExec
+	remoteHostExec = fn
+	remoteHostExecMu.Unlock()
+	return func() {
+		remoteHostExecMu.Lock()
+		remoteHostExec = prev
+		remoteHostExecMu.Unlock()
+	}
+}
 
 func defaultRemoteHostExec(ctx context.Context, argv []string) ([]byte, error) {
 	if len(argv) == 0 || argv[0] == "" {
@@ -86,6 +110,21 @@ func configuredHostNames(cfg config.Config) []string {
 		if name != "" && !strings.EqualFold(name, "local") && !slices.Contains(out, name) {
 			out = append(out, name)
 		}
+	}
+	return out
+}
+
+func visibleHostNames(cfg config.Config, peerStatus map[string]string) []string {
+	all := configuredHostNames(cfg)
+	out := make([]string, 0, len(all))
+	for _, name := range all {
+		if name != "local" {
+			st := peerStatus[name]
+			if st == "self" || st == "duplicate" {
+				continue
+			}
+		}
+		out = append(out, name)
 	}
 	return out
 }
@@ -138,6 +177,7 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 		}
 		return HostCheckResult{
 			Host:                "local",
+			NodeID:              axdir.LoadOrCreateNodeID(cfg.NodeID),
 			Local:               true,
 			Online:              true,
 			OS:                  runtime.GOOS,
@@ -161,7 +201,7 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 	if err != nil {
 		return HostCheckResult{Host: h.Name, Online: false, Error: err.Error()}, nil
 	}
-	out, err := remoteHostExec(probeCtx, argv)
+	out, err := execRemoteHost(probeCtx, argv)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		msg := "host unreachable"
@@ -189,6 +229,7 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 	}
 	res := HostCheckResult{
 		Host:      h.Name,
+		NodeID:    strings.TrimSpace(rep.NodeID),
 		Online:    true,
 		LatencyMS: latency,
 	}
@@ -438,7 +479,7 @@ fi
 	if err != nil {
 		return "", "", nil, err
 	}
-	out, err := remoteHostExec(ctx, argv)
+	out, err := execRemoteHost(ctx, argv)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("remote host %q unreachable", h.Name)
 	}
@@ -452,7 +493,7 @@ func remoteListDirsPwsh(ctx context.Context, h config.Host, query string) (home,
 	if err != nil {
 		return "", "", nil, err
 	}
-	out, err := remoteHostExec(ctx, argv)
+	out, err := execRemoteHost(ctx, argv)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("remote host %q unreachable", h.Name)
 	}
@@ -499,43 +540,4 @@ func verifyRemoteDir(ctx context.Context, h config.Host, dir string) (string, er
 		return "", fmt.Errorf("%w: directory %q does not exist on host %q", ErrInvalidInput, dir, h.Name)
 	}
 	return resolved, nil
-}
-
-// buildRemoteLaunchCommand constructs an interactive SSH/transport command that
-// changes into the verified remote dir and runs the requested harness (or shell)
-// via the remote host's ax executable.
-func buildRemoteLaunchCommand(h config.Host, harnessName, remoteDir, model string, yolo bool, extra []string) (string, error) {
-	pwsh := h.Shell == "pwsh"
-	inner := `exec "${SHELL:-/bin/sh}" -l`
-	if pwsh {
-		inner = "pwsh"
-	}
-	if !strings.EqualFold(harnessName, "shell") {
-		axArgs := []string{harnessName}
-		if m := strings.TrimSpace(model); m != "" && !harness.HasModelFlag(extra) {
-			axArgs = append(axArgs, "--model", m)
-		}
-		if yolo {
-			// Pass standard bypass flag for known harnesses when launching remotely.
-			switch strings.ToLower(harnessName) {
-			case "claude":
-				axArgs = append(axArgs, "--dangerously-skip-permissions")
-			case "codex":
-				axArgs = append(axArgs, "--dangerously-bypass-approvals-and-sandbox")
-			case "agy", "antigravity":
-				axArgs = append(axArgs, "--yolo")
-			}
-		}
-		inner = h.AXShellCommand(append(axArgs, extra...)...)
-	}
-	if pwsh {
-		inner = "Set-Location -LiteralPath " + shell.QuotePwsh(remoteDir) + " -ErrorAction Stop; " + inner
-	} else {
-		inner = "cd " + shell.QuotePosix(remoteDir) + " && " + inner
-	}
-	argv, err := remoteShellArgv(h, true, inner)
-	if err != nil {
-		return "", err
-	}
-	return harness.RenderShellCommand(harness.CommandPlan{Argv: argv}, ""), nil
 }

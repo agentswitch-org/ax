@@ -7,6 +7,8 @@ package service
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -294,7 +296,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	// Merge 1-hop peer node Sessions and Locations (non-blocking, independent
 	// peer graph — no central daemon and no transitive peer forwarding).
 	peerHosts := hostreg.Merge(cfg.Hosts)
-	peerSessions, peerRT, peerLocs, peerStatus := s.peerSnapshot(peerHosts)
+	peerSessions, peerRT, peerLocs, peerStatus := s.peerSnapshot(peerHosts, axdir.LoadOrCreateNodeID(cfg.NodeID))
 	peerLocByAgent := map[string]LocationView{}
 	if len(peerSessions) > 0 {
 		sessions = append(sessions, peerSessions...)
@@ -522,7 +524,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		Columns:         resolvedCols,
 		ColWidths:       resolvedWidths,
 		Harnesses:       harnessList,
-		Hosts:           configuredHostNames(cfg),
+		Hosts:           visibleHostNames(cfg, peerStatus),
 		PeerStatus:      peerStatus,
 		Keys:            keyMap,
 		Controls:        mux.Controls(muxName),
@@ -594,9 +596,18 @@ func (s *Service) resolveSession(cfg config.Config, id string) (session.Session,
 	sessions := s.indexFn(cfg)
 	if host, _, remote := strings.Cut(id, "/"); remote {
 		if _, ok := findConfiguredHost(cfg, host); ok {
+			now := time.Now()
 			s.peers.mu.Lock()
 			if peer := s.peers.entries[host]; peer != nil {
 				sessions = append(slices.Clip(sessions), peer.sessions...)
+				for _, pending := range peer.pendingLaunches {
+					if now.After(pending.expiresAt) {
+						continue
+					}
+					if !slices.ContainsFunc(sessions, func(s session.Session) bool { return s.Host == host && s.ID == pending.sess.ID }) {
+						sessions = append(sessions, pending.sess)
+					}
+				}
 			}
 			s.peers.mu.Unlock()
 		}
@@ -615,6 +626,19 @@ func (s *Service) Touch(ctx context.Context, id string) error {
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return err
+	}
+	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+		if pErr != nil {
+			return pErr
+		}
+		h, ok := findConfiguredHost(cfg, host)
+		if !ok {
+			return fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
+		}
+		if _, _, tErr := h.TransportFields(false); tErr != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, tErr)
+		}
+		return meta.SaveOpened(host+"/"+remoteID, time.Now())
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if errors.Is(err, ErrNotFound) && adopt.IsNativeID(id) {
@@ -727,6 +751,7 @@ func isPureRuleLine(s string) bool {
 // SearchHit describes a full-text or metadata match for a Session.
 type SearchHit struct {
 	ID      string `json:"id"`
+	Host    string `json:"host,omitempty"`
 	Harness string `json:"harness"`
 	Title   string `json:"title"`
 	Name    string `json:"name,omitempty"`
@@ -735,7 +760,15 @@ type SearchHit struct {
 	Lines   []int  `json:"lines,omitempty"`
 }
 
-// Search searches session transcripts, titles, names, and directories.
+func searchHitKey(host, id string) string {
+	if host == "" {
+		return id
+	}
+	return host + "/" + id
+}
+
+// Search searches session transcripts, titles, names, and directories across
+// local Sessions and configured 1-hop remote peers.
 func (s *Service) Search(ctx context.Context, query string, limit int) ([]SearchHit, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -751,6 +784,23 @@ func (s *Service) Search(ctx context.Context, query string, limit int) ([]Search
 	if err != nil {
 		return nil, err
 	}
+	hosts := hostreg.Merge(cfg.Hosts)
+	eligiblePeers, cachedPeerSessions, skippedOffline := s.searchablePeerHosts(hosts)
+
+	var (
+		remoteHits []SearchHit
+		peerOK     int
+		peerErr    error
+		remoteWG   sync.WaitGroup
+	)
+	if len(eligiblePeers) > 0 {
+		remoteWG.Add(1)
+		go func() {
+			defer remoteWG.Done()
+			remoteHits, peerOK, peerErr = peerSearch(ctx, eligiblePeers, query)
+		}()
+	}
+
 	sessions := s.indexFn(cfg)
 	var files []string
 	byFile := map[string]session.Session{}
@@ -763,10 +813,10 @@ func (s *Service) Search(ctx context.Context, query string, limit int) ([]Search
 	fileHits := search.New(cfg).Matches(query, files, 5)
 	qLower := strings.ToLower(query)
 
-	hitsByID := map[string]SearchHit{}
+	hitsByKey := map[string]SearchHit{}
 	for f, lines := range fileHits {
 		if sess, ok := byFile[f]; ok {
-			hitsByID[sess.ID] = SearchHit{
+			hitsByKey[searchHitKey("", sess.ID)] = SearchHit{
 				ID:      sess.ID,
 				Harness: sess.Harness,
 				Title:   sess.Title,
@@ -777,16 +827,19 @@ func (s *Service) Search(ctx context.Context, query string, limit int) ([]Search
 			}
 		}
 	}
-	for _, sess := range sessions {
-		if _, exists := hitsByID[sess.ID]; exists {
-			continue
+	matchMeta := func(sess session.Session) {
+		k := searchHitKey(sess.Host, sess.ID)
+		if _, exists := hitsByKey[k]; exists {
+			return
 		}
 		if strings.Contains(strings.ToLower(sess.Title), qLower) ||
 			strings.Contains(strings.ToLower(sess.Name), qLower) ||
 			strings.Contains(strings.ToLower(sess.Dir), qLower) ||
-			strings.Contains(strings.ToLower(sess.ID), qLower) {
-			hitsByID[sess.ID] = SearchHit{
+			strings.Contains(strings.ToLower(sess.ID), qLower) ||
+			(sess.Host != "" && strings.Contains(strings.ToLower(sess.Host), qLower)) {
+			hitsByKey[k] = SearchHit{
 				ID:      sess.ID,
+				Host:    sess.Host,
 				Harness: sess.Harness,
 				Title:   sess.Title,
 				Name:    sess.Name,
@@ -795,14 +848,38 @@ func (s *Service) Search(ctx context.Context, query string, limit int) ([]Search
 			}
 		}
 	}
+	for _, sess := range sessions {
+		matchMeta(sess)
+	}
+	remoteWG.Wait()
+	for _, rh := range remoteHits {
+		k := searchHitKey(rh.Host, rh.ID)
+		if prev, exists := hitsByKey[k]; !exists || rh.Matches > prev.Matches {
+			hitsByKey[k] = rh
+		}
+	}
+	for _, sess := range cachedPeerSessions {
+		matchMeta(sess)
+	}
+	if (len(eligiblePeers) > 0 || skippedOffline > 0) && peerOK == 0 && len(hitsByKey) == 0 {
+		if peerErr != nil {
+			return nil, peerErr
+		}
+		if len(sessions) == 0 {
+			return nil, fmt.Errorf("all configured remote peers are currently unreachable")
+		}
+	}
 
-	out := make([]SearchHit, 0, len(hitsByID))
-	for _, h := range hitsByID {
+	out := make([]SearchHit, 0, len(hitsByKey))
+	for _, h := range hitsByKey {
 		out = append(out, h)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Matches != out[j].Matches {
 			return out[i].Matches > out[j].Matches
+		}
+		if out[i].Host != out[j].Host {
+			return out[i].Host < out[j].Host
 		}
 		return out[i].ID < out[j].ID
 	})
@@ -953,16 +1030,27 @@ type ResumeOptions struct {
 	tmuxViewer    bool
 }
 
-// Resume focuses a running Session or opens its native resume command in the mux.
+// Resume focuses a running Session or opens its native resume command in the mux
+// (or forwards detached resume over SSH for a configured remote peer Session).
 func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := localKey(opts.ID); err != nil {
-		return err
-	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {
+		return err
+	}
+	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
+		if pErr != nil {
+			return pErr
+		}
+		if err := peerResume(ctx, cfg, host, remoteID, opts); err != nil {
+			return err
+		}
+		s.invalidatePeer(cfg, host)
+		return nil
+	}
+	if err := localKey(opts.ID); err != nil {
 		return err
 	}
 	if m == nil || !m.Active() || !m.HasWindows() {
@@ -974,7 +1062,13 @@ func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
 	}
 	unlock := s.lockSession(sess.ID)
 	defer unlock()
-	return s.resumeUnlocked(ctx, cfg, m, sess, sessions, opts)
+	// Cross-process advisory lock prevents concurrent CLI invocations (such as
+	// overlapping SSH `ax attach --detach` requests) from resuming duplicates.
+	sum := sha256.Sum256([]byte(sess.ID))
+	lockPath := filepath.Join(axdir.State("locks"), "resume-"+hex.EncodeToString(sum[:12])+".lock")
+	return axdir.WithLock(lockPath, func() error {
+		return s.resumeUnlocked(ctx, cfg, m, sess, sessions, opts)
+	})
 }
 
 func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.Multiplexer, sess session.Session, sessions []session.Session, opts ResumeOptions) error {
@@ -1182,7 +1276,8 @@ type LaunchResult struct {
 }
 
 // Launch starts a new native coding-agent Session (or plain shell) in the active
-// multiplexer, locally or on a verified configured remote [[host]].
+// multiplexer locally, or directly inside a configured remote [[host]] peer's
+// multiplexer over 1-hop SSH (requiring no local multiplexer on a gateway node).
 func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult, error) {
 	if err := ctx.Err(); err != nil {
 		return LaunchResult{}, err
@@ -1191,11 +1286,19 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 	if err != nil {
 		return LaunchResult{}, err
 	}
+	hostName := strings.TrimSpace(opts.Host)
+	if hostName != "" && !strings.EqualFold(hostName, "local") {
+		res, err := peerLaunch(ctx, cfg, hostName, opts)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		s.recordLaunchedPeerSession(res.Host, res)
+		s.invalidatePeer(cfg, res.Host)
+		return res, nil
+	}
 	if m == nil || !m.Active() || !m.HasWindows() {
 		return LaunchResult{}, ErrNoMux
 	}
-	hostName := strings.TrimSpace(opts.Host)
-	isRemote := hostName != "" && !strings.EqualFold(hostName, "local")
 
 	dir := strings.TrimSpace(opts.Dir)
 	if dir == "" {
@@ -1207,56 +1310,32 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 	}
 
 	newID := uuid.NewString()
+	dir = config.ExpandHome(dir)
+	if !config.DirExists(dir) {
+		return LaunchResult{}, fmt.Errorf("%w: directory does not exist: %s", ErrInvalidInput, dir)
+	}
 	var (
 		cmd      string
 		title    string
-		placeDir string
-	)
-	if isRemote {
-		rh, ok := findConfiguredHost(cfg, hostName)
-		if !ok {
-			return LaunchResult{}, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, hostName)
-		}
-		resolvedRemoteDir, err := verifyRemoteDir(ctx, rh, dir)
-		if err != nil {
-			return LaunchResult{}, err
-		}
-		dir = resolvedRemoteDir
-		if strings.EqualFold(hName, "shell") {
-			hName = "shell"
-		}
-		cmd, err = buildRemoteLaunchCommand(rh, hName, dir, opts.Model, opts.Yolo, opts.Args)
-		if err != nil {
-			return LaunchResult{}, err
-		}
-		title = rh.Name + ":" + hName + ":" + filepath.Base(dir)
-		// Local tmux pane starts in user's local home while SSH immediately cd's
-		// into the verified remote directory.
-		placeDir, _ = os.UserHomeDir()
-	} else {
-		dir = config.ExpandHome(dir)
-		if !config.DirExists(dir) {
-			return LaunchResult{}, fmt.Errorf("%w: directory does not exist: %s", ErrInvalidInput, dir)
-		}
 		placeDir = dir
-		if strings.EqualFold(hName, "shell") {
-			hName = "shell"
-			sh := cmp.Or(strings.TrimSpace(cfg.Shell), os.Getenv("SHELL"), "/bin/sh")
-			cmd = "exec " + shell.QuotePosix(sh) + " -l"
-			title = "shell:" + filepath.Base(dir)
-		} else {
-			h, ok := lookupHarness(cfg.Harnesses, hName)
-			if !ok {
-				return LaunchResult{}, fmt.Errorf("%w: unknown harness %q", ErrInvalidInput, hName)
-			}
-			hName = h.Name
-			cmd, placeDir, err = buildLaunchCommand(cfg, h, dir, newID, opts.Model, opts.Yolo, opts.Args)
-			if err != nil {
-				return LaunchResult{}, err
-			}
-			dir = placeDir
-			title = h.Name + ":" + filepath.Base(dir)
+	)
+	if strings.EqualFold(hName, "shell") {
+		hName = "shell"
+		sh := cmp.Or(strings.TrimSpace(cfg.Shell), os.Getenv("SHELL"), "/bin/sh")
+		cmd = "exec " + shell.QuotePosix(sh) + " -l"
+		title = "shell:" + filepath.Base(dir)
+	} else {
+		h, ok := lookupHarness(cfg.Harnesses, hName)
+		if !ok {
+			return LaunchResult{}, fmt.Errorf("%w: unknown harness %q", ErrInvalidInput, hName)
 		}
+		hName = h.Name
+		cmd, placeDir, err = buildLaunchCommand(cfg, h, dir, newID, opts.Model, opts.Yolo, opts.Args)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		dir = placeDir
+		title = h.Name + ":" + filepath.Base(dir)
 	}
 	placementAgent := newID
 	if hName == "shell" {
@@ -1339,9 +1418,6 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 	}
 
 	res := LaunchResult{ID: newID, Harness: hName, Dir: dir, PaneID: placedPaneID}
-	if isRemote {
-		res.Host = hostName
-	}
 	if placedLoc.IsTarget() {
 		locCopy := toTargetLocation(placedLoc)
 		res.Location = &locCopy
@@ -1397,8 +1473,15 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	if err != nil {
 		return err
 	}
-	if host, remoteID, isPeer := strings.Cut(id, "/"); isPeer {
-		return peerSend(ctx, cfg, host, remoteID, opts)
+	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+		if pErr != nil {
+			return pErr
+		}
+		if err := peerSend(ctx, cfg, host, remoteID, opts); err != nil {
+			return err
+		}
+		s.invalidatePeer(cfg, host)
+		return nil
 	}
 	if err := localKey(id); err != nil {
 		return err
@@ -1441,7 +1524,7 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	return m.Send(targetID, opts.Text, opts.Enter)
 }
 
-// SetPermissions toggles YOLO mode ("on" or "off") on a local Session.
+// SetPermissions toggles YOLO mode ("on" or "off") on a local or remote peer Session.
 func (s *Service) SetPermissions(ctx context.Context, id, mode string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1452,6 +1535,16 @@ func (s *Service) SetPermissions(ctx context.Context, id, mode string) error {
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return err
+	}
+	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+		if pErr != nil {
+			return pErr
+		}
+		if err := peerSetPermissions(ctx, cfg, host, remoteID, mode); err != nil {
+			return err
+		}
+		s.invalidatePeer(cfg, host)
+		return nil
 	}
 	sess, _, err := s.resolveLocalSession(cfg, id)
 	if err != nil {
@@ -1487,7 +1580,7 @@ type MetaPatch struct {
 	Archived     *bool    `json:"archived,omitempty"`
 }
 
-// UpdateMeta applies a metadata patch to a Session.
+// UpdateMeta applies a metadata patch to a local or remote peer Session.
 func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1495,6 +1588,16 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 	cfg, _, err := s.configAndMux()
 	if err != nil {
 		return err
+	}
+	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+		if pErr != nil {
+			return pErr
+		}
+		if err := peerUpdateMeta(ctx, cfg, host, remoteID, patch); err != nil {
+			return err
+		}
+		s.invalidatePeer(cfg, host)
+		return nil
 	}
 	sess, _, err := s.resolveLocalSession(cfg, id)
 	if err != nil {
@@ -1570,7 +1673,8 @@ func (s *Service) Convert(ctx context.Context, opts ConvertOptions) (convert.Res
 	return convert.Write(conv, dst, opts.AllowLoss)
 }
 
-// Kill stops a running Session process and closes its multiplexer window if open.
+// Kill stops a running Session process and closes its multiplexer window if open
+// (or forwards kill over SSH for a configured remote peer Session).
 func (s *Service) Kill(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1578,6 +1682,16 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return err
+	}
+	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+		if pErr != nil {
+			return pErr
+		}
+		if err := peerKill(ctx, cfg, host, remoteID); err != nil {
+			return err
+		}
+		s.invalidatePeer(cfg, host)
+		return nil
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if err != nil {

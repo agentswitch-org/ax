@@ -21,6 +21,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/metrics"
 	"github.com/agentswitch-org/ax/internal/models"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -155,19 +156,34 @@ func (a App) Send(args []string) {
 		text = strings.TrimRight(string(b), "\n")
 		hasText = true
 	}
-	id = resolveID(id)
+	cfg := loadConfig()
+	sessions := session.Index(cfg)
+	id = resolveIDFromSessions(id, sessions)
 
 	if e, ok := live.Snapshot()[id]; ok && !live.Running(e) {
 		exitf(1, "ax: %s", notRunningHint(id))
 		return
 	}
+	m := mux.ProbeForInventory(a.mux, cfg)
+	target := id
+	if _, inv, snapErr := adopt.Snapshot(m, sessions, cfg.HarnessNames()); snapErr == nil && inv != nil {
+		if p, ok := inv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
+			target = p.ID
+		} else if strings.HasPrefix(id, "%") {
+			exitf(1, "ax send: session %q is not running in a verified agent pane", id)
+			return
+		}
+	} else if strings.HasPrefix(id, "%") {
+		exitf(1, "ax send: refusing raw pane target %q; pass a verified Session ID", id)
+		return
+	}
 	if interrupt {
-		exitOnError(a.mux.Interrupt(id), 1, "ax send:")
+		exitOnError(m.Interrupt(target), 1, "ax send:")
 		if !hasText {
 			return
 		}
 	}
-	if err := a.mux.Send(id, text, !noEnter); err != nil {
+	if err := m.Send(target, text, !noEnter); err != nil {
 		if state.Terminal(id) {
 			fmt.Fprintf(os.Stderr, "ax: %v (%s)\n", err, notRunningHint(id))
 		} else {
@@ -368,8 +384,57 @@ func (a App) Read(args []string) {
 		a.readFollow(cfg, id, target, o)
 		return
 	}
+	if errors.Is(err, errReadNoMatch) && o.format == "json" {
+		if row, ok := a.readLivePaneFallback(cfg, id); ok {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetEscapeHTML(false)
+			exitOnError(enc.Encode(row), 1, "ax:")
+			return
+		}
+	}
 	exitOnError(err, 1, "ax:")
 	readOnce(target, o)
+}
+
+func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) {
+	m := mux.ProbeForInventory(a.mux, cfg)
+	if m == nil || !m.Active() {
+		return readRow{}, false
+	}
+	if adopt.IsNativeID(id) {
+		_, screen, err := adopt.ReadNativeScreen(m, nil, id, cfg.HarnessNames())
+		if err != nil {
+			return readRow{}, false
+		}
+		turns := []session.NormTurn{}
+		if text := strings.TrimSpace(view.ScreenText(screen)); text != "" {
+			turns = append(turns, session.NormTurn{Role: "screen", Text: text})
+		}
+		return readRow{ID: id, Turns: turns}, true
+	}
+	var panes []mux.Pane
+	if inspector, ok := m.(mux.Inspector); ok {
+		if inv, err := inspector.Inventory(); err == nil {
+			panes = inv.Panes
+		}
+	} else {
+		panes = m.Panes()
+	}
+	for _, p := range panes {
+		if p.SessionID != id && p.Tag != id {
+			continue
+		}
+		turns := []session.NormTurn{}
+		if reader, ok := m.(mux.ScreenReader); ok {
+			if screen, rErr := reader.ReadScreen(p.Target()); rErr == nil {
+				if text := strings.TrimSpace(view.ScreenText(screen)); text != "" {
+					turns = append(turns, session.NormTurn{Role: "screen", Text: text})
+				}
+			}
+		}
+		return readRow{ID: id, Turns: turns}, true
+	}
+	return readRow{}, false
 }
 
 func parseReadArgs(args []string) (readOpts, string) {

@@ -3,6 +3,7 @@ package mux
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -125,7 +126,7 @@ func BackendName(m Multiplexer, cfg config.Config) string {
 	switch backend := m.(type) {
 	case *compositeMux:
 		return "composite"
-	case tmux, *probedTmux:
+	case tmux, *probedTmux, *bootstrapTmux:
 		return "tmux"
 	case herdr, *probedHerdr:
 		return "herdr"
@@ -178,6 +179,82 @@ func ProbeForInventory(m Multiplexer, cfg config.Config) Multiplexer {
 		return comp
 	}
 	return m
+}
+
+// EnsureForLaunch resolves a local multiplexer for headless detached launch or
+// resume commands (such as `ax new --detach` over SSH). If no server is running
+// yet on a host where tmux is installed and allowed by config, it returns a
+// bootstrap tmux adapter that creates a detached session on Open.
+func EnsureForLaunch(m Multiplexer, cfg config.Config) Multiplexer {
+	if m != nil && m.Active() {
+		return m
+	}
+	if len(cfg.Muxes) == 0 && strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
+		return m
+	}
+	probed := ProbeForInventory(m, cfg)
+	if probed != nil && probed.Active() {
+		return probed
+	}
+	if runtime.GOOS == "windows" {
+		return probed
+	}
+	tmuxAllowed := false
+	if len(cfg.Muxes) == 0 {
+		name := strings.ToLower(strings.TrimSpace(cfg.Mux))
+		tmuxAllowed = name == "" || name == "tmux" || name == "all" || name == "auto"
+	} else {
+		for _, entry := range cfg.Muxes {
+			name := strings.ToLower(strings.TrimSpace(entry))
+			if name == "tmux" || name == "all" || name == "auto" {
+				tmuxAllowed = true
+				break
+			}
+		}
+	}
+	if tmuxAllowed {
+		if _, err := exec.LookPath("tmux"); err == nil {
+			return &bootstrapTmux{}
+		}
+	}
+	return probed
+}
+
+// bootstrapTmux represents an installed local tmux binary that has no running
+// server yet; Open will bootstrap a detached session automatically.
+type bootstrapTmux struct {
+	tmux
+}
+
+func (*bootstrapTmux) Active() bool { return true }
+
+func isNoTmuxServerErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+		msg += "\n" + string(exitErr.Stderr)
+	}
+	return strings.Contains(msg, "no server running on ") ||
+		(strings.Contains(msg, "error connecting to ") && strings.Contains(msg, "No such file or directory"))
+}
+
+func (b *bootstrapTmux) Inventory() (Inventory, error) {
+	inv, err := b.tmux.Inventory()
+	if err != nil && isNoTmuxServerErr(err) {
+		return Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}, nil
+	}
+	return inv, err
+}
+
+func (b *bootstrapTmux) Panes() []Pane {
+	inv, err := b.Inventory()
+	if err != nil {
+		return nil
+	}
+	return inv.Panes
 }
 
 // probeBackend wraps a named multiplexer for composite multi-mux mode so that

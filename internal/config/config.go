@@ -120,6 +120,7 @@ func (s ServerSSOConfig) HasHeader() bool {
 }
 
 type Config struct {
+	NodeID            string                `toml:"node_id"`          // optional stable unique identifier for this AX host
 	LargeSkullFont    bool                  `toml:"large_skull_font"` // opt in only with the generated AX Badge terminal face
 	YoloIcon          string                `toml:"yolo_icon"`        // "", "nerd" (U+EF0E), "skull" (U+EE15), "plain" (U+2620+FE0E), or custom monochrome glyph
 	PopupVim          *bool                 `toml:"popup_vim"`

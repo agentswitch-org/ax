@@ -269,11 +269,20 @@ func TestHeaderKeepsCountsAndFiltersOnNarrowScreen(t *testing.T) {
 	p.sc = &screen{cols: 80, rows: 24}
 	p.hostMux = "herdr-app"
 	header := view.StripANSI(p.frameLines()[0])
+	toolbar := view.StripANSI(p.frameLines()[p.geometry().toolbar.y])
 	last := -1
-	for _, want := range []string{"Mux: herdr-app", "State: ↻ Live", "Group: ↻ None", "1/2 sessions"} {
+	for _, want := range []string{"Mux: herdr-app", "1/2 sessions"} {
 		idx := strings.Index(header, want)
 		if idx <= last {
 			t.Fatalf("80-column header missing or out of order %q: %q", want, header)
+		}
+		last = idx
+	}
+	last = -1
+	for _, want := range []string{"State: ↻ Live", "Group: ↻ None"} {
+		idx := strings.Index(toolbar, want)
+		if idx <= last {
+			t.Fatalf("80-column toolbar missing or out of order %q: %q", want, toolbar)
 		}
 		last = idx
 	}
@@ -388,7 +397,7 @@ func TestStateHotkeyCyclesAndPreviews(t *testing.T) {
 func TestGroupHotkeyCyclesAndSearches(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one", Labels: []string{"build=abc"}}}}, nil)
-	p.groupBy, p.collapsed["old"] = "dir", true
+	p.groupBy, p.collapsed["old"] = "run", true
 	runViewKeys(t, p, "b", "b", "esc")
 	if p.groupBy != "tag:build" || loadPrefs().groupBy() != p.groupBy || len(p.collapsed) != 0 {
 		t.Fatalf("group=%q prefs=%+v folds=%v", p.groupBy, loadPrefs(), p.collapsed)

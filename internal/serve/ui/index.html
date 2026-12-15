@@ -50,6 +50,7 @@
       <div id="loc-header">
         <span class="loc-header-title" title="Mux Locations and Targets">Locations</span>
         <div class="loc-header-actions">
+          <button type="button" class="loc-group-pill" id="loc-group-btn" title="Group Locations (b)" hidden></button>
           <button type="button" class="rail-icon-btn" id="loc-collapse-all" title="Collapse all Locations (-)" aria-label="Collapse all Locations">
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.5L8 9.5l5-4"/><path d="M3 10.5h10"/></svg>
           </button>
@@ -62,17 +63,18 @@
           <button type="button" class="rail-icon-btn mobile-only" id="loc-drawer-close" title="Close Locations" aria-label="Close Locations">×</button>
         </div>
       </div>
-      <div id="loc-filter-row" title="Filter Locations by name (press i when Locations has focus)">
+      <div id="loc-filter-row" title="Filter Locations by name (press / or i when Locations has focus)">
         <span class="c-cyan" style="font-size:12px">/</span>
-        <input id="loc-filter-input" type="text" placeholder="Filter Locations" aria-label="Filter Locations" title="Filter Locations (i)" autocomplete="off" spellcheck="false">
+        <input id="loc-filter-input" type="text" placeholder="Filter Locations" aria-label="Filter Locations" title="Filter Locations (/ or i)" autocomplete="off" spellcheck="false">
         <button type="button" id="loc-filter-clear" title="Clear Location filter (Esc)" hidden>×</button>
       </div>
       <div id="locations-list"></div>
     </aside>
-    <div id="loc-divider" class="v-divider" title="Drag to resize Locations sidebar ([ / ])"></div>
+    <div id="loc-divider" class="v-divider" title="Drag to resize Locations sidebar · double-click to auto-fit ([ / ])"></div>
 
     <main id="workspace" class="stacked">
       <section id="sessions-area">
+        <div id="sessions-toolbar"></div>
         <div id="table-scroll">
           <div id="col-header"></div>
           <div id="sessions-list"></div>

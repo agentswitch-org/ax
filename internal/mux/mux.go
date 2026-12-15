@@ -195,6 +195,11 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 	}
 
 	target = prefixedName(target, cfg.MuxPrefix, "ax-")
+	if target == "" && os.Getenv("TMUX") == "" {
+		if err := runTmux("list-sessions"); isNoTmuxServerErr(err) {
+			target = "ax"
+		}
+	}
 	var stray string
 	if target != "" {
 		var err error

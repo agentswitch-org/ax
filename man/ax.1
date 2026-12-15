@@ -1,0 +1,147 @@
+.TH AX 1 "2026-12-15" "AgentSwitch" "User Commands"
+.SH NAME
+ax \- Layer 3 session control plane for command-line coding agents
+.SH SYNOPSIS
+.B ax
+.RI [ COMMAND ]
+.RI [ ARGS... ]
+.SH DESCRIPTION
+.B ax
+(AgentSwitch) indexes, searches, previews, resumes, moves, and converts
+coding-agent Sessions across harnesses (Claude Code, Codex, pi, OpenCode,
+Grok Build, AntiGravity CLI, and external JSON-RPC plugins) while delegating
+panes, splits, and persistence to your host terminal multiplexer (tmux, Zellij,
+Herdr TUI, Herdr Desktop, or external mux plugins).
+.PP
+Running
+.B ax
+with no arguments opens the interactive Session and Location switcher.
+.SH COMMANDS
+.TP
+.B ax
+Open the interactive Session and Location view.
+.TP
+.BI "ax new" " [--with-args] [--detach --dir PATH [--host HOST] [--model MODEL]"
+.BI "" " [--yolo] [--target TARGET] [--location-json JSON] [--json]] [HARNESS]"
+Start a new native coding-agent Session in a chosen directory and Target. With
+.B --detach
+it launches non-interactively in the multiplexer (locally or on a configured
+remote peer) and prints the new Session ID (or JSON with
+.BR --json ).
+.TP
+.BI "ax " "HARNESS [ARGS...]"
+Launch a configured harness directly in the current terminal while recording
+live ownership.
+.TP
+.BI "ax attach" " [--detach] [--host HOST] [HOST/]ID [--args FLAGS] [--yolo]"
+.BI "" " [--restore-target]"
+Focus a running Session pane or resume a saved Session in its native CLI.
+Pass
+.B --detach
+to resume non-interactively in the background multiplexer.
+.TP
+.BI "ax list" " [--all] [--archived] [--group NAME] [--federated] [--json]"
+List local Sessions (add
+.B --federated
+to include configured 1-hop SSH peers).
+.TP
+.BI "ax search" " QUERY [--json]"
+Full-text search across saved transcripts.
+.TP
+.BI "ax preview" " [HOST/]ID"
+Print a formatted summary or live screen preview without focusing the pane.
+.TP
+.BI "ax read" " [HOST/]ID [--since N] [--limit N] [--format json|text]"
+.BI "" " [--follow] [--timeout DUR]"
+Read normalized conversation turns from a Session transcript.
+.TP
+.BI "ax send" " [HOST/]ID [--stdin] [--no-enter] [--interrupt] [-- TEXT...]"
+Deliver input or Ctrl-C to a running Session through its multiplexer.
+.TP
+.BI "ax permissions" " [--host HOST] [HOST/]ID on|off"
+Toggle YOLO permission bypass mode on a verified Session.
+.TP
+.BI "ax tag" " [HOST/]ID [--name NAME] [--group GROUP] [--add-label K=V]"
+.BI "" " [--rm-label K]"
+Update AX metadata (display name, group, and labels) without touching
+transcripts.
+.TP
+.BI "ax archive" " [--force] [HOST/]ID... / " "ax unarchive" " [HOST/]ID..."
+Hide or restore Sessions in default views without stopping running processes.
+.TP
+.BI "ax kill" " [HOST/]ID..."
+Stop a running Session process and close its pane.
+.TP
+.BI "ax move" " [--to TARGET] [--tag K=V] [--group GROUP] [ID...]"
+Move live Session windows into another multiplexer Target.
+.TP
+.BI "ax convert" " ID --to HARNESS [--dir PATH] [--allow-loss] [--json]"
+Convert a Session's active branch into another harness format.
+.TP
+.BI "ax serve" " [--listen ADDR] [--unix PATH] [--allow-remote] [--read-only]"
+.BI "" " [--no-terminal] [--no-ui]"
+Start the optional HTTP/SSE API and browser/mobile PWA viewport. Use
+.B ax serve hash-password
+to generate a PBKDF2-SHA256 hash for
+.B [[server.user]]
+entries.
+.TP
+.BI "ax mcp" " [--read-only]"
+Serve AX tools over Model Context Protocol stdio JSON-RPC.
+.TP
+.BI "ax host" " register|deregister ..."
+Manage local host registry overrides for 1-hop SSH peers.
+.TP
+.BI "ax bindings" " status|apply|off"
+Inspect or translate observed multiplexer shortcuts across tmux, Herdr TUI,
+and Herdr Desktop.
+.TP
+.BI "ax adapter" " list|probe|check"
+Inspect built-in and configured external JSON-RPC adapters.
+.TP
+.BI "ax skill" " show|setup|status|remove"
+Display or install the embedded AX operating guide for coding agents.
+.SH ENVIRONMENT
+.TP
+.B AX_CONFIG
+Override path to the TOML configuration file (default:
+.IR $XDG_CONFIG_HOME/ax/config.toml ).
+.TP
+.B XDG_CONFIG_HOME
+Base directory for configuration files (default:
+.IR ~/.config ).
+.TP
+.B XDG_STATE_HOME
+Base directory for AX runtime state, node identity, metadata, and serve tokens
+(default:
+.IR ~/.local/state ).
+.TP
+.B AX_SERVE_TOKEN
+Optional bearer token override for
+.BR "ax serve" .
+.TP
+.B AX_OFFLINE
+Disable network calls such as
+.BR "ax models update" .
+.SH FILES
+.TP
+.I ~/.config/ax/config.toml
+User configuration (harnesses, multiplexers, columns,
+.BR [[host]] ,
+and
+.B [server]
+settings).
+.TP
+.I ~/.local/state/ax/node-id
+Persistent unique AX node UUID used for loop-free multi-host topologies.
+.TP
+.I ~/.local/state/ax/serve-token
+Auto-generated bearer token for
+.B ax serve
+(mode 0600).
+.SH SEE ALSO
+Full documentation and tutorials:
+.I https://agentswitch.org
+.br
+Source repository:
+.I https://github.com/agentswitch-org/ax

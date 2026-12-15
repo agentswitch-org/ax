@@ -1,0 +1,28 @@
+[Unit]
+Description=AgentSwitch (ax serve) Web & Mobile Viewport
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+WorkingDirectory=/home/agent
+Environment=HOME=/home/agent
+Environment=AX_CONFIG=/home/agent/.config/ax/config.toml
+Environment=XDG_STATE_HOME=/home/agent/.local/state
+Environment=PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/agent/.local/bin/ax serve --allow-remote --listen 0.0.0.0:7742
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+# Keep PrivateTmp=false so ax serve can reach tmux's default socket under
+# /tmp/tmux-<uid>/default. If you enable PrivateTmp=true, configure a shared
+# TMUX_TMPDIR (for example /home/agent/.local/state/tmux) in both this unit
+# and your interactive login shell.
+PrivateTmp=false
+ProtectSystem=strict
+ReadWritePaths=/home/agent/.local/state /home/agent/.config /tmp
+
+[Install]
+WantedBy=multi-user.target

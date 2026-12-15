@@ -52,14 +52,15 @@ func TestLocationClickFiltersSessionRows(t *testing.T) {
 			if p.geometry().list.x <= 0 {
 				t.Fatal("Locations hidden on first load")
 			}
-			pointer(p, mouseHover, 4, 4)
+			dstY := p.locations.firstRowY() + 3
+			pointer(p, mouseHover, 4, dstY)
 			if p.locations.focused || p.locations.selected != (locationRow{}) || len(p.matches) != len(p.Sessions) {
 				t.Fatal("hover changed focus or filtered Sessions")
 			}
-			if click(p, 4, 4) || !p.locations.focused || len(p.matches) != 2 || p.locations.selected.Location != l {
+			if click(p, 4, dstY) || !p.locations.focused || len(p.matches) != 2 || p.locations.selected.Location != l {
 				t.Fatalf("single click: %v, %+v", p.matches, p.locations.selected)
 			}
-			if click(p, 4, 4) {
+			if click(p, 4, dstY) {
 				t.Fatal("double click opened a session")
 			}
 			for _, i := range p.matches {
@@ -591,11 +592,12 @@ func TestLiveLocationsIsSelectable(t *testing.T) {
 		p.handle(ev{t: evRune, r: 'o'})
 		check()
 	}
+	liveY := p.locations.firstRowY() + 1
 	p.handle(ev{t: evDown})
-	pointer(p, mouseWheel, 4, 2)
+	pointer(p, mouseWheel, 4, liveY)
 	check()
 	p.handle(ev{t: evDown})
-	click(p, 4, 2)
+	click(p, 4, liveY)
 	check()
 	p.applyLocations(&inv, nil)
 	p.recompute()
@@ -639,8 +641,50 @@ func TestLocationSearchAndFilterUseSeparateKeys(t *testing.T) {
 	}
 	p.handle(ev{t: evEsc})
 	p.handle(ev{t: evRune, r: '/'})
+	if !p.locations.typing || !p.locations.focused || p.mode != mNormal {
+		t.Fatal("/ in Locations should filter Locations instead of jumping to Session search")
+	}
+	p.handle(ev{t: evEsc})
+	p.locations.focused = false
+	p.handle(ev{t: evRune, r: '/'})
 	if p.locations.typing || p.locations.focused || p.mode != mContent {
-		t.Fatal("/ should search Session transcripts")
+		t.Fatal("/ in Sessions should search Session transcripts")
+	}
+}
+
+func TestLocationsGroupCyclesOnMultiMux(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.Config.DefaultLocation = "all"
+	l1 := mux.Location{Instance: "tmux::s1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	l2 := mux.Location{Instance: "herdr::h1", SessionID: "sp1", Session: "dev", WindowID: "t1", Window: "web"}
+	inv := mux.Inventory{
+		Scope: "composite:fixture",
+		Windows: map[string]mux.LocationRecord{
+			l1.Key(): {Location: l1},
+			l2.Key(): {Location: l2},
+		},
+	}
+	p.applyLocations(&inv, nil)
+	p.locations.focused = true
+	if p.locations.groupBy != "" {
+		t.Fatalf("initial location groupBy=%q", p.locations.groupBy)
+	}
+	p.handle(ev{t: evRune, r: 'b'})
+	if p.locations.groupBy != "mux" {
+		t.Fatalf("b in Locations did not group by mux: %q", p.locations.groupBy)
+	}
+	hasHeader := false
+	for _, r := range p.locations.visible {
+		if r.sectionHeader == "herdr" || r.sectionHeader == "tmux" {
+			hasHeader = true
+		}
+	}
+	if !hasHeader {
+		t.Fatalf("expected mux section headers in visible locations: %+v", p.locations.visible)
+	}
+	p.handle(ev{t: evRune, r: 'b'})
+	if p.locations.groupBy != "" {
+		t.Fatalf("second b did not cycle back to None: %q", p.locations.groupBy)
 	}
 }
 

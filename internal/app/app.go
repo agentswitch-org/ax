@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/dirs"
@@ -793,6 +794,19 @@ func (a App) Attach(args []string) {
 	id = resolveIDFromSessions(id, sessions)
 	i := slices.IndexFunc(sessions, func(s session.Session) bool { return s.ID == id })
 	if i < 0 {
+		if !yolo && override == nil {
+			if argv, err := a.sshAttachLivePane(cfg.Mux, id); err != nil {
+				reportAttachError(id, "attach over SSH", err)
+				exitFn(1)
+				return
+			} else if len(argv) != 0 {
+				if err := execReplaceFn(argv[0], argv, os.Environ()); err != nil {
+					reportAttachError(id, "attach over SSH", err)
+					exitFn(1)
+				}
+				return
+			}
+		}
 		exitf(1, "ax: no session %q", id)
 		return
 	}
@@ -929,10 +943,12 @@ func (a App) Kill(args []string) {
 		return
 	}
 	failed := false
-	sessions := session.Index(loadConfig())
+	cfg := loadConfig()
+	m := mux.ProbeForInventory(a.mux, cfg)
+	sessions := session.Index(cfg)
 	for _, id := range rest {
 		id = resolveIDFromSessions(id, sessions)
-		if err := a.killLocal(id); err != nil {
+		if err := a.killLocalWithMux(cfg, m, sessions, id); err != nil {
 			fmt.Fprintf(os.Stderr, "ax: kill %s: %v\n", id, err)
 			failed = true
 		}
@@ -943,11 +959,50 @@ func (a App) Kill(args []string) {
 }
 
 func (a App) killLocal(id string) error {
+	cfg := loadConfig()
+	return a.killLocalWithMux(cfg, mux.ProbeForInventory(a.mux, cfg), nil, id)
+}
+
+func (a App) killLocalWithMux(cfg config.Config, m mux.Multiplexer, sessions []session.Session, id string) error {
 	var err error
 	if e, ok := live.Snapshot()[id]; ok && live.Running(e) {
 		err = live.Kill(id)
-	} else if muxHasWindows(a.mux) {
-		err = a.mux.CloseWindow(id)
+	} else if muxHasWindows(m) {
+		target := ""
+		if sessions == nil {
+			sessions = session.Index(cfg)
+		}
+		if _, inv, snapErr := adopt.Snapshot(m, sessions, cfg.HarnessNames()); snapErr == nil && inv != nil {
+			if p, ok := inv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
+				target = p.ID
+			} else {
+				var matched []string
+				for _, p := range inv.Panes {
+					if p.ID == "" || p.Shell() {
+						continue
+					}
+					// Never accept a stale @ax_session tag if observed SessionID
+					// identifies a different live conversation in that pane.
+					if p.SessionID == id || (p.SessionID == "" && p.Tag == id) {
+						if !slices.Contains(matched, p.ID) {
+							matched = append(matched, p.ID)
+						}
+					}
+				}
+				if len(matched) == 1 {
+					target = matched[0]
+				} else if len(matched) > 1 {
+					return fmt.Errorf("multiple live panes match session %q; refusing to close ambiguously", id)
+				}
+			}
+		} else if _, inspectable := m.(mux.Inspector); !inspectable && !strings.HasPrefix(id, "%") {
+			target = id
+		}
+		if target == "" {
+			err = fmt.Errorf("session %q is not running in a known process or pane", id)
+		} else {
+			err = m.CloseWindow(target)
+		}
 	} else {
 		err = fmt.Errorf("session is not running in a known process or pane")
 	}
@@ -1699,7 +1754,7 @@ func (a App) listView(group string, arch retention.ArchiveFilter, federated bool
 func listReport(v finder.View) wire.Report {
 	host, _ := os.Hostname()
 	rep := wire.Report{
-		SchemaVersion: wire.SchemaVersion, Hostname: host, GeneratedAt: time.Now(),
+		SchemaVersion: wire.SchemaVersion, NodeID: axdir.LoadOrCreateNodeID(v.Config.NodeID), Hostname: host, GeneratedAt: time.Now(),
 		Sessions: make([]wire.Session, len(v.Sessions)), Capability: capabilityReport(v.Config),
 	}
 	for i, s := range v.Sessions {
@@ -1919,6 +1974,28 @@ func (f *federation) refresh(now time.Time, updated func(config.Host, hostResult
 	return &wg
 }
 
+var (
+	peerNodeIDMu  sync.RWMutex
+	peerNodeIDMap = map[string]string{}
+)
+
+func recordPeerNodeID(host, nodeID string) {
+	peerNodeIDMu.Lock()
+	if nodeID == "" {
+		delete(peerNodeIDMap, host)
+	} else {
+		peerNodeIDMap[host] = nodeID
+	}
+	peerNodeIDMu.Unlock()
+}
+
+func peerNodeID(host string) string {
+	peerNodeIDMu.RLock()
+	id := peerNodeIDMap[host]
+	peerNodeIDMu.RUnlock()
+	return id
+}
+
 func (f *federation) snapshot(localCount int) ([]session.Session, map[string]state.Runtime, []view.HostStatus) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1928,8 +2005,33 @@ func (f *federation) snapshot(localCount int) ([]session.Session, map[string]sta
 	var sessions []session.Session
 	rt := map[string]state.Runtime{}
 	hosts := []view.HostStatus{{Name: "local", State: view.HostLocal, Sessions: localCount}}
+	localNodeID := axdir.LoadOrCreateNodeID(loadConfig().NodeID)
+	seenNodeIDs := map[string]string{}
 	for _, h := range f.hosts {
 		r := f.got[h.Name]
+		if r.state != view.HostOnline {
+			continue
+		}
+		if nid := peerNodeID(h.Name); nid != "" && nid != localNodeID {
+			if _, exists := seenNodeIDs[nid]; !exists {
+				seenNodeIDs[nid] = h.Name
+			}
+		}
+	}
+	for _, h := range f.hosts {
+		r := f.got[h.Name]
+		nid := peerNodeID(h.Name)
+		if nid != "" {
+			if nid == localNodeID {
+				continue
+			}
+			if prev, dup := seenNodeIDs[nid]; dup && prev != h.Name {
+				continue
+			}
+			if _, exists := seenNodeIDs[nid]; !exists {
+				seenNodeIDs[nid] = h.Name
+			}
+		}
 		hosts = append(hosts, view.HostStatus{Name: h.Name, State: cmp.Or(r.state, view.HostPending), Sessions: len(r.sessions)})
 		if r.state == view.HostOnline {
 			sessions = append(sessions, r.sessions...)
@@ -2003,11 +2105,14 @@ func federatedHostsWithFilter(hosts []config.Host, arch retention.ArchiveFilter)
 func fetchHost(h config.Host) ([]session.Session, map[string]state.Runtime, string) {
 	rep, status, _ := fetchReport(h, "list", "--json", "--all")
 	if status != view.HostOnline {
+		recordPeerNodeID(h.Name, "")
 		return nil, nil, status
 	}
 	if rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
+		recordPeerNodeID(h.Name, "")
 		return nil, nil, view.HostStale
 	}
+	recordPeerNodeID(h.Name, strings.TrimSpace(rep.NodeID))
 	sessions := make([]session.Session, 0, len(rep.Sessions))
 	rt := make(map[string]state.Runtime, len(rep.Sessions))
 	for _, ws := range rep.Sessions {

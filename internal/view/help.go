@@ -133,9 +133,11 @@ func HelpFiltered(km keys.Map, rows, cols int, query string) string {
 	foldAllKey := strings.Trim(collapseAllKey+" / "+expandAllKey, " /")
 	rightSections := []hSection{
 		{title: "LOCATIONS", items: []hItem{
-			{"← marker", "Target where this picker opened"},
+			{"← marker", "Target where ax opened"},
 			{"Enter", "show Sessions or focus a shell-only Target"},
 			{"Esc", "clear selection or filter, or return to Sessions"},
+			{"/ or i", "filter Locations by name"},
+			{km.Key(keys.GroupBy), "group Locations by host or multiplexer"},
 			{km.Key(keys.Fold), "collapse or expand selected Location"},
 			{"h", "collapse or move up one level"},
 			{"l", "expand or switch to Sessions"},
@@ -157,7 +159,8 @@ func HelpFiltered(km keys.Map, rows, cols int, query string) string {
 		groupSec("preview"),
 		groupSec("session", hItem{"enter", "open or resume the selection, no flags"}),
 		{title: "MOUSE", items: []hItem{
-			{"click", "cycle state/group/mux; select rows; sort headers"},
+			{"click", "cycle host/mux/state/group; select rows; sort headers"},
+			{"dbl-click edge", "auto-fit column or Locations width to longest cell"},
 			{"double-click", "open the selected session"},
 			{"drag", "resize column edges/panes; select rows"},
 			{"→ Locations", "drag Sessions to move to Target"},

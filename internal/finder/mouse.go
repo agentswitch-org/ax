@@ -106,7 +106,12 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 	}
 	g := p.geometry()
 	if g.header.x > 0 && m.x == g.header.x-1 && m.y > 0 && m.y < p.sc.rows && m.action == mouseDown && m.button == 0 {
+		keepClick := p.lastClickKey == "loc-divider"
+		prevTime := p.lastClickTime
 		p.cancelMouse()
+		if keepClick {
+			p.lastClickKey, p.lastClickTime = "loc-divider", prevTime
+		}
 		p.gesture = mouseGesture{target: "locations-divider", geometry: g, x: m.x}
 		return false
 	}
@@ -123,7 +128,16 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 					i -= 2
 				}
 				p.moveLocation(i)
-			} else if row, hit := p.locationAt(m, g); hit {
+			} else if m.y == 1 {
+				if p.locGroupAt(m.x, g.header.x-1) {
+					p.cycleLocationGroup()
+				} else {
+					l.clearSelection()
+					l.typing = true
+					l.filterRows()
+					p.recompute()
+				}
+			} else if row, hit := p.locationAt(m, g); hit && row.sectionHeader == "" {
 				p.chooseLocation(row)
 			}
 			p.lastClickKey = ""
@@ -182,6 +196,9 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		case m.y == 0 && !p.loading:
 			p.previewFocused = false
 			p.gesture = mouseGesture{target: p.navControlAt(m.x)}
+		case g.toolbar.contains(m.x, m.y) && !p.loading:
+			p.previewFocused = false
+			p.gesture = mouseGesture{target: p.toolbarControlAt(m.x, g)}
 		case g.divider.contains(m.x, m.y):
 			p.gesture = mouseGesture{target: "divider"}
 		case g.preview.contains(m.x, m.y):
@@ -203,7 +220,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 			p.pressListRow(m, g)
 		}
 		p.gesture.geometry = g
-		if p.gesture.target != "list" || m.mods != 0 {
+		if (p.gesture.target != "list" && p.gesture.target != "column") || m.mods != 0 {
 			p.lastClickKey = ""
 		}
 		return false
@@ -294,14 +311,38 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 	case "column":
 		if gesture.dragged {
 			p.resizeColumn(0)
+			p.lastClickKey = ""
+		} else {
+			colClickKey := "col:" + gesture.column
+			now := time.Now()
+			if p.lastClickKey == colClickKey && now.Sub(p.lastClickTime) < 500*time.Millisecond {
+				p.lastClickKey = ""
+				p.selCol = gesture.index
+				p.toggleColExpand()
+			} else {
+				p.lastClickKey, p.lastClickTime = colClickKey, now
+			}
 		}
-	case "mux", "state", "group", "host", "needs_you":
+	case "mux", "host", "needs_you":
 		if m.y == 0 && p.navControlAt(m.x) == gesture.target {
+			p.cycleNavControl(gesture.target)
+		}
+	case "state", "group":
+		if g.toolbar.contains(m.x, m.y) && p.toolbarControlAt(m.x, g) == gesture.target {
 			p.cycleNavControl(gesture.target)
 		}
 	case "locations-divider":
 		if gesture.dragged {
 			p.saveCurrentPrefs()
+			p.lastClickKey = ""
+		} else {
+			now := time.Now()
+			if p.lastClickKey == "loc-divider" && now.Sub(p.lastClickTime) < 500*time.Millisecond {
+				p.lastClickKey = ""
+				p.toggleLocationsFit()
+			} else {
+				p.lastClickKey, p.lastClickTime = "loc-divider", now
+			}
 		}
 	case "divider":
 		if gesture.dragged {
@@ -479,6 +520,49 @@ func (p *picker) columnBoundaryAt(x int) int {
 	return -1
 }
 
+func (p *picker) locGroupAt(x, sidebarW int) bool {
+	l := &p.locations
+	if l.typing || len(l.groupDims()) <= 1 {
+		return false
+	}
+	filterW := view.Width(" /Filter")
+	if l.query != "" {
+		filterW = view.Width(" /" + l.query)
+	}
+	chip := "Grp:↻" + locGroupLabel(l.groupBy)
+	cw := view.Width(chip)
+	right := sidebarW - 1
+	if filterW+1+cw > right {
+		return false
+	}
+	return x >= right-cw && x < right
+}
+
+func (p *picker) toolbarControlAt(x int, g paneGeometry) string {
+	seg := view.StripANSI(p.sessionsToolbarSegment())
+	if seg == "" || x < g.toolbar.x+2 || x >= g.toolbar.x+g.toolbar.w {
+		return ""
+	}
+	rendered := view.StripANSI(p.sessionsToolbarLine(g.toolbar.w))
+	if x-g.toolbar.x >= view.Width(rendered) {
+		return ""
+	}
+	rel := x - (g.toolbar.x + 2)
+	controls := []struct{ key, label string }{
+		{"state", "State: ↻ " + p.stateLabel()},
+		{"group", "Group: ↻ " + groupLabel(p.groupBy)},
+	}
+	for _, control := range controls {
+		if at := strings.Index(seg, control.label); at >= 0 {
+			left := view.Width(seg[:at])
+			if rel >= left && rel < left+view.Width(control.label) {
+				return control.key
+			}
+		}
+	}
+	return ""
+}
+
 func (p *picker) navControlAt(x int) string {
 	body, _ := p.navbarParts()
 	line := view.StripANSI(body)
@@ -486,9 +570,29 @@ func (p *picker) navControlAt(x int) string {
 	if status == "" || x < 0 || x >= view.Width(line) {
 		return ""
 	}
-	anchor := "State: "
-	if strings.HasPrefix(status, "Mux: ") {
+	var controls []struct{ key, label string }
+	if hostSeg := view.StripANSI(p.hostControlSegment()); hostSeg != "" {
+		controls = append(controls, struct{ key, label string }{"host", hostSeg})
+	}
+	if label := p.muxControlLabel(); label != "" {
+		controls = append(controls, struct{ key, label string }{"mux", "Mux: ↻ " + label})
+	}
+	if n := p.attention; n > 0 {
+		controls = append(controls, struct{ key, label string }{"needs_you", fmt.Sprintf("⚑ %d need%s you", n, singularS(n))})
+	}
+	if len(controls) == 0 {
+		return ""
+	}
+	var anchor string
+	switch {
+	case strings.HasPrefix(status, "Host: "):
+		anchor = "Host: "
+	case strings.HasPrefix(status, "Mux: "):
 		anchor = "Mux: "
+	case strings.HasPrefix(status, "⚑ "):
+		anchor = "⚑ "
+	default:
+		return ""
 	}
 	prefix, _, found := strings.Cut(line, anchor)
 	if !found {
@@ -497,20 +601,6 @@ func (p *picker) navControlAt(x int) string {
 	x -= view.Width(prefix)
 	if x < 0 {
 		return ""
-	}
-	var controls []struct{ key, label string }
-	if label := p.muxControlLabel(); label != "" {
-		controls = append(controls, struct{ key, label string }{"mux", "Mux: ↻ " + label})
-	}
-	controls = append(controls,
-		struct{ key, label string }{"state", "State: ↻ " + p.stateLabel()},
-		struct{ key, label string }{"group", "Group: ↻ " + groupLabel(p.groupBy)},
-	)
-	if hostSeg := view.StripANSI(p.hostControlSegment()); hostSeg != "" {
-		controls = append(controls, struct{ key, label string }{"host", hostSeg})
-	}
-	if n := p.attention; n > 0 {
-		controls = append(controls, struct{ key, label string }{"needs_you", fmt.Sprintf("⚑ %d need%s you", n, singularS(n))})
 	}
 	for _, control := range controls {
 		if at := strings.Index(status, control.label); at >= 0 {
@@ -530,6 +620,10 @@ func (p *picker) cycleNavControl(control string) {
 		return
 	case "host":
 		p.cycleFilter(p.machineNames(), &p.hostFilter)
+		if p.locations.hostFilter != p.hostFilter {
+			p.locations.hostFilter = p.hostFilter
+			p.locations.rebuild()
+		}
 		return
 	case "needs_you":
 		p.scope, p.archive = scopeNeedsYou, retention.ActiveOnly

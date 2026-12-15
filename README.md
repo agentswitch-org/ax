@@ -63,13 +63,15 @@ ax skill setup
 ## Quick Start
 
 ```sh
-ax                                # Open the interactive Session & Location picker
+ax                                # Open the interactive Session & Location view
 ax new                            # Start a new native Session in a chosen directory & Target
+ax new --detach --host devbox     # Launch a Session detached on a configured SSH host
 ax codex "fix the failing test"   # Launch a harness directly in this terminal
 ax list --all                     # List local Sessions (add --federated for SSH hosts)
 ax search "rate limiter"          # Full-text search across saved transcripts
 ax attach <id>                    # Focus a live pane or resume a stopped Session
 ax attach <host>/<id>             # Attach to a Session on a configured SSH host
+ax permissions <id> on            # Toggle YOLO mode locally or on a remote host
 ax convert <id> --to pi           # Convert conversation history to another harness
 ax serve                          # Start the optional Web/Mobile companion & HTTP API
 ax mcp                            # Expose AX tools over Model Context Protocol (stdio)
@@ -79,25 +81,26 @@ ax mcp                            # Expose AX tools over Model Context Protocol 
 
 ## Core Workflows
 
-### Interactive Picker & Locations
+### Interactive TUI & Locations
 
-Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the picker.
+Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive interface.
 
 - **Sessions** are agent conversations (live or saved). A **Target** is a concrete mux window or tab (`session / window` in tmux, `space / tab` in Herdr Desktop, `workspace / tab` in Herdr TUI, `session / tab` in Zellij).
-- **Locations sidebar** (`H` to focus, `B` to hide/show, `Space` to collapse/expand parents) filters Sessions by live Target, parent, or closed history (`o` toggles closed history).
+- **Locations sidebar** (`H` to focus, `B` to hide/show, `/` or `i` to filter Locations, `b` to group Locations by Mux in TUI or Host/Mux in Web, `Space` to collapse/expand parents) filters Sessions by live Target, parent, or closed history (`o` toggles closed history).
+- **Global Scope vs. Pane Controls**: the top bar scopes BOTH panes by **Host** and **Mux** (`m` / `X`), while the Sessions toolbar controls **State** (`t`) and **Group** (`b`, including `Host`, `Directory`, `Harness`, `Location`, `Model`, `Run`, `State`, and `Tag:<k>`).
 - **Unified status & attention**: animated braille spinner (`⠋⠙⠹…`) for working Sessions, red dot for unread input/auth requests, yellow dot for unread completions or failures. Visiting a Session acknowledges the dot without answering the harness prompt.
-- **Full mouse & keyboard support**: click or drag-select rows, drag dividers and column headers, click header chips (`State`, `Group`, `Host`, `Mux`), or drive everything from Vim keys. Press `?` (with `/` search) for the live key map.
+- **Full mouse & keyboard support**: click or drag-select rows, drag dividers and column edges, double-click any column edge or sidebar divider to auto-fit to content, click scope/toolbar controls, or drive everything from Vim keys. Press `?` (with `/` search) for the live key map, or run `man ax` for the reference manual.
 
 | Keys | Action |
 | --- | --- |
 | `j` / `k`, arrows | Move cursor (`g` / `G` jump to top/bottom, `d` / `u` half-page) |
 | `Enter` | Open Target, focus live Session, or resume stopped Session |
-| `i`, `I`, `/` | Filter all columns, filter selected column, search transcript text |
+| `i`, `I`, `/` | Filter all columns, filter selected column, search transcripts (or filter Locations when Locations is focused) |
 | `c`, `C` | New Session (or New Session with custom flags) |
 | `E` | Resume Session with custom flags |
 | `H`, `B`, `Space` | Focus Locations, toggle sidebar, collapse/expand parent |
 | `M` | Move selected Sessions to a Target (tmux / Herdr) |
-| `Y` | Toggle YOLO permission mode on verified local Sessions |
+| `Y` | Toggle YOLO permission mode on verified local or remote peer Sessions |
 | `t`, `b`, `m`, `X` | Cycle State, Group-by, Machine/Host, or Active Mux filter |
 | `h` / `l`, `s`, `\`, `\|` | Select column, sort, configure columns, toggle stacked/side-by-side |
 | `o`, `O` | Toggle closed history; restore a Session's latest Target |
@@ -106,13 +109,13 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the picker.
 
 ### YOLO Permissions & Context Usage
 
-- Press `Y` on a highlighted local Session to toggle bypass/YOLO mode (marked with a centered monochrome `☠︎` in the YOLO column). Live Codex threads update in place over the control socket; restart-only harnesses safely stage a replacement at the verified Target.
+- Press `Y` on a highlighted local or remote peer Session (or run `ax permissions <id> on|off`) to toggle bypass/YOLO mode (marked with a centered monochrome `☠︎` in the YOLO column). Live Codex threads update in place over the control socket; restart-only harnesses safely stage a replacement at the verified Target.
 - Set `yolo_icon = "nerd"` in `~/.config/ax/config.toml` for a larger full-height monochrome Nerd Font skull (`"skull"`, `"plain"`, or any literal monochrome glyph also work).
 - **Ctx%** shows context window usage; press `\` to enable **Ctx ratio** (`21K/128K`), **Cost**, **Last opened**, or custom tag columns.
 
 ### Browser & Mobile Viewport (`ax serve`)
 
-`ax` stays zero-daemon by default. When you want a browser dashboard, a mobile-friendly PWA over Tailscale, or a homelab entry point behind SSO, run:
+`ax` stays zero-daemon by default. When you want a browser dashboard, a mobile-friendly PWA over WireGuard/Tailscale, or a homelab entry point behind SSO, run:
 
 ```sh
 ax serve                                   # http://127.0.0.1:7742
@@ -122,7 +125,10 @@ ax serve --listen 0.0.0.0:7742 --allow-remote
 
 - **Strictly Layer 3**: your host mux still owns every live process and split tree. Closing a browser tab never interrupts live work.
 - **Pretty & PTY**: agent Sessions open in a formatted **Pretty** view (markdown, code blocks, clickable file links, composer, and `^C` interrupt); press `t` (or `Ctrl-s t`) to flip any pane into a live raw **PTY** stream (`xterm.js`). Tmux Targets render real split geometry with drag-to-resize seams and universal `Ctrl-s` chords.
-- **Remote peer Sessions**: read transcripts, send prompts, interrupt, and open live SSH PTYs to Sessions on configured `[[host]]` peers directly from the browser.
+- **Remote peer Sessions**: launch, resume, search, read transcripts, send prompts, interrupt, toggle YOLO, rename, tag, archive, stop, and open live SSH PTYs for Sessions on configured `[[host]]` peers directly from the browser.
+- **Two self-hosted deployment patterns**:
+  - **Option 1 — Stateless Docker / Kubernetes gateway** ([`examples/deploy/k8s/`](examples/deploy/k8s/)): run `ghcr.io/agentswitch-org/ax` (or build from [`Dockerfile`](Dockerfile)) with `mux = "none"` to expose a mobile PWA entry point over WireGuard, Cloudflare Access, or `oauth2-proxy` + Entra ID without running any Sessions inside Docker.
+  - **Option 2 — Worker-hosted `ax serve` + reverse proxy** ([`examples/deploy/systemd/`](examples/deploy/systemd/)): run `ax serve` natively on a worker VM under systemd and proxy to it from Kubernetes (`EndpointSlice`), Caddy, or NGINX — preserving direct local tmux splits on the worker while still federating peer hosts over SSH.
 - **Authentication**: bearer token (`~/.local/state/ax/serve-token`, mode `0600`), local PBKDF2-SHA256 password accounts (`ax serve hash-password`), reverse-proxy trusted headers (`oauth2-proxy` + Entra ID / Tailscale), or direct OIDC Authorization Code + PKCE (`[server.sso]`).
 
 ### Multi-Mux Aggregation & Shortcut Translation
@@ -130,9 +136,9 @@ ax serve --listen 0.0.0.0:7742 --allow-remote
 Run `ax` across multiple local multiplexers at once without losing muscle memory:
 
 - Set `mux = "all"` (or `muxes = ["tmux", "herdr-app", "zellij"]`) to aggregate live Targets across every active multiplexer. Press `X` (or click the compact active-mux header badge) to filter by mux.
-- Press `P` in the picker or run `ax bindings status` / `ax bindings apply tmux` to translate observed tmux shortcuts cleanly to Herdr TUI or Herdr Desktop.
+- Press `P` or run `ax bindings status` / `ax bindings apply tmux` to translate observed tmux shortcuts cleanly to Herdr TUI or Herdr Desktop.
 
-### Remote Hosts over SSH
+### Remote Hosts over SSH & Topology Identity
 
 Install `ax` on remote machines and register SSH aliases in `~/.config/ax/config.toml`:
 
@@ -143,7 +149,8 @@ transport = "ssh devbox"
 shell = "posix"
 ```
 
-- The picker and `ax serve` merge direct 1-hop peers automatically (no central daemon required).
+- Every `ax` node maintains a persistent unique `node_id` (`~/.local/state/ax/node-id`, or `node_id = "..."` in `config.toml`), so arbitrary mesh, hub-and-spoke, or multi-alias SSH graphs automatically detect self-loops and deduplicate aliases pointing at the same machine — no central controller daemon required.
+- Both the interactive TUI and `ax serve` merge direct 1-hop peers automatically.
 - `ax new` verifies remote connectivity and browses directories on the target machine before launching.
 - Set `mux = "tmux"` in the **remote** host's config to keep resumed Sessions persistent across SSH disconnects; `ax attach devbox/<id>` reconnects to the exact remote pane and forwards viewport resizes cleanly.
 
@@ -192,6 +199,7 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 | `mux_close_on_exit = true` | Close AX-created panes when a harness exits (default returns to a shell) |
 | `yolo_icon = "nerd"` | Monochrome YOLO badge preset (`"nerd"`, `"skull"`, `"plain"`, or literal glyph) |
 | `popup_vim = false` | Disable Vim modes in filterable popups |
+| `node_id = "my-workstation"` | Optional explicit node UUID/ID for SSH mesh self-loop and alias deduplication |
 | `offline = true` | Disable model catalog downloads (`ax models update`) |
 | `[server]` / `[server.sso]` | Defaults, password accounts, trusted proxy headers, or OIDC PKCE for `ax serve` |
 
@@ -236,7 +244,7 @@ git clone https://github.com/agentswitch-org/ax.git
 cd ax
 
 make build            # Build ./ax with version/commit ldflags
-make install          # Install to ~/.local/bin/ax
+make install          # Install ./ax to ~/.local/bin/ax and ax(1) man page
 make linux            # Cross-compile CGO_ENABLED=0 linux/amd64 binary
 make check            # go vet, gofmt check, and go test -race ./...
 make canary           # Verify upstream CLI flag contracts (AX_TEST_CANARY=1)
@@ -256,7 +264,7 @@ cmd/ax/                  CLI entrypoint and command dispatch
 internal/service/        Shared domain service: snapshots, SSE EventHub, launch/resume, remote peers, Targets
 internal/serve/          HTTP/SSE/WebSocket server, auth/SSO providers, embedded Web UI (ui/js/, ui/app.css)
 internal/mcp/            Model Context Protocol stdio JSON-RPC server
-internal/finder/         Interactive TUI picker, Locations sidebar, preview, Vim popups, mouse handling
+internal/finder/         Interactive TUI, Locations sidebar, preview, Vim popups, mouse handling
 internal/mux/            Multiplexer adapters (tmux, Zellij, Herdr TUI, Herdr Desktop, composite, external)
 internal/harness/        Built-in harness adapters, launch/resume planning, transcript & SQLite readers
 internal/adopt/          Live process/pane reconciliation, footer sampling, ownership verification

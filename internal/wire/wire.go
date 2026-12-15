@@ -12,6 +12,7 @@ const MinSchemaVersion = 1
 
 type Report struct {
 	SchemaVersion int         `json:"schema_version"`
+	NodeID        string      `json:"node_id,omitempty"`
 	Hostname      string      `json:"hostname"`
 	GeneratedAt   time.Time   `json:"generated_at"`
 	ActiveMuxes   []string    `json:"active_muxes,omitempty"`

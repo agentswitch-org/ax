@@ -2,12 +2,16 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
@@ -162,7 +166,7 @@ func TestPeerFailureExpiresInventoryAndEmitsDeltas(t *testing.T) {
 			report.SchemaVersion = wire.SchemaVersion + 1
 		}
 		s.refreshPeerAsync(h)
-		rows, rt, locs, states := s.peerSnapshot([]config.Host{h})
+		rows, rt, locs, states := s.peerSnapshot([]config.Host{h}, "")
 		if len(rows)+len(rt)+len(locs) != 0 || states[h.Name] != status {
 			t.Fatal(rows, rt, locs, states)
 		}
@@ -202,14 +206,12 @@ func TestPeerTurnsRouteOnlyToNamedOwner(t *testing.T) {
 		return wire.Report{SchemaVersion: wire.SchemaVersion, Sessions: []wire.Session{{Details: session.Details{ID: "shared"}}}}, nil
 	}})
 	svc.refreshPeerAsync(host)
-	orig := remoteHostExec
-	t.Cleanup(func() { remoteHostExec = orig })
-	remoteHostExec = func(_ context.Context, argv []string) ([]byte, error) {
+	t.Cleanup(setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
 		if !slices.Equal(argv, []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "fixture", "'ax' 'read' 'shared' '--limit' '2' '--format' 'json'"}) {
 			t.Fatalf("unexpected peer request %q", argv)
 		}
 		return []byte("{\"id\":\"shared\",\"turns\":[{\"role\":\"assistant\",\"text\":\"peer\"},{\"role\":\"tool\",\"text\":\"tool\"}]}"), nil
-	}
+	}))
 	for _, id := range []string{"fixture/shared", "fixture/sha"} {
 		turns, err := svc.Turns(t.Context(), id, 2, false)
 		if err != nil || len(turns) != 1 || turns[0].Text != "peer" {
@@ -268,13 +270,11 @@ func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 	}
 
 	// Send forwards cleanly to configured remote host via SSH ax send.
-	orig := remoteHostExec
-	t.Cleanup(func() { remoteHostExec = orig })
 	var gotArgv []string
-	remoteHostExec = func(_ context.Context, argv []string) ([]byte, error) {
+	t.Cleanup(setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
 		gotArgv = slices.Clone(argv)
 		return nil, nil
-	}
+	}))
 	if err := svc.Send(t.Context(), SendOptions{ID: "cx-001/qwen-1", Text: "hello qwen", Enter: true}); err != nil {
 		t.Fatalf("Send(peer) failed: %v", err)
 	}
@@ -291,5 +291,294 @@ func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 	wantTerm := []string{"ssh", "-t", "cx-001", "'/home/worker/.local/bin/ax' 'attach' 'qwen-1'"}
 	if plan.Mode != "remote-ssh" || !slices.Equal(plan.Argv, wantTerm) {
 		t.Fatalf("PlanSessionTerminal(peer) = %+v, want Mode=remote-ssh Argv=%q", plan, wantTerm)
+	}
+}
+
+func TestStatelessGatewayPeerForwarding(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "worker-a", Transport: "ssh worker-a", Ax: "/home/agent/.local/bin/ax"}
+	cfg := config.Config{
+		Mux:   "none",
+		Hosts: []config.Host{host},
+	}
+
+	var (
+		mu       sync.Mutex
+		commands [][]string
+	)
+	t.Cleanup(setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
+		mu.Lock()
+		commands = append(commands, slices.Clone(argv))
+		mu.Unlock()
+		joined := strings.Join(argv, " ")
+		switch {
+		case strings.Contains(joined, "sh -c"):
+			return []byte("HOME:/home/agent\nEXISTS:1\nPREFIX:/home/agent/proj\n"), nil
+		case strings.Contains(joined, "'new'") && strings.Contains(joined, "'--detach'"):
+			return json.Marshal(LaunchResult{
+				ID:      "new-rem-1",
+				Harness: "codex",
+				Dir:     "/home/agent/proj",
+			})
+		case strings.Contains(joined, "'search'"):
+			return []byte(`{"results":[{"id":"rem-1","harness":"codex","title":"Remote work","dir":"/home/agent/proj","hits":3},{"id":"worker-b/evil-hop","harness":"claude","title":"Forwarded","hits":9}],"ids":["rem-1","worker-b/evil-hop"]}`), nil
+		default:
+			return nil, nil
+		}
+	}))
+
+	svc := New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Sessions: []wire.Session{
+					{Details: session.Details{ID: "rem-1", Harness: "codex", Title: "Remote work", Dir: "/home/agent/proj"}, Runtime: state.Runtime{State: state.Live}},
+				},
+			}, nil
+		},
+	})
+	svc.refreshPeerAsync(host)
+
+	// 1. Stateless gateway Launch (Mux == none) forwards cleanly and updates peer cache immediately.
+	launched, err := svc.Launch(t.Context(), LaunchOptions{
+		Host:    "worker-a",
+		Harness: "codex",
+		Dir:     "/home/agent/proj",
+		Model:   "gpt-5.4",
+		Yolo:    true,
+		Target:  "work",
+		Args:    []string{"--fast"},
+	})
+	if err != nil {
+		t.Fatalf("Launch(peer) on stateless gateway failed: %v", err)
+	}
+	if launched.Host != "worker-a" || launched.ID != "new-rem-1" || launched.PaneID != "remote:worker-a/new-rem-1" {
+		t.Fatalf("Launch(peer) = %+v", launched)
+	}
+	// Immediate TargetLayout lookup succeeds via optimistic peer session cache.
+	if layout, lErr := svc.SessionTargetLayout(t.Context(), "worker-a/new-rem-1"); lErr != nil || !layout.Live {
+		t.Fatalf("immediate SessionTargetLayout(new peer) = %+v err=%v", layout, lErr)
+	}
+
+	// 2. Resume forwards detached attach over SSH without needing local mux.
+	if err := svc.Resume(t.Context(), ResumeOptions{ID: "worker-a/rem-1", Yolo: true, RestoreTarget: true, Args: "--model foo"}); err != nil {
+		t.Fatalf("Resume(peer) failed: %v", err)
+	}
+
+	// 3. SetPermissions forwards `ax permissions`.
+	if err := svc.SetPermissions(t.Context(), "worker-a/rem-1", "on"); err != nil {
+		t.Fatalf("SetPermissions(peer) failed: %v", err)
+	}
+
+	// 4. UpdateMeta forwards `ax tag` and `ax archive --force` / `unarchive`.
+	name := "-dash-name"
+	group := "ops"
+	archived := true
+	if err := svc.UpdateMeta(t.Context(), "worker-a/rem-1", MetaPatch{
+		Name:         &name,
+		Group:        &group,
+		AddLabels:    []string{"env=dev"},
+		RemoveLabels: []string{"old"},
+		Archived:     &archived,
+	}); err != nil {
+		t.Fatalf("UpdateMeta(peer) failed: %v", err)
+	}
+
+	// 5. Kill forwards `ax kill`.
+	if err := svc.Kill(t.Context(), "worker-a/rem-1"); err != nil {
+		t.Fatalf("Kill(peer) failed: %v", err)
+	}
+
+	// 6. Touch persists local opened timestamp for peer key.
+	if err := svc.Touch(t.Context(), "worker-a/rem-1"); err != nil {
+		t.Fatalf("Touch(peer) failed: %v", err)
+	}
+	if meta.OpenedAt("worker-a/rem-1").IsZero() {
+		t.Fatalf("Touch(peer) did not record OpenedAt")
+	}
+
+	// 7. Search fans out to peers, populates Host, and strips multi-hop forwarded IDs.
+	hits, err := svc.Search(t.Context(), "remote", 20)
+	if err != nil {
+		t.Fatalf("Search(peer) failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Host != "worker-a" || hits[0].ID != "rem-1" || hits[0].Matches != 3 {
+		t.Fatalf("Search(peer) = %+v, want single 1-hop hit for worker-a/rem-1", hits)
+	}
+
+	// 8. Strict 1-hop & input-injection rejections never invoke SSH.
+	mu.Lock()
+	beforeRejects := len(commands)
+	mu.Unlock()
+	for _, badID := range []string{"worker-a/worker-b/rem-1", "worker-a/-flag", "unknown/rem-1", "worker-a/bad\nid"} {
+		if err := svc.Kill(t.Context(), badID); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Kill(%q) = %v, want ErrInvalidInput", badID, err)
+		}
+		if err := svc.Resume(t.Context(), ResumeOptions{ID: badID}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Resume(%q) = %v, want ErrInvalidInput", badID, err)
+		}
+		if err := svc.SetPermissions(t.Context(), badID, "on"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("SetPermissions(%q) = %v, want ErrInvalidInput", badID, err)
+		}
+		if err := svc.UpdateMeta(t.Context(), badID, MetaPatch{Name: &name}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("UpdateMeta(%q) = %v, want ErrInvalidInput", badID, err)
+		}
+	}
+	badName := "bad\nname"
+	if err := svc.UpdateMeta(t.Context(), "worker-a/rem-1", MetaPatch{Name: &badName}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateMeta(newline) = %v, want ErrInvalidInput", err)
+	}
+	mu.Lock()
+	afterRejects := len(commands)
+	captured := slices.Clone(commands)
+	mu.Unlock()
+	if afterRejects != beforeRejects {
+		t.Fatalf("rejected calls still executed remoteHostExec: before=%d after=%d", beforeRejects, afterRejects)
+	}
+
+	// Verify exact expected SSH commands were issued.
+	hasCmd := func(substrs ...string) bool {
+		for _, argv := range captured {
+			joined := strings.Join(argv, " ")
+			ok := true
+			for _, sub := range substrs {
+				if !strings.Contains(joined, sub) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		return false
+	}
+	for _, check := range [][]string{
+		{"'new'", "'--detach'", "'--dir=/home/agent/proj'", "'--json'", "'--model=gpt-5.4'", "'--yolo'", "'--target=work'", "'--'", "'codex'", "'--fast'"},
+		{"'attach'", "'--detach'", "'--yolo'", "'--restore-target'", "'--args=--model foo'", "'--'", "'rem-1'"},
+		{"'permissions'", "'rem-1'", "'on'"},
+		{"'tag'", "'rem-1'", "'--name=-dash-name'", "'--group=ops'", "'--add-label=env=dev'", "'--rm-label=old'"},
+		{"'archive'", "'--force'", "'rem-1'"},
+		{"'kill'", "'rem-1'"},
+		{"'search'", "'--json'", "'--'", "'remote'"},
+	} {
+		if !hasCmd(check...) {
+			t.Fatalf("missing expected remote command containing %v in %v", check, captured)
+		}
+	}
+}
+
+func TestPeerPendingLaunchSurvivesFailedRefreshAndNodeIDDedup(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	hSelf := config.Host{Name: "self-loop", Transport: "ssh self-loop"}
+	hPrimary := config.Host{Name: "worker-a", Transport: "ssh worker-a"}
+	hDup := config.Host{Name: "worker-a-alt", Transport: "ssh worker-a-alt"}
+	cfg := config.Config{
+		Mux:    "none",
+		NodeID: "local-node-uuid",
+		Hosts:  []config.Host{hSelf, hPrimary, hDup},
+	}
+
+	failPrimary := false
+	svc := New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(_ context.Context, h config.Host) (wire.Report, error) {
+			switch h.Name {
+			case "self-loop":
+				return wire.Report{
+					SchemaVersion: wire.SchemaVersion,
+					NodeID:        "local-node-uuid",
+					Sessions:      []wire.Session{{Details: session.Details{ID: "loop-1", Harness: "codex"}}},
+				}, nil
+			case "worker-a":
+				if failPrimary {
+					return wire.Report{}, errors.New("transient ssh hiccup")
+				}
+				return wire.Report{
+					SchemaVersion: wire.SchemaVersion,
+					NodeID:        "worker-a-uuid",
+					Sessions:      []wire.Session{{Details: session.Details{ID: "w1", Harness: "codex"}}},
+				}, nil
+			case "worker-a-alt":
+				return wire.Report{
+					SchemaVersion: wire.SchemaVersion,
+					NodeID:        "worker-a-uuid",
+					Sessions:      []wire.Session{{Details: session.Details{ID: "w1", Harness: "codex"}}},
+				}, nil
+			default:
+				return wire.Report{}, errors.New("unknown")
+			}
+		},
+	})
+	svc.refreshPeerAsync(hSelf)
+	svc.refreshPeerAsync(hPrimary)
+	svc.refreshPeerAsync(hDup)
+
+	// Self-loop and duplicate alias reaching the same node_id must both be suppressed.
+	snap, err := svc.Snapshot(t.Context(), ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.PeerStatus["self-loop"] != "self" || snap.PeerStatus["worker-a"] != "online" || snap.PeerStatus["worker-a-alt"] != "duplicate" {
+		t.Fatalf("unexpected PeerStatus: %+v", snap.PeerStatus)
+	}
+	if slices.Contains(snap.Hosts, "self-loop") || slices.Contains(snap.Hosts, "worker-a-alt") || !slices.Contains(snap.Hosts, "worker-a") {
+		t.Fatalf("Snapshot.Hosts must exclude self/duplicate aliases: %+v", snap.Hosts)
+	}
+	if len(snap.Sessions) != 1 || snap.Sessions[0].Key != "worker-a/w1" {
+		t.Fatalf("expected deduplicated single session worker-a/w1, got %+v", snap.Sessions)
+	}
+
+	// Offline alias listed before an online alias with the same node_id must be marked duplicate.
+	failPrimary = true
+	svc.refreshPeerAsync(hPrimary) // worker-a now offline with cached worker-a-uuid, worker-a-alt still online
+	_, _, _, statusesAfterFail := svc.peerSnapshot([]config.Host{hSelf, hPrimary, hDup}, "local-node-uuid")
+	if statusesAfterFail["worker-a"] != "duplicate" || statusesAfterFail["worker-a-alt"] != "online" {
+		t.Fatalf("online alias should supersede earlier offline alias: %+v", statusesAfterFail)
+	}
+	failPrimary = false
+	svc.refreshPeerAsync(hPrimary)
+
+	// Remote PTY attachment with --yolo defers detached resume to FinalizeSessionTerminal
+	// instead of passing --yolo to interactive SSH attach.
+	plan, err := svc.PlanSessionTerminal(t.Context(), "worker-a/w1", TerminalOptions{Yolo: true})
+	if err != nil {
+		t.Fatalf("PlanSessionTerminal remote yolo: %v", err)
+	}
+	if !plan.NeedsTmuxResume || len(plan.Argv) != 0 {
+		t.Fatalf("remote yolo PTY must defer detached resume before interactive attach: %+v", plan)
+	}
+
+	// Pending launch survives a transient failed refresh until confirmed or deadline expires.
+	svc.recordLaunchedPeerSession("worker-a", LaunchResult{ID: "booting-1", Host: "worker-a", Harness: "codex", Dir: "/work"})
+	failPrimary = true
+	svc.refreshPeerAsync(hPrimary)
+	rows, _, _, _ := svc.peerSnapshot([]config.Host{hPrimary}, "local-node-uuid")
+	if !slices.ContainsFunc(rows, func(s session.Session) bool { return s.ID == "booting-1" }) {
+		t.Fatalf("pending launch was dropped during transient failed refresh: %+v", rows)
+	}
+
+	// Failed peer search (including all-peers-in-backoff outage) surfaces an error instead of empty zero matches.
+	t.Cleanup(setRemoteHostExec(func(context.Context, []string) ([]byte, error) {
+		return nil, errors.New("ssh unreachable")
+	}))
+	if _, err := svc.Search(t.Context(), "needle", 20); err == nil {
+		t.Fatalf("expected Search error when all attempted peer searches fail")
+	}
+	// Mark all peers offline and in backoff so eligiblePeers is empty.
+	svc.peers.mu.Lock()
+	for _, e := range svc.peers.entries {
+		e.status = "offline"
+		e.sessions = nil
+		e.nextRefresh = time.Now().Add(time.Minute)
+	}
+	svc.peers.mu.Unlock()
+	if _, err := svc.Search(t.Context(), "needle", 20); err == nil {
+		t.Fatalf("expected Search error when all configured peers are in backoff outage")
 	}
 }

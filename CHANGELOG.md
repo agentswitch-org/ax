@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.6.2 - 2026-12-15
+
+- Add full stateless `ax serve` gateway mode (`mux = "none"`) with 1-hop SSH
+  peer forwarding for remote Session launch (`ax new --detach`), detached
+  resume (`ax attach --detach`), YOLO toggle (`ax permissions`), rename/tag/
+  archive, stop, and peer transcript search, while preserving persistent remote
+  tmux ownership even when launching or attaching with `--yolo` / `--args`.
+- Add persistent AX node identity (`~/.local/state/ax/node-id` or `node_id` in
+  `config.toml`) to automatically detect self-loops and deduplicate multi-path
+  SSH aliases across arbitrary topologies with no central controller daemon.
+- Add production `Dockerfile`, `.dockerignore`, multi-arch GHCR release
+  publishing (`ghcr.io/agentswitch-org/ax` for `linux/amd64` and `linux/arm64`),
+  Option 1 Kubernetes stateless gateway manifests (`examples/deploy/k8s/`), and
+  Option 2 worker-hosted `systemd` + reverse-proxy examples
+  (`examples/deploy/systemd/`).
+- Separate global scope filters (`Host`, `Mux`) in the top bar from pane-local
+  controls across TUI and Web: Locations gains an always-visible `/` filter and
+  `b` grouping (`Mux` in TUI, `Host`/`Mux` in Web); Sessions gains a dedicated
+  toolbar for unified 7-option `State` and 8-dimension + `tag:*` `Group`
+  parity.
+- Add double-click column-edge and Locations-divider auto-fit in both TUI and
+  Web, fix Web text-selectability CSS selectors with selection-aware click
+  guards, fix composite tmux `pane_id` streaming and early SSH attach, harden
+  kill ownership checks against stale `@ax_session` tags, and add the `ax(1)`
+  man page (`man/ax.1`) to `make install`, `.deb`/`.rpm`, archives, and
+  Homebrew.
+
 ## 0.6.1 - 2026-12-15
 
 - Resolve context-window pressure (`Ctx%` / `ctx_ratio`), cost, and reasoning

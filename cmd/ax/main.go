@@ -167,6 +167,21 @@ func main() {
 			usage()
 			return
 		}
+		if name == "new" && hasLeadingFlag(args, "--detach") {
+			code := runDetachedNew(cfg, m, args, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
+		}
+		if name == "attach" && hasAttachFlag(args, "--detach") {
+			code := runDetachedAttach(cfg, m, args, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
+		}
+		if name == "permissions" {
+			code := runPermissionsCommand(cfg, m, args, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
+		}
 		if run := appCommands[name]; run != nil {
 			run(a, args)
 			return
@@ -301,7 +316,7 @@ func nearVerb(cmd string) string {
 		return ""
 	}
 	for _, v := range []string{
-		"pick", "new", "list", "attach", "preview", "search", "kill",
+		"pick", "new", "list", "attach", "preview", "search", "kill", "permissions",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
 		"metrics", "host", "config", "hook", "skill", "adapter", "serve", "mcp", "bindings",
 		"log", "models", "version", "help",
@@ -336,7 +351,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "adapter", "serve", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
+	case "pick", "permissions", "adapter", "serve", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -362,10 +377,14 @@ func usage() {
   ax [pick]               open the session picker
   ax new [--with-args] [harness [flags...]]
                           choose a directory and start a native session
+  ax new --detach --dir <path> [--host H] [--model M] [--yolo] [--target T] [--location-json JSON] [--json] <harness> [-- <args...>]
+                          start a native session detached in the host multiplexer
   ax <harness> [args...]   launch the native harness in this terminal
   ax "prompt"             use default_harness with the supplied prompt
-  ax attach [--host H] <id> [--args FLAGS] [--yolo]
-                          focus a running pane or resume in this terminal
+  ax attach [--host H] [--detach] <id> [--args FLAGS] [--yolo] [--restore-target]
+                          focus a running pane, or resume in this terminal or detached
+  ax permissions [--host H] <id> on|off
+                          toggle YOLO permission mode on a saved session
   ax list [--run R] [--json] [--federated|--hosts] [--all|--archived]
                           list sessions; include remote hosts or archived history
   ax search <query> [--json]
