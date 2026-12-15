@@ -595,21 +595,22 @@ func (p *picker) cursorRef() rowRef { return p.refAt(p.cursor) }
 
 func (p *picker) recompute() { p.recomputeKeeping(p.cursorRef()) }
 
-func (p *picker) recomputeKeeping(ref rowRef) {
-	base := p.scoped()
-
+func (p *picker) filterSessions(base []int) []int {
 	kind := p.mode
 	if kind == mNormal {
 		kind = p.committed
 	}
 	switch kind {
 	case mFilter:
-		p.matches = p.fuzzy(base, p.query)
+		return p.fuzzy(base, p.query)
 	case mContent:
-		p.matches = p.content(base, p.query)
-	default:
-		p.matches = base
+		return p.content(base, p.query)
 	}
+	return base
+}
+
+func (p *picker) recomputeKeeping(ref rowRef) {
+	p.matches = p.filterSessions(p.scoped())
 	p.summarize()
 	if p.mode == mNormal && p.groupBy != "" {
 		p.groupMatches()
@@ -660,7 +661,7 @@ func (p *picker) scoped() []int {
 		if !p.includeLocationRow(key, m) {
 			continue // history is not a current Target for a live Session
 		}
-		if p.locations.matches(key) && p.inArchive(s) && p.inScope(s, m) &&
+		if p.inArchive(s) && p.inScope(s, m) &&
 			(p.hostFilter == "" || view.HostLabel(s.Host) == p.hostFilter) &&
 			(p.groupFilter == "" || s.Group == p.groupFilter) {
 			out = append(out, i)
@@ -1229,35 +1230,32 @@ func (p *picker) rowLine(mi, w int) string {
 	}
 	key := session.Key(s)
 	m := p.Meta[key]
+	m.Unread = p.unread[key].After(s.LastOpened)
+	m.History = p.locations.historyRow(key) && m.State != state.Live
 	row := view.Row(p.Config, p.Models, s, m, p.frame)
-	if p.locations.historyRow(key) && m.State != state.Live {
-		row = view.ANSI("2;90", view.StripANSI(row))
+	marked := p.marks[key] || p.inVisual(mi)
+	mark, sep := " ", " "
+	if marked {
+		mark = view.ANSI("1;35", "+")
+	} else if mi == p.cursor {
+		mark = view.ANSI("1;36", "›")
 	}
-	mark := " "
-	if p.unread[key].After(s.LastOpened) {
-		color := "1;33"
-		if needsAttention(m.Waiting) {
-			color = "1;31"
-		}
-		mark = view.ANSI(color, "●")
-	}
-	sep := " "
 	if key == p.selfID && key != "" {
 		sep = view.ANSI("1;36", "←")
 	}
-	if p.marks[key] || p.inVisual(mi) {
-		if mark != " " {
-			sep = mark
+	if m.Unread && view.ColumnIndex(p.Config, "spin") < 0 {
+		dot := view.StatusIcon(m, p.frame)
+		if mark == " " {
+			mark = dot
+		} else {
+			sep = dot
 		}
-		mark = view.ANSI("1;35", "+")
-	} else if mi == p.cursor && mark == " " {
-		mark = view.ANSI("1;36", "›")
 	}
 	body := view.CellWindow(mark+sep+row, p.listLeft, w)
 	if mi == p.cursor {
 		return view.HighlightRow(body, w, !p.previewFocused && !p.locations.focused)
 	}
-	if p.marks[session.Key(s)] || p.inVisual(mi) {
+	if marked {
 		return view.HighlightRow(body, w, false)
 	}
 	return body

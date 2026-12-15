@@ -12,6 +12,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/view"
 )
 
 func TestCodexPickerSpinner(t *testing.T) {
@@ -163,6 +164,7 @@ func TestGrokPermissionRequestAcknowledgementAndResolution(t *testing.T) {
 
 func TestVisitClearsDotWithoutAnsweringApproval(t *testing.T) {
 	p := mousePicker(t, "stacked")
+	p.Config.Columns = []string{"spin", "status"}
 	p.openStamp = time.Now().Unix()
 	for _, host := range []string{"", "lab"} {
 		s := session.Session{Host: host, Details: session.Details{ID: "id", Harness: "codex"}, LastOpened: time.Now().Add(-time.Second)}
@@ -173,14 +175,16 @@ func TestVisitClearsDotWithoutAnsweringApproval(t *testing.T) {
 		meta := BuildMeta(rows, map[string]string{key: "%1"}, map[string]state.Runtime{key: {State: state.Live}}, inv)
 		p.applyReindex(HostUpdate{Config: p.Config, Sessions: rows, Meta: meta, Inventory: inv})
 		p.chooseLocation(locationRow{Location: loc})
-		if !strings.Contains(p.rowLine(p.cursor, 80), "●") || p.locations.activity[loc.Key()] != locationNeedsInput {
-			t.Fatal("new approval not marked")
+		line := p.rowLine(p.cursor, 80)
+		if !strings.HasPrefix(view.StripANSI(line), "› ● needs you") || !strings.Contains(line, view.ANSI("1;31", "●")) || p.locations.activity[loc.Key()] != locationNeedsInput {
+			t.Fatalf("new approval not marked: %q", line)
 		}
 		rows[0].LastOpened = time.Now().Add(time.Second)
 		p.screenWait = loadPrefs().ScreenWait
 		p.applyReindex(HostUpdate{Config: p.Config, Sessions: rows, Meta: meta, Inventory: inv})
-		if !p.unread[key].IsZero() || strings.Contains(p.rowLine(p.cursor, 80), "●") || p.locations.activity[loc.Key()] != 0 || meta[key].Waiting != "input" {
-			t.Fatal("visit should acknowledge the circle but not answer the prompt", meta)
+		line = view.StripANSI(p.rowLine(p.cursor, 80))
+		if !p.unread[key].IsZero() || strings.Contains(line, "●") || !strings.HasPrefix(line, "›   needs you") || p.locations.activity[loc.Key()] != 0 || meta[key].Waiting != "input" {
+			t.Fatalf("visit should acknowledge the circle but not answer the prompt: %q, %+v", line, meta)
 		}
 		delete(inv.LiveSessions, key)
 		meta = BuildMeta(rows, nil, nil, inv)

@@ -6,14 +6,13 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
 const (
-	colWidthMin  = 2
-	colWidthMax  = 240
+	colWidthMin  = view.ColumnWidthMin
+	colWidthMax  = view.ColumnWidthMax
 	colWidthStep = 2
 )
 
@@ -26,98 +25,48 @@ type colRow struct {
 }
 
 func clampColW(w int) int {
-	return min(max(w, colWidthMin), colWidthMax)
+	return view.ClampColumnWidth(w)
 }
 
-func (p *picker) widthOf(ci view.ColInfo) int {
-	if w, ok := p.Config.ColWidths[ci.Key]; ok && w > 0 {
-		return clampColW(w)
+func (p *picker) columnPreferences() []view.ColumnPreference {
+	prefs := make([]view.ColumnPreference, len(p.colPrefs))
+	for i, pref := range p.colPrefs {
+		prefs[i] = view.ColumnPreference(pref)
 	}
-	return ci.Width
+	return prefs
 }
 
-func (p *picker) colRows(order []string, settings func(view.ColInfo) (bool, int)) []colRow {
-	universe := view.AllColumns(p.Config)
-	info := make(map[string]view.ColInfo, len(universe))
-	keys := append([]string(nil), order...)
-	for _, ci := range universe {
-		info[ci.Key] = ci
-		keys = append(keys, ci.Key)
-	}
-	var rows []colRow
-	for _, key := range keys {
-		key = view.ColKey(key)
-		if ci, ok := info[key]; ok {
-			visible, width := settings(ci)
-			rows = append(rows, colRow{ci.Key, ci.Label, ci.Help, visible, width})
-			delete(info, key)
-		}
+func (p *picker) hasRemoteHosts() bool {
+	return len(p.Config.Hosts) > 0 || len(p.RemoteState) > 0
+}
+
+func colRows(settings []view.ColumnSetting) []colRow {
+	rows := make([]colRow, len(settings))
+	for i, c := range settings {
+		rows[i] = colRow{c.Key, c.Label, c.Help, c.Visible, c.Width}
 	}
 	return rows
 }
 
 func (p *picker) currentColRows() []colRow {
-	cols := view.WithDefaultColumns(p.Config).Columns
-	order := cols
-	if len(p.colPrefs) > 0 {
-		order = make([]string, 0, len(p.colPrefs)+len(cols))
-		for _, pref := range p.colPrefs {
-			order = append(order, pref.Key)
+	rows := p.savedColRows()
+	for i, row := range rows {
+		if w := p.Config.ColWidths[row.key]; w > 0 {
+			rows[i].width = clampColW(w)
 		}
-		order = append(order, cols...)
 	}
-	visible := map[string]bool{}
-	for _, key := range cols {
-		visible[view.ColKey(key)] = true
-	}
-	return p.colRows(order, func(ci view.ColInfo) (bool, int) {
-		return visible[ci.Key], p.widthOf(ci)
-	})
+	return rows
 }
 
 func (p *picker) defaultColRows() []colRow {
-	overrides := map[string]config.ColumnDefault{}
-	var order []string
-	for _, cd := range p.Config.ColumnDefaults {
-		key := view.ColKey(cd.Key)
-		order = append(order, key)
-		overrides[key] = cd
-	}
-	return p.colRows(order, func(ci view.ColInfo) (bool, int) {
-		visible, width := ci.DefaultVisible, ci.Width
-		if override, ok := overrides[ci.Key]; ok {
-			if override.Visible != nil {
-				visible = *override.Visible
-			}
-			if override.Width > 0 {
-				width = clampColW(override.Width)
-			}
-		}
-		return visible, width
-	})
+	return colRows(view.ColumnSettings(p.Config, nil, p.hasRemoteHosts()))
 }
 
 func (p *picker) savedColRows() []colRow {
-	saved := map[string]colPref{}
-	var order []string
-	for _, pref := range p.colPrefs {
-		key := view.ColKey(pref.Key)
-		if _, exists := saved[key]; !exists {
-			order = append(order, key)
-			saved[key] = pref
-		}
+	if len(p.colPrefs) == 0 && len(p.Config.ColumnDefaults) == 0 {
+		return colRows(view.ConfiguredColumns(p.Config))
 	}
-	rows := p.colRows(order, func(ci view.ColInfo) (bool, int) {
-		if pref, ok := saved[ci.Key]; ok {
-			width := pref.Width
-			if width <= 0 {
-				width = ci.Width
-			}
-			return pref.Visible, clampColW(width)
-		}
-		return ci.DefaultVisible, ci.Width
-	})
-	return rows
+	return colRows(view.ColumnSettings(p.Config, p.columnPreferences(), p.hasRemoteHosts()))
 }
 
 func (p *picker) setColLayout(rows []colRow) {
@@ -134,14 +83,7 @@ func (p *picker) setColLayout(rows []colRow) {
 }
 
 func (p *picker) applySavedColLayout() {
-	if len(p.colPrefs) == 0 && len(p.Config.ColumnDefaults) == 0 {
-		return
-	}
-	if len(p.colPrefs) > 0 {
-		p.setColLayout(p.savedColRows())
-	} else {
-		p.setColLayout(p.defaultColRows())
-	}
+	p.Config.Columns, p.Config.ColWidths = view.ResolveColumns(p.Config, p.columnPreferences(), p.hasRemoteHosts())
 }
 
 func (p *picker) applyColRows(rows []colRow) bool {
@@ -166,12 +108,10 @@ func (p *picker) applyColRows(rows []colRow) bool {
 }
 
 func (p *picker) baseColRows() []colRow {
-	base := *p
-	if len(p.expandedCols) > 0 {
-		base.Config.ColWidths = nil
-		base.applySavedColLayout()
+	if len(p.expandedCols) == 0 {
+		return p.currentColRows()
 	}
-	return base.currentColRows()
+	return p.savedColRows()
 }
 
 func (p *picker) resizeColumn(delta int) {

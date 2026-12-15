@@ -9,6 +9,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -207,6 +208,37 @@ func TestCreateHintFitsLongParentAndIsClickable(t *testing.T) {
 	}
 }
 
+func TestFilteredLocationCreation(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc.out, p.sc.events = out, make(chan ev, 1)
+	p.locations = locationSidebar{scope: "composite:fixture", focused: true, muxNames: []string{"herdr", "herdr-app", "tmux"}}
+	p.locations.rebuild()
+	for _, tc := range []struct{ backend, noun string }{
+		{"herdr", "workspace"}, {"herdr-app", "space"}, {"tmux", "tmux session"},
+	} {
+		p.handle(ev{t: evRune, r: 'X'})
+		for _, row := range []locationRow{{}, {liveOnly: true}} {
+			p.chooseLocation(row)
+			parent, kind := p.locations.creation()
+			hint := view.StripANSI(p.hintLine())
+			if parent != (mux.Location{Instance: tc.backend + "::"}) || kind != tc.noun || !strings.Contains(hint, "t new "+tc.noun) {
+				t.Fatalf("%s on %s: parent %+v, kind %q, hint %q", row.label(), tc.backend, parent, kind, hint)
+			}
+			p.sc.events <- ev{t: evEsc}
+			p.handle(ev{t: evRune, r: 't'})
+			frame := view.StripANSI(strings.Join(p.sc.lastFrame, "\n"))
+			if !strings.Contains(frame, "New "+tc.noun+" ") || p.locations.selected != row || !p.locations.focused {
+				t.Fatalf("wrong prompt or cancel changed focus on %s: %s", tc.backend, frame)
+			}
+		}
+	}
+}
+
 func TestLocationCloseKeysRequireConfirmation(t *testing.T) {
 	p := mousePicker(t, "stacked")
 	for _, closed := range []bool{false, true} {
@@ -327,8 +359,45 @@ func TestEnterLocationDoesNotOpenOrAcknowledgeASession(t *testing.T) {
 	p.hostFilter = "no such host"
 	p.Inventory = &mux.Inventory{Panes: []mux.Pane{{Location: dst, Cmd: "sh"}}}
 	p.recompute()
-	if len(p.matches) != 0 || p.locationEnterAction() != enterSessions || p.handle(ev{t: evEnter}) || p.locations.focused || p.choice.New {
+	if len(p.matches) != 0 || p.locationEnterAction() != enterSessions || p.handle(ev{t: evEnter}) || p.locations.focused || p.choice.New || p.hostFilter != "" || len(p.matches) != 2 {
 		t.Fatal("hidden Sessions must still lead to the Sessions list")
+	}
+}
+
+func TestLocationEnterRevealsFilteredSessions(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	dst := mux.Location{Instance: "tmux::fixture", SessionID: "space", WindowID: "tab"}
+	row := locationRow{Location: dst}
+	p.locations = locationSidebar{focused: true, muxFilter: "tmux", query: "tab", visible: []locationRow{row},
+		live:   map[string]mux.LocationRecord{dst.Key(): {Location: dst}},
+		native: map[string]mux.Pane{"1": {Location: dst}, "2": {Location: dst}},
+	}
+	p.Sessions[2].Archived = true
+	p.scope, p.archive = scopeWorking, retention.All
+	p.Meta["1"] = view.RowMeta{Runtime: state.Runtime{Activity: state.Working}}
+	p.hostFilter, p.groupFilter = "local", "other"
+	p.committed, p.query, p.filterKey = mFilter, "missing", filterAllKey
+	p.groupBy = "dir"
+	p.chooseLocation(row)
+	if len(p.matches) != 0 || p.handle(ev{t: evEnter}) || p.locations.focused || p.summary.Sessions != 2 {
+		t.Fatalf("blocked Sessions after Enter: %v", p.matches)
+	}
+	if _, ok := p.cur(); !ok || p.hostFilter != "local" || p.groupFilter != "" || p.scope != scopeAll || p.query != "" || p.committed != 0 || p.locations.selected != row || p.locations.muxFilter != "tmux" || p.locations.query != "tab" {
+		t.Fatalf("wrong focus or filters after Enter: %s", view.StripANSI(p.statusSegment()))
+	}
+	p.locations.focused = true
+	p.archive = retention.ActiveOnly
+	p.committed, p.query = mContent, "hit"
+	p.searches[localSearch] = contentSearch{query: "hit", hits: map[string]bool{"1": true}}
+	p.recompute()
+	if p.summary.Sessions != 1 || p.handle(ev{t: evEnter}) || p.summary.Sessions != 2 || p.archive != retention.All || p.contentMode() || p.searches[localSearch].hits != nil {
+		t.Fatalf("partially filtered Sessions after Enter: %v", p.matches)
+	}
+	p.locations.focused = true
+	p.committed, p.query, p.filterKey = mFilter, "session", filterAllKey
+	p.recompute()
+	if p.handle(ev{t: evEnter}) || p.committed != mFilter || p.query != "session" || p.summary.Sessions != 2 {
+		t.Fatal("Enter discarded a matching filter")
 	}
 }
 

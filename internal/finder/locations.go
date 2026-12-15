@@ -13,6 +13,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -199,7 +200,7 @@ func (l *locationSidebar) historyRow(key string) bool {
 }
 
 func (p *picker) includeLocationRow(key string, m view.RowMeta) bool {
-	return !p.locations.historyRow(key) || !p.locations.hideClosed && m.State != state.Live
+	return p.locations.matches(key) && (!p.locations.historyRow(key) || !p.locations.hideClosed && m.State != state.Live)
 }
 
 func (l *locationSidebar) matches(key string) bool {
@@ -876,7 +877,7 @@ func (p *picker) locationEnterAction() string {
 	// Search and state filters can hide Sessions that still belong here.
 	for _, s := range p.Sessions {
 		key := session.Key(s)
-		if p.locations.agents[key] && p.includeLocationRow(key, p.Meta[key]) {
+		if p.includeLocationRow(key, p.Meta[key]) {
 			return enterSessions
 		}
 	}
@@ -896,6 +897,38 @@ func (p *picker) locationEnterAction() string {
 		}
 	}
 	return enterNew
+}
+
+func (p *picker) revealLocationSessions() {
+	var members []int
+	for i, s := range p.Sessions {
+		key := session.Key(s)
+		m := p.Meta[key]
+		if !p.includeLocationRow(key, m) {
+			continue
+		}
+		members = append(members, i)
+		if !p.inScope(s, m) {
+			p.scope = scopeAll
+		}
+		if !p.inArchive(s) {
+			p.archive = retention.All
+		}
+		if p.hostFilter != "" && p.hostFilter != view.HostLabel(s.Host) {
+			p.hostFilter = ""
+		}
+		if p.groupFilter != "" && p.groupFilter != s.Group {
+			p.groupFilter = ""
+		}
+	}
+	if len(members) == p.summary.Sessions {
+		return
+	}
+	if len(p.filterSessions(members)) < len(members) {
+		p.enter(mNormal)
+		return
+	}
+	p.recompute()
 }
 
 func (p *picker) focusShellTarget() bool {
@@ -940,6 +973,7 @@ func (p *picker) handleLocationKey(e ev) bool {
 			return p.dispatch(keys.New)
 		}
 		l.focused = false
+		p.revealLocationSessions()
 		if group, ok := p.rowHeader(p.cursor); ok && len(group.members) > 0 {
 			// Enter again should open a Session, not toggle a group header.
 			delete(p.collapsed, group.key)
@@ -1223,7 +1257,7 @@ func (p *picker) toggleClosed() {
 	} else {
 		// Don't operate on now-hidden history rows, or discard live marks.
 		for key := range p.marks {
-			if !l.matches(key) || !p.includeLocationRow(key, p.Meta[key]) {
+			if !p.includeLocationRow(key, p.Meta[key]) {
 				delete(p.marks, key)
 			}
 		}
@@ -1289,8 +1323,11 @@ func (l *locationSidebar) creation() (parent mux.Location, kind string) {
 	if l.unavailable || len(l.visible) == 0 || l.selected.unlocated {
 		return
 	}
-	controls := mux.Controls(l.backend())
+	controls := mux.Controls(cmp.Or(l.muxFilter, l.backend()))
 	if l.selected.SessionID == "" {
+		if l.muxFilter != "" {
+			parent.Instance = l.muxFilter + "::"
+		}
 		return parent, controls.ParentName
 	}
 	parentKey := l.selected.ParentKey()
@@ -1305,7 +1342,7 @@ func (l *locationSidebar) creation() (parent mux.Location, kind string) {
 func (p *picker) createLocation() {
 	parent, kind := p.locations.creation()
 	if kind == "" {
-		p.notice = "Cannot create here; select All Locations, Live Locations, or a live " + mux.Controls(p.locations.backend()).ParentName
+		p.notice = "Cannot create here; select All Locations, Live Locations, or a live " + mux.Controls(cmp.Or(p.locations.muxFilter, p.locations.backend())).ParentName
 		return
 	}
 	header := ""

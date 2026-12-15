@@ -130,7 +130,7 @@ func TestGrokStaleNotificationAndLiveReindex(t *testing.T) {
 	s := session.Session{Details: session.Details{ID: id, Harness: "grok", Last: at}, File: filepath.Join(dir, "updates.jsonl"), TurnState: "stop", TurnAt: at}
 	loc := mux.Location{SessionID: "s", WindowID: "w"}
 	pane := mux.Pane{ID: "%1", Location: loc}
-	check := func(want string) {
+	check := func(want, icon string) {
 		t.Helper()
 		rows := []session.Session{s}
 		inv := &mux.Inventory{Scope: "tmux:fixture", Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}, LiveSessions: map[string]mux.Pane{id: pane}}
@@ -141,24 +141,28 @@ func TestGrokStaleNotificationAndLiveReindex(t *testing.T) {
 		if want == "needs you" {
 			footer = "needs input"
 		}
-		if got := view.StripANSI(view.FooterState(meta[id], -1)); got != footer || p.columnFilterTextFor(0, 0) != want || p.columnFilterTextFor(0, 1) != want || p.working != (want == "working") || (p.locations.activity[loc.Key()] == locationNeedsInput) != (want == "needs you") || !strings.Contains(view.StripANSI(p.rowLine(p.cursor, 100)), want) {
-			t.Fatalf("want %s: footer %q, row %q, meta %+v, Target %+v", want, got, view.StripANSI(p.rowLine(p.cursor, 100)), meta[id], p.locations.activity)
+		line := p.rowLine(p.cursor, 100)
+		if got := view.StripANSI(view.FooterState(meta[id], -1)); got != footer || p.columnFilterTextFor(0, 0) != want || p.columnFilterTextFor(0, 1) != want || p.working != (want == "working") || (p.locations.activity[loc.Key()] == locationNeedsInput) != (want == "needs you") || !strings.Contains(view.StripANSI(line), want) {
+			t.Fatalf("want %s: footer %q, row %q, meta %+v, Target %+v", want, got, view.StripANSI(line), meta[id], p.locations.activity)
+		}
+		if !strings.Contains(line, icon) || !strings.HasSuffix(strings.TrimSpace(view.StripANSI(line)), view.StripANSI(icon)) {
+			t.Fatalf("want trailing status icon %q, row %q", icon, line)
 		}
 	}
 	emit("turn_ended", at)
 	if err := state.WriteHook(id, "blocked"); err != nil {
 		t.Fatal(err)
 	}
-	check("idle")
+	check("idle", view.ANSI("1;33", "●"))
 	pane.AgentStatus, pane.StatusAt = "blocked", at.Add(time.Minute)
 	emit("turn_started", at.Add(2*time.Minute))
-	check("working")
+	check("working", view.ANSI("1;32", "⠋"))
 	emit("permission_requested", at.Add(121*time.Second))
-	check("needs you")
+	check("needs you", view.ANSI("1;31", "●"))
 	emit("permission_resolved", at.Add(122*time.Second))
-	check("working")
+	check("working", view.ANSI("1;32", "⠋"))
 	emit("turn_ended", at.Add(123*time.Second))
-	check("idle")
+	check("idle", view.ANSI("1;33", "●"))
 }
 
 func writeInvalidLiveRecordForTest(t *testing.T, id string, lastOutput time.Time) {

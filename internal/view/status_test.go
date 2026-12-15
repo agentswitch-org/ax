@@ -34,6 +34,51 @@ func TestStatusCellStates(t *testing.T) {
 	}
 }
 
+func TestStatusIconPriorityAndWidth(t *testing.T) {
+	old := colorEnabled
+	defer func() { colorEnabled = old }()
+	colorEnabled = true
+	cfg := config.Config{Columns: []string{"spin"}}
+	red, yellow := ANSI("1;31", "●"), ANSI("1;33", "●")
+	for _, tc := range []struct {
+		name   string
+		unread bool
+		rt     state.Runtime
+		want   string
+	}{
+		{"input", true, state.Runtime{Waiting: "input", Activity: state.Working}, red},
+		{"auth", true, state.Runtime{Waiting: "auth"}, red},
+		{"done", true, state.Runtime{Done: true}, yellow},
+		{"review", true, state.Runtime{Waiting: "done"}, yellow},
+		{"failed", true, state.Runtime{Failed: true}, yellow},
+		{"stopped", true, state.Runtime{}, yellow},
+		{"unread while working", true, state.Runtime{Activity: state.Working}, yellow},
+		{"working", false, state.Runtime{Activity: state.Working}, ANSI("1;32", spinner[1])},
+		{"seen", false, state.Runtime{Waiting: "input"}, ""},
+		{"idle", false, state.Runtime{Activity: state.Idle}, ""},
+		{"stopped and seen", false, state.Runtime{Done: true}, ""},
+	} {
+		got := Row(cfg, nil, session.Session{}, RowMeta{Runtime: tc.rt, Unread: tc.unread}, len(spinner)+1)
+		if got != tc.want || Width(got) > 1 {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSpinSortOnlyRanksActivity(t *testing.T) {
+	cfg := config.Config{Columns: []string{"spin"}}
+	rows := []session.Session{{Details: session.Details{ID: "idle"}}, {Details: session.Details{ID: "unread"}}, {Details: session.Details{ID: "working"}}}
+	meta := map[string]RowMeta{
+		"idle":    {Runtime: state.Runtime{Activity: state.Idle}},
+		"unread":  {Runtime: state.Runtime{Activity: state.Idle, Waiting: "input"}, Unread: true},
+		"working": {Runtime: state.Runtime{Activity: state.Working}},
+	}
+	Sort(cfg, rows, nil, 0, false, meta)
+	if rows[0].ID != "working" || rows[1].ID != "idle" || rows[2].ID != "unread" {
+		t.Fatalf("spin sort changed activity order: %v", rows)
+	}
+}
+
 func TestLifecycleCellDisplayPhase(t *testing.T) {
 	got := StripANSI(lifecycleCell(state.DisplayLiveDoneResident))
 	if got != "done-resident" {

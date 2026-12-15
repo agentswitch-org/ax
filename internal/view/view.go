@@ -31,6 +31,8 @@ type RowMeta struct {
 	DisplayPhase  string
 	Archived      bool
 	Detached      bool
+	Unread        bool
+	History       bool
 }
 
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -143,7 +145,7 @@ type column struct {
 
 // Request monochrome glyphs only (never color emojis).
 const (
-	yoloSkull     = "☠︎"      // U+2620, VS15 (portable monochrome text presentation)
+	yoloSkull     = "☠︎"     // U+2620, VS15 (portable monochrome text presentation)
 	yoloSkullNerd = "\uEF0E" // Nerd Font v3 fa-skull_crossbones (full-height monochrome, 1-cell advance)
 	yoloSkullAlt  = "\uEE15" // Nerd Font v3 fa-skull (full-height monochrome, 1-cell advance)
 )
@@ -168,7 +170,7 @@ var registry = []column{
 	{"archived", "Arch", 4, false, "archived session marker"},
 	{"harness", "Harness", 11, false, "the agent tool (claude, codex, ...)"},
 	{"state", "State", 5, false, "live / idle / crashed marker"},
-	{"spin", "", 1, false, "activity spinner"},
+	{"spin", "", 1, false, "status indicator: needs-you / unread / working"},
 	{"activity", "Act", 10, false, "what the session is doing right now"},
 	{"yolo", "", 3, false, "YOLO: permission bypass reported or requested at launch"},
 	{"name", "Session", 36, false, "session name, or transcript title when unnamed"},
@@ -206,7 +208,7 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 	case "state":
 		return stateCell(m.State)
 	case "spin":
-		return spinCell(m.Activity, frame)
+		return StatusIcon(m, frame)
 	case "activity":
 		return activityCell(m)
 	case "yolo":
@@ -357,12 +359,19 @@ type ColInfo struct {
 func colDisplayLabel(c column) string { return cmp.Or(c.label, strings.ToUpper(c.key)) }
 
 func AllColumns(cfg config.Config) []ColInfo {
+	return orderedColumns(cfg, nil)
+}
+
+func orderedColumns(cfg config.Config, order []string) []ColInfo {
 	defaults := defaultColumns()
-	order := append([]string(nil), defaults...)
+	order = append(order, defaults...)
 	for _, c := range registry {
 		order = append(order, c.key)
 	}
 	order = append(order, cfg.Columns...)
+	for _, cd := range cfg.ColumnDefaults {
+		order = append(order, cd.Key)
+	}
 	seen := map[string]bool{}
 	var out []ColInfo
 	for _, key := range order {
@@ -511,8 +520,13 @@ func lifecycleRank(life string) int {
 	return 6
 }
 
-func spinCell(a string, frame int) string {
-	if a == state.Working {
+func StatusIcon(m RowMeta, frame int) string {
+	switch {
+	case m.Unread && (m.Waiting == "input" || m.Waiting == "auth"):
+		return ANSI("1;31", "●")
+	case m.Unread:
+		return ANSI("1;33", "●")
+	case m.Activity == state.Working:
 		return ANSI("1;32", spinner[frame%len(spinner)])
 	}
 	return ""
@@ -778,14 +792,20 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 			}
 			v = centerBadge(v, c.width)
 		}
+		if m.History && c.key != "spin" {
+			v = StripANSI(v)
+		}
 		if i < len(cols)-1 {
 			v = Pad(v, c.width)
 		}
 		parts[i] = v
 	}
 	row := strings.Join(parts, " ")
+	if m.History {
+		return dimRow(row, "2;90")
+	}
 	if m.Archived {
-		row = dimRow(row)
+		row = dimRow(row, "2")
 	}
 	return row
 }
@@ -794,8 +814,8 @@ func centerBadge(text string, width int) string {
 	return Pad(spaces(max(0, (width-Width(text))/2))+text, width)
 }
 
-func dimRow(s string) string {
-	const dim = "\x1b[2m"
+func dimRow(s, code string) string {
+	dim := stylePrefix(code)
 	return dim + strings.ReplaceAll(s, "\x1b[0m", "\x1b[0m"+dim) + "\x1b[0m"
 }
 

@@ -53,6 +53,26 @@ func TestHostUpdateMergesIntoOpenPicker(t *testing.T) {
 	}
 }
 
+func TestHostUpdateWithSavedColumnPreferences(t *testing.T) {
+	p := newTestPicker(nil, nil)
+	p.colPrefs = []colPref{{Key: "tag:role", Visible: true, Width: 12}, {Key: "tag:team", Width: 9}}
+	update := HostUpdate{
+		Config:      p.Config,
+		Sessions:    []session.Session{{Host: "box", Details: session.Details{ID: "one"}}},
+		RemoteState: map[string]state.Runtime{"box/one": {State: state.Live}},
+	}
+	p.applyHostUpdate(update)
+	rows := p.currentColRows()
+	if view.ColumnKey(p.Config, 0) != "host" || view.ColumnKey(p.Config, 1) != "tag:role" || rows[0].key != "host" || rows[2].key != "tag:team" || rows[2].visible || rows[2].width != 9 {
+		t.Fatalf("picker and editor disagree: %v, %+v", p.Config.Columns, rows)
+	}
+	p.colPrefs = append(p.colPrefs, colPref{Key: "host", Visible: false})
+	p.applyHostUpdate(update)
+	if view.ColumnIndex(p.Config, "host") >= 0 {
+		t.Fatal("host update restored an explicitly hidden column")
+	}
+}
+
 func TestHostUpdateClearsSkeletonWhenLocalIsEmpty(t *testing.T) {
 	p := newTestPicker(nil, map[string]view.RowMeta{})
 	p.loading = true

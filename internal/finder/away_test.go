@@ -135,11 +135,51 @@ func TestAttentionDoesNotReorderRows(t *testing.T) {
 		"c": {Runtime: state.Runtime{Done: true}},
 	}
 	p := awayPicker(sessions, meta)
+	p.Config.Columns = []string{"spin", "status"}
+	p.unread = map[string]time.Time{"b": time.Now(), "c": time.Now()}
+	p.applySort()
 	p.recompute()
 	ids := testMatchIDs(p)
 	if !slices.Equal(ids, []string{"a", "b", "c"}) {
 		t.Fatalf("attention changed the row order: %v", ids)
 	}
+}
+
+func TestUnreadIconAndSelectionGutter(t *testing.T) {
+	now := time.Now()
+	p := awayPicker([]session.Session{{Details: session.Details{ID: "a"}}}, map[string]view.RowMeta{
+		"a": {Runtime: state.Runtime{Activity: state.Working, Waiting: "auth"}},
+	})
+	p.Config.Columns = []string{"spin", "status"}
+	p.selfID = "a"
+	p.unread = map[string]time.Time{"a": now}
+	p.recompute()
+	check := func(prefix, icon string) {
+		t.Helper()
+		line := p.rowLine(0, 80)
+		if !strings.HasPrefix(view.StripANSI(line), prefix) || !strings.Contains(line, icon) || strings.Count(line, "●") != strings.Count(prefix, "●") {
+			t.Fatalf("want prefix %q and icon %q, got %q", prefix, icon, line)
+		}
+	}
+	red := view.ANSI("1;31", "●")
+	check("›←● needs auth", red)
+	p.marks["a"] = true
+	check("+←● needs auth", red)
+	delete(p.marks, "a")
+	p.visual = 0
+	check("+←● needs auth", red)
+	p.visual = -1
+	p.Sessions[0].LastOpened = now
+	check("›←⠋ needs auth", view.ANSI("1;32", "⠋"))
+	p.Sessions[0].LastOpened = time.Time{}
+	p.Meta["a"] = view.RowMeta{Runtime: state.Runtime{Failed: true}}
+	p.locations.selected = locationRow{liveOnly: true}
+	p.locations.agents = map[string]bool{"a": true}
+	yellow := view.ANSI("1;33", "●")
+	check("›←● ✗ failed", yellow)
+	p.Config.Columns = []string{"status"}
+	p.marks["a"] = true
+	check("+●✗ failed", yellow)
 }
 
 func TestGlobalFilter(t *testing.T) {

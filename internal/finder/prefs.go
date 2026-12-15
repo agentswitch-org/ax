@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/view"
 )
 
 type uiPrefs struct {
@@ -26,11 +27,7 @@ type uiPrefs struct {
 	Columns               []colPref            `json:"columns,omitempty"`
 }
 
-type colPref struct {
-	Key     string `json:"key"`
-	Visible bool   `json:"visible"`
-	Width   int    `json:"width"`
-}
+type colPref view.ColumnPreference
 
 func (p uiPrefs) collapsedFor(groupBy string) map[string]bool {
 	set := map[string]bool{}
