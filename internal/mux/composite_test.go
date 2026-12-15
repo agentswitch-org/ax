@@ -404,3 +404,25 @@ func TestProbedDesktopUsesHerdrAppLS(t *testing.T) {
 		t.Fatalf("expected probedDesktop.Active() == true when herdr-app ls returns spaces JSON")
 	}
 }
+
+func TestProbeForInventoryRespectsExplicitNoneAndTestDoubles(t *testing.T) {
+	// Explicit mux = "none" must never probe running multiplexers.
+	t.Setenv("TMUX", "")
+	cfgNone := config.Config{Mux: "none"}
+	in := tmux{}
+	if got := ProbeForInventory(in, cfgNone); got != in {
+		t.Fatalf("ProbeForInventory with mux=none returned %T, want original tmux{}", got)
+	}
+
+	// Non-builtin test doubles must be returned unchanged.
+	fake := &stubCompositeMux{active: false}
+	if got := ProbeForInventory(fake, config.Config{}); got != fake {
+		t.Fatalf("ProbeForInventory replaced non-builtin double with %T", got)
+	}
+
+	// Already-active backend must be returned unchanged.
+	activeFake := &stubCompositeMux{active: true}
+	if got := ProbeForInventory(activeFake, config.Config{}); got != activeFake {
+		t.Fatalf("ProbeForInventory replaced already-active backend with %T", got)
+	}
+}

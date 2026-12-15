@@ -115,10 +115,58 @@ func ActiveMembers(m Multiplexer, cfg config.Config) []string {
 	if !m.Active() {
 		return nil
 	}
+	switch m.(type) {
+	case *probedTmux:
+		return []string{"tmux"}
+	case *probedHerdr:
+		return []string{"herdr"}
+	case *probedDesktop:
+		return []string{"herdr-app"}
+	case *probedZellij:
+		return []string{"zellij"}
+	}
 	if eff := EffectiveMuxName(cfg); eff != "" && eff != "none" {
 		return []string{eff}
 	}
 	return nil
+}
+
+// ProbeForInventory returns a Multiplexer suitable for read-only local
+// inventory discovery (for example `ax list --json` invoked over non-interactive
+// SSH or `ax serve` started outside a mux terminal where $TMUX, $ZELLIJ, and
+// $HERDR_SOCKET are unset). Already-active backends, explicit `mux = "none"`,
+// and non-builtin test doubles are returned unchanged.
+func ProbeForInventory(m Multiplexer, cfg config.Config) Multiplexer {
+	if m == nil || m.Active() || strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
+		return m
+	}
+	switch m.(type) {
+	case tmux, zellij, herdr, desktop:
+	default:
+		return m
+	}
+	if explicit := strings.TrimSpace(cfg.Mux); explicit != "" {
+		if p := probeBackend(EffectiveName(explicit)); p.Active() {
+			return p
+		}
+		return m
+	}
+	comp := NewComposite(ExpandAutoMuxes([]string{"all"}))
+	if c, ok := comp.(*compositeMux); ok {
+		active := c.ActiveMembers()
+		switch len(active) {
+		case 0:
+			return m
+		case 1:
+			return probeBackend(active[0])
+		default:
+			return c
+		}
+	}
+	if comp.Active() {
+		return comp
+	}
+	return m
 }
 
 // probeBackend wraps a named multiplexer for composite multi-mux mode so that
@@ -210,15 +258,17 @@ func (p *probedHerdr) Active() bool {
 	return h.socket != "" && (h.Active() || probeUnixSocket(h.socket))
 }
 
-func (p *probedHerdr) HasWindows() bool                         { return true }
-func (p *probedHerdr) Panes() []Pane                            { return p.resolve().Panes() }
-func (p *probedHerdr) Inventory() (Inventory, error)            { return p.resolve().Inventory() }
-func (p *probedHerdr) Focus(window string) error                { return p.resolve().Focus(window) }
-func (p *probedHerdr) Send(id, text string, enter bool) error   { return p.resolve().Send(id, text, enter) }
-func (p *probedHerdr) Interrupt(id string) error                { return p.resolve().Interrupt(id) }
-func (p *probedHerdr) PaneTail(id string, lines int) string     { return p.resolve().PaneTail(id, lines) }
-func (p *probedHerdr) MoveWindow(id, target string) error       { return p.resolve().MoveWindow(id, target) }
-func (p *probedHerdr) CloseWindow(id string) error              { return p.resolve().CloseWindow(id) }
+func (p *probedHerdr) HasWindows() bool              { return true }
+func (p *probedHerdr) Panes() []Pane                 { return p.resolve().Panes() }
+func (p *probedHerdr) Inventory() (Inventory, error) { return p.resolve().Inventory() }
+func (p *probedHerdr) Focus(window string) error     { return p.resolve().Focus(window) }
+func (p *probedHerdr) Send(id, text string, enter bool) error {
+	return p.resolve().Send(id, text, enter)
+}
+func (p *probedHerdr) Interrupt(id string) error            { return p.resolve().Interrupt(id) }
+func (p *probedHerdr) PaneTail(id string, lines int) string { return p.resolve().PaneTail(id, lines) }
+func (p *probedHerdr) MoveWindow(id, target string) error   { return p.resolve().MoveWindow(id, target) }
+func (p *probedHerdr) CloseWindow(id string) error          { return p.resolve().CloseWindow(id) }
 func (p *probedHerdr) Open(d, t, c, s, tgt string, f bool) error {
 	return p.resolve().Open(d, t, c, s, tgt, f)
 }

@@ -1643,6 +1643,7 @@ func (a App) remoteSearch(hostByName map[string]config.Host, hosts []view.HostSt
 
 func (a App) listView(group string, arch retention.ArchiveFilter, federated bool) finder.View {
 	cfg := loadConfig()
+	m := mux.ProbeForInventory(a.mux, cfg)
 	var sessions []session.Session
 	var remote []session.Session
 	var remoteState map[string]state.Runtime
@@ -1652,7 +1653,7 @@ func (a App) listView(group string, arch retention.ArchiveFilter, federated bool
 	wg.Go(func() {
 		sessions = session.Index(cfg)
 	})
-	if inspector, ok := a.mux.(mux.Inspector); ok && a.mux.Active() {
+	if inspector, ok := m.(mux.Inspector); ok && m.Active() {
 		wg.Go(func() {
 			inv, err := inspector.Inventory()
 			preInv, preInvErr = &inv, err
@@ -1667,7 +1668,7 @@ func (a App) listView(group string, arch retention.ArchiveFilter, federated bool
 	if len(remote) > 0 {
 		sessions = append(sessions, remote...)
 	}
-	sessions, loc, inv, invErr := adopt.DiscoverWithInventory(a.mux, sessions, cfg.HarnessNames(), preInv, preInvErr)
+	sessions, loc, inv, invErr := adopt.DiscoverWithInventory(m, sessions, cfg.HarnessNames(), preInv, preInvErr)
 	sessions = retention.FilterSessions(sessions, arch)
 	if group != "" {
 		sessions = filterGroup(sessions, group)

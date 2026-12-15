@@ -156,7 +156,7 @@ func (s *Service) configAndMux() (config.Config, mux.Multiplexer, error) {
 	mux.SetConfiguredAdapters(cfg.Adapters)
 	m := s.fixedMux
 	if m == nil {
-		m = mux.NewForConfig(cfg)
+		m = mux.ProbeForInventory(mux.NewForConfig(cfg), cfg)
 	}
 	return cfg, m, nil
 }
@@ -1516,9 +1516,9 @@ type uiColPref struct {
 
 // resolveColumnLayout mirrors internal/finder/columns.go so AX Web and API
 // consumers inherit the exact same saved columns and widths as the AX TUI:
-//   1. Saved column prefs in ~/.local/state/ax/ui.json
-//   2. [[column]] presets in ~/.config/ax/config.toml
-//   3. columns = [...] or view.WithDefaultColumns(cfg)
+//  1. Saved column prefs in ~/.local/state/ax/ui.json
+//  2. [[column]] presets in ~/.config/ax/config.toml
+//  3. columns = [...] or view.WithDefaultColumns(cfg)
 func resolveColumnLayout(cfg config.Config) ([]string, map[string]int) {
 	colsCfg := view.WithDefaultColumns(cfg)
 	if len(cfg.Hosts) > 0 {

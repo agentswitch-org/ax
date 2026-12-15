@@ -181,10 +181,20 @@ func (c *compositeMux) Active() bool {
 
 // ActiveMembers returns the names of currently active member multiplexers.
 func (c *compositeMux) ActiveMembers() []string {
+	active := make([]bool, len(c.members))
+	var wg sync.WaitGroup
+	for i, m := range c.members {
+		wg.Add(1)
+		go func(idx int, b Multiplexer) {
+			defer wg.Done()
+			active[idx] = b.Active()
+		}(i, m.backend)
+	}
+	wg.Wait()
 	var out []string
-	for _, m := range c.members {
-		if m.backend.Active() {
-			out = append(out, m.name)
+	for i, ok := range active {
+		if ok {
+			out = append(out, c.members[i].name)
 		}
 	}
 	return out
