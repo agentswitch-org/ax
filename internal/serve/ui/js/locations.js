@@ -1,4 +1,4 @@
-import { $, LOC_ICONS, S, esc, isMobile, saveLocCollapsed, saveSplits } from "./state.js";
+import { $, LOC_ICONS, S, attentionLevel, esc, isMobile, saveLocCollapsed, saveSplits, sessionKey } from "./state.js";
 import { recomputeAndRender, renderNavbar, renderPromptAndHints } from "./sessions.js";
 
 export function toggleLocParentFold(parentKey) {
@@ -23,23 +23,51 @@ export function setAllLocParentsCollapsed(collapse) {
 
 
 // --- Locations Model (matching internal/finder/locations.go) ---
+export function locationOwner(loc) {
+  if (loc?.remote) return "";
+  return loc?.instance?.includes("::") ? loc.instance.split("::")[0] : S.snap?.mux || "";
+}
+
+export function locationControls(loc) {
+  const owner = loc ? locationOwner(loc) : S.muxFilter || S.snap?.mux;
+  const ctrl = S.snap?.mux_controls?.[owner] || S.snap?.controls || {};
+  return {
+    parent: (ctrl.parent_name || ctrl.ParentName || "Location").replace(/^tmux /, ""),
+    child: ctrl.child_name || ctrl.ChildName || "Target",
+    swap: ctrl.swap ?? ctrl.Swap ?? (owner === S.snap?.mux && S.snap?.controls?.Swap),
+  };
+}
+
 export function buildLocationRows() {
   const snap = S.snap;
   const locs = (snap && snap.locations) || [];
   const sessions = (snap && snap.sessions) || [];
 
-  // Map unread/attention by location_key and parent_key
-  const attnByLoc = {};
-  const attnByParent = {};
-  const locObjByKey = {};
-  for (const l of locs) locObjByKey[l.key] = l;
+  const byKey = new Map(locs.map((l) => [l.key, l]));
+  const latest = new Map(), history = new Map(), membership = new Map();
+  for (const l of locs) {
+    for (const [ids, index] of [[l.latest, latest], [l.agents, history]]) {
+      for (const id of ids || []) {
+        const key = l.host && !id.includes("/") ? sessionKey({ host: l.host, id }) : id;
+        if (!index.has(key)) index.set(key, []);
+        index.get(key).push(l);
+      }
+    }
+  }
+  const occupied = new Set(), attnByLoc = new Map(), attnByParent = new Map();
   for (const s of sessions) {
+    const key = sessionKey(s);
+    const current = byKey.get(s.location_key);
+    const places = (s.state !== "live" && (latest.get(key) || history.get(key))) || (current ? [current] : []);
+    membership.set(key, places);
     if (s.archived) continue;
-    const lvl = (s.waiting === "input" || s.waiting === "auth") ? 2 : (s.done || s.failed) ? 1 : 0;
-    if (!lvl || !s.location_key) continue;
-    attnByLoc[s.location_key] = Math.max(attnByLoc[s.location_key] || 0, lvl);
-    const l = locObjByKey[s.location_key];
-    if (l) attnByParent[l.parent_key] = Math.max(attnByParent[l.parent_key] || 0, lvl);
+    const level = attentionLevel(s);
+    for (const l of places) {
+      if (s.state === "live" || !S.locHideClosed) occupied.add(l.key);
+      if (!level) continue;
+      attnByLoc.set(l.key, Math.max(attnByLoc.get(l.key) || 0, level));
+      attnByParent.set(l.parent_key, Math.max(attnByParent.get(l.parent_key) || 0, level));
+    }
   }
 
   const parents = new Map();
@@ -47,11 +75,7 @@ export function buildLocationRows() {
   for (const l of locs) {
     if (!l.session_id) continue;
     if (S.locHideClosed && !l.live) continue;
-    if (S.muxFilter) {
-      if (l.remote) continue;
-      const owner = (l.instance || "").includes("::") ? l.instance.split("::")[0] : (snap.mux || "");
-      if (owner !== S.muxFilter) continue;
-    }
+    if (S.muxFilter && locationOwner(l) !== S.muxFilter) continue;
     if (!l.window_id) {
       if (!parents.has(l.parent_key) || (!parents.get(l.parent_key).live && l.live)) {
         parents.set(l.parent_key, { ...l, isParent: true });
@@ -94,15 +118,15 @@ export function buildLocationRows() {
     rows.push({
       kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key,
       label: p.session || p.session_id, path: p.session || p.session_id,
-      live: p.live, closed: !p.live, loc: p, attn: attnByParent[p.parent_key] || 0,
+      live: p.live, closed: !p.live, loc: p, attn: attnByParent.get(p.parent_key) || 0,
       childCount: kids.length, collapsed,
     });
     kids.forEach((k, idx) => {
       rows.push({
         kind: "target", key: "loc:" + k.key, locKey: k.key, parentKey: k.parent_key,
         label: k.window || k.window_id, path: k.display_path,
-        live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only,
-        lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc[k.key] || 0,
+        live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only && !occupied.has(k.key),
+        lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc.get(k.key) || 0,
         hiddenByFold: collapsed,
       });
     });
@@ -122,6 +146,7 @@ export function buildLocationRows() {
       S.locSelectedKey = S.locRows[0].key;
     }
   }
+  return membership;
 }
 
 export function selectedLocRow() {
@@ -183,7 +208,7 @@ export function selectLocByIndex(idx) {
   const nextKey = S.locRows[idx].key;
   if (nextKey !== S.locSelectedKey) {
     S.marks.clear();
-    S.visualAnchor = -1;
+    S.visual = null;
   }
   S.locSelectedKey = nextKey;
   recomputeAndRender();
@@ -259,7 +284,7 @@ export function renderLocations() {
 
     let suffix = "";
     if (r.origin) suffix += `<span class="c-cyan mono" style="font-size:11px" title="Origin Target">←</span>`;
-    if (r.attn === 2) suffix += `<span class="attn-dot red" title="Session waiting for input"></span>`;
+    if (r.attn === 2) suffix += `<span class="attn-dot red" title="Session needs your attention"></span>`;
     else if (r.attn === 1) suffix += `<span class="attn-dot yellow" title="Updated Session"></span>`;
 
     let rowTip = r.path || r.label || "";
@@ -327,7 +352,7 @@ export function toggleLocations() {
 export function toggleClosedHistory() {
   S.locHideClosed = !S.locHideClosed;
   S.marks.clear();
-  S.visualAnchor = -1;
+  S.visual = null;
   S.locMarks.clear();
   S.locVisualAnchor = "";
   recomputeAndRender();

@@ -1,5 +1,5 @@
-import { $, S, SPINNER, api, applyHighlight, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
-import { refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
+import { $, S, SPINNER, api, applyHighlight, canMutateSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
+import { acknowledgeSession, refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 
 export function xtermTheme() {
@@ -24,9 +24,12 @@ export function applyTermTheme() {
   }
 }
 
-export function liveSessionById(id) {
-  if (!id || !S.snap) return null;
-  return (S.snap.sessions || []).find((x) => x.id === id) || null;
+export function paneSession(pane) {
+  if (!pane?.session_id) return null;
+  const source = S.target?.dormantSession;
+  const fallback = sessionHost(source) ? source : pane.session;
+  const key = sessionKey(fallback) || pane.session_key || pane.session_id;
+  return S.snap?.sessions?.find((s) => sessionKey(s) === key) || fallback || { id: key };
 }
 
 export function targetPaneById(paneId) {
@@ -43,7 +46,7 @@ export function activeTargetPane() {
 
 export function effectivePaneMode(pane) {
   const T = S.target;
-  if (!pane) return "surface";
+  if (!pane || sessionHost(paneSession(pane))) return "surface";
   if (T && T.paneModes && T.paneModes[pane.pane_id]) {
     if (T.paneModes[pane.pane_id] === "pty" && !S.terminalEnabled) return "surface";
     return T.paneModes[pane.pane_id];
@@ -80,7 +83,7 @@ export function disposePanePTY(paneId) {
 }
 
 export function closeWorkspace(reloadIfNeeded = true) {
-  S.openSeq++;
+  S.navGen++;
   const T = S.target;
   if (T) {
     clearTimeout(T.prefixTimer);
@@ -120,9 +123,8 @@ export function createTargetState(layout, opts = {}) {
     prefixTimer: null,
     modalChord: "", // "" | "root" | "pane" | "resize" | "target"
     resizeUntil: 0,
-    layoutSeq: 0,
     pollTimer: null,
-    layoutRefreshing: false,
+    layoutRefreshing: null,
     dormantSession: opts.dormantSession || null,
     termOpts: { yolo: !!opts.yolo, args: opts.args || "" },
   };
@@ -131,12 +133,14 @@ export function createTargetState(layout, opts = {}) {
 export async function openSessionWorkspace(s, opts = {}) {
   if (!s) return;
   closeWorkspace(false);
-  S.lastEntered = { kind: "session", id: s.id };
-  try { sessionStorage.setItem("ax_last_entered_id", s.id); } catch {}
+  const key = sessionKey(s);
+  S.lastEntered = { kind: "session", key };
+  try { sessionStorage.setItem("ax_last_entered_id", key); } catch {}
+  acknowledgeSession(s);
 
   // Immediate synthetic placeholder so opening feels instantaneous while the
   // real multi-pane Mux Target Layout loads from /api/v1/sessions/{id}/target.
-  const synthPaneId = s.pane_id ? stripCompositeJS(s.pane_id) : ("dormant:" + s.id);
+  const synthPaneId = s.pane_id ? stripCompositeJS(s.pane_id) : ("dormant:" + key);
   const synthLayout = {
     location: { session_id: "", window_id: "" },
     label: s.location_path || displayName(s),
@@ -155,7 +159,7 @@ export async function openSessionWorkspace(s, opts = {}) {
       cwd: s.dir || "",
       title: displayName(s),
       kind: s.harness === "shell" ? "shell" : "agent",
-      session_id: s.id,
+      session_id: key,
       harness: s.harness || "",
       session: s,
     }],
@@ -176,45 +180,47 @@ export async function openSessionWorkspace(s, opts = {}) {
   renderTargetCanvas();
   startTargetPoll();
 
-  const openSeq = S.openSeq;
-  try {
-    const realLayout = await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/target`);
-    if (S.openSeq !== openSeq || S.target !== T) return;
-    if (opts.forceTerminal && S.terminalEnabled && realLayout.active_pane_id) {
-      T.paneModes[realLayout.active_pane_id] = "pty";
+  return fetchLayout(sessionPath(s, "/target"), {}, (layout) => {
+    if (opts.forceTerminal && S.terminalEnabled && layout.active_pane_id) {
+      T.paneModes[layout.active_pane_id] = "pty";
     }
-    applyNewTargetLayout(realLayout, { preserveActive: false });
-  } catch {
-    // Keep synthetic single-pane surface if target lookup fails.
+    applyNewTargetLayout(layout);
+  }, true);
+}
+
+function locationPath(loc) {
+  return `/api/v1/targets/layout?${new URLSearchParams(serializeLocation(loc))}`;
+}
+
+async function fetchLayout(path, options, apply, quiet = false) {
+  const T = S.target;
+  const gen = S.navGen;
+  if (T) T.layoutRefreshing = gen;
+  let layout;
+  try {
+    layout = await api(path, options);
+  } catch (err) {
+    if (!quiet && S.navGen === gen && S.target === T) flash(err.message, true);
+    return;
+  } finally {
+    if (T?.layoutRefreshing === gen) T.layoutRefreshing = null;
   }
+  if (S.navGen === gen && S.target === T) apply(layout);
 }
 
 export async function openLocationTerminal(loc, label, extra = {}) {
   if (!loc) return;
   closeWorkspace(false);
-  const openSeq = S.openSeq;
   S.lastEntered = { kind: "location", loc: serializeLocation(loc), label, paneId: extra.paneId || "", harness: extra.harness || "shell" };
 
-  const q = new URLSearchParams();
-  if (loc.instance) q.set("instance", loc.instance);
-  if (loc.session_id) q.set("session_id", loc.session_id);
-  if (loc.session) q.set("session", loc.session);
-  if (loc.window_id) q.set("window_id", loc.window_id);
-  if (loc.window) q.set("window", loc.window);
-
-  try {
-    const layout = await api(`/api/v1/targets/layout?${q.toString()}`);
-    if (S.openSeq !== openSeq) return;
-    const T = createTargetState(layout, { preferPaneId: stripCompositeJS(extra.paneId || "") || layout.active_pane_id });
-    S.target = T;
+  return fetchLayout(locationPath(loc), {}, (layout) => {
+    S.target = createTargetState(layout, { preferPaneId: stripCompositeJS(extra.paneId || "") || layout.active_pane_id });
     $("term-overlay").hidden = false;
+    acknowledgeSession(paneSession(activeTargetPane()));
     renderTargetCanvas();
     startTargetPoll();
-  } catch (err) {
-    if (S.openSeq === openSeq) flash(err.message, true);
-  }
+  });
 }
-
 
 export function applyNewTargetLayout(layout, opts = {}) {
   const T = S.target;
@@ -224,6 +230,15 @@ export function applyNewTargetLayout(layout, opts = {}) {
     return;
   }
   const prevActive = T.activePaneId;
+  const prevKey = sessionKey(paneSession(activeTargetPane()));
+  const from = T.layout.location, to = layout.location;
+  if (from?.window_id && to?.window_id && (from.window_id !== to.window_id || from.session_id !== to.session_id || from.instance !== to.instance)) {
+    Object.keys(T.ptyMap).forEach(disposePanePTY);
+    Object.values(T.tileEls).forEach((el) => el.remove());
+    T.tileEls = {};
+    T.paneTurns = {};
+    T.dormantSession = null;
+  }
   T.layout = layout;
   if (opts.preserveActive && prevActive && (layout.panes || []).some((p) => p.pane_id === prevActive)) {
     T.activePaneId = prevActive;
@@ -232,7 +247,9 @@ export function applyNewTargetLayout(layout, opts = {}) {
   } else if (layout.panes && layout.panes.length) {
     T.activePaneId = layout.panes[0].pane_id;
   }
-  if (layout.location && layout.location.session_id && layout.location.window_id) {
+  const current = paneSession(activeTargetPane());
+  if (!opts.preserveActive && sessionKey(current) !== prevKey) acknowledgeSession(current);
+  if (to?.session_id && to.window_id && !sessionHost(current)) {
     S.lastEntered = { kind: "location", loc: layout.location, label: layout.label || "", paneId: T.activePaneId };
   }
   renderTargetCanvas();
@@ -240,29 +257,12 @@ export function applyNewTargetLayout(layout, opts = {}) {
 
 export async function refreshTargetLayout(preserveActive = true) {
   const T = S.target;
-  if (!T || T.layoutRefreshing) return;
-  T.layoutRefreshing = true;
-  try {
-    let nextLayout = null;
-    const loc = T.layout && T.layout.location;
-    if (loc && loc.session_id && loc.window_id) {
-      const q = new URLSearchParams();
-      if (loc.instance) q.set("instance", loc.instance);
-      q.set("session_id", loc.session_id);
-      if (loc.session) q.set("session", loc.session);
-      q.set("window_id", loc.window_id);
-      if (loc.window) q.set("window", loc.window);
-      nextLayout = await api(`/api/v1/targets/layout?${q.toString()}`);
-    } else if (T.dormantSession && T.dormantSession.id) {
-      nextLayout = await api(`/api/v1/sessions/${encodeURIComponent(T.dormantSession.id)}/target`);
-    }
-    if (S.target !== T || !nextLayout) return;
-    applyNewTargetLayout(nextLayout, { preserveActive });
-  } catch {
-    // Ignore transient poll errors while pane closes or reloads.
-  } finally {
-    if (T) T.layoutRefreshing = false;
-  }
+  if (!T || T.layoutRefreshing === S.navGen) return;
+  const loc = T.layout?.location;
+  const path = loc?.session_id && loc.window_id && !sessionHost(T.dormantSession)
+    ? locationPath(loc)
+    : T.dormantSession && sessionPath(T.dormantSession, "/target");
+  if (path) return fetchLayout(path, {}, (next) => applyNewTargetLayout(next, { preserveActive }), true);
 }
 
 export async function runTargetAction(action, extra = {}) {
@@ -270,10 +270,12 @@ export async function runTargetAction(action, extra = {}) {
   if (!T || S.readOnly) return;
   const ap = activeTargetPane();
   const loc = (T.layout && T.layout.location) || {};
-  const seq = ++T.layoutSeq;
+  const sess = paneSession(ap) || T.dormantSession;
+  if (sess && !canMutateSession(sess)) return;
+  S.navGen++;
   const body = {
     location: serializeLocation(loc),
-    session_id: (ap && ap.session_id) || (T.dormantSession && T.dormantSession.id) || "",
+    session_id: sessionKey(sess),
     pane_id: extra.pane_id || (ap ? ap.pane_id : ""),
     action,
     direction: extra.direction || "",
@@ -281,53 +283,16 @@ export async function runTargetAction(action, extra = {}) {
     dir: extra.dir || (ap && ap.cwd) || "",
     harness: extra.harness || "",
   };
-  try {
-    const next = await api("/api/v1/targets/action", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    if (S.target !== T) return;
-    if (seq < T.layoutSeq) return; // newer action superseded this response
-    if (next.closed) {
-      closeWorkspace(true);
-      return;
-    }
-    // If we switched Targets (new/next/prev), clear old PTY sockets cleanly.
-    const prevWin = loc.window_id || "";
-    const nextWin = (next.location && next.location.window_id) || "";
-    if (prevWin && nextWin && prevWin !== nextWin) {
-      Object.keys(T.ptyMap).forEach(disposePanePTY);
-      Object.values(T.tileEls).forEach((el) => el.remove());
-      T.tileEls = {};
-      T.paneTurns = {};
-    }
-    applyNewTargetLayout(next, { preserveActive: false });
-    focusActivePaneInputOrPTY(action === "split_h" || action === "split_v" || action === "focus_pane" || action === "new_target");
-  } catch (err) {
-    flash(err.message, true);
-  }
+  return fetchLayout("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) }, (next) => {
+    applyNewTargetLayout(next);
+    focusActivePaneInputOrPTY(["split_h", "split_v", "focus_pane", "new_target"].includes(action));
+  });
 }
 
 export async function switchTargetSibling(loc) {
-  const T = S.target;
-  if (!T || !loc) return;
-  const q = new URLSearchParams();
-  if (loc.instance) q.set("instance", loc.instance);
-  if (loc.session_id) q.set("session_id", loc.session_id);
-  if (loc.session) q.set("session", loc.session);
-  if (loc.window_id) q.set("window_id", loc.window_id);
-  if (loc.window) q.set("window", loc.window);
-  try {
-    const next = await api(`/api/v1/targets/layout?${q.toString()}`);
-    if (S.target !== T) return;
-    Object.keys(T.ptyMap).forEach(disposePanePTY);
-    Object.values(T.tileEls).forEach((el) => el.remove());
-    T.tileEls = {};
-    T.paneTurns = {};
-    applyNewTargetLayout(next, { preserveActive: false });
-  } catch (err) {
-    flash(err.message, true);
-  }
+  if (!S.target || !loc) return;
+  S.navGen++;
+  return fetchLayout(locationPath(loc), {}, applyNewTargetLayout);
 }
 
 export function focusActivePaneInputOrPTY(shouldFocusPTY = false) {
@@ -348,12 +313,15 @@ export function togglePaneMode(paneId) {
   if (!T || !S.terminalEnabled) return;
   const pane = targetPaneById(paneId);
   if (!pane) return;
+  const sess = paneSession(pane);
+  if (sess && !canMutateSession(sess)) return;
   const cur = effectivePaneMode(pane);
   const next = cur === "surface" ? "pty" : "surface";
   if (next === "surface" && pane.kind === "shell" && !pane.session_id) {
     flash("shell pane has no Pretty view", true);
     return;
   }
+  S.navGen++;
   T.paneModes[paneId] = next;
   if (next === "surface") {
     disposePanePTY(paneId);
@@ -445,9 +413,14 @@ export function selectTargetPane(paneId, syncMux = true) {
   const T = S.target;
   if (!T || !paneId) return;
   if (T.modalChord) setTargetModalChord("");
-  const changed = T.activePaneId !== paneId;
-  T.activePaneId = paneId;
-  if (changed) {
+  const pane = targetPaneById(paneId);
+  if (!pane) return;
+  const sess = paneSession(pane);
+  const focusMux = syncMux && T.layout.controllable && !S.readOnly && paneId.startsWith("%") && !sessionHost(sess);
+  if (T.activePaneId !== paneId || focusMux) S.navGen++;
+  if (T.activePaneId !== paneId) {
+    T.activePaneId = paneId;
+    acknowledgeSession(sess);
     const singlePane = isMobile() || !!(T.layout && T.layout.zoomed);
     Object.entries(T.tileEls).forEach(([pid, el]) => {
       el.classList.toggle("active", pid === paneId);
@@ -460,7 +433,7 @@ export function selectTargetPane(paneId, syncMux = true) {
       requestAnimationFrame(() => { try { ptySt.fit.fit(); } catch {} });
     }
   }
-  if (syncMux && T.layout && T.layout.controllable && !S.readOnly && paneId.startsWith("%")) {
+  if (focusMux) {
     api("/api/v1/targets/action", {
       method: "POST",
       body: JSON.stringify({
@@ -480,7 +453,7 @@ export function startTargetPoll() {
     if (S.target !== T || !T.layout) return;
     (T.layout.panes || []).forEach((pane) => {
       if (effectivePaneMode(pane) === "surface" && pane.session_id) {
-        const liveSess = liveSessionById(pane.session_id) || pane.session;
+        const liveSess = paneSession(pane);
         if (!liveSess || liveSess.state === "live") {
           loadPaneTurns(pane, false);
         }
@@ -493,9 +466,10 @@ export function ensurePaneTurnState(pane) {
   const T = S.target;
   if (!T) return null;
   let st = T.paneTurns[pane.pane_id];
-  if (!st || st.sessionId !== pane.session_id) {
+  const key = sessionKey(paneSession(pane));
+  if (!st || st.key !== key) {
     st = {
-      sessionId: pane.session_id || "",
+      key,
       turns: [],
       sig: "",
       loading: false,
@@ -521,15 +495,15 @@ export async function loadPaneTurns(pane, showSpinner = false) {
     renderPaneSurface(pane);
   }
   try {
-    const data = await api(`/api/v1/sessions/${encodeURIComponent(pane.session_id)}/turns?limit=80&tools=1`);
-    if (S.target !== T) return;
+    const data = await api(sessionPath(paneSession(pane), "/turns?limit=80&tools=1"));
+    if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
     st.turns = data.turns || [];
     st.loading = false;
     st.error = "";
     st.failCount = 0;
     renderPaneSurface(pane);
   } catch (err) {
-    if (S.target !== T) return;
+    if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
     st.loading = false;
     st.failCount = (st.failCount || 0) + 1;
     if (st.turns.length > 0) {
@@ -540,7 +514,7 @@ export async function loadPaneTurns(pane, showSpinner = false) {
       return;
     }
     if (isTransientFetchErr(err) && st.failCount < 3) {
-      setTimeout(() => { if (S.target === T) loadPaneTurns(pane, false); }, 700);
+      setTimeout(() => { if (S.target === T && T.paneTurns[pane.pane_id] === st) loadPaneTurns(pane, false); }, 700);
       return;
     }
     st.error = err.message;
@@ -634,7 +608,7 @@ export function renderMobilePaneStrip() {
   strip.hidden = false;
   strip.innerHTML = panes.map((p, idx) => {
     const act = p.pane_id === T.activePaneId ? " active" : "";
-    const sess = (p.session_id ? liveSessionById(p.session_id) : null) || p.session || null;
+    const sess = paneSession(p);
     const lbl = sess ? displayName(sess) : (p.title || p.cmd || `Pane ${idx + 1}`);
     const h = (sess && sess.harness) || p.harness || (p.kind === "shell" ? "shell" : "");
     return `<button type="button" class="mob-pane-tab${act}" data-mpid="${esc(p.pane_id)}">${h ? `<span class="mob-pane-h ${harnessClass(h)}">${esc(h)}</span>` : ""}<span class="mob-pane-lbl">${esc(lbl)}</span></button>`;
@@ -891,7 +865,7 @@ export function startPaneEdgeResize(e, pane, axis, seamEl) {
 export function renderPaneFoot(tile, pane, mode, paneCount) {
   const foot = tile.querySelector(".pane-foot");
   if (!foot) return;
-  const sess = (pane.session_id ? liveSessionById(pane.session_id) : null) || pane.session || null;
+  const sess = paneSession(pane);
   const harness = (sess && sess.harness) || pane.harness || (pane.kind === "shell" ? "shell" : "");
   const title = (sess ? displayName(sess) : "") || pane.title || pane.cmd || pane.pane_id;
   const cwd = (sess && sess.dir) || pane.cwd || "";
@@ -1071,8 +1045,6 @@ export function buildPaneSurfaceDOM(body, pane) {
     if (!text.trim() || S.readOnly) return;
     const p = targetPaneById(pid);
     if (!p || !p.session_id) return;
-    ta.value = "";
-    autoSize();
     await sendPaneCommand(p, text, ta, autoSize);
   });
 
@@ -1085,29 +1057,33 @@ export function buildPaneSurfaceDOM(body, pane) {
 export async function sendPaneCommand(pane, text, ta, autoSize) {
   const T = S.target;
   if (!T || !pane || !pane.session_id) return;
-  const sess = liveSessionById(pane.session_id) || pane.session;
+  const sess = paneSession(pane);
+  if (!canMutateSession(sess)) return;
+  if (ta) { ta.value = ""; autoSize?.(); }
   const st = ensurePaneTurnState(pane);
+  const gen = S.navGen;
   try {
     let resumedFromDormant = false;
-    if (sess && sess.state !== "live") {
-      await api(`/api/v1/sessions/${encodeURIComponent(pane.session_id)}/resume`, {
+    if (sess.state !== "live" && (pane.session || sess.state !== undefined)) {
+      await api(sessionPath(sess, "/resume"), {
         method: "POST",
         body: JSON.stringify({ no_focus: true }),
       });
       resumedFromDormant = true;
       await new Promise((r) => setTimeout(r, 900));
     }
-    await api(`/api/v1/sessions/${encodeURIComponent(pane.session_id)}/send`, {
+    await api(sessionPath(sess, "/send"), {
       method: "POST",
       body: JSON.stringify({ text, enter: true }),
     });
+    if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
     st.stickToBottom = true;
     st.turns.push({ role: "user", text, time: new Date().toISOString() });
     renderPaneSurface(pane);
     setTimeout(() => {
-      if (S.target === T) {
+      if (S.target === T && T.paneTurns[pane.pane_id] === st) {
         loadPaneTurns(pane, false);
-        if (resumedFromDormant) refreshTargetLayout(false);
+        if (resumedFromDormant && S.navGen === gen) refreshTargetLayout(false);
       }
     }, 700);
   } catch (err) {
@@ -1117,9 +1093,10 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
 }
 
 export async function interruptPane(pane) {
-  if (!pane || !pane.session_id || S.readOnly) return;
+  const sess = paneSession(pane);
+  if (!canMutateSession(sess)) return;
   try {
-    await api(`/api/v1/sessions/${encodeURIComponent(pane.session_id)}/send`, {
+    await api(sessionPath(sess, "/send"), {
       method: "POST",
       body: JSON.stringify({ interrupt: true }),
     });
@@ -1137,7 +1114,7 @@ export function renderPaneSurface(pane) {
   const wrap = tile.querySelector(".surf-wrap");
   if (!wrap) return;
 
-  const sess = (pane.session_id ? liveSessionById(pane.session_id) : null) || pane.session || null;
+  const sess = paneSession(pane);
   const st = ensurePaneTurnState(pane);
 
   // Waiting prompt escalation strip
@@ -1170,7 +1147,7 @@ export function renderPaneSurface(pane) {
   const lastTxt = lastTurn ? (lastTurn.Text || lastTurn.text || "") : "";
   const isWorking = !!(sess && sess.state === "live" && sess.activity === "working");
   const sig = [
-    pane.session_id || "",
+    sessionKey(sess),
     st.loading ? "L" : "",
     st.error || "",
     st.turns.length,
@@ -1277,6 +1254,8 @@ export function renderPaneSurface(pane) {
 export function mountPanePTY(pane, mount) {
   const T = S.target;
   if (!T || !mount) return;
+  const sess = paneSession(pane);
+  if (sess && !canMutateSession(sess)) return;
   const pid = pane.pane_id;
   disposePanePTY(pid);
   if (typeof window.Terminal !== "function" || !window.FitAddon) {
@@ -1317,7 +1296,7 @@ export function mountPanePTY(pane, mount) {
     if (loc.window_id) params.set("window_id", loc.window_id);
     params.set("pane_id", pid);
   } else if (pane.session_id) {
-    wsPath = `/api/v1/sessions/${encodeURIComponent(pane.session_id)}/terminal`;
+    wsPath = sessionPath(sess, "/terminal");
     params.set("status", "off");
     if (T.termOpts && T.termOpts.yolo) params.set("yolo", "1");
     if (T.termOpts && T.termOpts.args) params.set("args", T.termOpts.args);

@@ -1,6 +1,6 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, api, colWidth, esc, flash, harnessClass, keyFor, serializeLocation, tildeTail } from "./state.js";
-import { locSelection, selectedLocRow, unusedClosedLocations } from "./locations.js";
-import { clearSelection, currentSession, refreshSnapshot, render, resumeSession, selectedSessionIDs } from "./sessions.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, keyFor, serializeLocation, sessionPath, tildeTail } from "./state.js";
+import { locSelection, locationControls, selectedLocRow, unusedClosedLocations } from "./locations.js";
+import { availableHosts, clearSelection, currentSession, mutableSelection, refreshSnapshot, render, resumeSession } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 
 // --- Modals (Help, Columns, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
@@ -118,7 +118,7 @@ function helpGridData() {
           ["enter", "open Target (Pretty view); commit visual range"],
           ["f", "focus Session on host mux"],
           pRow("new", "new_args", "c", "C", "new Session / with args"),
-          pRow("open_window", "open_args", "O", "E", "open / resume with args"),
+          pRow("open_target", "open_args", "O", "E", "restore Target / resume with args"),
           kRow("move", "M", "move selected to Target"),
           kRow("permissions", "Y", "toggle YOLO permission mode"),
           pRow("rename", "label", "R", "T", "rename / tag Session"),
@@ -339,10 +339,7 @@ export function openNewSessionModal(withArgs) {
     : ["claude", "codex", "pi", "opencode", "grok", "agy"];
   if (!baseHarnesses.includes("shell")) baseHarnesses.push("shell");
 
-  const hosts = (S.snap && S.snap.hosts && S.snap.hosts.length)
-    ? S.snap.hosts.slice()
-    : ["local"];
-
+  const hosts = availableHosts();
   const cur = currentSession();
   const selLoc = selectedLocRow();
   const allSessions = (S.snap && S.snap.sessions) || [];
@@ -376,23 +373,18 @@ export function openNewSessionModal(withArgs) {
   // Seed local destination choices (default + live local Locations and exact Targets).
   const targetChoices = [{ value: "", label: "(default Target)", meta: "", loc: null }];
   const allLocRows = (S.allLocRows && S.allLocRows.length) ? S.allLocRows : S.locRows;
+  const paths = new Set(), duplicates = new Set();
   for (const r of allLocRows) {
     if (!r.live || !r.loc || r.loc.remote) continue;
-    if (r.kind === "parent") {
-      targetChoices.push({
-        value: r.path,
-        label: r.label,
-        meta: "Location",
-        loc: serializeLocation(r.loc),
-      });
-    } else if (r.kind === "target") {
-      targetChoices.push({
-        value: r.path,
-        label: r.path,
-        meta: "Target",
-        loc: serializeLocation(r.loc),
-      });
-    }
+    if (paths.has(r.path)) duplicates.add(r.path);
+    paths.add(r.path);
+    const loc = serializeLocation(r.loc);
+    targetChoices.push({ value: r.path, label: r.path, meta: r.kind === "parent" ? "Location" : "Target", loc });
+  }
+  for (const choice of targetChoices) {
+    if (!choice.loc || !duplicates.has(choice.value)) continue;
+    const l = choice.loc;
+    choice.meta = [l.instance, l.session_id, l.window_id].filter(Boolean).join(" / ");
   }
 
   // Seed recent model names by harness.
@@ -442,6 +434,7 @@ export function openNewSessionModal(withArgs) {
     targetChoices,
     modelsByHarness,
     selectedLocation: defLoc,
+    selectedTargetText: defTarget,
     values: {
       host: defHost,
       harness: defHarness,
@@ -479,9 +472,22 @@ function defaultDirForNewSession(m) {
   return (m.dirChoices || [])[0] || (m.hostState && m.hostState.home) || "";
 }
 
+export function selectNewSessionHarness(m, harness) {
+  m.values.harness = harness;
+  rebuildNewSessionDirChoices(m);
+  if (m.dirTouched) return;
+  const next = defaultDirForNewSession(m);
+  if (next && next !== m.values.dir) {
+    m.values.dir = next;
+    m.browsedDirs = [];
+    browseNewSessionDirs(m, next, true);
+  }
+}
+
 export async function verifyNewSessionHost(m, hostName, resetDir) {
   if (!m || S.modal !== m) return;
   const seq = ++m.hostSeq;
+  const harness = m.values.harness;
   m.values.host = hostName;
   if (resetDir) {
     m.values.dir = "";
@@ -523,7 +529,7 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
         ? info.recent_dirs_by_harness
         : {};
       rebuildNewSessionDirChoices(m);
-      if (resetDir || !m.values.dir || (!m.dirTouched && hostName !== "local")) {
+      if (!m.dirTouched && (resetDir || !m.values.dir || hostName !== "local" || m.values.harness !== harness)) {
         m.values.dir = defaultDirForNewSession(m);
       }
       renderNewSessionModal();
@@ -572,7 +578,7 @@ export async function browseNewSessionDirs(m, query, quiet) {
       if (res.exists && res.prefix) add(res.prefix);
       (res.dirs || []).forEach(add);
       m.browsedDirs = list;
-      if (!m.values.dir && (res.prefix || res.home)) {
+      if (!m.dirTouched && !m.values.dir && (res.prefix || res.home)) {
         m.values.dir = res.prefix || res.home;
       }
     }
@@ -761,7 +767,7 @@ export function renderNewSessionModal() {
     editIn.setSelectionRange(editIn.value.length, editIn.value.length);
     editIn.addEventListener("input", () => {
       m.values[activeField] = editIn.value;
-      if (activeField === "target") m.selectedLocation = null;
+      if (activeField === "target" && editIn.value.trim() !== m.selectedTargetText) m.selectedLocation = null;
       if (activeField === "dir") {
         m.dirTouched = true;
         scheduleBrowseNewSessionDirs(m, editIn.value);
@@ -800,16 +806,10 @@ export function commitNewSessionDropdown() {
     } else if (f === "dir") {
       m.dirTouched = true;
     } else if (f === "harness") {
-      rebuildNewSessionDirChoices(m);
-      if (!m.dirTouched && m.values.host !== "local") {
-        const nextDir = defaultDirForNewSession(m);
-        if (nextDir && nextDir !== m.values.dir) {
-          m.values.dir = nextDir;
-          browseNewSessionDirs(m, nextDir, true);
-        }
-      }
+      selectNewSessionHarness(m, picked.value);
     } else if (f === "target") {
       m.selectedLocation = picked.loc || null;
+      m.selectedTargetText = picked.value;
       if (!m.hostTouched && m.hosts && m.hosts.length > 1) {
         const inferred = inferHostFromText(picked.value || picked.label || "", m.hosts);
         if (inferred && inferred !== m.values.host) {
@@ -824,6 +824,35 @@ export function commitNewSessionDropdown() {
   m.mode = "normal";
   m.ddFilter = "";
   renderNewSessionModal();
+}
+
+export function splitArgs(raw) {
+  const args = [];
+  let quote = "", word = "", started = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === "\\" && quote !== "'") {
+      const next = raw[++i];
+      if (next === undefined) throw new Error("Trailing backslash in arguments");
+      if (next === "\n") continue;
+      if (quote && !'\\$`"'.includes(next)) word += "\\";
+      word += next;
+    } else if (quote) {
+      if (c === quote) quote = "";
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (/\s/.test(c)) {
+      if (started) args.push(word);
+      word = "";
+      started = false;
+      continue;
+    } else word += c;
+    started = true;
+  }
+  if (quote) throw new Error("Unclosed quote in arguments");
+  if (started) args.push(word);
+  return args;
 }
 
 export async function submitNewSessionModal() {
@@ -842,12 +871,31 @@ export async function submitNewSessionModal() {
     renderNewSessionModal();
     return;
   }
-  const argsRaw = (m.values.args || "").trim();
+  const argsRaw = m.values.args || "";
+  let args;
+  try {
+    args = splitArgs(argsRaw);
+  } catch (err) {
+    flash(err.message, true);
+    m.cursor = m.fields.indexOf("args");
+    m.mode = "insert";
+    renderNewSessionModal();
+    return;
+  }
   const targetText = (m.values.target || "").trim();
-  let exactLoc = m.selectedLocation || null;
+  let exactLoc = targetText === m.selectedTargetText ? m.selectedLocation : null;
   if (!exactLoc && targetText) {
-    const hit = (m.targetChoices || []).find((c) => c.value === targetText && c.loc);
-    if (hit) exactLoc = hit.loc;
+    const matches = m.targetChoices.filter((c) => c.value === targetText && c.loc);
+    if (matches.length > 1) {
+      flash("Ambiguous Target. Select the exact Location from the list.", true);
+      m.cursor = m.fields.indexOf("target");
+      m.mode = "dropdown";
+      m.ddFilter = targetText;
+      m.ddCursor = 0;
+      renderNewSessionModal();
+      return;
+    }
+    exactLoc = matches[0]?.loc;
   }
   const body = {
     host: hostName === "local" ? "" : hostName,
@@ -856,7 +904,7 @@ export async function submitNewSessionModal() {
     target: exactLoc ? "" : targetText,
     model: (m.values.model || "").trim(),
     yolo: !!m.values.yolo,
-    args: argsRaw ? argsRaw.split(/\s+/) : [],
+    args,
     focus: false,
   };
   if (exactLoc) body.location = exactLoc;
@@ -873,7 +921,7 @@ export async function submitNewSessionModal() {
       }
     } else if (res.id) {
       openSessionWorkspace({
-        id: res.id,
+        id: res.id, key: res.key, host: res.host,
         harness: res.harness,
         title: tildeTail(res.dir, 0),
         dir: res.dir,
@@ -889,22 +937,35 @@ export async function submitNewSessionModal() {
 
 export function openMoveSessionModal() {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const ids = selectedSessionIDs();
-  if (!ids.length) return;
-  const liveLocs = (S.allLocRows && S.allLocRows.length ? S.allLocRows : S.locRows).filter((r) => (r.kind === "parent" || r.kind === "target") && r.live && !(r.loc && r.loc.remote));
+  const selected = mutableSelection();
+  if (!selected) return;
+  const liveLocs = (S.allLocRows.length ? S.allLocRows : S.locRows).filter((r) => r.live && r.loc && !r.loc.remote);
   if (!liveLocs.length) { flash("no live Targets available", true); return; }
-  S.modal = { type: "move", ids, cursor: 0, filter: "", typing: false, all: liveLocs };
-  renderMoveModal();
+  openDestinationModal(`Move to target (${selected.length})`, "move", liveLocs, async (dest) => {
+    for (const s of selected) {
+      await api(sessionPath(s, "/move"), {
+        method: "POST",
+        body: JSON.stringify({ destination: serializeLocation(dest.loc) }),
+      });
+    }
+    clearSelection();
+    flash(`moved ${selected.length} session${selected.length === 1 ? "" : "s"} → ${dest.path}`);
+  });
 }
 
-export function renderMoveModal() {
+function openDestinationModal(title, verb, all, apply) {
+  S.modal = { type: "destination", title, verb, all, apply, cursor: 0, filter: "", typing: false };
+  renderDestinationModal();
+}
+
+export function renderDestinationModal() {
   const m = S.modal;
   const q = m.filter.trim().toLowerCase();
   m.items = q ? m.all.filter((r) => r.path.toLowerCase().includes(q)) : m.all;
   m.cursor = Math.max(0, Math.min(m.items.length - 1, m.cursor));
   const filterHTML = `<div class="modal-filter">
     <span class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
-    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="i to filter live Targets" ${m.typing ? "" : "readonly"}>
+    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="i to filter" ${m.typing ? "" : "readonly"}>
   </div>`;
   const rowsHTML = m.items.map((r, i) => {
     const sel = i === m.cursor;
@@ -912,37 +973,29 @@ export function renderMoveModal() {
     return `<div class="pop-row ${sel ? "selected" : ""}" data-mi="${i}">
       <span class="${r.kind === "parent" ? "c-cyan-b" : ""}">${prefix}${esc(r.path)}</span>
     </div>`;
-  }).join("") || `<div class="c-dim">No matching Targets</div>`;
+  }).join("") || `<div class="c-dim">No matches</div>`;
 
-  showModal(`Move to target (${m.ids.length})`, "", filterHTML + rowsHTML,
-    `<span><b class="c-bold">enter</b> move  <b class="c-bold">i</b> filter  <b class="c-bold">esc</b> cancel</span>`, 540);
+  showModal(m.title, "", filterHTML + rowsHTML,
+    `<span><b class="c-bold">enter</b> ${esc(m.verb)}  <b class="c-bold">i</b> filter  <b class="c-bold">esc</b> cancel</span>`, 540);
 
   $("modal-backdrop").querySelectorAll(".pop-row[data-mi]").forEach((el) => {
-    el.addEventListener("click", () => { m.cursor = Number(el.dataset.mi); executeMoveModal(); });
+    el.addEventListener("click", () => { m.cursor = Number(el.dataset.mi); executeDestinationModal(); });
   });
   const fin = $("pop-filter-in");
   if (m.typing && fin) {
     fin.focus();
     fin.setSelectionRange(fin.value.length, fin.value.length);
-    fin.addEventListener("input", () => { m.filter = fin.value; renderMoveModal(); });
+    fin.addEventListener("input", () => { m.filter = fin.value; renderDestinationModal(); });
   }
 }
 
-export async function executeMoveModal() {
+export async function executeDestinationModal() {
   const m = S.modal;
   const dest = m && m.items && m.items[m.cursor];
   if (!dest) return;
-  const ids = m.ids;
   closeModal();
   try {
-    for (const id of ids) {
-      await api(`/api/v1/sessions/${encodeURIComponent(id)}/move`, {
-        method: "POST",
-        body: JSON.stringify({ destination: serializeLocation(dest.loc) }),
-      });
-    }
-    clearSelection();
-    flash(`moved ${ids.length} session${ids.length === 1 ? "" : "s"} → ${dest.path}`);
+    await m.apply(dest);
   } catch (err) {
     flash(err.message, true);
   }
@@ -992,10 +1045,10 @@ export function renderConfirmModal() {
 export function openRenameSessionModal() {
   if (S.readOnly) { flash("read-only mode", true); return; }
   const s = currentSession();
-  if (!s) return;
+  if (!canMutateSession(s)) return;
   openSimpleInputModal("Rename session", "name", s.name || "", s.title || s.id, async (val) => {
     try {
-      await api(`/api/v1/sessions/${encodeURIComponent(s.id)}`, { method: "PATCH", body: JSON.stringify({ name: val.trim() }) });
+      await api(sessionPath(s), { method: "PATCH", body: JSON.stringify({ name: val.trim() }) });
       flash("renamed session");
     } catch (err) { flash(err.message, true); }
   });
@@ -1003,9 +1056,9 @@ export function openRenameSessionModal() {
 
 export function openTagSessionModal() {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const ids = selectedSessionIDs();
-  if (!ids.length) return;
-  openSimpleInputModal(`Tag ${ids.length} session${ids.length === 1 ? "" : "s"}`, "tag", "", "add tag, or -tag to remove", async (val) => {
+  const selected = mutableSelection();
+  if (!selected) return;
+  openSimpleInputModal(`Tag ${selected.length} session${selected.length === 1 ? "" : "s"}`, "tag", "", "add tag, or -tag to remove", async (val) => {
     const words = val.trim().split(/\s+/).filter(Boolean);
     if (!words.length) return;
     const add = [], rem = [];
@@ -1014,8 +1067,8 @@ export function openTagSessionModal() {
       else add.push(w);
     }
     try {
-      await Promise.all(ids.map((id) =>
-        api(`/api/v1/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ add_labels: add, remove_labels: rem }) })
+      await Promise.all(selected.map((s) =>
+        api(sessionPath(s), { method: "PATCH", body: JSON.stringify({ add_labels: add, remove_labels: rem }) })
       ));
       clearSelection();
       flash("updated tags");
@@ -1026,27 +1079,24 @@ export function openTagSessionModal() {
 export function openResumeArgsModal() {
   if (S.readOnly) { flash("read-only mode", true); return; }
   const s = currentSession();
-  if (!s) return;
+  if (!canMutateSession(s)) return;
   openSimpleInputModal("Resume with args", "args", "", "extra CLI flags", async (val) => {
-    await resumeSession(s.id, false, val.trim());
-    openSessionWorkspace(s, { yolo: false, args: val.trim() });
+    const options = { yolo: false, args: val.trim() };
+    if (await resumeSession(s, options)) openSessionWorkspace(s, options);
   });
 }
 
 export function confirmKillSelected() {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const ids = selectedSessionIDs();
-  const all = (S.snap && S.snap.sessions) || [];
-  const liveIds = ids.filter((id) => {
-    const s = all.find((x) => x.id === id);
-    return s && s.state === "live";
-  });
-  if (!liveIds.length) { flash("no live sessions selected", true); return; }
-  openConfirmModal("Stop session", `Stop ${liveIds.length} running session${liveIds.length === 1 ? "" : "s"} and close pane?`, "stop", async () => {
+  const selected = mutableSelection();
+  if (!selected) return;
+  const live = selected.filter((s) => s.state === "live");
+  if (!live.length) { flash("no live sessions selected", true); return; }
+  openConfirmModal("Stop session", `Stop ${live.length} running session${live.length === 1 ? "" : "s"} and close pane?`, "stop", async () => {
     try {
-      await Promise.all(liveIds.map((id) => api(`/api/v1/sessions/${encodeURIComponent(id)}`, { method: "DELETE" })));
+      await Promise.all(live.map((s) => api(sessionPath(s), { method: "DELETE" })));
       clearSelection();
-      flash(`stopped ${liveIds.length} session${liveIds.length === 1 ? "" : "s"}`);
+      flash(`stopped ${live.length} session${live.length === 1 ? "" : "s"}`);
     } catch (err) { flash(err.message, true); }
   });
 }
@@ -1055,19 +1105,20 @@ export function openCreateLocationModal() {
   if (S.readOnly) { flash("read-only mode", true); return; }
   const r = selectedLocRow();
   if (r.loc && r.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
-  let parent = {}, label = "Location", title = "New Location";
-  if ((r.kind === "parent" || r.kind === "target") && r.live) {
-    parent = { instance: r.loc.instance, session_id: r.loc.session_id, session: r.loc.session };
-    label = "Target";
-    title = `New Target in ${r.loc.session || r.loc.session_id}`;
-  } else if (r.kind !== "all" && r.kind !== "live") {
-    flash("Cannot create here; select All Locations, Live Locations, or a live Location", true);
+  const ctrl = locationControls(r.loc);
+  const creatingParent = r.kind === "all" || r.kind === "live";
+  if (!creatingParent && (!r.loc || !r.live)) {
+    flash("Select All Locations, Live Locations, or a live Location", true);
     return;
   }
+  const parent = creatingParent ? {} : { instance: r.loc.instance, session_id: r.loc.session_id, session: r.loc.session };
+  const mux = creatingParent && S.muxFilter ? S.muxFilter : undefined;
+  const label = creatingParent ? ctrl.parent : ctrl.child;
+  const title = creatingParent ? `New ${label}` : `New ${label} in ${parent.session || parent.session_id}`;
   openSimpleInputModal(title, label, "", "enter name", async (val) => {
     if (!val.trim()) return;
     try {
-      await api("/api/v1/locations", { method: "POST", body: JSON.stringify({ parent, name: val.trim() }) });
+      await api("/api/v1/locations", { method: "POST", body: JSON.stringify({ parent, name: val.trim(), mux }) });
       flash(`created ${val.trim()}`);
     } catch (err) { flash(err.message, true); }
   });
@@ -1161,51 +1212,12 @@ export function openMoveOrSwapLocationModal(verb) {
     flash(verb === "swap" ? "no other live Targets to swap with" : "no other live Locations to move into", true);
     return;
   }
-  S.modal = { type: "loc_action", verb, src: src.loc, srcPath: src.path, cursor: 0, filter: "", typing: false, all: candidates };
-  renderLocActionModal();
-}
-
-export function renderLocActionModal() {
-  const m = S.modal;
-  const q = m.filter.trim().toLowerCase();
-  m.items = q ? m.all.filter((r) => r.path.toLowerCase().includes(q)) : m.all;
-  m.cursor = Math.max(0, Math.min(m.items.length - 1, m.cursor));
-  const filterHTML = `<div class="modal-filter">
-    <span class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
-    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="i to filter" ${m.typing ? "" : "readonly"}>
-  </div>`;
-  const rowsHTML = m.items.map((r, i) => {
-    const sel = i === m.cursor;
-    const prefix = r.kind === "parent" ? "▦ " : " └─ ";
-    return `<div class="pop-row ${sel ? "selected" : ""}" data-li="${i}">
-      <span class="${r.kind === "parent" ? "c-cyan-b" : ""}">${prefix}${esc(r.path)}</span>
-    </div>`;
-  }).join("") || `<div class="c-dim">No matches</div>`;
-  const title = m.verb === "swap" ? `Swap ${m.srcPath} with` : `Move ${m.srcPath} to`;
-  showModal(title, "", filterHTML + rowsHTML,
-    `<span><b class="c-bold">enter</b> ${esc(m.verb)}  <b class="c-bold">i</b> filter  <b class="c-bold">esc</b> cancel</span>`, 540);
-  $("modal-backdrop").querySelectorAll(".pop-row[data-li]").forEach((el) => {
-    el.addEventListener("click", () => { m.cursor = Number(el.dataset.li); executeLocActionModal(); });
-  });
-  const fin = $("pop-filter-in");
-  if (m.typing && fin) {
-    fin.focus();
-    fin.setSelectionRange(fin.value.length, fin.value.length);
-    fin.addEventListener("input", () => { m.filter = fin.value; renderLocActionModal(); });
-  }
-}
-
-export async function executeLocActionModal() {
-  const m = S.modal;
-  const dest = m && m.items && m.items[m.cursor];
-  if (!dest) return;
-  const { verb, src, srcPath } = m;
-  closeModal();
-  try {
+  const title = verb === "swap" ? `Swap ${src.path} with` : `Move ${src.path} to`;
+  openDestinationModal(title, verb, candidates, async (dest) => {
     await api("/api/v1/locations/action", {
       method: "POST",
-      body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(src), verb, destination: serializeLocation(dest.loc) }),
+      body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(src.loc), verb, destination: serializeLocation(dest.loc) }),
     });
-    flash(`${verb === "swap" ? "swapped" : "moved"} ${srcPath} ↔ ${dest.path}`);
-  } catch (err) { flash(err.message, true); }
+    flash(`${verb === "swap" ? "swapped" : "moved"} ${src.path} ↔ ${dest.path}`);
+  });
 }

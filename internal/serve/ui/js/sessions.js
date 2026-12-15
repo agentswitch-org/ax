@@ -1,68 +1,22 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageClass, ageOf, api, applyHighlight, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
-import { buildLocationRows, fitSidebarWidth, locIndex, locSelection, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageClass, ageOf, api, applyHighlight, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
+import { buildLocationRows, fitSidebarWidth, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
-export function recomputeRows() {
-  buildLocationRows();
-  const all = (S.snap && S.snap.sessions) || [];
-  const locs = (S.snap && S.snap.locations) || [];
-  const locByKey = Object.fromEntries(locs.map((l) => [l.key, l]));
+export function recomputeRows(enterLocation = false) {
+  const membership = buildLocationRows();
+  const all = S.snap?.sessions || [];
   const selLoc = selectedLocRow();
 
   if (selLoc.kind === "empty") {
     S.rows = [];
     S.cursor = 0;
-    S.selectedSessionId = "";
+    S.selectedSessionKey = "";
     return;
   }
 
-  // Build stopped-history membership matching TUI locations.go: never mark a
-  // currently running Session as dimmed history under an old Target, and prefer
-  // `latest` over older `agents` entries.
-  const activeMuxes = ((S.snap && S.snap.active_muxes) || []).filter(Boolean);
-  const liveSessionIDs = new Set(all.filter((s) => s.state === "live").map((s) => s.id));
-  const hasLatest = new Set();
-  for (const l of locs) {
-    for (const id of (l.latest || [])) hasLatest.add(id);
-  }
-  const locOwner = (l) => {
-    if (!l || l.remote) return "";
-    return (l.instance || "").includes("::") ? l.instance.split("::")[0] : ((S.snap && S.snap.mux) || "");
-  };
-  const agentsInLoc = new Map();
-  const agentsInParent = new Map();
-  const agentsInLiveTargets = new Set();
-  const agentsInMux = new Set();
-  const agentsInLiveMuxTargets = new Set();
-  const agentsAnywhere = new Set();
-  for (const l of locs) {
-    const rawIds = new Set([...(l.agents || []), ...(l.latest || [])]);
-    if (!rawIds.size) continue;
-    const latestSet = new Set(l.latest || []);
-    const owner = locOwner(l);
-    const matchesMux = !S.muxFilter || owner === S.muxFilter;
-    const histIds = new Set();
-    for (const id of rawIds) {
-      agentsAnywhere.add(id);
-      if (liveSessionIDs.has(id)) continue;
-      if (hasLatest.has(id) && !latestSet.has(id)) continue;
-      histIds.add(id);
-      if (l.live) agentsInLiveTargets.add(id);
-      if (S.muxFilter && matchesMux) {
-        agentsInMux.add(id);
-        if (l.live) agentsInLiveMuxTargets.add(id);
-      }
-    }
-    if (histIds.size) {
-      agentsInLoc.set(l.key, histIds);
-      const pSet = agentsInParent.get(l.parent_key) || new Set();
-      histIds.forEach((id) => pSet.add(id));
-      agentsInParent.set(l.parent_key, pSet);
-    }
-  }
-
+  const activeMuxes = S.snap?.active_muxes || [];
   const activeFilterMode = S.mode !== "normal" ? S.mode : S.committedMode;
   const q = S.query.trim().toLowerCase();
 
@@ -79,66 +33,36 @@ export function recomputeRows() {
       if (S.stateFilter === "idle" && !(s.state === "live" && s.activity !== "working" && !s.waiting)) continue;
     }
 
-    // Machine / host filter (m)
-    if (S.hostFilter) {
-      const hostLbl = s.host || "local";
-      if (hostLbl !== S.hostFilter) continue;
-    }
-
-    // Optional multi-mux filter when multiple local muxes are active
+    const key = sessionKey(s);
+    const places = membership.get(key);
+    const stopped = s.state !== "live";
+    const historyDim = stopped && ["live", "parent", "target"].includes(selLoc.kind);
+    if (historyDim && S.locHideClosed) continue;
+    if (selLoc.kind === "none" && (s.location_key || places.length)) continue;
+    if (selLoc.kind === "parent" && !places.some((l) => l.parent_key === selLoc.parentKey)) continue;
+    if (selLoc.kind === "target" && !places.some((l) => l.key === selLoc.locKey)) continue;
+    if (selLoc.kind === "live" && stopped && !places.some((l) => l.live && (!S.muxFilter || locationOwner(l) === S.muxFilter))) continue;
     if (S.muxFilter && selLoc.kind !== "none") {
       if (s.host) continue;
-      const sLoc = locByKey[s.location_key];
-      const owner = sLoc
-        ? locOwner(sLoc)
-        : ((s.locator || "").includes(":") && activeMuxes.includes((s.locator || "").split(":")[0]) ? s.locator.split(":")[0] : "");
-      if (selLoc.kind === "all") {
-        if (owner !== S.muxFilter && !agentsInMux.has(s.id)) continue;
-      } else if (selLoc.kind === "live") {
-        if (s.state === "live" && owner !== S.muxFilter) continue;
-        if (s.state !== "live" && (S.locHideClosed || !agentsInLiveMuxTargets.has(s.id))) continue;
-      }
+      const prefix = (s.locator || "").split(":")[0];
+      const matches = places.length ? places.some((l) => locationOwner(l) === S.muxFilter)
+        : activeMuxes.includes(prefix) && prefix === S.muxFilter;
+      if (!matches) continue;
     }
-
-    // Location filter
-    let historyDim = false;
-    if (selLoc.kind === "live") {
-      if (s.state !== "live") {
-        const liveHist = S.muxFilter ? agentsInLiveMuxTargets.has(s.id) : agentsInLiveTargets.has(s.id);
-        if (!S.locHideClosed && liveHist) {
-          historyDim = true;
-        } else {
-          continue;
-        }
-      }
-    } else if (selLoc.kind === "none") {
-      if (s.location_key || agentsAnywhere.has(s.id)) continue;
-    } else if (selLoc.kind === "parent") {
-      const sLoc = locByKey[s.location_key];
-      const liveInParent = s.state === "live" && sLoc && sLoc.parent_key === selLoc.parentKey;
-      const histInParent = (agentsInParent.get(selLoc.parentKey) || new Set()).has(s.id);
-      if (!liveInParent) {
-        if (!S.locHideClosed && histInParent) historyDim = true;
-        else continue;
-      }
-    } else if (selLoc.kind === "target") {
-      const liveInTarget = s.state === "live" && s.location_key === selLoc.locKey;
-      const histInTarget = (agentsInLoc.get(selLoc.locKey) || new Set()).has(s.id);
-      if (!liveInTarget) {
-        if (!S.locHideClosed && histInTarget) historyDim = true;
-        else continue;
-      }
+    if (S.hostFilter && (s.host || "local") !== S.hostFilter) {
+      if (!enterLocation) continue;
+      S.hostFilter = "";
     }
 
     // Search / Filter query
     if (q) {
       if (activeFilterMode === "search") {
-        if (S.searchHits && !S.searchHits.has(s.id)) continue;
+        if (S.searchHits && !S.searchHits.has(key)) continue;
       } else if (activeFilterMode === "filter_col" && S.filterColKey) {
         if (!cellPlainText(S.filterColKey, s).toLowerCase().includes(q)) continue;
       } else if (activeFilterMode === "filter") {
         const hay = [
-          s.harness, s.name, s.title, s.dir, s.model, s.id,
+          s.harness, s.name, s.title, s.dir, s.model, key,
           s.locator, s.location_path, s.group, (s.labels || []).join(" "), s.host
         ].join(" ").toLowerCase();
         if (!hay.includes(q)) continue;
@@ -172,7 +96,7 @@ export function recomputeRows() {
     const av = val(a), bv = val(b);
     let c = av < bv ? -1 : av > bv ? 1 : 0;
     if (desc) c = -c;
-    return c || (a.s.id < b.s.id ? -1 : 1);
+    return c || sessionKey(a.s).localeCompare(sessionKey(b.s));
   });
 
   // Optional grouping
@@ -217,18 +141,12 @@ export function recomputeRows() {
   }
 
   // Preserve cursor on previously selected session if still visible
-  if (S.selectedSessionId) {
-    const idx = S.rows.findIndex((r) => r.kind === "session" && r.s.id === S.selectedSessionId);
+  if (S.selectedSessionKey) {
+    const idx = S.rows.findIndex((r) => r.kind === "session" && sessionKey(r.s) === S.selectedSessionKey);
     if (idx >= 0) S.cursor = idx;
   }
-  if (S.rows.length === 0) {
-    S.cursor = 0;
-    S.selectedSessionId = "";
-  } else {
-    S.cursor = Math.max(0, Math.min(S.rows.length - 1, S.cursor));
-    const cur = S.rows[S.cursor];
-    if (cur.kind === "session") S.selectedSessionId = cur.s.id;
-  }
+  S.cursor = Math.max(0, Math.min(S.rows.length - 1, S.cursor));
+  S.selectedSessionKey = sessionKey(currentSession());
 }
 
 export function currentRow() {
@@ -240,29 +158,36 @@ export function currentSession() {
   return r && r.kind === "session" ? r.s : null;
 }
 
-export function selectedSessionIDs() {
-  const ids = new Set(S.marks);
-  if (S.visualAnchor >= 0 && S.rows.length) {
-    const lo = Math.min(S.visualAnchor, S.cursor);
-    const hi = Math.max(S.visualAnchor, S.cursor);
-    for (let i = lo; i <= hi; i++) {
-      if (S.rows[i] && S.rows[i].kind === "session") ids.add(S.rows[i].s.id);
-    }
-  }
-  if (!ids.size) {
-    const cur = currentSession();
-    if (cur) ids.add(cur.id);
-  }
-  return Array.from(ids);
+export function selectedSessionKeys() {
+  const keys = new Set(S.marks);
+  if (S.visual) S.visual.keys.forEach((key) => keys.add(key));
+  else if (!keys.size && currentSession()) keys.add(sessionKey(currentSession()));
+  return [...keys];
 }
 
-export function inVisual(i) {
-  if (S.visualAnchor < 0) return false;
-  const lo = Math.min(S.visualAnchor, S.cursor);
-  const hi = Math.max(S.visualAnchor, S.cursor);
-  return i >= lo && i <= hi;
+export function mutableSelection() {
+  const keys = new Set(selectedSessionKeys());
+  const selected = (S.snap?.sessions || []).filter((s) => keys.has(sessionKey(s)));
+  if (selected.length !== keys.size) {
+    flash("Selection changed. Clear it and select Sessions again.", true);
+    return null;
+  }
+  return selected.length && selected.every(canMutateSession) ? selected : null;
 }
 
+function rowKey(r) {
+  return r.kind === "session" ? "s:" + sessionKey(r.s) : "g:" + r.label;
+}
+
+function updateVisualRange() {
+  const anchor = S.rows.findIndex((r) => rowKey(r) === S.visual.anchorKey);
+  if (anchor < 0) return;
+  S.visual.keys.clear();
+  for (let i = Math.min(anchor, S.cursor); i <= Math.max(anchor, S.cursor); i++) {
+    const s = S.rows[i].s;
+    if (s) S.visual.keys.add(sessionKey(s));
+  }
+}
 
 export function renderMobileFilterBar() {
   const bar = $("mobile-filter-bar");
@@ -351,7 +276,7 @@ export function renderNavbar() {
 
   let modeBadge = "";
   if (S.mode !== "normal" || S.locTyping) modeBadge = `<span class="mode-badge mode-insert" title="Typing in filter or search input (Enter to commit, Esc to exit)">INSERT</span>`;
-  else if (S.visualAnchor >= 0 || S.locVisualAnchor) modeBadge = `<span class="mode-badge mode-visual" title="Visual range selection active (v to mark range, Esc to clear)">VISUAL</span>`;
+  else if (S.visual || S.locVisualAnchor) modeBadge = `<span class="mode-badge mode-visual" title="Visual range selection active (v to mark range, Esc to clear)">VISUAL</span>`;
 
   const hostList = availableHosts();
   if (S.hostFilter && !hostList.includes(S.hostFilter)) S.hostFilter = "";
@@ -382,8 +307,8 @@ export function renderNavbar() {
   } else if (S.committedMode === "search" && S.query) {
     parts.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active transcript search — click or press Esc to clear">search: ${esc(S.query)} ×</span>`);
   }
-  if (S.visualAnchor >= 0) {
-    parts.push(`<span class="nav-pill active-filter" title="Visual range active — press v to mark, Esc to clear">${selectedSessionIDs().length} in range</span>`);
+  if (S.visual) {
+    parts.push(`<span class="nav-pill active-filter" title="Visual range active — press v to mark, Esc to clear">${selectedSessionKeys().length} in range</span>`);
   }
   if (S.marks.size > 0) {
     parts.push(`<span class="nav-pill" style="color:var(--magenta);border-color:color-mix(in srgb,var(--magenta) 40%,transparent)" title="${S.marks.size} marked session${S.marks.size === 1 ? "" : "s"} for batch actions (Esc to clear)">${S.marks.size} marked</span>`);
@@ -429,7 +354,7 @@ export function syncSpinGlyphs(root) {
 export function renderColumnsHeader() {
   const selCol = S.focus === "sessions" ? S.selCol : -1;
   const arrow = S.sortDesc ? "▾" : "▴";
-  let html = `<span class="col-gutter-h" title="Session status indicator"></span>`;
+  let html = `<span class="col-gutter-h" title="Session selection"></span>`;
   S.columns.forEach((key, i) => {
     const wPx = colWidthPx(key);
     const lab = colLabel(key);
@@ -485,25 +410,21 @@ export function renderSessions() {
       else if (r.live) info.push(`<span class="c-green">${r.live} live</span>`);
       if (r.cost > 0 && S.columns.includes("cost")) info.push(costShort(r.cost));
       if (r.latest) info.push(ageOf(new Date(r.latest).toISOString()));
-      return `<div class="group-row ${cls}" data-ri="${i}" data-row-key="${esc("g:" + r.label)}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
+      return `<div class="group-row ${cls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
         <span class="c-cyan-b">${arr} ${esc(r.label)}</span>
         <span class="c-dim mono" style="font-size:11.5px">${info.join(" · ")}</span>
       </div>`;
     }
 
     const s = r.s;
-    const marked = S.marks.has(s.id) || inVisual(i);
+    const key = sessionKey(s);
+    const marked = S.marks.has(key) || S.visual?.keys.has(key);
     const selCls = isCur ? (S.focus === "sessions" ? "selected-focus" : "selected-blur") : (marked ? "marked" : "");
     const extraCls = (s.archived ? " archived" : "") + (r.historyDim ? " history-dim" : "");
 
-    let gutter = "";
-    const needRed = s.waiting === "input" || s.waiting === "auth";
-    const needYel = !needRed && (s.done || s.failed);
-    if (marked) gutter = `<span class="c-mag-b" title="Marked for batch action">+</span>`;
-    else if (needRed) gutter = `<span class="attn-dot red" title="Waiting for your input"></span>`;
-    else if (needYel) gutter = `<span class="attn-dot yellow" title="Unread update / finished"></span>`;
-    else if (s.state === "live" && s.activity === "working") gutter = `<span class="c-green mono spin-glyph" title="Agent is actively working">${SPINNER[0]}</span>`;
-    else if (s.state === "live") gutter = `<span style="width:6px;height:6px;border-radius:99px;background:var(--green);opacity:0.55;display:inline-block" title="Live session (idle)"></span>`;
+    const mark = marked ? `<span class="c-mag-b" title="Marked for batch action">+</span>` : "";
+    const signal = mob || !S.columns.includes("spin") ? cellHTML("spin", s) : "";
+    const indicator = signal ? `<span title="${esc(cellTooltip("spin", s))}">${signal}</span>` : "";
 
     if (mob) {
       const ts = s.last || s.created;
@@ -519,8 +440,8 @@ export function renderSessions() {
       }
       const yoloMark = s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">☠︎</span>` : "";
       const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="${i}" aria-label="Session actions">⋯</button>` : "";
-      return `<div class="sess-card ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc("s:" + s.id)}">
-        <div class="sess-card-gutter">${gutter || `<span class="mob-idle-dot"></span>`}</div>
+      return `<div class="sess-card ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}">
+        <div class="sess-card-gutter">${indicator || mark}</div>
         <div class="sess-card-body">
           <div class="sess-card-top">
             <span class="sess-card-title">${esc(displayName(s))}</span>
@@ -550,8 +471,8 @@ export function renderSessions() {
       return `<span class="${cls}" style="width:${wPx}px;flex:0 0 ${wPx}px"${tip ? ` title="${esc(tip)}"` : ""}><span class="cell-clip">${cellHTML(key, s, w)}</span></span>`;
     }).join("");
 
-    return `<div class="sess-row ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc("s:" + s.id)}">
-      <span class="sess-gutter">${gutter}</span>${cells}
+    return `<div class="sess-row ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}">
+      <span class="sess-gutter">${mark}${indicator}</span>${cells}
     </div>`;
   }).join("");
 
@@ -618,16 +539,16 @@ export function renderPromptAndHints() {
     } else {
       const r = selectedLocRow();
       const isRemote = !!(r.loc && r.loc.remote);
-      const ctrl = (S.snap && S.snap.controls) || { ParentName: "Location", ChildName: "Target" };
-      if (r.kind === "target" && r.live && r.shellOnly && !isRemote) {
+      const ctrl = locationControls(r.loc);
+      if (r.kind === "target" && r.live && r.shellOnly && !isRemote && !S.readOnly) {
         add(left, "enter", "focus", activateLocationEnter);
       } else {
         add(left, "enter", "show Sessions", activateLocationEnter);
       }
       if (!S.readOnly && !isRemote && (r.kind === "all" || r.kind === "live" || ((r.kind === "parent" || r.kind === "target") && r.live))) {
         const createLbl = (r.kind === "all" || r.kind === "live")
-          ? "new Location"
-          : `new Target in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
+          ? `new ${ctrl.parent}`
+          : `new ${ctrl.child} in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
         add(left, "t", createLbl, openCreateLocationModal);
       }
       if (!S.readOnly && unusedClosedLocations().length > 0) {
@@ -657,7 +578,7 @@ export function renderPromptAndHints() {
         if (!r.closed) add(left, "R", "rename", openRenameLocationModal);
         if (r.kind === "target" && !r.closed) {
           add(left, "M", "move", () => openMoveOrSwapLocationModal("move"));
-          if (ctrl.Swap) add(left, "S", "swap", () => openMoveOrSwapLocationModal("swap"));
+          if (ctrl.swap) add(left, "S", "swap", () => openMoveOrSwapLocationModal("swap"));
         }
       }
       add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "show closed" : "hide closed", toggleClosedHistory);
@@ -685,14 +606,14 @@ export function renderPromptAndHints() {
     add(left, keyFor("visual", "v"), "select", toggleVisual);
     const curRow = currentRow();
     const cur = currentSession();
-    if (S.visualAnchor >= 0) {
+    if (S.visual) {
       add(left, "enter", "mark selection", activateSessionEnter);
     } else if (curRow && curRow.kind === "group") {
       add(left, "enter", curRow.collapsed ? "expand group" : "collapse group", activateSessionEnter);
     } else {
       add(left, "enter", cur && cur.state === "live" ? "focus" : "open", activateSessionEnter);
     }
-    if (S.visualAnchor >= 0 || S.marks.size > 0) {
+    if (S.visual || S.marks.size > 0) {
       add(left, "esc", "clear selection", clearSelection);
     } else if (S.committedMode) {
       add(left, "esc", "clear filter", clearFilter);
@@ -796,11 +717,11 @@ export function renderPreview() {
   </div>`;
 
   let turnsHTML = "";
-  if (S.previewLoading && S.previewId === s.id && !S.previewTurns.length) {
+  if (S.previewLoading && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
     turnsHTML = `<div class="c-dim"><span class="c-cyan spin-glyph">${SPINNER[0]}</span> Loading conversation…</div>`;
-  } else if (S.previewError && S.previewId === s.id && !S.previewTurns.length) {
+  } else if (S.previewError && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
     turnsHTML = `<div class="c-red">${esc(S.previewError)}</div>`;
-  } else if (S.previewTurns.length) {
+  } else if (S.previewKey === sessionKey(s) && S.previewTurns.length) {
     let prevDay = "";
     turnsHTML = S.previewTurns.map((t) => {
       const role = t.Role || t.role || "?";
@@ -833,8 +754,8 @@ export function renderPreview() {
 
   const wasAtBottom = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 24;
   const prevTop = sc.scrollTop;
-  const sessionSwitched = bodyHost._sessionId !== s.id;
-  bodyHost._sessionId = s.id;
+  const sessionSwitched = bodyHost._sessionKey !== sessionKey(s);
+  bodyHost._sessionKey = sessionKey(s);
 
   if (headHost._lastHTML !== headHTML) {
     headHost._lastHTML = headHTML;
@@ -862,7 +783,7 @@ export function renderPreview() {
     }
   }
 
-  $("send-bar").hidden = !(S.sendOpen && !S.readOnly && s.state === "live");
+  $("send-bar").hidden = !(S.sendOpen === sessionKey(s) && !S.readOnly && s.state === "live");
   renderFooter();
 }
 
@@ -894,8 +815,8 @@ export function renderFooter() {
     const kk = keyFor("kill", "x");
     if (kk) acts.push({ key: kk, lbl: "stop", fn: confirmKillSelected });
   } else {
-    const ok = keyFor("open_window", "O");
-    if (ok) acts.push({ key: ok, lbl: "open", fn: () => openSessionWorkspace(s, { yolo: false, args: "" }) });
+    const ok = keyFor("open_target", "O");
+    if (ok) acts.push({ key: ok, lbl: "restore Target", fn: () => restoreTarget(s) });
   }
   const yk = keyFor("permissions", "Y");
   if (yk) acts.push({ key: yk, lbl: s.yolo ? "yolo:on" : "yolo:off", fn: toggleYoloCurrent });
@@ -931,22 +852,29 @@ export function render() {
   renderPreview();
 }
 
-export function recomputeAndRender() {
-  const prevId = S.selectedSessionId;
-  recomputeRows();
+export function recomputeAndRender(enterLocation = false) {
+  recomputeRows(enterLocation);
+  if (enterLocation) {
+    const r = selectedLocRow();
+    S.focus = r.shellOnly && r.live && !r.loc.remote && !S.readOnly && !S.rows.length ? "locations" : "sessions";
+  }
   render();
   const cur = currentSession();
-  if (cur && cur.id !== prevId) loadPreview(cur.id);
-  else if (!cur) { S.previewId = ""; S.previewTurns = []; renderPreview(); }
+  if (cur && sessionKey(cur) !== S.previewKey) loadPreview(cur);
+  else if (!cur) { S.previewKey = ""; S.previewTurns = []; renderPreview(); }
 }
 
 
-export async function loadPreview(id, force = false, silent = false) {
-  if (!id) return;
-  if (!force && S.previewId === id && S.previewTurns.length) return;
-  const switched = S.previewId !== id;
-  S.previewId = id;
-  if (switched) S.previewTurns = [];
+export async function loadPreview(s, force = false, silent = false) {
+  const key = sessionKey(s);
+  if (!key) return;
+  if (!force && S.previewKey === key && S.previewTurns.length) return;
+  const switched = S.previewKey !== key;
+  S.previewKey = key;
+  if (switched) {
+    S.previewTurns = [];
+    S.sendOpen = false;
+  }
   if (!silent || switched) {
     S.previewLoading = true;
     S.previewError = "";
@@ -954,8 +882,8 @@ export async function loadPreview(id, force = false, silent = false) {
     renderPreview();
   }
   try {
-    const data = await api(`/api/v1/sessions/${encodeURIComponent(id)}/turns?limit=24&tools=1`);
-    if (S.previewId !== id) return;
+    const data = await api(sessionPath(s, "/turns?limit=24&tools=1"));
+    if (S.previewKey !== key) return;
     const nextTurns = data.turns || [];
     const changed = switched || S.previewLoading || S.previewError || turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
     S.previewTurns = nextTurns;
@@ -963,14 +891,14 @@ export async function loadPreview(id, force = false, silent = false) {
     S.previewError = "";
     if (changed) renderPreview();
   } catch (err) {
-    if (S.previewId !== id) return;
+    if (S.previewKey !== key) return;
     S.previewLoading = false;
     if (S.previewTurns.length > 0) {
       // Keep existing preview visible during transient background failures.
       return;
     }
     if (isTransientFetchErr(err)) {
-      setTimeout(() => { if (S.previewId === id && !S.previewTurns.length) loadPreview(id, true, true); }, 900);
+      setTimeout(() => { if (S.previewKey === key && !S.previewTurns.length) loadPreview(s, true, true); }, 900);
       return;
     }
     if (!silent || switched) {
@@ -983,7 +911,7 @@ export async function loadPreview(id, force = false, silent = false) {
 // --- Navigation & View Actions ---
 export function syncRowSelectionInPlace() {
   const list = $("sessions-list");
-  if (!list || S.visualAnchor >= 0) return false;
+  if (!list || S.visual) return false;
   const rows = list.querySelectorAll("[data-ri]");
   if (rows.length !== S.rows.length) return false;
   const focusCls = S.focus === "sessions" ? "selected-focus" : "selected-blur";
@@ -996,7 +924,7 @@ export function syncRowSelectionInPlace() {
       el.classList.add(focusCls);
     } else {
       const r = S.rows[ri];
-      if (r && r.kind === "session" && S.marks.has(r.s.id)) el.classList.add("marked");
+      if (r && r.kind === "session" && S.marks.has(sessionKey(r.s))) el.classList.add("marked");
     }
   }
   list._lastHTML = null;
@@ -1018,20 +946,21 @@ export function syncRowSelectionInPlace() {
   return true;
 }
 
-export function moveSessionCursor(idx) {
+export function moveSessionCursor(idx, marksChanged = false) {
   if (!S.rows.length) return;
+  const prev = S.cursor;
   S.cursor = Math.max(0, Math.min(S.rows.length - 1, idx));
-  const cur = S.rows[S.cursor];
-  const changed = !!(cur && cur.kind === "session" && cur.s.id !== S.selectedSessionId);
-  if (cur && cur.kind === "session") S.selectedSessionId = cur.s.id;
-  if (syncRowSelectionInPlace()) {
+  const cur = currentSession();
+  S.selectedSessionKey = sessionKey(cur);
+  if (S.visual && S.cursor !== prev) updateVisualRange();
+  if (!marksChanged && syncRowSelectionInPlace()) {
     renderNavbar();
     renderPromptAndHints();
     renderPreview();
   } else {
     render();
   }
-  if (changed && cur && cur.kind === "session") loadPreview(cur.s.id);
+  if (cur && S.selectedSessionKey !== S.previewKey) loadPreview(cur);
 }
 
 export function pageRowsCount() {
@@ -1117,15 +1046,13 @@ export function cycleGroup() {
 }
 
 export function availableHosts() {
-  const seen = new Set();
-  const out = [];
-  const add = (h) => {
-    const name = h || "local";
-    if (!seen.has(name)) { seen.add(name); out.push(name); }
-  };
-  for (const s of ((S.snap && S.snap.sessions) || [])) add(s.host);
-  for (const h of ((S.snap && S.snap.hosts) || [])) if (h && h.name) add(h.name);
-  return out;
+  const hosts = new Set(["local"]);
+  for (const s of S.snap?.sessions || []) if (s.host) hosts.add(s.host);
+  for (const h of S.snap?.hosts || []) {
+    const name = typeof h === "string" ? h : h?.name;
+    if (name) hosts.add(name);
+  }
+  return [...hosts];
 }
 
 export function cycleHostFilter() {
@@ -1141,7 +1068,7 @@ export function cycleHostFilter() {
   const order = ["", ...hosts];
   S.hostFilter = order[(order.indexOf(S.hostFilter) + 1) % order.length];
   S.marks.clear();
-  S.visualAnchor = -1;
+  S.visual = null;
   recomputeAndRender();
   flash(S.hostFilter ? `Host: ${S.hostFilter}` : "Host: all");
 }
@@ -1159,12 +1086,10 @@ export function cycleMuxFilter() {
   const order = ["", ...activeMuxes];
   S.muxFilter = order[(order.indexOf(S.muxFilter) + 1) % order.length];
   S.marks.clear();
-  S.visualAnchor = -1;
+  S.visual = null;
   const curLoc = selectedLocRow();
   if (S.muxFilter && (curLoc.kind === "parent" || curLoc.kind === "target")) {
-    const locObj = curLoc.loc;
-    const owner = locObj && !locObj.remote && (locObj.instance || "").includes("::") ? locObj.instance.split("::")[0] : "";
-    if (owner !== S.muxFilter) S.locSelectedKey = "__live__";
+    if (locationOwner(curLoc.loc) !== S.muxFilter) S.locSelectedKey = "__live__";
   }
   recomputeAndRender();
   flash(S.muxFilter ? `Mux: ${S.muxFilter}` : `Mux: all (${activeMuxes.join(" + ")})`);
@@ -1222,15 +1147,12 @@ export function toggleVisual() {
     render();
     return;
   }
-  if (S.visualAnchor >= 0) {
-    const lo = Math.min(S.visualAnchor, S.cursor);
-    const hi = Math.max(S.visualAnchor, S.cursor);
-    for (let i = lo; i <= hi; i++) {
-      if (S.rows[i] && S.rows[i].kind === "session") S.marks.add(S.rows[i].s.id);
-    }
-    S.visualAnchor = -1;
-  } else if (S.rows.length) {
-    S.visualAnchor = S.cursor;
+  if (S.visual) {
+    S.visual.keys.forEach((key) => S.marks.add(key));
+    S.visual = null;
+  } else if (currentRow()) {
+    S.visual = { anchorKey: rowKey(currentRow()), keys: new Set() };
+    updateVisualRange();
   }
   render();
 }
@@ -1246,26 +1168,27 @@ export function toggleMarkAndAdvance() {
   }
   const cur = currentSession();
   if (cur) {
-    if (S.marks.has(cur.id)) S.marks.delete(cur.id); else S.marks.add(cur.id);
+    const key = sessionKey(cur);
+    if (S.marks.has(key)) S.marks.delete(key); else S.marks.add(key);
   }
-  moveSessionCursor(S.cursor + 1);
+  moveSessionCursor(S.cursor + 1, true);
 }
 
 export function clearSelection() {
-  S.visualAnchor = -1;
+  S.visual = null;
   S.marks.clear();
   S.locVisualAnchor = "";
   S.locMarks.clear();
   render();
 }
 
-export function clearFilter() {
+export function clearFilter({ enterLocation = false } = {}) {
   S.mode = "normal";
   S.committedMode = "";
   S.query = "";
   S.searchHits = null;
   S.matchIdx = -1;
-  recomputeAndRender();
+  recomputeAndRender(enterLocation);
 }
 
 export function resetView() {
@@ -1338,7 +1261,7 @@ export function runTranscriptSearch(q) {
     try {
       const res = await api(`/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=120`);
       if (seq !== S.searchSeq || S.query.trim() !== trimmed) return;
-      S.searchHits = new Set((res.hits || []).map((h) => h.id));
+      S.searchHits = new Set((res.hits || []).map(sessionKey));
       S.matchIdx = 0;
       recomputeAndRender();
     } catch (err) {
@@ -1374,50 +1297,49 @@ export async function refreshSnapshot() {
 
 
 export async function activateLocationEnter() {
+  S.stateFilter = "all";
+  clearFilter({ enterLocation: true });
   const r = selectedLocRow();
-  if (r.kind === "target" && r.live && r.shellOnly && !S.readOnly) {
-    if (S.terminalEnabled && r.loc && stripCompositeJS(r.loc.session_id).startsWith("$") && stripCompositeJS(r.loc.window_id).startsWith("@")) {
-      openLocationTerminal(r.loc, r.path);
-      return;
-    }
-    try {
-      await api("/api/v1/locations/focus", { method: "POST", body: JSON.stringify({ location: serializeLocation(r.loc) }) });
-      flash(`focused ${r.path}`);
-    } catch (err) {
-      flash(err.message, true);
-    }
-    return;
+  if (S.focus !== "locations") return;
+  if (S.terminalEnabled && stripCompositeJS(r.loc.session_id).startsWith("$") && stripCompositeJS(r.loc.window_id).startsWith("@")) {
+    return openLocationTerminal(r.loc, r.path);
   }
-  if (S.stateFilter !== "all" || S.query || S.committedMode) {
-    S.stateFilter = "all";
-    S.query = "";
-    S.committedMode = "";
-    S.searchHitIDs = null;
-    const mi = $("mobile-search-input");
-    if (mi) mi.value = "";
-    const clr = $("mobile-search-clear");
-    if (clr) clr.hidden = true;
+  try {
+    await api("/api/v1/locations/focus", { method: "POST", body: JSON.stringify({ location: serializeLocation(r.loc) }) });
+    flash(`focused ${r.path}`);
+  } catch (err) {
+    flash(err.message, true);
   }
-  S.focus = "sessions";
-  recomputeAndRender();
+}
+
+export function acknowledgeSession(s) {
+  const key = sessionKey(s);
+  if (!key) return;
+  S.ackedAt[key] = Math.max(Date.now(), sessionEventTime(s));
+  if (!S.readOnly && !sessionHost(s)) {
+    api(sessionPath(s, "/visit"), { method: "POST" }).catch(() => {});
+  }
+  buildLocationRows();
+  renderLocations();
+  renderSessions();
 }
 
 export async function activateSessionEnter() {
-  if (S.visualAnchor >= 0) {
+  if (S.visual) {
     toggleVisual();
     return;
   }
   const r = currentRow();
   if (!r) return;
   if (r.kind === "group") { toggleFold(); return; }
-  const s = r.s;
-  openSessionWorkspace(s, { yolo: false, args: "" });
+  return openSessionWorkspace(r.s);
 }
 
 export async function focusHostSession(s) {
-  if (!s || S.readOnly) return;
+  if (!canMutateSession(s)) return;
   try {
-    await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/focus`, { method: "POST" });
+    await api(sessionPath(s, "/focus"), { method: "POST" });
+    acknowledgeSession(s);
     flash(`focused ${displayName(s)} on host`);
   } catch (err) {
     flash(err.message, true);
@@ -1426,10 +1348,10 @@ export async function focusHostSession(s) {
 
 
 export async function toggleYoloBySession(s) {
-  if (!s || S.readOnly) return;
+  if (!canMutateSession(s)) return;
   const mode = s.yolo ? "off" : "on";
   try {
-    await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/permissions`, {
+    await api(sessionPath(s, "/permissions"), {
       method: "POST",
       body: JSON.stringify({ mode }),
     });
@@ -1451,11 +1373,11 @@ export function returnToLastOrLatestSession() {
     });
     return;
   }
-  let prevId = S.lastEntered && S.lastEntered.kind === "session" ? S.lastEntered.id : "";
-  if (!prevId) {
-    try { prevId = sessionStorage.getItem("ax_last_entered_id") || ""; } catch {}
+  let prevKey = S.lastEntered?.kind === "session" ? S.lastEntered.key : "";
+  if (!prevKey) {
+    try { prevKey = sessionStorage.getItem("ax_last_entered_id") || ""; } catch {}
   }
-  let target = prevId ? all.find((s) => s.id === prevId) : null;
+  let target = prevKey ? all.find((s) => sessionKey(s) === prevKey) : null;
   if (!target) {
     const score = (s) => Math.max(
       s.last ? new Date(s.last).getTime() : 0,
@@ -1470,49 +1392,37 @@ export function returnToLastOrLatestSession() {
     flash("no sessions available", true);
     return;
   }
-  S.selectedSessionId = target.id;
-  openSessionWorkspace(target, { yolo: false, args: "" });
+  S.selectedSessionKey = sessionKey(target);
+  openSessionWorkspace(target);
 }
 
-export async function resumeSession(id, yolo, args) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+export async function resumeSession(s, options) {
+  if (!canMutateSession(s)) return false;
+  const gen = S.navGen;
   try {
-    await api(`/api/v1/sessions/${encodeURIComponent(id)}/resume`, {
-      method: "POST",
-      body: JSON.stringify({ yolo: !!yolo, args: args || "" }),
-    });
-    flash("opened session");
+    await api(sessionPath(s, "/resume"), { method: "POST", body: JSON.stringify(options) });
+    return S.navGen === gen;
   } catch (err) {
     flash(err.message, true);
+    return false;
   }
 }
 
-export async function toggleYoloCurrent() {
-  if (S.readOnly) { flash("read-only mode", true); return; }
-  const s = currentSession();
-  if (!s) return;
-  const mode = s.yolo ? "off" : "on";
-  try {
-    await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/permissions`, {
-      method: "POST",
-      body: JSON.stringify({ mode }),
-    });
-    flash(`YOLO → ${mode}`);
-  } catch (err) {
-    flash(err.message, true);
+export async function restoreTarget(s = currentSession()) {
+  if (s?.state === "live") return focusHostSession(s);
+  if (await resumeSession(s, { restore_target: true })) {
+    return openSessionWorkspace(s);
   }
+}
+
+export function toggleYoloCurrent() {
+  return toggleYoloBySession(currentSession());
 }
 
 export async function toggleArchiveSelected() {
-  if (S.readOnly) { flash("read-only mode", true); return; }
-  const ids = selectedSessionIDs();
-  if (!ids.length) return;
-  const all = (S.snap && S.snap.sessions) || [];
-  const changes = ids
-    .map((id) => all.find((x) => x.id === id))
-    .filter(Boolean)
-    .map((s) => ({ s, nextArchived: !s.archived }));
-  if (!changes.length) return;
+  const selected = mutableSelection();
+  if (!selected) return;
+  const changes = selected.map((s) => ({ s, nextArchived: !s.archived }));
   const archN = changes.filter((c) => c.nextArchived).length;
   const unarchN = changes.length - archN;
   const liveN = changes.filter((c) => c.nextArchived && c.s.state === "live").length;
@@ -1531,7 +1441,7 @@ export async function toggleArchiveSelected() {
   openConfirmModal(title, msg, verb, async () => {
     try {
       await Promise.all(changes.map((c) =>
-        api(`/api/v1/sessions/${encodeURIComponent(c.s.id)}`, { method: "PATCH", body: JSON.stringify({ archived: c.nextArchived }) })
+        api(sessionPath(c.s), { method: "PATCH", body: JSON.stringify({ archived: c.nextArchived }) })
       ));
       clearSelection();
       if (archN > 0 && unarchN === 0) flash(`archived ${archN} session${archN === 1 ? "" : "s"}`);
@@ -1556,11 +1466,12 @@ export async function yankSessionID() {
 
 export function openSendBar() {
   const s = currentSession();
-  if (!s || S.readOnly || s.state !== "live") {
+  if (s && !canMutateSession(s)) return;
+  if (!s || s.state !== "live") {
     flash("select a live session to send input", true);
     return;
   }
-  S.sendOpen = true;
+  S.sendOpen = sessionKey(s);
   renderPreview();
   $("send-input").focus();
 }
@@ -1589,6 +1500,7 @@ export function openMobileSessionActions(ri) {
     btn.addEventListener("click", () => {
       const act = acts[Number(btn.dataset.mact)];
       closeModal();
+      if (sessionKey(currentSession()) !== sessionKey(s)) return flash("Session selection changed", true);
       if (act) act.fn();
     });
   });

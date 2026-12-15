@@ -11,7 +11,7 @@ export const COL_REGISTRY = [
   { key: "archived",  label: "Arch",        width: 4,  desc: false, help: "archived session marker" },
   { key: "harness",   label: "Harness",     width: 11, desc: false, help: "agent tool (claude, codex, agy, ...)" },
   { key: "state",     label: "State",       width: 5,  desc: false, help: "live / idle / crashed marker" },
-  { key: "spin",      label: "",            width: 1,  desc: false, help: "activity spinner" },
+  { key: "spin",      label: "",            width: 1,  desc: false, help: "status indicator: needs-you / unread / working" },
   { key: "activity",  label: "Act",         width: 10, desc: false, help: "what the session is doing right now" },
   { key: "yolo",      label: "",            width: 3,  desc: false, help: "YOLO permission bypass indicator" },
   { key: "name",      label: "Session",     width: 36, desc: false, help: "session name, or transcript title" },
@@ -41,7 +41,7 @@ export const DEFAULT_KEYS = {
   col_narrow: ["["], col_widen: ["]"], scope: ["t"], machines: ["m"], group_by: ["b"], columns: ["\\"],
   fold: ["space"], collapse_all: ["-"], expand_all: ["="], filter: ["i"], filter_col: ["I"],
   yank: ["y"], search: ["/"], mark: ["V"], visual: ["v"], label: ["T"], rename: ["R"],
-  toggle_archived: ["D"], move: ["M"], toggle_closed: ["o"], mux_filter: ["X"], open_window: ["O"],
+  toggle_archived: ["D"], move: ["M"], toggle_closed: ["o"], mux_filter: ["X"], open_target: ["O"],
   open_args: ["E"], kill: ["x"], permissions: ["Y"], new: ["c"], new_args: ["C"],
   quit: ["q"], help: ["?"],
 };
@@ -64,8 +64,8 @@ export const S = {
 
   // Multi-pane Mux Target state (Pretty / PTY panes)
   target: null, // { layout, activePaneId, paneModes, paneTurns, ptyMap, tileEls, prefix, prefixTimer, resizeUntil, pollTimer, layoutRefreshing, dormantSession }
-  openSeq: 0,
-  lastEntered: null, // { kind: "session", id } | { kind: "location", loc, label }
+  navGen: 0,
+  lastEntered: null,
   needsReload: false,
 
   // Focus & layout
@@ -79,7 +79,7 @@ export const S = {
   sidebarFitPrev: 0,
 
   // Columns & sort
-  columns: ["harness", "name", "dir", "age", "ctx", "win"],
+  columns: ["spin", "harness", "name", "dir", "age", "ctx", "win"],
   colWidths: {},
   colSnapPrev: {},
   selCol: 1,
@@ -106,7 +106,8 @@ export const S = {
   // Sessions state
   rows: [], // { kind: "group", ... } | { kind: "session", s, historyDim }
   cursor: 0,
-  selectedSessionId: "",
+  selectedSessionKey: "",
+  ackedAt: Object.create(null),
   lastScrolledCursor: -1,
   lastScrolledLocKey: "",
   lastSessClick: { key: "", at: 0 },
@@ -120,20 +121,20 @@ export const S = {
   groupBy: "none",
   collapsedGroups: new Set(),
   marks: new Set(),
-  visualAnchor: -1,
+  visual: null,
 
   // Filter / Content Search
   mode: "normal", // "normal" | "filter" | "filter_col" | "search"
   committedMode: "", // "" | "filter" | "filter_col" | "search"
   filterColKey: "",
   query: "",
-  searchHits: null, // Set of session IDs from /api/v1/search
+  searchHits: null,
   searchTimer: null,
   searchSeq: 0,
   keysFromServer: false,
 
   // Preview & matches
-  previewId: "",
+  previewKey: "",
   previewTurns: [],
   previewLoading: false,
   previewError: "",
@@ -233,10 +234,11 @@ export function buildKeymap(serverKeys) {
   const a2k = {};
   for (const [act, ks] of Object.entries(src)) {
     if (!Array.isArray(ks)) continue;
-    a2k[act] = ks;
+    const action = act === "open_window" ? "open_target" : act;
+    a2k[action] = ks;
     for (const k of ks) {
       const nk = k === " " ? "space" : k;
-      k2a[nk] = act;
+      k2a[nk] = action;
     }
   }
   S.keyToAction = k2a;
@@ -250,10 +252,13 @@ export function keyFor(act, fallback = "") {
 }
 
 export function flash(msg, isErr = false) {
+  const alert = $("flash-error");
+  if (alert) alert.textContent = isErr && (S.target || S.modal || isMobile()) ? msg : "";
   S.flashText = msg;
   S.flashIsErr = isErr;
   clearTimeout(S.flashTimer);
   S.flashTimer = setTimeout(() => {
+    if (alert) alert.textContent = "";
     S.flashText = "";
     S.flashIsErr = false;
     renderFooter();
@@ -353,6 +358,46 @@ export function tildeTail(dir, maxLen) {
   return d;
 }
 
+export function sessionKey(s) {
+  return s ? (s.key || (s.host ? `${s.host}/${s.id}` : s.id)) : "";
+}
+
+export function sessionHost(s) {
+  const key = sessionKey(s);
+  return s?.host || (key?.includes("/") ? key.split("/")[0] : "");
+}
+
+export function sessionPath(s, suffix = "") {
+  const peer = sessionHost(s);
+  const host = peer ? `${suffix.includes("?") ? "&" : "?"}host=${encodeURIComponent(peer)}` : "";
+  return `/api/v1/sessions/${encodeURIComponent(sessionKey(s))}${suffix}${host}`;
+}
+
+export function canMutateSession(s) {
+  if (!sessionKey(s)) return false;
+  if (S.readOnly) flash("read-only mode", true);
+  else if (sessionHost(s)) flash("Remote peer Session actions are not supported from this node", true);
+  else return true;
+  return false;
+}
+
+export function sessionEventTime(s) {
+  return Math.max(Date.parse(s.last) || 0, Date.parse(s.stopped_at) || 0, Date.parse(s.terminal_at) || 0);
+}
+
+export function attentionLevel(s) {
+  if (s.unread === false) return 0;
+  const needs = s.waiting === "input" || s.waiting === "auth";
+  const finished = s.done || s.failed || s.waiting === "done" || s.stopped_at;
+  if (!needs && !finished && (!s.unread || s.activity === "working")) return 0;
+  const ack = S.ackedAt[sessionKey(s)];
+  const opened = Date.parse(s.last_opened) || 0;
+  const last = sessionEventTime(s);
+  if (ack && last <= ack && opened < ack) return 0;
+  if (s.unread == null && opened && last <= opened) return 0;
+  return needs ? 2 : 1;
+}
+
 export function displayName(s) {
   return s.name || s.title || "(no title)";
 }
@@ -397,7 +442,7 @@ export function cellPlainText(colKey, s) {
     case "archived": return s.archived ? "yes" : "";
     case "harness": return s.store ? s.harness + "·" + s.store : (s.harness || "");
     case "state": return s.state || "";
-    case "spin": return s.activity === "working" ? SPINNER[S.frame % SPINNER.length] : "";
+    case "spin": return cellTooltip("spin", s);
     case "activity": return s.waiting || s.activity || "";
     case "yolo": return s.yolo ? "yolo bypass" : "";
     case "name": return displayName(s);
@@ -446,7 +491,11 @@ export function cellHTML(colKey, s, w) {
       if (s.state === "crash") return `<span class="c-yellow-b">crash</span>`;
       return "";
     }
-    case "spin": return s.activity === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[0]}</span>` : "";
+    case "spin": {
+      const level = attentionLevel(s);
+      if (level) return `<span class="attn-dot ${level === 2 ? "red" : "yellow"}"></span>`;
+      return s.activity === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[0]}</span>` : "";
+    }
     case "activity": return statusHTML(s, false);
     case "yolo": return s.yolo ? `<span class="c-yolo">☠︎</span>` : "";
     case "name": return esc(displayName(s));
@@ -521,7 +570,12 @@ export function cellTooltip(colKey, s) {
     case "archived": return s.archived ? "Archived session (D to restore)" : "Active session";
     case "harness": return `Agent harness: ${s.harness || "unknown"}${s.store ? ` (store: ${s.store})` : ""}`;
     case "state": return `Session state: ${s.state || "stopped"}`;
-    case "spin": return s.activity === "working" ? "Agent is actively working" : "";
+    case "spin": {
+      const level = attentionLevel(s);
+      if (level === 2) return s.waiting === "auth" ? "Needs authorization" : "Needs your input";
+      if (level === 1) return s.failed ? "Unread failure" : "Unread update";
+      return s.activity === "working" ? "Agent is actively working" : "";
+    }
     case "activity": return `Activity: ${cellPlainText("activity", s) || "idle"}`;
     case "yolo": return s.yolo ? "YOLO permission bypass enabled (press Y to toggle)" : "Standard permissions (press Y to toggle YOLO)";
     case "name": return displayName(s) + (s.title && s.name && s.title !== s.name ? `\nTitle: ${s.title}` : "");
@@ -616,7 +670,6 @@ export function initThemeAndViewport(onMobileChange) {
     setMobileDrawer(false);
     const sl = $("sessions-list");
     if (sl) sl._lastHTML = null;
-    if (onMobileChange) onMobileChange();
     if (onMobileChange) onMobileChange();
   });
   

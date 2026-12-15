@@ -1,8 +1,8 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, setMobileDrawer } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, sessionKey, sessionPath, setMobileDrawer } from "./state.js";
 import { locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
-import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, liveSessionById, loadPaneTurns, openSessionWorkspace, refreshTargetLayout, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
-import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeLocActionModal, executeMoveModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderLocActionModal, renderMoveModal, renderNewSessionModal, reorderColumnInModal, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, reorderColumnInModal, selectNewSessionHarness, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -235,18 +235,19 @@ export function connectSSE() {
   const onSessionEv = (e) => {
     const ev = JSON.parse(e.data);
     if (!S.snap || !ev.session) return;
-    const list = S.snap.sessions || [];
-    const idx = list.findIndex((x) => x.id === ev.session.id);
+    const list = S.snap.sessions ||= [];
+    const key = sessionKey(ev.session);
+    const idx = list.findIndex((x) => sessionKey(x) === key);
     if (idx >= 0) list[idx] = ev.session; else list.unshift(ev.session);
     scheduleLiveRecompute();
     if (ev.type === "session.needs_input") {
       flash(`⚑ needs you: ${displayName(ev.session)}`, true);
     }
-    if (ev.session.id === S.selectedSessionId && !S.pointerDown) loadPreview(S.selectedSessionId, true, true);
+    if (key === S.selectedSessionKey && !S.pointerDown) loadPreview(ev.session, true, true);
     if (S.target && S.target.layout) {
       const panes = S.target.layout.panes || [];
       panes.forEach((p) => {
-        if (p.session_id === ev.session.id) {
+        if (sessionKey(paneSession(p)) === key) {
           p.session = ev.session;
           const tile = S.target.tileEls[p.pane_id];
           if (tile) renderPaneFoot(tile, p, effectivePaneMode(p), panes.length);
@@ -261,7 +262,8 @@ export function connectSSE() {
   es.addEventListener("session.removed", (e) => {
     const ev = JSON.parse(e.data);
     if (!S.snap) return;
-    S.snap.sessions = (S.snap.sessions || []).filter((x) => x.id !== ev.session_id);
+    const key = ev.session_key || ev.key || sessionKey(ev.session) || sessionKey({ id: ev.session_id, host: ev.session_id?.includes("/") ? "" : ev.host });
+    S.snap.sessions = (S.snap.sessions || []).filter((x) => sessionKey(x) !== key);
     scheduleLiveRecompute();
   });
   es.addEventListener("location.updated", (e) => {
@@ -307,7 +309,7 @@ export async function boot() {
         if (typeof w === "number" && w > 0) S.colWidths[ck] = w;
       }
     }
-    if (!S.columns.length) S.columns = ["harness", "name", "dir", "age", "ctx", "win"];
+    if (!S.columns.length) S.columns = ["spin", "harness", "name", "dir", "age", "ctx", "win"];
     S.selCol = Math.min(1, S.columns.length - 1);
     S.locSelectedKey = snap.default_location === "all" ? "__all__" : "__live__";
     if (!snap.locations || !snap.locations.length) {
@@ -315,8 +317,6 @@ export async function boot() {
     }
 
     recomputeAndRender();
-    const cur = currentSession();
-    if (cur) loadPreview(cur.id);
     connectSSE();
   } catch (err) {
     S.conn = "reconnecting";
@@ -609,7 +609,7 @@ export function initEvents() {
           if (f === "harness") {
             e.preventDefault();
             const hi = m.harnesses.indexOf(m.values.harness);
-            m.values.harness = m.harnesses[(hi + dir + m.harnesses.length) % m.harnesses.length];
+            selectNewSessionHarness(m, m.harnesses[(hi + dir + m.harnesses.length) % m.harnesses.length]);
             renderNewSessionModal();
             return;
           }
@@ -754,13 +754,8 @@ export function initEvents() {
         if (e.key === "Escape") { e.preventDefault(); closeModal(); }
         return;
       }
-      // Vim filterable popups (columns / move / loc_action)
-      if (m.type === "columns" || m.type === "move" || m.type === "loc_action") {
-        const redraw = () => {
-          if (m.type === "columns") renderColumnsModal();
-          else if (m.type === "move") renderMoveModal();
-          else renderLocActionModal();
-        };
+      if (m.type === "columns" || m.type === "destination") {
+        const redraw = m.type === "columns" ? renderColumnsModal : renderDestinationModal;
         if (m.typing) {
           if (e.key === "Escape" || e.key === "Enter") {
             e.preventDefault();
@@ -792,13 +787,9 @@ export function initEvents() {
           if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggleColumnInModal(); return; }
           if (e.key === "J") { e.preventDefault(); reorderColumnInModal(1); return; }
           if (e.key === "K") { e.preventDefault(); reorderColumnInModal(-1); return; }
-        } else if (m.type === "move" && e.key === "Enter") {
+        } else if (e.key === "Enter") {
           e.preventDefault();
-          executeMoveModal();
-          return;
-        } else if (m.type === "loc_action" && e.key === "Enter") {
-          e.preventDefault();
-          executeLocActionModal();
+          executeDestinationModal();
           return;
         }
       }
@@ -900,7 +891,7 @@ export function initEvents() {
       }
       if (e.key === "Y" && !S.readOnly) {
         e.preventDefault();
-        const sess = (ap.session_id ? liveSessionById(ap.session_id) : null) || ap.session;
+        const sess = paneSession(ap);
         if (sess) toggleYoloBySession(sess);
         return;
       }
@@ -989,7 +980,7 @@ export function initEvents() {
         render();
         return;
       }
-      if (S.visualAnchor >= 0 || S.marks.size > 0) {
+      if (S.visual || S.marks.size > 0) {
         clearSelection();
         return;
       }
@@ -1201,11 +1192,7 @@ export function initEvents() {
       case "move": openMoveSessionModal(); break;
       case "new": openNewSessionModal(false); break;
       case "new_args": openNewSessionModal(true); break;
-      case "open_window": {
-        const cur = currentSession();
-        if (cur) openSessionWorkspace(cur, { yolo: false, args: "" });
-        break;
-      }
+      case "open_target": restoreTarget(); break;
       case "open_args": openResumeArgsModal(); break;
       case "kill": confirmKillSelected(); break;
       case "help": openHelpModal(); break;
@@ -1260,10 +1247,10 @@ export function initEvents() {
     e.preventDefault();
     const s = currentSession();
     const text = $("send-input").value;
-    if (!s || !text.trim()) return;
+    if (!text.trim() || !canMutateSession(s) || S.sendOpen !== sessionKey(s)) return;
     $("send-input").value = "";
     try {
-      await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/send`, {
+      await api(sessionPath(s, "/send"), {
         method: "POST",
         body: JSON.stringify({ text, enter: true }),
       });
@@ -1273,9 +1260,9 @@ export function initEvents() {
 
   $("send-int-btn").addEventListener("click", async () => {
     const s = currentSession();
-    if (!s) return;
+    if (!canMutateSession(s) || S.sendOpen !== sessionKey(s)) return;
     try {
-      await api(`/api/v1/sessions/${encodeURIComponent(s.id)}/send`, {
+      await api(sessionPath(s, "/send"), {
         method: "POST",
         body: JSON.stringify({ interrupt: true }),
       });
@@ -1402,7 +1389,7 @@ export function initEvents() {
     const row = S.rows[ri];
     const rowKey = rowEl.dataset.rowKey || String(ri);
     const now = Date.now();
-    const alreadySelected = ri === S.cursor && (!row || row.kind !== "session" || row.s.id === S.selectedSessionId);
+    const alreadySelected = ri === S.cursor && (!row || row.kind !== "session" || sessionKey(row.s) === S.selectedSessionKey);
     const isDouble = S.lastSessClick.key === rowKey && (now - S.lastSessClick.at) < 550;
     S.focus = "sessions";
     if (isMobile() || alreadySelected || isDouble) {
@@ -1442,7 +1429,7 @@ export function initEvents() {
     if (isMobile()) {
       selectLocByIndex(idx);
       setMobileDrawer(false);
-      if (row && row.kind === "target" && row.live && row.shellOnly) {
+      if (row && row.kind === "target" && row.live && row.loc.shell_only) {
         activateLocationEnter();
       }
       return;
@@ -1480,7 +1467,7 @@ export function initEvents() {
     if (!S.snap || !$("auth-gate").hidden || S.target) return;
     const cur = currentSession();
     if (cur && cur.state === "live" && cur.activity === "working") {
-      loadPreview(cur.id, true, true);
+      loadPreview(cur, true, true);
     }
   }, 1500);
 }
