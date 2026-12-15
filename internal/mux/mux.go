@@ -53,6 +53,7 @@ type Pane struct {
 	OutputAt                      time.Time // terminal output, not a harness status or turn signal
 	CompletedTurns                uint64
 	Location                      Location
+	WindowLayout                  string
 	ID                            string
 	SessionID                     string
 	Window                        string
@@ -486,7 +487,7 @@ func (tmux) Inventory() (Inventory, error) {
 	// SSH need not forward a UTF-8 locale. Without -u, tmux can replace
 	// the tab separators in this machine-readable format with underscores.
 	out, err := tmuxStdout("-u", "list-panes", "-a", "-F",
-		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}")
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}")
 	if err != nil {
 		return inv, err
 	}
@@ -500,7 +501,7 @@ func (tmux) Inventory() (Inventory, error) {
 	var ttys []string
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-		fields := strings.SplitN(line, "\t", 17)
+		fields := strings.SplitN(line, "\t", 19)
 		if len(fields) < 15 {
 			return inv, fmt.Errorf("invalid tmux pane inventory")
 		}
@@ -539,6 +540,9 @@ func (tmux) Inventory() (Inventory, error) {
 			Cwd:      f[7],
 			PID:      pid,
 			Start:    tmuxStartCommand(f[11]),
+		}
+		if len(fields) >= 19 && fields[18] == "1" {
+			pane.WindowLayout = fields[17] + ":" + pane.ID
 		}
 		pane.SessionID = paneSessionID(pane, names, true)
 		// window_activity includes sibling panes. The PTY's modification

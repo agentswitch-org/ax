@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/google/uuid"
@@ -266,7 +265,11 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 	if matched != nil && matched.LocationKey != "" {
 		for _, lv := range snap.Locations {
 			if lv.Key == matched.LocationKey && lv.Live && lv.Host == matched.Host {
-				return s.buildTargetLayout(ctx, cfg, snap, locationFromView(lv), stripCompositePrefix(matched.PaneID))
+				preferred := stripCompositePrefix(matched.PaneID)
+				if lv.Remote {
+					preferred = matched.Key
+				}
+				return s.buildTargetLayout(ctx, cfg, snap, locationFromView(lv), preferred)
 			}
 		}
 	}
@@ -275,7 +278,11 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 		if matched != nil {
 			lookupID = matched.Key
 		}
-		if p, ok := findLivePaneByTagOrNative(m, cfg.HarnessNames(), lookupID); ok && p.Location.IsTarget() {
+		p, err := discoverSessionPane(m, s.indexFn(cfg), cfg.HarnessNames(), lookupID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return TargetLayout{}, err
+		}
+		if p.Location.IsTarget() {
 			return s.buildTargetLayout(ctx, cfg, snap, p.Location, stripCompositePrefix(p.ID))
 		}
 	}
@@ -376,7 +383,7 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 	var chosen *SessionView
 	for i := range snap.Sessions {
 		sv := snap.Sessions[i]
-		if sv.LocationKey != normLoc.Key() {
+		if sv.LocationKey != normLoc.Key() || (remote && preferPaneID != "" && sv.Key != preferPaneID) {
 			continue
 		}
 		svCopy := sv
@@ -654,9 +661,17 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		if err := s.Resume(ctx, ResumeOptions{ID: opts.SessionID, NoFocus: true, tmuxViewer: true}); err != nil {
 			return TargetLayout{}, err
 		}
+		sess, sessions, err := s.resolveLocalSession(cfg, opts.SessionID)
+		if err != nil {
+			return TargetLayout{}, err
+		}
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if p, ok := findLivePaneByTagOrNative(m, cfg.HarnessNames(), opts.SessionID); ok && p.Location.IsTarget() {
+			p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), sess.ID)
+			if err != nil {
+				return TargetLayout{}, err
+			}
+			if p.Location.IsTarget() {
 				loc = p.Location
 				paneID = stripCompositePrefix(p.ID)
 				break
@@ -687,11 +702,10 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		}
 		args := []string{"split-window", flag, "-P", "-F", "#{pane_id}", "-t", targetPane}
 		dir := config.ExpandHome(strings.TrimSpace(opts.Dir))
-		if dir != "" && config.DirExists(dir) {
-			args = append(args, "-c", dir)
-		} else {
-			args = append(args, "-c", "#{pane_current_path}")
+		if !config.DirExists(dir) {
+			dir = ""
 		}
+		cwd := cmp.Or(dir, "#{pane_current_path}")
 		newSessionTag := ""
 		if hName := strings.TrimSpace(opts.Harness); hName != "" && !strings.EqualFold(hName, "shell") {
 			h, ok := lookupHarness(cfg.Harnesses, hName)
@@ -700,11 +714,16 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 			}
 			newSessionTag = uuid.NewString()
 			launchDir := cmp.Or(dir, ".")
-			cmdStr, cmdErr := buildLaunchCommand(cfg, h, launchDir, newSessionTag, opts.Model, opts.Yolo, nil)
+			cmdStr, planDir, cmdErr := buildLaunchCommand(cfg, h, launchDir, newSessionTag, opts.Model, opts.Yolo, nil)
 			if cmdErr != nil {
 				return TargetLayout{}, cmdErr
 			}
-			args = append(args, cmdStr)
+			if planDir != launchDir {
+				cwd = planDir
+			}
+			args = append(args, "-c", cwd, cmdStr)
+		} else {
+			args = append(args, "-c", cwd)
 		}
 		out, runErr := tmuxQueryRunner(ctx, tmuxBin, sock, args...)
 		if runErr != nil {
@@ -890,6 +909,3 @@ func isShellCmd(cmd string) bool {
 	}
 	return false
 }
-
-// Keep unused adopt import check clean if referenced in future helpers.
-var _ = adopt.IsNativeID

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -612,7 +613,9 @@ func TestCookieRevocationPersistsAcrossRestartAndCredentialRotation(t *testing.T
 
 	// 1. Revocation persists across restart & cancels registered active streams.
 	c1 := NewSessionCookies(key, proxy, time.Hour)
-	c1.SetRevokedFile(revPath)
+	if err := c1.SetRevokedFile(revPath); err != nil {
+		t.Fatal(err)
+	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth", nil)
 	c1.IssueWithFingerprint(rec, req, Identity{Subject: "noah", Provider: "password"}, credentialFingerprint("pw", "hash-v1"))
@@ -629,7 +632,9 @@ func TestCookieRevocationPersistsAcrossRestartAndCredentialRotation(t *testing.T
 	defer unreg()
 
 	outRec := httptest.NewRecorder()
-	c1.Clear(outRec, authReq)
+	if err := c1.Clear(outRec, authReq); err != nil {
+		t.Fatal(err)
+	}
 	if !cancelled.Load() {
 		t.Fatalf("logout did not cancel active stream bound to revoked cookie")
 	}
@@ -643,7 +648,9 @@ func TestCookieRevocationPersistsAcrossRestartAndCredentialRotation(t *testing.T
 
 	// Brand-new SessionCookies after restart loads revPath and still rejects cookie.
 	c2 := NewSessionCookies(key, proxy, time.Hour)
-	c2.SetRevokedFile(revPath)
+	if err := c2.SetRevokedFile(revPath); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := c2.Authenticate(authReq); ok {
 		t.Fatalf("revoked cookie became valid again after restart")
 	}
@@ -668,5 +675,71 @@ func TestCookieRevocationPersistsAcrossRestartAndCredentialRotation(t *testing.T
 		Proxy:  DefaultProxyPolicy(),
 	}); err == nil {
 		t.Fatalf("TrustedHeaderAuthenticator accepted implicit loopback default proxy policy")
+	}
+}
+
+func TestLogoutPersistenceErrorsRejectRevokedSSE(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	svc := service.New(service.Options{
+		Mux: mux.New("none"), LoadConfig: func() (config.Config, error) { return config.Default(), nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	ch, stop := svc.Subscribe(t.Context())
+	defer stop()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no initial snapshot")
+	}
+	for _, failure := range []string{"lock", "decode"} {
+		t.Run(failure, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "revoked.json")
+			cookies := NewSessionCookies(bytes.Repeat([]byte{1}, 32), DefaultProxyPolicy(), time.Hour)
+			if err := cookies.SetRevokedFile(path); err != nil {
+				t.Fatal(err)
+			}
+			srv, err := New(Options{Service: svc, Token: strings.Repeat("a", 32), Cookies: cookies})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failure == "lock" {
+				err = os.Mkdir(path+".lock", 0700)
+			} else {
+				err = os.WriteFile(path, []byte("{"), 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+			rec := httptest.NewRecorder()
+			cookies.Issue(rec, req, Identity{Subject: "fixture", Provider: "token"})
+			req.AddCookie(rec.Result().Cookies()[0])
+			id, ok := cookies.Authenticate(req)
+			if !ok {
+				t.Fatal("fixture cookie invalid")
+			}
+			out := httptest.NewRecorder()
+			srv.ServeHTTP(out, req)
+			if out.Code != http.StatusInternalServerError || strings.Contains(out.Body.String(), path) {
+				t.Errorf("logout: %d %s", out.Code, out.Body.String())
+			}
+			if _, ok := cookies.Authenticate(req); ok {
+				t.Error("cookie still valid in memory")
+			}
+			if failure == "decode" {
+				if err := cookies.SetRevokedFile(path); err == nil {
+					t.Error("accepted corrupt revocations at startup")
+				}
+				if data, err := os.ReadFile(path); err != nil || string(data) != "{" {
+					t.Errorf("corrupt revocations overwritten: %q %v", data, err)
+				}
+			}
+			stream := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil)
+			srv.handleEvents(stream, r.WithContext(withIdentity(r.Context(), id)))
+			if stream.Code != http.StatusUnauthorized || stream.Flushed || strings.Contains(stream.Body.String(), "event:") {
+				t.Errorf("revoked stream: %d %s", stream.Code, stream.Body.String())
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -271,6 +272,10 @@ func TestCompositeMuxAggregatesAndRoutes(t *testing.T) {
 		t.Fatalf("unexpected desktop closed: %v", muxB.closed)
 	}
 
+	if err := comp.CloseWindow("tmux::%1"); err != nil || !slices.Equal(muxA.closed, []string{"%1"}) {
+		t.Fatal(err, muxA.closed)
+	}
+
 	// Open routes explicit owner::target to desktop, unprefixed to primary (tmux).
 	if err := comp.Open("/tmp", "t1", "claude", "s1", "desktop::ws-1", true); err != nil {
 		t.Fatalf("Open desktop: %v", err)
@@ -336,6 +341,9 @@ func TestNewForConfigAndEffectiveMuxName(t *testing.T) {
 }
 
 func TestProbedHerdrDetectsListeningSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Herdr probing requires a Unix socket and is disabled on Windows")
+	}
 	dir, err := os.MkdirTemp("/tmp", "axh-*")
 	if err != nil {
 		t.Fatal(err)
@@ -363,6 +371,9 @@ func TestProbedHerdrDetectsListeningSocket(t *testing.T) {
 }
 
 func TestProbedZellijDetectsLiveSessionsOutOfBand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Zellij probing is disabled on Windows")
+	}
 	t.Setenv("ZELLIJ", "")
 	orig := zellijListProbe
 	t.Cleanup(func() { zellijListProbe = orig })
@@ -380,6 +391,12 @@ func TestProbedZellijDetectsLiveSessionsOutOfBand(t *testing.T) {
 	zellijListProbe = func(context.Context) (string, error) {
 		return "ax-smoke [Created 5d ago] (EXITED - attach to resurrect)\ndev [Created 2m ago]\n", nil
 	}
+	cfg := config.Config{Muxes: []string{"tmux"}}
+	t.Setenv("TMUX", "")
+	t.Setenv("PATH", t.TempDir())
+	if got := ProbeForInventory(NewForConfig(cfg), cfg); got.Active() || BackendName(got, cfg) != "tmux" {
+		t.Fatalf("escaped configured muxes: %T", got)
+	}
 	p2 := &probedZellij{}
 	if !p2.Active() {
 		t.Fatalf("expected probedZellij.Active() == true when a live Zellij session exists")
@@ -387,6 +404,9 @@ func TestProbedZellijDetectsLiveSessionsOutOfBand(t *testing.T) {
 }
 
 func TestProbedDesktopUsesHerdrAppLS(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Herdr Desktop fixture requires POSIX shell scripts")
+	}
 	dir := t.TempDir()
 	herdrApp := filepath.Join(dir, "herdr-app")
 	hc := filepath.Join(dir, "hc")

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
@@ -395,7 +396,11 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	_ = s.auth.Logout(w, r)
+	if err := s.auth.Logout(w, r); err != nil {
+		axlog.Printf("logout: %v", err)
+		writeError(w, http.StatusInternalServerError, "logout failed to persist cookie revocation")
+		return
+	}
 	resp := map[string]any{"ok": true}
 	if s.logoutURL != "" {
 		resp["logout_url"] = s.logoutURL
@@ -524,21 +529,25 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	if id, ok := IdentityFromContext(r.Context()); ok && id.SessionNonce != "" && s.cookies != nil {
 		unregister := s.cookies.RegisterStream(id.SessionNonce, cancel)
 		defer unregister()
 	}
+	if ctx.Err() != nil {
+		writeError(w, http.StatusUnauthorized, "stream authorization expired")
+		return
+	}
 	ch, unsub := s.svc.Subscribe(ctx)
 	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
 
 	ping := time.NewTicker(s.pingEvery)
 	defer ping.Stop()
@@ -557,6 +566,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		case ev := <-ch:
 			data, err := json.Marshal(ev)
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				continue
 			}

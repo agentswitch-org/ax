@@ -258,20 +258,34 @@ func appendCodexNoUpdateCheck(h config.Harness, p *CommandPlan) {
 		}
 	}
 	insertAt := 1
-	if len(p.Argv) >= 2 {
-		switch p.Argv[1] {
+	for i := 1; i < len(p.Argv); i++ {
+		arg := p.Argv[i]
+		if arg == "--" {
+			break
+		}
+		if _, next, ok := matchFlagValue(p.Argv, i, "--model", "-m", "--config", "-c", "--cd", "-C", "--sandbox", "-s",
+			"--ask-for-approval", "-a", "--profile", "-p", "--enable", "--disable", "--image", "-i", "--add-dir",
+			"--local-provider", "--remote", "--remote-auth-token-env", "--env"); ok {
+			i = next - 1
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		switch arg {
 		case "resume", "fork":
-			insertAt = 2
-			if len(p.Argv) >= 3 && !strings.HasPrefix(p.Argv[2], "-") {
-				insertAt = 3
+			insertAt = i + 1
+			if insertAt < len(p.Argv) && !strings.HasPrefix(p.Argv[insertAt], "-") {
+				insertAt++
 			}
-		case "exec", "e", "review", "login", "logout", "mcp", "plugin",
+		case "agents", "exec", "e", "review", "login", "logout", "mcp", "plugin",
 			"app-server", "remote-control", "app", "completion", "update",
 			"doctor", "sandbox", "debug", "queue", "archive", "delete",
 			"migrate-rollouts", "migrate-nfs-db", "unarchive", "exec-server",
 			"features", "help":
 			return
 		}
+		break
 	}
 	p.Argv = slices.Insert(p.Argv, insertAt, "-c", "check_for_update_on_startup=false")
 }

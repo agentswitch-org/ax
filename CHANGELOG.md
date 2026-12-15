@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.6.0
+
+- Add `ax serve` with an authenticated Web UI, HTTP API, SSE updates, Pretty
+  transcripts and PTY access to live Targets. Add `ax mcp` for stdio clients.
+- Discover Locations across active multiplexers and show direct peer Sessions
+  alongside local Sessions. Route actions to the owning mux and reuse the
+  latest remembered Target when restoring a Session.
+- Verify Codex pane ownership before attach, send and kill. Show unread
+  indicators for requests and terminal events, and acknowledge them on visit.
+- Preserve literal arguments in `ax new` and working directories selected by
+  external harness adapters.
+
 ## 0.5.0 - 2026-12-13
 
 - Add an opt-in external adapter plugin protocol (JSON-RPC 2.0 over stdio, v1)

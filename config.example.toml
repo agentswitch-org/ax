@@ -17,6 +17,12 @@ mux_binding_history = true
 #   "skull" -> U+EE15 (Nerd Font skull)
 # yolo_icon = "nerd"
 
+# Unified monochrome Session activity and unread indicator
+# [[column]]
+# key = "spin"
+# visible = true
+# width = 2
+
 # Independent 1-hop SSH peers (no central controller daemon).
 # [[host]]
 # name = "homelab"

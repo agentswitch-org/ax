@@ -769,3 +769,27 @@ func TestZellijNativeIntegration(t *testing.T) {
 	}
 	t.Log("verified launch in a newly named session and tab as well as existing destinations")
 }
+
+func TestCompositeZellijPlacesOnlyNewSessionsInExactTarget(t *testing.T) {
+	log, file := fakeZellij(t)
+	writeZellijPanes(t, file, []zellijPane{{ID: 7, TabID: 3, TabName: "work", Focused: true, Cwd: "/work"}})
+	c := NewComposite([]string{"tmux", "zellij"}).(AgentPlacer)
+	dst := Location{Instance: "zellij::", Session: "fixture", SessionID: "fixture", WindowID: "3", Window: "work"}
+	req := AgentPlacement{Agent: "new", Dir: "/work/a b", Command: "exec fixture"}
+	if got, err := c.PlaceAgent(dst, req); err != nil || got != dst {
+		t.Fatal(got, err)
+	}
+	req.Pane = "tmux::%3"
+	if _, err := c.PlaceAgent(dst, req); err == nil {
+		t.Fatal("moved a live pane across muxes")
+	}
+	req.Pane = ""
+	dst.WindowID = ""
+	if _, err := c.PlaceAgent(dst, req); err == nil {
+		t.Fatal("split a parent")
+	}
+	calls := readFile(t, log)
+	if strings.Count(calls, "<action><new-pane>") != 1 || !strings.Contains(calls, "<--session><fixture><action><new-pane><--tab-id><3>") || !strings.Contains(calls, "cd '/work/a b'") || !strings.Contains(calls, "exec fixture") {
+		t.Fatal(calls)
+	}
+}

@@ -278,5 +278,16 @@ func TestHerdrPlacement(t *testing.T) {
 	if err != nil || reopened.Location.Session != cold.Session || reopened.Location.Window != cold.Window || reopened.ID == "" {
 		t.Fatalf("restored old Pi location = %+v, %v", reopened, err)
 	}
-
+	if err := ChangeLocation(h, reopened.Location, "close", "", Location{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("HERDR_ACTIVE_PANE_ID", "")
+	comp := NewComposite([]string{"tmux", "herdr"}).(WindowRestorer)
+	if err := comp.RestoreWindow(wrapCompositeLocation("herdr", reopened.Location), AgentPlacement{Agent: "old-pi", Title: cold.Window, Dir: root, Command: "exec /bin/cat"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := h.agentPane("old-pi"); err != nil || p.Location.Session != cold.Session || p.Location.Window != cold.Window {
+		t.Fatal(p, err)
+	}
 }

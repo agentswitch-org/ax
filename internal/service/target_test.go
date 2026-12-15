@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -86,7 +87,7 @@ func TestTargetActionDispatchAndDormantFallback(t *testing.T) {
 	fm := &fakeMux{
 		active: true,
 		inv: mux.Inventory{
-			Scope:    "tmux:/test/mux",
+			Scope:    "tmux:" + filepath.Join(t.TempDir(), "mux"),
 			Complete: true,
 			Windows:  map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
 			Panes:    []mux.Pane{{ID: "%10", SessionID: "sess-1", Locator: "main:5.0", Location: loc, Cmd: "claude"}},
@@ -200,7 +201,7 @@ func TestResolvePaneStreamAndClosePaneRejectInvalidOrForeignPanes(t *testing.T) 
 			cfg.Mux = "tmux"
 			return cfg, nil
 		},
-		Mux:           &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:/test/mux", Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}}},
+		Mux:           &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:" + filepath.Join(t.TempDir(), "mux"), Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}}},
 		IndexSessions: func(config.Config) []session.Session { return nil },
 	})
 

@@ -41,7 +41,7 @@ func TestBuildTmuxViewerArgv(t *testing.T) {
 	}
 }
 
-func TestFindPaneInInventoryMatchesTagBeforeTranscriptExists(t *testing.T) {
+func TestFindLaunchedPaneMatchesTagBeforeTranscriptExists(t *testing.T) {
 	inv := &mux.Inventory{
 		Panes: []mux.Pane{{
 			ID:       "%42",
@@ -50,18 +50,18 @@ func TestFindPaneInInventoryMatchesTagBeforeTranscriptExists(t *testing.T) {
 			Location: mux.Location{SessionID: "$1", WindowID: "@5", Session: "work", Window: "codex"},
 		}},
 	}
-	p, ok := findPaneInInventory(inv, "launch-uuid-1234", "launch-uuid-1234")
+	p, ok := findLaunchedPane(inv, "launch-uuid-1234")
 	if !ok || p.ID != "%42" {
 		t.Fatalf("expected tagged pane %%42, got ok=%v pane=%+v", ok, p)
 	}
 	// Still matches by tag when pane ID is composite-prefixed, while rejecting
 	// raw pane IDs (%42) so Session lookups never cross into untagged shells.
 	inv.Panes[0].ID = "tmux::%42"
-	p, ok = findPaneInInventory(inv, "launch-uuid-1234", "")
+	p, ok = findLaunchedPane(inv, "launch-uuid-1234")
 	if !ok || p.ID != "tmux::%42" {
 		t.Fatalf("expected tagged composite pane match, got ok=%v pane=%+v", ok, p)
 	}
-	if _, rawOK := findPaneInInventory(inv, "%42", ""); rawOK {
+	if _, rawOK := findLaunchedPane(inv, "%42"); rawOK {
 		t.Fatalf("raw pane ID %%42 must not match Session lookup")
 	}
 }

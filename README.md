@@ -411,7 +411,7 @@ AX does not intercept keys after handing off to the harness.
 
 ## HTTP API, Web Companion, and MCP Server
 
-AX stays zero-daemon by default: ordinary CLI and picker commands run directly and exit. When you want a browser companion, phone dashboard over Tailscale, or structured agent tooling over MCP, opt into either optional server:
+The CLI and picker run directly. Start `ax serve` for browser and HTTP access or `ax mcp` for an MCP client.
 
 ### `ax serve` (HTTP/SSE API + embedded Web UI)
 
@@ -423,9 +423,24 @@ ax serve --unix ~/.local/state/ax/api.sock
 ax serve --listen 0.0.0.0:7742 --allow-remote
 ```
 
-`ax serve` binds loopback (`127.0.0.1:7742`) by default and refuses non-loopback addresses without `--allow-remote` (or `[server].allow_remote = true`). All `/api/v1/*` routes (except `/api/v1/health` and the OIDC login/callback routes) require authentication: a 256-bit Bearer token stored at `~/.local/state/ax/serve-token` (`0600`), a local `[[server.user]]` PBKDF2-SHA256 account, a reverse-proxy trusted header (`oauth2-proxy`, Tailscale, Authelia, Authentik), or direct OAuth2/OIDC Authorization Code + PKCE SSO. Browser sign-ins exchange credentials for an `HttpOnly; SameSite=Strict` revocable signed session cookie (`serve-session-key`). Mutating endpoints and interactive PTY WebSockets enforce same-origin checks, per-identity write authorization, and return `403` in `--read-only` mode.
+`ax serve` listens on `127.0.0.1:7742` by default. Binding a non-loopback address
+requires `--allow-remote` or `server.allow_remote = true`. Sign in with the bearer
+token in `~/.local/state/ax/serve-token` (mode `0600`), a local password account,
+a trusted proxy header, or OAuth2/OIDC with PKCE.
 
-Configure defaults, reverse proxies, local users, and SSO in `~/.config/ax/config.toml` under `[server]` (CLI flags override config values):
+API routes under `/api/v1` require authentication with these exceptions.
+
+- `GET /health` reports server capabilities and sign-in methods.
+- `POST /auth` and `POST /auth/logout` enforce same-origin checks and work without
+  a prior login. Logout revokes the signed browser cookie and cancels its active
+  streams. A failure to save the revocation returns HTTP 500.
+- With OIDC enabled, `GET /auth/sso/login` starts sign-in and
+  `GET /auth/callback` handles the provider redirect.
+
+Session and Location changes and interactive WebSockets require same-origin
+write access. Read-only accounts and `--read-only` servers return HTTP 403 for
+those operations. Configure the server in `~/.config/ax/config.toml`. CLI flags
+override configuration.
 
 ```toml
 [server]
@@ -459,7 +474,50 @@ read_only_users = []
 # allowed_users = ["noah@example.com"]
 ```
 
-Endpoints cover session snapshots (`GET /api/v1/sessions`), transcript turns (`GET /api/v1/sessions/{id}/turns`), transcript search (`GET /api/v1/search`), locations (`GET /api/v1/locations`), live Server-Sent Events (`GET /api/v1/events`), live Target layout and actions (`GET /api/v1/sessions/{id}/target`, `GET /api/v1/targets/layout`, `POST /api/v1/targets/action`), interactive PTY WebSockets (`GET /api/v1/sessions/{id}/terminal`, `GET /api/v1/locations/terminal`, `GET /api/v1/targets/pane-stream`), OIDC login/callback (`GET /api/v1/auth/sso/login`, `GET /api/v1/auth/callback`), adapters, metrics, and actions (`launch`, `focus`, `resume`, `send`, `permissions`, `move`, `convert`, `metadata`, `kill`). Opening `/` serves an embedded offline AX Web viewport (`index.html`, `app.css`, ES modules under `js/*.js`, `markdown.js`, and vendored `xterm.js` under strict `script-src 'self'` CSP): pressing `Enter` or clicking a selected session opens its enclosing mux Target — agent panes open in the structured Pretty view with one-key toggle (`t` / `Ctrl-s t`) to raw PTY streaming, shell panes stream live via tmux control mode or an `@ax_viewer`-tagged grouped viewer session, and `Ctrl-s a` returns to the Sessions list without disturbing your desktop tmux window. When SSH `[[host]]` peers are configured, each AX node remains completely independent (no central controller daemon) and queries direct peers 1-hop without transitive forwarding, displaying peer Sessions and read-only peer Locations alongside local Targets.
+#### Sessions and Targets
+
+Open `/` for the Web UI. Enter opens the selected Session in its Target.
+Pretty shows transcript turns. AX labels raw terminal captures as `screen`.
+PTY connects to a persistent mux. Closing the browser leaves the Session
+running. Only tmux exposes live split geometry and pane controls. Other muxes
+and peer Targets show a single Session without pane controls. A stopped Session
+can be previewed before resuming it.
+
+All paths below are relative to `/api/v1`.
+
+| Operation | Route |
+| --- | --- |
+| List Sessions and Locations | `GET /sessions`, `GET /locations` |
+| Read turns and search transcripts | `GET /sessions/{id}/turns`, `GET /search` |
+| Stream changes | `GET /events` (SSE) |
+| Inspect a Target | `GET /sessions/{id}/target`, `GET /targets/layout` |
+| Acknowledge unread activity without answering a prompt | `POST /sessions/{id}/visit` |
+| Launch or resume | `POST /sessions`, `POST /sessions/{id}/resume` |
+| Focus, send, set permissions, move or convert | `POST /sessions/{id}/` followed by `focus`, `send`, `permissions`, `move` or `convert` |
+| Edit metadata or stop a Session | `PATCH /sessions/{id}`, `DELETE /sessions/{id}` |
+| Create, focus or edit a Location | `POST /locations`, `POST /locations/focus`, `POST /locations/action` |
+| Control tmux panes | `POST /targets/action` |
+| Open a PTY or stream a pane | WebSocket GET on `/sessions/{id}/terminal`, `/locations/terminal` or `/targets/pane-stream` |
+| Inspect hosts, adapters and metrics | `GET /hosts`, `GET /adapters`, `GET /metrics` |
+
+Use the Session's `key` as one URL-encoded path segment. A bare ID selects a
+local Session. For a direct peer, `/sessions/build%2Fabc/turns` and
+`/sessions/abc/turns?host=build` address the same `build/abc` Session. AX queries
+peers one hop away. Peer Sessions and Locations are read-only on this node.
+
+A Target requires both the parent and child IDs. Copy `instance`, `session_id`
+and `window_id` from the live Location, including any mux prefix on `instance`.
+Use them as query parameters for layout and terminal requests, or in the
+`location` object for Target actions. The mux `session_id` identifies the
+parent. A pane stream also requires a `pane_id` belonging to that Target.
+
+Send `{"restore_target":true}` to resume in the latest remembered Target. AX
+focuses an already live Session, reuses a surviving Target, or asks the owning
+mux to restore a closed one. Missing or ambiguous history and unsupported
+restores return errors. Add `"no_focus":true` to leave focus unchanged.
+
+`--no-terminal` disables interactive streams. Windows servers return HTTP 501
+for PTY and pane streaming. Pretty and the HTTP and SSE APIs remain available.
 
 ### `ax mcp` (MCP JSON-RPC stdio server)
 

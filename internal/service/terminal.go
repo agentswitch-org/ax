@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -61,42 +62,26 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 		return TerminalPlan{}, err
 	}
 
-	// Fast path: check live mux panes first — handles native-only panes, newly
-	// launched sessions whose harness hasn't written a transcript yet (e.g. Codex
-	// blocked on its startup update popup), and panes tagged with @ax_session.
-	if m != nil && m.Active() && !opts.Yolo && strings.TrimSpace(opts.Args) == "" {
-		if p, ok := findLivePaneByTagOrNative(m, cfg.HarnessNames(), id); ok {
-			if isTmuxTargetLocation(p.Location) {
-				return s.planTmuxViewerForPane(ctx, p, cmp.Or(p.AgentName, p.Agent, p.Cmd, id), cmp.Or(p.Agent, p.Cmd), opts.HideStatus)
-			}
-		}
+	sess, sessions, resolveErr := s.resolveLocalSession(cfg, id)
+	if resolveErr != nil && !errors.Is(resolveErr, ErrNotFound) {
+		return TerminalPlan{}, resolveErr
 	}
-	if adopt.IsNativeID(id) {
-		if m == nil || !m.Active() {
-			return TerminalPlan{}, ErrNoMux
-		}
-		return TerminalPlan{}, fmt.Errorf("%w: live pane %q cannot be attached in browser", ErrNotFound, id)
+	if resolveErr == nil {
+		id = sess.ID
 	}
-
-	sess, sessions, err := s.resolveLocalSession(cfg, id)
+	livePane, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 	if err != nil {
 		return TerminalPlan{}, err
 	}
-	label := cmp.Or(sess.Name, sess.Title, sess.ID)
-	key := session.Key(sess)
-
-	// 1. Check live pane in active mux (including raw @ax_session / SessionID tag
-	// matches so startup popups like Codex's update prompt still attach cleanly).
-	var livePane mux.Pane
-	var hasLivePane bool
-	if m != nil && m.Active() {
-		_, _, inv, invErr := adopt.Discover(m, sessions, cfg.HarnessNames())
-		if invErr == nil && inv != nil {
-			livePane, hasLivePane = findPaneInInventory(inv, sess.ID, key)
-		}
+	label := cmp.Or(sess.Name, sess.Title, livePane.AgentName, livePane.Agent, livePane.Cmd, id)
+	if livePane.ID != "" && !opts.Yolo && strings.TrimSpace(opts.Args) == "" && isTmuxTargetLocation(livePane.Location) {
+		return s.planTmuxViewerForPane(ctx, livePane, id, label, cmp.Or(sess.Harness, livePane.Agent, livePane.Cmd), opts.HideStatus)
 	}
-	if hasLivePane && !opts.Yolo && strings.TrimSpace(opts.Args) == "" && isTmuxTargetLocation(livePane.Location) {
-		return s.planTmuxViewerForPane(ctx, livePane, label, sess.Harness, opts.HideStatus)
+	if adopt.IsNativeID(id) && (m == nil || !m.Active()) {
+		return TerminalPlan{}, ErrNoMux
+	}
+	if resolveErr != nil {
+		return TerminalPlan{}, resolveErr
 	}
 
 	// 2. Check live Herdr attach client (viewer only, never migrates/kills).
@@ -104,12 +89,13 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 		if entry, ok := live.Snapshot()[sess.ID]; ok {
 			if argv, err := mux.HerdrAttachClient(sess.ID, entry); err == nil && len(argv) > 0 {
 				return TerminalPlan{
-					Argv:    argv,
-					Env:     defaultTermEnv(),
-					Label:   label,
-					Harness: sess.Harness,
-					Target:  livePane.Location.DisplayPath(),
-					Mode:    "herdr-attach",
+					Argv:      argv,
+					Env:       defaultTermEnv(),
+					Label:     label,
+					Harness:   sess.Harness,
+					Target:    livePane.Location.DisplayPath(),
+					Mode:      "herdr-attach",
+					SessionID: id,
 				}, nil
 			}
 		}
@@ -142,6 +128,16 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 // returned with NeedsTmuxResume=true, called only after WebSocket upgrade succeeds.
 func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan) (TerminalPlan, error) {
 	if !plan.NeedsTmuxResume {
+		if plan.SessionID != "" {
+			ready, err := s.PlanSessionTerminal(ctx, plan.SessionID, plan.Options)
+			if err != nil {
+				return TerminalPlan{}, err
+			}
+			if ready.NeedsTmuxResume || ready.Mode != plan.Mode || ready.paneID != plan.paneID || !sameTargetLocation(ready.location, plan.location) {
+				return TerminalPlan{}, fmt.Errorf("%w: Session pane changed before attach", ErrNotFound)
+			}
+			return ready, nil
+		}
 		if !plan.location.IsTarget() {
 			return plan, nil
 		}
@@ -169,14 +165,6 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 	unlock := s.lockSession(sess.ID)
 	defer unlock()
 
-	key := session.Key(sess)
-	if !plan.Options.Yolo && strings.TrimSpace(plan.Options.Args) == "" {
-		if _, _, inv, invErr := adopt.Discover(m, sessions, cfg.HarnessNames()); invErr == nil && inv != nil {
-			if p, ok := findPaneInInventory(inv, sess.ID, key); ok {
-				return s.planTmuxViewerForPane(ctx, p, plan.Label, sess.Harness, plan.Options.HideStatus)
-			}
-		}
-	}
 	if err := s.resumeUnlocked(ctx, cfg, m, sess, sessions, ResumeOptions{
 		ID:         sess.ID,
 		Yolo:       plan.Options.Yolo,
@@ -191,11 +179,12 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 		if err := ctx.Err(); err != nil {
 			return TerminalPlan{}, err
 		}
-		_, _, inv, invErr := adopt.Discover(m, sessions, cfg.HarnessNames())
-		if invErr == nil && inv != nil {
-			if p, ok := findPaneInInventory(inv, sess.ID, key); ok {
-				return s.planTmuxViewerForPane(ctx, p, plan.Label, sess.Harness, plan.Options.HideStatus)
-			}
+		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), sess.ID)
+		if err != nil {
+			return TerminalPlan{}, err
+		}
+		if p.ID != "" {
+			return s.planTmuxViewerForPane(ctx, p, sess.ID, plan.Label, sess.Harness, plan.Options.HideStatus)
 		}
 		select {
 		case <-ctx.Done():
@@ -233,59 +222,37 @@ func (s *Service) PlanLocationTerminalWithOptions(ctx context.Context, loc mux.L
 	}, nil
 }
 
-func findLivePaneByTagOrNative(m mux.Multiplexer, names map[string]bool, id string) (mux.Pane, bool) {
-	if m == nil || !m.Active() || id == "" {
-		return mux.Pane{}, false
+func discoverSessionPane(m mux.Multiplexer, sessions []session.Session, names map[string]bool, id string) (mux.Pane, error) {
+	_, _, inv, err := adopt.Discover(m, sessions, names)
+	if err != nil || inv == nil {
+		return mux.Pane{}, err
 	}
-	if adopt.IsNativeID(id) {
-		_, _, inv, err := adopt.Discover(m, nil, names)
-		if err == nil && inv != nil {
-			if p, ok := inv.LiveSessions[id]; ok {
-				return p, true
-			}
+	if p, ok := inv.LiveSessions[id]; ok {
+		return p, nil
+	}
+	for _, p := range inv.Panes {
+		if p.Tag == id && p.SessionID != id {
+			return mux.Pane{}, fmt.Errorf("%w: pane no longer belongs to Session %q", ErrNotFound, id)
 		}
-		return mux.Pane{}, false
 	}
-	inspector, ok := m.(mux.Inspector)
-	if !ok {
-		return mux.Pane{}, false
+	for _, p := range inv.Panes {
+		if p.SessionID == id && !p.Shell() {
+			return p, nil
+		}
 	}
-	inv, err := inspector.Inventory()
-	if err != nil {
-		return mux.Pane{}, false
-	}
-	return findPaneInInventory(&inv, id, id)
+	return mux.Pane{}, nil
 }
 
-func findPaneInInventory(inv *mux.Inventory, id, key string) (mux.Pane, bool) {
-	if inv == nil {
-		return mux.Pane{}, false
-	}
-	if key != "" {
-		if p, ok := inv.LiveSessions[key]; ok {
-			return p, true
-		}
-	}
-	if id != "" {
-		if p, ok := inv.LiveSessions[id]; ok {
-			return p, true
-		}
-	}
-	// Only match explicitly AX-tagged or Session-bound agent panes, never raw
-	// terminal pane IDs (e.g. %5) belonging to unrelated shells.
+func findLaunchedPane(inv *mux.Inventory, id string) (mux.Pane, bool) {
 	for _, p := range inv.Panes {
-		if p.Location.SessionID == "" || p.Location.WindowID == "" {
-			continue
-		}
-		if (id != "" && (p.Tag == id || p.SessionID == id)) ||
-			(key != "" && (p.Tag == key || p.SessionID == key)) {
+		if id != "" && p.Location.IsTarget() && cmp.Or(p.SessionID, p.Tag) == id && !p.Shell() {
 			return p, true
 		}
 	}
 	return mux.Pane{}, false
 }
 
-func (s *Service) planTmuxViewerForPane(ctx context.Context, p mux.Pane, label, harnessName string, hideStatus bool) (TerminalPlan, error) {
+func (s *Service) planTmuxViewerForPane(ctx context.Context, p mux.Pane, id, label, harnessName string, hideStatus bool) (TerminalPlan, error) {
 	if p.ID == "" {
 		return TerminalPlan{}, fmt.Errorf("%w: missing tmux pane ID", ErrInvalidInput)
 	}
@@ -293,7 +260,7 @@ func (s *Service) planTmuxViewerForPane(ctx context.Context, p mux.Pane, label, 
 	if err != nil {
 		return TerminalPlan{}, err
 	}
-	plan.Label, plan.Harness = label, harnessName
+	plan.SessionID, plan.Label, plan.Harness = id, label, harnessName
 	return plan, nil
 }
 

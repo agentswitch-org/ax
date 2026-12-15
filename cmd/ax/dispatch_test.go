@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -208,5 +209,22 @@ func TestRetiredCommandsNeverBecomeHarnessPrompts(t *testing.T) {
 				t.Fatalf("retired command %q dispatched as %v %q", command, action, name)
 			}
 		}
+	}
+}
+
+func TestNewArgsKeepsLiteralArguments(t *testing.T) {
+	args := []string{"codex", "review these files", "", "a'b", "--model", "example"}
+	for _, withArgs := range []bool{false, true} {
+		input := args
+		if withArgs {
+			input = append([]string{"--with-args"}, args...)
+		}
+		name, with, extra := newArgs(input)
+		if name != "codex" || with != withArgs || !slices.Equal(extra, args[1:]) {
+			t.Fatal(name, with, extra)
+		}
+	}
+	if _, with, extra := newArgs([]string{"--with-args", "codex"}); !with || extra != nil {
+		t.Fatal(with, extra)
 	}
 }

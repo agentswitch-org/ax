@@ -411,48 +411,59 @@ func NewSessionCookies(key []byte, proxy *ProxyPolicy, ttl time.Duration) *Sessi
 
 // SetRevokedFile enables durable persistence of revoked session cookie nonces
 // across server restarts and loads any unexpired revocations from path.
-func (sc *SessionCookies) SetRevokedFile(path string) {
+func (sc *SessionCookies) SetRevokedFile(path string) error {
 	if sc == nil {
-		return
+		return errors.New("cookie manager unavailable")
 	}
 	sc.mu.Lock()
-	sc.revokedPath = path
+	defer sc.mu.Unlock()
 	if path != "" {
-		var disk map[string]int64
-		if err := axdir.ReadJSON(path, &disk); err == nil && disk != nil {
-			now := sc.now().Unix()
-			for nonce, exp := range disk {
-				if exp > now {
-					sc.revoked[nonce] = exp
-				}
+		disk, err := readRevocations(path)
+		if err != nil {
+			return err
+		}
+		now := sc.now().Unix()
+		for nonce, exp := range disk {
+			if exp > now {
+				sc.revoked[nonce] = exp
 			}
 		}
 	}
-	sc.mu.Unlock()
+	sc.revokedPath = path
+	return nil
 }
 
-func (sc *SessionCookies) persistRevokedLocked() {
-	if sc.revokedPath == "" {
-		return
+func readRevocations(path string) (map[string]int64, error) {
+	disk := map[string]int64{}
+	if err := axdir.ReadJSON(path, &disk); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read cookie revocations: %w", err)
 	}
-	snapshot := make(map[string]int64, len(sc.revoked))
-	now := sc.now().Unix()
-	for k, exp := range sc.revoked {
-		if exp > now {
-			snapshot[k] = exp
-		}
+	if disk == nil {
+		return nil, errors.New("invalid cookie revocation file")
 	}
+	return disk, nil
+}
+
+func (sc *SessionCookies) persistRevokedLocked() error {
 	path := sc.revokedPath
-	_ = axdir.WithLock(path+".lock", func() error {
-		merged := map[string]int64{}
-		_ = axdir.ReadJSON(path, &merged)
+	if path == "" {
+		return nil
+	}
+	return axdir.WithLock(path+".lock", func() error {
+		merged, err := readRevocations(path)
+		if err != nil {
+			return err
+		}
+		now := sc.now().Unix()
 		for k, exp := range merged {
 			if exp <= now {
 				delete(merged, k)
 			}
 		}
-		for k, exp := range snapshot {
-			merged[k] = exp
+		for k, exp := range sc.revoked {
+			if exp > now {
+				merged[k] = exp
+			}
 		}
 		return axdir.WriteJSON(path, merged)
 	})
@@ -614,7 +625,8 @@ func (sc *SessionCookies) AuthenticateWithMeta(r *http.Request) (Identity, strin
 // Clear revokes any valid ax_session cookie on r (persisting to disk if
 // configured), cancels any active SSE/WebSocket streams bound to that cookie,
 // and instructs the browser to delete it.
-func (sc *SessionCookies) Clear(w http.ResponseWriter, r *http.Request) {
+func (sc *SessionCookies) Clear(w http.ResponseWriter, r *http.Request) error {
+	var persistErr error
 	if r != nil {
 		if c, err := r.Cookie(authCookieName); err == nil {
 			if p, ok := sc.decodeSession(c.Value); ok {
@@ -633,7 +645,7 @@ func (sc *SessionCookies) Clear(w http.ResponseWriter, r *http.Request) {
 					cancel()
 				}
 				sc.mu.Lock()
-				sc.persistRevokedLocked()
+				persistErr = sc.persistRevokedLocked()
 				sc.mu.Unlock()
 			}
 		}
@@ -647,6 +659,7 @@ func (sc *SessionCookies) Clear(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		Secure:   sc.proxy.IsSecureRequest(r),
 	})
+	return persistErr
 }
 
 // HashPassword generates a salted PBKDF2-HMAC-SHA256 hash formatted for
@@ -806,8 +819,7 @@ func (a *PasswordAuthenticator) Login(w http.ResponseWriter, r *http.Request, cr
 }
 
 func (a *PasswordAuthenticator) Logout(w http.ResponseWriter, r *http.Request) error {
-	a.cookies.Clear(w, r)
-	return nil
+	return a.cookies.Clear(w, r)
 }
 
 func (a *PasswordAuthenticator) HandleQueryLogin(http.ResponseWriter, *http.Request) bool {
@@ -1105,8 +1117,7 @@ func (a *OIDCAuthenticator) Login(http.ResponseWriter, *http.Request, AuthCreden
 }
 
 func (a *OIDCAuthenticator) Logout(w http.ResponseWriter, r *http.Request) error {
-	a.cookies.Clear(w, r)
-	return nil
+	return a.cookies.Clear(w, r)
 }
 
 func (a *OIDCAuthenticator) HandleQueryLogin(http.ResponseWriter, *http.Request) bool {

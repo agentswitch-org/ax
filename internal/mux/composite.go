@@ -9,6 +9,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 const compositeSep = "::"
@@ -455,7 +456,18 @@ func (c *compositeMux) PlaceAgent(dst Location, req AgentPlacement) (Location, e
 	}
 	placer, ok := m.backend.(AgentPlacer)
 	if !ok {
-		return Location{}, fmt.Errorf("multiplexer %q does not support placing sessions", m.name)
+		wa, canSplit := m.backend.(WindowActions)
+		if !canSplit || !rawDst.IsTarget() || req.Pane != "" || req.NativePID != 0 || req.Command == "" {
+			return Location{}, fmt.Errorf("multiplexer %q does not support placing Sessions here", m.name)
+		}
+		cmd := req.Command
+		if req.Dir != "" {
+			cmd = "cd " + shell.QuotePosix(req.Dir) + " || exit 1; " + cmd
+		}
+		if err := wa.NewPane(rawDst, cmd); err != nil {
+			return Location{}, err
+		}
+		return wrapCompositeLocation(m.name, rawDst), nil
 	}
 	if pOwner, rawPane, hasPrefix := unwrapComposite(req.Pane); hasPrefix {
 		if pOwner == m.name {
@@ -601,6 +613,13 @@ func (c *compositeMux) MoveWindow(sessionID, target string) error {
 }
 
 func (c *compositeMux) CloseWindow(sessionID string) error {
+	if owner, raw, ok := unwrapComposite(sessionID); ok {
+		m, found := c.memberByName(owner)
+		if !found || !m.backend.Active() || raw == "" {
+			return fmt.Errorf("no live pane %q", sessionID)
+		}
+		return m.backend.CloseWindow(raw)
+	}
 	m, ok := c.ownerForSession(sessionID)
 	if !ok {
 		return fmt.Errorf("no window running %s", sessionID)

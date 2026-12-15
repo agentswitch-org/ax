@@ -144,8 +144,7 @@ func (a *TokenAuthenticator) Login(w http.ResponseWriter, r *http.Request, creds
 }
 
 func (a *TokenAuthenticator) Logout(w http.ResponseWriter, r *http.Request) error {
-	a.cookies.Clear(w, r)
-	return nil
+	return a.cookies.Clear(w, r)
 }
 
 func (a *TokenAuthenticator) HandleQueryLogin(w http.ResponseWriter, r *http.Request) bool {

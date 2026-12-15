@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -35,7 +36,11 @@ func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 		t.Fatalf("launch argv = %v, want %v", lp.Argv, wantLaunch)
 	}
 	renderedLaunch := RenderShellCommand(lp, "abc-123")
-	if !strings.Contains(renderedLaunch, "AX_SESSION_ID=abc-123") && !strings.Contains(renderedLaunch, "AX_SESSION_ID='abc-123'") {
+	wantEnv := "export AX_SESSION_ID='abc-123'"
+	if runtime.GOOS == "windows" {
+		wantEnv = "$env:AX_SESSION_ID = 'abc-123'"
+	}
+	if !strings.Contains(renderedLaunch, wantEnv) {
 		t.Fatalf("rendered launch missing AX_SESSION_ID: %q", renderedLaunch)
 	}
 
@@ -104,5 +109,27 @@ func TestCodexPlansSuppressStartupUpdatePopup(t *testing.T) {
 	kept, ok := FilterPermissionArgs("codex", []string{"resume", "019a0000-0000-7000-8000-000000000001", "-c", "check_for_update_on_startup=false", "--model", "gpt-5"}, []string{"--dangerously-bypass-approvals-and-sandbox"}, nil)
 	if !ok || !slices.Equal(kept, []string{"--model", "gpt-5"}) {
 		t.Fatalf("FilterPermissionArgs = (%v, %v), want ([--model gpt-5], true)", kept, ok)
+	}
+}
+
+func TestCodexGlobalFlagsBeforeSubcommand(t *testing.T) {
+	h := config.Harness{Name: "codex", Format: "codex", LaunchArgv: []string{"codex"}}
+	for _, args := range [][]string{
+		{"--model", "example", "exec", "review these files"},
+		{"-m", "example", "-c", "key=value", "-C", "work", "-s", "read-only", "-a", "never", "-p", "prod", "review"},
+		{"--model=example", "--profile", "prod", "--cd", "work", "--search", "e"},
+		{"--enable", "feature", "--add-dir", "work", "mcp", "list"},
+		{"--remote", "fixture", "--remote-auth-token-env", "FIXTURE", "--env", "test", "exec"},
+	} {
+		plan, err := PlanLaunch(config.Config{}, h, LaunchPlanOptions{Args: args})
+		if err != nil || !slices.Equal(plan.Argv, append([]string{"codex"}, args...)) {
+			t.Errorf("args %q: got %q, %v", args, plan.Argv, err)
+		}
+	}
+	for _, args := range [][]string{{"-m", "exec", "prompt"}, {"--", "exec"}, {"prompt", "review"}} {
+		plan, err := PlanLaunch(config.Config{}, h, LaunchPlanOptions{Args: args})
+		if err != nil || !slices.Contains(plan.Argv, "check_for_update_on_startup=false") {
+			t.Errorf("interactive args %q: got %q, %v", args, plan.Argv, err)
+		}
 	}
 }

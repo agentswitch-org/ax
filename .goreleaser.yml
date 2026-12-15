@@ -42,6 +42,7 @@ archives:
       - herdr/navigation.zsh
       - LICENSE
       - THIRD-PARTY-NOTICES
+      - internal/serve/ui/vendor/LICENSE.xterm
 
 nfpms:
   - id: ax

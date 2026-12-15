@@ -259,6 +259,10 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 
 func sessionViewEqual(a, b SessionView) bool {
 	return a.Unread == b.Unread &&
+		a.Model == b.Model &&
+		a.Effort == b.Effort &&
+		a.Cost == b.Cost &&
+		a.HasCost == b.HasCost &&
 		a.LastOpened.Equal(b.LastOpened) &&
 		a.State == b.State &&
 		a.Activity == b.Activity &&
@@ -287,6 +291,8 @@ func locationsEqual(a, b []LocationView) bool {
 			a[i].Live != b[i].Live ||
 			a[i].DisplayPath != b[i].DisplayPath ||
 			a[i].ShellOnly != b[i].ShellOnly ||
+			a[i].PaneCount != b[i].PaneCount ||
+			a[i].WindowLayout != b[i].WindowLayout ||
 			!slices.Equal(a[i].Latest, b[i].Latest) ||
 			a[i].Origin != b[i].Origin ||
 			!slices.Equal(a[i].Agents, b[i].Agents) {

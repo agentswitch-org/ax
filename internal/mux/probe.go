@@ -115,20 +115,31 @@ func ActiveMembers(m Multiplexer, cfg config.Config) []string {
 	if !m.Active() {
 		return nil
 	}
-	switch m.(type) {
-	case tmux, *probedTmux:
-		return []string{"tmux"}
-	case herdr, *probedHerdr:
-		return []string{"herdr"}
-	case desktop, *probedDesktop:
-		return []string{"herdr-app"}
-	case zellij, *probedZellij:
-		return []string{"zellij"}
-	}
-	if eff := EffectiveMuxName(cfg); eff != "" && eff != "none" {
-		return []string{eff}
+	if name := BackendName(m, cfg); name != "" && name != "none" {
+		return []string{name}
 	}
 	return nil
+}
+
+func BackendName(m Multiplexer, cfg config.Config) string {
+	switch backend := m.(type) {
+	case *compositeMux:
+		return "composite"
+	case tmux, *probedTmux:
+		return "tmux"
+	case herdr, *probedHerdr:
+		return "herdr"
+	case desktop, *probedDesktop:
+		return "herdr-app"
+	case zellij, *probedZellij:
+		return "zellij"
+	case *externalMux:
+		return backend.adapter.Name
+	case none:
+		return "none"
+	default:
+		return EffectiveMuxName(cfg)
+	}
 }
 
 // ProbeForInventory returns a Multiplexer suitable for read-only local
@@ -137,7 +148,7 @@ func ActiveMembers(m Multiplexer, cfg config.Config) []string {
 // $HERDR_SOCKET are unset). Already-active backends, explicit `mux = "none"`,
 // and non-builtin test doubles are returned unchanged.
 func ProbeForInventory(m Multiplexer, cfg config.Config) Multiplexer {
-	if m == nil || m.Active() || strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
+	if m == nil || m.Active() || (len(cfg.Muxes) == 0 && strings.EqualFold(strings.TrimSpace(cfg.Mux), "none")) {
 		return m
 	}
 	switch m.(type) {
@@ -145,8 +156,8 @@ func ProbeForInventory(m Multiplexer, cfg config.Config) Multiplexer {
 	default:
 		return m
 	}
-	if explicit := strings.TrimSpace(cfg.Mux); explicit != "" {
-		if p := probeBackend(EffectiveName(explicit)); p.Active() {
+	if len(cfg.Muxes) > 0 || strings.TrimSpace(cfg.Mux) != "" {
+		if p := probeBackend(EffectiveMuxName(cfg)); p.Active() {
 			return p
 		}
 		return m
@@ -224,6 +235,7 @@ var (
 	_ Inspector       = (*probedHerdr)(nil)
 	_ WindowActions   = (*probedHerdr)(nil)
 	_ AgentPlacer     = (*probedHerdr)(nil)
+	_ WindowRestorer  = (*probedHerdr)(nil)
 	_ ScreenReader    = (*probedHerdr)(nil)
 	_ locationManager = (*probedHerdr)(nil)
 )
@@ -283,6 +295,9 @@ func (p *probedHerdr) NewPane(dst Location, cmd string) error {
 }
 func (p *probedHerdr) PlaceAgent(dst Location, l AgentPlacement) (Location, error) {
 	return p.resolve().PlaceAgent(dst, l)
+}
+func (p *probedHerdr) RestoreWindow(dst Location, req AgentPlacement, focus bool) error {
+	return p.resolve().RestoreWindow(dst, req, focus)
 }
 func (p *probedHerdr) createLocation(parent Location, name string) (Location, error) {
 	return p.resolve().createLocation(parent, name)
@@ -358,7 +373,7 @@ func (p *probedDesktop) Active() bool {
 		if _, err := exec.LookPath("hc"); err != nil {
 			return false, ""
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 		defer cancel()
 		out, err := desktopCommand(ctx, nil, "herdr-app", "ls")
 		if err != nil {

@@ -1004,7 +1004,7 @@ func quoteVal(s string) string {
 	return shell.Quote(s)
 }
 
-func (a App) New(name string, withArgs bool, explicit *string) {
+func (a App) New(name string, withArgs bool, explicit []string) {
 	reportLaunchError(a.newLocalSession(name, withArgs, explicit, sessionDestination{}))
 }
 
@@ -1014,7 +1014,7 @@ func reportLaunchError(err error) {
 	}
 }
 
-func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst sessionDestination) error {
+func (a App) newLocalSession(name string, withArgs bool, explicit []string, dst sessionDestination) error {
 	cfg := loadConfig()
 	if name == "" {
 		var names []string
@@ -1037,36 +1037,35 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst s
 			return a.openNewAt(dst, mux.AgentPlacement{})
 		}
 	}
-	harness := harnessByName(cfg.Harnesses)[name]
-	if harness.Name == "" {
+	h := harnessByName(cfg.Harnesses)[name]
+	if h.Name == "" {
 		return fmt.Errorf("unknown harness %q", name)
 	}
 	var dir string
 	if dst.WindowID == "" { // Splits inherit the selected terminal's directory.
 		var err error
-		dir, err = a.pickDir(cfg, harness.Name)
+		dir, err = a.pickDir(cfg, h.Name)
 		if err != nil {
 			return err
 		}
 	}
 	args := ""
-	switch {
-	case explicit != nil:
-		args = *explicit
-	case withArgs:
-		args = harness.Args
+	if explicit == nil && withArgs {
+		args = h.Args
 	}
 
 	newid := ""
-	if strings.Contains(harness.Launch, "{newid}") || strings.Contains(strings.Join(harness.LaunchArgv, " "), "{newid}") {
+	if strings.Contains(h.Launch, "{newid}") || strings.Contains(strings.Join(h.LaunchArgv, " "), "{newid}") {
 		newid = uuid.NewString()
 	}
-	plan, err := launchPlan(harness, dir, newid, args)
+	plan, err := harness.PlanLaunch(cfg, h, harness.LaunchPlanOptions{
+		Dir: dir, NewID: newid, Args: explicit, RawArgs: args, LegacyCmd: legacyLaunchCmd,
+	})
 	if err != nil {
 		return err
 	}
-	prepareOpenCode(harness, &plan)
-	prepareCodexIdentity(harness, &plan)
+	prepareOpenCode(h, &plan)
+	prepareCodexIdentity(h, &plan)
 	if muxHasWindows(a.mux) {
 		argv, err := configuredNativeArgv(plan.Argv, cfg.Shell)
 		if err != nil {
@@ -1084,12 +1083,12 @@ func (a App) newLocalSession(name string, withArgs bool, explicit *string, dst s
 		if err != nil {
 			return err
 		}
-		target := muxTargetFor(seedProjectLabel(nil, dir), cfg.MuxGroup)
-		title := view.NewWindowTitle(dir, harness.Name, mux.EffectiveMuxName(cfg))
+		target := muxTargetFor(seedProjectLabel(nil, plan.Dir), cfg.MuxGroup)
+		title := view.NewWindowTitle(plan.Dir, h.Name, mux.EffectiveMuxName(cfg))
 		if dst.specified() {
-			return a.openNewAt(dst, mux.AgentPlacement{Title: title, Command: cmd, Dir: dir, Agent: newid})
+			return a.openNewAt(dst, mux.AgentPlacement{Title: title, Command: cmd, Dir: plan.Dir, Agent: newid})
 		}
-		return a.mux.Open(dir, title, cmd, newid, target, true)
+		return a.mux.Open(plan.Dir, title, cmd, newid, target, true)
 	}
 	if dst.specified() {
 		return errors.New("selected location is no longer available")

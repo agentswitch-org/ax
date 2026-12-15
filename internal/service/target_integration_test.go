@@ -112,6 +112,22 @@ func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
 		t.Fatalf("unexpected initial layout: %+v", layout)
 	}
 
+	snapshot := func(n int) Snapshot {
+		t.Helper()
+		snap, err := svc.Snapshot(ctx, ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, lv := range snap.Locations {
+			if lv.Key == loc.Key() && lv.PaneCount == n && lv.WindowLayout != "" {
+				return snap
+			}
+		}
+		t.Fatalf("missing layout with %d panes: %+v", n, snap.Locations)
+		return Snapshot{}
+	}
+	before := snapshot(1)
+
 	// 2. Split side-by-side (split_h) -> 2 real panes
 	afterSplit, err := svc.TargetAction(ctx, TargetActionOptions{
 		Location: toTargetLocation(loc),
@@ -125,6 +141,11 @@ func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
 		t.Fatalf("panes after split_h = %d, want 2", len(afterSplit.Panes))
 	}
 
+	split := snapshot(2)
+	if events := diffSnapshots(&before, &split); len(events) != 1 || events[0].Type != EventLocationUpdated {
+		t.Fatal(events)
+	}
+
 	// 3. Zoom and unzoom active pane
 	zoomed, err := svc.TargetAction(ctx, TargetActionOptions{
 		Location: toTargetLocation(loc),
@@ -133,6 +154,10 @@ func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
 	})
 	if err != nil || !zoomed.Zoomed {
 		t.Fatalf("TargetAction(zoom_pane): zoomed=%v err=%v", zoomed.Zoomed, err)
+	}
+	zoom := snapshot(2)
+	if events := diffSnapshots(&split, &zoom); len(events) != 1 || events[0].Type != EventLocationUpdated {
+		t.Fatal(events)
 	}
 	unzoomed, err := svc.TargetAction(ctx, TargetActionOptions{
 		Location: toTargetLocation(loc),
@@ -258,5 +283,44 @@ func TestRealTmuxAllDormantBrowserResume(t *testing.T) {
 	}
 	if got := run("list-panes", "-a", "-F", "#{@ax_session}"); strings.Count(got, id) != 1 {
 		t.Fatal("stale action closed the Session")
+	}
+}
+
+func TestHeadlessDiscoveryPreservesLocationOwner(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("AX_CONFIG", filepath.Join(root, "absent.toml"))
+	for _, k := range []string{"TMUX", "TMUX_PANE", "ZELLIJ", "ZELLIJ_SESSION_NAME", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HC_SOCKET", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("PATH", root)
+	for name, script := range map[string]string{
+		"tmux": `#!/bin/sh
+case "$*" in
+  list-sessions*|"-u list-panes"*) exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+		"zellij": `#!/bin/sh
+case "$*" in
+  list-sessions*) echo 'fixture [Created 1m ago]' ;;
+  "--session fixture action new-tab"*) echo 3 ;;
+  "--session fixture action list-panes"*) echo '[{"id":1,"tab_id":3,"tab_name":"work","pane_command":"sh"}]' ;;
+  *) exit 1 ;;
+esac
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := New(Options{LoadConfig: func() (config.Config, error) { return config.Config{}, nil }, IndexSessions: func(config.Config) []session.Session { return nil }})
+	snap, err := svc.Snapshot(t.Context(), ListOptions{})
+	if err != nil || snap.Mux != "composite" || snap.Controls != mux.Controls("composite") || snap.MuxControls["zellij"] != mux.Controls("zellij") {
+		t.Fatal(snap.Mux, snap.Controls, snap.ActiveMuxes, err)
+	}
+	got, err := svc.CreateLocation(t.Context(), mux.Location{Instance: "zellij::", SessionID: "fixture", Session: "fixture"}, "work")
+	if err != nil || got.WindowID != "3" || !strings.HasPrefix(got.Instance, "zellij::") {
+		t.Fatal(got, err)
 	}
 }

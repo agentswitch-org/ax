@@ -220,3 +220,25 @@ func TestPeerTurnsRouteOnlyToNamedOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSharedPeerTargetSelectsExactSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "peer"}
+	svc := New(Options{
+		Mux: mux.New("none"), LoadConfig: func() (config.Config, error) { return config.Config{Hosts: []config.Host{host}}, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{Details: session.Details{ID: "second"}}}
+		},
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{SchemaVersion: wire.SchemaVersion, Sessions: []wire.Session{
+				{Details: session.Details{ID: "first"}, Runtime: state.Runtime{State: state.Live}},
+				{Details: session.Details{ID: "second"}, Runtime: state.Runtime{State: state.Live}},
+			}, Locations: []wire.Location{{SessionID: "$1", WindowID: "@4", Agents: []string{"first", "second"}}}}, nil
+		},
+	})
+	svc.refreshPeerAsync(host)
+	layout, err := svc.SessionTargetLayout(t.Context(), "peer/second")
+	if err != nil || !layout.Live || layout.Controllable || len(layout.Panes) != 1 || layout.Panes[0].SessionID != "peer/second" || layout.Panes[0].Session.Key != "peer/second" {
+		t.Fatal(layout, err)
+	}
+}

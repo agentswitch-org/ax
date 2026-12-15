@@ -169,7 +169,10 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	cookies := serve.NewSessionCookies(sessionKey, proxyPolicy, 0)
-	cookies.SetRevokedFile(serve.DefaultRevokedFile())
+	if err := cookies.SetRevokedFile(serve.DefaultRevokedFile()); err != nil {
+		fmt.Fprintf(stderr, "ax serve: %v\n", err)
+		return 1
+	}
 
 	var (
 		providers  []serve.Authenticator

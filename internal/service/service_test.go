@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adapter"
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -45,7 +49,15 @@ func (f *fakeMux) Panes() []mux.Pane {
 func (f *fakeMux) Inventory() (mux.Inventory, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.inv, nil
+	inv := f.inv
+	inv.Panes = slices.Clone(inv.Panes)
+	inv.Windows = maps.Clone(inv.Windows)
+	for k, rec := range inv.Windows {
+		rec.Agents = slices.Clone(rec.Agents)
+		rec.Latest = slices.Clone(rec.Latest)
+		inv.Windows[k] = rec
+	}
+	return inv, nil
 }
 func (f *fakeMux) Focus(w string) error {
 	f.mu.Lock()
@@ -350,7 +362,9 @@ func TestServiceKillPropagatesMuxErrorAndPreservesHook(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateDir)
 	now := time.Now().UTC()
-	fm := &fakeMux{active: true, closeErr: errors.New("tmux kill-window refused")}
+	fm := &fakeMux{active: true, closeErr: errors.New("tmux kill-window refused"), inv: mux.Inventory{Panes: []mux.Pane{{
+		ID: "%1", SessionID: "s-kill", Cmd: "claude", Locator: "work:1.0", Location: mux.Location{SessionID: "$1", WindowID: "@1"},
+	}}}}
 	svc := New(Options{
 		LoadConfig: func() (config.Config, error) { return config.Default(), nil },
 		Mux:        fm,
@@ -361,8 +375,8 @@ func TestServiceKillPropagatesMuxErrorAndPreservesHook(t *testing.T) {
 	if err := state.WriteHook("s-kill", "working"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Kill(context.Background(), "s-kill"); err == nil {
-		t.Fatalf("Kill succeeded even though mux.CloseWindow failed")
+	if err := svc.Kill(context.Background(), "s-kill"); !errors.Is(err, fm.closeErr) {
+		t.Fatalf("Kill did not return mux.CloseWindow error: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "ax", "hookstate", "s-kill")); err != nil {
 		t.Fatalf("failed Kill removed live hook state: %v", err)
@@ -397,7 +411,7 @@ func TestServiceLaunchPlacesExactChildTargetAndQuotesArgs(t *testing.T) {
 
 	// Verify buildLaunchCommand passes --model and quotes extra args safely.
 	cfg := config.Default()
-	cmd, err := buildLaunchCommand(cfg, config.Harness{Name: "custom", Launch: "tool --dir {dir} {args}"}, dir, "nid", "gpt-5", false, []string{"$(whoami)", "a b"})
+	cmd, _, err := buildLaunchCommand(cfg, config.Harness{Name: "custom", Launch: "tool --dir {dir} {args}"}, dir, "nid", "gpt-5", false, []string{"$(whoami)", "a b"})
 	if err != nil {
 		t.Fatalf("buildLaunchCommand: %v", err)
 	}
@@ -449,10 +463,15 @@ func TestCanonicalSessionMutationsAndVisits(t *testing.T) {
 	peer.Host = "peer"
 	peer.Title = "remote"
 	fm := &fakeMux{active: true}
-	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { cfg := config.Default(); cfg.Mux = "tmux"; return cfg, nil },
+	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) {
+		cfg := config.Default()
+		cfg.Mux = "tmux"
+		cfg.Hosts = []config.Host{{Name: peer.Host}}
+		return cfg, nil
+	},
 		IndexSessions: func(config.Config) []session.Session {
 			local.LastOpened = meta.OpenedAt(id)
-			return []session.Session{peer, local}
+			return []session.Session{local}
 		},
 		SetPermissions: func(_ context.Context, _ config.Config, _ mux.Multiplexer, s session.Session, _ string) error {
 			if s.Host != "" {
@@ -465,6 +484,10 @@ func TestCanonicalSessionMutationsAndVisits(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := session.Key(peer)
+	svc.peers.entries[peer.Host] = &peerSnapshot{
+		sessions: []session.Session{peer}, runtimes: map[string]state.Runtime{key: {Waiting: "input"}},
+		nextRefresh: time.Now().Add(time.Hour),
+	}
 	_, moveErr := svc.MoveSession(ctx, key, mux.Location{SessionID: "$1"})
 	_, convertErr := svc.Convert(ctx, ConvertOptions{ID: key, To: "codex"})
 	_, termErr := svc.PlanSessionTerminal(ctx, key, TerminalOptions{})
@@ -513,7 +536,7 @@ func TestUnreadEventPrecedence(t *testing.T) {
 		{state.Runtime{StoppedAt: now.Add(time.Second), Waiting: "input"}, true},
 		{state.Runtime{TerminalAt: now, StoppedAt: now.Add(time.Second)}, false},
 		{state.Runtime{Activity: state.Working, TerminalAt: now.Add(time.Second)}, false},
-		{state.Runtime{Activity: state.Working, Failed: true, TerminalAt: now.Add(time.Second)}, true},
+		{state.Runtime{Activity: state.Working, Failed: true, TerminalAt: now.Add(time.Second)}, false},
 	} {
 		if sessionUnread(sess, tc.rt) != tc.want {
 			t.Fatal(tc)
@@ -577,5 +600,216 @@ func TestSendUsesCodexFooterPane(t *testing.T) {
 	}})
 	if err := svc.Send(t.Context(), SendOptions{ID: id, Text: "status", Interrupt: true}); err != nil || !slices.Equal(fm.interrup, []string{p.ID}) || !slices.Equal(fm.sent, []string{p.ID + ":status"}) {
 		t.Fatal(err, fm.interrup, fm.sent)
+	}
+}
+
+func TestCodexSessionOperationsRespectReconciledOwner(t *testing.T) {
+	const oldID = "01900000-0000-7000-8000-000000000001"
+	const currentID = "01900000-0000-7000-8000-000000000002"
+	originalRun, originalLook := tmuxQueryRunner, tmuxLookPath
+	t.Cleanup(func() { tmuxQueryRunner, tmuxLookPath = originalRun, originalLook })
+	tmuxLookPath = func(string) (string, error) { return "tmux", nil }
+	tmuxQueryRunner = func(context.Context, string, string, ...string) ([]byte, error) {
+		return []byte("$1\t@4\t%7\n"), nil
+	}
+	for _, indexed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("indexed=%t", indexed), func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			loc := mux.Location{Instance: "test", SessionID: "$1", WindowID: "@4"}
+			p := mux.Pane{ID: "%7", Locator: "work:4.0", Agent: "codex", SessionID: oldID, Tag: oldID, Location: loc}
+			fm := &fakeMux{active: true, inv: mux.Inventory{
+				Scope: "tmux:" + filepath.Join(t.TempDir(), "mux"), Panes: []mux.Pane{p},
+				Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc, Agents: []string{oldID}}},
+			}, screens: map[string]string{p.ID: "startup"}}
+			rows := []session.Session{{Details: session.Details{ID: oldID, Harness: "codex"}}}
+			if indexed {
+				rows = append(rows, session.Session{Details: session.Details{ID: currentID, Harness: "codex"}})
+			}
+			svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) {
+				return config.Config{Mux: "tmux", Harnesses: []config.Harness{{Name: "codex", Format: "codex"}}}, nil
+			}, IndexSessions: func(config.Config) []session.Session { return rows }})
+			ctx := t.Context()
+			plan, err := svc.PlanSessionTerminal(ctx, oldID, TerminalOptions{})
+			if err != nil || plan.paneID != p.ID {
+				t.Fatal(plan, err)
+			}
+			fm.inv.Panes[0].StatusAt = time.Now().Add(time.Second)
+			fm.screens[p.ID] = "› prompt\n\n──────────────\n  " + currentID + " · fixture-model default"
+			if _, err := svc.FinalizeSessionTerminal(ctx, plan); err == nil {
+				t.Error("attached stale plan after thread switch")
+			}
+			if stale, err := svc.PlanSessionTerminal(ctx, oldID, TerminalOptions{}); err == nil && !stale.NeedsTmuxResume {
+				t.Error("attached stale Session")
+			}
+			if err := svc.Send(ctx, SendOptions{ID: oldID, Text: "status", Interrupt: true}); !errors.Is(err, ErrNotFound) {
+				t.Errorf("stale send: %v", err)
+			}
+			if err := svc.Kill(ctx, oldID); !errors.Is(err, ErrNotFound) {
+				t.Errorf("stale kill: %v", err)
+			}
+			if len(fm.closed)+len(fm.interrup)+len(fm.sent) != 0 {
+				t.Error("acted on stale pane")
+			}
+			if indexed {
+				if plan, err := svc.PlanSessionTerminal(ctx, currentID, TerminalOptions{}); err != nil || plan.paneID != p.ID {
+					t.Fatal(plan, err)
+				}
+				if err := svc.Kill(ctx, currentID); err != nil || !slices.Equal(fm.closed, []string{p.ID}) {
+					t.Fatal(err, fm.closed)
+				}
+			}
+		})
+	}
+}
+
+func TestRememberedTargetPrefersSurvivingLatest(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	latest := mux.Location{Instance: "test", SessionID: "$1", WindowID: "@2"}
+	old := latest
+	old.WindowID = "@1"
+	inv := mux.Inventory{Scope: "tmux:test", Windows: map[string]mux.LocationRecord{latest.Key(): {Location: latest}}}
+	_, err := mux.EditLocationHistory(inv.Scope, func(records map[string]mux.LocationRecord) bool {
+		records[old.Key()] = mux.LocationRecord{Location: old, Agents: []string{"id"}}
+		records[latest.Key()] = mux.LocationRecord{Location: latest, Agents: []string{"id"}, Latest: []string{"id"}}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rememberedTarget(&inv, "id"); err != nil || got != latest {
+		t.Fatal(got, err)
+	}
+}
+
+func TestSessionUnreadRequiresEvent(t *testing.T) {
+	sess := session.Session{Details: session.Details{Last: time.Now()}}
+	for _, rt := range []state.Runtime{{}, {State: state.Live}, {Done: true}, {Failed: true}, {StoppedAt: sess.Last}, {Waiting: "other"}} {
+		if sessionUnread(sess, rt) {
+			t.Errorf("unexpected unread: %+v", rt)
+		}
+	}
+	for _, rt := range []state.Runtime{{Waiting: "input"}, {Waiting: "auth", Activity: state.Working}, {State: state.Live, StoppedAt: sess.Last}, {Failed: true, TerminalAt: sess.Last}} {
+		if !sessionUnread(sess, rt) {
+			t.Errorf("missing unread: %+v", rt)
+		}
+	}
+	data, err := json.Marshal(SessionView{})
+	if err != nil || !strings.Contains(string(data), `"unread":false`) {
+		t.Fatal(string(data), err)
+	}
+}
+
+func TestSessionEventFields(t *testing.T) {
+	for _, changed := range []SessionView{
+		{Details: session.Details{Model: "new"}}, {Effort: "high"}, {Details: session.Details{Cost: 1}}, {Details: session.Details{HasCost: true}}, {Unread: true},
+	} {
+		events := diffSnapshots(&Snapshot{Sessions: []SessionView{{}}}, &Snapshot{Sessions: []SessionView{changed}})
+		if len(events) != 1 || events[0].Type != EventSessionUpdated {
+			t.Errorf("missed change: %+v", changed)
+		}
+	}
+}
+
+func TestRegisteredPeerEnablesHostColumn(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := hostreg.Register(hostreg.Record{Name: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	cols, _ := resolveColumnLayout(config.Config{})
+	if !slices.Contains(cols, "host") {
+		t.Fatal(cols)
+	}
+}
+
+func TestServiceAdapterDirHelper(t *testing.T) {
+	dir := os.Getenv("AX_TEST_ADAPTER_DIR")
+	if dir == "" {
+		return
+	}
+	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	for {
+		var req struct {
+			ID     int64
+			Method string
+		}
+		if err := in.Decode(&req); err != nil {
+			return
+		}
+		var result any
+		switch req.Method {
+		case adapter.MethodDescribe:
+			result = adapter.DescribeResponse{ProtocolVersion: adapter.ProtocolVersion, Capabilities: []adapter.Capability{adapter.CapLaunch, adapter.CapResume}}
+		case adapter.MethodHarnessPlanLaunch, adapter.MethodHarnessPlanResume:
+			result = adapter.LaunchPlan{Argv: []string{"fixture", req.Method}, Dir: dir}
+		default:
+			t.Fatalf("unexpected adapter request %s", req.Method)
+		}
+		if err := out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type placementMux struct {
+	*fakeMux
+	dirs []string
+}
+
+func (m *placementMux) Open(dir, title, cmd, id, target string, focus bool) error {
+	m.dirs = append(m.dirs, dir)
+	m.inv.Panes = []mux.Pane{{ID: "%1", Tag: id, Cmd: "fixture", Location: mux.Location{SessionID: "$1", WindowID: "@1"}}}
+	return nil
+}
+
+func (m *placementMux) PlaceAgent(dst mux.Location, req mux.AgentPlacement) (mux.Location, error) {
+	m.dirs = append(m.dirs, req.Dir)
+	return dst, nil
+}
+
+func (m *placementMux) RestoreWindow(dst mux.Location, req mux.AgentPlacement, focus bool) error {
+	m.dirs = append(m.dirs, req.Dir)
+	return nil
+}
+
+func TestServiceHonorsExternalAdapterDirectory(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Cleanup(adapter.CloseAll)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, custom := t.TempDir(), t.TempDir()
+	cfg := config.Config{Harnesses: []config.Harness{{Name: "fixture", Format: "adapter:fixture"}}, Adapters: []config.Adapter{{
+		Name: "fixture", Kind: adapter.KindHarness, Exec: []string{exe, "-test.run=^TestServiceAdapterDirHelper$"},
+		Env: map[string]string{"AX_TEST_ADAPTER_DIR": custom}, TimeoutMS: 5000,
+	}}}
+	m := &placementMux{fakeMux: &fakeMux{active: true, inv: mux.Inventory{Scope: "fixture"}}}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: "resume", Harness: "fixture", Dir: dir}}, {Details: session.Details{ID: "move", Harness: "fixture", Dir: dir}}}
+	}})
+	ctx := t.Context()
+	res, err := svc.Launch(ctx, LaunchOptions{Harness: "fixture", Dir: dir})
+	if err != nil || res.Dir != custom {
+		t.Fatal(res, err)
+	}
+	if err := svc.Resume(ctx, ResumeOptions{ID: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+	dst := mux.Location{SessionID: "$1", WindowID: "@1"}
+	if _, err := svc.MoveSession(ctx, "move", dst); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mux.EditLocationHistory(m.inv.Scope, func(records map[string]mux.LocationRecord) bool {
+		records[dst.Key()] = mux.LocationRecord{Location: dst, Agents: []string{"resume"}, Latest: []string{"resume"}}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Resume(ctx, ResumeOptions{ID: "resume", RestoreTarget: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.dirs, []string{custom, custom, custom, custom}) {
+		t.Fatal(m.dirs)
 	}
 }

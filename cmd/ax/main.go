@@ -342,7 +342,7 @@ func isKnownVerb(cmd string) bool {
 	return false
 }
 
-func newArgs(args []string) (name string, withArgs bool, explicit *string) {
+func newArgs(args []string) (name string, withArgs bool, explicit []string) {
 	if len(args) > 0 && args[0] == "--with-args" {
 		withArgs = true
 		args = args[1:]
@@ -351,8 +351,7 @@ func newArgs(args []string) (name string, withArgs bool, explicit *string) {
 		return "", withArgs, nil
 	}
 	if len(args) > 1 {
-		s := strings.Join(args[1:], " ")
-		return args[0], withArgs, &s
+		return args[0], withArgs, args[1:]
 	}
 	return args[0], withArgs, nil
 }
@@ -388,8 +387,9 @@ func usage() {
                           restore archived sessions
   ax tag <id> [--name N] [--run R|--group R] [--add-label k=v] [--rm-label k=v]
                           rename, group, or tag sessions
-  ax move --tag k=v | --run R | <id>... [--to NAME]
-                          move live Sessions into a mux Location
+  ax move (--tag k=v | --run R) [--to NAME]
+  ax move <id>... --to NAME
+                          move live Sessions to a Location (--to required for explicit IDs)
   ax metrics [--json|--prom]
                           report session cost, tokens, and duration
   ax host register --name N --transport T [--ax PATH]
@@ -414,7 +414,9 @@ func usage() {
   ax version              print the build version
   ax <verb> ...           run an ax-<verb> executable from PATH
 
-Picker: Enter resumes; c starts a session; | changes layout; \ selects columns; ? shows keys.
+Picker keys
+  Enter opens a Target, focuses a live Session, or resumes a stopped Session
+  c starts a Session, | changes layout, \ selects columns, ? shows keys
 Set layout = "stacked" or "side-by-side" in config for the default layout.
 Use terminal shortcuts or native tmux bindings to open AX.
 Manual: https://agentswitch.org

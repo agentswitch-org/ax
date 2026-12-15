@@ -209,7 +209,7 @@ func TestLaunchNativeCodexRespectsCLI(t *testing.T) {
 	t.Cleanup(func() { execNativeFn = old })
 	var got []string
 	execNativeFn = func(_ string, p nativeCommand) error { got = p.Argv; return nil }
-	for _, args := range [][]string{{"exec", "run this"}, {"--help"}, {"--version"}, {"-c", "check_for_update_on_startup=true"}, {"--config=check_for_update_on_startup=true"}} {
+	for _, args := range [][]string{{"exec", "run this"}, {"--model", "example", "exec", "review these files"}, {"--help"}, {"--version"}, {"-c", "check_for_update_on_startup=true"}, {"--config=check_for_update_on_startup=true"}} {
 		App{}.LaunchNative("codex", args)
 		if !slices.Equal(got, append([]string{"codex"}, args...)) {
 			t.Fatalf("args %q became %q", args, got)
@@ -218,5 +218,21 @@ func TestLaunchNativeCodexRespectsCLI(t *testing.T) {
 	App{}.LaunchNative("codex", nil)
 	if !slices.Equal(got, []string{"codex", "-c", "check_for_update_on_startup=false"}) {
 		t.Fatal(got)
+	}
+}
+
+func TestNewSessionPreservesLiteralArgv(t *testing.T) {
+	home := isolate(t)
+	before := execNativeFn
+	t.Cleanup(func() { execNativeFn = before })
+	var got nativeCommand
+	execNativeFn = func(_ string, p nativeCommand) error { got = p; return nil }
+	a := App{find: scriptedFinder{dir: home}, dirs: staticDirs{home}}
+	args := []string{"review these files", "a'b", "", "$(literal)"}
+	if err := a.newLocalSession("codex", true, args, sessionDestination{}); err != nil {
+		t.Fatal(err)
+	}
+	if want := append([]string{"codex", "-c", "check_for_update_on_startup=false"}, args...); !slices.Equal(got.Argv, want) {
+		t.Fatalf("argv %q, want %q", got.Argv, want)
 	}
 }
