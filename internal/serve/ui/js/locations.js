@@ -30,11 +30,12 @@ export function locationOwner(loc) {
 
 export function locationControls(loc) {
   const owner = loc ? locationOwner(loc) : S.muxFilter || S.snap?.mux;
-  const ctrl = S.snap?.mux_controls?.[owner] || S.snap?.controls || {};
+  const ctrl = S.snap?.mux_controls?.[owner] || (owner === S.snap?.mux && S.snap?.controls) || {};
   return {
     parent: (ctrl.parent_name || ctrl.ParentName || "Location").replace(/^tmux /, ""),
     child: ctrl.child_name || ctrl.ChildName || "Target",
-    swap: ctrl.swap ?? ctrl.Swap ?? (owner === S.snap?.mux && S.snap?.controls?.Swap),
+    reorder: ctrl.can_reorder ?? ctrl.reorder ?? ctrl.Reorder ?? false,
+    swap: ctrl.can_swap ?? ctrl.swap ?? ctrl.Swap ?? false,
   };
 }
 
@@ -58,10 +59,11 @@ export function buildLocationRows() {
   for (const s of sessions) {
     const key = sessionKey(s);
     const current = byKey.get(s.location_key);
-    const places = (s.state !== "live" && (latest.get(key) || history.get(key))) || (current ? [current] : []);
+    const places = s.state === "live"
+      ? (current?.live && current.session_id && current.window_id ? [current] : [])
+      : latest.get(key) || history.get(key) || (current ? [current] : []);
     membership.set(key, places);
-    if (s.archived) continue;
-    const level = attentionLevel(s);
+    const level = s.archived ? 0 : attentionLevel(s);
     for (const l of places) {
       if (s.state === "live" || !S.locHideClosed) occupied.add(l.key);
       if (!level) continue;

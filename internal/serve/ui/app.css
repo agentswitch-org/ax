@@ -912,7 +912,7 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
 .sess-cell.center { justify-content: center; padding: 0; }
 .sess-cell.center > .cell-clip { display: inline-flex; align-items: center; }
 .sess-row:is(.selected-focus, .selected-blur) .sess-gutter:empty::before {
-  content: "←";
+  content: "›";
   color: var(--cyan);
 }
 .sess-cell.yolo-cell {
@@ -1395,6 +1395,13 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
 
 /* Unified Vim New-Session Modal */
 .ns-form { display: flex; flex-direction: column; gap: 6px; }
+.ns-path-prefix {
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#ns-target-name { min-width: 0; }
 .ns-row {
   position: relative;
   display: flex;

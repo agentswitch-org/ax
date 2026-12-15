@@ -390,15 +390,14 @@ export function sessionEventTime(s) {
 }
 
 export function attentionLevel(s) {
-  if (s.unread === false) return 0;
   const needs = s.waiting === "input" || s.waiting === "auth";
-  const finished = s.done || s.failed || s.waiting === "done" || s.stopped_at;
-  if (!needs && !finished && (!s.unread || s.activity === "working")) return 0;
+  if (!needs && (s.activity === "working" || s.unread === false)) return 0;
+  if (!needs && s.unread !== true && !(s.done || s.failed || s.waiting === "done")) return 0;
   const ack = S.ackedAt[sessionKey(s)];
-  const opened = Date.parse(s.last_opened) || 0;
   const last = sessionEventTime(s);
-  if (ack && last <= ack && opened < ack) return 0;
-  if (s.unread == null && opened && last <= opened) return 0;
+  if (ack && ack >= last) return 0;
+  if (!needs && s.unread === true) return 1;
+  if (Date.parse(s.last_opened) >= last) return 0;
   return needs ? 2 : 1;
 }
 
@@ -499,7 +498,7 @@ export function cellHTML(colKey, s, w) {
     case "spin": {
       const level = attentionLevel(s);
       if (level) return `<span class="attn-dot ${level === 2 ? "red" : "yellow"}"></span>`;
-      return cellPlainText("status", s) === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[0]}</span>` : "";
+      return s.activity === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span>` : "";
     }
     case "activity": return statusHTML(s);
     case "yolo": return s.yolo ? `<span class="c-yolo">☠︎</span>` : "";
@@ -579,7 +578,7 @@ export function cellTooltip(colKey, s) {
       const level = attentionLevel(s);
       if (level === 2) return s.waiting === "auth" ? "Needs authorization" : "Needs your input";
       if (level === 1) return s.failed ? "Unread failure" : "Unread update";
-      return cellPlainText("status", s) === "working" ? "Agent is actively working" : "";
+      return s.activity === "working" ? "Agent is actively working" : "";
     }
     case "activity": return `Activity: ${cellPlainText("activity", s) || "idle"}`;
     case "yolo": return s.yolo ? "YOLO permission bypass enabled (press Y to toggle)" : "Standard permissions (press Y to toggle YOLO)";

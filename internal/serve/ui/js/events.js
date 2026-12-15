@@ -71,7 +71,7 @@ export function startColResize(e, ci) {
     cursor: "col-resize",
     onMove: (ev) => {
       const deltaCh = Math.round((ev.clientX - startX) / 7.8);
-      S.colWidths[key] = Math.max(3, Math.min(90, startW + deltaCh));
+      S.colWidths[key] = Math.max(key === "spin" ? 1 : 3, Math.min(90, startW + deltaCh));
       renderSessions();
     },
   });
@@ -222,6 +222,7 @@ export function connectSSE() {
       S.snap = ev.snapshot;
       scheduleLiveRecompute();
       if (S.target && S.target.layout) {
+        if (S.target.layout.controllable) refreshTargetLayout(true);
         const panes = S.target.layout.panes || [];
         panes.forEach((p) => {
           const tile = S.target.tileEls[p.pane_id];
@@ -544,6 +545,10 @@ export function initEvents() {
         return;
       }
       if (m.type === "new_session") {
+        if (m.mode === "target_name") {
+          if (e.key === "Escape") { e.preventDefault(); closeModal(); }
+          return;
+        }
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
           submitNewSessionModal();
@@ -634,10 +639,10 @@ export function initEvents() {
         }
         if (e.key === "i") {
           e.preventDefault();
-          if (f === "dir" || f === "target" || f === "model" || f === "args") {
+          if (f === "dir" || f === "model" || f === "args") {
             m.mode = "insert"; renderNewSessionModal(); return;
           }
-          if (f === "host" || f === "harness") {
+          if (f === "host" || f === "harness" || f === "target") {
             m.mode = "dropdown_filter"; m.ddFilter = ""; m.ddCursor = 0; renderNewSessionModal(); return;
           }
         }
@@ -659,11 +664,6 @@ export function initEvents() {
       }
       if (m.type === "help") {
         if (m.typing) {
-          if (e.ctrlKey && e.key.toLowerCase() === "c") {
-            e.preventDefault();
-            closeModal();
-            return;
-          }
           if (e.ctrlKey && e.key.toLowerCase() === "u") {
             e.preventDefault();
             m.filter = "";
@@ -684,17 +684,7 @@ export function initEvents() {
           renderHelpModal();
           return;
         }
-        if (e.key === "Escape") {
-          e.preventDefault();
-          if (m.filter) {
-            m.filter = "";
-            renderHelpModal();
-          } else {
-            closeModal();
-          }
-          return;
-        }
-        if (e.key === "?" || e.key === "q") {
+        if (e.key === "Escape" || e.key === "?" || e.key === "q") {
           e.preventDefault();
           closeModal();
           return;

@@ -21,27 +21,17 @@ export function recomputeRows(enterLocation = false) {
   const q = S.query.trim().toLowerCase();
 
   let list = [];
+  const archived = [];
   for (const s of all) {
-    // State filter
-    if (S.stateFilter === "archived") {
-      if (!s.archived) continue;
-    } else {
-      if (s.archived) continue;
-      if (S.stateFilter === "live" && s.state !== "live") continue;
-      if (S.stateFilter === "needs you" && !s.waiting) continue;
-      if (S.stateFilter === "working" && !(s.state === "live" && s.activity === "working")) continue;
-      if (S.stateFilter === "idle" && !(s.state === "live" && s.activity !== "working" && !s.waiting)) continue;
-    }
-
     const key = sessionKey(s);
     const places = membership.get(key);
     const stopped = s.state !== "live";
     const historyDim = stopped && ["live", "parent", "target"].includes(selLoc.kind);
     if (historyDim && S.locHideClosed) continue;
-    if (selLoc.kind === "none" && (s.location_key || places.length)) continue;
+    if (selLoc.kind === "none" && places.length) continue;
     if (selLoc.kind === "parent" && !places.some((l) => l.parent_key === selLoc.parentKey)) continue;
     if (selLoc.kind === "target" && !places.some((l) => l.key === selLoc.locKey)) continue;
-    if (selLoc.kind === "live" && stopped && !places.some((l) => l.live && (!S.muxFilter || locationOwner(l) === S.muxFilter))) continue;
+    if (selLoc.kind === "live" && !places.some((l) => l.live && l.window_id && (!S.muxFilter || locationOwner(l) === S.muxFilter))) continue;
     if (S.muxFilter && selLoc.kind !== "none") {
       if (s.host) continue;
       const prefix = (s.locator || "").split(":")[0];
@@ -52,6 +42,18 @@ export function recomputeRows(enterLocation = false) {
     if (S.hostFilter && (s.host || "local") !== S.hostFilter) {
       if (!enterLocation) continue;
       S.hostFilter = "";
+    }
+    if (S.stateFilter === "archived") {
+      if (!s.archived) continue;
+    } else {
+      if (s.archived) {
+        if (enterLocation) archived.push({ s, historyDim });
+        continue;
+      }
+      if (S.stateFilter === "live" && stopped) continue;
+      if (S.stateFilter === "needs you" && !s.waiting) continue;
+      if (S.stateFilter === "working" && (stopped || s.activity !== "working")) continue;
+      if (S.stateFilter === "idle" && (stopped || s.activity === "working" || s.waiting)) continue;
     }
 
     // Search / Filter query
@@ -70,6 +72,10 @@ export function recomputeRows(enterLocation = false) {
     }
 
     list.push({ s, historyDim });
+  }
+  if (!list.length && archived.length) {
+    S.stateFilter = "archived";
+    list = archived;
   }
 
   // Sort by S.sortColKey / S.sortDesc
@@ -580,7 +586,7 @@ export function renderPromptAndHints() {
         add(left, "x", r.closed ? "forget" : "close", confirmLocationCloseOrForget);
         if (!r.closed) add(left, "R", "rename", openRenameLocationModal);
         if (r.kind === "target" && !r.closed) {
-          add(left, "M", "move", () => openMoveOrSwapLocationModal("move"));
+          add(left, "M", ctrl.reorder ? "reorder" : "move", () => openMoveOrSwapLocationModal("move"));
           if (ctrl.swap) add(left, "S", "swap", () => openMoveOrSwapLocationModal("swap"));
         }
       }
@@ -1006,7 +1012,7 @@ export function adjustSelectedColWidth(delta) {
   const key = S.columns[S.selCol];
   if (!key) return;
   delete S.colSnapPrev[key];
-  S.colWidths[key] = Math.max(3, Math.min(90, colWidth(key) + delta));
+  S.colWidths[key] = Math.max(key === "spin" ? 1 : 3, Math.min(90, colWidth(key) + delta));
   renderSessions();
 }
 
@@ -1019,11 +1025,15 @@ export function snapSelectedColWidth() {
     delete S.colSnapPrev[key];
   } else {
     S.colSnapPrev[key] = colWidth(key);
-    let maxLen = colLabel(key).length + 2;
-    for (const r of S.rows) {
-      if (r.kind === "session") maxLen = Math.max(maxLen, cellPlainText(key, r.s).length + 1);
+    if (key === "spin") {
+      S.colWidths[key] = 1;
+    } else {
+      let maxLen = colLabel(key).length + 2;
+      for (const r of S.rows) {
+        if (r.kind === "session") maxLen = Math.max(maxLen, cellPlainText(key, r.s).length + 1);
+      }
+      S.colWidths[key] = Math.max(4, Math.min(80, maxLen));
     }
-    S.colWidths[key] = Math.max(4, Math.min(80, maxLen));
   }
   renderSessions();
 }
@@ -1314,13 +1324,19 @@ export async function activateLocationEnter() {
   }
 }
 
-export function acknowledgeSession(s) {
+export async function acknowledgeSession(s) {
   const key = sessionKey(s);
   if (!key) return;
-  S.ackedAt[key] = Math.max(Date.now(), sessionEventTime(s));
+  const eventTime = sessionEventTime(s) || Date.now();
   if (!S.readOnly && !sessionHost(s)) {
-    api(sessionPath(s, "/visit"), { method: "POST" }).catch(() => {});
+    try {
+      await api(sessionPath(s, "/visit"), { method: "POST" });
+    } catch (err) {
+      flash(`Could not record Session visit: ${err.message}`, true);
+      return;
+    }
   }
+  S.ackedAt[key] = Math.max(S.ackedAt[key] || 0, eventTime);
   buildLocationRows();
   renderLocations();
   renderSessions();
@@ -1341,8 +1357,8 @@ export async function focusHostSession(s) {
   if (!canMutateSession(s)) return;
   try {
     await api(sessionPath(s, "/focus"), { method: "POST" });
-    acknowledgeSession(s);
     flash(`focused ${displayName(s)} on host`);
+    await acknowledgeSession(s);
   } catch (err) {
     flash(err.message, true);
   }
