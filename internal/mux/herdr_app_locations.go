@@ -64,7 +64,7 @@ func (d desktop) StagePane(dst Location, command string) error {
 	}
 	args := desktopArgs{"pane": paneID, "direction": "right"}
 	if command != "" {
-		args["argv"] = shell.Command(command).Args
+		args["argv"] = shell.CommandArgv(command)
 	}
 	return desktopAction("pane.split", args, nil)
 }
@@ -85,7 +85,7 @@ func (d desktop) NewPane(dst Location, command string) error {
 	}
 	args := desktopArgs{"pane": state.Pane, "direction": "right"}
 	if command != "" {
-		args["argv"] = shell.Command(command).Args
+		args["argv"] = shell.CommandArgv(command)
 	}
 	return desktopAction("pane.split", args, nil)
 }
@@ -448,10 +448,10 @@ func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (str
 	if err != nil {
 		return "", err
 	}
-	argv := shell.Command(a.Command).Args
+	argv := shell.CommandArgv(a.Command)
 	if !cfg.MuxCloseOnExit {
 		if runtime.GOOS == "windows" {
-			argv = shell.Command(a.Command + "\nhc label $env:HC_TERMINAL_ID ax.session= ax.foreground=\n& " + shell.QuotePwsh(argv[0]) + " -NoLogo -NoExit").Args
+			argv = shell.CommandArgv(a.Command + "\nhc label $env:HC_TERMINAL_ID ax.session= ax.foreground=\n& " + shell.QuotePwsh(argv[0]) + " -NoLogo -NoExit")
 		} else {
 			argv = append([]string{"/bin/sh", "-c", `"$@"; hc label "$HC_TERMINAL_ID" ax.session= ax.foreground= >/dev/null 2>&1; exec "${SHELL:-/bin/sh}" -l`, "ax"}, argv...)
 		}

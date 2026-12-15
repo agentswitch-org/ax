@@ -78,7 +78,8 @@ Move live Session windows into another multiplexer Target.
 .BI "ax convert" " ID --to HARNESS [--dir PATH] [--allow-loss] [--json]"
 Convert a Session's active branch into another harness format.
 .TP
-.BI "ax serve" " [--listen ADDR] [--unix PATH] [--allow-remote] [--read-only]"
+.BI "ax serve" " [--listen ADDR] [--metrics-listen ADDR] [--unix PATH]"
+.BI "" " [--log-level error|info|debug] [--allow-remote] [--read-only]"
 .BI "" " [--no-terminal] [--no-ui]"
 Start the optional HTTP/SSE API and browser/mobile PWA viewport. Use
 .B ax serve hash-password
@@ -115,6 +116,11 @@ Base directory for configuration files (default:
 Base directory for AX runtime state, node identity, metadata, and serve tokens
 (default:
 .IR ~/.local/state ).
+.TP
+.B AX_LOG_LEVEL
+Server log level for
+.B ax serve
+(\fBerror\fR, \fBinfo\fR, or \fBdebug\fR; default \fBinfo\fR).
 .TP
 .B AX_SERVE_TOKEN
 Optional bearer token override for

@@ -60,7 +60,11 @@ func WriteFileExclusive(path string, data []byte, perm os.FileMode) error {
 }
 
 func writeFile(path string, data []byte, perm os.FileMode, publish func(string, string) error, createParents bool) error {
-	dir := filepath.Dir(path)
+	if path == "" || strings.ContainsRune(path, '\x00') {
+		return errors.New("invalid file path")
+	}
+	cleanPath := filepath.Clean(path)
+	dir := filepath.Dir(cleanPath)
 	tmp, err := os.CreateTemp(dir, ".ax-*")
 	if createParents && os.IsNotExist(err) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -80,7 +84,7 @@ func writeFile(path string, data []byte, perm os.FileMode, publish func(string, 
 	if err := os.Chmod(name, perm); err != nil {
 		return err
 	}
-	return publish(name, path)
+	return publish(name, cleanPath)
 }
 
 func WriteJSON(path string, v any) error {

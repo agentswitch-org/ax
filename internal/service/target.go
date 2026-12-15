@@ -145,6 +145,9 @@ var (
 )
 
 func defaultTmuxQueryRunner(ctx context.Context, tmuxBin, socket string, args ...string) ([]byte, error) {
+	if len(args) > 256 {
+		return nil, errors.New("too many tmux arguments")
+	}
 	argv := make([]string, 0, len(args)+2)
 	if socket != "" {
 		argv = append(argv, "-S", socket)

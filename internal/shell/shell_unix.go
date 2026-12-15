@@ -8,6 +8,8 @@ func splitQuoted(source string) ([]string, error) { return SplitPosix(source) }
 
 func Command(cmd string) *exec.Cmd { return exec.Command("sh", "-c", cmd) }
 
+func CommandArgv(cmd string) []string { return []string{"sh", "-c", cmd} }
+
 func Prefix() []string { return []string{"sh", "-c"} }
 
 func ExecReplaceArgs(cmd string) (string, []string) {

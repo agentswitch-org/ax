@@ -22,6 +22,10 @@ func Command(cmd string) *exec.Cmd {
 	return exec.Command(pwsh(), "-NoProfile", "-EncodedCommand", encodePwshCommand(cmd))
 }
 
+func CommandArgv(cmd string) []string {
+	return []string{pwsh(), "-NoProfile", "-EncodedCommand", encodePwshCommand(cmd)}
+}
+
 func Prefix() []string { return []string{pwsh(), "-NoProfile", "-Command"} }
 
 func ExecReplaceArgs(cmd string) (string, []string) {

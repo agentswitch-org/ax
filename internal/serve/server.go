@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -73,6 +74,8 @@ type Options struct {
 	EnableUI         bool
 	PingEvery        time.Duration
 	MaxBodySize      int64
+	LogLevel         LogLevel
+	LogWriter        io.Writer
 	PlanSessionTerm  func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error)
 	PlanLocationTerm func(context.Context, mux.Location) (service.TerminalPlan, error)
 }
@@ -87,6 +90,8 @@ type Server struct {
 	oidc             *OIDCAuthenticator
 	logoutURL        string
 	loginLimiter     *loginRateLimiter
+	logger           *ServerLogger
+	telemetry        *serveTelemetry
 	bootID           string
 	readOnly         bool
 	noTerminal       bool
@@ -142,6 +147,8 @@ func New(opts Options) (*Server, error) {
 		oidc:             opts.OIDC,
 		logoutURL:        strings.TrimSpace(opts.LogoutURL),
 		loginLimiter:     newLoginRateLimiter(loginFailureLimit, loginFailureWindow),
+		logger:           newServerLogger(opts.LogLevel, opts.LogWriter),
+		telemetry:        newServeTelemetry(),
 		bootID:           hex.EncodeToString(bootBytes[:]),
 		readOnly:         opts.ReadOnly,
 		noTerminal:       opts.NoTerminal,
@@ -190,13 +197,34 @@ func IsLoopbackAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// ServeHTTP handles incoming HTTP requests with security headers, auth, and
-// CSRF origin validation.
+// ServeHTTP handles incoming HTTP requests with security headers, auth,
+// CSRF origin validation, bounded Prometheus metrics, and structured logging.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	s.mux.ServeHTTP(w, r)
+	start := time.Now()
+	_, pattern := s.mux.Handler(r)
+	route, ok := boundedRoutes[pattern]
+	if !ok {
+		route = "unmatched"
+	}
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	s.mux.ServeHTTP(rec, r)
+	dur := time.Since(start)
+	s.telemetry.observeRequest(r.Method, route, rec.status, dur)
+	method := boundedMethod(r.Method)
+	ms := dur.Milliseconds()
+	switch {
+	case rec.status >= 500:
+		s.logger.Error("http_request", "method", method, "route", route, "status", rec.status, "duration_ms", ms)
+	case rec.status == http.StatusUnauthorized || rec.status == http.StatusForbidden || rec.status == http.StatusTooManyRequests:
+		s.logger.Info("http_auth_rejected", "method", method, "route", route, "status", rec.status, "duration_ms", ms)
+	case route == "/assets" || route == "/manifest.webmanifest" || route == "/api/v1/health":
+		s.logger.Debug("http_request", "method", method, "route", route, "status", rec.status, "duration_ms", ms)
+	default:
+		s.logger.Info("http_request", "method", method, "route", route, "status", rec.status, "duration_ms", ms)
+	}
 }
 
 func (s *Server) routes() {
@@ -264,6 +292,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		id, ok := s.authenticate(r)
 		if !ok {
+			s.telemetry.recordAuthFailure("unauthorized")
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
@@ -279,6 +308,7 @@ func (s *Server) requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if !s.sameOrigin(r) {
+			s.telemetry.recordAuthFailure("forbidden")
 			writeError(w, http.StatusForbidden, "cross-origin mutation rejected")
 			return
 		}
@@ -290,6 +320,7 @@ func (s *Server) requireWrite(next http.HandlerFunc) http.HandlerFunc {
 	return s.requireSameOrigin(s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id, _ := IdentityFromContext(r.Context())
 		if s.readOnly || id.ReadOnly {
+			s.telemetry.recordAuthFailure("forbidden")
 			writeError(w, http.StatusForbidden, "server is running in read-only mode")
 			return
 		}
@@ -366,6 +397,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	clientIP := s.proxy.ClientIP(r)
 	done, ok := s.loginLimiter.Acquire(clientIP)
 	if !ok {
+		s.telemetry.recordAuthFailure("rate_limited")
 		writeError(w, http.StatusTooManyRequests, ErrTooManyAttempts.Error())
 		return
 	}
@@ -383,6 +415,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusBadRequest
 		} else {
 			done(true)
+			s.telemetry.recordAuthFailure("unauthorized")
 		}
 		writeError(w, status, err.Error())
 		return
@@ -515,6 +548,17 @@ func (s *Server) handleAdapters(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if f := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format"))); f == "prom" || f == "prometheus" {
+		body, err := s.RenderProm(r)
+		if err != nil {
+			writeServiceErr(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, body)
+		return
+	}
 	res, err := s.svc.Metrics(r.Context())
 	if err != nil {
 		writeServiceErr(w, err)
@@ -541,6 +585,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	ch, unsub := s.svc.Subscribe(ctx)
 	defer unsub()
+
+	s.telemetry.streamOpen("sse")
+	s.logger.Debug("stream_open", "kind", "sse")
+	defer func() {
+		s.telemetry.streamClose("sse")
+		s.logger.Debug("stream_close", "kind", "sse")
+	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")

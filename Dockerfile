@@ -16,7 +16,7 @@
 #     -v "$HOME/.ssh:/etc/ax-ssh:ro" \
 #     ax:local
 
-ARG GO_VERSION=1.26
+ARG GO_VERSION=1.26.12
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS builder
 WORKDIR /src
@@ -47,7 +47,8 @@ LABEL org.opencontainers.image.title="ax" \
       org.opencontainers.image.url="https://agentswitch.org" \
       org.opencontainers.image.licenses="MIT"
 
-RUN apk add --no-cache openssh-client ca-certificates tzdata \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache openssh-client ca-certificates tzdata \
     && addgroup -g 1000 -S ax \
     && adduser -u 1000 -S -G ax -h /home/ax -s /sbin/nologin ax \
     && mkdir -p /etc/ax /var/lib/ax /home/ax/.ssh \

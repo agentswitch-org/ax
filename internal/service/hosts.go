@@ -295,6 +295,9 @@ func (s *Service) BrowseHostDirs(ctx context.Context, hostName, query string) (H
 	hostName = strings.TrimSpace(hostName)
 	query = strings.TrimSpace(query)
 	if hostName == "" || strings.EqualFold(hostName, "local") {
+		if strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
+			return HostDirsResult{}, fmt.Errorf("%w: local filesystem browsing is disabled in stateless gateway mode", ErrInvalidInput)
+		}
 		return browseLocalHostDirs(cfg, s.indexFn(cfg), query), nil
 	}
 	h, ok := findConfiguredHost(cfg, hostName)
@@ -350,7 +353,7 @@ func browseLocalHostDirs(cfg config.Config, sessions []session.Session, query st
 	if prefix == "" || prefix == "~" {
 		prefix = home
 	} else {
-		prefix = config.ExpandHome(prefix)
+		prefix = filepath.Clean(config.ExpandHome(prefix))
 	}
 	parent := prefix
 	leaf := ""
@@ -358,7 +361,7 @@ func browseLocalHostDirs(cfg config.Config, sessions []session.Session, query st
 	if fi, err := os.Stat(prefix); err == nil && fi.IsDir() {
 		exists = true
 	} else if query != "" {
-		parent = filepath.Dir(prefix)
+		parent = filepath.Clean(filepath.Dir(prefix))
 		leaf = strings.ToLower(filepath.Base(prefix))
 	}
 	var dirs []string
@@ -366,6 +369,9 @@ func browseLocalHostDirs(cfg config.Config, sessions []session.Session, query st
 		showHidden := strings.HasPrefix(leaf, ".")
 		for _, e := range entries {
 			name := e.Name()
+			if !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\\x00") {
+				continue
+			}
 			if !showHidden && strings.HasPrefix(name, ".") {
 				continue
 			}

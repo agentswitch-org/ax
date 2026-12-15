@@ -152,8 +152,8 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		writeError(w, http.StatusInternalServerError, "empty terminal command")
 		return
 	}
-	cols := clampInt(parseIntParam(r, "cols", 120), 20, 400)
-	rows := clampInt(parseIntParam(r, "rows", 36), 5, 200)
+	cols := parseUint16Param(r, "cols", 120, 20, 400)
+	rows := parseUint16Param(r, "rows", 36, 5, 200)
 
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  8192,
@@ -164,6 +164,12 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 	if err != nil {
 		return
 	}
+	s.telemetry.streamOpen("terminal")
+	s.logger.Debug("stream_open", "kind", "terminal")
+	defer func() {
+		s.telemetry.streamClose("terminal")
+		s.logger.Debug("stream_close", "kind", "terminal")
+	}()
 	ctx, cancel, writer := s.webSocketStream(r, conn)
 	defer cancel()
 	if ctx.Err() != nil {
@@ -174,7 +180,7 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		_ = writer.text(map[string]any{"type": "error", "message": err.Error()})
 		return
 	}
-	if len(plan.Argv) == 0 {
+	if len(plan.Argv) == 0 || strings.TrimSpace(plan.Argv[0]) == "" || strings.ContainsAny(plan.Argv[0], "\x00\r\n") {
 		_ = writer.text(map[string]any{"type": "error", "message": "empty terminal command"})
 		return
 	}
@@ -190,8 +196,8 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 	cmd.Env = buildChildEnv(plan.Env, plan.UnsetEnv)
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{
-		Rows: uint16(rows),
-		Cols: uint16(cols),
+		Rows: rows,
+		Cols: cols,
 	})
 	if err != nil {
 		_ = writer.text(map[string]any{"type": "error", "message": "start pty: " + err.Error()})
@@ -273,11 +279,11 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		case websocket.TextMessage:
 			var ctrl termControlMsg
 			if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "resize" {
-				c := clampInt(ctrl.Cols, 20, 400)
-				rr := clampInt(ctrl.Rows, 5, 200)
+				c := clampUint16(ctrl.Cols, 20, 400)
+				rr := clampUint16(ctrl.Rows, 5, 200)
 				_ = pty.Setsize(ptmx, &pty.Winsize{
-					Rows: uint16(rr),
-					Cols: uint16(c),
+					Rows: rr,
+					Cols: c,
 				})
 			}
 		}
@@ -307,19 +313,16 @@ func buildChildEnv(set map[string]string, unset []string) []string {
 	return out
 }
 
-func parseIntParam(r *http.Request, key string, def int) int {
+func parseUint16Param(r *http.Request, key string, def, lo, hi uint16) uint16 {
 	raw := strings.TrimSpace(r.URL.Query().Get(key))
 	if raw == "" {
 		return def
 	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n <= 0 {
+	n, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || n == 0 {
 		return def
 	}
-	return n
-}
-
-func clampInt(v, lo, hi int) int {
+	v := uint16(n)
 	if v < lo {
 		return lo
 	}
@@ -327,4 +330,14 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+func clampUint16(v int, lo, hi uint16) uint16 {
+	if v < int(lo) {
+		return lo
+	}
+	if v > int(hi) {
+		return hi
+	}
+	return uint16(v)
 }

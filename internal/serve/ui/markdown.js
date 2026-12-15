@@ -369,7 +369,7 @@
     }
 
     if (lang === "html") {
-      return line.replace(/(<!--.*?-->)|(<\/?[A-Za-z0-9:-]+)|(\/?>)|("[^"]*"|'[^']*')/g, (m, cmt, tag, end, str) => {
+      return line.replace(/(<!--.*?--!?>)|(<\/?[A-Za-z0-9:-]+)|(\/?>)|("[^"]*"|'[^']*')/g, (m, cmt, tag, end, str) => {
         if (cmt) return tokSpan("tok-cmt", cmt, q);
         if (tag) return tokSpan("tok-kw", tag, q);
         if (end) return tokSpan("tok-kw", end, q);

@@ -51,13 +51,20 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 	if sc.Listen != "" {
 		listenAddr = sc.Listen
 	}
+	metricsListenAddr := sc.MetricsListen
 	unixPath := ""
 	if sc.Unix != "" {
 		unixPath = config.ExpandHome(sc.Unix)
 	}
+	logLevelRaw := os.Getenv("AX_LOG_LEVEL")
+	if sc.LogLevel != "" {
+		logLevelRaw = sc.LogLevel
+	}
 	token := ""
+	tokenFromEnv := false
 	if sc.TokenAuthOn() {
 		token = os.Getenv("AX_SERVE_TOKEN")
+		tokenFromEnv = strings.TrimSpace(token) != ""
 	}
 	cliTokenSet := false
 	readOnly := sc.ReadOnly
@@ -98,6 +105,16 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		case strings.HasPrefix(arg, "--listen="):
 			listenAddr = strings.TrimPrefix(arg, "--listen=")
 			cliListenSet = true
+		case arg == "--metrics-listen" && i+1 < len(args):
+			metricsListenAddr = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(arg, "--metrics-listen="):
+			metricsListenAddr = strings.TrimSpace(strings.TrimPrefix(arg, "--metrics-listen="))
+		case arg == "--log-level" && i+1 < len(args):
+			logLevelRaw = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--log-level="):
+			logLevelRaw = strings.TrimPrefix(arg, "--log-level=")
 		case arg == "--unix" && i+1 < len(args):
 			unixPath = config.ExpandHome(args[i+1])
 			cliUnixSet = true
@@ -108,10 +125,12 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		case arg == "--token" && i+1 < len(args):
 			token = args[i+1]
 			cliTokenSet = strings.TrimSpace(token) != ""
+			tokenFromEnv = false
 			i++
 		case strings.HasPrefix(arg, "--token="):
 			token = strings.TrimPrefix(arg, "--token=")
 			cliTokenSet = strings.TrimSpace(token) != ""
+			tokenFromEnv = false
 		case arg == "--public-url" && i+1 < len(args):
 			publicURL = strings.TrimRight(strings.TrimSpace(args[i+1]), "/")
 			i++
@@ -153,9 +172,25 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		unixPath = ""
 	}
 
+	logLevel, err := serve.ParseLogLevel(logLevelRaw)
+	if err != nil {
+		fmt.Fprintf(stderr, "ax serve: %v\n", err)
+		return 2
+	}
+
 	if unixPath == "" && !serve.IsLoopbackAddr(listenAddr) && !allowRemote {
 		fmt.Fprintf(stderr, "ax serve: refusing to bind non-loopback address %q without --allow-remote (or server.allow_remote = true)\n", listenAddr)
 		return 2
+	}
+	if metricsListenAddr != "" {
+		if unixPath == "" && metricsListenAddr == listenAddr {
+			fmt.Fprintf(stderr, "ax serve: --metrics-listen %q must differ from --listen\n", metricsListenAddr)
+			return 2
+		}
+		if !serve.IsLoopbackAddr(metricsListenAddr) && !allowRemote {
+			fmt.Fprintf(stderr, "ax serve: refusing to bind non-loopback metrics address %q without --allow-remote (or server.allow_remote = true)\n", metricsListenAddr)
+			return 2
+		}
 	}
 
 	proxyPolicy, err := serve.NewProxyPolicy(trustedProxies, publicURL, trustedOrigins)
@@ -279,6 +314,8 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		ReadOnly:   readOnly,
 		NoTerminal: noTerminal,
 		EnableUI:   enableUI,
+		LogLevel:   logLevel,
+		LogWriter:  stderr,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "ax serve: %v\n", err)
@@ -314,6 +351,24 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var (
+		metricsLn  net.Listener
+		metricsSrv *http.Server
+	)
+	if metricsListenAddr != "" {
+		metricsLn, err = net.Listen("tcp", metricsListenAddr)
+		if err != nil {
+			fmt.Fprintf(stderr, "ax serve: listen metrics %s: %v\n", metricsListenAddr, err)
+			return 1
+		}
+		defer metricsLn.Close()
+		metricsSrv = &http.Server{
+			Handler:           handler.MetricsHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return ctx },
+		}
+	}
+
 	httpSrv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -327,6 +382,9 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
+		if metricsSrv != nil {
+			_ = metricsSrv.Shutdown(shutCtx)
+		}
 	}()
 
 	modeLabel := "read-write"
@@ -334,13 +392,13 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		modeLabel = "read-only"
 	}
 	if unixPath != "" {
-		fmt.Fprintf(stdout, "ax serve listening on unix://%s (%s, auth: %s)\n", unixPath, modeLabel, strings.Join(authLabels, "+"))
+		fmt.Fprintf(stdout, "ax serve listening on unix://%s (%s, auth: %s, log_level: %s)\n", unixPath, modeLabel, strings.Join(authLabels, "+"), logLevel.String())
 	} else {
-		fmt.Fprintf(stdout, "ax serve listening on http://%s (%s, auth: %s)\n", ln.Addr().String(), modeLabel, strings.Join(authLabels, "+"))
+		fmt.Fprintf(stdout, "ax serve listening on http://%s (%s, auth: %s, log_level: %s)\n", ln.Addr().String(), modeLabel, strings.Join(authLabels, "+"), logLevel.String())
 		urls := reachableServeURLs(ln.Addr().String(), publicURL)
 		if enableUI {
 			for _, base := range urls {
-				if tokenEnabled && len(providers) == 1 {
+				if tokenEnabled && len(providers) == 1 && !tokenFromEnv {
 					fmt.Fprintf(stdout, "Open in browser: %s/?token=%s\n", base, token)
 				} else {
 					fmt.Fprintf(stdout, "Open in browser: %s/\n", base)
@@ -357,8 +415,23 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
+	if metricsLn != nil {
+		fmt.Fprintf(stdout, "Prometheus metrics listening on http://%s/metrics\n", metricsLn.Addr().String())
+	}
 	if tokenEnabled {
-		fmt.Fprintf(stdout, "Bearer token: %s\n", token)
+		if tokenFromEnv {
+			fmt.Fprintln(stdout, "Bearer token: (configured via AX_SERVE_TOKEN)")
+		} else if len(providers) == 1 {
+			fmt.Fprintf(stdout, "Bearer token: %s\n", token)
+		}
+	}
+
+	if metricsSrv != nil {
+		go func() {
+			if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				fmt.Fprintf(stderr, "ax serve metrics: %v\n", err)
+			}
+		}()
 	}
 
 	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -502,7 +575,9 @@ func serveUsage(w io.Writer) {
 
 Options:
   --listen ADDR           TCP address to bind (default 127.0.0.1:7742, or [server].listen)
+  --metrics-listen ADDR   Optional private Prometheus /metrics TCP address (e.g. 127.0.0.1:9090)
   --unix PATH             Bind a mode-0600 Unix domain socket instead of TCP
+  --log-level LEVEL       Server log level: error, info (default), or debug (or $AX_LOG_LEVEL)
   --token TOKEN           Bearer token (defaults to $AX_SERVE_TOKEN or ~/.local/state/ax/serve-token)
   --read-only             Disable all mutating API routes and UI controls
   --no-terminal           Disable interactive browser PTY WebSocket attach

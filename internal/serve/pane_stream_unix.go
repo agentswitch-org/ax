@@ -55,6 +55,12 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	s.telemetry.streamOpen("pane")
+	s.logger.Debug("stream_open", "kind", "pane")
+	defer func() {
+		s.telemetry.streamClose("pane")
+		s.logger.Debug("stream_close", "kind", "pane")
+	}()
 	runCtx, cancel, writer := s.webSocketStream(r, conn)
 	defer cancel()
 	if runCtx.Err() != nil {

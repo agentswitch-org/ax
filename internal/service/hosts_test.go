@@ -224,6 +224,9 @@ func TestSecurityBoundariesAndDoubleLaunchGuards(t *testing.T) {
 	if _, err := noMuxSvc.PlanSessionTerminal(context.Background(), "sess-live-1", TerminalOptions{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("PlanSessionTerminal without persistent mux = %v, want ErrInvalidInput", err)
 	}
+	if _, err := noMuxSvc.BrowseHostDirs(context.Background(), "local", "~"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("BrowseHostDirs(local) with mux=none = %v, want ErrInvalidInput", err)
+	}
 
 	// B7: Resume(Yolo: true) on an already-live session calls SetPermissions instead of launching a duplicate.
 	fm.inv.Panes = append(fm.inv.Panes, mux.Pane{

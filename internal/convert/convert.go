@@ -251,7 +251,26 @@ func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error
 	case "codex":
 		result.Path = filepath.Join(root, "sessions", now.Format("2006/01/02"), "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+result.ID+".jsonl")
 	}
+	if err := ensureWithinRoot(root, result.Path); err != nil {
+		return result, err
+	}
 	return result, axdir.WriteFileExclusive(result.Path, data, 0o600)
+}
+
+func ensureWithinRoot(root, target string) error {
+	cleanRoot, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		return fmt.Errorf("invalid destination root: %w", err)
+	}
+	cleanTarget, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return fmt.Errorf("invalid destination path: %w", err)
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "" || rel == "." || !filepath.IsLocal(rel) {
+		return fmt.Errorf("destination path escapes destination store root")
+	}
+	return nil
 }
 
 func targetRoot(h config.Harness) (string, error) {

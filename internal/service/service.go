@@ -978,6 +978,107 @@ func (s *Service) Metrics(ctx context.Context) (metrics.Snapshot, error) {
 	return metrics.Build(cfg, models.Load()), nil
 }
 
+// ObservabilitySummary contains strictly aggregate, bounded-cardinality counts
+// suitable for Prometheus scraping without exposing session IDs, prompts, or
+// raw paths, and without blocking the scrape on synchronous remote SSH calls.
+type ObservabilitySummary struct {
+	LocalMetrics     metrics.Snapshot
+	SessionStates    map[string]int  // bounded keys: working, waiting, idle, stopped, archived
+	PeerStatusCounts map[string]int  // bounded keys: online, offline, checking
+	PeerUp           map[string]bool // statically configured [[host]] names only
+}
+
+// ObservabilitySummary returns passive, bounded aggregate metrics for `ax serve`.
+// It reuses metrics.Build for local indexed sessions and reads cached peer state
+// (triggering non-blocking background peer refresh when stale).
+func (s *Service) ObservabilitySummary(ctx context.Context) (ObservabilitySummary, error) {
+	if err := ctx.Err(); err != nil {
+		return ObservabilitySummary{}, err
+	}
+	cfg, _, err := s.configAndMux()
+	if err != nil {
+		return ObservabilitySummary{}, err
+	}
+	out := ObservabilitySummary{
+		SessionStates: map[string]int{
+			"working":  0,
+			"waiting":  0,
+			"idle":     0,
+			"stopped":  0,
+			"archived": 0,
+		},
+		PeerStatusCounts: map[string]int{
+			"online":   0,
+			"offline":  0,
+			"checking": 0,
+		},
+		PeerUp: map[string]bool{},
+	}
+	if !strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
+		out.LocalMetrics = metrics.Build(cfg, models.Load())
+	}
+
+	// Count cached local sessions if a snapshot has been observed; otherwise
+	// fall back to LocalMetrics indexed count as stopped.
+	s.hubMu.Lock()
+	lastSnap := s.last
+	s.hubMu.Unlock()
+	if lastSnap != nil {
+		for _, sv := range lastSnap.Sessions {
+			if sv.Host != "" {
+				continue
+			}
+			out.SessionStates[classifySessionState(sv.Archived, sv.State, sv.Activity, sv.Waiting)]++
+		}
+	} else {
+		out.SessionStates["stopped"] += len(out.LocalMetrics.Sessions)
+	}
+
+	hosts := hostreg.Merge(cfg.Hosts)
+	if len(hosts) > 0 {
+		peerSessions, peerRT, _, peerStatuses := s.peerSnapshot(hosts, cfg.NodeID)
+		for _, h := range hosts {
+			st := peerStatuses[h.Name]
+			if st == "" {
+				st = "checking"
+			}
+			switch st {
+			case "online":
+				out.PeerStatusCounts["online"]++
+				out.PeerUp[h.Name] = true
+			case "offline":
+				out.PeerStatusCounts["offline"]++
+				out.PeerUp[h.Name] = false
+			default:
+				out.PeerStatusCounts["checking"]++
+				out.PeerUp[h.Name] = false
+			}
+		}
+		for _, ps := range peerSessions {
+			key := ps.Host + "/" + ps.ID
+			rt := peerRT[key]
+			out.SessionStates[classifySessionState(ps.Archived, rt.State, rt.Activity, rt.Waiting)]++
+		}
+	}
+	return out, nil
+}
+
+func classifySessionState(archived bool, st, act, waiting string) string {
+	if archived {
+		return "archived"
+	}
+	if st != state.Live {
+		return "stopped"
+	}
+	if waiting != "" {
+		return "waiting"
+	}
+	if act == state.Working {
+		return "working"
+	}
+	return "idle"
+}
+
 // Focus switches the active multiplexer to the running Target owning session id.
 func (s *Service) Focus(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {

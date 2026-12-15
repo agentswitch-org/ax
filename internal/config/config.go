@@ -59,7 +59,9 @@ func (a Adapter) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
 // ServerConfig configures the optional `ax serve` HTTP/SSE API and Web Companion.
 type ServerConfig struct {
 	Listen         string          `toml:"listen"`
+	MetricsListen  string          `toml:"metrics_listen"`
 	Unix           string          `toml:"unix"`
+	LogLevel       string          `toml:"log_level"`
 	AllowRemote    bool            `toml:"allow_remote"`
 	ReadOnly       bool            `toml:"read_only"`
 	NoTerminal     bool            `toml:"no_terminal"`
@@ -368,9 +370,25 @@ func Load() (Config, error) {
 // or TUI commands.
 func (s *ServerConfig) Validate() error {
 	s.Listen = strings.TrimSpace(s.Listen)
+	s.MetricsListen = strings.TrimSpace(s.MetricsListen)
 	s.Unix = strings.TrimSpace(s.Unix)
+	s.LogLevel = strings.ToLower(strings.TrimSpace(s.LogLevel))
 	s.Poll = strings.TrimSpace(s.Poll)
 	s.PublicURL = strings.TrimRight(strings.TrimSpace(s.PublicURL), "/")
+	switch s.LogLevel {
+	case "", "error", "info", "debug":
+	default:
+		return fmt.Errorf("server.log_level must be one of \"error\", \"info\", \"debug\", got %q", s.LogLevel)
+	}
+	if s.MetricsListen != "" {
+		effectiveListen := s.Listen
+		if effectiveListen == "" && s.Unix == "" {
+			effectiveListen = "127.0.0.1:7742"
+		}
+		if s.MetricsListen == effectiveListen {
+			return fmt.Errorf("server.metrics_listen %q must differ from server.listen", s.MetricsListen)
+		}
+	}
 	if s.Poll != "" {
 		d, err := time.ParseDuration(s.Poll)
 		if err != nil || d <= 0 {
@@ -518,10 +536,10 @@ func ExpandHome(p string) string {
 }
 
 func DirExists(p string) bool {
-	if p == "" {
+	if p == "" || strings.ContainsAny(p, "\x00\r\n") {
 		return false
 	}
-	info, err := os.Stat(ExpandHome(p))
+	info, err := os.Stat(filepath.Clean(ExpandHome(p)))
 	return err == nil && info.IsDir()
 }
 
