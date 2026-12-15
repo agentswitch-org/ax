@@ -1,0 +1,4 @@
+name: "AX CodeQL Config"
+
+paths-ignore:
+  - internal/serve/ui/vendor
