@@ -10,9 +10,6 @@ default_location = "live"
 
 [server]
 listen = "0.0.0.0:7742"
-# Optional dedicated private Prometheus scrape listener (expose via ClusterIP/ServiceMonitor only).
-# metrics_listen = "0.0.0.0:9090"
-# Log verbosity: "error", "info" (default), or "debug".
 log_level = "info"
 allow_remote = true
 read_only = false

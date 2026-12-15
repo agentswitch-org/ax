@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -90,7 +91,7 @@ type Server struct {
 	oidc             *OIDCAuthenticator
 	logoutURL        string
 	loginLimiter     *loginRateLimiter
-	logger           *ServerLogger
+	logger           *slog.Logger
 	telemetry        *serveTelemetry
 	bootID           string
 	readOnly         bool
@@ -197,8 +198,6 @@ func IsLoopbackAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// ServeHTTP handles incoming HTTP requests with security headers, auth,
-// CSRF origin validation, bounded Prometheus metrics, and structured logging.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")

@@ -978,19 +978,13 @@ func (s *Service) Metrics(ctx context.Context) (metrics.Snapshot, error) {
 	return metrics.Build(cfg, models.Load()), nil
 }
 
-// ObservabilitySummary contains strictly aggregate, bounded-cardinality counts
-// suitable for Prometheus scraping without exposing session IDs, prompts, or
-// raw paths, and without blocking the scrape on synchronous remote SSH calls.
 type ObservabilitySummary struct {
 	LocalMetrics     metrics.Snapshot
-	SessionStates    map[string]int  // bounded keys: working, waiting, idle, stopped, archived
-	PeerStatusCounts map[string]int  // bounded keys: online, offline, checking
-	PeerUp           map[string]bool // statically configured [[host]] names only
+	SessionStates    map[string]int
+	PeerStatusCounts map[string]int
+	PeerUp           map[string]bool
 }
 
-// ObservabilitySummary returns passive, bounded aggregate metrics for `ax serve`.
-// It reuses metrics.Build for local indexed sessions and reads cached peer state
-// (triggering non-blocking background peer refresh when stale).
 func (s *Service) ObservabilitySummary(ctx context.Context) (ObservabilitySummary, error) {
 	if err := ctx.Err(); err != nil {
 		return ObservabilitySummary{}, err
@@ -1018,8 +1012,6 @@ func (s *Service) ObservabilitySummary(ctx context.Context) (ObservabilitySummar
 		out.LocalMetrics = metrics.Build(cfg, models.Load())
 	}
 
-	// Count cached local sessions if a snapshot has been observed; otherwise
-	// fall back to LocalMetrics indexed count as stopped.
 	s.hubMu.Lock()
 	lastSnap := s.last
 	s.hubMu.Unlock()

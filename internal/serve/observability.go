@@ -4,10 +4,10 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,8 +17,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/metrics"
 )
 
-// LogLevel defines the three supported verbosity levels for `ax serve`:
-// error, info (default), and debug.
 type LogLevel int
 
 const (
@@ -27,7 +25,6 @@ const (
 	LogLevelDebug
 )
 
-// ParseLogLevel parses "error", "info" (or empty default), or "debug".
 func ParseLogLevel(raw string) (LogLevel, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "info":
@@ -41,7 +38,6 @@ func ParseLogLevel(raw string) (LogLevel, error) {
 	}
 }
 
-// String returns the canonical lowercase name of the log level.
 func (l LogLevel) String() string {
 	switch l {
 	case LogLevelError:
@@ -53,122 +49,28 @@ func (l LogLevel) String() string {
 	}
 }
 
-// ServerLogger writes bounded, key=value server log lines to an io.Writer
-// (stderr for `ax serve`) without emitting session IDs, prompts, raw URLs,
-// query strings, credentials, or user identities.
-type ServerLogger struct {
-	mu    sync.Mutex
-	level LogLevel
-	out   io.Writer
-	now   func() time.Time
+func (l LogLevel) slogLevel() slog.Level {
+	switch l {
+	case LogLevelError:
+		return slog.LevelError
+	case LogLevelDebug:
+		return slog.LevelDebug
+	default:
+		return slog.LevelInfo
+	}
 }
 
-func newServerLogger(level LogLevel, out io.Writer) *ServerLogger {
+func newServerLogger(level LogLevel, out io.Writer) *slog.Logger {
 	if out == nil {
 		out = io.Discard
 	}
-	return &ServerLogger{
-		level: level,
-		out:   out,
-		now:   time.Now,
-	}
+	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{
+		Level: level.slogLevel(),
+	}))
 }
 
-func (l *ServerLogger) Level() LogLevel {
-	if l == nil {
-		return LogLevelInfo
-	}
-	return l.level
-}
-
-func (l *ServerLogger) enabled(lvl LogLevel) bool {
-	return l != nil && l.out != nil && l.out != io.Discard && lvl <= l.level
-}
-
-func (l *ServerLogger) log(lvl LogLevel, event string, kv ...any) {
-	if !l.enabled(lvl) {
-		return
-	}
-	var b strings.Builder
-	b.WriteString(l.now().UTC().Format(time.RFC3339))
-	b.WriteString(" level=")
-	b.WriteString(lvl.String())
-	b.WriteString(" event=")
-	b.WriteString(sanitizeLogToken(event))
-	for i := 0; i+1 < len(kv); i += 2 {
-		k, ok := kv[i].(string)
-		if !ok || k == "" {
-			continue
-		}
-		b.WriteByte(' ')
-		b.WriteString(sanitizeLogToken(k))
-		b.WriteByte('=')
-		b.WriteString(formatLogValue(kv[i+1]))
-	}
-	b.WriteByte('\n')
-
-	l.mu.Lock()
-	_, _ = io.WriteString(l.out, b.String())
-	l.mu.Unlock()
-}
-
-func (l *ServerLogger) Error(event string, kv ...any) { l.log(LogLevelError, event, kv...) }
-func (l *ServerLogger) Info(event string, kv ...any)  { l.log(LogLevelInfo, event, kv...) }
-func (l *ServerLogger) Debug(event string, kv ...any) { l.log(LogLevelDebug, event, kv...) }
-
-func sanitizeLogToken(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' {
-			b.WriteByte(c)
-		}
-	}
-	if b.Len() == 0 {
-		return "unknown"
-	}
-	return b.String()
-}
-
-func formatLogValue(v any) string {
-	switch val := v.(type) {
-	case int:
-		return strconv.Itoa(val)
-	case int64:
-		return strconv.FormatInt(val, 10)
-	case uint64:
-		return strconv.FormatUint(val, 10)
-	case bool:
-		return strconv.FormatBool(val)
-	case float64:
-		return strconv.FormatFloat(val, 'f', 3, 64)
-	case string:
-		if val == "" {
-			return `""`
-		}
-		needsQuote := false
-		for i := 0; i < len(val); i++ {
-			c := val[i]
-			if c <= ' ' || c == '"' || c == '=' || c == '\\' || c >= 0x7f {
-				needsQuote = true
-				break
-			}
-		}
-		if !needsQuote {
-			return val
-		}
-		return strconv.Quote(val)
-	default:
-		return strconv.Quote(fmt.Sprint(v))
-	}
-}
-
-// Prometheus histogram buckets (seconds) tuned for local/SSH-backed HTTP APIs.
 var httpDurationBuckets = [...]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
-// Bounded route allowlist mapped from Go http.ServeMux patterns so raw URLs,
-// session IDs, hostnames, and query parameters never enter labels or logs.
 var boundedRoutes = map[string]string{
 	"GET /{$}":                               "/",
 	"GET /manifest.webmanifest":              "/manifest.webmanifest",
@@ -373,8 +275,6 @@ func promEscape(v string) string {
 	return v
 }
 
-// RenderProm renders Prometheus 0.0.4 exposition text combining existing
-// internal/metrics.RenderProm session metrics with bounded ax serve telemetry.
 func (s *Server) RenderProm(r *http.Request) (string, error) {
 	summary, err := s.svc.ObservabilitySummary(r.Context())
 	if err != nil {
@@ -382,10 +282,8 @@ func (s *Server) RenderProm(r *http.Request) (string, error) {
 	}
 
 	var b strings.Builder
-	// 1. Reuse existing aggregate session metrics from internal/metrics.
 	b.WriteString(metrics.RenderProm(summary.LocalMetrics))
 
-	// 2. Service process health and build info.
 	fmt.Fprintln(&b, "# HELP ax_serve_up Whether the ax serve process is running (always 1).")
 	fmt.Fprintln(&b, "# TYPE ax_serve_up gauge")
 	fmt.Fprintln(&b, "ax_serve_up 1")
@@ -398,14 +296,12 @@ func (s *Server) RenderProm(r *http.Request) (string, error) {
 	fmt.Fprintln(&b, "# TYPE ax_serve_start_time_seconds gauge")
 	fmt.Fprintf(&b, "ax_serve_start_time_seconds %d\n", s.telemetry.startedAt.Unix())
 
-	// 3. Aggregate session states (local + cached online peers; bounded 5-state set).
 	fmt.Fprintln(&b, "# HELP ax_serve_sessions Aggregate session count by runtime state across local and online peer hosts.")
 	fmt.Fprintln(&b, "# TYPE ax_serve_sessions gauge")
 	for _, st := range [...]string{"working", "waiting", "idle", "stopped", "archived"} {
 		fmt.Fprintf(&b, "ax_serve_sessions{state=\"%s\"} %d\n", st, summary.SessionStates[st])
 	}
 
-	// 4. Configured peer availability (bounded strictly to static [[host]] entries).
 	fmt.Fprintln(&b, "# HELP ax_serve_peers Count of configured remote peer hosts by connectivity status.")
 	fmt.Fprintln(&b, "# TYPE ax_serve_peers gauge")
 	for _, st := range [...]string{"online", "offline", "checking"} {
@@ -428,14 +324,12 @@ func (s *Server) RenderProm(r *http.Request) (string, error) {
 		}
 	}
 
-	// 5. Active live streams (bounded 3-kind set).
 	fmt.Fprintln(&b, "# HELP ax_serve_active_streams Currently open live event and terminal streams.")
 	fmt.Fprintln(&b, "# TYPE ax_serve_active_streams gauge")
 	fmt.Fprintf(&b, "ax_serve_active_streams{kind=\"sse\"} %d\n", s.telemetry.sseStreams.Load())
 	fmt.Fprintf(&b, "ax_serve_active_streams{kind=\"terminal\"} %d\n", s.telemetry.terminalStreams.Load())
 	fmt.Fprintf(&b, "ax_serve_active_streams{kind=\"pane\"} %d\n", s.telemetry.paneStreams.Load())
 
-	// Snapshot HTTP counters & histograms under lock.
 	s.telemetry.mu.Lock()
 	reqs := make([]reqMetricKey, 0, len(s.telemetry.requests))
 	reqVals := make(map[reqMetricKey]uint64, len(s.telemetry.requests))
@@ -526,9 +420,6 @@ func (s *Server) RenderProm(r *http.Request) (string, error) {
 	return b.String(), nil
 }
 
-// MetricsHandler returns a dedicated least-privilege HTTP handler serving ONLY
-// Prometheus text exposition on GET /metrics (for private loopback or cluster
-// Prometheus scraping without exposing /api/v1/* or the UI).
 func (s *Server) MetricsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
