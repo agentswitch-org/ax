@@ -3,34 +3,19 @@ import { showAuthGate } from "./events.js";
 
 export const $ = (id) => document.getElementById(id);
 
-// Full AX column registry matching internal/view/view.go
-export const COL_REGISTRY = [
-  { key: "host",      label: "Host",        width: 8,  desc: false, help: "machine the session runs on" },
-  { key: "status",    label: "Status",      width: 10, desc: false, help: "merged status: needs-you / working / crashed" },
-  { key: "lifecycle", label: "Life",        width: 13, desc: false, help: "working-live / waiting-live / done-resident / concluded" },
-  { key: "archived",  label: "Arch",        width: 4,  desc: false, help: "archived session marker" },
-  { key: "harness",   label: "Harness",     width: 11, desc: false, help: "agent tool (claude, codex, agy, ...)" },
-  { key: "state",     label: "State",       width: 5,  desc: false, help: "live / idle / crashed marker" },
-  { key: "spin",      label: "",            width: 1,  desc: false, help: "status indicator: needs-you / unread / working" },
-  { key: "activity",  label: "Act",         width: 10, desc: false, help: "what the session is doing right now" },
-  { key: "yolo",      label: "",            width: 3,  desc: false, help: "YOLO permission bypass indicator" },
-  { key: "name",      label: "Session",     width: 36, desc: false, help: "session name, or transcript title" },
-  { key: "run",       label: "Run",         width: 10, desc: false, help: "run (group) it belongs to" },
-  { key: "tags",      label: "Tags",        width: 18, desc: false, help: "labels attached to the session" },
-  { key: "model",     label: "Model",       width: 12, desc: false, help: "model in use" },
-  { key: "effort",    label: "Eff",         width: 6,  desc: false, help: "reasoning effort level" },
-  { key: "opened",    label: "Last opened", width: 11, desc: true,  help: "last opened through ax" },
-  { key: "age",       label: "Updated",     width: 9,  desc: true,  help: "time since last conversation activity" },
-  { key: "ctx",       label: "Ctx%",        width: 4,  desc: true,  help: "percentage of context window used" },
-  { key: "ctx_ratio", label: "Ctx ratio",   width: 11, desc: true,  help: "context tokens used/window" },
-  { key: "cost",      label: "Cost",        width: 8,  desc: true,  help: "dollars spent so far" },
-  { key: "tokens",    label: "Tokens",      width: 9,  desc: true,  help: "tokens in / out" },
-  { key: "dir",       label: "Dir",         width: 24, desc: false, help: "working directory" },
-  { key: "win",       label: "Target",      width: 14, desc: false, help: "mux Target address of the Session" },
-  { key: "title",     label: "Title",       width: 60, desc: false, help: "latest turn summary" },
-  { key: "id",        label: "ID",          width: 8,  desc: false, help: "session id (first 8 chars)" },
-];
-export const COL_BY_KEY = Object.fromEntries(COL_REGISTRY.map((c) => [c.key, c]));
+export const COL_REGISTRY = [];
+export const COL_BY_KEY = Object.create(null);
+
+export function applyColumnRegistry(registry) {
+  if (!Array.isArray(registry) || !registry.length) return;
+  COL_REGISTRY.splice(0, COL_REGISTRY.length, ...registry);
+  for (const k of Object.keys(COL_BY_KEY)) delete COL_BY_KEY[k];
+  for (const c of COL_REGISTRY) COL_BY_KEY[c.key] = c;
+}
+
+export function yoloIconSVG(cls = "yolo-svg") {
+  return `<svg class="${cls}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M12 2.2C8.2 2.2 5.4 4.8 5.4 8.3c0 1.9.8 3.4 2 4.3v1.9c0 .7.5 1.2 1.2 1.2h.9v-1.6h1v1.6h1v-1.6h1v1.6h1v-1.6h1v1.6h.9c.7 0 1.2-.5 1.2-1.2v-1.9c1.2-.9 2-2.4 2-4.3 0-3.5-2.8-6.1-6.6-6.1zM9.3 10.6a1.45 1.45 0 1 1 0-2.9 1.45 1.45 0 0 1 0 2.9zm5.4 0a1.45 1.45 0 1 1 0-2.9 1.45 1.45 0 0 1 0 2.9zM12 10.9l-1 1.8h2l-1-1.8z"/><path d="M5.2 16.4L18.8 20.6M18.8 16.4L5.2 20.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="4.4" cy="15.6" r="1.15"/><circle cx="4" cy="17.1" r="1.15"/><circle cx="19.6" cy="19.9" r="1.15"/><circle cx="20" cy="21.4" r="1.15"/><circle cx="19.6" cy="15.6" r="1.15"/><circle cx="20" cy="17.1" r="1.15"/><circle cx="4.4" cy="19.9" r="1.15"/><circle cx="4" cy="21.4" r="1.15"/></svg>`;
+}
 
 export const DEFAULT_KEYS = {
   locations: ["B"], focus_locations: ["H"], layout: ["|"], reset_view: ["ctrl-r"],
@@ -93,30 +78,29 @@ export const S = {
   sidebarFitPrev: 0,
 
   // Columns & sort
-  columns: ["spin", "harness", "name", "dir", "age", "ctx", "win"],
+  columns: [],
+  colOrder: [],
   colWidths: {},
   colSnapPrev: {},
-  selCol: 1,
+  selCol: 0,
   sortColKey: "age",
   sortDesc: true,
+  prefsSig: "",
+  prefsPending: 0,
+  prefsInFlight: false,
 
   // Locations state
   locRows: [],
   allLocRows: [],
-  locSelectedKey: "__live__", // "__all__", "__live__", "__none__", "parent:<pk>", "loc:<key>"
-  locHideClosed: true,
+  locSelectedKey: "__live__",
+  locHideClosed: false,
   locDesc: false,
-  locGroupBy: localStorage.getItem("ax_loc_group_by") || "none",
+  locGroupBy: "none",
   locQuery: "",
   locTyping: false,
   locMarks: new Set(),
   locVisualAnchor: "",
-  locCollapsed: (() => {
-    try {
-      const arr = JSON.parse(localStorage.getItem("ax_loc_collapsed") || "[]");
-      return new Set(Array.isArray(arr) ? arr.filter((k) => typeof k === "string" && !k.includes("\uFFFD")) : []);
-    } catch { return new Set(); }
-  })(),
+  locCollapsed: new Set(),
 
   // Sessions state
   rows: [], // { kind: "group", ... } | { kind: "session", s, historyDim }
@@ -195,26 +179,158 @@ export function syncVisualViewport() {
   style.setProperty("--vv-top", Math.round(vv?.offsetTop || 0) + "px");
 }
 
+let prefsPatchQueue = {};
+let prefsPatchTimer = null;
+
+function flushUIPrefs() {
+  clearTimeout(prefsPatchTimer);
+  prefsPatchTimer = null;
+  const body = prefsPatchQueue;
+  prefsPatchQueue = {};
+  if (S.readOnly || !Object.keys(body).length) {
+    S.prefsPending = 0;
+    return;
+  }
+  S.prefsInFlight = true;
+  api("/api/v1/ui-prefs", { method: "PATCH", body: JSON.stringify(body) })
+    .catch(() => {})
+    .finally(() => {
+      S.prefsInFlight = false;
+      S.prefsPending = Object.keys(prefsPatchQueue).length;
+      if (S.prefsPending > 0 && !prefsPatchTimer) {
+        prefsPatchTimer = setTimeout(flushUIPrefs, 120);
+      }
+    });
+}
+
+export function persistUIPrefs(patch, debounceMs = 0) {
+  if (S.readOnly || !patch || typeof patch !== "object") return;
+  Object.assign(prefsPatchQueue, patch);
+  S.prefsPending = Object.keys(prefsPatchQueue).length;
+  clearTimeout(prefsPatchTimer);
+  if (debounceMs > 0) {
+    prefsPatchTimer = setTimeout(flushUIPrefs, debounceMs);
+  } else {
+    flushUIPrefs();
+  }
+}
+
+export function buildColumnPrefs() {
+  const seen = new Set();
+  const order = [];
+  for (const k of [...S.colOrder, ...S.columns, ...COL_REGISTRY.map((c) => c.key)]) {
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    order.push(k);
+  }
+  S.colOrder = order;
+  const visible = new Set(S.columns);
+  return order.map((key) => ({ key, visible: visible.has(key), width: colWidth(key) }));
+}
+
+export function saveColumnsPrefs(debounceMs = 0) {
+  persistUIPrefs({ columns: buildColumnPrefs() }, debounceMs);
+}
+
 export function saveSplits() {
-  try {
-    localStorage.setItem("ax_ui_splits", JSON.stringify({
-      stackedSplit: S.stackedSplit,
-      sideSplit: S.sideSplit,
-      sidebarWidthCh: S.sidebarWidthCh,
-    }));
-  } catch {}
+  persistUIPrefs({
+    stackedPreviewPercent: Math.max(10, Math.min(90, Math.round(100 - S.stackedSplit))),
+    sidePreviewPercent: Math.max(10, Math.min(90, Math.round(100 - S.sideSplit))),
+    locationsWidth: Math.max(14, Math.min(80, Math.round(S.sidebarWidthCh))),
+  }, 180);
 }
 
 export function saveLocCollapsed() {
-  try {
-    localStorage.setItem("ax_loc_collapsed", JSON.stringify(Array.from(S.locCollapsed)));
-  } catch {}
+  persistUIPrefs({ collapsedLocations: Array.from(S.locCollapsed).sort() });
 }
 
 export function saveLocGroupBy() {
-  try {
-    localStorage.setItem("ax_loc_group_by", S.locGroupBy || "none");
-  } catch {}
+  persistUIPrefs({ locationsGroupBy: S.locGroupBy || "none" });
+}
+
+export function saveSidebarPrefs() {
+  persistUIPrefs({
+    hideLocations: !!S.sidebarHidden,
+    hideClosedLocations: !!S.locHideClosed,
+    locationsDescending: !!S.locDesc,
+  });
+}
+
+export function saveGroupPrefs() {
+  persistUIPrefs({
+    groupBy: S.groupBy || "none",
+    collapsed: Array.from(S.collapsedGroups).sort(),
+    expanded: [],
+  });
+}
+
+export function saveLayoutPref() {
+  persistUIPrefs({ layout: S.layout });
+}
+
+export function saveSortPref() {
+  persistUIPrefs({ sortCol: S.sortColKey || "age", sortDesc: !!S.sortDesc });
+}
+
+export function syncUIPrefsFromSnapshot(snap, force = false) {
+  if (!snap) return false;
+  applyColumnRegistry(snap.column_registry);
+  const sig = JSON.stringify({
+    layout: snap.layout || "",
+    columns: snap.columns || [],
+    col_widths: snap.col_widths || {},
+    column_settings: snap.column_settings || [],
+    ui_prefs: snap.ui_prefs || {},
+  });
+  if (!force && (sig === S.prefsSig || S.prefsPending > 0 || S.prefsInFlight)) return false;
+  S.prefsSig = sig;
+  const alias = (k) => k === "updated" ? "age" : k === "group" ? "run" : k;
+  const prefs = snap.ui_prefs || {};
+  if (snap.layout === "side-by-side" || snap.layout === "stacked") S.layout = snap.layout;
+  if (Array.isArray(snap.column_settings) && snap.column_settings.length) {
+    S.colOrder = snap.column_settings.map((c) => alias(c.key)).filter(Boolean);
+    S.columns = snap.column_settings.filter((c) => c.visible).map((c) => alias(c.key)).filter((c) => COL_BY_KEY[c] || c.startsWith("tag:"));
+    S.colWidths = {};
+    for (const c of snap.column_settings) {
+      const ck = alias(c.key);
+      if (typeof c.width === "number" && c.width > 0) S.colWidths[ck] = c.width;
+    }
+  } else {
+    if (Array.isArray(snap.columns) && snap.columns.length) {
+      S.columns = snap.columns.map(alias).filter((c) => COL_BY_KEY[c] || c.startsWith("tag:"));
+    }
+    if (snap.col_widths && typeof snap.col_widths === "object") {
+      S.colWidths = {};
+      for (const [k, w] of Object.entries(snap.col_widths)) {
+        const ck = alias(k);
+        if (typeof w === "number" && w > 0) S.colWidths[ck] = w;
+      }
+    }
+    S.colOrder = [...S.columns, ...COL_REGISTRY.map((c) => c.key).filter((k) => !S.columns.includes(k))];
+  }
+  if (!S.columns.length && COL_REGISTRY.length) {
+    S.columns = COL_REGISTRY.filter((c) => c.default_visible).map((c) => c.key);
+  }
+  S.selCol = Math.max(0, Math.min(S.selCol, Math.max(0, S.columns.length - 1)));
+  S.groupBy = prefs.groupBy === "none" ? "none" : (prefs.groupBy || "dir");
+  S.collapsedGroups = new Set(Array.isArray(prefs.collapsed) ? prefs.collapsed : []);
+  S.locGroupBy = !prefs.locationsGroupBy || prefs.locationsGroupBy === "none" ? "none" : prefs.locationsGroupBy;
+  S.locCollapsed = new Set(Array.isArray(prefs.collapsedLocations) ? prefs.collapsedLocations.filter((k) => typeof k === "string" && !k.includes("\uFFFD")) : []);
+  S.locHideClosed = !!prefs.hideClosedLocations;
+  S.sidebarHidden = !!prefs.hideLocations;
+  S.locDesc = !!prefs.locationsDescending;
+  S.sidebarWidthCh = prefs.locationsWidth > 0 ? Math.max(14, Math.min(60, prefs.locationsWidth)) : 27;
+  S.stackedSplit = prefs.stackedPreviewPercent > 0 ? Math.max(15, Math.min(85, 100 - prefs.stackedPreviewPercent)) : 45;
+  S.sideSplit = prefs.sidePreviewPercent > 0 ? Math.max(20, Math.min(80, 100 - prefs.sidePreviewPercent)) : 55;
+  if (prefs.sortCol) {
+    const sk = alias(prefs.sortCol);
+    S.sortColKey = sk;
+    S.sortDesc = typeof prefs.sortDesc === "boolean" ? prefs.sortDesc : !!(COL_BY_KEY[sk] && COL_BY_KEY[sk].desc);
+  } else if (force) {
+    S.sortColKey = "age";
+    S.sortDesc = true;
+  }
+  return true;
 }
 
 export function hasTextSelection(el = null) {
@@ -361,7 +477,7 @@ export function colLabel(key) {
   const c = COL_BY_KEY[key];
   if (!c) return key;
   if (key === "opened" && colWidth(key) < 12) return "Opened";
-  return c.label;
+  return c.header !== undefined ? c.header : c.label;
 }
 
 export function humanTok(n) {
@@ -584,7 +700,7 @@ export function cellHTML(colKey, s, w) {
       return s.activity === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span>` : "";
     }
     case "activity": return statusHTML(s);
-    case "yolo": return s.yolo ? `<span class="c-yolo">☠︎</span>` : "";
+    case "yolo": return s.yolo ? `<span class="c-yolo">${yoloIconSVG("yolo-svg yolo-svg-cell")}</span>` : "";
     case "name": return esc(displayName(s));
     case "run": return esc(s.group || "");
     case "tags": return (s.labels || []).map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join(" ");
@@ -763,15 +879,5 @@ export function initThemeAndViewport(onMobileChange) {
     if (sl) sl._lastHTML = null;
     if (onMobileChange) onMobileChange();
   });
-  
-  // Restore persisted split/sidebar geometry.
-  try {
-    const saved = JSON.parse(localStorage.getItem("ax_ui_splits") || "null");
-    if (saved && typeof saved === "object") {
-      if (Number.isFinite(saved.stackedSplit)) S.stackedSplit = Math.max(15, Math.min(85, Math.round(saved.stackedSplit)));
-      if (Number.isFinite(saved.sideSplit)) S.sideSplit = Math.max(20, Math.min(80, Math.round(saved.sideSplit)));
-      if (Number.isFinite(saved.sidebarWidthCh)) S.sidebarWidthCh = Math.max(14, Math.min(60, Math.round(saved.sidebarWidthCh)));
-    }
-  } catch {}
 }
 

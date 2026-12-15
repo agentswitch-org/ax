@@ -445,3 +445,70 @@ func TestSessionKeyVisitRestoreAndOwnerHTTP(t *testing.T) {
 		t.Fatal(m.saved, m.req, m.focus)
 	}
 }
+
+func TestServeUIPrefsAndSharedColumnRegistry(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, false)
+	const tok = "test-secret-token-0123456789abcdef"
+
+	req := httptest.NewRequest("GET", "/api/v1/sessions", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/sessions = %d %s", rec.Code, rec.Body.String())
+	}
+	var snap service.Snapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	foundYolo := false
+	for _, col := range snap.ColumnRegistry {
+		if col.Key == "yolo" {
+			foundYolo = true
+			if col.Header != "YOLO" || col.Label != "YOLO" || col.Width != 4 {
+				t.Fatalf("unexpected yolo column metadata: %+v", col)
+			}
+		}
+	}
+	if !foundYolo || len(snap.ColumnSettings) == 0 {
+		t.Fatalf("missing shared column registry/settings: foundYolo=%v settings=%d", foundYolo, len(snap.ColumnSettings))
+	}
+
+	patchBody := `{"layout":"side-by-side","groupBy":"host","locationsGroupBy":"mux","hideClosedLocations":true,"sortCol":"yolo","sortDesc":false,"columns":[{"key":"yolo","visible":true,"width":5},{"key":"name","visible":true,"width":32}]}`
+	patchReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(patchBody))
+	patchReq.Header.Set("Authorization", "Bearer "+tok)
+	patchRec := httptest.NewRecorder()
+	srv.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/ui-prefs = %d %s", patchRec.Code, patchRec.Body.String())
+	}
+
+	badReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"layout":"diagonal"}`))
+	badReq.Header.Set("Authorization", "Bearer "+tok)
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid PATCH /api/v1/ui-prefs = %d, want 400", badRec.Code)
+	}
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest("GET", "/api/v1/sessions", nil)
+	req2.Header.Set("Authorization", "Bearer "+tok)
+	srv.ServeHTTP(rec2, req2)
+	var snap2 service.Snapshot
+	if err := json.Unmarshal(rec2.Body.Bytes(), &snap2); err != nil {
+		t.Fatal(err)
+	}
+	if snap2.Layout != "side-by-side" || snap2.UIPrefs.GroupBy != "host" || snap2.UIPrefs.LocationsGroupBy != "mux" || !snap2.UIPrefs.HideClosedLocations || snap2.ColWidths["yolo"] != 5 {
+		t.Fatalf("persisted ui_prefs not reflected in snapshot: layout=%q prefs=%+v widths=%+v", snap2.Layout, snap2.UIPrefs, snap2.ColWidths)
+	}
+
+	roSrv, _, _, _ := newTestServer(t, true)
+	roReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"layout":"stacked"}`))
+	roReq.Header.Set("Authorization", "Bearer "+tok)
+	roRec := httptest.NewRecorder()
+	roSrv.ServeHTTP(roRec, roReq)
+	if roRec.Code != http.StatusForbidden {
+		t.Fatalf("read-only PATCH /api/v1/ui-prefs = %d, want 403", roRec.Code)
+	}
+}

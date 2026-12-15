@@ -21,7 +21,7 @@ type ColumnPreference struct {
 
 type ColumnSetting struct {
 	ColInfo
-	Visible bool
+	Visible bool `json:"visible"`
 }
 
 func ClampColumnWidthFor(key string, w int) int {

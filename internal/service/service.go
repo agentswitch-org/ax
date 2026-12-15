@@ -37,6 +37,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/uistate"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/google/uuid"
 )
@@ -237,6 +238,9 @@ type Snapshot struct {
 	DefaultLocation string                          `json:"default_location,omitempty"`
 	Columns         []string                        `json:"columns,omitempty"`
 	ColWidths       map[string]int                  `json:"col_widths,omitempty"`
+	ColumnRegistry  []view.ColInfo                  `json:"column_registry,omitempty"`
+	ColumnSettings  []view.ColumnSetting            `json:"column_settings,omitempty"`
+	UIPrefs         uistate.Prefs                   `json:"ui_prefs"`
 	Harnesses       []string                        `json:"harnesses,omitempty"`
 	Hosts           []string                        `json:"hosts,omitempty"`
 	PeerStatus      map[string]string               `json:"peer_status,omitempty"`
@@ -482,7 +486,11 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	})
 
 	muxName := mux.BackendName(m, cfg)
-	resolvedCols, resolvedWidths := resolveColumnLayout(cfg)
+	prefs := uistate.Load()
+	hasRemote := len(hostreg.Merge(cfg.Hosts)) > 0
+	resolvedCols, resolvedWidths := view.ResolveColumns(cfg, prefs.Columns, hasRemote)
+	colRegistry := view.AllColumns(cfg)
+	colSettings := view.ColumnSettings(cfg, prefs.Columns, hasRemote)
 	harnessList := make([]string, 0, len(cfg.Harnesses))
 	for _, h := range cfg.Harnesses {
 		harnessList = append(harnessList, h.Name)
@@ -496,10 +504,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		}
 		keyMap[string(d.Action)] = ks
 	}
-	layout := cfg.Layout
-	if layout == "" {
-		layout = "stacked"
-	}
+	layout := cmp.Or(prefs.Layout, cfg.Layout, "stacked")
 	defLoc := cfg.DefaultLocation
 	if defLoc == "" {
 		defLoc = "live"
@@ -523,6 +528,9 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		DefaultLocation: defLoc,
 		Columns:         resolvedCols,
 		ColWidths:       resolvedWidths,
+		ColumnRegistry:  colRegistry,
+		ColumnSettings:  colSettings,
+		UIPrefs:         prefs,
 		Harnesses:       harnessList,
 		Hosts:           visibleHostNames(cfg, peerStatus),
 		PeerStatus:      peerStatus,
@@ -2009,15 +2017,93 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 	return mux.Location{}, errors.New("active multiplexer does not support placing sessions")
 }
 
-type uiPrefsColumns struct {
-	Columns []view.ColumnPreference `json:"columns,omitempty"`
+func (s *Service) UpdateUIPrefs(ctx context.Context, patch uistate.Patch) (uistate.Prefs, error) {
+	if err := ctx.Err(); err != nil {
+		return uistate.Prefs{}, err
+	}
+	if patch.Layout != nil {
+		v := strings.TrimSpace(*patch.Layout)
+		if v != "" && v != "stacked" && v != "side-by-side" {
+			return uistate.Prefs{}, fmt.Errorf("%w: invalid layout %q", ErrInvalidInput, v)
+		}
+		patch.Layout = &v
+	}
+	if patch.LocationsGroupBy != nil {
+		v := strings.TrimSpace(*patch.LocationsGroupBy)
+		if v != "" && v != "none" && v != "host" && v != "mux" {
+			return uistate.Prefs{}, fmt.Errorf("%w: invalid locationsGroupBy %q", ErrInvalidInput, v)
+		}
+		patch.LocationsGroupBy = &v
+	}
+	if patch.GroupBy != nil {
+		v := strings.TrimSpace(*patch.GroupBy)
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return uistate.Prefs{}, fmt.Errorf("%w: invalid groupBy", ErrInvalidInput)
+		}
+		patch.GroupBy = &v
+	}
+	if patch.SortCol != nil {
+		v := view.ColKey(*patch.SortCol)
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return uistate.Prefs{}, fmt.Errorf("%w: invalid sortCol", ErrInvalidInput)
+		}
+		patch.SortCol = &v
+	}
+	if patch.LocationsWidth != nil {
+		v := *patch.LocationsWidth
+		if v != 0 {
+			v = min(max(v, 14), 80)
+		}
+		patch.LocationsWidth = &v
+	}
+	if patch.StackedPreviewPercent != nil {
+		v := *patch.StackedPreviewPercent
+		if v != 0 {
+			v = min(max(v, 10), 90)
+		}
+		patch.StackedPreviewPercent = &v
+	}
+	if patch.SidePreviewPercent != nil {
+		v := *patch.SidePreviewPercent
+		if v != 0 {
+			v = min(max(v, 10), 90)
+		}
+		patch.SidePreviewPercent = &v
+	}
+	if patch.Columns != nil {
+		seen := make(map[string]bool, len(*patch.Columns))
+		cleaned := make([]view.ColumnPreference, 0, len(*patch.Columns))
+		visibleCount := 0
+		for _, c := range *patch.Columns {
+			key := view.ColKey(c.Key)
+			if key == "" || strings.ContainsAny(key, "\x00\r\n") || seen[key] {
+				continue
+			}
+			seen[key] = true
+			w := c.Width
+			if w > 0 {
+				w = view.ClampColumnWidthFor(key, w)
+			}
+			if c.Visible {
+				visibleCount++
+			}
+			cleaned = append(cleaned, view.ColumnPreference{Key: key, Visible: c.Visible, Width: w})
+		}
+		if len(cleaned) > 0 && visibleCount == 0 {
+			return uistate.Prefs{}, fmt.Errorf("%w: at least one column must remain visible", ErrInvalidInput)
+		}
+		patch.Columns = &cleaned
+	}
+	updated, err := uistate.Update(patch)
+	if err != nil {
+		return uistate.Prefs{}, err
+	}
+	s.NotifyRefresh()
+	return updated, nil
 }
 
-// resolveColumnLayout shares view.ResolveColumns with internal/finder so AX Web
-// and API consumers inherit the exact same saved columns and widths as the TUI.
 func resolveColumnLayout(cfg config.Config) ([]string, map[string]int) {
-	var prefs uiPrefsColumns
-	_ = axdir.ReadJSON(axdir.StatePath("ui.json"), &prefs)
+	prefs := uistate.Load()
 	return view.ResolveColumns(cfg, prefs.Columns, len(hostreg.Merge(cfg.Hosts)) > 0)
 }
 

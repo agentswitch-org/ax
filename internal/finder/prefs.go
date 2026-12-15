@@ -1,65 +1,45 @@
 package finder
 
 import (
-	"cmp"
+	"os"
 	"time"
 
-	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/uistate"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-type uiPrefs struct {
-	HideClosedLocations   bool                 `json:"hideClosedLocations,omitempty"`
-	HideLocations         bool                 `json:"hideLocations,omitempty"`
-	LocationsWidth        int                  `json:"locationsWidth,omitempty"`
-	LocationsDescending   bool                 `json:"locationsDescending,omitempty"`
-	StackedPreviewPercent int                  `json:"stackedPreviewPercent,omitempty"`
-	SidePreviewPercent    int                  `json:"sidePreviewPercent,omitempty"`
-	GroupBy               string               `json:"groupBy,omitempty"`
-	Collapsed             []string             `json:"collapsed,omitempty"`
-	Expanded              []string             `json:"expanded,omitempty"`
-	CollapsedLocations    []string             `json:"collapsedLocations,omitempty"`
-	LastSession           string               `json:"lastSession,omitempty"`
-	LastTargets           map[string]string    `json:"lastTargets,omitempty"` // mux scope → selected Target key
-	LastOpen              int64                `json:"lastOpen,omitempty"`
-	Unread                map[string]time.Time `json:"unread,omitempty"`
-	ScreenWait            map[string]time.Time `json:"screenWait,omitempty"` // first observation of an untimestamped approval
-	Columns               []colPref            `json:"columns,omitempty"`
-}
+type uiPrefs uistate.Prefs
 
-type colPref view.ColumnPreference
+type colPref = view.ColumnPreference
 
 func (p uiPrefs) collapsedFor(groupBy string) map[string]bool {
-	set := map[string]bool{}
-	if p.groupBy() != groupBy {
-		return set
-	}
-	for _, k := range p.Expanded {
-		set[k] = false
-	}
-	for _, k := range p.Collapsed {
-		set[k] = true
-	}
-	return set
+	return uistate.Prefs(p).CollapsedFor(groupBy)
 }
 
 func (p uiPrefs) groupBy() string {
-	if p.GroupBy == "none" {
-		return ""
-	}
-	return cmp.Or(p.GroupBy, "dir")
+	return uistate.Prefs(p).EffectiveGroupBy()
+}
+
+func (p uiPrefs) locationsGroupBy() string {
+	return uistate.Prefs(p).EffectiveLocationsGroupBy()
 }
 
 func prefsPath() string {
-	return axdir.StatePath("ui.json")
+	return uistate.Path()
+}
+
+func prefsModTime() time.Time {
+	fi, err := os.Stat(prefsPath())
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime()
 }
 
 func loadPrefs() uiPrefs {
-	var p uiPrefs
-	axdir.ReadJSON(prefsPath(), &p)
-	return p
+	return uiPrefs(uistate.Load())
 }
 
 func savePrefs(p uiPrefs) error {
-	return axdir.WriteJSON(prefsPath(), p)
+	return uistate.Save(uistate.Prefs(p))
 }

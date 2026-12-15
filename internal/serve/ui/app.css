@@ -157,19 +157,35 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
 .c-yellow-b { color: var(--yellow); font-weight: 700; }
 .c-yolo {
   color: var(--bright-yellow);
-  font-weight: 700;
-  font-family: "Menlo", "Apple Symbols", var(--mono), sans-serif;
-  font-size: 1.56em;
   line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 .c-yolo-inline {
-  font-family: "Menlo", "Apple Symbols", var(--mono), sans-serif;
-  font-size: 1.25em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   line-height: 1;
-  vertical-align: -1px;
+  vertical-align: middle;
+}
+.yolo-svg {
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+.yolo-svg-cell {
+  width: 17px;
+  height: 17px;
+}
+.yolo-svg-inline {
+  width: 13px;
+  height: 13px;
+}
+.yolo-svg-btn {
+  width: 15px;
+  height: 15px;
 }
 .c-mag-b { color: var(--magenta); font-weight: 700; }
 .h-claude { color: var(--h-claude); }
@@ -1995,12 +2011,12 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   background: var(--row-sel);
 }
 .yolo-icon-btn {
-  font-family: "Menlo", "Apple Symbols", var(--mono), sans-serif;
-  font-size: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   line-height: 1;
   min-width: 26px;
   padding: 0 5px;
-  justify-content: center;
   color: var(--dim);
 }
 .yolo-icon-btn.active-yolo {

@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, hasTextSelection, isMobile, keyFor, serializeLocation, sessionHost, sessionPath, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, hasTextSelection, isMobile, keyFor, saveColumnsPrefs, serializeLocation, sessionHost, sessionPath, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
@@ -255,12 +255,18 @@ export function openColumnsModal() {
 
 export function renderColumnsModal() {
   const m = S.modal;
-  const all = [
-    ...S.columns.map((k) => COL_BY_KEY[k]).filter(Boolean),
-    ...COL_REGISTRY.filter((c) => !S.columns.includes(c.key)),
-  ];
+  const order = S.colOrder.length ? S.colOrder : [...S.columns, ...COL_REGISTRY.map((c) => c.key).filter((k) => !S.columns.includes(k))];
+  const seen = new Set();
+  const all = [];
+  for (const k of [...order, ...COL_REGISTRY.map((c) => c.key)]) {
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const c = COL_BY_KEY[k] || (k.startsWith("tag:") ? { key: k, label: k.slice(4).toUpperCase(), header: k.slice(4), width: 14, help: `value of the ${k.slice(4)} label` } : null);
+    if (c) all.push(c);
+  }
+  S.colOrder = all.map((c) => c.key);
   const q = m.filter.trim().toLowerCase();
-  const items = q ? all.filter((c) => c.key.includes(q) || c.label.toLowerCase().includes(q) || c.help.toLowerCase().includes(q)) : all;
+  const items = q ? all.filter((c) => c.key.includes(q) || (c.label || "").toLowerCase().includes(q) || (c.help || "").toLowerCase().includes(q)) : all;
   m.items = items;
   m.cursor = Math.max(0, Math.min(items.length - 1, m.cursor));
 
@@ -275,7 +281,7 @@ export function renderColumnsModal() {
       <span class="${on ? "c-green-b" : "c-dim"}">[${on ? "x" : " "}]</span>
       <span style="width:12ch;flex:0 0 12ch">${esc(c.label || c.key.toUpperCase())}</span>
       <span class="c-dim" style="width:4ch;flex:0 0 4ch">${colWidth(c.key)}ch</span>
-      <span class="c-dim">${esc(c.help)}</span>
+      <span class="c-dim">${esc(c.help || "")}</span>
     </div>`;
   }).join("") || `<div class="c-dim">No matching columns</div>`;
 
@@ -297,14 +303,16 @@ export function toggleColumnInModal() {
   const m = S.modal;
   const item = m && m.items && m.items[m.cursor];
   if (!item) return;
-  const idx = S.columns.indexOf(item.key);
-  if (idx >= 0) {
-    if (S.columns.length <= 1) return;
-    S.columns.splice(idx, 1);
-    S.selCol = Math.min(S.selCol, S.columns.length - 1);
+  const visible = new Set(S.columns);
+  if (visible.has(item.key)) {
+    if (visible.size <= 1) return;
+    visible.delete(item.key);
   } else {
-    S.columns.push(item.key);
+    visible.add(item.key);
   }
+  S.columns = S.colOrder.filter((k) => visible.has(k));
+  S.selCol = Math.min(S.selCol, Math.max(0, S.columns.length - 1));
+  saveColumnsPrefs();
   render();
   renderColumnsModal();
 }
@@ -313,12 +321,15 @@ export function reorderColumnInModal(delta) {
   const m = S.modal;
   const item = m && m.items && m.items[m.cursor];
   if (!item) return;
-  const idx = S.columns.indexOf(item.key);
+  const idx = S.colOrder.indexOf(item.key);
   if (idx < 0) return;
   const next = idx + delta;
-  if (next < 0 || next >= S.columns.length) return;
-  [S.columns[idx], S.columns[next]] = [S.columns[next], S.columns[idx]];
+  if (next < 0 || next >= S.colOrder.length) return;
+  [S.colOrder[idx], S.colOrder[next]] = [S.colOrder[next], S.colOrder[idx]];
+  const visible = new Set(S.columns);
+  S.columns = S.colOrder.filter((k) => visible.has(k));
   m.cursor = Math.max(0, Math.min(m.items.length - 1, m.cursor + delta));
+  saveColumnsPrefs();
   render();
   renderColumnsModal();
 }

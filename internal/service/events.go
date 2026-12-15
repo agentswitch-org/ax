@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/uistate"
 )
 
 // Event types emitted by Service.Subscribe for SSE and live clients.
@@ -246,7 +247,7 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 			})
 		}
 	}
-	if !maps.Equal(prev.PeerStatus, curr.PeerStatus) || !maps.Equal(prev.MuxControls, curr.MuxControls) || !locationsEqual(prev.Locations, curr.Locations) {
+	if !maps.Equal(prev.PeerStatus, curr.PeerStatus) || !maps.Equal(prev.MuxControls, curr.MuxControls) || !locationsEqual(prev.Locations, curr.Locations) || !uistate.Equal(prev.UIPrefs, curr.UIPrefs) || !slices.Equal(prev.Columns, curr.Columns) || !maps.Equal(prev.ColWidths, curr.ColWidths) {
 		copySnap := *curr
 		events = append(events, Event{
 			Type:     EventLocationUpdated,

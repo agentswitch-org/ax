@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, hasTextSelection, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveSplits, sessionKey, sessionPath, setMobileDrawer } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, hasTextSelection, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionKey, sessionPath, setMobileDrawer, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
@@ -84,6 +84,7 @@ export function startColResize(e, ci) {
     onEnd: () => {
       if (moved) {
         lastEdgeClick = { target: "", at: 0 };
+        saveColumnsPrefs();
         return;
       }
       const now = Date.now();
@@ -242,6 +243,7 @@ export function connectSSE() {
     const ev = JSON.parse(e.data);
     if (ev.snapshot) {
       S.snap = ev.snapshot;
+      syncUIPrefsFromSnapshot(ev.snapshot, false);
       scheduleLiveRecompute();
       if (S.target && S.target.layout) {
         if (S.target.layout.controllable) refreshTargetLayout(true);
@@ -294,6 +296,7 @@ export function connectSSE() {
     const ev = JSON.parse(e.data);
     if (ev.snapshot) {
       S.snap = ev.snapshot;
+      syncUIPrefsFromSnapshot(ev.snapshot, false);
       scheduleLiveRecompute();
       if (S.target) refreshTargetLayout(true);
     }
@@ -321,20 +324,8 @@ export async function boot() {
     const snap = await api("/api/v1/sessions?archived=1");
     S.snap = snap;
     buildKeymap(snap.keys);
-    if (snap.layout === "side-by-side" || snap.layout === "stacked") S.layout = snap.layout;
-    const alias = (k) => k === "updated" ? "age" : k === "group" ? "run" : k;
-    if (snap.columns && snap.columns.length) {
-      S.columns = snap.columns.map(alias).filter((c) => COL_BY_KEY[c] || c.startsWith("tag:"));
-    }
-    if (snap.col_widths && typeof snap.col_widths === "object") {
-      S.colWidths = {};
-      for (const [k, w] of Object.entries(snap.col_widths)) {
-        const ck = alias(k);
-        if (typeof w === "number" && w > 0) S.colWidths[ck] = w;
-      }
-    }
-    if (!S.columns.length) S.columns = ["spin", "harness", "name", "dir", "age", "ctx", "win"];
-    S.selCol = Math.min(1, S.columns.length - 1);
+    syncUIPrefsFromSnapshot(snap, true);
+    S.selCol = Math.min(1, Math.max(0, S.columns.length - 1));
     S.locSelectedKey = snap.default_location === "all" ? "__all__" : "__live__";
     if (!snap.locations || !snap.locations.length) {
       S.locSelectedKey = "__all__";
@@ -1039,7 +1030,7 @@ export function initEvents() {
         return;
       }
       if (S.focus === "sessions") {
-        if (S.sidebarHidden) S.sidebarHidden = false;
+        if (S.sidebarHidden) { S.sidebarHidden = false; saveSidebarPrefs(); }
         S.focus = "locations";
         render();
         return;
@@ -1069,7 +1060,7 @@ export function initEvents() {
       if (nk === ":") { e.preventDefault(); openSendBar(); return; }
       const pAct = S.keyToAction[nk];
       if (pAct === "help") { e.preventDefault(); openHelpModal(); return; }
-      if (pAct === "focus_locations") { e.preventDefault(); S.sidebarHidden = false; S.focus = "locations"; render(); return; }
+      if (pAct === "focus_locations") { e.preventDefault(); if (S.sidebarHidden) { S.sidebarHidden = false; saveSidebarPrefs(); } S.focus = "locations"; render(); return; }
       if (pAct === "focus_sessions") { e.preventDefault(); S.focus = "sessions"; render(); return; }
       if (pAct === "locations") { e.preventDefault(); toggleLocations(); return; }
       if (pAct === "layout") { e.preventDefault(); toggleLayout(); return; }
@@ -1152,7 +1143,7 @@ export function initEvents() {
         return;
       }
       if (nk === "G") { e.preventDefault(); selectLocByIndex(S.locRows.length - 1); return; }
-      if (nk === "s") { e.preventDefault(); S.locDesc = !S.locDesc; recomputeAndRender(); return; }
+      if (nk === "s") { e.preventDefault(); S.locDesc = !S.locDesc; saveSidebarPrefs(); recomputeAndRender(); return; }
       if (nk === "t") { e.preventDefault(); openCreateLocationModal(); return; }
       if (nk === "R") { e.preventDefault(); openRenameLocationModal(); return; }
       if (nk === "x") { e.preventDefault(); confirmLocationCloseOrForget(); return; }
@@ -1202,7 +1193,7 @@ export function initEvents() {
       case "col_expand": snapSelectedColWidth(); break;
       case "locations": toggleLocations(); break;
       case "focus_locations":
-        if (S.sidebarHidden) S.sidebarHidden = false;
+        if (S.sidebarHidden) { S.sidebarHidden = false; saveSidebarPrefs(); }
         S.focus = "locations";
         render();
         break;

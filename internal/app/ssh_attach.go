@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -186,6 +187,62 @@ func sshTmuxRoute(path string, persist bool, panes []mux.Pane, pid int, h config
 	return append(argv, "--", "sh", "-c", `tmux set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(s.ID)+" || exit 1; "+cmd), nil
 }
 
+func tmuxAttachPaneArgv(path, socket, sessionID, windowID, paneID string) []string {
+	argv := []string{path}
+	if socket != "" {
+		argv = append(argv, "-S", socket)
+	}
+	if sessionID != "" && windowID != "" && strings.HasPrefix(paneID, "%") {
+		return append(argv, "select-window", "-t", sessionID+":"+windowID, ";", "select-pane", "-t", paneID, ";", "attach-session", "-t", sessionID)
+	}
+	return append(argv, "attach-session", "-t", paneID)
+}
+
+func (a App) sshAttachNativePane(name, id string, names map[string]bool) ([]string, error) {
+	if runtime.GOOS == "windows" || os.Getenv("SSH_TTY") == "" || os.Getenv("TMUX") != "" || mux.EffectiveName(name) != "tmux" {
+		return nil, nil
+	}
+	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+		return nil, nil
+	}
+	path, err := exec.LookPath("tmux")
+	if err != nil {
+		return nil, nil
+	}
+	inspector, ok := a.mux.(mux.Inspector)
+	if !ok {
+		return nil, nil
+	}
+	inv, err := inspector.Inventory()
+	if err != nil {
+		if noTmuxServer(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	p, err := adopt.NativePane(&inv, id, names)
+	if err != nil {
+		return nil, err
+	}
+	pid := p.ID
+	if owner, raw, ok := strings.Cut(pid, "::"); ok {
+		if owner != "tmux" {
+			return nil, nil
+		}
+		pid = raw
+	}
+	if !strings.HasPrefix(pid, "%") {
+		return nil, nil
+	}
+	sock, _ := inv.TmuxSocket(p.Location)
+	if p.PID > 0 {
+		winch := "kill -WINCH " + strconv.Itoa(p.PID) + " 2>/dev/null || true"
+		_ = exec.Command(path, "set-hook", "-t", pid, "client-resized", "run-shell -b '"+winch+"'").Run()
+		_ = exec.Command(path, "run-shell", "-b", "sleep 0.15; "+winch).Run()
+	}
+	return tmuxAttachPaneArgv(path, sock, p.Location.SessionID, p.Location.WindowID, pid), nil
+}
+
 // sshAttachLivePane attaches over SSH to a newly launched or untitled tmux pane
 // tagged with @ax_session == id before its harness has written a transcript file.
 func (a App) sshAttachLivePane(name, id string) ([]string, error) {
@@ -210,7 +267,10 @@ func (a App) sshAttachLivePane(name, id string) ([]string, error) {
 		}
 		return nil, err
 	}
-	var target string
+	var (
+		target     string
+		targetPane mux.Pane
+	)
 	for _, p := range inv.Panes {
 		if !(p.SessionID == id || (p.SessionID == "" && p.Tag == id)) {
 			continue
@@ -229,9 +289,11 @@ func (a App) sshAttachLivePane(name, id string) ([]string, error) {
 			return nil, fmt.Errorf("multiple tmux panes match %q; refusing to choose one", id)
 		}
 		target = pid
+		targetPane = p
 	}
 	if target == "" {
 		return nil, nil
 	}
-	return []string{path, "attach-session", "-t", target}, nil
+	sock, _ := inv.TmuxSocket(targetPane.Location)
+	return tmuxAttachPaneArgv(path, sock, targetPane.Location.SessionID, targetPane.Location.WindowID, target), nil
 }

@@ -1,4 +1,4 @@
-import { $, S, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, hasTextSelection, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail } from "./state.js";
+import { $, S, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, hasTextSelection, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail, yoloIconSVG } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 
@@ -958,7 +958,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     : "";
   const modelChip = sess && sess.model ? `<span class="pv-model-chip" title="Active model: ${esc(sess.model)}">${esc(sess.model)}</span>` : "";
   const yoloBtn = sess && pane.kind === "agent" && !S.readOnly
-    ? `<button type="button" class="pane-chip yolo-icon-btn${sess.yolo ? " active-yolo" : ""}" data-act="yolo" title="${sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">☠︎</button>`
+    ? `<button type="button" class="pane-chip yolo-icon-btn${sess.yolo ? " active-yolo" : ""}" data-act="yolo" title="${sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>`
     : "";
   let modeBtn = "";
   if (S.terminalEnabled && (pane.kind === "agent" || pane.session_id)) {

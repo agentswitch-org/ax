@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, hasTextSelection, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveLocCollapsed, saveLocGroupBy, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, themeToggleIconSVG, tildeTail, turnsSignature } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, hasTextSelection, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, syncUIPrefsFromSnapshot, themeToggleIconSVG, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
@@ -123,30 +123,50 @@ export function recomputeRows(enterLocation = false) {
     const groups = new Map();
     for (const it of list) {
       const s = it.s;
-      let gk = "(none)";
-      if (S.groupBy === "host") gk = sessionHost(s) || "local";
-      else if (S.groupBy === "harness") gk = s.harness || "(unknown)";
-      else if (S.groupBy === "dir") gk = tildeTail(s.dir, 0) || "(no dir)";
-      else if (S.groupBy === "location") gk = s.location_path || "(no location)";
-      else if (S.groupBy === "model") gk = shortModel(s.model);
-      else if (S.groupBy === "run") gk = s.group || "(no run)";
-      else if (S.groupBy === "state") {
+      let gKey = "";
+      let gLabel = "(none)";
+      if (S.groupBy === "host") {
+        const h = sessionHost(s);
+        gKey = h || "\x00local";
+        gLabel = h || "local";
+      } else if (S.groupBy === "harness") {
+        gKey = s.harness || "\x00unknown";
+        gLabel = s.harness || "(unknown)";
+      } else if (S.groupBy === "dir") {
+        gKey = s.dir || "\x00nodir";
+        gLabel = tildeTail(s.dir, 0) || "(no dir)";
+      } else if (S.groupBy === "location") {
+        const loc = s.locator || s.location_path || "";
+        gKey = loc || "\x00noloc";
+        gLabel = loc || "(no location)";
+      } else if (S.groupBy === "model") {
+        gKey = s.model || "\x00nomodel";
+        gLabel = s.model || "(unknown model)";
+      } else if (S.groupBy === "run") {
+        gKey = s.group || ("\x00solo:" + sessionKey(s));
+        gLabel = s.group || "(no run)";
+      } else if (S.groupBy === "state") {
         const stopped = s.state !== "live";
         const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
         const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
-        gk = isNeedsYou ? "Needs you" : isWorking ? "Working" : s.state === "live" ? "Live" : s.state === "crash" ? "Crash" : "Stopped";
-      }
-      else if (S.groupBy.startsWith("tag:")) {
+        if (isNeedsYou) { gKey = "0:needs"; gLabel = "Needs you"; }
+        else if (isWorking) { gKey = "1:working"; gLabel = "Working"; }
+        else if (s.state === "live") { gKey = "2:live"; gLabel = "Live"; }
+        else if (s.state === "crash") { gKey = "3:crash"; gLabel = "Crash"; }
+        else { gKey = "4:stopped"; gLabel = "Stopped"; }
+      } else if (S.groupBy.startsWith("tag:")) {
         const tk = S.groupBy.slice(4);
         const match = (s.labels || []).find((l) => l.startsWith(tk + "="));
-        gk = match ? match : "(untagged)";
+        if (match) { gKey = match.slice(tk.length + 1); gLabel = match; }
+        else { gKey = "\x00untagged"; gLabel = "(untagged)"; }
       }
-      const arr = groups.get(gk) || [];
-      arr.push(it);
-      groups.set(gk, arr);
+      const bucket = groups.get(gKey) || { key: gKey, label: gLabel, members: [] };
+      bucket.members.push(it);
+      groups.set(gKey, bucket);
     }
     const out = [];
-    for (const [label, members] of groups.entries()) {
+    for (const bucket of groups.values()) {
+      const { key: groupKey, label, members } = bucket;
       let working = 0, waiting = 0, live = 0, cost = 0, latest = 0;
       for (const it of members) {
         if (it.s.waiting) waiting++;
@@ -156,8 +176,8 @@ export function recomputeRows(enterLocation = false) {
         const t = new Date(it.s.last || it.s.created || 0).getTime();
         if (t > latest) latest = t;
       }
-      const collapsed = S.collapsedGroups.has(label);
-      out.push({ kind: "group", label, count: members.length, working, waiting, live, cost, latest, collapsed });
+      const collapsed = S.collapsedGroups.has(groupKey);
+      out.push({ kind: "group", groupKey, label, count: members.length, working, waiting, live, cost, latest, collapsed });
       for (const it of members) {
         const mustSurface = it.s.waiting === "input" || it.s.waiting === "auth" || it.s.waiting === "children";
         if (!collapsed || mustSurface) {
@@ -507,7 +527,7 @@ export function renderSessions() {
       const ts = s.last || s.created;
       const age = ageOf(ts) || "";
       const path = targetSelected ? "" : s.location_path || tildeTail(s.dir, 0);
-      const yoloMark = s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">☠︎</span>` : "";
+      const yoloMark = s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : "";
       const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="${i}" title="Session actions" aria-label="Session actions">⋯</button>` : "";
       return `<div class="sess-card ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}">
         <div class="sess-card-body">
@@ -658,7 +678,7 @@ export function renderPromptAndHints() {
       const nw = keyFor("col_narrow", "["), ww = keyFor("col_widen", "]");
       if (nw || ww) add(left, [nw, ww].filter(Boolean).join("/"), "width", () => adjustSelectedColWidth(3));
       add(left, keyFor("col_expand", "z"), "fit", fitSidebarWidth);
-      add(left, "s", "sort", () => { S.locDesc = !S.locDesc; recomputeAndRender(); });
+      add(left, "s", "sort", () => { S.locDesc = !S.locDesc; saveSidebarPrefs(); recomputeAndRender(); });
       add(left, keyFor("locations", "B"), "hide", toggleLocations);
       add(right, keyFor("help", "?"), "help", openHelpModal);
     }
@@ -758,7 +778,7 @@ export function renderPreview() {
   const title = esc(displayName(s));
   const hPill = `<span class="h-badge ${harnessClass(s.harness)}" title="Harness: ${esc(s.harness || "")}">${esc(s.harness)}</span>`;
   const modelChip = s.model ? `<span class="pv-model-chip" title="Model: ${esc(s.model)}">${esc(s.model)}</span>` : "";
-  const yoloChip = s.yolo ? `<span class="pv-yolo-chip" title="YOLO permission bypass enabled (press Y to toggle)"><span class="c-yolo-inline">☠︎</span> YOLO</span>` : "";
+  const yoloChip = s.yolo ? `<span class="pv-yolo-chip" title="YOLO permission bypass enabled (press Y to toggle)"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO</span>` : "";
   const tagChips = (s.labels || []).map((l) => `<span class="pv-tag-chip" title="Tag: ${esc(l)} (press T to edit tags)">${esc(l)}</span>`).join("");
 
   const lastAge = ageOf(s.last || s.created);
@@ -775,7 +795,7 @@ export function renderPreview() {
 
   const quickBtns = S.readOnly ? "" : `<div class="pv-head-actions">
     <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target for this Session (Enter)">Open Session</button>
-    <button type="button" class="term-btn sm yolo-icon-btn${s.yolo ? " active-yolo" : ""}" id="pv-yolo-btn" title="${s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">☠︎</button>
+    <button type="button" class="term-btn sm yolo-icon-btn${s.yolo ? " active-yolo" : ""}" id="pv-yolo-btn" title="${s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>
     <button type="button" class="term-btn sm" id="pv-rename-btn" title="Rename this Session (R)">Rename</button>
     ${s.state === "live" ? `<button type="button" class="term-btn sm danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
   </div>`;
@@ -1061,6 +1081,7 @@ export function sortBySelectedCol() {
     S.sortColKey = key;
     S.sortDesc = !!(COL_BY_KEY[key] && COL_BY_KEY[key].desc);
   }
+  saveSortPref();
   recomputeAndRender();
 }
 
@@ -1075,7 +1096,8 @@ export function adjustSelectedColWidth(delta) {
   const key = S.columns[S.selCol];
   if (!key) return;
   delete S.colSnapPrev[key];
-  S.colWidths[key] = Math.max(key === "spin" ? 1 : 3, Math.min(90, colWidth(key) + delta));
+  S.colWidths[key] = Math.max(key === "spin" ? 1 : 2, Math.min(90, colWidth(key) + delta));
+  saveColumnsPrefs(180);
   renderSessions();
 }
 
@@ -1089,6 +1111,8 @@ export function snapColWidth(ci) {
     S.colSnapPrev[key] = colWidth(key);
     if (key === "spin") {
       S.colWidths[key] = 1;
+    } else if (key === "yolo") {
+      S.colWidths[key] = 4;
     } else {
       let maxLen = colLabel(key).length + 2;
       for (const r of S.rows) {
@@ -1097,6 +1121,7 @@ export function snapColWidth(ci) {
       S.colWidths[key] = Math.max(4, Math.min(80, maxLen));
     }
   }
+  saveColumnsPrefs();
   renderSessions();
 }
 
@@ -1120,6 +1145,7 @@ export function availableGroupDims() {
 
 export function toggleLayout() {
   S.layout = S.layout === "side-by-side" ? "stacked" : "side-by-side";
+  saveLayoutPref();
   render();
 }
 
@@ -1134,6 +1160,7 @@ export function cycleGroup() {
   const i = dims.indexOf(S.groupBy);
   S.groupBy = dims[(i + 1) % dims.length];
   S.collapsedGroups.clear();
+  saveGroupPrefs();
   recomputeAndRender();
 }
 
@@ -1205,8 +1232,10 @@ export function toggleFold() {
   }
   const r = currentRow();
   if (!r || r.kind !== "group") return;
-  if (S.collapsedGroups.has(r.label)) S.collapsedGroups.delete(r.label);
-  else S.collapsedGroups.add(r.label);
+  const gk = r.groupKey ?? r.label;
+  if (S.collapsedGroups.has(gk)) S.collapsedGroups.delete(gk);
+  else S.collapsedGroups.add(gk);
+  saveGroupPrefs();
   recomputeAndRender();
 }
 
@@ -1218,8 +1247,9 @@ export function collapseAllGroups(collapse) {
   if (S.groupBy === "none") return;
   if (!collapse) S.collapsedGroups.clear();
   else {
-    for (const r of S.rows) if (r.kind === "group") S.collapsedGroups.add(r.label);
+    for (const r of S.rows) if (r.kind === "group") S.collapsedGroups.add(r.groupKey ?? r.label);
   }
+  saveGroupPrefs();
   recomputeAndRender();
 }
 
@@ -1293,6 +1323,7 @@ export function resetView() {
   S.locGroupBy = "none";
   saveLocGroupBy();
   S.collapsedGroups.clear();
+  saveGroupPrefs();
   S.locQuery = "";
   S.locTyping = false;
   S.locSelectedKey = "__all__";
@@ -1385,6 +1416,7 @@ export function scrollPreview(deltaPx) {
 export async function refreshSnapshot() {
   try {
     S.snap = await api("/api/v1/sessions?archived=1");
+    syncUIPrefsFromSnapshot(S.snap, false);
     recomputeAndRender();
   } catch (err) {
     flash("refresh: " + err.message, true);

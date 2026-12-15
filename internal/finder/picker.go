@@ -124,6 +124,10 @@ type picker struct {
 	selCol            int
 	sortCol           int
 	sortDesc          bool
+	sortTouched       bool
+	savedSortCol      string
+	savedSortDesc     *bool
+	prefsMod          time.Time
 	expandedCols      map[string]bool
 	scope             scopeMode
 	archive           retention.ArchiveFilter
@@ -185,27 +189,15 @@ func (p *picker) run(act func(Choice) error) error {
 	p.reindexReady = make(chan HostUpdate, 1)
 	p.selfID = os.Getenv("AX_SESSION_ID")
 	prefs := loadPrefs()
+	p.prefsMod = prefsModTime()
+	p.applyLoadedPrefs(prefs)
 	p.lastSession, p.lastTargets = prefs.LastSession, prefs.LastTargets
 	p.unread, p.screenWait = prefs.Unread, prefs.ScreenWait
-	p.locations.width = prefs.LocationsWidth
-	p.locations.hidden = prefs.HideLocations
-	p.locations.hideClosed = prefs.HideClosedLocations
-	p.locations.desc = prefs.LocationsDescending
-	if len(prefs.CollapsedLocations) > 0 {
-		p.locations.collapsed = make(map[string]bool, len(prefs.CollapsedLocations))
-		for _, pk := range prefs.CollapsedLocations {
-			p.locations.collapsed[pk] = true
-		}
-	}
 	if prefs.LastOpen > 0 {
 		p.prevOpen = time.Unix(prefs.LastOpen, 0)
 	}
 	p.openStamp = time.Now().Unix()
 	p.scope, p.archive = scopeMain, retention.ActiveOnly
-	p.groupBy = prefs.groupBy()
-	p.collapsed = prefs.collapsedFor(p.groupBy)
-	p.stackedPreviewPercent, p.sidePreviewPercent = prefs.StackedPreviewPercent, prefs.SidePreviewPercent
-	p.colPrefs = prefs.Columns
 	var loadReady chan View
 	if p.Load != nil {
 		p.km = keys.Build(p.Config.Keys)
@@ -389,12 +381,51 @@ func (p *picker) chooseGroupBy() {
 	}
 }
 
+func (p *picker) applyLoadedPrefs(prefs uiPrefs) {
+	p.locations.width = prefs.LocationsWidth
+	p.locations.hidden = prefs.HideLocations
+	p.locations.hideClosed = prefs.HideClosedLocations
+	p.locations.desc = prefs.LocationsDescending
+	p.locations.groupBy = prefs.locationsGroupBy()
+	if len(prefs.CollapsedLocations) > 0 {
+		p.locations.collapsed = make(map[string]bool, len(prefs.CollapsedLocations))
+		for _, pk := range prefs.CollapsedLocations {
+			p.locations.collapsed[pk] = true
+		}
+	} else {
+		p.locations.collapsed = nil
+	}
+	if prefs.Layout == "stacked" || prefs.Layout == "side-by-side" {
+		p.layout = prefs.Layout
+	}
+	p.groupBy = prefs.groupBy()
+	p.collapsed = prefs.collapsedFor(p.groupBy)
+	p.stackedPreviewPercent, p.sidePreviewPercent = prefs.StackedPreviewPercent, prefs.SidePreviewPercent
+	p.colPrefs = prefs.Columns
+	p.savedSortCol = prefs.SortCol
+	p.savedSortDesc = prefs.SortDesc
+}
+
 func (p *picker) saveCurrentPrefs() bool {
+	var (
+		sortCol  string
+		sortDesc *bool
+	)
+	if p.sortTouched || p.savedSortCol != "" {
+		if k := view.ColumnKey(p.Config, p.sortCol); k != "" {
+			sortCol = k
+			d := p.sortDesc
+			sortDesc = &d
+		}
+	}
 	if err := savePrefs(uiPrefs{
 		HideLocations: p.locations.hidden, HideClosedLocations: p.locations.hideClosed,
 		LocationsWidth: p.locations.width, LocationsDescending: p.locations.desc,
+		LocationsGroupBy:      cmp.Or(p.locations.groupBy, "none"),
 		StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent,
+		Layout:  p.layout,
 		GroupBy: cmp.Or(p.groupBy, "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false),
+		SortCol: sortCol, SortDesc: sortDesc,
 		CollapsedLocations: groupKeys(p.locations.collapsed, true),
 		Columns:            p.colPrefs, LastOpen: p.openStamp, LastSession: p.lastSession, LastTargets: p.lastTargets,
 		Unread: p.unread, ScreenWait: p.screenWait,
@@ -402,6 +433,7 @@ func (p *picker) saveCurrentPrefs() bool {
 		p.notice = "Cannot save view: " + err.Error()
 		return false
 	}
+	p.prefsMod = prefsModTime()
 	return true
 }
 
@@ -900,6 +932,20 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	ref := p.cursorRef()
 	sortKey := view.ColumnKey(p.Config, p.sortCol)
 	selKey := view.ColumnKey(p.Config, p.selCol)
+	if !p.prefsMod.IsZero() && p.mode == mNormal {
+		if mod := prefsModTime(); !mod.IsZero() && !mod.Equal(p.prefsMod) {
+			prefs := loadPrefs()
+			p.prefsMod = mod
+			p.applyLoadedPrefs(prefs)
+			if prefs.SortCol != "" {
+				sortKey = view.ColKey(prefs.SortCol)
+				if prefs.SortDesc != nil {
+					p.sortDesc = *prefs.SortDesc
+				}
+			}
+			p.locations.rebuild()
+		}
+	}
 	p.Config = rr.Config
 	p.applySavedColLayout()
 	prevSessions := p.Sessions
@@ -978,8 +1024,18 @@ func (p *picker) applyInitialLoad(v View, recordOpen bool) {
 
 	p.km = keys.Build(p.Config.Keys)
 	p.sortCol = view.DefaultSortCol(p.Config)
-	p.selCol = max(0, p.sortCol)
 	p.sortDesc = view.DefaultDescFor(p.Config, p.sortCol)
+	if p.savedSortCol != "" {
+		if idx := view.ColumnIndex(p.Config, view.ColKey(p.savedSortCol)); idx >= 0 {
+			p.sortCol = idx
+			if p.savedSortDesc != nil {
+				p.sortDesc = *p.savedSortDesc
+			} else {
+				p.sortDesc = view.DefaultDescFor(p.Config, p.sortCol)
+			}
+		}
+	}
+	p.selCol = max(0, p.sortCol)
 
 	p.updateUnread(recordOpen, nil)
 	if recordOpen {
@@ -2058,6 +2114,8 @@ func (p *picker) sortBy(col int) {
 		p.sortCol = col
 		p.sortDesc = view.DefaultDescFor(p.Config, col)
 	}
+	p.sortTouched = true
+	p.saveCurrentPrefs()
 	p.applySort()
 	p.recomputeKeeping(ref)
 }

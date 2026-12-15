@@ -782,6 +782,18 @@ func (a App) Attach(args []string) {
 			exitf(2, "ax: a live terminal can be focused without launch arguments")
 			return
 		}
+		if argv, err := a.sshAttachNativePane(cfg.Mux, id, cfg.HarnessNames()); err != nil {
+			reportAttachError(id, "attach over SSH", err)
+			exitFn(1)
+			return
+		} else if len(argv) != 0 {
+			recordOpened(session.Session{Details: session.Details{ID: id}})
+			if err := execReplaceFn(argv[0], argv, os.Environ()); err != nil {
+				reportAttachError(id, "attach over SSH", err)
+				exitFn(1)
+			}
+			return
+		}
 		if err := adopt.FocusNative(a.mux, id, cfg.HarnessNames()); err != nil {
 			exitf(1, "ax: %v", err)
 		} else {

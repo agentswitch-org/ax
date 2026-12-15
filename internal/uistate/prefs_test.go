@@ -1,0 +1,58 @@
+package uistate
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/view"
+)
+
+func TestUpdatePreservesUnpatchedFieldsAndSharesState(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	opened := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	initial := Prefs{
+		LastSession: "sess-1",
+		LastTargets: map[string]string{"tmux:default": "$1/@1"},
+		Unread:      map[string]time.Time{"sess-1": opened},
+		GroupBy:     "dir",
+		Collapsed:   []string{"/work/a"},
+	}
+	if err := Save(initial); err != nil {
+		t.Fatal(err)
+	}
+	layout := "side-by-side"
+	locGroup := "host"
+	sortCol := "yolo"
+	sortDesc := false
+	cols := []view.ColumnPreference{
+		{Key: "yolo", Visible: true, Width: 4},
+		{Key: "name", Visible: true, Width: 30},
+	}
+	updated, err := Update(Patch{
+		Layout:           &layout,
+		LocationsGroupBy: &locGroup,
+		SortCol:          &sortCol,
+		SortDesc:         &sortDesc,
+		Columns:          &cols,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded := Load()
+	if !Equal(updated, reloaded) {
+		t.Fatalf("reloaded prefs differ: %+v vs %+v", reloaded, updated)
+	}
+	if reloaded.LastSession != "sess-1" || reloaded.LastTargets["tmux:default"] != "$1/@1" || !reloaded.Unread["sess-1"].Equal(opened) {
+		t.Fatalf("unpatched TUI metadata lost: %+v", reloaded)
+	}
+	if reloaded.Layout != "side-by-side" || reloaded.LocationsGroupBy != "host" || reloaded.SortCol != "yolo" || reloaded.SortDesc == nil || *reloaded.SortDesc {
+		t.Fatalf("patched fields not persisted: %+v", reloaded)
+	}
+	if !slices.Equal(reloaded.Columns, cols) {
+		t.Fatalf("columns = %+v, want %+v", reloaded.Columns, cols)
+	}
+	if reloaded.GroupBy != "dir" || !slices.Equal(reloaded.Collapsed, []string{"/work/a"}) {
+		t.Fatalf("group state unexpectedly mutated: %+v", reloaded)
+	}
+}

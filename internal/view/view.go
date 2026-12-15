@@ -172,7 +172,7 @@ var registry = []column{
 	{"state", "State", 5, false, "live / idle / crashed marker"},
 	{"spin", "", spinColumnWidth, false, "status indicator: needs-you / unread / working"},
 	{"activity", "Act", 10, false, "what the session is doing right now"},
-	{"yolo", "", 3, false, "YOLO: permission bypass reported or requested at launch"},
+	{"yolo", "YOLO", 4, false, "YOLO: permission bypass reported or requested at launch"},
 	{"name", "Session", 36, false, "session name, or transcript title when unnamed"},
 	{"run", "Run", 10, false, "the run (group) it belongs to"},
 	{"tags", "Tags", 18, false, "labels attached to the session"},
@@ -349,11 +349,13 @@ func (c column) less(a, b session.Session, db models.DB, meta map[string]RowMeta
 }
 
 type ColInfo struct {
-	Key            string
-	Label          string
-	Help           string
-	Width          int
-	DefaultVisible bool
+	Key            string `json:"key"`
+	Label          string `json:"label"`
+	Header         string `json:"header"`
+	Help           string `json:"help"`
+	Width          int    `json:"width"`
+	Desc           bool   `json:"desc"`
+	DefaultVisible bool   `json:"default_visible"`
 }
 
 func colDisplayLabel(c column) string { return cmp.Or(c.label, strings.ToUpper(c.key)) }
@@ -382,7 +384,7 @@ func orderedColumns(cfg config.Config, order []string) []ColInfo {
 		}
 		seen[key] = true
 		out = append(out, ColInfo{
-			Key: key, Label: colDisplayLabel(c), Help: c.help, Width: c.width,
+			Key: key, Label: colDisplayLabel(c), Header: c.label, Help: c.help, Width: c.width, Desc: c.desc,
 			DefaultVisible: slices.Contains(defaults, key) || strings.HasPrefix(key, "tag:"),
 		})
 	}
@@ -717,7 +719,7 @@ func ColumnIndex(cfg config.Config, key string) int {
 func ColumnNaturalWidth(cfg config.Config, db models.DB, s session.Session, m RowMeta, col int) int {
 	c := columnAt(cfg, col)
 	if c.key == "yolo" && m.Yolo {
-		return max(3, Width(yoloGlyph(cfg))+2)
+		return max(4, Width(yoloGlyph(cfg))+2)
 	}
 	return Width(c.cell(s, db, m, 4096, 0))
 }

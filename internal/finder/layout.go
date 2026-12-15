@@ -86,6 +86,7 @@ func (p *picker) toggleLayout() {
 		p.layout = "side-by-side"
 	}
 	p.listLeft, p.previewLeft = 0, 0
+	p.saveCurrentPrefs()
 	p.fixScroll()
 	p.placePreview()
 }

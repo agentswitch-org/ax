@@ -1,4 +1,4 @@
-import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, saveLocCollapsed, saveLocGroupBy, saveSplits, sessionKey } from "./state.js";
+import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSplits, sessionKey } from "./state.js";
 import { recomputeAndRender, renderNavbar, renderPromptAndHints } from "./sessions.js";
 
 export function toggleLocParentFold(parentKey) {
@@ -427,6 +427,7 @@ export function toggleLocations() {
     S.focus = "sessions";
     S.locSelectedKey = "__all__";
   }
+  saveSidebarPrefs();
   recomputeAndRender();
 }
 
@@ -437,6 +438,7 @@ export function toggleClosedHistory() {
   S.visual = null;
   S.locMarks.clear();
   S.locVisualAnchor = "";
+  saveSidebarPrefs();
   recomputeAndRender();
 }
 

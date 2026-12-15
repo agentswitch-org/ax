@@ -93,3 +93,21 @@ func TestHostQualifiedPreviewUsesReadTransport(t *testing.T) {
 		t.Fatalf("transport called %d times", calls)
 	}
 }
+
+func TestTmuxAttachPaneArgvSelectsWindowAndPane(t *testing.T) {
+	got := tmuxAttachPaneArgv("/usr/bin/tmux", "", "$4", "@8", "%8")
+	want := []string{"/usr/bin/tmux", "select-window", "-t", "$4:@8", ";", "select-pane", "-t", "%8", ";", "attach-session", "-t", "$4"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	gotSock := tmuxAttachPaneArgv("/usr/bin/tmux", "/tmp/tmux-1000/default", "$4", "@8", "%8")
+	wantSock := []string{"/usr/bin/tmux", "-S", "/tmp/tmux-1000/default", "select-window", "-t", "$4:@8", ";", "select-pane", "-t", "%8", ";", "attach-session", "-t", "$4"}
+	if !slices.Equal(gotSock, wantSock) {
+		t.Fatalf("got %q, want %q", gotSock, wantSock)
+	}
+	gotFallback := tmuxAttachPaneArgv("/usr/bin/tmux", "", "", "", "%8")
+	wantFallback := []string{"/usr/bin/tmux", "attach-session", "-t", "%8"}
+	if !slices.Equal(gotFallback, wantFallback) {
+		t.Fatalf("got %q, want %q", gotFallback, wantFallback)
+	}
+}

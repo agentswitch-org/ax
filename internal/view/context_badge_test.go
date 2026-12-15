@@ -19,8 +19,9 @@ func TestLargeBadgeCentersAcrossCellBoundary(t *testing.T) {
 		if l != right || Width(r) != w || (w == 1) != (r == yoloSkull) {
 			t.Fatalf("width %d: %q left=%d right=%d display=%d", w, r, l, right, Width(r))
 		}
-		if strings.TrimSpace(StripANSI(Columns(cfg, -1, -1, false))) != "│" {
-			t.Fatal("badge leaked into header")
+		head := StripANSI(Columns(cfg, -1, -1, false))
+		if head != Pad("YOLO", w)+"│" || strings.Contains(head, yoloSkull) {
+			t.Fatalf("width %d: unexpected header %q", w, head)
 		}
 	}
 }
@@ -28,8 +29,8 @@ func TestLargeBadgeCentersAcrossCellBoundary(t *testing.T) {
 func TestYOLOSkullCenteredAtCellWidth(t *testing.T) {
 	for width, want := range map[int]string{1: "☠︎", 2: "☠︎ ", 3: " ☠︎ ", 4: " ☠︎  ", 7: "   ☠︎   "} {
 		cfg := config.Config{Columns: []string{"yolo"}, ColWidths: map[string]int{"yolo": width}}
-		if head := StripANSI(Columns(cfg, -1, -1, false)); head != strings.Repeat(" ", width)+"│" {
-			t.Fatalf("header should be empty: %q", head)
+		if head := StripANSI(Columns(cfg, -1, -1, false)); head != Pad("YOLO", width)+"│" {
+			t.Fatalf("header width %d = %q, want %q", width, head, Pad("YOLO", width)+"│")
 		}
 		got := StripANSI(Row(cfg, nil, session.Session{}, RowMeta{Runtime: state.Runtime{Yolo: true}}, 0))
 		if got != want || Width(got) != width {

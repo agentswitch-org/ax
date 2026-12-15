@@ -27,6 +27,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
+	"github.com/agentswitch-org/ax/internal/uistate"
 )
 
 //go:embed ui/index.html
@@ -280,6 +281,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/locations", s.requireWrite(s.handleCreateLocation))
 	s.mux.HandleFunc("POST /api/v1/locations/focus", s.requireWrite(s.handleFocusLocation))
 	s.mux.HandleFunc("POST /api/v1/locations/action", s.requireWrite(s.handleChangeLocation))
+	s.mux.HandleFunc("PATCH /api/v1/ui-prefs", s.requireWrite(s.handlePatchUIPrefs))
 }
 
 func (s *Server) authenticate(r *http.Request) (Identity, bool) {
@@ -535,6 +537,20 @@ func (s *Server) handleHostDirs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handlePatchUIPrefs(w http.ResponseWriter, r *http.Request) {
+	var patch uistate.Patch
+	if err := s.decodeJSON(r, &patch); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	prefs, err := s.svc.UpdateUIPrefs(r.Context(), patch)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, prefs)
 }
 
 func (s *Server) handleAdapters(w http.ResponseWriter, r *http.Request) {

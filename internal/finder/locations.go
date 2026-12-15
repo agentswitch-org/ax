@@ -1284,6 +1284,7 @@ func (p *picker) cycleLocationGroup() {
 	}
 	l.groupBy = cycleNext(dims, l.groupBy)
 	l.rebuild()
+	p.saveCurrentPrefs()
 	p.recompute()
 }
 

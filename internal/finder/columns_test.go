@@ -420,7 +420,7 @@ func TestColumnLayoutRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 
-	want := []colPref{{"harness", true, 10}, {"model", false, 14}, {"title", true, 40}}
+	want := []colPref{{Key: "harness", Visible: true, Width: 10}, {Key: "model", Visible: false, Width: 14}, {Key: "title", Visible: true, Width: 40}}
 	savePrefs(uiPrefs{GroupBy: "dir", Columns: want})
 	got := loadPrefs()
 	if !reflect.DeepEqual(got.Columns, want) {
