@@ -997,11 +997,38 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		if win == "" {
 			win = locators[key]
 		}
-		if win == "" && inv != nil && s.wasRecentlyOpened(sess.ID) {
-			for _, p := range inv.Panes {
-				if p.SessionID == sess.ID {
-					win = p.Target()
-					break
+		if win == "" && s.wasRecentlyOpened(sess.ID) {
+			if inv != nil {
+				for _, p := range inv.Panes {
+					if p.SessionID == sess.ID || p.Tag == sess.ID {
+						win = p.Target()
+						break
+					}
+				}
+			}
+			if win == "" {
+				if opts.NoFocus {
+					return nil
+				}
+				deadline := time.Now().Add(400 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					for _, p := range m.Panes() {
+						if p.SessionID == sess.ID || p.Tag == sess.ID {
+							win = p.Target()
+							break
+						}
+					}
+					if win != "" {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(40 * time.Millisecond):
+					}
+				}
+				if win == "" {
+					return nil
 				}
 			}
 		}
@@ -1015,8 +1042,8 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		// Prevent duplicate launches when YOLO is requested on an already-live
 		// Session: transition permissions safely on the existing pane instead.
 		key := session.Key(sess)
-		alreadyLive := false
-		if inv != nil {
+		alreadyLive := s.wasRecentlyOpened(sess.ID)
+		if !alreadyLive && inv != nil {
 			_, alreadyLive = inv.LiveSessions[key]
 		}
 		if !alreadyLive && locators[key] != "" {

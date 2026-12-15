@@ -2,12 +2,15 @@ package app
 
 import (
 	"bufio"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/agentswitch-org/ax/internal/adapter"
 	"github.com/agentswitch-org/ax/internal/config"
@@ -184,10 +187,27 @@ func TestIndexOnlyAdapterLegacyTemplates(t *testing.T) {
 	}
 	for _, tc := range []struct{ cmd, id string }{
 		{strings.Join(lp.Argv, " "), "new-id"}, {strings.Join(rp.Argv, " "), "saved"},
-		{launchCmd(h, &args, "new-id", s.Dir), "new-id"}, {resumeCmd(h, s, &args), "saved"},
+		{decodeEncodedPowerShell(launchCmd(h, &args, "new-id", s.Dir)), "new-id"},
+		{decodeEncodedPowerShell(resumeCmd(h, s, &args)), "saved"},
 	} {
 		if !strings.Contains(tc.cmd, "legacy") || !strings.Contains(tc.cmd, tc.id) || strings.Count(tc.cmd, args) != 1 {
 			t.Fatalf("bad template fallback %q", tc.cmd)
 		}
 	}
+}
+
+func decodeEncodedPowerShell(cmd string) string {
+	_, b64, ok := strings.Cut(cmd, "-EncodedCommand ")
+	if !ok {
+		return cmd
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil || len(raw)%2 != 0 {
+		return cmd
+	}
+	u16 := make([]uint16, len(raw)/2)
+	for i := range u16 {
+		u16[i] = binary.LittleEndian.Uint16(raw[i*2:])
+	}
+	return string(utf16.Decode(u16))
 }

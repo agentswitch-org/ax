@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 )
 
 func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
+	accountDir := filepath.Join(t.TempDir(), "accounts", "work")
 	h := config.Harness{
 		Name:            "claude",
 		Format:          "claude",
@@ -18,7 +20,7 @@ func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 		ResumeArgv:      []string{"claude", "--resume", "{id}"},
 		SkipPermissions: "--dangerously-skip-permissions",
 		IsolationArg:    "--worktree",
-		Stores:          []config.Store{{Glob: "/accounts/work/projects/*/*.jsonl"}},
+		Stores:          []config.Store{{Glob: filepath.Join(accountDir, "projects", "*", "*.jsonl")}},
 	}
 
 	lp, err := PlanLaunch(config.Config{}, h, LaunchPlanOptions{
@@ -46,7 +48,7 @@ func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 
 	rp, err := PlanResume(config.Config{}, h, session.Session{
 		Details:  session.Details{ID: "sess-1", Dir: "/tmp/repo"},
-		File:     "/accounts/work/projects/repo/sess-1.jsonl",
+		File:     filepath.Join(accountDir, "projects", "repo", "sess-1.jsonl"),
 		Isolated: true,
 	}, ResumePlanOptions{Yolo: true, Args: "--debug"})
 	if err != nil {
@@ -55,7 +57,7 @@ func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 	if !slices.Contains(rp.Argv, "--dangerously-skip-permissions") || !slices.Contains(rp.Argv, "--debug") {
 		t.Fatalf("resume argv missing flags: %v", rp.Argv)
 	}
-	if !slices.Contains(rp.Env, "CLAUDE_CONFIG_DIR=/accounts/work") {
+	if !slices.Contains(rp.Env, "CLAUDE_CONFIG_DIR="+accountDir) {
 		t.Fatalf("resume env missing TranscriptEnv: %v", rp.Env)
 	}
 	renderedResume := RenderShellCommand(rp, "sess-1")

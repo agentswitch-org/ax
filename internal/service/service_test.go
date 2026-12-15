@@ -785,7 +785,11 @@ func TestServiceHonorsExternalAdapterDirectory(t *testing.T) {
 	}}}
 	m := &placementMux{fakeMux: &fakeMux{active: true, inv: mux.Inventory{Scope: "fixture"}}}
 	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
-		return []session.Session{{Details: session.Details{ID: "resume", Harness: "fixture", Dir: dir}}, {Details: session.Details{ID: "move", Harness: "fixture", Dir: dir}}}
+		return []session.Session{
+			{Details: session.Details{ID: "resume", Harness: "fixture", Dir: dir}},
+			{Details: session.Details{ID: "move", Harness: "fixture", Dir: dir}},
+			{Details: session.Details{ID: "restore", Harness: "fixture", Dir: dir}},
+		}
 	}})
 	ctx := t.Context()
 	res, err := svc.Launch(ctx, LaunchOptions{Harness: "fixture", Dir: dir})
@@ -800,13 +804,13 @@ func TestServiceHonorsExternalAdapterDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = mux.EditLocationHistory(m.inv.Scope, func(records map[string]mux.LocationRecord) bool {
-		records[dst.Key()] = mux.LocationRecord{Location: dst, Agents: []string{"resume"}, Latest: []string{"resume"}}
+		records[dst.Key()] = mux.LocationRecord{Location: dst, Agents: []string{"restore"}, Latest: []string{"restore"}}
 		return true
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Resume(ctx, ResumeOptions{ID: "resume", RestoreTarget: true}); err != nil {
+	if err := svc.Resume(ctx, ResumeOptions{ID: "restore", RestoreTarget: true}); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(m.dirs, []string{custom, custom, custom, custom}) {

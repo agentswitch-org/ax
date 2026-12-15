@@ -213,6 +213,9 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 		cleanup()
 		return err
 	}
+	if wid != "" && sessionID != "" {
+		_ = runTmux("set-option", "-p", "-t", wid, "@ax_session", sessionID)
+	}
 	rememberPane("tmux", "", wid, sessionID)
 	if target != "" && focus {
 		focusTarget := wid

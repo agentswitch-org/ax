@@ -626,7 +626,7 @@ func parseFileURI(raw string) string {
 	if len(path) >= 3 && path[0] == '/' && path[2] == ':' {
 		path = path[1:]
 	}
-	return filepath.Clean(path)
+	return filepath.ToSlash(filepath.Clean(path))
 }
 
 func extractCmd(title string) string {

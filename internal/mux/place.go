@@ -496,6 +496,9 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 		cleanup()
 		return "", err
 	}
+	if pane != "" && a.Agent != "" {
+		_ = runTmux("set-option", "-p", "-t", pane, "@ax_session", a.Agent)
+	}
 	if dst.WindowID != "" {
 		if err = runTmux("select-pane", "-t", pane, "-T", tmuxLiteralName(a.Title)); err != nil {
 			return "", err
