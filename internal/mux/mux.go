@@ -422,8 +422,19 @@ func (p Pane) Harness(names map[string]bool) string {
 
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
 	if names["opencode"] && (p.Cmd == "opencode" || p.Agent == "opencode") && !strings.Contains(p.Tag, "/") {
-		if id, observed := live.OpenCodeRoute(p.PID); observed {
-			return id
+		if p.PID > 0 {
+			if id, observed := live.OpenCodeRoute(p.PID); observed {
+				return id
+			}
+		} else if active, observed := live.OpenCodeRoutesObserved(); observed {
+			candidate := p.Tag
+			if candidate == "" {
+				candidate = sessionIDFromCmd(p.Start, names)
+			}
+			if candidate != "" && active[candidate] {
+				return candidate
+			}
+			return ""
 		}
 	}
 	if p.Tag != "" && (!checkStale || !isInteractiveShell(p.Cmd)) {

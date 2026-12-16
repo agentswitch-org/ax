@@ -64,6 +64,21 @@ func (tmux) ReadScrollback(target string, lines int) (string, error) {
 	return string(out), err
 }
 
+func canonicalPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(raw); err == nil {
+		raw = abs
+	}
+	cleaned := filepath.Clean(raw)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" {
+		return resolved
+	}
+	return cleaned
+}
+
 func resolvedTmuxRestoreLockPath(sock string) string {
 	sock = strings.TrimSpace(sock)
 	if sock == "" {
@@ -73,11 +88,16 @@ func resolvedTmuxRestoreLockPath(sock string) string {
 			sock = strings.TrimSpace(out)
 		}
 	}
+	sock = canonicalPath(sock)
 	scope := locationScope("tmux")
 	if sock != "" {
 		scope = "tmux:" + sock
 	}
 	return locationHistoryPath(scope) + ".restore.lock"
+}
+
+func resolvedZellijRestoreLockPath() string {
+	return filepath.Join(axdir.State("locks"), "zellij-restore.lock")
 }
 
 func restoreAgentTag(agent string) string {
@@ -215,7 +235,9 @@ func isRestoreWrapperPane(p Pane, agent string) bool {
 	if agent == "" || p.Tag != agent {
 		return false
 	}
-	if strings.ToLower(strings.TrimSpace(p.Cmd)) != "sh" {
+	switch strings.ToLower(strings.TrimSpace(p.Cmd)) {
+	case "sh", "rm", "tmux":
+	default:
 		return false
 	}
 	return strings.Contains(p.Start, restoreWrapperMarker(agent))

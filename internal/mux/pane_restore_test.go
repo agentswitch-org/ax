@@ -172,6 +172,22 @@ func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(
 	if !inventoryHasLiveSession(bootingWrapper, "sess-a") {
 		t.Fatal("expected starting restore wrapper pane to count as live")
 	}
+	bootingRemoteTmux := Inventory{
+		Panes: []Pane{
+			{ID: "%3", Tag: "devbox/rem-9", SessionID: "", Cmd: "tmux", Start: `/bin/sh -c "tmux set-option ... && { exec ssh old-box -- ax attach rem-9 }" ` + restoreWrapperMarker("devbox/rem-9")},
+		},
+	}
+	if !inventoryHasLiveSession(bootingRemoteTmux, "devbox/rem-9") {
+		t.Fatal("expected starting remote tmux RestoreWindow wrapper to count as live")
+	}
+	staleOpenCodeWithMarker := Inventory{
+		Panes: []Pane{
+			{ID: "%4", Tag: "ses_a", SessionID: "", Cmd: "opencode", Start: `/bin/sh -c "opencode --session ses_a" ` + restoreWrapperMarker("ses_a")},
+		},
+	}
+	if inventoryHasLiveSession(staleOpenCodeWithMarker, "ses_a") {
+		t.Fatal("expected opencode home-screen pane not to match restore wrapper even when pane_start_command has marker")
+	}
 
 	herdrTok := map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-h1"))}
 	var bootInfo, fallbackInfo, unrelatedScriptInfo herdrProcessInfo

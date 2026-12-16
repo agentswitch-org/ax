@@ -676,7 +676,11 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 	if a.Dir != "" {
 		args = append(args, "-c", tmuxLiteralName(a.Dir))
 	}
-	pane, err := tmuxOutput(append(args, "/bin/sh", "-c", command)...)
+	shellArgs := []string{"/bin/sh", "-c", command}
+	if a.Agent != "" {
+		shellArgs = append(shellArgs, restoreWrapperMarker(a.Agent))
+	}
+	pane, err := tmuxOutput(append(args, shellArgs...)...)
 	if err != nil {
 		cleanup()
 		return "", err

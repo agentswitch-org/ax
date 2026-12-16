@@ -894,4 +894,27 @@ func TestZellijRestoreSplitHeadlessTagsAndDeduplicates(t *testing.T) {
 	if got := readFile(t, log); strings.Contains(got, "<new-pane>") && strings.Contains(got, "<--tab-id>") {
 		t.Fatalf("composite zellij RestoreSplit duplicate-launched while wrapper was booting:\n%s", got)
 	}
+
+	writeZellijPanes(t, file, []zellijPane{
+		{ID: 7, TabID: 3, TabName: "different-tab", Command: "zsh", Cwd: "/work"},
+	})
+	if err := os.WriteFile(log, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.RestoreSplit(dst, req); err == nil {
+		t.Fatal("expected zellij.RestoreSplit to reject recreated tab with different name")
+	}
+	if got := readFile(t, log); strings.Contains(got, "<new-pane>") && strings.Contains(got, "<--tab-id>") {
+		t.Fatalf("zellij.RestoreSplit launched into renamed/replaced tab:\n%s", got)
+	}
+
+	t.Setenv("ZELLIJ_SOCKET_DIR", "")
+	lockHeadless := resolvedZellijRestoreLockPath()
+	t.Setenv("ZELLIJ_SOCKET_DIR", "/tmp/zj")
+	lockClean := resolvedZellijRestoreLockPath()
+	t.Setenv("ZELLIJ_SOCKET_DIR", "/tmp/zj/")
+	lockSlash := resolvedZellijRestoreLockPath()
+	if lockHeadless != lockClean || lockClean != lockSlash {
+		t.Fatalf("zellij restore locks diverged: headless=%q clean=%q slash=%q", lockHeadless, lockClean, lockSlash)
+	}
 }

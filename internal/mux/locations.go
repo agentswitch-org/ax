@@ -904,7 +904,7 @@ func locationScope(backend string) string {
 		return "herdr-app:" + cmp.Or(os.Getenv("HC_SOCKET"), os.Getenv("HERDR_APP_HOME"))
 	}
 	if backend == "zellij" {
-		return backend + ":" + os.Getenv("ZELLIJ_SOCKET_DIR")
+		return backend + ":" + canonicalPath(os.Getenv("ZELLIJ_SOCKET_DIR"))
 	}
 	socket := os.Getenv("TMUX")
 	for range 2 {

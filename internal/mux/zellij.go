@@ -434,7 +434,7 @@ func (z zellij) RestoreSplit(dst Location, a AgentPlacement) error {
 	if err != nil {
 		return err
 	}
-	lockPath := locationHistoryPath(locationScope("zellij")) + ".restore.lock"
+	lockPath := resolvedZellijRestoreLockPath()
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return err
 	}
@@ -446,7 +446,8 @@ func (z zellij) RestoreSplit(dst Location, a AgentPlacement) error {
 		if inventoryHasLiveSession(inv, a.Agent) {
 			return nil
 		}
-		if _, exists := inv.Windows[dst.Key()]; !exists {
+		rec, exists := inv.Windows[dst.Key()]
+		if !exists || (dst.Session != "" && rec.Session != dst.Session) || (dst.Window != "" && rec.Window != dst.Window) {
 			return errors.New("confirmed target no longer exists")
 		}
 		dir := a.Dir
