@@ -103,25 +103,31 @@ export function syncTargetURL(replace = true) {
   const T = S.target;
   if (!T || !T.layout) return;
   const ap = activeTargetPane();
-  const sess = paneSession(ap) || T.dormantSession;
+  const loc = T.layout.location;
+  const isLiveTarget = !!(T.layout.live && T.layout.controllable && loc && loc.session_id && loc.window_id);
+  const sess = isLiveTarget ? paneSession(ap) : (paneSession(ap) || T.dormantSession);
   if (sess && sessionKey(sess)) {
     const mode = ap ? effectivePaneMode(ap) : "surface";
     syncBrowserURL(sessionRouteURL(sess, mode === "pty" ? "pty" : ""), replace);
     return;
   }
-  const loc = T.layout.location;
   if (loc && loc.session_id && loc.window_id) {
     syncBrowserURL(targetRouteURL(loc, T.activePaneId || ""), replace);
   }
 }
 
-function revokeAttachmentBlobs(st) {
-  if (!st || !Array.isArray(st.attachments)) return;
-  for (const att of st.attachments) {
+function revokeBlobList(list) {
+  if (!Array.isArray(list)) return;
+  for (const att of list) {
     if (att && att.blobURL) {
       try { URL.revokeObjectURL(att.blobURL); } catch {}
     }
   }
+}
+
+function revokeAttachmentBlobs(st) {
+  if (!st || !Array.isArray(st.attachments)) return;
+  revokeBlobList(st.attachments);
   st.attachments = [];
 }
 
@@ -186,6 +192,7 @@ export function createTargetState(layout, opts = {}) {
     resizeUntil: 0,
     resizeHold: null,
     resizeState: { inFlight: false, paneId: "", dx: 0, dy: 0, epoch: 0, lastLayout: null },
+    resizeDirty: false,
     pollTimer: null,
     layoutRefreshing: null,
     dormantSession: opts.dormantSession || null,
@@ -228,7 +235,9 @@ export async function openSessionWorkspace(s, opts = {}) {
     siblings: [],
   };
   const initModes = {};
-  if (opts.forceTerminal && S.terminalEnabled) initModes[synthPaneId] = "pty";
+  if (opts.forceTerminal && S.terminalEnabled && !opts.fromURL && (s.state !== "live" || !!sessionHost(s))) {
+    initModes[synthPaneId] = "pty";
+  }
 
   const T = createTargetState(synthLayout, {
     preferPaneId: synthPaneId,
@@ -238,14 +247,20 @@ export async function openSessionWorkspace(s, opts = {}) {
     args: opts.args,
   });
   S.target = T;
-  syncBrowserURL(sessionRouteURL(s, opts.forceTerminal ? "pty" : ""), !!opts.fromURL || !!opts.replaceURL);
+  if (!opts.fromURL) {
+    syncBrowserURL(sessionRouteURL(s, opts.forceTerminal ? "pty" : ""), !!opts.replaceURL);
+  }
   $("term-overlay").hidden = false;
   renderTargetCanvas();
   startTargetPoll();
 
   return fetchLayout(sessionPath(s, "/target"), {}, (layout) => {
     if (opts.forceTerminal && S.terminalEnabled && layout.active_pane_id) {
-      T.paneModes[layout.active_pane_id] = "pty";
+      if (!opts.fromURL || layout.live) {
+        T.paneModes[layout.active_pane_id] = "pty";
+      } else {
+        flash("Session is stopped — switch to PTY manually to resume");
+      }
     }
     return applyNewTargetLayout(layout, { visit: true });
   });
@@ -318,6 +333,7 @@ export function applyNewTargetLayout(layout, opts = {}) {
   const prevKey = sessionKey(paneSession(activeTargetPane()));
   const from = T.layout.location, to = layout.location;
   if (from?.window_id && to?.window_id && (from.window_id !== to.window_id || from.session_id !== to.session_id || from.instance !== to.instance)) {
+    Object.values(T.paneTurns || {}).forEach(revokeAttachmentBlobs);
     Object.keys(T.ptyMap).forEach(disposePanePTY);
     Object.values(T.tileEls).forEach((el) => el.remove());
     T.tileEls = {};
@@ -351,7 +367,13 @@ export function isPaneResizing(T = S.target) {
 
 export async function refreshTargetLayout(preserveActive = true) {
   const T = S.target;
-  if (!T || T.layoutRefreshing === S.navGen || isPaneResizing(T)) return;
+  if (!T) return;
+  if (isPaneResizing(T)) {
+    T.resizeDirty = true;
+    return;
+  }
+  if (T.layoutRefreshing === S.navGen) return;
+  const startResizeEpoch = T.resizeState ? T.resizeState.epoch : 0;
   const loc = T.layout?.location;
   const sess = paneSession(activeTargetPane()) || T.dormantSession;
   const useLocation = !!T.layout?.controllable && loc?.session_id && loc.window_id && !sessionHost(sess);
@@ -362,7 +384,39 @@ export async function refreshTargetLayout(preserveActive = true) {
       : loc?.session_id && loc.window_id && !sessionHost(T.dormantSession)
         ? locationPath(loc)
         : null;
-  if (path) return fetchLayout(path, {}, (next) => applyNewTargetLayout(next, { preserveActive }), true);
+  if (path) {
+    return fetchLayout(path, {}, (next) => {
+      if (isPaneResizing(T) || (T.resizeState && T.resizeState.epoch !== startResizeEpoch)) {
+        T.resizeDirty = true;
+        return;
+      }
+      return applyNewTargetLayout(next, { preserveActive });
+    }, true);
+  }
+}
+
+function spanCovers(group, min, max, posKey, sizeKey) {
+  const sorted = Array.from(group).sort((a, b) => a[posKey] - b[posKey]);
+  let cursor = min;
+  for (const q of sorted) {
+    if (q[posKey] !== cursor) return false;
+    cursor = q[posKey] + q[sizeKey] + 1;
+  }
+  return cursor - 1 === max;
+}
+
+function sharesInteriorCut(groupA, groupB, max, posKey, sizeKey) {
+  if (groupA.size < 2 || groupB.size < 2) return false;
+  const cutsA = new Set();
+  for (const q of groupA) {
+    const end = q[posKey] + q[sizeKey];
+    if (end < max) cutsA.add(end);
+  }
+  for (const q of groupB) {
+    const end = q[posKey] + q[sizeKey];
+    if (end < max && cutsA.has(end)) return true;
+  }
+  return false;
 }
 
 export function applyOptimisticPaneResize(layout, paneId, direction, amount) {
@@ -402,11 +456,19 @@ export function applyOptimisticPaneResize(layout, paneId, direction, amount) {
       }
     }
     if (!leftGroup.size || !rightGroup.size) return false;
+    if (!spanCovers(leftGroup, yMin, yMax, "top", "height") || !spanCovers(rightGroup, yMin, yMax, "top", "height")) return false;
+    if (sharesInteriorCut(leftGroup, rightGroup, yMax, "top", "height")) return false;
+    const hasCrossJunctionX = panes.some((q) => {
+      if (leftGroup.has(q) || rightGroup.has(q)) return false;
+      const touchesSep = q.left + q.width === sepX || q.left === sepX + 1;
+      return touchesSep && (q.top === yMax + 1 || q.top + q.height === yMin - 1);
+    });
+    if (hasCrossJunctionX) return false;
     let delta = direction === "right" ? amount : -amount;
     if (delta > 0) {
-      for (const q of rightGroup) delta = Math.min(delta, q.width - MIN_SIZE);
+      for (const q of rightGroup) delta = Math.min(delta, Math.max(0, q.width - MIN_SIZE));
     } else {
-      for (const q of leftGroup) delta = -Math.min(-delta, q.width - MIN_SIZE);
+      for (const q of leftGroup) delta = -Math.min(-delta, Math.max(0, q.width - MIN_SIZE));
     }
     if (delta === 0) return false;
     for (const q of leftGroup) q.width += delta;
@@ -442,11 +504,19 @@ export function applyOptimisticPaneResize(layout, paneId, direction, amount) {
       }
     }
     if (!topGroup.size || !botGroup.size) return false;
+    if (!spanCovers(topGroup, xMin, xMax, "left", "width") || !spanCovers(botGroup, xMin, xMax, "left", "width")) return false;
+    if (sharesInteriorCut(topGroup, botGroup, xMax, "left", "width")) return false;
+    const hasCrossJunctionY = panes.some((q) => {
+      if (topGroup.has(q) || botGroup.has(q)) return false;
+      const touchesSep = q.top + q.height === sepY || q.top === sepY + 1;
+      return touchesSep && (q.left === xMax + 1 || q.left + q.width === xMin - 1);
+    });
+    if (hasCrossJunctionY) return false;
     let delta = direction === "down" ? amount : -amount;
     if (delta > 0) {
-      for (const q of botGroup) delta = Math.min(delta, q.height - MIN_SIZE);
+      for (const q of botGroup) delta = Math.min(delta, Math.max(0, q.height - MIN_SIZE));
     } else {
-      for (const q of topGroup) delta = -Math.min(-delta, q.height - MIN_SIZE);
+      for (const q of topGroup) delta = -Math.min(-delta, Math.max(0, q.height - MIN_SIZE));
     }
     if (delta === 0) return false;
     for (const q of topGroup) q.height += delta;
@@ -578,7 +648,12 @@ async function flushPendingResize(T) {
   } finally {
     rs.inFlight = false;
   }
-  if (S.target !== T || S.navGen !== myNavGen) return;
+  if (S.target !== T || S.navGen !== myNavGen) {
+    rs.dx = 0;
+    rs.dy = 0;
+    rs.lastLayout = null;
+    return;
+  }
   if (rs.dx !== 0 || rs.dy !== 0) {
     flushPendingResize(T);
     return;
@@ -590,6 +665,10 @@ async function flushPendingResize(T) {
       rs.lastLayout = null;
       reconcileResizeLayout(T, lastLayout);
     }
+  }
+  if (!T.resizeHold && T.resizeDirty) {
+    T.resizeDirty = false;
+    refreshTargetLayout(true);
   }
 }
 
@@ -632,10 +711,16 @@ export function stopResizeHold(code = "", key = "") {
   clearInterval(T.resizeHold.tickTimer);
   T.resizeHold = null;
   const rs = T.resizeState;
-  if (rs && !rs.inFlight && rs.dx === 0 && rs.dy === 0 && rs.lastLayout) {
-    const lay = rs.lastLayout;
-    rs.lastLayout = null;
-    reconcileResizeLayout(T, lay);
+  if (rs && !rs.inFlight && rs.dx === 0 && rs.dy === 0) {
+    if (rs.lastLayout) {
+      const lay = rs.lastLayout;
+      rs.lastLayout = null;
+      reconcileResizeLayout(T, lay);
+    }
+    if (T.resizeDirty) {
+      T.resizeDirty = false;
+      refreshTargetLayout(true);
+    }
   }
 }
 
@@ -665,6 +750,49 @@ export function startResizeHold(code, key, direction, step, extendResizeUntil = 
   }, 140);
 }
 
+export function findAdjacentPane(layout, paneId, direction) {
+  const panes = layout?.panes || [];
+  if (panes.length < 2) return null;
+  const cur = panes.find((p) => p.pane_id === paneId) || panes.find((p) => p.active);
+  if (!cur) return null;
+  const cLeft = cur.left, cRight = cur.left + cur.width;
+  const cTop = cur.top, cBot = cur.top + cur.height;
+  let best = null;
+  let bestScore = Infinity;
+  for (const p of panes) {
+    if (p.pane_id === cur.pane_id) continue;
+    const pLeft = p.left, pRight = p.left + p.width;
+    const pTop = p.top, pBot = p.top + p.height;
+    let dist = -1;
+    let overlap = 0;
+    let edgeDiff = 0;
+    if (direction === "left" && pRight < cLeft) {
+      dist = cLeft - pRight;
+      overlap = Math.min(cBot, pBot) - Math.max(cTop, pTop);
+      edgeDiff = Math.abs(pTop - cTop);
+    } else if (direction === "right" && pLeft > cRight) {
+      dist = pLeft - cRight;
+      overlap = Math.min(cBot, pBot) - Math.max(cTop, pTop);
+      edgeDiff = Math.abs(pTop - cTop);
+    } else if (direction === "up" && pBot < cTop) {
+      dist = cTop - pBot;
+      overlap = Math.min(cRight, pRight) - Math.max(cLeft, pLeft);
+      edgeDiff = Math.abs(pLeft - cLeft);
+    } else if (direction === "down" && pTop > cBot) {
+      dist = pTop - cBot;
+      overlap = Math.min(cRight, pRight) - Math.max(cLeft, pLeft);
+      edgeDiff = Math.abs(pLeft - cLeft);
+    }
+    if (dist < 0 || overlap <= 0) continue;
+    const score = dist * 10000 + edgeDiff;
+    if (score < bestScore) {
+      bestScore = score;
+      best = p;
+    }
+  }
+  return best;
+}
+
 export async function runTargetAction(action, extra = {}) {
   const T = S.target;
   if (!T || S.readOnly) return;
@@ -679,6 +807,14 @@ export async function runTargetAction(action, extra = {}) {
     T.resizeState.lastLayout = null;
   }
   const ap = activeTargetPane();
+  if (action === "focus_pane" && extra.direction && !T.layout?.zoomed) {
+    const neighbor = findAdjacentPane(T.layout, extra.pane_id || (ap ? ap.pane_id : ""), extra.direction);
+    if (neighbor) {
+      const done = selectTargetPane(neighbor.pane_id, true);
+      focusActivePaneInputOrPTY(true);
+      return done;
+    }
+  }
   const loc = (T.layout && T.layout.location) || {};
   const sess = paneSession(ap) || T.dormantSession;
   if (sess && !canMutateLocalSession(sess)) return;
@@ -730,6 +866,12 @@ export function togglePaneMode(paneId) {
   if (next === "surface" && pane.kind === "shell" && !pane.session_id) {
     flash("shell pane has no Pretty view", true);
     return;
+  }
+  stopResizeHold();
+  if (T.resizeState) {
+    T.resizeState.dx = 0;
+    T.resizeState.dy = 0;
+    T.resizeState.lastLayout = null;
   }
   S.navGen++;
   T.paneModes[paneId] = next;
@@ -830,7 +972,15 @@ export async function selectTargetPane(paneId, syncMux = true) {
   const sess = paneSession(pane);
   const focusMux = syncMux && T.layout.controllable && !S.readOnly && paneId.startsWith("%") && !sessionHost(sess);
   const changed = T.activePaneId !== paneId;
-  if (changed || focusMux) S.navGen++;
+  if (changed || focusMux) {
+    stopResizeHold();
+    if (T.resizeState) {
+      T.resizeState.dx = 0;
+      T.resizeState.dy = 0;
+      T.resizeState.lastLayout = null;
+    }
+    S.navGen++;
+  }
   if (changed) {
     T.activePaneId = paneId;
     const singlePane = isMobile() || !!(T.layout && T.layout.zoomed);
@@ -889,6 +1039,7 @@ export function ensurePaneTurnState(pane) {
   let st = T.paneTurns[pane.pane_id];
   const key = sessionKey(paneSession(pane));
   if (!st || st.key !== key) {
+    if (st) revokeAttachmentBlobs(st);
     st = {
       key,
       turns: [],
@@ -902,6 +1053,8 @@ export function ensurePaneTurnState(pane) {
       searchQuery: "",
       searchIdx: -1,
       stickToBottom: true,
+      draft: "",
+      attachments: [],
     };
     T.paneTurns[pane.pane_id] = st;
   }
@@ -1111,7 +1264,13 @@ export function renderTargetCanvas() {
       tile = document.createElement("section");
       tile.className = "ax-pane";
       tile.dataset.paneId = pid;
-      tile.innerHTML = `<div class="pane-body"></div><div class="pane-foot"></div><div class="pane-drop-overlay" hidden><div class="pane-drop-card"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg><span>Drop files to attach &amp; insert path</span></div></div>`;
+      tile.innerHTML = `<div class="pane-body"></div><div class="pane-foot"></div><input type="file" class="pane-file-in" multiple hidden><div class="pane-drop-overlay" hidden><div class="pane-drop-card"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg><span>Drop files to attach &amp; insert path</span></div></div>`;
+      const paneFileIn = tile.querySelector(".pane-file-in");
+      paneFileIn?.addEventListener("change", () => {
+        const p = targetPaneById(pid);
+        if (p && paneFileIn.files?.length) uploadPaneFiles(p, paneFileIn.files);
+        paneFileIn.value = "";
+      });
       tile.addEventListener("mousedown", () => selectTargetPane(pid, true));
       bindPaneDropAndPaste(tile, pid);
       canvas.appendChild(tile);
@@ -1176,6 +1335,8 @@ export function renderTargetCanvas() {
     const body = tile.querySelector(".pane-body");
     const prevMode = body.dataset.mode || "";
     if (mode === "pty") {
+      const wantTransport = panePTYTransportKey(pane, T);
+      const curPTY = T.ptyMap[pid];
       if (prevMode !== "pty") {
         body.dataset.mode = "pty";
         body.innerHTML = `<div class="pane-pty-shell"><div class="pane-pty-wrap"></div><div class="pty-touch-bar" data-pty-pid="${esc(pid)}">
@@ -1214,9 +1375,11 @@ export function renderTargetCanvas() {
           }
         });
         mountPanePTY(pane, body.querySelector(".pane-pty-wrap"));
-      } else if (T.ptyMap[pid] && T.ptyMap[pid].fit && !tile.hidden) {
+      } else if (!curPTY || (wantTransport && curPTY.transportKey !== wantTransport)) {
+        mountPanePTY(pane, body.querySelector(".pane-pty-wrap"));
+      } else if (curPTY.fit && !tile.hidden) {
         requestAnimationFrame(() => {
-          try { T.ptyMap[pid].fit.fit(); } catch {}
+          try { T.ptyMap[pid]?.fit.fit(); } catch {}
         });
       }
     } else {
@@ -1357,6 +1520,9 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
       ? ["surface", "pty"].map((view) => `<button type="button" class="pane-chip${mode === view ? " on" : ""}" data-act="flip" aria-pressed="${mode === view}">${view === "surface" ? "Pretty" : "PTY"}</button>`).join("")
       : `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : "Return pane to Pretty view (Ctrl-s t)"}">${mode === "surface" ? "PTY" : "Pretty"}</button>`;
   }
+  const attachBtn = mode === "pty" && !S.readOnly
+    ? `<button type="button" class="pane-chip" data-act="pty-attach" title="Attach files or images (inserts path into PTY)" aria-label="Attach files">${ATTACH_CLIP_SVG}</button>`
+    : "";
   const closeBtn = paneCount > 1 && S.target && S.target.layout && S.target.layout.controllable && !S.readOnly
     ? `<button type="button" class="pane-chip danger" data-act="close" aria-label="Close pane" title="Close this pane (Ctrl-s x)">×</button>`
     : "";
@@ -1371,6 +1537,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
       ${modelChip}
       ${ctxWidget}
       ${yoloBtn}
+      ${attachBtn}
       ${modeBtn}
       ${closeBtn}
     </div>`;
@@ -1378,6 +1545,10 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
   foot.querySelector('[data-act="yolo"]')?.addEventListener("click", (e) => {
     e.stopPropagation();
     if (sess) toggleYoloBySession(sess);
+  });
+  foot.querySelector('[data-act="pty-attach"]')?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!S.readOnly) tile.querySelector(".pane-file-in")?.click();
   });
   foot.querySelector('[data-act="flip"]:not([aria-pressed="true"])')?.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -1405,6 +1576,22 @@ function pinSurfaceBottom(sc, st) {
 
 const ATTACH_CLIP_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
 const ATTACH_FILE_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5h5.5L13 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M9.5 2.5V6H13"/></svg>`;
+
+export function removeQuotedToken(text, token) {
+  const src = String(text || "");
+  const tok = String(token || "");
+  if (!tok) return src;
+  const idx = src.indexOf(tok);
+  if (idx < 0) return src;
+  let start = idx;
+  let end = idx + tok.length;
+  if (end < src.length && src[end] === " ") {
+    end++;
+  } else if (start > 0 && src[start - 1] === " ") {
+    start--;
+  }
+  return src.slice(0, start) + src.slice(end);
+}
 
 function renderPaneAttachments(pane) {
   const T = S.target;
@@ -1445,9 +1632,12 @@ function renderPaneAttachments(pane) {
         if (removed.blobURL) { try { URL.revokeObjectURL(removed.blobURL); } catch {} }
         const ta = tile.querySelector(".surf-cmd-in");
         if (ta && removed.quoted) {
-          ta.value = ta.value.replace(removed.quoted, "").replace(/\s{2,}/g, " ").trim();
+          ta.value = removeQuotedToken(ta.value, removed.quoted);
+          st.draft = ta.value;
           ta.style.height = "auto";
           ta.style.height = ta.scrollHeight + "px";
+        } else if (removed.quoted && st.draft) {
+          st.draft = removeQuotedToken(st.draft, removed.quoted);
         }
       }
       renderPaneAttachments(pane);
@@ -1484,8 +1674,11 @@ export async function uploadPaneFiles(pane, fileList) {
     flash("Attach at most 10 files at a time", true);
     return;
   }
+  const pid = pane.pane_id;
   const sess = paneSession(pane);
-  const uploadURL = sess && sessionKey(sess) ? sessionPath(sess, "/attachments") : "/api/v1/attachments";
+  const sessKeyBefore = sessionKey(sess);
+  const gen = S.navGen;
+  const uploadURL = sess && sessKeyBefore ? sessionPath(sess, "/attachments") : "/api/v1/attachments";
   const fd = new FormData();
   for (const f of files) fd.append("file", f, f.name || "attachment");
   flash(`uploading ${files.length} file${files.length === 1 ? "" : "s"}…`);
@@ -1506,30 +1699,43 @@ export async function uploadPaneFiles(pane, fileList) {
   const rawJoined = uploaded.map((a) => a.path).join("\n");
   try { await navigator.clipboard?.writeText(rawJoined); } catch {}
 
-  if (S.target !== T) return;
-  const mode = effectivePaneMode(pane);
+  if (S.target !== T || S.navGen !== gen) return;
+  const curPane = targetPaneById(pid);
+  if (!curPane || sessionKey(paneSession(curPane)) !== sessKeyBefore) {
+    flash(`uploaded & copied ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`}`);
+    return;
+  }
+  const mode = effectivePaneMode(curPane);
   if (mode === "pty") {
-    const ptySt = T.ptyMap[pane.pane_id];
-    if (ptySt && !ptySt.exited) {
+    const ptySt = T.ptyMap[pid];
+    if (ptySt && !ptySt.exited && ptySt.ws && ptySt.ws.readyState === WebSocket.OPEN) {
       const encoder = new TextEncoder();
       ptySt.sendBytes(encoder.encode(quoted.join(" ") + " "));
       try { ptySt.xterm?.focus(); } catch {}
+      flash(`attached & pasted ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`}`);
+    } else {
+      flash(`uploaded & copied ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`} (PTY not connected)`, true);
     }
-    flash(`attached & pasted ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`}`);
     return;
   }
 
-  const st = ensurePaneTurnState(pane);
+  const st = ensurePaneTurnState(curPane);
   if (!Array.isArray(st.attachments)) st.attachments = [];
   uploaded.forEach((att, i) => {
     const srcFile = files[i];
     const blobURL = att.kind === "image" && srcFile ? URL.createObjectURL(srcFile) : "";
     st.attachments.push({ ...att, quoted: quoted[i], blobURL });
   });
-  const tile = T.tileEls[pane.pane_id];
+  const tile = T.tileEls[pid];
   const ta = tile?.querySelector(".surf-cmd-in");
-  insertPathsIntoTextarea(ta, quoted);
-  renderPaneAttachments(pane);
+  if (ta && ta.isConnected) {
+    insertPathsIntoTextarea(ta, quoted);
+    st.draft = ta.value;
+  } else {
+    const lead = st.draft && !/\s$/.test(st.draft) ? " " : "";
+    st.draft = (st.draft || "") + lead + quoted.join(" ") + " ";
+  }
+  renderPaneAttachments(curPane);
   flash(`attached & copied ${uploaded.length === 1 ? uploaded[0].name : `${uploaded.length} files`}`);
 }
 
@@ -1582,7 +1788,7 @@ function bindPaneDropAndPaste(tile, pid) {
     e.stopPropagation();
     const pane = targetPaneById(pid);
     if (pane) uploadPaneFiles(pane, files);
-  });
+  }, true);
 }
 
 export function buildPaneSurfaceDOM(body, pane) {
@@ -1660,7 +1866,16 @@ export function buildPaneSurfaceDOM(body, pane) {
     ta.style.height = "auto";
     ta.style.height = ta.scrollHeight + "px";
   };
-  ta.addEventListener("input", autoSize);
+  const initSt = ensurePaneTurnState(pane);
+  if (initSt && initSt.draft) {
+    ta.value = initSt.draft;
+    autoSize();
+  }
+  ta.addEventListener("input", () => {
+    const p = targetPaneById(pid);
+    if (p) ensurePaneTurnState(p).draft = ta.value;
+    autoSize();
+  });
   ta.addEventListener("focus", () => selectTargetPane(pid, true));
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
@@ -1703,11 +1918,14 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   if (!T || !pane || !pane.session_id) return;
   const sess = paneSession(pane);
   if (!canInteractSession(sess)) return;
-  if (ta) { ta.value = ""; autoSize?.(); }
   const st = ensurePaneTurnState(pane);
-  revokeAttachmentBlobs(st);
+  const prevAttachments = Array.isArray(st.attachments) ? st.attachments : [];
+  st.attachments = [];
+  st.draft = "";
+  if (ta) { ta.value = ""; autoSize?.(); }
   renderPaneAttachments(pane);
   const gen = S.navGen;
+  let keptOnFailure = false;
   try {
     let resumedFromDormant = false;
     if (sess.state !== "live" && (pane.session || sess.state !== undefined)) {
@@ -1733,8 +1951,16 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
       }
     }, 700);
   } catch (err) {
-    if (ta) { ta.value = text; if (autoSize) autoSize(); }
+    if (S.target === T && T.paneTurns[pane.pane_id] === st) {
+      keptOnFailure = true;
+      st.attachments = prevAttachments.concat(st.attachments || []);
+      st.draft = text;
+      if (ta && ta.isConnected) { ta.value = text; if (autoSize) autoSize(); }
+      renderPaneAttachments(pane);
+    }
     flash(err.message, true);
+  } finally {
+    if (!keptOnFailure) revokeBlobList(prevAttachments);
   }
 }
 
@@ -1891,6 +2117,20 @@ export function renderPaneSurface(pane) {
   }
 }
 
+function panePTYTransportKey(pane, T = S.target) {
+  const sess = paneSession(pane);
+  const pid = pane?.pane_id || "";
+  const loc = (T?.layout && T.layout.location) || {};
+  const isLiveTmuxPane = !sessionHost(sess) && loc.session_id && stripCompositeJS(loc.session_id).startsWith("$") && stripCompositeJS(pid).startsWith("%");
+  if (isLiveTmuxPane) {
+    return `pane:${loc.instance || ""}:${loc.session_id}:${loc.window_id || ""}:${pid}`;
+  }
+  if (pane?.session_id) {
+    return `sess:${sessionKey(sess)}`;
+  }
+  return "";
+}
+
 export function mountPanePTY(pane, mount) {
   const T = S.target;
   if (!T || !mount) return;
@@ -1955,6 +2195,7 @@ export function mountPanePTY(pane, mount) {
   const encoder = new TextEncoder();
   const pState = {
     paneId: pid,
+    transportKey: panePTYTransportKey(pane, T),
     xterm, fit, ws, ro: null, roRaf: 0,
     cleanupMouse: null,
     reconnect: () => mountPanePTY(pane, mount),

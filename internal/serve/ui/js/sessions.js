@@ -737,12 +737,24 @@ export function renderPromptAndHints() {
   }
 
   const mount = (el, items) => {
-    el.innerHTML = items.map((it, i) =>
+    if (!el) return;
+    el._hintItems = items;
+    if (!el._hintBound) {
+      el._hintBound = true;
+      el.addEventListener("click", (ev) => {
+        const node = ev.target.closest(".hint-item[data-hi]");
+        if (!node || !el._hintItems) return;
+        const item = el._hintItems[Number(node.dataset.hi)];
+        if (item && typeof item.fn === "function") item.fn();
+      });
+    }
+    const html = items.map((it, i) =>
       `<span class="hint-item" data-hi="${i}" title="${esc(`Shortcut ${it.key} — ${it.lbl}`)}"><kbd class="kbd">${esc(it.key)}</kbd><span class="hint-lbl">${esc(it.lbl)}</span></span>`
     ).join("");
-    el.querySelectorAll(".hint-item").forEach((node) => {
-      node.addEventListener("click", () => items[Number(node.dataset.hi)].fn());
-    });
+    if (el._lastHTML !== html) {
+      el._lastHTML = html;
+      el.innerHTML = html;
+    }
   };
   mount($("hints-left"), left);
   mount($("hints-right"), right);
@@ -882,22 +894,30 @@ export function renderPreview() {
 export function renderFooter() {
   const fl = $("footer-left");
   const fr = $("footer-right");
+  let flHTML = "";
   if (S.flashText) {
-    fl.innerHTML = `<span class="${S.flashIsErr ? "c-red-b" : "c-green"}">${esc(S.flashText)}</span>`;
+    flHTML = `<span class="${S.flashIsErr ? "c-red-b" : "c-green"}">${esc(S.flashText)}</span>`;
   } else {
     const s = currentSession();
-    if (!s) {
-      fl.innerHTML = "";
-    } else {
+    if (s) {
       const age = ageOf(s.last || s.created);
       const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
-      fl.innerHTML = `<span title="${esc(cellTooltip("status", s) || outStr)}">${statusHTML(s, "preview")}<span class="c-dim"> · ${esc(outStr)}</span></span>`;
+      flHTML = `<span title="${esc(cellTooltip("status", s) || outStr)}">${statusHTML(s, "preview")}<span class="c-dim"> · ${esc(outStr)}</span></span>`;
     }
+  }
+  if (fl && fl._lastHTML !== flHTML) {
+    fl._lastHTML = flHTML;
+    fl.innerHTML = flHTML;
   }
 
   const s = currentSession();
+  if (!fr) return;
   if (!s || S.readOnly || S.focus === "locations") {
-    fr.innerHTML = "";
+    fr._footerActs = [];
+    if (fr._lastHTML !== "") {
+      fr._lastHTML = "";
+      fr.innerHTML = "";
+    }
     return;
   }
   const acts = [];
@@ -916,12 +936,23 @@ export function renderFooter() {
   if (rk) acts.push({ key: rk, lbl: "rename", fn: openRenameSessionModal });
   const tk = keyFor("label", "T");
   if (tk) acts.push({ key: tk, lbl: "tag", fn: openTagSessionModal });
-  fr.innerHTML = acts.map((a, i) =>
+  if (!fr._actBound) {
+    fr._actBound = true;
+    fr.addEventListener("click", (ev) => {
+      const el = ev.target.closest(".hint-item[data-fa]");
+      if (!el || !fr._footerActs) return;
+      const act = fr._footerActs[Number(el.dataset.fa)];
+      if (act && typeof act.fn === "function") act.fn();
+    });
+  }
+  fr._footerActs = acts;
+  const frHTML = acts.map((a, i) =>
     `<span class="hint-item" data-fa="${i}" title="${esc(`Shortcut ${a.key} — ${a.lbl}`)}"><kbd class="kbd">${esc(a.key)}</kbd><span class="hint-lbl">${esc(a.lbl)}</span></span>`
   ).join("");
-  fr.querySelectorAll(".hint-item").forEach((el) => {
-    el.addEventListener("click", () => acts[Number(el.dataset.fa)].fn());
-  });
+  if (fr._lastHTML !== frHTML) {
+    fr._lastHTML = frHTML;
+    fr.innerHTML = frHTML;
+  }
 }
 
 export function applyLayoutDOM() {
@@ -957,11 +988,47 @@ export function recomputeAndRender(enterLocation = false) {
 }
 
 
+let previewDebounceTimer = null;
+let previewAbortCtrl = null;
+
+export function scheduleLoadPreview(s, delayMs = 75) {
+  const key = sessionKey(s);
+  if (!key) return;
+  if (S.previewKey === key && (S.previewTurns.length || previewDebounceTimer)) return;
+  clearTimeout(previewDebounceTimer);
+  previewDebounceTimer = null;
+  if (previewAbortCtrl) {
+    try { previewAbortCtrl.abort(); } catch {}
+    previewAbortCtrl = null;
+  }
+  S.previewKey = key;
+  S.previewTurns = [];
+  S.sendOpen = false;
+  S.previewLoading = true;
+  S.previewError = "";
+  S.matchIdx = -1;
+  renderPreview();
+  previewDebounceTimer = setTimeout(() => {
+    previewDebounceTimer = null;
+    if (S.previewKey === key) loadPreview(s, true, false);
+  }, delayMs);
+}
+
 export async function loadPreview(s, force = false, silent = false) {
   const key = sessionKey(s);
   if (!key) return;
   if (!force && S.previewKey === key && S.previewTurns.length) return;
+  clearTimeout(previewDebounceTimer);
+  previewDebounceTimer = null;
   const switched = S.previewKey !== key;
+  if (switched || force) {
+    if (previewAbortCtrl) {
+      try { previewAbortCtrl.abort(); } catch {}
+      previewAbortCtrl = null;
+    }
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  previewAbortCtrl = ctrl;
   S.previewKey = key;
   if (switched) {
     S.previewTurns = [];
@@ -974,8 +1041,9 @@ export async function loadPreview(s, force = false, silent = false) {
     renderPreview();
   }
   try {
-    const data = await api(sessionPath(s, "/turns?limit=24&tools=1"));
+    const data = await api(sessionPath(s, "/turns?limit=24&tools=1"), ctrl ? { signal: ctrl.signal } : {});
     if (S.previewKey !== key) return;
+    if (previewAbortCtrl === ctrl) previewAbortCtrl = null;
     const nextTurns = data.turns || [];
     const changed = switched || S.previewLoading || S.previewError || turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
     S.previewTurns = nextTurns;
@@ -983,10 +1051,11 @@ export async function loadPreview(s, force = false, silent = false) {
     S.previewError = "";
     if (changed) renderPreview();
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     if (S.previewKey !== key) return;
+    if (previewAbortCtrl === ctrl) previewAbortCtrl = null;
     S.previewLoading = false;
     if (S.previewTurns.length > 0) {
-      // Keep existing preview visible during transient background failures.
       return;
     }
     if (isTransientFetchErr(err)) {
@@ -1001,58 +1070,81 @@ export async function loadPreview(s, force = false, silent = false) {
 }
 
 // --- Navigation & View Actions ---
-export function syncRowSelectionInPlace() {
+export function syncRowSelectionInPlace(prevCursor = -1) {
   const list = $("sessions-list");
   if (!list || S.visual) return false;
-  const rows = list.querySelectorAll("[data-ri]");
-  if (rows.length !== S.rows.length) return false;
+  if (list.childElementCount !== S.rows.length) return false;
   const focusCls = S.focus === "sessions" ? "selected-focus" : "selected-blur";
-  for (let i = 0; i < rows.length; i++) {
-    const el = rows[i];
-    const ri = Number(el.dataset.ri);
-    el.classList.remove("selected-focus", "selected-blur");
-    if (ri === S.cursor) {
-      el.classList.remove("marked");
-      el.classList.add(focusCls);
-    } else {
-      const r = S.rows[ri];
-      if (r && r.kind === "session" && S.marks.has(sessionKey(r.s))) el.classList.add("marked");
-    }
+  const prevEl = prevCursor >= 0
+    ? list.querySelector(`[data-ri="${prevCursor}"]`)
+    : list.querySelector(".selected-focus, .selected-blur");
+  const curEl = list.querySelector(`[data-ri="${S.cursor}"]`);
+  if (!curEl) return false;
+  if (prevEl && prevEl !== curEl) {
+    prevEl.classList.remove("selected-focus", "selected-blur");
+    const pri = Number(prevEl.dataset.ri);
+    const pr = S.rows[pri];
+    if (pr && pr.kind === "session" && S.marks.has(sessionKey(pr.s))) prevEl.classList.add("marked");
   }
+  curEl.classList.remove("marked", "selected-focus", "selected-blur");
+  curEl.classList.add(focusCls);
   list._lastHTML = null;
   if (S.cursor !== S.lastScrolledCursor) {
     S.lastScrolledCursor = S.cursor;
-    const curEl = list.querySelector(`[data-ri="${S.cursor}"]`);
-    if (curEl) curEl.scrollIntoView({ block: "nearest" });
+    curEl.scrollIntoView({ block: "nearest" });
   }
   const locList = $("locations-list");
   if (locList) {
     const activeLoc = locList.querySelector(".loc-row.selected-focus, .loc-row.selected-blur");
     if (activeLoc) {
-      activeLoc.classList.remove("selected-focus", "selected-blur");
-      activeLoc.classList.add(S.focus === "locations" ? "selected-focus" : "selected-blur");
-      locList._lastHTML = null;
+      const wantLocCls = S.focus === "locations" ? "selected-focus" : "selected-blur";
+      if (!activeLoc.classList.contains(wantLocCls)) {
+        activeLoc.classList.remove("selected-focus", "selected-blur");
+        activeLoc.classList.add(wantLocCls);
+        locList._lastHTML = null;
+      }
     }
   }
-  renderColumnsHeader();
+  const hdr = $("col-header");
+  if (hdr) {
+    const wantIdx = S.focus === "sessions" ? S.selCol : -1;
+    const curSel = hdr.querySelector(".col-h.selected");
+    const curIdx = curSel ? Number(curSel.dataset.col) : -1;
+    if (curIdx !== wantIdx) {
+      if (curSel) curSel.classList.remove("selected");
+      if (wantIdx >= 0) hdr.querySelector(`.col-h[data-col="${wantIdx}"]`)?.classList.add("selected");
+      hdr._lastHTML = null;
+    }
+  }
   return true;
 }
 
-export function moveSessionCursor(idx, marksChanged = false) {
+export function moveSessionCursor(idx, marksChanged = false, immediatePreview = false) {
   if (!S.rows.length) return;
   const prev = S.cursor;
   S.cursor = Math.max(0, Math.min(S.rows.length - 1, idx));
   const cur = currentSession();
   S.selectedSessionKey = sessionKey(cur);
   if (S.visual && S.cursor !== prev) updateVisualRange();
-  if (!marksChanged && syncRowSelectionInPlace()) {
-    renderNavbar();
+  if (!marksChanged && syncRowSelectionInPlace(prev)) {
     renderPromptAndHints();
-    renderPreview();
-  } else {
-    render();
+    if (cur && S.selectedSessionKey !== S.previewKey) {
+      if (immediatePreview) loadPreview(cur);
+      else scheduleLoadPreview(cur, 75);
+    } else if (!cur) {
+      clearTimeout(previewDebounceTimer);
+      previewDebounceTimer = null;
+      renderPreview();
+    } else {
+      renderFooter();
+    }
+    return;
   }
-  if (cur && S.selectedSessionKey !== S.previewKey) loadPreview(cur);
+  render();
+  if (cur && S.selectedSessionKey !== S.previewKey) {
+    if (immediatePreview) loadPreview(cur);
+    else scheduleLoadPreview(cur, 75);
+  }
 }
 
 export function pageRowsCount() {
@@ -1068,9 +1160,22 @@ export function selectColDelta(delta) {
     render();
     return;
   }
-  S.selCol = Math.max(0, Math.min(S.columns.length - 1, next));
+  const clamped = Math.max(0, Math.min(S.columns.length - 1, next));
+  if (clamped === S.selCol && S.focus === "sessions") return;
+  S.selCol = clamped;
+  const hdr = $("col-header");
+  if (hdr && S.focus === "sessions") {
+    hdr.querySelector(".col-h.selected")?.classList.remove("selected");
+    const h = hdr.querySelector(`.col-h[data-col="${S.selCol}"]`);
+    if (h) {
+      h.classList.add("selected");
+      h.scrollIntoView({ block: "nearest", inline: "nearest" });
+      hdr._lastHTML = null;
+      return;
+    }
+  }
   render();
-  const h = $("col-header").querySelector(`.col-h[data-col="${S.selCol}"]`);
+  const h = hdr?.querySelector(`.col-h[data-col="${S.selCol}"]`);
   if (h) h.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 

@@ -49,20 +49,20 @@
   function normalizeMediaPath(raw) {
     let s = String(raw || "").trim();
     if (!s) return "";
-    if ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'"))) {
+    if ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith("<") && s.endsWith(">"))) {
       s = s.slice(1, -1).trim();
     }
-    if (/^file:\/\//i.test(s)) {
+    const isFileURI = /^file:\/\//i.test(s);
+    if (isFileURI) {
       s = s.slice("file://".length);
-      const hIdx = s.indexOf("#");
-      if (hIdx >= 0) s = s.slice(0, hIdx);
-      try { s = decodeURIComponent(s); } catch {}
-    } else {
-      const hIdx = s.indexOf("#");
-      if (hIdx >= 0) s = s.slice(0, hIdx);
     }
+    const hIdx = s.indexOf("#");
+    if (hIdx >= 0) s = s.slice(0, hIdx);
     const qIdx = s.indexOf("?");
     if (qIdx >= 0) s = s.slice(0, qIdx);
+    if (isFileURI || !/^(https?:|data:|javascript:|mailto:)/i.test(s)) {
+      try { s = decodeURIComponent(s); } catch {}
+    }
     return s.trim();
   }
 
@@ -81,13 +81,18 @@
     if (!text) return [];
     const lines = text.split("\n");
     const nonFenced = [];
-    let inFence = false;
+    let openFence = null;
     for (const ln of lines) {
-      if (/^\s*```/.test(ln)) {
-        inFence = !inFence;
-        continue;
+      if (!openFence) {
+        const f = isFenceOpen(ln);
+        if (f) {
+          openFence = f;
+          continue;
+        }
+        nonFenced.push(ln);
+      } else if (isFenceClose(ln, openFence)) {
+        openFence = null;
       }
-      if (!inFence) nonFenced.push(ln);
     }
     const body = nonFenced.join("\n");
     const seen = new Set();
@@ -103,14 +108,36 @@
       out.push({ path: norm, name, kind });
     };
 
-    const mdLinkRe = /!?\[[^\]]*\]\(([^)\n]+)\)/g;
-    let m;
-    while ((m = mdLinkRe.exec(body)) !== null) add(m[1]);
-
-    const codeRe = /`([^`\n]{2,512})`/g;
-    while ((m = codeRe.exec(body)) !== null) add(m[1]);
+    for (let i = 0; i < body.length; i++) {
+      const ch = body[i];
+      if (ch === "\\" && i + 1 < body.length) {
+        i++;
+        continue;
+      }
+      if (ch === "`") {
+        let ticks = 0;
+        while (i + ticks < body.length && body[i + ticks] === "`") ticks++;
+        const close = findClosingTicks(body, i + ticks, ticks);
+        if (close >= 0) {
+          const code = body.slice(i + ticks, close).trim();
+          if (code.length >= 2 && code.length <= 512 && !code.includes("\n")) add(code);
+          i = close + ticks - 1;
+          continue;
+        }
+        i += ticks - 1;
+        continue;
+      }
+      if (ch === "[") {
+        const link = parseLinkAt(body, i);
+        if (link) {
+          add(link.href);
+          i = link.end - 1;
+        }
+      }
+    }
 
     const bareRe = /(?:^|[\s([{"'])(file:\/\/\/[^\s<>()'"`]+|(?:~\/|\.{1,2}\/|\/)[^\s<>()'"`]+\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg|mp4|m4v|webm|mov|mp3|wav|ogg|m4a|flac|pdf))(?=$|[\s)\]}"'.,;:!?])/gi;
+    let m;
     while ((m = bareRe.exec(body)) !== null) add(m[1]);
 
     return out;

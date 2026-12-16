@@ -63,4 +63,14 @@ func TestUpdatePreservesUnpatchedFieldsAndSharesState(t *testing.T) {
 	if reloaded.GroupBy != "dir" || !slices.Equal(reloaded.Collapsed, []string{"/work/a"}) {
 		t.Fatalf("group state unexpectedly mutated: %+v", reloaded)
 	}
+	if err := SavePicker(Prefs{Layout: "stacked", GroupBy: "host"}); err != nil {
+		t.Fatal(err)
+	}
+	afterPicker := Load()
+	if !afterPicker.WebThemeAuto || !afterPicker.WebThemeRandom || afterPicker.WebThemeDark != "tokyo-night" || afterPicker.WebThemeLight != "light" {
+		t.Fatalf("SavePicker erased web theme prefs: %+v", afterPicker)
+	}
+	if afterPicker.Layout != "stacked" || afterPicker.GroupBy != "host" {
+		t.Fatalf("SavePicker failed to update picker fields: %+v", afterPicker)
+	}
 }

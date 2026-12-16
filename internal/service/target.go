@@ -165,6 +165,14 @@ func (s *Service) ResolvePaneStream(ctx context.Context, loc mux.Location, paneI
 }
 
 func (s *Service) verifiedTmuxTarget(ctx context.Context, loc mux.Location, paneID string) (PaneStreamConfig, error) {
+	_, m, err := s.configAndMux()
+	if err != nil {
+		return PaneStreamConfig{}, err
+	}
+	return s.verifiedTmuxTargetWithMux(ctx, m, loc, paneID)
+}
+
+func (s *Service) verifiedTmuxTargetWithMux(ctx context.Context, m mux.Multiplexer, loc mux.Location, paneID string) (PaneStreamConfig, error) {
 	if err := ctx.Err(); err != nil {
 		return PaneStreamConfig{}, err
 	}
@@ -174,10 +182,6 @@ func (s *Service) verifiedTmuxTarget(ctx context.Context, loc mux.Location, pane
 	pid := strings.TrimPrefix(paneID, "tmux::")
 	if paneID != "" && !isCanonicalTmuxPaneID(pid) {
 		return PaneStreamConfig{}, fmt.Errorf("%w: invalid tmux pane_id %q", ErrInvalidInput, paneID)
-	}
-	_, m, err := s.configAndMux()
-	if err != nil {
-		return PaneStreamConfig{}, err
 	}
 	sock, err := s.resolveTmuxSocket(m, loc)
 	if err != nil {
@@ -349,6 +353,27 @@ func (s *Service) TargetLayout(ctx context.Context, loc mux.Location) (TargetLay
 		return TargetLayout{}, err
 	}
 	return s.buildTargetLayout(ctx, cfg, snap, loc, "")
+}
+
+func (s *Service) buildTargetLayoutForTmux(ctx context.Context, cfg config.Config, snap Snapshot, loc mux.Location, target PaneStreamConfig, preferPaneID string) (TargetLayout, error) {
+	normLoc := loc
+	for _, lv := range snap.Locations {
+		cand := locationFromView(lv)
+		if sameTargetLocation(cand, loc) {
+			normLoc = cand
+			break
+		}
+	}
+	siblings := collectTargetSiblings(snap.Locations, normLoc)
+	label := normLoc.DisplayPath()
+	if label == "" {
+		label = cmp.Or(normLoc.Window, normLoc.WindowID, "target")
+	}
+	rawPanes, err := queryTmuxWindowPanes(ctx, target.TmuxBin, target.Socket, target.SessionID+":"+target.WindowID)
+	if err != nil || len(rawPanes) == 0 {
+		return TargetLayout{}, fmt.Errorf("%w: target %q is closed", ErrNotFound, label)
+	}
+	return assembleTmuxTargetLayout(cfg, snap, normLoc, label, siblings, rawPanes, preferPaneID), nil
 }
 
 func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap Snapshot, loc mux.Location, preferPaneID string) (TargetLayout, error) {
@@ -695,7 +720,7 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		}
 	}
 
-	target, err := s.verifiedTmuxTarget(ctx, loc, paneID)
+	target, err := s.verifiedTmuxTargetWithMux(ctx, m, loc, paneID)
 	if err != nil {
 		return TargetLayout{}, err
 	}
@@ -826,21 +851,18 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 			return TargetLayout{}, fmt.Errorf("tmux kill-pane: %w (%s)", runErr, strings.TrimSpace(string(out)))
 		}
 		s.NotifyRefresh()
-		// Check whether the enclosing Target still has remaining panes.
-		snap, sErr := s.Snapshot(ctx, ListOptions{IncludeArchived: true})
+		snap, sErr := s.cachedSnapshot(ctx)
 		if sErr != nil {
 			return TargetLayout{}, sErr
 		}
-		for _, lv := range snap.Locations {
-			if lv.Live && lv.Key == loc.Key() {
-				layout, err := s.buildTargetLayout(ctx, cfg, snap, loc, "")
-				if !errors.Is(err, ErrNotFound) {
-					return layout, err
-				}
-				break
+		layout, err := s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, "")
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return TargetLayout{Location: toTargetLocation(loc), Mux: "tmux", Closed: true}, nil
 			}
+			return TargetLayout{}, err
 		}
-		return TargetLayout{Location: toTargetLocation(loc), Mux: "tmux", Closed: true}, nil
+		return layout, nil
 
 	case "new_target":
 		args := []string{"new-window", "-d", "-P", "-F", "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}", "-t", sid}
@@ -866,15 +888,18 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 			preferPane = parts[4]
 		}
 		loc = newLoc
+		target.SessionID = newLoc.SessionID
+		target.WindowID = newLoc.WindowID
+		target.PaneID = preferPane
 
 	case "next_target", "prev_target":
-		snap, sErr := s.Snapshot(ctx, ListOptions{IncludeArchived: true})
+		snap, sErr := s.cachedSnapshot(ctx)
 		if sErr != nil {
 			return TargetLayout{}, sErr
 		}
 		sibs := collectTargetSiblings(snap.Locations, loc)
 		if len(sibs) <= 1 {
-			return s.buildTargetLayout(ctx, cfg, snap, loc, "")
+			return s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, "")
 		}
 		curIdx := 0
 		for i, sb := range sibs {
@@ -888,24 +913,26 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 			delta = -1
 		}
 		next := sibs[(curIdx+delta+len(sibs))%len(sibs)]
-		return s.buildTargetLayout(ctx, cfg, snap, next.Location.ToMux(), "")
+		nextLoc := next.Location.ToMux()
+		nextTarget := target
+		nextTarget.SessionID = nextLoc.SessionID
+		nextTarget.WindowID = nextLoc.WindowID
+		nextTarget.PaneID = ""
+		return s.buildTargetLayoutForTmux(ctx, cfg, snap, nextLoc, nextTarget, "")
 
 	default:
 		return TargetLayout{}, fmt.Errorf("%w: unknown target action %q", ErrInvalidInput, opts.Action)
 	}
 
 	geometryOnly := opts.Action == "resize_pane" || opts.Action == "focus_pane" || opts.Action == "zoom_pane" || opts.Action == "swap_pane" || opts.Action == "next_layout"
-	var snap Snapshot
-	if geometryOnly {
-		snap, err = s.cachedSnapshot(ctx)
-	} else {
+	if !geometryOnly {
 		s.NotifyRefresh()
-		snap, err = s.Snapshot(ctx, ListOptions{IncludeArchived: true})
 	}
+	snap, err := s.cachedSnapshot(ctx)
 	if err != nil {
 		return TargetLayout{}, err
 	}
-	return s.buildTargetLayout(ctx, cfg, snap, loc, preferPane)
+	return s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, preferPane)
 }
 
 func atoiSafe(s string) int {

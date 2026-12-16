@@ -944,6 +944,7 @@ type oidcStatePayload struct {
 	Verifier    string `json:"v"`
 	Nonce       string `json:"n"`
 	RedirectURI string `json:"r"`
+	Next        string `json:"x,omitempty"`
 	Exp         int64  `json:"e"`
 }
 
@@ -1271,6 +1272,7 @@ func (a *OIDCAuthenticator) HandleStart(w http.ResponseWriter, r *http.Request) 
 		Verifier:    verifier,
 		Nonce:       nonce,
 		RedirectURI: redir,
+		Next:        safeRelativeReturnPath(r.URL.Query().Get("next")),
 		Exp:         time.Now().Add(oauthStateTTL).Unix(),
 	})
 	http.SetCookie(w, &http.Cookie{
@@ -1413,7 +1415,7 @@ func (a *OIDCAuthenticator) HandleCallback(w http.ResponseWriter, r *http.Reques
 		Provider: "oidc",
 		ReadOnly: a.readOnlyUsers[lower],
 	})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, safeRelativeReturnPath(st.Next), http.StatusSeeOther)
 }
 
 func (a *OIDCAuthenticator) resolveSubject(ctx context.Context, ep oidcEndpoints, idToken, accessToken, expectedNonce string) (string, error) {

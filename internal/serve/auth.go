@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -147,6 +148,26 @@ func (a *TokenAuthenticator) Logout(w http.ResponseWriter, r *http.Request) erro
 	return a.cookies.Clear(w, r)
 }
 
+func safeRelativeReturnPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") || strings.ContainsAny(s, "\\\x00\r\n") {
+		return "/"
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return "/"
+	}
+	if u.Path != "/" && u.Path != "/target" && !strings.HasPrefix(u.Path, "/s/") {
+		return "/"
+	}
+	q := u.Query()
+	q.Del("token")
+	if enc := q.Encode(); enc != "" {
+		return u.Path + "?" + enc
+	}
+	return u.Path
+}
+
 func (a *TokenAuthenticator) HandleQueryLogin(w http.ResponseWriter, r *http.Request) bool {
 	tok := strings.TrimSpace(r.URL.Query().Get("token"))
 	if tok == "" || !a.valid(tok) {
@@ -154,7 +175,8 @@ func (a *TokenAuthenticator) HandleQueryLogin(w http.ResponseWriter, r *http.Req
 	}
 	a.cookies.IssueWithFingerprint(w, r, Identity{Subject: "local", Provider: "token"}, a.fingerprint())
 	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	dest := safeRelativeReturnPath(r.URL.RequestURI())
+	http.Redirect(w, r, dest, http.StatusSeeOther)
 	return true
 }
 

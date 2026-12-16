@@ -182,21 +182,27 @@ export const systemAppearance = () => (COLOR_SCHEME_MQ.matches ? "light" : "dark
 export function profileForAppearance(wantId, appearance, profiles = S.webTheme?.profiles || []) {
   if (!profiles.length) return null;
   const wantLight = appearance === "light";
-  return profiles.find((p) => p.id === wantId)
-    || profiles.find((p) => p.id === (wantLight ? "light" : "dark"))
+  return profiles.find((p) => p.id === wantId && (p.appearance === "light") === wantLight)
+    || profiles.find((p) => p.id === (wantLight ? "light" : "dark") && (p.appearance === "light") === wantLight)
     || profiles.find((p) => (p.appearance === "light") === wantLight)
     || profiles[0];
 }
 
-export function pickRandomBuiltInTheme(profiles = S.webTheme?.profiles || [], excludeId = "", matchSystem = S.themeAuto) {
-  if (!profiles.length) return null;
+export function randomEligibleProfiles(profiles = S.webTheme?.profiles || [], matchSystem = S.themeAuto) {
+  if (!Array.isArray(profiles) || !profiles.length) return [];
   let pool = profiles.filter((p) => p && p.built_in);
-  if (!pool.length) pool = [...profiles];
+  if (!pool.length) pool = profiles.filter(Boolean);
   if (matchSystem) {
     const wantLight = systemAppearance() === "light";
     const matched = pool.filter((p) => (p.appearance === "light") === wantLight);
     if (matched.length) pool = matched;
   }
+  return pool;
+}
+
+export function pickRandomBuiltInTheme(profiles = S.webTheme?.profiles || [], excludeId = "", matchSystem = S.themeAuto) {
+  const pool = randomEligibleProfiles(profiles, matchSystem);
+  if (!pool.length) return null;
   const avoid = excludeId || readStore("ax_ui_last_random", "");
   const filtered = pool.length > 1 && avoid ? pool.filter((p) => p.id !== avoid) : pool;
   const list = filtered.length ? filtered : pool;
@@ -212,10 +218,8 @@ export function activeThemeProfile() {
   const profiles = S.webTheme?.profiles || [];
   if (!profiles.length) return null;
   if (S.themeRandom) {
-    const wantLight = systemAppearance() === "light";
-    let prof = S.randomThemeId
-      ? profiles.find((p) => p.id === S.randomThemeId && p.built_in && (!S.themeAuto || (p.appearance === "light") === wantLight))
-      : null;
+    const pool = randomEligibleProfiles(profiles, S.themeAuto);
+    let prof = S.randomThemeId ? pool.find((p) => p.id === S.randomThemeId) : null;
     if (!prof) prof = pickRandomBuiltInTheme(profiles, "", S.themeAuto);
     if (prof) return prof;
   }
@@ -410,11 +414,11 @@ export function syncWebThemeFromSnapshot(snap, force = false) {
     webThemeDark: prefs.webThemeDark || "",
     webThemeLight: prefs.webThemeLight || "",
   });
-  if (!force && sig === S.webThemeSig) return false;
-  S.webTheme = snap.web_theme;
-  S.webThemeSig = sig;
   const roLocal = S.readOnly && readStore("ax_ui_theme_ro_override") === "1";
-  if (!roLocal && S.prefsPending === 0 && !S.prefsInFlight) {
+  const canApplyPrefs = !roLocal && S.prefsPending === 0 && !S.prefsInFlight;
+  if (!force && sig === S.webThemeSig && (roLocal || canApplyPrefs)) return false;
+  S.webTheme = snap.web_theme;
+  if (canApplyPrefs) {
     const profiles = snap.web_theme.profiles;
     const manualId = prefs.webTheme || snap.web_theme.active || S.themeId || "dark";
     const manualProf = profiles.find((p) => p.id === manualId);
@@ -432,6 +436,9 @@ export function syncWebThemeFromSnapshot(snap, force = false) {
     writeStore("ax_ui_theme_dark", S.themeDark);
     writeStore("ax_ui_theme_light", S.themeLight);
     writeStore("ax_ui_theme_id", S.themeId);
+    S.webThemeSig = sig;
+  } else if (roLocal) {
+    S.webThemeSig = sig;
   }
   applyResolvedTheme(snap.web_theme.tokens);
   return true;
@@ -1154,7 +1161,7 @@ export function renderMediaGallery(raw, sess, excludePaths = null) {
     const url = sessionMediaURL(sess, r.path);
     if (!url) return "";
     if (r.kind === "image") {
-      return `<div class="media-card media-card-img" data-media-card="1">
+      return `<div class="media-card media-card-img" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
         <button type="button" class="media-thumb-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="image" data-media-name="${esc(r.name)}" title="Preview ${esc(r.name)}">
           <img class="media-thumb-img" src="${esc(url)}" alt="${esc(r.name)}" loading="lazy">
         </button>
@@ -1165,7 +1172,7 @@ export function renderMediaGallery(raw, sess, excludePaths = null) {
       </div>`;
     }
     if (r.kind === "video") {
-      return `<div class="media-card media-card-video" data-media-card="1">
+      return `<div class="media-card media-card-video" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
         <video class="media-video" src="${esc(url)}" controls preload="metadata"></video>
         <div class="media-card-bar">
           <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
@@ -1175,7 +1182,7 @@ export function renderMediaGallery(raw, sess, excludePaths = null) {
       </div>`;
     }
     if (r.kind === "audio") {
-      return `<div class="media-card media-card-audio" data-media-card="1">
+      return `<div class="media-card media-card-audio" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
         <div class="media-card-bar">
           <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
           <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
@@ -1184,7 +1191,7 @@ export function renderMediaGallery(raw, sess, excludePaths = null) {
       </div>`;
     }
     if (r.kind === "pdf") {
-      return `<div class="media-card media-card-pdf" data-media-card="1">
+      return `<div class="media-card media-card-pdf" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
         <button type="button" class="media-pdf-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="pdf" data-media-name="${esc(r.name)}" title="Preview PDF: ${esc(r.name)}">
           ${MEDIA_PDF_SVG}
           <span class="media-pdf-meta">

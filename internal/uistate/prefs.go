@@ -109,6 +109,18 @@ func Save(p Prefs) error {
 	})
 }
 
+func SavePicker(p Prefs) error {
+	return axdir.WithLock(lockPath(), func() error {
+		cur := Load()
+		p.WebTheme = cur.WebTheme
+		p.WebThemeAuto = cur.WebThemeAuto
+		p.WebThemeRandom = cur.WebThemeRandom
+		p.WebThemeDark = cur.WebThemeDark
+		p.WebThemeLight = cur.WebThemeLight
+		return axdir.WriteJSON(Path(), p)
+	})
+}
+
 func Update(patch Patch) (Prefs, error) {
 	var updated Prefs
 	err := axdir.WithLock(lockPath(), func() error {

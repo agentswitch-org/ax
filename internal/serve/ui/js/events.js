@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionKey, sessionPath, setMobileDrawer, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, setMobileDrawer, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode } from "./target.js";
@@ -154,7 +154,17 @@ export function showAuthGate(methods) {
   const blocks = [];
   for (const m of list) {
     if (m.type === "oauth2" && isSafeAuthURL(m.login_url)) {
-      blocks.push(`<a class="auth-oauth-btn" href="${esc(m.login_url)}">${esc(m.label || "Continue with SSO")}</a>`);
+      let loginURL = m.login_url;
+      try {
+        const cur = new URL(location.href);
+        cur.searchParams.delete("token");
+        const nextPath = cur.pathname + (cur.search ? cur.search : "");
+        if (nextPath && nextPath !== "/") {
+          const sep = loginURL.includes("?") ? "&" : "?";
+          loginURL = `${loginURL}${sep}next=${encodeURIComponent(nextPath)}`;
+        }
+      } catch {}
+      blocks.push(`<a class="auth-oauth-btn" href="${esc(loginURL)}">${esc(m.label || "Continue with SSO")}</a>`);
     } else if (m.type === "password") {
       blocks.push(`<form class="auth-stack" data-auth-method="password">
         <div class="auth-field">
@@ -316,22 +326,32 @@ export function connectSSE() {
 // Smooth 12.5fps spinner ticker: mutates only .spin-glyph text nodes in-place
 // so it never tears down row/footer DOM or interrupts mouse clicks/text selection.
 
-function findSessionForRoute(route) {
-  const all = S.snap?.sessions || [];
-  if (!route || route.kind !== "session") return null;
-  const exact = all.find((s) => sessionKey(s) === route.key || (!route.host && s.id === route.id));
-  if (exact) return exact;
-  return all.find((s) => sessionKey(s).startsWith(route.key)) || null;
+export function findSessionForRoute(route, sessions = S.snap?.sessions || []) {
+  if (!route || route.kind !== "session") return { session: null, ambiguous: false };
+  const sameHost = (s) => (route.host ? sessionHost(s) === route.host : !sessionHost(s));
+  const exact = sessions.find((s) => sameHost(s) && (sessionKey(s) === route.key || s.id === route.id));
+  if (exact) return { session: exact, ambiguous: false };
+  const prefixMatches = sessions.filter((s) => sameHost(s) && (s.id || "").startsWith(route.id));
+  if (prefixMatches.length === 1) return { session: prefixMatches[0], ambiguous: false };
+  if (prefixMatches.length > 1) return { session: null, ambiguous: true };
+  return { session: null, ambiguous: false };
 }
 
-function restoreRouteFromURL(fromPopstate = false) {
+export function restoreRouteFromURL(fromPopstate = false) {
   const route = parseRouteURL();
   if (route.kind === "picker") {
     if (S.target) closeWorkspace(true, { fromPopstate });
+    else S.navGen++;
     return;
   }
   if (route.kind === "session") {
-    const found = findSessionForRoute(route);
+    const { session: found, ambiguous } = findSessionForRoute(route);
+    if (ambiguous) {
+      if (S.target) closeWorkspace(true, { fromPopstate: true });
+      else S.navGen++;
+      flash(`Ambiguous Session prefix: ${route.key}`, true);
+      return;
+    }
     const stub = found || { id: route.id, key: route.key, host: route.host || "", title: route.id };
     if (found) {
       S.selectedSessionKey = sessionKey(found);
@@ -886,6 +906,10 @@ export function initEvents() {
           redraw();
           return;
         }
+        const activeBtn = document.activeElement && document.activeElement.tagName === "BUTTON" && $("modal-backdrop")?.contains(document.activeElement);
+        if (activeBtn && (e.key === "Enter" || e.key === " ")) {
+          return;
+        }
         if (m.type === "columns") {
           if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggleColumnInModal(); return; }
           if (e.key === "J") { e.preventDefault(); reorderColumnInModal(1); return; }
@@ -1389,9 +1413,12 @@ export function initEvents() {
     const el = e.target.closest(".col-h[data-col]");
     if (!el) return;
     const ci = Number(el.dataset.col);
+    const prevFocus = S.focus;
     S.focus = "sessions";
-    if (S.selCol === ci) {
+    if (S.selCol === ci && prevFocus === "sessions") {
       sortBySelectedCol();
+    } else if (prevFocus === "sessions") {
+      selectColDelta(ci - S.selCol);
     } else {
       S.selCol = ci;
       render();
@@ -1446,14 +1473,12 @@ export function initEvents() {
       e.stopPropagation();
       const scope = mediaTrigger.closest(".media-gallery, .surf-stream, #preview-scroll, .surf-attach-strip") || document;
       const all = Array.from(scope.querySelectorAll("[data-media-open=\"1\"]")).filter((el) => el.dataset.mediaSrc);
-      const seen = new Set();
+      const indexByKey = new Map();
       const items = [];
-      let startIdx = 0;
       for (const el of all) {
         const key = `${el.dataset.mediaSrc}|${el.dataset.mediaPath || ""}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (el === mediaTrigger) startIdx = items.length;
+        if (indexByKey.has(key)) continue;
+        indexByKey.set(key, items.length);
         items.push({
           src: el.dataset.mediaSrc || "",
           path: el.dataset.mediaPath || "",
@@ -1461,6 +1486,8 @@ export function initEvents() {
           name: el.dataset.mediaName || "Preview",
         });
       }
+      const clickedKey = `${mediaTrigger.dataset.mediaSrc || ""}|${mediaTrigger.dataset.mediaPath || ""}`;
+      let startIdx = indexByKey.has(clickedKey) ? indexByKey.get(clickedKey) : 0;
       if (!items.length) {
         items.push({
           src: mediaTrigger.dataset.mediaSrc || "",
@@ -1510,9 +1537,23 @@ export function initEvents() {
     const card = el.closest?.("[data-media-card=\"1\"]");
     if (card) {
       const gallery = card.parentElement;
-      card.remove();
-      if (gallery && gallery.classList.contains("media-gallery") && !gallery.children.length) {
-        gallery.remove();
+      const p = card.dataset.mediaPath || card.querySelector("[data-copy-path]")?.dataset.copyPath || "";
+      const name = card.dataset.mediaName || p.split(/[\\/]/).filter(Boolean).pop() || p;
+      const turnBody = card.closest(".pv-turn-body, .surf-output, .surf-prompt-body");
+      const alreadyHasChip = !!(p && turnBody && Array.from(turnBody.querySelectorAll(".md-file-link[data-copy-path]")).some((n) => n.dataset.copyPath === p));
+      if (p && !alreadyHasChip) {
+        const fallback = document.createElement("button");
+        fallback.type = "button";
+        fallback.className = "md-file-link";
+        fallback.dataset.copyPath = p;
+        fallback.title = `Click to copy path: ${p}`;
+        fallback.textContent = name;
+        card.replaceWith(fallback);
+      } else {
+        card.remove();
+        if (gallery && gallery.classList.contains("media-gallery") && !gallery.children.length) {
+          gallery.remove();
+        }
       }
     }
   }, true);
@@ -1600,13 +1641,13 @@ export function initEvents() {
       S.lastSessClick = { key: "", at: 0 };
       S.pointerHoldUntil = 0;
       try { window.getSelection()?.removeAllRanges(); } catch {}
-      moveSessionCursor(ri);
+      moveSessionCursor(ri, false, true);
       activateSessionEnter();
       return;
     }
     S.lastSessClick = { key: rowKey, at: now };
     S.pointerHoldUntil = now + 520;
-    moveSessionCursor(ri);
+    moveSessionCursor(ri, false, true);
   });
 
   $("locations-list").addEventListener("click", (e) => {

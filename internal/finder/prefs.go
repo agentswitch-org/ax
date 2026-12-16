@@ -41,5 +41,5 @@ func loadPrefs() uiPrefs {
 }
 
 func savePrefs(p uiPrefs) error {
-	return uistate.Save(uistate.Prefs(p))
+	return uistate.SavePicker(uistate.Prefs(p))
 }

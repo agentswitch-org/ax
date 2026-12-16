@@ -92,6 +92,11 @@ type Service struct {
 	sessLockMu  sync.Mutex
 	sessLocks   map[string]*sessionLockEntry
 	recentOpens map[string]time.Time
+
+	muxCacheMu  sync.Mutex
+	cachedMux   mux.Multiplexer
+	cachedMuxAt time.Time
+	cachedMuxID string
 }
 
 // lockSession serializes concurrent mutating operations targeting the same
@@ -160,7 +165,20 @@ func (s *Service) configAndMux() (config.Config, mux.Multiplexer, error) {
 	mux.SetConfiguredAdapters(cfg.Adapters)
 	m := s.fixedMux
 	if m == nil {
+		key := fmt.Sprintf("%s|%s|%d", cfg.Mux, strings.Join(cfg.Muxes, ","), len(cfg.Adapters))
+		s.muxCacheMu.Lock()
+		if s.cachedMux != nil && s.cachedMuxID == key && time.Since(s.cachedMuxAt) < 1500*time.Millisecond {
+			m = s.cachedMux
+			s.muxCacheMu.Unlock()
+			return cfg, m, nil
+		}
+		s.muxCacheMu.Unlock()
 		m = mux.ProbeForInventory(mux.NewForConfig(cfg), cfg)
+		s.muxCacheMu.Lock()
+		s.cachedMux = m
+		s.cachedMuxID = key
+		s.cachedMuxAt = time.Now()
+		s.muxCacheMu.Unlock()
 	}
 	return cfg, m, nil
 }
@@ -2048,24 +2066,41 @@ func (s *Service) UpdateUIPrefs(ctx context.Context, patch uistate.Patch) (uista
 	}
 	if patch.WebTheme != nil || patch.WebThemeDark != nil || patch.WebThemeLight != nil {
 		profiles, _ := webtheme.LoadProfiles(filepath.Dir(config.Path()))
-		validateTheme := func(field string, p *string) (*string, error) {
+		findProfile := func(id string) (webtheme.Profile, bool) {
+			for _, pr := range profiles {
+				if pr.ID == id {
+					return pr, true
+				}
+			}
+			return webtheme.Profile{}, false
+		}
+		validateTheme := func(field string, p *string, wantAppearance string) (*string, error) {
 			if p == nil {
 				return nil, nil
 			}
 			v := strings.ToLower(strings.TrimSpace(*p))
-			if v != "" && !webtheme.HasProfile(profiles, v) {
-				return nil, fmt.Errorf("%w: unknown %s %q", ErrInvalidInput, field, v)
+			if v != "" {
+				pr, ok := findProfile(v)
+				if !ok {
+					return nil, fmt.Errorf("%w: unknown %s %q", ErrInvalidInput, field, v)
+				}
+				if wantAppearance == "light" && pr.Appearance != "light" {
+					return nil, fmt.Errorf("%w: %s %q is not a light theme", ErrInvalidInput, field, v)
+				}
+				if wantAppearance == "dark" && pr.Appearance == "light" {
+					return nil, fmt.Errorf("%w: %s %q is not a dark theme", ErrInvalidInput, field, v)
+				}
 			}
 			return &v, nil
 		}
 		var err error
-		if patch.WebTheme, err = validateTheme("webTheme", patch.WebTheme); err != nil {
+		if patch.WebTheme, err = validateTheme("webTheme", patch.WebTheme, ""); err != nil {
 			return uistate.Prefs{}, err
 		}
-		if patch.WebThemeDark, err = validateTheme("webThemeDark", patch.WebThemeDark); err != nil {
+		if patch.WebThemeDark, err = validateTheme("webThemeDark", patch.WebThemeDark, "dark"); err != nil {
 			return uistate.Prefs{}, err
 		}
-		if patch.WebThemeLight, err = validateTheme("webThemeLight", patch.WebThemeLight); err != nil {
+		if patch.WebThemeLight, err = validateTheme("webThemeLight", patch.WebThemeLight, "light"); err != nil {
 			return uistate.Prefs{}, err
 		}
 	}

@@ -17,7 +17,6 @@ import (
 
 func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 	outsideDir := t.TempDir()
-	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	workDir := t.TempDir()
 
@@ -30,7 +29,12 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 	if err := os.WriteFile(inWork, pngBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(workDir, ".env"), []byte("SECRET=1"), 0o600); err != nil {
+	envPath := filepath.Join(workDir, ".env")
+	if err := os.WriteFile(envPath, []byte("SECRET=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	disguisedLink := filepath.Join(workDir, "disguised.png")
+	if err := os.Symlink(".env", disguisedLink); err != nil {
 		t.Fatal(err)
 	}
 	outsidePNG := filepath.Join(outsideDir, "secret.png")
@@ -38,7 +42,9 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	escapeLink := filepath.Join(workDir, "escape.png")
-	_ = os.Symlink(outsidePNG, escapeLink)
+	if err := os.Symlink(outsidePNG, escapeLink); err != nil {
+		t.Fatal(err)
+	}
 
 	now := time.Now().UTC()
 	svc := New(Options{
@@ -81,8 +87,11 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 	}
 	_ = mfFileURI.Close()
 
-	if _, err := svc.OpenSessionMedia(ctx, "sess-media", filepath.Join(workDir, ".env")); !errors.Is(err, ErrInvalidInput) {
+	if _, err := svc.OpenSessionMedia(ctx, "sess-media", envPath); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for .env, got %v", err)
+	}
+	if _, err := svc.OpenSessionMedia(ctx, "sess-media", disguisedLink); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for disguised .png -> .env symlink, got %v", err)
 	}
 	if _, err := svc.OpenSessionMedia(ctx, "sess-media", outsidePNG); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for outside png, got %v", err)
@@ -101,7 +110,15 @@ func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
 	remoteHostExecStdin = func(_ context.Context, argv []string, stdin []byte) ([]byte, error) {
 		gotArgv = argv
 		gotStdin = append([]byte(nil), stdin...)
-		return nil, nil
+		script := argv[len(argv)-1]
+		idx := strings.Index(script, `out="$d/"'`)
+		if idx >= 0 {
+			rest := script[idx+len(`out="$d/"'`):]
+			if end := strings.IndexByte(rest, '\''); end >= 0 {
+				return []byte("/home/worker/.local/state/ax/uploads/" + rest[:end] + "\n"), nil
+			}
+		}
+		return []byte("/home/worker/.local/state/ax/uploads/fallback-notes.txt\n"), nil
 	}
 	remoteHostExecMu.Unlock()
 	t.Cleanup(func() {
@@ -126,12 +143,16 @@ func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
 	}
 	svc.peers.mu.Unlock()
 
+	if _, err := svc.SaveSessionAttachment(context.Background(), "worker-a/missing", "notes.txt", "text/plain", []byte("x")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown remote session, got %v", err)
+	}
+
 	payload := []byte("hello-remote-file")
 	att, err := svc.SaveSessionAttachment(context.Background(), "worker-a/r1", "notes.txt", "text/plain", payload)
 	if err != nil {
 		t.Fatalf("SaveSessionAttachment(remote): %v", err)
 	}
-	if !strings.HasPrefix(att.Path, "/tmp/ax-uploads/") || !strings.HasSuffix(att.Path, "-notes.txt") {
+	if !strings.HasPrefix(att.Path, "/home/worker/.local/state/ax/uploads/") || !strings.HasSuffix(att.Path, "-notes.txt") {
 		t.Fatalf("unexpected remote path: %+v", att)
 	}
 	if !bytes.Equal(gotStdin, payload) || len(gotArgv) == 0 || gotArgv[0] != "ssh" {
