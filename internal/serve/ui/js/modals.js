@@ -1636,3 +1636,68 @@ export function renderSettingsModal() {
   $("set-open-help")?.addEventListener("click", () => openHelpModal({ onBack: openSettingsModal, backLabel: "Settings" }));
   $("set-close")?.addEventListener("click", closeModal);
 }
+
+export function openMediaLightbox(items, index = 0) {
+  const list = Array.isArray(items) ? items.filter((it) => it && it.src) : [];
+  if (!list.length) return;
+  const idx = Math.max(0, Math.min(list.length - 1, index));
+  S.modal = { type: "media", items: list, index: idx };
+  renderMediaLightbox();
+}
+
+export function stepMediaLightbox(delta) {
+  const m = S.modal;
+  if (!m || m.type !== "media" || m.items.length <= 1) return;
+  m.index = (m.index + delta + m.items.length) % m.items.length;
+  renderMediaLightbox();
+}
+
+export function renderMediaLightbox() {
+  const m = S.modal;
+  if (!m || m.type !== "media") return;
+  const item = m.items[m.index];
+  if (!item) return;
+  const multi = m.items.length > 1;
+  const sub = multi ? `${m.index + 1} / ${m.items.length}` : (item.kind || "media");
+
+  let stageHTML = "";
+  if (item.kind === "video") {
+    stageHTML = `<video class="lb-video" src="${esc(item.src)}" controls autoplay playsinline></video>`;
+  } else if (item.kind === "audio") {
+    stageHTML = `<audio class="lb-audio" src="${esc(item.src)}" controls autoplay></audio>`;
+  } else if (item.kind === "pdf") {
+    stageHTML = `<iframe class="lb-pdf" src="${esc(item.src)}" title="${esc(item.name || "PDF preview")}"></iframe>`;
+  } else {
+    stageHTML = `<img class="lb-img" src="${esc(item.src)}" alt="${esc(item.name || "Preview")}">`;
+  }
+
+  const body = `<div class="lb-stage">${stageHTML}</div>
+    ${item.path ? `<div class="lb-path-row"><code class="set-file-path">${esc(item.path)}</code></div>` : ""}`;
+
+  const navBtns = multi
+    ? `<button type="button" class="term-btn sm ghost" id="lb-prev" title="Previous (←)">‹ Prev</button><button type="button" class="term-btn sm ghost" id="lb-next" title="Next (→)">Next ›</button>`
+    : "";
+  const copyBtn = item.path
+    ? `<button type="button" class="term-btn sm ghost" id="lb-copy" title="Copy file path">Copy path</button>`
+    : "";
+  const openBtn = `<a class="term-btn sm ghost" href="${esc(item.src)}" target="_blank" rel="noopener noreferrer">Open raw</a>`;
+  const actions = `${navBtns}${copyBtn}${openBtn}<button type="button" class="term-btn sm" id="lb-close">Done</button>`;
+
+  const foot = multi
+    ? `<span><kbd class="kbd">←</kbd> <kbd class="kbd">→</kbd> browse  <kbd class="kbd">esc</kbd> close</span>`
+    : `<span><kbd class="kbd">esc</kbd> close</span>`;
+
+  showModal(item.name || "Preview", sub, body, foot, 920, actions);
+
+  $("lb-prev")?.addEventListener("click", () => stepMediaLightbox(-1));
+  $("lb-next")?.addEventListener("click", () => stepMediaLightbox(1));
+  $("lb-copy")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(item.path);
+      flash(`copied ${item.path}`);
+    } catch {
+      flash("copy failed", true);
+    }
+  });
+  $("lb-close")?.addEventListener("click", closeModal);
+}

@@ -230,6 +230,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) routes() {
 	if s.enableUI {
 		s.mux.HandleFunc("GET /{$}", s.handleUI)
+		s.mux.HandleFunc("GET /s/{id...}", s.handleUI)
+		s.mux.HandleFunc("GET /target", s.handleUI)
 		s.mux.HandleFunc("GET /manifest.webmanifest", serveAppAsset("application/manifest+json; charset=utf-8", manifestJSON))
 		s.mux.HandleFunc("GET /assets/icon.svg", serveAppAsset("image/svg+xml", iconSVG))
 		s.mux.HandleFunc("GET /assets/app.css", serveAppAsset("text/css; charset=utf-8", appCSS))
@@ -250,6 +252,7 @@ func (s *Server) routes() {
 	// Authenticated read endpoints.
 	s.mux.HandleFunc("GET /api/v1/sessions", s.requireAuth(s.handleListSessions))
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/turns", s.requireAuth(s.handleTurns))
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/media", s.requireAuth(s.handleSessionMedia))
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/target", s.requireAuth(s.handleSessionTarget))
 	s.mux.HandleFunc("GET /api/v1/targets/layout", s.requireAuth(s.handleTargetLayout))
 	s.mux.HandleFunc("GET /api/v1/search", s.requireAuth(s.handleSearch))
@@ -273,6 +276,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/focus", s.requireWrite(s.handleFocus))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/resume", s.requireWrite(s.handleResume))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/send", s.requireWrite(s.handleSend))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/attachments", s.requireWrite(s.handleUploadAttachment))
+	s.mux.HandleFunc("POST /api/v1/attachments", s.requireWrite(s.handleUploadAttachment))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/permissions", s.requireWrite(s.handlePermissions))
 	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.requireWrite(s.handlePatchMeta))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/move", s.requireWrite(s.handleMoveSession))
@@ -361,7 +366,7 @@ func serveJSModule(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-const uiCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+const uiCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	if s.auth.HandleQueryLogin(w, r) {

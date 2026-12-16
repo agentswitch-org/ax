@@ -816,6 +816,76 @@ export function sessionPath(s, suffix = "") {
   return `/api/v1/sessions/${encodeURIComponent(rawId)}${suffix}${host}`;
 }
 
+export function sessionMediaURL(s, filePath) {
+  if (!s || !sessionKey(s) || !filePath) return "";
+  return sessionPath(s, `/media?path=${encodeURIComponent(filePath)}`);
+}
+
+export function sessionRouteURL(s, mode = "") {
+  const peer = sessionHost(s);
+  const key = sessionKey(s);
+  const rawId = peer && key.startsWith(peer + "/") ? key.slice(peer.length + 1) : (s?.id || key);
+  if (!rawId) return "/";
+  const base = peer
+    ? `/s/${encodeURIComponent(peer)}/${encodeURIComponent(rawId)}`
+    : `/s/${encodeURIComponent(rawId)}`;
+  return mode === "pty" ? `${base}?mode=pty` : base;
+}
+
+export function targetRouteURL(loc, paneId = "") {
+  if (!loc || (!loc.session_id && !loc.window_id)) return "/";
+  const q = new URLSearchParams();
+  if (loc.instance) q.set("instance", String(loc.instance));
+  if (loc.session_id) q.set("session_id", String(loc.session_id));
+  if (loc.window_id) q.set("window_id", String(loc.window_id));
+  if (paneId) q.set("pane", String(paneId));
+  return `/target?${q.toString()}`;
+}
+
+export function parseRouteURL(locObj = typeof window !== "undefined" ? window.location : null) {
+  if (!locObj) return { kind: "picker" };
+  const pathname = String(locObj.pathname || "/");
+  const params = new URLSearchParams(String(locObj.search || ""));
+  if (pathname.startsWith("/s/")) {
+    const parts = pathname.slice(3).split("/").filter(Boolean).map((seg) => {
+      try { return decodeURIComponent(seg); } catch { return seg; }
+    });
+    if (parts.length === 1) {
+      return { kind: "session", host: "", id: parts[0], key: parts[0], mode: params.get("mode") || "" };
+    }
+    if (parts.length >= 2) {
+      return { kind: "session", host: parts[0], id: parts[1], key: `${parts[0]}/${parts[1]}`, mode: params.get("mode") || "" };
+    }
+  }
+  if (pathname === "/target") {
+    const session_id = params.get("session_id") || "";
+    const window_id = params.get("window_id") || "";
+    if (session_id && window_id) {
+      return {
+        kind: "target",
+        location: {
+          instance: params.get("instance") || "",
+          session_id,
+          window_id,
+        },
+        paneId: params.get("pane") || "",
+      };
+    }
+  }
+  return { kind: "picker" };
+}
+
+export function syncBrowserURL(url, replace = false) {
+  if (typeof window === "undefined" || !window.history || !window.location) return;
+  const target = url || "/";
+  const current = window.location.pathname + window.location.search;
+  if (current === target) return;
+  try {
+    if (replace) window.history.replaceState(null, "", target);
+    else window.history.pushState(null, "", target);
+  } catch {}
+}
+
 export function canInteractSession(s) {
   if (!sessionKey(s)) return false;
   if (S.readOnly) {
@@ -1072,9 +1142,73 @@ export function cellTooltip(colKey, s) {
 }
 
 
-export function renderMarkdown(raw, highlightQ) {
+const MEDIA_COPY_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"/><path d="M10.5 5.5V3.7a1.2 1.2 0 0 0-1.2-1.2H3.7a1.2 1.2 0 0 0-1.2 1.2v5.6a1.2 1.2 0 0 0 1.2 1.2h1.8"/></svg>`;
+const MEDIA_EXPAND_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9"/></svg>`;
+const MEDIA_PDF_SVG = `<svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/><path d="M9.5 2V5.5H13"/><path d="M5.5 9.5h5M5.5 11.5h3.2"/></svg>`;
+
+export function renderMediaGallery(raw, sess, excludePaths = null) {
+  if (!sess || !sessionKey(sess) || !window.AXMarkdown || typeof window.AXMarkdown.extractMediaRefs !== "function") return "";
+  const refs = window.AXMarkdown.extractMediaRefs(raw).filter((r) => !excludePaths || !excludePaths.has(r.path));
+  if (!refs.length) return "";
+  const cards = refs.map((r) => {
+    const url = sessionMediaURL(sess, r.path);
+    if (!url) return "";
+    if (r.kind === "image") {
+      return `<div class="media-card media-card-img" data-media-card="1">
+        <button type="button" class="media-thumb-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="image" data-media-name="${esc(r.name)}" title="Preview ${esc(r.name)}">
+          <img class="media-thumb-img" src="${esc(url)}" alt="${esc(r.name)}" loading="lazy">
+        </button>
+        <div class="media-card-bar">
+          <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
+          <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
+        </div>
+      </div>`;
+    }
+    if (r.kind === "video") {
+      return `<div class="media-card media-card-video" data-media-card="1">
+        <video class="media-video" src="${esc(url)}" controls preload="metadata"></video>
+        <div class="media-card-bar">
+          <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
+          <button type="button" class="media-copy-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="video" data-media-name="${esc(r.name)}" title="Expand video" aria-label="Expand">${MEDIA_EXPAND_SVG}</button>
+          <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
+        </div>
+      </div>`;
+    }
+    if (r.kind === "audio") {
+      return `<div class="media-card media-card-audio" data-media-card="1">
+        <div class="media-card-bar">
+          <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
+          <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
+        </div>
+        <audio class="media-audio" src="${esc(url)}" controls preload="metadata"></audio>
+      </div>`;
+    }
+    if (r.kind === "pdf") {
+      return `<div class="media-card media-card-pdf" data-media-card="1">
+        <button type="button" class="media-pdf-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="pdf" data-media-name="${esc(r.name)}" title="Preview PDF: ${esc(r.name)}">
+          ${MEDIA_PDF_SVG}
+          <span class="media-pdf-meta">
+            <span class="media-card-name">${esc(r.name)}</span>
+            <span class="c-dimmer" style="font-size:10.5px">PDF · preview</span>
+          </span>
+        </button>
+        <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
+      </div>`;
+    }
+    return "";
+  }).filter(Boolean);
+  return cards.length ? `<div class="media-gallery">${cards.join("")}</div>` : "";
+}
+
+export function renderMarkdown(raw, highlightQ, sess = null) {
   if (window.AXMarkdown && typeof window.AXMarkdown.render === "function") {
-    return window.AXMarkdown.render(raw, highlightQ || "");
+    const inlineSeen = new Set();
+    const opts = sess && sessionKey(sess)
+      ? { mediaURL: (p) => sessionMediaURL(sess, p), inlineSeen }
+      : null;
+    const html = window.AXMarkdown.render(raw, highlightQ || "", opts);
+    const gallery = opts ? renderMediaGallery(raw, sess, inlineSeen) : "";
+    return html + gallery;
   }
   return `<p class="md-p">${applyHighlight(String(raw || ""), highlightQ)}</p>`;
 }

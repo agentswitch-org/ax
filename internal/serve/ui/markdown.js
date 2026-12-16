@@ -37,6 +37,107 @@
 
   const FILE_ICON_SVG = `<svg class="md-file-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5h5.5L13 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M9.5 2.5V6H13"/></svg>`;
 
+  const MEDIA_EXT_KIND = {
+    png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", avif: "image", bmp: "image", ico: "image", svg: "image",
+    mp4: "video", m4v: "video", webm: "video", mov: "video",
+    mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio", flac: "audio",
+    pdf: "pdf",
+  };
+
+  let activeRenderOpts = null;
+
+  function normalizeMediaPath(raw) {
+    let s = String(raw || "").trim();
+    if (!s) return "";
+    if ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'"))) {
+      s = s.slice(1, -1).trim();
+    }
+    if (/^file:\/\//i.test(s)) {
+      s = s.slice("file://".length);
+      const hIdx = s.indexOf("#");
+      if (hIdx >= 0) s = s.slice(0, hIdx);
+      try { s = decodeURIComponent(s); } catch {}
+    } else {
+      const hIdx = s.indexOf("#");
+      if (hIdx >= 0) s = s.slice(0, hIdx);
+    }
+    const qIdx = s.indexOf("?");
+    if (qIdx >= 0) s = s.slice(0, qIdx);
+    return s.trim();
+  }
+
+  function mediaKindForPath(raw) {
+    const clean = normalizeMediaPath(raw);
+    if (!clean || /^(https?:|data:|javascript:|mailto:)/i.test(clean)) return "";
+    const base = clean.split(/[\\/]/).pop() || "";
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0 || dot === base.length - 1) return "";
+    const ext = base.slice(dot + 1).toLowerCase();
+    return MEDIA_EXT_KIND[ext] || "";
+  }
+
+  function extractMediaRefs(rawText) {
+    const text = String(rawText == null ? "" : rawText).replace(/\r\n?/g, "\n");
+    if (!text) return [];
+    const lines = text.split("\n");
+    const nonFenced = [];
+    let inFence = false;
+    for (const ln of lines) {
+      if (/^\s*```/.test(ln)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (!inFence) nonFenced.push(ln);
+    }
+    const body = nonFenced.join("\n");
+    const seen = new Set();
+    const out = [];
+    const add = (candidate) => {
+      if (out.length >= 12) return;
+      const norm = normalizeMediaPath(candidate);
+      if (!norm || seen.has(norm)) return;
+      const kind = mediaKindForPath(norm);
+      if (!kind) return;
+      seen.add(norm);
+      const name = norm.split(/[\\/]/).filter(Boolean).pop() || norm;
+      out.push({ path: norm, name, kind });
+    };
+
+    const mdLinkRe = /!?\[[^\]]*\]\(([^)\n]+)\)/g;
+    let m;
+    while ((m = mdLinkRe.exec(body)) !== null) add(m[1]);
+
+    const codeRe = /`([^`\n]{2,512})`/g;
+    while ((m = codeRe.exec(body)) !== null) add(m[1]);
+
+    const bareRe = /(?:^|[\s([{"'])(file:\/\/\/[^\s<>()'"`]+|(?:~\/|\.{1,2}\/|\/)[^\s<>()'"`]+\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg|mp4|m4v|webm|mov|mp3|wav|ogg|m4a|flac|pdf))(?=$|[\s)\]}"'.,;:!?])/gi;
+    while ((m = bareRe.exec(body)) !== null) add(m[1]);
+
+    return out;
+  }
+
+  function renderImage(altRaw, srcRaw, q) {
+    const src = srcRaw.trim();
+    const norm = normalizeMediaPath(src);
+    const base = norm.split(/[\\/]/).filter(Boolean).pop() || norm;
+    const alt = altRaw.trim() || base;
+    const kind = mediaKindForPath(norm);
+    if (kind === "image" && activeRenderOpts && typeof activeRenderOpts.mediaURL === "function") {
+      const url = activeRenderOpts.mediaURL(norm);
+      if (url) {
+        if (activeRenderOpts.inlineSeen) activeRenderOpts.inlineSeen.add(norm);
+        return `<button type="button" class="md-inline-media" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(norm)}" data-media-kind="image" data-media-name="${esc(base)}" title="Preview ${esc(alt)}"><img src="${esc(url)}" alt="${esc(alt)}" loading="lazy"><span class="md-inline-media-cap">${esc(alt)}</span></button>`;
+      }
+    }
+    if (norm && !/^(https?:|data:|javascript:)/i.test(src)) {
+      return `<button type="button" class="md-file-link" data-copy-path="${esc(norm)}" title="Click to copy path: ${esc(norm)}">${FILE_ICON_SVG}<span>${renderInline(alt, q)}</span></button>`;
+    }
+    if (/^https?:\/\//i.test(src)) {
+      return `<a class="md-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer" title="${esc(src)}">${renderInline(alt || src, q)}</a>`;
+    }
+    return renderInline(alt, q);
+  }
+
   function parseFileHref(href) {
     let rest = href.slice("file://".length);
     let hash = "";
@@ -213,7 +314,18 @@
         continue;
       }
 
-      // 3. Markdown link [label](href)
+      // 3. Markdown image ![alt](src)
+      if (ch === "!" && s[i + 1] === "[") {
+        const img = parseLinkAt(s, i + 1);
+        if (img) {
+          flush();
+          out += renderImage(img.label, img.href, q);
+          i = img.end;
+          continue;
+        }
+      }
+
+      // 4. Markdown link [label](href)
       if (ch === "[") {
         const link = parseLinkAt(s, i);
         if (link) {
@@ -765,11 +877,17 @@
     return out.join("");
   }
 
-  function render(raw, q) {
+  function render(raw, q, opts) {
     const text = String(raw == null ? "" : raw).replace(/\r\n?/g, "\n");
     if (!text.trim()) return `<p class="md-p c-dim">(empty)</p>`;
-    const html = renderBlocks(text.split("\n"), q || "");
-    return html || `<p class="md-p c-dim">(empty)</p>`;
+    const prev = activeRenderOpts;
+    activeRenderOpts = opts || null;
+    try {
+      const html = renderBlocks(text.split("\n"), q || "");
+      return html || `<p class="md-p c-dim">(empty)</p>`;
+    } finally {
+      activeRenderOpts = prev;
+    }
   }
 
   root.AXMarkdown = {
@@ -777,5 +895,8 @@
     renderInline,
     esc,
     highlight,
+    mediaKindForPath,
+    normalizeMediaPath,
+    extractMediaRefs,
   };
 })(typeof window !== "undefined" ? window : globalThis);

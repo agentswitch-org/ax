@@ -1,8 +1,8 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionKey, sessionPath, setMobileDrawer, syncUIPrefsFromSnapshot } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionKey, sessionPath, setMobileDrawer, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode } from "./target.js";
-import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode } from "./target.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -316,6 +316,42 @@ export function connectSSE() {
 // Smooth 12.5fps spinner ticker: mutates only .spin-glyph text nodes in-place
 // so it never tears down row/footer DOM or interrupts mouse clicks/text selection.
 
+function findSessionForRoute(route) {
+  const all = S.snap?.sessions || [];
+  if (!route || route.kind !== "session") return null;
+  const exact = all.find((s) => sessionKey(s) === route.key || (!route.host && s.id === route.id));
+  if (exact) return exact;
+  return all.find((s) => sessionKey(s).startsWith(route.key)) || null;
+}
+
+function restoreRouteFromURL(fromPopstate = false) {
+  const route = parseRouteURL();
+  if (route.kind === "picker") {
+    if (S.target) closeWorkspace(true, { fromPopstate });
+    return;
+  }
+  if (route.kind === "session") {
+    const found = findSessionForRoute(route);
+    const stub = found || { id: route.id, key: route.key, host: route.host || "", title: route.id };
+    if (found) {
+      S.selectedSessionKey = sessionKey(found);
+      const idx = S.rows.findIndex((r) => r.kind === "session" && sessionKey(r.s) === S.selectedSessionKey);
+      if (idx >= 0) S.cursor = idx;
+    }
+    openSessionWorkspace(stub, {
+      forceTerminal: route.mode === "pty",
+      fromURL: true,
+    });
+    return;
+  }
+  if (route.kind === "target") {
+    openLocationTerminal(route.location, "", {
+      paneId: route.paneId || "",
+      fromURL: true,
+    });
+  }
+}
+
 // --- Boot ---
 export async function boot() {
   try {
@@ -343,6 +379,7 @@ export async function boot() {
 
     recomputeAndRender();
     connectSSE();
+    restoreRouteFromURL(false);
   } catch (err) {
     S.conn = "reconnecting";
     renderNavbar();
@@ -595,6 +632,10 @@ export function initEvents() {
     stopResizeHold(e.code, e.key);
   }, true);
   window.addEventListener("blur", () => stopResizeHold());
+  window.addEventListener("popstate", () => {
+    if (!$("auth-gate").hidden) return;
+    restoreRouteFromURL(true);
+  });
 
   // --- Global Keyboard Engine (Exact AX Keybindings) ---
   document.addEventListener("keydown", (e) => {
@@ -804,6 +845,12 @@ export function initEvents() {
           if (m.choice) { const fn = m.onConfirm; closeModal(); fn(); }
           else closeModal();
         }
+        return;
+      }
+      if (m.type === "media") {
+        if (e.key === "Escape") { e.preventDefault(); closeModal(); }
+        else if (e.key === "ArrowLeft" || e.key === "h") { e.preventDefault(); stepMediaLightbox(-1); }
+        else if (e.key === "ArrowRight" || e.key === "l") { e.preventDefault(); stepMediaLightbox(1); }
         return;
       }
       if (m.type === "plain" || m.type === "settings") {
@@ -1394,7 +1441,39 @@ export function initEvents() {
       }
       return;
     }
-    const fileChip = e.target.closest(".md-file-link[data-copy-path]");
+    const mediaTrigger = e.target.closest("[data-media-open=\"1\"]");
+    if (mediaTrigger) {
+      e.stopPropagation();
+      const scope = mediaTrigger.closest(".media-gallery, .surf-stream, #preview-scroll, .surf-attach-strip") || document;
+      const all = Array.from(scope.querySelectorAll("[data-media-open=\"1\"]")).filter((el) => el.dataset.mediaSrc);
+      const seen = new Set();
+      const items = [];
+      let startIdx = 0;
+      for (const el of all) {
+        const key = `${el.dataset.mediaSrc}|${el.dataset.mediaPath || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (el === mediaTrigger) startIdx = items.length;
+        items.push({
+          src: el.dataset.mediaSrc || "",
+          path: el.dataset.mediaPath || "",
+          kind: el.dataset.mediaKind || "image",
+          name: el.dataset.mediaName || "Preview",
+        });
+      }
+      if (!items.length) {
+        items.push({
+          src: mediaTrigger.dataset.mediaSrc || "",
+          path: mediaTrigger.dataset.mediaPath || "",
+          kind: mediaTrigger.dataset.mediaKind || "image",
+          name: mediaTrigger.dataset.mediaName || "Preview",
+        });
+        startIdx = 0;
+      }
+      openMediaLightbox(items, startIdx);
+      return;
+    }
+    const fileChip = e.target.closest("[data-copy-path]");
     if (fileChip) {
       e.stopPropagation();
       const targetPath = fileChip.dataset.copyPath || "";
@@ -1409,6 +1488,44 @@ export function initEvents() {
       }
     }
   });
+
+  document.addEventListener("error", (e) => {
+    const el = e.target;
+    if (!el || !el.tagName) return;
+    const tag = el.tagName.toUpperCase();
+    if (tag !== "IMG" && tag !== "VIDEO" && tag !== "AUDIO") return;
+    const inlineBtn = el.closest?.(".md-inline-media");
+    if (inlineBtn) {
+      const p = inlineBtn.dataset.mediaPath || "";
+      const name = inlineBtn.dataset.mediaName || p;
+      const fallback = document.createElement("button");
+      fallback.type = "button";
+      fallback.className = "md-file-link";
+      fallback.dataset.copyPath = p;
+      fallback.title = `Click to copy path: ${p}`;
+      fallback.textContent = name;
+      inlineBtn.replaceWith(fallback);
+      return;
+    }
+    const card = el.closest?.("[data-media-card=\"1\"]");
+    if (card) {
+      const gallery = card.parentElement;
+      card.remove();
+      if (gallery && gallery.classList.contains("media-gallery") && !gallery.children.length) {
+        gallery.remove();
+      }
+    }
+  }, true);
+
+  const termOverlay = $("term-overlay");
+  if (termOverlay) {
+    termOverlay.addEventListener("dragover", (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) e.preventDefault();
+    });
+    termOverlay.addEventListener("drop", (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) e.preventDefault();
+    });
+  }
 
   // Pointer & double-click deferral: prevent live SSE updates from detaching or
   // re-sorting DOM rows while a pointer is pressed or mid double-click.

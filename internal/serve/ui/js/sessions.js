@@ -835,7 +835,7 @@ export function renderPreview() {
           prevDay = day;
         }
       }
-      const formatted = (turnCls === "pv-tool" || turnCls === "pv-screen") ? applyHighlight(text, q) : renderMarkdown(text, q);
+      const formatted = (turnCls === "pv-tool" || turnCls === "pv-screen") ? applyHighlight(text, q) : renderMarkdown(text, q, s);
       return `<div class="pv-turn ${turnCls}">
         <div class="pv-turn-head"><span class="pv-role ${whoCls}">${esc(whoLbl)}</span>${stamp ? `<span class="pv-stamp">${esc(stamp)}</span>` : ""}</div>
         <div class="pv-turn-body">${formatted}</div>
