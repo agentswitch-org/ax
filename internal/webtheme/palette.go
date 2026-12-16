@@ -299,6 +299,70 @@ var win95Colors = map[string]string{
 	"h_agy":         "#005454",
 }
 
+var gruvboxDarkColors = map[string]string{
+	"bg":            "#282828",
+	"surface_1":     "#1d2021",
+	"surface_2":     "#3c3836",
+	"surface_3":     "#504945",
+	"modal_bg":      "#282828",
+	"code_bg":       "#1d2021",
+	"pty_bg":        "#1d2021",
+	"bright":        "#fbf1c7",
+	"fg":            "#ebdbb2",
+	"dim":           "#bdae93",
+	"dimmer":        "#a89984",
+	"accent":        "#fabd2f",
+	"accent_ink":    "#1d2021",
+	"brand_fg":      "#fabd2f",
+	"border_focus":  "#fabd2f",
+	"cyan":          "#8ec07c",
+	"border":        "rgba(235, 219, 178, 0.09)",
+	"border_strong": "rgba(235, 219, 178, 0.18)",
+	"pane_seam":     "rgba(235, 219, 178, 0.26)",
+	"green":         "#b8bb26",
+	"yellow":        "#fabd2f",
+	"red":           "#fc5b47",
+	"magenta":       "#d3869b",
+	"h_claude":      "#fe8019",
+	"h_pi":          "#d3869b",
+	"h_codex":       "#b8bb26",
+	"h_opencode":    "#83a598",
+	"h_grok":        "#fc5b47",
+	"h_agy":         "#8ec07c",
+}
+
+var gruvboxLightColors = map[string]string{
+	"bg":            "#fbf1c7",
+	"surface_1":     "#ebdbb2",
+	"surface_2":     "#dfd0a8",
+	"surface_3":     "#d5c4a1",
+	"modal_bg":      "#fbf1c7",
+	"code_bg":       "#f2e5bc",
+	"pty_bg":        "#282828",
+	"bright":        "#282828",
+	"fg":            "#3c3836",
+	"dim":           "#504945",
+	"dimmer":        "#5e554e",
+	"accent":        "#a43502",
+	"accent_ink":    "#fbf1c7",
+	"brand_fg":      "#a43502",
+	"border_focus":  "#a43502",
+	"cyan":          "#35684a",
+	"border":        "rgba(40, 40, 40, 0.11)",
+	"border_strong": "rgba(40, 40, 40, 0.22)",
+	"pane_seam":     "rgba(40, 40, 40, 0.30)",
+	"green":         "#5d5a08",
+	"yellow":        "#7d510a",
+	"red":           "#9d0006",
+	"magenta":       "#803463",
+	"h_claude":      "#a43502",
+	"h_pi":          "#803463",
+	"h_codex":       "#5d5a08",
+	"h_opencode":    "#076678",
+	"h_grok":        "#9d0006",
+	"h_agy":         "#35684a",
+}
+
 var (
 	hexColorRe  = regexp.MustCompile(`^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
 	rgbaColorRe = regexp.MustCompile(`^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+|1\.0+))?\s*\)$`)
@@ -320,6 +384,8 @@ func BuiltInProfiles() []Profile {
 		{ID: "alucard", Name: "Alucard", Appearance: "light", BuiltIn: true, Colors: maps.Clone(alucardColors)},
 		{ID: "og-steam", Name: "OG Steam", Appearance: "dark", BuiltIn: true, Colors: maps.Clone(ogSteamColors)},
 		{ID: "win95", Name: "Windows 95", Appearance: "light", BuiltIn: true, Colors: maps.Clone(win95Colors)},
+		{ID: "gruvbox-dark", Name: "Gruvbox Dark", Appearance: "dark", BuiltIn: true, Colors: maps.Clone(gruvboxDarkColors)},
+		{ID: "gruvbox-light", Name: "Gruvbox Light", Appearance: "light", BuiltIn: true, Colors: maps.Clone(gruvboxLightColors)},
 	}
 }
 

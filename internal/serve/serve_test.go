@@ -21,6 +21,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/webtheme"
 )
 
 type stubMux struct {
@@ -579,7 +580,7 @@ func TestWebThemeProfilesAndSelection(t *testing.T) {
 	if err := json.Unmarshal(getRec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.WebTheme.Active != "my-custom" || len(snap.WebTheme.Profiles) != 8 || !strings.HasSuffix(snap.WebTheme.ThemesDir, "themes") {
+	if snap.WebTheme.Active != "my-custom" || len(snap.WebTheme.Profiles) != len(webtheme.BuiltInProfiles())+1 || !strings.HasSuffix(snap.WebTheme.ThemesDir, "themes") {
 		t.Fatalf("unexpected web_theme snapshot: active=%q profiles=%d dir=%q", snap.WebTheme.Active, len(snap.WebTheme.Profiles), snap.WebTheme.ThemesDir)
 	}
 	if !snap.UIPrefs.WebThemeAuto || !snap.UIPrefs.WebThemeRandom || snap.UIPrefs.WebThemeDark != "og-steam" || snap.UIPrefs.WebThemeLight != "win95" {

@@ -82,7 +82,7 @@ bg = "#faf9f5"
 	if gotDir != themesDir {
 		t.Fatalf("dir = %q, want %q", gotDir, themesDir)
 	}
-	wantOrder := []string{"dark", "light", "tokyo-night", "dracula", "alucard", "og-steam", "win95", "nord-frost"}
+	wantOrder := []string{"dark", "light", "tokyo-night", "dracula", "alucard", "og-steam", "win95", "gruvbox-dark", "gruvbox-light", "nord-frost"}
 	if len(profiles) != len(wantOrder) {
 		t.Fatalf("profiles len = %d, want %d: %+v", len(profiles), len(wantOrder), profiles)
 	}
@@ -125,6 +125,16 @@ bg = "#faf9f5"
 	win95 := Resolve(profiles, "win95")
 	if !win95.BuiltIn || win95.Appearance != "light" || win95.Colors["surface_1"] != "#c0c0c0" || win95.Colors["accent"] != "#000080" {
 		t.Fatalf("unexpected win95 profile: %+v", win95)
+	}
+
+	gruvDark := Resolve(profiles, "gruvbox-dark")
+	if !gruvDark.BuiltIn || gruvDark.Appearance != "dark" || gruvDark.Colors["bg"] != "#282828" || gruvDark.Colors["accent"] != "#fabd2f" {
+		t.Fatalf("unexpected gruvbox-dark profile: %+v", gruvDark)
+	}
+
+	gruvLight := Resolve(profiles, "gruvbox-light")
+	if !gruvLight.BuiltIn || gruvLight.Appearance != "light" || gruvLight.Colors["bg"] != "#fbf1c7" || gruvLight.Colors["accent"] != "#a43502" {
+		t.Fatalf("unexpected gruvbox-light profile: %+v", gruvLight)
 	}
 
 	nord := Resolve(profiles, "nord-frost")
