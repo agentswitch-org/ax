@@ -2533,17 +2533,17 @@ export function formatTraceDuration(ms) {
 }
 
 function traceCategoryLabel(cat, kind) {
-  if (kind === "thought") return "THOUGHT";
-  if (kind === "plan") return "PLAN";
-  if (kind === "subagent" || cat === "subagent") return "AGENT";
+  if (kind === "thought") return "think";
+  if (kind === "plan") return "plan";
+  if (kind === "subagent" || cat === "subagent") return "agent";
   switch (cat) {
-    case "cmd": return "CMD";
-    case "read": return "READ";
-    case "edit": return "EDIT";
-    case "write": return "WRITE";
-    case "search": return "SEARCH";
-    case "web": return "WEB";
-    default: return "TOOL";
+    case "cmd": return "run";
+    case "read": return "read";
+    case "edit": return "edit";
+    case "write": return "write";
+    case "search": return "find";
+    case "web": return "web";
+    default: return "tool";
   }
 }
 
@@ -2608,30 +2608,28 @@ export function renderTraceItemHTML(item, itemKey, opts = {}) {
   const q = opts.q || "";
   const sess = opts.sess || null;
   const open = !!opts.open;
+  const allowRunning = opts.allowRunning !== false;
   const keyAttr = opts.liveAttr ? `data-live-key="${esc(itemKey)}"` : `data-trace-key="${esc(itemKey)}"`;
   const kind = item.kind || "tool";
   const cat = item.category || (kind === "subagent" ? "subagent" : "tool");
-  const st = item.status || "done";
+  const rawStatus = item.status || "done";
+  const st = rawStatus === "running" && !allowRunning ? "done" : rawStatus;
 
   if (kind === "thought") {
     const bodyText = item.text || item.summary || "";
     const meta = traceLineMeta(bodyText);
     const copyBtn = bodyText
-      ? `<button type="button" class="chat-code-copy surf-tr-copy" data-copy-b64="${encodeCopyB64(bodyText)}" title="Copy reasoning text">Copy</button>`
+      ? `<button type="button" class="chat-code-copy surf-tr-copy surf-thought-copy" data-copy-b64="${encodeCopyB64(bodyText)}" title="Copy reasoning text">Copy</button>`
       : "";
     return `<details class="surf-tr-item is-thought" ${keyAttr}${open ? " open" : ""}>
       <summary class="surf-tr-head">
         <span class="surf-tr-chev" aria-hidden="true">▸</span>
-        <span class="surf-tr-ico is-thought" aria-hidden="true">◇</span>
-        <span class="surf-tr-cat is-thought">THOUGHT</span>
+        <span class="surf-tr-cat">think</span>
         <span class="surf-tr-sum">${applyHighlight(item.summary || "Reasoning", q)}</span>
         ${meta ? `<span class="surf-tr-meta">${esc(meta)}</span>` : ""}
       </summary>
-      <div class="surf-tr-body">
-        <div class="surf-tr-sec-head">
-          <span class="surf-tr-sec-lbl">Chain of thought</span>
-          ${copyBtn}
-        </div>
+      <div class="surf-tr-body is-thought-wrap">
+        ${copyBtn}
         <div class="surf-thought-body">${renderMarkdown(bodyText, q, sess)}</div>
       </div>
     </details>`;
@@ -2644,8 +2642,7 @@ export function renderTraceItemHTML(item, itemKey, opts = {}) {
     return `<details class="surf-tr-item is-plan" ${keyAttr}${open ? " open" : ""}>
       <summary class="surf-tr-head">
         <span class="surf-tr-chev" aria-hidden="true">▸</span>
-        <span class="surf-tr-ico is-plan" aria-hidden="true">☑</span>
-        <span class="surf-tr-cat is-plan">PLAN</span>
+        <span class="surf-tr-cat">plan</span>
         <span class="surf-tr-sum">${applyHighlight(item.summary || `${done}/${steps.length} steps`, q)}</span>
         <span class="surf-tr-meta">${done}/${steps.length}</span>
       </summary>
@@ -2655,31 +2652,30 @@ export function renderTraceItemHTML(item, itemKey, opts = {}) {
     </details>`;
   }
 
-  let ico = `<span class="surf-tr-ico is-done" aria-label="done">✓</span>`;
-  if (st === "running") ico = `<span class="surf-tr-ico is-running spin-glyph" aria-label="running">${SPINNER[S.frame % SPINNER.length]}</span>`;
-  else if (st === "error") ico = `<span class="surf-tr-ico is-error" aria-label="error">×</span>`;
+  let statusMark = "";
+  if (st === "running") statusMark = `<span class="surf-tr-state is-running spin-glyph" aria-label="running">${SPINNER[S.frame % SPINNER.length]}</span>`;
+  else if (st === "error") statusMark = `<span class="surf-tr-state is-error" aria-label="error">×</span>`;
 
   const catLbl = traceCategoryLabel(cat, kind);
   const durStr = formatTraceDuration(item.duration_ms);
-  const showToolName = item.name && item.name.toLowerCase() !== catLbl.toLowerCase();
 
   const sections = [];
   if (item.input) {
     const inLbl = traceInputLabel(cat, kind);
     sections.push(`<div class="surf-tr-sec">
       <div class="surf-tr-sec-head">
-        <span class="surf-tr-sec-lbl">${esc(inLbl)}${item.name ? ` · <span class="mono">${esc(item.name)}</span>` : ""}</span>
+        <span class="surf-tr-sec-lbl">${esc(inLbl)}${item.name ? ` <span class="surf-tr-sec-dim">· ${esc(item.name)}</span>` : ""}</span>
         <button type="button" class="chat-code-copy surf-tr-copy" data-copy-b64="${encodeCopyB64(item.input)}" title="Copy ${esc(inLbl.toLowerCase())}">Copy</button>
       </div>
       <pre class="surf-tr-pre">${renderTracePreBody(item.input, isDiffText(cat, item.input), q)}</pre>
     </div>`);
   }
   if (item.output) {
-    const outLbl = st === "error" ? "Error output" : "Output";
+    const outLbl = st === "error" ? "Error" : "Output";
     const outMeta = traceLineMeta(item.output);
     sections.push(`<div class="surf-tr-sec${st === "error" ? " is-err" : ""}">
       <div class="surf-tr-sec-head">
-        <span class="surf-tr-sec-lbl">${esc(outLbl)}${outMeta ? ` <span class="surf-tr-sec-dim">(${esc(outMeta)})</span>` : ""}</span>
+        <span class="surf-tr-sec-lbl">${esc(outLbl)}${outMeta ? ` <span class="surf-tr-sec-dim">· ${esc(outMeta)}</span>` : ""}</span>
         <button type="button" class="chat-code-copy surf-tr-copy" data-copy-b64="${encodeCopyB64(item.output)}" title="Copy output">Copy</button>
       </div>
       <pre class="surf-tr-pre${st === "error" ? " is-err" : ""}">${applyHighlight(item.output, q)}</pre>
@@ -2694,21 +2690,19 @@ export function renderTraceItemHTML(item, itemKey, opts = {}) {
   return `<details class="surf-tr-item is-${esc(kind)} is-st-${esc(st)}" ${keyAttr}${open ? " open" : ""}>
     <summary class="surf-tr-head">
       <span class="surf-tr-chev" aria-hidden="true">▸</span>
-      ${ico}
-      <span class="surf-tr-cat is-${esc(cat)}">${esc(catLbl)}</span>
+      <span class="surf-tr-cat">${esc(catLbl)}</span>
       <span class="surf-tr-sum">${applyHighlight(item.summary || item.name || "Action", q)}</span>
-      ${showToolName ? `<span class="surf-tr-toolname">${esc(item.name)}</span>` : ""}
+      ${statusMark}
       ${durStr ? `<span class="surf-tr-dur">${esc(durStr)}</span>` : ""}
     </summary>
     <div class="surf-tr-body surf-tr-io">${sections.join("")}</div>
   </details>`;
 }
 
-export function summarizeTraceCluster(items) {
+export function summarizeTraceCluster(items, allowRunning = true) {
   let thoughts = 0, tools = 0, plans = 0, errors = 0, totalDur = 0;
   let running = null;
   let latestPlan = null;
-  const cats = new Map();
   for (const it of items || []) {
     if (!it) continue;
     if (it.kind === "thought") {
@@ -2718,9 +2712,7 @@ export function summarizeTraceCluster(items) {
       latestPlan = it;
     } else {
       tools++;
-      const cat = it.category || (it.kind === "subagent" ? "subagent" : "tool");
-      cats.set(cat, (cats.get(cat) || 0) + 1);
-      if (it.status === "running") running = it;
+      if (allowRunning && it.status === "running") running = it;
       if (it.status === "error") errors++;
       if (it.duration_ms > 0) totalDur += it.duration_ms;
     }
@@ -2730,13 +2722,13 @@ export function summarizeTraceCluster(items) {
     headline = running.summary || `Running ${running.name || "tool"}…`;
   } else if ((items || []).length === 1) {
     const only = items[0];
-    if (only.kind === "thought") headline = `Thought · ${only.summary || "Reasoning"}`;
+    if (only.kind === "thought") headline = only.summary || "Reasoning";
     else if (only.kind === "plan") headline = `Plan · ${only.summary || ""}`;
     else headline = only.summary || only.name || "1 action";
   } else {
     const bits = [];
     if (thoughts) bits.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`);
-    if (tools) bits.push(`${tools} ${tools === 1 ? "tool" : "tools"}`);
+    if (tools) bits.push(`${tools} ${tools === 1 ? "action" : "actions"}`);
     if (latestPlan && Array.isArray(latestPlan.steps) && latestPlan.steps.length) {
       const done = latestPlan.steps.filter((s) => s.status === "done").length;
       bits.push(`${done}/${latestPlan.steps.length} steps`);
@@ -2746,18 +2738,6 @@ export function summarizeTraceCluster(items) {
     headline = bits.join(" · ") || "Execution trace";
   }
   const pills = [];
-  if (running) {
-    const doneTools = Math.max(0, tools - 1);
-    if (doneTools > 0) pills.push({ cls: "", text: `${doneTools} done` });
-  }
-  const catOrder = ["cmd", "edit", "write", "read", "search", "web", "subagent", "tool"];
-  let shown = 0;
-  for (const c of catOrder) {
-    const cnt = cats.get(c);
-    if (!cnt) continue;
-    pills.push({ cls: `is-${c}`, text: `${traceCategoryLabel(c, c === "subagent" ? "subagent" : "tool")}${cnt > 1 ? ` ×${cnt}` : ""}` });
-    if (++shown >= 4) break;
-  }
   if (errors > 0) pills.push({ cls: "is-err", text: `${errors} ${errors === 1 ? "error" : "errors"}` });
   const durStr = formatTraceDuration(totalDur);
   if (durStr) pills.push({ cls: "is-dur", text: durStr });
@@ -2771,7 +2751,8 @@ export function renderTraceClusterHTML(items, clusterKey, opts = {}) {
   const openSet = opts.openSet || null;
   const closedSet = opts.closedSet || null;
   const expandAll = !!opts.expandAll;
-  const info = summarizeTraceCluster(items);
+  const allowRunning = opts.allowRunning !== false;
+  const info = summarizeTraceCluster(items, allowRunning);
 
   const anyMatch = q ? items.some((it) => traceItemMatches(it, q)) : false;
   let clusterOpen = false;
@@ -2793,7 +2774,7 @@ export function renderTraceClusterHTML(items, clusterKey, opts = {}) {
     else if (openSet && openSet.has(ik)) itemOpen = true;
     else if (closedSet && closedSet.has(ik)) itemOpen = false;
     else itemOpen = expandAll || (items.length === 1 && clusterOpen);
-    return renderTraceItemHTML(it, ik, { q, sess, open: itemOpen });
+    return renderTraceItemHTML(it, ik, { q, sess, open: itemOpen, allowRunning });
   }).join("");
 
   return `<details class="surf-trace${info.running ? " is-live" : ""}${info.errors ? " is-err" : ""}" data-trace-key="${esc(clusterKey)}"${clusterOpen ? " open" : ""}>
@@ -2942,7 +2923,7 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
       if (liveThinking) {
         gutsSections.push(`<div class="surf-guts-sec">
           <div class="surf-guts-head">
-            <span class="surf-tr-cat is-thought">TRAIN OF THOUGHT</span>
+            <span class="surf-guts-lbl">Train of thought</span>
             <button type="button" class="chat-code-copy surf-tr-copy" data-copy-b64="${encodeCopyB64(liveThinking)}" title="Copy reasoning text">Copy</button>
           </div>
           <div class="surf-thought-body surf-live-thought">${renderMarkdown(liveThinking, "", sess)}</div>
@@ -2957,12 +2938,12 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
           if (st.openLiveItems?.has(lk)) itemOpen = true;
           else if (st.closedLiveItems?.has(lk)) itemOpen = false;
           else itemOpen = isRunning;
-          return renderTraceItemHTML(it, lk, { sess, open: itemOpen, liveAttr: true });
+          return renderTraceItemHTML(it, lk, { sess, open: itemOpen, liveAttr: true, allowRunning: working });
         }).join("");
         gutsSections.push(`<div class="surf-guts-sec">
           <div class="surf-guts-head">
-            <span class="surf-guts-lbl">LIVE EXECUTION TRACE</span>
-            <span class="surf-guts-cnt">${actionItems.length} ${actionItems.length === 1 ? "action" : "actions"}</span>
+            <span class="surf-guts-lbl">Current turn</span>
+            <span class="surf-guts-cnt">${actionItems.length} ${actionItems.length === 1 ? "step" : "steps"}</span>
           </div>
           <div class="surf-trace-list surf-live-trace-list">${rows}</div>
         </div>`);
@@ -2971,8 +2952,8 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
         const rows = steps.map((s) => `<div class="surf-step-row is-${esc(s.status || "pending")}">${stepGlyphHTML(s.status)}<span class="surf-step-title">${esc(s.title)}</span></div>`).join("");
         gutsSections.push(`<div class="surf-guts-sec">
           <div class="surf-guts-head">
-            <span class="surf-tr-cat is-plan">PLAN</span>
-            <span class="surf-guts-cnt">${doneCount}/${steps.length} done</span>
+            <span class="surf-guts-lbl">Plan</span>
+            <span class="surf-guts-cnt">${doneCount}/${steps.length}</span>
           </div>
           <div class="surf-tr-plan">${rows}</div>
         </div>`);
@@ -3029,10 +3010,12 @@ export function renderPaneSurface(pane) {
 
   const sc = wrap.querySelector(".surf-scroll");
   const q = (st.searchQuery || "").trim();
+  const activeWorking = isSessionActiveWorking(sess, st.liveStatus);
   const sig = [
     sessionKey(sess),
     st.loading ? "L" : "",
     st.error || "",
+    activeWorking ? "W1" : "W0",
     turnsSignature(st.turns),
     st.traceExpandAll ? "E1" : "E0",
     q,
@@ -3078,7 +3061,8 @@ export function renderPaneSurface(pane) {
     };
 
     let prevDay = "";
-    for (const t of st.turns) {
+    for (let ti = 0; ti < st.turns.length; ti++) {
+      const t = st.turns[ti];
       const role = t.Role || t.role || "?";
       const text = t.Text || t.text || "";
       const ts = t.Time || t.time || "";
@@ -3086,12 +3070,14 @@ export function renderPaneSurface(pane) {
       if (role === "trace" && traceItems && traceItems.length) {
         flushTools();
         const ck = `c:${traceClusterNum++}`;
+        const isLiveTrailing = activeWorking && ti === st.turns.length - 1;
         blocks.push(renderTraceClusterHTML(traceItems, ck, {
           q,
           sess,
           openSet: st.openTraces,
           closedSet: st.closedTraces,
           expandAll: st.traceExpandAll,
+          allowRunning: isLiveTrailing,
         }));
         continue;
       }

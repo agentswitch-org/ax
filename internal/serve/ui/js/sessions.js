@@ -866,13 +866,14 @@ export function renderPreview() {
   } else if (S.previewKey === sessionKey(s) && S.previewTurns.length) {
     let prevDay = "";
     let pvTraceIdx = 0;
-    turnsHTML = S.previewTurns.map((t) => {
+    const pvActive = s.state === "live" && s.activity === "working";
+    turnsHTML = S.previewTurns.map((t, ti) => {
       const role = t.Role || t.role || "?";
       const text = t.Text || t.text || "";
       const ts = t.Time || t.time || "";
       const traceItems = Array.isArray(t.trace || t.Trace) ? (t.trace || t.Trace) : null;
       if (role === "trace" && traceItems && traceItems.length) {
-        return `<div class="pv-trace-wrap">${renderTraceClusterHTML(traceItems, `pv:${pvTraceIdx++}`, { q, sess: s })}</div>`;
+        return `<div class="pv-trace-wrap">${renderTraceClusterHTML(traceItems, `pv:${pvTraceIdx++}`, { q, sess: s, allowRunning: pvActive && ti === S.previewTurns.length - 1 })}</div>`;
       }
       let whoLbl = role, whoCls = "c-dim", turnCls = "";
       if (role === "user") { whoLbl = "You"; whoCls = "c-bold"; turnCls = "user"; }

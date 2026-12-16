@@ -222,6 +222,16 @@ func (ts *traceStream) addMessage(role, text string, at time.Time, model string,
 
 func (ts *traceStream) finish() []Turn {
 	ts.flushTrace()
+	for i := 0; i < len(ts.turns)-1; i++ {
+		if ts.turns[i].Role != "trace" {
+			continue
+		}
+		for j := range ts.turns[i].Trace {
+			if ts.turns[i].Trace[j].Status == "running" {
+				ts.turns[i].Trace[j].Status = "done"
+			}
+		}
+	}
 	return ts.turns
 }
 
@@ -530,6 +540,63 @@ type agyTraceRec struct {
 	} `json:"tool_calls"`
 }
 
+func extractAgyBackgroundTaskID(raw string) string {
+	const marker = "with task id:"
+	idx := strings.Index(raw, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(raw[idx+len(marker):])
+	if fields := strings.Fields(rest); len(fields) > 0 {
+		return strings.Trim(fields[0], `"'.,;`)
+	}
+	return ""
+}
+
+func parseAgyTaskCompletion(raw string) (taskID, status, output string, durMs int64, ok bool) {
+	const pref = `Task id "`
+	idx := strings.Index(raw, pref)
+	if idx < 0 {
+		return "", "", "", 0, false
+	}
+	rest := raw[idx+len(pref):]
+	endQ := strings.IndexByte(rest, '"')
+	if endQ <= 0 {
+		return "", "", "", 0, false
+	}
+	taskID = rest[:endQ]
+	after := rest[endQ+1:]
+	if !strings.Contains(after, "finished with result:") {
+		return "", "", "", 0, false
+	}
+	status = "done"
+	for _, ln := range strings.Split(strings.ReplaceAll(after, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(ln)
+		if v, found := strings.CutPrefix(t, "Duration:"); found {
+			if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d > 0 {
+				durMs = d.Milliseconds()
+			}
+		}
+		if v, found := strings.CutPrefix(t, "Command exited with code "); found {
+			codeStr := strings.TrimSuffix(strings.TrimSpace(v), ".")
+			if code, err := strconv.Atoi(codeStr); err == nil && code != 0 {
+				status = "error"
+			}
+		}
+	}
+	if oIdx := strings.Index(after, "Command output:\n"); oIdx >= 0 {
+		body := after[oIdx+len("Command output:\n"):]
+		if endTag := strings.Index(body, "\nLog:"); endTag >= 0 {
+			body = body[:endTag]
+		}
+		if endSys := strings.Index(body, "\n</SYSTEM_MESSAGE>"); endSys >= 0 {
+			body = body[:endSys]
+		}
+		output = strings.TrimSpace(body)
+	}
+	return taskID, status, output, durMs, true
+}
+
 func readAntigravityTrace(r io.Reader) []Turn {
 	dec := newRecordDecoder[agyTraceRec](r)
 	ts := newTraceStream()
@@ -541,6 +608,7 @@ func readAntigravityTrace(r io.Reader) []Turn {
 		startedAt time.Time
 	}
 	var batch []batchEntry
+	bgTasks := map[string]traceLoc{}
 	settleBatch := func() {
 		for i := range batch {
 			if !batch[i].done && batch[i].hasItem {
@@ -562,6 +630,21 @@ func readAntigravityTrace(r io.Reader) []Turn {
 			settleBatch()
 			text := antigravityRecord{Source: rec.Source, Type: rec.Type, Content: rec.Content}.text()
 			ts.addMessage("user", text, at, "", nil)
+		case "SYSTEM_MESSAGE":
+			if taskID, st, out, durMs, ok := parseAgyTaskCompletion(rec.Content); ok {
+				if loc, exists := bgTasks[taskID]; exists {
+					delete(bgTasks, taskID)
+					ts.updateAt(loc, func(it *TraceItem) {
+						it.Status = st
+						if out != "" {
+							it.Output = clipTraceBody(out, maxTraceBodyBytes)
+						}
+						if durMs > 0 {
+							it.Duration = durMs
+						}
+					})
+				}
+			}
 		case "PLANNER_RESPONSE":
 			if think := strings.TrimSpace(rec.Thinking); think != "" {
 				ts.addTrace(TraceItem{
@@ -633,6 +716,9 @@ func readAntigravityTrace(r io.Reader) []Turn {
 						status = "error"
 					} else if strings.EqualFold(rec.Status, "RUNNING") {
 						status = "running"
+						if tid := extractAgyBackgroundTaskID(rec.Content); tid != "" {
+							bgTasks[tid] = batch[i].loc
+						}
 					}
 					ts.updateAt(batch[i].loc, func(it *TraceItem) {
 						it.Output = clipTraceBody(outBody, maxTraceBodyBytes)

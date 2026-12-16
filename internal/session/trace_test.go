@@ -220,3 +220,25 @@ func TestClipTraceBodyRespectsUTF8(t *testing.T) {
 		t.Fatalf("expected truncation suffix, got %q", clipped)
 	}
 }
+
+func TestAntigravityBackgroundTaskCompletionResolvesRunningSpinner(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "agy_bg.jsonl")
+	data := strings.Join([]string{
+		`{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-16T06:00:00Z","content":"verify vet"}`,
+		`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-16T06:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go vet ./...\"","toolSummary":"\"Verify Go vet\""}}]}`,
+		`{"step_index":3,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-16T06:00:02Z","content":"Created At: 2026-12-16T06:00:02Z\nTool is running as a background task with task id: conv-1/task-42\n"}`,
+		`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-16T06:00:14Z","content":"<SYSTEM_MESSAGE>\nTask id \"conv-1/task-42\" finished with result:\nDuration: 12s\nCommand exited with code 0.\n\nCommand output:\nok github.com/agentswitch-org/ax/internal/serve 9.1s\n</SYSTEM_MESSAGE>"}`,
+		`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-16T06:00:15Z","content":"All verified."}`,
+	}, "\n")
+	if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	turns := RecentTurnsWithTrace("antigravity", "bg1", p, "", false, 20)
+	if len(turns) != 3 || turns[1].Role != "trace" || len(turns[1].Trace) != 1 {
+		t.Fatalf("unexpected turns: %+v", turns)
+	}
+	it := turns[1].Trace[0]
+	if it.Status != "done" || it.Duration != 12000 || !strings.Contains(it.Output, "internal/serve") {
+		t.Fatalf("expected resolved background task, got %+v", it)
+	}
+}

@@ -375,6 +375,7 @@ func parseAntigravityLiveStatus(lines [][]byte) LiveStatus {
 	}
 	var activeBatch []callInfo
 	var activeItems []TraceItem
+	bgTasks := map[string]int{}
 	var recentSteps []StatusStep
 	var lastThinking string
 	var lastFullThinking string
@@ -387,7 +388,21 @@ func parseAntigravityLiveStatus(lines [][]byte) LiveStatus {
 			lastCompletedReply = false
 			activeBatch = nil
 			activeItems = nil
+			clear(bgTasks)
 			lastFullThinking = ""
+		case "SYSTEM_MESSAGE":
+			if taskID, st, out, durMs, ok := parseAgyTaskCompletion(r.Content); ok {
+				if idx, exists := bgTasks[taskID]; exists && idx >= 0 && idx < len(activeItems) {
+					delete(bgTasks, taskID)
+					activeItems[idx].Status = st
+					if out != "" {
+						activeItems[idx].Output = clipTraceBody(out, maxLiveThinkingBytes)
+					}
+					if durMs > 0 {
+						activeItems[idx].Duration = durMs
+					}
+				}
+			}
 		case "PLANNER_RESPONSE":
 			if think := strings.TrimSpace(r.Thinking); think != "" {
 				lastThinking = firstHeadingOrLine(think, 96)
@@ -446,6 +461,9 @@ func parseAntigravityLiveStatus(lines [][]byte) LiveStatus {
 								st = "error"
 							} else if strings.EqualFold(r.Status, "RUNNING") {
 								st = "running"
+								if tid := extractAgyBackgroundTaskID(r.Content); tid != "" {
+									bgTasks[tid] = idx
+								}
 							}
 							activeItems[idx].Output = clipTraceBody(outBody, maxLiveThinkingBytes)
 							activeItems[idx].Status = st
