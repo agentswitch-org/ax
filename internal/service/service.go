@@ -2211,29 +2211,37 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 		s.invalidatePeer(cfg, host)
 		return nil
 	}
-	sess, sessions, err := s.resolveLocalSession(cfg, id)
-	if err != nil {
+	id = s.CanonicalSessionKey(id)
+	if err := localKey(id); err != nil {
 		return err
 	}
-	unlock := s.lockSession(sess.ID)
-	defer unlock()
-	p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), sess.ID)
-	if err != nil {
+	sess, sessions, err := s.resolveLocalSession(cfg, id)
+	if err == nil {
+		id = sess.ID
+	} else if !errors.Is(err, ErrNotFound) {
 		return err
+	}
+	unlock := s.lockSession(id)
+	defer unlock()
+	p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
+	if paneErr != nil {
+		return paneErr
 	}
 	var killErr error
-	if e, ok := live.Snapshot()[sess.ID]; ok && live.Running(e) && (p.PID == 0 || p.PID == e.PID) {
-		killErr = live.StopOwner(sess.ID, e)
+	if e, ok := live.Snapshot()[id]; ok && live.Running(e) && (p.PID == 0 || p.PID == e.PID) {
+		killErr = live.StopOwner(id, e)
 	} else if p.ID != "" && !p.Shell() && m.HasWindows() {
 		killErr = m.CloseWindow(p.ID)
+	} else if err != nil {
+		return err
 	} else {
-		killErr = fmt.Errorf("%w: session %s is not running in a known process or pane", ErrNotFound, sess.ID)
+		killErr = fmt.Errorf("%w: session %s is not running in a known process or pane", ErrNotFound, id)
 	}
 	if killErr != nil {
 		return killErr
 	}
-	if !state.Terminal(sess.ID) {
-		state.RemoveHook(sess.ID)
+	if !state.Terminal(id) {
+		state.RemoveHook(id)
 	}
 	return nil
 }
