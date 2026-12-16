@@ -897,10 +897,13 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 			turns      []session.Turn
 			ls         session.LiveStatus
 			resolvedID string
+			ownerConn  any
 			tErr       error
 		)
 		if useRelay {
-			turns, ls, resolvedID, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools)
+			var rConn any
+			turns, ls, resolvedID, rConn, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools)
+			ownerConn = rConn
 		} else {
 			turns, ls, resolvedID, tErr = peerTurnsResolved(ctx, cfg, host, targetID, limit, includeTools)
 		}
@@ -908,7 +911,7 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 			return nil, session.LiveStatus{}, tErr
 		}
 		if resolvedID != "" && resolvedID != targetID {
-			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner)
+			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner, ownerConn)
 		}
 		if ls.Empty() {
 			rtKey := host + "/" + cmp.Or(resolvedID, targetID)

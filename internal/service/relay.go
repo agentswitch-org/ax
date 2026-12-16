@@ -501,10 +501,10 @@ func (s *Service) relayRefreshNow(ctx context.Context, host string) bool {
 	return true
 }
 
-func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, string, error) {
+func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
-		return nil, session.LiveStatus{}, "", err
+		return nil, session.LiveStatus{}, "", nil, err
 	}
 	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
@@ -515,13 +515,13 @@ func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, in
 		IncludeTools: includeTools,
 	}, &res)
 	if err != nil {
-		return nil, session.LiveStatus{}, "", mapRelayErr("read peer Session", host, err)
+		return nil, session.LiveStatus{}, "", nil, mapRelayErr("read peer Session", host, err)
 	}
 	resolved := ""
 	if validPeerSessionID(res.ResolvedID) && res.ResolvedID != id {
 		resolved = res.ResolvedID
 	}
-	return res.Turns, res.LiveStatus, resolved, nil
+	return res.Turns, res.LiveStatus, resolved, rp.conn, nil
 }
 
 func (s *Service) relaySend(ctx context.Context, host, id string, opts SendOptions) error {
