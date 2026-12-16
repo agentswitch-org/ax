@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"encoding/base64"
 	"testing"
 	"time"
 )
@@ -170,5 +171,53 @@ func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(
 	}
 	if !inventoryHasLiveSession(bootingWrapper, "sess-a") {
 		t.Fatal("expected starting restore wrapper pane to count as live")
+	}
+
+	herdrTok := map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-h1"))}
+	var bootInfo, fallbackInfo herdrProcessInfo
+	bootInfo.Processes = append(bootInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 50, Name: "sh", Cmdline: `/bin/sh -c "claude --resume sess-h1"`})
+	herdrBoot := herdrInventoryPane(herdrPane{ID: "p1", Tokens: herdrTok}, bootInfo, map[string]bool{"claude": true}, nil)
+	if !isRestoreWrapperPane(herdrBoot, "sess-h1") {
+		t.Fatalf("expected starting Herdr shell wrapper to be detected as live: %+v", herdrBoot)
+	}
+	fallbackInfo.Processes = append(fallbackInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 51, Name: "zsh", Cmdline: "-zsh"})
+	herdrFallback := herdrInventoryPane(herdrPane{ID: "p2", Tokens: herdrTok}, fallbackInfo, map[string]bool{"claude": true}, nil)
+	if isRestoreWrapperPane(herdrFallback, "sess-h1") {
+		t.Fatalf("expected post-exit Herdr shell not to count as booting wrapper: %+v", herdrFallback)
+	}
+}
+
+type testWindowActionsMux struct {
+	none
+	inv     Inventory
+	newCmds []string
+}
+
+func (m *testWindowActionsMux) Inventory() (Inventory, error)             { return m.inv, nil }
+func (m *testWindowActionsMux) FocusLocation(Location) (string, error)    { return "", nil }
+func (m *testWindowActionsMux) NewPane(_ Location, cmd string) error      { m.newCmds = append(m.newCmds, cmd); return nil }
+
+func TestRestoreSplitWithAgentPlacerSupportsWindowActions(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dst := Location{Instance: "zj1", SessionID: "s1", Session: "work", WindowID: "tab1", Window: "dev"}
+	zm := &testWindowActionsMux{
+		inv: Inventory{
+			Scope:   "zellij:zj1",
+			Windows: map[string]LocationRecord{dst.Key(): {Location: dst}},
+		},
+	}
+	if err := RestoreSplitWithAgentPlacer(zm, dst, AgentPlacement{Agent: "sess-zj", Dir: "/tmp", Command: "claude --resume sess-zj"}); err != nil {
+		t.Fatalf("RestoreSplitWithAgentPlacer WindowActions: %v", err)
+	}
+	if len(zm.newCmds) != 1 {
+		t.Fatalf("expected 1 NewPane call, got %v", zm.newCmds)
 	}
 }

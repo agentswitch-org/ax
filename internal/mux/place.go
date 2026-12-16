@@ -18,6 +18,7 @@ type AgentPlacement struct {
 	NativePID                        int
 	ExactTitle                       bool // user-named child: do not add the automatic mux prefix
 	Yolo                             bool
+	NoRelocate                       bool
 	Harness                          string
 	Socket                           string
 	Agent, Pane, Title, Dir, Command string
@@ -535,7 +536,7 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 	if err != nil {
 		return err
 	}
-	if pane, ok := SessionPane(inv.Panes, a.Agent); ok {
+	if pane, ok := liveSessionPane(inv, a.Agent); ok {
 		if focus {
 			return t.Focus(pane.Target())
 		}

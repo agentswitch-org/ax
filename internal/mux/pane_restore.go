@@ -201,6 +201,19 @@ func buildAtomicSplitCond(dst Location) (string, error) {
 	return fmt.Sprintf("#{&&:#{==:#{pid}:#{start_time},%s},#{&&:#{==:#{session_id},%s},#{==:#{window_id},%s}}}", rawInst, dst.SessionID, dst.WindowID), nil
 }
 
+func startMatchesAgent(start, agent string) bool {
+	if agent == "" || start == "" {
+		return false
+	}
+	if strings.Contains(start, agent) {
+		return true
+	}
+	if host, remoteID, ok := strings.Cut(agent, "/"); ok && host != "" && remoteID != "" {
+		return strings.Contains(start, host) && strings.Contains(start, remoteID)
+	}
+	return false
+}
+
 func isRestoreWrapperPane(p Pane, agent string) bool {
 	if agent == "" || p.Tag != agent {
 		return false
@@ -208,22 +221,27 @@ func isRestoreWrapperPane(p Pane, agent string) bool {
 	if strings.ToLower(strings.TrimSpace(p.Cmd)) != "sh" {
 		return false
 	}
-	return strings.Contains(p.Start, "ax-restore-"+restoreAgentTag(agent)+"-")
+	return strings.Contains(p.Start, "ax-restore-"+restoreAgentTag(agent)+"-") || startMatchesAgent(p.Start, agent)
 }
 
-func inventoryHasLiveSession(inv Inventory, agent string) bool {
+func liveSessionPane(inv Inventory, agent string) (Pane, bool) {
 	if agent == "" {
-		return false
+		return Pane{}, false
 	}
-	if _, ok := inv.LiveSessions[agent]; ok {
-		return true
+	if p, ok := inv.LiveSessions[agent]; ok {
+		return p, true
 	}
 	for _, p := range inv.Panes {
 		if p.SessionID == agent || isRestoreWrapperPane(p, agent) {
-			return true
+			return p, true
 		}
 	}
-	return false
+	return Pane{}, false
+}
+
+func inventoryHasLiveSession(inv Inventory, agent string) bool {
+	_, ok := liveSessionPane(inv, agent)
+	return ok
 }
 
 func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
@@ -238,8 +256,9 @@ func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 }
 
 func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPlacement) error {
-	placer, ok := backend.(AgentPlacer)
-	if !ok {
+	placer, canPlace := backend.(AgentPlacer)
+	wa, canSplit := backend.(WindowActions)
+	if !canPlace && (!canSplit || !dst.IsTarget() || req.Pane != "" || req.NativePID != 0 || req.Command == "") {
 		return errors.New("multiplexer does not support splitting live Targets for restore")
 	}
 	lockKey := "default"
@@ -263,8 +282,16 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 				return errors.New("confirmed target no longer exists")
 			}
 		}
-		_, err := placer.PlaceAgent(dst, req)
-		return err
+		if canPlace {
+			req.NoRelocate = true
+			_, err := placer.PlaceAgent(dst, req)
+			return err
+		}
+		cmd := req.Command
+		if req.Dir != "" {
+			cmd = "cd " + shell.QuotePosix(req.Dir) + " || exit 1; " + cmd
+		}
+		return wa.NewPane(dst, cmd)
 	})
 }
 

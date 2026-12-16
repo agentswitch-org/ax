@@ -301,11 +301,14 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 		pane.PID, pane.Cmd, pane.Start = proc.PID, name, proc.Cmdline
 		pane.Cwd = cmp.Or(proc.Cwd, pane.Cwd)
 	}
+	tag := herdrSession(p.Tokens)
 	if pane.Shell() {
 		pane.Agent, pane.AgentStatus = "", ""
+		if tag != "" && startMatchesAgent(pane.Start, tag) {
+			pane.Tag = tag
+		}
 		return pane
 	}
-	tag := herdrSession(p.Tokens)
 	if pane.PID > 0 {
 		pane.Tag = tag
 	}

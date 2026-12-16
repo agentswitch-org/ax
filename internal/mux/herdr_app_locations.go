@@ -346,7 +346,14 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 		dst.SessionID = "sp" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
 	id := a.Pane
-	if p, ok := SessionPane(s.Panes, a.Agent); ok {
+	if a.NoRelocate {
+		if p, ok := liveSessionPane(s.Inventory, a.Agent); ok {
+			if !p.Location.IsTarget() {
+				return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
+			}
+			return p.Location, nil
+		}
+	} else if p, ok := SessionPane(s.Panes, a.Agent); ok {
 		if mode != moveDesktop {
 			if !p.Location.IsTarget() {
 				return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
