@@ -13,6 +13,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/agentswitch-org/ax/internal/notify"
 	"github.com/agentswitch-org/ax/internal/shell"
+	"github.com/agentswitch-org/ax/internal/webtheme"
 )
 
 type Harness struct {
@@ -58,21 +59,22 @@ func (a Adapter) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
 
 // ServerConfig configures the optional `ax serve` HTTP/SSE API and Web Companion.
 type ServerConfig struct {
-	Listen         string          `toml:"listen"`
-	MetricsListen  string          `toml:"metrics_listen"`
-	Unix           string          `toml:"unix"`
-	LogLevel       string          `toml:"log_level"`
-	AllowRemote    bool            `toml:"allow_remote"`
-	ReadOnly       bool            `toml:"read_only"`
-	NoTerminal     bool            `toml:"no_terminal"`
-	NoUI           bool            `toml:"no_ui"`
-	Poll           string          `toml:"poll"`
-	PublicURL      string          `toml:"public_url"`
-	TrustedProxies []string        `toml:"trusted_proxies"`
-	TrustedOrigins []string        `toml:"trusted_origins"`
-	TokenAuth      *bool           `toml:"token_auth"`
-	Users          []ServerUser    `toml:"user"`
-	SSO            ServerSSOConfig `toml:"sso"`
+	Listen         string           `toml:"listen"`
+	MetricsListen  string           `toml:"metrics_listen"`
+	Unix           string           `toml:"unix"`
+	LogLevel       string           `toml:"log_level"`
+	AllowRemote    bool             `toml:"allow_remote"`
+	ReadOnly       bool             `toml:"read_only"`
+	NoTerminal     bool             `toml:"no_terminal"`
+	NoUI           bool             `toml:"no_ui"`
+	Poll           string           `toml:"poll"`
+	PublicURL      string           `toml:"public_url"`
+	TrustedProxies []string         `toml:"trusted_proxies"`
+	TrustedOrigins []string         `toml:"trusted_origins"`
+	TokenAuth      *bool            `toml:"token_auth"`
+	Users          []ServerUser     `toml:"user"`
+	SSO            ServerSSOConfig  `toml:"sso"`
+	Palette        webtheme.Palette `toml:"palette"`
 }
 
 // TokenAuthOn reports whether bearer/query token authentication is enabled
@@ -486,6 +488,9 @@ func (s *ServerConfig) Validate() error {
 				return fmt.Errorf("server.sso.%s must be an https:// URL (or loopback http:// for local dev), got %q", pair.name, pair.val)
 			}
 		}
+	}
+	if _, err := webtheme.Sanitize(s.Palette); err != nil {
+		return fmt.Errorf("server.%w", err)
 	}
 	return nil
 }

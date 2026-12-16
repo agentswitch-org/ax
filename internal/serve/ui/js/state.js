@@ -88,6 +88,8 @@ export const S = {
   prefsSig: "",
   prefsPending: 0,
   prefsInFlight: false,
+  webTheme: null,
+  webThemeSig: "",
 
   // Locations state
   locRows: [],
@@ -158,7 +160,113 @@ export const isMobile = () => MOBILE_MQ.matches;
 
 export function syncThemeMeta() {
   const meta = $("meta-theme-color");
-  if (meta) meta.setAttribute("content", S.theme === "light" ? "#f3f5f8" : "#161920");
+  if (!meta) return;
+  const pal = S.webTheme?.palette;
+  const fallback = S.theme === "light" ? "#f3f5f8" : "#161920";
+  const c = S.theme === "light" ? pal?.light?.surface_1 : pal?.dark?.surface_1;
+  meta.setAttribute("content", isValidCSSColor(c) ? c : fallback);
+}
+
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const RGBA_COLOR_RE = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+|1\.0+))?\s*\)$/;
+
+export function isValidCSSColor(raw) {
+  if (typeof raw !== "string") return false;
+  const v = raw.trim();
+  if (!v || v.length > 64) return false;
+  if (HEX_COLOR_RE.test(v)) return true;
+  const m = v.match(RGBA_COLOR_RE);
+  if (!m) return false;
+  const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+  if (r > 255 || g > 255 || b > 255) return false;
+  if (m[4] === undefined) return !v.startsWith("rgba(");
+  return v.startsWith("rgba(") && Number(m[4]) >= 0 && Number(m[4]) <= 1;
+}
+
+export function applyWebPalette(palette, tokens = null) {
+  if (typeof document === "undefined" || !document.head) return;
+  let styleEl = document.getElementById("ax-palette-style");
+  if (!palette || (!palette.dark && !palette.light)) {
+    if (styleEl) styleEl.textContent = "";
+    syncThemeMeta();
+    return;
+  }
+  const specList = Array.isArray(tokens) && tokens.length ? tokens : (S.webTheme?.tokens || []);
+  const keyToVar = new Map();
+  for (const t of specList) {
+    if (t && t.key && t.css_var && /^--[a-z0-9-]+$/.test(t.css_var)) {
+      keyToVar.set(t.key, t.css_var);
+    }
+  }
+  const buildVars = (modeMap, isLight) => {
+    if (!modeMap || typeof modeMap !== "object") return "";
+    const lines = [];
+    for (const [k, raw] of Object.entries(modeMap)) {
+      const cssVar = keyToVar.get(k);
+      if (!cssVar || !isValidCSSColor(raw)) continue;
+      lines.push(`  ${cssVar}: ${raw.trim()};`);
+    }
+    if (!lines.length) return "";
+    if (modeMap.accent && isValidCSSColor(modeMap.accent)) {
+      lines.push(`  --accent-soft: color-mix(in srgb, var(--accent) ${isLight ? "24%" : "11%"}, transparent);`);
+      lines.push(`  --row-sel: color-mix(in srgb, var(--accent) ${isLight ? "15%" : "7.5%"}, transparent);`);
+      lines.push(`  --hl-focus-bg: color-mix(in srgb, var(--accent) ${isLight ? "24%" : "11%"}, transparent);`);
+      if (isLight) {
+        lines.push(`  --accent-border: color-mix(in srgb, var(--accent) 72%, #244010);`);
+      }
+    }
+    if (modeMap.border_focus && isValidCSSColor(modeMap.border_focus)) {
+      lines.push(`  --hl-focus-rail: var(--border-focus);`);
+    }
+    if (modeMap.cyan && isValidCSSColor(modeMap.cyan)) {
+      lines.push(`  --cyan-soft: color-mix(in srgb, var(--cyan) ${isLight ? "24%" : "14%"}, transparent);`);
+    }
+    if (modeMap.bright && isValidCSSColor(modeMap.bright)) {
+      lines.push(`  --hl-focus-fg: var(--bright);`);
+    }
+    if (modeMap.fg && isValidCSSColor(modeMap.fg)) {
+      lines.push(`  --hl-blur-fg: var(--fg);`);
+    }
+    if (modeMap.green && isValidCSSColor(modeMap.green)) {
+      lines.push(`  --green-soft: color-mix(in srgb, var(--green) ${isLight ? "10%" : "13%"}, transparent);`);
+    }
+    if (modeMap.red && isValidCSSColor(modeMap.red)) {
+      lines.push(`  --red-soft: color-mix(in srgb, var(--red) ${isLight ? "9%" : "13%"}, transparent);`);
+    }
+    if (modeMap.yellow && isValidCSSColor(modeMap.yellow)) {
+      lines.push(`  --yellow-soft: color-mix(in srgb, var(--yellow) ${isLight ? "10%" : "13%"}, transparent);`);
+      lines.push(`  --bright-yellow: ${isLight ? "var(--yellow)" : "color-mix(in srgb, var(--yellow) 84%, #ffffff)"};`);
+    }
+    if (modeMap.magenta && isValidCSSColor(modeMap.magenta)) {
+      lines.push(`  --magenta-soft: color-mix(in srgb, var(--magenta) ${isLight ? "10%" : "14%"}, transparent);`);
+      lines.push(`  --hl-mark-bg: color-mix(in srgb, var(--magenta) ${isLight ? "10%" : "15%"}, transparent);`);
+    }
+    return lines.join("\n");
+  };
+  const darkBlock = buildVars(palette.dark, false);
+  const lightBlock = buildVars(palette.light, true);
+  let css = "";
+  if (darkBlock) css += `:root {\n${darkBlock}\n}\n`;
+  if (lightBlock) css += `html[data-theme="light"] {\n${lightBlock}\n}\n`;
+  if (!styleEl) {
+    styleEl = document.createElement("style");
+    styleEl.id = "ax-palette-style";
+    document.head.appendChild(styleEl);
+  }
+  if (styleEl.textContent !== css) styleEl.textContent = css;
+  syncThemeMeta();
+}
+
+export function syncWebThemeFromSnapshot(snap, force = false) {
+  if (!snap || !snap.web_theme) return false;
+  const sig = JSON.stringify(snap.web_theme);
+  if (!force && sig === S.webThemeSig) return false;
+  S.webTheme = snap.web_theme;
+  S.webThemeSig = sig;
+  if (!S.modal || S.modal.type !== "settings") {
+    applyWebPalette(snap.web_theme.palette, snap.web_theme.tokens);
+  }
+  return true;
 }
 
 
@@ -274,6 +382,7 @@ export function saveSortPref() {
 
 export function syncUIPrefsFromSnapshot(snap, force = false) {
   if (!snap) return false;
+  syncWebThemeFromSnapshot(snap, force);
   applyColumnRegistry(snap.column_registry);
   const sig = JSON.stringify({
     layout: snap.layout || "",
@@ -337,6 +446,10 @@ export function themeToggleIconSVG() {
   return S.theme === "light"
     ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
     : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+}
+
+export function settingsIconSVG() {
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
 }
 
 // --- Utilities ---

@@ -782,7 +782,7 @@ export function initEvents() {
         }
         return;
       }
-      if (m.type === "plain") {
+      if (m.type === "plain" || m.type === "settings") {
         if (e.key === "Escape") { e.preventDefault(); closeModal(); }
         return;
       }

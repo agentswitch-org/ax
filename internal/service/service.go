@@ -39,6 +39,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/uistate"
 	"github.com/agentswitch-org/ax/internal/view"
+	"github.com/agentswitch-org/ax/internal/webtheme"
 	"github.com/google/uuid"
 )
 
@@ -224,6 +225,13 @@ type LocationView struct {
 	Dirs         []string `json:"dirs,omitempty"`
 }
 
+type WebThemeSnapshot struct {
+	FilePath string               `json:"file_path,omitempty"`
+	Tokens   []webtheme.TokenSpec `json:"tokens,omitempty"`
+	Palette  webtheme.Palette     `json:"palette"`
+	Custom   webtheme.Palette     `json:"custom,omitempty"`
+}
+
 // Snapshot is a complete point-in-time view of AX sessions and Layer-2 Locations.
 type Snapshot struct {
 	GeneratedAt     time.Time                       `json:"generated_at"`
@@ -241,6 +249,7 @@ type Snapshot struct {
 	ColumnRegistry  []view.ColInfo                  `json:"column_registry,omitempty"`
 	ColumnSettings  []view.ColumnSetting            `json:"column_settings,omitempty"`
 	UIPrefs         uistate.Prefs                   `json:"ui_prefs"`
+	WebTheme        WebThemeSnapshot                `json:"web_theme"`
 	Harnesses       []string                        `json:"harnesses,omitempty"`
 	Hosts           []string                        `json:"hosts,omitempty"`
 	PeerStatus      map[string]string               `json:"peer_status,omitempty"`
@@ -514,6 +523,13 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	for _, name := range active {
 		controls[name] = mux.Controls(name)
 	}
+	effPal, customPal, palPath, _ := webtheme.Load(filepath.Dir(config.Path()), cfg.Server.Palette)
+	webTheme := WebThemeSnapshot{
+		FilePath: palPath,
+		Tokens:   webtheme.Tokens(),
+		Palette:  effPal,
+		Custom:   customPal,
+	}
 	return Snapshot{
 		MuxControls:     controls,
 		GeneratedAt:     time.Now().UTC(),
@@ -531,6 +547,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		ColumnRegistry:  colRegistry,
 		ColumnSettings:  colSettings,
 		UIPrefs:         prefs,
+		WebTheme:        webTheme,
 		Harnesses:       harnessList,
 		Hosts:           visibleHostNames(cfg, peerStatus),
 		PeerStatus:      peerStatus,
@@ -2100,6 +2117,35 @@ func (s *Service) UpdateUIPrefs(ctx context.Context, patch uistate.Patch) (uista
 	}
 	s.NotifyRefresh()
 	return updated, nil
+}
+
+func (s *Service) UpdateWebPalette(ctx context.Context, p webtheme.Palette) (WebThemeSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return WebThemeSnapshot{}, err
+	}
+	cfg, _, err := s.configAndMux()
+	if err != nil {
+		return WebThemeSnapshot{}, err
+	}
+	cleanBase, _ := webtheme.Sanitize(cfg.Server.Palette)
+	if _, err := webtheme.SanitizeAgainst(p, cleanBase); err != nil {
+		return WebThemeSnapshot{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	dir := filepath.Dir(config.Path())
+	if _, err := webtheme.SaveFileWithBase(dir, cfg.Server.Palette, p); err != nil {
+		return WebThemeSnapshot{}, err
+	}
+	eff, custom, path, err := webtheme.Load(dir, cfg.Server.Palette)
+	if err != nil {
+		return WebThemeSnapshot{}, err
+	}
+	s.NotifyRefresh()
+	return WebThemeSnapshot{
+		FilePath: path,
+		Tokens:   webtheme.Tokens(),
+		Palette:  eff,
+		Custom:   custom,
+	}, nil
 }
 
 func resolveColumnLayout(cfg config.Config) ([]string, map[string]int) {

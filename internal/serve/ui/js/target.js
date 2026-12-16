@@ -1,17 +1,31 @@
-import { $, S, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail, yoloIconSVG } from "./state.js";
+import { $, S, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, settingsIconSVG, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail, yoloIconSVG } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
+import { openSettingsModal } from "./modals.js";
 
 export function xtermTheme() {
-  // Always use a dark slate terminal canvas with Nerd Font fallback so dark-hardcoded
-  // ANSI and custom tmux headers (e.g. Catppuccin) stay crisp in both AX themes.
+  const d = S.webTheme?.palette?.dark || {};
   return {
-    background: "#0a0c10", foreground: "#dce2ec", cursor: "#a8e67a",
+    background: d.pty_bg || "#0a0c10",
+    foreground: d.fg || "#dce2ec",
+    cursor: d.accent || "#b2e986",
     selectionBackground: "#263628",
-    black: "#131720", red: "#f47272", green: "#52d282", yellow: "#f2c464",
-    blue: "#7cb9f2", magenta: "#cfa3ff", cyan: "#6ae0d6", white: "#dce2ec",
-    brightBlack: "#5a6475", brightRed: "#ff9999", brightGreen: "#b2e986", brightYellow: "#fde08d",
-    brightBlue: "#9cd0ff", brightMagenta: "#e2c2ff", brightCyan: "#8ef0e8", brightWhite: "#f5f7fa",
+    black: "#131720",
+    red: d.red || "#f47272",
+    green: d.green || "#52d282",
+    yellow: d.yellow || "#f2c464",
+    blue: d.h_opencode || "#7cb9f2",
+    magenta: d.magenta || "#cfa3ff",
+    cyan: d.h_agy || "#62d8cf",
+    white: d.fg || "#dce2ec",
+    brightBlack: "#5a6475",
+    brightRed: "#ff9999",
+    brightGreen: d.accent || "#b2e986",
+    brightYellow: "#fde08d",
+    brightBlue: "#9cd0ff",
+    brightMagenta: "#e2c2ff",
+    brightCyan: "#8ef0e8",
+    brightWhite: d.bright || "#f5f7fa",
   };
 }
 
@@ -641,6 +655,7 @@ export function renderTargetBar() {
       `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>`
     : "";
   const themeBtn = `<button type="button" class="target-icon-btn" id="tb-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}">${themeToggleIconSVG()}</button>`;
+  const settingsBtn = `<button type="button" class="target-icon-btn" id="tb-settings" title="Settings & color palette" aria-label="Settings">${settingsIconSVG()}</button>`;
   const reloadBtn = S.needsReload
     ? `<button type="button" class="term-btn" id="tb-reload" title="Reload page to load newly rebuilt AX Web UI">Reload</button>`
     : "";
@@ -651,11 +666,13 @@ export function renderTargetBar() {
     splitBtns,
     (splitBtns || zoomBadge) ? `<span class="bar-sep"></span>` : "",
     themeBtn,
+    settingsBtn,
     reloadBtn,
   ].filter(Boolean).join("");
 
   $("tb-reload")?.addEventListener("click", () => location.reload());
   $("tb-theme")?.addEventListener("click", toggleTheme);
+  $("tb-settings")?.addEventListener("click", openSettingsModal);
   $("tb-unzoom")?.addEventListener("click", () => runTargetAction("zoom_pane"));
   $("tb-split-h")?.addEventListener("click", () => runTargetAction("split_h"));
   $("tb-split-v")?.addEventListener("click", () => runTargetAction("split_v"));
