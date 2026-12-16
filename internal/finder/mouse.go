@@ -523,21 +523,8 @@ func (p *picker) columnBoundaryAt(x int) int {
 }
 
 func (p *picker) locGroupAt(x, sidebarW int) bool {
-	l := &p.locations
-	if l.typing || len(l.groupDims()) <= 1 {
-		return false
-	}
-	filterW := view.Width(" /Filter")
-	if l.query != "" {
-		filterW = view.Width(" /" + l.query)
-	}
-	chip := "Grp:↻" + locGroupLabel(l.activeGroupBy())
-	cw := view.Width(chip)
-	right := sidebarW - 1
-	if filterW+1+cw > right {
-		return false
-	}
-	return x >= right-cw && x < right
+	_, gChip, start, end := p.locations.toolbarGroupLayout(sidebarW - 1)
+	return gChip != "" && x >= start && x < end
 }
 
 func (p *picker) toolbarControlAt(x int, g paneGeometry) string {

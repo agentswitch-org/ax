@@ -1167,16 +1167,16 @@ func TestLocationsGroupByHostAndRemoteFiltering(t *testing.T) {
 	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "b group:none") {
 		t.Fatalf("Locations hint missing b group:none: %q", hint)
 	}
-	if frame := view.StripANSI(strings.Join(p.frameLines(), "\n")); !strings.Contains(frame, "Grp:↻None") {
-		t.Fatalf("Locations toolbar missing Grp:↻None:\n%s", frame)
+	if frame := view.StripANSI(strings.Join(p.frameLines(), "\n")); !strings.Contains(frame, "Group: ↻ None") {
+		t.Fatalf("Locations toolbar missing Group: ↻ None:\n%s", frame)
 	}
 
 	p.handle(ev{t: evRune, r: 'b'})
 	if p.locations.groupBy != "host" || p.locations.activeGroupBy() != "host" {
 		t.Fatalf("b in Locations did not group by host: groupBy=%q active=%q", p.locations.groupBy, p.locations.activeGroupBy())
 	}
-	if frame := view.StripANSI(strings.Join(p.frameLines(), "\n")); !strings.Contains(frame, "Grp:↻Host") {
-		t.Fatalf("Locations toolbar missing Grp:↻Host:\n%s", frame)
+	if frame := view.StripANSI(strings.Join(p.frameLines(), "\n")); !strings.Contains(frame, "Group: ↻ Host") {
+		t.Fatalf("Locations toolbar missing Group: ↻ Host:\n%s", frame)
 	}
 	var headers []string
 	for _, r := range p.locations.visible {

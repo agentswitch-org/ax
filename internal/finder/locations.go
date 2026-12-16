@@ -713,6 +713,29 @@ func (p *picker) setSidebarWidth(width int) {
 	p.locations.width = p.boundedSidebarWidth(width)
 }
 
+func (l *locationSidebar) toolbarGroupLayout(contentW int) (filterPart, gChip string, start, end int) {
+	if l.typing {
+		return view.ANSI("36", " /") + l.query + view.ANSI("7", " "), "", -1, -1
+	}
+	if l.query != "" {
+		filterPart = view.ANSI("36", " /") + l.query
+	} else {
+		filterPart = view.ANSI("2", " /Filter")
+	}
+	if len(l.groupDims()) <= 1 {
+		return filterPart, "", -1, -1
+	}
+	gChip = view.ANSI("2", "Group: ") + view.ANSI("36", "↻ ") + locGroupLabel(l.activeGroupBy())
+	cw := view.Width(gChip)
+	if view.Width(filterPart)+1+cw > contentW && l.query == "" {
+		filterPart = view.ANSI("2", " /")
+	}
+	if view.Width(filterPart)+1+cw > contentW {
+		return filterPart, "", -1, -1
+	}
+	return filterPart, gChip, contentW - cw, contentW
+}
+
 func (p *picker) drawLocations(lines []string, w int) {
 	l := &p.locations
 	selected := l.index()
@@ -732,26 +755,10 @@ func (p *picker) drawLocations(lines []string, w int) {
 		i := top + y - first
 		switch {
 		case y == 1:
-			var filterPart string
-			if l.typing {
-				filterPart = view.ANSI("36", " /") + l.query + view.ANSI("7", " ")
-			} else if l.query != "" {
-				filterPart = view.ANSI("36", " /") + l.query
-			} else {
-				filterPart = view.ANSI("2", " /Filter")
-			}
-			if !l.typing && len(l.groupDims()) > 1 {
-				gLabel := locGroupLabel(activeGroup)
-				if activeGroup != "" {
-					gLabel = view.ANSI("36", gLabel)
-				}
-				gChip := view.ANSI("2", "Grp:") + view.ANSI("36", "↻") + gLabel
-				if view.Width(filterPart)+1+view.Width(gChip) <= w-2 {
-					gap := max(1, (w-2)-view.Width(filterPart)-view.Width(gChip))
-					label = filterPart + strings.Repeat(" ", gap) + gChip
-				} else {
-					label = filterPart
-				}
+			filterPart, gChip, start, _ := l.toolbarGroupLayout(w - 2)
+			if gChip != "" {
+				gap := max(1, start-view.Width(filterPart))
+				label = filterPart + strings.Repeat(" ", gap) + gChip
 			} else {
 				label = filterPart
 			}
