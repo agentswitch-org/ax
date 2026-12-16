@@ -25,6 +25,9 @@ func TestUpdatePreservesUnpatchedFieldsAndSharesState(t *testing.T) {
 	locGroup := "host"
 	sortCol := "yolo"
 	sortDesc := false
+	themeAuto := true
+	themeDark := "tokyo-night"
+	themeLight := "light"
 	cols := []view.ColumnPreference{
 		{Key: "yolo", Visible: true, Width: 4},
 		{Key: "name", Visible: true, Width: 30},
@@ -34,6 +37,9 @@ func TestUpdatePreservesUnpatchedFieldsAndSharesState(t *testing.T) {
 		LocationsGroupBy: &locGroup,
 		SortCol:          &sortCol,
 		SortDesc:         &sortDesc,
+		WebThemeAuto:     &themeAuto,
+		WebThemeDark:     &themeDark,
+		WebThemeLight:    &themeLight,
 		Columns:          &cols,
 	})
 	if err != nil {
@@ -46,7 +52,7 @@ func TestUpdatePreservesUnpatchedFieldsAndSharesState(t *testing.T) {
 	if reloaded.LastSession != "sess-1" || reloaded.LastTargets["tmux:default"] != "$1/@1" || !reloaded.Unread["sess-1"].Equal(opened) {
 		t.Fatalf("unpatched TUI metadata lost: %+v", reloaded)
 	}
-	if reloaded.Layout != "side-by-side" || reloaded.LocationsGroupBy != "host" || reloaded.SortCol != "yolo" || reloaded.SortDesc == nil || *reloaded.SortDesc {
+	if reloaded.Layout != "side-by-side" || reloaded.LocationsGroupBy != "host" || reloaded.SortCol != "yolo" || reloaded.SortDesc == nil || *reloaded.SortDesc || !reloaded.WebThemeAuto || reloaded.WebThemeDark != "tokyo-night" || reloaded.WebThemeLight != "light" {
 		t.Fatalf("patched fields not persisted: %+v", reloaded)
 	}
 	if !slices.Equal(reloaded.Columns, cols) {

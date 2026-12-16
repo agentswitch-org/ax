@@ -1,8 +1,8 @@
 import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionKey, sessionPath, setMobileDrawer, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
-import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, reorderColumnInModal, selectNewSessionHarness, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -243,7 +243,12 @@ export function connectSSE() {
     const ev = JSON.parse(e.data);
     if (ev.snapshot) {
       S.snap = ev.snapshot;
+      const prevThemeSig = S.webThemeSig;
       syncUIPrefsFromSnapshot(ev.snapshot, false);
+      if (S.webThemeSig !== prevThemeSig) {
+        applyTermTheme();
+        if (S.modal?.type === "settings") renderSettingsModal();
+      }
       scheduleLiveRecompute();
       if (S.target && S.target.layout) {
         if (S.target.layout.controllable) refreshTargetLayout(true);
@@ -296,7 +301,12 @@ export function connectSSE() {
     const ev = JSON.parse(e.data);
     if (ev.snapshot) {
       S.snap = ev.snapshot;
+      const prevThemeSig = S.webThemeSig;
       syncUIPrefsFromSnapshot(ev.snapshot, false);
+      if (S.webThemeSig !== prevThemeSig) {
+        applyTermTheme();
+        if (S.modal?.type === "settings") renderSettingsModal();
+      }
       scheduleLiveRecompute();
       if (S.target) refreshTargetLayout(true);
     }

@@ -1729,6 +1729,96 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   text-transform: uppercase;
   color: var(--dimmer);
 }
+.set-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface-1);
+  color: var(--fg);
+  font-family: var(--sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background 90ms ease, border-color 90ms ease;
+}
+.set-toggle-row:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+.set-toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.set-toggle-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--bright);
+}
+.set-toggle-sub {
+  font-size: 11px;
+  color: var(--dimmer);
+}
+.theme-auto-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.theme-auto-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 11px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface-1);
+}
+.theme-auto-row.current {
+  background: var(--hl-focus-bg);
+  border-color: var(--border-focus);
+}
+.theme-auto-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 96px;
+  flex: 0 0 auto;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--bright);
+}
+.theme-auto-label svg {
+  color: var(--dim);
+  flex: 0 0 auto;
+}
+.theme-auto-now {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: var(--cyan);
+}
+.theme-auto-select {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--bright);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.theme-auto-select:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
 .theme-grid {
   display: flex;
   flex-direction: column;
@@ -3415,6 +3505,10 @@ strong > .md-code { font-weight: 600; }
   .ns-lbl { flex-basis: 76px; font-size: 12px; }
   .ns-val, .ns-switch { font-size: 12.5px; }
   .ns-toggle-pill { flex: none; }
+  .set-toggle-row { padding: 10px; }
+  .theme-auto-row { flex-wrap: wrap; gap: 6px 8px; }
+  .theme-auto-label { min-width: 78px; }
+  .theme-auto-select { min-height: 36px; font-size: var(--mobile-input-size); }
   .modal-actions { padding: 8px 12px; }
   .modal-box .term-btn:not(.mob-sheet-btn) { min-height: 40px; min-width: 44px; }
 }

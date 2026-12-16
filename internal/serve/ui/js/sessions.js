@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, applyThemeProfile, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, syncUIPrefsFromSnapshot, themeToggleIconSVG, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
@@ -290,7 +290,6 @@ export function renderNavbar() {
   const liveN = all.filter((s) => s.state === "live").length;
   const needN = (snap.sessions || []).filter((s) => !s.archived && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done")).length;
   const totalCost = all.reduce((acc, s) => acc + (s.has_cost ? s.cost : 0), 0);
-  const themeIcon = themeToggleIconSVG();
   const settingsIcon = settingsIconSVG();
 
   const activeMuxes = (snap.active_muxes || []).filter(Boolean);
@@ -323,7 +322,6 @@ export function renderNavbar() {
     $("nav-right").innerHTML = [
       connBadge,
       !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" title="New Session" aria-label="New Session"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
-      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="Toggle theme">${themeIcon}</button>`,
       `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-settings" title="Settings & themes" aria-label="Settings">${settingsIcon}</button>`,
     ].filter(Boolean).join("");
 
@@ -331,7 +329,6 @@ export function renderNavbar() {
     $("nav-mob-loc")?.addEventListener("click", () => setMobileDrawer(true));
     $("nav-mob-mux")?.addEventListener("click", () => cycleMuxFilter());
     $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
-    $("nav-theme")?.addEventListener("click", toggleTheme);
     $("nav-settings")?.addEventListener("click", openSettingsModal);
     renderMobileFilterBar();
     return;
@@ -393,7 +390,6 @@ export function renderNavbar() {
     connWarn,
     `<span class="bar-sep"></span>`,
     !S.readOnly ? `<button type="button" class="term-btn sm nav-new-btn" id="nav-new" title="New Session (c)"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
-    `<button type="button" class="nav-pill icon-btn" id="nav-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}">${themeIcon}</button>`,
     `<button type="button" class="nav-pill icon-btn" id="nav-settings" title="Settings & themes" aria-label="Settings">${settingsIcon}</button>`,
   ];
   $("nav-right").innerHTML = right.filter(Boolean).join("");
@@ -402,7 +398,6 @@ export function renderNavbar() {
   $("nav-mux-flt")?.addEventListener("click", () => cycleMuxFilter());
   $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
   $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
-  $("nav-theme")?.addEventListener("click", toggleTheme);
   $("nav-settings")?.addEventListener("click", openSettingsModal);
   renderSessionsToolbar();
 }
@@ -1342,35 +1337,46 @@ export function resetView() {
 export function selectThemeProfile(id, persist = true) {
   const profiles = S.webTheme?.profiles || [];
   const prof = profiles.find((p) => p.id === id);
+  S.themeAuto = false;
   if (prof) {
-    applyThemeProfile(prof, S.webTheme?.tokens);
-    if (persist) saveWebThemePref();
+    S.themeId = prof.id;
+    if (prof.appearance === "light") S.themeLight = prof.id;
+    else S.themeDark = prof.id;
   } else {
-    const isLight = id === "light";
-    S.theme = isLight ? "light" : "dark";
-    S.themeId = S.theme;
-    localStorage.setItem("ax_ui_theme", S.theme);
-    localStorage.setItem("ax_ui_theme_id", S.themeId);
-    if (isLight) document.documentElement.setAttribute("data-theme", "light");
-    else document.documentElement.removeAttribute("data-theme");
-    syncThemeMeta();
+    S.themeId = id === "light" ? "light" : "dark";
+    S.theme = S.themeId;
   }
+  applyResolvedTheme();
+  saveWebThemePref(persist);
   applyTermTheme();
   renderNavbar();
   if (S.target) renderTargetBar();
 }
 
-export function toggleTheme() {
+export function setThemeAutoMode(enabled, opts = {}, persist = true) {
   const profiles = S.webTheme?.profiles || [];
-  if (S.theme === "light") {
-    const target = profiles.find((p) => p.id === S.lastDarkTheme && p.appearance !== "light")
-      || profiles.find((p) => p.appearance !== "light");
-    selectThemeProfile(target ? target.id : "dark", true);
-  } else {
-    const target = profiles.find((p) => p.id === S.lastLightTheme && p.appearance === "light")
-      || profiles.find((p) => p.appearance === "light");
-    selectThemeProfile(target ? target.id : "light", true);
+  if (opts.darkId) S.themeDark = opts.darkId;
+  if (opts.lightId) S.themeLight = opts.lightId;
+  const nextAuto = !!enabled;
+  if (!nextAuto && S.themeAuto) {
+    const current = activeThemeProfile();
+    if (current) S.themeId = current.id;
+  } else if (nextAuto && !S.themeAuto) {
+    const current = activeThemeProfile();
+    if (current) {
+      if (current.appearance === "light" && !opts.lightId && !profiles.some((p) => p.id === S.themeLight)) {
+        S.themeLight = current.id;
+      } else if (current.appearance !== "light" && !opts.darkId && !profiles.some((p) => p.id === S.themeDark)) {
+        S.themeDark = current.id;
+      }
+    }
   }
+  S.themeAuto = nextAuto;
+  applyResolvedTheme();
+  saveWebThemePref(persist);
+  applyTermTheme();
+  renderNavbar();
+  if (S.target) renderTargetBar();
 }
 
 // --- Prompts (Filter / Column Filter / Transcript Search / Location Filter) ---

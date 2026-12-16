@@ -19,6 +19,9 @@ type Prefs struct {
 	SidePreviewPercent    int                     `json:"sidePreviewPercent,omitempty"`
 	Layout                string                  `json:"layout,omitempty"`
 	WebTheme              string                  `json:"webTheme,omitempty"`
+	WebThemeAuto          bool                    `json:"webThemeAuto,omitempty"`
+	WebThemeDark          string                  `json:"webThemeDark,omitempty"`
+	WebThemeLight         string                  `json:"webThemeLight,omitempty"`
 	GroupBy               string                  `json:"groupBy,omitempty"`
 	SortCol               string                  `json:"sortCol,omitempty"`
 	SortDesc              *bool                   `json:"sortDesc,omitempty"`
@@ -43,6 +46,9 @@ type Patch struct {
 	SidePreviewPercent    *int                     `json:"sidePreviewPercent,omitempty"`
 	Layout                *string                  `json:"layout,omitempty"`
 	WebTheme              *string                  `json:"webTheme,omitempty"`
+	WebThemeAuto          *bool                    `json:"webThemeAuto,omitempty"`
+	WebThemeDark          *string                  `json:"webThemeDark,omitempty"`
+	WebThemeLight         *string                  `json:"webThemeLight,omitempty"`
 	GroupBy               *string                  `json:"groupBy,omitempty"`
 	SortCol               *string                  `json:"sortCol,omitempty"`
 	SortDesc              *bool                    `json:"sortDesc,omitempty"`
@@ -132,6 +138,15 @@ func Update(patch Patch) (Prefs, error) {
 		if patch.WebTheme != nil {
 			p.WebTheme = *patch.WebTheme
 		}
+		if patch.WebThemeAuto != nil {
+			p.WebThemeAuto = *patch.WebThemeAuto
+		}
+		if patch.WebThemeDark != nil {
+			p.WebThemeDark = *patch.WebThemeDark
+		}
+		if patch.WebThemeLight != nil {
+			p.WebThemeLight = *patch.WebThemeLight
+		}
 		if patch.GroupBy != nil {
 			if p.GroupBy != *patch.GroupBy && patch.Collapsed == nil && patch.Expanded == nil {
 				p.Collapsed = nil
@@ -184,6 +199,9 @@ func Equal(a, b Prefs) bool {
 		a.SidePreviewPercent == b.SidePreviewPercent &&
 		a.Layout == b.Layout &&
 		a.WebTheme == b.WebTheme &&
+		a.WebThemeAuto == b.WebThemeAuto &&
+		a.WebThemeDark == b.WebThemeDark &&
+		a.WebThemeLight == b.WebThemeLight &&
 		a.GroupBy == b.GroupBy &&
 		a.SortCol == b.SortCol &&
 		boolPtrEqual(a.SortDesc, b.SortDesc) &&

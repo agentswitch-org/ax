@@ -1,6 +1,6 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, isMobile, keyFor, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, canMutateSession, colWidth, esc, flash, harnessClass, isMobile, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, systemAppearance, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectedLocRow, unusedClosedLocations } from "./locations.js";
-import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession, selectThemeProfile } from "./sessions.js";
+import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession, selectThemeProfile, setThemeAutoMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
@@ -1426,7 +1426,24 @@ export function openSettingsModal() {
   renderSettingsModal();
 }
 
-function renderSettingsModal() {
+function themeSwatchesHTML(prof) {
+  const c = prof?.colors || {};
+  const sw = [c.bg, c.surface_1, c.accent, c.fg].filter(Boolean);
+  return `<span class="theme-swatches">${sw.map((hex) => `<span class="theme-dot" style="background:${esc(hex)}"></span>`).join("")}</span>`;
+}
+
+function themeOptionsFor(profiles, appearance, selectedId) {
+  const wantLight = appearance === "light";
+  const matching = profiles.filter((p) => (p.appearance === "light") === wantLight);
+  const list = matching.length ? [...matching] : [...profiles];
+  if (selectedId && !list.some((p) => p.id === selectedId)) {
+    const extra = profiles.find((p) => p.id === selectedId);
+    if (extra) list.unshift(extra);
+  }
+  return list;
+}
+
+export function renderSettingsModal() {
   const m = S.modal;
   if (!m || m.type !== "settings") return;
   const wt = S.webTheme || S.snap?.web_theme || {};
@@ -1434,29 +1451,65 @@ function renderSettingsModal() {
   const themesDir = wt.themes_dir ? tildeTail(wt.themes_dir, 0) : "~/.config/ax/themes";
   const ro = !!S.readOnly;
   const disAttr = ro ? " disabled" : "";
+  const sysMode = systemAppearance();
+  const activeProf = activeThemeProfile();
+  const activeId = activeProf ? activeProf.id : S.themeId;
 
-  const cards = profiles.map((p) => {
-    const active = p.id === S.themeId;
-    const c = p.colors || {};
-    const sw = [c.bg, c.surface_1, c.accent, c.fg].filter(Boolean);
-    const dots = sw.map((hex) => `<span class="theme-dot" style="background:${esc(hex)}"></span>`).join("");
-    const meta = [p.appearance === "light" ? "light" : "dark", p.built_in ? "" : "custom"].filter(Boolean).join(" · ");
-    return `<button type="button" class="theme-card${active ? " active" : ""}" data-theme-id="${esc(p.id)}" title="Use ${esc(p.name)} (${esc(p.id)})">
-      <span class="theme-swatches">${dots}</span>
-      <span class="theme-card-text">
-        <span class="theme-card-name">${esc(p.name || p.id)}</span>
-        <span class="theme-card-meta">${esc(meta)}</span>
-      </span>
-      <span class="theme-card-check">${active ? "✓" : ""}</span>
-    </button>`;
-  }).join("");
+  const moonIcon = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+  const sunIcon = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
 
+  let themeControlHTML = "";
+  if (S.themeAuto) {
+    const darkProf = profileForAppearance(S.themeDark, "dark", profiles);
+    const lightProf = profileForAppearance(S.themeLight, "light", profiles);
+    const darkOpts = themeOptionsFor(profiles, "dark", darkProf?.id);
+    const lightOpts = themeOptionsFor(profiles, "light", lightProf?.id);
+    const renderOpts = (list, selId) => list.map((p) => {
+      const suffix = p.built_in ? "" : " (custom)";
+      return `<option value="${esc(p.id)}"${p.id === selId ? " selected" : ""}>${esc((p.name || p.id) + suffix)}</option>`;
+    }).join("");
+    themeControlHTML = `<div class="theme-auto-rows">
+      <div class="theme-auto-row${sysMode === "dark" ? " current" : ""}">
+        <span class="theme-auto-label">${moonIcon}<span>Dark</span>${sysMode === "dark" ? '<span class="theme-auto-now">active</span>' : ""}</span>
+        ${themeSwatchesHTML(darkProf)}
+        <select class="theme-auto-select" id="set-theme-dark" aria-label="Dark appearance theme">${renderOpts(darkOpts, darkProf?.id)}</select>
+      </div>
+      <div class="theme-auto-row${sysMode === "light" ? " current" : ""}">
+        <span class="theme-auto-label">${sunIcon}<span>Light</span>${sysMode === "light" ? '<span class="theme-auto-now">active</span>' : ""}</span>
+        ${themeSwatchesHTML(lightProf)}
+        <select class="theme-auto-select" id="set-theme-light" aria-label="Light appearance theme">${renderOpts(lightOpts, lightProf?.id)}</select>
+      </div>
+    </div>`;
+  } else {
+    const cards = profiles.map((p) => {
+      const active = p.id === activeId;
+      const meta = [p.appearance === "light" ? "light" : "dark", p.built_in ? "" : "custom"].filter(Boolean).join(" · ");
+      return `<button type="button" class="theme-card${active ? " active" : ""}" data-theme-id="${esc(p.id)}" title="Use ${esc(p.name)} (${esc(p.id)})">
+        ${themeSwatchesHTML(p)}
+        <span class="theme-card-text">
+          <span class="theme-card-name">${esc(p.name || p.id)}</span>
+          <span class="theme-card-meta">${esc(meta)}</span>
+        </span>
+        <span class="theme-card-check">${active ? "✓" : ""}</span>
+      </button>`;
+    }).join("");
+    themeControlHTML = `<div class="theme-grid">${cards || '<div class="c-dim">No theme profiles loaded.</div>'}</div>`;
+  }
+
+  const headRight = S.themeAuto ? `System · ${sysMode}` : `${profiles.length} available`;
   const body = `<div class="set-section">
     <div class="set-sec-head">
-      <span class="set-sec-title">Theme profile</span>
-      <span class="c-dimmer" style="font-size:11px">${profiles.length} available</span>
+      <span class="set-sec-title">Theme</span>
+      <span class="c-dimmer" style="font-size:11px">${esc(headRight)}</span>
     </div>
-    <div class="theme-grid">${cards || '<div class="c-dim">No theme profiles loaded.</div>'}</div>
+    <button type="button" class="set-toggle-row" id="set-theme-auto" role="switch" aria-checked="${S.themeAuto ? "true" : "false"}">
+      <span class="set-toggle-text">
+        <span class="set-toggle-title">Match system appearance</span>
+        <span class="set-toggle-sub">Use separate Dark and Light profiles for your OS theme</span>
+      </span>
+      <span class="ns-switch${S.themeAuto ? " on" : ""}"><span class="ns-toggle-pill"></span></span>
+    </button>
+    ${themeControlHTML}
     <div class="set-file-row">
       <span class="c-dimmer">Custom profiles:</span>
       <code class="set-file-path" title="Drop .toml theme files here to add or override profiles">${esc(themesDir)}/*.toml</code>
@@ -1481,6 +1534,18 @@ function renderSettingsModal() {
   const actions = `<button type="button" class="term-btn sm" id="set-close">Done</button>`;
   showModal("Settings", "", body, "", 480, actions);
 
+  $("set-theme-auto")?.addEventListener("click", () => {
+    setThemeAutoMode(!S.themeAuto, {}, !S.readOnly);
+    renderSettingsModal();
+  });
+  $("set-theme-dark")?.addEventListener("change", (e) => {
+    setThemeAutoMode(true, { darkId: e.target.value }, !S.readOnly);
+    renderSettingsModal();
+  });
+  $("set-theme-light")?.addEventListener("change", (e) => {
+    setThemeAutoMode(true, { lightId: e.target.value }, !S.readOnly);
+    renderSettingsModal();
+  });
   $("modal-backdrop").querySelectorAll("[data-theme-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.themeId;

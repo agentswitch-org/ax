@@ -2046,15 +2046,28 @@ func (s *Service) UpdateUIPrefs(ctx context.Context, patch uistate.Patch) (uista
 		}
 		patch.Layout = &v
 	}
-	if patch.WebTheme != nil {
-		v := strings.ToLower(strings.TrimSpace(*patch.WebTheme))
-		if v != "" {
-			profiles, _ := webtheme.LoadProfiles(filepath.Dir(config.Path()))
-			if !webtheme.HasProfile(profiles, v) {
-				return uistate.Prefs{}, fmt.Errorf("%w: unknown webTheme %q", ErrInvalidInput, v)
+	if patch.WebTheme != nil || patch.WebThemeDark != nil || patch.WebThemeLight != nil {
+		profiles, _ := webtheme.LoadProfiles(filepath.Dir(config.Path()))
+		validateTheme := func(field string, p *string) (*string, error) {
+			if p == nil {
+				return nil, nil
 			}
+			v := strings.ToLower(strings.TrimSpace(*p))
+			if v != "" && !webtheme.HasProfile(profiles, v) {
+				return nil, fmt.Errorf("%w: unknown %s %q", ErrInvalidInput, field, v)
+			}
+			return &v, nil
 		}
-		patch.WebTheme = &v
+		var err error
+		if patch.WebTheme, err = validateTheme("webTheme", patch.WebTheme); err != nil {
+			return uistate.Prefs{}, err
+		}
+		if patch.WebThemeDark, err = validateTheme("webThemeDark", patch.WebThemeDark); err != nil {
+			return uistate.Prefs{}, err
+		}
+		if patch.WebThemeLight, err = validateTheme("webThemeLight", patch.WebThemeLight); err != nil {
+			return uistate.Prefs{}, err
+		}
 	}
 	if patch.LocationsGroupBy != nil {
 		v := strings.TrimSpace(*patch.LocationsGroupBy)

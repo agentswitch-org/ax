@@ -552,6 +552,22 @@ func TestWebThemeProfilesAndSelection(t *testing.T) {
 		t.Fatalf("unknown webTheme PATCH = %d, want 400", badRec.Code)
 	}
 
+	autoReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"webThemeAuto":true,"webThemeDark":"tokyo-night","webThemeLight":"light"}`))
+	autoReq.Header.Set("Authorization", "Bearer "+tok)
+	autoRec := httptest.NewRecorder()
+	srv.ServeHTTP(autoRec, autoReq)
+	if autoRec.Code != http.StatusOK {
+		t.Fatalf("PATCH webThemeAuto = %d %s", autoRec.Code, autoRec.Body.String())
+	}
+
+	badDarkReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"webThemeDark":"missing-dark"}`))
+	badDarkReq.Header.Set("Authorization", "Bearer "+tok)
+	badDarkRec := httptest.NewRecorder()
+	srv.ServeHTTP(badDarkRec, badDarkReq)
+	if badDarkRec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown webThemeDark PATCH = %d, want 400", badDarkRec.Code)
+	}
+
 	getReq := httptest.NewRequest("GET", "/api/v1/sessions", nil)
 	getReq.Header.Set("Authorization", "Bearer "+tok)
 	getRec := httptest.NewRecorder()
@@ -565,5 +581,8 @@ func TestWebThemeProfilesAndSelection(t *testing.T) {
 	}
 	if snap.WebTheme.Active != "my-custom" || len(snap.WebTheme.Profiles) != 4 || !strings.HasSuffix(snap.WebTheme.ThemesDir, "themes") {
 		t.Fatalf("unexpected web_theme snapshot: active=%q profiles=%d dir=%q", snap.WebTheme.Active, len(snap.WebTheme.Profiles), snap.WebTheme.ThemesDir)
+	}
+	if !snap.UIPrefs.WebThemeAuto || snap.UIPrefs.WebThemeDark != "tokyo-night" || snap.UIPrefs.WebThemeLight != "light" {
+		t.Fatalf("unexpected webThemeAuto prefs: %+v", snap.UIPrefs)
 	}
 }

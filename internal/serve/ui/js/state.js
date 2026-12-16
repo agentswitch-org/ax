@@ -49,6 +49,14 @@ export function groupLabel(g) {
 }
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+function readStore(key, fallback = "") {
+  try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+}
+
+function writeStore(key, val) {
+  try { localStorage.setItem(key, val); } catch {}
+}
+
 export const S = {
   snap: null,
   readOnly: false,
@@ -58,10 +66,11 @@ export const S = {
   conn: "connecting",
   es: null,
   frame: 0,
-  theme: localStorage.getItem("ax_ui_theme") || "dark",
-  themeId: localStorage.getItem("ax_ui_theme_id") || localStorage.getItem("ax_ui_theme") || "dark",
-  lastDarkTheme: localStorage.getItem("ax_ui_last_dark") || "dark",
-  lastLightTheme: localStorage.getItem("ax_ui_last_light") || "light",
+  theme: readStore("ax_ui_theme", "dark") || "dark",
+  themeId: readStore("ax_ui_theme_id") || readStore("ax_ui_theme", "dark") || "dark",
+  themeAuto: readStore("ax_ui_theme_auto") === "1",
+  themeDark: readStore("ax_ui_theme_dark") || readStore("ax_ui_last_dark") || "dark",
+  themeLight: readStore("ax_ui_theme_light") || readStore("ax_ui_last_light") || "light",
   muxFilter: "", // "" = all active muxes, or specific mux name
 
   // Multi-pane Mux Target state (Pretty / PTY panes)
@@ -158,12 +167,32 @@ export const S = {
   actionToKeys: {},
 };
 
-export const MOBILE_MQ = window.matchMedia("(max-width: 768px)");
+export const MOBILE_MQ = (typeof window !== "undefined" && typeof window.matchMedia === "function")
+  ? window.matchMedia("(max-width: 768px)")
+  : { matches: false, addEventListener() {} };
 export const isMobile = () => MOBILE_MQ.matches;
+
+export const COLOR_SCHEME_MQ = (typeof window !== "undefined" && typeof window.matchMedia === "function")
+  ? window.matchMedia("(prefers-color-scheme: light)")
+  : { matches: false, addEventListener() {} };
+export const systemAppearance = () => (COLOR_SCHEME_MQ.matches ? "light" : "dark");
+
+export function profileForAppearance(wantId, appearance, profiles = S.webTheme?.profiles || []) {
+  if (!profiles.length) return null;
+  const wantLight = appearance === "light";
+  return profiles.find((p) => p.id === wantId)
+    || profiles.find((p) => p.id === (wantLight ? "light" : "dark"))
+    || profiles.find((p) => (p.appearance === "light") === wantLight)
+    || profiles[0];
+}
 
 export function activeThemeProfile() {
   const profiles = S.webTheme?.profiles || [];
   if (!profiles.length) return null;
+  if (S.themeAuto) {
+    const mode = systemAppearance();
+    return profileForAppearance(mode === "light" ? S.themeLight : S.themeDark, mode, profiles);
+  }
   return profiles.find((p) => p.id === S.themeId)
     || profiles.find((p) => p.id === S.webTheme?.active)
     || profiles[0];
@@ -197,19 +226,12 @@ export function isValidCSSColor(raw) {
 export function applyThemeProfile(profile, tokens = null) {
   if (!profile || !profile.colors) return;
   const isLight = profile.appearance === "light";
-  S.themeId = profile.id;
   S.theme = isLight ? "light" : "dark";
-  try {
-    localStorage.setItem("ax_ui_theme_id", S.themeId);
-    localStorage.setItem("ax_ui_theme", S.theme);
-    if (isLight) {
-      S.lastLightTheme = profile.id;
-      localStorage.setItem("ax_ui_last_light", profile.id);
-    } else {
-      S.lastDarkTheme = profile.id;
-      localStorage.setItem("ax_ui_last_dark", profile.id);
-    }
-  } catch {}
+  if (!S.themeAuto) {
+    S.themeId = profile.id;
+    writeStore("ax_ui_theme_id", S.themeId);
+  }
+  writeStore("ax_ui_theme", S.theme);
   if (typeof document !== "undefined" && document.documentElement) {
     if (isLight) document.documentElement.setAttribute("data-theme", "light");
     else document.documentElement.removeAttribute("data-theme");
@@ -278,24 +300,73 @@ export function applyThemeProfile(profile, tokens = null) {
   syncThemeMeta();
 }
 
-export function saveWebThemePref() {
-  persistUIPrefs({ webTheme: S.themeId || "dark" });
+export function applyResolvedTheme(tokens = null) {
+  const prof = activeThemeProfile();
+  if (prof) {
+    applyThemeProfile(prof, tokens || S.webTheme?.tokens);
+    return prof;
+  }
+  const isLight = S.themeAuto ? systemAppearance() === "light" : S.theme === "light";
+  S.theme = isLight ? "light" : "dark";
+  writeStore("ax_ui_theme", S.theme);
+  if (typeof document !== "undefined" && document.documentElement) {
+    if (isLight) document.documentElement.setAttribute("data-theme", "light");
+    else document.documentElement.removeAttribute("data-theme");
+  }
+  syncThemeMeta();
+  return null;
+}
+
+export function saveWebThemePref(persist = true) {
+  writeStore("ax_ui_theme_auto", S.themeAuto ? "1" : "0");
+  writeStore("ax_ui_theme_dark", S.themeDark || "dark");
+  writeStore("ax_ui_theme_light", S.themeLight || "light");
+  writeStore("ax_ui_theme_id", S.themeId || "dark");
+  writeStore("ax_ui_theme", S.theme || "dark");
+  if (S.readOnly) {
+    writeStore("ax_ui_theme_ro_override", "1");
+    return;
+  }
+  if (persist) {
+    persistUIPrefs({
+      webTheme: S.themeId || "dark",
+      webThemeAuto: !!S.themeAuto,
+      webThemeDark: S.themeDark || "dark",
+      webThemeLight: S.themeLight || "light",
+    });
+  }
 }
 
 export function syncWebThemeFromSnapshot(snap, force = false) {
   if (!snap || !snap.web_theme || !Array.isArray(snap.web_theme.profiles)) return false;
-  const sig = JSON.stringify(snap.web_theme);
+  const prefs = snap.ui_prefs || {};
+  const sig = JSON.stringify({
+    web_theme: snap.web_theme,
+    webTheme: prefs.webTheme || "",
+    webThemeAuto: !!prefs.webThemeAuto,
+    webThemeDark: prefs.webThemeDark || "",
+    webThemeLight: prefs.webThemeLight || "",
+  });
   if (!force && sig === S.webThemeSig) return false;
   S.webTheme = snap.web_theme;
   S.webThemeSig = sig;
-  const profiles = snap.web_theme.profiles;
-  const wantId = (S.prefsPending > 0 || S.prefsInFlight)
-    ? S.themeId
-    : (snap.ui_prefs?.webTheme || snap.web_theme.active || S.themeId);
-  const prof = profiles.find((p) => p.id === wantId)
-    || profiles.find((p) => p.id === snap.web_theme.active)
-    || profiles[0];
-  if (prof) applyThemeProfile(prof, snap.web_theme.tokens);
+  const roLocal = S.readOnly && readStore("ax_ui_theme_ro_override") === "1";
+  if (!roLocal && S.prefsPending === 0 && !S.prefsInFlight) {
+    const profiles = snap.web_theme.profiles;
+    const manualId = prefs.webTheme || snap.web_theme.active || S.themeId || "dark";
+    const manualProf = profiles.find((p) => p.id === manualId);
+    S.themeId = manualProf ? manualProf.id : (profiles[0]?.id || "dark");
+    S.themeAuto = !!prefs.webThemeAuto;
+    const fallbackDark = manualProf && manualProf.appearance !== "light" ? manualProf.id : "dark";
+    const fallbackLight = manualProf && manualProf.appearance === "light" ? manualProf.id : "light";
+    S.themeDark = profileForAppearance(prefs.webThemeDark || fallbackDark, "dark", profiles)?.id || "dark";
+    S.themeLight = profileForAppearance(prefs.webThemeLight || fallbackLight, "light", profiles)?.id || "light";
+    writeStore("ax_ui_theme_auto", S.themeAuto ? "1" : "0");
+    writeStore("ax_ui_theme_dark", S.themeDark);
+    writeStore("ax_ui_theme_light", S.themeLight);
+    writeStore("ax_ui_theme_id", S.themeId);
+  }
+  applyResolvedTheme(snap.web_theme.tokens);
   return true;
 }
 
@@ -470,12 +541,6 @@ export function syncUIPrefsFromSnapshot(snap, force = false) {
     S.sortDesc = true;
   }
   return true;
-}
-
-export function themeToggleIconSVG() {
-  return S.theme === "light"
-    ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
-    : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
 }
 
 export function settingsIconSVG() {
@@ -991,9 +1056,8 @@ export function stripCompositeJS(v) {
   return idx >= 0 ? s.slice(idx + 2) : s;
 }
 
-export function initThemeAndViewport(onMobileChange) {
-  if (S.theme === "light") document.documentElement.setAttribute("data-theme", "light");
-  syncThemeMeta();
+export function initThemeAndViewport(onMobileChange, onThemeChange) {
+  applyResolvedTheme();
   syncVisualViewport();
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", syncVisualViewport);
@@ -1005,6 +1069,11 @@ export function initThemeAndViewport(onMobileChange) {
     const sl = $("sessions-list");
     if (sl) sl._lastHTML = null;
     if (onMobileChange) onMobileChange();
+  });
+  COLOR_SCHEME_MQ.addEventListener("change", () => {
+    if (!S.themeAuto) return;
+    applyResolvedTheme();
+    if (onThemeChange) onThemeChange();
   });
 }
 
