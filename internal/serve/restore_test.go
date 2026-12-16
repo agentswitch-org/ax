@@ -30,6 +30,15 @@ func (m *serveRestoreMux) PaneTail(string, int) string                          
 func (m *serveRestoreMux) MoveWindow(string, string) error                         { return nil }
 func (m *serveRestoreMux) CloseWindow(string) error                                { return nil }
 func (m *serveRestoreMux) Inventory() (mux.Inventory, error)                       { return m.inv, nil }
+func (m *serveRestoreMux) IdleShells(panes []mux.Pane) map[string]bool {
+	out := make(map[string]bool, len(panes))
+	for _, p := range panes {
+		if k := p.Target(); k != "" && p.Shell() && p.SessionID == "" && p.Agent == "" {
+			out[k] = true
+		}
+	}
+	return out
+}
 func (m *serveRestoreMux) RestorePane(_ mux.Location, paneID string, _ int, a mux.AgentPlacement) error {
 	m.paneCalls = append(m.paneCalls, paneID+"="+a.Agent)
 	return nil
@@ -95,7 +104,14 @@ func TestServeRestoreEndpoints(t *testing.T) {
 		t.Fatalf("plan = %+v, want 1 entry for sess-web", plan)
 	}
 
-	// 2. POST /api/v1/restore
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/restore/plan?scope=invalid", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /api/v1/restore/plan?scope=invalid status=%d, want 400", rec.Code)
+	}
+
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/restore", bytes.NewBufferString(`{"stagger_ms":-1}`))
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")

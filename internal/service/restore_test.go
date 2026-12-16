@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,16 @@ type restoreWinCall struct {
 	saved mux.Location
 	req   mux.AgentPlacement
 	focus bool
+}
+
+func (m *restoreTestMux) IdleShells(panes []mux.Pane) map[string]bool {
+	out := make(map[string]bool, len(panes))
+	for _, p := range panes {
+		if k := p.Target(); k != "" && p.Shell() && p.SessionID == "" && p.Agent == "" {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 func (m *restoreTestMux) RestorePane(dst mux.Location, paneID string, expectedPID int, a mux.AgentPlacement) error {
@@ -351,7 +362,150 @@ func TestRestoreLegacyLatestFallbackAndDismiss(t *testing.T) {
 		t.Fatalf("expected Agents history preserved after DismissRestore, got %+v", disk[oldWithPane.Key()].Agents)
 	}
 
-	// Verify missing directory causes skip rather than crash.
 	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
 	_ = os.RemoveAll(missingDir)
+}
+
+func TestRestoreConfirmationBindsIDsTargetsAndYolo(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/restore-confirm.sock"
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "ax"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo}, "sess-safe", "claude", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo}, "sess-yolo", "claude", true, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "ax"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+				Panes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1001},
+					{Location: newW, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@10", Locator: "work:1.1", Cmd: "zsh", Cwd: repo, PID: 1002},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-safe", Harness: "claude", Dir: repo, Title: "Safe"}},
+		{Details: session.Details{ID: "sess-yolo", Harness: "claude", Dir: repo, Title: "Yolo"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil || len(plan.Restorable) != 2 {
+		t.Fatalf("PlanRestore = %+v, err=%v", plan, err)
+	}
+	var safeEntry, yoloEntry RestoreEntry
+	for _, e := range plan.Restorable {
+		if e.SessionID == "sess-safe" {
+			safeEntry = e
+		} else {
+			yoloEntry = e
+		}
+	}
+
+	res, err := svc.Restore(context.Background(), RestoreOptions{
+		StaggerMS: -1,
+		Confirmed: []RestoreConfirmation{
+			{
+				SessionID:     safeEntry.SessionID,
+				Action:        safeEntry.Action,
+				Target:        safeEntry.Target,
+				PaneID:        safeEntry.PaneID,
+				PaneIndex:     safeEntry.PaneIndex,
+				Yolo:          false,
+				PriorInstance: safeEntry.PriorInstance,
+			},
+			{
+				SessionID:     yoloEntry.SessionID,
+				Action:        yoloEntry.Action,
+				Target:        yoloEntry.Target,
+				PaneID:        yoloEntry.PaneID,
+				PaneIndex:     yoloEntry.PaneIndex,
+				Yolo:          false,
+				PriorInstance: yoloEntry.PriorInstance,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if res.Restored != 1 || res.Skipped != 1 || len(rm.paneCalls) != 1 || rm.paneCalls[0].req.Agent != "sess-safe" {
+		t.Fatalf("unexpected confirmed restore result=%+v calls=%+v", res, rm.paneCalls)
+	}
+}
+
+func TestRestoreHereMatchesExactTargetKeyAndRejectsUnknownScope(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	scope := "tmux:/tmp/restore-here.sock"
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+
+	oldW1 := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "zsh"}
+	oldW2 := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@2", Window: "zsh"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW1, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repoA}, "sess-a", "claude", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW2, WindowIndex: 2, PaneIndex: 0, ID: "%2", Cwd: repoB}, "sess-b", "claude", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW1 := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "zsh"}
+	newW2 := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@11", Window: "zsh"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW1,
+				Windows: map[string]mux.LocationRecord{
+					newW1.Key(): {Location: newW1, WindowIndex: 1, Dirs: []string{repoA}},
+					newW2.Key(): {Location: newW2, WindowIndex: 2, Dirs: []string{repoB}},
+				},
+				Panes: []mux.Pane{
+					{Location: newW1, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 1001},
+					{Location: newW2, WindowIndex: 2, PaneIndex: 0, ID: "%11", Window: "@11", Locator: "work:2.0", Cmd: "zsh", Cwd: repoB, PID: 1002},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-a", Harness: "claude", Dir: repoA, Title: "A"}},
+		{Details: session.Details{ID: "sess-b", Harness: "claude", Dir: repoB, Title: "B"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{Scope: "here", StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore here: %v", err)
+	}
+	if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != "sess-a" || plan.Restorable[0].Target.WindowID != "@10" {
+		t.Fatalf("PlanRestore here = %+v, want only sess-a in @10", plan.Restorable)
+	}
+	if _, err := svc.PlanRestore(context.Background(), RestoreOptions{Scope: "bogus"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PlanRestore bogus scope err = %v, want ErrInvalidInput", err)
+	}
 }

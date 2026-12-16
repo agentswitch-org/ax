@@ -293,7 +293,7 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 		if host, _, isPeer, pErr := splitPeerKey(id); isPeer && pErr == nil {
 			refreshed := false
 			if s.isRelayHost(cfg, host) {
-				refreshed = s.relayRefreshNow(ctx, host)
+				refreshed = s.relayRefreshNow(ctx, host, nil)
 			} else if h, ok := findConfiguredHost(cfg, host); ok {
 				refreshed = s.refreshPeerNow(ctx, h)
 			}

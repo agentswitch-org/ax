@@ -568,7 +568,7 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID != "" {
-		if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
+		if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
 			if pErr != nil {
 				return nil, pErr
 			}
@@ -576,11 +576,11 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 			if useRelay {
 				wantOwner = "relay"
 			}
-			if _, _, err := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner); err != nil {
+			if _, _, err := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner, relayConn); err != nil {
 				return nil, err
 			}
 			if useRelay {
-				return s.relaySaveAttachments(ctx, host, remoteID, items)
+				return s.relaySaveAttachments(ctx, host, remoteID, items, relayConn)
 			}
 			h, ok := findConfiguredHost(cfg, host)
 			if !ok {
@@ -798,7 +798,7 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		return nil, err
 	}
 
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return nil, pErr
 		}
@@ -806,12 +806,12 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		if useRelay {
 			wantOwner = "relay"
 		}
-		sess, _, err := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner)
+		sess, _, err := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner, relayConn)
 		if err != nil {
 			return nil, err
 		}
 		if useRelay {
-			return s.relayOpenMedia(ctx, host, remoteID, cleanReq, ext, mediaMIME, kind, opts)
+			return s.relayOpenMedia(ctx, host, remoteID, cleanReq, ext, mediaMIME, kind, opts, relayConn)
 		}
 		h, ok := findConfiguredHost(cfg, host)
 		if !ok {

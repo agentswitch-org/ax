@@ -32,11 +32,43 @@ func (a App) restoreSummaryFrom(cfg config.Config, sessions []session.Session, l
 	return toFinderRestoreSummary(plan)
 }
 
-func (a App) runPickerRestore() (int, int, error) {
+func (a App) runPickerRestore(items []finder.RestoreItem) (int, int, error) {
+	if len(items) == 0 {
+		return 0, 0, nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	confirmed := make([]service.RestoreConfirmation, 0, len(items))
+	for _, it := range items {
+		action := service.RestoreActionKind(it.Action)
+		if action == "" {
+			if it.InPlace {
+				action = service.RestoreInPlace
+			} else {
+				action = service.RestoreNewWindow
+			}
+		}
+		confirmed = append(confirmed, service.RestoreConfirmation{
+			SessionID: it.SessionID,
+			Action:    action,
+			Target: service.TargetLocation{
+				Instance:  it.TargetLoc.Instance,
+				SessionID: it.TargetLoc.SessionID,
+				Session:   it.TargetLoc.Session,
+				WindowID:  it.TargetLoc.WindowID,
+				Window:    it.TargetLoc.Window,
+			},
+			PaneID:        it.PaneID,
+			PaneIndex:     it.PaneIndex,
+			Yolo:          it.Yolo,
+			PriorInstance: it.PriorInstance,
+		})
+	}
 	svc := service.New(service.Options{Mux: a.mux})
-	res, err := svc.Restore(ctx, service.RestoreOptions{ActiveMuxOnly: true})
+	res, err := svc.Restore(ctx, service.RestoreOptions{
+		ActiveMuxOnly: true,
+		Confirmed:     confirmed,
+	})
 	return res.Restored, res.Failed, err
 }
 
@@ -57,15 +89,19 @@ func toFinderRestoreSummary(plan service.RestorePlan) finder.RestoreSummary {
 	out.Items = make([]finder.RestoreItem, 0, len(plan.Restorable))
 	for _, e := range plan.Restorable {
 		out.Items = append(out.Items, finder.RestoreItem{
-			SessionID: e.SessionID,
-			Harness:   e.Harness,
-			Title:     cmp.Or(e.Title, e.SessionID),
-			Target:    cmp.Or(e.Target.DisplayPath, e.Target.Session+" / "+e.Target.Window),
-			PaneIndex: e.PaneIndex,
-			Yolo:      e.Yolo,
-			InPlace:   e.Action == service.RestoreInPlace,
-			Inferred:  e.Confidence == service.RestoreInferred,
-			Reason:    e.Reason,
+			SessionID:     e.SessionID,
+			Harness:       e.Harness,
+			Title:         cmp.Or(e.Title, e.SessionID),
+			Target:        cmp.Or(e.Target.DisplayPath, e.Target.Session+" / "+e.Target.Window),
+			TargetLoc:     e.Target.ToMux(),
+			PaneID:        e.PaneID,
+			PaneIndex:     e.PaneIndex,
+			Action:        string(e.Action),
+			Yolo:          e.Yolo,
+			InPlace:       e.Action == service.RestoreInPlace,
+			Inferred:      e.Confidence == service.RestoreInferred,
+			PriorInstance: e.PriorInstance,
+			Reason:        e.Reason,
 		})
 	}
 	return out

@@ -29,15 +29,19 @@ type RemoteLocation struct {
 }
 
 type RestoreItem struct {
-	SessionID string
-	Harness   string
-	Title     string
-	Target    string
-	PaneIndex int
-	Yolo      bool
-	InPlace   bool
-	Inferred  bool
-	Reason    string
+	SessionID     string
+	Harness       string
+	Title         string
+	Target        string
+	TargetLoc     mux.Location
+	PaneID        string
+	PaneIndex     int
+	Action        string
+	Yolo          bool
+	InPlace       bool
+	Inferred      bool
+	PriorInstance string
+	Reason        string
 }
 
 type RestoreSummary struct {
@@ -62,7 +66,7 @@ type View struct {
 	OnArchive        func([]ArchiveChange) map[string]error
 	OnPlace          func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error)
 	OnOpenWindows    func(config.Config, []session.Session, []session.Session, map[string]mux.Location) (int, error)
-	OnRestore        func() (restored int, failed int, err error)
+	OnRestore        func([]RestoreItem) (restored int, failed int, err error)
 	OnDismissRestore func() error
 	PlanRestore      func(config.Config, []session.Session, map[string]string, *mux.Inventory) RestoreSummary
 	RemotePreview    func(session.Session) []string

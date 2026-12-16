@@ -3,6 +3,7 @@ package finder
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,13 +39,13 @@ func (p *picker) openRestoreModal() {
 		p.notice = "Restore is unavailable for this multiplexer"
 		return
 	}
-	items := p.RestorePlan.Items
+	items := slices.Clone(p.RestorePlan.Items)
 	if len(items) == 0 {
 		p.notice = "No dead sessions to restore"
 		return
 	}
 	if p.sc == nil {
-		p.executeRestore()
+		p.executeRestore(items)
 		return
 	}
 	// Plain confirmation popup: Esc and Ctrl-C cancel immediately.
@@ -65,7 +66,7 @@ func (p *picker) openRestoreModal() {
 		case evEnter:
 			switch btn {
 			case 0:
-				p.executeRestore()
+				p.executeRestore(items)
 			case 1:
 				p.dismissRestore()
 			}
@@ -83,7 +84,7 @@ func (p *picker) openRestoreModal() {
 		case evRune:
 			switch e.r {
 			case 'y', 'Y', 'r', 'R':
-				p.executeRestore()
+				p.executeRestore(items)
 				return
 			case 'd', 'D':
 				p.dismissRestore()
@@ -174,11 +175,11 @@ func (p *picker) restoreModalBox(items []RestoreItem, btn int, top *int, menu *m
 	return menu.box(p.sc, inner, lines, nil)
 }
 
-func (p *picker) executeRestore() {
-	if p.OnRestore == nil {
+func (p *picker) executeRestore(items []RestoreItem) {
+	if p.OnRestore == nil || len(items) == 0 {
 		return
 	}
-	restored, failed, err := p.OnRestore()
+	restored, failed, err := p.OnRestore(items)
 	p.RestorePlan = RestoreSummary{}
 	if err != nil {
 		p.reportError("restore: ", err)

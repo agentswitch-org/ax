@@ -1081,3 +1081,86 @@ func TestRelayTerminalAndImportRejectReplacedConn(t *testing.T) {
 		t.Fatalf("relayImportIR replaced conn err = %v, want ErrNotFound", err)
 	}
 }
+
+func TestRelayDispatchPinsResolvedAliasConn(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	svc := New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return config.Config{Mux: "none"}, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+
+	conn1 := &peerlink.Conn{}
+	unreg1, err := svc.ActivateRelayPeer("worker-a", "node-1", true, conn1, wire.Capability{OS: "darwin"})
+	if err != nil {
+		t.Fatalf("ActivateRelayPeer conn1: %v", err)
+	}
+	svc.ApplyRelayReport("worker-a", conn1, wire.Report{
+		SchemaVersion: wire.SchemaVersion,
+		NodeID:        "node-1",
+		Sessions: []wire.Session{{
+			Details: session.Details{ID: "real-sess-1", Harness: "codex", Dir: "/work"},
+			Runtime: state.Runtime{State: state.Live},
+		}},
+	})
+	svc.recordPeerLaunchAlias("worker-a", "launch-1", "real-sess-1", "relay", conn1, "")
+
+	cfg := config.Config{Mux: "none"}
+	host, remoteID, isPeer, useRelay, gotConn, err := svc.resolvePeerKey(cfg, "worker-a/launch-1")
+	if err != nil || !isPeer || !useRelay || host != "worker-a" || remoteID != "real-sess-1" || gotConn != conn1 {
+		t.Fatalf("resolvePeerKey = (%q,%q,%v,%v,%v,%v)", host, remoteID, isPeer, useRelay, gotConn, err)
+	}
+
+	unreg1()
+	conn2 := &peerlink.Conn{}
+	unreg2, err := svc.ActivateRelayPeer("worker-a", "node-2", true, conn2, wire.Capability{OS: "darwin"})
+	if err != nil {
+		t.Fatalf("ActivateRelayPeer conn2: %v", err)
+	}
+	defer unreg2()
+
+	if err := svc.relaySend(t.Context(), host, remoteID, SendOptions{Text: "hi"}, gotConn); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relaySend stale conn err = %v, want ErrNotFound", err)
+	}
+	if err := svc.relayResume(t.Context(), host, remoteID, ResumeOptions{}, gotConn); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relayResume stale conn err = %v, want ErrNotFound", err)
+	}
+	if err := svc.relayKill(t.Context(), host, remoteID, gotConn); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relayKill stale conn err = %v, want ErrNotFound", err)
+	}
+	if err := svc.relaySetPermissions(t.Context(), host, remoteID, "on", gotConn); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relaySetPermissions stale conn err = %v, want ErrNotFound", err)
+	}
+	if err := svc.relayUpdateMeta(t.Context(), host, remoteID, MetaPatch{}, gotConn); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relayUpdateMeta stale conn err = %v, want ErrNotFound", err)
+	}
+	if _, _, _, _, err := svc.relayTurns(t.Context(), host, remoteID, 10, false, gotConn); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relayTurns stale conn err = %v, want ErrNotFound", err)
+	}
+	if _, _, err := svc.relayExportIR(t.Context(), host, remoteID, gotConn); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relayExportIR stale conn err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDisconnectedDynamicRelayPeerEvictsCacheEntry(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	svc := New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return config.Config{Mux: "none"}, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	for i := range 20 {
+		alias := "dyn-" + string(rune('a'+i))
+		unreg, err := svc.ActivateRelayPeer(alias, "node-"+alias, false, &peerlink.Conn{}, wire.Capability{OS: "linux"})
+		if err != nil {
+			t.Fatalf("ActivateRelayPeer %s: %v", alias, err)
+		}
+		unreg()
+	}
+	svc.peers.mu.Lock()
+	remaining := len(svc.peers.entries)
+	svc.peers.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 cached dynamic peer entries after disconnect, got %d", remaining)
+	}
+}

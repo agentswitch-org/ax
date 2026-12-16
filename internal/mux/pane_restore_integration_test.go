@@ -33,12 +33,22 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 	t.Cleanup(func() { _ = exec.Command(binary, "-L", socket, "kill-server").Run() })
 
 	workDir := t.TempDir()
-	// Start pane 0 as an idle interactive POSIX shell, pane 1 as a busy shell running sleep.
-	p0 := tmuxCmd("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "dev", "-c", workDir, "-P", "-F", "#{pane_id}", "/bin/sh")
+	shellBin := "/bin/bash"
+	if _, err := os.Stat(shellBin); err != nil {
+		if z, zErr := exec.LookPath("zsh"); zErr == nil {
+			shellBin = z
+		} else {
+			shellBin = "/bin/sh"
+		}
+	}
+	p0 := tmuxCmd("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "dev", "-x", "160", "-y", "48", "-c", workDir, "-P", "-F", "#{pane_id}", shellBin)
 	p1 := tmuxCmd("split-window", "-h", "-t", p0, "-c", workDir, "-P", "-F", "#{pane_id}", "/bin/sh", "-c", "sleep 30")
+	p2 := tmuxCmd("split-window", "-v", "-t", p0, "-c", workDir, "-P", "-F", "#{pane_id}", shellBin)
+	p3 := tmuxCmd("split-window", "-v", "-t", p1, "-c", workDir, "-P", "-F", "#{pane_id}", shellBin, "-c", "read x")
 
-	// Give the shells a brief moment to spawn their foreground processes.
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
+	tmuxCmd("send-keys", "-t", p2, "read x", "Enter")
+	time.Sleep(300 * time.Millisecond)
 
 	binDir := t.TempDir()
 	proxy := fmt.Sprintf("#!/bin/sh\nexec %q -L %q \"$@\"\n", binary, socket)
@@ -54,15 +64,20 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inventory: %v", err)
 	}
-	if len(inv.Panes) != 2 {
-		t.Fatalf("expected 2 panes, got %d", len(inv.Panes))
+	if len(inv.Panes) != 4 {
+		t.Fatalf("expected 4 panes, got %d", len(inv.Panes))
 	}
-	var pane0, pane1 Pane
+	var pane0, pane1, pane2, pane3 Pane
 	for _, p := range inv.Panes {
-		if p.ID == p0 {
+		switch p.ID {
+		case p0:
 			pane0 = p
-		} else if p.ID == p1 {
+		case p1:
 			pane1 = p
+		case p2:
+			pane2 = p
+		case p3:
+			pane3 = p
 		}
 	}
 
@@ -73,17 +88,23 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 	if idle[pane1.Target()] {
 		t.Fatalf("expected pane1 (%+v running sleep) NOT to be detected as idle shell", pane1)
 	}
-
-	// Attempting RestorePane on busy pane1 must fail safely.
-	if err := m.RestorePane(pane1.Location, pane1.ID, pane1.PID, AgentPlacement{
-		Agent:   "should-fail",
-		Dir:     workDir,
-		Command: "exec /bin/cat",
-	}); err == nil {
-		t.Fatal("expected RestorePane to refuse overwriting busy pane1")
+	if idle[pane2.Target()] {
+		t.Fatalf("expected pane2 (%+v running read builtin) NOT to be detected as idle shell", pane2)
+	}
+	if idle[pane3.Target()] {
+		t.Fatalf("expected pane3 (%+v running -c read) NOT to be detected as idle shell", pane3)
 	}
 
-	// Restoring into idle pane0 succeeds in place, preserving pane count = 2.
+	for _, busy := range []Pane{pane1, pane2, pane3} {
+		if err := m.RestorePane(busy.Location, busy.ID, busy.PID, AgentPlacement{
+			Agent:   "should-fail",
+			Dir:     workDir,
+			Command: "exec /bin/cat",
+		}); err == nil {
+			t.Fatalf("expected RestorePane to refuse overwriting busy pane %s", busy.ID)
+		}
+	}
+
 	if err := m.RestorePane(pane0.Location, pane0.ID, pane0.PID, AgentPlacement{
 		Agent:   "sess-restored",
 		Dir:     workDir,
@@ -95,10 +116,9 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 		t.Fatalf("RestorePane(pane0): %v", err)
 	}
 
-	// Verify pane count is still 2 (in-place replacement, no duplicate split).
 	panesAfter := strings.Split(tmuxCmd("list-panes", "-t", "work:dev", "-F", "#{pane_id}"), "\n")
-	if len(panesAfter) != 2 {
-		t.Fatalf("expected 2 panes after in-place restore, got %v", panesAfter)
+	if len(panesAfter) != 4 {
+		t.Fatalf("expected 4 panes after in-place restore, got %v", panesAfter)
 	}
 	// Wait briefly for the respawned process to run its setup + printf.
 	deadline := time.Now().Add(3 * time.Second)

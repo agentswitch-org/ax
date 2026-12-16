@@ -48,18 +48,29 @@ const (
 // RestoreOptions parameterizes planning and executing a full post-restart restore.
 // Nil boolean pointers default to true so bare `ax restore` performs a full
 // restore matching the pre-crash state.
+type RestoreConfirmation struct {
+	SessionID     string            `json:"session_id"`
+	Action        RestoreActionKind `json:"action,omitempty"`
+	Target        TargetLocation    `json:"target,omitempty"`
+	PaneID        string            `json:"pane_id,omitempty"`
+	PaneIndex     int               `json:"pane_index,omitempty"`
+	Yolo          bool              `json:"yolo"`
+	PriorInstance string            `json:"prior_instance,omitempty"`
+}
+
 type RestoreOptions struct {
-	Host          string   `json:"host,omitempty"`
-	Scope         string   `json:"scope,omitempty"`          // "all" (default), "here", "session", "target"
-	SessionName   string   `json:"session_name,omitempty"`   // filter by mux parent/session name
-	Target        string   `json:"target,omitempty"`         // filter by "session:window" or "session / window"
-	IncludeInfer  *bool    `json:"include_infer,omitempty"`  // default true: allow scrollback + legacy Latest fallback
-	CreateMissing *bool    `json:"create_missing,omitempty"` // default true: recreate un-resurrected Targets
-	PreserveYolo  *bool    `json:"preserve_yolo,omitempty"`  // default true: preserve prior YOLO permission mode
-	IncludeRemote *bool    `json:"include_remote,omitempty"` // default true: restore SSH-attached remote panes
-	ActiveMuxOnly bool     `json:"active_mux_only,omitempty"`
-	StaggerMS     int      `json:"stagger_ms,omitempty"` // 0 = default (150ms), <0 = no delay
-	SessionIDs    []string `json:"session_ids,omitempty"`
+	Host          string                `json:"host,omitempty"`
+	Scope         string                `json:"scope,omitempty"`
+	SessionName   string                `json:"session_name,omitempty"`
+	Target        string                `json:"target,omitempty"`
+	IncludeInfer  *bool                 `json:"include_infer,omitempty"`
+	CreateMissing *bool                 `json:"create_missing,omitempty"`
+	PreserveYolo  *bool                 `json:"preserve_yolo,omitempty"`
+	IncludeRemote *bool                 `json:"include_remote,omitempty"`
+	ActiveMuxOnly bool                  `json:"active_mux_only,omitempty"`
+	StaggerMS     int                   `json:"stagger_ms,omitempty"`
+	SessionIDs    []string              `json:"session_ids,omitempty"`
+	Confirmed     []RestoreConfirmation `json:"confirmed,omitempty"`
 }
 
 // RestoreEntry represents one restorable Session and its target mux pane/window.
@@ -286,8 +297,22 @@ func (s *Service) PlanRestoreFrom(
 			scope = "all"
 		}
 	}
-	if scope == "here" && !inv.Origin.IsTarget() {
-		return plan, fmt.Errorf("%w: --here requires running inside a live mux Target", ErrInvalidInput)
+	switch scope {
+	case "all":
+	case "here":
+		if !inv.Origin.IsTarget() {
+			return plan, fmt.Errorf("%w: --here requires running inside a live mux Target", ErrInvalidInput)
+		}
+	case "session":
+		if strings.TrimSpace(opts.SessionName) == "" {
+			return plan, fmt.Errorf("%w: session scope requires session_name", ErrInvalidInput)
+		}
+	case "target":
+		if strings.TrimSpace(opts.Target) == "" {
+			return plan, fmt.Errorf("%w: target scope requires target", ErrInvalidInput)
+		}
+	default:
+		return plan, fmt.Errorf("%w: unknown restore scope %q", ErrInvalidInput, scope)
 	}
 	targetSessFilter, targetWinFilter := parseTargetFilter(opts.Target)
 
@@ -386,8 +411,12 @@ func (s *Service) PlanRestoreFrom(
 		}
 	}
 
-	// Batch-verify idle shells across all live panes once.
-	idleShells := mux.TmuxIdleShellPanes(inv.Panes)
+	var idleShells map[string]bool
+	if det, ok := m.(mux.IdleShellDetector); ok {
+		idleShells = det.IdleShells(inv.Panes)
+	} else {
+		idleShells = mux.TmuxIdleShellPanes(inv.Panes)
+	}
 
 	// Group persisted records from prior instances by owner -> instance.
 	priorByOwner := map[string]map[string][]mux.LocationRecord{}
@@ -427,8 +456,10 @@ func (s *Service) PlanRestoreFrom(
 
 	matchesScope := func(loc mux.Location, winIdx int) bool {
 		switch scope {
+		case "all":
+			return true
 		case "here":
-			return loc.Key() == inv.Origin.Key() || (loc.Session == inv.Origin.Session && loc.Window == inv.Origin.Window)
+			return loc.Key() == inv.Origin.Key()
 		case "session":
 			return strings.EqualFold(loc.Session, strings.TrimSpace(opts.SessionName))
 		case "target":
@@ -446,7 +477,7 @@ func (s *Service) PlanRestoreFrom(
 			}
 			return false
 		default:
-			return true
+			return false
 		}
 	}
 
@@ -933,6 +964,11 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 	var entries []RestoreEntry
 	for _, e := range plan.Restorable {
 		if len(selectedSet) > 0 && !selectedSet[e.SessionID] {
+			res.Skipped++
+			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: e, Status: "skipped"})
+			continue
+		}
+		if opts.Confirmed != nil && !matchesRestoreConfirmation(opts.Confirmed, e) {
 			res.Skipped++
 			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: e, Status: "skipped"})
 			continue
@@ -1524,6 +1560,26 @@ func matchLegacyLatestForPane(
 		}
 	}
 	return "", ""
+}
+
+func matchesRestoreConfirmation(confirmed []RestoreConfirmation, e RestoreEntry) bool {
+	for _, c := range confirmed {
+		if strings.TrimSpace(c.SessionID) == "" || c.SessionID != e.SessionID {
+			continue
+		}
+		if c.Yolo != e.Yolo || c.Action != e.Action || c.PriorInstance != e.PriorInstance || c.PaneID != e.PaneID || c.PaneIndex != e.PaneIndex {
+			continue
+		}
+		if c.Target.Instance != e.Target.Instance ||
+			c.Target.SessionID != e.Target.SessionID ||
+			c.Target.Session != e.Target.Session ||
+			c.Target.WindowID != e.Target.WindowID ||
+			c.Target.Window != e.Target.Window {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func sameCleanPath(a, b string) bool {

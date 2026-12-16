@@ -22,9 +22,11 @@ func TestPickerRestoreBannerAndKeyDispatch(t *testing.T) {
 			{SessionID: "s2", Harness: "codex", Title: "API", Target: "work / api", PaneIndex: 0, InPlace: false},
 		},
 	}
-	p.OnRestore = func() (int, int, error) {
+	var gotItems []RestoreItem
+	p.OnRestore = func(items []RestoreItem) (int, int, error) {
 		restoredCalled = true
-		return 2, 0, nil
+		gotItems = items
+		return len(items), 0, nil
 	}
 
 	alert := view.StripANSI(p.toolbarAlert())
@@ -56,6 +58,9 @@ func TestPickerRestoreBannerAndKeyDispatch(t *testing.T) {
 	p.dispatch(keys.Restore)
 	if !restoredCalled {
 		t.Fatal("expected OnRestore callback to run")
+	}
+	if len(gotItems) != 2 || gotItems[0].SessionID != "s1" || !gotItems[0].Yolo || gotItems[1].SessionID != "s2" || gotItems[1].Yolo {
+		t.Fatalf("unexpected confirmed items passed to OnRestore: %+v", gotItems)
 	}
 	if p.restoreCount() != 0 {
 		t.Fatalf("expected RestorePlan cleared after restore, got %d", p.restoreCount())

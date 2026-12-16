@@ -73,7 +73,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		srcSess      session.Session
 		conv         convert.Conversation
 	)
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
 		if pErr != nil {
 			return ForkResult{}, pErr
 		}
@@ -83,11 +83,11 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			wantOwner = "relay"
 		}
 		srcOwnerKind = wantOwner
-		if resolved, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner); rErr == nil {
+		if resolved, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner, relayConn); rErr == nil {
 			srcSess = resolved
 		}
 		if useRelay {
-			conv, srcRelayConn, err = s.relayExportIR(ctx, host, remoteID)
+			conv, srcRelayConn, err = s.relayExportIR(ctx, host, remoteID, relayConn)
 		} else {
 			if h, ok := findConfiguredHost(cfg, host); ok {
 				srcSSHTarget = sshTargetKey(h)

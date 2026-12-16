@@ -18,6 +18,10 @@ import (
 
 // PaneRestorer replaces an idle shell pane in place inside an existing live
 // Target with a resumed Session, preserving the Target's split geometry.
+type IdleShellDetector interface {
+	IdleShells(panes []Pane) map[string]bool
+}
+
 type PaneRestorer interface {
 	RestorePane(dst Location, paneID string, expectedPID int, a AgentPlacement) error
 }
@@ -71,12 +75,14 @@ func (tmux) ReadScrollback(target string, lines int) (string, error) {
 // processes on their TTY. Uses a single batched `ps` invocation on Unix.
 func TmuxIdleShellPanes(panes []Pane) map[string]bool {
 	out := make(map[string]bool, len(panes))
-	if len(panes) == 0 {
+	if len(panes) == 0 || runtime.GOOS == "windows" {
 		return out
 	}
 	type ttyCheck struct {
 		key  string
 		pid  int
+		tty  string
+		cmd  string
 		norm string
 	}
 	var checks []ttyCheck
@@ -87,13 +93,12 @@ func TmuxIdleShellPanes(panes []Pane) map[string]bool {
 		if key == "" || !p.Shell() || p.SessionID != "" || p.Agent != "" {
 			continue
 		}
-		if runtime.GOOS == "windows" || p.PID <= 0 || !strings.HasPrefix(p.TTY, "/dev/") {
-			out[key] = true
+		if p.PID <= 0 || !strings.HasPrefix(p.TTY, "/dev/") {
 			continue
 		}
 		short := strings.TrimPrefix(p.TTY, "/dev/")
 		norm := normalizeTTYName(short)
-		checks = append(checks, ttyCheck{key: key, pid: p.PID, norm: norm})
+		checks = append(checks, ttyCheck{key: key, pid: p.PID, tty: p.TTY, cmd: p.Cmd, norm: norm})
 		if !seenTTY[short] {
 			seenTTY[short] = true
 			ttyArgs = append(ttyArgs, short)
@@ -104,20 +109,19 @@ func TmuxIdleShellPanes(panes []Pane) map[string]bool {
 	}
 	procsByTTY, err := psShellTTYBatch(ttyArgs)
 	if err != nil {
-		// Fallback individually if a single tty vanished mid-batch.
 		for _, c := range checks {
 			single, sErr := psShellTTYBatch([]string{c.norm})
 			if sErr != nil {
 				continue
 			}
-			if ttyShellIdle(single[c.norm], c.pid) {
+			if ttyShellIdle(single[c.norm], c.pid) && ttyAtShellLineEditor(c.tty, c.cmd) {
 				out[c.key] = true
 			}
 		}
 		return out
 	}
 	for _, c := range checks {
-		if ttyShellIdle(procsByTTY[c.norm], c.pid) {
+		if ttyShellIdle(procsByTTY[c.norm], c.pid) && ttyAtShellLineEditor(c.tty, c.cmd) {
 			out[c.key] = true
 		}
 	}
@@ -129,6 +133,8 @@ type ttyProc struct {
 	ppid  int
 	pgid  int
 	tpgid int
+	stat  string
+	args  string
 }
 
 func psShellTTYBatch(ttys []string) (map[string][]ttyProc, error) {
@@ -137,7 +143,7 @@ func psShellTTYBatch(ttys []string) (map[string][]ttyProc, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), psForegroundTimeout)
 	defer cancel()
-	args := []string{"-ww", "-t", strings.Join(ttys, ","), "-o", "tty=,pid=,ppid=,pgid=,tpgid="}
+	args := []string{"-ww", "-t", strings.Join(ttys, ","), "-o", "tty=,pid=,ppid=,pgid=,tpgid=,stat=,args="}
 	raw, err := exec.CommandContext(ctx, "ps", args...).Output()
 	if err != nil {
 		return nil, err
@@ -145,7 +151,7 @@ func psShellTTYBatch(ttys []string) (map[string][]ttyProc, error) {
 	grouped := map[string][]ttyProc{}
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 5 {
+		if len(fields) < 7 {
 			continue
 		}
 		pid, err1 := strconv.Atoi(fields[1])
@@ -156,35 +162,59 @@ func psShellTTYBatch(ttys []string) (map[string][]ttyProc, error) {
 			continue
 		}
 		norm := normalizeTTYName(fields[0])
-		grouped[norm] = append(grouped[norm], ttyProc{pid: pid, ppid: ppid, pgid: pgid, tpgid: tpgid})
+		grouped[norm] = append(grouped[norm], ttyProc{
+			pid:   pid,
+			ppid:  ppid,
+			pgid:  pgid,
+			tpgid: tpgid,
+			stat:  fields[5],
+			args:  strings.Join(fields[6:], " "),
+		})
 	}
 	return grouped, nil
 }
 
+func isSleepingProcState(stat string) bool {
+	if stat == "" {
+		return false
+	}
+	return stat[0] == 'S' || stat[0] == 'I'
+}
+
+func isInteractiveShellArgs(raw string) bool {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return false
+	}
+	bin := strings.TrimPrefix(filepath.Base(strings.TrimPrefix(fields[0], "-")), "-")
+	if !isInteractiveShell(bin) {
+		return false
+	}
+	for _, arg := range fields[1:] {
+		switch arg {
+		case "-i", "-l", "-il", "-li", "--login", "--interactive":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func ttyShellIdle(procs []ttyProc, shellPID int) bool {
-	if shellPID <= 0 {
+	if shellPID <= 0 || len(procs) != 1 {
 		return false
 	}
-	if len(procs) == 0 {
+	pr := procs[0]
+	if pr.pid != shellPID {
 		return false
 	}
-	sawShell := false
-	for _, pr := range procs {
-		if pr.pid == shellPID {
-			sawShell = true
-			continue
-		}
-		// Any direct child of the shell or any non-shell process in the active
-		// foreground process group indicates the pane is busy (e.g. vim, ssh,
-		// build, or another agent).
-		if pr.ppid == shellPID {
-			return false
-		}
-		if pr.tpgid > 0 && pr.pgid == pr.tpgid {
-			return false
-		}
+	if pr.tpgid <= 0 || pr.pgid != pr.tpgid {
+		return false
 	}
-	return sawShell
+	if !isSleepingProcState(pr.stat) {
+		return false
+	}
+	return isInteractiveShellArgs(pr.args)
 }
 
 // RestorePane atomically replaces a verified idle shell pane inside dst with
@@ -207,12 +237,12 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	lockPath := paneRestoreLockPath(sock, rawPane)
 	if err := axdir.WithLock(lockPath, func() error {
 		out, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane,
-			"#{session_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pane_tty}")...)
+			"#{session_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pane_tty}\t#{pane_in_mode}\t#{alternate_on}\t#{cursor_x}\t#{pane_input_off}")...)
 		if err != nil {
 			return err
 		}
-		parts := strings.SplitN(out, "\t", 6)
-		if len(parts) < 5 {
+		parts := strings.SplitN(out, "\t", 10)
+		if len(parts) < 10 {
 			return errors.New("unexpected tmux pane state before restore")
 		}
 		if parts[0] != dst.SessionID || parts[1] != dst.WindowID {
@@ -221,6 +251,12 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 		if parts[4] != "0" {
 			return errors.New("pane is dead; cannot verify idle shell")
 		}
+		if parts[6] != "0" || parts[7] != "0" || parts[9] != "0" {
+			return errors.New("pane is active in mode or alternate screen; refusing to overwrite")
+		}
+		if cx, cxErr := strconv.Atoi(parts[8]); cxErr != nil || cx <= 0 {
+			return errors.New("pane shell prompt not established; refusing to overwrite")
+		}
 		gotPID, _ := strconv.Atoi(parts[2])
 		if expectedPID > 0 && gotPID != expectedPID {
 			return errors.New("pane process changed before restore; refusing to overwrite")
@@ -228,19 +264,17 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 		if !isInteractiveShell(parts[3]) {
 			return fmt.Errorf("pane foreground is %q, not an idle shell; refusing to overwrite", parts[3])
 		}
-		if runtime.GOOS != "windows" {
-			if len(parts) < 6 || !strings.HasPrefix(parts[5], "/dev/") || gotPID <= 0 {
-				return errors.New("cannot verify pane shell tty; refusing to overwrite")
-			}
-			short := strings.TrimPrefix(parts[5], "/dev/")
-			norm := normalizeTTYName(short)
-			procs, pErr := psShellTTYBatch([]string{short})
-			if pErr != nil {
-				return fmt.Errorf("cannot verify pane shell idle state: %w; refusing to overwrite", pErr)
-			}
-			if !ttyShellIdle(procs[norm], gotPID) {
-				return errors.New("pane shell has an active foreground or child process; refusing to overwrite")
-			}
+		if runtime.GOOS == "windows" || !strings.HasPrefix(parts[5], "/dev/") || gotPID <= 0 {
+			return errors.New("cannot verify pane shell tty; refusing to overwrite")
+		}
+		short := strings.TrimPrefix(parts[5], "/dev/")
+		norm := normalizeTTYName(short)
+		procs, pErr := psShellTTYBatch([]string{short})
+		if pErr != nil {
+			return fmt.Errorf("cannot verify pane shell idle state: %w; refusing to overwrite", pErr)
+		}
+		if !ttyShellIdle(procs[norm], gotPID) || !ttyAtShellLineEditor(parts[5], parts[3]) {
+			return errors.New("pane shell is not verified idle at prompt; refusing to overwrite")
 		}
 
 		cfg, err := config.Load()

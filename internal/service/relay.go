@@ -252,13 +252,17 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 			removed = true
 			s.peers.mu.Lock()
 			if e := s.peers.entries[name]; e != nil && e.ownerConn == conn {
-				e.status = "offline"
-				e.ownerConn = nil
-				e.sessions = nil
-				e.runtimes = nil
-				e.locations = nil
-				e.pendingLaunches = nil
-				e.launchAliases = nil
+				if pinned {
+					e.status = "offline"
+					e.ownerConn = nil
+					e.sessions = nil
+					e.runtimes = nil
+					e.locations = nil
+					e.pendingLaunches = nil
+					e.launchAliases = nil
+				} else {
+					delete(s.peers.entries, name)
+				}
 			}
 			s.peers.mu.Unlock()
 		}
@@ -494,9 +498,20 @@ func fromPeerLinkLocation(loc *peerlink.TargetLocation, host string) *TargetLoca
 	}
 }
 
-func (s *Service) relayRefreshNow(ctx context.Context, host string) bool {
-	rp := s.relay.get(host)
-	if rp == nil {
+func (s *Service) requireExpectedRelayConn(host string, expected *peerlink.Conn) (*relayPeer, error) {
+	rp, err := s.requireRelayConn(host)
+	if err != nil {
+		return nil, err
+	}
+	if expected != nil && rp.conn != expected {
+		return nil, fmt.Errorf("%w: peer connection changed for %s", ErrNotFound, host)
+	}
+	return rp, nil
+}
+
+func (s *Service) relayRefreshNow(ctx context.Context, host string, expectedConn *peerlink.Conn) bool {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
+	if err != nil {
 		return false
 	}
 	rctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
@@ -509,8 +524,8 @@ func (s *Service) relayRefreshNow(ctx context.Context, host string) bool {
 	return true
 }
 
-func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, includeTools bool, expectedConn *peerlink.Conn) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return nil, session.LiveStatus{}, "", nil, err
 	}
@@ -532,8 +547,8 @@ func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, in
 	return res.Turns, res.LiveStatus, resolved, rp.conn, nil
 }
 
-func (s *Service) relaySend(ctx context.Context, host, id string, opts SendOptions) error {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relaySend(ctx context.Context, host, id string, opts SendOptions, expectedConn *peerlink.Conn) error {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return err
 	}
@@ -594,8 +609,8 @@ func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host strin
 	}, rp.conn, nil
 }
 
-func (s *Service) relayResume(ctx context.Context, host, id string, opts ResumeOptions) error {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relayResume(ctx context.Context, host, id string, opts ResumeOptions, expectedConn *peerlink.Conn) error {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return err
 	}
@@ -614,8 +629,8 @@ func (s *Service) relayResume(ctx context.Context, host, id string, opts ResumeO
 	return mapRelayErr("resume peer Session", host, err)
 }
 
-func (s *Service) relayKill(ctx context.Context, host, id string) error {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relayKill(ctx context.Context, host, id string, expectedConn *peerlink.Conn) error {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return err
 	}
@@ -625,8 +640,8 @@ func (s *Service) relayKill(ctx context.Context, host, id string) error {
 	return mapRelayErr("kill peer Session", host, err)
 }
 
-func (s *Service) relayUpdateMeta(ctx context.Context, host, id string, patch MetaPatch) error {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relayUpdateMeta(ctx context.Context, host, id string, patch MetaPatch, expectedConn *peerlink.Conn) error {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return err
 	}
@@ -643,8 +658,8 @@ func (s *Service) relayUpdateMeta(ctx context.Context, host, id string, patch Me
 	return mapRelayErr("update peer Session metadata", host, err)
 }
 
-func (s *Service) relaySetPermissions(ctx context.Context, host, id, mode string) error {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relaySetPermissions(ctx context.Context, host, id, mode string, expectedConn *peerlink.Conn) error {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return err
 	}
@@ -778,8 +793,8 @@ func sanitizePortableConversation(conv convert.Conversation) convert.Conversatio
 	}
 }
 
-func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.Conversation, *peerlink.Conn, error) {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relayExportIR(ctx context.Context, host, id string, expectedConn *peerlink.Conn) (convert.Conversation, *peerlink.Conn, error) {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return convert.Conversation{}, nil, err
 	}
@@ -950,8 +965,8 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 	}, rp.conn, nil
 }
 
-func (s *Service) relaySaveAttachments(ctx context.Context, host, remoteID string, batch []AttachmentUpload) ([]AttachmentResult, error) {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relaySaveAttachments(ctx context.Context, host, remoteID string, batch []AttachmentUpload, expectedConn *peerlink.Conn) ([]AttachmentResult, error) {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return nil, err
 	}
@@ -1043,8 +1058,8 @@ func (r *relaySliceReadSeeker) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, ext, mediaMIME, kind string, opts MediaOpenOptions) (*MediaFile, error) {
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, ext, mediaMIME, kind string, opts MediaOpenOptions, expectedConn *peerlink.Conn) (*MediaFile, error) {
+	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return nil, err
 	}

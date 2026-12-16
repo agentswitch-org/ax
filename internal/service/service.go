@@ -34,6 +34,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/metrics"
 	"github.com/agentswitch-org/ax/internal/models"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/search"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
@@ -751,21 +752,21 @@ func (s *Service) resolveSessionFresh(ctx context.Context, cfg config.Config, id
 			wantOwner = "relay"
 		}
 	}
-	return s.resolveSessionFreshForOwner(ctx, cfg, id, wantOwner)
+	return s.resolveSessionFreshForOwner(ctx, cfg, id, wantOwner, nil)
 }
 
-func (s *Service) resolveSessionFreshForOwner(ctx context.Context, cfg config.Config, id, wantOwner string) (session.Session, []session.Session, error) {
-	sess, sessions, err := s.resolveSessionForOwner(cfg, id, wantOwner)
+func (s *Service) resolveSessionFreshForOwner(ctx context.Context, cfg config.Config, id, wantOwner string, wantConn *peerlink.Conn) (session.Session, []session.Session, error) {
+	sess, sessions, err := s.resolveSessionForOwner(cfg, id, wantOwner, wantConn)
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return sess, sessions, err
 	}
 	if host, _, isPeer, pErr := splitPeerKey(id); isPeer && pErr == nil {
 		if wantOwner == "relay" || (wantOwner == "" && s.isRelayHost(cfg, host)) {
-			if s.relayRefreshNow(ctx, host) {
-				return s.resolveSessionForOwner(cfg, id, wantOwner)
+			if s.relayRefreshNow(ctx, host, wantConn) {
+				return s.resolveSessionForOwner(cfg, id, wantOwner, wantConn)
 			}
 		} else if h, ok := findConfiguredHost(cfg, host); ok && s.refreshPeerNow(ctx, h) {
-			return s.resolveSessionForOwner(cfg, id, wantOwner)
+			return s.resolveSessionForOwner(cfg, id, wantOwner, wantConn)
 		}
 	}
 	return sess, sessions, err
@@ -779,10 +780,10 @@ func (s *Service) resolveSession(cfg config.Config, id string) (session.Session,
 			wantOwner = "relay"
 		}
 	}
-	return s.resolveSessionForOwner(cfg, id, wantOwner)
+	return s.resolveSessionForOwner(cfg, id, wantOwner, nil)
 }
 
-func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string) (session.Session, []session.Session, error) {
+func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string, wantConn *peerlink.Conn) (session.Session, []session.Session, error) {
 	if host, remoteID, isPeer, err := splitPeerKey(id); isPeer && err == nil {
 		if wantOwner == "" {
 			wantOwner = "ssh"
@@ -790,7 +791,11 @@ func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string
 				wantOwner = "relay"
 			}
 		}
-		id = host + "/" + s.canonicalPeerIDForOwner(cfg, host, remoteID, wantOwner)
+		if wantOwner != "relay" || wantConn == nil {
+			id = host + "/" + s.canonicalPeerIDForOwner(cfg, host, remoteID, wantOwner)
+		} else {
+			id = host + "/" + remoteID
+		}
 	} else {
 		id = s.CanonicalSessionKey(id)
 	}
@@ -801,6 +806,7 @@ func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string
 			s.peers.mu.Lock()
 			if peer := s.peers.entries[host]; peer != nil &&
 				(wantOwner == "" || peer.ownerKind == "" || peer.ownerKind == wantOwner) &&
+				(wantOwner != "relay" || wantConn == nil || peer.ownerConn == wantConn) &&
 				(wantOwner != "ssh" || sshOwnerTargetMatches(cfg, host, peer)) {
 				sessions = append(slices.Clip(sessions), peer.sessions...)
 				for _, pending := range peer.pendingLaunches {
@@ -830,7 +836,7 @@ func (s *Service) Touch(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, _, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return pErr
 		}
@@ -882,7 +888,7 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 	if err != nil {
 		return nil, session.LiveStatus{}, err
 	}
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return nil, session.LiveStatus{}, pErr
 		}
@@ -891,7 +897,7 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 			wantOwner = "relay"
 		}
 		targetID := remoteID
-		if sess, _, rErr := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner); rErr == nil && sess.Host == host && sess.ID != "" {
+		if sess, _, rErr := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner, relayConn); rErr == nil && sess.Host == host && sess.ID != "" {
 			targetID = sess.ID
 		} else if rErr != nil && !errors.Is(rErr, ErrNotFound) {
 			return nil, session.LiveStatus{}, rErr
@@ -906,7 +912,7 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 		)
 		if useRelay {
 			var rConn any
-			turns, ls, resolvedID, rConn, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools)
+			turns, ls, resolvedID, rConn, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools, relayConn)
 			ownerConn = rConn
 		} else {
 			if h, ok := findConfiguredHost(cfg, host); ok {
@@ -1526,13 +1532,13 @@ func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
 	if err != nil {
 		return err
 	}
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
 		if pErr != nil {
 			return pErr
 		}
 		var err error
 		if useRelay {
-			err = s.relayResume(ctx, host, remoteID, opts)
+			err = s.relayResume(ctx, host, remoteID, opts, relayConn)
 		} else {
 			err = peerResume(ctx, cfg, host, remoteID, opts)
 		}
@@ -2035,13 +2041,13 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	if err != nil {
 		return err
 	}
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return pErr
 		}
 		var err error
 		if useRelay {
-			err = s.relaySend(ctx, host, remoteID, opts)
+			err = s.relaySend(ctx, host, remoteID, opts, relayConn)
 		} else {
 			err = peerSend(ctx, cfg, host, remoteID, opts)
 		}
@@ -2104,13 +2110,13 @@ func (s *Service) SetPermissions(ctx context.Context, id, mode string) error {
 	if err != nil {
 		return err
 	}
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return pErr
 		}
 		var err error
 		if useRelay {
-			err = s.relaySetPermissions(ctx, host, remoteID, mode)
+			err = s.relaySetPermissions(ctx, host, remoteID, mode, relayConn)
 		} else {
 			err = peerSetPermissions(ctx, cfg, host, remoteID, mode)
 		}
@@ -2163,13 +2169,13 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 	if err != nil {
 		return err
 	}
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return pErr
 		}
 		var err error
 		if useRelay {
-			err = s.relayUpdateMeta(ctx, host, remoteID, patch)
+			err = s.relayUpdateMeta(ctx, host, remoteID, patch, relayConn)
 		} else {
 			err = peerUpdateMeta(ctx, cfg, host, remoteID, patch)
 		}
@@ -2263,13 +2269,13 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return pErr
 		}
 		var err error
 		if useRelay {
-			err = s.relayKill(ctx, host, remoteID)
+			err = s.relayKill(ctx, host, remoteID, relayConn)
 		} else {
 			err = peerKill(ctx, cfg, host, remoteID)
 		}

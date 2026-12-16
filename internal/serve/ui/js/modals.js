@@ -2369,7 +2369,6 @@ export async function refreshRestorePlan(force = false) {
     S.restorePlan = plan && Array.isArray(plan.restorable) ? plan : { restorable: [], skipped: [] };
     S.restorePlanAt = Date.now();
     renderSessionsToolbar();
-    if (S.modal?.type === "restore") renderRestoreModal();
     return S.restorePlan;
   } catch {
     return S.restorePlan;
@@ -2386,14 +2385,22 @@ export async function openRestoreModal() {
     flash("no dead sessions to restore");
     return;
   }
-  S.modal = { type: "restore", busy: false };
+  S.modal = {
+    type: "restore",
+    busy: false,
+    plan: {
+      mux: plan?.mux || "",
+      restorable: items.map((e) => ({ ...e, target: e.target ? { ...e.target } : null })),
+      skipped: (plan?.skipped || []).slice(),
+    },
+  };
   renderRestoreModal();
 }
 
 export function renderRestoreModal() {
   const m = S.modal;
   if (!m || m.type !== "restore") return;
-  const plan = S.restorePlan || { restorable: [], skipped: [] };
+  const plan = m.plan || { restorable: [], skipped: [] };
   const items = plan.restorable || [];
   const skipped = plan.skipped || [];
   if (!items.length && !m.busy) {
@@ -2438,13 +2445,32 @@ export function renderRestoreModal() {
 
 export async function executeRestoreFromModal() {
   if (S.readOnly) return;
+  const planItems = S.modal?.type === "restore" && Array.isArray(S.modal.plan?.restorable)
+    ? S.modal.plan.restorable.slice()
+    : [];
+  if (planItems.length === 0) return;
   if (S.modal?.type === "restore") {
     if (S.modal.busy) return;
     S.modal.busy = true;
     renderRestoreModal();
   }
+  const confirmed = planItems.map((e) => ({
+    session_id: e.session_id,
+    action: e.action || "",
+    target: e.target ? {
+      instance: e.target.instance || "",
+      session_id: e.target.session_id || "",
+      session: e.target.session || "",
+      window_id: e.target.window_id || "",
+      window: e.target.window || "",
+    } : {},
+    pane_id: e.pane_id || "",
+    pane_index: e.pane_index || 0,
+    yolo: !!e.yolo,
+    prior_instance: e.prior_instance || "",
+  }));
   try {
-    const res = await api("/api/v1/restore", { method: "POST", body: JSON.stringify({}) });
+    const res = await api("/api/v1/restore", { method: "POST", body: JSON.stringify({ confirmed }) });
     S.restorePlan = { restorable: [], skipped: [] };
     S.restorePlanAt = Date.now();
     closeModal();

@@ -93,7 +93,7 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 	if err != nil {
 		return TerminalPlan{}, err
 	}
-	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return TerminalPlan{}, pErr
 		}
@@ -105,7 +105,7 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 		)
 		if useRelay {
 			wantOwner = "relay"
-			rp, err = s.requireRelayConn(host)
+			rp, err = s.requireExpectedRelayConn(host, relayConn)
 			if err != nil {
 				return TerminalPlan{}, err
 			}
@@ -117,7 +117,7 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 			if opts.Yolo || strings.TrimSpace(opts.Args) != "" {
 				return TerminalPlan{}, fmt.Errorf("%w: attach-only terminal cannot apply resume options", ErrInvalidInput)
 			}
-			sess, _, err := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner)
+			sess, _, err := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner, relayConn)
 			if err != nil {
 				return TerminalPlan{}, err
 			}
@@ -238,7 +238,7 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 		return TerminalPlan{}, err
 	}
 	if plan.Mode == "remote-ssh" {
-		host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, plan.SessionID)
+		host, remoteID, isPeer, useRelay, _, pErr := s.resolvePeerKey(cfg, plan.SessionID)
 		if pErr != nil {
 			return TerminalPlan{}, pErr
 		}

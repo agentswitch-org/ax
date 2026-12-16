@@ -18,6 +18,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/wire"
@@ -121,28 +122,68 @@ func splitPeerKey(id string) (host, remoteID string, isPeer bool, err error) {
 	return host, remoteID, true, nil
 }
 
-func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID string, isPeer, useRelay bool, err error) {
+func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID string, isPeer, useRelay bool, relayConn *peerlink.Conn, err error) {
 	host, remoteID, isPeer, err = splitPeerKey(id)
 	if !isPeer || err != nil {
-		return host, remoteID, isPeer, false, err
+		return host, remoteID, isPeer, false, nil, err
 	}
 	if !s.hasPeerHost(cfg, host) {
-		return "", "", true, false, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
+		return "", "", true, false, nil, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
 	}
-	useRelay = s.isRelayHost(cfg, host)
-	wantOwner := "ssh"
-	if useRelay {
-		wantOwner = "relay"
+	_, isSSH := findConfiguredHost(cfg, host)
+	if s.relay != nil {
+		s.relay.mu.RLock()
+		if rp := s.relay.peers[host]; rp != nil && (!isSSH || rp.pinned) {
+			useRelay = true
+			relayConn = rp.conn
+		} else if !isSSH && s.isConfiguredRelayPeer(cfg, host) {
+			useRelay = true
+		}
+		if useRelay {
+			if relayConn != nil && s.peers != nil {
+				s.peers.mu.Lock()
+				if e := s.peers.entries[host]; e != nil && e.ownerKind == "relay" && e.ownerConn == relayConn {
+					now := time.Now()
+					if alias, ok := e.launchAliases[remoteID]; ok {
+						if now.After(alias.expiresAt) {
+							delete(e.launchAliases, remoteID)
+						} else if validPeerSessionID(alias.realID) {
+							remoteID = alias.realID
+						}
+					}
+					sessions := append(slices.Clip([]session.Session(nil)), e.sessions...)
+					for _, pending := range e.pendingLaunches {
+						if !now.After(pending.expiresAt) && !slices.ContainsFunc(sessions, func(sv session.Session) bool { return sv.Host == host && sv.ID == pending.sess.ID }) {
+							sessions = append(sessions, pending.sess)
+						}
+					}
+					s.peers.mu.Unlock()
+					s.relay.mu.RUnlock()
+					sess, rErr := matchSession(sessions, host+"/"+remoteID, session.Key)
+					if rErr == nil && sess.Host == host && validPeerSessionID(sess.ID) {
+						return host, sess.ID, true, true, relayConn, nil
+					}
+					if rErr != nil && !errors.Is(rErr, ErrNotFound) {
+						return "", "", true, true, relayConn, rErr
+					}
+					return host, remoteID, true, true, relayConn, nil
+				}
+				s.peers.mu.Unlock()
+			}
+			s.relay.mu.RUnlock()
+			return host, remoteID, true, true, relayConn, nil
+		}
+		s.relay.mu.RUnlock()
 	}
-	remoteID = s.canonicalPeerIDForOwner(cfg, host, remoteID, wantOwner)
-	sess, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner)
+	remoteID = s.canonicalPeerIDForOwner(cfg, host, remoteID, "ssh")
+	sess, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, "ssh", nil)
 	if rErr == nil && sess.Host == host && validPeerSessionID(sess.ID) {
-		return host, sess.ID, true, useRelay, nil
+		return host, sess.ID, true, false, nil, nil
 	}
 	if rErr != nil && !errors.Is(rErr, ErrNotFound) {
-		return "", "", true, useRelay, rErr
+		return "", "", true, false, nil, rErr
 	}
-	return host, remoteID, true, useRelay, nil
+	return host, remoteID, true, false, nil, nil
 }
 
 func peerExecErr(action, host string, err error) error {
@@ -692,7 +733,7 @@ func (s *Service) invalidatePeer(cfg config.Config, host string) {
 		return
 	}
 	if s.isRelayHost(cfg, host) {
-		go func() { _ = s.relayRefreshNow(context.Background(), host) }()
+		go func() { _ = s.relayRefreshNow(context.Background(), host, nil) }()
 		s.NotifyRefresh()
 		return
 	}
@@ -1088,7 +1129,7 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 		return false
 	}
 	if h.Transport == relayTransportMarker {
-		return s.relayRefreshNow(ctx, h.Name)
+		return s.relayRefreshNow(ctx, h.Name, nil)
 	}
 	wantTarget := sshTargetKey(h)
 	now := time.Now()
