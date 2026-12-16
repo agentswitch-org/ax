@@ -60,6 +60,7 @@ const (
 	Kill            Action = "kill"
 	Permissions     Action = "permissions"
 	Fork            Action = "fork"
+	Restore         Action = "restore"
 	New             Action = "new"
 	NewArgs         Action = "new_args"
 	Quit            Action = "quit"
@@ -129,6 +130,7 @@ var Defs = []Def{
 	{Kill, "session", "stop the selected sessions", []string{"x"}},
 	{Permissions, "session", "toggle YOLO on the highlighted Session", []string{"Y"}},
 	{Fork, "session", "fork Session to any host, harness, or model", []string{"F"}},
+	{Restore, "session", "restore dead sessions into resurrected targets", []string{"r"}},
 	{New, "session", "start a new session with no extra flags", []string{"c"}},
 	{NewArgs, "session", "start a new session with configured flags", []string{"C"}},
 	{Bind, "session", "leader key: run a configured [[bind]] command", []string{"`"}},

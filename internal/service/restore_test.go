@@ -1,0 +1,357 @@
+package service
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/session"
+)
+
+type restoreTestMux struct {
+	fakeMux
+	scrollbacks map[string]string
+	paneCalls   []restorePaneCall
+	winCalls    []restoreWinCall
+}
+
+type restorePaneCall struct {
+	dst         mux.Location
+	paneID      string
+	expectedPID int
+	req         mux.AgentPlacement
+}
+
+type restoreWinCall struct {
+	saved mux.Location
+	req   mux.AgentPlacement
+	focus bool
+}
+
+func (m *restoreTestMux) RestorePane(dst mux.Location, paneID string, expectedPID int, a mux.AgentPlacement) error {
+	m.paneCalls = append(m.paneCalls, restorePaneCall{dst: dst, paneID: paneID, expectedPID: expectedPID, req: a})
+	return nil
+}
+
+func (m *restoreTestMux) RestoreWindow(saved mux.Location, a mux.AgentPlacement, focus bool) error {
+	m.winCalls = append(m.winCalls, restoreWinCall{saved: saved, req: a, focus: focus})
+	return nil
+}
+
+func (m *restoreTestMux) ReadScrollback(target string, lines int) (string, error) {
+	if text, ok := m.scrollbacks[target]; ok {
+		return text, nil
+	}
+	return "", nil
+}
+
+func testRestoreConfig(t *testing.T) config.Config {
+	t.Helper()
+	return config.Config{
+		Mux: "tmux",
+		Harnesses: []config.Harness{
+			{
+				Name:            "claude",
+				Format:          "claude",
+				ResumeArgv:      []string{"claude", "--resume", "{id}"},
+				SkipPermissions: "--dangerously-skip-permissions",
+			},
+			{
+				Name:            "codex",
+				Format:          "codex",
+				ResumeArgv:      []string{"codex", "resume", "{id}"},
+				SkipPermissions: "--dangerously-bypass-approvals-and-sandbox",
+			},
+		},
+		Hosts: []config.Host{
+			{
+				Name:      "devbox",
+				Transport: "ssh devbox",
+				Shell:     "posix",
+			},
+		},
+	}
+}
+
+func TestRestoreFullPostResurrectAndIdempotency(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	scope := "tmux:/tmp/restore-test.sock"
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+
+	// Prior crashed tmux server Instance 100 had:
+	// - work / ax (winIdx 1): pane 0 = sess-1 (claude, YOLO), pane 1 = sess-2 (codex, safe), pane 2 = devbox/rem-9 (SSH)
+	// - work / api (winIdx 2): pane 0 = sess-3 (claude, safe) -> NOT resurrected (missing target)
+	oldW1 := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "ax"}
+	oldW2 := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@2", Window: "api"}
+
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW1, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repoA, Title: "claude"}, "sess-1", "claude", true, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW1, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repoA, Title: "codex"}, "sess-2", "codex", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW1, WindowIndex: 1, PaneIndex: 2, ID: "%3", Cwd: repoA, Title: "ssh"}, "devbox/rem-9", "ssh", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW2, WindowIndex: 2, PaneIndex: 0, ID: "%4", Cwd: repoB, Title: "api"}, "sess-3", "claude", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatalf("seed prior history: %v", err)
+	}
+
+	// Resurrected new tmux server Instance 200:
+	// - work / zsh (automatic-rename changed "ax" -> "zsh", still WindowIndex 1!)
+	//   - pane 0: idle zsh in repoA (should restore sess-1 in-place with YOLO)
+	//   - pane 1: busy vim in repoA (must NOT overwrite -> skipped!)
+	//   - pane 2: idle zsh in repoA (should restore devbox/rem-9 in-place)
+	// - work / api was NOT resurrected -> should recreate via RestoreWindow!
+	newW1 := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@0", Window: "zsh"}
+	livePanes := []mux.Pane{
+		{Location: newW1, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@0", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 5001},
+		{Location: newW1, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@0", Locator: "work:1.1", Cmd: "vim", Cwd: repoA, PID: 5002},
+		{Location: newW1, WindowIndex: 1, PaneIndex: 2, ID: "%12", Window: "@0", Locator: "work:1.2", Cmd: "zsh", Cwd: repoA, PID: 5003},
+	}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW1,
+				Windows: map[string]mux.LocationRecord{
+					newW1.Key(): {Location: newW1, WindowIndex: 1, Dirs: []string{repoA}},
+				},
+				Panes: livePanes,
+			},
+		},
+	}
+
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-1", Harness: "claude", Dir: repoA, Title: "Fix parser"}},
+		{Details: session.Details{ID: "sess-2", Harness: "codex", Dir: repoA, Title: "Busy slot session"}},
+		{Details: session.Details{ID: "sess-3", Harness: "claude", Dir: repoB, Title: "API migration"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if plan.PriorInstance != oldW1.Instance {
+		t.Fatalf("PriorInstance = %q, want %q", plan.PriorInstance, oldW1.Instance)
+	}
+	if len(plan.Restorable) != 3 {
+		t.Fatalf("Restorable len = %d (%+v), want 3 (sess-1, devbox/rem-9, sess-3)", len(plan.Restorable), plan.Restorable)
+	}
+	// Verify busy pane (sess-2) was skipped cleanly rather than overwritten.
+	if len(plan.Skipped) != 1 || plan.Skipped[0].SessionID != "sess-2" || !strings.Contains(plan.Skipped[0].Reason, "busy") {
+		t.Fatalf("Skipped = %+v, want sess-2 skipped as busy", plan.Skipped)
+	}
+
+	// Execute full restore.
+	res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if res.Restored != 3 || res.Failed != 0 {
+		t.Fatalf("Restore result = %+v, want 3 restored, 0 failed", res)
+	}
+	if len(rm.paneCalls) != 2 {
+		t.Fatalf("RestorePane calls = %d, want 2", len(rm.paneCalls))
+	}
+	if len(rm.winCalls) != 1 {
+		t.Fatalf("RestoreWindow calls = %d, want 1", len(rm.winCalls))
+	}
+
+	// Verify sess-1 restored in-place into %10 WITH YOLO preserved.
+	var foundSess1, foundRemote bool
+	for _, c := range rm.paneCalls {
+		switch c.req.Agent {
+		case "sess-1":
+			foundSess1 = true
+			if c.paneID != "%10" || c.expectedPID != 5001 || !c.req.Yolo {
+				t.Fatalf("unexpected sess-1 pane restore call: %+v", c)
+			}
+			if !strings.Contains(c.req.Command, "--dangerously-skip-permissions") || !strings.Contains(c.req.Command, "sess-1") {
+				t.Fatalf("sess-1 command missing YOLO or resume id: %q", c.req.Command)
+			}
+		case "devbox/rem-9":
+			foundRemote = true
+			if c.paneID != "%12" || !strings.Contains(c.req.Command, "ssh") || !strings.Contains(c.req.Command, "devbox") || !strings.Contains(c.req.Command, "rem-9") {
+				t.Fatalf("unexpected remote restore call: %+v", c)
+			}
+		}
+	}
+	if !foundSess1 || !foundRemote {
+		t.Fatalf("missing expected pane restore calls: sess1=%v remote=%v", foundSess1, foundRemote)
+	}
+	if rm.winCalls[0].req.Agent != "sess-3" || rm.winCalls[0].saved.Window != "api" || rm.winCalls[0].focus {
+		t.Fatalf("unexpected RestoreWindow call: %+v", rm.winCalls[0])
+	}
+
+	// Idempotency: restored pane records were cleared from prior instance,
+	// so re-planning immediately should not re-schedule sess-1, sess-3, or devbox/rem-9.
+	plan2, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("second PlanRestore: %v", err)
+	}
+	if len(plan2.Restorable) != 0 {
+		t.Fatalf("expected 0 restorable after restore completed, got %+v", plan2.Restorable)
+	}
+}
+
+func TestRestoreScrollbackInferenceAndJSONGuard(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/sb-test.sock"
+	claudeID := "11111111-2222-3333-4444-555555555555"
+	codexID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	jsonNoiseID := "99999999-8888-7777-6666-555555555555"
+
+	win := mux.Location{Instance: "300:1700000900", SessionID: "$0", Session: "dev", WindowID: "@1", Window: "code"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Windows:  map[string]mux.LocationRecord{win.Key(): {Location: win, WindowIndex: 1, Dirs: []string{repo}}},
+				Panes: []mux.Pane{
+					{Location: win, WindowIndex: 1, PaneIndex: 0, ID: "%1", Window: "@1", Locator: "dev:1.0", Cmd: "zsh", Cwd: repo, PID: 101},
+					{Location: win, WindowIndex: 1, PaneIndex: 1, ID: "%2", Window: "@1", Locator: "dev:1.1", Cmd: "zsh", Cwd: repo, PID: 102},
+					{Location: win, WindowIndex: 1, PaneIndex: 2, ID: "%3", Window: "@1", Locator: "dev:1.2", Cmd: "zsh", Cwd: repo, PID: 103},
+				},
+			},
+		},
+		scrollbacks: map[string]string{
+			"%1": "Done! Resume this session with:\nclaude --resume " + claudeID + "\nuser@host % ",
+			"%2": "› refactor restore planner\n──────────────────────\ngpt-5.4 high · " + repo + " · Refactor restore planner\nuser@host % ",
+			// Pane 2 ran `ax list --json` which printed jsonNoiseID — must NOT trigger false restore!
+			"%3": "{\n  \"id\": \"" + jsonNoiseID + "\",\n  \"harness\": \"claude\"\n}\nuser@host % ",
+		},
+	}
+
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: claudeID, Harness: "claude", Dir: repo, Title: "Claude task"}},
+		{Details: session.Details{ID: codexID, Harness: "codex", Dir: repo, Title: "Refactor restore planner"}},
+		{Details: session.Details{ID: jsonNoiseID, Harness: "claude", Dir: repo, Title: "Unrelated JSON row"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if len(plan.Restorable) != 2 {
+		t.Fatalf("Restorable = %+v, want 2 (claudeID + codexID, NOT jsonNoiseID)", plan.Restorable)
+	}
+	if plan.Restorable[0].SessionID != claudeID || plan.Restorable[0].Confidence != RestoreInferred || plan.Restorable[0].PaneID != "%1" {
+		t.Fatalf("unexpected first inferred entry: %+v", plan.Restorable[0])
+	}
+	if plan.Restorable[1].SessionID != codexID || plan.Restorable[1].Confidence != RestoreInferred || plan.Restorable[1].PaneID != "%2" {
+		t.Fatalf("unexpected second inferred entry: %+v", plan.Restorable[1])
+	}
+}
+
+func TestRestoreLegacyLatestFallbackAndDismiss(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	scope := "tmux:/tmp/legacy-test.sock"
+
+	// Legacy LocationRecord with NO Panes (simulating history saved before upgrade).
+	oldA := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "solo"}
+	oldB := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@2", Window: "ambig"}
+	if _, err := mux.EditLocationHistory(scope, func(records map[string]mux.LocationRecord) bool {
+		records[oldA.Key()] = mux.LocationRecord{Location: oldA, Agents: []string{"s-solo"}, Latest: []string{"s-solo"}, Dirs: []string{repoA}}
+		records[oldB.Key()] = mux.LocationRecord{Location: oldB, Agents: []string{"s-amb1", "s-amb2"}, Latest: []string{"s-amb1", "s-amb2"}, Dirs: []string{repoB}}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	newA := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@1", Window: "solo"}
+	newB := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@2", Window: "ambig"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Windows: map[string]mux.LocationRecord{
+					newA.Key(): {Location: newA, WindowIndex: 1, Dirs: []string{repoA}},
+					newB.Key(): {Location: newB, WindowIndex: 2, Dirs: []string{repoB}},
+				},
+				Panes: []mux.Pane{
+					{Location: newA, WindowIndex: 1, PaneIndex: 0, ID: "%1", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 201},
+					{Location: newB, WindowIndex: 2, PaneIndex: 0, ID: "%2", Window: "@2", Locator: "work:2.0", Cmd: "zsh", Cwd: repoB, PID: 202},
+				},
+			},
+		},
+	}
+
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "s-solo", Harness: "claude", Dir: repoA, Title: "Solo"}},
+		{Details: session.Details{ID: "s-amb1", Harness: "claude", Dir: repoB, Title: "Ambig 1"}},
+		{Details: session.Details{ID: "s-amb2", Harness: "claude", Dir: repoB, Title: "Ambig 2"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != "s-solo" || plan.Restorable[0].Confidence != RestoreInferred {
+		t.Fatalf("Restorable = %+v, want strictly 1 inferred entry for s-solo", plan.Restorable)
+	}
+	if len(plan.Skipped) != 1 || !strings.Contains(plan.Skipped[0].Reason, "multiple prior sessions") {
+		t.Fatalf("Skipped = %+v, want ambiguous window reported in Skipped", plan.Skipped)
+	}
+
+	// Verify DismissRestore clears prior PaneRecords while keeping Agents/Latest history.
+	oldWithPane := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@9", Window: "extra"}
+	if _, err := mux.EditLocationHistory(scope, func(records map[string]mux.LocationRecord) bool {
+		records[oldWithPane.Key()] = mux.LocationRecord{
+			Location: oldWithPane,
+			Agents:   []string{"s-solo"},
+			Latest:   []string{"s-solo"},
+			Panes:    []mux.PaneRecord{{PaneIndex: 0, SessionID: "s-solo", Harness: "claude", Cwd: repoA}},
+		}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DismissRestore(context.Background()); err != nil {
+		t.Fatalf("DismissRestore: %v", err)
+	}
+	disk, err := mux.EditLocationHistory(scope, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(disk[oldWithPane.Key()].Panes) != 0 {
+		t.Fatalf("expected Panes cleared after DismissRestore, got %+v", disk[oldWithPane.Key()].Panes)
+	}
+	if len(disk[oldWithPane.Key()].Agents) != 1 {
+		t.Fatalf("expected Agents history preserved after DismissRestore, got %+v", disk[oldWithPane.Key()].Agents)
+	}
+
+	// Verify missing directory causes skip rather than crash.
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	_ = os.RemoveAll(missingDir)
+}

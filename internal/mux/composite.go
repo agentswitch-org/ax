@@ -67,13 +67,15 @@ type compositeMux struct {
 }
 
 var (
-	_ Multiplexer     = (*compositeMux)(nil)
-	_ Inspector       = (*compositeMux)(nil)
-	_ WindowActions   = (*compositeMux)(nil)
-	_ AgentPlacer     = (*compositeMux)(nil)
-	_ WindowRestorer  = (*compositeMux)(nil)
-	_ ScreenReader    = (*compositeMux)(nil)
-	_ locationManager = (*compositeMux)(nil)
+	_ Multiplexer      = (*compositeMux)(nil)
+	_ Inspector        = (*compositeMux)(nil)
+	_ WindowActions    = (*compositeMux)(nil)
+	_ AgentPlacer      = (*compositeMux)(nil)
+	_ WindowRestorer   = (*compositeMux)(nil)
+	_ PaneRestorer     = (*compositeMux)(nil)
+	_ ScreenReader     = (*compositeMux)(nil)
+	_ ScrollbackReader = (*compositeMux)(nil)
+	_ locationManager  = (*compositeMux)(nil)
 )
 
 // NewComposite aggregates multiple named multiplexer backends (built-in or
@@ -146,6 +148,16 @@ func unwrapCompositeLocation(loc Location) (owner string, raw Location, ok bool)
 	}
 	loc.Instance = inst
 	return owner, loc, true
+}
+
+// UnwrapLocation extracts a composite owner prefix ("tmux::...") from loc.Instance.
+func UnwrapLocation(loc Location) (owner string, raw Location, ok bool) {
+	return unwrapCompositeLocation(loc)
+}
+
+// UnwrapValue extracts a composite owner prefix ("tmux::...") from an ID or locator.
+func UnwrapValue(value string) (owner, raw string, ok bool) {
+	return unwrapComposite(value)
 }
 
 func (c *compositeMux) memberByName(name string) (compositeMember, bool) {
@@ -313,6 +325,7 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 			rec.Agents = slices.Clone(rec.Agents)
 			rec.Latest = slices.Clone(rec.Latest)
 			rec.Dirs = slices.Clone(rec.Dirs)
+			rec.Panes = wrapCompositePaneRecords(res.member.name, rec.Panes)
 			merged.Windows[key] = rec
 		}
 		for _, p := range res.inv.Panes {
@@ -525,6 +538,61 @@ func (c *compositeMux) RestoreWindow(saved Location, req AgentPlacement, focus b
 		req.Pane = rawPane
 	}
 	return restorer.RestoreWindow(rawSaved, req, focus)
+}
+
+func (c *compositeMux) RestorePane(dst Location, paneID string, expectedPID int, req AgentPlacement) error {
+	m, rawDst, err := c.locationOwner(dst)
+	if err != nil {
+		return err
+	}
+	restorer, ok := m.backend.(PaneRestorer)
+	if !ok {
+		return fmt.Errorf("multiplexer %q cannot restore a pane in place", m.name)
+	}
+	if pOwner, rawPane, hasPrefix := unwrapComposite(paneID); hasPrefix {
+		if pOwner != m.name {
+			return fmt.Errorf("cannot restore pane across multiplexers (%s -> %s)", pOwner, m.name)
+		}
+		paneID = rawPane
+	}
+	return restorer.RestorePane(rawDst, paneID, expectedPID, req)
+}
+
+func (c *compositeMux) ReadScrollback(target string, lines int) (string, error) {
+	if owner, raw, ok := unwrapComposite(target); ok {
+		m, found := c.memberByName(owner)
+		if !found {
+			return "", fmt.Errorf("unknown multiplexer %q for target %q", owner, target)
+		}
+		if sr, ok := m.backend.(ScrollbackReader); ok {
+			return sr.ReadScrollback(raw, lines)
+		}
+		if sr, ok := m.backend.(ScreenReader); ok {
+			return sr.ReadScreen(raw)
+		}
+		return "", fmt.Errorf("multiplexer %q does not support reading scrollback", owner)
+	}
+	if owner, raw, ok := strings.Cut(target, ":"); ok && owner != "" && raw != "" {
+		if m, found := c.memberByName(owner); found {
+			if sr, ok := m.backend.(ScrollbackReader); ok {
+				return sr.ReadScrollback(raw, lines)
+			}
+			if sr, ok := m.backend.(ScreenReader); ok {
+				return sr.ReadScreen(raw)
+			}
+		}
+	}
+	for _, m := range c.members {
+		if !m.backend.Active() {
+			continue
+		}
+		if sr, ok := m.backend.(ScrollbackReader); ok {
+			if out, err := sr.ReadScrollback(target, lines); err == nil {
+				return out, nil
+			}
+		}
+	}
+	return c.ReadScreen(target)
 }
 
 func (c *compositeMux) ReadScreen(target string) (string, error) {

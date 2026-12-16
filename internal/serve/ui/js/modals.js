@@ -1,6 +1,6 @@
 import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, canMutateSession, colWidth, displayName, esc, flash, harnessClass, isMobile, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, systemAppearance, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectedLocRow, unusedClosedLocations } from "./locations.js";
-import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
+import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderSessionsToolbar, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
@@ -141,6 +141,7 @@ function helpGridData() {
           ["f", "focus Session on host mux"],
           pRow("new", "new_args", "c", "C", "new Session / with args"),
           kRow("fork", "F", "fork Session to any host, harness, or model"),
+          kRow("restore", "r", "restore dead Sessions into resurrected Targets"),
           pRow("open_target", "open_args", "O", "E", "restore Target / resume with args"),
           kRow("move", "M", "move selected to Target"),
           kRow("permissions", "Y", "toggle YOLO permission mode"),
@@ -1966,4 +1967,134 @@ export function renderMediaLightbox() {
     }
   });
   $("lb-close")?.addEventListener("click", closeModal);
+}
+
+// --- Post-Resurrect Session Restore ---
+export async function refreshRestorePlan(force = false) {
+  if (S.readOnly) {
+    S.restorePlan = null;
+    return null;
+  }
+  const now = Date.now();
+  if (!force && (S.restorePlanInFlight || now - S.restorePlanAt < 5000)) {
+    return S.restorePlan;
+  }
+  S.restorePlanInFlight = true;
+  try {
+    const plan = await api("/api/v1/restore/plan");
+    S.restorePlan = plan && Array.isArray(plan.restorable) ? plan : { restorable: [], skipped: [] };
+    S.restorePlanAt = Date.now();
+    renderSessionsToolbar();
+    if (S.modal?.type === "restore") renderRestoreModal();
+    return S.restorePlan;
+  } catch {
+    return S.restorePlan;
+  } finally {
+    S.restorePlanInFlight = false;
+  }
+}
+
+export async function openRestoreModal() {
+  if (S.readOnly) { flash("read-only mode", true); return; }
+  const plan = await refreshRestorePlan(true);
+  const items = plan?.restorable || [];
+  if (!items.length) {
+    flash("no dead sessions to restore");
+    return;
+  }
+  S.modal = { type: "restore", busy: false };
+  renderRestoreModal();
+}
+
+export function renderRestoreModal() {
+  const m = S.modal;
+  if (!m || m.type !== "restore") return;
+  const plan = S.restorePlan || { restorable: [], skipped: [] };
+  const items = plan.restorable || [];
+  const skipped = plan.skipped || [];
+  if (!items.length && !m.busy) {
+    closeModal();
+    return;
+  }
+  const noun = items.length === 1 ? "session" : "sessions";
+  const rowsHTML = items.map((e) => {
+    const target = e.target?.display_path || `${e.target?.session || ""} / ${e.target?.window || ""}`.trim();
+    const slot = e.action === "in_place" ? `pane ${e.pane_index}` : "new target";
+    const badges = [];
+    if (e.harness) badges.push(`<span class="restore-badge ${harnessClass(e.harness)}">${esc(e.harness)}</span>`);
+    if (e.yolo) badges.push(`<span class="restore-badge restore-yolo">YOLO</span>`);
+    if (e.confidence === "inferred") badges.push(`<span class="restore-badge">inferred</span>`);
+    const title = e.title || e.session_id;
+    return `<div class="restore-row">
+      <div class="restore-row-main">
+        <span class="restore-target">${esc(target)}</span>
+        <span class="restore-slot">[${esc(slot)}]</span>
+        <span class="c-dim">→</span>
+        <span class="restore-title">${esc(title)}</span>
+      </div>
+      <div class="restore-row-meta">${badges.join("")}</div>
+    </div>`;
+  }).join("");
+
+  const skipNote = skipped.length
+    ? `<div class="c-dim restore-note">${skipped.length} skipped (pane busy, missing dir, or ambiguous)</div>`
+    : "";
+  const body = `<div class="restore-list">${rowsHTML}</div>${skipNote}`;
+  const actions = `
+    <button type="button" class="term-btn ghost" id="rs-dismiss" ${m.busy ? "disabled" : ""} title="Dismiss restore prompt (d)">${isMobile() ? "Dismiss" : "dismiss (d)"}</button>
+    <button type="button" class="term-btn" id="rs-cancel" ${m.busy ? "disabled" : ""} title="Cancel (Esc)">${isMobile() ? "Cancel" : "cancel (esc)"}</button>
+    <button type="button" class="term-btn primary" id="rs-confirm" ${m.busy ? "disabled" : ""} title="Restore all (Enter / y)">${m.busy ? "Restoring…" : `Restore ${items.length} ${noun}`}</button>`;
+  const foot = `<span><b class="c-bold">enter / y</b> restore  <b class="c-bold">d</b> dismiss  <b class="c-bold">esc</b> cancel</span>`;
+  showModal(`↺ Restore ${items.length} dead ${noun}?`, plan.mux || "", body, foot, 680, actions);
+
+  $("rs-cancel")?.addEventListener("click", () => closeModal());
+  $("rs-dismiss")?.addEventListener("click", () => dismissRestorePrompt());
+  $("rs-confirm")?.addEventListener("click", () => executeRestoreFromModal());
+}
+
+export async function executeRestoreFromModal() {
+  if (S.readOnly) return;
+  if (S.modal?.type === "restore") {
+    if (S.modal.busy) return;
+    S.modal.busy = true;
+    renderRestoreModal();
+  }
+  try {
+    const res = await api("/api/v1/restore", { method: "POST", body: JSON.stringify({}) });
+    S.restorePlan = { restorable: [], skipped: [] };
+    S.restorePlanAt = Date.now();
+    closeModal();
+    renderSessionsToolbar();
+    await refreshSnapshot();
+    const n = res?.restored || 0;
+    const failed = res?.failed || 0;
+    if (failed > 0) {
+      flash(`restored ${n}, ${failed} failed`, true);
+    } else if (n > 0) {
+      flash(`↺ restored ${n} ${n === 1 ? "session" : "sessions"}`);
+    } else {
+      flash("nothing to restore");
+    }
+    refreshRestorePlan(true);
+  } catch (err) {
+    if (S.modal?.type === "restore") {
+      S.modal.busy = false;
+      renderRestoreModal();
+    }
+    flash("restore failed: " + err.message, true);
+  }
+}
+
+export async function dismissRestorePrompt() {
+  if (S.readOnly) return;
+  try {
+    await api("/api/v1/restore/dismiss", { method: "POST" });
+    S.restorePlan = { restorable: [], skipped: [] };
+    S.restorePlanAt = Date.now();
+    if (S.modal?.type === "restore") closeModal();
+    renderSessionsToolbar();
+    flash("dismissed restore prompt");
+  } catch (err) {
+    flash("dismiss failed: " + err.message, true);
+  }
 }

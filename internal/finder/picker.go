@@ -853,6 +853,7 @@ func (p *picker) kickReindex() {
 	p.reindexInFlight = true
 	p.lastReindex = time.Now()
 	load := p.Reindex
+	planRestore := p.PlanRestore
 	update := HostUpdate{Sessions: append([]session.Session(nil), p.Sessions...), Config: p.Config, RemoteState: p.RemoteState, RemoteLocations: p.RemoteLocations, Hosts: p.Hosts}
 	revision := p.locations.revision
 	go func() {
@@ -875,13 +876,16 @@ func (p *picker) kickReindex() {
 			if p.mx != nil {
 				update.Sessions, loc, update.Inventory, update.InventoryErr = adopt.DiscoverWithInventory(p.mx, update.Sessions, update.Config.HarnessNames(), preInv, preInvErr)
 				update.locationRevision = revision
-				if update.Inventory != nil && update.InventoryErr == nil {
-					update.rememberedLocations, update.rememberedLocationsErr = mux.RememberLocations(*update.Inventory)
-				}
 			}
 			session.ApplyMetadata(update.Sessions)
 			update.metadataApplied = true
 			update.Meta = BuildMeta(update.Sessions, loc, update.RemoteState, update.Inventory)
+			if p.mx != nil && update.Inventory != nil && update.InventoryErr == nil {
+				update.rememberedLocations, update.rememberedLocationsErr = mux.RememberLocations(*update.Inventory)
+				if planRestore != nil {
+					update = update.WithRestorePlan(planRestore(update.Config, update.Sessions, loc, update.Inventory))
+				}
+			}
 		}
 		p.reindexReady <- update
 	}()
@@ -952,6 +956,9 @@ func (p *picker) applyReindex(rr HostUpdate) {
 			}
 			p.locations.rebuild()
 		}
+	}
+	if rr.hasRestorePlan {
+		p.RestorePlan = rr.RestorePlan
 	}
 	p.Config = rr.Config
 	p.applySavedColLayout()
@@ -1368,7 +1375,10 @@ func (p *picker) toolbarAlert() string {
 		}
 		return view.ANSI("1;33", p.notice)
 	}
-	return p.flashText
+	if p.flashText != "" {
+		return p.flashText
+	}
+	return p.restoreBannerText()
 }
 
 func (p *picker) toolbarFitsAlert() bool {
@@ -1654,6 +1664,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			if enter != enterFocus {
 				add(p.km.Key(keys.New), "new session")
 			}
+			if n := p.restoreCount(); n > 0 {
+				add(p.km.Key(keys.Restore), fmt.Sprintf("restore %d", n))
+			}
 			if foldLbl := p.locations.foldHint(); foldLbl != "" {
 				add(p.km.Key(keys.Fold), foldLbl)
 			}
@@ -1724,6 +1737,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		add(p.km.Key(keys.Filter), "filter")
 		add(p.km.Key(keys.Search), "search")
 		add(p.km.Key(keys.New), "new session")
+		if n := p.restoreCount(); n > 0 {
+			add(p.km.Key(keys.Restore), fmt.Sprintf("restore %d", n))
+		}
 		if _, highlighted := p.cur(); p.OnPlace != nil && (highlighted || len(p.marks) > 0 || p.visual >= 0) {
 			add(p.km.Key(keys.Move), "move to target")
 		}
@@ -2091,6 +2107,9 @@ func (p *picker) dispatch(a keys.Action) bool {
 		return p.killSel()
 	case keys.Permissions:
 		return p.choosePermissions()
+	case keys.Restore:
+		p.openRestoreModal()
+		return false
 	case keys.Fork:
 		sel := p.selection()
 		if len(sel) != 1 {
@@ -3061,6 +3080,7 @@ func BuildMeta(sessions []session.Session, locators map[string]string, remoteSta
 		}
 		rows[session.Key(s)] = m
 	}
+	recordMetaPaneOccupancy(inventories, sessions, rows)
 	return rows
 }
 

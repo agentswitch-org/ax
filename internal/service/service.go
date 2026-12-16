@@ -401,6 +401,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 				panesByLoc[lk] = append(panesByLoc[lk], p)
 			}
 		}
+		recordLivePaneOccupancy(inv, sessions, runtimes)
 		allLocs, remErr := mux.RememberLocations(*inv)
 		if remErr != nil {
 			allLocs = inv.Windows

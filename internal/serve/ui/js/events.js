@@ -2,7 +2,7 @@ import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMut
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
-import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -262,6 +262,7 @@ export function connectSSE() {
         if (S.modal?.type === "settings") renderSettingsModal();
       }
       scheduleLiveRecompute();
+      refreshRestorePlan(false);
       if (S.target && S.target.layout) {
         reconcileTargetPanesFromSnapshot();
         if (S.target.layout.controllable) refreshTargetLayout(true);
@@ -326,6 +327,7 @@ export function connectSSE() {
         if (S.modal?.type === "settings") renderSettingsModal();
       }
       scheduleLiveRecompute();
+      refreshRestorePlan(false);
       if (S.target) refreshTargetLayout(true);
     }
   });
@@ -407,6 +409,7 @@ export async function boot() {
     }
 
     recomputeAndRender();
+    refreshRestorePlan(true);
     connectSSE();
     restoreRouteFromURL(false);
   } catch (err) {
@@ -869,6 +872,16 @@ export function initEvents() {
         }
         return;
       }
+      if (m.type === "restore") {
+        if (m.busy) {
+          if (e.key === "Escape") { e.preventDefault(); closeModal(); }
+          return;
+        }
+        if (e.key === "Escape" || e.key === "n" || e.key === "N" || e.key === "q") { e.preventDefault(); closeModal(); }
+        else if (e.key === "Enter" || e.key === "y" || e.key === "Y" || e.key === "r" || e.key === "R") { e.preventDefault(); executeRestoreFromModal(); }
+        else if (e.key === "d" || e.key === "D") { e.preventDefault(); dismissRestorePrompt(); }
+        return;
+      }
       if (m.type === "confirm") {
         const activeBtn = document.activeElement && document.activeElement.tagName === "BUTTON" && $("modal-backdrop")?.contains(document.activeElement);
         if (activeBtn && (e.key === "Enter" || e.key === " ")) {
@@ -1232,6 +1245,7 @@ export function initEvents() {
         case "half_down": e.preventDefault(); selectLocByIndex(locIndex() + 8); return;
         case "half_up": e.preventDefault(); selectLocByIndex(locIndex() - 8); return;
         case "help": e.preventDefault(); openHelpModal(); return;
+        case "restore": e.preventDefault(); openRestoreModal(); return;
         case "quit": e.preventDefault(); returnToLastOrLatestSession(); return;
         case "reset_view": e.preventDefault(); resetView(); return;
       }
@@ -1361,6 +1375,7 @@ export function initEvents() {
       case "new": openNewSessionModal(false); break;
       case "new_args": openNewSessionModal(true); break;
       case "fork": openForkSessionModal(currentSession()); break;
+      case "restore": openRestoreModal(); break;
       case "open_target": restoreTarget(); break;
       case "open_args": openResumeArgsModal(); break;
       case "kill": confirmKillSelected(); break;

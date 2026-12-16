@@ -261,6 +261,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/targets/layout", s.requireAuth(s.handleTargetLayout))
 	s.mux.HandleFunc("GET /api/v1/search", s.requireAuth(s.handleSearch))
 	s.mux.HandleFunc("GET /api/v1/locations", s.requireAuth(s.handleLocations))
+	s.mux.HandleFunc("GET /api/v1/restore/plan", s.requireAuth(s.handleRestorePlan))
 	s.mux.HandleFunc("GET /api/v1/hosts", s.requireAuth(s.handleHosts))
 	s.mux.HandleFunc("GET /api/v1/hosts/{host}/check", s.requireAuth(s.handleHostCheck))
 	s.mux.HandleFunc("GET /api/v1/hosts/{host}/dirs", s.requireAuth(s.handleHostDirs))
@@ -292,6 +293,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/locations", s.requireWrite(s.handleCreateLocation))
 	s.mux.HandleFunc("POST /api/v1/locations/focus", s.requireWrite(s.handleFocusLocation))
 	s.mux.HandleFunc("POST /api/v1/locations/action", s.requireWrite(s.handleChangeLocation))
+	s.mux.HandleFunc("POST /api/v1/restore", s.requireWrite(s.handleRestoreExecute))
+	s.mux.HandleFunc("POST /api/v1/restore/dismiss", s.requireWrite(s.handleRestoreDismiss))
 	s.mux.HandleFunc("PATCH /api/v1/ui-prefs", s.requireWrite(s.handlePatchUIPrefs))
 }
 

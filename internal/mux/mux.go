@@ -53,7 +53,9 @@ type Pane struct {
 	OutputAt                      time.Time // terminal output, not a harness status or turn signal
 	CompletedTurns                uint64
 	Location                      Location
+	WindowIndex                   int
 	WindowLayout                  string
+	PaneIndex                     int
 	ID                            string
 	SessionID                     string
 	Window                        string
@@ -62,10 +64,15 @@ type Pane struct {
 	Start                         string
 	Cmd                           string
 	Cwd                           string
+	Title                         string
+	TTY                           string
+	HistorySize                   int
 	PID                           int
 }
 
 func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
+
+func IsInteractiveShell(cmd string) bool { return isInteractiveShell(cmd) }
 
 func (p Pane) Target() string { return cmp.Or(p.ID, p.Window, p.Locator) }
 
@@ -502,7 +509,7 @@ func (tmux) Inventory() (Inventory, error) {
 	// SSH need not forward a UTF-8 locale. Without -u, tmux can replace
 	// the tab separators in this machine-readable format with underscores.
 	out, err := tmuxStdout("-u", "list-panes", "-a", "-F",
-		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}")
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}")
 	if err != nil {
 		return inv, err
 	}
@@ -516,7 +523,7 @@ func (tmux) Inventory() (Inventory, error) {
 	var ttys []string
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-		fields := strings.SplitN(line, "\t", 19)
+		fields := strings.SplitN(line, "\t", 21)
 		if len(fields) < 15 {
 			return inv, fmt.Errorf("invalid tmux pane inventory")
 		}
@@ -531,30 +538,54 @@ func (tmux) Inventory() (Inventory, error) {
 		f := fields[3:]
 		loc := Location{Instance: fields[0], SessionID: fields[1], Session: f[1], WindowID: f[4], Window: fields[2]}
 		inv.add(loc, "")
-		if f[7] != "" {
+		winIdx, _ := strconv.Atoi(f[2])
+		paneIdx, _ := strconv.Atoi(f[3])
+		{
 			key := loc.Key()
 			record := inv.Windows[key]
-			dir := filepath.Clean(f[7])
-			if !slices.Contains(record.Dirs, dir) {
-				record.Dirs = append(record.Dirs, dir)
-				slices.Sort(record.Dirs)
-				inv.Windows[key] = record
+			record.WindowIndex = winIdx
+			if len(fields) >= 18 && fields[17] != "" {
+				// fields[17] is "#{window_layout}:#{window_zoomed_flag}:#{window_active}".
+				if rawLayout := stripWindowLayoutSuffix(fields[17]); rawLayout != "" {
+					record.WindowLayout = rawLayout
+				}
 			}
+			if f[7] != "" {
+				dir := filepath.Clean(f[7])
+				if !slices.Contains(record.Dirs, dir) {
+					record.Dirs = append(record.Dirs, dir)
+					slices.Sort(record.Dirs)
+				}
+			}
+			inv.Windows[key] = record
 		}
 		if f[9] != "0" {
 			continue
 		}
 		pid, _ := strconv.Atoi(f[8])
+		paneTitle := ""
+		if len(fields) >= 20 {
+			paneTitle = fields[19]
+		}
+		historySize := 0
+		if len(fields) >= 21 {
+			historySize, _ = strconv.Atoi(strings.TrimSpace(fields[20]))
+		}
 		pane := Pane{
-			Location: loc,
-			ID:       f[0],
-			Window:   f[4],
-			Locator:  f[1] + ":" + f[2] + "." + f[3],
-			Tag:      strings.TrimSpace(f[5]),
-			Cmd:      f[6],
-			Cwd:      f[7],
-			PID:      pid,
-			Start:    tmuxStartCommand(f[11]),
+			Location:    loc,
+			WindowIndex: winIdx,
+			PaneIndex:   paneIdx,
+			ID:          f[0],
+			Window:      f[4],
+			Locator:     f[1] + ":" + f[2] + "." + f[3],
+			Tag:         strings.TrimSpace(f[5]),
+			Cmd:         f[6],
+			Cwd:         f[7],
+			Title:       paneTitle,
+			TTY:         f[10],
+			HistorySize: historySize,
+			PID:         pid,
+			Start:       tmuxStartCommand(f[11]),
 		}
 		if len(fields) >= 19 && fields[18] == "1" {
 			pane.WindowLayout = fields[17] + ":" + pane.ID

@@ -1258,6 +1258,9 @@ func (p *picker) handleLocationKey(e ev) bool {
 	}
 	action := p.km.Lookup(key)
 	switch action {
+	case keys.Restore:
+		p.openRestoreModal()
+		return false
 	case keys.ColNarrow, keys.ColWiden:
 		step := colWidthStep
 		if action == keys.ColNarrow {

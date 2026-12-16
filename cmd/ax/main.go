@@ -66,6 +66,10 @@ func main() {
 	if len(os.Args) > 2 && os.Args[1] == "mcp" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
 		os.Exit(runMCPCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 2 && os.Args[1] == "restore" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
+		printRestoreUsage(os.Stdout)
+		return
+	}
 	rawArgs := os.Args[1:]
 	if len(rawArgs) == 1 && rawArgs[0] == "__ax_mux_refresh" {
 		if err := muxkeys.Refresh(); err != nil {
@@ -197,6 +201,11 @@ func main() {
 		}
 		if name == "fork" {
 			code := runForkCommand(cfg, m, args, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
+		}
+		if name == "restore" {
+			code := runRestoreCommand(cfg, m, args, os.Stdout, os.Stderr)
 			adapter.CloseAll()
 			os.Exit(code)
 		}
@@ -338,7 +347,7 @@ func nearVerb(cmd string) string {
 		return ""
 	}
 	for _, v := range []string{
-		"pick", "new", "list", "attach", "preview", "search", "kill", "permissions",
+		"pick", "new", "list", "attach", "restore", "preview", "search", "kill", "permissions",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
 		"metrics", "host", "config", "hook", "skill", "adapter", "serve", "connect", "mcp", "bindings",
 		"log", "models", "version", "help",
@@ -373,7 +382,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "permissions", "fork", "adapter", "serve", "connect", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
+	case "pick", "permissions", "fork", "restore", "adapter", "serve", "connect", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -405,6 +414,8 @@ func usage() {
   ax "prompt"             use default_harness with the supplied prompt
   ax attach [--host H] [--detach] <id> [--args FLAGS] [--yolo] [--restore-target]
                           focus a running pane, or resume in this terminal or detached
+  ax restore [--dry-run] [--here|--session S|--target T] [--snapshot|--dismiss] [--json]
+                          restore dead sessions into resurrected mux targets in place
   ax permissions [--host H] <id> on|off
                           toggle YOLO permission mode on a saved session
   ax list [--run R] [--json] [--federated|--hosts] [--all|--archived]

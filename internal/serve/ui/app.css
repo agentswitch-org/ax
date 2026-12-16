@@ -486,6 +486,19 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
 .nav-pill.alert:hover { background: var(--red); border-color: var(--red); color: #ffffff; }
 .nav-pill.active-filter { background: var(--accent-soft); border-color: color-mix(in srgb, var(--border-focus) 45%, transparent); color: var(--bright); }
 .nav-pill.active-filter b { font-weight: 600; color: var(--cyan); }
+.nav-pill.restore-pill { background: var(--accent-soft); border-color: color-mix(in srgb, var(--cyan) 50%, transparent); color: var(--cyan); font-weight: 600; }
+.nav-pill.restore-pill b { font-weight: 700; color: var(--bright); }
+.nav-pill.restore-pill:hover { background: color-mix(in srgb, var(--cyan) 18%, var(--surface-2)); border-color: var(--cyan); color: var(--bright); }
+.restore-list { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow-y: auto; margin: 4px 0 8px; }
+.restore-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 10px; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--border); font-size: 12.5px; }
+.restore-row-main { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.restore-target { font-weight: 600; color: var(--cyan); white-space: nowrap; }
+.restore-slot { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; }
+.restore-title { color: var(--bright); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.restore-row-meta { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.restore-badge { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border); color: var(--dim); background: var(--surface); }
+.restore-badge.restore-yolo { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); font-weight: 600; }
+.restore-note { font-size: 12px; margin-top: 4px; }
 .nav-pill.muted { background: transparent; border-color: transparent; color: var(--dim); cursor: text; padding: 0 4px; }
 .nav-pill.muted:hover { background: transparent; border-color: transparent; color: var(--dim); transform: none; }
 .nav-pill.icon-btn {

@@ -16,6 +16,9 @@ import (
 type AgentPlacement struct {
 	NativePID                        int
 	ExactTitle                       bool // user-named child: do not add the automatic mux prefix
+	Yolo                             bool
+	Harness                          string
+	Socket                           string
 	Agent, Pane, Title, Dir, Command string
 }
 
@@ -228,7 +231,7 @@ func (t tmux) PlaceAgentPane(dst Location, a AgentPlacement) (Location, string, 
 		return Location{}, "", err
 	}
 
-	loc, err := rememberPlacedPane(dst, pane, a.Agent)
+	loc, err := rememberPlacedPaneWithPlacement(dst, pane, a)
 	return loc, pane, err
 }
 
@@ -476,15 +479,36 @@ func (t tmux) splitTarget(dst Location, command string, focus bool) error {
 }
 
 func rememberPlacedPane(dst Location, pane, agent string) (Location, error) {
-	found, ok, err := paneAtDestination(dst, pane)
+	return rememberPlacedPaneWithPlacement(dst, pane, AgentPlacement{Agent: agent})
+}
+
+func rememberPlacedPaneWithPlacement(dst Location, pane string, a AgentPlacement) (Location, error) {
+	found, detail, sock, ok, err := paneAtDestinationDetail(dst, pane, a.Socket)
 	if err != nil {
 		return Location{}, err
 	}
 	if !ok {
 		return Location{}, fmt.Errorf("agent pane %s was not found in the requested location", pane)
 	}
-	inv := Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}
-	inv.add(found, agent)
+	scope := locationScope("tmux")
+	if sock != "" {
+		scope = "tmux:" + sock
+	} else if a.Socket != "" {
+		scope = "tmux:" + a.Socket
+	}
+	inv := Inventory{Scope: scope, Windows: map[string]LocationRecord{}}
+	inv.add(found, a.Agent)
+	if a.Agent != "" {
+		detail.Location = found
+		detail.ID = pane
+		if detail.Cwd == "" && a.Dir != "" {
+			detail.Cwd = a.Dir
+		}
+		if detail.Title == "" && a.Title != "" {
+			detail.Title = a.Title
+		}
+		inv.RecordPaneBinding(detail, a.Agent, a.Harness, a.Yolo, time.Now().UTC())
+	}
 	_, err = RememberLocations(inv)
 	return found, err
 }
@@ -529,7 +553,7 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 	if err != nil {
 		return err
 	}
-	placed, err := rememberPlacedPane(dst, pane, a.Agent)
+	placed, err := rememberPlacedPaneWithPlacement(dst, pane, a)
 	if err != nil {
 		return err
 	}
@@ -576,29 +600,55 @@ func restoreDestination(saved Location, windows map[string]LocationRecord) (Loca
 }
 
 func paneAtDestination(dst Location, pane string) (Location, bool, error) {
+	found, _, _, ok, err := paneAtDestinationDetail(dst, pane, "")
+	return found, ok, err
+}
+
+func paneAtDestinationDetail(dst Location, pane, sock string) (Location, Pane, string, bool, error) {
 	sessionTarget := dst.SessionID
 	if sessionTarget == "" {
 		sessionTarget = "=" + dst.Session
 	}
-	out, err := tmuxOutput("list-panes", "-s", "-t", sessionTarget+":", "-F", "#{pane_id}\t"+tmuxLocationFormat)
+	out, err := tmuxOutput(tmuxWithSocket(sock, "list-panes", "-s", "-t", sessionTarget+":", "-F", "#{pane_id}\t"+tmuxPaneDetailFormat)...)
 	if err != nil {
-		return Location{}, false, err
+		return Location{}, Pane{}, "", false, err
 	}
 	for _, row := range strings.Split(out, "\n") {
 		id, data, _ := strings.Cut(row, "\t")
 		if id != pane {
 			continue
 		}
-		found, err := parseTmuxLocation(data)
+		f := strings.SplitN(data, "\t", 10)
+		if len(f) < 5 {
+			return Location{}, Pane{}, "", false, fmt.Errorf("tmux location no longer exists")
+		}
+		found, err := parseTmuxLocation(strings.Join(f[:5], "\t"))
 		if err != nil {
-			return Location{}, false, err
+			return Location{}, Pane{}, "", false, err
 		}
 		if dst.SessionID == "" && found.Session != dst.Session || dst.SessionID != "" && found.ParentKey() != dst.ParentKey() {
-			return Location{}, false, fmt.Errorf("tmux destination changed")
+			return Location{}, Pane{}, "", false, fmt.Errorf("tmux destination changed")
 		}
-		return found, dst.WindowID == "" || dst.WindowID == found.WindowID, nil
+		detail := Pane{Location: found, ID: pane}
+		var gotSock string
+		if len(f) >= 6 {
+			detail.WindowIndex, _ = strconv.Atoi(f[5])
+		}
+		if len(f) >= 7 {
+			detail.PaneIndex, _ = strconv.Atoi(f[6])
+		}
+		if len(f) >= 8 {
+			detail.Cwd = f[7]
+		}
+		if len(f) >= 9 {
+			detail.Title = f[8]
+		}
+		if len(f) >= 10 {
+			gotSock = strings.TrimSpace(f[9])
+		}
+		return found, detail, gotSock, dst.WindowID == "" || dst.WindowID == found.WindowID, nil
 	}
-	return Location{}, false, nil
+	return Location{}, Pane{}, "", false, nil
 }
 
 func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string, error) {

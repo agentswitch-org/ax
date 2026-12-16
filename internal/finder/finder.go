@@ -28,6 +28,23 @@ type RemoteLocation struct {
 	ShellOnly bool
 }
 
+type RestoreItem struct {
+	SessionID string
+	Harness   string
+	Title     string
+	Target    string
+	PaneIndex int
+	Yolo      bool
+	InPlace   bool
+	Inferred  bool
+	Reason    string
+}
+
+type RestoreSummary struct {
+	Items   []RestoreItem
+	Skipped int
+}
+
 type View struct {
 	Inventory        *mux.Inventory
 	InventoryErr     error
@@ -39,11 +56,15 @@ type View struct {
 	RemoteState      map[string]state.Runtime
 	RemoteLocations  []RemoteLocation
 	Hosts            []view.HostStatus
+	RestorePlan      RestoreSummary
 	OnKill           func([]session.Session) error
 	CodexPermissions func(config.Harness, session.Session, string) (bool, error) // empty mode probes without changing anything
 	OnArchive        func([]ArchiveChange) map[string]error
 	OnPlace          func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error)
 	OnOpenWindows    func(config.Config, []session.Session, []session.Session, map[string]mux.Location) (int, error)
+	OnRestore        func() (restored int, failed int, err error)
+	OnDismissRestore func() error
+	PlanRestore      func(config.Config, []session.Session, map[string]string, *mux.Inventory) RestoreSummary
 	RemotePreview    func(session.Session) []string
 	RemoteSearch     func(query string) map[string]bool
 	Reindex          func() HostUpdate
@@ -70,6 +91,16 @@ type HostUpdate struct {
 	RemoteState            map[string]state.Runtime
 	RemoteLocations        []RemoteLocation
 	Hosts                  []view.HostStatus
+	RestorePlan            RestoreSummary
+	hasRestorePlan         bool
+}
+
+// WithRestorePlan tags a HostUpdate with a refreshed restore plan so picker
+// reindexes update or clear the restore prompt without clobbering it on host-only ticks.
+func (u HostUpdate) WithRestorePlan(plan RestoreSummary) HostUpdate {
+	u.RestorePlan = plan
+	u.hasRestorePlan = true
+	return u
 }
 
 const NewTargetLabel = "New Target"

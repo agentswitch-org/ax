@@ -1,7 +1,7 @@
 import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
-import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
+import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
 export function recomputeRows(enterLocation = false) {
@@ -463,6 +463,12 @@ export function renderSessionsToolbar() {
   }
   const curLoc = selectedLocRow();
   const right = [];
+  const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
+  if (restoreN > 0) {
+    const noun = restoreN === 1 ? "session" : "sessions";
+    const rKey = (S.actionToKeys?.restore && S.actionToKeys.restore[0]) || "r";
+    right.push(`<span class="nav-pill restore-pill" id="toolbar-restore-btn" title="Restore ${restoreN} dead ${noun} into resurrected mux targets (press ${esc(rKey)})">↺ Restore <b>${restoreN}</b> ${noun}? <span class="c-dim">(${esc(rKey)})</span></span>`);
+  }
   if (curLoc && !["all", "live", "empty"].includes(curLoc.kind)) {
     right.push(`<span class="nav-pill muted" id="toolbar-loc-clr" title="Filtered by Location ${esc(curLoc.path)} — click to show All Locations"><span class="c-dim">in</span> <b>${esc(curLoc.path)}</b> <span class="c-dim">×</span></span>`);
   }
@@ -473,6 +479,7 @@ export function renderSessionsToolbar() {
     $("nav-state")?.addEventListener("click", () => cycleState());
     $("nav-group")?.addEventListener("click", () => cycleGroup());
     $("nav-clear-flt")?.addEventListener("click", () => clearFilter());
+    $("toolbar-restore-btn")?.addEventListener("click", () => openRestoreModal());
     $("toolbar-loc-clr")?.addEventListener("click", () => {
       S.locSelectedKey = "__all__";
       recomputeAndRender();

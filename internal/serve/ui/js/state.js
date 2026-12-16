@@ -27,7 +27,7 @@ export const DEFAULT_KEYS = {
   fold: ["space"], collapse_all: ["-"], expand_all: ["="], filter: ["i"], filter_col: ["I"],
   yank: ["y"], search: ["/"], mark: ["V"], visual: ["v"], label: ["T"], rename: ["R"],
   toggle_archived: ["D"], move: ["M"], toggle_closed: ["o"], mux_filter: ["X"], open_target: ["O"],
-  open_args: ["E"], kill: ["x"], permissions: ["Y"], new: ["c"], new_args: ["C"],
+  open_args: ["E"], kill: ["x"], permissions: ["Y"], fork: ["F"], restore: ["r"], new: ["c"], new_args: ["C"],
   quit: ["q"], help: ["?"],
 };
 
@@ -108,6 +108,9 @@ export const S = {
 
   // Locations state
   locRows: [],
+  restorePlan: null,
+  restorePlanAt: 0,
+  restorePlanInFlight: false,
   allLocRows: [],
   locSelectedKey: "__live__",
   locHideClosed: false,

@@ -337,6 +337,12 @@ func (a App) loadPickView() finder.View {
 	if muxHasWindows(a.mux) {
 		v.OnOpenWindows = a.openWindows
 	}
+	if a.mux != nil && a.mux.Active() {
+		v.RestorePlan = a.restoreSummaryFrom(cfg, sessions, loc, inv)
+		v.PlanRestore = a.restoreSummaryFrom
+		v.OnRestore = a.runPickerRestore
+		v.OnDismissRestore = a.dismissPickerRestore
+	}
 	return v
 }
 
