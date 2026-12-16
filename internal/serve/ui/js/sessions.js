@@ -503,12 +503,12 @@ export function renderSessions() {
       if (r.working) ph.push(`<span class="c-green">${r.working} working</span>`);
       if (r.waiting) ph.push(`<span class="c-red">${r.waiting} waiting</span>`);
       if (ph.length) info.push(ph.join(" · "));
-      else if (r.live) info.push(`<span class="c-green">${r.live} live</span>`);
+      else if (r.live) info.push(`${r.live} live`);
       if (r.cost > 0 && S.columns.includes("cost")) info.push(costShort(r.cost));
       if (r.latest) info.push(ageOf(new Date(r.latest).toISOString()));
       return `<div class="group-row ${cls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
         <span class="group-row-title"><span class="group-arrow">${arr}</span>${esc(r.label)}</span>
-        <span class="c-dim mono" style="font-size:11.5px">${mob ? info[0] : info.join(" · ")}</span>
+        <span class="c-dimmer mono" style="font-size:11px">${mob ? info[0] : info.join(" · ")}</span>
       </div>`;
     }
 
@@ -796,9 +796,9 @@ export function renderPreview() {
 
   const quickBtns = S.readOnly ? "" : `<div class="pv-head-actions">
     <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target for this Session (Enter)">Open Session</button>
-    <button type="button" class="term-btn sm yolo-icon-btn${s.yolo ? " active-yolo" : ""}" id="pv-yolo-btn" title="${s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>
-    <button type="button" class="term-btn sm" id="pv-rename-btn" title="Rename this Session (R)">Rename</button>
-    ${s.state === "live" ? `<button type="button" class="term-btn sm danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
+    <button type="button" class="term-btn sm ghost yolo-icon-btn${s.yolo ? " active-yolo" : ""}" id="pv-yolo-btn" title="${s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>
+    <button type="button" class="term-btn sm ghost" id="pv-rename-btn" title="Rename this Session (R)">Rename</button>
+    ${s.state === "live" ? `<button type="button" class="term-btn sm ghost ghost-danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
   </div>`;
 
   const headHTML = `<div class="pv-head-bar">

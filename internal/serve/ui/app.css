@@ -103,6 +103,11 @@ html[data-theme="light"] {
   --shadow-sm: 0 4px 12px rgba(15, 20, 30, 0.07);
 }
 * { box-sizing: border-box; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--dimmer); }
+::-webkit-scrollbar-corner { background: transparent; }
 html, body {
   margin: 0;
   padding: 0;
@@ -239,10 +244,11 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   font-size: 12px;
   font-weight: 500;
 }
+.sess-cell .h-badge .h-name { color: var(--fg); }
 .sess-cell .h-badge::before {
-  width: 5px;
-  height: 5px;
-  flex: 0 0 5px;
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
 }
 
 /* Quiet key hint */
@@ -362,6 +368,21 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   background: var(--surface-3);
   border-color: var(--border-focus);
   color: var(--bright);
+}
+.term-btn.ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--dim);
+}
+.term-btn.ghost:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--bright);
+}
+.term-btn.ghost-danger:hover {
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 40%, transparent);
+  color: var(--red);
 }
 .term-btn.sm { height: 26px; padding: 0 9px; font-size: 12px; }
 .term-err { color: var(--red); margin-top: 8px; min-height: 1.2em; font-size: 12.5px; font-weight: 500; }
@@ -545,12 +566,11 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
 #loc-header {
   height: 32px;
   flex: 0 0 32px;
-  padding: 0 8px 0 12px;
+  padding: 4px 8px 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  border-bottom: 1px solid var(--border);
   background: var(--surface-1);
 }
 .loc-header-title {
@@ -614,17 +634,17 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   border: 1px solid transparent;
   border-radius: 2px;
   background: transparent;
-  color: var(--dim);
+  color: var(--dimmer);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   transition: background 90ms ease, color 90ms ease, border-color 90ms ease;
 }
-.rail-icon-btn:hover { background: var(--surface-2); border-color: var(--border-strong); color: var(--bright); }
+.rail-icon-btn:hover { background: var(--surface-2); border-color: var(--border); color: var(--bright); }
 .rail-icon-btn:active { transform: translateY(0.5px); }
 #loc-filter-row {
-  margin: 8px 8px 4px;
+  margin: 6px 8px 4px;
   height: 27px;
   padding: 0 7px;
   border-radius: 3px;
@@ -636,6 +656,14 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   white-space: nowrap;
   flex: 0 0 27px;
   transition: border-color 110ms ease, box-shadow 110ms ease;
+}
+.loc-filter-slash {
+  font-size: 12px;
+  color: var(--dimmer);
+  transition: color 110ms ease;
+}
+#loc-filter-row:focus-within .loc-filter-slash, #loc-filter-row.active .loc-filter-slash {
+  color: var(--cyan);
 }
 #loc-filter-row:focus-within, #loc-filter-row.active {
   border-color: var(--border-focus);
@@ -887,7 +915,7 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background: var(--surface-1);
+  background: var(--bg);
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
   overflow-x: auto;
@@ -988,13 +1016,13 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   min-width: 100%;
 }
 .sess-row {
-  height: 32px;
+  height: 31px;
   display: inline-flex;
   align-items: center;
   min-width: 100%;
   white-space: nowrap;
   cursor: pointer;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
   transition: background 80ms ease;
 }
 .sess-row:nth-child(even) { background: var(--zebra); }
@@ -1044,7 +1072,8 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   color: var(--dim);
 }
 .sess-cell.name-cell {
-  font-weight: 600;
+  font-weight: 550;
+  letter-spacing: -0.005em;
   color: var(--bright);
 }
 .sess-cell.center { justify-content: center; padding: 0; }
@@ -1153,6 +1182,8 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   gap: 8px;
   min-width: 0;
   overflow: hidden;
+  opacity: 0.78;
+  transition: opacity 120ms ease;
 }
 #hints-right {
   margin-left: auto;
@@ -1160,6 +1191,12 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   align-items: center;
   gap: 8px;
   flex: 0 0 auto;
+  opacity: 0.78;
+  transition: opacity 120ms ease;
+}
+#hint-bar:hover #hints-left,
+#hint-bar:hover #hints-right {
+  opacity: 1;
 }
 .hint-item {
   display: inline-flex;
@@ -1270,11 +1307,11 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   flex-wrap: wrap;
 }
 .pv-body {
-  padding: 14px 18px 22px;
+  padding: 16px 22px 26px;
   max-width: 960px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 .pv-turn {
   display: flex;
@@ -1287,8 +1324,9 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
 }
 .pv-turn.user {
   background: var(--surface-1);
-  border-color: var(--border);
+  border: 0;
   border-left: 2px solid var(--border-strong);
+  border-radius: 0 3px 3px 0;
 }
 .pv-turn.assistant {
   background: transparent;
@@ -1433,8 +1471,11 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  opacity: 0.78;
+  transition: opacity 120ms ease;
 }
+#footer-bar:hover #footer-right { opacity: 1; }
 
 /* Modals / Dialogs */
 #modal-backdrop {
@@ -2304,8 +2345,8 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   font-size: 0.855em;
   font-weight: 500;
   color: var(--bright);
-  background: var(--surface-2);
-  border: 1px solid var(--border-strong);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
   padding: 0.5px 5px;
   border-radius: 3px;
   word-break: break-word;
@@ -2321,8 +2362,8 @@ strong > .md-code { font-weight: 600; }
   font-weight: 500;
   line-height: 1.38;
   color: var(--bright);
-  background: var(--surface-2);
-  border: 1px solid var(--border-strong);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
   border-radius: 3px;
   padding: 0.5px 6px;
   margin: 0 1px;

@@ -503,11 +503,10 @@ export function ageOf(iso) {
 }
 
 export function ageClass(iso) {
-  if (!iso) return "c-dim";
+  if (!iso) return "c-dimmer";
   const ms = Date.now() - new Date(iso).getTime();
-  if (ms < 3600 * 1000) return "c-green";
-  if (ms < 86400 * 1000) return "";
-  if (ms < 7 * 86400 * 1000) return "c-dim";
+  if (ms < 3600 * 1000) return "";
+  if (ms < 86400 * 1000) return "c-dim";
   return "c-dimmer";
 }
 
@@ -609,15 +608,15 @@ export function statusHTML(s, context = "row") {
   const forFooter = context !== "row";
   if (s.waiting === "input") return `<span class="c-red-b">${forFooter ? "needs input" : "needs you"}</span>`;
   if (s.waiting === "auth") return `<span class="c-yellow-b">needs auth</span>`;
-  if (s.waiting === "done") return `<span class="c-green-b">${forFooter ? "✓ review ready" : "✓ review"}</span>`;
-  if (s.waiting === "children") return `<span class="c-cyan-b">waiting</span>`;
+  if (s.waiting === "done") return `<span class="c-green">${forFooter ? "✓ review ready" : "✓ review"}</span>`;
+  if (s.waiting === "children") return `<span class="c-dim">waiting</span>`;
   if (s.failed) return `<span class="c-red-b">${forFooter ? "failed" : "✗ failed"}</span>`;
-  if (s.done) return `<span class="c-cyan-b">${forFooter ? "done" : "✓ done"}</span>`;
+  if (s.done) return `<span class="c-dim">${forFooter ? "done" : "✓ done"}</span>`;
   if (s.activity === "working") {
     const sp = context === "pane" ? `<span class="spin-glyph">${SPINNER[S.frame]}</span> ` : "";
     return `<span class="c-green">${sp}working</span>`;
   }
-  if (s.state === "live") return `<span class="c-dim">idle</span>`;
+  if (s.state === "live") return `<span class="c-dimmer">idle</span>`;
   if (s.state === "crash") return `<span class="${forFooter ? "c-red-b" : "c-yellow-b"}">${forFooter ? "crashed" : "crash"}</span>`;
   return forFooter ? `<span class="c-dim">inactive</span>` : "";
 }
@@ -662,20 +661,20 @@ export function cellPlainText(colKey, s) {
 
 export function cellHTML(colKey, s, w) {
   switch (colKey) {
-    case "host": return esc(s.host || "");
+    case "host": return `<span class="c-dim">${esc(s.host || "")}</span>`;
     case "status": return statusHTML(s);
     case "lifecycle": {
       const p = s.display_phase || "";
-      const cls = p.includes("working") ? "c-green-b" : p.includes("waiting") || p.includes("done") ? "c-cyan-b" : p === "crashed" ? "c-yellow-b" : "c-dim";
+      const cls = p.includes("working") ? "c-green" : p.includes("waiting") ? "c-yellow" : p === "crashed" ? "c-yellow-b" : "c-dim";
       return `<span class="${cls}">${esc(p)}</span>`;
     }
     case "archived": return s.archived ? `<span class="c-dim">yes</span>` : "";
     case "harness": {
       const st = s.store ? `<span class="h-store">·${esc(s.store)}</span>` : "";
-      return `<span class="h-badge ${harnessClass(s.harness)}">${esc(s.harness || "")}${st}</span>`;
+      return `<span class="h-badge ${harnessClass(s.harness)}"><span class="h-name">${esc(s.harness || "")}</span>${st}</span>`;
     }
     case "state": {
-      if (s.state === "live") return `<span class="c-green-b">live</span>`;
+      if (s.state === "live") return `<span class="c-green">live</span>`;
       if (s.state === "crash") return `<span class="c-yellow-b">crash</span>`;
       return "";
     }
@@ -691,7 +690,7 @@ export function cellHTML(colKey, s, w) {
     case "tags": return (s.labels || []).map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join(" ");
     case "model": {
       const m = shortModel(s.model);
-      return m === "?" ? `<span class="c-dim">?</span>` : esc(m);
+      return m === "?" ? `<span class="c-dimmer">?</span>` : `<span class="c-dim">${esc(m)}</span>`;
     }
     case "effort": return esc(s.effort || "");
     case "opened": return `<span class="c-dim">${esc(s.last_opened ? ageOf(s.last_opened) : "?")}</span>`;
@@ -723,9 +722,9 @@ export function cellHTML(colKey, s, w) {
     case "dir": {
       const d = tildeTail(s.dir, w);
       if (s.dir && s.dir_exists === false) return `<span class="c-yellow-b">!${esc(d)}</span>`;
-      return esc(d);
+      return `<span class="c-dim">${esc(d)}</span>`;
     }
-    case "win": return `<span class="c-cyan">${esc(s.locator || s.location_path || "")}</span>`;
+    case "win": return `<span class="c-dim">${esc(s.locator || s.location_path || "")}</span>`;
     case "title": return esc(s.title || "");
     case "id": return `<span class="c-dim">${esc((s.id || "").slice(0, 8))}</span>`;
     default:
