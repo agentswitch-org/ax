@@ -88,6 +88,16 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 		}
 	}
 
+	movedDst := pane0.Location
+	movedDst.WindowID = "@999"
+	if err := m.RestorePane(movedDst, pane0.ID, pane0.PID, AgentPlacement{
+		Agent:   "wrong-window",
+		Dir:     workDir,
+		Command: "exec /bin/cat",
+	}); err == nil {
+		t.Fatal("expected RestorePane to atomically reject moved/mismatched WindowID")
+	}
+
 	if err := m.RestorePane(pane0.Location, pane0.ID, pane0.PID, AgentPlacement{
 		Agent:   "sess-restored",
 		Dir:     workDir,

@@ -876,7 +876,7 @@ func (s *Service) PlanRestoreFrom(
 				continue
 			}
 			if sb := scrollbacks[pKey]; sb != "" {
-				if matchedID, reason := matchSessionFromScrollback(sb, lp.Cwd, sessionByKey, liveKeys, claimedSessions); matchedID != "" {
+				if matchedID, reason := matchSessionFromScrollback(sb, lp.Cwd, sessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
 					sess, _, _, _, title, dir, skipReason := validateCandidate(matchedID, "", false)
 					if skipReason == "" {
 						claimedPanes[pKey] = true
@@ -1410,12 +1410,11 @@ func matchSessionFromScrollback(
 	sessionByKey map[string]session.Session,
 	liveKeys map[string]bool,
 	claimed map[string]bool,
+	seenCurrent map[string]bool,
 ) (string, string) {
 	clean := view.StripANSI(raw)
 	lines := strings.Split(clean, "\n")
 
-	// 1. Scan bottom-up for explicit harness resume banners/commands or Codex
-	// footer session IDs — never matching generic JSON or `ax list` output.
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" || strings.HasPrefix(line, `"`) || strings.HasPrefix(line, "{") {
@@ -1426,7 +1425,7 @@ func matchSessionFromScrollback(
 			for j := len(matches) - 1; j >= 0; j-- {
 				id := matches[j][1]
 				sess, ok := sessionByKey[id]
-				if !ok || sess.Archived || liveKeys[id] || claimed[id] {
+				if !ok || sess.Archived || liveKeys[id] || claimed[id] || seenCurrent[id] {
 					continue
 				}
 				if paneCwd != "" && sess.Dir != "" && !sameCleanPath(sess.Dir, paneCwd) {
@@ -1437,8 +1436,6 @@ func matchSessionFromScrollback(
 		}
 	}
 
-	// 2. Scan bottom-up for a Codex footer line with a thread title matching a
-	// unique non-live Codex session in this pane's CWD.
 	if paneCwd != "" {
 		for i := len(lines) - 1; i >= 0; i-- {
 			line := strings.TrimSpace(lines[i])
@@ -1454,7 +1451,7 @@ func matchSessionFromScrollback(
 			if title == "" {
 				continue
 			}
-			if id := matchUniqueCodexTitle(title, paneCwd, sessionByKey, liveKeys, claimed); id != "" {
+			if id := matchUniqueCodexTitle(title, paneCwd, sessionByKey, liveKeys, claimed, seenCurrent); id != "" {
 				return id, "matched Codex footer title in resurrected scrollback"
 			}
 			break
@@ -1466,12 +1463,12 @@ func matchSessionFromScrollback(
 func matchUniqueCodexTitle(
 	title, cwd string,
 	sessionByKey map[string]session.Session,
-	liveKeys, claimed map[string]bool,
+	liveKeys, claimed, seenCurrent map[string]bool,
 ) string {
 	var exact string
 	exactN := 0
 	for id, s := range sessionByKey {
-		if s.Archived || liveKeys[id] || claimed[id] || cmp.Or(s.Format, s.Harness) != "codex" {
+		if s.Archived || liveKeys[id] || claimed[id] || seenCurrent[id] || cmp.Or(s.Format, s.Harness) != "codex" {
 			continue
 		}
 		if !sameCleanPath(s.Dir, cwd) {
@@ -1503,7 +1500,7 @@ func matchUniqueCodexTitle(
 	var prefMatch string
 	prefN := 0
 	for id, s := range sessionByKey {
-		if s.Archived || liveKeys[id] || claimed[id] || cmp.Or(s.Format, s.Harness) != "codex" {
+		if s.Archived || liveKeys[id] || claimed[id] || seenCurrent[id] || cmp.Or(s.Format, s.Harness) != "codex" {
 			continue
 		}
 		if !sameCleanPath(s.Dir, cwd) {

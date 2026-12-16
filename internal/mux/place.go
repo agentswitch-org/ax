@@ -570,6 +570,13 @@ func restoreDestination(saved Location, windows map[string]LocationRecord) (Loca
 	if window, ok := windows[saved.Key()]; ok {
 		return window.Location, nil
 	}
+	if saved.Instance != "" {
+		for _, window := range windows {
+			if window.Instance == saved.Instance {
+				return Location{}, fmt.Errorf("confirmed tmux target %s no longer exists", saved.DisplayPath())
+			}
+		}
+	}
 	var parent Location
 	for _, window := range windows {
 		if window.ParentKey() == saved.ParentKey() {

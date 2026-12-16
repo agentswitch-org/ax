@@ -627,3 +627,56 @@ func TestRestorePreservesLiveShellPanesViaNonDestructiveSplit(t *testing.T) {
 		t.Fatalf("expected non-destructive RestoreWindow without RestorePane, got res=%+v paneCalls=%+v winCalls=%+v", res, rm.paneCalls, rm.winCalls)
 	}
 }
+
+func TestRestoreScrollbackSkipsCleanExitOnCurrentServer(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/restore-clean-exit.sock"
+	exitedID := "11111111-2222-3333-4444-555555555555"
+
+	win := mux.Location{Instance: "300:1700000900", SessionID: "$0", Session: "dev", WindowID: "@1", Window: "code"}
+	if _, err := mux.RememberLocations(mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows: map[string]mux.LocationRecord{
+			win.Key(): {Location: win, WindowIndex: 1, Dirs: []string{repo}, Agents: []string{exitedID}, Latest: []string{exitedID}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   win,
+				Windows:  map[string]mux.LocationRecord{win.Key(): {Location: win, WindowIndex: 1, Dirs: []string{repo}}},
+				Panes: []mux.Pane{
+					{Location: win, WindowIndex: 1, PaneIndex: 0, ID: "%1", Window: "@1", Locator: "dev:1.0", Cmd: "zsh", Cwd: repo, PID: 101},
+				},
+			},
+		},
+		scrollbacks: map[string]string{
+			"%1": "Done! Resume this session with:\nclaude --resume " + exitedID + "\nuser@host % ",
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: exitedID, Harness: "claude", Dir: repo, Title: "Cleanly exited"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if len(plan.Restorable) != 0 {
+		t.Fatalf("expected cleanly exited current-instance session not to be relaunched from scrollback, got %+v", plan.Restorable)
+	}
+}

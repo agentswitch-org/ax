@@ -4,12 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 type PaneRestorer interface {
@@ -59,13 +62,103 @@ func paneRestoreLockPath(sock, rawPane string) string {
 	return filepath.Join(axdir.State("restore-locks"), hex.EncodeToString(sum[:12])+".lock")
 }
 
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidTmuxID(s string, prefix byte) bool {
+	return len(s) >= 2 && s[0] == prefix && isDigits(s[1:])
+}
+
+func isValidTmuxInstance(s string) bool {
+	pid, start, ok := strings.Cut(s, ":")
+	return ok && isDigits(pid) && isDigits(start)
+}
+
+func tmuxQuoteArg(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\', '"', '$':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func spillRestoreScript(dir, cmd string) (string, func(), error) {
+	f, err := os.CreateTemp("", "ax-restore-*.sh")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("tmux restore pane: create script: %w", err)
+	}
+	if err := f.Chmod(0o700); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", func() {}, fmt.Errorf("tmux restore pane: chmod script: %w", err)
+	}
+	var body strings.Builder
+	body.WriteString("rm -f \"$0\"\n")
+	if dir != "" {
+		body.WriteString("cd ")
+		body.WriteString(shell.QuotePosix(dir))
+		body.WriteString(" || exit 1\n")
+	}
+	body.WriteString(cmd)
+	body.WriteByte('\n')
+	if _, err := f.WriteString(body.String()); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", func() {}, fmt.Errorf("tmux restore pane: write script: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", func() {}, fmt.Errorf("tmux restore pane: close script: %w", err)
+	}
+	name := f.Name()
+	return name, func() { _ = os.Remove(name) }, nil
+}
+
+func buildAtomicRestoreCond(dst Location, expectedPID int) (string, error) {
+	if !isValidTmuxID(dst.SessionID, '$') || !isValidTmuxID(dst.WindowID, '@') {
+		return "", errors.New("invalid tmux Target IDs for in-place pane restore")
+	}
+	cond := fmt.Sprintf("#{&&:#{==:#{session_id},%s},#{&&:#{==:#{window_id},%s},#{==:#{pane_dead},1}}}", dst.SessionID, dst.WindowID)
+	rawInst := dst.Instance
+	if _, raw, ok := unwrapComposite(rawInst); ok {
+		rawInst = raw
+	}
+	if rawInst != "" {
+		if !isValidTmuxInstance(rawInst) {
+			return "", errors.New("invalid tmux Instance ID for in-place pane restore")
+		}
+		cond = fmt.Sprintf("#{&&:#{==:#{pid}:#{start_time},%s},%s}", rawInst, cond)
+	}
+	if expectedPID > 0 {
+		cond = fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},%s}", expectedPID, cond)
+	}
+	return cond, nil
+}
+
 func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentPlacement) error {
 	rawPane, ok := RawTmuxPaneID(paneID)
-	if !ok || strings.TrimSpace(a.Command) == "" {
+	if !ok || !isValidTmuxID(rawPane, '%') || strings.TrimSpace(a.Command) == "" {
 		return errors.New("invalid tmux pane restore request")
 	}
-	if dst.SessionID == "" || dst.WindowID == "" {
-		return errors.New("missing tmux Target for in-place pane restore")
+	cond, err := buildAtomicRestoreCond(dst, expectedPID)
+	if err != nil {
+		return err
 	}
 	cfg, err := config.Load()
 	if err != nil {
@@ -75,39 +168,29 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	if err != nil {
 		return err
 	}
-	command, cleanup, err := spillLongCmd(command)
+	scriptPath, cleanup, err := spillRestoreScript(a.Dir, command)
 	if err != nil {
 		return err
 	}
+	var respawn strings.Builder
+	respawn.WriteString("respawn-pane -t ")
+	respawn.WriteString(rawPane)
+	if a.Dir != "" && !strings.ContainsAny(a.Dir, "\x00\r\n") {
+		respawn.WriteString(" -c ")
+		respawn.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Dir)))
+	}
+	respawn.WriteString(" /bin/sh ")
+	respawn.WriteString(tmuxQuoteArg(scriptPath))
+
 	sock := a.Socket
 	lockPath := paneRestoreLockPath(sock, rawPane)
 	if err := axdir.WithLock(lockPath, func() error {
-		out, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane,
-			"#{session_id}\t#{window_id}\t#{pane_pid}\t#{pane_dead}")...)
+		out, err := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", rawPane, cond, respawn.String(), "display-message -p AX_RESTORE_REJECTED")...)
 		if err != nil {
 			return err
 		}
-		parts := strings.SplitN(out, "\t", 4)
-		if len(parts) < 4 {
-			return errors.New("unexpected tmux pane state before restore")
-		}
-		if parts[0] != dst.SessionID || parts[1] != dst.WindowID {
-			return errors.New("target pane moved before restore; refusing to overwrite")
-		}
-		if parts[3] != "1" {
-			return errors.New("pane is still active; refusing to overwrite live process")
-		}
-		gotPID, _ := strconv.Atoi(parts[2])
-		if expectedPID > 0 && gotPID != expectedPID {
-			return errors.New("pane process changed before restore; refusing to overwrite")
-		}
-		args := []string{"respawn-pane", "-t", rawPane}
-		if a.Dir != "" {
-			args = append(args, "-c", tmuxLiteralName(a.Dir))
-		}
-		args = append(args, "/bin/sh", "-c", command)
-		if err := runTmux(tmuxWithSocket(sock, args...)...); err != nil {
-			return err
+		if strings.TrimSpace(out) == "AX_RESTORE_REJECTED" {
+			return errors.New("target pane moved or is still active; refusing to overwrite")
 		}
 		if a.Agent != "" {
 			_ = runTmux(tmuxWithSocket(sock, "set-option", "-p", "-t", rawPane, "@ax_session", a.Agent)...)
