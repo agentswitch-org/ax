@@ -731,8 +731,13 @@ func (s *Service) Touch(ctx context.Context, id string) error {
 
 // Turns returns recent conversation turns for the specified Session.
 func (s *Service) Turns(ctx context.Context, id string, limit int, includeTools bool) ([]session.Turn, error) {
+	turns, _, err := s.TurnsWithStatus(ctx, id, limit, includeTools)
+	return turns, err
+}
+
+func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, session.LiveStatus{}, err
 	}
 	if limit <= 0 {
 		limit = 20
@@ -742,7 +747,7 @@ func (s *Service) Turns(ctx context.Context, id string, limit int, includeTools 
 	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {
-		return nil, err
+		return nil, session.LiveStatus{}, err
 	}
 	id = strings.TrimSpace(id)
 	var sessions []session.Session
@@ -751,39 +756,101 @@ func (s *Service) Turns(ctx context.Context, id string, limit int, includeTools 
 		sess, sessions, err = s.resolveSession(cfg, id)
 		if err == nil {
 			if sess.Host != "" {
-				return peerTurns(ctx, cfg, sess.Host, sess.ID, limit, includeTools)
+				turns, ls, pErr := peerTurns(ctx, cfg, sess.Host, sess.ID, limit, includeTools)
+				if pErr != nil {
+					return nil, session.LiveStatus{}, pErr
+				}
+				if ls.Empty() {
+					if rt, ok := s.peerSessionRuntime(sess.Host, session.Key(sess)); ok {
+						ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
+					}
+				}
+				return turns, ls, nil
 			}
 			format := cmp.Or(sess.Format, sess.Harness)
-			return session.RecentTextForSession(format, sess.ID, sess.File, limit, includeTools), nil
+			turns := session.RecentTextForSession(format, sess.ID, sess.File, limit, includeTools)
+			ls := s.localLiveStatus(cfg, m, sess, sessions)
+			return turns, ls, nil
 		}
 		if !errors.Is(err, ErrNotFound) {
-			return nil, err
+			return nil, session.LiveStatus{}, err
 		}
 		if host, remoteID, remote := strings.Cut(id, "/"); remote {
-			return peerTurns(ctx, cfg, host, remoteID, limit, includeTools)
+			turns, ls, pErr := peerTurns(ctx, cfg, host, remoteID, limit, includeTools)
+			if pErr != nil {
+				return nil, session.LiveStatus{}, pErr
+			}
+			if ls.Empty() {
+				if rt, ok := s.peerSessionRuntime(host, host+"/"+remoteID); ok {
+					ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
+				}
+			}
+			return turns, ls, nil
 		}
 	}
-	// Live unlinked pane or newly launched session before its first saved turn.
-	// Emit role="screen" explicitly so callers never mistake a raw terminal
-	// capture for a harness assistant transcript turn.
 	if m != nil && m.Active() {
 		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 		if err != nil {
-			return nil, err
+			return nil, session.LiveStatus{}, err
 		}
 		if p.ID != "" {
 			if reader, ok := m.(mux.ScreenReader); ok {
 				if screen, rErr := reader.ReadScreen(p.Target()); rErr == nil {
+					ls := harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", "")
 					text := cleanScreenForChat(screen)
 					if text != "" {
-						return []session.Turn{{Role: "screen", Text: text}}, nil
+						return []session.Turn{{Role: "screen", Text: text}}, ls, nil
+					}
+					return []session.Turn{}, ls, nil
+				}
+			}
+			return []session.Turn{}, session.LiveStatus{}, nil
+		}
+	}
+	return nil, session.LiveStatus{}, fmt.Errorf("%w: session %q", ErrNotFound, id)
+}
+
+func (s *Service) localLiveStatus(cfg config.Config, m mux.Multiplexer, sess session.Session, sessions []session.Session) session.LiveStatus {
+	format := cmp.Or(sess.Format, sess.Harness)
+	tr := session.ReadLiveStatus(format, sess.ID, sess.File, sess.Database)
+	var locators map[string]string
+	panePIDs := map[string]int{}
+	var livePane mux.Pane
+	if m != nil && m.Active() {
+		_, locs, inv, _ := adopt.Discover(m, sessions, cfg.HarnessNames())
+		locators = locs
+		if inv != nil {
+			if p, ok := inv.LiveSessions[sess.ID]; ok {
+				livePane = p
+			} else {
+				for _, p := range inv.Panes {
+					if p.SessionID == sess.ID && !p.Shell() {
+						livePane = p
+						break
 					}
 				}
 			}
-			return []session.Turn{}, nil
+		}
+		if livePane.PID > 0 {
+			panePIDs[sess.ID] = livePane.PID
 		}
 	}
-	return nil, fmt.Errorf("%w: session %q", ErrNotFound, id)
+	rt := state.ComputeWithOwners([]session.Session{sess}, locators, panePIDs)[sess.ID]
+	if livePane.ID != "" || sess.LivePane != "" {
+		rt.State = state.Live
+	}
+	if rt.State != state.Live {
+		return session.LiveStatus{}
+	}
+	var sc session.LiveStatus
+	if livePane.ID != "" && m != nil {
+		if reader, ok := m.(mux.ScreenReader); ok {
+			if screen, rErr := reader.ReadScreen(livePane.Target()); rErr == nil {
+				sc = harness.ParseLiveScreenStatus(cmp.Or(sess.Harness, format), screen)
+			}
+		}
+	}
+	return harness.MergeLiveStatus(tr, sc, rt.State, rt.Activity, rt.Waiting)
 }
 
 // cleanScreenForChat trims pure TUI divider/box-drawing chrome and collapses

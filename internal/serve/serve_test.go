@@ -33,6 +33,7 @@ type stubMux struct {
 	sent        []string
 	closed      []string
 	moved       []string
+	screen      string
 }
 
 func (f *stubMux) Active() bool     { return true }
@@ -67,6 +68,11 @@ func (f *stubMux) Send(id, text string, _ bool) error {
 }
 func (f *stubMux) Interrupt(string) error      { return nil }
 func (f *stubMux) PaneTail(string, int) string { return "" }
+func (f *stubMux) ReadScreen(string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.screen, nil
+}
 func (f *stubMux) MoveWindow(id, target string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -585,5 +591,73 @@ func TestWebThemeProfilesAndSelection(t *testing.T) {
 	}
 	if !snap.UIPrefs.WebThemeAuto || !snap.UIPrefs.WebThemeRandom || snap.UIPrefs.WebThemeDark != "og-steam" || snap.UIPrefs.WebThemeLight != "win95" {
 		t.Fatalf("unexpected webThemeAuto prefs: %+v", snap.UIPrefs)
+	}
+}
+
+func TestServeTurnsLiveStatus(t *testing.T) {
+	srv, fm, mu, sessions := newTestServer(t, false)
+	const tok = "test-secret-token-0123456789abcdef"
+
+	mu.Lock()
+	transcriptPath := (*sessions)[0].File
+	mu.Unlock()
+	transcriptData := strings.Join([]string{
+		`{"type":"user","timestamp":"2026-12-13T10:00:00Z","message":{"role":"user","content":"run tests"}}`,
+		`{"type":"assistant","timestamp":"2026-12-13T10:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"go test ./..."}}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcriptData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fm.mu.Lock()
+	fm.screen = "• Running tests (8s • esc to interrupt)\n  ↳ also check css layout\n› \n"
+	fm.mu.Unlock()
+
+	req := httptest.NewRequest("GET", "/api/v1/sessions/s1/turns?limit=20&tools=1", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET turns = %d %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		ID         string              `json:"id"`
+		Turns      []session.Turn      `json:"turns"`
+		LiveStatus *session.LiveStatus `json:"live_status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.LiveStatus == nil {
+		t.Fatalf("expected live_status in turns response, got %s", rec.Body.String())
+	}
+	if payload.LiveStatus.Phase != "working" || payload.LiveStatus.Summary != "Running: go test ./..." {
+		t.Fatalf("unexpected live_status: %+v", payload.LiveStatus)
+	}
+	if len(payload.LiveStatus.Queued) != 1 || payload.LiveStatus.Queued[0] != "also check css layout" {
+		t.Fatalf("unexpected queued messages: %+v", payload.LiveStatus.Queued)
+	}
+
+	fm.mu.Lock()
+	fm.screen = "› \n"
+	fm.mu.Unlock()
+	mu.Lock()
+	(*sessions)[0].TurnState = "stop"
+	mu.Unlock()
+
+	req2 := httptest.NewRequest("GET", "/api/v1/sessions/s1/turns?limit=20&tools=1", nil)
+	req2.Header.Set("Authorization", "Bearer "+tok)
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET idle turns = %d %s", rec2.Code, rec2.Body.String())
+	}
+	var idlePayload struct {
+		LiveStatus *session.LiveStatus `json:"live_status"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &idlePayload); err != nil {
+		t.Fatal(err)
+	}
+	if idlePayload.LiveStatus != nil {
+		t.Fatalf("expected nil live_status for idle session, got %+v", idlePayload.LiveStatus)
 	}
 }

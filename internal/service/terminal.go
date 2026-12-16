@@ -53,24 +53,29 @@ type TerminalOptions struct {
 //   - Live Herdr panes attach via `hc attach`.
 //   - Stopped local sessions resume into active tmux first (when available) so
 //     persistence stays in Layer 2, then attach via grouped tmux viewer.
-func (s *Service) isPeerSessionLive(host, key string) bool {
+func (s *Service) peerSessionRuntime(host, key string) (state.Runtime, bool) {
 	if s.peers == nil {
-		return false
+		return state.Runtime{}, false
 	}
 	s.peers.mu.Lock()
 	defer s.peers.mu.Unlock()
 	peer := s.peers.entries[host]
 	if peer == nil {
-		return false
+		return state.Runtime{}, false
 	}
-	if rt, ok := peer.runtimes[key]; ok && rt.State == state.Live {
-		return true
+	if rt, ok := peer.runtimes[key]; ok {
+		return rt, true
 	}
 	_, rawID, _ := strings.Cut(key, "/")
 	if pending, ok := peer.pendingLaunches[rawID]; ok && !time.Now().After(pending.expiresAt) {
-		return pending.rt.State == state.Live
+		return pending.rt, true
 	}
-	return false
+	return state.Runtime{}, false
+}
+
+func (s *Service) isPeerSessionLive(host, key string) bool {
+	rt, ok := s.peerSessionRuntime(host, key)
+	return ok && rt.State == state.Live
 }
 
 func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts TerminalOptions) (TerminalPlan, error) {

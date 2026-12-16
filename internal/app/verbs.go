@@ -16,6 +16,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/follow"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
@@ -334,9 +335,10 @@ func readValueFlag(arg string) bool {
 }
 
 type readRow struct {
-	ID     string             `json:"id"`
-	Turns  []session.NormTurn `json:"turns"`
-	Cursor int                `json:"cursor"`
+	ID         string              `json:"id"`
+	Turns      []session.NormTurn  `json:"turns"`
+	Cursor     int                 `json:"cursor"`
+	LiveStatus *session.LiveStatus `json:"live_status,omitempty"`
 }
 
 var errReadNoMatch = errors.New("no matching session")
@@ -393,7 +395,76 @@ func (a App) Read(args []string) {
 		}
 	}
 	exitOnError(err, 1, "ax:")
-	readOnce(target, o)
+	var ls *session.LiveStatus
+	if o.format == "json" {
+		ls = a.computeReadLiveStatus(cfg, sessions, target)
+	}
+	readOnce(target, o, ls)
+}
+
+func (a App) computeReadLiveStatus(cfg config.Config, sessions []session.Session, target follow.Target) *session.LiveStatus {
+	var sess session.Session
+	found := false
+	for _, s := range sessions {
+		if s.Host == "" && s.ID == target.ID {
+			sess = s
+			found = true
+			break
+		}
+	}
+	if !found {
+		sess = session.Session{
+			Details: session.Details{
+				ID:      target.ID,
+				Harness: target.Format,
+			},
+			Format:   target.Format,
+			File:     target.File,
+			Database: target.Database,
+			Isolated: target.Isolated,
+		}
+	}
+	tr := session.ReadLiveStatus(cmp.Or(target.Format, sess.Format, sess.Harness), target.ID, target.File, target.Database)
+	m := mux.ProbeForInventory(a.mux, cfg)
+	var locators map[string]string
+	panePIDs := map[string]int{}
+	var livePane mux.Pane
+	if m != nil && m.Active() {
+		_, locs, inv, _ := adopt.Discover(m, sessions, cfg.HarnessNames())
+		locators = locs
+		if inv != nil {
+			if p, ok := inv.LiveSessions[sess.ID]; ok {
+				livePane = p
+			} else {
+				for _, p := range inv.Panes {
+					if p.SessionID == sess.ID && !p.Shell() {
+						livePane = p
+						break
+					}
+				}
+			}
+		}
+		if livePane.PID > 0 {
+			panePIDs[sess.ID] = livePane.PID
+		}
+	}
+	rt := state.ComputeWithOwners([]session.Session{sess}, locators, panePIDs)[sess.ID]
+	if livePane.ID != "" || sess.LivePane != "" {
+		rt.State = state.Live
+	}
+	var sc session.LiveStatus
+	if livePane.ID != "" && m != nil {
+		if reader, ok := m.(mux.ScreenReader); ok {
+			if screen, rErr := reader.ReadScreen(livePane.Target()); rErr == nil {
+				sc = harness.ParseLiveScreenStatus(cmp.Or(sess.Harness, target.Format), screen)
+			}
+		}
+	}
+	ls := harness.MergeLiveStatus(tr, sc, rt.State, rt.Activity, rt.Waiting)
+	if ls.Empty() {
+		return nil
+	}
+	return &ls
 }
 
 func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) {
@@ -402,7 +473,7 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 		return readRow{}, false
 	}
 	if adopt.IsNativeID(id) {
-		_, screen, err := adopt.ReadNativeScreen(m, nil, id, cfg.HarnessNames())
+		p, screen, err := adopt.ReadNativeScreen(m, nil, id, cfg.HarnessNames())
 		if err != nil {
 			return readRow{}, false
 		}
@@ -410,7 +481,11 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 		if text := strings.TrimSpace(view.ScreenText(screen)); text != "" {
 			turns = append(turns, session.NormTurn{Role: "screen", Text: text})
 		}
-		return readRow{ID: id, Turns: turns}, true
+		var ls *session.LiveStatus
+		if parsed := harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", ""); !parsed.Empty() {
+			ls = &parsed
+		}
+		return readRow{ID: id, Turns: turns, LiveStatus: ls}, true
 	}
 	var panes []mux.Pane
 	if inspector, ok := m.(mux.Inspector); ok {
@@ -425,14 +500,18 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 			continue
 		}
 		turns := []session.NormTurn{}
+		var ls *session.LiveStatus
 		if reader, ok := m.(mux.ScreenReader); ok {
 			if screen, rErr := reader.ReadScreen(p.Target()); rErr == nil {
 				if text := strings.TrimSpace(view.ScreenText(screen)); text != "" {
 					turns = append(turns, session.NormTurn{Role: "screen", Text: text})
 				}
+				if parsed := harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", ""); !parsed.Empty() {
+					ls = &parsed
+				}
 			}
 		}
-		return readRow{ID: id, Turns: turns}, true
+		return readRow{ID: id, Turns: turns, LiveStatus: ls}, true
 	}
 	return readRow{}, false
 }
@@ -468,7 +547,7 @@ func parseReadArgs(args []string) (readOpts, string) {
 	return o, id
 }
 
-func readOnce(target follow.Target, o readOpts) {
+func readOnce(target follow.Target, o readOpts, ls *session.LiveStatus) {
 	since := o.since
 	if o.fromNow {
 		since = target.Cursor()
@@ -484,7 +563,7 @@ func readOnce(target follow.Target, o readOpts) {
 		}
 		return
 	}
-	exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{target.ID, turns, cursor}), 1, "ax:")
+	exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: target.ID, Turns: turns, Cursor: cursor, LiveStatus: ls}), 1, "ax:")
 }
 
 func readTarget(cfg config.Config, sessions []session.Session, id string, o readOpts) (follow.Target, error) {

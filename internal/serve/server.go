@@ -489,12 +489,16 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 		limit = 30
 	}
 	includeTools := q.Get("tools") != "0" && q.Get("tools") != "false"
-	turns, err := s.svc.Turns(r.Context(), id, limit, includeTools)
+	turns, liveStatus, err := s.svc.TurnsWithStatus(r.Context(), id, limit, includeTools)
 	if err != nil {
 		writeServiceErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "turns": turns})
+	resp := map[string]any{"id": id, "turns": turns}
+	if !liveStatus.Empty() {
+		resp["live_status"] = liveStatus
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {

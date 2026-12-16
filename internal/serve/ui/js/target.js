@@ -1,4 +1,4 @@
-import { $, S, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, yoloIconSVG } from "./state.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, yoloIconSVG } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 import { openSettingsModal } from "./modals.js";
@@ -151,6 +151,7 @@ export function closeWorkspace(reloadIfNeeded = true, opts = {}) {
     stopResizeHold();
     clearTimeout(T.prefixTimer);
     if (T.pollTimer) clearInterval(T.pollTimer);
+    if (T.elapsedTimer) clearInterval(T.elapsedTimer);
     Object.values(T.paneTurns || {}).forEach(revokeAttachmentBlobs);
     Object.keys(T.ptyMap || {}).forEach(disposePanePTY);
     Object.values(T.tileEls || {}).forEach((el) => {
@@ -196,6 +197,7 @@ export function createTargetState(layout, opts = {}) {
     attachOnlyPanes: new Set(),
     focusQueue: Promise.resolve(),
     pollTimer: null,
+    elapsedTimer: null,
     layoutRefreshing: null,
     dormantSession: opts.dormantSession || null,
     termOpts: { yolo: !!opts.yolo, args: opts.args || "" },
@@ -1046,6 +1048,8 @@ export function startTargetPoll() {
   const T = S.target;
   if (!T) return;
   if (T.pollTimer) clearInterval(T.pollTimer);
+  if (T.elapsedTimer) clearInterval(T.elapsedTimer);
+  T.elapsedTimer = setInterval(tickPaneElapsedTimers, 1000);
   T.pollTimer = setInterval(() => {
     if (S.target !== T || !T.layout) return;
     if (T.layout.controllable && T.layout.panes.some((pane) => effectivePaneMode(pane) === "surface")) {
@@ -1062,6 +1066,90 @@ export function startTargetPoll() {
   }, 2000);
 }
 
+export function formatLiveElapsed(startedAt, nowMs = Date.now()) {
+  if (!startedAt) return "";
+  const ms = typeof startedAt === "number" ? startedAt : Date.parse(startedAt);
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const sec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return remSec ? `${mins}m ${remSec}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return remMin ? `${hrs}h ${remMin}m` : `${hrs}h`;
+}
+
+function tickPaneElapsedTimers() {
+  const T = S.target;
+  if (!T || !T.tileEls) return;
+  const now = Date.now();
+  Object.values(T.tileEls).forEach((tile) => {
+    const el = tile?.querySelector(".surf-live-elapsed[data-since]");
+    if (!el) return;
+    const since = Number(el.dataset.since);
+    if (!Number.isFinite(since) || since <= 0) return;
+    const next = formatLiveElapsed(since, now);
+    if (next && el.textContent !== next) el.textContent = next;
+  });
+}
+
+function normQueueText(text) {
+  return String(text || "").replace(/\s+/g, " ").trim();
+}
+
+export function isSessionActiveWorking(sess, liveStatus) {
+  if (sess && sess.state && sess.state !== "live") return false;
+  if (sess && sess.state === "live" && sess.activity === "working") return true;
+  const ph = liveStatus?.phase || "";
+  return ph === "working" || ph === "thinking";
+}
+
+export function reconcileLocalQueue(localQueued, turns, liveStatus, sess, nowMs = Date.now()) {
+  if (!Array.isArray(localQueued) || !localQueued.length) return [];
+  const serverSet = new Set((liveStatus?.queued || []).map(normQueueText).filter(Boolean));
+  const recentUsers = new Set();
+  const tail = Array.isArray(turns) ? turns.slice(-12) : [];
+  for (const t of tail) {
+    const role = t.Role || t.role || "";
+    if (role === "user") {
+      const nt = normQueueText(t.Text || t.text || "");
+      if (nt) recentUsers.add(nt);
+    }
+  }
+  const active = isSessionActiveWorking(sess, liveStatus);
+  return localQueued.filter((item) => {
+    const nt = normQueueText(item?.text);
+    if (!nt) return false;
+    if (serverSet.has(nt)) return false;
+    if (recentUsers.has(nt)) return false;
+    const age = nowMs - (item.sentAt || 0);
+    if (age > 300000) return false;
+    if (!active && age > 2500) return false;
+    return true;
+  });
+}
+
+export function mergeQueuedMessages(liveStatus, localQueued) {
+  const out = [];
+  const seen = new Set();
+  for (const q of (liveStatus?.queued || [])) {
+    const nt = normQueueText(q);
+    if (nt && !seen.has(nt)) {
+      seen.add(nt);
+      out.push(String(q).trim());
+    }
+  }
+  for (const item of (localQueued || [])) {
+    const nt = normQueueText(item?.text);
+    if (nt && !seen.has(nt)) {
+      seen.add(nt);
+      out.push(String(item.text).trim());
+    }
+  }
+  return out.slice(0, 8);
+}
+
 export function ensurePaneTurnState(pane) {
   const T = S.target;
   if (!T) return null;
@@ -1073,6 +1161,11 @@ export function ensurePaneTurnState(pane) {
       key,
       turns: [],
       sig: "",
+      liveStatus: null,
+      statusSig: "",
+      stepsExpanded: false,
+      localQueued: [],
+      workingSince: 0,
       loaded: false,
       pendingVisit: null,
       loading: false,
@@ -1102,7 +1195,20 @@ export async function loadPaneTurns(pane, showSpinner = false) {
   try {
     const data = await api(sessionPath(paneSession(pane), "/turns?limit=80&tools=1"));
     if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
+    const sess = paneSession(pane);
     st.turns = data.turns || [];
+    st.liveStatus = data.live_status || null;
+    st.localQueued = reconcileLocalQueue(st.localQueued, st.turns, st.liveStatus, sess);
+    if (isSessionActiveWorking(sess, st.liveStatus)) {
+      const parsedStart = st.liveStatus?.started_at ? Date.parse(st.liveStatus.started_at) : NaN;
+      if (Number.isFinite(parsedStart) && parsedStart > 0) {
+        st.workingSince = parsedStart;
+      } else if (!st.workingSince) {
+        st.workingSince = Date.now();
+      }
+    } else {
+      st.workingSince = 0;
+    }
     st.loaded = true;
     st.loading = false;
     st.error = "";
@@ -1420,7 +1526,10 @@ export function renderTargetCanvas() {
         body.dataset.mode = "surface";
         body.dataset.sessKey = curSessKey;
         buildPaneSurfaceDOM(body, pane);
-        if (st) st.sig = "";
+        if (st) {
+          st.sig = "";
+          st.statusSig = "";
+        }
       }
       renderPaneSurface(pane);
       if (pane.session_id && ((!st.loaded && !st.loading && !st.error) || remounted)) {
@@ -1605,8 +1714,11 @@ function pinSurfaceBottom(sc, st) {
   sc.scrollTop = sc.scrollHeight;
 }
 
-const ATTACH_CLIP_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
+const ATTACH_CLIP_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
 const ATTACH_FILE_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5h5.5L13 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M9.5 2.5V6H13"/></svg>`;
+const SEND_ARROW_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3.5M4 7.5L8 3.5l4 4"/></svg>`;
+const QUEUE_ARROW_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 3.5v4.5a2 2 0 0 0 2 2h7"/><path d="M9.5 7l3 3-3 3"/></svg>`;
+const STOP_SQUARE_SVG = `<svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1.5"/></svg>`;
 
 export function removeQuotedToken(text, token) {
   const src = String(text || "");
@@ -1667,6 +1779,7 @@ function renderPaneAttachments(pane) {
           st.draft = ta.value;
           ta.style.height = "auto";
           ta.style.height = ta.scrollHeight + "px";
+          tile.querySelector(".surf-send-btn")?.classList.toggle("is-empty", !ta.value.trim());
         } else if (removed.quoted && st.draft) {
           st.draft = removeQuotedToken(st.draft, removed.quoted);
         }
@@ -1771,6 +1884,7 @@ export async function uploadPaneFiles(pane, fileList) {
   if (ta && ta.isConnected) {
     insertPathsIntoTextarea(ta, quoted);
     st.draft = ta.value;
+    tile?.querySelector(".surf-send-btn")?.classList.toggle("is-empty", !ta.value.trim());
   } else {
     const lead = st.draft && !/\s$/.test(st.draft) ? " " : "";
     st.draft = (st.draft || "") + lead + quoted.join(" ") + " ";
@@ -1844,19 +1958,27 @@ export function buildPaneSurfaceDOM(body, pane) {
       <div class="surf-scroll"></div>
       <button type="button" class="surf-jump-btn" title="Jump to latest output" inert>↓ Latest</button>
     </div>
-    <form class="surf-cmd"${S.readOnly ? " hidden" : ""}>
-      <div class="surf-attach-strip" hidden></div>
-      <div class="surf-cmd-box">
-        <span class="surf-cmd-glyph">›</span>
-        <textarea class="surf-cmd-in" rows="1" aria-label="Command or prompt" title="Send command or prompt to this Session (Enter sends · Shift+Enter newline · Drop or paste files)" placeholder="Command or prompt…${isMobile() ? "" : " (Enter run · drop/paste files · Ctrl-s \\ split)"}" autocomplete="off"></textarea>
-        <input type="file" class="surf-file-in" multiple hidden>
-        <div class="surf-cmd-actions">
-          <button type="button" class="pane-chip" data-act="attach" title="Attach files or images (or drag & drop / paste)" aria-label="Attach files">${ATTACH_CLIP_SVG}</button>
-          <button type="button" class="pane-chip" data-act="int" title="Interrupt running agent (^C)" hidden>^C</button>
-          <button type="submit" class="term-btn sm primary" aria-label="Send prompt" title="Send prompt (Enter)">↵</button>
-        </div>
+    <div class="surf-dock"${S.readOnly ? " hidden" : ""}>
+      <div class="surf-composer-wrap">
+        <div class="surf-status-dock" hidden></div>
+        <form class="surf-cmd"${S.readOnly ? " hidden" : ""}>
+          <div class="surf-composer-card">
+            <div class="surf-attach-strip" hidden></div>
+            <textarea class="surf-cmd-in" rows="2" aria-label="Message agent" title="Send a message to this Session (Enter sends · Shift+Enter newline · Drop or paste files)" placeholder="Message agent…" autocomplete="off"></textarea>
+            <input type="file" class="surf-file-in" multiple hidden>
+            <div class="surf-composer-bar">
+              <div class="surf-composer-left">
+                <button type="button" class="surf-tool-btn" data-act="attach" title="Attach files or images (or drag &amp; drop / paste)" aria-label="Attach files">${ATTACH_CLIP_SVG}<span>Attach</span></button>
+                <span class="surf-composer-hint">Enter send · Shift+Enter newline · drop or paste files</span>
+              </div>
+              <div class="surf-composer-right">
+                <button type="submit" class="surf-send-btn is-empty" aria-label="Send message" title="Send message (Enter)">${SEND_ARROW_SVG}<span>Send</span></button>
+              </div>
+            </div>
+          </div>
+        </form>
       </div>
-    </form>
+    </div>
   </div>`;
 
   const sc = body.querySelector(".surf-scroll");
@@ -1902,6 +2024,10 @@ export function buildPaneSurfaceDOM(body, pane) {
   });
 
   const ta = body.querySelector(".surf-cmd-in");
+  const sendBtn = body.querySelector(".surf-send-btn");
+  const syncSendEmpty = () => {
+    if (sendBtn) sendBtn.classList.toggle("is-empty", !ta.value.trim());
+  };
   const autoSize = () => {
     ta.style.height = "auto";
     ta.style.height = ta.scrollHeight + "px";
@@ -1911,10 +2037,12 @@ export function buildPaneSurfaceDOM(body, pane) {
     ta.value = initSt.draft;
     autoSize();
   }
+  syncSendEmpty();
   ta.addEventListener("input", () => {
     const p = targetPaneById(pid);
     if (p) ensurePaneTurnState(p).draft = ta.value;
     autoSize();
+    syncSendEmpty();
   });
   ta.addEventListener("focus", () => selectTargetPane(pid, true));
   ta.addEventListener("keydown", (e) => {
@@ -1946,9 +2074,23 @@ export function buildPaneSurfaceDOM(body, pane) {
     fileIn.value = "";
   });
 
-  body.querySelector('[data-act="int"]').addEventListener("click", () => {
-    const p = targetPaneById(pid);
-    if (p) interruptPane(p);
+  body.querySelector(".surf-status-dock")?.addEventListener("click", (e) => {
+    const stopBtn = e.target.closest('[data-act="int"]');
+    if (stopBtn) {
+      e.stopPropagation();
+      const p = targetPaneById(pid);
+      if (p) interruptPane(p);
+      return;
+    }
+    const stepsBtn = e.target.closest('[data-act="toggle-steps"]');
+    if (stepsBtn) {
+      e.stopPropagation();
+      const p = targetPaneById(pid);
+      if (!p) return;
+      const st = ensurePaneTurnState(p);
+      st.stepsExpanded = !st.stepsExpanded;
+      renderPaneStatusDock(body.querySelector(".surf-wrap"), p, paneSession(p), st);
+    }
   });
   renderPaneAttachments(pane);
 }
@@ -1959,10 +2101,15 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   const sess = paneSession(pane);
   if (!canInteractSession(sess)) return;
   const st = ensurePaneTurnState(pane);
+  const queuedSend = isSessionActiveWorking(sess, st.liveStatus);
   const prevAttachments = Array.isArray(st.attachments) ? st.attachments : [];
   st.attachments = [];
   st.draft = "";
-  if (ta) { ta.value = ""; autoSize?.(); }
+  if (ta) {
+    ta.value = "";
+    autoSize?.();
+    T.tileEls[pane.pane_id]?.querySelector(".surf-send-btn")?.classList.add("is-empty");
+  }
   renderPaneAttachments(pane);
   const gen = S.navGen;
   let keptOnFailure = false;
@@ -1981,8 +2128,23 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
       body: JSON.stringify({ text, enter: true }),
     });
     if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
-    st.stickToBottom = true;
-    st.turns.push({ role: "user", text, time: new Date().toISOString() });
+    if (queuedSend) {
+      if (!Array.isArray(st.localQueued)) st.localQueued = [];
+      st.localQueued.push({ text: text.trim(), sentAt: Date.now() });
+      flash("Queued follow-up message");
+    } else {
+      st.stickToBottom = true;
+      st.turns.push({ role: "user", text, time: new Date().toISOString() });
+      st.workingSince = Date.now();
+      if (!st.liveStatus) {
+        st.liveStatus = {
+          phase: "thinking",
+          summary: "Working…",
+          started_at: new Date(st.workingSince).toISOString(),
+          source: "optimistic",
+        };
+      }
+    }
     renderPaneSurface(pane);
     setTimeout(() => {
       if (S.target === T && T.paneTurns[pane.pane_id] === st) {
@@ -2002,6 +2164,7 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
         liveTa.value = merged;
         liveTa.style.height = "auto";
         liveTa.style.height = liveTa.scrollHeight + "px";
+        T.tileEls[pane.pane_id]?.querySelector(".surf-send-btn")?.classList.toggle("is-empty", !merged.trim());
       }
       renderPaneAttachments(pane);
     }
@@ -2019,10 +2182,133 @@ export async function interruptPane(pane) {
       method: "POST",
       body: JSON.stringify({ interrupt: true }),
     });
-    flash("sent ^C");
+    flash("Stop requested (Ctrl-C)");
+    const T = S.target;
+    const st = T && T.paneTurns[pane.pane_id];
+    if (st) {
+      setTimeout(() => {
+        if (S.target === T && T.paneTurns[pane.pane_id] === st) loadPaneTurns(pane, false);
+      }, 600);
+    }
   } catch (err) {
     flash(err.message, true);
   }
+}
+
+function stepGlyphHTML(status) {
+  switch (status) {
+    case "done":
+      return `<span class="surf-step-ico is-done" aria-label="done">✓</span>`;
+    case "in_progress":
+      return `<span class="surf-step-ico is-active spin-glyph" aria-label="in progress">${SPINNER[S.frame % SPINNER.length]}</span>`;
+    case "failed":
+      return `<span class="surf-step-ico is-failed" aria-label="failed">×</span>`;
+    default:
+      return `<span class="surf-step-ico is-pending" aria-label="pending">○</span>`;
+  }
+}
+
+export function renderPaneStatusDock(wrap, pane, sess, st) {
+  if (!wrap || !st) return;
+  const dockWrap = wrap.querySelector(".surf-dock");
+  const statusEl = wrap.querySelector(".surf-status-dock");
+  const sendBtn = wrap.querySelector(".surf-send-btn");
+  const ta = wrap.querySelector(".surf-cmd-in");
+
+  const isLive = !sess || !sess.state || sess.state === "live";
+  const ls = isLive ? (st.liveStatus || null) : null;
+  const working = isSessionActiveWorking(sess, ls);
+  const queued = isLive ? mergeQueuedMessages(ls, st.localQueued) : [];
+  const steps = Array.isArray(ls?.steps) ? ls.steps : [];
+  const phase = ls?.phase || (working ? "working" : "");
+  const waitingPhase = phase === "waiting_input" || phase === "waiting_auth";
+  const showActiveBar = working || (!!ls?.summary && !waitingPhase);
+  const showDock = showActiveBar || queued.length > 0;
+
+  if (sendBtn) {
+    const mode = working ? "queue" : "send";
+    if (sendBtn.dataset.mode !== mode) {
+      sendBtn.dataset.mode = mode;
+      sendBtn.classList.toggle("is-queue", working);
+      sendBtn.innerHTML = working ? `${QUEUE_ARROW_SVG}<span>Queue</span>` : `${SEND_ARROW_SVG}<span>Send</span>`;
+      sendBtn.title = working ? "Queue follow-up message (Enter)" : "Send message (Enter)";
+      sendBtn.setAttribute("aria-label", working ? "Queue follow-up message" : "Send message");
+    }
+    if (ta) sendBtn.classList.toggle("is-empty", !ta.value.trim());
+  }
+  if (ta) {
+    const ph = working ? "Queue a follow-up message…" : "Message agent…";
+    if (ta.placeholder !== ph) ta.placeholder = ph;
+  }
+
+  if (!statusEl) return;
+  if (!showDock) {
+    statusEl.hidden = true;
+    if (statusEl.innerHTML) statusEl.innerHTML = "";
+    st.statusSig = "";
+    if (dockWrap) dockWrap.hidden = !!S.readOnly;
+    return;
+  }
+
+  if (dockWrap) dockWrap.hidden = false;
+  statusEl.hidden = false;
+
+  const summary = ls?.summary || (working ? "Working…" : "");
+  let sinceMs = 0;
+  if (showActiveBar) {
+    const parsed = ls?.started_at ? Date.parse(ls.started_at) : NaN;
+    if (Number.isFinite(parsed) && parsed > 0) sinceMs = parsed;
+    else if (st.workingSince > 0) sinceMs = st.workingSince;
+  }
+  const canStop = !S.readOnly && !!sess && sess.state === "live" && working;
+
+  const sig = JSON.stringify([
+    showActiveBar ? 1 : 0,
+    phase,
+    summary,
+    sinceMs ? Math.floor(sinceMs / 1000) : 0,
+    canStop ? 1 : 0,
+    st.stepsExpanded ? 1 : 0,
+    steps.map((s) => `${s.status || ""}:${s.title || ""}`),
+    queued,
+  ]);
+  if (sig === st.statusSig) return;
+  st.statusSig = sig;
+
+  const parts = [];
+  if (showActiveBar) {
+    const doneCount = steps.filter((s) => s.status === "done").length;
+    const stepsBtn = steps.length
+      ? `<button type="button" class="surf-steps-toggle" data-act="toggle-steps" aria-expanded="${st.stepsExpanded}" title="${st.stepsExpanded ? "Hide live steps" : "Show live steps"}">${doneCount}/${steps.length} steps ${st.stepsExpanded ? "▴" : "▾"}</button>`
+      : "";
+    const elapsedText = sinceMs ? formatLiveElapsed(sinceMs) : "";
+    const elapsedEl = sinceMs
+      ? `<span class="surf-live-elapsed" data-since="${sinceMs}" title="Elapsed turn time">${esc(elapsedText)}</span>`
+      : "";
+    const stopBtn = canStop
+      ? `<button type="button" class="surf-stop-btn" data-act="int" title="Stop active turn (sends Ctrl-C)" aria-label="Stop active turn">${STOP_SQUARE_SVG}<span>Stop</span></button>`
+      : "";
+    parts.push(`<div class="surf-live-bar">
+      <div class="surf-live-main">
+        <span class="spin-glyph surf-live-spin" aria-hidden="true">${SPINNER[S.frame % SPINNER.length]}</span>
+        <span class="surf-live-summary" title="${esc(summary)}">${esc(summary)}</span>
+        ${stepsBtn}
+      </div>
+      <div class="surf-live-meta">
+        ${elapsedEl}
+        ${stopBtn}
+      </div>
+    </div>`);
+    if (st.stepsExpanded && steps.length) {
+      const rows = steps.map((s) => `<div class="surf-step-row is-${esc(s.status || "pending")}">${stepGlyphHTML(s.status)}<span class="surf-step-title">${esc(s.title)}</span></div>`).join("");
+      parts.push(`<div class="surf-live-steps">${rows}</div>`);
+    }
+  }
+  if (queued.length) {
+    const qRows = queued.map((q) => `<div class="surf-queue-row" title="${esc(q)}"><span class="surf-queue-badge">↳ Queued</span><span class="surf-queue-text">${esc(q)}</span></div>`).join("");
+    parts.push(`<div class="surf-queue-list">${qRows}</div>`);
+  }
+  statusEl.innerHTML = parts.join("");
 }
 
 export function renderPaneSurface(pane) {
@@ -2058,9 +2344,8 @@ export function renderPaneSurface(pane) {
   sb.hidden = !st.searchOpen;
   if (st.searchOpen && document.activeElement !== sin) sin.value = st.searchQuery;
 
-  // Interrupt button visibility
-  const intBtn = wrap.querySelector('[data-act="int"]');
-  if (intBtn) intBtn.hidden = !sess || sess.state !== "live";
+  // Live status, steps, queued follow-ups, and Send/Queue composer state
+  renderPaneStatusDock(wrap, pane, sess, st);
 
   const sc = wrap.querySelector(".surf-scroll");
   const q = (st.searchQuery || "").trim();

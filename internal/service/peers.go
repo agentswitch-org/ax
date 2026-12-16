@@ -154,30 +154,31 @@ func peerExecErr(action, host string, err error) error {
 	return fmt.Errorf("%s on %s: %w", action, host, err)
 }
 
-func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit int, includeTools bool) ([]session.Turn, error) {
+func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, error) {
 	h, ok := findConfiguredHost(cfg, host)
 	if !ok || !validPeerSessionID(id) {
-		return nil, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+		return nil, session.LiveStatus{}, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
 	}
 	cmd, err := remoteAXCommand(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
 	if err != nil {
-		return nil, err
+		return nil, session.LiveStatus{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
 	defer cancel()
 	out, err := execRemoteHost(ctx, cmd)
 	if err != nil {
-		return nil, peerExecErr("read peer Session", host, err)
+		return nil, session.LiveStatus{}, peerExecErr("read peer Session", host, err)
 	}
 	var row struct {
-		ID    string             `json:"id"`
-		Turns []session.NormTurn `json:"turns"`
+		ID         string              `json:"id"`
+		Turns      []session.NormTurn  `json:"turns"`
+		LiveStatus *session.LiveStatus `json:"live_status,omitempty"`
 	}
 	if err := json.Unmarshal(out, &row); err != nil {
-		return nil, err
+		return nil, session.LiveStatus{}, err
 	}
 	if row.ID != id {
-		return nil, fmt.Errorf("%w: peer returned a different Session", ErrNotFound)
+		return nil, session.LiveStatus{}, fmt.Errorf("%w: peer returned a different Session", ErrNotFound)
 	}
 	turns := make([]session.Turn, 0, len(row.Turns))
 	for _, turn := range row.Turns {
@@ -187,7 +188,11 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 		at, _ := time.Parse(time.RFC3339Nano, turn.Ts)
 		turns = append(turns, session.Turn{Role: turn.Role, Text: turn.Text, Time: at})
 	}
-	return turns, nil
+	var ls session.LiveStatus
+	if row.LiveStatus != nil {
+		ls = *row.LiveStatus
+	}
+	return turns, ls, nil
 }
 
 func peerSend(ctx context.Context, cfg config.Config, host, id string, opts SendOptions) error {
