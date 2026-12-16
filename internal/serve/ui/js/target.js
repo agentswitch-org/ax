@@ -416,8 +416,8 @@ export function renderWhichKey() {
       items: [
         ["r", "Resize (h/j/k/l)"],
         ["h/j/k/l", "Focus pane"],
-        ["v / %", "Split right"],
-        ["s / \"", "Split down"],
+        ["v / \\ / %", "Split right"],
+        ["s / - / \"", "Split down"],
         ["z", "Zoom"],
         ["x", "Close pane"],
         ["{ / }", "Swap pane"],
@@ -642,7 +642,7 @@ export function renderTargetBar() {
 
   const resizing = T.modalChord === "resize" || Date.now() < (T.resizeUntil || 0);
   const prefBadge = T.prefix
-    ? `<span class="mode-badge" style="background:var(--yellow-soft);color:var(--yellow)" title="Mux prefix active — press Space for menu, % or &quot; to split, h/j/k/l to navigate, a for Sessions">Ctrl-s …</span>`
+    ? `<span class="mode-badge" style="background:var(--yellow-soft);color:var(--yellow)" title="Mux prefix active — press Space for menu, \\ or % to split right, - or &quot; to split down, h/j/k/l to navigate, a for Sessions">Ctrl-s …</span>`
     : T.modalChord === "resize"
       ? `<span class="mode-badge" style="background:var(--row-sel);color:var(--cyan)" title="Resize mode active — press h/j/k/l or arrows to resize active pane, Esc to finish">Resize h/j/k/l · Esc done</span>`
       : T.modalChord
@@ -654,8 +654,8 @@ export function renderTargetBar() {
     ? `<button type="button" class="term-btn primary" id="tb-unzoom" title="Unzoom active pane to restore split layout (Ctrl-s z)">Zoomed</button>`
     : "";
   const splitBtns = (layout.controllable || !layout.live) && !S.readOnly
-    ? `<button type="button" class="target-icon-btn" id="tb-split-h" title="Split active pane side-by-side (Ctrl-s %)" aria-label="Split side-by-side">${splitVSvg}</button>` +
-      `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>`
+    ? `<button type="button" class="target-icon-btn" id="tb-split-h" title="Split active pane side-by-side (Ctrl-s \\ or %)" aria-label="Split side-by-side">${splitVSvg}</button>` +
+      `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s - or &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>`
     : "";
   const settingsBtn = `<button type="button" class="target-icon-btn" id="tb-settings" title="Settings & themes" aria-label="Settings">${settingsIconSVG()}</button>`;
   const reloadBtn = S.needsReload

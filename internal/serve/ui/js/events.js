@@ -484,8 +484,8 @@ export function initEvents() {
         if (k === "j" || k === "ArrowDown") { runTargetAction("focus_pane", { direction: "down" }); return; }
         if (k === "k" || k === "ArrowUp") { runTargetAction("focus_pane", { direction: "up" }); return; }
         if (k === "l" || k === "ArrowRight") { runTargetAction("focus_pane", { direction: "right" }); return; }
-        if (kl === "v" || k === "%" || k === "|") { runTargetAction("split_h"); return; }
-        if (kl === "s" || k === "\"" || k === "-") { runTargetAction("split_v"); return; }
+        if (kl === "v" || k === "%" || k === "|" || k === "\\" || (!e.altKey && !e.metaKey && e.code === "Backslash")) { runTargetAction("split_h"); return; }
+        if (kl === "s" || k === "\"" || k === "-" || k === "_" || (!e.altKey && !e.metaKey && e.code === "Minus")) { runTargetAction("split_v"); return; }
         if (kl === "z") { runTargetAction("zoom_pane"); return; }
         if (kl === "x") { runTargetAction("close_pane"); return; }
         if (k === "{") { runTargetAction("swap_pane", { direction: "up" }); return; }
@@ -535,8 +535,8 @@ export function initEvents() {
       if (k === "Escape") return;
       if (k === " ") { setTargetModalChord("root"); return; }
       if (kl === "a") { closeWorkspace(true); return; }
-      if (k === "%" || k === "|") { runTargetAction("split_h"); return; }
-      if (k === "\"" || k === "-") { runTargetAction("split_v"); return; }
+      if (k === "%" || k === "|" || k === "\\" || (!e.altKey && !e.metaKey && e.code === "Backslash")) { runTargetAction("split_h"); return; }
+      if (k === "\"" || k === "-" || k === "_" || (!e.altKey && !e.metaKey && e.code === "Minus")) { runTargetAction("split_v"); return; }
       if (k === "h" || k === "ArrowLeft") { runTargetAction("focus_pane", { direction: "left" }); return; }
       if (k === "j" || k === "ArrowDown") { runTargetAction("focus_pane", { direction: "down" }); return; }
       if (k === "k" || k === "ArrowUp") { runTargetAction("focus_pane", { direction: "up" }); return; }

@@ -153,7 +153,7 @@ function helpGridData() {
       {
         title: "BROWSER TARGET VIEWPORT",
         rows: [
-          ["Ctrl-s % / \"", "split pane side-by-side / stacked"],
+          ["Ctrl-s \\ | % / - \"", "split pane side-by-side / stacked"],
           ["Ctrl-s h/j/k/l", "focus neighbor pane in Target"],
           ["Ctrl-s Space p r", "resize mode (h/j/k/l, Esc done)"],
           ["Ctrl-s H/J/K/L", "quick resize active pane"],
