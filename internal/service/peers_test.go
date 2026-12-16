@@ -785,7 +785,7 @@ func TestLateSSHRefreshDoesNotClobberSharedTokenRelay(t *testing.T) {
 			Runtime: state.Runtime{State: state.Live},
 		}},
 	})
-	svc.recordPeerLaunchAlias("worker-a", "relay-launch-1", "relay-sess-1", "relay", relayConn)
+	svc.recordPeerLaunchAlias("worker-a", "relay-launch-1", "relay-sess-1", "relay", relayConn, "")
 
 	close(releaseFetch)
 	<-doneAsync
@@ -793,7 +793,7 @@ func TestLateSSHRefreshDoesNotClobberSharedTokenRelay(t *testing.T) {
 	if svc.refreshPeerNow(t.Context(), host) {
 		t.Fatalf("refreshPeerNow should skip when shared-token relay owns host")
 	}
-	svc.recordPeerLaunchAlias("worker-a", "ssh-launch-1", "stale-ssh-sess", "ssh", nil)
+	svc.recordPeerLaunchAlias("worker-a", "ssh-launch-1", "stale-ssh-sess", "ssh", nil, sshTargetKey(host))
 
 	svc.peers.mu.Lock()
 	e := svc.peers.entries["worker-a"]

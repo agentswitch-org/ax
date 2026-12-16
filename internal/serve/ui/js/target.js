@@ -1811,6 +1811,7 @@ export function openMobileTargetMenu() {
   const openedLocKey = locCacheKey(layout.location);
   const openedPaneId = ap ? ap.pane_id : "";
   const openedSessKey = sessionKey(sess);
+  const wantYoloMode = sess?.yolo ? "off" : "on";
   const canSplit = (layout.controllable || !layout.live) && !S.readOnly;
   const canToggleZoom = (layout.zoomed || (panes.length > 1 && layout.controllable && !S.readOnly)) && !!ap;
   const canClosePane = panes.length > 1 && layout.controllable && !S.readOnly && !!ap;
@@ -1981,7 +1982,7 @@ export function openMobileTargetMenu() {
       } else if (act === "mode-pty" && cur && effectivePaneMode(cur) !== "pty") {
         togglePaneMode(cur.pane_id);
       } else if (act === "yolo" && curSess) {
-        toggleYoloBySession(curSess);
+        toggleYoloBySession(curSess, wantYoloMode);
       } else if (act === "stop" && cur) {
         interruptPane(cur);
       } else if (act === "pty-attach" && cur) {

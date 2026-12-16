@@ -710,7 +710,7 @@ func (s *Service) CanonicalSessionKey(id string) string {
 		if s.isRelayHost(cfg, host) {
 			wantOwner = "relay"
 		}
-		if canon := s.canonicalPeerIDForOwner(host, remoteID, wantOwner); canon != "" && canon != remoteID {
+		if canon := s.canonicalPeerIDForOwner(cfg, host, remoteID, wantOwner); canon != "" && canon != remoteID {
 			return host + "/" + canon
 		}
 		return id
@@ -789,7 +789,7 @@ func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string
 				wantOwner = "relay"
 			}
 		}
-		id = host + "/" + s.canonicalPeerIDForOwner(host, remoteID, wantOwner)
+		id = host + "/" + s.canonicalPeerIDForOwner(cfg, host, remoteID, wantOwner)
 	} else {
 		id = s.CanonicalSessionKey(id)
 	}
@@ -798,7 +798,9 @@ func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string
 		if s.hasPeerHost(cfg, host) {
 			now := time.Now()
 			s.peers.mu.Lock()
-			if peer := s.peers.entries[host]; peer != nil && (wantOwner == "" || peer.ownerKind == "" || peer.ownerKind == wantOwner) {
+			if peer := s.peers.entries[host]; peer != nil &&
+				(wantOwner == "" || peer.ownerKind == "" || peer.ownerKind == wantOwner) &&
+				(wantOwner != "ssh" || sshOwnerTargetMatches(cfg, host, peer)) {
 				sessions = append(slices.Clip(sessions), peer.sessions...)
 				for _, pending := range peer.pendingLaunches {
 					if now.After(pending.expiresAt) {
@@ -894,24 +896,28 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 			return nil, session.LiveStatus{}, rErr
 		}
 		var (
-			turns      []session.Turn
-			ls         session.LiveStatus
-			resolvedID string
-			ownerConn  any
-			tErr       error
+			turns       []session.Turn
+			ls          session.LiveStatus
+			resolvedID  string
+			ownerConn   any
+			ownerTarget string
+			tErr        error
 		)
 		if useRelay {
 			var rConn any
 			turns, ls, resolvedID, rConn, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools)
 			ownerConn = rConn
 		} else {
+			if h, ok := findConfiguredHost(cfg, host); ok {
+				ownerTarget = sshTargetKey(h)
+			}
 			turns, ls, resolvedID, tErr = peerTurnsResolved(ctx, cfg, host, targetID, limit, includeTools)
 		}
 		if tErr != nil {
 			return nil, session.LiveStatus{}, tErr
 		}
 		if resolvedID != "" && resolvedID != targetID {
-			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner, ownerConn)
+			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner, ownerConn, ownerTarget)
 		}
 		if ls.Empty() {
 			rtKey := host + "/" + cmp.Or(resolvedID, targetID)

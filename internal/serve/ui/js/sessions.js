@@ -1960,11 +1960,12 @@ export async function focusHostSession(s) {
 }
 
 
-export async function toggleYoloBySession(s) {
+export async function toggleYoloBySession(s, explicitMode = "") {
   if (!canMutateSession(s)) return;
   if (yoloPendingMode(s)) return;
   const key = sessionKey(s);
-  const mode = s.yolo ? "off" : "on";
+  const mode = (explicitMode === "on" || explicitMode === "off") ? explicitMode : (s.yolo ? "off" : "on");
+  if ((explicitMode === "on" || explicitMode === "off") && (mode === "on") === !!s.yolo) return;
   S.yoloPending[key] = { mode, startedAt: Date.now(), until: Date.now() + 15000 };
   renderSessions();
   renderPreview();
@@ -2105,10 +2106,11 @@ export function openMobileSessionActions(ri) {
   moveSessionCursor(ri);
   const s = r.s;
   const sKey = sessionKey(s);
+  const wantYoloMode = s.yolo ? "off" : "on";
   const acts = [
     { id: "open", label: "Open Session", cls: "primary", fn: (cur) => openSessionWorkspace(cur) },
     ...(!S.readOnly && !s.live_pane ? [{ id: "fork", label: "Fork Session", cls: "", fn: (cur) => openForkSessionModal(cur) }] : []),
-    { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: (cur) => toggleYoloBySession(cur) },
+    { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: (cur) => toggleYoloBySession(cur, wantYoloMode) },
     { id: "rename", label: "Rename Session", cls: "", fn: (cur) => openRenameSessionModal(cur) },
     ...(s.state === "live" ? [
       ...(!sessionHost(s) ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),

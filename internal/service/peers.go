@@ -134,7 +134,7 @@ func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID s
 	if useRelay {
 		wantOwner = "relay"
 	}
-	remoteID = s.canonicalPeerIDForOwner(host, remoteID, wantOwner)
+	remoteID = s.canonicalPeerIDForOwner(cfg, host, remoteID, wantOwner)
 	sess, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner)
 	if rErr == nil && sess.Host == host && validPeerSessionID(sess.ID) {
 		return host, sess.ID, true, useRelay, nil
@@ -799,7 +799,19 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
 	s.peers.mu.Unlock()
 }
 
-func (s *Service) canonicalPeerIDForOwner(host, id, wantOwner string) string {
+func sshOwnerTargetMatches(cfg config.Config, host string, peer *peerSnapshot) bool {
+	if peer == nil {
+		return false
+	}
+	h, ok := findConfiguredHost(cfg, host)
+	if !ok {
+		return false
+	}
+	want := sshTargetKey(h)
+	return peer.ownerTarget == "" || peer.ownerTarget == want
+}
+
+func (s *Service) canonicalPeerIDForOwner(cfg config.Config, host, id, wantOwner string) string {
 	if s.peers == nil || host == "" || id == "" || wantOwner == "" {
 		return id
 	}
@@ -811,6 +823,9 @@ func (s *Service) canonicalPeerIDForOwner(host, id, wantOwner string) string {
 		return id
 	}
 	if e.ownerKind != "" && e.ownerKind != wantOwner {
+		return id
+	}
+	if wantOwner == "ssh" && !sshOwnerTargetMatches(cfg, host, e) {
 		return id
 	}
 	if alias, ok := e.launchAliases[id]; ok {
@@ -848,7 +863,7 @@ func (s *Service) relayOwnsHostLocked(cfg config.Config, cfgErr error, host stri
 	return !isSSH
 }
 
-func (s *Service) recordPeerLaunchAlias(host, launchID, realID, ownerKind string, ownerConn any) {
+func (s *Service) recordPeerLaunchAlias(host, launchID, realID, ownerKind string, ownerConn any, ownerTarget string) {
 	if s.peers == nil || host == "" || ownerKind == "" || !validPeerSessionID(launchID) || !validPeerSessionID(realID) || launchID == realID {
 		return
 	}
@@ -856,11 +871,23 @@ func (s *Service) recordPeerLaunchAlias(host, launchID, realID, ownerKind string
 		return
 	}
 	var (
-		cfg    config.Config
-		cfgErr error
+		cfg       config.Config
+		cfgErr    error
+		curTarget string
 	)
 	if ownerKind == "ssh" {
 		cfg, _, cfgErr = s.configAndMux()
+		if cfgErr != nil {
+			return
+		}
+		curH, okSSH := findConfiguredHost(cfg, host)
+		if !okSSH {
+			return
+		}
+		curTarget = sshTargetKey(curH)
+		if ownerTarget != "" && curTarget != ownerTarget {
+			return
+		}
 	}
 	now := time.Now()
 	if s.relay != nil {
@@ -886,15 +913,22 @@ func (s *Service) recordPeerLaunchAlias(host, launchID, realID, ownerKind string
 	}
 	e, ok := s.peers.entries[host]
 	if !ok {
-		e = &peerSnapshot{status: "online", ownerKind: ownerKind, ownerConn: ownerConn}
+		e = &peerSnapshot{status: "online", ownerKind: ownerKind, ownerConn: ownerConn, ownerTarget: curTarget}
 		s.peers.entries[host] = e
 	} else if e.ownerKind != "" && e.ownerKind != ownerKind {
 		return
 	} else if ownerKind == "relay" && e.ownerConn != ownerConn {
 		return
+	} else if ownerKind == "ssh" && e.ownerTarget != "" && e.ownerTarget != curTarget {
+		return
 	} else if e.ownerKind == "" {
 		e.ownerKind = ownerKind
 		e.ownerConn = ownerConn
+		if ownerKind == "ssh" {
+			e.ownerTarget = curTarget
+		}
+	} else if ownerKind == "ssh" && e.ownerTarget == "" {
+		e.ownerTarget = curTarget
 	}
 	if e.launchAliases == nil {
 		e.launchAliases = map[string]launchAlias{}
@@ -1201,6 +1235,9 @@ func (s *Service) peerSnapshot(hosts []config.Host, localNodeID string) ([]sessi
 	}
 	for name := range s.peers.entries {
 		if _, ok := keep[name]; !ok {
+			if s.relay != nil && s.relay.peers[name] != nil {
+				continue
+			}
 			delete(s.peers.entries, name)
 		}
 	}
