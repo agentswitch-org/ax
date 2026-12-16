@@ -60,6 +60,24 @@ func TestYoloIconPresetsCenterCleanly(t *testing.T) {
 	}
 }
 
+func TestYoloPendingBlinksAcrossFramesAndLocksSteady(t *testing.T) {
+	for _, large := range []bool{false, true} {
+		cfg := config.Config{Columns: []string{"yolo"}, ColWidths: map[string]int{"yolo": 4}, LargeSkullFont: large}
+		pending := RowMeta{Runtime: state.Runtime{Yolo: false, YoloPending: "on"}}
+		bright := Row(cfg, nil, session.Session{}, pending, 0)
+		dim := Row(cfg, nil, session.Session{}, pending, 4)
+		if !strings.Contains(bright, "\x1b[1;93m") || !strings.Contains(dim, "\x1b[2;33m") || bright == dim {
+			t.Fatalf("large=%v expected blinking ANSI states: bright=%q dim=%q", large, bright, dim)
+		}
+		steady := RowMeta{Runtime: state.Runtime{Yolo: true}}
+		s0 := Row(cfg, nil, session.Session{}, steady, 0)
+		s4 := Row(cfg, nil, session.Session{}, steady, 4)
+		if s0 != s4 || !strings.Contains(s0, "\x1b[1;93m") {
+			t.Fatalf("large=%v expected steady YOLO ANSI: s0=%q s4=%q", large, s0, s4)
+		}
+	}
+}
+
 func TestContextColumnsKeepTheirFormat(t *testing.T) {
 	db := models.DB{"m": {Context: 8000}}
 	cfg := config.Config{Columns: []string{"ctx", "ctx_ratio"}}

@@ -133,4 +133,36 @@ func TestDetachedPermissionErrorSurfacesInPickerNotice(t *testing.T) {
 	if _, ok := p.modeChanges[key]; ok {
 		t.Fatal("pending modeChange should clear after surfacing error")
 	}
+	if p.Meta[key].YoloPending != "" {
+		t.Fatalf("expected pending cleared after error, got %q", p.Meta[key].YoloPending)
+	}
+}
+
+func TestPendingYoloBlinksThenFlashesInSessionsToolbar(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := mousePicker(t, "stacked")
+	p.Config.Harnesses = config.Default().Harnesses
+	s := p.Sessions[0]
+	key := session.Key(s)
+	p.Meta = map[string]view.RowMeta{key: {Runtime: state.Runtime{State: state.Live}}}
+	p.rememberMode(s, true, false)
+	if p.Meta[key].YoloPending != "on" || !p.hasPendingYolo() {
+		t.Fatalf("expected pending YOLO state immediately: %+v", p.Meta[key])
+	}
+	p.Meta[key] = view.RowMeta{Runtime: state.Runtime{State: state.Live, Yolo: false, YoloPending: "on"}}
+	p.reconcileModes()
+	if p.Meta[key].YoloPending != "on" || p.flashText != "" {
+		t.Fatalf("expected still blinking while server reports pending: meta=%+v flash=%q", p.Meta[key], p.flashText)
+	}
+	p.Meta[key] = view.RowMeta{Runtime: state.Runtime{State: state.Live, Yolo: true}}
+	p.reconcileModes()
+	if p.Meta[key].YoloPending != "" || p.hasPendingYolo() {
+		t.Fatalf("expected pending cleared after activation: meta=%+v", p.Meta[key])
+	}
+	if !strings.Contains(view.StripANSI(p.flashText), "YOLO mode activated") {
+		t.Fatalf("expected activation flash, got %q", view.StripANSI(p.flashText))
+	}
+	if bar := view.StripANSI(p.sessionsToolbarLine(120)); !strings.Contains(bar, "YOLO mode activated") {
+		t.Fatalf("expected activation notification in sessions toolbar, got %q", bar)
+	}
 }

@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
@@ -254,6 +254,7 @@ export function connectSSE() {
     if (ev.snapshot) {
       S.snap = ev.snapshot;
       S.snapGen++;
+      reconcileYoloPending(ev.snapshot.sessions || []);
       const prevThemeSig = S.webThemeSig;
       syncUIPrefsFromSnapshot(ev.snapshot, false);
       if (S.webThemeSig !== prevThemeSig) {
@@ -281,6 +282,7 @@ export function connectSSE() {
     const idx = list.findIndex((x) => sessionKey(x) === key);
     if (idx >= 0) list[idx] = ev.session; else list.unshift(ev.session);
     S.snapGen++;
+    reconcileYoloPending(list);
     scheduleLiveRecompute();
     if (ev.type === "session.needs_input") {
       flash(`⚑ needs you: ${displayName(ev.session)}`, true);
@@ -315,6 +317,7 @@ export function connectSSE() {
     if (ev.snapshot) {
       S.snap = ev.snapshot;
       S.snapGen++;
+      reconcileYoloPending(ev.snapshot.sessions || []);
       const prevThemeSig = S.webThemeSig;
       syncUIPrefsFromSnapshot(ev.snapshot, false);
       if (S.webThemeSig !== prevThemeSig) {

@@ -227,7 +227,7 @@ func (p *picker) run(act func(Choice) error) error {
 			p.sc.render(p.frameLines())
 		}
 		wantTick := idleTick
-		if p.working || p.loading || p.isPreviewLoading() || p.flashText != "" {
+		if p.working || p.loading || p.isPreviewLoading() || p.flashText != "" || p.hasPendingYolo() {
 			wantTick = tick
 		}
 		if wantTick != currentTick {
@@ -253,8 +253,8 @@ func (p *picker) run(act func(Choice) error) error {
 					if err != nil {
 						p.reportError("Permissions: ", err)
 					} else {
+						p.notice = ""
 						p.rememberMode(choice.Picked[0], choice.Permissions == "on", false)
-						p.notice = "Applying YOLO " + choice.Permissions + " to the highlighted Session"
 					}
 				} else if !errors.Is(err, context.Canceled) {
 					return err
@@ -302,14 +302,18 @@ func (p *picker) run(act func(Choice) error) error {
 		case <-t.C:
 			now := time.Now()
 			if !now.Before(nextReindex) {
-				nextReindex = now.Add(reindexInterval)
+				interval := reindexInterval
+				if p.hasPendingYolo() {
+					interval = 400 * time.Millisecond
+				}
+				nextReindex = now.Add(interval)
 				p.kickReindex()
 			}
 			if !now.Before(nextPreviewRefresh) {
 				nextPreviewRefresh = now.Add(livePreviewWorkEvery)
 				p.kickLivePreviewRefresh()
 			}
-			redraw = p.working || p.loading || p.isPreviewLoading()
+			redraw = p.working || p.loading || p.isPreviewLoading() || p.hasPendingYolo()
 			if p.flashText != "" && !now.Before(p.flashUntil) {
 				p.flashText = ""
 				redraw = true
@@ -1338,7 +1342,7 @@ func (p *picker) footerLine() string {
 		}
 		return "  " + p.notice
 	}
-	if p.flashText != "" {
+	if p.flashText != "" && !p.toolbarFitsAlert() {
 		return "  " + p.flashText
 	}
 	s, ok := p.cur()
@@ -1353,8 +1357,30 @@ func (p *picker) footerLine() string {
 }
 
 func (p *picker) flash(message string) {
-	p.flashText = view.ANSI("32", message)
-	p.flashUntil = time.Now().Add(1200 * time.Millisecond)
+	p.flashText = view.ANSI("1;32", message)
+	p.flashUntil = time.Now().Add(2200 * time.Millisecond)
+}
+
+func (p *picker) toolbarAlert() string {
+	if p.notice != "" {
+		if strings.Contains(p.notice, "\x1b[") {
+			return p.notice
+		}
+		return view.ANSI("1;33", p.notice)
+	}
+	return p.flashText
+}
+
+func (p *picker) toolbarFitsAlert() bool {
+	if p.sc == nil {
+		return false
+	}
+	w := p.geometry().toolbar.w
+	seg := p.sessionsToolbarSegment()
+	if seg == "" {
+		return w >= 12
+	}
+	return w >= view.Width("  "+seg)+14
 }
 
 func (p *picker) rowLine(mi, w int) string {
@@ -1540,10 +1566,25 @@ func (p *picker) sessionsToolbarSegment() string {
 
 func (p *picker) sessionsToolbarLine(w int) string {
 	seg := p.sessionsToolbarSegment()
+	alert := p.toolbarAlert()
 	if seg == "" {
-		return ""
+		if alert == "" {
+			return ""
+		}
+		return view.Fit("  "+alert, w)
 	}
-	return view.Fit("  "+seg, w)
+	left := "  " + seg
+	if alert == "" {
+		return view.Fit(left, w)
+	}
+	leftW := view.Width(left)
+	avail := w - leftW - 3
+	if avail < 12 {
+		return view.Fit(left, w)
+	}
+	right := view.Fit(alert, avail)
+	gap := max(2, w-leftW-view.Width(right)-1)
+	return left + strings.Repeat(" ", gap) + right
 }
 
 func isWorking(m view.RowMeta) bool {

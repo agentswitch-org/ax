@@ -177,6 +177,9 @@ func (s *Service) pollOnce(ctx context.Context) {
 	if len(subs) == 0 {
 		return
 	}
+	if hasPendingYolo(snap) && s.pollEvery > 450*time.Millisecond {
+		time.AfterFunc(450*time.Millisecond, s.NotifyRefresh)
+	}
 	events := diffSnapshots(prev, &snap)
 	if len(events) == 0 {
 		return
@@ -271,6 +274,15 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 	return events
 }
 
+func hasPendingYolo(snap Snapshot) bool {
+	for _, sess := range snap.Sessions {
+		if sess.YoloPending != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func sessionViewEqual(a, b SessionView) bool {
 	return a.Unread == b.Unread &&
 		a.Model == b.Model &&
@@ -282,6 +294,8 @@ func sessionViewEqual(a, b SessionView) bool {
 		a.Activity == b.Activity &&
 		a.Waiting == b.Waiting &&
 		a.Yolo == b.Yolo &&
+		a.YoloPending == b.YoloPending &&
+		a.YoloError == b.YoloError &&
 		a.Done == b.Done &&
 		a.Failed == b.Failed &&
 		a.Title == b.Title &&

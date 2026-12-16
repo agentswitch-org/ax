@@ -249,6 +249,8 @@ type SessionView struct {
 	DisplayPhase string    `json:"display_phase"`
 	Waiting      string    `json:"waiting,omitempty"`
 	Yolo         bool      `json:"yolo,omitempty"`
+	YoloPending  string    `json:"yolo_pending,omitempty"`
+	YoloError    string    `json:"yolo_error,omitempty"`
 	Done         bool      `json:"done,omitempty"`
 	Failed       bool      `json:"failed,omitempty"`
 	DirExists    bool      `json:"dir_exists"`
@@ -496,6 +498,8 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			DisplayPhase: phase,
 			Waiting:      rt.Waiting,
 			Yolo:         rt.Yolo,
+			YoloPending:  rt.YoloPending,
+			YoloError:    rt.YoloError,
 			Done:         rt.Done,
 			Failed:       rt.Failed,
 			DirExists:    rt.DirExists,

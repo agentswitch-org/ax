@@ -13,19 +13,100 @@ import (
 
 func Claim(id string) (func(), error) { return claim("claims", id) }
 
-func ClaimPermissionRestart(id string) (func(), error) { return claim("permission-restarts", id) }
+func ClaimPermissionRestart(id string) (func(), error) {
+	return ClaimPermissionRestartMode(id, "")
+}
+
+func ClaimPermissionRestartMode(id, mode string) (func(), error) {
+	if err := axdir.ValidateSessionID(id); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(axdir.State("permission-restarts"), id), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := axdir.Lock(f, false); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("session %s is already in use: %w", id, err)
+	}
+	_ = f.Truncate(0)
+	if mode == "on" || mode == "off" {
+		_, _ = f.WriteAt([]byte(" "+mode), 0)
+	}
+	return func() {
+		_, _ = f.WriteAt([]byte("    "), 0)
+		_ = f.Truncate(0)
+		f.Close()
+	}, nil
+}
 
 // Check an existing helper without creating a lock file during discovery.
 func PermissionRestartPending(id string) bool {
+	return PermissionRestartMode(id) != ""
+}
+
+func PermissionRestartMode(id string) string {
 	if axdir.ValidateSessionID(id) != nil {
-		return false
+		return ""
 	}
 	f, err := os.OpenFile(filepath.Join(axdir.StatePath("permission-restarts"), id), os.O_RDWR, 0)
 	if err != nil {
-		return false
+		return ""
 	}
 	defer f.Close()
-	return errors.Is(axdir.Lock(f, false), axdir.ErrLocked)
+	if !errors.Is(axdir.Lock(f, false), axdir.ErrLocked) {
+		return ""
+	}
+	buf := make([]byte, 16)
+	n, _ := f.ReadAt(buf, 1)
+	switch strings.TrimSpace(string(buf[:n])) {
+	case "on":
+		return "on"
+	case "off":
+		return "off"
+	default:
+		return "pending"
+	}
+}
+
+func PermissionRestartModes() map[string]string {
+	entries, err := os.ReadDir(axdir.StatePath("permission-restarts"))
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if mode := PermissionRestartMode(e.Name()); mode != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[e.Name()] = mode
+		}
+	}
+	return out
+}
+
+func RecentPermissionErrors(since time.Time) map[string]string {
+	entries, err := os.ReadDir(axdir.StatePath("permission-errors"))
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if msg := ReadPermissionError(e.Name(), since); msg != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[e.Name()] = msg
+		}
+	}
+	return out
 }
 
 func permissionErrorPath(id string, create bool) string {

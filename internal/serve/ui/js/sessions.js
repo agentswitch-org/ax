@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
@@ -7,6 +7,7 @@ import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColu
 export function recomputeRows(enterLocation = false) {
   const membership = buildLocationRows();
   const all = S.snap?.sessions || [];
+  reconcileYoloPending(all);
   const selLoc = selectedLocRow();
 
   if (selLoc.kind === "empty") {
@@ -550,7 +551,10 @@ export function renderSessions() {
       const ts = s.last || s.created;
       const age = ageOf(ts) || "";
       const path = targetSelected ? "" : s.location_path || tildeTail(s.dir, 0);
-      const yoloMark = s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : "";
+      const yoloPend = yoloPendingMode(s);
+      const yoloMark = yoloPend
+        ? `<span class="c-yolo-inline is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>`
+        : (s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : "");
       const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="" title="Session actions" aria-label="Session actions">⋯</button>` : "";
       const html = `<div class="sess-card ${selCls}${extraCls}" data-row-key="${esc(rk)}">
         <div class="sess-card-body">
@@ -828,7 +832,10 @@ export function renderPreview() {
   const title = esc(displayName(s));
   const hPill = `<span class="h-badge ${harnessClass(s.harness)}" title="Harness: ${esc(s.harness || "")}">${esc(s.harness)}</span>`;
   const modelChip = s.model ? `<span class="pv-model-chip" title="Model: ${esc(s.model)}">${esc(s.model)}</span>` : "";
-  const yoloChip = s.yolo ? `<span class="pv-yolo-chip" title="YOLO permission bypass enabled (press Y to toggle)"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO</span>` : "";
+  const yoloPend = yoloPendingMode(s);
+  const yoloChip = yoloPend
+    ? `<span class="pv-yolo-chip is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO…</span>`
+    : (s.yolo ? `<span class="pv-yolo-chip" title="YOLO permission bypass enabled (press Y to toggle)"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO</span>` : "");
   const tagChips = (s.labels || []).map((l) => `<span class="pv-tag-chip" title="Tag: ${esc(l)} (press T to edit tags)">${esc(l)}</span>`).join("");
 
   const lastAge = ageOf(s.last || s.created);
@@ -845,7 +852,7 @@ export function renderPreview() {
 
   const quickBtns = S.readOnly ? "" : `<div class="pv-head-actions">
     <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target for this Session (Enter)">Open Session</button>
-    <button type="button" class="term-btn sm ghost yolo-icon-btn${s.yolo ? " active-yolo" : ""}" id="pv-yolo-btn" title="${s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>
+    <button type="button" class="term-btn sm ghost yolo-icon-btn${yoloPend ? " is-pending" : (s.yolo ? " active-yolo" : "")}" id="pv-yolo-btn" title="${yoloPend ? (yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…") : (s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable")}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>
     <button type="button" class="term-btn sm ghost" id="pv-rename-btn" title="Rename this Session (R)">Rename</button>
     ${s.state === "live" ? `<button type="button" class="term-btn sm ghost ghost-danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
   </div>`;
@@ -938,15 +945,11 @@ export function renderFooter() {
   const fl = $("footer-left");
   const fr = $("footer-right");
   let flHTML = "";
-  if (S.flashText) {
-    flHTML = `<span class="${S.flashIsErr ? "c-red-b" : "c-green"}">${esc(S.flashText)}</span>`;
-  } else {
-    const s = currentSession();
-    if (s) {
-      const age = ageOf(s.last || s.created);
-      const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
-      flHTML = `<span title="${esc(cellTooltip("status", s) || outStr)}">${statusHTML(s, "preview")}<span class="c-dim"> · ${esc(outStr)}</span></span>`;
-    }
+  const curSess = currentSession();
+  if (curSess) {
+    const age = ageOf(curSess.last || curSess.created);
+    const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
+    flHTML = `<span title="${esc(cellTooltip("status", curSess) || outStr)}">${statusHTML(curSess, "preview")}<span class="c-dim"> · ${esc(outStr)}</span></span>`;
   }
   if (fl && fl._lastHTML !== flHTML) {
     fl._lastHTML = flHTML;
@@ -974,7 +977,10 @@ export function renderFooter() {
     if (ok) acts.push({ key: ok, lbl: "restore Target", fn: () => restoreTarget(s) });
   }
   const yk = keyFor("permissions", "Y");
-  if (yk) acts.push({ key: yk, lbl: s.yolo ? "yolo:on" : "yolo:off", fn: toggleYoloCurrent });
+  if (yk) {
+    const yp = yoloPendingMode(s);
+    acts.push({ key: yk, lbl: yp ? "yolo:…" : (s.yolo ? "yolo:on" : "yolo:off"), fn: toggleYoloCurrent });
+  }
   const rk = keyFor("rename", "R");
   if (rk) acts.push({ key: rk, lbl: "rename", fn: openRenameSessionModal });
   const tk = keyFor("label", "T");
@@ -1755,16 +1761,25 @@ export async function focusHostSession(s) {
 
 export async function toggleYoloBySession(s) {
   if (!canMutateSession(s)) return;
+  if (yoloPendingMode(s)) return;
+  const key = sessionKey(s);
   const mode = s.yolo ? "off" : "on";
+  S.yoloPending[key] = { mode, startedAt: Date.now(), until: Date.now() + 15000 };
+  renderSessions();
+  renderPreview();
+  if (S.target) renderTargetCanvas();
   try {
     await api(sessionPath(s, "/permissions"), {
       method: "POST",
       body: JSON.stringify({ mode }),
     });
-    flash(`YOLO → ${mode}`);
     await refreshSnapshot();
     if (S.target) renderTargetCanvas();
   } catch (err) {
+    delete S.yoloPending[key];
+    renderSessions();
+    renderPreview();
+    if (S.target) renderTargetCanvas();
     flash(err.message, true);
   }
 }

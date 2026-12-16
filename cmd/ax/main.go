@@ -117,6 +117,16 @@ func main() {
 		}
 		return
 	}
+	if len(rawArgs) > 0 && rawArgs[0] == "__ax_permissions_exec" {
+		if err == nil {
+			err = (app.App{}).ExecPermissions(cfg, rawArgs[1:])
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ax: permissions:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	action, name, args := classifyCmd(rawArgs, cfg)
 	verbHelp := action == actionVerb && len(args) > 0 && (args[0] == "--help" || args[0] == "-h")
 	if err != nil && !verbHelp && name != "help" && name != "--help" && name != "-h" && name != "version" && name != "--version" && name != "log" {

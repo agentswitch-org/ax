@@ -1,4 +1,4 @@
-import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 import { openForkSessionModal, openSettingsModal } from "./modals.js";
@@ -1985,8 +1985,9 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     ? `<span class="chat-ctx-bar" title="Context window usage: ${ctxPct}%${esc(ctxDetail)}"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span>`
     : "";
   const modelChip = sess && sess.model ? `<span class="pv-model-chip" title="Active model: ${esc(sess.model)}">${esc(sess.model)}</span>` : "";
+  const sessYoloPending = sess ? yoloPendingMode(sess) : "";
   const yoloBtn = sess && pane.kind === "agent" && !S.readOnly
-    ? `<button type="button" class="pane-chip yolo-icon-btn${sess.yolo ? " active-yolo" : ""}" data-act="yolo" title="${sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable"}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>`
+    ? `<button type="button" class="pane-chip yolo-icon-btn${sessYoloPending ? " is-pending" : (sess.yolo ? " active-yolo" : "")}" data-act="yolo" title="${sessYoloPending ? (sessYoloPending === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…") : (sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable")}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>`
     : "";
   let modeBtn = "";
   if (S.terminalEnabled && (pane.kind === "agent" || pane.session_id)) {

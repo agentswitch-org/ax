@@ -19,6 +19,8 @@ func execReplace(path string, argv, env []string) error {
 	return execNativeProcess("", path, argv, env)
 }
 
+func detachBackgroundCmd(_ *exec.Cmd) {}
+
 func exitStatus(err error) int {
 	if err == nil {
 		return 0

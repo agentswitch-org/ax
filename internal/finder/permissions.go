@@ -36,18 +36,37 @@ func (p *picker) rememberMode(s session.Session, on, ack bool) {
 		on:           on,
 		acknowledged: ack,
 		startedAt:    now,
-		until:        now.Add(10 * time.Second),
+		until:        now.Add(15 * time.Second),
 		bypassAt:     s.BypassAt,
 	}
-	if ack {
-		if p.Meta == nil {
-			p.Meta = map[string]view.RowMeta{}
-		}
-		m := p.Meta[key]
-		m.Yolo = on
-		p.Meta[key] = m
+	if p.Meta == nil {
+		p.Meta = map[string]view.RowMeta{}
 	}
+	m := p.Meta[key]
+	if ack {
+		m.Yolo = on
+		m.YoloPending = ""
+	} else if on {
+		m.YoloPending = "on"
+	} else {
+		m.YoloPending = "off"
+	}
+	p.Meta[key] = m
 	p.kickReindex()
+}
+
+func (p *picker) hasPendingYolo() bool {
+	for _, c := range p.modeChanges {
+		if !c.acknowledged {
+			return true
+		}
+	}
+	for _, m := range p.Meta {
+		if m.YoloPending != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *picker) reconcileModes() {
@@ -65,12 +84,33 @@ func (p *picker) reconcileModes() {
 			if msg := live.ReadPermissionError(change.id, change.startedAt); msg != "" {
 				live.ClearPermissionError(change.id)
 				delete(p.modeChanges, key)
+				m.YoloPending = ""
+				p.Meta[key] = m
 				p.notice = "Permissions: " + msg
 				continue
 			}
-			if m.Yolo == change.on || time.Now().After(change.until) {
-				delete(p.modeChanges, key)
+			if m.YoloPending != "" {
+				continue
 			}
+			if m.Yolo == change.on {
+				delete(p.modeChanges, key)
+				if change.on {
+					p.flash("YOLO mode activated")
+				} else {
+					p.flash("YOLO mode disabled")
+				}
+				continue
+			}
+			if time.Now().After(change.until) {
+				delete(p.modeChanges, key)
+				continue
+			}
+			if change.on {
+				m.YoloPending = "on"
+			} else {
+				m.YoloPending = "off"
+			}
+			p.Meta[key] = m
 			continue
 		}
 		// An acknowledged in-place toggle (e.g. Codex thread/settings/update)
@@ -139,7 +179,11 @@ func (p *picker) choosePermissions() bool {
 		}
 		if loaded {
 			p.rememberMode(s, on, true)
-			p.notice = "Codex YOLO " + mode + " · applies to subsequent turns"
+			if on {
+				p.flash("YOLO mode activated")
+			} else {
+				p.flash("YOLO mode disabled")
+			}
 			return false
 		}
 	}

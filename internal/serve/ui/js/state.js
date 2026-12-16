@@ -157,10 +157,11 @@ export const S = {
   matchIdx: -1,
   sendOpen: false,
 
-  // Transient footer flash / notice
+  // Transient toast / notice
   flashText: "",
   flashIsErr: false,
   flashTimer: null,
+  yoloPending: Object.create(null),
 
   // Active modal
   modal: null, // { type, ... }
@@ -705,10 +706,12 @@ export function clearFlash() {
   clearTimeout(S.flashTimer);
   S.flashTimer = null;
   const alert = $("flash-error");
-  if (alert) alert.innerHTML = "";
+  if (alert) {
+    alert.innerHTML = "";
+    alert.classList.remove("is-err", "is-info");
+  }
   S.flashText = "";
   S.flashIsErr = false;
-  renderFooter();
 }
 
 function scheduleFlashClear(delayMs) {
@@ -726,8 +729,11 @@ function scheduleFlashClear(delayMs) {
 export function flash(msg, isErr = false) {
   const alert = $("flash-error");
   if (alert) {
-    if (isErr && msg) {
-      alert.innerHTML = `<span class="flash-msg">${esc(msg)}</span><button type="button" class="flash-close" aria-label="Dismiss error" title="Dismiss">×</button>`;
+    if (msg) {
+      alert.classList.toggle("is-err", !!isErr);
+      alert.classList.toggle("is-info", !isErr);
+      alert.setAttribute("role", isErr ? "alert" : "status");
+      alert.innerHTML = `<span class="flash-dot" aria-hidden="true"></span><span class="flash-msg">${esc(msg)}</span><button type="button" class="flash-close" aria-label="Dismiss notification" title="Dismiss">×</button>`;
       alert.querySelector(".flash-close")?.addEventListener("click", (e) => {
         e.stopPropagation();
         S.flashHover = false;
@@ -735,12 +741,65 @@ export function flash(msg, isErr = false) {
       });
     } else {
       alert.innerHTML = "";
+      alert.classList.remove("is-err", "is-info");
     }
   }
   S.flashText = msg;
   S.flashIsErr = isErr;
-  scheduleFlashClear(isErr ? 8000 : 2000);
-  renderFooter();
+  if (msg) {
+    scheduleFlashClear(isErr ? 8000 : 2800);
+  } else {
+    clearTimeout(S.flashTimer);
+    S.flashTimer = null;
+  }
+}
+
+export function yoloPendingMode(s) {
+  if (!s) return "";
+  if (s.yolo_pending) return s.yolo_pending;
+  const k = sessionKey(s);
+  const local = S.yoloPending && S.yoloPending[k];
+  if (local) {
+    if (Date.now() < local.until) return local.mode;
+    delete S.yoloPending[k];
+  }
+  return "";
+}
+
+export function reconcileYoloPending(sessions = S.snap?.sessions || []) {
+  const pending = S.yoloPending;
+  if (!pending) return;
+  const keys = Object.keys(pending);
+  if (!keys.length) return;
+  const byKey = new Map();
+  for (const s of sessions) byKey.set(sessionKey(s), s);
+  const now = Date.now();
+  for (const k of keys) {
+    const req = pending[k];
+    const s = byKey.get(k);
+    if (!s) {
+      if (now >= req.until) delete pending[k];
+      continue;
+    }
+    if (s.yolo_pending) {
+      req.until = Math.max(req.until, now + 15000);
+      continue;
+    }
+    if (s.yolo_error) {
+      delete pending[k];
+      flash(`Permissions: ${s.yolo_error}`, true);
+      continue;
+    }
+    const wantOn = req.mode === "on";
+    if (!!s.yolo === wantOn) {
+      delete pending[k];
+      flash(wantOn ? "YOLO mode activated" : "YOLO mode disabled");
+      continue;
+    }
+    if (now >= req.until) {
+      delete pending[k];
+    }
+  }
 }
 
 export function isTransientFetchErr(err) {
@@ -1011,7 +1070,7 @@ export function cellPlainText(colKey, s) {
     case "state": return s.state || "";
     case "spin": return cellTooltip("spin", s);
     case "activity": return s.waiting || s.activity || "";
-    case "yolo": return s.yolo ? "yolo bypass" : "";
+    case "yolo": return (s.yolo || yoloPendingMode(s)) ? "yolo bypass" : "";
     case "name": return displayName(s);
     case "run": return s.group || "";
     case "tags": return (s.labels || []).join(" ");
@@ -1064,7 +1123,11 @@ export function cellHTML(colKey, s, w) {
       return s.activity === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span>` : "";
     }
     case "activity": return statusHTML(s);
-    case "yolo": return s.yolo ? `<span class="c-yolo">${yoloIconSVG("yolo-svg yolo-svg-cell")}</span>` : "";
+    case "yolo": {
+      const pending = yoloPendingMode(s);
+      if (pending) return `<span class="c-yolo is-pending">${yoloIconSVG("yolo-svg yolo-svg-cell")}</span>`;
+      return s.yolo ? `<span class="c-yolo">${yoloIconSVG("yolo-svg yolo-svg-cell")}</span>` : "";
+    }
     case "name": return esc(displayName(s));
     case "run": return esc(s.group || "");
     case "tags": return (s.labels || []).map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join(" ");
@@ -1145,7 +1208,12 @@ export function cellTooltip(colKey, s) {
       return s.activity === "working" ? "Agent is actively working" : "";
     }
     case "activity": return `Activity: ${cellPlainText("activity", s) || "idle"}`;
-    case "yolo": return s.yolo ? "YOLO permission bypass enabled (press Y to toggle)" : "Standard permissions (press Y to toggle YOLO)";
+    case "yolo": {
+      const pending = yoloPendingMode(s);
+      if (pending === "off") return "Disabling YOLO mode…";
+      if (pending) return "Activating YOLO mode…";
+      return s.yolo ? "YOLO permission bypass enabled (press Y to toggle)" : "Standard permissions (press Y to toggle YOLO)";
+    }
     case "name": return displayName(s) + (s.title && s.name && s.title !== s.name ? `\nTitle: ${s.title}` : "");
     case "run": return s.group ? `Run group: ${s.group}` : "";
     case "tags": return (s.labels && s.labels.length) ? `Tags: ${s.labels.join(", ")}` : "";

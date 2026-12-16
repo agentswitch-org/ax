@@ -302,25 +302,154 @@ func DisarmTmuxPaneExit(paneID string, expectedPID int) func() {
 	}
 }
 
-// ArmTmuxPaneExit configures a freshly staged replacement pane with the same
-// @ax_session tag and shell-respawn hook used by normal AX launches.
-func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
+func tmuxWithSocket(sock string, args ...string) []string {
+	if sock == "" {
+		return args
+	}
+	out := make([]string, 0, len(args)+2)
+	out = append(out, "-S", sock)
+	return append(out, args...)
+}
+
+func RawTmuxPaneID(paneID string) (string, bool) {
 	if owner, raw, ok := unwrapComposite(paneID); ok {
 		if owner != "tmux" {
-			return
+			return "", false
 		}
 		paneID = raw
 	}
 	if !strings.HasPrefix(paneID, "%") {
+		return "", false
+	}
+	return paneID, true
+}
+
+func IsTmuxPaneID(paneID string) bool {
+	_, ok := RawTmuxPaneID(paneID)
+	return ok
+}
+
+func PrepareTmuxPaneReplace(sock, sessionID, windowID, paneID string, expectedPID int) (int, func(), error) {
+	rawPane, ok := RawTmuxPaneID(paneID)
+	if !ok || expectedPID <= 0 || sessionID == "" || windowID == "" {
+		return 0, nil, errors.New("invalid tmux pane replacement target")
+	}
+	out, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane, "#{session_id}\t#{window_id}\t#{pane_pid}\t#{remain-on-exit}\t#{pane_dead}")...)
+	if err != nil {
+		return 0, nil, err
+	}
+	parts := strings.SplitN(out, "\t", 5)
+	if len(parts) != 5 {
+		return 0, nil, errors.New("unexpected tmux pane state")
+	}
+	panePID, err := strconv.Atoi(parts[2])
+	if err != nil || panePID <= 0 || parts[0] != sessionID || parts[1] != windowID || parts[4] != "0" {
+		return 0, nil, errors.New("original pane or Target changed; nothing stopped")
+	}
+	if panePID != expectedPID && !live.IsAncestorPID(panePID, expectedPID) {
+		return 0, nil, errors.New("original pane process changed; nothing stopped")
+	}
+	origRemain := parts[3]
+	origHook, _ := tmuxOutput(tmuxWithSocket(sock, "show-hooks", "-pv", "-t", rawPane, "pane-died")...)
+	if err := runTmux(tmuxWithSocket(sock, "set-hook", "-pu", "-t", rawPane, "pane-died")...); err != nil {
+		return 0, nil, err
+	}
+	if err := runTmux(tmuxWithSocket(sock, "set-option", "-p", "-t", rawPane, "remain-on-exit", "on")...); err != nil {
+		if origHook != "" {
+			_ = runTmux(tmuxWithSocket(sock, "set-hook", "-p", "-t", rawPane, "pane-died", origHook)...)
+		}
+		return 0, nil, err
+	}
+	restore := func() {
+		if origRemain == "on" || origRemain == "1" {
+			_ = runTmux(tmuxWithSocket(sock, "set-option", "-p", "-t", rawPane, "remain-on-exit", "on")...)
+		} else {
+			_ = runTmux(tmuxWithSocket(sock, "set-option", "-pu", "-t", rawPane, "remain-on-exit")...)
+		}
+		if origHook != "" {
+			_ = runTmux(tmuxWithSocket(sock, "set-hook", "-p", "-t", rawPane, "pane-died", origHook)...)
+		} else {
+			_ = runTmux(tmuxWithSocket(sock, "set-hook", "-pu", "-t", rawPane, "pane-died")...)
+		}
+	}
+	return panePID, restore, nil
+}
+
+func RespawnTmuxPane(sock, sessionID, windowID, paneID string, origPanePID int, dir, command string) error {
+	rawPane, ok := RawTmuxPaneID(paneID)
+	if !ok || strings.TrimSpace(command) == "" {
+		return errors.New("invalid tmux respawn request")
+	}
+	out, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane, "#{session_id}\t#{window_id}\t#{pane_pid}\t#{pane_dead}")...)
+	if err != nil {
+		return err
+	}
+	parts := strings.SplitN(out, "\t", 4)
+	if len(parts) != 4 || parts[0] != sessionID || parts[1] != windowID {
+		return errors.New("original pane or Target changed before respawn")
+	}
+	gotPID, _ := strconv.Atoi(parts[2])
+	if parts[3] != "1" && (origPanePID <= 0 || gotPID != origPanePID) {
+		return errors.New("original pane process changed before respawn")
+	}
+	cmd, cleanup, err := spillLongCmd(command)
+	if err != nil {
+		return err
+	}
+	args := []string{"respawn-pane", "-k", "-t", rawPane}
+	if dir != "" {
+		args = append(args, "-c", tmuxLiteralName(dir))
+	}
+	args = append(args, "/bin/sh", "-c", cmd)
+	if err := runTmux(tmuxWithSocket(sock, args...)...); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
+func RespawnTmuxShell(sock, paneID, dir string) (bool, error) {
+	rawPane, ok := RawTmuxPaneID(paneID)
+	if !ok {
+		return false, nil
+	}
+	dead, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane, "#{pane_dead}")...)
+	if err != nil || dead != "1" {
+		return false, err
+	}
+	_ = runTmux(tmuxWithSocket(sock, "set-hook", "-pu", "-t", rawPane, "pane-died")...)
+	_ = runTmux(tmuxWithSocket(sock, "set-option", "-pu", "-t", rawPane, "@ax_session")...)
+	_ = runTmux(tmuxWithSocket(sock, "set-option", "-pu", "-t", rawPane, "remain-on-exit")...)
+	args := []string{"respawn-pane", "-k", "-t", rawPane}
+	if dir != "" {
+		args = append(args, "-c", tmuxLiteralName(dir))
+	}
+	args = append(args, "/bin/sh", "-c", `exec "${SHELL:-/bin/sh}" -l`)
+	if err := runTmux(tmuxWithSocket(sock, args...)...); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ArmTmuxPaneExit configures a freshly staged replacement pane with the same
+// @ax_session tag and shell-respawn hook used by normal AX launches.
+func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
+	rawPane, ok := RawTmuxPaneID(paneID)
+	if !ok {
 		return
 	}
 	if sessionID != "" {
-		_ = runTmux("set-option", "-p", "-t", paneID, "@ax_session", sessionID)
+		_ = runTmux("set-option", "-p", "-t", rawPane, "@ax_session", sessionID)
+	} else {
+		_ = runTmux("set-option", "-pu", "-t", rawPane, "@ax_session")
 	}
 	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
 		hook := `set-hook -pu pane-died; set-option -pu @ax_session; respawn-pane /bin/sh -c 'exec "${SHELL:-/bin/sh}" -l'; set-option -pu remain-on-exit`
-		_ = runTmux("set-option", "-p", "-t", paneID, "remain-on-exit", "on")
-		_ = runTmux("set-hook", "-p", "-t", paneID, "pane-died", hook)
+		_ = runTmux("set-option", "-p", "-t", rawPane, "remain-on-exit", "on")
+		_ = runTmux("set-hook", "-p", "-t", rawPane, "pane-died", hook)
+	} else {
+		_ = runTmux("set-hook", "-pu", "-t", rawPane, "pane-died")
+		_ = runTmux("set-option", "-pu", "-t", rawPane, "remain-on-exit")
 	}
 }
 

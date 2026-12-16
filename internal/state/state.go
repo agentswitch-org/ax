@@ -115,6 +115,8 @@ type Runtime struct {
 	Activity          string    `json:"activity"`
 	DirExists         bool      `json:"dir_exists"`
 	Yolo              bool      `json:"yolo,omitempty"`
+	YoloPending       string    `json:"yolo_pending,omitempty"`
+	YoloError         string    `json:"yolo_error,omitempty"`
 	Waiting           string    `json:"waiting,omitempty"`
 	SignalAt          time.Time `json:"-"`
 	PendingPermission bool      `json:"-"` // outstanding native request, not a generic idle/blocked hint
@@ -202,6 +204,8 @@ func ComputeWithOwners(sessions []session.Session, locators map[string]string, p
 		}
 	}
 	snap := live.Snapshot()
+	pendingYolo := live.PermissionRestartModes()
+	permErrors := live.RecentPermissionErrors(time.Now().Add(-20 * time.Second))
 	var openCode map[string]bool
 	hooks := hookSnapshot(sessions)
 	dirOK := map[string]bool{}
@@ -222,6 +226,10 @@ func ComputeWithOwners(sessions []session.Session, locators map[string]string, p
 		e, beat := snap[s.ID]
 		running := beat && live.Running(e)
 		r.Yolo = ungated[s.Harness] || running && IsYolo(e.Cmd)
+		r.YoloPending = pendingYolo[s.ID]
+		if r.YoloPending == "" {
+			r.YoloError = permErrors[s.ID]
+		}
 		pid := panePIDs[s.ID]
 		if running {
 			pid = e.PID

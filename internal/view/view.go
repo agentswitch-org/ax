@@ -150,6 +150,16 @@ const (
 	yoloSkullAlt  = "\uEE15" // Nerd Font v3 fa-skull (full-height monochrome, 1-cell advance)
 )
 
+func yoloANSI(m RowMeta, frame int) string {
+	if m.YoloPending != "" {
+		if (frame/4)%2 == 0 {
+			return "1;93"
+		}
+		return "2;33"
+	}
+	return "1;93"
+}
+
 func yoloGlyph(cfg config.Config) string {
 	switch strings.ToLower(strings.TrimSpace(cfg.YoloIcon)) {
 	case "", "plain", "default":
@@ -212,8 +222,8 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 	case "activity":
 		return activityCell(m)
 	case "yolo":
-		if m.Yolo {
-			return ANSI("1;93", yoloSkull)
+		if m.Yolo || m.YoloPending != "" {
+			return ANSI(yoloANSI(m, frame), yoloSkull)
 		}
 		return ""
 	case "name":
@@ -718,7 +728,7 @@ func ColumnIndex(cfg config.Config, key string) int {
 
 func ColumnNaturalWidth(cfg config.Config, db models.DB, s session.Session, m RowMeta, col int) int {
 	c := columnAt(cfg, col)
-	if c.key == "yolo" && m.Yolo {
+	if c.key == "yolo" && (m.Yolo || m.YoloPending != "") {
 		return max(4, Width(yoloGlyph(cfg))+2)
 	}
 	return Width(c.cell(s, db, m, 4096, 0))
@@ -745,7 +755,7 @@ func ColumnFilterText(cfg config.Config, db models.DB, s session.Session, m RowM
 	case "activity":
 		return StripANSI(activityCell(m))
 	case "yolo":
-		if m.Yolo {
+		if m.Yolo || m.YoloPending != "" {
 			return "yolo bypass"
 		}
 		return ""
@@ -780,6 +790,7 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 	for i, c := range cols {
 		v := c.cell(s, db, m, c.width, frame)
 		if c.key == "yolo" && v != "" {
+			style := yoloANSI(m, frame)
 			if cfg.LargeSkullFont && c.width >= 2 {
 				// The local badge font slices one scaled monochrome outline across whole
 				// cells. Use two tiles for even widths and three for odd widths
@@ -788,9 +799,9 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 				if c.width%2 == 1 {
 					glyph = "\U0010ed22\U0010ed23\U0010ed24"
 				}
-				v = ANSI("1;93", glyph)
+				v = ANSI(style, glyph)
 			} else if glyph := yoloGlyph(cfg); glyph != yoloSkull {
-				v = ANSI("1;93", glyph)
+				v = ANSI(style, glyph)
 			}
 			v = centerBadge(v, c.width)
 		}

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1444,4 +1445,71 @@ resume_argv=['/bin/sh',%q,'--session','{transcript}']
 	ui = open()
 	wait("›  ├─ scratch", "›  └─ scratch")
 	wait("1/5 sessions")
+}
+
+func TestTmuxInPlacePaneReplaceIntegration(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if os.Getenv("AX_TEST_TMUX") != "1" {
+		t.Skip("AX_TEST_TMUX=1 enables the isolated tmux server")
+	}
+	binary, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := fmt.Sprintf("ax-inplace-%d-%d", os.Getpid(), time.Now().UnixNano())
+	tmuxCmd := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command(binary, append([]string{"-L", socket}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command(binary, "-L", socket, "kill-server").Run() })
+	info := tmuxCmd("-f", "/dev/null", "new-session", "-d", "-s", "work", "-P", "-F", "#{socket_path}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}", "exec sleep 60")
+	parts := strings.Split(info, "\t")
+	if len(parts) != 5 {
+		t.Fatalf("unexpected tmux info: %q", info)
+	}
+	sockPath, sessID, winID, paneID := parts[0], parts[1], parts[2], parts[3]
+	origPID, err := strconv.Atoi(parts[4])
+	if err != nil || origPID <= 0 {
+		t.Fatalf("invalid orig pid: %q %v", parts[4], err)
+	}
+	gotPanePID, restore, err := PrepareTmuxPaneReplace(sockPath, sessID, winID, "tmux::"+paneID, origPID)
+	if err != nil {
+		t.Fatalf("PrepareTmuxPaneReplace: %v", err)
+	}
+	if gotPanePID != origPID || restore == nil {
+		t.Fatalf("PrepareTmuxPaneReplace returned pid=%d restore=%v", gotPanePID, restore != nil)
+	}
+	proc, err := os.FindProcess(origPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for tmuxCmd("display-message", "-p", "-t", paneID, "#{pane_dead}") != "1" {
+		if time.Now().After(deadline) {
+			t.Fatal("pane did not become dead after stopping process")
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if err := RespawnTmuxPane(sockPath, sessID, winID, "tmux::"+paneID, origPID, t.TempDir(), "exec sleep 60"); err != nil {
+		t.Fatalf("RespawnTmuxPane: %v", err)
+	}
+	panes := strings.Split(tmuxCmd("list-panes", "-a", "-F", "#{pane_id}\t#{pane_dead}\t#{pane_pid}"), "\n")
+	if len(panes) != 1 {
+		t.Fatalf("expected exactly 1 pane (no split pane), got %v", panes)
+	}
+	after := strings.Split(panes[0], "\t")
+	if len(after) != 3 || after[0] != paneID || after[1] != "0" {
+		t.Fatalf("unexpected pane after respawn: %v (want pane %s alive)", after, paneID)
+	}
+	newPID, err := strconv.Atoi(after[2])
+	if err != nil || newPID <= 0 || newPID == origPID {
+		t.Fatalf("expected new live PID != %d, got %q", origPID, after[2])
+	}
 }

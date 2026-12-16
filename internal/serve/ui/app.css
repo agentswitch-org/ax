@@ -162,12 +162,22 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
 .c-red-b { color: var(--red); font-weight: 700; }
 .c-yellow { color: var(--yellow); }
 .c-yellow-b { color: var(--yellow); font-weight: 700; }
+@keyframes yolo-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.2; }
+}
 .c-yolo {
   color: var(--bright-yellow);
   line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+.c-yolo.is-pending,
+.c-yolo-inline.is-pending,
+.pv-yolo-chip.is-pending {
+  color: var(--bright-yellow);
+  animation: yolo-blink 0.65s ease-in-out infinite;
 }
 .c-yolo-inline {
   display: inline-flex;
@@ -1406,28 +1416,49 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   font-size: 13px;
 }
 
-/* Bottom Status Footer */
+/* Top Notification Toast & Bottom Status Footer */
 #flash-error:not(:empty) {
   position: fixed;
-  z-index: 60;
-  bottom: max(12px, env(safe-area-inset-bottom));
+  z-index: 70;
+  top: max(48px, calc(env(safe-area-inset-top) + 46px));
   left: 50%;
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: max-content;
-  max-width: min(680px, 95vw);
-  padding: 8px 12px;
-  border: 1px solid var(--red);
-  border-radius: 4px;
+  max-width: min(640px, 92vw);
+  padding: 7px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
   background: var(--surface-1);
-  color: var(--red);
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 500;
   box-shadow: var(--shadow);
   pointer-events: auto;
   user-select: text;
   -webkit-user-select: text;
   cursor: text;
+}
+#flash-error.is-info {
+  border-color: color-mix(in srgb, var(--green) 55%, var(--border-strong));
+  color: var(--bright);
+}
+#flash-error.is-err {
+  border-color: var(--red);
+  color: var(--red);
+  font-weight: 600;
+}
+#flash-error .flash-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--green);
+}
+#flash-error.is-err .flash-dot {
+  background: var(--red);
 }
 #flash-error .flash-msg {
   flex: 1 1 auto;
@@ -2952,6 +2983,12 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   color: var(--bright-yellow);
   background: var(--yellow-soft);
   border-color: color-mix(in srgb, var(--bright-yellow) 60%, var(--border-strong));
+}
+.yolo-icon-btn.is-pending {
+  color: var(--bright-yellow);
+  background: var(--yellow-soft);
+  border-color: color-mix(in srgb, var(--bright-yellow) 60%, var(--border-strong));
+  animation: yolo-blink 0.65s ease-in-out infinite;
 }
 .pane-chip.danger:hover { border-color: var(--red); background: var(--red-soft); color: var(--red); }
 
