@@ -1711,9 +1711,124 @@ export function openMoveOrSwapLocationModal(verb) {
   });
 }
 
-export function openSettingsModal() {
-  S.modal = { type: "settings" };
+function formatConnAge(iso) {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 5) return "just now";
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+
+function fallbackConnectionsFromSnapshot() {
+  const snap = S.snap || {};
+  const sessions = snap.sessions || [];
+  const locations = snap.locations || [];
+  const ps = snap.peer_status || {};
+  const countHost = (name) => {
+    let total = 0, live = 0, locs = 0;
+    for (const s of sessions) {
+      if ((s.host || "local") === name) {
+        total++;
+        if (s.state === "live") live++;
+      }
+    }
+    for (const l of locations) {
+      if (l.live && (l.host || "local") === name) locs++;
+    }
+    return { total, live, locs };
+  };
+  const out = [];
+  const localCounts = countHost("local");
+  const isGateway = (snap.mux || "") === "none";
+  out.push({
+    name: "local",
+    kind: "local",
+    source: "local",
+    status: isGateway ? "gateway" : "online",
+    ax_version: snap.version || "",
+    mux: snap.mux || "",
+    sessions: localCounts.total,
+    live_sessions: localCounts.live,
+    locations: localCounts.locs,
+  });
+  const seen = new Set(["local"]);
+  for (const name of (snap.hosts || [])) {
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const c = countHost(name);
+    out.push({
+      name,
+      kind: "ssh",
+      source: "config",
+      status: ps[name] || "checking",
+      sessions: c.total,
+      live_sessions: c.live,
+      locations: c.locs,
+    });
+  }
+  return out;
+}
+
+async function fetchSettingsConnections(modalRef) {
+  if (!modalRef || modalRef.type !== "settings") return;
+  modalRef.connLoading = true;
+  modalRef.connError = "";
+  if (S.modal === modalRef) renderSettingsModal();
+  try {
+    const res = await api("/api/v1/hosts");
+    if (S.modal !== modalRef) return;
+    modalRef.connections = Array.isArray(res?.connections) ? res.connections : fallbackConnectionsFromSnapshot();
+    modalRef.relayEnabled = !!res?.relay_enabled;
+    modalRef.connLoaded = true;
+    modalRef.connLoading = false;
+    renderSettingsModal();
+  } catch (err) {
+    if (S.modal !== modalRef) return;
+    modalRef.connLoading = false;
+    modalRef.connError = err?.message || "Failed to load connections";
+    renderSettingsModal();
+  }
+}
+
+async function probeSettingsConnection(modalRef, hostName) {
+  if (!modalRef || modalRef.type !== "settings" || !hostName) return;
+  modalRef.connChecks = modalRef.connChecks || {};
+  modalRef.connChecks[hostName] = { loading: true };
+  if (S.modal === modalRef) renderSettingsModal();
+  try {
+    const res = await api(`/api/v1/hosts/${encodeURIComponent(hostName)}/check`);
+    if (S.modal !== modalRef) return;
+    modalRef.connChecks[hostName] = { loading: false, res };
+    renderSettingsModal();
+  } catch (err) {
+    if (S.modal !== modalRef) return;
+    modalRef.connChecks[hostName] = { loading: false, error: err?.message || "Check failed" };
+    renderSettingsModal();
+  }
+}
+
+export function openSettingsModal(initialTab = "general") {
+  const validTabs = ["general", "connections", "appearance", "about"];
+  const tab = validTabs.includes(initialTab) ? initialTab : "general";
+  const m = {
+    type: "settings",
+    tab,
+    connections: fallbackConnectionsFromSnapshot(),
+    relayEnabled: false,
+    connLoaded: false,
+    connLoading: false,
+    connError: "",
+    connChecks: {},
+  };
+  S.modal = m;
   renderSettingsModal();
+  fetchSettingsConnections(m);
 }
 
 function themeSwatchesHTML(prof) {
@@ -1733,6 +1848,128 @@ function themeOptionsFor(profiles, appearance, selectedId) {
   return list;
 }
 
+function renderSettingsConnectionsTab(m) {
+  const conns = Array.isArray(m.connections) ? m.connections : [];
+  const remotes = conns.filter((c) => c.kind !== "local");
+  const onlineRemotes = remotes.filter((c) => c.status === "online").length;
+  const localEntry = conns.find((c) => c.kind === "local");
+  const isGateway = localEntry?.status === "gateway" || (S.snap?.mux || "") === "none";
+  const ordered = isGateway && remotes.length ? [...remotes, ...(localEntry ? [localEntry] : [])] : conns;
+
+  const refreshIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`;
+  const copyIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+
+  const kindLabel = (c) => {
+    if (c.kind === "relay") return c.source === "dynamic" ? "Outbound relay · dynamic" : "Outbound relay";
+    if (c.kind === "ssh") return "1-hop SSH";
+    if (c.status === "gateway") return "Stateless gateway";
+    return "Local host";
+  };
+
+  const statusMeta = (st) => {
+    switch (st) {
+      case "online": return { cls: "online", label: "Online" };
+      case "gateway": return { cls: "gateway", label: "Gateway" };
+      case "checking": return { cls: "checking", label: "Checking" };
+      case "stale": return { cls: "warn", label: "Stale" };
+      default: return { cls: "offline", label: "Offline" };
+    }
+  };
+
+  const cardsHTML = ordered.map((c) => {
+    const st = statusMeta(c.status);
+    const chk = m.connChecks?.[c.name];
+    const metaParts = [];
+    if (c.os) metaParts.push(c.os);
+    if (c.mux && c.mux !== "none") metaParts.push(c.mux);
+    if (c.ax_version) metaParts.push(c.ax_version);
+    const counts = [];
+    if (c.sessions > 0 || c.status !== "gateway") counts.push(`${c.sessions} session${c.sessions === 1 ? "" : "s"}`);
+    if (c.live_sessions > 0) counts.push(`${c.live_sessions} live`);
+    if (c.locations > 0) counts.push(`${c.locations} target${c.locations === 1 ? "" : "s"}`);
+    if (counts.length) metaParts.push(counts.join(" · "));
+    const age = c.kind === "relay" && c.connected_at
+      ? `connected ${formatConnAge(c.connected_at)}`
+      : (c.last_seen ? `seen ${formatConnAge(c.last_seen)}` : "");
+    if (age) metaParts.push(age);
+
+    const harnesses = Array.isArray(c.harnesses) && c.harnesses.length
+      ? `<div class="conn-harnesses">${c.harnesses.map((h) => `<span class="conn-chip">${esc(h)}</span>`).join("")}</div>`
+      : "";
+
+    let checkResultHTML = "";
+    if (chk?.loading) {
+      checkResultHTML = `<div class="conn-probe c-dim">Checking connectivity…</div>`;
+    } else if (chk?.error) {
+      checkResultHTML = `<div class="conn-probe err">${esc(chk.error)}</div>`;
+    } else if (chk?.res) {
+      const r = chk.res;
+      if (r.online) {
+        const parts = [];
+        if (r.latency_ms > 0) parts.push(`${r.latency_ms}ms`);
+        if (r.os) parts.push(r.os);
+        if (Array.isArray(r.harnesses) && r.harnesses.length) parts.push(`${r.harnesses.length} harness${r.harnesses.length === 1 ? "" : "es"}`);
+        if (r.home) parts.push(r.home);
+        checkResultHTML = `<div class="conn-probe ok">Verified: ${esc(parts.join(" · ") || "reachable")}</div>`;
+      } else {
+        checkResultHTML = `<div class="conn-probe err">${esc(r.error || "Host unreachable")}</div>`;
+      }
+    }
+
+    const canCheck = c.status !== "gateway";
+    const titleName = c.name === "local" ? (c.status === "gateway" ? "this server" : "local") : c.name;
+    return `<div class="conn-card${c.status === "offline" ? " is-offline" : ""}">
+      <div class="conn-card-top">
+        <div class="conn-card-id">
+          <span class="conn-dot ${st.cls}" aria-hidden="true"></span>
+          <span class="conn-name">${esc(titleName)}</span>
+          <span class="conn-badge kind-${esc(c.kind)}">${esc(kindLabel(c))}</span>
+        </div>
+        <div class="conn-card-right">
+          <span class="conn-status-lbl ${st.cls}">${esc(st.label)}</span>
+          ${canCheck ? `<button type="button" class="term-btn sm ghost conn-check-btn" data-check-host="${esc(c.name)}"${chk?.loading ? " disabled" : ""}>${chk?.loading ? "…" : "Check"}</button>` : ""}
+        </div>
+      </div>
+      ${metaParts.length ? `<div class="conn-meta">${esc(metaParts.join(" · "))}</div>` : ""}
+      ${harnesses}
+      ${checkResultHTML}
+    </div>`;
+  }).join("");
+
+  const origin = (typeof window !== "undefined" && window.location?.origin) ? window.location.origin : "https://your-ax-host";
+  const connectCmd = `ax connect ${origin} --name <alias> --token-file ~/.config/ax/peer.token`;
+  const configNote = m.relayEnabled
+    ? `<div class="conn-hint-card">
+        <div class="conn-hint-head">
+          <span class="set-sec-title">Connect another machine</span>
+          <button type="button" class="term-btn sm ghost" id="set-copy-connect" title="Copy ax connect command">${copyIcon}Copy</button>
+        </div>
+        <div class="conn-hint-sub">Connections are defined in <code>config.toml</code> (<code>[[host]]</code> for 1-hop SSH or <code>[[server.peer]]</code> for outbound relays). Run on any machine with <code>ax</code>:</div>
+        <code class="conn-cmd" id="set-connect-cmd">${esc(connectCmd)}</code>
+      </div>`
+    : `<div class="conn-hint-card">
+        <div class="conn-hint-head">
+          <span class="set-sec-title">Configuring hosts</span>
+        </div>
+        <div class="conn-hint-sub">Configure 1-hop SSH peers with <code>[[host]]</code> or enable outbound <code>ax connect</code> peers with <code>[[server.peer]]</code> / <code>AX_PEER_TOKEN</code> in <code>config.toml</code>.</div>
+      </div>`;
+
+  const subtitle = remotes.length
+    ? `${onlineRemotes} of ${remotes.length} remote host${remotes.length === 1 ? "" : "s"} online`
+    : "Local workstation (no remote hosts configured)";
+
+  return `<div class="set-pane-head">
+    <div>
+      <div class="set-pane-title">Connections</div>
+      <div class="set-pane-sub">${esc(subtitle)}</div>
+    </div>
+    <button type="button" class="term-btn sm ghost" id="set-conn-refresh"${m.connLoading ? " disabled" : ""}>${refreshIcon}${m.connLoading ? "Refreshing" : "Refresh"}</button>
+  </div>
+  ${m.connError ? `<div class="conn-probe err">${esc(m.connError)}</div>` : ""}
+  <div class="conn-list">${cardsHTML || '<div class="c-dim">No connections reported.</div>'}</div>
+  ${configNote}`;
+}
+
 export function renderSettingsModal() {
   const m = S.modal;
   if (!m || m.type !== "settings") return;
@@ -1745,118 +1982,262 @@ export function renderSettingsModal() {
   const activeProf = activeThemeProfile();
   const activeId = activeProf ? activeProf.id : S.themeId;
 
-  const moonIcon = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
-  const sunIcon = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+  const conns = Array.isArray(m.connections) ? m.connections : [];
+  const remotes = conns.filter((c) => c.kind !== "local");
+  const onlineRemotes = remotes.filter((c) => c.status === "online").length;
+  const relayCount = remotes.filter((c) => c.kind === "relay").length;
+  const sshCount = remotes.filter((c) => c.kind === "ssh").length;
+  const connBadge = remotes.length ? `${onlineRemotes}/${remotes.length}` : "";
 
-  let themeControlHTML = "";
-  if (S.themeRandom) {
-    const rolled = activeProf;
-    const rollMeta = rolled ? `${rolled.appearance === "light" ? "light" : "dark"} · predefined` : "";
-    const rollIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`;
-    themeControlHTML = `<div class="theme-random-card">
-      ${themeSwatchesHTML(rolled)}
-      <span class="theme-card-text">
-        <span class="theme-card-name">${esc(rolled?.name || rolled?.id || "Random")}</span>
-        <span class="theme-card-meta">${esc(rollMeta)}</span>
-      </span>
-      <button type="button" class="term-btn sm ghost" id="set-theme-roll" title="Pick another predefined theme now">${rollIcon}Roll</button>
-    </div>`;
-  } else if (S.themeAuto) {
-    const darkProf = profileForAppearance(S.themeDark, "dark", profiles);
-    const lightProf = profileForAppearance(S.themeLight, "light", profiles);
-    const darkOpts = themeOptionsFor(profiles, "dark", darkProf?.id);
-    const lightOpts = themeOptionsFor(profiles, "light", lightProf?.id);
-    const renderOpts = (list, selId) => list.map((p) => {
-      const suffix = p.built_in ? "" : " (custom)";
-      return `<option value="${esc(p.id)}"${p.id === selId ? " selected" : ""}>${esc((p.name || p.id) + suffix)}</option>`;
-    }).join("");
-    themeControlHTML = `<div class="theme-auto-rows">
-      <div class="theme-auto-row${sysMode === "dark" ? " current" : ""}">
-        <span class="theme-auto-label">${moonIcon}<span>Dark</span>${sysMode === "dark" ? '<span class="theme-auto-now">active</span>' : ""}</span>
-        ${themeSwatchesHTML(darkProf)}
-        <select class="theme-auto-select" id="set-theme-dark" aria-label="Dark appearance theme">${renderOpts(darkOpts, darkProf?.id)}</select>
-      </div>
-      <div class="theme-auto-row${sysMode === "light" ? " current" : ""}">
-        <span class="theme-auto-label">${sunIcon}<span>Light</span>${sysMode === "light" ? '<span class="theme-auto-now">active</span>' : ""}</span>
-        ${themeSwatchesHTML(lightProf)}
-        <select class="theme-auto-select" id="set-theme-light" aria-label="Light appearance theme">${renderOpts(lightOpts, lightProf?.id)}</select>
-      </div>
-    </div>`;
-  } else {
-    const cards = profiles.map((p) => {
-      const active = p.id === activeId;
-      const meta = [p.appearance === "light" ? "light" : "dark", p.built_in ? "" : "custom"].filter(Boolean).join(" · ");
-      return `<button type="button" class="theme-card${active ? " active" : ""}" data-theme-id="${esc(p.id)}" title="Use ${esc(p.name)} (${esc(p.id)})">
-        ${themeSwatchesHTML(p)}
-        <span class="theme-card-text">
-          <span class="theme-card-name">${esc(p.name || p.id)}</span>
-          <span class="theme-card-meta">${esc(meta)}</span>
-        </span>
-        <span class="theme-card-check">${active ? "✓" : ""}</span>
-      </button>`;
-    }).join("");
-    themeControlHTML = `<div class="theme-grid">${cards || '<div class="c-dim">No theme profiles loaded.</div>'}</div>`;
-  }
+  const icons = {
+    general: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2" fill="var(--bg)"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2" fill="var(--bg)"/></svg>`,
+    connections: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r="0.8" fill="currentColor"/><circle cx="7" cy="17" r="0.8" fill="currentColor"/></svg>`,
+    appearance: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/></svg>`,
+    about: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><circle cx="12" cy="8" r="0.8" fill="currentColor"/></svg>`,
+    chev: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5"/></svg>`,
+  };
 
-  const headRight = S.themeRandom
-    ? (S.themeAuto ? `Random · ${sysMode}` : "Random on reload")
-    : (S.themeAuto ? `System · ${sysMode}` : `${profiles.length} available`);
-  const randomSub = S.themeAuto
-    ? `Pick a random built-in ${sysMode} theme on each reload`
-    : "Pick a random built-in theme on each reload";
-  const body = `<div class="set-section">
-    <div class="set-sec-head">
-      <span class="set-sec-title">Theme</span>
-      <span class="c-dimmer" style="font-size:11px">${esc(headRight)}</span>
+  const navItems = [
+    { id: "general", label: "General", icon: icons.general },
+    { id: "connections", label: "Connections", icon: icons.connections, badge: connBadge },
+    { id: "appearance", label: "Appearance", icon: icons.appearance },
+    { id: "about", label: "About", icon: icons.about },
+  ];
+  const navHTML = `<nav class="set-nav" role="tablist" aria-label="Settings sections">
+    ${navItems.map((it) => `<button type="button" class="set-nav-item${m.tab === it.id ? " active" : ""}" role="tab" aria-selected="${m.tab === it.id ? "true" : "false"}" data-set-tab="${it.id}">
+      <span class="set-nav-ic">${it.icon}</span>
+      <span class="set-nav-lbl">${it.label}</span>
+      ${it.badge ? `<span class="set-nav-badge">${esc(it.badge)}</span>` : ""}
+    </button>`).join("")}
+  </nav>`;
+
+  let paneHTML = "";
+  if (m.tab === "general") {
+    const connSummaryParts = [];
+    if (remotes.length) {
+      connSummaryParts.push(`${onlineRemotes} of ${remotes.length} online`);
+      if (sshCount) connSummaryParts.push(`${sshCount} SSH`);
+      if (relayCount) connSummaryParts.push(`${relayCount} relay`);
+    } else {
+      connSummaryParts.push("Local host only");
+    }
+    const themeSummary = S.themeRandom
+      ? `Random (${activeProf?.name || activeId || "default"})`
+      : (S.themeAuto ? `System (${sysMode} · ${activeProf?.name || activeId})` : (activeProf?.name || activeId || "Default"));
+    const dotCls = remotes.length === 0 ? "online" : (onlineRemotes === remotes.length ? "online" : (onlineRemotes > 0 ? "warn" : "offline"));
+
+    paneHTML = `<div class="set-pane-head">
+      <div>
+        <div class="set-pane-title">General</div>
+        <div class="set-pane-sub">Workspace layout, table views, and quick navigation</div>
+      </div>
     </div>
-    <button type="button" class="set-toggle-row" id="set-theme-auto" role="switch" aria-checked="${S.themeAuto ? "true" : "false"}">
-      <span class="set-toggle-text">
-        <span class="set-toggle-title">Match system appearance</span>
-        <span class="set-toggle-sub">Use separate Dark and Light profiles for your OS theme</span>
-      </span>
-      <span class="ns-switch${S.themeAuto ? " on" : ""}"><span class="ns-toggle-pill"></span></span>
-    </button>
-    <label class="set-check-row" for="set-theme-random">
-      <input type="checkbox" class="set-checkbox" id="set-theme-random"${S.themeRandom ? " checked" : ""}>
-      <span class="set-toggle-text">
-        <span class="set-toggle-title">Random theme on reload</span>
-        <span class="set-toggle-sub">${esc(randomSub)}</span>
-      </span>
-    </label>
-    ${themeControlHTML}
-    <div class="set-file-row">
-      <span class="c-dimmer">Custom profiles:</span>
-      <code class="set-file-path" title="Drop .toml theme files here to add or override profiles">${esc(themesDir)}/*.toml</code>
-    </div>
-  </div>
-  <div class="set-section">
-    <div class="set-ctrl-row">
-      <div class="set-field">
-        <span class="set-lbl">Layout</span>
+    <div class="set-section">
+      <div class="set-row-card">
+        <div class="set-toggle-text">
+          <span class="set-toggle-title">Picker layout</span>
+          <span class="set-toggle-sub">Arrange Locations and Sessions stacked or side-by-side</span>
+        </div>
         <div class="seg-group">
           <button type="button" class="seg-btn${S.layout !== "side-by-side" ? " active" : ""}" id="set-layout-stacked"${disAttr}>Stacked</button>
           <button type="button" class="seg-btn${S.layout === "side-by-side" ? " active" : ""}" id="set-layout-side"${disAttr}>Side-by-side</button>
         </div>
       </div>
-      <div class="set-quick">
-        <button type="button" class="term-btn sm ghost" id="set-open-cols" title="Configure visible table columns (\\)">Columns</button>
-        <button type="button" class="term-btn sm ghost" id="set-open-help" title="View keyboard shortcuts (?)">Shortcuts</button>
+    </div>
+    <div class="set-section">
+      <div class="set-sec-head"><span class="set-sec-title">Workspace</span></div>
+      <div class="set-link-list">
+        <button type="button" class="set-link-row" id="set-jump-conns">
+          <span class="set-toggle-text">
+            <span class="set-toggle-title"><span class="conn-dot inline ${dotCls}" aria-hidden="true"></span>Connections</span>
+            <span class="set-toggle-sub">${esc(connSummaryParts.join(" · "))}</span>
+          </span>
+          <span class="set-link-right">${icons.chev}</span>
+        </button>
+        <button type="button" class="set-link-row" id="set-jump-appearance">
+          <span class="set-toggle-text">
+            <span class="set-toggle-title">Appearance</span>
+            <span class="set-toggle-sub">${esc(themeSummary)}</span>
+          </span>
+          <span class="set-link-right">${icons.chev}</span>
+        </button>
+        <button type="button" class="set-link-row" id="set-open-cols">
+          <span class="set-toggle-text">
+            <span class="set-toggle-title">Table columns</span>
+            <span class="set-toggle-sub">Choose visible columns and order in Sessions</span>
+          </span>
+          <span class="set-link-right"><kbd class="kbd">\\</kbd>${icons.chev}</span>
+        </button>
+        <button type="button" class="set-link-row" id="set-open-help">
+          <span class="set-toggle-text">
+            <span class="set-toggle-title">Keyboard shortcuts</span>
+            <span class="set-toggle-sub">Browse navigation, pane, and session bindings</span>
+          </span>
+          <span class="set-link-right"><kbd class="kbd">?</kbd>${icons.chev}</span>
+        </button>
+      </div>
+    </div>`;
+  } else if (m.tab === "connections") {
+    paneHTML = renderSettingsConnectionsTab(m);
+  } else if (m.tab === "appearance") {
+    const moonIcon = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+    const sunIcon = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+    let themeControlHTML = "";
+    if (S.themeRandom) {
+      const rolled = activeProf;
+      const rollMeta = rolled ? `${rolled.appearance === "light" ? "light" : "dark"} · predefined` : "";
+      const rollIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`;
+      themeControlHTML = `<div class="theme-random-card">
+        ${themeSwatchesHTML(rolled)}
+        <span class="theme-card-text">
+          <span class="theme-card-name">${esc(rolled?.name || rolled?.id || "Random")}</span>
+          <span class="theme-card-meta">${esc(rollMeta)}</span>
+        </span>
+        <button type="button" class="term-btn sm ghost" id="set-theme-roll" title="Pick another predefined theme now">${rollIcon}Roll</button>
+      </div>`;
+    } else if (S.themeAuto) {
+      const darkProf = profileForAppearance(S.themeDark, "dark", profiles);
+      const lightProf = profileForAppearance(S.themeLight, "light", profiles);
+      const darkOpts = themeOptionsFor(profiles, "dark", darkProf?.id);
+      const lightOpts = themeOptionsFor(profiles, "light", lightProf?.id);
+      const renderOpts = (list, selId) => list.map((p) => {
+        const suffix = p.built_in ? "" : " (custom)";
+        return `<option value="${esc(p.id)}"${p.id === selId ? " selected" : ""}>${esc((p.name || p.id) + suffix)}</option>`;
+      }).join("");
+      themeControlHTML = `<div class="theme-auto-rows">
+        <div class="theme-auto-row${sysMode === "dark" ? " current" : ""}">
+          <span class="theme-auto-label">${moonIcon}<span>Dark</span>${sysMode === "dark" ? '<span class="theme-auto-now">active</span>' : ""}</span>
+          ${themeSwatchesHTML(darkProf)}
+          <select class="theme-auto-select" id="set-theme-dark" aria-label="Dark appearance theme">${renderOpts(darkOpts, darkProf?.id)}</select>
+        </div>
+        <div class="theme-auto-row${sysMode === "light" ? " current" : ""}">
+          <span class="theme-auto-label">${sunIcon}<span>Light</span>${sysMode === "light" ? '<span class="theme-auto-now">active</span>' : ""}</span>
+          ${themeSwatchesHTML(lightProf)}
+          <select class="theme-auto-select" id="set-theme-light" aria-label="Light appearance theme">${renderOpts(lightOpts, lightProf?.id)}</select>
+        </div>
+      </div>`;
+    } else {
+      const cards = profiles.map((p) => {
+        const active = p.id === activeId;
+        const meta = [p.appearance === "light" ? "light" : "dark", p.built_in ? "" : "custom"].filter(Boolean).join(" · ");
+        return `<button type="button" class="theme-card${active ? " active" : ""}" data-theme-id="${esc(p.id)}" title="Use ${esc(p.name)} (${esc(p.id)})">
+          ${themeSwatchesHTML(p)}
+          <span class="theme-card-text">
+            <span class="theme-card-name">${esc(p.name || p.id)}</span>
+            <span class="theme-card-meta">${esc(meta)}</span>
+          </span>
+          <span class="theme-card-check">${active ? "✓" : ""}</span>
+        </button>`;
+      }).join("");
+      themeControlHTML = `<div class="theme-grid">${cards || '<div class="c-dim">No theme profiles loaded.</div>'}</div>`;
+    }
+    const headRight = S.themeRandom
+      ? (S.themeAuto ? `Random · ${sysMode}` : "Random on reload")
+      : (S.themeAuto ? `System · ${sysMode}` : `${profiles.length} profiles`);
+    const randomSub = S.themeAuto
+      ? `Pick a random built-in ${sysMode} theme on each reload`
+      : "Pick a random built-in theme on each reload";
+    paneHTML = `<div class="set-pane-head">
+      <div>
+        <div class="set-pane-title">Appearance</div>
+        <div class="set-pane-sub">${esc(headRight)}</div>
       </div>
     </div>
-  </div>
-  <div class="set-section set-about-row">
-    <span class="set-about-meta">
-      ${S.snap?.version ? `<span class="mono">${esc(S.snap.version)}</span><span class="set-about-dot" aria-hidden="true">·</span>` : ""}
-      <a class="set-about-link" href="https://github.com/agentswitch-org/ax/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
-    </span>
-    <span class="set-about-links">
-      <a class="set-about-link" href="https://agentswitch.org" target="_blank" rel="noopener noreferrer"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>agentswitch.org</a>
-      <a class="set-about-link" href="https://github.com/agentswitch-org/ax" target="_blank" rel="noopener noreferrer"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1.5a10.5 10.5 0 0 0-3.32 20.46c.53.1.72-.23.72-.5v-1.78c-2.92.64-3.54-1.4-3.54-1.4-.48-1.22-1.17-1.54-1.17-1.54-.95-.65.07-.64.07-.64 1.06.08 1.61 1.09 1.61 1.09.94 1.61 2.46 1.15 3.06.88.1-.68.37-1.15.67-1.41-2.33-.27-4.78-1.17-4.78-5.19 0-1.15.41-2.09 1.09-2.82-.11-.27-.47-1.34.1-2.79 0 0 .88-.28 2.89 1.08a10.05 10.05 0 0 1 5.26 0c2-1.36 2.89-1.08 2.89-1.08.57 1.45.21 2.52.1 2.79.68.73 1.09 1.67 1.09 2.82 0 4.03-2.46 4.92-4.8 5.18.38.33.71.97.71 1.96v2.9c0 .28.19.61.73.5A10.5 10.5 0 0 0 12 1.5z"/></svg>GitHub</a>
-    </span>
-  </div>`;
+    <div class="set-section">
+      <button type="button" class="set-toggle-row" id="set-theme-auto" role="switch" aria-checked="${S.themeAuto ? "true" : "false"}">
+        <span class="set-toggle-text">
+          <span class="set-toggle-title">Match system appearance</span>
+          <span class="set-toggle-sub">Use separate Dark and Light profiles for your OS theme</span>
+        </span>
+        <span class="ns-switch${S.themeAuto ? " on" : ""}"><span class="ns-toggle-pill"></span></span>
+      </button>
+      <label class="set-check-row" for="set-theme-random">
+        <input type="checkbox" class="set-checkbox" id="set-theme-random"${S.themeRandom ? " checked" : ""}>
+        <span class="set-toggle-text">
+          <span class="set-toggle-title">Random theme on reload</span>
+          <span class="set-toggle-sub">${esc(randomSub)}</span>
+        </span>
+      </label>
+      ${themeControlHTML}
+      <div class="set-file-row">
+        <span class="c-dimmer">Custom profiles:</span>
+        <code class="set-file-path" title="Drop .toml theme files here to add or override profiles">${esc(themesDir)}/*.toml</code>
+      </div>
+    </div>`;
+  } else {
+    const modeLabel = (S.snap?.mux || "") === "none" ? "Stateless gateway" : `Local (${S.snap?.mux || "auto"})`;
+    const caps = [
+      modeLabel,
+      ro ? "Read-only" : "Read-write",
+      m.relayEnabled ? "Peer relay enabled" : "Peer relay off",
+    ];
+    paneHTML = `<div class="set-pane-head">
+      <div>
+        <div class="set-pane-title">About AX</div>
+        <div class="set-pane-sub">Layer-3 coding-agent orchestrator and web companion</div>
+      </div>
+    </div>
+    <div class="set-about-card">
+      <div class="set-about-brand">
+        <span class="set-about-mark">ax</span>
+        <div>
+          <div class="set-toggle-title">AgentSwitch</div>
+          <div class="set-toggle-sub mono">${esc(S.snap?.version || "dev")}</div>
+        </div>
+      </div>
+      <div class="set-about-caps">${caps.map((c) => `<span class="conn-chip">${esc(c)}</span>`).join("")}</div>
+      <div class="set-about-row">
+        <span class="set-about-meta">
+          <a class="set-about-link" href="https://github.com/agentswitch-org/ax/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+        </span>
+        <span class="set-about-links">
+          <a class="set-about-link" href="https://agentswitch.org" target="_blank" rel="noopener noreferrer"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>agentswitch.org</a>
+          <a class="set-about-link" href="https://github.com/agentswitch-org/ax" target="_blank" rel="noopener noreferrer"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1.5a10.5 10.5 0 0 0-3.32 20.46c.53.1.72-.23.72-.5v-1.78c-2.92.64-3.54-1.4-3.54-1.4-.48-1.22-1.17-1.54-1.17-1.54-.95-.65.07-.64.07-.64 1.06.08 1.61 1.09 1.61 1.09.94 1.61 2.46 1.15 3.06.88.1-.68.37-1.15.67-1.41-2.33-.27-4.78-1.17-4.78-5.19 0-1.15.41-2.09 1.09-2.82-.11-.27-.47-1.34.1-2.79 0 0 .88-.28 2.89 1.08a10.05 10.05 0 0 1 5.26 0c2-1.36 2.89-1.08 2.89-1.08.57 1.45.21 2.52.1 2.79.68.73 1.09 1.67 1.09 2.82 0 4.03-2.46 4.92-4.8 5.18.38.33.71.97.71 1.96v2.9c0 .28.19.61.73.5A10.5 10.5 0 0 0 12 1.5z"/></svg>GitHub</a>
+        </span>
+      </div>
+    </div>`;
+  }
 
+  const body = `<div class="set-shell">${navHTML}<div class="set-pane">${paneHTML}</div></div>`;
   const actions = `<button type="button" class="term-btn sm" id="set-close">Done</button>`;
-  showModal("Settings", "", body, "", 520, actions);
+  showModal("Settings", "", body, "", 680, actions);
+
+  const bd = $("modal-backdrop");
+  bd.querySelectorAll("[data-set-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.setTab;
+      if (!next || m.tab === next) return;
+      m.tab = next;
+      renderSettingsModal();
+      if (next === "connections" && !m.connLoaded && !m.connLoading) {
+        fetchSettingsConnections(m);
+      }
+    });
+  });
+
+  $("set-jump-conns")?.addEventListener("click", () => {
+    m.tab = "connections";
+    renderSettingsModal();
+    if (!m.connLoaded && !m.connLoading) fetchSettingsConnections(m);
+  });
+  $("set-jump-appearance")?.addEventListener("click", () => {
+    m.tab = "appearance";
+    renderSettingsModal();
+  });
+  $("set-conn-refresh")?.addEventListener("click", () => fetchSettingsConnections(m));
+  bd.querySelectorAll("[data-check-host]").forEach((btn) => {
+    btn.addEventListener("click", () => probeSettingsConnection(m, btn.dataset.checkHost));
+  });
+  $("set-copy-connect")?.addEventListener("click", async () => {
+    const cmd = $("set-connect-cmd")?.textContent || "";
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      flash("copied ax connect command");
+    } catch {
+      flash("select the command text to copy");
+    }
+  });
 
   $("set-theme-auto")?.addEventListener("click", () => {
     setThemeAutoMode(!S.themeAuto, {}, !S.readOnly);
@@ -1878,7 +2259,7 @@ export function renderSettingsModal() {
     setThemeAutoMode(true, { lightId: e.target.value }, !S.readOnly);
     renderSettingsModal();
   });
-  $("modal-backdrop").querySelectorAll("[data-theme-id]").forEach((btn) => {
+  bd.querySelectorAll("[data-theme-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.themeId;
       selectThemeProfile(id, !S.readOnly);
@@ -1899,8 +2280,8 @@ export function renderSettingsModal() {
     render();
     renderSettingsModal();
   });
-  $("set-open-cols")?.addEventListener("click", () => openColumnsModal({ onBack: openSettingsModal, backLabel: "Settings" }));
-  $("set-open-help")?.addEventListener("click", () => openHelpModal({ onBack: openSettingsModal, backLabel: "Settings" }));
+  $("set-open-cols")?.addEventListener("click", () => openColumnsModal({ onBack: () => openSettingsModal("general"), backLabel: "Settings" }));
+  $("set-open-help")?.addEventListener("click", () => openHelpModal({ onBack: () => openSettingsModal("general"), backLabel: "Settings" }));
   $("set-close")?.addEventListener("click", closeModal);
 }
 

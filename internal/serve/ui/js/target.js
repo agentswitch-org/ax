@@ -1535,13 +1535,17 @@ export function reconcileTargetPanesFromSnapshot() {
   if (!T || !T.layout || !S.snap) return;
   const sessions = S.snap.sessions || [];
   const locations = S.snap.locations || [];
+  const claimedKeys = new Set();
+  for (const p of (T.layout.panes || [])) {
+    if (p?.session_id) claimedKeys.add(sessionKey(paneSession(p)));
+  }
   for (const pane of (T.layout.panes || [])) {
     if (!pane?.session_id) continue;
     const sess = paneSession(pane);
     if (!sess) continue;
     const curKey = sessionKey(sess);
     if (sessions.some((x) => sessionKey(x) === curKey)) continue;
-    const ll = sess.launch_location || pane.session?.launch_location || T.dormantSession?.launch_location;
+    const ll = sess.launch_location || pane.session?.launch_location;
     if (!ll || !ll.session_id || !ll.window_id) continue;
     const host = sessionHost(sess);
     const locView = locations.find((lv) =>
@@ -1551,21 +1555,19 @@ export function reconcileTargetPanesFromSnapshot() {
       (!ll.instance || lv.instance === ll.instance || (host && lv.instance === `${host}::${ll.instance}`))
     );
     if (!locView || !locView.key) continue;
-    const candidates = sessions.filter((x) =>
-      x.state === "live" &&
-      (x.host || "") === host &&
-      x.location_key === locView.key &&
-      sessionKey(x) !== curKey
-    );
-    let match = null;
+    const candidates = sessions.filter((x) => {
+      const k = sessionKey(x);
+      return x.state === "live" &&
+        (x.host || "") === host &&
+        x.location_key === locView.key &&
+        k !== curKey &&
+        !claimedKeys.has(k) &&
+        (!sess.harness || !x.harness || x.harness === sess.harness);
+    });
     if (candidates.length === 1) {
-      match = candidates[0];
-    } else if (candidates.length > 1 && sess.harness) {
-      const byHarness = candidates.filter((x) => x.harness === sess.harness);
-      if (byHarness.length === 1) match = byHarness[0];
-    }
-    if (match) {
-      upgradePaneSessionIdentity(pane, sessionKey(match));
+      const nextKey = sessionKey(candidates[0]);
+      claimedKeys.add(nextKey);
+      upgradePaneSessionIdentity(pane, nextKey);
       if (effectivePaneMode(pane) === "surface") loadPaneTurns(pane, false);
     }
   }
@@ -2330,6 +2332,7 @@ export async function uploadPaneFiles(pane, fileList) {
   const fd = new FormData();
   for (const f of files) fd.append("file", f, f.name || "attachment");
   const label = files.length === 1 ? (files[0].name || "file") : `${files.length} files`;
+  const uploadToken = (st.uploadSeq = (st.uploadSeq || 0) + 1);
   st.uploadError = "";
   st.uploadProgress = { label, loaded: 0, total: totalBytes, pct: 0 };
   renderPaneAttachments(pane);
@@ -2339,7 +2342,7 @@ export async function uploadPaneFiles(pane, fileList) {
   let lastProgressRender = 0;
   try {
     data = await uploadFormDataWithProgress(uploadURL, fd, (loaded, total) => {
-      if (S.target !== T) return;
+      if (S.target !== T || st.uploadSeq !== uploadToken) return;
       const now = Date.now();
       const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : -1;
       if (pct < 100 && now - lastProgressRender < 120) return;
@@ -2349,15 +2352,19 @@ export async function uploadPaneFiles(pane, fileList) {
       if (curP) renderPaneAttachments(curP);
     });
   } catch (err) {
-    st.uploadProgress = null;
-    st.uploadError = err.message || "upload failed";
-    const curP = targetPaneById(pid);
-    if (S.target === T && curP) renderPaneAttachments(curP);
-    flash(st.uploadError, true);
+    if (st.uploadSeq === uploadToken) {
+      st.uploadProgress = null;
+      st.uploadError = err.message || "upload failed";
+      const curP = targetPaneById(pid);
+      if (S.target === T && curP) renderPaneAttachments(curP);
+    }
+    flash(err.message || "upload failed", true);
     return;
   }
-  st.uploadProgress = null;
-  st.uploadError = "";
+  if (st.uploadSeq === uploadToken) {
+    st.uploadProgress = null;
+    st.uploadError = "";
+  }
 
   const uploaded = Array.isArray(data.attachments) ? data.attachments : [];
   if (!uploaded.length) {

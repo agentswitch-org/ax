@@ -21,8 +21,9 @@ const (
 )
 
 var (
-	ErrClosed      = errors.New("peer link closed")
-	ErrStreamLimit = errors.New("too many concurrent terminal streams")
+	ErrClosed        = errors.New("peer link closed")
+	ErrStreamLimit   = errors.New("too many concurrent terminal streams")
+	ErrFrameTooLarge = errors.New("peer link frame exceeds maximum size")
 )
 
 type RPCHandler func(ctx context.Context, method string, payload json.RawMessage) (any, error)
@@ -40,14 +41,27 @@ type PTYEvent struct {
 }
 
 type PTYStream struct {
-	ID     uint64
-	conn   *Conn
-	events chan PTYEvent
-	mu     sync.Mutex
-	closed bool
+	ID          uint64
+	conn        *Conn
+	events      chan PTYEvent
+	mu          sync.Mutex
+	closed      bool
+	queuedBytes int
 }
 
 func (s *PTYStream) Events() <-chan PTYEvent { return s.events }
+
+func (s *PTYStream) ConsumeBytes(n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.queuedBytes -= n
+	if s.queuedBytes < 0 {
+		s.queuedBytes = 0
+	}
+	s.mu.Unlock()
+}
 
 func (s *PTYStream) Write(data []byte) error {
 	s.mu.Lock()
@@ -56,7 +70,17 @@ func (s *PTYStream) Write(data []byte) error {
 	if closed {
 		return ErrClosed
 	}
-	return s.conn.SendFrame(Frame{Type: FramePTYData, StreamID: s.ID, Data: data})
+	for len(data) > 0 {
+		chunk := data
+		if len(chunk) > MaxPTYChunkBytes {
+			chunk = chunk[:MaxPTYChunkBytes]
+		}
+		if err := s.conn.SendFrame(Frame{Type: FramePTYData, StreamID: s.ID, Data: chunk}); err != nil {
+			return err
+		}
+		data = data[len(chunk):]
+	}
+	return nil
 }
 
 func (s *PTYStream) Resize(cols, rows uint16) error {
@@ -98,14 +122,23 @@ func (s *PTYStream) deliver(ev PTYEvent) {
 		s.mu.Unlock()
 		return
 	}
+	if len(ev.Data) > MaxPTYChunkBytes || s.queuedBytes+len(ev.Data) > MaxPTYQueueBytes {
+		s.closed = true
+		close(s.events)
+		s.mu.Unlock()
+		_ = s.conn.SendFrame(Frame{Type: FramePTYClose, StreamID: s.ID, Error: "terminal stream backpressure limit exceeded"})
+		s.conn.removePTYStream(s.ID)
+		return
+	}
 	select {
 	case s.events <- ev:
+		s.queuedBytes += len(ev.Data)
 		s.mu.Unlock()
 	default:
 		s.closed = true
 		close(s.events)
 		s.mu.Unlock()
-		_ = s.conn.SendFrame(Frame{Type: FramePTYClose, StreamID: s.ID})
+		_ = s.conn.SendFrame(Frame{Type: FramePTYClose, StreamID: s.ID, Error: "terminal stream queue full"})
 		s.conn.removePTYStream(s.ID)
 	}
 }
@@ -126,7 +159,9 @@ type Conn struct {
 	writeMu   sync.Mutex
 	mu        sync.Mutex
 	pending   map[uint64]chan Frame
+	inflight  map[uint64]context.CancelFunc
 	ptyMap    map[uint64]*PTYStream
+	rpcSem    chan struct{}
 	nextID    atomic.Uint64
 	nextPTY   atomic.Uint64
 	closed    chan struct{}
@@ -149,7 +184,9 @@ func NewConn(ws *websocket.Conn, h Handlers) *Conn {
 	c := &Conn{
 		ws:        ws,
 		pending:   map[uint64]chan Frame{},
+		inflight:  map[uint64]context.CancelFunc{},
 		ptyMap:    map[uint64]*PTYStream{},
+		rpcSem:    make(chan struct{}, MaxConcurrentRPCs),
 		closed:    make(chan struct{}),
 		handlers:  h,
 		pingEvery: pingEvery,
@@ -170,12 +207,20 @@ func (c *Conn) Close() error {
 			delete(c.pending, id)
 			close(ch)
 		}
+		cancels := make([]context.CancelFunc, 0, len(c.inflight))
+		for id, cancel := range c.inflight {
+			delete(c.inflight, id)
+			cancels = append(cancels, cancel)
+		}
 		streams := make([]*PTYStream, 0, len(c.ptyMap))
 		for id, st := range c.ptyMap {
 			delete(c.ptyMap, id)
 			streams = append(streams, st)
 		}
 		c.mu.Unlock()
+		for _, cancel := range cancels {
+			cancel()
+		}
 		for _, st := range streams {
 			st.deliver(PTYEvent{Closed: true, Error: ErrClosed.Error()})
 		}
@@ -184,13 +229,30 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) SendFrame(f Frame) error {
+	return c.SendFrameCtx(context.Background(), f)
+}
+
+func (c *Conn) SendFrameCtx(ctx context.Context, f Frame) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	data, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
+	if len(data) > MaxFrameBytes {
+		return fmt.Errorf("%w: %d bytes (max %d)", ErrFrameTooLarge, len(data), MaxFrameBytes)
+	}
+	deadline := time.Now().Add(defaultWriteWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if err := c.ws.SetWriteDeadline(time.Now().Add(defaultWriteWait)); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.ws.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	return c.ws.WriteMessage(websocket.TextMessage, data)
@@ -234,7 +296,8 @@ func (c *Conn) Run(ctx context.Context) error {
 		return c.ws.WriteMessage(websocket.PongMessage, []byte(appData))
 	})
 
-	context.AfterFunc(runCtx, func() { _ = c.Close() })
+	stopWatch := context.AfterFunc(runCtx, func() { _ = c.Close() })
+	defer stopWatch()
 
 	go func() {
 		ticker := time.NewTicker(c.pingEvery)
@@ -278,10 +341,43 @@ func (c *Conn) Run(ctx context.Context) error {
 			if ok {
 				ch <- f
 			}
+		case FrameRPCCancel:
+			c.mu.Lock()
+			cancelFn, ok := c.inflight[f.ID]
+			if ok {
+				delete(c.inflight, f.ID)
+			}
+			c.mu.Unlock()
+			if ok && cancelFn != nil {
+				cancelFn()
+			}
 		case FrameRPCReq:
 			if c.handlers.OnRPC != nil {
 				req := f
-				go c.dispatchRPC(runCtx, req)
+				select {
+				case c.rpcSem <- struct{}{}:
+					rpcCtx, rpcCancel := context.WithCancel(runCtx)
+					c.mu.Lock()
+					c.inflight[req.ID] = rpcCancel
+					c.mu.Unlock()
+					go func() {
+						defer func() {
+							<-c.rpcSem
+							rpcCancel()
+							c.mu.Lock()
+							delete(c.inflight, req.ID)
+							c.mu.Unlock()
+						}()
+						c.dispatchRPC(rpcCtx, req)
+					}()
+				default:
+					_ = c.SendFrame(Frame{
+						Type:      FrameRPCRes,
+						ID:        req.ID,
+						Error:     "too many concurrent RPC requests",
+						ErrorCode: ErrCodeInternal,
+					})
+				}
 			}
 		case FramePTYOpen:
 			if c.handlers.OnPTYOpen != nil {
@@ -290,9 +386,24 @@ func (c *Conn) Run(ctx context.Context) error {
 					_ = c.SendFrame(Frame{Type: FramePTYClose, StreamID: f.StreamID, Error: err.Error()})
 					continue
 				}
-				go c.handlers.OnPTYOpen(runCtx, f.StreamID, req)
+				c.handlers.OnPTYOpen(runCtx, f.StreamID, req)
 			}
 		case FramePTYData:
+			if len(f.Data) > MaxPTYChunkBytes {
+				c.mu.Lock()
+				st := c.ptyMap[f.StreamID]
+				if st != nil {
+					delete(c.ptyMap, f.StreamID)
+				}
+				c.mu.Unlock()
+				if st != nil {
+					st.deliver(PTYEvent{Closed: true, Error: "terminal frame exceeds chunk limit"})
+				} else if c.handlers.OnPTYClose != nil {
+					c.handlers.OnPTYClose(f.StreamID, -1, "terminal frame exceeds chunk limit")
+				}
+				_ = c.SendFrame(Frame{Type: FramePTYClose, StreamID: f.StreamID, Error: "terminal frame exceeds chunk limit"})
+				continue
+			}
 			c.mu.Lock()
 			st := c.ptyMap[f.StreamID]
 			c.mu.Unlock()
@@ -342,10 +453,20 @@ func (c *Conn) dispatchRPC(ctx context.Context, req Frame) {
 			out.Payload = raw
 		}
 	}
-	_ = c.SendFrame(out)
+	if err := c.SendFrame(out); errors.Is(err, ErrFrameTooLarge) {
+		_ = c.SendFrame(Frame{
+			Type:      FrameRPCRes,
+			ID:        req.ID,
+			Error:     err.Error(),
+			ErrorCode: ErrCodeInvalidInput,
+		})
+	}
 }
 
 func (c *Conn) Call(ctx context.Context, method string, req any, resp any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case <-c.closed:
 		return ErrClosed
@@ -371,7 +492,7 @@ func (c *Conn) Call(ctx context.Context, method string, req any, resp any) error
 	}
 	c.mu.Unlock()
 
-	if err := c.SendFrame(Frame{Type: FrameRPCReq, ID: id, Method: method, Payload: payload}); err != nil {
+	if err := c.SendFrameCtx(ctx, Frame{Type: FrameRPCReq, ID: id, Method: method, Payload: payload}); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
@@ -396,6 +517,7 @@ func (c *Conn) Call(ctx context.Context, method string, req any, resp any) error
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
+		_ = c.SendFrame(Frame{Type: FrameRPCCancel, ID: id})
 		return ctx.Err()
 	case <-c.closed:
 		return ErrClosed

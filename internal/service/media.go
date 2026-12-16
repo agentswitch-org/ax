@@ -803,7 +803,7 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 			return nil, err
 		}
 		if s.isRelayHost(cfg, host) {
-			return s.relayOpenMedia(ctx, host, remoteID, cleanReq, opts)
+			return s.relayOpenMedia(ctx, host, remoteID, cleanReq, ext, mediaMIME, kind, opts)
 		}
 		h, ok := findConfiguredHost(cfg, host)
 		if !ok {

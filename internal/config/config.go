@@ -443,7 +443,7 @@ func (s *ServerConfig) Validate() error {
 		p.Name = strings.TrimSpace(p.Name)
 		p.Token = strings.TrimSpace(p.Token)
 		p.TokenEnv = strings.TrimSpace(p.TokenEnv)
-		if p.Name == "" || strings.EqualFold(p.Name, "local") || strings.HasPrefix(p.Name, "-") || strings.ContainsAny(p.Name, "/\\\x00\r\n\t ") {
+		if p.Name == "" || len(p.Name) > 64 || strings.EqualFold(p.Name, "local") || strings.HasPrefix(p.Name, "-") || strings.ContainsAny(p.Name, "/\\\x00\r\n\t ") {
 			return fmt.Errorf("server.peer[%d] has invalid name %q", i, p.Name)
 		}
 		if p.Token == "" && p.TokenEnv == "" {

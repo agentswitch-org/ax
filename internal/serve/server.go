@@ -539,7 +539,16 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
 		writeServiceErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"hosts": hosts})
+	conns, err := s.svc.ListConnections(r.Context())
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hosts":         hosts,
+		"connections":   conns,
+		"relay_enabled": s.peerAuth != nil,
+	})
 }
 
 func (s *Server) handleHostCheck(w http.ResponseWriter, r *http.Request) {

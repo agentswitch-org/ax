@@ -124,6 +124,7 @@ func runConnectCommand(args []string, stdout, stderr io.Writer) int {
 			cfg.Hosts = nil
 			return cfg, nil
 		},
+		LocalOnly:    true,
 		PollInterval: pollEvery,
 		SetPermissions: func(_ context.Context, cfg config.Config, m mux.Multiplexer, s session.Session, mode string) error {
 			return app.SetSessionPermissions(cfg, m, s, mode)
@@ -134,6 +135,7 @@ func runConnectCommand(args []string, stdout, stderr io.Writer) int {
 		ServerURL:    serverURL,
 		Name:         name,
 		Token:        token,
+		TokenEnv:     tokenEnv,
 		CAFile:       caFile,
 		InsecureHTTP: insecureHTTP,
 		PollInterval: pollEvery,

@@ -1,9 +1,12 @@
 package serve
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,25 +18,78 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-type PeerAuthenticator struct {
-	shared string
-	named  map[string]string
+type namedPeerCred struct {
+	name   string
+	digest [32]byte
 }
 
-func NewPeerAuthenticator(shared string, named map[string]string) *PeerAuthenticator {
+type PeerAuthenticator struct {
+	hasShared    bool
+	sharedDigest [32]byte
+	named        []namedPeerCred
+}
+
+func NewPeerAuthenticator(shared string, named map[string]string, reservedSecrets ...string) (*PeerAuthenticator, error) {
 	s := strings.TrimSpace(shared)
-	clean := make(map[string]string, len(named))
-	for k, v := range named {
-		nk := strings.TrimSpace(k)
-		nv := strings.TrimSpace(v)
-		if peerlink.ValidPeerName(nk) && nv != "" {
-			clean[nk] = nv
+	reserved := make(map[[32]byte]bool, len(reservedSecrets))
+	for _, r := range reservedSecrets {
+		if t := strings.TrimSpace(r); t != "" {
+			reserved[sha256.Sum256([]byte(t))] = true
 		}
 	}
-	if s == "" && len(clean) == 0 {
-		return nil
+
+	seenDigests := map[[32]byte]string{}
+	keys := make([]string, 0, len(named))
+	for k := range named {
+		keys = append(keys, k)
 	}
-	return &PeerAuthenticator{shared: s, named: clean}
+	sort.Strings(keys)
+
+	creds := make([]namedPeerCred, 0, len(keys))
+	seenNames := map[string]bool{}
+	for _, k := range keys {
+		nk := strings.TrimSpace(k)
+		nv := strings.TrimSpace(named[k])
+		if !peerlink.ValidPeerName(nk) {
+			return nil, fmt.Errorf("invalid peer name %q", k)
+		}
+		if nv == "" {
+			return nil, fmt.Errorf("peer %q has empty token", nk)
+		}
+		low := strings.ToLower(nk)
+		if seenNames[low] {
+			return nil, fmt.Errorf("duplicate peer name %q", nk)
+		}
+		seenNames[low] = true
+		d := sha256.Sum256([]byte(nv))
+		if reserved[d] {
+			return nil, fmt.Errorf("peer %q token must not reuse server API token", nk)
+		}
+		if prev, dup := seenDigests[d]; dup {
+			return nil, fmt.Errorf("peer %q token collides with peer %q", nk, prev)
+		}
+		seenDigests[d] = nk
+		creds = append(creds, namedPeerCred{name: nk, digest: d})
+	}
+
+	var pa PeerAuthenticator
+	pa.named = creds
+	if s != "" {
+		d := sha256.Sum256([]byte(s))
+		if reserved[d] {
+			return nil, fmt.Errorf("shared peer token must not reuse server API token")
+		}
+		if prev, dup := seenDigests[d]; dup {
+			return nil, fmt.Errorf("shared peer token collides with named peer %q", prev)
+		}
+		pa.hasShared = true
+		pa.sharedDigest = d
+	}
+
+	if !pa.hasShared && len(pa.named) == 0 {
+		return nil, nil
+	}
+	return &pa, nil
 }
 
 func (a *PeerAuthenticator) AuthenticateRequest(r *http.Request) (pinnedName string, shared bool, ok bool) {
@@ -46,12 +102,23 @@ func (a *PeerAuthenticator) AuthenticateRequest(r *http.Request) (pinnedName str
 	if !hasBearer || tok == "" {
 		return "", false, false
 	}
-	for name, secret := range a.named {
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(secret)) == 1 {
-			return name, false, true
+	got := sha256.Sum256([]byte(tok))
+	matchedName := ""
+	matchedNamed := false
+	for _, c := range a.named {
+		if subtle.ConstantTimeCompare(got[:], c.digest[:]) == 1 {
+			matchedName = c.name
+			matchedNamed = true
 		}
 	}
-	if a.shared != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(a.shared)) == 1 {
+	matchedShared := false
+	if a.hasShared && subtle.ConstantTimeCompare(got[:], a.sharedDigest[:]) == 1 {
+		matchedShared = true
+	}
+	if matchedNamed {
+		return matchedName, false, true
+	}
+	if matchedShared {
 		return "", true, true
 	}
 	return "", false, false
@@ -61,10 +128,26 @@ func (a *PeerAuthenticator) IsNamed(name string) bool {
 	if a == nil {
 		return false
 	}
-	for k := range a.named {
-		if strings.EqualFold(k, name) {
+	for _, c := range a.named {
+		if strings.EqualFold(c.name, name) {
 			return true
 		}
+	}
+	return false
+}
+
+func (s *Server) isSecureOrLoopbackPeerRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil || r.RemoteAddr == "@" {
+		return true
+	}
+	if s.proxy != nil && s.proxy.IsSecureRequest(r) {
+		return true
+	}
+	if addr, ok := parseRemoteAddrIP(r.RemoteAddr); ok && addr.Unmap().IsLoopback() {
+		return true
 	}
 	return false
 }
@@ -81,12 +164,28 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "browser origin rejected on peer relay endpoint")
 		return
 	}
+	if !s.isSecureOrLoopbackPeerRequest(r) {
+		s.telemetry.recordAuthFailure("forbidden")
+		writeError(w, http.StatusForbidden, "peer relay requires TLS or loopback transport")
+		return
+	}
+
+	limitKey := "peer:" + s.proxy.ClientIP(r)
+	doneLimit, allowed := s.loginLimiter.Acquire(limitKey)
+	if !allowed {
+		s.telemetry.recordAuthFailure("rate_limited")
+		writeError(w, http.StatusTooManyRequests, "too many failed peer authentication attempts")
+		return
+	}
+
 	pinnedName, isShared, ok := s.peerAuth.AuthenticateRequest(r)
 	if !ok {
+		doneLimit(true)
 		s.telemetry.recordAuthFailure("unauthorized")
 		writeError(w, http.StatusUnauthorized, "peer authentication required")
 		return
 	}
+	doneLimit(false)
 
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  8192,
@@ -98,17 +197,22 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
-	conn := peerlink.NewConn(ws, peerlink.Handlers{
+	handshakeConn := peerlink.NewConn(ws, peerlink.Handlers{
 		PingEvery: s.pingEvery,
 	})
-	first, err := conn.ReadFrame()
+	first, err := handshakeConn.ReadFrame()
 	if err != nil || first.Type != peerlink.FrameHello {
-		_ = conn.Close()
+		_ = ws.Close()
 		return
 	}
 	var hello peerlink.HelloMsg
 	if err := json.Unmarshal(first.Payload, &hello); err != nil || hello.Proto != peerlink.ProtoVersion {
-		_ = conn.Close()
+		_ = ws.Close()
+		return
+	}
+	hello.NodeID = strings.TrimSpace(hello.NodeID)
+	if hello.NodeID == "" {
+		_ = ws.Close()
 		return
 	}
 
@@ -116,28 +220,28 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 	if assignedName == "" && isShared {
 		cand := strings.TrimSpace(hello.Name)
 		if !peerlink.ValidPeerName(cand) || s.peerAuth.IsNamed(cand) {
-			_ = conn.Close()
+			_ = ws.Close()
 			return
 		}
 		assignedName = cand
 	}
 	if !peerlink.ValidPeerName(assignedName) {
-		_ = conn.Close()
+		_ = ws.Close()
+		return
+	}
+	pinned := !isShared
+	if err := s.svc.PrepareRelayPeer(assignedName, hello.NodeID, pinned); err != nil {
+		_ = ws.Close()
 		return
 	}
 
-	peerConn := peerlink.NewConn(ws, peerlink.Handlers{
+	var peerConn *peerlink.Conn
+	peerConn = peerlink.NewConn(ws, peerlink.Handlers{
 		PingEvery: s.pingEvery,
 		OnReport: func(msg peerlink.ReportMsg) {
-			s.svc.ApplyRelayReport(assignedName, msg.Report)
+			s.svc.ApplyRelayReport(assignedName, peerConn, msg.Report)
 		},
 	})
-	unregister, err := s.svc.RegisterRelayPeer(assignedName, hello.NodeID, peerConn, hello.Capability)
-	if err != nil {
-		_ = peerConn.Close()
-		return
-	}
-	defer unregister()
 
 	welcomePayload, err := json.Marshal(peerlink.WelcomeMsg{
 		Proto:         peerlink.ProtoVersion,
@@ -153,6 +257,13 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 		_ = peerConn.Close()
 		return
 	}
+
+	unregister, err := s.svc.ActivateRelayPeer(assignedName, hello.NodeID, pinned, peerConn, hello.Capability)
+	if err != nil {
+		_ = peerConn.Close()
+		return
+	}
+	defer unregister()
 
 	s.logger.Info("peer_connected", "host", assignedName)
 	defer s.logger.Info("peer_disconnected", "host", assignedName)
@@ -289,7 +400,10 @@ func (s *Server) serveRelayPTYWebSocket(w http.ResponseWriter, r *http.Request, 
 
 	for ev := range stream.Events() {
 		if len(ev.Data) > 0 {
+			stream.ConsumeBytes(len(ev.Data))
 			if err := writer.write(websocket.BinaryMessage, ev.Data); err != nil {
+				stop()
+				<-readDone
 				return
 			}
 		}
@@ -299,10 +413,12 @@ func (s *Server) serveRelayPTYWebSocket(w http.ResponseWriter, r *http.Request, 
 			} else {
 				_ = writer.text(map[string]any{"type": "exit", "code": ev.ExitCode})
 			}
+			stop()
+			<-readDone
 			return
 		}
 	}
-	_ = conn.Close()
+	stop()
 	<-readDone
 }
 

@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -55,7 +57,7 @@ func TestBuildWebSocketURL(t *testing.T) {
 	}
 }
 
-func TestServerPeerConfigValidation(t *testing.T) {
+func TestServerPeerConfigAndSecretValidation(t *testing.T) {
 	valid := config.ServerConfig{
 		PeerTokenEnv: "AX_PEER_TOKEN",
 		Peers: []config.ServerPeer{
@@ -66,9 +68,11 @@ func TestServerPeerConfigValidation(t *testing.T) {
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid peer config rejected: %v", err)
 	}
+	longName := strings.Repeat("a", 65)
 	invalid := []config.ServerConfig{
 		{Peers: []config.ServerPeer{{Name: "local", Token: "x"}}},
 		{Peers: []config.ServerPeer{{Name: "bad/name", Token: "x"}}},
+		{Peers: []config.ServerPeer{{Name: longName, Token: "x"}}},
 		{Peers: []config.ServerPeer{{Name: "laptop-a"}}},
 		{Peers: []config.ServerPeer{{Name: "laptop-a", Token: "x", TokenEnv: "AX_TOK"}}},
 		{Peers: []config.ServerPeer{{Name: "laptop-a", TokenEnv: "1BAD"}}},
@@ -79,6 +83,19 @@ func TestServerPeerConfigValidation(t *testing.T) {
 		if err := sc.Validate(); err == nil {
 			t.Errorf("case %d: expected validation error for %+v", i, sc)
 		}
+	}
+
+	if _, err := serve.NewPeerAuthenticator("", map[string]string{"a": "same", "b": "same"}); err == nil {
+		t.Fatalf("expected duplicate named peer tokens to fail")
+	}
+	if _, err := serve.NewPeerAuthenticator("same", map[string]string{"a": "same"}); err == nil {
+		t.Fatalf("expected shared token colliding with named peer to fail")
+	}
+	if _, err := serve.NewPeerAuthenticator("", map[string]string{"a": "api-secret"}, "api-secret"); err == nil {
+		t.Fatalf("expected named peer reusing server API token to fail")
+	}
+	if _, err := serve.NewPeerAuthenticator("api-secret", nil, "api-secret"); err == nil {
+		t.Fatalf("expected shared peer reusing server API token to fail")
 	}
 }
 
@@ -114,9 +131,12 @@ func TestPeerRelayEndpointAuthAndOrigin(t *testing.T) {
 		t.Fatalf("disabled peer endpoint status = %d, want 403", resp.StatusCode)
 	}
 
-	peerAuth := serve.NewPeerAuthenticator("shared-peer-secret", map[string]string{
+	peerAuth, err := serve.NewPeerAuthenticator("shared-peer-secret", map[string]string{
 		"laptop-a": "named-peer-secret",
-	})
+	}, "api-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
 	enabledSrv, err := serve.New(serve.Options{
 		Service:  svc,
 		Auth:     tokAuth,
@@ -191,7 +211,8 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 		LoadConfig: func() (config.Config, error) {
 			return config.Config{NodeID: "peer-node-1"}, nil
 		},
-		Mux: mux.New("none"),
+		Mux:       mux.New("none"),
+		LocalOnly: true,
 		IndexSessions: func(config.Config) []session.Session {
 			return []session.Session{peerSess}
 		},
@@ -216,9 +237,12 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peerAuth := serve.NewPeerAuthenticator("shared-peer-secret", map[string]string{
+	peerAuth, err := serve.NewPeerAuthenticator("shared-peer-secret", map[string]string{
 		"laptop-a": "named-peer-secret",
-	})
+	}, "api-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv, err := serve.New(serve.Options{
 		Service:  serverSvc,
 		Auth:     tokAuth,
@@ -249,24 +273,27 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 		done <- agent.Run(ctx)
 	}()
 
-	apiGet := func(path string) (int, []byte) {
+	apiDo := func(method, path string, hdrs map[string]string) (*http.Response, []byte) {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req, _ := http.NewRequest(method, ts.URL+path, nil)
 		req.Header.Set("Authorization", "Bearer api-secret")
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, b
+		return resp, b
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
 	var snap service.Snapshot
 	for time.Now().Before(deadline) {
-		code, body := apiGet("/api/v1/sessions")
-		if code == http.StatusOK && json.Unmarshal(body, &snap) == nil {
+		resp, body := apiDo(http.MethodGet, "/api/v1/sessions", nil)
+		if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &snap) == nil {
 			if snap.PeerStatus["laptop-a"] == "online" && len(snap.Sessions) == 1 {
 				break
 			}
@@ -280,9 +307,34 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 		t.Fatalf("sessions = %+v, want laptop-a/sess-relay-1 (pinned name)", snap.Sessions)
 	}
 
-	code, body := apiGet("/api/v1/sessions/sess-relay-1/turns?host=laptop-a&limit=10")
-	if code != http.StatusOK || !strings.Contains(string(body), "relay reply confirmed") {
-		t.Fatalf("turns status=%d body=%s", code, string(body))
+	resp, body := apiDo(http.MethodGet, "/api/v1/hosts", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("hosts status = %d", resp.StatusCode)
+	}
+	var hostsPayload struct {
+		Hosts        []string                 `json:"hosts"`
+		Connections  []service.ConnectionInfo `json:"connections"`
+		RelayEnabled bool                     `json:"relay_enabled"`
+	}
+	if err := json.Unmarshal(body, &hostsPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !hostsPayload.RelayEnabled {
+		t.Fatalf("expected relay_enabled=true")
+	}
+	foundRelayConn := false
+	for _, c := range hostsPayload.Connections {
+		if c.Name == "laptop-a" && c.Kind == "relay" && c.Status == "online" && c.Sessions == 1 {
+			foundRelayConn = true
+		}
+	}
+	if !foundRelayConn {
+		t.Fatalf("connections = %+v, want online relay laptop-a", hostsPayload.Connections)
+	}
+
+	resp, body = apiDo(http.MethodGet, "/api/v1/sessions/sess-relay-1/turns?host=laptop-a&limit=10", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "relay reply confirmed") {
+		t.Fatalf("turns status=%d body=%s", resp.StatusCode, string(body))
 	}
 
 	chk, err := serverSvc.CheckHost(context.Background(), "laptop-a")
@@ -322,43 +374,27 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 		t.Fatalf("saved = %+v", saved)
 	}
 
-	metaFile, err := serverSvc.OpenSessionMediaWithOptions(context.Background(), "laptop-a/sess-relay-1", saved[0].Path, service.MediaOpenOptions{MetaOnly: true})
-	if err != nil {
-		t.Fatalf("OpenSessionMedia MetaOnly: %v", err)
+	mediaPath := "/api/v1/sessions/sess-relay-1/media?host=laptop-a&path=" + url.QueryEscape(saved[0].Path)
+
+	headResp, _ := apiDo(http.MethodHead, mediaPath, nil)
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD media status = %d, want 200", headResp.StatusCode)
 	}
-	_ = metaFile.Close()
-	if metaFile.Size != int64(len(largePayload)) {
-		t.Fatalf("metaFile.Size = %d, want %d", metaFile.Size, len(largePayload))
+	if gotLen := headResp.Header.Get("Content-Length"); gotLen != strconv.Itoa(len(largePayload)) {
+		t.Fatalf("HEAD Content-Length = %q, want %d", gotLen, len(largePayload))
 	}
 
-	fullFile, err := serverSvc.OpenSessionMediaWithOptions(context.Background(), "laptop-a/sess-relay-1", saved[0].Path, service.MediaOpenOptions{})
-	if err != nil {
-		t.Fatalf("OpenSessionMedia full: %v", err)
-	}
-	gotBytes, err := io.ReadAll(fullFile.Reader)
-	_ = fullFile.Close()
-	if err != nil {
-		t.Fatalf("read relay media: %v", err)
-	}
-	if !bytes.Equal(gotBytes, largePayload) {
-		t.Fatalf("relay media mismatch: got %d bytes, want %d", len(gotBytes), len(largePayload))
+	fullResp, fullBody := apiDo(http.MethodGet, mediaPath, nil)
+	if fullResp.StatusCode != http.StatusOK || !bytes.Equal(fullBody, largePayload) {
+		t.Fatalf("GET media status=%d len=%d want=%d", fullResp.StatusCode, len(fullBody), len(largePayload))
 	}
 
-	rangeFile, err := serverSvc.OpenSessionMediaWithOptions(context.Background(), "laptop-a/sess-relay-1", saved[0].Path, service.MediaOpenOptions{
-		HasRange:   true,
-		RangeStart: 100,
-		RangeEnd:   199,
-	})
-	if err != nil {
-		t.Fatalf("OpenSessionMedia range: %v", err)
+	rangeResp, rangeBody := apiDo(http.MethodGet, mediaPath, map[string]string{"Range": "bytes=100-199"})
+	if rangeResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("GET media range status = %d, want 206; body=%q", rangeResp.StatusCode, string(rangeBody))
 	}
-	gotRange, err := io.ReadAll(rangeFile.Reader)
-	_ = rangeFile.Close()
-	if err != nil {
-		t.Fatalf("read relay media range: %v", err)
-	}
-	if !bytes.Equal(gotRange, largePayload[100:200]) {
-		t.Fatalf("relay media range mismatch: got %q, want %q", string(gotRange), string(largePayload[100:200]))
+	if !bytes.Equal(rangeBody, largePayload[100:200]) {
+		t.Fatalf("GET media range mismatch: got %q, want %q", string(rangeBody), string(largePayload[100:200]))
 	}
 
 	metricsRec := httptest.NewRecorder()
@@ -373,8 +409,8 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		code, body := apiGet("/api/v1/sessions")
-		if code == http.StatusOK && json.Unmarshal(body, &snap) == nil {
+		resp, body := apiDo(http.MethodGet, "/api/v1/sessions", nil)
+		if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &snap) == nil {
 			if snap.PeerStatus["laptop-a"] == "offline" && len(snap.Sessions) == 0 {
 				break
 			}
@@ -386,11 +422,15 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 	}
 }
 
-func TestPeerRelayRejectsSelfLoopAndNamedCollision(t *testing.T) {
+func TestPeerRelayRejectsSSHCaptureSelfLoopAndBoundsMetrics(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	serverSvc := service.New(service.Options{
 		LoadConfig: func() (config.Config, error) {
-			return config.Config{Mux: "none", NodeID: "same-node-id"}, nil
+			return config.Config{
+				Mux:    "none",
+				NodeID: "same-node-id",
+				Hosts:  []config.Host{{Name: "ssh-worker", Transport: "ssh ssh-worker"}},
+			}, nil
 		},
 		IndexSessions: func(config.Config) []session.Session { return nil },
 	})
@@ -398,9 +438,12 @@ func TestPeerRelayRejectsSelfLoopAndNamedCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peerAuth := serve.NewPeerAuthenticator("shared-peer-secret", map[string]string{
+	peerAuth, err := serve.NewPeerAuthenticator("shared-peer-secret", map[string]string{
 		"laptop-a": "named-peer-secret",
-	})
+	}, "api-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv, err := serve.New(serve.Options{
 		Service:  serverSvc,
 		Auth:     tokAuth,
@@ -414,36 +457,149 @@ func TestPeerRelayRejectsSelfLoopAndNamedCollision(t *testing.T) {
 
 	wsURL, _ := relayagent.BuildWebSocketURL(ts.URL, true)
 
-	dialHello := func(tok string, hello peerlink.HelloMsg) error {
+	dialHello := func(tok string, hello peerlink.HelloMsg) (*websocket.Conn, error) {
 		hdr := http.Header{}
 		hdr.Set("Authorization", "Bearer "+tok)
 		ws, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer ws.Close()
 		c := peerlink.NewConn(ws, peerlink.Handlers{})
 		raw, _ := json.Marshal(hello)
 		_ = c.SendFrame(peerlink.Frame{Type: peerlink.FrameHello, Payload: raw})
 		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, err = c.ReadFrame()
-		return err
+		f, err := c.ReadFrame()
+		if err != nil {
+			_ = ws.Close()
+			return nil, err
+		}
+		if f.Type != peerlink.FrameWelcome {
+			_ = ws.Close()
+			return nil, io.EOF
+		}
+		return ws, nil
 	}
 
-	if err := dialHello("shared-peer-secret", peerlink.HelloMsg{
+	if ws, err := dialHello("shared-peer-secret", peerlink.HelloMsg{
+		Proto:  peerlink.ProtoVersion,
+		Name:   "ssh-worker",
+		NodeID: "other-node",
+	}); err == nil {
+		_ = ws.Close()
+		t.Fatalf("expected shared token claiming configured SSH host 'ssh-worker' to be rejected")
+	}
+
+	if ws, err := dialHello("shared-peer-secret", peerlink.HelloMsg{
 		Proto:  peerlink.ProtoVersion,
 		Name:   "laptop-a",
 		NodeID: "other-node",
 	}); err == nil {
-		t.Fatalf("expected shared token claiming named peer 'laptop-a' to be closed")
+		_ = ws.Close()
+		t.Fatalf("expected shared token claiming named peer 'laptop-a' to be rejected")
 	}
 
-	if err := dialHello("named-peer-secret", peerlink.HelloMsg{
+	if ws, err := dialHello("named-peer-secret", peerlink.HelloMsg{
 		Proto:  peerlink.ProtoVersion,
 		Name:   "laptop-a",
 		NodeID: "same-node-id",
 	}); err == nil {
-		t.Fatalf("expected self-loop connection to be closed")
+		_ = ws.Close()
+		t.Fatalf("expected self-loop connection to be rejected")
+	}
+
+	if ws, err := dialHello("named-peer-secret", peerlink.HelloMsg{
+		Proto:  peerlink.ProtoVersion,
+		Name:   "laptop-a",
+		NodeID: "",
+	}); err == nil {
+		_ = ws.Close()
+		t.Fatalf("expected empty node_id connection to be rejected")
+	}
+
+	dynWS, err := dialHello("shared-peer-secret", peerlink.HelloMsg{
+		Proto:  peerlink.ProtoVersion,
+		Name:   "ephemeral-box",
+		NodeID: "dyn-node-1",
+	})
+	if err != nil {
+		t.Fatalf("expected valid dynamic shared-token peer to connect: %v", err)
+	}
+	defer dynWS.Close()
+
+	metricsRec := httptest.NewRecorder()
+	srv.MetricsHandler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	mBody := metricsRec.Body.String()
+	if strings.Contains(mBody, `host="ephemeral-box"`) {
+		t.Fatalf("dynamic shared-token peer must not emit unbounded Prometheus host label:\n%s", mBody)
+	}
+}
+
+func TestPeerRelayReplacementDoesNotClearNewSnapshot(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	serverSvc := service.New(service.Options{
+		LoadConfig: func() (config.Config, error) {
+			return config.Config{
+				Mux:    "none",
+				NodeID: "server-node-1",
+				Server: config.ServerConfig{
+					Peers: []config.ServerPeer{{Name: "laptop-a", Token: "named-peer-secret"}},
+				},
+			}, nil
+		},
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	tokAuth, err := serve.NewTokenAuthenticator("api-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerAuth, err := serve.NewPeerAuthenticator("", map[string]string{
+		"laptop-a": "named-peer-secret",
+	}, "api-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := serve.New(serve.Options{
+		Service:  serverSvc,
+		Auth:     tokAuth,
+		PeerAuth: peerAuth,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	peerSvc := service.New(service.Options{
+		LoadConfig: func() (config.Config, error) { return config.Config{NodeID: "peer-node-1"}, nil },
+		Mux:        mux.New("none"),
+		LocalOnly:  true,
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{Details: session.Details{ID: "stay-alive", Harness: "claude"}}}
+		},
+		PollInterval: 100 * time.Millisecond,
+	})
+
+	a1, _ := relayagent.New(relayagent.Options{ServerURL: ts.URL, Name: "laptop-a", Token: "named-peer-secret", Service: peerSvc, Log: io.Discard})
+	a2, _ := relayagent.New(relayagent.Options{ServerURL: ts.URL, Name: "laptop-a", Token: "named-peer-secret", Service: peerSvc, Log: io.Discard})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	go func() { _ = a1.Run(ctx1) }()
+	time.Sleep(250 * time.Millisecond)
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	go func() { _ = a2.Run(ctx2) }()
+	time.Sleep(250 * time.Millisecond)
+
+	cancel1()
+	time.Sleep(300 * time.Millisecond)
+
+	snap, err := serverSvc.Snapshot(context.Background(), service.ListOptions{IncludeArchived: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.PeerStatus["laptop-a"] != "online" || len(snap.Sessions) != 1 || snap.Sessions[0].Key != "laptop-a/stay-alive" {
+		t.Fatalf("replacement peer lost state after old peer closed: status=%+v sessions=%+v", snap.PeerStatus, snap.Sessions)
 	}
 }
 

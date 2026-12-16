@@ -38,6 +38,7 @@ type pendingPeerLaunch struct {
 	sess        session.Session
 	rt          state.Runtime
 	locationKey string
+	priorAgents map[string]bool
 	expiresAt   time.Time
 }
 
@@ -48,6 +49,7 @@ type launchAlias struct {
 
 type peerSnapshot struct {
 	nodeID            string
+	capability        *wire.Capability
 	sessions          []session.Session
 	runtimes          map[string]state.Runtime
 	locations         []LocationView
@@ -757,10 +759,24 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
 			locKey = ml.Key()
 		}
 	}
+	priorAgents := map[string]bool{}
+	if locKey != "" {
+		for _, lv := range e.locations {
+			if lv.Key == locKey {
+				for _, a := range lv.Agents {
+					priorAgents[a] = true
+				}
+			}
+		}
+	}
+	for _, existing := range e.sessions {
+		priorAgents[host+"/"+existing.ID] = true
+	}
 	e.pendingLaunches[res.ID] = pendingPeerLaunch{
 		sess:        sess,
 		rt:          state.Runtime{State: state.Live, Activity: state.Working},
 		locationKey: locKey,
+		priorAgents: priorAgents,
 		expiresAt:   now.Add(pendingLaunchTTL),
 	}
 	s.peers.mu.Unlock()
@@ -837,7 +853,9 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 	for _, lv := range locs {
 		locByKey[lv.Key] = lv
 	}
+	sessByID := make(map[string]session.Session, len(sessions))
 	for _, cur := range sessions {
+		sessByID[cur.ID] = cur
 		delete(e.pendingLaunches, cur.ID)
 	}
 	for launchID, pending := range e.pendingLaunches {
@@ -845,19 +863,38 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 			continue
 		}
 		lv, ok := locByKey[pending.locationKey]
-		if !ok || len(lv.Agents) != 1 {
+		if !ok {
 			continue
 		}
-		prefix, realID, hasHost := strings.Cut(lv.Agents[0], "/")
-		if hasHost && prefix == host && validPeerSessionID(realID) && realID != launchID {
+		var newMatches []string
+		for _, agentKey := range lv.Agents {
+			if pending.priorAgents[agentKey] {
+				continue
+			}
+			prefix, realID, hasHost := strings.Cut(agentKey, "/")
+			if !hasHost || prefix != host || !validPeerSessionID(realID) || realID == launchID {
+				continue
+			}
+			if pending.sess.Harness != "" {
+				if cur, found := sessByID[realID]; found && cur.Harness != "" && !strings.EqualFold(cur.Harness, pending.sess.Harness) {
+					continue
+				}
+			}
+			newMatches = append(newMatches, realID)
+		}
+		if len(newMatches) == 1 {
 			if e.launchAliases == nil {
 				e.launchAliases = map[string]launchAlias{}
 			}
-			e.launchAliases[launchID] = launchAlias{realID: realID, expiresAt: now.Add(launchAliasTTL)}
+			e.launchAliases[launchID] = launchAlias{realID: newMatches[0], expiresAt: now.Add(launchAliasTTL)}
 			delete(e.pendingLaunches, launchID)
 		}
 	}
 	e.nodeID = strings.TrimSpace(rep.NodeID)
+	if rep.Capability != nil {
+		cp := *rep.Capability
+		e.capability = &cp
+	}
 	e.sessions = sessions
 	e.runtimes = rt
 	e.locations = locs

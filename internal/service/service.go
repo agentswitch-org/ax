@@ -65,6 +65,7 @@ type Options struct {
 	SetPermissions PermissionToggleFunc
 	FetchPeer      PeerReportFetcher
 	PollInterval   time.Duration
+	LocalOnly      bool
 }
 
 type sessionLockEntry struct {
@@ -80,6 +81,7 @@ type Service struct {
 	indexFn     func(config.Config) []session.Session
 	permFn      PermissionToggleFunc
 	fetchPeerFn PeerReportFetcher
+	localOnly   bool
 	peers       *peerCache
 	relay       *relayHub
 	pollEvery   time.Duration
@@ -162,6 +164,7 @@ func New(opts Options) *Service {
 		indexFn:     indexFn,
 		permFn:      opts.SetPermissions,
 		fetchPeerFn: opts.FetchPeer,
+		localOnly:   opts.LocalOnly,
 		peers:       &peerCache{entries: map[string]*peerSnapshot{}},
 		relay:       newRelayHub(),
 		pollEvery:   pollEvery,
@@ -1361,22 +1364,43 @@ func (s *Service) ObservabilitySummary(ctx context.Context) (ObservabilitySummar
 
 	hosts := s.allPeerHosts(cfg)
 	if len(hosts) > 0 {
-		peerSessions, peerRT, _, peerStatuses := s.peerSnapshot(hosts, cfg.NodeID)
+		localNodeID := axdir.LoadOrCreateNodeID(cfg.NodeID)
+		peerSessions, peerRT, _, peerStatuses := s.peerSnapshot(hosts, localNodeID)
+		configured := map[string]bool{}
+		for _, h := range hostreg.Merge(cfg.Hosts) {
+			if n := strings.TrimSpace(h.Name); n != "" {
+				configured[n] = true
+			}
+		}
+		for _, p := range cfg.Server.Peers {
+			if n := strings.TrimSpace(p.Name); n != "" {
+				configured[n] = true
+			}
+		}
 		for _, h := range hosts {
 			st := peerStatuses[h.Name]
+			if st == "self" || st == "duplicate" {
+				continue
+			}
 			if st == "" {
 				st = "checking"
 			}
 			switch st {
 			case "online":
 				out.PeerStatusCounts["online"]++
-				out.PeerUp[h.Name] = true
+				if configured[h.Name] {
+					out.PeerUp[h.Name] = true
+				}
 			case "offline":
 				out.PeerStatusCounts["offline"]++
-				out.PeerUp[h.Name] = false
+				if configured[h.Name] {
+					out.PeerUp[h.Name] = false
+				}
 			default:
 				out.PeerStatusCounts["checking"]++
-				out.PeerUp[h.Name] = false
+				if configured[h.Name] {
+					out.PeerUp[h.Name] = false
+				}
 			}
 		}
 		for _, ps := range peerSessions {
@@ -2214,7 +2238,9 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 		s.invalidatePeer(cfg, host)
 		return nil
 	}
-	id = s.CanonicalSessionKey(id)
+	origID := strings.TrimSpace(id)
+	id = s.CanonicalSessionKey(origID)
+	wasAliased := id != origID
 	if err := localKey(id); err != nil {
 		return err
 	}
@@ -2223,17 +2249,20 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 		id = sess.ID
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
+	} else if !adopt.IsNativeID(id) && !wasAliased {
+		return err
 	}
 	unlock := s.lockSession(id)
 	defer unlock()
-	p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
+	harnessNames := cfg.HarnessNames()
+	p, paneErr := discoverSessionPane(m, sessions, harnessNames, id)
 	if paneErr != nil {
 		return paneErr
 	}
 	var killErr error
 	if e, ok := live.Snapshot()[id]; ok && live.Running(e) && (p.PID == 0 || p.PID == e.PID) {
 		killErr = live.StopOwner(id, e)
-	} else if p.ID != "" && !p.Shell() && m.HasWindows() {
+	} else if p.ID != "" && !p.Shell() && m.HasWindows() && (err == nil || p.Harness(harnessNames) != "" || p.Agent != "") {
 		killErr = m.CloseWindow(p.ID)
 	} else if err != nil {
 		return err

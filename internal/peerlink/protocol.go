@@ -11,10 +11,13 @@ import (
 )
 
 const (
-	ProtoVersion     = 1
-	MaxFrameBytes    = 8 << 20
-	TransferChunkCap = 256 << 10
-	MaxPTYStreams    = 32
+	ProtoVersion      = 1
+	MaxFrameBytes     = 8 << 20
+	TransferChunkCap  = 256 << 10
+	MaxPTYStreams     = 32
+	MaxPTYChunkBytes  = 64 << 10
+	MaxPTYQueueBytes  = 2 << 20
+	MaxConcurrentRPCs = 32
 )
 
 const (
@@ -23,6 +26,7 @@ const (
 	FrameReport    = "report"
 	FrameRPCReq    = "rpc_req"
 	FrameRPCRes    = "rpc_res"
+	FrameRPCCancel = "rpc_cancel"
 	FramePTYOpen   = "pty_open"
 	FramePTYReady  = "pty_ready"
 	FramePTYData   = "pty_data"
@@ -43,10 +47,18 @@ const (
 	MethodCheck          = "check"
 	MethodDirs           = "dirs"
 	MethodExportIR       = "export_ir"
+	MethodExportIRBegin  = "export_ir_begin"
+	MethodExportIRChunk  = "export_ir_chunk"
+	MethodExportIRClose  = "export_ir_close"
 	MethodImportIR       = "import_ir"
+	MethodImportIRBegin  = "import_ir_begin"
+	MethodImportIRChunk  = "import_ir_chunk"
+	MethodImportIRCommit = "import_ir_commit"
+	MethodImportIRAbort  = "import_ir_abort"
 	MethodUploadBegin    = "upload_begin"
 	MethodUploadChunk    = "upload_chunk"
 	MethodUploadCommit   = "upload_commit"
+	MethodUploadAbort    = "upload_abort"
 	MethodMediaOpen      = "media_open"
 	MethodMediaRead      = "media_read"
 	MethodMediaClose     = "media_close"
@@ -218,6 +230,62 @@ type ExportIRReq struct {
 
 type ExportIRRes struct {
 	Conversation convert.Conversation `json:"conversation"`
+}
+
+type ExportIRBeginRes struct {
+	HandleID string `json:"handle_id,omitempty"`
+	Size     int64  `json:"size"`
+	Data     []byte `json:"data,omitempty"`
+	EOF      bool   `json:"eof"`
+}
+
+type ExportIRChunkReq struct {
+	HandleID string `json:"handle_id"`
+	Limit    int    `json:"limit,omitempty"`
+}
+
+type ExportIRChunkRes struct {
+	Data []byte `json:"data,omitempty"`
+	EOF  bool   `json:"eof"`
+}
+
+type ExportIRCloseReq struct {
+	HandleID string `json:"handle_id"`
+}
+
+type ImportIRBeginReq struct {
+	Harness  string          `json:"harness"`
+	Dir      string          `json:"dir"`
+	Model    string          `json:"model,omitempty"`
+	Name     string          `json:"name,omitempty"`
+	Yolo     bool            `json:"yolo,omitempty"`
+	Args     string          `json:"args,omitempty"`
+	Target   string          `json:"target,omitempty"`
+	Location *TargetLocation `json:"location,omitempty"`
+	Launch   bool            `json:"launch"`
+	Focus    bool            `json:"focus,omitempty"`
+	Size     int64           `json:"size"`
+}
+
+type ImportIRBeginRes struct {
+	TransferID string `json:"transfer_id"`
+}
+
+type ImportIRChunkReq struct {
+	TransferID string `json:"transfer_id"`
+	Data       []byte `json:"data"`
+}
+
+type ImportIRCommitReq struct {
+	TransferID string `json:"transfer_id"`
+}
+
+type ImportIRAbortReq struct {
+	TransferID string `json:"transfer_id"`
+}
+
+type UploadAbortReq struct {
+	UploadID string `json:"upload_id"`
 }
 
 type ImportIRReq struct {

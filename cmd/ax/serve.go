@@ -70,7 +70,7 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 	if peerSharedToken == "" && sc.PeerTokenEnv != "" {
 		peerSharedToken = strings.TrimSpace(os.Getenv(sc.PeerTokenEnv))
 	}
-	if peerSharedToken == "" {
+	if peerSharedToken == "" && len(sc.Peers) == 0 {
 		peerSharedToken = strings.TrimSpace(os.Getenv("AX_PEER_TOKEN"))
 	}
 	cliTokenSet := false
@@ -322,7 +322,15 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		namedPeers[p.Name] = tok
 	}
-	peerAuth := serve.NewPeerAuthenticator(peerSharedToken, namedPeers)
+	var reservedPeerSecrets []string
+	if tokenEnabled && strings.TrimSpace(token) != "" {
+		reservedPeerSecrets = append(reservedPeerSecrets, token)
+	}
+	peerAuth, err := serve.NewPeerAuthenticator(peerSharedToken, namedPeers, reservedPeerSecrets...)
+	if err != nil {
+		fmt.Fprintf(stderr, "ax serve: invalid peer relay auth: %v\n", err)
+		return 2
+	}
 
 	svc := service.New(service.Options{
 		PollInterval: pollEvery,
