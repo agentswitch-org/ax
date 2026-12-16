@@ -165,3 +165,29 @@ func TestReconcileDoesNotExposeSSHAsHarness(t *testing.T) {
 		t.Fatalf("unrecognized ssh window harness = %q, want empty (never \"ssh\")", got[1].Harness)
 	}
 }
+
+func TestMatchAdoptsUnindexedSyntheticLaunchTag(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	procStart := func(int) time.Time { return base }
+	harnesses := map[string]bool{"codex": true, "claude": true}
+
+	sessions := []session.Session{
+		{Details: session.Details{ID: "real-codex-1", Harness: "codex", Dir: "/proj"}, Created: base.Add(3 * time.Second)},
+		{Details: session.Details{ID: "indexed-claude", Harness: "claude", Dir: "/proj"}, Created: base.Add(1 * time.Second)},
+	}
+	located := map[string]string{"indexed-claude": "s:2.1"}
+
+	panes := []mux.Pane{
+		{ID: "%10", Window: "@10", Locator: "s:1.1", Tag: "synthetic-launch-uuid", SessionID: "synthetic-launch-uuid", Start: "codex", Cmd: "codex", Cwd: "/proj", PID: 10},
+		{ID: "%11", Window: "@11", Locator: "s:2.1", Tag: "indexed-claude", SessionID: "indexed-claude", Start: "claude", Cmd: "claude", Cwd: "/proj", PID: 11},
+		{ID: "%12", Window: "@12", Locator: "s:3.1", Tag: "worker-a/remote-id", SessionID: "worker-a/remote-id", Start: "codex", Cmd: "ssh", Cwd: "/proj", PID: 12},
+	}
+
+	got := Match(panes, sessions, located, harnesses, procStart)
+	if len(got) != 1 {
+		t.Fatalf("want 1 adopted match, got %d: %v", len(got), got)
+	}
+	if p, ok := got["real-codex-1"]; !ok || p.ID != "%10" {
+		t.Fatalf("want real-codex-1->%%10, got %v", got)
+	}
+}

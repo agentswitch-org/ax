@@ -13,6 +13,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -77,7 +78,11 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		if resolved, _, rErr := s.resolveSession(cfg, host+"/"+remoteID); rErr == nil {
 			srcSess = resolved
 		}
-		conv, err = peerExportIR(ctx, cfg, host, remoteID)
+		if s.isRelayHost(cfg, host) {
+			conv, err = s.relayExportIR(ctx, host, remoteID)
+		} else {
+			conv, err = peerExportIR(ctx, cfg, host, remoteID)
+		}
 		if err != nil {
 			return ForkResult{}, err
 		}
@@ -219,6 +224,41 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 				}
 			}
 		}
+		s.NotifyRefresh()
+		return res, nil
+	}
+
+	if s.isRelayHost(cfg, destHost) {
+		conv.Source.Dir = dstDir
+		if dstName != "" && conv.Source.Title == "" {
+			conv.Source.Title = dstName
+		}
+		res, err := s.relayImportIR(ctx, destHost, peerlink.ImportIRReq{
+			Conversation: conv,
+			Harness:      dstHarnessName,
+			Dir:          dstDir,
+			Model:        dstModel,
+			Name:         dstName,
+			Yolo:         opts.Yolo,
+			Args:         dstArgs,
+			Target:       opts.Target,
+			Location:     toPeerLinkLocation(opts.Location, destHost),
+			Launch:       shouldLaunch,
+			Focus:        opts.Focus,
+		})
+		if err != nil {
+			return ForkResult{}, err
+		}
+		if res.Launched {
+			s.recordLaunchedPeerSession(destHost, LaunchResult{
+				ID:       res.ID,
+				Host:     destHost,
+				Harness:  res.Harness,
+				Dir:      res.Dir,
+				Location: res.Location,
+			})
+		}
+		s.invalidatePeer(cfg, destHost)
 		s.NotifyRefresh()
 		return res, nil
 	}

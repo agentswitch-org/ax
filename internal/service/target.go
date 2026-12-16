@@ -272,7 +272,7 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 	if err := ctx.Err(); err != nil {
 		return TargetLayout{}, err
 	}
-	id = strings.TrimSpace(id)
+	id = s.CanonicalSessionKey(id)
 	if id == "" {
 		return TargetLayout{}, fmt.Errorf("%w: session id is required", ErrInvalidInput)
 	}
@@ -285,13 +285,29 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 	if matchErr != nil && !errors.Is(matchErr, ErrNotFound) {
 		return TargetLayout{}, matchErr
 	}
-	if strings.Contains(id, "/") && matched == nil {
-		return TargetLayout{}, matchErr
-	}
-
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return TargetLayout{}, err
+	}
+	if strings.Contains(id, "/") && matched == nil {
+		if host, _, isPeer, pErr := splitPeerKey(id); isPeer && pErr == nil {
+			refreshed := false
+			if s.isRelayHost(cfg, host) {
+				refreshed = s.relayRefreshNow(ctx, host)
+			} else if h, ok := findConfiguredHost(cfg, host); ok {
+				refreshed = s.refreshPeerNow(ctx, h)
+			}
+			if refreshed {
+				id = s.CanonicalSessionKey(id)
+				if fresh, fErr := s.Snapshot(ctx, ListOptions{IncludeArchived: true}); fErr == nil {
+					snap = fresh
+					matched, matchErr = matchSession(snap.Sessions, id, func(sv SessionView) string { return sv.Key })
+				}
+			}
+		}
+		if matched == nil {
+			return TargetLayout{}, matchErr
+		}
 	}
 
 	if matched != nil && matched.LocationKey != "" {

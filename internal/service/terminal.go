@@ -103,6 +103,19 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 				return TerminalPlan{}, fmt.Errorf("%w: Session is not live", ErrInvalidInput)
 			}
 		}
+		if s.isRelayHost(cfg, host) {
+			if _, err := s.requireRelayConn(host); err != nil {
+				return TerminalPlan{}, err
+			}
+			key := host + "/" + remoteID
+			return TerminalPlan{
+				Label:     key,
+				Target:    host,
+				Mode:      "relay-pty",
+				SessionID: key,
+				Options:   opts,
+			}, nil
+		}
 		return peerTerminalPlan(cfg, host, remoteID, opts)
 	}
 	if err := localKey(id); err != nil {

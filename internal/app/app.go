@@ -991,23 +991,28 @@ func (a App) killLocalWithMux(cfg config.Config, m mux.Multiplexer, sessions []s
 			if p, ok := inv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
 				target = p.ID
 			} else {
-				var matched []string
-				for _, p := range inv.Panes {
-					if p.ID == "" || p.Shell() {
-						continue
-					}
-					// Never accept a stale @ax_session tag if observed SessionID
-					// identifies a different live conversation in that pane.
-					if p.SessionID == id || (p.SessionID == "" && p.Tag == id) {
-						if !slices.Contains(matched, p.ID) {
-							matched = append(matched, p.ID)
-						}
+				if _, _, dInv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && dInv != nil {
+					if p, ok := dInv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
+						target = p.ID
 					}
 				}
-				if len(matched) == 1 {
-					target = matched[0]
-				} else if len(matched) > 1 {
-					return fmt.Errorf("multiple live panes match session %q; refusing to close ambiguously", id)
+				if target == "" {
+					var matched []string
+					for _, p := range inv.Panes {
+						if p.ID == "" || p.Shell() {
+							continue
+						}
+						if p.SessionID == id || (p.SessionID == "" && p.Tag == id) {
+							if !slices.Contains(matched, p.ID) {
+								matched = append(matched, p.ID)
+							}
+						}
+					}
+					if len(matched) == 1 {
+						target = matched[0]
+					} else if len(matched) > 1 {
+						return fmt.Errorf("multiple live panes match session %q; refusing to close ambiguously", id)
+					}
 				}
 			}
 		} else if _, inspectable := m.(mux.Inspector); !inspectable && !strings.HasPrefix(id, "%") {

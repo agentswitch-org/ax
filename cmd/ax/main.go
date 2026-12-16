@@ -60,6 +60,9 @@ func main() {
 	if len(os.Args) > 2 && os.Args[1] == "serve" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help" || os.Args[2] == "hash-password") {
 		os.Exit(runServeCommand(os.Args[2:], os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 2 && os.Args[1] == "connect" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
+		os.Exit(runConnectCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 2 && os.Args[1] == "mcp" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
 		os.Exit(runMCPCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
@@ -208,6 +211,10 @@ func main() {
 			code := runServeCommand(args, os.Stdout, os.Stderr)
 			adapter.CloseAll()
 			os.Exit(code)
+		case "connect":
+			code := runConnectCommand(args, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
 		case "mcp":
 			code := runMCPCommand(args, os.Stdin, os.Stdout, os.Stderr)
 			adapter.CloseAll()
@@ -333,7 +340,7 @@ func nearVerb(cmd string) string {
 	for _, v := range []string{
 		"pick", "new", "list", "attach", "preview", "search", "kill", "permissions",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
-		"metrics", "host", "config", "hook", "skill", "adapter", "serve", "mcp", "bindings",
+		"metrics", "host", "config", "hook", "skill", "adapter", "serve", "connect", "mcp", "bindings",
 		"log", "models", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
@@ -366,7 +373,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "permissions", "fork", "adapter", "serve", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
+	case "pick", "permissions", "fork", "adapter", "serve", "connect", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -442,6 +449,8 @@ func usage() {
                           list, probe, or validate built-in and external adapters
   ax serve [--listen ADDR|--unix PATH] [--read-only]
                           start the authenticated HTTP + SSE API and web UI
+  ax connect <server-url> [--name N] [--token-file PATH]
+                          connect outbound to an ax serve relay without SSH
   ax mcp [--read-only]    run the Model Context Protocol stdio server
   ax bindings [status|apply tmux|launcher TARGET|on|off]
                           inspect mux shortcuts or configure mux launchers

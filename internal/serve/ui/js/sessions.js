@@ -235,7 +235,32 @@ export function localMutableSelection() {
 }
 
 function rowKey(r) {
-  return r.kind === "session" ? "s:" + sessionKey(r.s) : "g:" + r.label;
+  return r.kind === "session" ? "s:" + sessionKey(r.s) : "g:" + (r.groupKey || r.label);
+}
+
+function scrollSessionRowIntoView(curEl) {
+  const sc = $("table-scroll");
+  if (!sc || !curEl) return;
+  const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight);
+  if (S.cursor <= 0) {
+    sc.scrollTop = 0;
+    return;
+  }
+  if (S.cursor >= S.rows.length - 1) {
+    sc.scrollTop = maxTop;
+    return;
+  }
+  const scRect = sc.getBoundingClientRect();
+  const hdr = $("col-header");
+  const hdrH = (!isMobile() && hdr && hdr.offsetParent) ? hdr.getBoundingClientRect().height : 0;
+  const visTop = scRect.top + hdrH;
+  const visBottom = scRect.top + sc.clientHeight;
+  const rowRect = curEl.getBoundingClientRect();
+  if (rowRect.top < visTop) {
+    sc.scrollTop = Math.max(0, sc.scrollTop - Math.ceil(visTop - rowRect.top));
+  } else if (rowRect.bottom > visBottom) {
+    sc.scrollTop = Math.min(maxTop, sc.scrollTop + Math.ceil(rowRect.bottom - visBottom));
+  }
 }
 
 function updateVisualRange() {
@@ -512,6 +537,12 @@ export function renderSessions() {
 
   list._lastHTML = null;
   const targetSelected = mob && selectedLocRow().kind === "target";
+  const usedKeys = new Set();
+  const uniqueEntryKey = (k, i) => {
+    const out = usedKeys.has(k) ? `${k}#${i}` : k;
+    usedKeys.add(out);
+    return out;
+  };
   const entries = S.rows.map((r, i) => {
     const rk = rowKey(r);
     const isCur = i === S.cursor;
@@ -531,7 +562,7 @@ export function renderSessions() {
         <span class="c-dimmer mono" style="font-size:11px">${mob ? info[0] : info.join(" · ")}</span>
       </div>`;
       return {
-        key: rk,
+        key: uniqueEntryKey(rk, i),
         html,
         sync: (el) => { if (el.dataset.ri !== String(i)) el.dataset.ri = String(i); },
       };
@@ -573,7 +604,7 @@ export function renderSessions() {
         ${actBtn}
       </div>`;
       return {
-        key: `m:${rk}`,
+        key: uniqueEntryKey(`m:${rk}`, i),
         html,
         sync: (el) => {
           const si = String(i);
@@ -602,7 +633,7 @@ export function renderSessions() {
       <span class="sess-gutter">${mark}${indicator}</span>${cells}
     </div>`;
     return {
-      key: rk,
+      key: uniqueEntryKey(rk, i),
       html,
       sync: (el) => { if (el.dataset.ri !== String(i)) el.dataset.ri = String(i); },
     };
@@ -612,10 +643,14 @@ export function renderSessions() {
     syncSpinGlyphs(list);
   }
 
-  if (S.cursor !== S.lastScrolledCursor) {
+  const curRow = S.rows[S.cursor];
+  const curRowKey = curRow ? rowKey(curRow) : "";
+  if (S.forceScrollCursor || S.cursor !== S.lastScrolledCursor || curRowKey !== S.lastScrolledRowKey) {
+    S.forceScrollCursor = false;
     S.lastScrolledCursor = S.cursor;
-    const curEl = list.children[S.cursor];
-    if (curEl) curEl.scrollIntoView({ block: "nearest" });
+    S.lastScrolledRowKey = curRowKey;
+    const curEl = list.children[S.cursor] || list.querySelector(`[data-ri="${S.cursor}"]`);
+    if (curEl) scrollSessionRowIntoView(curEl);
   }
 }
 
@@ -1130,7 +1165,7 @@ export async function loadPreview(s, force = false, silent = false) {
 }
 
 // --- Navigation & View Actions ---
-export function syncRowSelectionInPlace(prevCursor = -1) {
+export function syncRowSelectionInPlace(prevCursor = -1, forceScroll = false) {
   const list = $("sessions-list");
   if (!list || S.visual) return false;
   const kids = list.children;
@@ -1152,9 +1187,13 @@ export function syncRowSelectionInPlace(prevCursor = -1) {
   curEl.classList.add(focusCls);
   curEl._keyedHTML = "";
   list._lastHTML = null;
-  if (S.cursor !== S.lastScrolledCursor) {
+  const curRow = S.rows[S.cursor];
+  const curRowKey = curRow ? rowKey(curRow) : "";
+  if (forceScroll || S.forceScrollCursor || S.cursor !== S.lastScrolledCursor || curRowKey !== S.lastScrolledRowKey) {
+    S.forceScrollCursor = false;
     S.lastScrolledCursor = S.cursor;
-    curEl.scrollIntoView({ block: "nearest" });
+    S.lastScrolledRowKey = curRowKey;
+    scrollSessionRowIntoView(curEl);
   }
   const locList = $("locations-list");
   if (locList) {
@@ -1187,10 +1226,11 @@ export function moveSessionCursor(idx, marksChanged = false, immediatePreview = 
   if (!S.rows.length) return;
   const prev = S.cursor;
   S.cursor = Math.max(0, Math.min(S.rows.length - 1, idx));
+  S.forceScrollCursor = true;
   const cur = currentSession();
   S.selectedSessionKey = sessionKey(cur);
   if (S.visual && S.cursor !== prev) updateVisualRange();
-  if (!marksChanged && syncRowSelectionInPlace(prev)) {
+  if (!marksChanged && syncRowSelectionInPlace(prev, true)) {
     renderPromptAndHints();
     if (cur && S.selectedSessionKey !== S.previewKey) {
       if (immediatePreview) loadPreview(cur);

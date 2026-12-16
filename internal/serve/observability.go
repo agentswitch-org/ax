@@ -122,12 +122,13 @@ var boundedRoutes = map[string]string{
 	"GET /api/v1/adapters":                   "/api/v1/adapters",
 	"GET /api/v1/metrics":                    "/api/v1/metrics",
 	"GET /api/v1/events":                     "/api/v1/events",
+	"GET /api/v1/peers/connect":              "/api/v1/peers/connect",
 	"PATCH /api/v1/ui-prefs":                 "/api/v1/ui-prefs",
 }
 
 func isStreamingRoute(route string) bool {
 	switch route {
-	case "/api/v1/events", "/api/v1/sessions/{id}/terminal", "/api/v1/locations/terminal", "/api/v1/targets/pane-stream", "/api/v1/targets/control":
+	case "/api/v1/events", "/api/v1/sessions/{id}/terminal", "/api/v1/locations/terminal", "/api/v1/targets/pane-stream", "/api/v1/targets/control", "/api/v1/peers/connect":
 		return true
 	default:
 		return false

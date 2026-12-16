@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	MaxAttachmentBytes   = 20 << 20
+	MaxAttachmentBytes   = 50 << 20
 	MaxMediaBytes        = 50 << 20
 	remoteInlineMediaCap = 2 << 20
 	remoteSliceChunkSize = 2 << 20
@@ -566,14 +566,17 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 		return nil, err
 	}
 
-	trimmedID := strings.TrimSpace(id)
+	trimmedID := s.CanonicalSessionKey(id)
 	if trimmedID != "" {
-		if host, _, isPeer, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
+		if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
 			if pErr != nil {
 				return nil, pErr
 			}
-			if _, _, err := s.resolveSession(cfg, trimmedID); err != nil {
+			if _, _, err := s.resolveSessionFresh(ctx, cfg, trimmedID); err != nil {
 				return nil, err
+			}
+			if s.isRelayHost(cfg, host) {
+				return s.relaySaveAttachments(ctx, host, remoteID, items)
 			}
 			h, ok := findConfiguredHost(cfg, host)
 			if !ok {
@@ -602,7 +605,7 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 					cleanupRemoteUploads(context.Background(), h, stagedNames)
 					return nil, cErr
 				}
-				pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
+				pctx, cancel := context.WithTimeout(ctx, peerUploadTimeout)
 				out, execErr := execRemoteHostWithStdinLimited(pctx, cmd, p.data, remoteStageOutCap)
 				cancel()
 				if execErr != nil {
@@ -795,9 +798,12 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		if pErr != nil {
 			return nil, pErr
 		}
-		sess, _, err := s.resolveSession(cfg, id)
+		sess, _, err := s.resolveSessionFresh(ctx, cfg, host+"/"+remoteID)
 		if err != nil {
 			return nil, err
+		}
+		if s.isRelayHost(cfg, host) {
+			return s.relayOpenMedia(ctx, host, remoteID, cleanReq, opts)
 		}
 		h, ok := findConfiguredHost(cfg, host)
 		if !ok {

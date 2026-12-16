@@ -1373,6 +1373,7 @@ export async function submitNewSessionModal() {
         dir: res.dir,
         state: "live",
         location_path: res.location ? (res.location.display_path || "") : "",
+        launch_location: res.location || null,
       }, {});
     }
     refreshSnapshot();

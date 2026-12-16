@@ -149,6 +149,10 @@ func (s *Server) webSocketStream(r *http.Request, conn *websocket.Conn) (context
 }
 
 func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan service.TerminalPlan) {
+	if plan.Mode == "relay-pty" {
+		s.serveRelayPTYWebSocket(w, r, plan)
+		return
+	}
 	if !plan.NeedsTmuxResume && strings.TrimSpace(plan.Bin) == "" {
 		writeError(w, http.StatusInternalServerError, "empty terminal command")
 		return

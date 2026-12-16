@@ -35,7 +35,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds 20 MiB limit")
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("upload exceeds %d MiB limit", service.MaxAttachmentBytes>>20))
 			return
 		}
 		writeError(w, http.StatusBadRequest, "invalid multipart upload request")
@@ -73,12 +73,12 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if int64(len(data)) > service.MaxAttachmentBytes {
-			writeError(w, http.StatusRequestEntityTooLarge, "file exceeds 20 MiB limit")
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("file exceeds %d MiB limit", service.MaxAttachmentBytes>>20))
 			return
 		}
 		totalBytes += int64(len(data))
 		if totalBytes > service.MaxAttachmentBytes {
-			writeError(w, http.StatusRequestEntityTooLarge, "total upload exceeds 20 MiB limit")
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("total upload exceeds %d MiB limit", service.MaxAttachmentBytes>>20))
 			return
 		}
 		batch = append(batch, service.AttachmentUpload{
@@ -94,10 +94,14 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	results := make([]uploadAttachmentResponse, 0, len(saved))
+	mediaID := id
+	if mediaID != "" {
+		mediaID = s.svc.CanonicalSessionKey(mediaID)
+	}
 	for _, res := range saved {
 		out := uploadAttachmentResponse{AttachmentResult: res}
-		if res.Kind != "file" && id != "" {
-			out.PreviewURL = buildSessionMediaURL(id, res.Path)
+		if res.Kind != "file" && mediaID != "" {
+			out.PreviewURL = buildSessionMediaURL(mediaID, res.Path)
 		}
 		results = append(results, out)
 	}

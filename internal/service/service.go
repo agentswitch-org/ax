@@ -81,6 +81,7 @@ type Service struct {
 	permFn      PermissionToggleFunc
 	fetchPeerFn PeerReportFetcher
 	peers       *peerCache
+	relay       *relayHub
 	pollEvery   time.Duration
 
 	hubMu       sync.Mutex
@@ -91,9 +92,10 @@ type Service struct {
 	pollRunning bool
 	pollDirty   bool
 
-	sessLockMu  sync.Mutex
-	sessLocks   map[string]*sessionLockEntry
-	recentOpens map[string]time.Time
+	sessLockMu   sync.Mutex
+	sessLocks    map[string]*sessionLockEntry
+	recentOpens  map[string]time.Time
+	localAliases map[string]launchAlias
 
 	muxCacheMu   sync.Mutex
 	cachedMux    mux.Multiplexer
@@ -161,6 +163,7 @@ func New(opts Options) *Service {
 		permFn:      opts.SetPermissions,
 		fetchPeerFn: opts.FetchPeer,
 		peers:       &peerCache{entries: map[string]*peerSnapshot{}},
+		relay:       newRelayHub(),
 		pollEvery:   pollEvery,
 		subs:        map[chan Event]struct{}{},
 	}
@@ -368,7 +371,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 
 	// Merge 1-hop peer node Sessions and Locations (non-blocking, independent
 	// peer graph — no central daemon and no transitive peer forwarding).
-	peerHosts := hostreg.Merge(cfg.Hosts)
+	peerHosts := s.allPeerHosts(cfg)
 	peerSessions, peerRT, peerLocs, peerStatus := s.peerSnapshot(peerHosts, axdir.LoadOrCreateNodeID(cfg.NodeID))
 	peerLocByAgent := map[string]LocationView{}
 	if len(peerSessions) > 0 {
@@ -558,7 +561,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 
 	muxName := mux.BackendName(m, cfg)
 	prefs := uistate.Load()
-	hasRemote := len(hostreg.Merge(cfg.Hosts)) > 0
+	hasRemote := len(peerHosts) > 0
 	resolvedCols, resolvedWidths := view.ResolveColumns(cfg, prefs.Columns, hasRemote)
 	colRegistry := view.AllColumns(cfg)
 	colSettings := view.ColumnSettings(cfg, prefs.Columns, hasRemote)
@@ -612,7 +615,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		UIPrefs:         prefs,
 		WebTheme:        webTheme,
 		Harnesses:       harnessList,
-		Hosts:           visibleHostNames(cfg, peerStatus),
+		Hosts:           s.visibleHostNamesWithRelay(cfg, peerStatus),
 		PeerStatus:      peerStatus,
 		Keys:            keyMap,
 		Controls:        mux.Controls(muxName),
@@ -687,11 +690,66 @@ func (s *Service) resolveLocalSession(cfg config.Config, id string) (session.Ses
 	return s.resolveSession(cfg, id)
 }
 
-func (s *Service) resolveSession(cfg config.Config, id string) (session.Session, []session.Session, error) {
+func (s *Service) CanonicalSessionKey(id string) string {
 	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if host, remoteID, isPeer, err := splitPeerKey(id); isPeer && err == nil {
+		if canon := s.canonicalPeerID(host, remoteID); canon != "" && canon != remoteID {
+			return host + "/" + canon
+		}
+		return id
+	}
+	now := time.Now()
+	s.sessLockMu.Lock()
+	defer s.sessLockMu.Unlock()
+	if alias, ok := s.localAliases[id]; ok {
+		if now.After(alias.expiresAt) {
+			delete(s.localAliases, id)
+			return id
+		}
+		if alias.realID != "" {
+			return alias.realID
+		}
+	}
+	return id
+}
+
+func (s *Service) recordLocalLaunchAlias(launchID, realID string) {
+	if launchID == "" || realID == "" || launchID == realID {
+		return
+	}
+	s.sessLockMu.Lock()
+	if s.localAliases == nil {
+		s.localAliases = map[string]launchAlias{}
+	}
+	s.localAliases[launchID] = launchAlias{realID: realID, expiresAt: time.Now().Add(launchAliasTTL)}
+	s.sessLockMu.Unlock()
+}
+
+func (s *Service) resolveSessionFresh(ctx context.Context, cfg config.Config, id string) (session.Session, []session.Session, error) {
+	sess, sessions, err := s.resolveSession(cfg, id)
+	if err == nil || !errors.Is(err, ErrNotFound) {
+		return sess, sessions, err
+	}
+	if host, _, isPeer, pErr := splitPeerKey(id); isPeer && pErr == nil {
+		if s.isRelayHost(cfg, host) {
+			if s.relayRefreshNow(ctx, host) {
+				return s.resolveSession(cfg, id)
+			}
+		} else if h, ok := findConfiguredHost(cfg, host); ok && s.refreshPeerNow(ctx, h) {
+			return s.resolveSession(cfg, id)
+		}
+	}
+	return sess, sessions, err
+}
+
+func (s *Service) resolveSession(cfg config.Config, id string) (session.Session, []session.Session, error) {
+	id = s.CanonicalSessionKey(id)
 	sessions := s.indexFn(cfg)
 	if host, _, remote := strings.Cut(id, "/"); remote {
-		if _, ok := findConfiguredHost(cfg, host); ok {
+		if s.hasPeerHost(cfg, host) {
 			now := time.Now()
 			s.peers.mu.Lock()
 			if peer := s.peers.entries[host]; peer != nil {
@@ -726,6 +784,9 @@ func (s *Service) Touch(ctx context.Context, id string) error {
 	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return pErr
+		}
+		if s.isRelayHost(cfg, host) {
+			return meta.SaveOpened(host+"/"+remoteID, time.Now())
 		}
 		h, ok := findConfiguredHost(cfg, host)
 		if !ok {
@@ -772,19 +833,36 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 	if err != nil {
 		return nil, session.LiveStatus{}, err
 	}
-	id = strings.TrimSpace(id)
+	id = s.CanonicalSessionKey(id)
 	var sessions []session.Session
 	if !adopt.IsNativeID(id) {
 		var sess session.Session
-		sess, sessions, err = s.resolveSession(cfg, id)
+		sess, sessions, err = s.resolveSessionFresh(ctx, cfg, id)
 		if err == nil {
 			if sess.Host != "" {
-				turns, ls, pErr := peerTurns(ctx, cfg, sess.Host, sess.ID, limit, includeTools)
+				var (
+					turns      []session.Turn
+					ls         session.LiveStatus
+					resolvedID string
+					pErr       error
+				)
+				if s.isRelayHost(cfg, sess.Host) {
+					turns, ls, resolvedID, pErr = s.relayTurns(ctx, sess.Host, sess.ID, limit, includeTools)
+				} else {
+					turns, ls, resolvedID, pErr = peerTurnsResolved(ctx, cfg, sess.Host, sess.ID, limit, includeTools)
+				}
 				if pErr != nil {
 					return nil, session.LiveStatus{}, pErr
 				}
+				if resolvedID != "" && resolvedID != sess.ID {
+					s.recordPeerLaunchAlias(sess.Host, sess.ID, resolvedID)
+				}
 				if ls.Empty() {
-					if rt, ok := s.peerSessionRuntime(sess.Host, session.Key(sess)); ok {
+					rtKey := session.Key(sess)
+					if resolvedID != "" {
+						rtKey = sess.Host + "/" + resolvedID
+					}
+					if rt, ok := s.peerSessionRuntime(sess.Host, rtKey); ok {
 						ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
 					}
 				}
@@ -804,12 +882,27 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 			return nil, session.LiveStatus{}, err
 		}
 		if host, remoteID, remote := strings.Cut(id, "/"); remote {
-			turns, ls, pErr := peerTurns(ctx, cfg, host, remoteID, limit, includeTools)
+			remoteID = s.canonicalPeerID(host, remoteID)
+			var (
+				turns      []session.Turn
+				ls         session.LiveStatus
+				resolvedID string
+				pErr       error
+			)
+			if s.isRelayHost(cfg, host) {
+				turns, ls, resolvedID, pErr = s.relayTurns(ctx, host, remoteID, limit, includeTools)
+			} else {
+				turns, ls, resolvedID, pErr = peerTurnsResolved(ctx, cfg, host, remoteID, limit, includeTools)
+			}
 			if pErr != nil {
 				return nil, session.LiveStatus{}, pErr
 			}
+			if resolvedID != "" && resolvedID != remoteID {
+				s.recordPeerLaunchAlias(host, remoteID, resolvedID)
+			}
 			if ls.Empty() {
-				if rt, ok := s.peerSessionRuntime(host, host+"/"+remoteID); ok {
+				rtKey := host + "/" + cmp.Or(resolvedID, remoteID)
+				if rt, ok := s.peerSessionRuntime(host, rtKey); ok {
 					ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
 				}
 			}
@@ -817,6 +910,43 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 		}
 	}
 	if m != nil && m.Active() {
+		if !adopt.IsNativeID(id) {
+			if _, _, inv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && inv != nil {
+				var paneID, paneLoc string
+				for _, p := range inv.Panes {
+					if p.Tag == id || p.SessionID == id {
+						paneID, paneLoc = p.ID, p.Locator
+						break
+					}
+				}
+				if paneID != "" || paneLoc != "" {
+					byID := make(map[string]session.Session, len(sessions))
+					for _, sItem := range sessions {
+						if sItem.Host == "" && sItem.LivePane == "" {
+							byID[sItem.ID] = sItem
+						}
+					}
+					for sid, p := range inv.LiveSessions {
+						realSess, ok := byID[sid]
+						if !ok || sid == id {
+							continue
+						}
+						if (paneID != "" && p.ID == paneID) || (paneLoc != "" && p.Locator == paneLoc) {
+							s.recordLocalLaunchAlias(id, realSess.ID)
+							format := cmp.Or(realSess.Format, realSess.Harness)
+							var turns []session.Turn
+							if includeTools {
+								turns = session.RecentTurnsWithTrace(format, realSess.ID, realSess.File, realSess.Database, realSess.Isolated, limit)
+							} else {
+								turns = session.RecentTextForSession(format, realSess.ID, realSess.File, limit, false)
+							}
+							ls := s.localLiveStatus(cfg, m, realSess, sessions)
+							return turns, ls, nil
+						}
+					}
+				}
+			}
+		}
 		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 		if err != nil {
 			return nil, session.LiveStatus{}, err
@@ -952,20 +1082,52 @@ func (s *Service) Search(ctx context.Context, query string, limit int) ([]Search
 	if err != nil {
 		return nil, err
 	}
-	hosts := hostreg.Merge(cfg.Hosts)
+	hosts := s.allPeerHosts(cfg)
 	eligiblePeers, cachedPeerSessions, skippedOffline := s.searchablePeerHosts(hosts)
+	var relaySearchHosts []string
+	for _, h := range hosts {
+		if s.relay.get(h.Name) != nil {
+			relaySearchHosts = append(relaySearchHosts, h.Name)
+		}
+	}
 
 	var (
 		remoteHits []SearchHit
 		peerOK     int
 		peerErr    error
+		remoteMu   sync.Mutex
 		remoteWG   sync.WaitGroup
 	)
 	if len(eligiblePeers) > 0 {
 		remoteWG.Add(1)
 		go func() {
 			defer remoteWG.Done()
-			remoteHits, peerOK, peerErr = peerSearch(ctx, eligiblePeers, query)
+			hits, okCnt, err := peerSearch(ctx, eligiblePeers, query)
+			remoteMu.Lock()
+			remoteHits = append(remoteHits, hits...)
+			peerOK += okCnt
+			if peerErr == nil {
+				peerErr = err
+			}
+			remoteMu.Unlock()
+		}()
+	}
+	for _, rHost := range relaySearchHosts {
+		rHost := rHost
+		remoteWG.Add(1)
+		go func() {
+			defer remoteWG.Done()
+			hits, err := s.relaySearchHost(ctx, rHost, query, limit)
+			remoteMu.Lock()
+			if err != nil {
+				if peerErr == nil {
+					peerErr = err
+				}
+			} else {
+				peerOK++
+				remoteHits = append(remoteHits, hits...)
+			}
+			remoteMu.Unlock()
 		}()
 	}
 
@@ -1029,7 +1191,7 @@ func (s *Service) Search(ctx context.Context, query string, limit int) ([]Search
 	for _, sess := range cachedPeerSessions {
 		matchMeta(sess)
 	}
-	if (len(eligiblePeers) > 0 || skippedOffline > 0) && peerOK == 0 && len(hitsByKey) == 0 {
+	if (len(eligiblePeers) > 0 || len(relaySearchHosts) > 0 || skippedOffline > 0) && peerOK == 0 && len(hitsByKey) == 0 {
 		if peerErr != nil {
 			return nil, peerErr
 		}
@@ -1194,7 +1356,7 @@ func (s *Service) ObservabilitySummary(ctx context.Context) (ObservabilitySummar
 		out.SessionStates["stopped"] += len(out.LocalMetrics.Sessions)
 	}
 
-	hosts := hostreg.Merge(cfg.Hosts)
+	hosts := s.allPeerHosts(cfg)
 	if len(hosts) > 0 {
 		peerSessions, peerRT, _, peerStatuses := s.peerSnapshot(hosts, cfg.NodeID)
 		for _, h := range hosts {
@@ -1308,7 +1470,13 @@ func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
 		if pErr != nil {
 			return pErr
 		}
-		if err := peerResume(ctx, cfg, host, remoteID, opts); err != nil {
+		var err error
+		if s.isRelayHost(cfg, host) {
+			err = s.relayResume(ctx, host, remoteID, opts)
+		} else {
+			err = peerResume(ctx, cfg, host, remoteID, opts)
+		}
+		if err != nil {
 			return err
 		}
 		s.invalidatePeer(cfg, host)
@@ -1606,7 +1774,15 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 	}
 	hostName := strings.TrimSpace(opts.Host)
 	if hostName != "" && !strings.EqualFold(hostName, "local") {
-		res, err := peerLaunch(ctx, cfg, hostName, opts)
+		var (
+			res LaunchResult
+			err error
+		)
+		if s.isRelayHost(cfg, hostName) {
+			res, err = s.relayLaunch(ctx, cfg, hostName, opts)
+		} else {
+			res, err = peerLaunch(ctx, cfg, hostName, opts)
+		}
 		if err != nil {
 			return LaunchResult{}, err
 		}
@@ -1795,7 +1971,13 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 		if pErr != nil {
 			return pErr
 		}
-		if err := peerSend(ctx, cfg, host, remoteID, opts); err != nil {
+		var err error
+		if s.isRelayHost(cfg, host) {
+			err = s.relaySend(ctx, host, remoteID, opts)
+		} else {
+			err = peerSend(ctx, cfg, host, remoteID, opts)
+		}
+		if err != nil {
 			return err
 		}
 		s.invalidatePeer(cfg, host)
@@ -1858,7 +2040,13 @@ func (s *Service) SetPermissions(ctx context.Context, id, mode string) error {
 		if pErr != nil {
 			return pErr
 		}
-		if err := peerSetPermissions(ctx, cfg, host, remoteID, mode); err != nil {
+		var err error
+		if s.isRelayHost(cfg, host) {
+			err = s.relaySetPermissions(ctx, host, remoteID, mode)
+		} else {
+			err = peerSetPermissions(ctx, cfg, host, remoteID, mode)
+		}
+		if err != nil {
 			return err
 		}
 		s.invalidatePeer(cfg, host)
@@ -1911,7 +2099,13 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 		if pErr != nil {
 			return pErr
 		}
-		if err := peerUpdateMeta(ctx, cfg, host, remoteID, patch); err != nil {
+		var err error
+		if s.isRelayHost(cfg, host) {
+			err = s.relayUpdateMeta(ctx, host, remoteID, patch)
+		} else {
+			err = peerUpdateMeta(ctx, cfg, host, remoteID, patch)
+		}
+		if err != nil {
 			return err
 		}
 		s.invalidatePeer(cfg, host)
@@ -2005,7 +2199,13 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 		if pErr != nil {
 			return pErr
 		}
-		if err := peerKill(ctx, cfg, host, remoteID); err != nil {
+		var err error
+		if s.isRelayHost(cfg, host) {
+			err = s.relayKill(ctx, host, remoteID)
+		} else {
+			err = peerKill(ctx, cfg, host, remoteID)
+		}
+		if err != nil {
 			return err
 		}
 		s.invalidatePeer(cfg, host)

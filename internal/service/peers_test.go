@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -608,5 +609,118 @@ func TestPeerTurnsFallbackOnExitErrorStderr(t *testing.T) {
 	}
 	if calls != 2 || len(turns) != 1 || turns[0].Text != "hello" {
 		t.Fatalf("unexpected fallback result: calls=%d turns=%+v", calls, turns)
+	}
+}
+
+func TestPeerLaunchAliasResolvesTurnsTargetAndUploads(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "worker-a", Transport: "ssh worker-a"}
+	cfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
+	loc := mux.Location{Instance: "tmux::default", SessionID: "$1", Session: "work", WindowID: "@10", Window: "codex"}
+
+	var adopted atomic.Bool
+	svc := New(Options{
+		Mux:        mux.New("none"),
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return nil
+		},
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			if !adopted.Load() {
+				return wire.Report{SchemaVersion: wire.SchemaVersion}, nil
+			}
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Sessions: []wire.Session{{
+					Details: session.Details{ID: "real-codex-id", Harness: "codex", Dir: "/work"},
+					Runtime: state.Runtime{State: state.Live},
+				}},
+				Locations: []wire.Location{{
+					Instance:  loc.Instance,
+					SessionID: loc.SessionID,
+					Session:   loc.Session,
+					WindowID:  loc.WindowID,
+					Window:    loc.Window,
+					Agents:    []string{"real-codex-id"},
+				}},
+			}, nil
+		},
+	})
+
+	tloc := toTargetLocation(loc)
+	svc.recordLaunchedPeerSession("worker-a", LaunchResult{
+		ID:       "synth-launch-id",
+		Host:     "worker-a",
+		Harness:  "codex",
+		Dir:      "/work",
+		Location: &tloc,
+	})
+
+	adopted.Store(true)
+	svc.refreshPeerAsync(host)
+
+	if got := svc.CanonicalSessionKey("worker-a/synth-launch-id"); got != "worker-a/real-codex-id" {
+		t.Fatalf("CanonicalSessionKey = %q, want worker-a/real-codex-id", got)
+	}
+
+	layout, err := svc.SessionTargetLayout(t.Context(), "worker-a/synth-launch-id")
+	if err != nil {
+		t.Fatalf("SessionTargetLayout via launch alias failed: %v", err)
+	}
+	if !layout.Live || len(layout.Panes) != 1 || layout.Panes[0].SessionID != "worker-a/real-codex-id" {
+		t.Fatalf("unexpected resolved layout: %+v", layout)
+	}
+
+	var gotReadID string
+	t.Cleanup(setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, "'read'") {
+			gotReadID = joined
+			return []byte(`{"id":"real-codex-id","resolved_id":"real-codex-id","turns":[{"seq":1,"role":"user","text":"hi"},{"seq":2,"role":"assistant","text":"hello"}]}`), nil
+		}
+		return nil, nil
+	}))
+	turns, _, err := svc.TurnsWithStatus(t.Context(), "worker-a/synth-launch-id", 20, true)
+	if err != nil {
+		t.Fatalf("TurnsWithStatus via launch alias failed: %v", err)
+	}
+	if !strings.Contains(gotReadID, "'real-codex-id'") || len(turns) != 2 || turns[1].Role != "assistant" {
+		t.Fatalf("unexpected turns read: cmd=%q turns=%+v", gotReadID, turns)
+	}
+}
+
+func TestPeerOnDemandRefreshResolvesBrandNewSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "worker-a", Transport: "ssh worker-a"}
+	cfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
+
+	var fetches atomic.Int32
+	svc := New(Options{
+		Mux:        mux.New("none"),
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return nil
+		},
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			if fetches.Add(1) == 1 {
+				return wire.Report{SchemaVersion: wire.SchemaVersion}, nil
+			}
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Sessions: []wire.Session{{
+					Details: session.Details{ID: "fresh-remote-1", Harness: "codex", Dir: "/work"},
+					Runtime: state.Runtime{State: state.Live},
+				}},
+			}, nil
+		},
+	})
+	svc.refreshPeerAsync(host)
+
+	layout, err := svc.SessionTargetLayout(t.Context(), "worker-a/fresh-remote-1")
+	if err != nil {
+		t.Fatalf("SessionTargetLayout after on-demand refresh failed: %v", err)
+	}
+	if layout.ActivePaneID != "remote:worker-a/fresh-remote-1" || !layout.Live {
+		t.Fatalf("unexpected layout: %+v", layout)
 	}
 }

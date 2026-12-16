@@ -29,27 +29,38 @@ const (
 	peerFetchTimeout    = 4 * time.Second
 	peerActionTimeout   = 15 * time.Second
 	peerLaunchTimeout   = 20 * time.Second
-	pendingLaunchTTL    = 15 * time.Second
+	peerUploadTimeout   = 60 * time.Second
+	pendingLaunchTTL    = 2 * time.Minute
+	launchAliasTTL      = 30 * time.Minute
 )
 
 type pendingPeerLaunch struct {
-	sess      session.Session
-	rt        state.Runtime
+	sess        session.Session
+	rt          state.Runtime
+	locationKey string
+	expiresAt   time.Time
+}
+
+type launchAlias struct {
+	realID    string
 	expiresAt time.Time
 }
 
 type peerSnapshot struct {
-	nodeID          string
-	sessions        []session.Session
-	runtimes        map[string]state.Runtime
-	locations       []LocationView
-	pendingLaunches map[string]pendingPeerLaunch
-	status          string
-	suppressed      string // "", "self", or "duplicate"
-	refreshing      bool
-	dirty           bool
-	failCount       int
-	nextRefresh     time.Time
+	nodeID            string
+	sessions          []session.Session
+	runtimes          map[string]state.Runtime
+	locations         []LocationView
+	pendingLaunches   map[string]pendingPeerLaunch
+	launchAliases     map[string]launchAlias
+	status            string
+	suppressed        string
+	refreshing        bool
+	dirty             bool
+	failCount         int
+	lastFetched       time.Time
+	lastForcedRefresh time.Time
+	nextRefresh       time.Time
 }
 
 type peerCache struct {
@@ -109,9 +120,10 @@ func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID s
 	if !isPeer || err != nil {
 		return host, remoteID, isPeer, err
 	}
-	if _, ok := findConfiguredHost(cfg, host); !ok {
+	if !s.hasPeerHost(cfg, host) {
 		return "", "", true, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
 	}
+	remoteID = s.canonicalPeerID(host, remoteID)
 	sess, _, rErr := s.resolveSession(cfg, host+"/"+remoteID)
 	if rErr == nil && sess.Host == host && validPeerSessionID(sess.ID) {
 		return host, sess.ID, true, nil
@@ -174,9 +186,14 @@ func isUnsupportedTraceFlagErr(err error) bool {
 }
 
 func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, error) {
+	turns, ls, _, err := peerTurnsResolved(ctx, cfg, host, id, limit, includeTools)
+	return turns, ls, err
+}
+
+func peerTurnsResolved(ctx context.Context, cfg config.Config, host, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, string, error) {
 	h, ok := findConfiguredHost(cfg, host)
 	if !ok || !validPeerSessionID(id) {
-		return nil, session.LiveStatus{}, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+		return nil, session.LiveStatus{}, "", fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
 	}
 	args := []string{"read", id, "--limit", strconv.Itoa(limit), "--format", "json"}
 	if includeTools {
@@ -184,7 +201,7 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 	}
 	cmd, err := remoteAXCommand(h, false, args...)
 	if err != nil {
-		return nil, session.LiveStatus{}, err
+		return nil, session.LiveStatus{}, "", err
 	}
 	pctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
 	out, err := execRemoteHost(pctx, cmd)
@@ -192,25 +209,26 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 	if err != nil && includeTools && isUnsupportedTraceFlagErr(err) {
 		fallbackCmd, fErr := remoteAXCommand(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
 		if fErr != nil {
-			return nil, session.LiveStatus{}, fErr
+			return nil, session.LiveStatus{}, "", fErr
 		}
 		fctx, fCancel := context.WithTimeout(ctx, peerFetchTimeout)
 		out, err = execRemoteHost(fctx, fallbackCmd)
 		fCancel()
 	}
 	if err != nil {
-		return nil, session.LiveStatus{}, peerExecErr("read peer Session", host, err)
+		return nil, session.LiveStatus{}, "", peerExecErr("read peer Session", host, err)
 	}
 	var row struct {
 		ID         string              `json:"id"`
+		ResolvedID string              `json:"resolved_id,omitempty"`
 		Turns      []session.NormTurn  `json:"turns"`
 		LiveStatus *session.LiveStatus `json:"live_status,omitempty"`
 	}
 	if err := json.Unmarshal(out, &row); err != nil {
-		return nil, session.LiveStatus{}, err
+		return nil, session.LiveStatus{}, "", err
 	}
 	if row.ID != id {
-		return nil, session.LiveStatus{}, fmt.Errorf("%w: peer returned a different Session", ErrNotFound)
+		return nil, session.LiveStatus{}, "", fmt.Errorf("%w: peer returned a different Session", ErrNotFound)
 	}
 	turns := make([]session.Turn, 0, len(row.Turns))
 	for _, turn := range row.Turns {
@@ -236,7 +254,11 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 	if row.LiveStatus != nil {
 		ls = *row.LiveStatus
 	}
-	return turns, ls, nil
+	resolvedID := ""
+	if validPeerSessionID(row.ResolvedID) && row.ResolvedID != id {
+		resolvedID = row.ResolvedID
+	}
+	return turns, ls, resolvedID, nil
 }
 
 func peerSend(ctx context.Context, cfg config.Config, host, id string, opts SendOptions) error {
@@ -658,6 +680,11 @@ func (s *Service) invalidatePeer(cfg config.Config, host string) {
 	if s.peers == nil {
 		return
 	}
+	if s.isRelayHost(cfg, host) {
+		go func() { _ = s.relayRefreshNow(context.Background(), host) }()
+		s.NotifyRefresh()
+		return
+	}
 	h, ok := findConfiguredHost(cfg, host)
 	if !ok {
 		return
@@ -719,12 +746,174 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
 	if e.pendingLaunches == nil {
 		e.pendingLaunches = map[string]pendingPeerLaunch{}
 	}
+	locKey := ""
+	if res.Location != nil {
+		ml := res.Location.ToMux()
+		if ml.SessionID != "" || ml.Session != "" {
+			if !strings.HasPrefix(ml.Instance, host+"::") {
+				ml.Instance = host + "::" + cmp.Or(ml.Instance, "mux")
+			}
+			ml.SessionID = cmp.Or(ml.SessionID, ml.Session)
+			locKey = ml.Key()
+		}
+	}
 	e.pendingLaunches[res.ID] = pendingPeerLaunch{
-		sess:      sess,
-		rt:        state.Runtime{State: state.Live, Activity: state.Working},
-		expiresAt: now.Add(pendingLaunchTTL),
+		sess:        sess,
+		rt:          state.Runtime{State: state.Live, Activity: state.Working},
+		locationKey: locKey,
+		expiresAt:   now.Add(pendingLaunchTTL),
 	}
 	s.peers.mu.Unlock()
+}
+
+func (s *Service) canonicalPeerID(host, id string) string {
+	if s.peers == nil || host == "" || id == "" {
+		return id
+	}
+	now := time.Now()
+	s.peers.mu.Lock()
+	defer s.peers.mu.Unlock()
+	e := s.peers.entries[host]
+	if e == nil || len(e.launchAliases) == 0 {
+		return id
+	}
+	if alias, ok := e.launchAliases[id]; ok {
+		if now.After(alias.expiresAt) {
+			delete(e.launchAliases, id)
+			return id
+		}
+		if validPeerSessionID(alias.realID) {
+			return alias.realID
+		}
+	}
+	return id
+}
+
+func (s *Service) recordPeerLaunchAlias(host, launchID, realID string) {
+	if s.peers == nil || host == "" || !validPeerSessionID(launchID) || !validPeerSessionID(realID) || launchID == realID {
+		return
+	}
+	now := time.Now()
+	s.peers.mu.Lock()
+	if s.peers.entries == nil {
+		s.peers.entries = map[string]*peerSnapshot{}
+	}
+	e, ok := s.peers.entries[host]
+	if !ok {
+		e = &peerSnapshot{status: "online"}
+		s.peers.entries[host] = e
+	}
+	if e.launchAliases == nil {
+		e.launchAliases = map[string]launchAlias{}
+	}
+	e.launchAliases[launchID] = launchAlias{realID: realID, expiresAt: now.Add(launchAliasTTL)}
+	delete(e.pendingLaunches, launchID)
+	s.peers.mu.Unlock()
+}
+
+func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err error, now time.Time) {
+	for id, pending := range e.pendingLaunches {
+		if now.After(pending.expiresAt) {
+			delete(e.pendingLaunches, id)
+		}
+	}
+	for id, alias := range e.launchAliases {
+		if now.After(alias.expiresAt) {
+			delete(e.launchAliases, id)
+		}
+	}
+	if err != nil || rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
+		e.sessions, e.runtimes, e.locations = nil, nil, nil
+		e.failCount++
+		e.status = "offline"
+		if err == nil {
+			e.status = "stale"
+		}
+		e.nextRefresh = now.Add(peerBackoff(e.failCount))
+		return
+	}
+	sessions, rt, locs := unpackPeerReport(host, rep)
+	locByKey := make(map[string]LocationView, len(locs))
+	for _, lv := range locs {
+		locByKey[lv.Key] = lv
+	}
+	for _, cur := range sessions {
+		delete(e.pendingLaunches, cur.ID)
+	}
+	for launchID, pending := range e.pendingLaunches {
+		if pending.locationKey == "" {
+			continue
+		}
+		lv, ok := locByKey[pending.locationKey]
+		if !ok || len(lv.Agents) != 1 {
+			continue
+		}
+		prefix, realID, hasHost := strings.Cut(lv.Agents[0], "/")
+		if hasHost && prefix == host && validPeerSessionID(realID) && realID != launchID {
+			if e.launchAliases == nil {
+				e.launchAliases = map[string]launchAlias{}
+			}
+			e.launchAliases[launchID] = launchAlias{realID: realID, expiresAt: now.Add(launchAliasTTL)}
+			delete(e.pendingLaunches, launchID)
+		}
+	}
+	e.nodeID = strings.TrimSpace(rep.NodeID)
+	e.sessions = sessions
+	e.runtimes = rt
+	e.locations = locs
+	e.status = "online"
+	e.failCount = 0
+	e.lastFetched = now
+	e.nextRefresh = now.Add(peerRefreshInterval)
+}
+
+func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
+	if s.peers == nil || h.Name == "" {
+		return false
+	}
+	if s.relay.get(h.Name) != nil {
+		return s.relayRefreshNow(ctx, h.Name)
+	}
+	if h.Transport == relayTransportMarker {
+		return false
+	}
+	now := time.Now()
+	s.peers.mu.Lock()
+	if s.peers.entries == nil {
+		s.peers.entries = map[string]*peerSnapshot{}
+	}
+	e, ok := s.peers.entries[h.Name]
+	if !ok {
+		e = &peerSnapshot{}
+		s.peers.entries[h.Name] = e
+	}
+	if !e.lastForcedRefresh.IsZero() && now.Sub(e.lastForcedRefresh) < 2*time.Second {
+		s.peers.mu.Unlock()
+		return false
+	}
+	e.lastForcedRefresh = now
+	s.peers.mu.Unlock()
+
+	fetch := s.fetchPeerFn
+	if fetch == nil {
+		fetch = defaultFetchPeer
+	}
+	rep, err := fetch(ctx, h)
+	if err != nil || rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
+		return false
+	}
+	done := time.Now()
+
+	s.peers.mu.Lock()
+	e, ok = s.peers.entries[h.Name]
+	if !ok {
+		e = &peerSnapshot{}
+		s.peers.entries[h.Name] = e
+	}
+	applyPeerReportLocked(e, h.Name, rep, nil, done)
+	s.peers.mu.Unlock()
+	s.NotifyRefresh()
+	return true
 }
 
 func (s *Service) searchablePeerHosts(hosts []config.Host) ([]config.Host, []session.Session, int) {
@@ -748,6 +937,13 @@ func (s *Service) searchablePeerHosts(hosts []config.Host) ([]config.Host, []ses
 		}
 		if e != nil && len(e.sessions) > 0 {
 			cached = append(cached, e.sessions...)
+		}
+		if s.relay.get(h.Name) != nil {
+			continue
+		}
+		if h.Transport == relayTransportMarker {
+			skippedOffline++
+			continue
 		}
 		if e != nil && (e.status == "offline" || e.status == "stale") && now.Before(e.nextRefresh) {
 			skippedOffline++
@@ -840,11 +1036,26 @@ func (s *Service) peerSnapshot(hosts []config.Host, localNodeID string) ([]sessi
 	// earlier offline alias pointing at the same node never hides the online one.
 	for _, h := range hosts {
 		e, ok := s.peers.entries[h.Name]
+		isRelay := s.relay.get(h.Name) != nil || h.Transport == relayTransportMarker
 		if !ok {
-			e = &peerSnapshot{status: "checking"}
+			st := "checking"
+			if isRelay {
+				if s.relay.get(h.Name) != nil {
+					st = "online"
+				} else {
+					st = "offline"
+				}
+			}
+			e = &peerSnapshot{status: st}
 			s.peers.entries[h.Name] = e
 		}
-		if !e.refreshing && (e.nextRefresh.IsZero() || !now.Before(e.nextRefresh)) {
+		if isRelay {
+			if s.relay.get(h.Name) != nil {
+				e.status = "online"
+			} else {
+				e.status = "offline"
+			}
+		} else if !e.refreshing && (e.nextRefresh.IsZero() || !now.Before(e.nextRefresh)) {
 			e.refreshing = true
 			toRefresh = append(toRefresh, h)
 		}
@@ -921,32 +1132,7 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 			e = &peerSnapshot{}
 			s.peers.entries[h.Name] = e
 		}
-		for id, pending := range e.pendingLaunches {
-			if now.After(pending.expiresAt) {
-				delete(e.pendingLaunches, id)
-			}
-		}
-		if err != nil || rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
-			e.sessions, e.runtimes, e.locations = nil, nil, nil
-			e.failCount++
-			e.status = "offline"
-			if err == nil {
-				e.status = "stale"
-			}
-			e.nextRefresh = now.Add(peerBackoff(e.failCount))
-		} else {
-			sessions, rt, locs := unpackPeerReport(h.Name, rep)
-			for _, cur := range sessions {
-				delete(e.pendingLaunches, cur.ID)
-			}
-			e.nodeID = strings.TrimSpace(rep.NodeID)
-			e.sessions = sessions
-			e.runtimes = rt
-			e.locations = locs
-			e.status = "online"
-			e.failCount = 0
-			e.nextRefresh = now.Add(peerRefreshInterval)
-		}
+		applyPeerReportLocked(e, h.Name, rep, err, now)
 		if e.dirty {
 			e.dirty = false
 			e.refreshing = true

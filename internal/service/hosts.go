@@ -107,7 +107,7 @@ func (s *Service) ListHosts(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return configuredHostNames(cfg), nil
+	return s.configuredHostNamesWithRelay(cfg), nil
 }
 
 func configuredHostNames(cfg config.Config) []string {
@@ -204,6 +204,9 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 		}, nil
 	}
 
+	if s.isRelayHost(cfg, hostName) {
+		return s.relayCheckHost(ctx, hostName), nil
+	}
 	h, ok := findConfiguredHost(cfg, hostName)
 	if !ok {
 		return HostCheckResult{}, fmt.Errorf("%w: unknown host %q", ErrNotFound, hostName)
@@ -319,6 +322,9 @@ func (s *Service) BrowseHostDirs(ctx context.Context, hostName, query string) (H
 			return HostDirsResult{}, fmt.Errorf("%w: local filesystem browsing is disabled in stateless gateway mode", ErrInvalidInput)
 		}
 		return browseLocalHostDirs(cfg, s.indexFn(cfg), query), nil
+	}
+	if s.isRelayHost(cfg, hostName) {
+		return s.relayBrowseDirs(ctx, hostName, query), nil
 	}
 	h, ok := findConfiguredHost(cfg, hostName)
 	if !ok {

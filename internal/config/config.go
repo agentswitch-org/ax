@@ -72,6 +72,9 @@ type ServerConfig struct {
 	TrustedProxies []string        `toml:"trusted_proxies"`
 	TrustedOrigins []string        `toml:"trusted_origins"`
 	TokenAuth      *bool           `toml:"token_auth"`
+	PeerToken      string          `toml:"peer_token"`
+	PeerTokenEnv   string          `toml:"peer_token_env"`
+	Peers          []ServerPeer    `toml:"peer"`
 	Users          []ServerUser    `toml:"user"`
 	SSO            ServerSSOConfig `toml:"sso"`
 	Theme          string          `toml:"theme"`
@@ -80,6 +83,12 @@ type ServerConfig struct {
 // TokenAuthOn reports whether bearer/query token authentication is enabled
 // (defaults to true unless explicitly set to false).
 func (s ServerConfig) TokenAuthOn() bool { return s.TokenAuth == nil || *s.TokenAuth }
+
+type ServerPeer struct {
+	Name     string `toml:"name"`
+	Token    string `toml:"token"`
+	TokenEnv string `toml:"token_env"`
+}
 
 // ServerUser defines a local username + PBKDF2-SHA256 password hash entry for
 // `ax serve` (`[[server.user]]`).
@@ -423,6 +432,35 @@ func (s *ServerConfig) Validate() error {
 		}
 		s.TrustedOrigins[i] = origin
 	}
+	s.PeerToken = strings.TrimSpace(s.PeerToken)
+	s.PeerTokenEnv = strings.TrimSpace(s.PeerTokenEnv)
+	if s.PeerTokenEnv != "" && !isValidEnvName(s.PeerTokenEnv) {
+		return fmt.Errorf("server.peer_token_env has invalid env name %q", s.PeerTokenEnv)
+	}
+	seenPeers := map[string]bool{}
+	for i := range s.Peers {
+		p := &s.Peers[i]
+		p.Name = strings.TrimSpace(p.Name)
+		p.Token = strings.TrimSpace(p.Token)
+		p.TokenEnv = strings.TrimSpace(p.TokenEnv)
+		if p.Name == "" || strings.EqualFold(p.Name, "local") || strings.HasPrefix(p.Name, "-") || strings.ContainsAny(p.Name, "/\\\x00\r\n\t ") {
+			return fmt.Errorf("server.peer[%d] has invalid name %q", i, p.Name)
+		}
+		if p.Token == "" && p.TokenEnv == "" {
+			return fmt.Errorf("server.peer %q must specify token or token_env", p.Name)
+		}
+		if p.Token != "" && p.TokenEnv != "" {
+			return fmt.Errorf("server.peer %q must not specify both token and token_env", p.Name)
+		}
+		if p.TokenEnv != "" && !isValidEnvName(p.TokenEnv) {
+			return fmt.Errorf("server.peer %q has invalid token_env %q", p.Name, p.TokenEnv)
+		}
+		key := strings.ToLower(p.Name)
+		if seenPeers[key] {
+			return fmt.Errorf("duplicate server.peer %q", p.Name)
+		}
+		seenPeers[key] = true
+	}
 	seenUsers := map[string]bool{}
 	for i := range s.Users {
 		u := &s.Users[i]
@@ -494,6 +532,24 @@ func (s *ServerConfig) Validate() error {
 		return fmt.Errorf("server.theme must be a valid theme profile id, got %q", s.Theme)
 	}
 	return nil
+}
+
+func isValidEnvName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func isSafeAuthRedirectURL(raw string) bool {

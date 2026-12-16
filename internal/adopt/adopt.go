@@ -91,11 +91,19 @@ func matchCodexLoadedThread(threads []live.CodexLoadedThread, cwd, title string)
 const slack = 10 * time.Second
 
 func Match(panes []mux.Pane, sessions []session.Session, located map[string]string, harnesses map[string]bool, procStart func(pid int) time.Time) map[string]mux.Pane {
+	indexed := make(map[string]bool, len(sessions))
+	for _, s := range sessions {
+		if s.Host == "" && s.LivePane == "" && !s.Subagent {
+			indexed[session.Key(s)] = true
+		}
+	}
 	resolvedKey := map[string]bool{}
 	resolvedLoc := map[string]bool{}
 	for k, loc := range located {
 		resolvedKey[k] = true
-		resolvedLoc[loc] = true
+		if indexed[k] {
+			resolvedLoc[loc] = true
+		}
 	}
 
 	byDir := map[string][]session.Session{}
@@ -114,7 +122,9 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 	claims := map[string]int{}
 	pane := map[string]mux.Pane{}
 	for _, p := range panes {
-		if p.Agent != "" || p.SessionID != "" || p.Tag != "" || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
+		hasIndexedTag := (p.SessionID != "" && (indexed[p.SessionID] || strings.Contains(p.SessionID, "/"))) ||
+			(p.Tag != "" && (indexed[p.Tag] || strings.Contains(p.Tag, "/")))
+		if p.Agent != "" || hasIndexedTag || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
 			continue
 		}
 		paneHarness := p.Harness(harnesses)

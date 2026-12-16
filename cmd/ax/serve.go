@@ -66,6 +66,13 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		token = os.Getenv("AX_SERVE_TOKEN")
 		tokenFromEnv = strings.TrimSpace(token) != ""
 	}
+	peerSharedToken := strings.TrimSpace(sc.PeerToken)
+	if peerSharedToken == "" && sc.PeerTokenEnv != "" {
+		peerSharedToken = strings.TrimSpace(os.Getenv(sc.PeerTokenEnv))
+	}
+	if peerSharedToken == "" {
+		peerSharedToken = strings.TrimSpace(os.Getenv("AX_PEER_TOKEN"))
+	}
 	cliTokenSet := false
 	readOnly := sc.ReadOnly
 	noTerminal := sc.NoTerminal
@@ -131,6 +138,11 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 			token = strings.TrimPrefix(arg, "--token=")
 			cliTokenSet = strings.TrimSpace(token) != ""
 			tokenFromEnv = false
+		case arg == "--peer-token" && i+1 < len(args):
+			peerSharedToken = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(arg, "--peer-token="):
+			peerSharedToken = strings.TrimSpace(strings.TrimPrefix(arg, "--peer-token="))
 		case arg == "--public-url" && i+1 < len(args):
 			publicURL = strings.TrimRight(strings.TrimSpace(args[i+1]), "/")
 			i++
@@ -298,6 +310,20 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	namedPeers := map[string]string{}
+	for _, p := range sc.Peers {
+		tok := strings.TrimSpace(p.Token)
+		if tok == "" && p.TokenEnv != "" {
+			tok = strings.TrimSpace(os.Getenv(p.TokenEnv))
+		}
+		if tok == "" {
+			fmt.Fprintf(stderr, "ax serve: server.peer %q has empty token (set token or env %s)\n", p.Name, p.TokenEnv)
+			return 2
+		}
+		namedPeers[p.Name] = tok
+	}
+	peerAuth := serve.NewPeerAuthenticator(peerSharedToken, namedPeers)
+
 	svc := service.New(service.Options{
 		PollInterval: pollEvery,
 		SetPermissions: func(_ context.Context, cfg config.Config, m mux.Multiplexer, s session.Session, mode string) error {
@@ -307,6 +333,7 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 	handler, err := serve.New(serve.Options{
 		Service:    svc,
 		Auth:       serve.NewChainAuthenticator(providers...),
+		PeerAuth:   peerAuth,
 		Cookies:    cookies,
 		Proxy:      proxyPolicy,
 		OIDC:       oidcAuth,
@@ -579,6 +606,7 @@ Options:
   --unix PATH             Bind a mode-0600 Unix domain socket instead of TCP
   --log-level LEVEL       Server log level: error, info (default), or debug (or $AX_LOG_LEVEL)
   --token TOKEN           Bearer token (defaults to $AX_SERVE_TOKEN or ~/.local/state/ax/serve-token)
+  --peer-token TOKEN      Shared bearer token for outbound ax connect peers (or $AX_PEER_TOKEN / [[server.peer]])
   --read-only             Disable all mutating API routes and UI controls
   --no-terminal           Disable interactive browser PTY WebSocket attach
   --allow-remote          Allow binding a non-loopback address (e.g. Tailscale IP)

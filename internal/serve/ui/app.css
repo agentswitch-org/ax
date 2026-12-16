@@ -950,6 +950,7 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   flex: 1 1 0;
   min-height: 0;
   overflow: auto;
+  scroll-padding-top: 28px;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
 }
@@ -960,8 +961,9 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   background: var(--bg);
   border-bottom: 1px solid var(--border);
   height: 28px;
-  display: inline-flex;
+  display: flex;
   align-items: stretch;
+  width: max-content;
   min-width: 100%;
   white-space: nowrap;
 }
@@ -1022,13 +1024,16 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
 .col-h-sep:hover::after { opacity: 1; width: 2px; height: 100%; background: var(--border-focus); }
 
 #sessions-list {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  width: max-content;
   min-width: 100%;
 }
 .sess-row {
   height: 31px;
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  width: 100%;
   min-width: 100%;
   white-space: nowrap;
   cursor: pointer;
@@ -2640,6 +2645,31 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   color: var(--fg);
   font-size: 11.5px;
 }
+.attach-chip.attach-progress {
+  max-width: 280px;
+  padding-left: 8px;
+  border-color: color-mix(in srgb, var(--cyan) 55%, var(--border-strong));
+  background: var(--surface-2);
+}
+.attach-chip.attach-err {
+  max-width: 100%;
+  padding-left: 8px;
+  border-color: color-mix(in srgb, var(--red) 55%, var(--border-strong));
+  background: var(--red-soft);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.attach-chip.attach-err .attach-meta {
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.attach-chip.attach-err .attach-name {
+  max-width: none;
+  white-space: normal;
+  word-break: break-word;
+  color: var(--red);
+}
 .attach-thumb-btn {
   width: 28px;
   height: 28px;
@@ -3829,6 +3859,9 @@ strong > .md-code { font-weight: 600; }
   gap: 7px;
 }
 .surf-status-dock {
+  width: 100%;
+  max-width: 920px;
+  margin: 12px auto 4px;
   border: 1px solid var(--border-strong);
   border-radius: 7px;
   background: var(--surface-1);
@@ -3877,12 +3910,10 @@ strong > .md-code { font-weight: 600; }
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-height: 380px;
-  overflow-y: auto;
+  max-height: none;
+  overflow-y: visible;
   user-select: text;
   -webkit-user-select: text;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
 }
 .surf-guts-sec {
   display: flex;
@@ -3908,8 +3939,6 @@ strong > .md-code { font-weight: 600; }
   color: var(--dimmer);
 }
 .surf-live-thought {
-  max-height: 180px;
-  overflow-y: auto;
   padding-right: 4px;
 }
 .surf-live-trace-list .surf-tr-pre {
@@ -4136,6 +4165,11 @@ strong > .md-code { font-weight: 600; }
   background: var(--surface-2);
   border-color: var(--border);
   color: var(--bright);
+}
+.surf-tool-btn.is-busy {
+  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--cyan) 50%, var(--border));
+  color: var(--cyan);
 }
 .surf-tool-btn:active { transform: translateY(0.5px); }
 .surf-composer-hint {
@@ -4588,7 +4622,8 @@ strong > .md-code { font-weight: 600; }
   #tb-target:focus { outline: none; border-color: var(--border-focus); }
 
   #sessions-toolbar, #col-header, #hint-bar, #pane-divider, #preview-area, #loc-divider { display: none; }
-  #table-scroll { padding-bottom: env(safe-area-inset-bottom); }
+  #table-scroll { scroll-padding-top: 0; padding-bottom: env(safe-area-inset-bottom); }
+  #sessions-list { width: 100%; }
   .group-row { height: 40px; font-size: 12px; }
   .group-row > :first-child { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 
@@ -4637,7 +4672,8 @@ strong > .md-code { font-weight: 600; }
   .surf-tr-body.is-thought-wrap { padding: 10px 12px 12px 14px; }
   .surf-thought-copy { opacity: 0.8; }
   .surf-tr-pre { font-size: 11.25px; padding: 9px 10px; max-height: 220px; }
-  .surf-live-guts { max-height: 260px; padding: 12px; gap: 12px; }
+  .surf-status-dock { margin: 10px auto 2px; }
+  .surf-live-guts { padding: 12px; gap: 12px; }
   .surf-inspect-pill { font-size: 10.5px; padding: 1px 5px; }
   .surf-tools { padding-left: 4px; }
   .surf-tools summary {

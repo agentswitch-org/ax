@@ -44,7 +44,10 @@ export function applyTermTheme() {
 export function paneSession(pane) {
   if (!pane?.session_id) return null;
   const source = S.target?.dormantSession;
-  const fallback = sessionHost(source) ? source : pane.session;
+  const paneSess = pane.session;
+  const fallback = paneSess && (sessionHost(paneSess) || !sessionHost(source) || sessionKey(paneSess) === pane.session_id)
+    ? paneSess
+    : (sessionHost(source) ? source : paneSess);
   const key = sessionKey(fallback) || pane.session_key || pane.session_id;
   return S.snap?.sessions?.find((s) => sessionKey(s) === key) || fallback || { id: key };
 }
@@ -517,7 +520,11 @@ export function applyNewTargetLayout(layout, opts = {}) {
   } else if (layout.panes && layout.panes.length) {
     T.activePaneId = layout.panes[0].pane_id;
   }
-  const current = paneSession(activeTargetPane());
+  const activeAfter = activeTargetPane();
+  if (activeAfter?.session && T.dormantSession && sessionKey(activeAfter.session) && sessionKey(activeAfter.session) !== sessionKey(T.dormantSession)) {
+    T.dormantSession = activeAfter.session;
+  }
+  const current = paneSession(activeAfter);
   if (layout.controllable && to?.session_id && to.window_id && !sessionHost(current)) {
     S.lastEntered = { kind: "location", loc: layout.location, label: layout.label || "", paneId: T.activePaneId };
   } else if (current && sessionKey(current)) {
@@ -1478,10 +1485,90 @@ export function ensurePaneTurnState(pane) {
       stickToBottom: true,
       draft: "",
       attachments: [],
+      uploadProgress: null,
+      uploadError: "",
     };
     T.paneTurns[pane.pane_id] = st;
   }
   return st;
+}
+
+function upgradePaneSessionIdentity(pane, resolvedKey) {
+  const T = S.target;
+  if (!T || !pane || !resolvedKey) return;
+  const curSess = paneSession(pane);
+  const prevKey = sessionKey(curSess);
+  if (!resolvedKey || resolvedKey === prevKey) return;
+  const snapMatch = (S.snap?.sessions || []).find((x) => sessionKey(x) === resolvedKey);
+  const slash = resolvedKey.indexOf("/");
+  const nextHost = slash >= 0 ? resolvedKey.slice(0, slash) : (curSess?.host || "");
+  const nextRawId = slash >= 0 ? resolvedKey.slice(slash + 1) : resolvedKey;
+  const nextSess = snapMatch ? { ...snapMatch } : {
+    ...(curSess || {}),
+    id: nextRawId,
+    key: resolvedKey,
+    host: nextHost,
+  };
+  pane.session_id = resolvedKey;
+  pane.session = nextSess;
+  if (T.dormantSession && sessionKey(T.dormantSession) === prevKey) {
+    T.dormantSession = nextSess;
+  }
+  const st = T.paneTurns[pane.pane_id];
+  if (st) st.key = resolvedKey;
+  const tile = T.tileEls[pane.pane_id];
+  const body = tile?.querySelector(".pane-body");
+  if (body && body.dataset.mode === "surface") {
+    body.dataset.sessKey = resolvedKey;
+  }
+  if (S.lastEntered?.kind === "session" && S.lastEntered.key === prevKey) {
+    S.lastEntered = { kind: "session", key: resolvedKey };
+    try { sessionStorage.setItem("ax_last_entered_id", resolvedKey); } catch {}
+  }
+  if (tile) renderPaneFoot(tile, pane, effectivePaneMode(pane), (T.layout?.panes || []).length);
+  renderTargetBar();
+  syncTargetURL(true);
+}
+
+export function reconcileTargetPanesFromSnapshot() {
+  const T = S.target;
+  if (!T || !T.layout || !S.snap) return;
+  const sessions = S.snap.sessions || [];
+  const locations = S.snap.locations || [];
+  for (const pane of (T.layout.panes || [])) {
+    if (!pane?.session_id) continue;
+    const sess = paneSession(pane);
+    if (!sess) continue;
+    const curKey = sessionKey(sess);
+    if (sessions.some((x) => sessionKey(x) === curKey)) continue;
+    const ll = sess.launch_location || pane.session?.launch_location || T.dormantSession?.launch_location;
+    if (!ll || !ll.session_id || !ll.window_id) continue;
+    const host = sessionHost(sess);
+    const locView = locations.find((lv) =>
+      (lv.host || "") === host &&
+      lv.session_id === ll.session_id &&
+      lv.window_id === ll.window_id &&
+      (!ll.instance || lv.instance === ll.instance || (host && lv.instance === `${host}::${ll.instance}`))
+    );
+    if (!locView || !locView.key) continue;
+    const candidates = sessions.filter((x) =>
+      x.state === "live" &&
+      (x.host || "") === host &&
+      x.location_key === locView.key &&
+      sessionKey(x) !== curKey
+    );
+    let match = null;
+    if (candidates.length === 1) {
+      match = candidates[0];
+    } else if (candidates.length > 1 && sess.harness) {
+      const byHarness = candidates.filter((x) => x.harness === sess.harness);
+      if (byHarness.length === 1) match = byHarness[0];
+    }
+    if (match) {
+      upgradePaneSessionIdentity(pane, sessionKey(match));
+      if (effectivePaneMode(pane) === "surface") loadPaneTurns(pane, false);
+    }
+  }
 }
 
 export async function loadPaneTurns(pane, showSpinner = false) {
@@ -1499,6 +1586,9 @@ export async function loadPaneTurns(pane, showSpinner = false) {
   try {
     const data = await api(sessionPath(paneSession(pane), "/turns?limit=80&tools=1"));
     if (S.target !== T || T.paneTurns[pane.pane_id] !== st || st.reqSeq !== seq) return;
+    if (data.resolved_id && data.resolved_id !== sessionKey(paneSession(pane))) {
+      upgradePaneSessionIdentity(pane, data.resolved_id);
+    }
     const sess = paneSession(pane);
     st.turns = data.turns || [];
     st.liveStatus = data.live_status || null;
@@ -1520,7 +1610,7 @@ export async function loadPaneTurns(pane, showSpinner = false) {
     renderPaneSurface(pane);
     const pending = st.pendingVisit;
     st.pendingVisit = null;
-    if (pending && T.activePaneId === pane.pane_id) return acknowledgeSession(pending);
+    if (pending && T.activePaneId === pane.pane_id) return acknowledgeSession(paneSession(pane) || pending);
   } catch (err) {
     if (S.target !== T || T.paneTurns[pane.pane_id] !== st || st.reqSeq !== seq) return;
     st.loading = false;
@@ -1733,8 +1823,9 @@ export function renderTargetCanvas() {
       const paneFileIn = tile.querySelector(".pane-file-in");
       paneFileIn?.addEventListener("change", () => {
         const p = targetPaneById(pid);
-        if (p && paneFileIn.files?.length) uploadPaneFiles(p, paneFileIn.files);
+        const picked = Array.from(paneFileIn.files || []);
         paneFileIn.value = "";
+        if (p && picked.length) uploadPaneFiles(p, picked);
       });
       tile.addEventListener("mousedown", () => selectTargetPane(pid, true));
       bindPaneDropAndPaste(tile, pid);
@@ -2071,6 +2162,35 @@ export function removeQuotedToken(text, token) {
   return src.slice(0, start) + src.slice(end);
 }
 
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
+function uploadFormDataWithProgress(url, fd, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url, true);
+    xhr.withCredentials = true;
+    xhr.timeout = 120000;
+    if (xhr.upload && typeof onProgress === "function") {
+      xhr.upload.addEventListener("progress", (ev) => {
+        if (ev.lengthComputable) onProgress(ev.loaded, ev.total);
+      });
+    }
+    xhr.addEventListener("load", () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        reject(new Error(data.error || `Upload failed (HTTP ${xhr.status})`));
+      }
+    });
+    xhr.addEventListener("error", () => reject(new Error("Upload failed (network error)")));
+    xhr.addEventListener("timeout", () => reject(new Error("Upload timed out")));
+    xhr.addEventListener("abort", () => reject(new Error("Upload cancelled")));
+    xhr.send(fd);
+  });
+}
+
 function renderPaneAttachments(pane) {
   const T = S.target;
   if (!T || !pane) return;
@@ -2080,27 +2200,58 @@ function renderPaneAttachments(pane) {
   if (!strip) return;
   const st = ensurePaneTurnState(pane);
   const items = st.attachments || [];
-  if (!items.length) {
+  const prog = st.uploadProgress;
+  const upErr = st.uploadError;
+  const attachBtn = tile.querySelector('[data-act="attach"]');
+  if (attachBtn) attachBtn.classList.toggle("is-busy", !!prog);
+  if (!items.length && !prog && !upErr) {
     strip.hidden = true;
     strip.innerHTML = "";
     return;
   }
   strip.hidden = false;
-  strip.innerHTML = items.map((att, idx) => {
+  const parts = [];
+  if (prog) {
+    const pctText = prog.pct >= 0 ? `${prog.pct}%` : "";
+    const bytesText = prog.total > 0 ? `${humanBytes(prog.loaded)} / ${humanBytes(prog.total)}` : "";
+    const detail = [pctText, bytesText].filter(Boolean).join(" · ");
+    parts.push(`<div class="attach-chip attach-progress">
+      <span class="spin-glyph surf-live-spin" aria-hidden="true">${SPINNER[S.frame % SPINNER.length]}</span>
+      <span class="attach-meta">
+        <span class="attach-name">Uploading ${esc(prog.label)}</span>
+        <span class="attach-size">${esc(detail || "starting…")}</span>
+      </span>
+    </div>`);
+  }
+  if (upErr) {
+    parts.push(`<div class="attach-chip attach-err" role="alert">
+      <span class="attach-meta">
+        <span class="attach-name">${esc(upErr)}</span>
+      </span>
+      <button type="button" class="attach-rm" data-att-err-clr="1" title="Dismiss upload error" aria-label="Dismiss upload error">×</button>
+    </div>`);
+  }
+  items.forEach((att, idx) => {
     const thumbSrc = att.blobURL || att.preview_url || "";
     const thumb = att.kind === "image" && thumbSrc
       ? `<button type="button" class="attach-thumb-btn" data-media-open="1" data-media-src="${esc(att.preview_url || thumbSrc)}" data-media-path="${esc(att.path)}" data-media-kind="image" data-media-name="${esc(att.name)}" title="Preview ${esc(att.name)}"><img src="${esc(thumbSrc)}" alt="${esc(att.name)}"></button>`
       : `<span class="attach-file-ico">${ATTACH_FILE_SVG}</span>`;
-    return `<div class="attach-chip" data-att-idx="${idx}">
+    parts.push(`<div class="attach-chip" data-att-idx="${idx}">
       ${thumb}
       <button type="button" class="attach-meta" data-copy-path="${esc(att.path)}" title="Click to copy path: ${esc(att.path)}">
         <span class="attach-name">${esc(att.name)}</span>
         <span class="attach-size">${esc(humanBytes(att.size))}</span>
       </button>
       <button type="button" class="attach-rm" data-att-rm="${idx}" title="Remove attachment" aria-label="Remove attachment">×</button>
-    </div>`;
-  }).join("");
+    </div>`);
+  });
+  strip.innerHTML = parts.join("");
 
+  strip.querySelector("[data-att-err-clr]")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    st.uploadError = "";
+    renderPaneAttachments(pane);
+  });
   strip.querySelectorAll("[data-att-rm]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2147,10 +2298,27 @@ export async function uploadPaneFiles(pane, fileList) {
     if (S.readOnly) flash("read-only mode", true);
     return;
   }
-  const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
-  if (!files.length) return;
+  const st = ensurePaneTurnState(pane);
+  const rawFiles = Array.from(fileList || []).filter(Boolean);
+  if (!rawFiles.length) return;
+  const files = rawFiles.filter((f) => f.size > 0);
+  const setUploadErr = (msg) => {
+    st.uploadProgress = null;
+    st.uploadError = msg;
+    renderPaneAttachments(pane);
+    flash(msg, true);
+  };
+  if (!files.length) {
+    setUploadErr("Selected file is empty or not downloaded locally");
+    return;
+  }
   if (files.length > 10) {
-    flash("Attach at most 10 files at a time", true);
+    setUploadErr("Attach at most 10 files at a time");
+    return;
+  }
+  const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
+  if (totalBytes > MAX_ATTACHMENT_BYTES) {
+    setUploadErr(`Upload exceeds ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MiB limit (${humanBytes(totalBytes)})`);
     return;
   }
   const pid = pane.pane_id;
@@ -2161,20 +2329,42 @@ export async function uploadPaneFiles(pane, fileList) {
   const uploadURL = sess && sessKeyBefore ? sessionPath(sess, "/attachments") : "/api/v1/attachments";
   const fd = new FormData();
   for (const f of files) fd.append("file", f, f.name || "attachment");
-  flash(`uploading ${files.length} file${files.length === 1 ? "" : "s"}…`);
+  const label = files.length === 1 ? (files[0].name || "file") : `${files.length} files`;
+  st.uploadError = "";
+  st.uploadProgress = { label, loaded: 0, total: totalBytes, pct: 0 };
+  renderPaneAttachments(pane);
+  flash(`uploading ${label} (${humanBytes(totalBytes)})…`);
 
   let data;
+  let lastProgressRender = 0;
   try {
-    const res = await fetch(uploadURL, { method: "POST", credentials: "same-origin", body: fd });
-    data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    data = await uploadFormDataWithProgress(uploadURL, fd, (loaded, total) => {
+      if (S.target !== T) return;
+      const now = Date.now();
+      const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : -1;
+      if (pct < 100 && now - lastProgressRender < 120) return;
+      lastProgressRender = now;
+      st.uploadProgress = { label, loaded, total: total || totalBytes, pct };
+      const curP = targetPaneById(pid);
+      if (curP) renderPaneAttachments(curP);
+    });
   } catch (err) {
-    flash(err.message || "upload failed", true);
+    st.uploadProgress = null;
+    st.uploadError = err.message || "upload failed";
+    const curP = targetPaneById(pid);
+    if (S.target === T && curP) renderPaneAttachments(curP);
+    flash(st.uploadError, true);
     return;
   }
+  st.uploadProgress = null;
+  st.uploadError = "";
 
   const uploaded = Array.isArray(data.attachments) ? data.attachments : [];
-  if (!uploaded.length) return;
+  if (!uploaded.length) {
+    const curP = targetPaneById(pid);
+    if (S.target === T && curP) renderPaneAttachments(curP);
+    return;
+  }
   const quoted = uploaded.map((a) => quotePathForPrompt(a.path));
   const rawJoined = uploaded.map((a) => String(a.path || "").replace(/[\x00-\x1f\x7f]/g, "")).join("\n");
   let copied = false;
@@ -2189,7 +2379,8 @@ export async function uploadPaneFiles(pane, fileList) {
   const locNow = serializeLocation(T.layout?.location);
   const locNowKey = `${locNow.instance || ""}|${locNow.session_id || ""}|${locNow.window_id || ""}`;
   const curPane = targetPaneById(pid);
-  if (locNowKey !== locBeforeKey || !curPane || sessionKey(paneSession(curPane)) !== sessKeyBefore) {
+  const samePaneSession = !!curPane && (sessionKey(paneSession(curPane)) === sessKeyBefore || T.paneTurns[pid] === st);
+  if (locNowKey !== locBeforeKey || !samePaneSession) {
     flash(`${copied ? "uploaded & copied" : "uploaded"} ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`}`);
     return;
   }
@@ -2207,22 +2398,22 @@ export async function uploadPaneFiles(pane, fileList) {
     return;
   }
 
-  const st = ensurePaneTurnState(curPane);
-  if (!Array.isArray(st.attachments)) st.attachments = [];
+  const curSt = ensurePaneTurnState(curPane);
+  if (!Array.isArray(curSt.attachments)) curSt.attachments = [];
   uploaded.forEach((att, i) => {
     const srcFile = files[i];
     const blobURL = att.kind === "image" && srcFile ? URL.createObjectURL(srcFile) : "";
-    st.attachments.push({ ...att, quoted: quoted[i], blobURL });
+    curSt.attachments.push({ ...att, quoted: quoted[i], blobURL });
   });
   const tile = T.tileEls[pid];
   const ta = tile?.querySelector(".surf-cmd-in");
   if (ta && ta.isConnected) {
     insertPathsIntoTextarea(ta, quoted);
-    st.draft = ta.value;
+    curSt.draft = ta.value;
     tile?.querySelector(".surf-send-btn")?.classList.toggle("is-empty", !ta.value.trim());
   } else {
-    const lead = st.draft && !/\s$/.test(st.draft) ? " " : "";
-    st.draft = (st.draft || "") + lead + quoted.join(" ") + " ";
+    const lead = curSt.draft && !/\s$/.test(curSt.draft) ? " " : "";
+    curSt.draft = (curSt.draft || "") + lead + quoted.join(" ") + " ";
   }
   renderPaneAttachments(curPane);
   flash(`${copied ? "attached & copied" : "attached"} ${uploaded.length === 1 ? uploaded[0].name : `${uploaded.length} files`}`);
@@ -2290,12 +2481,14 @@ export function buildPaneSurfaceDOM(body, pane) {
     </div>
     <div class="surf-alert" hidden></div>
     <div class="surf-body">
-      <div class="surf-scroll"></div>
+      <div class="surf-scroll">
+        <div class="surf-turns"></div>
+        <div class="surf-status-dock" hidden></div>
+      </div>
       <button type="button" class="surf-jump-btn" title="Jump to latest output" inert>↓ Latest</button>
     </div>
     <div class="surf-dock"${S.readOnly ? " hidden" : ""}>
       <div class="surf-composer-wrap">
-        <div class="surf-status-dock" hidden></div>
         <form class="surf-cmd"${S.readOnly ? " hidden" : ""}>
           <div class="surf-composer-card">
             <div class="surf-attach-strip" hidden></div>
@@ -2424,8 +2617,9 @@ export function buildPaneSurfaceDOM(body, pane) {
   });
   fileIn?.addEventListener("change", () => {
     const p = targetPaneById(pid);
-    if (p && fileIn.files?.length) uploadPaneFiles(p, fileIn.files);
+    const picked = Array.from(fileIn.files || []);
     fileIn.value = "";
+    if (p && picked.length) uploadPaneFiles(p, picked);
   });
 
   const statusDock = body.querySelector(".surf-status-dock");
@@ -2447,6 +2641,7 @@ export function buildPaneSurfaceDOM(body, pane) {
       st.liveGutsOpen = !st.liveGutsOpen;
       st.stepsExpanded = st.liveGutsOpen;
       renderPaneStatusDock(body.querySelector(".surf-wrap"), p, paneSession(p), st);
+      if (st.liveGutsOpen && st.stickToBottom) pinSurfaceBottom(sc, st);
     }
   });
   statusDock?.addEventListener("toggle", (ev) => {
@@ -2922,15 +3117,17 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   }
 
   if (!statusEl) return;
+  const sc = wrap.querySelector(".surf-scroll");
+  if (dockWrap) dockWrap.hidden = !!S.readOnly;
   if (!showDock) {
+    const wasVisible = !statusEl.hidden;
     statusEl.hidden = true;
     if (statusEl.innerHTML) statusEl.innerHTML = "";
     st.statusSig = "";
-    if (dockWrap) dockWrap.hidden = !!S.readOnly;
+    if (wasVisible && sc) syncSurfacePosition(sc, st);
     return;
   }
 
-  if (dockWrap) dockWrap.hidden = false;
   statusEl.hidden = false;
 
   const summary = ls?.summary || (working ? "Working…" : "");
@@ -3040,6 +3237,13 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   statusEl._rendering = true;
   statusEl.innerHTML = parts.join("");
   statusEl._rendering = false;
+  if (sc) {
+    if (st.stickToBottom !== false && !(st.searchQuery || "").trim()) {
+      pinSurfaceBottom(sc, st);
+    } else {
+      syncSurfacePosition(sc, st);
+    }
+  }
 }
 
 export function renderPaneSurface(pane) {
@@ -3184,8 +3388,9 @@ export function renderPaneSurface(pane) {
     streamHTML = `<div class="surf-stream">${blocks.join("")}</div>`;
   }
 
+  const turnsEl = sc.querySelector(".surf-turns") || sc;
   sc._rendering = true;
-  sc.innerHTML = streamHTML;
+  turnsEl.innerHTML = streamHTML;
   sc._rendering = false;
 
   const cntEl = wrap.querySelector(".surf-search-cnt");

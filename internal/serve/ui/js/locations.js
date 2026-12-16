@@ -284,6 +284,32 @@ export function locIndex() {
   return i >= 0 ? i : 0;
 }
 
+function scrollLocationRowIntoView(list, activeEl, idx) {
+  if (!list || !activeEl) return;
+  const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
+  if (idx <= 0) {
+    list.scrollTop = 0;
+    return;
+  }
+  if (idx >= S.locRows.length - 1) {
+    list.scrollTop = maxTop;
+    return;
+  }
+  const listRect = list.getBoundingClientRect();
+  const visTop = listRect.top;
+  const visBottom = listRect.top + list.clientHeight;
+  const rowRect = activeEl.getBoundingClientRect();
+  const prevSib = activeEl.previousElementSibling;
+  const topTarget = prevSib && prevSib.classList.contains("loc-group-hdr")
+    ? prevSib.getBoundingClientRect().top
+    : rowRect.top;
+  if (topTarget < visTop) {
+    list.scrollTop = Math.max(0, list.scrollTop - Math.ceil(visTop - topTarget));
+  } else if (rowRect.bottom > visBottom) {
+    list.scrollTop = Math.min(maxTop, list.scrollTop + Math.ceil(rowRect.bottom - visBottom));
+  }
+}
+
 export function selectLocByIndex(idx) {
   if (!S.locRows.length) return;
   idx = Math.max(0, Math.min(S.locRows.length - 1, idx));
@@ -291,8 +317,10 @@ export function selectLocByIndex(idx) {
   if (nextKey !== S.locSelectedKey) {
     S.marks.clear();
     S.visual = null;
+    S.forceScrollCursor = true;
   }
   S.locSelectedKey = nextKey;
+  S.forceScrollLoc = true;
   recomputeAndRender();
 }
 
@@ -441,10 +469,11 @@ export function renderLocations() {
     patchKeyedList(list, entries);
   }
 
-  if (S.locSelectedKey !== S.lastScrolledLocKey) {
+  if (S.forceScrollLoc || S.locSelectedKey !== S.lastScrolledLocKey) {
+    S.forceScrollLoc = false;
     S.lastScrolledLocKey = S.locSelectedKey;
     const activeEl = list._keyedMap ? list._keyedMap.get(S.locSelectedKey) : list.querySelector(`.loc-row[data-i="${idx}"]`);
-    if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+    if (activeEl) scrollLocationRowIntoView(list, activeEl, idx);
   }
 }
 

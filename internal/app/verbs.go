@@ -170,6 +170,12 @@ func (a App) Send(args []string) {
 	if _, inv, snapErr := adopt.Snapshot(m, sessions, cfg.HarnessNames()); snapErr == nil && inv != nil {
 		if p, ok := inv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
 			target = p.ID
+		} else if !strings.HasPrefix(id, "%") {
+			if _, _, dInv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && dInv != nil {
+				if p, ok := dInv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
+					target = p.ID
+				}
+			}
 		} else if strings.HasPrefix(id, "%") {
 			exitf(1, "ax send: session %q is not running in a verified agent pane", id)
 			return
@@ -337,6 +343,7 @@ func readValueFlag(arg string) bool {
 
 type readRow struct {
 	ID         string              `json:"id"`
+	ResolvedID string              `json:"resolved_id,omitempty"`
 	Turns      []session.NormTurn  `json:"turns"`
 	Cursor     int                 `json:"cursor"`
 	LiveStatus *session.LiveStatus `json:"live_status,omitempty"`
@@ -388,6 +395,15 @@ func (a App) Read(args []string) {
 		return
 	}
 	if errors.Is(err, errReadNoMatch) && o.format == "json" {
+		if !adopt.IsNativeID(id) {
+			if adoptedID := a.resolveAdoptedPaneSession(cfg, sessions, id); adoptedID != "" {
+				if realTarget, rErr := readTarget(cfg, sessions, adoptedID, o); rErr == nil {
+					ls := a.computeReadLiveStatus(cfg, sessions, realTarget)
+					readOnceWithID(id, realTarget.ID, realTarget, o, ls)
+					return
+				}
+			}
+		}
 		if row, ok := a.readLivePaneFallback(cfg, id); ok {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetEscapeHTML(false)
@@ -466,6 +482,42 @@ func (a App) computeReadLiveStatus(cfg config.Config, sessions []session.Session
 		return nil
 	}
 	return &ls
+}
+
+func (a App) resolveAdoptedPaneSession(cfg config.Config, sessions []session.Session, id string) string {
+	m := mux.ProbeForInventory(a.mux, cfg)
+	if m == nil || !m.Active() {
+		return ""
+	}
+	_, _, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
+	if err != nil || inv == nil {
+		return ""
+	}
+	var paneID, paneLoc string
+	for _, p := range inv.Panes {
+		if p.Tag == id || p.SessionID == id {
+			paneID, paneLoc = p.ID, p.Locator
+			break
+		}
+	}
+	if paneID == "" && paneLoc == "" {
+		return ""
+	}
+	indexed := make(map[string]bool, len(sessions))
+	for _, s := range sessions {
+		if s.Host == "" && s.LivePane == "" {
+			indexed[s.ID] = true
+		}
+	}
+	for sid, p := range inv.LiveSessions {
+		if !indexed[sid] || sid == id {
+			continue
+		}
+		if (paneID != "" && p.ID == paneID) || (paneLoc != "" && p.Locator == paneLoc) {
+			return sid
+		}
+	}
+	return ""
 }
 
 func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) {
@@ -553,6 +605,10 @@ func parseReadArgs(args []string) (readOpts, string) {
 }
 
 func readOnce(target follow.Target, o readOpts, ls *session.LiveStatus) {
+	readOnceWithID(target.ID, "", target, o, ls)
+}
+
+func readOnceWithID(rowID, resolvedID string, target follow.Target, o readOpts, ls *session.LiveStatus) {
 	if o.trace && o.format == "json" {
 		limit := o.limit
 		if limit <= 0 {
@@ -577,7 +633,7 @@ func readOnce(target follow.Target, o readOpts, ls *session.LiveStatus) {
 			}
 			turns = append(turns, nt)
 		}
-		exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: target.ID, Turns: turns, Cursor: cursor, LiveStatus: ls}), 1, "ax:")
+		exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: rowID, ResolvedID: resolvedID, Turns: turns, Cursor: cursor, LiveStatus: ls}), 1, "ax:")
 		return
 	}
 	since := o.since
@@ -595,7 +651,7 @@ func readOnce(target follow.Target, o readOpts, ls *session.LiveStatus) {
 		}
 		return
 	}
-	exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: target.ID, Turns: turns, Cursor: cursor, LiveStatus: ls}), 1, "ax:")
+	exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: rowID, ResolvedID: resolvedID, Turns: turns, Cursor: cursor, LiveStatus: ls}), 1, "ax:")
 }
 
 func readTarget(cfg config.Config, sessions []session.Session, id string, o readOpts) (follow.Target, error) {

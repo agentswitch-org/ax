@@ -63,12 +63,13 @@ const authCookieName = "ax_session"
 type Options struct {
 	Service          *service.Service
 	Token            string
-	Auth             Authenticator   // optional custom auth provider(s); defaults to TokenAuthenticator(Token)
-	Cookies          *SessionCookies // optional shared cookie manager for stream cancellation on logout
-	Proxy            *ProxyPolicy    // optional prebuilt reverse-proxy & origin policy
-	PublicURL        string          // optional external base URL (e.g. https://ax.example.com)
-	TrustedProxies   []string        // CIDR/IP allowlist for X-Forwarded-* and trusted SSO headers
-	TrustedOrigins   []string        // additional allowed Origin headers
+	Auth             Authenticator
+	PeerAuth         *PeerAuthenticator
+	Cookies          *SessionCookies
+	Proxy            *ProxyPolicy // optional prebuilt reverse-proxy & origin policy
+	PublicURL        string       // optional external base URL (e.g. https://ax.example.com)
+	TrustedProxies   []string     // CIDR/IP allowlist for X-Forwarded-* and trusted SSO headers
+	TrustedOrigins   []string     // additional allowed Origin headers
 	OIDC             *OIDCAuthenticator
 	LogoutURL        string // optional post-logout redirect URL (e.g. /oauth2/sign_out)
 	ReadOnly         bool
@@ -87,6 +88,7 @@ type Options struct {
 type Server struct {
 	svc              *service.Service
 	auth             Authenticator
+	peerAuth         *PeerAuthenticator
 	cookies          *SessionCookies
 	proxy            *ProxyPolicy
 	oidc             *OIDCAuthenticator
@@ -144,6 +146,7 @@ func New(opts Options) (*Server, error) {
 	s := &Server{
 		svc:              opts.Service,
 		auth:             auth,
+		peerAuth:         opts.PeerAuth,
 		cookies:          cookies,
 		proxy:            proxy,
 		oidc:             opts.OIDC,
@@ -242,6 +245,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /assets/addon-fit.js", serveAsset("application/javascript; charset=utf-8", xtermFitJS))
 	}
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/peers/connect", s.handlePeerConnect)
 	s.mux.HandleFunc("POST /api/v1/auth", s.requireSameOrigin(s.handleAuth))
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireSameOrigin(s.handleLogout))
 	if s.oidc != nil {
@@ -497,6 +501,9 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"id": id, "turns": turns}
+	if canonical := s.svc.CanonicalSessionKey(id); canonical != "" && canonical != id {
+		resp["resolved_id"] = canonical
+	}
 	if !liveStatus.Empty() {
 		resp["live_status"] = liveStatus
 	}
