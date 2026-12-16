@@ -842,3 +842,56 @@ func TestCompositeZellijLaunchInParentAndRejectsForeignInstance(t *testing.T) {
 		t.Fatalf("expected zellij new-pane agent launch in composite parent launch:\n%s", calls)
 	}
 }
+
+func TestZellijRestoreSplitHeadlessTagsAndDeduplicates(t *testing.T) {
+	log, file := fakeZellij(t)
+	t.Setenv("ZELLIJ", "")
+	t.Setenv("ZELLIJ_SESSION_NAME", "")
+	t.Setenv("ZELLIJ_PANE_ID", "")
+	writeZellijPanes(t, file, []zellijPane{{ID: 7, TabID: 3, TabName: "work", Command: "zsh", Cwd: "/work"}})
+
+	dst := Location{SessionID: "fixture", Session: "fixture", WindowID: "3", Window: "work"}
+	req := AgentPlacement{
+		Agent:   "devbox/rem-9",
+		Dir:     "/repo",
+		Command: "exec ssh old-box -- ax attach rem-9",
+	}
+	var z zellij
+	if err := z.RestoreSplit(dst, req); err != nil {
+		t.Fatalf("headless zellij.RestoreSplit failed: %v", err)
+	}
+	calls := readFile(t, log)
+	marker := restoreWrapperMarker(req.Agent)
+	for _, want := range []string{
+		"<--session><fixture><action><new-pane><--tab-id><3><--no-focus><--name><ax-session:devbox/rem-9><--cwd></repo><--></bin/sh><-c><exec ssh old-box -- ax attach rem-9><" + marker + ">",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("missing %s in zellij calls:\n%s", want, calls)
+		}
+	}
+	if strings.Contains(calls, "focus-pane-id") || strings.Contains(calls, "switch-session") {
+		t.Fatalf("headless RestoreSplit unexpectedly focused a pane:\n%s", calls)
+	}
+
+	writeZellijPanes(t, file, []zellijPane{
+		{ID: 7, TabID: 3, TabName: "work", Command: "zsh", Cwd: "/work"},
+		{ID: 9, TabID: 3, TabName: "work", Title: "ax-session:devbox/rem-9", Command: "/bin/sh", Start: "/bin/sh -c 'exec ssh old-box -- ax attach rem-9' " + marker, Cwd: "/repo"},
+	})
+	if err := os.WriteFile(log, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.RestoreSplit(dst, req); err != nil {
+		t.Fatalf("second zellij.RestoreSplit on booting wrapper failed: %v", err)
+	}
+	if got := readFile(t, log); strings.Contains(got, "<new-pane>") && strings.Contains(got, "<--tab-id>") {
+		t.Fatalf("second zellij.RestoreSplit duplicate-launched while wrapper was booting:\n%s", got)
+	}
+
+	c := NewComposite([]string{"tmux", "zellij"})
+	if err := c.(SplitRestorer).RestoreSplit(wrapCompositeLocation("zellij", dst), req); err != nil {
+		t.Fatalf("composite zellij RestoreSplit on booting wrapper failed: %v", err)
+	}
+	if got := readFile(t, log); strings.Contains(got, "<new-pane>") && strings.Contains(got, "<--tab-id>") {
+		t.Fatalf("composite zellij RestoreSplit duplicate-launched while wrapper was booting:\n%s", got)
+	}
+}

@@ -298,13 +298,17 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 		if pane.PID != 0 && !names[name] && (names[pane.Cmd] || proc.PID == info.Shell) {
 			continue
 		}
-		pane.PID, pane.Cmd, pane.Start = proc.PID, name, proc.Cmdline
+		start := proc.Cmdline
+		if start == "" && len(proc.Argv) > 0 {
+			start = strings.Join(proc.Argv, " ")
+		}
+		pane.PID, pane.Cmd, pane.Start = proc.PID, name, start
 		pane.Cwd = cmp.Or(proc.Cwd, pane.Cwd)
 	}
 	tag := herdrSession(p.Tokens)
 	if pane.Shell() {
 		pane.Agent, pane.AgentStatus = "", ""
-		if tag != "" && startMatchesAgent(pane.Start, tag) {
+		if tag != "" && strings.ToLower(strings.TrimSpace(pane.Cmd)) == "sh" && strings.Contains(pane.Start, restoreWrapperMarker(tag)) {
 			pane.Tag = tag
 		}
 		return pane
@@ -549,9 +553,16 @@ func (h herdr) launchWithConfig(cfg config.Config, workspace, replaceTab string,
 	if strings.TrimSpace(a.Command) == "" {
 		return herdrPane{}, fmt.Errorf("refusing to open an empty Herdr command")
 	}
+	marker := "ax"
+	if a.Agent != "" {
+		marker = restoreWrapperMarker(a.Agent)
+	}
 	command := []string{"/bin/sh", "-c", a.Command}
+	if a.Agent != "" {
+		command = append(command, marker)
+	}
 	if !directExit && !cfg.MuxCloseOnExit {
-		command = []string{"/bin/sh", "-c", `/bin/sh -c "$1"; exec "${SHELL:-/bin/sh}" -l`, "ax", a.Command}
+		command = []string{"/bin/sh", "-c", `/bin/sh -c "$1" "$0"; exec "${SHELL:-/bin/sh}" -l`, marker, a.Command}
 	}
 	node := herdrParams{"type": "pane", "command": command}
 	if a.Dir != "" {

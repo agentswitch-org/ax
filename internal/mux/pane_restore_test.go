@@ -174,16 +174,29 @@ func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(
 	}
 
 	herdrTok := map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-h1"))}
-	var bootInfo, fallbackInfo herdrProcessInfo
+	var bootInfo, fallbackInfo, unrelatedScriptInfo herdrProcessInfo
 	bootInfo.Processes = append(bootInfo.Processes, struct {
 		PID                int
 		Name, Cmdline, Cwd string
 		Argv               []string
-	}{PID: 50, Name: "sh", Cmdline: `/bin/sh -c "claude --resume sess-h1"`})
+	}{PID: 50, Name: "sh", Cmdline: `/bin/sh -c "claude --resume sess-h1" ` + restoreWrapperMarker("sess-h1")})
 	herdrBoot := herdrInventoryPane(herdrPane{ID: "p1", Tokens: herdrTok}, bootInfo, map[string]bool{"claude": true}, nil)
 	if !isRestoreWrapperPane(herdrBoot, "sess-h1") {
 		t.Fatalf("expected starting Herdr shell wrapper to be detected as live: %+v", herdrBoot)
 	}
+
+	remoteTok := map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("devbox/rem-9"))}
+	var remoteBootInfo herdrProcessInfo
+	remoteBootInfo.Processes = append(remoteBootInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 52, Name: "sh", Cmdline: `/bin/sh -c "exec ssh old-box -- ax attach rem-9" ` + restoreWrapperMarker("devbox/rem-9")})
+	herdrRemoteBoot := herdrInventoryPane(herdrPane{ID: "p3", Tokens: remoteTok}, remoteBootInfo, map[string]bool{"claude": true}, nil)
+	if !isRestoreWrapperPane(herdrRemoteBoot, "devbox/rem-9") {
+		t.Fatalf("expected starting remote Herdr shell wrapper with mismatched SSH target to be detected as live: %+v", herdrRemoteBoot)
+	}
+
 	fallbackInfo.Processes = append(fallbackInfo.Processes, struct {
 		PID                int
 		Name, Cmdline, Cwd string
@@ -193,6 +206,16 @@ func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(
 	if isRestoreWrapperPane(herdrFallback, "sess-h1") {
 		t.Fatalf("expected post-exit Herdr shell not to count as booting wrapper: %+v", herdrFallback)
 	}
+
+	unrelatedScriptInfo.Processes = append(unrelatedScriptInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 53, Name: "sh", Cmdline: `/bin/sh /tmp/inspect-sess-h1.sh`})
+	herdrUnrelated := herdrInventoryPane(herdrPane{ID: "p4", Tokens: herdrTok}, unrelatedScriptInfo, map[string]bool{"claude": true}, nil)
+	if herdrUnrelated.Tag != "" || isRestoreWrapperPane(herdrUnrelated, "sess-h1") {
+		t.Fatalf("expected unrelated shell referencing session ID on stale-tagged Herdr pane not to count as live: %+v", herdrUnrelated)
+	}
 }
 
 type testWindowActionsMux struct {
@@ -201,11 +224,11 @@ type testWindowActionsMux struct {
 	newCmds []string
 }
 
-func (m *testWindowActionsMux) Inventory() (Inventory, error)             { return m.inv, nil }
-func (m *testWindowActionsMux) FocusLocation(Location) (string, error)    { return "", nil }
-func (m *testWindowActionsMux) NewPane(_ Location, cmd string) error      { m.newCmds = append(m.newCmds, cmd); return nil }
+func (m *testWindowActionsMux) Inventory() (Inventory, error)          { return m.inv, nil }
+func (m *testWindowActionsMux) FocusLocation(Location) (string, error) { return "", nil }
+func (m *testWindowActionsMux) NewPane(_ Location, cmd string) error   { m.newCmds = append(m.newCmds, cmd); return nil }
 
-func TestRestoreSplitWithAgentPlacerSupportsWindowActions(t *testing.T) {
+func TestRestoreSplitWithAgentPlacerRejectsUntaggedWindowActionsOnly(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dst := Location{Instance: "zj1", SessionID: "s1", Session: "work", WindowID: "tab1", Window: "dev"}
 	zm := &testWindowActionsMux{
@@ -214,10 +237,10 @@ func TestRestoreSplitWithAgentPlacerSupportsWindowActions(t *testing.T) {
 			Windows: map[string]LocationRecord{dst.Key(): {Location: dst}},
 		},
 	}
-	if err := RestoreSplitWithAgentPlacer(zm, dst, AgentPlacement{Agent: "sess-zj", Dir: "/tmp", Command: "claude --resume sess-zj"}); err != nil {
-		t.Fatalf("RestoreSplitWithAgentPlacer WindowActions: %v", err)
+	if err := RestoreSplitWithAgentPlacer(zm, dst, AgentPlacement{Agent: "sess-zj", Dir: "/tmp", Command: "claude --resume sess-zj"}); err == nil {
+		t.Fatal("expected WindowActions-only backend without SplitRestorer/AgentPlacer to be rejected")
 	}
-	if len(zm.newCmds) != 1 {
-		t.Fatalf("expected 1 NewPane call, got %v", zm.newCmds)
+	if len(zm.newCmds) != 0 {
+		t.Fatalf("expected 0 NewPane calls, got %v", zm.newCmds)
 	}
 }

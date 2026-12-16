@@ -20,12 +20,18 @@ type PaneRestorer interface {
 	RestoreSplit(dst Location, a AgentPlacement) error
 }
 
+type SplitRestorer interface {
+	RestoreSplit(dst Location, a AgentPlacement) error
+}
+
 type ScrollbackReader interface {
 	ReadScrollback(target string, lines int) (string, error)
 }
 
 var (
 	_ PaneRestorer     = tmux{}
+	_ SplitRestorer    = tmux{}
+	_ SplitRestorer    = zellij{}
 	_ ScrollbackReader = tmux{}
 )
 
@@ -77,6 +83,10 @@ func resolvedTmuxRestoreLockPath(sock string) string {
 func restoreAgentTag(agent string) string {
 	sum := sha256.Sum256([]byte(agent))
 	return hex.EncodeToString(sum[:6])
+}
+
+func restoreWrapperMarker(agent string) string {
+	return "ax-restore-" + restoreAgentTag(agent) + "-"
 }
 
 func isDigits(s string) bool {
@@ -133,7 +143,7 @@ func appendPaneTagCommands(b *strings.Builder, target string, a AgentPlacement) 
 func spillRestoreScript(agent, dir, cmd string) (string, func(), error) {
 	prefix := "ax-restore-"
 	if agent != "" {
-		prefix += restoreAgentTag(agent) + "-"
+		prefix = restoreWrapperMarker(agent)
 	}
 	f, err := os.CreateTemp("", prefix+"*.sh")
 	if err != nil {
@@ -201,19 +211,6 @@ func buildAtomicSplitCond(dst Location) (string, error) {
 	return fmt.Sprintf("#{&&:#{==:#{pid}:#{start_time},%s},#{&&:#{==:#{session_id},%s},#{==:#{window_id},%s}}}", rawInst, dst.SessionID, dst.WindowID), nil
 }
 
-func startMatchesAgent(start, agent string) bool {
-	if agent == "" || start == "" {
-		return false
-	}
-	if strings.Contains(start, agent) {
-		return true
-	}
-	if host, remoteID, ok := strings.Cut(agent, "/"); ok && host != "" && remoteID != "" {
-		return strings.Contains(start, host) && strings.Contains(start, remoteID)
-	}
-	return false
-}
-
 func isRestoreWrapperPane(p Pane, agent string) bool {
 	if agent == "" || p.Tag != agent {
 		return false
@@ -221,7 +218,7 @@ func isRestoreWrapperPane(p Pane, agent string) bool {
 	if strings.ToLower(strings.TrimSpace(p.Cmd)) != "sh" {
 		return false
 	}
-	return strings.Contains(p.Start, "ax-restore-"+restoreAgentTag(agent)+"-") || startMatchesAgent(p.Start, agent)
+	return strings.Contains(p.Start, restoreWrapperMarker(agent))
 }
 
 func liveSessionPane(inv Inventory, agent string) (Pane, bool) {
@@ -256,9 +253,11 @@ func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 }
 
 func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPlacement) error {
-	placer, canPlace := backend.(AgentPlacer)
-	wa, canSplit := backend.(WindowActions)
-	if !canPlace && (!canSplit || !dst.IsTarget() || req.Pane != "" || req.NativePID != 0 || req.Command == "") {
+	if sr, ok := backend.(SplitRestorer); ok {
+		return sr.RestoreSplit(dst, req)
+	}
+	placer, ok := backend.(AgentPlacer)
+	if !ok {
 		return errors.New("multiplexer does not support splitting live Targets for restore")
 	}
 	lockKey := "default"
@@ -282,16 +281,9 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 				return errors.New("confirmed target no longer exists")
 			}
 		}
-		if canPlace {
-			req.NoRelocate = true
-			_, err := placer.PlaceAgent(dst, req)
-			return err
-		}
-		cmd := req.Command
-		if req.Dir != "" {
-			cmd = "cd " + shell.QuotePosix(req.Dir) + " || exit 1; " + cmd
-		}
-		return wa.NewPane(dst, cmd)
+		req.NoRelocate = true
+		_, err := placer.PlaceAgent(dst, req)
+		return err
 	})
 }
 
