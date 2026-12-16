@@ -217,7 +217,11 @@ func (l *locationSidebar) selectRow(r locationRow) {
 		if !r.unlocated && !l.recordMatchesMux(record.Location) {
 			continue
 		}
-		if r.unlocated || allInMux || r.includes(record.Location) || r.liveOnly && live && record.IsTarget() {
+		resurrected, hasResurrected := l.resurrectedLiveFor(record)
+		matches := r.unlocated || allInMux || r.includes(record.Location) ||
+			(r.liveOnly && (live || hasResurrected) && record.IsTarget()) ||
+			(hasResurrected && r.includes(resurrected.Location))
+		if matches {
 			for _, id := range record.Agents {
 				if _, running := l.native[id]; !running && (!latest[id] || slices.Contains(record.Latest, id)) {
 					l.agents[id] = true
@@ -913,6 +917,81 @@ func (l *locationSidebar) distinctRecoveryWindows(rows []locationRow) []location
 	return distinct
 }
 
+// resurrectedLiveFor maps a closed Target record from a prior mux server
+// Instance onto its matching live Target on the current server Instance (e.g.
+// after a tmux failure + tmux-resurrect restored the same session/window under
+// a new server PID/start_time). It only projects dim history for the `o`
+// toggle and never treats stopped Sessions as live processes.
+func (l *locationSidebar) resurrectedLiveFor(closed mux.LocationRecord) (mux.LocationRecord, bool) {
+	if !closed.IsTarget() || closed.Instance == "" || len(l.live) == 0 {
+		return mux.LocationRecord{}, false
+	}
+	if _, isLive := l.live[closed.Key()]; isLive {
+		return mux.LocationRecord{}, false
+	}
+	closedOwner := locationOwner(closed.Location)
+
+	// 1. Exact (owner, Session, Window) match on a different live Instance.
+	var byName []mux.LocationRecord
+	for _, liveRec := range l.live {
+		if !liveRec.IsTarget() || liveRec.Instance == "" || liveRec.Instance == closed.Instance {
+			continue
+		}
+		if locationOwner(liveRec.Location) != closedOwner {
+			continue
+		}
+		if liveRec.Session != "" && liveRec.Session == closed.Session && liveRec.Window != "" && liveRec.Window == closed.Window {
+			byName = append(byName, liveRec)
+		}
+	}
+	if len(byName) == 1 {
+		return byName[0], true
+	}
+	if len(byName) > 1 {
+		for _, liveRec := range byName {
+			if liveRec.WindowIndex == closed.WindowIndex {
+				return liveRec, true
+			}
+		}
+		return byName[0], true
+	}
+
+	// 2. Fallback: exact (owner, Session, WindowIndex) confirmed by overlapping
+	// directories when automatic-rename replaced the window name with a shell.
+	if closed.Session != "" && len(closed.Dirs) > 0 {
+		var byIdx []mux.LocationRecord
+		for _, liveRec := range l.live {
+			if !liveRec.IsTarget() || liveRec.Instance == "" || liveRec.Instance == closed.Instance {
+				continue
+			}
+			if locationOwner(liveRec.Location) != closedOwner {
+				continue
+			}
+			if liveRec.Session == closed.Session && liveRec.WindowIndex == closed.WindowIndex &&
+				(closed.WindowIndex > 0 || len(liveRec.Dirs) > 0) &&
+				sharesLocationDir(closed.Dirs, liveRec.Dirs) {
+				byIdx = append(byIdx, liveRec)
+			}
+		}
+		if len(byIdx) == 1 {
+			return byIdx[0], true
+		}
+	}
+	return mux.LocationRecord{}, false
+}
+
+func sharesLocationDir(a, b []string) bool {
+	for _, da := range a {
+		ca := filepath.Clean(da)
+		for _, db := range b {
+			if ca == filepath.Clean(db) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (l *locationSidebar) rememberedWindows(key string) []locationRow {
 	var choices []locationRow
 	best := -1
@@ -920,8 +999,17 @@ func (l *locationSidebar) rememberedWindows(key string) []locationRow {
 		if !record.IsTarget() || !slices.Contains(record.Agents, key) {
 			continue
 		}
+		_, live := l.live[k]
+		loc := record.Location
+		closed := !live
+		if !live {
+			if resurrected, ok := l.resurrectedLiveFor(record); ok {
+				loc = resurrected.Location
+				closed = false
+			}
+		}
 		priority := 0
-		if l.selected.SessionID != "" && l.selected.includes(record.Location) {
+		if l.selected.SessionID != "" && (l.selected.includes(record.Location) || l.selected.includes(loc)) {
 			priority = 2
 		}
 		if slices.Contains(record.Latest, key) {
@@ -933,8 +1021,7 @@ func (l *locationSidebar) rememberedWindows(key string) []locationRow {
 		if priority > best {
 			best, choices = priority, nil
 		}
-		_, live := l.live[k]
-		choices = append(choices, locationRow{Location: record.Location, closed: !live})
+		choices = append(choices, locationRow{Location: loc, closed: closed})
 	}
 	return choices
 }

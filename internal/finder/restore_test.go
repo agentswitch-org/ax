@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/keys"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -61,5 +62,99 @@ func TestPickerRestoreBannerAndKeyDispatch(t *testing.T) {
 	}
 	if !strings.Contains(view.StripANSI(p.flashText), "Restored 2 sessions") {
 		t.Fatalf("unexpected flashText = %q", view.StripANSI(p.flashText))
+	}
+}
+
+func TestHistoryToggleShowsPreCrashSessionsInResurrectedTargets(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := mousePicker(t, "stacked")
+	scope := "tmux:/tmp/resurrect-o.sock"
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+
+	// Seed prior dead tmux server Instance 100 with two Targets:
+	// - work / ax (winIdx 1) had session "0"
+	// - work / claude (winIdx 2, dir repoB) had session "1"
+	oldW1 := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "ax"}
+	oldW2 := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@2", Window: "claude"}
+	seed := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows: map[string]mux.LocationRecord{
+			oldW1.Key(): {Location: oldW1, WindowIndex: 1, Agents: []string{"0"}, Latest: []string{"0"}, Dirs: []string{repoA}},
+			oldW2.Key(): {Location: oldW2, WindowIndex: 2, Agents: []string{"1"}, Latest: []string{"1"}, Dirs: []string{repoB}},
+		},
+	}
+	if _, err := mux.RememberLocations(seed); err != nil {
+		t.Fatalf("seed prior history: %v", err)
+	}
+
+	// New tmux server Instance 200 after tmux-resurrect:
+	// - work / ax (same name, new Instance & @window_id)
+	// - work / zsh (automatic-rename changed "claude" -> "zsh", same WindowIndex 2 + repoB)
+	newW1 := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "ax"}
+	newW2 := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@11", Window: "zsh"}
+	liveInv := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows: map[string]mux.LocationRecord{
+			newW1.Key(): {Location: newW1, WindowIndex: 1, Dirs: []string{repoA}},
+			newW2.Key(): {Location: newW2, WindowIndex: 2, Dirs: []string{repoB}},
+		},
+	}
+
+	p.locations.hideClosed = true
+	p.applyLocations(&liveInv, nil)
+	p.chooseLocation(locationRow{liveOnly: true})
+
+	// With `o` OFF (hideClosed=true), dead pre-crash sessions stay hidden in Live Locations.
+	if len(p.matches) != 0 {
+		t.Fatalf("expected 0 matches in Live Locations with o off, got %v", p.matches)
+	}
+
+	// Press `o`: Live Locations must reveal BOTH pre-crash sessions as dim history rows.
+	p.handle(ev{t: evRune, r: 'o'})
+	if p.locations.hideClosed {
+		t.Fatal("expected o to toggle hideClosed off")
+	}
+	if len(p.matches) != 2 {
+		t.Fatalf("expected 2 greyed-out pre-crash sessions in Live Locations after o, got %v", p.matches)
+	}
+	for _, id := range []string{"0", "1"} {
+		idx := p.matchIndexOf(id)
+		if idx < 0 {
+			t.Fatalf("missing session %q in Live Locations after o", id)
+		}
+		if !p.locations.historyRow(id) {
+			t.Fatalf("expected session %q to be marked as dim history row", id)
+		}
+		if !strings.Contains(p.rowLine(idx, 120), "\x1b[2;90m") {
+			t.Fatalf("expected session %q row to be dimmed/greyed out", id)
+		}
+	}
+
+	// Selecting live resurrected Target `work / ax` shows session "0" greyed out,
+	// and pressing Enter targets the live resurrected Target `newW1`.
+	p.chooseLocation(locationRow{Location: newW1})
+	if len(p.matches) != 1 || p.Sessions[p.matches[0]].ID != "0" {
+		t.Fatalf("expected session 0 in resurrected work/ax with o on, got %v", p.matches)
+	}
+	p.cursor = 0
+	if !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 1 || p.choice.Picked[0].ID != "0" || p.choice.ResumeLocations["0"] != newW1 {
+		t.Fatalf("expected Enter on greyed-out row to resume into live resurrected Target %+v, got %+v", newW1, p.choice)
+	}
+
+	// Selecting auto-renamed resurrected Target `work / zsh` (WindowIndex 2 + repoB) shows session "1".
+	p.chooseLocation(locationRow{Location: newW2})
+	if len(p.matches) != 1 || p.Sessions[p.matches[0]].ID != "1" {
+		t.Fatalf("expected session 1 in auto-renamed resurrected work/zsh with o on, got %v", p.matches)
+	}
+
+	// Selecting live parent `work` shows both pre-crash sessions greyed out.
+	parentWork := newW1
+	parentWork.WindowID, parentWork.Window = "", ""
+	p.chooseLocation(locationRow{Location: parentWork})
+	if len(p.matches) != 2 {
+		t.Fatalf("expected 2 greyed-out sessions under live parent work with o on, got %v", p.matches)
 	}
 }

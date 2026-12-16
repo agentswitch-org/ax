@@ -282,6 +282,7 @@ type LocationView struct {
 	Origin       bool     `json:"origin,omitempty"`
 	ShellOnly    bool     `json:"shell_only,omitempty"`
 	PaneCount    int      `json:"pane_count,omitempty"`
+	WindowIndex  int      `json:"window_index,omitempty"`
 	WindowLayout string   `json:"window_layout,omitempty"`
 	Agents       []string `json:"agents,omitempty"`
 	Latest       []string `json:"latest,omitempty"`
@@ -440,6 +441,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 				Origin:       originKey != "" && k == originKey,
 				ShellOnly:    shellOnly,
 				PaneCount:    len(ps),
+				WindowIndex:  rec.WindowIndex,
 				WindowLayout: layout,
 				Agents:       slices.Clone(rec.Agents),
 				Latest:       slices.Clone(rec.Latest),

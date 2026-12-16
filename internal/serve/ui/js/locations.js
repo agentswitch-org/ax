@@ -105,6 +105,47 @@ export function buildLocationRows() {
   const activeLocGroup = dims.includes(S.locGroupBy) ? S.locGroupBy : "none";
 
   const byKey = new Map(locs.map((l) => [l.key, l]));
+  // Project closed Targets from prior mux server instances onto matching live
+  // resurrected Targets so toggling `o` reveals dim pre-crash history in Live
+  // Locations, live Parents, and live resurrected Targets.
+  const liveTargets = locs.filter((l) => l.live && l.window_id && l.instance && !l.remote);
+  const sharesDir = (a, b) => {
+    if (!Array.isArray(a) || !Array.isArray(b) || !a.length || !b.length) return false;
+    const setB = new Set(b);
+    return a.some((d) => setB.has(d));
+  };
+  const resurrectedLiveByClosedKey = new Map();
+  for (const l of locs) {
+    if (l.live || !l.window_id || !l.instance || l.remote) continue;
+    const owner = locationOwner(l);
+    const byName = liveTargets.filter((lt) =>
+      lt.instance !== l.instance &&
+      locationOwner(lt) === owner &&
+      lt.session && lt.session === l.session &&
+      lt.window && lt.window === l.window
+    );
+    if (byName.length === 1) {
+      resurrectedLiveByClosedKey.set(l.key, byName[0]);
+      continue;
+    }
+    if (byName.length > 1) {
+      resurrectedLiveByClosedKey.set(l.key, byName.find((lt) => lt.window_index === l.window_index) || byName[0]);
+      continue;
+    }
+    if (l.session && Array.isArray(l.dirs) && l.dirs.length) {
+      const byIdx = liveTargets.filter((lt) =>
+        lt.instance !== l.instance &&
+        locationOwner(lt) === owner &&
+        lt.session === l.session &&
+        (lt.window_index || 0) === (l.window_index || 0) &&
+        ((l.window_index || 0) > 0 || (Array.isArray(lt.dirs) && lt.dirs.length > 0)) &&
+        sharesDir(l.dirs, lt.dirs)
+      );
+      if (byIdx.length === 1) {
+        resurrectedLiveByClosedKey.set(l.key, byIdx[0]);
+      }
+    }
+  }
   const latest = new Map(), history = new Map(), membership = new Map();
   for (const l of locs) {
     for (const [ids, index] of [[l.latest, latest], [l.agents, history]]) {
@@ -119,9 +160,25 @@ export function buildLocationRows() {
   for (const s of sessions) {
     const key = sessionKey(s);
     const current = byKey.get(s.location_key);
-    const places = s.state === "live"
+    let places = s.state === "live"
       ? (current?.live && current.session_id && current.window_id ? [current] : [])
       : latest.get(key) || history.get(key) || (current ? [current] : []);
+    if (s.state !== "live" && places.length) {
+      const expanded = [];
+      const seenKeys = new Set();
+      for (const l of places) {
+        if (!seenKeys.has(l.key)) {
+          seenKeys.add(l.key);
+          expanded.push(l);
+        }
+        const liveMatch = resurrectedLiveByClosedKey.get(l.key);
+        if (liveMatch && !seenKeys.has(liveMatch.key)) {
+          seenKeys.add(liveMatch.key);
+          expanded.push(liveMatch);
+        }
+      }
+      places = expanded;
+    }
     membership.set(key, places);
     const level = s.archived ? 0 : attentionLevel(s);
     for (const l of places) {
