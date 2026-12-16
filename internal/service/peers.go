@@ -52,6 +52,7 @@ type peerSnapshot struct {
 	capability        *wire.Capability
 	ownerKind         string
 	ownerConn         any
+	ownerGen          uint64
 	sessions          []session.Session
 	runtimes          map[string]state.Runtime
 	locations         []LocationView
@@ -1009,6 +1010,7 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 		return false
 	}
 	e.lastForcedRefresh = now
+	startGen := e.ownerGen
 	s.peers.mu.Unlock()
 
 	fetch := s.fetchPeerFn
@@ -1026,20 +1028,21 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 		s.relay.mu.RLock()
 	}
 	s.peers.mu.Lock()
-	if s.relayOwnsHostLocked(cfg, cfgErr, h.Name) {
+	e, ok = s.peers.entries[h.Name]
+	if s.relayOwnsHostLocked(cfg, cfgErr, h.Name) || (ok && e.ownerGen != startGen) {
 		s.peers.mu.Unlock()
 		if s.relay != nil {
 			s.relay.mu.RUnlock()
 		}
 		return false
 	}
-	e, ok = s.peers.entries[h.Name]
 	if !ok {
 		e = &peerSnapshot{ownerKind: "ssh"}
 		s.peers.entries[h.Name] = e
 	} else if e.ownerKind != "" && e.ownerKind != "ssh" {
 		e.ownerKind = "ssh"
 		e.ownerConn = nil
+		e.ownerGen++
 		e.pendingLaunches = nil
 		e.launchAliases = nil
 	} else {
@@ -1286,6 +1289,18 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 		fetch = defaultFetchPeer
 	}
 	for {
+		s.peers.mu.Lock()
+		if s.peers.entries == nil {
+			s.peers.entries = map[string]*peerSnapshot{}
+		}
+		eStart, okStart := s.peers.entries[h.Name]
+		if !okStart {
+			eStart = &peerSnapshot{}
+			s.peers.entries[h.Name] = eStart
+		}
+		startGen := eStart.ownerGen
+		s.peers.mu.Unlock()
+
 		rep, err := fetch(context.Background(), h)
 		now := time.Now()
 		cfg, _, cfgErr := s.configAndMux()
@@ -1295,18 +1310,19 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 			s.relay.mu.RLock()
 		}
 		s.peers.mu.Lock()
-		relayOwned := s.relayOwnsHostLocked(cfg, cfgErr, h.Name)
-		if !relayOwned {
+		e, ok := s.peers.entries[h.Name]
+		staleOwner := s.relayOwnsHostLocked(cfg, cfgErr, h.Name) || (ok && e.ownerGen != startGen)
+		if !staleOwner {
 			if s.peers.entries == nil {
 				s.peers.entries = map[string]*peerSnapshot{}
 			}
-			e, ok := s.peers.entries[h.Name]
 			if !ok {
 				e = &peerSnapshot{ownerKind: "ssh"}
 				s.peers.entries[h.Name] = e
 			} else if e.ownerKind != "" && e.ownerKind != "ssh" {
 				e.ownerKind = "ssh"
 				e.ownerConn = nil
+				e.ownerGen++
 				e.pendingLaunches = nil
 				e.launchAliases = nil
 			} else {
@@ -1321,7 +1337,7 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 				e.dirty = false
 				e.refreshing = false
 			}
-		} else if e := s.peers.entries[h.Name]; e != nil {
+		} else if ok && e != nil {
 			e.dirty = false
 			e.refreshing = false
 		}

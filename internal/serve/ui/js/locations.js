@@ -365,6 +365,7 @@ export function buildLocationRows() {
     ? rows.filter((r) => r.kind !== "group" && (r.path.toLowerCase().includes(q) || r.label.toLowerCase().includes(q) || (r.loc?.host || "").toLowerCase().includes(q)))
     : rows.filter((r) => !r.hiddenByFold);
   if (S.locRows.length && !S.locRows.some((r) => r.key === S.locSelectedKey)) {
+    const prevKey = S.locSelectedKey;
     const hidden = rows.find((r) => r.key === S.locSelectedKey);
     if (hidden && hidden.parentKey && S.locRows.some((r) => r.key === "parent:" + hidden.parentKey)) {
       S.locSelectedKey = "parent:" + hidden.parentKey;
@@ -372,6 +373,11 @@ export function buildLocationRows() {
       S.locSelectedKey = "grp:" + hidden.groupKey;
     } else {
       S.locSelectedKey = S.locRows[0].key;
+    }
+    if (S.locSelectedKey !== prevKey) {
+      S.marks.clear();
+      S.visual = null;
+      S.forceScrollCursor = true;
     }
   }
   return membership;

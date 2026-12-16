@@ -1261,11 +1261,15 @@ export function initEvents() {
         } else if (curLoc.kind === "parent" && curLoc.childCount > 0 && !curLoc.collapsed) {
           toggleLocParentFold(curLoc.parentKey);
         } else if (curLoc.kind === "target" && curLoc.parentKey) {
+          S.marks.clear();
+          S.visual = null;
           S.locSelectedKey = "parent:" + curLoc.parentKey;
           S.forceScrollLoc = true;
           S.forceScrollCursor = true;
           recomputeAndRender();
         } else if (curLoc.kind === "parent" && curLoc.groupKey) {
+          S.marks.clear();
+          S.visual = null;
           S.locSelectedKey = "grp:" + curLoc.groupKey;
           S.forceScrollLoc = true;
           S.forceScrollCursor = true;
@@ -1734,6 +1738,11 @@ export function initEvents() {
     const row = S.locRows[idx];
     if (row && row.kind === "group" && row.groupKey) {
       S.focus = "locations";
+      if (row.key !== S.locSelectedKey) {
+        S.marks.clear();
+        S.visual = null;
+        S.forceScrollCursor = true;
+      }
       S.locSelectedKey = row.key;
       S.forceScrollLoc = true;
       toggleLocGroupFold(row.groupKey);

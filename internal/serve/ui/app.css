@@ -5323,6 +5323,11 @@ strong > .md-code { font-weight: 600; }
     cursor: pointer;
     flex: 0 0 auto;
   }
+  .mob-head-pill.is-accent {
+    border-color: color-mix(in srgb, var(--cyan) 55%, var(--border-strong));
+    background: var(--row-sel);
+    color: var(--cyan);
+  }
   .ax-pane, .ax-pane.active { box-shadow: none; }
   #mobile-pane-strip {
     background: var(--bg);

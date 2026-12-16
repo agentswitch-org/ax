@@ -1674,12 +1674,16 @@ export function renderTargetBar() {
     const prettyBtn = canFlipPretty
       ? `<button type="button" class="mob-head-pill" id="tb-mob-pretty" aria-label="Switch to Pretty view">Pretty</button>`
       : "";
+    const mobUnzoomBtn = layout.zoomed
+      ? `<button type="button" class="mob-head-pill is-accent" id="tb-mob-unzoom" aria-label="Unzoom pane">Zoomed</button>`
+      : "";
     const menuBtn = `<button type="button" class="mob-icon-btn" id="tb-mob-menu" aria-label="Session menu">${MORE_DOTS_SVG}</button>`;
     const rightEl = $("term-bar-right");
-    const rightHTML = [prettyBtn, reloadBtn, menuBtn].filter(Boolean).join("");
+    const rightHTML = [mobUnzoomBtn, prettyBtn, reloadBtn, menuBtn].filter(Boolean).join("");
     if (rightEl && rightEl._lastHTML !== rightHTML) {
       rightEl._lastHTML = rightHTML;
       rightEl.innerHTML = rightHTML;
+      $("tb-mob-unzoom")?.addEventListener("click", () => runTargetAction("zoom_pane"));
       $("tb-mob-pretty")?.addEventListener("click", () => {
         const cur = activeTargetPane();
         if (cur) togglePaneMode(cur.pane_id);
@@ -1803,11 +1807,20 @@ export function openMobileTargetMenu() {
   const canYolo = !!sess && ap?.kind === "agent" && !S.readOnly;
   const yoloPend = sess ? yoloPendingMode(sess) : "";
   const canSwitchMode = S.terminalEnabled && !!ap && (ap.kind === "agent" || !!ap.session_id);
+  const openedTarget = T;
+  const openedLocKey = locCacheKey(layout.location);
+  const openedPaneId = ap ? ap.pane_id : "";
+  const openedSessKey = sessionKey(sess);
+  const canSplit = (layout.controllable || !layout.live) && !S.readOnly;
+  const canToggleZoom = (layout.zoomed || (panes.length > 1 && layout.controllable && !S.readOnly)) && !!ap;
   const canClosePane = panes.length > 1 && layout.controllable && !S.readOnly && !!ap;
   const forkSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="3.5" r="1.75"/><circle cx="11" cy="3.5" r="1.75"/><circle cx="8" cy="12.5" r="1.75"/><path d="M5 5.25v1.4c0 1.4 3 1.7 3 3.35v.75M11 5.25v1.4c0 1.4-3 1.7-3 3.35"/></svg>`;
   const searchSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></svg>`;
   const traceSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M3 8h7M3 11.5h10"/></svg>`;
   const plusSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>`;
+  const splitVSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>`;
+  const splitHSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>`;
+  const zoomSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9"/></svg>`;
 
   const sections = [];
 
@@ -1866,14 +1879,38 @@ export function openMobileTargetMenu() {
       <span class="mob-sheet-lbl">Fork Session</span>
     </button>`);
   }
+  if (actionRows.length) {
+    sections.push(`<div class="mob-sheet-group">${actionRows.join("")}</div>`);
+  }
+
+  const layoutRows = [];
+  if (canToggleZoom) {
+    layoutRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="zoom">
+      <span class="mob-sheet-ico">${zoomSvg}</span>
+      <span class="mob-sheet-lbl">${layout.zoomed ? "Unzoom pane" : "Zoom pane"}</span>
+    </button>`);
+  }
+  if (canSplit) {
+    layoutRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="split-h">
+      <span class="mob-sheet-ico">${splitVSvg}</span>
+      <span class="mob-sheet-lbl">Split side-by-side</span>
+    </button>`);
+    layoutRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="split-v">
+      <span class="mob-sheet-ico">${splitHSvg}</span>
+      <span class="mob-sheet-lbl">Split top &amp; bottom</span>
+    </button>`);
+  }
   if (canClosePane) {
-    actionRows.push(`<button type="button" class="mob-sheet-row is-danger" data-mt-act="close-pane">
+    layoutRows.push(`<button type="button" class="mob-sheet-row is-danger" data-mt-act="close-pane">
       <span class="mob-sheet-ico">×</span>
       <span class="mob-sheet-lbl">Close pane</span>
     </button>`);
   }
-  if (actionRows.length) {
-    sections.push(`<div class="mob-sheet-group">${actionRows.join("")}</div>`);
+  if (layoutRows.length) {
+    sections.push(`<div class="mob-sheet-sec">
+      <div class="mob-sheet-sec-lbl">Layout</div>
+      <div class="mob-sheet-group">${layoutRows.join("")}</div>
+    </div>`);
   }
 
   if (siblings.length > 1 || (layout.controllable && !S.readOnly && siblings.length)) {
@@ -1917,8 +1954,28 @@ export function openMobileTargetMenu() {
     btn.addEventListener("click", () => {
       const act = btn.dataset.mtAct;
       closeModal();
-      const cur = activeTargetPane();
-      const curSess = paneSession(cur) || S.target?.dormantSession;
+      if (act === "settings") {
+        openSettingsModal();
+        return;
+      }
+      if (S.target !== openedTarget || locCacheKey(S.target.layout?.location) !== openedLocKey) {
+        flash("Target changed; action canceled", true);
+        return;
+      }
+      if (act === "new-target") {
+        runTargetAction("new_target");
+        return;
+      }
+      const cur = openedPaneId ? targetPaneById(openedPaneId) : null;
+      if (openedPaneId && !cur) {
+        flash("Pane is no longer open", true);
+        return;
+      }
+      const curSess = (cur ? paneSession(cur) : null) || openedTarget.dormantSession;
+      if (openedSessKey && sessionKey(curSess) !== openedSessKey) {
+        flash("Session changed; action canceled", true);
+        return;
+      }
       if (act === "mode-surface" && cur && effectivePaneMode(cur) !== "surface") {
         togglePaneMode(cur.pane_id);
       } else if (act === "mode-pty" && cur && effectivePaneMode(cur) !== "pty") {
@@ -1928,23 +1985,32 @@ export function openMobileTargetMenu() {
       } else if (act === "stop" && cur) {
         interruptPane(cur);
       } else if (act === "pty-attach" && cur) {
-        S.target?.tileEls?.[cur.pane_id]?.querySelector(".pane-file-in")?.click();
+        openedTarget.tileEls?.[cur.pane_id]?.querySelector(".pane-file-in")?.click();
       } else if (act === "search" && cur) {
         const curSt = ensurePaneTurnState(cur);
         curSt.searchOpen = true;
         renderPaneSurface(cur);
-        const sin = S.target?.tileEls?.[cur.pane_id]?.querySelector(".surf-search-in");
+        const sin = openedTarget.tileEls?.[cur.pane_id]?.querySelector(".surf-search-in");
         sin?.focus();
-      } else if (act === "traces") {
-        toggleAllPaneTraces();
+      } else if (act === "traces" && cur) {
+        if (effectivePaneMode(cur) !== "surface") return;
+        const curSt = ensurePaneTurnState(cur);
+        if (!curSt) return;
+        curSt.traceExpandAll = !curSt.traceExpandAll;
+        curSt.openTraces.clear();
+        curSt.closedTraces.clear();
+        renderPaneSurface(cur);
+        flash(curSt.traceExpandAll ? "Expanded execution traces" : "Collapsed execution traces");
       } else if (act === "fork" && curSess) {
         openForkSessionModal(curSess);
+      } else if (act === "zoom" && cur) {
+        runTargetAction("zoom_pane", { pane_id: cur.pane_id });
+      } else if (act === "split-h") {
+        runTargetAction("split_h", cur ? { pane_id: cur.pane_id, dir: cur.cwd || "" } : {});
+      } else if (act === "split-v") {
+        runTargetAction("split_v", cur ? { pane_id: cur.pane_id, dir: cur.cwd || "" } : {});
       } else if (act === "close-pane" && cur) {
         runTargetAction("close_pane", { pane_id: cur.pane_id });
-      } else if (act === "new-target") {
-        runTargetAction("new_target");
-      } else if (act === "settings") {
-        openSettingsModal();
       }
     });
   });
@@ -1952,6 +2018,7 @@ export function openMobileTargetMenu() {
     btn.addEventListener("click", () => {
       const sb = siblings[Number(btn.dataset.mtSib)];
       closeModal();
+      if (S.target !== openedTarget || locCacheKey(S.target.layout?.location) !== openedLocKey) return;
       if (sb?.location && !sb.active) switchTargetSibling(sb.location);
     });
   });

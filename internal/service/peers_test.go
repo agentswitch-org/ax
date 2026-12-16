@@ -822,3 +822,77 @@ func TestLateSSHRefreshDoesNotClobberSharedTokenRelay(t *testing.T) {
 		t.Fatalf("unexpected launch aliases: relay=%v ssh=%v", hasRelayAlias, hasSSHAlias)
 	}
 }
+
+func TestStaleConfigBetweenReadAndLockDoesNotClobberActivatedRelay(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "worker-a", Transport: "ssh worker-a"}
+	var cfgMu sync.Mutex
+	curCfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
+	var relayActivated atomic.Bool
+	relayConn := &peerlink.Conn{}
+	var unreg func()
+	var svc *Service
+
+	svc = New(Options{
+		Mux: mux.New("none"),
+		LoadConfig: func() (config.Config, error) {
+			cfgMu.Lock()
+			cfg := curCfg
+			cfgMu.Unlock()
+			if len(cfg.Hosts) > 0 && relayActivated.CompareAndSwap(false, true) {
+				cfgMu.Lock()
+				curCfg = config.Config{Mux: "none"}
+				cfgMu.Unlock()
+				var err error
+				unreg, err = svc.ActivateRelayPeer("worker-a", "relay-node", false, relayConn, wire.Capability{OS: "darwin"})
+				if err != nil {
+					t.Errorf("ActivateRelayPeer: %v", err)
+				} else {
+					svc.ApplyRelayReport("worker-a", relayConn, wire.Report{
+						SchemaVersion: wire.SchemaVersion,
+						NodeID:        "relay-node",
+						Sessions: []wire.Session{{
+							Details: session.Details{ID: "relay-fresh-1", Harness: "codex", Dir: "/relay"},
+							Runtime: state.Runtime{State: state.Live},
+						}},
+					})
+				}
+			}
+			return cfg, nil
+		},
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				NodeID:        "ssh-node",
+				Sessions: []wire.Session{{
+					Details: session.Details{ID: "stale-ssh-1", Harness: "codex", Dir: "/ssh"},
+					Runtime: state.Runtime{State: state.Live},
+				}},
+			}, nil
+		},
+	})
+	defer func() {
+		if unreg != nil {
+			unreg()
+		}
+	}()
+
+	if svc.refreshPeerNow(t.Context(), host) {
+		t.Fatalf("refreshPeerNow should reject result when ownerGen changed during stale config window")
+	}
+
+	svc.peers.mu.Lock()
+	e := svc.peers.entries["worker-a"]
+	ownerKind := e.ownerKind
+	ownerConn := e.ownerConn
+	gotID := ""
+	if len(e.sessions) > 0 {
+		gotID = e.sessions[0].ID
+	}
+	svc.peers.mu.Unlock()
+
+	if ownerKind != "relay" || ownerConn != relayConn || gotID != "relay-fresh-1" {
+		t.Fatalf("expected relay snapshot preserved, got kind=%q conn=%v id=%q", ownerKind, ownerConn, gotID)
+	}
+}
