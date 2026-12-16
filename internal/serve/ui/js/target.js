@@ -103,6 +103,7 @@ export function closeWorkspace(reloadIfNeeded = true) {
   S.navGen++;
   const T = S.target;
   if (T) {
+    stopResizeHold();
     clearTimeout(T.prefixTimer);
     if (T.pollTimer) clearInterval(T.pollTimer);
     Object.keys(T.ptyMap || {}).forEach(disposePanePTY);
@@ -140,6 +141,8 @@ export function createTargetState(layout, opts = {}) {
     prefixTimer: null,
     modalChord: "", // "" | "root" | "pane" | "resize" | "target"
     resizeUntil: 0,
+    resizeHold: null,
+    resizeState: { inFlight: false, paneId: "", dx: 0, dy: 0, epoch: 0, lastLayout: null },
     pollTimer: null,
     layoutRefreshing: null,
     dormantSession: opts.dormantSession || null,
@@ -294,9 +297,15 @@ export function applyNewTargetLayout(layout, opts = {}) {
   if (opts.visit || (!opts.preserveActive && sessionKey(current) !== prevKey)) return visitActivePane();
 }
 
+export function isPaneResizing(T = S.target) {
+  if (!T) return false;
+  const rs = T.resizeState;
+  return !!(T.resizeHold || (rs && (rs.inFlight || rs.dx !== 0 || rs.dy !== 0)));
+}
+
 export async function refreshTargetLayout(preserveActive = true) {
   const T = S.target;
-  if (!T || T.layoutRefreshing === S.navGen) return;
+  if (!T || T.layoutRefreshing === S.navGen || isPaneResizing(T)) return;
   const loc = T.layout?.location;
   const sess = paneSession(activeTargetPane()) || T.dormantSession;
   const useLocation = !!T.layout?.controllable && loc?.session_id && loc.window_id && !sessionHost(sess);
@@ -310,9 +319,319 @@ export async function refreshTargetLayout(preserveActive = true) {
   if (path) return fetchLayout(path, {}, (next) => applyNewTargetLayout(next, { preserveActive }), true);
 }
 
+export function applyOptimisticPaneResize(layout, paneId, direction, amount) {
+  if (!layout || layout.zoomed || !Array.isArray(layout.panes) || layout.panes.length < 2 || amount <= 0) return false;
+  const panes = layout.panes;
+  const pane = panes.find((p) => p.pane_id === paneId) || panes.find((p) => p.active);
+  if (!pane) return false;
+  const winW = Math.max(1, layout.window_width || 120);
+  const winH = Math.max(1, layout.window_height || 40);
+  const MIN_SIZE = 2;
+
+  if (direction === "left" || direction === "right") {
+    let sepX = -1;
+    if (pane.left + pane.width < winW) sepX = pane.left + pane.width;
+    else if (pane.left > 0) sepX = pane.left - 1;
+    else return false;
+
+    let yMin = pane.top;
+    let yMax = pane.top + pane.height;
+    const leftGroup = new Set();
+    const rightGroup = new Set();
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const q of panes) {
+        const qTop = q.top, qBot = q.top + q.height;
+        if (qBot <= yMin || qTop >= yMax) continue;
+        if (q.left + q.width === sepX && !leftGroup.has(q)) {
+          leftGroup.add(q);
+          if (qTop < yMin) { yMin = qTop; grew = true; }
+          if (qBot > yMax) { yMax = qBot; grew = true; }
+        } else if (q.left === sepX + 1 && !rightGroup.has(q)) {
+          rightGroup.add(q);
+          if (qTop < yMin) { yMin = qTop; grew = true; }
+          if (qBot > yMax) { yMax = qBot; grew = true; }
+        }
+      }
+    }
+    if (!leftGroup.size || !rightGroup.size) return false;
+    let delta = direction === "right" ? amount : -amount;
+    if (delta > 0) {
+      for (const q of rightGroup) delta = Math.min(delta, q.width - MIN_SIZE);
+    } else {
+      for (const q of leftGroup) delta = -Math.min(-delta, q.width - MIN_SIZE);
+    }
+    if (delta === 0) return false;
+    for (const q of leftGroup) q.width += delta;
+    for (const q of rightGroup) { q.left += delta; q.width -= delta; }
+    return true;
+  }
+
+  if (direction === "up" || direction === "down") {
+    let sepY = -1;
+    if (pane.top + pane.height < winH) sepY = pane.top + pane.height;
+    else if (pane.top > 0) sepY = pane.top - 1;
+    else return false;
+
+    let xMin = pane.left;
+    let xMax = pane.left + pane.width;
+    const topGroup = new Set();
+    const botGroup = new Set();
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const q of panes) {
+        const qLeft = q.left, qRight = q.left + q.width;
+        if (qRight <= xMin || qLeft >= xMax) continue;
+        if (q.top + q.height === sepY && !topGroup.has(q)) {
+          topGroup.add(q);
+          if (qLeft < xMin) { xMin = qLeft; grew = true; }
+          if (qRight > xMax) { xMax = qRight; grew = true; }
+        } else if (q.top === sepY + 1 && !botGroup.has(q)) {
+          botGroup.add(q);
+          if (qLeft < xMin) { xMin = qLeft; grew = true; }
+          if (qRight > xMax) { xMax = qRight; grew = true; }
+        }
+      }
+    }
+    if (!topGroup.size || !botGroup.size) return false;
+    let delta = direction === "down" ? amount : -amount;
+    if (delta > 0) {
+      for (const q of botGroup) delta = Math.min(delta, q.height - MIN_SIZE);
+    } else {
+      for (const q of topGroup) delta = -Math.min(-delta, q.height - MIN_SIZE);
+    }
+    if (delta === 0) return false;
+    for (const q of topGroup) q.height += delta;
+    for (const q of botGroup) { q.top += delta; q.height -= delta; }
+    return true;
+  }
+  return false;
+}
+
+export function updatePaneGeometryDOM() {
+  const T = S.target;
+  if (!T || !T.layout) return;
+  const layout = T.layout;
+  const panes = layout.panes || [];
+  const singlePane = layout.zoomed || isMobile();
+  const winW = Math.max(1, layout.window_width || 120);
+  const winH = Math.max(1, layout.window_height || 40);
+  const denomX = winW + 1;
+  const denomY = winH + 1;
+  const canvas = $("target-canvas");
+  const seamByKey = new Map();
+  if (canvas) {
+    canvas.querySelectorAll(".canvas-seam[data-seam-pane]").forEach((el) => {
+      seamByKey.set(`${el.dataset.seamPane}:${el.dataset.seamAxis}`, el);
+    });
+  }
+  for (const pane of panes) {
+    const pid = pane.pane_id;
+    const tile = T.tileEls[pid];
+    if (!tile) continue;
+    const isActive = pid === T.activePaneId;
+    const leftPct = (pane.left / denomX) * 100;
+    const topPct = (pane.top / denomY) * 100;
+    const widthPct = ((pane.width + 1) / denomX) * 100;
+    const heightPct = ((pane.height + 1) / denomY) * 100;
+    if (singlePane) {
+      tile.hidden = !isActive;
+      tile.style.left = "0%";
+      tile.style.top = "0%";
+      tile.style.width = "100%";
+      tile.style.height = "100%";
+    } else {
+      tile.hidden = false;
+      tile.style.left = leftPct.toFixed(4) + "%";
+      tile.style.top = topPct.toFixed(4) + "%";
+      tile.style.width = widthPct.toFixed(4) + "%";
+      tile.style.height = heightPct.toFixed(4) + "%";
+      const seamV = seamByKey.get(`${pid}:v`);
+      if (seamV) {
+        seamV.style.left = (((pane.left + pane.width + 1) / denomX) * 100).toFixed(4) + "%";
+        seamV.style.top = topPct.toFixed(4) + "%";
+        seamV.style.height = heightPct.toFixed(4) + "%";
+      }
+      const seamH = seamByKey.get(`${pid}:h`);
+      if (seamH) {
+        seamH.style.left = leftPct.toFixed(4) + "%";
+        seamH.style.top = (((pane.top + pane.height + 1) / denomY) * 100).toFixed(4) + "%";
+        seamH.style.width = widthPct.toFixed(4) + "%";
+      }
+    }
+  }
+}
+
+function reconcileResizeLayout(T, nextLayout) {
+  if (!T || S.target !== T || !nextLayout) return;
+  if (nextLayout.closed) {
+    applyNewTargetLayout(nextLayout, { preserveActive: true });
+    return;
+  }
+  const curPanes = T.layout?.panes || [];
+  const nextPanes = nextLayout.panes || [];
+  const sameShape = !T.layout?.zoomed === !nextLayout.zoomed
+    && curPanes.length === nextPanes.length
+    && curPanes.every((p, i) => nextPanes[i] && p.pane_id === nextPanes[i].pane_id);
+  if (sameShape) {
+    T.layout = nextLayout;
+    updatePaneGeometryDOM();
+  } else {
+    applyNewTargetLayout(nextLayout, { preserveActive: true });
+  }
+}
+
+async function flushPendingResize(T) {
+  const rs = T && T.resizeState;
+  if (!rs || rs.inFlight) return;
+  rs.inFlight = true;
+  const myNavGen = S.navGen;
+  let lastLayout = null;
+  let lastEpoch = rs.epoch;
+  try {
+    while (S.target === T && S.navGen === myNavGen && (rs.dx !== 0 || rs.dy !== 0)) {
+      let direction = "";
+      let amount = 0;
+      if (rs.dx !== 0) {
+        const step = Math.min(50, Math.abs(rs.dx));
+        direction = rs.dx > 0 ? "right" : "left";
+        amount = step;
+        rs.dx += rs.dx > 0 ? -step : step;
+      } else {
+        const step = Math.min(50, Math.abs(rs.dy));
+        direction = rs.dy > 0 ? "down" : "up";
+        amount = step;
+        rs.dy += rs.dy > 0 ? -step : step;
+      }
+      lastEpoch = rs.epoch;
+      const ap = targetPaneById(rs.paneId) || activeTargetPane();
+      const loc = (T.layout && T.layout.location) || {};
+      const sess = paneSession(ap) || T.dormantSession;
+      const body = {
+        location: serializeLocation(loc),
+        session_id: sessionKey(sess),
+        pane_id: rs.paneId || (ap ? ap.pane_id : ""),
+        action: "resize_pane",
+        direction,
+        amount,
+      };
+      lastLayout = await api("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) });
+    }
+  } catch (err) {
+    rs.dx = 0;
+    rs.dy = 0;
+    rs.lastLayout = null;
+    if (S.target === T && S.navGen === myNavGen) {
+      flash(err.message, true);
+      rs.inFlight = false;
+      refreshTargetLayout(true);
+      return;
+    }
+  } finally {
+    rs.inFlight = false;
+  }
+  if (S.target !== T || S.navGen !== myNavGen) return;
+  if (rs.dx !== 0 || rs.dy !== 0) {
+    flushPendingResize(T);
+    return;
+  }
+  if (lastLayout) {
+    if (T.resizeHold) {
+      rs.lastLayout = lastLayout;
+    } else if (rs.epoch === lastEpoch) {
+      rs.lastLayout = null;
+      reconcileResizeLayout(T, lastLayout);
+    }
+  }
+}
+
+export function queuePaneResize(direction, amount, paneId = "") {
+  const T = S.target;
+  if (!T || S.readOnly || !T.layout || !T.layout.controllable) return;
+  const ap = (paneId && targetPaneById(paneId)) || activeTargetPane();
+  const sess = paneSession(ap) || T.dormantSession;
+  if (sess && !canMutateLocalSession(sess)) return;
+  const pid = paneId || (ap ? ap.pane_id : "");
+  if (!pid || !amount) return;
+
+  const moved = applyOptimisticPaneResize(T.layout, pid, direction, amount);
+  if (moved) updatePaneGeometryDOM();
+
+  const rs = T.resizeState || (T.resizeState = { inFlight: false, paneId: "", dx: 0, dy: 0, epoch: 0, lastLayout: null });
+  if (rs.paneId && rs.paneId !== pid) {
+    rs.dx = 0;
+    rs.dy = 0;
+  }
+  rs.paneId = pid;
+  rs.epoch++;
+  if (direction === "right") rs.dx += amount;
+  else if (direction === "left") rs.dx -= amount;
+  else if (direction === "down") rs.dy += amount;
+  else if (direction === "up") rs.dy -= amount;
+
+  flushPendingResize(T);
+}
+
+export function stopResizeHold(code = "", key = "") {
+  const T = S.target;
+  if (!T || !T.resizeHold) return;
+  if (code || key) {
+    const matchCode = code && T.resizeHold.code === code;
+    const matchKey = key && T.resizeHold.key.toLowerCase() === key.toLowerCase();
+    if (!matchCode && !matchKey) return;
+  }
+  clearTimeout(T.resizeHold.delayTimer);
+  clearInterval(T.resizeHold.tickTimer);
+  T.resizeHold = null;
+  const rs = T.resizeState;
+  if (rs && !rs.inFlight && rs.dx === 0 && rs.dy === 0 && rs.lastLayout) {
+    const lay = rs.lastLayout;
+    rs.lastLayout = null;
+    reconcileResizeLayout(T, lay);
+  }
+}
+
+export function startResizeHold(code, key, direction, step, extendResizeUntil = false) {
+  const T = S.target;
+  if (!T) return;
+  stopResizeHold();
+  queuePaneResize(direction, step);
+  if (extendResizeUntil) T.resizeUntil = Date.now() + 750;
+  const hold = {
+    code: code || "",
+    key: key || "",
+    delayTimer: null,
+    tickTimer: null,
+  };
+  T.resizeHold = hold;
+  hold.delayTimer = setTimeout(() => {
+    if (S.target !== T || T.resizeHold !== hold) return;
+    hold.tickTimer = setInterval(() => {
+      if (S.target !== T || T.resizeHold !== hold) {
+        clearInterval(hold.tickTimer);
+        return;
+      }
+      if (extendResizeUntil) T.resizeUntil = Date.now() + 750;
+      queuePaneResize(direction, step);
+    }, 40);
+  }, 140);
+}
+
 export async function runTargetAction(action, extra = {}) {
   const T = S.target;
   if (!T || S.readOnly) return;
+  if (action === "resize_pane") {
+    queuePaneResize(extra.direction || "", extra.amount || 2, extra.pane_id || "");
+    return;
+  }
+  stopResizeHold();
+  if (T.resizeState) {
+    T.resizeState.dx = 0;
+    T.resizeState.dy = 0;
+    T.resizeState.lastLayout = null;
+  }
   const ap = activeTargetPane();
   const loc = (T.layout && T.layout.location) || {};
   const sess = paneSession(ap) || T.dormantSession;
@@ -385,6 +704,7 @@ export function toggleActivePaneMode() {
 export function setTargetModalChord(chord) {
   const T = S.target;
   if (!T) return;
+  if (T.modalChord === "resize" && chord !== "resize") stopResizeHold();
   T.modalChord = chord || "";
   renderTargetBar();
   renderWhichKey();
@@ -775,23 +1095,27 @@ export function renderTargetCanvas() {
       if (hasRightNeighbor) {
         const seamV = document.createElement("div");
         seamV.className = "canvas-seam canvas-seam-v";
+        seamV.dataset.seamPane = pid;
+        seamV.dataset.seamAxis = "v";
         seamV.style.left = (((pane.left + pane.width + 1) / denomX) * 100).toFixed(4) + "%";
         seamV.style.top = topPct.toFixed(4) + "%";
         seamV.style.height = heightPct.toFixed(4) + "%";
-        seamV.title = "Drag to resize split width (or Ctrl-s Space p r h/l)";
+        seamV.title = "Drag to resize split width (or Ctrl-s r / Ctrl-s Space p r then hold h/l)";
         seamV.addEventListener("mousedown", (ev) => ev.stopPropagation());
-        seamV.addEventListener("pointerdown", (ev) => startPaneEdgeResize(ev, pane, "x", seamV));
+        seamV.addEventListener("pointerdown", (ev) => startPaneEdgeResize(ev, targetPaneById(pid) || pane, "x", seamV));
         canvas.appendChild(seamV);
       }
       if (hasBottomNeighbor) {
         const seamH = document.createElement("div");
         seamH.className = "canvas-seam canvas-seam-h";
+        seamH.dataset.seamPane = pid;
+        seamH.dataset.seamAxis = "h";
         seamH.style.left = leftPct.toFixed(4) + "%";
         seamH.style.top = (((pane.top + pane.height + 1) / denomY) * 100).toFixed(4) + "%";
         seamH.style.width = widthPct.toFixed(4) + "%";
-        seamH.title = "Drag to resize split height (or Ctrl-s Space p r j/k)";
+        seamH.title = "Drag to resize split height (or Ctrl-s r / Ctrl-s Space p r then hold j/k)";
         seamH.addEventListener("mousedown", (ev) => ev.stopPropagation());
-        seamH.addEventListener("pointerdown", (ev) => startPaneEdgeResize(ev, pane, "y", seamH));
+        seamH.addEventListener("pointerdown", (ev) => startPaneEdgeResize(ev, targetPaneById(pid) || pane, "y", seamH));
         canvas.appendChild(seamH);
       }
     }

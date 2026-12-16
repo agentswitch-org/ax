@@ -1,7 +1,7 @@
 import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionKey, sessionPath, setMobileDrawer, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
+import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode } from "./target.js";
 import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
@@ -495,16 +495,18 @@ export function initEvents() {
       }
       if (T.modalChord === "resize") {
         const stepMap = {
-          h: ["left", 5], ArrowLeft: ["left", 5], H: ["left", 10],
-          j: ["down", 3], ArrowDown: ["down", 3], J: ["down", 6],
-          k: ["up", 3], ArrowUp: ["up", 3], K: ["up", 6],
-          l: ["right", 5], ArrowRight: ["right", 5], L: ["right", 10],
+          h: ["left", 2], ArrowLeft: ["left", 2], H: ["left", 6],
+          j: ["down", 1], ArrowDown: ["down", 1], J: ["down", 3],
+          k: ["up", 1], ArrowUp: ["up", 1], K: ["up", 3],
+          l: ["right", 2], ArrowRight: ["right", 2], L: ["right", 6],
         };
         if (stepMap[k]) {
+          if (e.repeat && T.resizeHold && (T.resizeHold.code === e.code || T.resizeHold.key === k)) return;
           const [direction, amount] = stepMap[k];
-          runTargetAction("resize_pane", { direction, amount });
+          startResizeHold(e.code, k, direction, amount, false);
           return;
         }
+        stopResizeHold();
         setTargetModalChord("");
         return;
       }
@@ -542,13 +544,14 @@ export function initEvents() {
       if (k === "k" || k === "ArrowUp") { runTargetAction("focus_pane", { direction: "up" }); return; }
       if (k === "l" || k === "ArrowRight") { runTargetAction("focus_pane", { direction: "right" }); return; }
       if (k === "H" || k === "J" || k === "K" || k === "L") {
-        const dirMap = { H: ["left", 5], J: ["down", 3], K: ["up", 3], L: ["right", 5] };
+        const dirMap = { H: ["left", 3], J: ["down", 2], K: ["up", 2], L: ["right", 3] };
         const [direction, amount] = dirMap[k];
         T.resizeUntil = Date.now() + 750;
         renderTargetBar();
-        runTargetAction("resize_pane", { direction, amount });
+        startResizeHold(e.code, k, direction, amount, true);
         return;
       }
+      if (kl === "r") { setTargetModalChord("resize"); return; }
       if (kl === "z") { runTargetAction("zoom_pane"); return; }
       if (kl === "x") { runTargetAction("close_pane"); return; }
       if (k === "{") { runTargetAction("swap_pane", { direction: "up" }); return; }
@@ -563,24 +566,35 @@ export function initEvents() {
     // Repeatable resize window right after Ctrl-s H/J/K/L (never sticks: auto-expires in 750ms or on any other key)
     if (T.resizeUntil && Date.now() < T.resizeUntil) {
       const dirMap = {
-        H: ["left", 5], J: ["down", 3], K: ["up", 3], L: ["right", 5],
-        ArrowLeft: ["left", 5], ArrowDown: ["down", 3], ArrowUp: ["up", 3], ArrowRight: ["right", 5],
+        H: ["left", 3], J: ["down", 2], K: ["up", 2], L: ["right", 3],
+        ArrowLeft: ["left", 2], ArrowDown: ["down", 1], ArrowUp: ["up", 1], ArrowRight: ["right", 2],
       };
       if (dirMap[e.key]) {
         e.preventDefault();
         e.stopPropagation();
+        if (e.repeat && T.resizeHold && (T.resizeHold.code === e.code || T.resizeHold.key === e.key)) {
+          T.resizeUntil = Date.now() + 750;
+          return;
+        }
         const [direction, amount] = dirMap[e.key];
-        T.resizeUntil = Date.now() + 750;
-        runTargetAction("resize_pane", { direction, amount });
+        startResizeHold(e.code, e.key, direction, amount, true);
         return;
       }
+      stopResizeHold();
       T.resizeUntil = 0;
       renderTargetBar();
     } else if (T.resizeUntil) {
+      stopResizeHold();
       T.resizeUntil = 0;
       renderTargetBar();
     }
   }, true);
+
+  window.addEventListener("keyup", (e) => {
+    if (!S.target || !S.target.resizeHold) return;
+    stopResizeHold(e.code, e.key);
+  }, true);
+  window.addEventListener("blur", () => stopResizeHold());
 
   // --- Global Keyboard Engine (Exact AX Keybindings) ---
   document.addEventListener("keydown", (e) => {
