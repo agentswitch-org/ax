@@ -127,7 +127,11 @@ func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID s
 	if !s.hasPeerHost(cfg, host) {
 		return "", "", true, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
 	}
-	remoteID = s.canonicalPeerID(host, remoteID)
+	wantOwner := "ssh"
+	if s.isRelayHost(cfg, host) {
+		wantOwner = "relay"
+	}
+	remoteID = s.canonicalPeerIDForOwner(host, remoteID, wantOwner)
 	sess, _, rErr := s.resolveSession(cfg, host+"/"+remoteID)
 	if rErr == nil && sess.Host == host && validPeerSessionID(sess.ID) {
 		return host, sess.ID, true, nil
@@ -774,6 +778,14 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
 	for _, existing := range e.sessions {
 		priorAgents[host+"/"+existing.ID] = true
 	}
+	for otherID, other := range e.pendingLaunches {
+		if other.priorAgents == nil {
+			other.priorAgents = map[string]bool{}
+		}
+		other.priorAgents[host+"/"+res.ID] = true
+		e.pendingLaunches[otherID] = other
+		priorAgents[host+"/"+otherID] = true
+	}
 	e.pendingLaunches[res.ID] = pendingPeerLaunch{
 		sess:        sess,
 		rt:          state.Runtime{State: state.Live, Activity: state.Working},
@@ -785,6 +797,10 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
 }
 
 func (s *Service) canonicalPeerID(host, id string) string {
+	return s.canonicalPeerIDForOwner(host, id, "")
+}
+
+func (s *Service) canonicalPeerIDForOwner(host, id, wantOwner string) string {
 	if s.peers == nil || host == "" || id == "" {
 		return id
 	}
@@ -793,6 +809,9 @@ func (s *Service) canonicalPeerID(host, id string) string {
 	defer s.peers.mu.Unlock()
 	e := s.peers.entries[host]
 	if e == nil || len(e.launchAliases) == 0 {
+		return id
+	}
+	if wantOwner != "" && e.ownerKind != "" && e.ownerKind != wantOwner {
 		return id
 	}
 	if alias, ok := e.launchAliases[id]; ok {
@@ -868,6 +887,13 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 		if _, wasPending := e.pendingLaunches[cur.ID]; wasPending {
 			exactMatched[cur.ID] = true
 			delete(e.pendingLaunches, cur.ID)
+			for otherID, other := range e.pendingLaunches {
+				if other.priorAgents == nil {
+					other.priorAgents = map[string]bool{}
+				}
+				other.priorAgents[host+"/"+cur.ID] = true
+				e.pendingLaunches[otherID] = other
+			}
 		}
 	}
 	for launchID, pending := range e.pendingLaunches {
