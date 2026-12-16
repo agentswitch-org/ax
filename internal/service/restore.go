@@ -1036,11 +1036,11 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 				execErr = pr.RestorePane(entry.Target.ToMux(), entry.PaneID, entry.PanePID, placement)
 			}
 		case RestoreSplitTarget:
-			ap, ok := m.(mux.AgentPlacer)
+			pr, ok := m.(mux.PaneRestorer)
 			if !ok {
-				execErr = errors.New("multiplexer does not support splitting live Targets")
+				execErr = errors.New("multiplexer does not support splitting live Targets for restore")
 			} else {
-				_, execErr = ap.PlaceAgent(entry.Target.ToMux(), placement)
+				execErr = pr.RestoreSplit(entry.Target.ToMux(), placement)
 			}
 		case RestoreNewWindow:
 			wr, ok := m.(mux.WindowRestorer)

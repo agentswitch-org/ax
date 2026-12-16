@@ -572,6 +572,18 @@ func (c *compositeMux) RestorePane(dst Location, paneID string, expectedPID int,
 	return restorer.RestorePane(rawDst, paneID, expectedPID, req)
 }
 
+func (c *compositeMux) RestoreSplit(dst Location, req AgentPlacement) error {
+	m, rawDst, err := c.locationOwner(dst)
+	if err != nil {
+		return err
+	}
+	restorer, ok := m.backend.(PaneRestorer)
+	if !ok {
+		return fmt.Errorf("multiplexer %q cannot split a live Target for restore", m.name)
+	}
+	return restorer.RestoreSplit(rawDst, req)
+}
+
 func (c *compositeMux) ReadScrollback(target string, lines int) (string, error) {
 	if owner, raw, ok := unwrapComposite(target); ok {
 		m, found := c.memberByName(owner)

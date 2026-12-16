@@ -143,4 +143,41 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 	if len(rec.Panes) != 1 || rec.Panes[0].SessionID != "sess-restored" || !rec.Panes[0].Yolo || rec.Panes[0].Harness != "claude" {
 		t.Fatalf("persisted PaneRecord mismatch: %+v", rec)
 	}
+
+	wrongInst := pane0.Location
+	wrongInst.Instance = "999999:1000000000"
+	if err := m.RestoreSplit(wrongInst, AgentPlacement{
+		Agent:   "sess-split-bad",
+		Dir:     workDir,
+		Command: "exec /bin/cat",
+	}); err == nil {
+		t.Fatal("expected RestoreSplit to atomically reject replacement server Instance")
+	}
+
+	if err := m.RestoreSplit(pane0.Location, AgentPlacement{
+		Agent:   "sess-split-ok",
+		Dir:     workDir,
+		Title:   "split-agent",
+		Harness: "codex",
+		Command: "printf 'AX_SPLIT_OK\\n'; exec /bin/cat",
+	}); err != nil {
+		t.Fatalf("RestoreSplit(pane0.Location): %v", err)
+	}
+	panesAfterSplit := strings.Split(tmuxCmd("list-panes", "-t", "work:dev", "-F", "#{pane_id}"), "\n")
+	if len(panesAfterSplit) != 5 {
+		t.Fatalf("expected 5 panes after atomic RestoreSplit, got %v", panesAfterSplit)
+	}
+	if err := m.RestoreSplit(pane0.Location, AgentPlacement{
+		Agent:   "sess-split-ok",
+		Dir:     workDir,
+		Title:   "split-agent",
+		Harness: "codex",
+		Command: "printf 'AX_SPLIT_DUP\\n'; exec /bin/cat",
+	}); err != nil {
+		t.Fatalf("duplicate RestoreSplit(sess-split-ok): %v", err)
+	}
+	panesAfterDup := strings.Split(tmuxCmd("list-panes", "-t", "work:dev", "-F", "#{pane_id}"), "\n")
+	if len(panesAfterDup) != 5 {
+		t.Fatalf("expected duplicate RestoreSplit not to create a second pane, got %v", panesAfterDup)
+	}
 }

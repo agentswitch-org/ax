@@ -146,4 +146,10 @@ func TestBuildAtomicRestoreCond(t *testing.T) {
 	if _, err := buildAtomicRestoreCond(Location{SessionID: "$0},#{pane_dead}", WindowID: "@3"}, 0); err == nil {
 		t.Fatal("expected injected session id to fail")
 	}
+	if cond, err := buildAtomicSplitCond(Location{Instance: "200:1700000500", SessionID: "$0", WindowID: "@3"}); err != nil || cond == "" {
+		t.Fatalf("buildAtomicSplitCond = (%q, %v)", cond, err)
+	}
+	if _, err := buildAtomicSplitCond(Location{SessionID: "$0", WindowID: "@3"}); err == nil {
+		t.Fatal("expected buildAtomicSplitCond without Instance to fail")
+	}
 }

@@ -45,9 +45,9 @@ func (m *restoreTestMux) RestorePane(dst mux.Location, paneID string, expectedPI
 	return nil
 }
 
-func (m *restoreTestMux) PlaceAgent(dst mux.Location, a mux.AgentPlacement) (mux.Location, error) {
+func (m *restoreTestMux) RestoreSplit(dst mux.Location, a mux.AgentPlacement) error {
 	m.placeCalls = append(m.placeCalls, restorePlaceCall{dst: dst, req: a})
-	return dst, nil
+	return nil
 }
 
 func (m *restoreTestMux) RestoreWindow(saved mux.Location, a mux.AgentPlacement, focus bool) error {

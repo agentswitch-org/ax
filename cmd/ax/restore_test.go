@@ -33,6 +33,10 @@ func (m *cliRestoreMux) RestorePane(_ mux.Location, paneID string, _ int, a mux.
 	m.paneCalls = append(m.paneCalls, paneID+"="+a.Agent)
 	return nil
 }
+func (m *cliRestoreMux) RestoreSplit(_ mux.Location, a mux.AgentPlacement) error {
+	m.paneCalls = append(m.paneCalls, "split="+a.Agent)
+	return nil
+}
 
 func TestClassifyCmd_RestoreVerb(t *testing.T) {
 	action, name, args := classifyCmd([]string{"restore", "--dry-run"}, cfgWithDefault("claude"))

@@ -34,6 +34,10 @@ func (m *serveRestoreMux) RestorePane(_ mux.Location, paneID string, _ int, a mu
 	m.paneCalls = append(m.paneCalls, paneID+"="+a.Agent)
 	return nil
 }
+func (m *serveRestoreMux) RestoreSplit(_ mux.Location, a mux.AgentPlacement) error {
+	m.paneCalls = append(m.paneCalls, "split="+a.Agent)
+	return nil
+}
 
 func TestServeRestoreEndpoints(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
