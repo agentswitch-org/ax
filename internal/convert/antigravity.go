@@ -37,6 +37,13 @@ func database(path, mode string) (*sql.DB, error) {
 }
 
 func (c *Conversation) readAntigravity() error {
+	if err := c.readAntigravitySteps(); err != nil {
+		return err
+	}
+	return c.validate()
+}
+
+func (c *Conversation) readAntigravitySteps() error {
 	if c.Source.Database == "" {
 		return fmt.Errorf("Antigravity session has no source database")
 	}
@@ -74,10 +81,7 @@ func (c *Conversation) readAntigravity() error {
 			return fmt.Errorf("Antigravity step %d: %w", index, err)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	return c.validate()
+	return rows.Err()
 }
 
 func (c *Conversation) readAntigravityStep(kind int, payload []byte) error {

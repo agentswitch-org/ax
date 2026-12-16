@@ -38,6 +38,7 @@ type LaunchPlanOptions struct {
 
 // ResumePlanOptions parameterizes resuming an existing harness session.
 type ResumePlanOptions struct {
+	Model     string
 	Yolo      bool
 	Args      string
 	LegacyCmd func(h config.Harness, s session.Session, override *string) string
@@ -179,8 +180,13 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 			extra = words
 		}
 	}
+	model := strings.TrimSpace(opts.Model)
 	if strings.HasPrefix(h.Format, "adapter:") {
-		extPlan, handled, err := PlanExternalResume(cfg, h, s, opts.Yolo, extra)
+		extExtra := slices.Clone(extra)
+		if model != "" && !HasModelFlag(extExtra) {
+			extExtra = append(extExtra, "--model", model)
+		}
+		extPlan, handled, err := PlanExternalResume(cfg, h, s, opts.Yolo, extExtra)
 		if handled {
 			if err != nil {
 				return CommandPlan{}, err
@@ -200,14 +206,22 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 	if len(h.ResumeArgv) > 0 {
 		template := ResolveOpenCodeArgv(h, h.ResumeArgv)
 		values := ResumeTemplateValues(h, s)
-		raw := extraStr
-		if opts.Yolo && strings.TrimSpace(h.SkipPermissions) != "" {
-			raw = strings.TrimSpace(h.SkipPermissions + " " + raw)
+		argv := ExpandArgvTemplate(template, values, "")
+		if model != "" && !HasModelFlag(extra) {
+			argv = append(argv, "--model", model)
 		}
-		p.Argv = ExpandArgvTemplate(template, values, raw)
+		if opts.Yolo && strings.TrimSpace(h.SkipPermissions) != "" {
+			if words, err := shell.SplitPosix(h.SkipPermissions); err == nil {
+				argv = append(argv, words...)
+			}
+		}
+		if extraStr != "" {
+			argv = appendRawArgs(argv, extraStr)
+		}
+		p.Argv = argv
 		appendCodexNoUpdateCheck(h, &p)
 	} else if strings.TrimSpace(h.Resume) != "" {
-		if opts.LegacyCmd != nil && !opts.Yolo {
+		if opts.LegacyCmd != nil && !opts.Yolo && model == "" {
 			_, p.Argv = shell.ExecReplaceArgs(opts.LegacyCmd(h, s, opts.Override))
 		} else {
 			vals := ResumeTemplateValues(h, s)
@@ -215,12 +229,15 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 			if opts.Yolo && strings.TrimSpace(h.SkipPermissions) != "" {
 				raw = strings.TrimSpace(h.SkipPermissions + " " + raw)
 			}
+			if model != "" && !HasModelFlag(extra) {
+				raw = strings.TrimSpace("--model " + shell.Quote(model) + " " + raw)
+			}
 			cmd := strings.TrimSpace(strings.NewReplacer(
 				"{id}", shell.Quote(vals["id"]),
 				"{session}", shell.Quote(vals["session"]),
 				"{transcript}", shell.Quote(vals["transcript"]),
 				"{dir}", shell.Quote(cmp.Or(vals["dir"], ".")),
-				"{model}", shell.Quote(vals["model"]),
+				"{model}", shell.Quote(cmp.Or(model, vals["model"])),
 				"{isolation}", vals["isolation"],
 				"{args}", raw,
 			).Replace(h.Resume))

@@ -1,7 +1,7 @@
 import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, yoloIconSVG } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
-import { openSettingsModal } from "./modals.js";
+import { openForkSessionModal, openSettingsModal } from "./modals.js";
 
 export function xtermTheme() {
   const prof = activeThemeProfile();
@@ -1245,35 +1245,48 @@ export function renderTargetBar() {
   renderMobilePaneStrip();
   const parentName = loc.session || loc.session_id || "";
   const siblings = layout.siblings || [];
+  const ap = activeTargetPane();
+  const activeSess = paneSession(ap) || T.dormantSession;
+  const activeHost = sessionHost(activeSess);
 
-  const backSvg = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`;
-  const plusSvg = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>`;
-  const splitVSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>`;
-  const splitHSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>`;
+  const backSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`;
+  const plusSvg = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>`;
+  const splitVSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>`;
+  const splitHSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>`;
+  const forkSvg = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="3.5" r="1.75"/><circle cx="11" cy="3.5" r="1.75"/><circle cx="8" cy="12.5" r="1.75"/><path d="M5 5.25v1.4c0 1.4 3 1.7 3 3.35v.75M11 5.25v1.4c0 1.4-3 1.7-3 3.35"/></svg>`;
 
   const label = layout.label || "Target";
   const newTarget = layout.controllable && !S.readOnly && siblings.length
-    ? `<button type="button" class="target-tab" id="tb-new-target" title="New Target in ${esc(parentName)} (Ctrl-s c)" aria-label="New Target">${plusSvg}</button>` : "";
-  let tabsHTML = `<span class="c-bold target-label" title="${esc(label)}">${esc(label)}</span>`;
+    ? `<button type="button" class="tb-tab-add" id="tb-new-target" title="New Target in ${esc(parentName)} (Ctrl-s c)" aria-label="New Target">${plusSvg}</button>` : "";
+  const hostPill = activeHost ? `<span class="tb-host-pill" title="Remote host: ${esc(activeHost)}">${esc(activeHost)}</span>` : "";
+  let tabsHTML = `<div class="tb-crumb">${hostPill}<span class="target-label" title="${esc(label)}">${esc(label)}</span></div>`;
   if (isMobile()) {
     if (siblings.length > 1) {
       const options = siblings.map((sb, idx) => `<option value="${idx}"${sb.active ? " selected" : ""}>${esc(sb.label)}</option>`).join("");
       const active = siblings.some((sb) => sb.active);
-      tabsHTML = `<select id="tb-target" aria-label="Target">${active ? "" : `<option selected disabled value="">${esc(label)}</option>`}${options}</select>`;
+      tabsHTML = `<select id="tb-target" aria-label="Target">${active ? "" : `<option selected disabled value="">${esc(label)}</option>`}${options}</select>${newTarget}`;
+    } else if (newTarget) {
+      tabsHTML += newTarget;
     }
-    tabsHTML += newTarget;
   } else if (siblings.length) {
     const tabs = siblings.map((sb, idx) => {
       const cnt = sb.agents > 0 ? `<span class="tab-cnt" title="${sb.agents} agent Session${sb.agents === 1 ? "" : "s"} in this Target">${sb.agents}</span>` : "";
       const sbTip = `${sb.active ? "Active Target" : "Switch to Target"}: ${sb.label}${sb.agents > 0 ? ` (${sb.agents} Session${sb.agents === 1 ? "" : "s"})` : ""} · Ctrl-s n/p`;
       return `<button type="button" class="target-tab${sb.active ? " active" : ""}" data-sib-idx="${idx}" title="${esc(sbTip)}">${esc(sb.label)}${cnt}</button>`;
     }).join("");
-    tabsHTML = `<span class="target-parent-lbl" title="Location: ${esc(parentName)}">${esc(parentName)}</span><span class="target-sep">/</span><div class="target-tabs">${tabs}${newTarget}</div>`;
+    tabsHTML = `<div class="tb-crumb">
+      ${hostPill}
+      <span class="target-parent-lbl" title="Location: ${esc(parentName)}">${esc(parentName)}</span>
+      <span class="target-sep" aria-hidden="true">›</span>
+      <div class="target-tabs">${tabs}</div>
+      ${newTarget}
+    </div>`;
   }
 
   const left = $("term-bar-left");
   const leftHTML = [
-    `<button type="button" class="term-btn" id="tb-detach" aria-label="Return to Sessions" title="Return to Sessions (Ctrl-s a or Esc)">${backSvg}<span>Sessions</span></button>`,
+    `<button type="button" class="tb-back-btn" id="tb-detach" aria-label="Return to Sessions" title="Return to Sessions (Ctrl-s a or Esc)">${backSvg}<span>Sessions</span></button>`,
+    `<span class="tb-sep" aria-hidden="true"></span>`,
     tabsHTML,
   ].join("");
 
@@ -1306,27 +1319,36 @@ export function renderTargetBar() {
         : resizing
           ? `<span class="mode-badge" style="background:var(--row-sel);color:var(--cyan)" title="Quick resize active — tap H/J/K/L to continue resizing">Resize H/J/K/L</span>`
           : "";
+  const canFork = !S.readOnly && !!activeSess && !!activeSess.id && !activeSess.live_pane;
+  const forkBtn = canFork
+    ? `<button type="button" class="tb-action-btn" id="tb-fork" title="Fork Session to any host, harness, or model (F)" aria-label="Fork Session">${forkSvg}<span>Fork</span></button>`
+    : "";
   const zoomBadge = layout.zoomed
-    ? `<button type="button" class="term-btn primary" id="tb-unzoom" title="Unzoom active pane to restore split layout (Ctrl-s z)">Zoomed</button>`
+    ? `<button type="button" class="tb-action-btn is-accent" id="tb-unzoom" title="Unzoom active pane to restore split layout (Ctrl-s z)">Zoomed</button>`
     : "";
   const splitBtns = (layout.controllable || !layout.live) && !S.readOnly
-    ? `<button type="button" class="target-icon-btn" id="tb-split-h" title="Split active pane side-by-side (Ctrl-s \\ or %)" aria-label="Split side-by-side">${splitVSvg}</button>` +
-      `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s - or &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>`
+    ? `<div class="tb-btn-group" role="group" aria-label="Split pane">` +
+      `<button type="button" class="target-icon-btn" id="tb-split-h" title="Split active pane side-by-side (Ctrl-s \\ or %)" aria-label="Split side-by-side">${splitVSvg}</button>` +
+      `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s - or &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>` +
+      `</div>`
     : "";
-  const settingsBtn = `<button type="button" class="target-icon-btn" id="tb-settings" title="Settings & themes" aria-label="Settings">${settingsIconSVG()}</button>`;
+  const settingsBtn = `<button type="button" class="target-icon-btn tb-settings-btn" id="tb-settings" title="Settings & themes" aria-label="Settings">${settingsIconSVG()}</button>`;
   const reloadBtn = S.needsReload
-    ? `<button type="button" class="term-btn" id="tb-reload" title="Reload page to load newly rebuilt AX Web UI">Reload</button>`
+    ? `<button type="button" class="tb-action-btn" id="tb-reload" title="Reload page to load newly rebuilt AX Web UI">Reload</button>`
     : "";
 
+  const hasTools = !!(forkBtn || splitBtns || zoomBadge);
   $("term-bar-right").innerHTML = [
     prefBadge,
+    forkBtn,
     zoomBadge,
     splitBtns,
-    (splitBtns || zoomBadge) ? `<span class="bar-sep"></span>` : "",
+    hasTools ? `<span class="tb-sep" aria-hidden="true"></span>` : "",
     settingsBtn,
     reloadBtn,
   ].filter(Boolean).join("");
 
+  $("tb-fork")?.addEventListener("click", () => openForkSessionModal(paneSession(activeTargetPane()) || S.target?.dormantSession));
   $("tb-reload")?.addEventListener("click", () => location.reload());
   $("tb-settings")?.addEventListener("click", openSettingsModal);
   $("tb-unzoom")?.addEventListener("click", () => runTargetAction("zoom_pane"));

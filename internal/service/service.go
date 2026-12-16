@@ -1255,11 +1255,14 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 
 // ResumeOptions controls resuming a saved Session inside the active multiplexer.
 type ResumeOptions struct {
-	ID            string `json:"id"`
-	Yolo          bool   `json:"yolo,omitempty"`
-	Args          string `json:"args,omitempty"`
-	NoFocus       bool   `json:"no_focus,omitempty"`
-	RestoreTarget bool   `json:"restore_target,omitempty"`
+	ID            string          `json:"id"`
+	Model         string          `json:"model,omitempty"`
+	Yolo          bool            `json:"yolo,omitempty"`
+	Args          string          `json:"args,omitempty"`
+	Target        string          `json:"target,omitempty"`
+	Location      *TargetLocation `json:"location,omitempty"`
+	NoFocus       bool            `json:"no_focus,omitempty"`
+	RestoreTarget bool            `json:"restore_target,omitempty"`
 	tmuxViewer    bool
 }
 
@@ -1389,7 +1392,7 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cmd, dir, err := buildResumeCommand(cfg, h, sess, opts.Yolo, opts.Args)
+	cmd, dir, err := buildResumeCommandWithModel(cfg, h, sess, opts.Model, opts.Yolo, opts.Args)
 	if err != nil {
 		return err
 	}
@@ -1408,8 +1411,12 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		if err := restorer.RestoreWindow(dst, mux.AgentPlacement{Agent: sess.ID, Dir: dir, Title: dst.Window, Command: cmd}, !opts.NoFocus); err != nil {
 			return err
 		}
+	} else if opts.Location != nil {
+		if _, _, err := s.placeAgentInLocation(cfg, m, opts.Location, dir, view.WindowTitle(sess, mux.BackendName(m, cfg)), sess.ID, cmd); err != nil {
+			return err
+		}
 	} else {
-		target := cfg.MuxGroup
+		target := cmp.Or(strings.TrimSpace(opts.Target), cfg.MuxGroup)
 		if opts.tmuxViewer && inv != nil && strings.HasPrefix(inv.Scope, "composite:") {
 			_, group, tagged := strings.Cut(target, "::")
 			if tagged {
@@ -1423,6 +1430,48 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 	}
 	s.markRecentlyOpened(sess.ID)
 	return nil
+}
+
+func (s *Service) placeAgentInLocation(cfg config.Config, m mux.Multiplexer, loc *TargetLocation, placeDir, title, agentID, cmd string) (mux.Location, string, error) {
+	dst, dErr := validateLocalDestination(cfg, m, loc.ToMux())
+	if dErr != nil {
+		return mux.Location{}, "", dErr
+	}
+	req := mux.AgentPlacement{
+		Dir:     placeDir,
+		Title:   title,
+		Agent:   agentID,
+		Command: cmd,
+	}
+	if dst.IsTarget() {
+		if placed, pid, handled, pErr := placeWithPane(m, dst, req); handled {
+			return placed, pid, pErr
+		}
+		if wa, ok := m.(mux.WindowActions); ok {
+			if pErr := wa.NewPane(dst, "cd "+shell.QuotePosix(placeDir)+" && "+cmd); pErr != nil {
+				return mux.Location{}, "", pErr
+			}
+			return dst, "", nil
+		}
+		return mux.Location{}, "", fmt.Errorf("%w: multiplexer cannot place a session into the selected Target", ErrInvalidInput)
+	}
+	if dst.SessionID != "" || dst.Session != "" {
+		if w := strings.TrimSpace(dst.Window); w != "" {
+			req.Title = w
+			req.ExactTitle = true
+		}
+		if handled, pErr := mux.LaunchInParent(m, dst, req); handled {
+			return dst, "", pErr
+		}
+		if placed, pid, ok, pErr := placeWithPane(m, dst, req); ok {
+			return placed, pid, pErr
+		}
+		if err := m.Open(placeDir, req.Title, cmd, agentID, cmp.Or(dst.Session, dst.SessionID), false); err != nil {
+			return mux.Location{}, "", err
+		}
+		return dst, "", nil
+	}
+	return mux.Location{}, "", fmt.Errorf("%w: destination location requires a parent session or target", ErrInvalidInput)
 }
 
 func rememberedTarget(inv *mux.Inventory, id string) (mux.Location, error) {
@@ -2298,6 +2347,10 @@ func buildLaunchCommand(cfg config.Config, h config.Harness, dir, newID, model s
 }
 
 func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, yolo bool, extraStr string) (string, string, error) {
+	return buildResumeCommandWithModel(cfg, h, s, "", yolo, extraStr)
+}
+
+func buildResumeCommandWithModel(cfg config.Config, h config.Harness, s session.Session, model string, yolo bool, extraStr string) (string, string, error) {
 	if err := harness.ResumeSupported(h, s); err != nil {
 		return "", "", err
 	}
@@ -2308,8 +2361,9 @@ func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, 
 		return "", "", err
 	}
 	plan, err := harness.PlanResume(cfg, h, s, harness.ResumePlanOptions{
-		Yolo: yolo,
-		Args: extraStr,
+		Model: model,
+		Yolo:  yolo,
+		Args:  extraStr,
 	})
 	if err != nil {
 		return "", "", err

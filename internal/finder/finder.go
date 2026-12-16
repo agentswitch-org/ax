@@ -80,6 +80,7 @@ type Choice struct {
 	TargetOwners    []mux.Location
 	ResumeLocations map[string]mux.Location
 	Picked          []session.Session
+	Fork            bool
 	New             bool
 	NewArgs         bool
 	WithArgs        bool

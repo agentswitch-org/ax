@@ -104,6 +104,7 @@ var boundedRoutes = map[string]string{
 	"PATCH /api/v1/sessions/{id}":            "/api/v1/sessions/{id}",
 	"POST /api/v1/sessions/{id}/move":        "/api/v1/sessions/{id}/move",
 	"POST /api/v1/sessions/{id}/convert":     "/api/v1/sessions/{id}/convert",
+	"POST /api/v1/sessions/{id}/fork":        "/api/v1/sessions/{id}/fork",
 	"DELETE /api/v1/sessions/{id}":           "/api/v1/sessions/{id}",
 	"GET /api/v1/targets/layout":             "/api/v1/targets/layout",
 	"GET /api/v1/targets/pane-stream":        "/api/v1/targets/pane-stream",

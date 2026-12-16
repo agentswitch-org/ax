@@ -49,7 +49,7 @@ func hasAttachFlag(args []string, flag string) bool {
 			return true
 		}
 		switch a {
-		case "--host", "--args":
+		case "--host", "--args", "--model", "--target", "--location-json":
 			i++
 			continue
 		}
@@ -215,6 +215,9 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 	var (
 		host          string
 		id            string
+		model         string
+		target        string
+		locationJSON  string
 		extraArgs     string
 		yolo          bool
 		restoreTarget bool
@@ -248,6 +251,21 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 			i++
 		case strings.HasPrefix(arg, "--host="):
 			host = strings.TrimPrefix(arg, "--host=")
+		case arg == "--model" && i+1 < len(args):
+			model = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--model="):
+			model = strings.TrimPrefix(arg, "--model=")
+		case arg == "--target" && i+1 < len(args):
+			target = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--target="):
+			target = strings.TrimPrefix(arg, "--target=")
+		case arg == "--location-json" && i+1 < len(args):
+			locationJSON = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--location-json="):
+			locationJSON = strings.TrimPrefix(arg, "--location-json=")
 		case arg == "--args" && i+1 < len(args):
 			extraArgs = args[i+1]
 			i++
@@ -265,8 +283,17 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 		}
 	}
 	if strings.TrimSpace(id) == "" {
-		fmt.Fprintln(stderr, "usage: ax attach --detach [--host H] [--yolo] [--restore-target] [--args <flags>] <id>")
+		fmt.Fprintln(stderr, "usage: ax attach --detach [--host H] [--model M] [--yolo] [--restore-target] [--target T] [--location-json JSON] [--args <flags>] <id>")
 		return 2
+	}
+	var loc *service.TargetLocation
+	if strings.TrimSpace(locationJSON) != "" {
+		var parsed service.TargetLocation
+		if err := json.Unmarshal([]byte(locationJSON), &parsed); err != nil {
+			fmt.Fprintf(stderr, "ax attach: invalid --location-json: %v\n", err)
+			return 2
+		}
+		loc = &parsed
 	}
 	resolvedID, isRemote, err := resolveDetachedHostID(host, strings.TrimSpace(id))
 	if err != nil {
@@ -278,8 +305,11 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 	svc := newLaunchService(cfg, m, !isRemote)
 	if err := svc.Resume(ctx, service.ResumeOptions{
 		ID:            resolvedID,
+		Model:         model,
 		Yolo:          yolo,
 		Args:          extraArgs,
+		Target:        target,
+		Location:      loc,
 		NoFocus:       true,
 		RestoreTarget: restoreTarget,
 	}); err != nil {
@@ -287,6 +317,151 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 		return exitCodeForServiceErr(err)
 	}
 	_ = stdout
+	return 0
+}
+
+func runForkCommand(cfg config.Config, m mux.Multiplexer, args []string, stdout, stderr io.Writer) int {
+	var (
+		srcHost      string
+		destHost     string
+		harnessName  string
+		dir          string
+		model        string
+		name         string
+		extraArgs    string
+		target       string
+		locationJSON string
+		yolo         bool
+		noLaunch     bool
+		focus        bool
+		jsonOut      bool
+		id           string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) && id == "" {
+				id = args[i+1]
+			}
+			break
+		}
+		switch {
+		case arg == "--yolo":
+			yolo = true
+		case arg == "--no-launch":
+			noLaunch = true
+		case arg == "--focus":
+			focus = true
+		case arg == "--json":
+			jsonOut = true
+		case arg == "--host" && i+1 < len(args):
+			srcHost = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--host="):
+			srcHost = strings.TrimPrefix(arg, "--host=")
+		case arg == "--to-host" && i+1 < len(args):
+			destHost = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--to-host="):
+			destHost = strings.TrimPrefix(arg, "--to-host=")
+		case arg == "--to" && i+1 < len(args):
+			harnessName = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--to="):
+			harnessName = strings.TrimPrefix(arg, "--to=")
+		case arg == "--dir" && i+1 < len(args):
+			dir = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--dir="):
+			dir = strings.TrimPrefix(arg, "--dir=")
+		case arg == "--model" && i+1 < len(args):
+			model = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--model="):
+			model = strings.TrimPrefix(arg, "--model=")
+		case arg == "--name" && i+1 < len(args):
+			name = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--name="):
+			name = strings.TrimPrefix(arg, "--name=")
+		case arg == "--args" && i+1 < len(args):
+			extraArgs = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--args="):
+			extraArgs = strings.TrimPrefix(arg, "--args=")
+		case arg == "--target" && i+1 < len(args):
+			target = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--target="):
+			target = strings.TrimPrefix(arg, "--target=")
+		case arg == "--location-json" && i+1 < len(args):
+			locationJSON = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--location-json="):
+			locationJSON = strings.TrimPrefix(arg, "--location-json=")
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(stderr, "ax fork: unknown flag %q\n", arg)
+			return 2
+		default:
+			if id != "" {
+				fmt.Fprintf(stderr, "ax fork: unexpected argument %q\n", arg)
+				return 2
+			}
+			id = arg
+		}
+	}
+	if strings.TrimSpace(id) == "" {
+		fmt.Fprintln(stderr, "usage: ax fork [--host SRC] <id> [--to-host DST] [--to HARNESS] [--dir PATH] [--model MODEL] [--name NAME] [--yolo] [--no-launch] [--json]")
+		return 2
+	}
+	resolvedID, _, err := resolveDetachedHostID(srcHost, strings.TrimSpace(id))
+	if err != nil {
+		fmt.Fprintf(stderr, "ax fork: %v\n", err)
+		return exitCodeForServiceErr(err)
+	}
+	var loc *service.TargetLocation
+	if strings.TrimSpace(locationJSON) != "" {
+		var parsed service.TargetLocation
+		if err := json.Unmarshal([]byte(locationJSON), &parsed); err != nil {
+			fmt.Fprintf(stderr, "ax fork: invalid --location-json: %v\n", err)
+			return 2
+		}
+		loc = &parsed
+	}
+	launch := !noLaunch
+	wantLocalMux := launch && (destHost == "" || strings.EqualFold(strings.TrimSpace(destHost), "local")) && !strings.Contains(resolvedID, "/")
+	if strings.EqualFold(strings.TrimSpace(destHost), "local") {
+		wantLocalMux = launch
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	svc := newLaunchService(cfg, m, wantLocalMux)
+	res, err := svc.Fork(ctx, service.ForkOptions{
+		ID:       resolvedID,
+		DestHost: destHost,
+		Harness:  harnessName,
+		Dir:      dir,
+		Model:    model,
+		Name:     name,
+		Yolo:     yolo,
+		Args:     extraArgs,
+		Target:   target,
+		Location: loc,
+		Launch:   &launch,
+		Focus:    focus,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "ax fork: %v\n", err)
+		return exitCodeForServiceErr(err)
+	}
+	if jsonOut {
+		if err := json.NewEncoder(stdout).Encode(res); err != nil {
+			fmt.Fprintf(stderr, "ax fork: encode result: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Fprintln(stdout, res.Key)
 	return 0
 }
 

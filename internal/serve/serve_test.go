@@ -661,3 +661,46 @@ func TestServeTurnsLiveStatus(t *testing.T) {
 		t.Fatalf("expected nil live_status for idle session, got %+v", idlePayload.LiveStatus)
 	}
 }
+
+func TestServeForkEndpoint(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	srv, fm, mu, sessions := newTestServer(t, false)
+	const tok = "test-secret-token-0123456789abcdef"
+
+	mu.Lock()
+	workDir := (*sessions)[0].Dir
+	transcriptPath := (*sessions)[0].File
+	mu.Unlock()
+	raw := `{"type":"user","uuid":"u1","timestamp":"2026-12-13T10:00:00Z","cwd":"` + filepath.ToSlash(workDir) + `","message":{"role":"user","content":"fork me"}}` + "\n" +
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-12-13T10:00:02Z","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ready to fork"}]}}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("POST", "/api/v1/sessions/s1/fork", strings.NewReader(`{"harness":"claude","dir":`+strconvQuote(workDir)+`,"model":"claude-opus-4-6","name":"Forked via HTTP"}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions/s1/fork = %d %s", rec.Code, rec.Body.String())
+	}
+	var res service.ForkResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ID == "" || res.Harness != "claude" || res.Model != "claude-opus-4-6" || !res.Launched || res.Messages != 2 {
+		t.Fatalf("unexpected HTTP fork result: %+v", res)
+	}
+	fm.mu.Lock()
+	openedCount := len(fm.opened)
+	fm.mu.Unlock()
+	if openedCount == 0 {
+		t.Fatalf("expected stubMux.Open to be called on fork launch")
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

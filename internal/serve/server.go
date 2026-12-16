@@ -282,6 +282,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.requireWrite(s.handlePatchMeta))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/move", s.requireWrite(s.handleMoveSession))
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/convert", s.requireWrite(s.handleConvert))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/fork", s.requireWrite(s.handleFork))
 	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.requireWrite(s.handleKill))
 	s.mux.HandleFunc("POST /api/v1/locations", s.requireWrite(s.handleCreateLocation))
 	s.mux.HandleFunc("POST /api/v1/locations/focus", s.requireWrite(s.handleFocusLocation))
@@ -761,6 +762,22 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.ID = requestSessionKey(r)
 	res, err := s.svc.Convert(r.Context(), opts)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	s.svc.NotifyRefresh()
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
+	var opts service.ForkOptions
+	if err := s.decodeJSON(r, &opts); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	opts.ID = requestSessionKey(r)
+	res, err := s.svc.Fork(r.Context(), opts)
 	if err != nil {
 		writeServiceErr(w, err)
 		return

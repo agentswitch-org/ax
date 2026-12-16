@@ -305,6 +305,8 @@ func execRemoteHostWithStdinLimited(ctx context.Context, cmd remoteCmd, stdin []
 	defer cancel()
 	c := exec.CommandContext(runCtx, cmd.bin, cmd.args...)
 	c.Stdin = bytes.NewReader(stdin)
+	var stderrBuf cappedBuffer
+	c.Stderr = &stderrBuf
 	stdout, err := c.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -323,9 +325,34 @@ func execRemoteHostWithStdinLimited(ctx context.Context, cmd remoteCmd, stdin []
 		return nil, readErr
 	}
 	if waitErr != nil {
+		var ee *exec.ExitError
+		if errors.As(waitErr, &ee) && len(ee.Stderr) == 0 {
+			ee.Stderr = stderrBuf.Bytes()
+		}
 		return nil, waitErr
 	}
 	return data, nil
+}
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	const capBytes = 8192
+	rem := capBytes - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) Bytes() []byte {
+	return b.buf.Bytes()
 }
 
 func execRemoteHostLimited(ctx context.Context, cmd remoteCmd, limit int64) ([]byte, error) {
@@ -348,6 +375,8 @@ func execRemoteHostLimited(ctx context.Context, cmd remoteCmd, limit int64) ([]b
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	c := exec.CommandContext(runCtx, cmd.bin, cmd.args...)
+	var stderrBuf cappedBuffer
+	c.Stderr = &stderrBuf
 	stdout, err := c.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -366,6 +395,10 @@ func execRemoteHostLimited(ctx context.Context, cmd remoteCmd, limit int64) ([]b
 		return nil, readErr
 	}
 	if waitErr != nil {
+		var ee *exec.ExitError
+		if errors.As(waitErr, &ee) && len(ee.Stderr) == 0 {
+			ee.Stderr = stderrBuf.Bytes()
+		}
 		return nil, waitErr
 	}
 	return data, nil

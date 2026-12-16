@@ -2,7 +2,7 @@ import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMut
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode } from "./target.js";
-import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openHelpModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, executeDestinationModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openResumeArgsModal, openTagSessionModal, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -777,7 +777,7 @@ export function initEvents() {
         }
         if (e.key === "i") {
           e.preventDefault();
-          if (f === "dir" || f === "model" || f === "args") {
+          if (f === "dir" || f === "model" || f === "name" || f === "args") {
             m.mode = "insert"; renderNewSessionModal(); return;
           }
           if (f === "host" || f === "harness" || f === "target") {
@@ -1038,6 +1038,12 @@ export function initEvents() {
         e.preventDefault();
         const sess = paneSession(ap);
         if (sess) toggleYoloBySession(sess);
+        return;
+      }
+      if ((S.keyToAction[normKeyEvent(e)] === "fork" || e.key === "F") && !S.readOnly) {
+        e.preventDefault();
+        const sess = paneSession(ap) || T.dormantSession;
+        if (sess) openForkSessionModal(sess);
         return;
       }
       if (e.ctrlKey && e.key.toLowerCase() === "c" && !S.readOnly) {
@@ -1341,6 +1347,7 @@ export function initEvents() {
       case "move": openMoveSessionModal(); break;
       case "new": openNewSessionModal(false); break;
       case "new_args": openNewSessionModal(true); break;
+      case "fork": openForkSessionModal(currentSession()); break;
       case "open_target": restoreTarget(); break;
       case "open_args": openResumeArgsModal(); break;
       case "kill": confirmKillSelected(); break;

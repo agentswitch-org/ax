@@ -138,8 +138,10 @@ func peerExecErr(action, host string, err error) error {
 			detail = detail[:240] + "..."
 		}
 		upgradeHint := ""
-		if strings.Contains(detail, `unknown flag "--detach"`) || strings.Contains(detail, `unknown command "permissions"`) {
-			upgradeHint = fmt.Sprintf(" (upgrade ax on %s to v0.6.2+)", host)
+		if strings.Contains(detail, `unknown flag "--detach"`) || strings.Contains(detail, `unknown command "permissions"`) ||
+			strings.Contains(detail, `unknown flag "--export-ir"`) || strings.Contains(detail, `unknown flag "--import-ir"`) ||
+			strings.Contains(detail, `unknown flag "--model"`) {
+			upgradeHint = fmt.Sprintf(" (upgrade ax on %s to latest)", host)
 		}
 		if detail != "" {
 			if ee.ExitCode() == 2 {
@@ -357,12 +359,54 @@ func peerResume(ctx context.Context, cfg config.Config, host, id string, opts Re
 	if !noControlChars(extra) {
 		return fmt.Errorf("%w: invalid resume arguments", ErrInvalidInput)
 	}
+	model := strings.TrimSpace(opts.Model)
+	if !noControlChars(model) {
+		return fmt.Errorf("%w: invalid model", ErrInvalidInput)
+	}
+	target := strings.TrimSpace(opts.Target)
+	if !noControlChars(target) {
+		return fmt.Errorf("%w: invalid target", ErrInvalidInput)
+	}
 	args := []string{"attach", "--detach"}
+	if model != "" {
+		args = append(args, "--model="+model)
+	}
 	if opts.Yolo {
 		args = append(args, "--yolo")
 	}
 	if opts.RestoreTarget {
 		args = append(args, "--restore-target")
+	}
+	if opts.Location != nil {
+		inst := strings.TrimSpace(opts.Location.Instance)
+		if inst != "" {
+			prefix, rawInst, tagged := strings.Cut(inst, "::")
+			if !tagged || prefix != h.Name {
+				return fmt.Errorf("%w: target location does not belong to host %q", ErrInvalidInput, h.Name)
+			}
+			inst = rawInst
+		}
+		locCopy := TargetLocation{
+			Instance:  inst,
+			SessionID: strings.TrimSpace(opts.Location.SessionID),
+			Session:   strings.TrimSpace(opts.Location.Session),
+			WindowID:  strings.TrimSpace(opts.Location.WindowID),
+			Window:    strings.TrimSpace(opts.Location.Window),
+		}
+		for _, field := range []string{locCopy.Instance, locCopy.SessionID, locCopy.Session, locCopy.WindowID, locCopy.Window} {
+			if !noControlChars(field) {
+				return fmt.Errorf("%w: invalid target location", ErrInvalidInput)
+			}
+		}
+		if locCopy.SessionID != "" || locCopy.Session != "" {
+			raw, err := json.Marshal(locCopy)
+			if err != nil {
+				return err
+			}
+			args = append(args, "--location-json="+string(raw))
+		}
+	} else if target != "" {
+		args = append(args, "--target="+target)
 	}
 	if extra != "" {
 		args = append(args, "--args="+extra)

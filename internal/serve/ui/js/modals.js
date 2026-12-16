@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, canMutateSession, colWidth, esc, flash, harnessClass, isMobile, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, systemAppearance, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, canMutateSession, colWidth, displayName, esc, flash, harnessClass, isMobile, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, systemAppearance, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
@@ -140,6 +140,7 @@ function helpGridData() {
           ["enter", "open Target (Pretty view); commit visual range"],
           ["f", "focus Session on host mux"],
           pRow("new", "new_args", "c", "C", "new Session / with args"),
+          kRow("fork", "F", "fork Session to any host, harness, or model"),
           pRow("open_target", "open_args", "O", "E", "restore Target / resume with args"),
           kRow("move", "M", "move selected to Target"),
           kRow("permissions", "Y", "toggle YOLO permission mode"),
@@ -160,6 +161,7 @@ function helpGridData() {
           ["Ctrl-s z / x", "zoom pane / close pane"],
           ["Ctrl-s n / p / c", "next / prev / new Target"],
           ["Ctrl-s t / t", "toggle pane between Pretty & PTY"],
+          ["F", "fork active Session (host / harness / model)"],
           ["Ctrl-s a", "return to Sessions list"],
         ],
       },
@@ -578,8 +580,108 @@ function defaultDirForNewSession(m) {
   return (m.dirChoices || [])[0] || (m.hostState && m.hostState.home) || "";
 }
 
+const FORK_WRITABLE_HARNESSES = new Set(["claude", "codex", "pi", "agy", "antigravity"]);
+
+function filterForkHarnesses(list) {
+  const out = (list || []).filter((h) => FORK_WRITABLE_HARNESSES.has(String(h || "").toLowerCase()));
+  return out.length ? out : ["claude", "codex", "pi", "agy"];
+}
+
+export function openForkSessionModal(srcSession) {
+  if (S.readOnly) { flash("read-only mode", true); return; }
+  const src = srcSession || currentSession();
+  if (!src || !src.id) { flash("select a session to fork", true); return; }
+  if (src.live_pane) { flash("fork requires a saved session", true); return; }
+
+  const baseHarnesses = filterForkHarnesses(
+    (S.snap && S.snap.harnesses && S.snap.harnesses.length) ? S.snap.harnesses : ["claude", "codex", "pi", "agy"]
+  );
+  const allHosts = availableHosts();
+  const srcHost = sessionHost(src) || "local";
+  const hasLocalMux = !!(S.snap && (S.snap.mux_active || (S.snap.active_muxes && S.snap.active_muxes.length)));
+  const remoteHosts = allHosts.filter((h) => h !== "local");
+  const hosts = (!hasLocalMux && remoteHosts.length && srcHost !== "local") ? remoteHosts : allHosts;
+  const defHost = hosts.includes(srcHost) ? srcHost : (hosts[0] || "local");
+
+  const allSessions = (S.snap && S.snap.sessions) || [];
+  const allLocs = (S.snap && S.snap.locations) || [];
+  const localDirSet = new Set();
+  const addLocalDir = (d) => { if (d && typeof d === "string" && d.trim()) localDirSet.add(d.trim()); };
+  if (defHost === "local" && src.dir) addLocalDir(src.dir);
+  allSessions.forEach((s) => { if (!s.host) addLocalDir(s.dir); });
+  allLocs.forEach((l) => { if (!l.remote) (l.dirs || []).forEach(addLocalDir); });
+  const localDirs = Array.from(localDirSet).slice(0, 60);
+
+  const modelsByHarness = {};
+  for (const s of allSessions) {
+    if (!s.model || !s.harness) continue;
+    const set = modelsByHarness[s.harness] || (modelsByHarness[s.harness] = new Set());
+    set.add(s.model);
+  }
+  if (src.model && src.harness) {
+    const set = modelsByHarness[src.harness] || (modelsByHarness[src.harness] = new Set());
+    set.add(src.model);
+  }
+
+  const defHarness = baseHarnesses.includes(src.harness) ? src.harness : baseHarnesses[0];
+  const sameHost = defHost === srcHost;
+  const defDir = sameHost ? (src.dir || "") : (defHost === "local" ? (localDirs[0] || "") : "");
+  const defModel = defHarness === src.harness ? (src.model || "") : "";
+  const rawName = (displayName(src) || "").trim();
+  const defName = rawName && !rawName.endsWith("(fork)") ? `${rawName} (fork)` : rawName;
+
+  const showHostField = hosts.length > 1 || (hosts.length === 1 && hosts[0] !== "local");
+  const fields = showHostField
+    ? ["host", "harness", "dir", "target", "model", "name", "args", "yolo", "launch"]
+    : ["harness", "dir", "target", "model", "name", "args", "yolo", "launch"];
+
+  S.modal = {
+    type: "new_session",
+    forkSource: src,
+    withArgs: false,
+    fields,
+    cursor: 0,
+    mode: "normal",
+    ddCursor: 0,
+    ddFilter: "",
+    hosts,
+    baseHarnesses: baseHarnesses.slice(),
+    remoteBaseHarnesses: baseHarnesses.slice(),
+    harnesses: baseHarnesses.slice(),
+    localDirs,
+    dirChoices: defHost === "local" ? localDirs.slice() : [],
+    recentDirsAll: [],
+    recentDirsByHarness: {},
+    dirTouched: !!defDir,
+    modelTouched: false,
+    browsedDirs: [],
+    dirBrowseTimer: null,
+    dirBrowseSeq: 0,
+    dirBrowsing: false,
+    hostSeq: 0,
+    hostTouched: true,
+    hostState: { status: defHost === "local" ? "online" : "checking", latency_ms: 0, os: "", home: "", error: "" },
+    modelsByHarness,
+    selectedLocation: null,
+    values: {
+      host: defHost,
+      harness: defHarness,
+      dir: defDir,
+      target: "",
+      model: defModel,
+      name: defName,
+      args: "",
+      yolo: !!src.yolo,
+    },
+  };
+  verifyNewSessionHost(S.modal, defHost, false);
+}
+
 export function selectNewSessionHarness(m, harness) {
   m.values.harness = harness;
+  if (m.forkSource && !m.modelTouched) {
+    m.values.model = harness === m.forkSource.harness ? (m.forkSource.model || "") : "";
+  }
   rebuildNewSessionDirChoices(m);
   if (m.dirTouched) return;
   const next = defaultDirForNewSession(m);
@@ -625,12 +727,18 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
     };
     if (info.online) {
       if (Array.isArray(info.harnesses) && info.harnesses.length) {
-        const hs = info.harnesses.filter((h) => hostName === "local" || h !== "shell");
-        if (hostName === "local" && !hs.includes("shell")) hs.push("shell");
+        let hs = info.harnesses.filter((h) => hostName === "local" || h !== "shell");
+        if (m.forkSource) {
+          hs = filterForkHarnesses(hs);
+        } else if (hostName === "local" && !hs.includes("shell")) {
+          hs.push("shell");
+        }
         m.harnesses = hs;
         if (!hs.includes(m.values.harness)) m.values.harness = hs[0] || "";
       } else {
-        m.harnesses = (hostName === "local" ? m.baseHarnesses : (m.remoteBaseHarnesses || m.baseHarnesses.filter((h) => h !== "shell"))).slice();
+        let hs = (hostName === "local" ? m.baseHarnesses : (m.remoteBaseHarnesses || m.baseHarnesses.filter((h) => h !== "shell"))).slice();
+        if (m.forkSource) hs = filterForkHarnesses(hs);
+        m.harnesses = hs;
         if (!m.harnesses.includes(m.values.harness)) m.values.harness = m.harnesses[0] || "";
       }
       m.recentDirsAll = Array.isArray(info.recent_dirs) ? info.recent_dirs.slice() : [];
@@ -764,7 +872,9 @@ export function newSessionDropdownItems(m) {
         }
       }
     } else {
-      items = newSessionTargetChoices();
+      items = m.forkSource
+        ? [{ value: "", label: "(default local Target)", meta: "auto", loc: null }, ...newSessionTargetChoices()]
+        : newSessionTargetChoices();
     }
   } else if (f === "model") {
     const set = m.modelsByHarness[m.values.harness] || new Set();
@@ -860,28 +970,34 @@ export function renderNewSessionModal() {
 
   const targetLabel = m.values.host !== "local"
     ? (m.values.target || "(default remote Target)")
-    : (m.values.target || "Choose Target");
-  const targetValHTML = `<span class="ns-val mono${!m.values.target && m.values.host !== "local" ? " c-dim" : ""}">${esc(targetLabel)}</span>`;
-  const bodyHTML = `<div class="ns-form">
+    : (m.values.target || (m.forkSource ? "(default local Target)" : "Choose Target"));
+  const targetValHTML = `<span class="ns-val mono${!m.values.target && (m.values.host !== "local" || m.forkSource) ? " c-dim" : ""}">${esc(targetLabel)}</span>`;
+  const forkBanner = m.forkSource
+    ? `<div class="fork-source-banner"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="3.5" r="1.75"/><circle cx="11" cy="3.5" r="1.75"/><circle cx="8" cy="12.5" r="1.75"/><path d="M5 5.25v1.5c0 1.4 3 1.6 3 3.25V10.75M11 5.25v1.5c0 1.4-3 1.6-3 3.25"/></svg><span class="c-dim">From</span><span class="mono">${esc(sessionHost(m.forkSource) || "local")}</span><span class="c-dim">·</span><span class="h-badge ${harnessClass(m.forkSource.harness)}">${esc(m.forkSource.harness || "?")}</span><span class="fork-source-title" title="${esc(displayName(m.forkSource))}">${esc(displayName(m.forkSource))}</span></div>`
+    : "";
+  const bodyHTML = `${forkBanner}<div class="ns-form">
     ${rowHTML("host", "Host", hostVal, { caret: true })}
     ${rowHTML("harness", "Harness", hVal, { caret: true })}
     ${rowHTML("dir", "Directory", makeTextCtrl("dir", dirPlaceholder), { caret: true })}
     ${rowHTML("target", "Target", targetValHTML, { caret: true })}
     ${rowHTML("model", "Model", makeTextCtrl("model", "Harness default"), { caret: true })}
+    ${rowHTML("name", "Name", makeTextCtrl("name", "Optional session name", false))}
     ${rowHTML("args", "Arguments", makeTextCtrl("args", "Optional CLI flags"))}
     ${rowHTML("yolo", "Permissions", yoloCtrl)}
   </div>`;
+  const primaryLbl = hs.status === "checking" ? "Checking…" : (m.forkSource ? "Fork & Open" : "Launch");
   const actions = `
       <button type="button" class="term-btn" id="ns-cancel" title="Cancel (Esc)">Cancel</button>
-      <button type="button" class="term-btn primary ${m.cursor === launchIdx ? "selected" : ""}" id="ns-launch" title="Launch Session (Ctrl+Enter)" ${launchDisabled ? "disabled" : ""} style="${m.cursor === launchIdx ? "outline:2px solid var(--border-focus);outline-offset:2px" : ""}">${hs.status === "checking" ? "Checking…" : "Launch"}</button>`;
+      <button type="button" class="term-btn primary ${m.cursor === launchIdx ? "selected" : ""}" id="ns-launch" title="${m.forkSource ? "Fork Session (Ctrl+Enter)" : "Launch Session (Ctrl+Enter)"}" ${launchDisabled ? "disabled" : ""} style="${m.cursor === launchIdx ? "outline:2px solid var(--border-focus);outline-offset:2px" : ""}">${primaryLbl}</button>`;
 
   const footHTML = ddOpen
     ? `<span><kbd class="kbd">j/k</kbd> select · <kbd class="kbd">i</kbd> filter · <kbd class="kbd">enter</kbd> choose · <kbd class="kbd">esc</kbd> back</span>`
     : m.mode === "insert"
-      ? `<span><kbd class="kbd">enter</kbd> next · <kbd class="kbd">ctrl+enter</kbd> launch · <kbd class="kbd">esc</kbd> done editing</span>`
-      : `<span><kbd class="kbd">j/k</kbd> move · <kbd class="kbd">enter</kbd> edit · <kbd class="kbd">space</kbd> toggle · <kbd class="kbd">ctrl+enter</kbd> launch</span>`;
+      ? `<span><kbd class="kbd">enter</kbd> next · <kbd class="kbd">ctrl+enter</kbd> ${m.forkSource ? "fork" : "launch"} · <kbd class="kbd">esc</kbd> done editing</span>`
+      : `<span><kbd class="kbd">j/k</kbd> move · <kbd class="kbd">enter</kbd> edit · <kbd class="kbd">space</kbd> toggle · <kbd class="kbd">ctrl+enter</kbd> ${m.forkSource ? "fork" : "launch"}</span>`;
 
-  showModal(m.withArgs ? "New Session (with args)" : "New Session", "", bodyHTML, footHTML, 540, actions);
+  const modalTitle = m.forkSource ? "Fork Session" : (m.withArgs ? "New Session (with args)" : "New Session");
+  showModal(modalTitle, "", bodyHTML, footHTML, 560, actions);
 
   const bd = $("modal-backdrop");
   bd.querySelectorAll(".ns-row[data-nsf]").forEach((el) => {
@@ -923,6 +1039,7 @@ export function renderNewSessionModal() {
     editIn.setSelectionRange(editIn.value.length, editIn.value.length);
     editIn.addEventListener("input", () => {
       m.values[activeField] = editIn.value;
+      if (activeField === "model") m.modelTouched = true;
       if (activeField === "dir") {
         m.dirTouched = true;
         scheduleBrowseNewSessionDirs(m, editIn.value);
@@ -955,13 +1072,14 @@ export function commitNewSessionDropdown() {
   const f = m.fields[m.cursor];
   const picked = (m.ddItems || [])[m.ddCursor];
   if (picked) {
-    if (f === "target" && m.values.host === "local" && (picked.newTarget || !picked.loc?.window_id)) {
+    if (f === "target" && m.values.host === "local" && (picked.newTarget || (!m.forkSource && !picked.loc?.window_id) || (m.forkSource && picked.loc && !picked.loc.window_id))) {
       m.ddFilter = "";
       promptNewSessionTarget(m, picked.loc);
       return;
     }
     const prevHost = m.values.host;
     m.values[f] = picked.value;
+    if (f === "model") m.modelTouched = true;
     if (f === "host") {
       m.hostTouched = true;
       m.mode = "normal";
@@ -1054,6 +1172,67 @@ export async function submitNewSessionModal() {
   }
   const isRemoteHost = hostName !== "local";
   const loc = m.selectedLocation;
+  if (m.forkSource) {
+    if (!isRemoteHost && loc && !validLaunchLocation(loc)) {
+      flash("Location changed. Choose a Target again.", true);
+      m.selectedLocation = null;
+      m.values.target = "";
+      m.cursor = m.fields.indexOf("target");
+      m.mode = "dropdown";
+      m.ddFilter = "";
+      m.ddCursor = 0;
+      renderNewSessionModal();
+      return;
+    }
+    const src = m.forkSource;
+    const body = {
+      dest_host: isRemoteHost ? hostName : "local",
+      harness: m.values.harness,
+      dir,
+      model: (m.values.model || "").trim(),
+      name: (m.values.name || "").trim(),
+      yolo: !!m.values.yolo,
+      args: argsRaw.trim(),
+      launch: true,
+      focus: false,
+    };
+    if (loc) {
+      body.location = serializeLocation(loc);
+    } else {
+      const remTarget = (m.values.target || "").trim();
+      if (remTarget) body.target = remTarget;
+    }
+    closeModal();
+    flash(`forking to ${isRemoteHost ? hostName + " · " : ""}${body.harness}…`);
+    try {
+      const res = await api(sessionPath(src, "/fork"), { method: "POST", body: JSON.stringify(body) });
+      const destLabel = `${res.host ? `${res.host} · ` : ""}${res.harness}${res.model ? ` (${res.model})` : ""}`;
+      if (res.launch_error) {
+        flash(`forked to ${destLabel}, launch failed: ${res.launch_error}`, true);
+      } else {
+        flash(`forked → ${destLabel} · ${res.messages || 0} msgs`);
+      }
+      if (res.id) {
+        openSessionWorkspace({
+          id: res.id,
+          key: res.key || (res.host ? `${res.host}/${res.id}` : res.id),
+          host: res.host || "",
+          harness: res.harness,
+          model: res.model || "",
+          name: res.name || "",
+          title: res.name || tildeTail(res.dir, 0),
+          dir: res.dir,
+          state: res.launched ? "live" : "stopped",
+          yolo: !!body.yolo,
+          location_path: res.location ? (res.location.display_path || "") : "",
+        }, {});
+      }
+      refreshSnapshot();
+    } catch (err) {
+      flash(err.message, true);
+    }
+    return;
+  }
   if (!isRemoteHost && !validLaunchLocation(loc)) {
     flash(loc ? "Location changed. Choose a Target again." : "Choose a Target", true);
     m.selectedLocation = null;

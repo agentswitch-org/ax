@@ -50,11 +50,11 @@ func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 		Details:  session.Details{ID: "sess-1", Dir: "/tmp/repo"},
 		File:     filepath.Join(accountDir, "projects", "repo", "sess-1.jsonl"),
 		Isolated: true,
-	}, ResumePlanOptions{Yolo: true, Args: "--debug"})
+	}, ResumePlanOptions{Model: "opus", Yolo: true, Args: "--debug"})
 	if err != nil {
 		t.Fatalf("PlanResume: %v", err)
 	}
-	if !slices.Contains(rp.Argv, "--dangerously-skip-permissions") || !slices.Contains(rp.Argv, "--debug") {
+	if !slices.Contains(rp.Argv, "--model") || !slices.Contains(rp.Argv, "opus") || !slices.Contains(rp.Argv, "--dangerously-skip-permissions") || !slices.Contains(rp.Argv, "--debug") {
 		t.Fatalf("resume argv missing flags: %v", rp.Argv)
 	}
 	if !slices.Contains(rp.Env, "CLAUDE_CONFIG_DIR="+accountDir) {

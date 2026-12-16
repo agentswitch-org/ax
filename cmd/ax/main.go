@@ -182,6 +182,11 @@ func main() {
 			adapter.CloseAll()
 			os.Exit(code)
 		}
+		if name == "fork" {
+			code := runForkCommand(cfg, m, args, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
+		}
 		if run := appCommands[name]; run != nil {
 			run(a, args)
 			return
@@ -351,7 +356,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "permissions", "adapter", "serve", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
+	case "pick", "permissions", "fork", "adapter", "serve", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -392,6 +397,8 @@ func usage() {
   ax preview <id>          print the session preview
   ax convert <id> --to <harness> [--dir <path>] [--allow-loss] [--json]
                           create a native session with the original history
+  ax fork [--host SRC] <id> [--to-host DST] [--to HARNESS] [--dir PATH] [--model MODEL] [--name NAME] [--yolo] [--no-launch] [--json]
+                          fork a session to any host, harness, directory, and model
   ax read [--host H] <id>
                           read turns (--since N, --limit N, --format json|text)
                           --follow streams updates (--active, --from-now,

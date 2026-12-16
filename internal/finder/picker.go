@@ -2028,7 +2028,7 @@ func (p *picker) dispatch(a keys.Action) bool {
 		return false
 	}
 	switch a {
-	case keys.OpenArgs, keys.Kill, keys.Label, keys.ToggleArchived, keys.OpenWin, keys.Bind:
+	case keys.OpenArgs, keys.Kill, keys.Label, keys.ToggleArchived, keys.OpenWin, keys.Bind, keys.Fork:
 		if slices.ContainsFunc(p.selection(), func(s session.Session) bool { return s.LivePane != "" }) {
 			p.notice = "This action requires a saved session"
 			return false
@@ -2050,6 +2050,14 @@ func (p *picker) dispatch(a keys.Action) bool {
 		return p.killSel()
 	case keys.Permissions:
 		return p.choosePermissions()
+	case keys.Fork:
+		sel := p.selection()
+		if len(sel) != 1 {
+			p.notice = "Select one session to fork"
+			return false
+		}
+		p.choice = Choice{Picked: sel, Fork: true}
+		return true
 	case keys.New, keys.NewArgs:
 		dst, ok := p.newSessionDestination()
 		if !ok {

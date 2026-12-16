@@ -105,6 +105,9 @@ func (a App) act(choice finder.Choice) error {
 	if choice.New || choice.NewArgs {
 		return a.newSession(cfg, choice)
 	}
+	if choice.Fork {
+		return a.forkSession(cfg, choice)
+	}
 	if choice.Permissions != "" {
 		return a.changePermissions(choice)
 	}
