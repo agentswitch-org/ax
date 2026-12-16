@@ -29,18 +29,19 @@ const remoteProbeTimeout = 4 * time.Second
 // HostCheckResult reports whether a local or configured remote host is
 // reachable and what harnesses, home directory, and recent directories it has.
 type HostCheckResult struct {
-	Host                string              `json:"host"`
-	NodeID              string              `json:"node_id,omitempty"`
-	Local               bool                `json:"local"`
-	Online              bool                `json:"online"`
-	LatencyMS           int64               `json:"latency_ms,omitempty"`
-	OS                  string              `json:"os,omitempty"`
-	Shell               string              `json:"shell,omitempty"`
-	Home                string              `json:"home,omitempty"`
-	Harnesses           []string            `json:"harnesses,omitempty"`
-	RecentDirs          []string            `json:"recent_dirs,omitempty"`
-	RecentDirsByHarness map[string][]string `json:"recent_dirs_by_harness,omitempty"`
-	Error               string              `json:"error,omitempty"`
+	Host                  string              `json:"host"`
+	NodeID                string              `json:"node_id,omitempty"`
+	Local                 bool                `json:"local"`
+	Online                bool                `json:"online"`
+	LatencyMS             int64               `json:"latency_ms,omitempty"`
+	OS                    string              `json:"os,omitempty"`
+	Shell                 string              `json:"shell,omitempty"`
+	Home                  string              `json:"home,omitempty"`
+	Harnesses             []string            `json:"harnesses,omitempty"`
+	RecentDirs            []string            `json:"recent_dirs,omitempty"`
+	RecentDirsByHarness   map[string][]string `json:"recent_dirs_by_harness,omitempty"`
+	RecentModelsByHarness map[string][]string `json:"recent_models_by_harness,omitempty"`
+	Error                 string              `json:"error,omitempty"`
 }
 
 // HostDirsResult lists browsable directories on a verified local or remote host.
@@ -169,31 +170,37 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 		var recent []string
 		seen := map[string]bool{}
 		byHarness := map[string][]string{}
+		modelsByHarness := map[string][]string{}
 		for _, sess := range s.indexFn(cfg) {
-			if sess.Host != "" || strings.TrimSpace(sess.Dir) == "" {
+			if sess.Host != "" {
 				continue
 			}
-			d := strings.TrimSpace(sess.Dir)
-			if !seen[d] {
-				seen[d] = true
-				recent = append(recent, d)
-			}
 			hn := normalizeHostHarnessName(sess.Harness)
-			if hn != "" && !slices.Contains(byHarness[hn], d) {
-				byHarness[hn] = append(byHarness[hn], d)
+			if d := strings.TrimSpace(sess.Dir); d != "" {
+				if !seen[d] {
+					seen[d] = true
+					recent = append(recent, d)
+				}
+				if hn != "" && !slices.Contains(byHarness[hn], d) {
+					byHarness[hn] = append(byHarness[hn], d)
+				}
+			}
+			if m := sanitizeForkModel(sess.Model); hn != "" && m != "" && !slices.Contains(modelsByHarness[hn], m) {
+				modelsByHarness[hn] = append(modelsByHarness[hn], m)
 			}
 		}
 		return HostCheckResult{
-			Host:                "local",
-			NodeID:              axdir.LoadOrCreateNodeID(cfg.NodeID),
-			Local:               true,
-			Online:              true,
-			OS:                  runtime.GOOS,
-			Shell:               cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
-			Home:                home,
-			Harnesses:           harnesses,
-			RecentDirs:          recent,
-			RecentDirsByHarness: byHarness,
+			Host:                  "local",
+			NodeID:                axdir.LoadOrCreateNodeID(cfg.NodeID),
+			Local:                 true,
+			Online:                true,
+			OS:                    runtime.GOOS,
+			Shell:                 cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
+			Home:                  home,
+			Harnesses:             harnesses,
+			RecentDirs:            recent,
+			RecentDirsByHarness:   byHarness,
+			RecentModelsByHarness: modelsByHarness,
 		}, nil
 	}
 
@@ -255,22 +262,27 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 	}
 	seenDir := map[string]bool{}
 	byHarness := map[string][]string{}
+	modelsByHarness := map[string][]string{}
 	for _, sess := range rep.Sessions {
-		d := strings.TrimSpace(sess.Dir)
-		if d == "" {
-			continue
-		}
-		if !seenDir[d] {
-			seenDir[d] = true
-			res.RecentDirs = append(res.RecentDirs, d)
-		}
 		hn := normalizeHostHarnessName(sess.Harness)
-		if hn != "" && !slices.Contains(byHarness[hn], d) {
-			byHarness[hn] = append(byHarness[hn], d)
+		if d := strings.TrimSpace(sess.Dir); d != "" {
+			if !seenDir[d] {
+				seenDir[d] = true
+				res.RecentDirs = append(res.RecentDirs, d)
+			}
+			if hn != "" && !slices.Contains(byHarness[hn], d) {
+				byHarness[hn] = append(byHarness[hn], d)
+			}
+		}
+		if m := sanitizeForkModel(sess.Model); hn != "" && m != "" && !slices.Contains(modelsByHarness[hn], m) {
+			modelsByHarness[hn] = append(modelsByHarness[hn], m)
 		}
 	}
 	if len(byHarness) > 0 {
 		res.RecentDirsByHarness = byHarness
+	}
+	if len(modelsByHarness) > 0 {
+		res.RecentModelsByHarness = modelsByHarness
 	}
 	if home, _, _, err := remoteListDirs(probeCtx, h, "~"); err == nil && home != "" {
 		res.Home = home

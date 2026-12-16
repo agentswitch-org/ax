@@ -232,13 +232,20 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 	return nil
 }
 
+func tmuxPaneDiedHook() string {
+	return `set-hook -pu pane-died; set-option -pu @ax_session; ` +
+		`if-shell -F "#{&&:#{pane_dead_status},#{!=:#{pane_dead_status},0}}" "capture-pane -S -20 -b ax-exit; set-option -p @ax_exit_err 1"; ` +
+		`respawn-pane /bin/sh -c 'err=$(tmux show-options -pv -t "$TMUX_PANE" @ax_exit_err 2>/dev/null); tmux set-option -pu -t "$TMUX_PANE" @ax_exit_err 2>/dev/null; if [ "$err" = 1 ]; then tmux show-buffer -b ax-exit 2>/dev/null | grep -v "^Pane is dead" | awk NF | tail -n 12 >&2; tmux delete-buffer -b ax-exit 2>/dev/null; printf "\nax: session exited with an error.\n" >&2; fi; exec "${SHELL:-/bin/sh}" -l'; ` +
+		`set-option -pu remain-on-exit`
+}
+
 func tmuxWindowCommand(cmd, sessionID string, cfg config.Config) (string, error) {
 	var setup []string
 	if sessionID != "" {
 		setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(sessionID))
 	}
 	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
-		hook := `set-hook -pu pane-died; set-option -pu @ax_session; respawn-pane /bin/sh -c 'exec "${SHELL:-/bin/sh}" -l'; set-option -pu remain-on-exit`
+		hook := tmuxPaneDiedHook()
 		setup = append(setup, `set-option -p -t "$TMUX_PANE" remain-on-exit on`, `set-hook -p -t "$TMUX_PANE" pane-died `+shell.QuotePosix(hook))
 	}
 	if len(setup) == 0 {

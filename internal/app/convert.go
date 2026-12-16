@@ -72,6 +72,9 @@ func (a App) Convert(args []string) {
 		if dir != "" {
 			c.Source.Dir, err = filepath.Abs(config.ExpandHome(dir))
 			exitOnError(err, 1, "ax convert:")
+			if !config.DirExists(c.Source.Dir) {
+				exitOnError(fmt.Errorf("directory does not exist: %s", c.Source.Dir), 1, "ax convert:")
+			}
 		}
 		result, writeErr := convert.Write(c, h, allowLoss)
 		if writeErr == nil && strings.TrimSpace(name) != "" {

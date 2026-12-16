@@ -46,19 +46,39 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		destHost = chosen
 	}
 
-	var harnesses []string
+	resolvedMux := a.mux
+	if destHost == "local" && (resolvedMux == nil || !resolvedMux.Active()) {
+		resolvedMux = mux.EnsureForLaunch(a.mux, cfg)
+	}
+	svc := service.New(service.Options{
+		Mux: resolvedMux,
+		SetPermissions: func(_ context.Context, c config.Config, mx mux.Multiplexer, s session.Session, mode string) error {
+			return SetSessionPermissions(c, mx, s, mode)
+		},
+	})
+
+	var (
+		hostCheck service.HostCheckResult
+		harnesses []string
+	)
 	if destHost != "local" {
-		if hCfg, ok := hostsByName(cfg.Hosts)[destHost]; ok {
-			if rep, st, _ := fetchHostReportFn(hCfg); st == view.HostOnline && len(rep.Capability.Harnesses) > 0 {
-				for _, name := range rep.Capability.Harnesses {
-					lo := strings.ToLower(strings.TrimSpace(name))
-					if lo == "" || lo == "shell" || lo == "grok" || lo == "opencode" {
-						continue
-					}
-					if !slices.Contains(harnesses, name) {
-						harnesses = append(harnesses, name)
-					}
-				}
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		hc, cErr := svc.CheckHost(checkCtx, destHost)
+		checkCancel()
+		if cErr != nil {
+			return cErr
+		}
+		if !hc.Online {
+			return fmt.Errorf("host %q is offline: %s", destHost, cmp.Or(hc.Error, "unreachable"))
+		}
+		hostCheck = hc
+		for _, name := range hostCheck.Harnesses {
+			lo := strings.ToLower(strings.TrimSpace(name))
+			if lo == "" || lo == "shell" || lo == "grok" || lo == "opencode" {
+				continue
+			}
+			if !slices.Contains(harnesses, name) {
+				harnesses = append(harnesses, name)
 			}
 		}
 	}
@@ -100,15 +120,47 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		}
 		dstDir = config.ExpandHome(sel)
 	} else {
-		defDir := ""
-		if destHost == srcHost {
-			defDir = src.Dir
+		remoteBase := remoteForkDirCandidates(destHost, srcHost, src.Dir, dstHarness, hostCheck, choice.Sessions)
+		remoteCache := map[string][]string{}
+		if homeRes, hErr := browseRemoteHostDirsTimeout(svc, destHost, "~"); hErr == nil && homeRes.Online {
+			var homeEntries []string
+			if homeRes.Exists && homeRes.Prefix != "" {
+				homeEntries = append(homeEntries, homeRes.Prefix)
+			}
+			homeEntries = append(homeEntries, homeRes.Dirs...)
+			remoteCache["~/"] = homeEntries
+			if homeRes.Home != "" {
+				remoteCache[strings.TrimRight(homeRes.Home, "/")+"/"] = homeEntries
+			}
+			for _, d := range homeEntries {
+				if d != "" && !slices.Contains(remoteBase, d) {
+					remoteBase = append(remoteBase, d)
+				}
+			}
 		}
-		entered, err := a.find.Prompt("Fork directory on "+destHost, defDir)
+		sel, _, err := a.find.ChooseDir(
+			"Fork dir ("+destHost+") ❯ ",
+			"enter: use directory   type / or ~ to browse",
+			func(q string) []string {
+				return browseRemoteForkDirs(q, remoteBase, remoteCache, func(prefix string) []string {
+					res, bErr := browseRemoteHostDirsTimeout(svc, destHost, prefix)
+					if bErr != nil || !res.Online {
+						return nil
+					}
+					var items []string
+					if res.Exists && res.Prefix != "" {
+						items = append(items, res.Prefix)
+					}
+					items = append(items, res.Dirs...)
+					return items
+				})
+			},
+			nil,
+		)
 		if err != nil {
 			return err
 		}
-		dstDir = strings.TrimSpace(entered)
+		dstDir = strings.TrimSpace(sel)
 		if dstDir == "" {
 			return context.Canceled
 		}
@@ -118,16 +170,8 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		defaultModelChoice = "(harness default)"
 		customModelChoice  = "Custom model..."
 	)
-	var seenModels []string
-	for _, s := range choice.Sessions {
-		if s.Harness == dstHarness && s.Model != "" && !slices.Contains(seenModels, s.Model) {
-			seenModels = append(seenModels, s.Model)
-		}
-	}
-	if dstHarness == src.Harness && src.Model != "" {
-		seenModels = slices.DeleteFunc(seenModels, func(m string) bool { return m == src.Model })
-		seenModels = append([]string{src.Model}, seenModels...)
-	}
+	sameHostAndHarness := destHost == srcHost && dstHarness == src.Harness
+	seenModels := forkModelCandidates(destHost, dstHarness, src, sameHostAndHarness, hostCheck, choice.Sessions)
 	modelItems := make([]string, 0, len(seenModels)+2)
 	modelItems = append(modelItems, defaultModelChoice)
 	modelItems = append(modelItems, seenModels...)
@@ -141,7 +185,11 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 	}
 	dstModel := ""
 	if pickedModel == customModelChoice {
-		entered, err := a.find.Prompt("Model ID for "+dstHarness, src.Model)
+		initial := ""
+		if sameHostAndHarness && isRealForkModel(src.Model) {
+			initial = src.Model
+		}
+		entered, err := a.find.Prompt("Model ID for "+dstHarness, initial)
 		if err != nil {
 			return err
 		}
@@ -157,16 +205,6 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	launch := true
-	resolvedMux := a.mux
-	if destHost == "local" && (resolvedMux == nil || !resolvedMux.Active()) {
-		resolvedMux = mux.EnsureForLaunch(a.mux, cfg)
-	}
-	svc := service.New(service.Options{
-		Mux: resolvedMux,
-		SetPermissions: func(_ context.Context, c config.Config, mx mux.Multiplexer, s session.Session, mode string) error {
-			return SetSessionPermissions(c, mx, s, mode)
-		},
-	})
 	res, err := svc.Fork(ctx, service.ForkOptions{
 		ID:       session.Key(src),
 		DestHost: destHost,
@@ -196,4 +234,97 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		}
 	}
 	return nil
+}
+
+func isRealForkModel(model string) bool {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "", "unknown", "ax-import", "?":
+		return false
+	default:
+		return true
+	}
+}
+
+func forkModelCandidates(destHost, dstHarness string, src session.Session, sameHostAndHarness bool, hostCheck service.HostCheckResult, sessions []session.Session) []string {
+	var out []string
+	add := func(m string) {
+		m = strings.TrimSpace(m)
+		if isRealForkModel(m) && !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	if sameHostAndHarness {
+		add(src.Model)
+	}
+	for _, m := range hostCheck.RecentModelsByHarness[dstHarness] {
+		add(m)
+	}
+	for _, s := range sessions {
+		if cmp.Or(s.Host, "local") == destHost && s.Harness == dstHarness {
+			add(s.Model)
+		}
+	}
+	return out
+}
+
+func remoteForkDirCandidates(destHost, srcHost, srcDir, dstHarness string, hostCheck service.HostCheckResult, sessions []session.Session) []string {
+	var out []string
+	add := func(d string) {
+		d = strings.TrimSpace(d)
+		if d != "" && !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	if destHost == srcHost {
+		add(srcDir)
+	}
+	for _, d := range hostCheck.RecentDirsByHarness[dstHarness] {
+		add(d)
+	}
+	for _, s := range sessions {
+		if s.Host == destHost && s.Harness == dstHarness {
+			add(s.Dir)
+		}
+	}
+	add(hostCheck.Home)
+	for _, d := range hostCheck.RecentDirs {
+		add(d)
+	}
+	for _, s := range sessions {
+		if s.Host == destHost {
+			add(s.Dir)
+		}
+	}
+	return out
+}
+
+func browseRemoteHostDirsTimeout(svc *service.Service, host, prefix string) (service.HostDirsResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return svc.BrowseHostDirs(ctx, host, prefix)
+}
+
+func browseRemoteForkDirs(query string, base []string, cache map[string][]string, fetch func(prefix string) []string) []string {
+	out := append([]string{}, base...)
+	q := strings.TrimSpace(query)
+	prefix, leaf, ok := browsePrefix(q)
+	if !ok {
+		return out
+	}
+	entries, seen := cache[prefix]
+	if !seen && fetch != nil {
+		entries = fetch(prefix)
+		cache[prefix] = entries
+	}
+	for _, d := range entries {
+		if d != "" && !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	if q != "" && leaf == "" && !slices.Contains(out, q) {
+		out = append([]string{q}, out...)
+	} else if q != "" && !slices.Contains(out, q) && (strings.HasPrefix(q, "/") || strings.HasPrefix(q, "~")) {
+		out = append(out, q)
+	}
+	return out
 }

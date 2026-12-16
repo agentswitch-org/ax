@@ -140,6 +140,9 @@ func TestServiceForkRemoteToRemote(t *testing.T) {
 			}
 			return json.Marshal(conv)
 		}
+		if strings.Contains(joined, "HOME:") {
+			return []byte("HOME:/work\nEXISTS:1\nPREFIX:/work/b\n"), nil
+		}
 		return []byte{}, nil
 	})
 	defer restoreExec()
@@ -181,17 +184,20 @@ func TestServiceForkRemoteToRemote(t *testing.T) {
 	if res.Key != "worker-b/22222222-2222-4222-8222-222222222222" || res.Host != "worker-b" || res.Harness != "pi" || !res.Launched {
 		t.Fatalf("unexpected remote fork result: %+v", res)
 	}
-	if len(calls) != 3 {
-		t.Fatalf("expected 3 remote calls (export, import, attach), got %d: %v", len(calls), calls)
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 remote calls (export, verify dir, import, attach), got %d: %v", len(calls), calls)
 	}
 	if !strings.Contains(strings.Join(calls[0], " "), "worker-a") || !strings.Contains(strings.Join(calls[0], " "), "--export-ir") {
 		t.Fatalf("unexpected export call: %v", calls[0])
 	}
-	if !strings.Contains(strings.Join(calls[1], " "), "worker-b") || !strings.Contains(strings.Join(calls[1], " "), "--import-ir") || len(importedPayload) == 0 {
-		t.Fatalf("unexpected import call: %v (payload=%d)", calls[1], len(importedPayload))
+	if !strings.Contains(strings.Join(calls[1], " "), "worker-b") || !strings.Contains(strings.Join(calls[1], " "), "HOME:") {
+		t.Fatalf("unexpected dir check call: %v", calls[1])
 	}
-	if !strings.Contains(strings.Join(calls[2], " "), "worker-b") || !strings.Contains(strings.Join(calls[2], " "), "--model=qwen4-coder") || !strings.Contains(strings.Join(calls[2], " "), "--yolo") {
-		t.Fatalf("unexpected detached resume call: %v", calls[2])
+	if !strings.Contains(strings.Join(calls[2], " "), "worker-b") || !strings.Contains(strings.Join(calls[2], " "), "--import-ir") || len(importedPayload) == 0 {
+		t.Fatalf("unexpected import call: %v (payload=%d)", calls[2], len(importedPayload))
+	}
+	if !strings.Contains(strings.Join(calls[3], " "), "worker-b") || !strings.Contains(strings.Join(calls[3], " "), "--model=qwen4-coder") || !strings.Contains(strings.Join(calls[3], " "), "--yolo") {
+		t.Fatalf("unexpected detached resume call: %v", calls[3])
 	}
 	var sentConv convert.Conversation
 	if err := json.Unmarshal(importedPayload, &sentConv); err != nil {
@@ -251,5 +257,83 @@ func TestForkRejectsInvalidArgsAndReportsNoMuxLaunchFailure(t *testing.T) {
 	}
 	if res.Key == "" || res.Launched || res.LaunchError == "" {
 		t.Fatalf("expected created key with LaunchError when mux is inactive, got %+v", res)
+	}
+}
+
+func TestServiceForkRemoteRejectsMissingDirAndSanitizesPlaceholderModel(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := config.Config{
+		Hosts: []config.Host{
+			{Name: "worker-a", Transport: "ssh worker-a", Shell: "posix"},
+			{Name: "worker-b", Transport: "ssh worker-b", Shell: "posix"},
+		},
+		Harnesses: config.Default().Harnesses,
+	}
+	dirExists := false
+	importCalls := 0
+	var attachCall string
+	restoreExec := setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, "--export-ir") {
+			return json.Marshal(convert.Conversation{
+				Source:   session.Session{Details: session.Details{ID: "src-1", Harness: "codex", Dir: "/work/a"}},
+				Messages: []convert.Message{{Role: "user", Parts: []convert.Part{{Kind: "text", Text: "hi"}}}},
+			})
+		}
+		if strings.Contains(joined, "HOME:") {
+			if !dirExists {
+				return []byte("HOME:/home/worker\nEXISTS:0\nPREFIX:/home/worker\n"), nil
+			}
+			return []byte("HOME:/home/worker\nEXISTS:1\nPREFIX:/home/worker/work\n"), nil
+		}
+		if strings.Contains(joined, "attach") {
+			attachCall = joined
+		}
+		return nil, nil
+	})
+	defer restoreExec()
+	remoteHostExecMu.Lock()
+	prevStdin := remoteHostExecStdin
+	remoteHostExecStdin = func(_ context.Context, _ []string, _ []byte) ([]byte, error) {
+		importCalls++
+		return json.Marshal(convert.Result{ID: "33333333-3333-4333-8333-333333333333", Harness: "pi", Messages: 1})
+	}
+	remoteHostExecMu.Unlock()
+	defer func() {
+		remoteHostExecMu.Lock()
+		remoteHostExecStdin = prevStdin
+		remoteHostExecMu.Unlock()
+	}()
+
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           &forkTestMux{},
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer:     func(context.Context, config.Host) (wire.Report, error) { return wire.Report{}, nil },
+	})
+
+	_, err := svc.Fork(context.Background(), ForkOptions{
+		ID:       "worker-a/src-1",
+		DestHost: "worker-b",
+		Harness:  "pi",
+		Dir:      "~/missing-projects",
+	})
+	if !errors.Is(err, ErrInvalidInput) || importCalls != 0 {
+		t.Fatalf("expected ErrInvalidInput before import, got err=%v importCalls=%d", err, importCalls)
+	}
+
+	dirExists = true
+	res, err := svc.Fork(context.Background(), ForkOptions{
+		ID:       "worker-a/src-1",
+		DestHost: "worker-b",
+		Harness:  "pi",
+		Dir:      "~/work",
+		Model:    "unknown",
+	})
+	if err != nil {
+		t.Fatalf("Fork with valid remote dir failed: %v", err)
+	}
+	if res.Dir != "/home/worker/work" || res.Model != "" || strings.Contains(attachCall, "--model") {
+		t.Fatalf("expected resolved remote dir and sanitized model, got res=%+v attach=%q", res, attachCall)
 	}
 }

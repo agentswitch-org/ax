@@ -156,6 +156,21 @@ func TestSessionTitleAndRecencyIgnoreMetadata(t *testing.T) {
 	}
 }
 
+func TestParseIgnoresImportedPlaceholderModels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "2026-12-16T00-00-00.000Z_11111111-1111-4111-8111-111111111111.jsonl")
+	raw := `{"type":"session","version":3,"id":"11111111-1111-4111-8111-111111111111","timestamp":"2026-12-16T00:00:00Z","cwd":"/tmp"}
+{"type":"message","id":"m1","timestamp":"2026-12-16T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}
+{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-16T00:00:02Z","message":{"role":"assistant","api":"ax-import","provider":"ax-import","model":"unknown","content":[{"type":"text","text":"world"}]}}
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := ParseByFormat("pi", path)
+	if got == nil || got.Model != "" {
+		t.Fatalf("expected empty model for imported placeholder, got %+v", got)
+	}
+}
+
 func TestRecordDecoderPreservesCursorAndClearsMalformedValues(t *testing.T) {
 	type record struct {
 		Name  string `json:"name"`

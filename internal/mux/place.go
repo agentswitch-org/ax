@@ -444,7 +444,7 @@ func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
 		_ = runTmux("set-option", "-pu", "-t", rawPane, "@ax_session")
 	}
 	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
-		hook := `set-hook -pu pane-died; set-option -pu @ax_session; respawn-pane /bin/sh -c 'exec "${SHELL:-/bin/sh}" -l'; set-option -pu remain-on-exit`
+		hook := tmuxPaneDiedHook()
 		_ = runTmux("set-option", "-p", "-t", rawPane, "remain-on-exit", "on")
 		_ = runTmux("set-hook", "-p", "-t", rawPane, "pane-died", hook)
 	} else {

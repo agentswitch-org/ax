@@ -608,7 +608,7 @@ func parseMessagesWithState(path string, claude bool, prev *cacheEntry) parseRes
 		if claude && role != "assistant" || !claude && r.Type != "message" {
 			return
 		}
-		if m.Model != "" && (!claude || !strings.HasPrefix(m.Model, "<")) {
+		if m.Model != "" && m.Model != "unknown" && m.Model != "ax-import" && (!claude || !strings.HasPrefix(m.Model, "<")) {
 			s.setModel(m.Model)
 		}
 		u := m.tokens(claude)

@@ -114,7 +114,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		return ForkResult{}, fmt.Errorf("%w: destination directory is required", ErrInvalidInput)
 	}
 
-	dstModel := strings.TrimSpace(opts.Model)
+	dstModel := sanitizeForkModel(opts.Model)
 	if !noControlChars(dstModel) {
 		return ForkResult{}, fmt.Errorf("%w: invalid model", ErrInvalidInput)
 	}
@@ -223,9 +223,15 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		return res, nil
 	}
 
-	if _, ok := findConfiguredHost(cfg, destHost); !ok {
+	dstHostCfg, ok := findConfiguredHost(cfg, destHost)
+	if !ok {
 		return ForkResult{}, fmt.Errorf("%w: unknown destination host %q", ErrInvalidInput, destHost)
 	}
+	resolvedDir, dirErr := verifyRemoteDir(ctx, dstHostCfg, dstDir)
+	if dirErr != nil {
+		return ForkResult{}, dirErr
+	}
+	dstDir = resolvedDir
 	conv.Source.Dir = dstDir
 	if dstName != "" && conv.Source.Title == "" {
 		conv.Source.Title = dstName
@@ -270,6 +276,16 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 	s.invalidatePeer(cfg, destHost)
 	s.NotifyRefresh()
 	return res, nil
+}
+
+func sanitizeForkModel(model string) string {
+	m := strings.TrimSpace(model)
+	switch strings.ToLower(m) {
+	case "", "unknown", "ax-import", "?":
+		return ""
+	default:
+		return m
+	}
 }
 
 func antigravitySummaryDB(h config.Harness) string {

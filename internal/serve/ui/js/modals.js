@@ -531,10 +531,12 @@ export function openNewSessionModal(withArgs) {
     remoteBaseHarnesses: remoteHarnesses,
     harnesses: activeHarnesses.slice(),
     localDirs,
-    dirChoices: defHost === "local" ? localDirs.slice() : [],
+    dirChoices: [],
     recentDirsAll: [],
     recentDirsByHarness: {},
+    recentModelsByHarness: {},
     dirTouched: false,
+    modelTouched: false,
     browsedDirs: [],
     dirBrowseTimer: null,
     dirBrowseSeq: 0,
@@ -554,8 +556,73 @@ export function openNewSessionModal(withArgs) {
       yolo: false,
     },
   };
+  rebuildNewSessionDirChoices(S.modal);
+  if (!S.modal.values.dir) S.modal.values.dir = defaultDirForNewSession(S.modal);
   if (parent) promptNewSessionTarget(S.modal, serializeLocation(parent));
   verifyNewSessionHost(S.modal, defHost, false);
+}
+
+export function isRealModelName(model) {
+  const m = String(model || "").trim().toLowerCase();
+  return !!m && m !== "unknown" && m !== "ax-import" && m !== "?";
+}
+
+export function snapshotDirsForHost(hostName, harnessName, sessions = S.snap?.sessions || [], locs = S.snap?.locations || []) {
+  const dirs = [];
+  const seen = new Set();
+  const push = (d) => {
+    const v = typeof d === "string" ? d.trim() : "";
+    if (v && !seen.has(v)) { seen.add(v); dirs.push(v); }
+  };
+  const wantHost = hostName || "local";
+  const wantHarness = (harnessName || "").trim();
+  for (const s of sessions) {
+    if ((sessionHost(s) || "local") !== wantHost) continue;
+    if (wantHarness && s.harness === wantHarness) push(s.dir);
+  }
+  for (const s of sessions) {
+    if ((sessionHost(s) || "local") !== wantHost) continue;
+    push(s.dir);
+  }
+  for (const l of locs) {
+    const lHost = l.remote ? (l.host || "") : "local";
+    if (lHost !== wantHost) continue;
+    (l.dirs || []).forEach(push);
+  }
+  return dirs;
+}
+
+export function modelsForHostHarness(hostName, harnessName, sessions = S.snap?.sessions || [], hostModelsByHarness = null, forkSource = null) {
+  const out = [];
+  const seen = new Set();
+  const push = (md) => {
+    const v = String(md || "").trim();
+    if (isRealModelName(v) && !seen.has(v)) { seen.add(v); out.push(v); }
+  };
+  const wantHost = hostName || "local";
+  const wantHarness = (harnessName || "").trim();
+  if (forkSource && (sessionHost(forkSource) || "local") === wantHost && forkSource.harness === wantHarness) {
+    push(forkSource.model);
+  }
+  if (hostModelsByHarness && Array.isArray(hostModelsByHarness[wantHarness])) {
+    hostModelsByHarness[wantHarness].forEach(push);
+  }
+  for (const s of sessions) {
+    if ((sessionHost(s) || "local") === wantHost && s.harness === wantHarness) {
+      push(s.model);
+    }
+  }
+  return out;
+}
+
+export function defaultForkModelFor(forkSource, hostName, harnessName) {
+  if (!forkSource) return "";
+  const srcHost = sessionHost(forkSource) || "local";
+  const dstHost = hostName || "local";
+  if (srcHost === dstHost && forkSource.harness === harnessName && isRealModelName(forkSource.model)) {
+    return String(forkSource.model).trim();
+  }
+  return "";
 }
 
 function rebuildNewSessionDirChoices(m) {
@@ -565,6 +632,7 @@ function rebuildNewSessionDirChoices(m) {
   const h = (m.values.harness || "").trim();
   const byH = (m.recentDirsByHarness || {})[h] || [];
   byH.forEach(pushDir);
+  snapshotDirsForHost(m.values.host, h).forEach(pushDir);
   if (m.hostState && m.hostState.home) pushDir(m.hostState.home);
   (m.recentDirsAll || []).forEach(pushDir);
   if (m.values.host === "local") (m.localDirs || []).forEach(pushDir);
@@ -576,7 +644,7 @@ function defaultDirForNewSession(m) {
   const byH = (m.recentDirsByHarness || {})[h] || [];
   if (byH.length) return byH[0];
   if (m.values.host !== "local") {
-    return (m.hostState && m.hostState.home) || (m.dirChoices || [])[0] || "~";
+    return (m.dirChoices || [])[0] || (m.hostState && m.hostState.home) || "~";
   }
   return (m.dirChoices || [])[0] || (m.hostState && m.hostState.home) || "";
 }
@@ -628,8 +696,9 @@ export function openForkSessionModal(srcSession) {
 
   const defHarness = baseHarnesses.includes(src.harness) ? src.harness : baseHarnesses[0];
   const sameHost = defHost === srcHost;
-  const defDir = sameHost ? (src.dir || "") : (defHost === "local" ? (localDirs[0] || "") : "");
-  const defModel = defHarness === src.harness ? (src.model || "") : "";
+  const seedHostDirs = snapshotDirsForHost(defHost, defHarness, allSessions, allLocs);
+  const defDir = sameHost ? (src.dir || seedHostDirs[0] || "") : (seedHostDirs[0] || (defHost === "local" ? (localDirs[0] || "") : ""));
+  const defModel = defaultForkModelFor(src, defHost, defHarness);
   const rawName = (displayName(src) || "").trim();
   const defName = rawName && !rawName.endsWith("(fork)") ? `${rawName} (fork)` : rawName;
 
@@ -652,10 +721,11 @@ export function openForkSessionModal(srcSession) {
     remoteBaseHarnesses: baseHarnesses.slice(),
     harnesses: baseHarnesses.slice(),
     localDirs,
-    dirChoices: defHost === "local" ? localDirs.slice() : [],
+    dirChoices: [],
     recentDirsAll: [],
     recentDirsByHarness: {},
-    dirTouched: !!defDir,
+    recentModelsByHarness: {},
+    dirTouched: sameHost && !!src.dir,
     modelTouched: false,
     browsedDirs: [],
     dirBrowseTimer: null,
@@ -677,13 +747,14 @@ export function openForkSessionModal(srcSession) {
       yolo: !!src.yolo,
     },
   };
+  rebuildNewSessionDirChoices(S.modal);
   verifyNewSessionHost(S.modal, defHost, false);
 }
 
 export function selectNewSessionHarness(m, harness) {
   m.values.harness = harness;
   if (m.forkSource && !m.modelTouched) {
-    m.values.model = harness === m.forkSource.harness ? (m.forkSource.model || "") : "";
+    m.values.model = defaultForkModelFor(m.forkSource, m.values.host, harness);
   }
   rebuildNewSessionDirChoices(m);
   if (m.dirTouched) return;
@@ -703,12 +774,18 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
   if (resetDir) {
     m.values.dir = "";
     m.dirTouched = false;
+    m.modelTouched = false;
+    m.values.model = defaultForkModelFor(m.forkSource, hostName, m.values.harness);
     m.dirChoices = [];
     m.recentDirsAll = [];
     m.recentDirsByHarness = {};
+    m.recentModelsByHarness = {};
     m.browsedDirs = [];
     m.selectedLocation = null;
     m.values.target = "";
+    rebuildNewSessionDirChoices(m);
+    const seedDir = (m.dirChoices || [])[0] || "";
+    if (seedDir) m.values.dir = seedDir;
   }
   m.hostState = {
     status: hostName === "local" ? "online" : "checking",
@@ -744,9 +821,15 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
         m.harnesses = hs;
         if (!m.harnesses.includes(m.values.harness)) m.values.harness = m.harnesses[0] || "";
       }
+      if (!m.modelTouched) {
+        m.values.model = defaultForkModelFor(m.forkSource, hostName, m.values.harness);
+      }
       m.recentDirsAll = Array.isArray(info.recent_dirs) ? info.recent_dirs.slice() : [];
       m.recentDirsByHarness = (info.recent_dirs_by_harness && typeof info.recent_dirs_by_harness === "object")
         ? info.recent_dirs_by_harness
+        : {};
+      m.recentModelsByHarness = (info.recent_models_by_harness && typeof info.recent_models_by_harness === "object")
+        ? info.recent_models_by_harness
         : {};
       rebuildNewSessionDirChoices(m);
       if (!m.dirTouched && (resetDir || !m.values.dir || hostName !== "local" || m.values.harness !== harness)) {
@@ -880,8 +963,8 @@ export function newSessionDropdownItems(m) {
         : newSessionTargetChoices();
     }
   } else if (f === "model") {
-    const set = m.modelsByHarness[m.values.harness] || new Set();
-    items = [{ value: "", label: "(harness default)", meta: "" }, ...Array.from(set).map((md) => ({ value: md, label: md, meta: "" }))];
+    const models = modelsForHostHarness(m.values.host, m.values.harness, (S.snap && S.snap.sessions) || [], m.recentModelsByHarness, m.forkSource);
+    items = [{ value: "", label: "(harness default)", meta: "" }, ...models.map((md) => ({ value: md, label: md, meta: "" }))];
   }
   if (q) {
     items = items.filter((it) => it.label.toLowerCase().includes(q) || (it.value || "").toLowerCase().includes(q) || (it.meta || "").toLowerCase().includes(q));
