@@ -87,7 +87,7 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 	if err != nil {
 		return TerminalPlan{}, err
 	}
-	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return TerminalPlan{}, pErr
 		}
@@ -103,7 +103,7 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 				return TerminalPlan{}, fmt.Errorf("%w: Session is not live", ErrInvalidInput)
 			}
 		}
-		if s.isRelayHost(cfg, host) {
+		if useRelay {
 			if _, err := s.requireRelayConn(host); err != nil {
 				return TerminalPlan{}, err
 			}
@@ -218,7 +218,7 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 		return TerminalPlan{}, err
 	}
 	if plan.Mode == "remote-ssh" {
-		host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, plan.SessionID)
+		host, remoteID, isPeer, _, pErr := s.resolvePeerKey(cfg, plan.SessionID)
 		if pErr != nil {
 			return TerminalPlan{}, pErr
 		}

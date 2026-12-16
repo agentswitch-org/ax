@@ -119,27 +119,28 @@ func splitPeerKey(id string) (host, remoteID string, isPeer bool, err error) {
 	return host, remoteID, true, nil
 }
 
-func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID string, isPeer bool, err error) {
+func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID string, isPeer, useRelay bool, err error) {
 	host, remoteID, isPeer, err = splitPeerKey(id)
 	if !isPeer || err != nil {
-		return host, remoteID, isPeer, err
+		return host, remoteID, isPeer, false, err
 	}
 	if !s.hasPeerHost(cfg, host) {
-		return "", "", true, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
+		return "", "", true, false, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
 	}
+	useRelay = s.isRelayHost(cfg, host)
 	wantOwner := "ssh"
-	if s.isRelayHost(cfg, host) {
+	if useRelay {
 		wantOwner = "relay"
 	}
 	remoteID = s.canonicalPeerIDForOwner(host, remoteID, wantOwner)
-	sess, _, rErr := s.resolveSession(cfg, host+"/"+remoteID)
+	sess, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner)
 	if rErr == nil && sess.Host == host && validPeerSessionID(sess.ID) {
-		return host, sess.ID, true, nil
+		return host, sess.ID, true, useRelay, nil
 	}
 	if rErr != nil && !errors.Is(rErr, ErrNotFound) {
-		return "", "", true, rErr
+		return "", "", true, useRelay, rErr
 	}
-	return host, remoteID, true, nil
+	return host, remoteID, true, useRelay, nil
 }
 
 func peerExecErr(action, host string, err error) error {

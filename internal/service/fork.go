@@ -70,15 +70,19 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		srcSess session.Session
 		conv    convert.Conversation
 	)
-	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
+	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
 		if pErr != nil {
 			return ForkResult{}, pErr
 		}
 		srcHost = host
-		if resolved, _, rErr := s.resolveSession(cfg, host+"/"+remoteID); rErr == nil {
+		wantOwner := "ssh"
+		if useRelay {
+			wantOwner = "relay"
+		}
+		if resolved, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner); rErr == nil {
 			srcSess = resolved
 		}
-		if s.isRelayHost(cfg, host) {
+		if useRelay {
 			conv, err = s.relayExportIR(ctx, host, remoteID)
 		} else {
 			conv, err = peerExportIR(ctx, cfg, host, remoteID)

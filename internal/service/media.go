@@ -568,14 +568,14 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 
 	trimmedID := s.CanonicalSessionKey(id)
 	if trimmedID != "" {
-		if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
+		if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
 			if pErr != nil {
 				return nil, pErr
 			}
 			if _, _, err := s.resolveSessionFresh(ctx, cfg, trimmedID); err != nil {
 				return nil, err
 			}
-			if s.isRelayHost(cfg, host) {
+			if useRelay {
 				return s.relaySaveAttachments(ctx, host, remoteID, items)
 			}
 			h, ok := findConfiguredHost(cfg, host)
@@ -794,7 +794,7 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		return nil, err
 	}
 
-	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return nil, pErr
 		}
@@ -802,7 +802,7 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		if err != nil {
 			return nil, err
 		}
-		if s.isRelayHost(cfg, host) {
+		if useRelay {
 			return s.relayOpenMedia(ctx, host, remoteID, cleanReq, ext, mediaMIME, kind, opts)
 		}
 		h, ok := findConfiguredHost(cfg, host)
