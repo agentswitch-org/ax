@@ -1512,9 +1512,9 @@ export function renderConfirmModal() {
   });
 }
 
-export function openRenameSessionModal() {
+export function openRenameSessionModal(explicitSess = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const s = currentSession();
+  const s = explicitSess || currentSession();
   if (!canMutateSession(s)) return;
   openSimpleInputModal("Rename Session", "name", s.name || "", s.title || s.id, async (val) => {
     try {
@@ -1556,16 +1556,19 @@ export function openResumeArgsModal() {
   });
 }
 
-export function confirmKillSelected() {
+export function confirmKillSelected(explicitSessions = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const selected = mutableSelection();
-  if (!selected) return;
+  const explicit = Array.isArray(explicitSessions);
+  const selected = explicit
+    ? explicitSessions.filter((s) => canMutateSession(s))
+    : mutableSelection();
+  if (!selected || !selected.length) return;
   const live = selected.filter((s) => s.state === "live");
   if (!live.length) { flash("no live sessions selected", true); return; }
   openConfirmModal("Stop Session", `Stop ${live.length} running Session${live.length === 1 ? "" : "s"} and close pane?`, "Stop", async () => {
     try {
       await Promise.all(live.map((s) => api(sessionPath(s), { method: "DELETE" })));
-      clearSelection();
+      if (!explicit) clearSelection();
       flash(`stopped ${live.length} session${live.length === 1 ? "" : "s"}`);
     } catch (err) { flash(err.message, true); }
   });

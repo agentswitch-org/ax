@@ -931,3 +931,67 @@ func TestRefreshRejectsReplacedOrDeletedPeerEntry(t *testing.T) {
 		t.Fatalf("expected replacement entry preserved, got %q", gotID)
 	}
 }
+
+func TestRepointedSSHHostRejectsStaleEndpointReport(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	oldHost := config.Host{Name: "worker-a", Transport: "ssh old-box"}
+	newHost := config.Host{Name: "worker-a", Transport: "ssh new-box"}
+	var cfgMu sync.Mutex
+	curCfg := config.Config{Mux: "none", Hosts: []config.Host{oldHost}}
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	svc := New(Options{
+		Mux: mux.New("none"),
+		LoadConfig: func() (config.Config, error) {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
+			return curCfg, nil
+		},
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(_ context.Context, h config.Host) (wire.Report, error) {
+			if h.Transport == oldHost.Transport {
+				close(fetchStarted)
+				<-releaseFetch
+				return wire.Report{
+					SchemaVersion: wire.SchemaVersion,
+					Sessions:      []wire.Session{{Details: session.Details{ID: "old-box-sess"}}},
+				}, nil
+			}
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Sessions:      []wire.Session{{Details: session.Details{ID: "new-box-sess"}}},
+			}, nil
+		},
+	})
+
+	doneOld := make(chan struct{})
+	go func() {
+		defer close(doneOld)
+		svc.refreshPeerAsync(oldHost)
+	}()
+	<-fetchStarted
+
+	cfgMu.Lock()
+	curCfg = config.Config{Mux: "none", Hosts: []config.Host{newHost}}
+	cfgMu.Unlock()
+
+	if !svc.refreshPeerNow(t.Context(), newHost) {
+		svc.peerSnapshot([]config.Host{newHost}, "")
+	}
+	close(releaseFetch)
+	<-doneOld
+
+	svc.peers.mu.Lock()
+	e := svc.peers.entries["worker-a"]
+	var ids []string
+	if e != nil {
+		for _, s := range e.sessions {
+			ids = append(ids, s.ID)
+		}
+	}
+	svc.peers.mu.Unlock()
+	if slices.Contains(ids, "old-box-sess") {
+		t.Fatalf("stale SSH endpoint polluted repointed host: %v", ids)
+	}
+}

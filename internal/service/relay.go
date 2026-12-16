@@ -223,6 +223,7 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 	}
 	e.ownerKind = "relay"
 	e.ownerConn = conn
+	e.ownerTarget = ""
 	e.ownerGen++
 	e.nodeID = nodeID
 	cp := cap
@@ -304,6 +305,7 @@ func (s *Service) ApplyRelayReport(name string, conn *peerlink.Conn, rep wire.Re
 	} else if e.ownerKind != "relay" || e.ownerConn != conn {
 		e.ownerKind = "relay"
 		e.ownerConn = conn
+		e.ownerTarget = ""
 		e.ownerGen++
 		e.pendingLaunches = nil
 		e.launchAliases = nil

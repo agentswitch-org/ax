@@ -2104,14 +2104,15 @@ export function openMobileSessionActions(ri) {
   if (!r || r.kind !== "session") return;
   moveSessionCursor(ri);
   const s = r.s;
+  const sKey = sessionKey(s);
   const acts = [
-    { id: "open", label: "Open Session", cls: "primary", fn: () => activateSessionEnter() },
-    ...(!S.readOnly && !s.live_pane ? [{ id: "fork", label: "Fork Session", cls: "", fn: () => openForkSessionModal(s) }] : []),
-    { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: () => toggleYoloCurrent() },
-    { id: "rename", label: "Rename Session", cls: "", fn: () => openRenameSessionModal() },
+    { id: "open", label: "Open Session", cls: "primary", fn: (cur) => openSessionWorkspace(cur) },
+    ...(!S.readOnly && !s.live_pane ? [{ id: "fork", label: "Fork Session", cls: "", fn: (cur) => openForkSessionModal(cur) }] : []),
+    { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: (cur) => toggleYoloBySession(cur) },
+    { id: "rename", label: "Rename Session", cls: "", fn: (cur) => openRenameSessionModal(cur) },
     ...(s.state === "live" ? [
-      ...(!sessionHost(s) ? [{ id: "focus", label: "Focus on host", cls: "", fn: () => focusHostSession(s) }] : []),
-      { id: "stop", label: "Stop Session", cls: "danger", fn: () => confirmKillSelected() },
+      ...(!sessionHost(s) ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
+      { id: "stop", label: "Stop Session", cls: "danger", fn: (cur) => confirmKillSelected([cur]) },
     ] : []),
   ];
   S.modal = { type: "plain" };
@@ -2125,8 +2126,9 @@ export function openMobileSessionActions(ri) {
     btn.addEventListener("click", () => {
       const act = acts[Number(btn.dataset.mact)];
       closeModal();
-      if (sessionKey(currentSession()) !== sessionKey(s)) return flash("Session selection changed", true);
-      if (act) act.fn();
+      const cur = (S.snap?.sessions || []).find((x) => sessionKey(x) === sKey);
+      if (!cur) return flash("Session is no longer available", true);
+      if (act) act.fn(cur);
     });
   });
 }
