@@ -1,6 +1,8 @@
 package mux
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -72,6 +74,11 @@ func resolvedTmuxRestoreLockPath(sock string) string {
 	return locationHistoryPath(scope) + ".restore.lock"
 }
 
+func restoreAgentTag(agent string) string {
+	sum := sha256.Sum256([]byte(agent))
+	return hex.EncodeToString(sum[:6])
+}
+
 func isDigits(s string) bool {
 	if s == "" {
 		return false
@@ -108,23 +115,27 @@ func tmuxQuoteArg(s string) string {
 	return b.String()
 }
 
-func appendPaneTagCommands(b *strings.Builder, rawPane string, a AgentPlacement) {
+func appendPaneTagCommands(b *strings.Builder, target string, a AgentPlacement) {
 	if a.Agent != "" && !strings.ContainsAny(a.Agent, "\x00\r\n") {
 		b.WriteString(" ; set-option -p -t ")
-		b.WriteString(rawPane)
+		b.WriteString(target)
 		b.WriteString(" @ax_session ")
 		b.WriteString(tmuxQuoteArg(a.Agent))
 	}
 	if a.Title != "" && !strings.ContainsAny(a.Title, "\x00\r\n") {
 		b.WriteString(" ; select-pane -t ")
-		b.WriteString(rawPane)
+		b.WriteString(target)
 		b.WriteString(" -T ")
 		b.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Title)))
 	}
 }
 
-func spillRestoreScript(dir, cmd string) (string, func(), error) {
-	f, err := os.CreateTemp("", "ax-restore-*.sh")
+func spillRestoreScript(agent, dir, cmd string) (string, func(), error) {
+	prefix := "ax-restore-"
+	if agent != "" {
+		prefix += restoreAgentTag(agent) + "-"
+	}
+	f, err := os.CreateTemp("", prefix+"*.sh")
 	if err != nil {
 		return "", func() {}, fmt.Errorf("tmux restore pane: create script: %w", err)
 	}
@@ -190,6 +201,31 @@ func buildAtomicSplitCond(dst Location) (string, error) {
 	return fmt.Sprintf("#{&&:#{==:#{pid}:#{start_time},%s},#{&&:#{==:#{session_id},%s},#{==:#{window_id},%s}}}", rawInst, dst.SessionID, dst.WindowID), nil
 }
 
+func isRestoreWrapperPane(p Pane, agent string) bool {
+	if agent == "" || p.Tag != agent {
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(p.Cmd)) != "sh" {
+		return false
+	}
+	return strings.Contains(p.Start, "ax-restore-"+restoreAgentTag(agent)+"-")
+}
+
+func inventoryHasLiveSession(inv Inventory, agent string) bool {
+	if agent == "" {
+		return false
+	}
+	if _, ok := inv.LiveSessions[agent]; ok {
+		return true
+	}
+	for _, p := range inv.Panes {
+		if p.SessionID == agent || isRestoreWrapperPane(p, agent) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 	if agent == "" {
 		return false, nil
@@ -198,8 +234,38 @@ func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, ok := SessionPane(inv.Panes, agent)
-	return ok, nil
+	return inventoryHasLiveSession(inv, agent), nil
+}
+
+func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPlacement) error {
+	placer, ok := backend.(AgentPlacer)
+	if !ok {
+		return errors.New("multiplexer does not support splitting live Targets for restore")
+	}
+	lockKey := "default"
+	if req.Agent != "" {
+		lockKey = restoreAgentTag(req.Agent)
+	}
+	lockPath := filepath.Join(axdir.State("locks"), "restore-split-"+lockKey+".lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return err
+	}
+	return axdir.WithLock(lockPath, func() error {
+		if insp, ok := backend.(Inspector); ok {
+			inv, err := insp.Inventory()
+			if err != nil {
+				return err
+			}
+			if inventoryHasLiveSession(inv, req.Agent) {
+				return nil
+			}
+			if _, exists := inv.Windows[dst.Key()]; !exists {
+				return errors.New("confirmed target no longer exists")
+			}
+		}
+		_, err := placer.PlaceAgent(dst, req)
+		return err
+	})
 }
 
 func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentPlacement) error {
@@ -219,20 +285,21 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	if err != nil {
 		return err
 	}
-	scriptPath, cleanup, err := spillRestoreScript(a.Dir, command)
+	scriptPath, cleanup, err := spillRestoreScript(a.Agent, a.Dir, command)
 	if err != nil {
 		return err
 	}
+	qualifiedPane := dst.SessionID + ":" + dst.WindowID + "." + rawPane
 	var respawn strings.Builder
 	respawn.WriteString("respawn-pane -t ")
-	respawn.WriteString(rawPane)
+	respawn.WriteString(qualifiedPane)
 	if a.Dir != "" && !strings.ContainsAny(a.Dir, "\x00\r\n") {
 		respawn.WriteString(" -c ")
 		respawn.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Dir)))
 	}
 	respawn.WriteString(" /bin/sh ")
 	respawn.WriteString(tmuxQuoteArg(scriptPath))
-	appendPaneTagCommands(&respawn, rawPane, a)
+	appendPaneTagCommands(&respawn, qualifiedPane, a)
 
 	sock := a.Socket
 	lockPath := resolvedTmuxRestoreLockPath(sock)
@@ -250,7 +317,7 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 			alreadyLive = true
 			return nil
 		}
-		out, err := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", rawPane, cond, respawn.String(), "display-message -p AX_RESTORE_REJECTED")...)
+		out, err := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", qualifiedPane, cond, respawn.String(), "display-message -p AX_RESTORE_REJECTED")...)
 		if err != nil {
 			return err
 		}
@@ -285,7 +352,7 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	if err != nil {
 		return err
 	}
-	scriptPath, cleanup, err := spillRestoreScript(a.Dir, command)
+	scriptPath, cleanup, err := spillRestoreScript(a.Agent, a.Dir, command)
 	if err != nil {
 		return err
 	}
@@ -324,10 +391,11 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 		if pane == "AX_RESTORE_REJECTED" || !isValidTmuxID(pane, '%') {
 			return errors.New("confirmed tmux target changed or no longer exists")
 		}
+		qualifiedPane := target + "." + pane
 		var tagCmd strings.Builder
-		appendPaneTagCommands(&tagCmd, pane, a)
+		appendPaneTagCommands(&tagCmd, qualifiedPane, a)
 		if cmds := strings.TrimPrefix(tagCmd.String(), " ; "); cmds != "" {
-			tagOut, tagErr := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", pane, cond, cmds, "display-message -p AX_RESTORE_REJECTED")...)
+			tagOut, tagErr := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", qualifiedPane, cond, cmds, "display-message -p AX_RESTORE_REJECTED")...)
 			if tagErr != nil {
 				return tagErr
 			}

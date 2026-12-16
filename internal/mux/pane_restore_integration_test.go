@@ -185,4 +185,20 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 			t.Fatalf("restore lock paths diverged with TMUX unset: %q vs %q", gotEmpty, gotSock)
 		}
 	}
+
+	tmuxCmd("new-session", "-d", "-s", "other", "/bin/sh", "-c", "sleep 30")
+	tmuxCmd("link-window", "-s", pane0.Location.SessionID+":"+pane0.Location.WindowID, "-t", "other:")
+	if err := m.RestoreSplit(pane0.Location, AgentPlacement{
+		Agent:   "sess-linked-split",
+		Dir:     workDir,
+		Title:   "linked-agent",
+		Harness: "codex",
+		Command: "printf 'AX_LINKED_OK\\n'; exec /bin/cat",
+	}); err != nil {
+		t.Fatalf("RestoreSplit on linked window: %v", err)
+	}
+	panesAfterLink := strings.Split(tmuxCmd("list-panes", "-t", "work:dev", "-F", "#{pane_id}"), "\n")
+	if len(panesAfterLink) != 6 {
+		t.Fatalf("expected 6 panes after linked-window RestoreSplit, got %v", panesAfterLink)
+	}
 }

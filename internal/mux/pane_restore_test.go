@@ -153,3 +153,22 @@ func TestBuildAtomicRestoreCond(t *testing.T) {
 		t.Fatal("expected buildAtomicSplitCond without Instance to fail")
 	}
 }
+
+func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(t *testing.T) {
+	staleOpenCode := Inventory{
+		Panes: []Pane{
+			{ID: "%1", Tag: "sess-a", SessionID: "", Cmd: "opencode", Start: "opencode"},
+		},
+	}
+	if inventoryHasLiveSession(staleOpenCode, "sess-a") {
+		t.Fatal("expected stale opencode home-screen tag not to count as live")
+	}
+	bootingWrapper := Inventory{
+		Panes: []Pane{
+			{ID: "%2", Tag: "sess-a", SessionID: "", Cmd: "sh", Start: "/bin/sh /tmp/ax-restore-" + restoreAgentTag("sess-a") + "-1234.sh"},
+		},
+	}
+	if !inventoryHasLiveSession(bootingWrapper, "sess-a") {
+		t.Fatal("expected starting restore wrapper pane to count as live")
+	}
+}

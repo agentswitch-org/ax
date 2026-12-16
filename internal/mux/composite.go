@@ -580,8 +580,7 @@ func (c *compositeMux) RestoreSplit(dst Location, req AgentPlacement) error {
 	if restorer, ok := m.backend.(PaneRestorer); ok {
 		return restorer.RestoreSplit(rawDst, req)
 	}
-	_, err = c.PlaceAgent(dst, req)
-	return err
+	return RestoreSplitWithAgentPlacer(m.backend, rawDst, req)
 }
 
 func (c *compositeMux) ReadScrollback(target string, lines int) (string, error) {

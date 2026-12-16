@@ -800,4 +800,12 @@ func TestRestoreSplitTargetFallsBackToAgentPlacerForNonTmuxMux(t *testing.T) {
 	if res.Restored != 1 || len(hm.placed) != 1 || hm.placed[0].dst.Key() != newW.Key() || hm.placed[0].req.Agent != "sess-herdr" {
 		t.Fatalf("expected AgentPlacer fallback for Herdr split_target, got res=%+v placed=%+v", res, hm.placed)
 	}
+
+	hm.inv.LiveSessions = map[string]mux.Pane{"sess-herdr": {ID: "%99", SessionID: "sess-herdr"}}
+	if err := mux.RestoreSplitWithAgentPlacer(hm, newW, mux.AgentPlacement{Agent: "sess-herdr", Command: "claude"}); err != nil {
+		t.Fatalf("RestoreSplitWithAgentPlacer already live: %v", err)
+	}
+	if len(hm.placed) != 1 {
+		t.Fatalf("expected live Herdr session not to be duplicated or relocated, got placed=%+v", hm.placed)
+	}
 }
