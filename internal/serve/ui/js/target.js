@@ -1244,8 +1244,8 @@ export async function selectTargetPane(paneId, syncMux = true) {
     renderTargetBar();
     syncTargetURL(true);
     const ptySt = T.ptyMap && T.ptyMap[paneId];
-    if (ptySt && ptySt.fit) {
-      requestAnimationFrame(() => { try { ptySt.fit.fit(); } catch {} });
+    if (ptySt && ptySt.syncSize) {
+      requestAnimationFrame(() => { try { ptySt.syncSize(); } catch {} });
     }
   }
   if (focusMux) {
@@ -1775,9 +1775,13 @@ export function renderTargetCanvas() {
         mountPanePTY(pane, body.querySelector(".pane-pty-wrap"));
       } else if (!curPTY || (wantTransport && curPTY.transportKey !== wantTransport)) {
         mountPanePTY(pane, body.querySelector(".pane-pty-wrap"));
-      } else if (curPTY.fit && !tile.hidden) {
+      } else if (curPTY.syncSize && !tile.hidden) {
+        if (curPTY.isLiveTmuxPane && !isPaneResizing(T) && pane.width > 0 && pane.height > 0) {
+          curPTY.serverCols = pane.width;
+          curPTY.serverRows = pane.height;
+        }
         requestAnimationFrame(() => {
-          try { T.ptyMap[pid]?.fit.fit(); } catch {}
+          try { T.ptyMap[pid]?.syncSize(); } catch {}
         });
       }
     } else {
@@ -3162,6 +3166,23 @@ function panePTYTransportKey(pane, T = S.target) {
   return "";
 }
 
+const TERMINAL_PROBE_REPLY_RE = /\x1b\[\?[0-9;]*c|\x1b\[>[0-9;]*c|\x1bP!\|[0-9A-Fa-f]*\x1b\\|\x1bP[01][\$+]r[^\x1b]*\x1b\\|\x1b\[\??[0-9]+;[0-9]+R|\x1b\[[03]n|\x1b\[\??[0-9;]*\$y|\x1b\](?:4|10|11|12|17|19);[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP>\|[^\x1b]*\x1b\\|\x1b\[\?[0-9]+u|\x1b\[[48];[0-9;]*t/g;
+
+export function stripTerminalProbeReplies(data) {
+  const s = String(data || "");
+  if (!s || !s.includes("\x1b")) return s;
+  return s.replace(TERMINAL_PROBE_REPLY_RE, "");
+}
+
+export function computeFittedFontSize(availW, availH, cols, rows, baseSize = 13, minSize = 9.5) {
+  if (!availW || !availH || !cols || !rows) return baseSize;
+  const maxByW = availW / (cols * 0.61);
+  const maxByH = availH / (rows * 1.24);
+  const ideal = Math.min(baseSize, maxByW, maxByH);
+  const clamped = Math.max(minSize, Math.min(baseSize, ideal));
+  return Math.floor(clamped * 2) / 2;
+}
+
 export function mountPanePTY(pane, mount) {
   const T = S.target;
   if (!T || !mount) return;
@@ -3178,9 +3199,16 @@ export function mountPanePTY(pane, mount) {
   const th = xtermTheme();
   mount.style.background = th.background;
 
+  const loc = (T.layout && T.layout.location) || {};
+  const isLiveTmuxPane = !sessionHost(sess) && loc.session_id && stripCompositeJS(loc.session_id).startsWith("$") && stripCompositeJS(pid).startsWith("%");
+  const initCols = isLiveTmuxPane && pane.width > 0 ? pane.width : 100;
+  const initRows = isLiveTmuxPane && pane.height > 0 ? pane.height : 32;
+
   const xterm = new window.Terminal({
     cursorBlink: false,
     macOptionIsMeta: true,
+    cols: initCols,
+    rows: initRows,
     fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono").trim() || "monospace",
     fontSize: 13,
     lineHeight: 1.2,
@@ -3191,12 +3219,22 @@ export function mountPanePTY(pane, mount) {
   const fit = new window.FitAddon.FitAddon();
   xterm.loadAddon(fit);
   xterm.open(mount);
-  try { fit.fit(); } catch {}
 
-  const cols = Math.max(20, xterm.cols || 100);
-  const rows = Math.max(5, xterm.rows || 32);
-  const loc = (T.layout && T.layout.location) || {};
-  const isLiveTmuxPane = !sessionHost(sess) && loc.session_id && stripCompositeJS(loc.session_id).startsWith("$") && stripCompositeJS(pid).startsWith("%");
+  let reqCols = initCols;
+  let reqRows = initRows;
+  if (isLiveTmuxPane) {
+    try {
+      const prop = fit.proposeDimensions();
+      if (prop && prop.cols >= 20 && prop.rows >= 5) {
+        reqCols = prop.cols;
+        reqRows = prop.rows;
+      }
+    } catch {}
+  } else {
+    try { fit.fit(); } catch {}
+    reqCols = Math.max(20, xterm.cols || 100);
+    reqRows = Math.max(5, xterm.rows || 32);
+  }
 
   let wsPath = "";
   const params = new URLSearchParams();
@@ -3216,8 +3254,8 @@ export function mountPanePTY(pane, mount) {
     mount.innerHTML = `<div class="c-dim" style="padding:12px">Unable to stream non-tmux pane</div>`;
     return;
   }
-  params.set("cols", String(cols));
-  params.set("rows", String(rows));
+  params.set("cols", String(reqCols));
+  params.set("rows", String(reqRows));
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const sep = wsPath.includes("?") ? "&" : "?";
@@ -3228,6 +3266,7 @@ export function mountPanePTY(pane, mount) {
   const pState = {
     paneId: pid,
     transportKey: panePTYTransportKey(pane, T),
+    isLiveTmuxPane,
     xterm, fit, ws, ro: null, roRaf: 0,
     cleanupMouse: null,
     reconnect: () => { T.attachOnlyPanes?.delete(pid); mountPanePTY(pane, mount); },
@@ -3235,11 +3274,57 @@ export function mountPanePTY(pane, mount) {
     exited: false,
     exitCode: 0,
     inFlightWrites: 0,
-    lastCols: cols,
-    lastRows: rows,
+    lastCols: reqCols,
+    lastRows: reqRows,
+    serverCols: initCols,
+    serverRows: initRows,
+    serverResizable: false,
     sendBytes: (bytes) => { if (ws.readyState === WebSocket.OPEN) ws.send(bytes); },
+    syncSize: () => {
+      if (!mount.isConnected) return;
+      if (!isLiveTmuxPane) {
+        try {
+          fit.fit();
+          if (ws.readyState === WebSocket.OPEN && (xterm.cols !== pState.lastCols || xterm.rows !== pState.lastRows)) {
+            pState.lastCols = xterm.cols;
+            pState.lastRows = xterm.rows;
+            ws.send(JSON.stringify({ type: "resize", cols: xterm.cols, rows: xterm.rows }));
+          }
+        } catch {}
+        return;
+      }
+      const targetCols = Math.max(20, pState.serverCols || initCols);
+      const targetRows = Math.max(5, pState.serverRows || initRows);
+      if (pState.serverResizable) {
+        if (xterm.options.fontSize !== 13) xterm.options.fontSize = 13;
+        try {
+          const prop = fit.proposeDimensions();
+          if (prop && prop.cols >= 20 && prop.rows >= 5 && ws.readyState === WebSocket.OPEN) {
+            if (prop.cols !== pState.lastCols || prop.rows !== pState.lastRows) {
+              pState.lastCols = prop.cols;
+              pState.lastRows = prop.rows;
+              ws.send(JSON.stringify({ type: "resize", cols: prop.cols, rows: prop.rows }));
+            }
+          }
+        } catch {}
+      } else {
+        const cs = getComputedStyle(mount);
+        const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+        const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        const availW = Math.max(0, mount.clientWidth - padX - 4);
+        const availH = Math.max(0, mount.clientHeight - padY - 2);
+        if (availW > 0 && availH > 0) {
+          const nextFont = computeFittedFontSize(availW, availH, targetCols, targetRows, 13, 9.5);
+          if (xterm.options.fontSize !== nextFont) xterm.options.fontSize = nextFont;
+        }
+      }
+      if (xterm.cols !== targetCols || xterm.rows !== targetRows) {
+        try { xterm.resize(targetCols, targetRows); } catch {}
+      }
+    },
   };
   T.ptyMap[pid] = pState;
+  if (isLiveTmuxPane) pState.syncSize();
 
   // Guard against stuck SGR mouse drags.
   let mousePressed = false, mouseBtn = 0, lastMX = 0, lastMY = 0;
@@ -3305,7 +3390,9 @@ export function mountPanePTY(pane, mount) {
   });
 
   xterm.onData((data) => {
-    if (!pState.exited) pState.sendBytes(encoder.encode(data));
+    if (pState.exited) return;
+    const out = isLiveTmuxPane ? stripTerminalProbeReplies(data) : data;
+    if (out) pState.sendBytes(encoder.encode(out));
   });
   xterm.onBinary((data) => {
     if (pState.exited) return;
@@ -3320,14 +3407,7 @@ export function mountPanePTY(pane, mount) {
     pState.roRaf = requestAnimationFrame(() => {
       pState.roRaf = 0;
       if (!S.target || S.target.ptyMap[pid] !== pState) return;
-      try {
-        fit.fit();
-        if (!isLiveTmuxPane && ws.readyState === WebSocket.OPEN && (xterm.cols !== pState.lastCols || xterm.rows !== pState.lastRows)) {
-          pState.lastCols = xterm.cols;
-          pState.lastRows = xterm.rows;
-          ws.send(JSON.stringify({ type: "resize", cols: xterm.cols, rows: xterm.rows }));
-        }
-      } catch {}
+      pState.syncSize();
     });
   });
   ro.observe(mount);
@@ -3343,7 +3423,7 @@ export function mountPanePTY(pane, mount) {
     if (!S.target || S.target.ptyMap[pid] !== pState) return;
     pState.status = "connected";
     updateFoot();
-    try { fit.fit(); } catch {}
+    pState.syncSize();
     if (S.target.activePaneId === pid) xterm.focus();
   };
   ws.onmessage = (ev) => {
@@ -3358,7 +3438,18 @@ export function mountPanePTY(pane, mount) {
     if (typeof ev.data === "string") {
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.type === "layout_changed") {
+        if (msg.type === "meta" || msg.type === "pane_size") {
+          if (msg.cols > 0 && msg.rows > 0) {
+            pState.serverCols = msg.cols;
+            pState.serverRows = msg.rows;
+            pState.lastCols = msg.cols;
+            pState.lastRows = msg.rows;
+          }
+          if (typeof msg.resizable === "boolean") {
+            pState.serverResizable = msg.resizable;
+          }
+          pState.syncSize();
+        } else if (msg.type === "layout_changed") {
           refreshTargetLayout(true);
         } else if (msg.type === "exit") {
           pState.exited = true;

@@ -4173,8 +4173,10 @@ strong > .md-code { font-weight: 600; }
   min-height: 0;
   padding: 6px 8px;
   background: var(--pty-bg);
-  overflow: hidden;
+  overflow: auto;
   position: relative;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }
 .pane-pty-wrap .xterm { height: 100%; }
 

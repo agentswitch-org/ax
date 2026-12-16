@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,10 +72,23 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		_ = writer.text(map[string]any{"type": "error", "message": err.Error()})
 		return
 	}
+
+	reqCols, _ := strconv.Atoi(q.Get("cols"))
+	reqRows, _ := strconv.Atoi(q.Get("rows"))
+	initState := queryTmuxPaneState(runCtx, cfg)
+	if initState.Resizable && reqCols >= 20 && reqRows >= 5 && (reqCols != initState.Cols || reqRows != initState.Rows) {
+		if resizeDetachedTmuxWindow(runCtx, cfg, reqCols, reqRows) == nil {
+			initState = queryTmuxPaneState(runCtx, cfg)
+		}
+	}
+
 	_ = writer.text(map[string]any{
-		"type":    "meta",
-		"pane_id": cfg.PaneID,
-		"mode":    "tmux-pane-stream",
+		"type":      "meta",
+		"pane_id":   cfg.PaneID,
+		"mode":      "tmux-pane-stream",
+		"cols":      initState.Cols,
+		"rows":      initState.Rows,
+		"resizable": initState.Resizable,
 	})
 
 	// 1. Attach tmux control-mode (-C) FIRST so no output emitted during the
@@ -142,8 +156,26 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		return writer.write(websocket.BinaryMessage, chunk)
 	}
 
-	// Control-mode stdout -> WebSocket binary frames for cfg.PaneID + layout signals.
 	outputPrefix := "%output " + cfg.PaneID + " "
+	var sizeMu sync.Mutex
+	lastCols, lastRows := initState.Cols, initState.Rows
+	emitPaneSize := func(st tmuxPaneState) {
+		if st.Cols <= 0 || st.Rows <= 0 {
+			return
+		}
+		sizeMu.Lock()
+		changed := st.Cols != lastCols || st.Rows != lastRows
+		lastCols, lastRows = st.Cols, st.Rows
+		sizeMu.Unlock()
+		if changed {
+			_ = writer.text(map[string]any{
+				"type":      "pane_size",
+				"cols":      st.Cols,
+				"rows":      st.Rows,
+				"resizable": st.Resizable,
+			})
+		}
+	}
 	go func() {
 		defer cancel()
 		sc := bufio.NewScanner(stdout)
@@ -162,6 +194,9 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 				strings.HasPrefix(line, "%window-pane-changed ") ||
 				strings.HasPrefix(line, "%window-close ") ||
 				strings.HasPrefix(line, "%window-add ") {
+				if strings.HasPrefix(line, "%layout-change ") {
+					emitPaneSize(queryTmuxPaneState(runCtx, cfg))
+				}
 				if time.Since(lastLayoutEmit) >= 120*time.Millisecond {
 					lastLayoutEmit = time.Now()
 					_ = writer.text(map[string]any{"type": "layout_changed"})
@@ -181,10 +216,9 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// 2. Capture and emit initial visible ANSI grid + cursor position, then flush
-	//    buffered %output while still holding snapMu before enabling direct
-	//    streaming so live chunks can never overtake buffered bytes.
-	initBytes := captureTmuxPaneSnapshot(runCtx, cfg)
+	snapState := queryTmuxPaneState(runCtx, cfg)
+	emitPaneSize(snapState)
+	initBytes := captureTmuxPaneSnapshot(runCtx, cfg, snapState)
 	snapMu.Lock()
 	var flushErr error
 	if len(initBytes) > 0 {
@@ -216,18 +250,26 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		switch msgType {
 		case websocket.BinaryMessage:
-			if len(data) == 0 {
+			filtered := stripTmuxClientProbeReplies(data)
+			if len(filtered) == 0 {
 				continue
 			}
-			if err := sendHexKeys(sendCmd, cfg.PaneID, data); err != nil {
+			if err := sendHexKeys(sendCmd, cfg.PaneID, filtered); err != nil {
 				cancel()
 				return
 			}
 		case websocket.TextMessage:
 			var ctrl termControlMsg
 			if err := json.Unmarshal(data, &ctrl); err == nil {
-				if ctrl.Type == "input" {
-					// Optional text fallback
+				if ctrl.Type == "resize" && ctrl.Cols >= 20 && ctrl.Rows >= 5 {
+					st := queryTmuxPaneState(runCtx, cfg)
+					if st.Resizable && (ctrl.Cols != st.Cols || ctrl.Rows != st.Rows) {
+						if resizeDetachedTmuxWindow(runCtx, cfg, ctrl.Cols, ctrl.Rows) == nil {
+							emitPaneSize(queryTmuxPaneState(runCtx, cfg))
+						}
+					} else {
+						emitPaneSize(st)
+					}
 					continue
 				}
 			}
@@ -235,40 +277,127 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func captureTmuxPaneSnapshot(ctx context.Context, cfg service.PaneStreamConfig) []byte {
-	run := func(args ...string) ([]byte, error) {
-		argv := make([]string, 0, len(args)+2)
-		if cfg.Socket != "" {
-			argv = append(argv, "-S", cfg.Socket)
-		}
-		argv = append(argv, args...)
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		return exec.CommandContext(cctx, cfg.TmuxBin, argv...).Output()
-	}
+var tmuxClientProbeReplyRe = regexp.MustCompile(
+	`\x1b\[\?[0-9;]*c` +
+		`|\x1b\[>[0-9;]*c` +
+		`|\x1bP!\|[0-9A-Fa-f]*\x1b\\` +
+		`|\x1bP[01][\$+]r[^\x1b]*\x1b\\` +
+		`|\x1b\[\??[0-9]+;[0-9]+R` +
+		`|\x1b\[[03]n` +
+		`|\x1b\[\??[0-9;]*\$y` +
+		`|\x1b\](?:4|10|11|12|17|19);[^\x07\x1b]*(?:\x07|\x1b\\)` +
+		`|\x1bP>\|[^\x1b]*\x1b\\` +
+		`|\x1b\[\?[0-9]+u` +
+		`|\x1b\[[48];[0-9;]*t`,
+)
 
-	screen, err := run("capture-pane", "-e", "-p", "-t", cfg.PaneID)
+func stripTmuxClientProbeReplies(data []byte) []byte {
+	if len(data) == 0 || !bytes.ContainsRune(data, '\x1b') {
+		return data
+	}
+	return tmuxClientProbeReplyRe.ReplaceAll(data, nil)
+}
+
+type tmuxPaneState struct {
+	Cols        int
+	Rows        int
+	CursorX     int
+	CursorY     int
+	AlternateOn bool
+	CursorShown bool
+	WindowPanes int
+	Resizable   bool
+}
+
+func runTmuxPaneQuery(ctx context.Context, cfg service.PaneStreamConfig, args ...string) ([]byte, error) {
+	argv := make([]string, 0, len(args)+2)
+	if cfg.Socket != "" {
+		argv = append(argv, "-S", cfg.Socket)
+	}
+	argv = append(argv, args...)
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return exec.CommandContext(cctx, cfg.TmuxBin, argv...).Output()
+}
+
+func queryTmuxPaneState(ctx context.Context, cfg service.PaneStreamConfig) tmuxPaneState {
+	st := tmuxPaneState{CursorShown: true}
+	out, err := runTmuxPaneQuery(ctx, cfg, "display-message", "-p", "-t", cfg.PaneID, "#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{cursor_flag}\t#{window_panes}")
+	if err == nil {
+		if f := strings.SplitN(strings.TrimSpace(string(out)), "\t", 7); len(f) == 7 {
+			st.Cols, _ = strconv.Atoi(f[0])
+			st.Rows, _ = strconv.Atoi(f[1])
+			st.CursorX, _ = strconv.Atoi(f[2])
+			st.CursorY, _ = strconv.Atoi(f[3])
+			st.AlternateOn = f[4] == "1"
+			st.CursorShown = f[5] != "0"
+			st.WindowPanes, _ = strconv.Atoi(f[6])
+		}
+	}
+	if st.WindowPanes == 1 {
+		cOut, cErr := runTmuxPaneQuery(ctx, cfg, "list-clients", "-t", cfg.SessionID, "-F", "#{client_control_mode}")
+		if cErr == nil {
+			interactive := 0
+			for _, ln := range strings.Split(strings.TrimSpace(string(cOut)), "\n") {
+				if ln != "" && ln != "1" {
+					interactive++
+				}
+			}
+			st.Resizable = interactive == 0
+		}
+	}
+	return st
+}
+
+func resizeDetachedTmuxWindow(ctx context.Context, cfg service.PaneStreamConfig, cols, rows int) error {
+	if cols < 20 || rows < 5 || cols > 500 || rows > 200 {
+		return nil
+	}
+	target := cfg.SessionID + ":" + cfg.WindowID
+	_, err := runTmuxPaneQuery(ctx, cfg, "resize-window", "-t", target, "-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows))
+	return err
+}
+
+func formatTmuxPaneSnapshot(normalScreen, activeScreen string, st tmuxPaneState) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[r")
+	writeGrid := func(raw string) {
+		buf.WriteString("\x1b[2J\x1b[H")
+		lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
+		for i, line := range lines {
+			fmt.Fprintf(&buf, "\x1b[%d;1H%s\x1b[0m\x1b[K", i+1, line)
+		}
+	}
+	if st.AlternateOn {
+		if normalScreen != "" {
+			writeGrid(normalScreen)
+		}
+		buf.WriteString("\x1b[?1049h\x1b[r")
+		writeGrid(activeScreen)
+	} else {
+		writeGrid(activeScreen)
+	}
+	if st.CursorShown {
+		buf.WriteString("\x1b[?25h")
+	} else {
+		buf.WriteString("\x1b[?25l")
+	}
+	fmt.Fprintf(&buf, "\x1b[0m\x1b[%d;%dH", st.CursorY+1, st.CursorX+1)
+	return buf.Bytes()
+}
+
+func captureTmuxPaneSnapshot(ctx context.Context, cfg service.PaneStreamConfig, st tmuxPaneState) []byte {
+	activeScreen, err := runTmuxPaneQuery(ctx, cfg, "capture-pane", "-e", "-p", "-t", cfg.PaneID)
 	if err != nil {
 		return nil
 	}
-	curOut, _ := run("display-message", "-p", "-t", cfg.PaneID, "#{cursor_x}\t#{cursor_y}")
-	cx, cy := 0, 0
-	if parts := strings.SplitN(strings.TrimSpace(string(curOut)), "\t", 2); len(parts) == 2 {
-		cx, _ = strconv.Atoi(parts[0])
-		cy, _ = strconv.Atoi(parts[1])
-	}
-
-	lines := strings.Split(strings.TrimRight(string(screen), "\n"), "\n")
-	var buf bytes.Buffer
-	buf.WriteString("\x1b[2J\x1b[H")
-	for i, line := range lines {
-		if i > 0 {
-			buf.WriteString("\r\n")
+	var normalScreen string
+	if st.AlternateOn {
+		if saved, sErr := runTmuxPaneQuery(ctx, cfg, "capture-pane", "-a", "-e", "-p", "-t", cfg.PaneID); sErr == nil {
+			normalScreen = string(saved)
 		}
-		buf.WriteString(line)
 	}
-	fmt.Fprintf(&buf, "\x1b[0m\x1b[%d;%dH", cy+1, cx+1)
-	return buf.Bytes()
+	return formatTmuxPaneSnapshot(normalScreen, string(activeScreen), st)
 }
 
 func sendHexKeys(sendCmd func(string) error, paneID string, data []byte) error {

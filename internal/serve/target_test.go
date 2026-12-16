@@ -117,3 +117,52 @@ func TestTargetControlDispatchAndReadOnlyRejection(t *testing.T) {
 		t.Fatalf("expected 403 for read-only target control WS, got %d", rec.Code)
 	}
 }
+
+func TestStripTmuxClientProbeRepliesAndAltScreenSnapshot(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"da1", "\x1b[?1;2c", ""},
+		{"da2", "\x1b[>0;276;0c", ""},
+		{"osc11", "\x1b]11;rgb:0a0a/0c0c/1010\x1b\\", ""},
+		{"decrpm", "\x1b[?2026;2$y", ""},
+		{"cpr", "\x1b[24;1R", ""},
+		{"kitty_query", "\x1b[?0u", ""},
+		{"decrqss", "\x1bP1$r2 q\x1b\\", ""},
+		{"xtgettcap", "\x1bP1+r544e=787465726d\x1b\\", ""},
+		{"mixed_with_user_input", ":q\r\x1b[?1;2c\x1b[>0;276;0c", ":q\r"},
+		{"preserve_arrows", "\x1b[A\x1b[1;5C", "\x1b[A\x1b[1;5C"},
+		{"preserve_csi_u_shift_enter", "\x1b[13;2u", "\x1b[13;2u"},
+		{"preserve_sgr_mouse", "\x1b[<0;12;34M", "\x1b[<0;12;34M"},
+		{"preserve_plain_esc", "\x1b", "\x1b"},
+	}
+	for _, tc := range cases {
+		got := string(stripTmuxClientProbeReplies([]byte(tc.in)))
+		if got != tc.want {
+			t.Fatalf("%s: stripTmuxClientProbeReplies(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	snap := string(formatTmuxPaneSnapshot("shell prompt %", "NVIM LINE 1\nNVIM LINE 2", tmuxPaneState{
+		Cols:        100,
+		Rows:        30,
+		CursorX:     4,
+		CursorY:     1,
+		AlternateOn: true,
+		CursorShown: true,
+	}))
+	if !bytes.Contains([]byte(snap), []byte("\x1b[?1049h")) {
+		t.Fatalf("expected alt-screen entry in snapshot: %q", snap)
+	}
+	if !bytes.Contains([]byte(snap), []byte("\x1b[1;1Hshell prompt %\x1b[0m\x1b[K")) {
+		t.Fatalf("expected normal screen before alt-screen entry: %q", snap)
+	}
+	if !bytes.Contains([]byte(snap), []byte("\x1b[2;1HNVIM LINE 2\x1b[0m\x1b[K")) {
+		t.Fatalf("expected explicit row addressing in alt-screen snapshot: %q", snap)
+	}
+	if !bytes.Contains([]byte(snap), []byte("\x1b[2;5H")) {
+		t.Fatalf("expected final 1-based cursor restore: %q", snap)
+	}
+}
