@@ -702,12 +702,13 @@ func (s *Service) CanonicalSessionKey(id string) string {
 		return ""
 	}
 	if host, remoteID, isPeer, err := splitPeerKey(id); isPeer && err == nil {
-		wantOwner := ""
-		if cfg, _, cfgErr := s.configAndMux(); cfgErr == nil {
-			wantOwner = "ssh"
-			if s.isRelayHost(cfg, host) {
-				wantOwner = "relay"
-			}
+		cfg, _, cfgErr := s.configAndMux()
+		if cfgErr != nil {
+			return id
+		}
+		wantOwner := "ssh"
+		if s.isRelayHost(cfg, host) {
+			wantOwner = "relay"
 		}
 		if canon := s.canonicalPeerIDForOwner(host, remoteID, wantOwner); canon != "" && canon != remoteID {
 			return host + "/" + canon
@@ -904,7 +905,11 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 			return nil, session.LiveStatus{}, err
 		}
 		if host, remoteID, remote := strings.Cut(id, "/"); remote {
-			remoteID = s.canonicalPeerID(host, remoteID)
+			wantOwner := "ssh"
+			if s.isRelayHost(cfg, host) {
+				wantOwner = "relay"
+			}
+			remoteID = s.canonicalPeerIDForOwner(host, remoteID, wantOwner)
 			var (
 				turns      []session.Turn
 				ls         session.LiveStatus

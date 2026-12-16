@@ -796,12 +796,8 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
 	s.peers.mu.Unlock()
 }
 
-func (s *Service) canonicalPeerID(host, id string) string {
-	return s.canonicalPeerIDForOwner(host, id, "")
-}
-
 func (s *Service) canonicalPeerIDForOwner(host, id, wantOwner string) string {
-	if s.peers == nil || host == "" || id == "" {
+	if s.peers == nil || host == "" || id == "" || wantOwner == "" {
 		return id
 	}
 	now := time.Now()
@@ -811,7 +807,7 @@ func (s *Service) canonicalPeerIDForOwner(host, id, wantOwner string) string {
 	if e == nil || len(e.launchAliases) == 0 {
 		return id
 	}
-	if wantOwner != "" && e.ownerKind != "" && e.ownerKind != wantOwner {
+	if e.ownerKind != "" && e.ownerKind != wantOwner {
 		return id
 	}
 	if alias, ok := e.launchAliases[id]; ok {
