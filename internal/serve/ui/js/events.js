@@ -1664,12 +1664,32 @@ export function initEvents() {
   $("loc-drawer-backdrop")?.addEventListener("click", () => setMobileDrawer(false));
   $("loc-drawer-close")?.addEventListener("click", () => setMobileDrawer(false));
   $("mobile-filter-pills")?.addEventListener("click", (e) => {
-    const btn = e.target.closest(".mob-chip[data-mstate]");
-    if (!btn) return;
-    S.stateFilter = btn.dataset.mstate;
-    recomputeAndRender();
+    const stateBtn = e.target.closest(".mob-chip[data-mstate]");
+    if (stateBtn) {
+      S.stateFilter = stateBtn.dataset.mstate;
+      S.marks.clear();
+      S.visual = null;
+      recomputeAndRender();
+      return;
+    }
+    const hostBtn = e.target.closest(".mob-chip[data-mhost]");
+    if (hostBtn) {
+      const h = hostBtn.dataset.mhost || "";
+      S.hostFilter = S.hostFilter === h ? "" : h;
+      S.marks.clear();
+      S.visual = null;
+      recomputeAndRender();
+    }
   });
   $("mobile-search-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      S.mobSearchOpen = false;
+      e.target.value = "";
+      e.target.blur();
+      clearFilter();
+      return;
+    }
     if (e.key !== "Enter" || e.isComposing) return;
     e.stopPropagation();
     e.target.blur();
@@ -1685,6 +1705,7 @@ export function initEvents() {
   $("mobile-search-clear")?.addEventListener("click", () => {
     const inp = $("mobile-search-input");
     if (inp) inp.value = "";
+    S.mobSearchOpen = false;
     clearFilter();
   });
 

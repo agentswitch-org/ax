@@ -289,30 +289,150 @@ export function renderMobileFilterBar() {
   const all = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived && !s.subagent);
   const needN = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done")).length;
 
-  const pills = [
+  const statePills = [
     { key: "All", label: "All", count: all.length },
     { key: "Live", label: "Live" },
     ...(needN > 0 || S.stateFilter === "Needs you" ? [{ key: "Needs you", label: "Needs you", count: needN, alert: needN > 0 }] : []),
     { key: "Working", label: "Working" },
     { key: "Idle", label: "Idle" },
-    ...(S.stateFilter === "All + subagents" ? [{ key: "All + subagents", label: "All + subagents" }] : []),
+    ...(S.stateFilter === "All + subagents" ? [{ key: "All + subagents", label: "Subagents" }] : []),
     ...(S.stateFilter === "Archived" ? [{ key: "Archived", label: "Archived" }] : []),
   ];
+  const hostList = availableHosts();
+  if (S.hostFilter && !hostList.includes(S.hostFilter)) S.hostFilter = "";
+  const hostHTML = hostList.length > 1
+    ? `<span class="mob-pill-sep" aria-hidden="true"></span>` + hostList.map((h) => {
+        const act = S.hostFilter === h ? " active" : "";
+        return `<button type="button" class="mob-chip mob-host-chip${act}" data-mhost="${esc(h)}" aria-pressed="${!!act}">${esc(h)}</button>`;
+      }).join("")
+    : "";
+
   const host = $("mobile-filter-pills");
-  const html = pills.map((p) => {
+  const html = statePills.map((p) => {
     const act = S.stateFilter === p.key ? " active" : "";
     const al = p.alert ? " alert" : "";
     return `<button type="button" class="mob-chip${act}${al}" data-mstate="${esc(p.key)}" aria-pressed="${!!act}">${esc(p.label)}${p.count > 0 ? `<span class="mob-chip-cnt">${p.count}</span>` : ""}</button>`;
-  }).join("");
+  }).join("") + hostHTML;
   if (host._lastHTML !== html) {
     host._lastHTML = html;
     host.innerHTML = html;
   }
 
+  const wrap = $("mobile-search-wrap");
+  const showSearch = !!(S.mobSearchOpen || S.query);
+  if (wrap) wrap.hidden = !showSearch;
   const inp = $("mobile-search-input");
   const clr = $("mobile-search-clear");
   if (inp && document.activeElement !== inp) inp.value = S.query;
   if (clr) clr.hidden = !S.query;
+}
+
+export function openMobileListMenu() {
+  const snap = S.snap || {};
+  const hostList = availableHosts();
+  const dims = availableGroupDims();
+  const activeMuxes = (snap.active_muxes || []).filter(Boolean);
+  const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
+
+  const sections = [];
+
+  if (hostList.length > 1) {
+    const hRows = ["", ...hostList].map((h) => {
+      const active = S.hostFilter === h;
+      const lbl = h || "All hosts";
+      return `<button type="button" class="mob-sheet-row${active ? " is-active" : ""}" data-ml-host="${esc(h)}">
+        <span class="mob-sheet-lbl">${esc(lbl)}</span>
+        ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
+      </button>`;
+    });
+    sections.push(`<div class="mob-sheet-sec">
+      <div class="mob-sheet-sec-lbl">Host</div>
+      <div class="mob-sheet-group">${hRows.join("")}</div>
+    </div>`);
+  }
+
+  if (dims.length > 1) {
+    const gRows = dims.map((d) => {
+      const active = S.groupBy === d;
+      return `<button type="button" class="mob-sheet-row${active ? " is-active" : ""}" data-ml-group="${esc(d)}">
+        <span class="mob-sheet-lbl">${esc(groupLabel(d))}</span>
+        ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
+      </button>`;
+    });
+    sections.push(`<div class="mob-sheet-sec">
+      <div class="mob-sheet-sec-lbl">Group Sessions</div>
+      <div class="mob-sheet-group">${gRows.join("")}</div>
+    </div>`);
+  }
+
+  if (activeMuxes.length > 1) {
+    const mRows = ["", ...activeMuxes].map((m) => {
+      const active = S.muxFilter === m;
+      return `<button type="button" class="mob-sheet-row${active ? " is-active" : ""}" data-ml-mux="${esc(m)}">
+        <span class="mob-sheet-lbl">${esc(m || "All multiplexers")}</span>
+        ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
+      </button>`;
+    });
+    sections.push(`<div class="mob-sheet-sec">
+      <div class="mob-sheet-sec-lbl">Multiplexer</div>
+      <div class="mob-sheet-group">${mRows.join("")}</div>
+    </div>`);
+  }
+
+  const appRows = [];
+  if (restoreN > 0) {
+    const noun = restoreN === 1 ? "session" : "sessions";
+    appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="restore">
+      <span class="mob-sheet-ico">↺</span>
+      <span class="mob-sheet-lbl">Restore ${restoreN} dead ${noun}</span>
+    </button>`);
+  }
+  appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="settings">
+    <span class="mob-sheet-ico">${settingsIconSVG()}</span>
+    <span class="mob-sheet-lbl">Settings &amp; Connections</span>
+    <span class="mob-sheet-dim">›</span>
+  </button>`);
+  sections.push(`<div class="mob-sheet-group">${appRows.join("")}</div>`);
+
+  S.modal = { type: "plain" };
+  showModal("Sessions", snap.version || "", `<div class="mob-target-sheet">${sections.join("")}</div>`, "", 460);
+  $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
+
+  const bd = $("modal-backdrop");
+  bd?.querySelectorAll("[data-ml-host]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      S.hostFilter = btn.dataset.mlHost || "";
+      S.marks.clear();
+      S.visual = null;
+      closeModal();
+      recomputeAndRender();
+    });
+  });
+  bd?.querySelectorAll("[data-ml-group]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      S.groupBy = btn.dataset.mlGroup || "none";
+      saveGroupPrefs();
+      closeModal();
+      recomputeAndRender();
+    });
+  });
+  bd?.querySelectorAll("[data-ml-mux]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      S.muxFilter = btn.dataset.mlMux || "";
+      S.marks.clear();
+      S.visual = null;
+      closeModal();
+      recomputeAndRender();
+    });
+  });
+  bd?.querySelectorAll("[data-ml-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.mlAct;
+      closeModal();
+      if (act === "restore") openRestoreModal();
+      else if (act === "settings") openSettingsModal();
+    });
+  });
 }
 
 export function renderNavbar() {
@@ -335,33 +455,44 @@ export function renderNavbar() {
   if (isMobile()) {
     const curLoc = selectedLocRow();
     const locFiltered = curLoc && !["all", "live", "empty"].includes(curLoc.kind);
-    const drawerSvg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h7"/></svg>`;
-    const locLbl = locFiltered ? `<button type="button" class="mob-loc-badge" id="nav-mob-loc" title="Filtered by Location: ${esc(curLoc.path)}">${esc(curLoc.label)}</button>` : "";
-    const mobMuxLabel = S.muxFilter || (activeMuxes.length > 1 ? `${primaryMux} +${activeMuxes.length - 1}` : "");
-    const mobMuxBtn = activeMuxes.length > 1
-      ? `<button type="button" class="mob-loc-badge" id="nav-mob-mux" title="Active multiplexer: ${esc(activeMuxes.join(", "))} (X to cycle)">${esc(mobMuxLabel)}</button>`
-      : "";
+    const drawerSvg = `<svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.5 5h11M2.5 11h7.5"/></svg>`;
+    const searchSvg = `<svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></svg>`;
+    const plusSvg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>`;
+    const moreSvg = `<svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.2" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.8" cy="8" r="1.25"/></svg>`;
+    const titleBtn = locFiltered
+      ? `<button type="button" class="mob-nav-title" id="nav-mob-loc" title="Filtered by Location: ${esc(curLoc.path)}">${esc(curLoc.label)}</button>`
+      : `<span class="brand-mark"><span class="ax-tile">ax</span></span>`;
     $("nav-left").innerHTML = [
-      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
-      `<span class="brand-mark"><span class="ax-tile">ax</span></span>`,
-      locLbl,
-      mobMuxBtn,
+      `<button type="button" class="mob-icon-btn" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
+      titleBtn,
     ].filter(Boolean).join("");
 
     const connBadge = S.conn !== "live"
-      ? `<span class="c-yellow">${esc(S.conn)}…</span>`
+      ? `<span class="mob-conn-dot" title="${esc(S.conn)}"></span>`
       : "";
+    const searchActive = !!(S.mobSearchOpen || S.query);
     $("nav-right").innerHTML = [
       connBadge,
-      !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" title="New Session" aria-label="New Session"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
-      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-settings" title="Settings & themes" aria-label="Settings">${settingsIcon}</button>`,
+      `<button type="button" class="mob-icon-btn${searchActive ? " is-active" : ""}" id="nav-mob-search" aria-label="Filter Sessions" title="Filter Sessions">${searchSvg}</button>`,
+      !S.readOnly ? `<button type="button" class="mob-new-fab" id="nav-new" title="New Session" aria-label="New Session">${plusSvg}</button>` : "",
+      `<button type="button" class="mob-icon-btn" id="nav-mob-menu" title="View & Settings" aria-label="View and Settings">${moreSvg}</button>`,
     ].filter(Boolean).join("");
 
     $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
     $("nav-mob-loc")?.addEventListener("click", () => setMobileDrawer(true));
-    $("nav-mob-mux")?.addEventListener("click", () => cycleMuxFilter());
+    $("nav-mob-search")?.addEventListener("click", () => {
+      if (S.mobSearchOpen && !S.query) {
+        S.mobSearchOpen = false;
+        renderNavbar();
+        return;
+      }
+      S.mobSearchOpen = true;
+      renderNavbar();
+      const inp = $("mobile-search-input");
+      inp?.focus();
+    });
     $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
-    $("nav-settings")?.addEventListener("click", openSettingsModal);
+    $("nav-mob-menu")?.addEventListener("click", openMobileListMenu);
     renderMobileFilterBar();
     return;
   }
@@ -594,25 +725,33 @@ export function renderSessions() {
     if (mob) {
       const ts = s.last || s.created;
       const age = ageOf(ts) || "";
-      const path = targetSelected ? "" : s.location_path || tildeTail(s.dir, 0);
+      const hostName = sessionHost(s);
+      const path = targetSelected ? "" : (s.location_path || tildeTail(s.dir, 0));
       const yoloPend = yoloPendingMode(s);
       const yoloMark = yoloPend
         ? `<span class="c-yolo-inline is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>`
         : (s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : "");
       const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="" title="Session actions" aria-label="Session actions">⋯</button>` : "";
+      let stateTag = "";
+      if (s.state === "live") {
+        if (s.waiting === "input") stateTag = `<span class="mob-state-pill is-warn">Needs input</span>`;
+        else if (s.waiting === "auth") stateTag = `<span class="mob-state-pill is-warn">Auth</span>`;
+        else if (s.activity === "working" || s.waiting === "children") stateTag = `<span class="mob-state-dot is-working" title="Working"></span>`;
+        else stateTag = `<span class="mob-state-dot is-live" title="Live"></span>`;
+      }
+      const metaBits = [];
+      if (s.harness) metaBits.push(`<span class="mob-card-h ${harnessClass(s.harness)}">${esc(s.harness)}</span>`);
+      if (hostName && !S.hostFilter) metaBits.push(`<span>${esc(hostName)}</span>`);
+      if (path) metaBits.push(`<span class="mob-card-path">${esc(path)}</span>`);
       const html = `<div class="sess-card ${selCls}${extraCls}" data-row-key="${esc(rk)}">
         <div class="sess-card-body">
           <div class="sess-card-top">
             ${mark}
             <span class="sess-card-title">${esc(displayName(s))}</span>
             ${yoloMark}
-            <span class="sess-card-age">${esc(age)}</span>
+            ${stateTag}
           </div>
-          <div class="sess-card-sub">
-            ${s.harness ? `<span class="h-badge ${harnessClass(s.harness)}">${esc(s.harness)}</span>` : ""}
-            <span class="sess-card-status">${indicator}${statusHTML(s)}</span>
-            <span class="sess-card-meta c-dimmer">${esc(path)}</span>
-          </div>
+          <div class="sess-card-sub">${metaBits.join(`<span class="mob-sub-sep" aria-hidden="true">·</span>`)}${age ? `<span class="mob-card-age">${esc(age)}</span>` : ""}</div>
         </div>
         ${actBtn}
       </div>`;
@@ -1977,9 +2116,11 @@ export function openMobileSessionActions(ri) {
   ];
   S.modal = { type: "plain" };
   const btns = acts.map((a, idx) =>
-    `<button type="button" class="term-btn mob-sheet-btn ${a.cls}" data-mact="${idx}">${esc(a.label)}</button>`
+    `<button type="button" class="mob-sheet-row${a.cls === "danger" ? " is-danger" : ""}" data-mact="${idx}"><span class="mob-sheet-lbl">${esc(a.label)}</span></button>`
   ).join("");
-  showModal(displayName(s), s.harness || "", `<div class="mob-sheet-list">${btns}</div>`, "", 420);
+  const sub = [s.harness || "", sessionHost(s)].filter(Boolean).join(" · ");
+  showModal(displayName(s), sub, `<div class="mob-target-sheet"><div class="mob-sheet-group">${btns}</div></div>`, "", 440);
+  $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
   $("modal-backdrop").querySelectorAll("[data-mact]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const act = acts[Number(btn.dataset.mact)];

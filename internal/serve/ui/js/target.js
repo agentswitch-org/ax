@@ -1788,7 +1788,7 @@ export function openMobileTargetMenu() {
   const layout = T.layout;
   const loc = layout.location || {};
   const ap = activeTargetPane();
-  const sess = paneSession(ap) || T.dormantSession;
+  const sess = ap ? paneSession(ap) : T.dormantSession;
   const mode = ap ? effectivePaneMode(ap) : "surface";
   const panes = layout.panes || [];
   const siblings = layout.siblings || [];
@@ -1971,8 +1971,8 @@ export function openMobileTargetMenu() {
         flash("Pane is no longer open", true);
         return;
       }
-      const curSess = (cur ? paneSession(cur) : null) || openedTarget.dormantSession;
-      if (openedSessKey && sessionKey(curSess) !== openedSessKey) {
+      const curSess = cur ? paneSession(cur) : openedTarget.dormantSession;
+      if (sessionKey(curSess) !== openedSessKey) {
         flash("Session changed; action canceled", true);
         return;
       }

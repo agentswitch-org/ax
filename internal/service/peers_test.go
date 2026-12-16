@@ -896,3 +896,38 @@ func TestStaleConfigBetweenReadAndLockDoesNotClobberActivatedRelay(t *testing.T)
 		t.Fatalf("expected relay snapshot preserved, got kind=%q conn=%v id=%q", ownerKind, ownerConn, gotID)
 	}
 }
+
+func TestRefreshRejectsReplacedOrDeletedPeerEntry(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "worker-a", Transport: "ssh worker-a"}
+	cfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
+	var svc *Service
+	svc = New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			svc.peers.mu.Lock()
+			svc.peers.entries["worker-a"] = &peerSnapshot{
+				ownerKind: "ssh",
+				status:    "online",
+				sessions:  []session.Session{{Details: session.Details{ID: "new-host-sess"}}},
+			}
+			svc.peers.mu.Unlock()
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Sessions:      []wire.Session{{Details: session.Details{ID: "old-host-sess"}}},
+			}, nil
+		},
+	})
+
+	if svc.refreshPeerNow(t.Context(), host) {
+		t.Fatalf("refreshPeerNow should reject replaced cache entry")
+	}
+	svc.peers.mu.Lock()
+	gotID := svc.peers.entries["worker-a"].sessions[0].ID
+	svc.peers.mu.Unlock()
+	if gotID != "new-host-sess" {
+		t.Fatalf("expected replacement entry preserved, got %q", gotID)
+	}
+}
