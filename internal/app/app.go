@@ -1897,6 +1897,7 @@ type federation struct {
 type hostResult struct {
 	sessions    []session.Session
 	rt          map[string]state.Runtime
+	locations   []finder.RemoteLocation
 	state       string
 	refreshing  bool
 	failCount   int
@@ -1975,8 +1976,13 @@ func (f *federation) refresh(now time.Time, updated func(config.Host, hostResult
 		r.refreshing = true
 		f.got[h.Name] = r
 		wg.Go(func() {
-			ss, rt, st := fetch(h)
-			r := hostResult{sessions: ss, rt: rt, state: st}
+			var r hostResult
+			if fetch != nil {
+				ss, rt, st := fetch(h)
+				r = hostResult{sessions: ss, rt: rt, state: st}
+			} else {
+				r = fetchHostResult(h)
+			}
 			f.record(h.Name, r)
 			if updated != nil {
 				updated(h, r)
@@ -2009,12 +2015,18 @@ func peerNodeID(host string) string {
 }
 
 func (f *federation) snapshot(localCount int) ([]session.Session, map[string]state.Runtime, []view.HostStatus) {
+	ss, rt, hosts, _ := f.snapshotWithLocations(localCount)
+	return ss, rt, hosts
+}
+
+func (f *federation) snapshotWithLocations(localCount int) ([]session.Session, map[string]state.Runtime, []view.HostStatus, []finder.RemoteLocation) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.hosts) == 0 {
-		return nil, map[string]state.Runtime{}, nil
+		return nil, map[string]state.Runtime{}, nil, nil
 	}
 	var sessions []session.Session
+	var locations []finder.RemoteLocation
 	rt := map[string]state.Runtime{}
 	hosts := []view.HostStatus{{Name: "local", State: view.HostLocal, Sessions: localCount}}
 	localNodeID := axdir.LoadOrCreateNodeID(loadConfig().NodeID)
@@ -2047,10 +2059,11 @@ func (f *federation) snapshot(localCount int) ([]session.Session, map[string]sta
 		hosts = append(hosts, view.HostStatus{Name: h.Name, State: cmp.Or(r.state, view.HostPending), Sessions: len(r.sessions)})
 		if r.state == view.HostOnline {
 			sessions = append(sessions, r.sessions...)
+			locations = append(locations, r.locations...)
 			maps.Copy(rt, r.rt)
 		}
 	}
-	return sessions, rt, hosts
+	return sessions, rt, hosts, locations
 }
 
 func (a App) fedSnapshot(fed *federation) finder.HostUpdate {
@@ -2077,20 +2090,22 @@ func pickSnapshot(cfg config.Config, local []session.Session, fed *federation) f
 	all := append([]session.Session(nil), local...)
 	rt := map[string]state.Runtime{}
 	var roster []view.HostStatus
+	var remoteLocs []finder.RemoteLocation
 	if fed != nil {
 		var remote []session.Session
-		remote, rt, roster = fed.snapshot(len(local))
+		remote, rt, roster, remoteLocs = fed.snapshotWithLocations(len(local))
 		all = append(all, remote...)
 	}
 	return finder.HostUpdate{
-		Sessions:    pickerSessions(all),
-		Config:      composeCols(cfg, len(rt) > 0),
-		RemoteState: rt,
-		Hosts:       roster,
+		Sessions:        pickerSessions(all),
+		Config:          composeCols(cfg, len(rt) > 0),
+		RemoteState:     rt,
+		RemoteLocations: remoteLocs,
+		Hosts:           roster,
 	}
 }
 
-var fetchHostFn = fetchHost
+var fetchHostFn func(config.Host) ([]session.Session, map[string]state.Runtime, string)
 
 func federatedHostsWithFilter(hosts []config.Host, arch retention.ArchiveFilter) ([]session.Session, map[string]state.Runtime) {
 	if len(hosts) == 0 {
@@ -2115,20 +2130,24 @@ func federatedHostsWithFilter(hosts []config.Host, arch retention.ArchiveFilter)
 }
 
 func fetchHost(h config.Host) ([]session.Session, map[string]state.Runtime, string) {
+	r := fetchHostResult(h)
+	return r.sessions, r.rt, r.state
+}
+
+func fetchHostResult(h config.Host) hostResult {
 	rep, status, _ := fetchReport(h, "list", "--json", "--all")
 	if status != view.HostOnline {
 		recordPeerNodeID(h.Name, "")
-		return nil, nil, status
+		return hostResult{state: status}
 	}
 	if rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
 		recordPeerNodeID(h.Name, "")
-		return nil, nil, view.HostStale
+		return hostResult{state: view.HostStale}
 	}
 	recordPeerNodeID(h.Name, strings.TrimSpace(rep.NodeID))
 	sessions := make([]session.Session, 0, len(rep.Sessions))
 	rt := make(map[string]state.Runtime, len(rep.Sessions))
 	for _, ws := range rep.Sessions {
-		// Enforce strict 1-hop peer graph: ignore sessions forwarded from another host.
 		if ws.ID == "" || strings.Contains(ws.ID, "/") {
 			continue
 		}
@@ -2136,7 +2155,49 @@ func fetchHost(h config.Host) ([]session.Session, map[string]state.Runtime, stri
 		sessions = append(sessions, s)
 		rt[session.Key(s)] = ws.Runtime
 	}
-	return sessions, rt, view.HostOnline
+	return hostResult{
+		sessions:  sessions,
+		rt:        rt,
+		locations: remoteLocationsFromWire(h.Name, rep.Locations),
+		state:     view.HostOnline,
+	}
+}
+
+func remoteLocationsFromWire(host string, locs []wire.Location) []finder.RemoteLocation {
+	if len(locs) == 0 {
+		return nil
+	}
+	out := make([]finder.RemoteLocation, 0, len(locs))
+	for _, wl := range locs {
+		if wl.SessionID == "" && wl.Session == "" {
+			continue
+		}
+		ml := mux.Location{
+			Instance:  host + "::" + cmp.Or(wl.Instance, "mux"),
+			SessionID: cmp.Or(wl.SessionID, wl.Session),
+			Session:   wl.Session,
+			WindowID:  wl.WindowID,
+			Window:    wl.Window,
+		}
+		var agents []string
+		for _, id := range wl.Agents {
+			if id == "" || strings.Contains(id, "/") {
+				continue
+			}
+			agents = append(agents, host+"/"+id)
+		}
+		out = append(out, finder.RemoteLocation{
+			LocationRecord: mux.LocationRecord{
+				Location: ml,
+				Agents:   agents,
+				Latest:   slices.Clone(agents),
+				Dirs:     slices.Clone(wl.Dirs),
+			},
+			Host:      host,
+			ShellOnly: wl.ShellOnly,
+		})
+	}
+	return out
 }
 
 func fromWire(ws wire.Session, host string) session.Session {

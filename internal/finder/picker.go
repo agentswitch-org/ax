@@ -849,7 +849,7 @@ func (p *picker) kickReindex() {
 	p.reindexInFlight = true
 	p.lastReindex = time.Now()
 	load := p.Reindex
-	update := HostUpdate{Sessions: append([]session.Session(nil), p.Sessions...), Config: p.Config, RemoteState: p.RemoteState, Hosts: p.Hosts}
+	update := HostUpdate{Sessions: append([]session.Session(nil), p.Sessions...), Config: p.Config, RemoteState: p.RemoteState, RemoteLocations: p.RemoteLocations, Hosts: p.Hosts}
 	revision := p.locations.revision
 	go func() {
 		var preInv *mux.Inventory
@@ -919,10 +919,13 @@ func (p *picker) applyReindex(rr HostUpdate) {
 		return
 	}
 	previous := p.locations.native
+	p.RemoteState, p.Hosts, p.RemoteLocations = rr.RemoteState, rr.Hosts, rr.RemoteLocations
+	p.syncLocationPeers()
 	if rr.Inventory != nil {
 		p.applyLocationsWithRecords(rr.Inventory, rr.InventoryErr, rr.rememberedLocations, rr.rememberedLocationsErr)
+	} else {
+		p.locations.rebuild()
 	}
-	p.RemoteState, p.Hosts = rr.RemoteState, rr.Hosts
 	if rr.Sessions == nil {
 		return
 	}
@@ -1012,9 +1015,57 @@ func (p *picker) applyHostUpdate(hu HostUpdate) {
 	p.applyReindex(hu)
 }
 
+func (p *picker) syncLocationPeers() {
+	l := &p.locations
+	hosts := make([]string, 0, len(p.Hosts)+1)
+	seen := map[string]bool{}
+	addHost := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			hosts = append(hosts, name)
+		}
+	}
+	for _, h := range p.Hosts {
+		addHost(h.Name)
+	}
+	if len(hosts) == 0 && len(p.Config.Hosts) > 0 {
+		addHost("local")
+		for _, h := range p.Config.Hosts {
+			addHost(h.Name)
+		}
+	}
+	l.hosts = hosts
+	if len(p.RemoteLocations) == 0 {
+		l.remoteRecords = nil
+		l.remoteLive = nil
+		return
+	}
+	l.remoteRecords = make(map[string]RemoteLocation, len(p.RemoteLocations))
+	l.remoteLive = make(map[string]mux.Location)
+	for _, rec := range p.RemoteLocations {
+		if rec.Host == "" || rec.SessionID == "" {
+			continue
+		}
+		l.remoteRecords[rec.Key()] = rec
+		for _, id := range rec.Agents {
+			if id == "" {
+				continue
+			}
+			if prev, ok := l.remoteLive[id]; !ok || !prev.IsTarget() && rec.IsTarget() {
+				l.remoteLive[id] = rec.Location
+			}
+		}
+	}
+}
+
 func (p *picker) applyInitialLoad(v View, recordOpen bool) {
 	p.View = v
-	p.applyLocations(v.Inventory, v.InventoryErr)
+	p.syncLocationPeers()
+	if v.Inventory != nil {
+		p.applyLocations(v.Inventory, v.InventoryErr)
+	} else {
+		p.locations.rebuild()
+	}
 	if p.Meta == nil {
 		p.Meta = map[string]view.RowMeta{}
 	}
@@ -1565,7 +1616,7 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			if foldLbl := p.locations.foldHint(); foldLbl != "" {
 				add(p.km.Key(keys.Fold), foldLbl)
 			}
-			if p.locations.selected.SessionID != "" && len(p.locations.visible) > 0 {
+			if p.locations.selected.SessionID != "" && !p.locations.selected.remote() && len(p.locations.visible) > 0 {
 				add(p.km.Key(keys.Visual), "select")
 				add(p.km.Key(keys.Mark), "mark")
 			}
@@ -1579,13 +1630,16 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			if len(p.locations.browsableMuxes()) > 1 || p.locations.muxFilter != "" {
 				add(p.km.Key(keys.MuxFilter), "mux:"+cmp.Or(p.locations.muxFilter, "all"))
 			}
+			if len(p.locations.groupDims()) > 1 {
+				add(p.km.Key(keys.GroupBy), "group:"+strings.ToLower(locGroupLabel(p.locations.activeGroupBy())))
+			}
 			add(p.km.Key(keys.Filter), "filter")
 			add(p.km.Key(keys.Search), "search")
 			if p.locations.hasFoldableParents() && p.locations.query == "" {
 				add(pair(keys.CollapseAll, keys.ExpandAll), "fold all")
 			}
 			r := p.locations.selected
-			if r.SessionID != "" && len(p.locations.visible) > 0 {
+			if r.SessionID != "" && !r.remote() && len(p.locations.visible) > 0 {
 				if r.closed {
 					add("x", "forget")
 				} else {
@@ -1599,11 +1653,11 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			if p.locations.query != "" {
 				add("esc", "clear filter")
 			}
-			if r.SessionID != "" {
+			if r.SessionID != "" && !r.remote() {
 				add("R", "rename")
 			}
 			add("s", "sort")
-			if r.WindowID != "" && !r.closed {
+			if r.WindowID != "" && !r.closed && !r.remote() {
 				controls := p.locations.selectedControls()
 				if controls.Reorder {
 					add("M", "reorder "+controls.ChildName)
@@ -1832,7 +1886,7 @@ func (p *picker) handle(e ev) bool {
 			p.marks = map[string]bool{}
 		case p.committed != 0:
 			p.enter(mNormal)
-		case p.locations.scope != "":
+		case p.locations.hasSidebar():
 			p.focusLocations()
 		}
 		p.previewDirty = true

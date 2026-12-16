@@ -651,8 +651,10 @@ export function renderPromptAndHints() {
       if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
         add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
       }
-      if (availableLocGroups().length > 1) {
-        add(left, keyFor("group_by", "b"), `group:${locGroupLabel(S.locGroupBy).toLowerCase()}`, cycleLocGroup);
+      const locGrpDims = availableLocGroups();
+      if (locGrpDims.length > 1) {
+        const activeLocGrp = locGrpDims.includes(S.locGroupBy) ? S.locGroupBy : "none";
+        add(left, keyFor("group_by", "b"), `group:${locGroupLabel(activeLocGrp).toLowerCase()}`, cycleLocGroup);
       }
       add(left, [keyFor("search", "/"), keyFor("filter", "i")].filter(Boolean).join("/"), "filter Locations", startLocationFilter);
       const hasFoldable = (S.allLocRows || []).some((row) => row.kind === "parent" && row.childCount > 0);

@@ -3,6 +3,7 @@ package finder
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1108,5 +1109,127 @@ func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
 	p.handle(ev{t: evCtrl, r: 'r'})
 	if p.locations.muxFilter != "" {
 		t.Fatalf("Ctrl-r did not clear muxFilter: got %q", p.locations.muxFilter)
+	}
+}
+
+func TestLocationsGroupByHostAndRemoteFiltering(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := mousePicker(t, "stacked")
+	p.Config.DefaultLocation = "all"
+	localLive := mux.Location{Instance: "s1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	localClosed := mux.Location{Instance: "s1", SessionID: "$9", Session: "old", WindowID: "@9", Window: "legacy"}
+	remoteTarget := mux.Location{Instance: "worker-a::tmux", SessionID: "$0", Session: "lab", WindowID: "@1", Window: "agent"}
+
+	p.Sessions = []session.Session{
+		{Details: session.Details{ID: "l1", Harness: "codex"}},
+		{Details: session.Details{ID: "r1", Harness: "codex"}, Host: "worker-a"},
+	}
+	p.Meta = map[string]view.RowMeta{
+		"l1":          {Runtime: state.Runtime{State: state.Live}},
+		"worker-a/r1": {Runtime: state.Runtime{State: state.Live}},
+	}
+	p.Hosts = []view.HostStatus{
+		{Name: "local", State: view.HostLocal, Sessions: 1},
+		{Name: "worker-a", State: view.HostOnline, Sessions: 1},
+		{Name: "worker-b", State: view.HostOnline, Sessions: 0},
+	}
+	p.RemoteLocations = []RemoteLocation{
+		{
+			LocationRecord: mux.LocationRecord{
+				Location: remoteTarget,
+				Agents:   []string{"worker-a/r1"},
+				Latest:   []string{"worker-a/r1"},
+			},
+			Host: "worker-a",
+		},
+	}
+	inv := mux.Inventory{
+		Scope: "tmux:fixture",
+		Windows: map[string]mux.LocationRecord{
+			localLive.Key(): {Location: localLive, Agents: []string{"l1"}, Latest: []string{"l1"}},
+		},
+		LiveSessions: map[string]mux.Pane{
+			"l1": {ID: "%1", Location: localLive, SessionID: "l1"},
+		},
+	}
+	p.syncLocationPeers()
+	p.applyLocationsWithRecords(&inv, nil, map[string]mux.LocationRecord{
+		localLive.Key():   {Location: localLive, Agents: []string{"l1"}, Latest: []string{"l1"}},
+		localClosed.Key(): {Location: localClosed},
+	}, nil)
+	p.recompute()
+
+	if dims := p.locations.groupDims(); !slices.Equal(dims, []string{"", "host"}) {
+		t.Fatalf("groupDims = %v, want [\"\" host]", dims)
+	}
+	p.locations.focused = true
+	p.sc.cols = 140
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "b group:none") {
+		t.Fatalf("Locations hint missing b group:none: %q", hint)
+	}
+	if frame := view.StripANSI(strings.Join(p.frameLines(), "\n")); !strings.Contains(frame, "Grp:↻None") {
+		t.Fatalf("Locations toolbar missing Grp:↻None:\n%s", frame)
+	}
+
+	p.handle(ev{t: evRune, r: 'b'})
+	if p.locations.groupBy != "host" || p.locations.activeGroupBy() != "host" {
+		t.Fatalf("b in Locations did not group by host: groupBy=%q active=%q", p.locations.groupBy, p.locations.activeGroupBy())
+	}
+	if frame := view.StripANSI(strings.Join(p.frameLines(), "\n")); !strings.Contains(frame, "Grp:↻Host") {
+		t.Fatalf("Locations toolbar missing Grp:↻Host:\n%s", frame)
+	}
+	var headers []string
+	for _, r := range p.locations.visible {
+		if r.sectionHeader != "" {
+			headers = append(headers, r.sectionHeader)
+		}
+	}
+	if !slices.Equal(headers, []string{"local", "worker-a"}) {
+		t.Fatalf("section headers = %v, want [local worker-a]", headers)
+	}
+	if got := loadPrefs().locationsGroupBy(); got != "host" {
+		t.Fatalf("persisted locationsGroupBy = %q, want host", got)
+	}
+
+	var remoteRow locationRow
+	for _, r := range p.locations.visible {
+		if r.remote() && r.IsTarget() {
+			remoteRow = r
+			break
+		}
+	}
+	if remoteRow.SessionID == "" {
+		t.Fatalf("remote Target missing from visible rows: %+v", p.locations.visible)
+	}
+	p.chooseLocation(remoteRow)
+	if len(p.matches) != 1 || session.Key(p.Sessions[p.matches[0]]) != "worker-a/r1" {
+		t.Fatalf("selecting remote Target filtered matches = %v, want worker-a/r1", p.matches)
+	}
+	if p.locations.historyRow("worker-a/r1") {
+		t.Fatal("live remote session must not be marked as dim history row")
+	}
+	if remoteRow.moveDestination() {
+		t.Fatal("remote Location must not be a local move destination")
+	}
+	if _, kind := p.locations.creation(); kind != "" {
+		t.Fatalf("remote Location creation kind = %q, want empty", kind)
+	}
+	p.editLocation("R")
+	if !strings.Contains(view.StripANSI(p.flashText), "read-only") {
+		t.Fatalf("expected read-only flash on remote editLocation, got %q", p.flashText)
+	}
+
+	p.locations.hostFilter = "worker-a"
+	p.locations.rebuild()
+	if p.locations.activeGroupBy() != "" {
+		t.Fatalf("activeGroupBy with hostFilter = %q, want empty", p.locations.activeGroupBy())
+	}
+	if p.locations.groupBy != "host" {
+		t.Fatalf("hostFilter should preserve saved groupBy=host, got %q", p.locations.groupBy)
+	}
+	p.locations.hostFilter = ""
+	p.locations.rebuild()
+	if p.locations.activeGroupBy() != "host" {
+		t.Fatalf("clearing hostFilter did not restore activeGroupBy=host, got %q", p.locations.activeGroupBy())
 	}
 }

@@ -527,11 +527,16 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--dim);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .loc-header-actions {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  flex-shrink: 0;
 }
 .loc-group-pill {
   height: 20px;

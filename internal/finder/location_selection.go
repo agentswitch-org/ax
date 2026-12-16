@@ -31,7 +31,7 @@ func (l *locationSidebar) selection() map[string]bool {
 	}
 	cursor := l.index()
 	for _, r := range l.visible[min(anchor, cursor) : max(anchor, cursor)+1] {
-		if r.SessionID != "" {
+		if r.SessionID != "" && !r.remote() {
 			keys[r.Key()] = true
 		}
 	}
@@ -41,14 +41,14 @@ func (l *locationSidebar) selection() map[string]bool {
 func (l *locationSidebar) toggleVisual() {
 	if l.visualKey != "" {
 		l.marks, l.visualKey = l.selection(), ""
-	} else if len(l.visible) > 0 && l.selected.SessionID != "" {
+	} else if len(l.visible) > 0 && l.selected.SessionID != "" && !l.selected.remote() {
 		l.visualKey = l.selected.Key()
 	}
 }
 
 func (p *picker) toggleLocationMark() {
 	l := &p.locations
-	if len(l.visible) == 0 || l.selected.SessionID == "" {
+	if len(l.visible) == 0 || l.selected.SessionID == "" || l.selected.remote() {
 		return
 	}
 	if l.visualKey != "" {

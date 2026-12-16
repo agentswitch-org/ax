@@ -47,21 +47,34 @@ export function locGroupLabel(g) {
 
 export function availableLocGroups() {
   const locs = (S.snap && S.snap.locations) || [];
+  const peerStatus = S.snap?.peer_status || {};
+  const suppressed = (name) => peerStatus[name] === "self" || peerStatus[name] === "duplicate";
   const hosts = new Set();
   const muxes = new Set();
+  if (!S.hostFilter) {
+    for (const h of (S.snap?.hosts || [])) {
+      const name = typeof h === "string" ? h : h?.name;
+      if (name && !suppressed(name)) hosts.add(name);
+    }
+  }
+  let hasRemoteLoc = false;
   for (const l of locs) {
     if (!l.session_id) continue;
     const h = l.remote ? (l.host || "remote") : "local";
     if (S.hostFilter && h !== S.hostFilter) continue;
+    if (l.remote) hasRemoteLoc = true;
     hosts.add(h);
-    if (!l.remote) {
+    if (!l.remote && (!S.locHideClosed || l.live)) {
       const m = locationOwner(l);
       if (m) muxes.add(m);
     }
   }
+  for (const m of (S.snap?.active_muxes || [])) {
+    if (m) muxes.add(m);
+  }
   const dims = ["none"];
-  if (hosts.size > 1) dims.push("host");
-  if (muxes.size > 1 && !S.muxFilter) dims.push("mux");
+  if (!S.hostFilter && (hosts.size > 1 || hasRemoteLoc)) dims.push("host");
+  if (!S.muxFilter && muxes.size > 1) dims.push("mux");
   return dims;
 }
 
@@ -75,7 +88,8 @@ export function cycleLocGroup() {
     }
     return;
   }
-  const i = dims.indexOf(S.locGroupBy);
+  const active = dims.includes(S.locGroupBy) ? S.locGroupBy : "none";
+  const i = dims.indexOf(active);
   S.locGroupBy = dims[(i + 1) % dims.length];
   saveLocGroupBy();
   recomputeAndRender();
@@ -153,7 +167,6 @@ export function buildLocationRows() {
   };
 
   const cmpLoc = (a, b) => {
-    if (!!a.live !== !!b.live) return a.live ? -1 : 1;
     if (activeLocGroup === "host" || activeLocGroup === "mux") {
       const ga = groupHeaderFor(a), gb = groupHeaderFor(b);
       if (ga !== gb) {
@@ -163,7 +176,9 @@ export function buildLocationRows() {
         }
         return ga < gb ? -1 : 1;
       }
-    } else {
+    }
+    if (!!a.live !== !!b.live) return a.live ? -1 : 1;
+    if (activeLocGroup === "none") {
       if (!!a.remote !== !!b.remote) return a.remote ? 1 : -1;
       if (a.host !== b.host) return (a.host || "") < (b.host || "") ? -1 : 1;
     }
@@ -203,7 +218,7 @@ export function buildLocationRows() {
   S.allLocRows = rows;
   const q = S.locQuery.trim().toLowerCase();
   S.locRows = q
-    ? rows.filter((r) => r.path.toLowerCase().includes(q) || r.label.toLowerCase().includes(q))
+    ? rows.filter((r) => r.path.toLowerCase().includes(q) || r.label.toLowerCase().includes(q) || (r.loc?.host || "").toLowerCase().includes(q))
     : rows.filter((r) => !r.hiddenByFold);
   if (S.locRows.length && !S.locRows.some((r) => r.key === S.locSelectedKey)) {
     const hidden = rows.find((r) => r.key === S.locSelectedKey);
@@ -313,7 +328,7 @@ export function renderLocations() {
   if (grpBtn) {
     grpBtn.hidden = grpDims.length <= 1;
     grpBtn.classList.toggle("active-filter", activeLocGroup !== "none");
-    grpBtn.innerHTML = `<span class="c-dim">Grp</span> <b>${esc(locGroupLabel(activeLocGroup))}</b>`;
+    grpBtn.innerHTML = `<span class="c-dim">Grp</span> <b>${esc(locGroupLabel(activeLocGroup))}</b> <span class="c-dim">▾</span>`;
     grpBtn.title = `Group Locations by ${locGroupLabel(activeLocGroup)} (click or press b to cycle)`;
   }
   filterRow.classList.toggle("active", !!(S.locTyping || S.locQuery));

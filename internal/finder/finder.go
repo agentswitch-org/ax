@@ -22,6 +22,12 @@ type Finder interface {
 	PromptPath(header, prefix string) (string, error)
 }
 
+type RemoteLocation struct {
+	mux.LocationRecord
+	Host      string
+	ShellOnly bool
+}
+
 type View struct {
 	Inventory        *mux.Inventory
 	InventoryErr     error
@@ -31,6 +37,7 @@ type View struct {
 	Sessions         []session.Session
 	Meta             map[string]view.RowMeta
 	RemoteState      map[string]state.Runtime
+	RemoteLocations  []RemoteLocation
 	Hosts            []view.HostStatus
 	OnKill           func([]session.Session) error
 	CodexPermissions func(config.Harness, session.Session, string) (bool, error) // empty mode probes without changing anything
@@ -61,6 +68,7 @@ type HostUpdate struct {
 	Sessions               []session.Session
 	Config                 config.Config
 	RemoteState            map[string]state.Runtime
+	RemoteLocations        []RemoteLocation
 	Hosts                  []view.HostStatus
 }
 

@@ -429,6 +429,8 @@ func (p *picker) dropProblem(dest locationRow) string {
 		return moveUnsupported
 	case p.locations.unavailable:
 		return "Cannot move Sessions while Locations are unavailable"
+	case dest.remote():
+		return "Cannot drop on a peer host Location"
 	case dest.closed:
 		return "Cannot drop on a closed Location"
 	case !dest.moveDestination():
@@ -529,7 +531,7 @@ func (p *picker) locGroupAt(x, sidebarW int) bool {
 	if l.query != "" {
 		filterW = view.Width(" /" + l.query)
 	}
-	chip := "Grp:↻" + locGroupLabel(l.groupBy)
+	chip := "Grp:↻" + locGroupLabel(l.activeGroupBy())
 	cw := view.Width(chip)
 	right := sidebarW - 1
 	if filterW+1+cw > right {

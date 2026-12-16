@@ -912,7 +912,7 @@ func unpackPeerReport(host string, rep wire.Report) ([]session.Session, map[stri
 		}
 		ml := mux.Location{
 			Instance:  host + "::" + cmp.Or(wl.Instance, "mux"),
-			SessionID: wl.SessionID,
+			SessionID: cmp.Or(wl.SessionID, wl.Session),
 			Session:   wl.Session,
 			WindowID:  wl.WindowID,
 			Window:    wl.Window,

@@ -11,6 +11,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
+	"github.com/agentswitch-org/ax/internal/wire"
 )
 
 func TestFederationRosterPendingThenResolved(t *testing.T) {
@@ -224,5 +225,43 @@ func TestFederationOfflineExponentialBackoffAndReset(t *testing.T) {
 	fed.refresh(time.Now().Add(remoteRefreshInterval+time.Second), nil).Wait()
 	if calls.Load() != 3 {
 		t.Fatalf("online host did not reset to normal refresh interval: calls=%d", calls.Load())
+	}
+}
+
+func TestFederationPropagatesRemoteLocations(t *testing.T) {
+	locs := remoteLocationsFromWire("worker-a", []wire.Location{
+		{
+			Instance:  "tmux",
+			SessionID: "$0",
+			Session:   "work",
+			WindowID:  "@1",
+			Window:    "api",
+			Agents:    []string{"s1", "other/forwarded"},
+		},
+		{
+			Instance: "tmux",
+			Session:  "named-only",
+		},
+		{},
+	})
+	if len(locs) != 2 {
+		t.Fatalf("remoteLocationsFromWire len = %d, want 2: %+v", len(locs), locs)
+	}
+	if locs[0].Host != "worker-a" || locs[0].Instance != "worker-a::tmux" || len(locs[0].Agents) != 1 || locs[0].Agents[0] != "worker-a/s1" {
+		t.Fatalf("unexpected converted remote location: %+v", locs[0])
+	}
+	if locs[1].SessionID != "named-only" {
+		t.Fatalf("expected fallback SessionID from Session name: %+v", locs[1])
+	}
+
+	fed := newFederation([]config.Host{{Name: "worker-a"}})
+	fed.record("worker-a", hostResult{
+		sessions:  []session.Session{{Details: session.Details{ID: "s1", Harness: "codex"}, Host: "worker-a"}},
+		locations: locs,
+		state:     view.HostOnline,
+	})
+	snap := pickSnapshot(config.Config{}, nil, fed)
+	if len(snap.RemoteLocations) != 2 || snap.RemoteLocations[0].Host != "worker-a" {
+		t.Fatalf("pickSnapshot RemoteLocations = %+v", snap.RemoteLocations)
 	}
 }
