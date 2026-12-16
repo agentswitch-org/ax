@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, setMobileDrawer, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode } from "./target.js";
@@ -253,6 +253,7 @@ export function connectSSE() {
     const ev = JSON.parse(e.data);
     if (ev.snapshot) {
       S.snap = ev.snapshot;
+      S.snapGen++;
       const prevThemeSig = S.webThemeSig;
       syncUIPrefsFromSnapshot(ev.snapshot, false);
       if (S.webThemeSig !== prevThemeSig) {
@@ -279,6 +280,7 @@ export function connectSSE() {
     const key = sessionKey(ev.session);
     const idx = list.findIndex((x) => sessionKey(x) === key);
     if (idx >= 0) list[idx] = ev.session; else list.unshift(ev.session);
+    S.snapGen++;
     scheduleLiveRecompute();
     if (ev.type === "session.needs_input") {
       flash(`⚑ needs you: ${displayName(ev.session)}`, true);
@@ -305,12 +307,14 @@ export function connectSSE() {
     if (!S.snap) return;
     const key = ev.session_key || ev.key || sessionKey(ev.session) || sessionKey({ id: ev.session_id, host: ev.session_id?.includes("/") ? "" : ev.host });
     S.snap.sessions = (S.snap.sessions || []).filter((x) => sessionKey(x) !== key);
+    S.snapGen++;
     scheduleLiveRecompute();
   });
   es.addEventListener("location.updated", (e) => {
     const ev = JSON.parse(e.data);
     if (ev.snapshot) {
       S.snap = ev.snapshot;
+      S.snapGen++;
       const prevThemeSig = S.webThemeSig;
       syncUIPrefsFromSnapshot(ev.snapshot, false);
       if (S.webThemeSig !== prevThemeSig) {
@@ -389,6 +393,7 @@ export async function boot() {
 
     const snap = await api("/api/v1/sessions?archived=1");
     S.snap = snap;
+    S.snapGen++;
     buildKeymap(snap.keys);
     syncUIPrefsFromSnapshot(snap, true);
     S.selCol = Math.min(1, Math.max(0, S.columns.length - 1));
@@ -414,6 +419,13 @@ export async function boot() {
 }
 
 export function initEvents() {
+  setOnDeferredPrefsReplay((themeChanged) => {
+    if (themeChanged) {
+      applyTermTheme();
+      if (S.modal?.type === "settings") renderSettingsModal();
+    }
+    recomputeAndRender();
+  });
   $("loc-divider").addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
@@ -854,6 +866,10 @@ export function initEvents() {
         return;
       }
       if (m.type === "confirm") {
+        const activeBtn = document.activeElement && document.activeElement.tagName === "BUTTON" && $("modal-backdrop")?.contains(document.activeElement);
+        if (activeBtn && (e.key === "Enter" || e.key === " ")) {
+          return;
+        }
         if (e.key === "Escape" || e.key === "n" || e.key === "N") { e.preventDefault(); closeModal(); }
         else if (e.key === "y" || e.key === "Y") { e.preventDefault(); const fn = m.onConfirm; closeModal(); fn(); }
         else if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "h" || e.key === "l" || e.key === "Tab") {
@@ -878,6 +894,10 @@ export function initEvents() {
         return;
       }
       if (m.type === "columns" || m.type === "destination") {
+        const activeBtn = document.activeElement && document.activeElement.tagName === "BUTTON" && $("modal-backdrop")?.contains(document.activeElement);
+        if (activeBtn && (e.key === "Enter" || e.key === " ")) {
+          return;
+        }
         const redraw = m.type === "columns" ? renderColumnsModal : renderDestinationModal;
         if (m.typing) {
           if (e.key === "Escape" || e.key === "Enter") {
@@ -904,10 +924,6 @@ export function initEvents() {
           e.preventDefault();
           m.cursor = Math.max(0, m.cursor - 1);
           redraw();
-          return;
-        }
-        const activeBtn = document.activeElement && document.activeElement.tagName === "BUTTON" && $("modal-backdrop")?.contains(document.activeElement);
-        if (activeBtn && (e.key === "Enter" || e.key === " ")) {
           return;
         }
         if (m.type === "columns") {

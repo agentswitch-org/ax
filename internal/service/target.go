@@ -370,7 +370,10 @@ func (s *Service) buildTargetLayoutForTmux(ctx context.Context, cfg config.Confi
 		label = cmp.Or(normLoc.Window, normLoc.WindowID, "target")
 	}
 	rawPanes, err := queryTmuxWindowPanes(ctx, target.TmuxBin, target.Socket, target.SessionID+":"+target.WindowID)
-	if err != nil || len(rawPanes) == 0 {
+	if err != nil {
+		return TargetLayout{}, err
+	}
+	if len(rawPanes) == 0 {
 		return TargetLayout{}, fmt.Errorf("%w: target %q is closed", ErrNotFound, label)
 	}
 	return assembleTmuxTargetLayout(cfg, snap, normLoc, label, siblings, rawPanes, preferPaneID), nil
@@ -400,7 +403,10 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 			return TargetLayout{}, err
 		}
 		rawPanes, err := queryTmuxWindowPanes(ctx, target.TmuxBin, target.Socket, target.SessionID+":"+target.WindowID)
-		if err != nil || len(rawPanes) == 0 {
+		if err != nil {
+			return TargetLayout{}, err
+		}
+		if len(rawPanes) == 0 {
 			return TargetLayout{}, fmt.Errorf("%w: target %q is closed", ErrNotFound, label)
 		}
 		return assembleTmuxTargetLayout(cfg, snap, normLoc, label, siblings, rawPanes, preferPaneID), nil
@@ -509,13 +515,68 @@ func collectTargetSiblings(locs []LocationView, current mux.Location) []TargetSi
 	return out
 }
 
+func isTmuxMissingTarget(stderr string) bool {
+	low := strings.ToLower(stderr)
+	return strings.Contains(low, "can't find window") ||
+		strings.Contains(low, "can't find session") ||
+		strings.Contains(low, "can't find pane") ||
+		strings.Contains(low, "no server running") ||
+		strings.Contains(low, "no current target")
+}
+
 func queryTmuxWindowPanes(ctx context.Context, tmuxBin, socket, windowID string) ([]rawTmuxPane, error) {
 	const format = "#{pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{pane_active}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{@ax_session}\t#{pane_dead}"
 	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, "-u", "list-panes", "-t", windowID, "-F", format)
 	if err != nil {
-		return nil, fmt.Errorf("tmux list-panes %s: %w (%s)", windowID, err, strings.TrimSpace(string(out)))
+		msg := strings.TrimSpace(string(out))
+		if isTmuxMissingTarget(msg) {
+			return nil, fmt.Errorf("%w: tmux list-panes %s (%s)", ErrNotFound, windowID, msg)
+		}
+		return nil, fmt.Errorf("tmux list-panes %s: %w (%s)", windowID, err, msg)
 	}
 	return parseTmuxWindowPanes(string(out)), nil
+}
+
+func queryLiveTmuxSiblings(ctx context.Context, tmuxBin, socket string, loc mux.Location, snapLocs []LocationView) []TargetSibling {
+	sid := stripCompositePrefix(loc.SessionID)
+	if sid == "" {
+		return nil
+	}
+	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, "-u", "list-windows", "-t", sid, "-F", "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}")
+	if err != nil {
+		return nil
+	}
+	agentCounts := make(map[string]int, len(snapLocs))
+	for _, lv := range snapLocs {
+		if lv.Live && lv.WindowID != "" {
+			agentCounts[stripCompositePrefix(lv.WindowID)] = len(lv.Agents)
+		}
+	}
+	curWID := stripCompositePrefix(loc.WindowID)
+	var sibs []TargetSibling
+	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.SplitN(line, "\t", 4)
+		if len(f) < 4 || f[2] == "" {
+			continue
+		}
+		sl := mux.Location{
+			Instance:  loc.Instance,
+			SessionID: f[0],
+			Session:   f[1],
+			WindowID:  f[2],
+			Window:    f[3],
+		}
+		sibs = append(sibs, TargetSibling{
+			Location: toTargetLocation(sl),
+			Label:    cmp.Or(sl.DisplayName(), sl.Window, sl.WindowID),
+			Active:   f[2] == curWID,
+			Agents:   agentCounts[f[2]],
+		})
+	}
+	return sibs
 }
 
 func parseTmuxWindowPanes(raw string) []rawTmuxPane {
@@ -897,9 +958,16 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		if sErr != nil {
 			return TargetLayout{}, sErr
 		}
-		sibs := collectTargetSiblings(snap.Locations, loc)
+		sibs := queryLiveTmuxSiblings(ctx, tmuxBin, sock, loc, snap.Locations)
+		if len(sibs) == 0 {
+			sibs = collectTargetSiblings(snap.Locations, loc)
+		}
 		if len(sibs) <= 1 {
-			return s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, "")
+			layout, lErr := s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, "")
+			if lErr == nil && len(sibs) > 0 {
+				layout.Siblings = sibs
+			}
+			return layout, lErr
 		}
 		curIdx := 0
 		for i, sb := range sibs {
@@ -912,13 +980,21 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		if opts.Action == "prev_target" {
 			delta = -1
 		}
-		next := sibs[(curIdx+delta+len(sibs))%len(sibs)]
+		nextIdx := (curIdx + delta + len(sibs)) % len(sibs)
+		next := sibs[nextIdx]
 		nextLoc := next.Location.ToMux()
 		nextTarget := target
 		nextTarget.SessionID = nextLoc.SessionID
 		nextTarget.WindowID = nextLoc.WindowID
 		nextTarget.PaneID = ""
-		return s.buildTargetLayoutForTmux(ctx, cfg, snap, nextLoc, nextTarget, "")
+		layout, lErr := s.buildTargetLayoutForTmux(ctx, cfg, snap, nextLoc, nextTarget, "")
+		if lErr == nil {
+			for i := range sibs {
+				sibs[i].Active = i == nextIdx
+			}
+			layout.Siblings = sibs
+		}
+		return layout, lErr
 
 	default:
 		return TargetLayout{}, fmt.Errorf("%w: unknown target action %q", ErrInvalidInput, opts.Action)
@@ -932,7 +1008,13 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 	if err != nil {
 		return TargetLayout{}, err
 	}
-	return s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, preferPane)
+	layout, err := s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, preferPane)
+	if err == nil && opts.Action == "new_target" {
+		if liveSibs := queryLiveTmuxSiblings(ctx, tmuxBin, sock, loc, snap.Locations); len(liveSibs) > 0 {
+			layout.Siblings = liveSibs
+		}
+	}
+	return layout, err
 }
 
 func atoiSafe(s string) int {

@@ -44,6 +44,7 @@ func (s *Server) handleSessionTerminal(w http.ResponseWriter, r *http.Request) {
 		Yolo:       r.URL.Query().Get("yolo") == "1" || r.URL.Query().Get("yolo") == "true",
 		Args:       r.URL.Query().Get("args"),
 		HideStatus: r.URL.Query().Get("status") == "off" || r.URL.Query().Get("hide_status") == "1",
+		AttachOnly: r.URL.Query().Get("attach_only") == "1" || r.URL.Query().Get("attach_only") == "true",
 	}
 	var (
 		plan service.TerminalPlan

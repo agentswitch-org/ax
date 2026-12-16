@@ -72,6 +72,7 @@ func (s *Service) Subscribe(ctx context.Context) (<-chan Event, func()) {
 			s.stopPol()
 			s.stopPol = nil
 			s.last = nil
+			s.pollGen++
 		}
 		s.hubMu.Unlock()
 	}
@@ -148,11 +149,22 @@ func (s *Service) runCoalescedPoll(ctx context.Context) {
 }
 
 func (s *Service) pollOnce(ctx context.Context) {
+	s.hubMu.Lock()
+	gen := s.pollGen
+	active := len(s.subs) > 0
+	s.hubMu.Unlock()
+	if !active {
+		return
+	}
 	snap, err := s.Snapshot(ctx, ListOptions{IncludeArchived: true})
 	if err != nil {
 		return
 	}
 	s.hubMu.Lock()
+	if len(s.subs) == 0 || s.pollGen != gen {
+		s.hubMu.Unlock()
+		return
+	}
 	prev := s.last
 	copySnap := snap
 	s.last = &copySnap

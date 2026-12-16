@@ -29,6 +29,14 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 	if err := os.WriteFile(inWork, pngBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	validSVG := filepath.Join(chartsDir, "icon.svg")
+	if err := os.WriteFile(validSVG, []byte("<?xml version=\"1.0\"?>\n<!-- ok -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeSVG := filepath.Join(chartsDir, "embedded.svg")
+	if err := os.WriteFile(fakeSVG, []byte("<html><body><svg></svg></body></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	envPath := filepath.Join(workDir, ".env")
 	if err := os.WriteFile(envPath, []byte("SECRET=1"), 0o600); err != nil {
 		t.Fatal(err)
@@ -44,6 +52,22 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 	escapeLink := filepath.Join(workDir, "escape.png")
 	if err := os.Symlink(outsidePNG, escapeLink); err != nil {
 		t.Fatal(err)
+	}
+
+	rootLink := filepath.Join(outsideDir, "root-alias")
+	if err := os.Symlink(string(filepath.Separator), rootLink); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range sessionMediaRoots(rootLink, "") {
+		if r == rootLink || isFilesystemRoot(r) {
+			t.Fatalf("expected symlink to filesystem root to be rejected, got %q", r)
+		}
+	}
+	if got := transcriptArtifactRoot("/work/.system_generated-backup/logs/t.jsonl"); got != "/work/.system_generated-backup/logs" {
+		t.Fatalf("unexpected transcript root for .system_generated-backup: %q", got)
+	}
+	if got := transcriptArtifactRoot("/work/brain/s1/.system_generated/logs/t.jsonl"); got != "/work/brain/s1" {
+		t.Fatalf("unexpected transcript root for .system_generated/logs: %q", got)
 	}
 
 	now := time.Now().UTC()
@@ -81,6 +105,16 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 	}
 	_ = mfRel.Close()
 
+	mfSVG, err := svc.OpenSessionMedia(ctx, "sess-media", "charts/icon.svg")
+	if err != nil {
+		t.Fatalf("OpenSessionMedia(valid svg): %v", err)
+	}
+	_ = mfSVG.Close()
+
+	if _, err := svc.OpenSessionMedia(ctx, "sess-media", "charts/embedded.svg"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for HTML containing <svg>, got %v", err)
+	}
+
 	mfFileURI, err := svc.OpenSessionMedia(ctx, "sess-media", "file://"+inWork)
 	if err != nil {
 		t.Fatalf("OpenSessionMedia(file URI): %v", err)
@@ -105,30 +139,51 @@ func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	var gotArgv []string
 	var gotStdin []byte
+	var cleanupCalls int
+	var stageCalls int
+	failSecond := false
+	maliciousResp := ""
+
 	remoteHostExecMu.Lock()
-	prev := remoteHostExecStdin
+	prevStdin := remoteHostExecStdin
+	prevExec := remoteHostExec
 	remoteHostExecStdin = func(_ context.Context, argv []string, stdin []byte) ([]byte, error) {
+		stageCalls++
 		gotArgv = argv
 		gotStdin = append([]byte(nil), stdin...)
-		script := argv[len(argv)-1]
-		idx := strings.Index(script, `out="$d/"'`)
+		if failSecond && stageCalls == 2 {
+			return nil, errors.New("disk full")
+		}
+		if maliciousResp != "" {
+			return []byte(maliciousResp), nil
+		}
+		cmdStr := argv[len(argv)-1]
+		idx := strings.Index(cmdStr, " _ '")
 		if idx >= 0 {
-			rest := script[idx+len(`out="$d/"'`):]
+			rest := cmdStr[idx+len(" _ '"):]
 			if end := strings.IndexByte(rest, '\''); end >= 0 {
 				return []byte("/home/worker/.local/state/ax/uploads/" + rest[:end] + "\n"), nil
 			}
 		}
 		return []byte("/home/worker/.local/state/ax/uploads/fallback-notes.txt\n"), nil
 	}
+	remoteHostExec = func(_ context.Context, argv []string) ([]byte, error) {
+		cleanupCalls++
+		return nil, nil
+	}
 	remoteHostExecMu.Unlock()
 	t.Cleanup(func() {
 		remoteHostExecMu.Lock()
-		remoteHostExecStdin = prev
+		remoteHostExecStdin = prevStdin
+		remoteHostExec = prevExec
 		remoteHostExecMu.Unlock()
 	})
 
 	cfg := config.Default()
-	cfg.Hosts = []config.Host{{Name: "worker-a", Transport: "ssh worker-a"}}
+	cfg.Hosts = []config.Host{
+		{Name: "worker-a", Transport: "ssh worker-a"},
+		{Name: "win-a", Transport: "ssh win-a", Shell: "pwsh"},
+	}
 	now := time.Now().UTC()
 	svc := New(Options{
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
@@ -141,10 +196,18 @@ func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
 		nextRefresh: now.Add(time.Hour),
 		sessions:    []session.Session{{Host: "worker-a", Details: session.Details{ID: "r1", Harness: "codex", Dir: "/work/app", Last: now}}},
 	}
+	svc.peers.entries["win-a"] = &peerSnapshot{
+		status:      "online",
+		nextRefresh: now.Add(time.Hour),
+		sessions:    []session.Session{{Host: "win-a", Details: session.Details{ID: "w1", Harness: "codex", Dir: `C:\work`, Last: now}}},
+	}
 	svc.peers.mu.Unlock()
 
 	if _, err := svc.SaveSessionAttachment(context.Background(), "worker-a/missing", "notes.txt", "text/plain", []byte("x")); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for unknown remote session, got %v", err)
+	}
+	if _, err := svc.SaveSessionAttachment(context.Background(), "win-a/w1", "notes.txt", "text/plain", []byte("x")); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for pwsh host upload, got %v", err)
 	}
 
 	payload := []byte("hello-remote-file")
@@ -155,7 +218,27 @@ func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
 	if !strings.HasPrefix(att.Path, "/home/worker/.local/state/ax/uploads/") || !strings.HasSuffix(att.Path, "-notes.txt") {
 		t.Fatalf("unexpected remote path: %+v", att)
 	}
-	if !bytes.Equal(gotStdin, payload) || len(gotArgv) == 0 || gotArgv[0] != "ssh" {
+	if !bytes.Equal(gotStdin, payload) || len(gotArgv) == 0 || gotArgv[0] != "ssh" || !strings.HasPrefix(gotArgv[len(gotArgv)-1], "sh -c ") {
 		t.Fatalf("unexpected remote exec: argv=%v stdin=%q", gotArgv, string(gotStdin))
+	}
+
+	maliciousResp = "banner\n/home/worker/.local/state/ax/uploads/bad\x1b[31m-notes.txt\n"
+	if _, err := svc.SaveSessionAttachment(context.Background(), "worker-a/r1", "notes.txt", "text/plain", payload); err == nil {
+		t.Fatal("expected multiline/control remote staged path to be rejected")
+	}
+	maliciousResp = ""
+
+	stageCalls = 0
+	cleanupCalls = 0
+	failSecond = true
+	_, err = svc.SaveSessionAttachments(context.Background(), "worker-a/r1", []AttachmentUpload{
+		{Name: "a.txt", MIME: "text/plain", Data: []byte("a")},
+		{Name: "b.txt", MIME: "text/plain", Data: []byte("b")},
+	})
+	if err == nil {
+		t.Fatal("expected batch error when second remote file fails")
+	}
+	if cleanupCalls == 0 {
+		t.Fatal("expected remote rollback cleanup to run after partial batch failure")
 	}
 }

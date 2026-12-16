@@ -160,12 +160,16 @@ func safeRelativeReturnPath(raw string) string {
 	if u.Path != "/" && u.Path != "/target" && !strings.HasPrefix(u.Path, "/s/") {
 		return "/"
 	}
+	escPath := u.EscapedPath()
+	if escPath == "" || !strings.HasPrefix(escPath, "/") || strings.HasPrefix(escPath, "//") {
+		return "/"
+	}
 	q := u.Query()
 	q.Del("token")
 	if enc := q.Encode(); enc != "" {
-		return u.Path + "?" + enc
+		return escPath + "?" + enc
 	}
-	return u.Path
+	return escPath
 }
 
 func (a *TokenAuthenticator) HandleQueryLogin(w http.ResponseWriter, r *http.Request) bool {

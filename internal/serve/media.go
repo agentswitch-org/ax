@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/service"
@@ -23,12 +24,6 @@ const (
 type uploadAttachmentResponse struct {
 	service.AttachmentResult
 	PreviewURL string `json:"preview_url,omitempty"`
-}
-
-type stagedUploadFile struct {
-	name string
-	mime string
-	data []byte
 }
 
 func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +54,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	batch := make([]stagedUploadFile, 0, len(headers))
+	batch := make([]service.AttachmentUpload, 0, len(headers))
 	var totalBytes int64
 	for _, fh := range headers {
 		f, err := fh.Open()
@@ -86,26 +81,20 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusRequestEntityTooLarge, "total upload exceeds 20 MiB limit")
 			return
 		}
-		batch = append(batch, stagedUploadFile{
-			name: fh.Filename,
-			mime: fh.Header.Get("Content-Type"),
-			data: data,
+		batch = append(batch, service.AttachmentUpload{
+			Name: fh.Filename,
+			MIME: fh.Header.Get("Content-Type"),
+			Data: data,
 		})
 	}
 
-	isRemote := strings.Contains(id, "/")
-	results := make([]uploadAttachmentResponse, 0, len(batch))
-	for _, item := range batch {
-		res, err := s.svc.SaveSessionAttachment(r.Context(), id, item.name, item.mime, item.data)
-		if err != nil {
-			if !isRemote {
-				for _, prev := range results {
-					service.RemoveLocalUpload(prev.Path)
-				}
-			}
-			writeServiceErr(w, err)
-			return
-		}
+	saved, err := s.svc.SaveSessionAttachments(r.Context(), id, batch)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	results := make([]uploadAttachmentResponse, 0, len(saved))
+	for _, res := range saved {
 		out := uploadAttachmentResponse{AttachmentResult: res}
 		if res.Kind != "file" && id != "" {
 			out.PreviewURL = buildSessionMediaURL(id, res.Path)
@@ -126,10 +115,43 @@ func buildSessionMediaURL(sessionKey, filePath string) string {
 	return "/api/v1/sessions/" + url.PathEscape(sessionKey) + "/media?" + q.Encode()
 }
 
+func parseMediaOpenOptions(r *http.Request) service.MediaOpenOptions {
+	opts := service.MediaOpenOptions{
+		MetaOnly: r.Method == http.MethodHead,
+	}
+	rawRange := strings.TrimSpace(r.Header.Get("Range"))
+	if !strings.HasPrefix(rawRange, "bytes=") {
+		return opts
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(rawRange, "bytes="))
+	if spec == "" || strings.Contains(spec, ",") {
+		opts.HasRange = true
+		return opts
+	}
+	opts.HasRange = true
+	a, b, ok := strings.Cut(spec, "-")
+	if !ok {
+		return opts
+	}
+	if a != "" {
+		if start, err := strconv.ParseInt(strings.TrimSpace(a), 10, 64); err == nil && start >= 0 {
+			opts.RangeStart = start
+		}
+	}
+	if b != "" {
+		if end, err := strconv.ParseInt(strings.TrimSpace(b), 10, 64); err == nil && end >= opts.RangeStart {
+			opts.RangeEnd = end
+		}
+	} else {
+		opts.RangeEnd = -1
+	}
+	return opts
+}
+
 func (s *Server) handleSessionMedia(w http.ResponseWriter, r *http.Request) {
 	id := requestSessionKey(r)
 	rawPath := r.URL.Query().Get("path")
-	mf, err := s.svc.OpenSessionMedia(r.Context(), id, rawPath)
+	mf, err := s.svc.OpenSessionMediaWithOptions(r.Context(), id, rawPath, parseMediaOpenOptions(r))
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -157,7 +179,11 @@ func (s *Server) handleSessionMedia(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", safeDispName))
 
 	if mf.File != nil {
-		http.ServeContent(w, r, mf.Name, mf.ModTime, mf.File)
+		http.ServeContent(w, r, mf.Name, mf.ModTime, io.NewSectionReader(mf.File, 0, mf.Size))
+		return
+	}
+	if mf.Reader != nil {
+		http.ServeContent(w, r, mf.Name, mf.ModTime, mf.Reader)
 		return
 	}
 	http.ServeContent(w, r, mf.Name, mf.ModTime, bytes.NewReader(mf.Data))

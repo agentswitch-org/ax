@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -86,6 +87,7 @@ type Service struct {
 	subs        map[chan Event]struct{}
 	stopPol     context.CancelFunc
 	last        *Snapshot
+	pollGen     uint64
 	pollRunning bool
 	pollDirty   bool
 
@@ -93,10 +95,11 @@ type Service struct {
 	sessLocks   map[string]*sessionLockEntry
 	recentOpens map[string]time.Time
 
-	muxCacheMu  sync.Mutex
-	cachedMux   mux.Multiplexer
-	cachedMuxAt time.Time
-	cachedMuxID string
+	muxCacheMu   sync.Mutex
+	cachedMux    mux.Multiplexer
+	cachedMuxAt  time.Time
+	cachedMuxID  string
+	muxProbeDone chan struct{}
 }
 
 // lockSession serializes concurrent mutating operations targeting the same
@@ -156,6 +159,18 @@ func New(opts Options) *Service {
 	}
 }
 
+func muxConfigCacheKey(cfg config.Config) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(cfg.Mux))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.Join(cfg.Muxes, ",")))
+	_, _ = h.Write([]byte{0})
+	if raw, err := json.Marshal(cfg.Adapters); err == nil {
+		_, _ = h.Write(raw)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (s *Service) configAndMux() (config.Config, mux.Multiplexer, error) {
 	cfg, err := s.loadCfg()
 	if err != nil {
@@ -165,20 +180,34 @@ func (s *Service) configAndMux() (config.Config, mux.Multiplexer, error) {
 	mux.SetConfiguredAdapters(cfg.Adapters)
 	m := s.fixedMux
 	if m == nil {
-		key := fmt.Sprintf("%s|%s|%d", cfg.Mux, strings.Join(cfg.Muxes, ","), len(cfg.Adapters))
-		s.muxCacheMu.Lock()
-		if s.cachedMux != nil && s.cachedMuxID == key && time.Since(s.cachedMuxAt) < 1500*time.Millisecond {
-			m = s.cachedMux
+		key := muxConfigCacheKey(cfg)
+		for {
+			s.muxCacheMu.Lock()
+			if s.cachedMux != nil && s.cachedMuxID == key && time.Since(s.cachedMuxAt) < 1500*time.Millisecond {
+				m = s.cachedMux
+				s.muxCacheMu.Unlock()
+				return cfg, m, nil
+			}
+			if waitCh := s.muxProbeDone; waitCh != nil {
+				s.muxCacheMu.Unlock()
+				<-waitCh
+				continue
+			}
+			done := make(chan struct{})
+			s.muxProbeDone = done
 			s.muxCacheMu.Unlock()
-			return cfg, m, nil
+
+			probed := mux.ProbeForInventory(mux.NewForConfig(cfg), cfg)
+
+			s.muxCacheMu.Lock()
+			s.cachedMux = probed
+			s.cachedMuxID = key
+			s.cachedMuxAt = time.Now()
+			s.muxProbeDone = nil
+			close(done)
+			s.muxCacheMu.Unlock()
+			return cfg, probed, nil
 		}
-		s.muxCacheMu.Unlock()
-		m = mux.ProbeForInventory(mux.NewForConfig(cfg), cfg)
-		s.muxCacheMu.Lock()
-		s.cachedMux = m
-		s.cachedMuxID = key
-		s.cachedMuxAt = time.Now()
-		s.muxCacheMu.Unlock()
 	}
 	return cfg, m, nil
 }

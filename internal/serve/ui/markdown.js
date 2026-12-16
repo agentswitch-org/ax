@@ -66,14 +66,17 @@
     return s.trim();
   }
 
-  function mediaKindForPath(raw) {
-    const clean = normalizeMediaPath(raw);
+  function mediaKindForCleanPath(clean) {
     if (!clean || /^(https?:|data:|javascript:|mailto:)/i.test(clean)) return "";
     const base = clean.split(/[\\/]/).pop() || "";
     const dot = base.lastIndexOf(".");
     if (dot <= 0 || dot === base.length - 1) return "";
     const ext = base.slice(dot + 1).toLowerCase();
     return MEDIA_EXT_KIND[ext] || "";
+  }
+
+  function mediaKindForPath(raw) {
+    return mediaKindForCleanPath(normalizeMediaPath(raw));
   }
 
   function extractMediaRefs(rawText) {
@@ -83,14 +86,23 @@
     const nonFenced = [];
     let openFence = null;
     for (const ln of lines) {
+      let line = ln;
+      let qDepth = 0;
+      while (/^\s*>/.test(line)) {
+        line = line.replace(/^\s*>\s?/, "");
+        qDepth++;
+      }
+      if (openFence && qDepth < openFence.qDepth) {
+        openFence = null;
+      }
       if (!openFence) {
-        const f = isFenceOpen(ln);
+        const f = isFenceOpen(line);
         if (f) {
-          openFence = f;
+          openFence = { ...f, qDepth };
           continue;
         }
-        nonFenced.push(ln);
-      } else if (isFenceClose(ln, openFence)) {
+        nonFenced.push(line);
+      } else if (qDepth === openFence.qDepth && isFenceClose(line, openFence)) {
         openFence = null;
       }
     }
@@ -101,7 +113,7 @@
       if (out.length >= 12) return;
       const norm = normalizeMediaPath(candidate);
       if (!norm || seen.has(norm)) return;
-      const kind = mediaKindForPath(norm);
+      const kind = mediaKindForCleanPath(norm);
       if (!kind) return;
       seen.add(norm);
       const name = norm.split(/[\\/]/).filter(Boolean).pop() || norm;
@@ -148,7 +160,7 @@
     const norm = normalizeMediaPath(src);
     const base = norm.split(/[\\/]/).filter(Boolean).pop() || norm;
     const alt = altRaw.trim() || base;
-    const kind = mediaKindForPath(norm);
+    const kind = mediaKindForCleanPath(norm);
     if (kind === "image" && activeRenderOpts && typeof activeRenderOpts.mediaURL === "function") {
       const url = activeRenderOpts.mediaURL(norm);
       if (url) {

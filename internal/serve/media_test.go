@@ -32,6 +32,12 @@ func TestDeepLinkRoutesAndAttachmentsAndMedia(t *testing.T) {
 		t.Fatalf("query login redirect = %d loc=%q, want 303 /s/s1?mode=pty", qlRec.Code, qlRec.Header().Get("Location"))
 	}
 
+	escRec := httptest.NewRecorder()
+	srv.ServeHTTP(escRec, httptest.NewRequest(http.MethodGet, "/s/abc%231?token="+tok, nil))
+	if escRec.Code != http.StatusSeeOther || escRec.Header().Get("Location") != "/s/abc%231" {
+		t.Fatalf("escaped login redirect = %d loc=%q, want 303 /s/abc%%231", escRec.Code, escRec.Header().Get("Location"))
+	}
+
 	malformedReq := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/s1/attachments", strings.NewReader("not-multipart"))
 	malformedReq.Header.Set("Content-Type", "text/plain")
 	malformedReq.Header.Set("Authorization", "Bearer "+tok)

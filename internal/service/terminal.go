@@ -15,6 +15,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 )
 
 // TerminalPlan describes the command and environment to run inside a server-side
@@ -42,6 +43,7 @@ type TerminalOptions struct {
 	Yolo       bool
 	Args       string
 	HideStatus bool
+	AttachOnly bool
 }
 
 // PlanSessionTerminal builds an interactive PTY attachment plan for session id.
@@ -51,6 +53,26 @@ type TerminalOptions struct {
 //   - Live Herdr panes attach via `hc attach`.
 //   - Stopped local sessions resume into active tmux first (when available) so
 //     persistence stays in Layer 2, then attach via grouped tmux viewer.
+func (s *Service) isPeerSessionLive(host, key string) bool {
+	if s.peers == nil {
+		return false
+	}
+	s.peers.mu.Lock()
+	defer s.peers.mu.Unlock()
+	peer := s.peers.entries[host]
+	if peer == nil {
+		return false
+	}
+	if rt, ok := peer.runtimes[key]; ok && rt.State == state.Live {
+		return true
+	}
+	_, rawID, _ := strings.Cut(key, "/")
+	if pending, ok := peer.pendingLaunches[rawID]; ok && !time.Now().After(pending.expiresAt) {
+		return pending.rt.State == state.Live
+	}
+	return false
+}
+
 func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts TerminalOptions) (TerminalPlan, error) {
 	if err := ctx.Err(); err != nil {
 		return TerminalPlan{}, err
@@ -63,6 +85,18 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return TerminalPlan{}, pErr
+		}
+		if opts.AttachOnly {
+			if opts.Yolo || strings.TrimSpace(opts.Args) != "" {
+				return TerminalPlan{}, fmt.Errorf("%w: attach-only terminal cannot apply resume options", ErrInvalidInput)
+			}
+			sess, _, err := s.resolveSession(cfg, id)
+			if err != nil {
+				return TerminalPlan{}, err
+			}
+			if !s.isPeerSessionLive(host, session.Key(sess)) {
+				return TerminalPlan{}, fmt.Errorf("%w: Session is not live", ErrInvalidInput)
+			}
 		}
 		return peerTerminalPlan(cfg, host, remoteID, opts)
 	}
@@ -114,6 +148,9 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 	// 3. Stopped local session with active tmux: defer the detached resume until
 	// after WebSocket upgrade succeeds (FinalizeSessionTerminal) so failed or
 	// un-upgraded GET requests never cause side effects.
+	if opts.AttachOnly {
+		return TerminalPlan{}, fmt.Errorf("%w: Session is not live", ErrInvalidInput)
+	}
 	if m != nil && m.HasWindows() && slices.Contains(mux.ActiveMembers(m, cfg), "tmux") {
 		return TerminalPlan{
 			Env:             defaultTermEnv(),

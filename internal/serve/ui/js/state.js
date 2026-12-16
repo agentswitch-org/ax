@@ -59,6 +59,7 @@ function writeStore(key, val) {
 
 export const S = {
   snap: null,
+  snapGen: 0,
   readOnly: false,
   terminalEnabled: false,
   bootId: "",
@@ -190,14 +191,17 @@ export function profileForAppearance(wantId, appearance, profiles = S.webTheme?.
 
 export function randomEligibleProfiles(profiles = S.webTheme?.profiles || [], matchSystem = S.themeAuto) {
   if (!Array.isArray(profiles) || !profiles.length) return [];
-  let pool = profiles.filter((p) => p && p.built_in);
-  if (!pool.length) pool = profiles.filter(Boolean);
+  const valid = profiles.filter(Boolean);
+  if (!valid.length) return [];
   if (matchSystem) {
     const wantLight = systemAppearance() === "light";
-    const matched = pool.filter((p) => (p.appearance === "light") === wantLight);
-    if (matched.length) pool = matched;
+    const builtInMatched = valid.filter((p) => p.built_in && (p.appearance === "light") === wantLight);
+    if (builtInMatched.length) return builtInMatched;
+    const anyMatched = valid.filter((p) => (p.appearance === "light") === wantLight);
+    if (anyMatched.length) return anyMatched;
   }
-  return pool;
+  const builtIn = valid.filter((p) => p.built_in);
+  return builtIn.length ? builtIn : valid;
 }
 
 export function pickRandomBuiltInTheme(profiles = S.webTheme?.profiles || [], excludeId = "", matchSystem = S.themeAuto) {
@@ -439,6 +443,8 @@ export function syncWebThemeFromSnapshot(snap, force = false) {
     S.webThemeSig = sig;
   } else if (roLocal) {
     S.webThemeSig = sig;
+  } else {
+    deferredPrefsSnap = snap;
   }
   applyResolvedTheme(snap.web_theme.tokens);
   return true;
@@ -464,10 +470,17 @@ export function syncVisualViewport() {
 
 let prefsPatchQueue = {};
 let prefsPatchTimer = null;
+let deferredPrefsSnap = null;
+let onDeferredPrefsReplay = null;
+
+export function setOnDeferredPrefsReplay(fn) {
+  onDeferredPrefsReplay = typeof fn === "function" ? fn : null;
+}
 
 function flushUIPrefs() {
   clearTimeout(prefsPatchTimer);
   prefsPatchTimer = null;
+  if (S.prefsInFlight) return;
   const body = prefsPatchQueue;
   prefsPatchQueue = {};
   if (S.readOnly || !Object.keys(body).length) {
@@ -480,8 +493,18 @@ function flushUIPrefs() {
     .finally(() => {
       S.prefsInFlight = false;
       S.prefsPending = Object.keys(prefsPatchQueue).length;
-      if (S.prefsPending > 0 && !prefsPatchTimer) {
-        prefsPatchTimer = setTimeout(flushUIPrefs, 120);
+      if (S.prefsPending > 0) {
+        if (!prefsPatchTimer) prefsPatchTimer = setTimeout(flushUIPrefs, 60);
+        return;
+      }
+      if (deferredPrefsSnap) {
+        const replay = deferredPrefsSnap;
+        deferredPrefsSnap = null;
+        const prevThemeSig = S.webThemeSig;
+        const changed = syncUIPrefsFromSnapshot(replay, false);
+        if ((changed || S.webThemeSig !== prevThemeSig) && onDeferredPrefsReplay) {
+          onDeferredPrefsReplay(S.webThemeSig !== prevThemeSig);
+        }
       }
     });
 }
@@ -491,6 +514,7 @@ export function persistUIPrefs(patch, debounceMs = 0) {
   Object.assign(prefsPatchQueue, patch);
   S.prefsPending = Object.keys(prefsPatchQueue).length;
   clearTimeout(prefsPatchTimer);
+  if (S.prefsInFlight) return;
   if (debounceMs > 0) {
     prefsPatchTimer = setTimeout(flushUIPrefs, debounceMs);
   } else {
@@ -566,7 +590,11 @@ export function syncUIPrefsFromSnapshot(snap, force = false) {
     column_settings: snap.column_settings || [],
     ui_prefs: snap.ui_prefs || {},
   });
-  if (!force && (sig === S.prefsSig || S.prefsPending > 0 || S.prefsInFlight)) return false;
+  if (!force && (S.prefsPending > 0 || S.prefsInFlight)) {
+    deferredPrefsSnap = snap;
+    return false;
+  }
+  if (!force && sig === S.prefsSig) return false;
   S.prefsSig = sig;
   const alias = (k) => k === "updated" ? "age" : k === "group" ? "run" : k;
   const prefs = snap.ui_prefs || {};
@@ -860,7 +888,7 @@ export function parseRouteURL(locObj = typeof window !== "undefined" ? window.lo
     if (parts.length === 1) {
       return { kind: "session", host: "", id: parts[0], key: parts[0], mode: params.get("mode") || "" };
     }
-    if (parts.length >= 2) {
+    if (parts.length === 2) {
       return { kind: "session", host: parts[0], id: parts[1], key: `${parts[0]}/${parts[1]}`, mode: params.get("mode") || "" };
     }
   }

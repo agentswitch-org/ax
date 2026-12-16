@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,10 +27,20 @@ import (
 )
 
 const (
-	MaxAttachmentBytes = 20 << 20
-	MaxMediaBytes      = 50 << 20
-	uploadRetainAge    = 7 * 24 * time.Hour
+	MaxAttachmentBytes   = 20 << 20
+	MaxMediaBytes        = 50 << 20
+	remoteInlineMediaCap = 2 << 20
+	remoteSliceChunkSize = 2 << 20
+	remoteStageOutCap    = 8192
+	uploadRetainAge      = 7 * 24 * time.Hour
+	uploadPruneInterval  = 10 * time.Minute
 )
+
+type AttachmentUpload struct {
+	Name string
+	MIME string
+	Data []byte
+}
 
 type AttachmentResult struct {
 	Path string `json:"path"`
@@ -38,6 +50,13 @@ type AttachmentResult struct {
 	Kind string `json:"kind"`
 }
 
+type MediaOpenOptions struct {
+	MetaOnly   bool
+	RangeStart int64
+	RangeEnd   int64
+	HasRange   bool
+}
+
 type MediaFile struct {
 	Name        string
 	ContentType string
@@ -45,6 +64,7 @@ type MediaFile struct {
 	ModTime     time.Time
 	Data        []byte
 	File        *os.File
+	Reader      io.ReadSeeker
 	Size        int64
 }
 
@@ -106,6 +126,32 @@ func MediaInfoForPath(raw string) (string, string, bool) {
 	return spec.mime, spec.kind, true
 }
 
+func isValidSVGRoot(head []byte) bool {
+	if bytes.IndexByte(head, 0) >= 0 || !utf8.Valid(head) {
+		return false
+	}
+	trimmed := bytes.TrimPrefix(head, []byte{0xef, 0xbb, 0xbf})
+	dec := xml.NewDecoder(bytes.NewReader(trimmed))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			return strings.EqualFold(t.Name.Local, "svg")
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return false
+			}
+		case xml.ProcInst, xml.Comment, xml.Directive:
+			continue
+		default:
+			return false
+		}
+	}
+}
+
 func validateMediaHeader(ext string, head []byte) bool {
 	if len(head) == 0 {
 		return false
@@ -132,11 +178,7 @@ func validateMediaHeader(ext string, head []byte) bool {
 	case ".ico":
 		return len(head) >= 4 && head[0] == 0 && head[1] == 0 && (head[2] == 1 || head[2] == 2) && head[3] == 0
 	case ".svg":
-		if bytes.IndexByte(head, 0) >= 0 || !utf8.Valid(head) {
-			return false
-		}
-		low := strings.ToLower(strings.TrimSpace(string(head)))
-		return strings.Contains(low, "<svg")
+		return isValidSVGRoot(head)
 	case ".webm":
 		return len(head) >= 4 && head[0] == 0x1a && head[1] == 0x45 && head[2] == 0xdf && head[3] == 0xa3
 	case ".mp3":
@@ -152,6 +194,12 @@ func validateMediaHeader(ext string, head []byte) bool {
 	default:
 		return false
 	}
+}
+
+func randomHexToken(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 func sanitizeUploadName(rawName, mimeType string) (stored, display string) {
@@ -200,9 +248,7 @@ func sanitizeUploadName(rawName, mimeType string) (stored, display string) {
 		ext = extByMIME[baseMIME]
 	}
 
-	var rnd [6]byte
-	_, _ = rand.Read(rnd[:])
-	prefix := hex.EncodeToString(rnd[:])
+	prefix := randomHexToken(6)
 	display = stem + ext
 	stored = prefix + "-" + display
 	return stored, display
@@ -211,22 +257,75 @@ func sanitizeUploadName(rawName, mimeType string) (stored, display string) {
 var (
 	remoteHostExecStdin func(context.Context, []string, []byte) ([]byte, error)
 	pruneMu             sync.Mutex
-	pruneCursor         int
+	pruneLastLocal      time.Time
+	pruneLastRemote     = map[string]time.Time{}
 )
 
-func execRemoteHostWithStdin(ctx context.Context, cmd remoteCmd, stdin []byte) ([]byte, error) {
+func isPowerShellHost(h config.Host) bool {
+	sh := strings.ToLower(strings.TrimSpace(h.Shell))
+	return sh == "pwsh" || sh == "powershell"
+}
+
+func remotePosixCommand(h config.Host, script string, args ...string) (remoteCmd, error) {
+	bin, baseArgs, isSSH, err := remoteTransport(h, false)
+	if err != nil {
+		return remoteCmd{}, err
+	}
+	if isSSH {
+		parts := make([]string, 0, len(args)+4)
+		parts = append(parts, "sh", "-c", shell.QuotePosix(script), "_")
+		for _, a := range args {
+			parts = append(parts, shell.QuotePosix(a))
+		}
+		return remoteCmd{bin: bin, args: append(baseArgs, strings.Join(parts, " "))}, nil
+	}
+	argv := append(baseArgs, "sh", "-c", script, "_")
+	argv = append(argv, args...)
+	return remoteCmd{bin: bin, args: argv}, nil
+}
+
+func execRemoteHostWithStdinLimited(ctx context.Context, cmd remoteCmd, stdin []byte, limit int64) ([]byte, error) {
 	remoteHostExecMu.RLock()
 	fn := remoteHostExecStdin
 	remoteHostExecMu.RUnlock()
 	if fn != nil {
-		return fn(ctx, cmd.argv(), stdin)
+		out, err := fn(ctx, cmd.argv(), stdin)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(out)) > limit {
+			return nil, fmt.Errorf("%w: remote output exceeds limit", ErrInvalidInput)
+		}
+		return out, nil
 	}
 	if cmd.bin == "" {
 		return nil, errors.New("empty remote command")
 	}
-	c := exec.CommandContext(ctx, cmd.bin, cmd.args...)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c := exec.CommandContext(runCtx, cmd.bin, cmd.args...)
 	c.Stdin = bytes.NewReader(stdin)
-	return c.Output()
+	stdout, err := c.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Start(); err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
+	if int64(len(data)) > limit {
+		cancel()
+		_ = c.Wait()
+		return nil, fmt.Errorf("%w: remote output exceeds limit", ErrInvalidInput)
+	}
+	waitErr := c.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	return data, nil
 }
 
 func execRemoteHostLimited(ctx context.Context, cmd remoteCmd, limit int64) ([]byte, error) {
@@ -272,9 +371,37 @@ func execRemoteHostLimited(ctx context.Context, cmd remoteCmd, limit int64) ([]b
 	return data, nil
 }
 
-func pruneOldUploads(dir string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
+func shouldPruneLocal() bool {
+	pruneMu.Lock()
+	defer pruneMu.Unlock()
+	if time.Since(pruneLastLocal) < uploadPruneInterval {
+		return false
+	}
+	pruneLastLocal = time.Now()
+	return true
+}
+
+func shouldPruneRemote(host string) bool {
+	pruneMu.Lock()
+	defer pruneMu.Unlock()
+	if time.Since(pruneLastRemote[host]) < uploadPruneInterval {
+		return false
+	}
+	pruneLastRemote[host] = time.Now()
+	return true
+}
+
+func pruneOldUploadsBounded(dir string) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(128)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return
+	}
+	if len(entries) == 0 {
 		return
 	}
 	root, err := os.OpenRoot(dir)
@@ -283,19 +410,12 @@ func pruneOldUploads(dir string) {
 	}
 	defer root.Close()
 	cutoff := time.Now().Add(-uploadRetainAge)
-	const batch = 64
-	pruneMu.Lock()
-	start := pruneCursor % len(entries)
-	pruneCursor = (start + batch) % len(entries)
-	pruneMu.Unlock()
-	limit := min(batch, len(entries))
-	for i := range limit {
-		e := entries[(start+i)%len(entries)]
+	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil || info.ModTime().After(cutoff) {
+		info, iErr := e.Info()
+		if iErr != nil || info.ModTime().After(cutoff) {
 			continue
 		}
 		_ = root.Remove(e.Name())
@@ -319,113 +439,211 @@ func RemoveLocalUpload(storedPath string) {
 	_ = root.Remove(rel)
 }
 
+func validStagedRemotePath(raw, expectedBase string) (string, bool) {
+	p := strings.TrimRight(raw, "\r\n")
+	if p == "" || !strings.HasPrefix(p, "/") {
+		return "", false
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	if path.Clean(p) != p || path.Base(p) != expectedBase {
+		return "", false
+	}
+	return p, true
+}
+
+func cleanupRemoteUploads(ctx context.Context, h config.Host, storedNames []string) {
+	if len(storedNames) == 0 || isPowerShellHost(h) {
+		return
+	}
+	const script = `d="${XDG_STATE_HOME:-$HOME/.local/state}/ax/uploads"; [ ! -L "$d" ] && [ -d "$d" ] || exit 0; for f in "$@"; do rm -f -- "$d/$f"; done`
+	cmd, err := remotePosixCommand(h, script, storedNames...)
+	if err != nil {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, _ = execRemoteHostLimited(pctx, cmd, 1024)
+}
+
 func (s *Service) SaveSessionAttachment(ctx context.Context, id, filename, mimeType string, data []byte) (AttachmentResult, error) {
-	if err := ctx.Err(); err != nil {
-		return AttachmentResult{}, err
-	}
-	if len(data) == 0 {
-		return AttachmentResult{}, fmt.Errorf("%w: empty attachment", ErrInvalidInput)
-	}
-	if len(data) > MaxAttachmentBytes {
-		return AttachmentResult{}, fmt.Errorf("%w: attachment exceeds %d MiB limit", ErrInvalidInput, MaxAttachmentBytes>>20)
-	}
-	cfg, _, err := s.configAndMux()
+	res, err := s.SaveSessionAttachments(ctx, id, []AttachmentUpload{{
+		Name: filename,
+		MIME: mimeType,
+		Data: data,
+	}})
 	if err != nil {
 		return AttachmentResult{}, err
 	}
+	return res[0], nil
+}
 
-	storedName, displayName := sanitizeUploadName(filename, mimeType)
-	detectedMIME := strings.TrimSpace(strings.Split(mimeType, ";")[0])
-	if m, _, ok := MediaInfoForPath(storedName); ok {
-		detectedMIME = m
-	} else if detectedMIME == "" {
-		detectedMIME = http.DetectContentType(data)
+func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items []AttachmentUpload) ([]AttachmentResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	_, kind, isMedia := MediaInfoForPath(storedName)
-	if !isMedia {
-		kind = "file"
+	if len(items) == 0 {
+		return nil, fmt.Errorf("%w: empty attachment batch", ErrInvalidInput)
+	}
+	var totalBytes int64
+	type prepared struct {
+		storedName  string
+		displayName string
+		mime        string
+		kind        string
+		data        []byte
+	}
+	prepped := make([]prepared, 0, len(items))
+	for _, it := range items {
+		if len(it.Data) == 0 {
+			return nil, fmt.Errorf("%w: empty attachment", ErrInvalidInput)
+		}
+		if len(it.Data) > MaxAttachmentBytes {
+			return nil, fmt.Errorf("%w: attachment exceeds %d MiB limit", ErrInvalidInput, MaxAttachmentBytes>>20)
+		}
+		totalBytes += int64(len(it.Data))
+		if totalBytes > MaxAttachmentBytes {
+			return nil, fmt.Errorf("%w: total upload exceeds %d MiB limit", ErrInvalidInput, MaxAttachmentBytes>>20)
+		}
+		storedName, displayName := sanitizeUploadName(it.Name, it.MIME)
+		detectedMIME := strings.TrimSpace(strings.Split(it.MIME, ";")[0])
+		if m, _, ok := MediaInfoForPath(storedName); ok {
+			detectedMIME = m
+		} else if detectedMIME == "" {
+			detectedMIME = http.DetectContentType(it.Data)
+		}
+		_, kind, isMedia := MediaInfoForPath(storedName)
+		if !isMedia {
+			kind = "file"
+		}
+		prepped = append(prepped, prepared{
+			storedName:  storedName,
+			displayName: displayName,
+			mime:        detectedMIME,
+			kind:        kind,
+			data:        it.Data,
+		})
+	}
+
+	cfg, _, err := s.configAndMux()
+	if err != nil {
+		return nil, err
 	}
 
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID != "" {
 		if host, _, isPeer, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
 			if pErr != nil {
-				return AttachmentResult{}, pErr
+				return nil, pErr
 			}
 			if _, _, err := s.resolveSession(cfg, trimmedID); err != nil {
-				return AttachmentResult{}, err
+				return nil, err
 			}
 			h, ok := findConfiguredHost(cfg, host)
 			if !ok {
-				return AttachmentResult{}, fmt.Errorf("%w: unknown host %q", ErrNotFound, host)
+				return nil, fmt.Errorf("%w: unknown host %q", ErrNotFound, host)
 			}
-			if strings.EqualFold(strings.TrimSpace(h.Shell), "powershell") {
-				return AttachmentResult{}, fmt.Errorf("%w: remote uploads are not supported on PowerShell hosts", ErrInvalidInput)
+			if isPowerShellHost(h) {
+				return nil, fmt.Errorf("%w: remote uploads are not supported on PowerShell hosts", ErrInvalidInput)
 			}
-			script := `umask 077; d="${XDG_STATE_HOME:-$HOME/.local/state}/ax/uploads"; ` +
+			const stageScript = `umask 077; d="${XDG_STATE_HOME:-$HOME/.local/state}/ax/uploads"; ` +
 				`[ ! -L "$d" ] || exit 43; mkdir -p "$d" && chmod 700 "$d" && [ ! -L "$d" ] || exit 43; ` +
-				`out="$d/"` + shell.Quote(storedName) + `; set -C; cat > "$out" || exit 45; ` +
-				`find "$d" -maxdepth 1 -type f -mtime +7 -delete 2>/dev/null || true; ` +
+				`tmp="$d/.ax-tmp-$2"; out="$d/$1"; trap 'rm -f -- "$tmp"' EXIT; ` +
+				`set -C; cat > "$tmp" || exit 45; ` +
+				`ln "$tmp" "$out" 2>/dev/null || { [ ! -e "$out" ] && mv -f -- "$tmp" "$out"; } || exit 45; ` +
+				`rm -f -- "$tmp"; trap - EXIT; ` +
+				`if [ "$3" = "1" ]; then find "$d" -maxdepth 1 -type f -mtime +7 -delete 2>/dev/null || true; fi; ` +
 				`printf '%s\n' "$out"`
-			cmd, err := remoteShellCommand(h, false, script)
-			if err != nil {
-				return AttachmentResult{}, err
+			results := make([]AttachmentResult, 0, len(prepped))
+			stagedNames := make([]string, 0, len(prepped))
+			for idx, p := range prepped {
+				pruneFlag := "0"
+				if idx == len(prepped)-1 && shouldPruneRemote(host) {
+					pruneFlag = "1"
+				}
+				cmd, cErr := remotePosixCommand(h, stageScript, p.storedName, randomHexToken(8), pruneFlag)
+				if cErr != nil {
+					cleanupRemoteUploads(context.Background(), h, stagedNames)
+					return nil, cErr
+				}
+				pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
+				out, execErr := execRemoteHostWithStdinLimited(pctx, cmd, p.data, remoteStageOutCap)
+				cancel()
+				if execErr != nil {
+					cleanupRemoteUploads(context.Background(), h, stagedNames)
+					return nil, peerExecErr("stage attachment", host, execErr)
+				}
+				remotePath, valid := validStagedRemotePath(string(out), p.storedName)
+				if !valid {
+					cleanupRemoteUploads(context.Background(), h, append(stagedNames, p.storedName))
+					return nil, fmt.Errorf("remote host %q returned invalid staged path", host)
+				}
+				stagedNames = append(stagedNames, p.storedName)
+				results = append(results, AttachmentResult{
+					Path: remotePath,
+					Name: p.displayName,
+					MIME: p.mime,
+					Size: int64(len(p.data)),
+					Kind: p.kind,
+				})
 			}
-			pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
-			defer cancel()
-			out, err := execRemoteHostWithStdin(pctx, cmd, data)
-			if err != nil {
-				return AttachmentResult{}, peerExecErr("stage attachment", host, err)
-			}
-			remotePath := strings.TrimSpace(string(out))
-			if remotePath == "" || !strings.HasSuffix(remotePath, "/"+storedName) {
-				return AttachmentResult{}, fmt.Errorf("remote host %q returned invalid staged path", host)
-			}
-			return AttachmentResult{
-				Path: remotePath,
-				Name: displayName,
-				MIME: detectedMIME,
-				Size: int64(len(data)),
-				Kind: kind,
-			}, nil
+			return results, nil
 		}
 		if _, _, err := s.resolveLocalSession(cfg, trimmedID); err != nil {
-			return AttachmentResult{}, err
+			return nil, err
 		}
 	}
 
 	uploadDir := axdir.State("uploads")
 	if err := os.MkdirAll(uploadDir, 0o700); err != nil {
-		return AttachmentResult{}, err
+		return nil, err
 	}
 	root, err := os.OpenRoot(uploadDir)
 	if err != nil {
-		return AttachmentResult{}, err
+		return nil, err
 	}
 	defer root.Close()
 
-	f, err := root.OpenFile(storedName, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-	if err != nil {
-		return AttachmentResult{}, err
+	results := make([]AttachmentResult, 0, len(prepped))
+	written := make([]string, 0, len(prepped))
+	rollback := func() {
+		for _, name := range written {
+			_ = root.Remove(name)
+		}
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = root.Remove(storedName)
-		return AttachmentResult{}, err
+	for _, p := range prepped {
+		f, oErr := root.OpenFile(p.storedName, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if oErr != nil {
+			rollback()
+			return nil, oErr
+		}
+		if _, wErr := f.Write(p.data); wErr != nil {
+			_ = f.Close()
+			_ = root.Remove(p.storedName)
+			rollback()
+			return nil, wErr
+		}
+		if cErr := f.Close(); cErr != nil {
+			_ = root.Remove(p.storedName)
+			rollback()
+			return nil, cErr
+		}
+		written = append(written, p.storedName)
+		results = append(results, AttachmentResult{
+			Path: filepath.Join(uploadDir, p.storedName),
+			Name: p.displayName,
+			MIME: p.mime,
+			Size: int64(len(p.data)),
+			Kind: p.kind,
+		})
 	}
-	if err := f.Close(); err != nil {
-		_ = root.Remove(storedName)
-		return AttachmentResult{}, err
+	if shouldPruneLocal() {
+		pruneOldUploadsBounded(uploadDir)
 	}
-	pruneOldUploads(uploadDir)
-
-	return AttachmentResult{
-		Path: filepath.Join(uploadDir, storedName),
-		Name: displayName,
-		MIME: detectedMIME,
-		Size: int64(len(data)),
-		Kind: kind,
-	}, nil
+	return results, nil
 }
 
 func normalizeMediaRequestPath(raw string) (string, error) {
@@ -449,6 +667,34 @@ func normalizeMediaRequestPath(raw string) (string, error) {
 	return p, nil
 }
 
+func isFilesystemRoot(p string) bool {
+	c := filepath.Clean(p)
+	if c == "" || c == "." || c == string(filepath.Separator) {
+		return true
+	}
+	return filepath.Dir(c) == c
+}
+
+func transcriptArtifactRoot(sessFile string) string {
+	f := strings.TrimSpace(sessFile)
+	if f == "" {
+		return ""
+	}
+	dir := filepath.Clean(filepath.Dir(f))
+	if dir == "" || dir == "." {
+		return ""
+	}
+	base := filepath.Base(dir)
+	parent := filepath.Dir(dir)
+	if base == "logs" && filepath.Base(parent) == ".system_generated" {
+		return filepath.Dir(parent)
+	}
+	if base == ".system_generated" {
+		return parent
+	}
+	return dir
+}
+
 func sessionMediaRoots(sessDir, sessFile string) []string {
 	var candidates []string
 	if d := strings.TrimSpace(sessDir); d != "" {
@@ -457,36 +703,44 @@ func sessionMediaRoots(sessDir, sessFile string) []string {
 	if u := axdir.State("uploads"); u != "" {
 		candidates = append(candidates, u)
 	}
-	if f := strings.TrimSpace(sessFile); f != "" {
-		dir := filepath.Dir(f)
-		if idx := strings.Index(filepath.ToSlash(dir), "/.system_generated"); idx > 0 {
-			dir = filepath.FromSlash(filepath.ToSlash(dir)[:idx])
-		}
-		if dir != "" && dir != "." {
-			candidates = append(candidates, dir)
-		}
+	if tr := transcriptArtifactRoot(sessFile); tr != "" {
+		candidates = append(candidates, tr)
 	}
 
 	seen := map[string]bool{}
 	var roots []string
 	add := func(d string) {
 		c := filepath.Clean(d)
-		if c == "" || c == "." || c == string(filepath.Separator) || seen[c] {
+		if isFilesystemRoot(c) || seen[c] {
 			return
 		}
 		seen[c] = true
 		roots = append(roots, c)
 	}
 	for _, d := range candidates {
-		add(d)
-		if real, err := filepath.EvalSymlinks(d); err == nil && real != "" {
-			add(real)
+		c := filepath.Clean(d)
+		if isFilesystemRoot(c) {
+			continue
 		}
+		real, err := filepath.EvalSymlinks(c)
+		if err == nil && real != "" {
+			if isFilesystemRoot(real) {
+				continue
+			}
+			add(c)
+			add(real)
+			continue
+		}
+		add(c)
 	}
 	return roots
 }
 
 func (s *Service) OpenSessionMedia(ctx context.Context, id, rawPath string) (*MediaFile, error) {
+	return s.OpenSessionMediaWithOptions(ctx, id, rawPath, MediaOpenOptions{})
+}
+
+func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath string, opts MediaOpenOptions) (*MediaFile, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -504,7 +758,7 @@ func (s *Service) OpenSessionMedia(ctx context.Context, id, rawPath string) (*Me
 		return nil, err
 	}
 
-	if host, _, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if host, remoteID, isPeer, pErr := s.resolvePeerKey(cfg, id); isPeer {
 		if pErr != nil {
 			return nil, pErr
 		}
@@ -516,7 +770,7 @@ func (s *Service) OpenSessionMedia(ctx context.Context, id, rawPath string) (*Me
 		if !ok {
 			return nil, fmt.Errorf("%w: unknown host %q", ErrNotFound, host)
 		}
-		return readRemoteSessionMedia(ctx, h, sess.Dir, sess.File, cleanReq, ext, mediaMIME, kind)
+		return readRemoteSessionMedia(ctx, h, remoteID, sess.Dir, sess.File, cleanReq, ext, mediaMIME, kind, opts)
 	}
 
 	sess, _, err := s.resolveLocalSession(cfg, id)
@@ -533,10 +787,25 @@ func (s *Service) OpenSessionMedia(ctx context.Context, id, rawPath string) (*Me
 	}
 	expanded = filepath.Clean(expanded)
 
+	expandedCandidates := []string{expanded}
+	if realParent, pErr := filepath.EvalSymlinks(filepath.Dir(expanded)); pErr == nil && realParent != "" {
+		alt := filepath.Join(realParent, filepath.Base(expanded))
+		if alt != expanded {
+			expandedCandidates = append(expandedCandidates, alt)
+		}
+	}
+
 	roots := sessionMediaRoots(sess.Dir, sess.File)
 	for _, rootDir := range roots {
-		rel, rErr := filepath.Rel(rootDir, expanded)
-		if rErr != nil || rel == "" || rel == "." || !filepath.IsLocal(rel) {
+		var rel string
+		for _, cand := range expandedCandidates {
+			r, rErr := filepath.Rel(rootDir, cand)
+			if rErr == nil && r != "" && r != "." && filepath.IsLocal(r) {
+				rel = r
+				break
+			}
+		}
+		if rel == "" {
 			continue
 		}
 		root, oErr := os.OpenRoot(rootDir)
@@ -583,59 +852,215 @@ func (s *Service) OpenSessionMedia(ctx context.Context, id, rawPath string) (*Me
 	return nil, fmt.Errorf("%w: media file not found within allowed session roots", ErrNotFound)
 }
 
-func readRemoteSessionMedia(ctx context.Context, h config.Host, sessDir, sessFile, reqPath, ext, mediaMIME, kind string) (*MediaFile, error) {
-	if strings.EqualFold(strings.TrimSpace(h.Shell), "powershell") {
-		return nil, fmt.Errorf("%w: remote media preview is not supported on PowerShell hosts", ErrInvalidInput)
-	}
-	var pathAssign string
-	if strings.HasPrefix(reqPath, "~/") {
-		pathAssign = `p="$HOME/"` + shell.Quote(strings.TrimPrefix(reqPath, "~/"))
-	} else if strings.HasPrefix(reqPath, "/") {
-		pathAssign = "p=" + shell.Quote(reqPath)
-	} else {
-		if strings.TrimSpace(sessDir) == "" {
-			return nil, fmt.Errorf("%w: relative media path without session directory", ErrInvalidInput)
-		}
-		pathAssign = "p=" + shell.Quote(path.Clean(strings.TrimRight(sessDir, "/")+"/"+reqPath))
-	}
+const peerMediaPython = `import errno, os, stat, sys
 
-	var allowed []string
-	if strings.TrimSpace(sessDir) != "" {
-		allowed = append(allowed, shell.Quote(sessDir))
-	}
-	allowed = append(allowed, `"${XDG_STATE_HOME:-$HOME/.local/state}/ax/uploads"`)
-	if strings.TrimSpace(sessFile) != "" {
-		dir := path.Dir(sessFile)
-		if idx := strings.Index(dir, "/.system_generated"); idx > 0 {
-			dir = dir[:idx]
-		}
-		if dir != "" && dir != "." && dir != "/" {
-			allowed = append(allowed, shell.Quote(dir))
-		}
-	}
+mode = sys.argv[1]
+offset = int(sys.argv[2])
+length = int(sys.argv[3])
+max_bytes = int(sys.argv[4])
+req = sys.argv[5]
+sess_dir = sys.argv[6]
+sess_id = sys.argv[7]
+sess_file = sys.argv[8]
+home = os.environ.get("HOME", "")
 
-	var rootChecks strings.Builder
-	for _, rExpr := range allowed {
-		rootChecks.WriteString(`rr=$(cd -P -- ` + rExpr + ` 2>/dev/null && pwd -P || true); `)
-		rootChecks.WriteString(`if [ -n "$rr" ]; then case "$rp" in "$rr"/*) ok=1 ;; esac; fi; `)
+def is_root_path(p):
+    c = os.path.normpath(p)
+    return c in ("", ".", "/") or os.path.dirname(c) == c
+
+def transcript_root(sf):
+    if not sf:
+        return ""
+    d = os.path.normpath(os.path.dirname(sf))
+    b = os.path.basename(d)
+    p = os.path.dirname(d)
+    if b == "logs" and os.path.basename(p) == ".system_generated":
+        return os.path.dirname(p)
+    if b == ".system_generated":
+        return p
+    return d
+
+if req.startswith("~/"):
+    target = os.path.join(home, req[2:])
+elif req.startswith("/"):
+    target = req
+else:
+    if not sess_dir:
+        sys.exit(43)
+    target = os.path.join(sess_dir, req)
+target = os.path.normpath(target)
+
+raw_roots = []
+if sess_dir:
+    raw_roots.append(sess_dir)
+xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+if xdg:
+    raw_roots.append(os.path.join(xdg, "ax", "uploads"))
+if sess_id and all(ch.isalnum() or ch in "-_." for ch in sess_id) and "/" not in sess_id and sess_id not in (".", ".."):
+    raw_roots.append(os.path.join(home, ".gemini", "antigravity-cli", "brain", sess_id))
+    raw_roots.append(os.path.join(home, ".gemini", "antigravity", "brain", sess_id))
+tr = transcript_root(sess_file)
+if tr:
+    raw_roots.append(tr)
+
+roots = []
+seen = set()
+for r in raw_roots:
+    if is_root_path(r):
+        continue
+    try:
+        rp = os.path.realpath(r)
+    except OSError:
+        continue
+    if is_root_path(rp) or rp in seen or not os.path.isdir(rp):
+        continue
+    seen.add(rp)
+    roots.append(rp)
+
+cands = [target]
+try:
+    rp_parent = os.path.realpath(os.path.dirname(target))
+    alt = os.path.join(rp_parent, os.path.basename(target))
+    if alt != target:
+        cands.append(alt)
+except OSError:
+    pass
+
+def open_confined(root_dir, rel_path):
+    root_fd = os.open(root_dir, os.O_RDONLY | os.O_DIRECTORY)
+    stack = [root_fd]
+    parts = [p for p in rel_path.split("/") if p and p != "."]
+    hops = 0
+    try:
+        idx = 0
+        while idx < len(parts):
+            seg = parts[idx]
+            if seg == "..":
+                if len(stack) <= 1:
+                    raise PermissionError("escape")
+                os.close(stack.pop())
+                idx += 1
+                continue
+            is_last = (idx == len(parts) - 1)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if is_last else os.O_DIRECTORY)
+            try:
+                nxt = os.open(seg, flags, dir_fd=stack[-1])
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)):
+                    try:
+                        link = os.readlink(seg, dir_fd=stack[-1])
+                    except OSError:
+                        raise e
+                    hops += 1
+                    if hops > 8 or os.path.isabs(link):
+                        raise PermissionError("symlink")
+                    link_parts = [p for p in link.split("/") if p and p != "."]
+                    parts = parts[:idx] + link_parts + parts[idx + 1:]
+                    continue
+                raise
+            if is_last:
+                return nxt
+            stack.append(nxt)
+            idx += 1
+        raise FileNotFoundError("empty")
+    finally:
+        for fd in stack:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+fd = -1
+matched_root = False
+for root_dir in roots:
+    rel = ""
+    for c in cands:
+        try:
+            r = os.path.relpath(c, root_dir)
+        except ValueError:
+            continue
+        if r and r != "." and not r.startswith("..") and not os.path.isabs(r):
+            rel = r
+            break
+    if not rel:
+        continue
+    matched_root = True
+    try:
+        fd = open_confined(root_dir, rel)
+        break
+    except PermissionError:
+        sys.exit(43)
+    except FileNotFoundError:
+        continue
+    except OSError:
+        sys.exit(43)
+
+if fd < 0:
+    sys.exit(44 if matched_root else 43)
+
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(43)
+    if st.st_size > max_bytes:
+        sys.exit(42)
+    header = f"AXMEDIA {st.st_size} {st.st_mtime_ns}\n".encode("ascii")
+    sys.stdout.buffer.write(header)
+    if offset > 0:
+        os.lseek(fd, offset, os.SEEK_SET)
+    rem = min(length, max(0, st.st_size - offset))
+    while rem > 0:
+        chunk = os.read(fd, min(65536, rem))
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+        rem -= len(chunk)
+    sys.stdout.buffer.flush()
+finally:
+    os.close(fd)
+`
+
+func parseRemoteMediaPacket(raw []byte) (size int64, modTime time.Time, payload []byte, err error) {
+	nl := bytes.IndexByte(raw, '\n')
+	if nl <= 0 {
+		return 0, time.Time{}, nil, fmt.Errorf("%w: malformed remote media header", ErrInvalidInput)
 	}
+	fields := strings.Fields(string(raw[:nl]))
+	if len(fields) != 3 || fields[0] != "AXMEDIA" {
+		return 0, time.Time{}, nil, fmt.Errorf("%w: malformed remote media header", ErrInvalidInput)
+	}
+	sz, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || sz < 0 || sz > MaxMediaBytes {
+		return 0, time.Time{}, nil, fmt.Errorf("%w: invalid remote media size", ErrInvalidInput)
+	}
+	ns, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil || ns < 0 {
+		return 0, time.Time{}, nil, fmt.Errorf("%w: invalid remote media timestamp", ErrInvalidInput)
+	}
+	return sz, time.Unix(0, ns).UTC(), raw[nl+1:], nil
+}
 
-	script := pathAssign + `; ` +
-		`[ -e "$p" ] || exit 44; [ ! -L "$p" ] || exit 43; [ -f "$p" ] || exit 43; ` +
-		`pd=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P) || exit 44; ` +
-		`rp="$pd/$(basename -- "$p")"; ` +
-		`ok=0; ` + rootChecks.String() +
-		`[ "$ok" = "1" ] || exit 43; ` +
-		`exec 3<"$rp" || exit 44; ` +
-		fmt.Sprintf(`cat <&3`)
-
-	cmd, err := remoteShellCommand(h, false, script)
+func runPeerMediaPython(ctx context.Context, h config.Host, mode string, offset, length int64, reqPath, sessDir, sessID, sessFile string) ([]byte, error) {
+	const wrapper = `py=$(command -v python3 || command -v python) || exit 46; exec "$py" -c "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"`
+	cmd, err := remotePosixCommand(
+		h,
+		wrapper,
+		peerMediaPython,
+		mode,
+		strconv.FormatInt(offset, 10),
+		strconv.FormatInt(length, 10),
+		strconv.FormatInt(MaxMediaBytes, 10),
+		reqPath,
+		sessDir,
+		sessID,
+		sessFile,
+	)
 	if err != nil {
 		return nil, err
 	}
 	pctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
-	out, err := execRemoteHostLimited(pctx, cmd, MaxMediaBytes)
+	out, err := execRemoteHostLimited(pctx, cmd, length+256)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -644,21 +1069,149 @@ func readRemoteSessionMedia(ctx context.Context, h config.Host, sessDir, sessFil
 				return nil, fmt.Errorf("%w: remote media not found", ErrNotFound)
 			case 43:
 				return nil, fmt.Errorf("%w: remote media outside allowed session roots", ErrInvalidInput)
+			case 42:
+				return nil, fmt.Errorf("%w: remote media exceeds %d MiB limit", ErrInvalidInput, MaxMediaBytes>>20)
+			case 46:
+				return nil, fmt.Errorf("%w: remote media preview requires python3 on peer %q", ErrInvalidInput, h.Name)
 			}
 		}
 		return nil, peerExecErr("read media", h.Name, err)
 	}
-	if !validateMediaHeader(ext, out[:min(len(out), 4096)]) {
+	return out, nil
+}
+
+type remoteMediaReadSeeker struct {
+	ctx       context.Context
+	host      config.Host
+	reqPath   string
+	sessDir   string
+	sessID    string
+	sessFile  string
+	size      int64
+	modTime   time.Time
+	pos       int64
+	head      []byte
+	bufStart  int64
+	buf       []byte
+	rangeEnd  int64
+	hasRange  bool
+}
+
+func (r *remoteMediaReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = r.pos + offset
+	case io.SeekEnd:
+		next = r.size + offset
+	default:
+		return 0, fmt.Errorf("%w: invalid seek whence", ErrInvalidInput)
+	}
+	if next < 0 {
+		return 0, fmt.Errorf("%w: negative seek position", ErrInvalidInput)
+	}
+	r.pos = next
+	return r.pos, nil
+}
+
+func (r *remoteMediaReadSeeker) Read(p []byte) (int, error) {
+	if r.pos >= r.size {
+		return 0, io.EOF
+	}
+	if r.pos < int64(len(r.head)) {
+		n := copy(p, r.head[r.pos:])
+		r.pos += int64(n)
+		return n, nil
+	}
+	if r.pos >= r.bufStart && r.pos < r.bufStart+int64(len(r.buf)) {
+		n := copy(p, r.buf[r.pos-r.bufStart:])
+		r.pos += int64(n)
+		return n, nil
+	}
+	want := r.size - r.pos
+	if r.hasRange && r.rangeEnd >= r.pos {
+		if rem := r.rangeEnd - r.pos + 1; rem < want {
+			want = rem
+		}
+	}
+	if want > remoteSliceChunkSize {
+		want = remoteSliceChunkSize
+	}
+	if want <= 0 {
+		return 0, io.EOF
+	}
+	raw, err := runPeerMediaPython(r.ctx, r.host, "slice", r.pos, want, r.reqPath, r.sessDir, r.sessID, r.sessFile)
+	if err != nil {
+		return 0, err
+	}
+	sz, mt, payload, err := parseRemoteMediaPacket(raw)
+	if err != nil {
+		return 0, err
+	}
+	if sz != r.size || !mt.Equal(r.modTime) {
+		return 0, fmt.Errorf("%w: remote media changed during read", ErrInvalidInput)
+	}
+	if len(payload) == 0 {
+		return 0, io.EOF
+	}
+	r.bufStart = r.pos
+	r.buf = payload
+	n := copy(p, payload)
+	r.pos += int64(n)
+	return n, nil
+}
+
+func readRemoteSessionMedia(ctx context.Context, h config.Host, sessID, sessDir, sessFile, reqPath, ext, mediaMIME, kind string, opts MediaOpenOptions) (*MediaFile, error) {
+	if isPowerShellHost(h) {
+		return nil, fmt.Errorf("%w: remote media preview is not supported on PowerShell hosts", ErrInvalidInput)
+	}
+	inlineCap := int64(remoteInlineMediaCap)
+	if opts.MetaOnly || opts.HasRange {
+		inlineCap = 4096
+	}
+	raw, err := runPeerMediaPython(ctx, h, "open", 0, inlineCap, reqPath, sessDir, sessID, sessFile)
+	if err != nil {
+		return nil, err
+	}
+	size, modTime, payload, err := parseRemoteMediaPacket(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !validateMediaHeader(ext, payload[:min(len(payload), 4096)]) {
 		return nil, fmt.Errorf("%w: remote file contents do not match media type %s", ErrInvalidInput, ext)
 	}
 	name := path.Base(reqPath)
+	if int64(len(payload)) == size {
+		return &MediaFile{
+			Name:        name,
+			ContentType: mediaMIME,
+			Kind:        kind,
+			ModTime:     modTime,
+			Data:        payload,
+			Size:        size,
+		}, nil
+	}
 	return &MediaFile{
 		Name:        name,
 		ContentType: mediaMIME,
 		Kind:        kind,
-		ModTime:     time.Now().UTC(),
-		Data:        out,
-		Size:        int64(len(out)),
+		ModTime:     modTime,
+		Size:        size,
+		Reader: &remoteMediaReadSeeker{
+			ctx:      ctx,
+			host:     h,
+			reqPath:  reqPath,
+			sessDir:  sessDir,
+			sessID:   sessID,
+			sessFile: sessFile,
+			size:     size,
+			modTime:  modTime,
+			head:     payload,
+			rangeEnd: opts.RangeEnd,
+			hasRange: opts.HasRange,
+		},
 	}, nil
 }
 

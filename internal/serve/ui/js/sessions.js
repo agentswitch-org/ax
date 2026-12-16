@@ -990,16 +990,18 @@ export function recomputeAndRender(enterLocation = false) {
 
 let previewDebounceTimer = null;
 let previewAbortCtrl = null;
+let previewInFlightKey = "";
 
 export function scheduleLoadPreview(s, delayMs = 75) {
   const key = sessionKey(s);
   if (!key) return;
-  if (S.previewKey === key && (S.previewTurns.length || previewDebounceTimer)) return;
+  if (S.previewKey === key && (S.previewTurns.length || previewDebounceTimer || previewInFlightKey === key)) return;
   clearTimeout(previewDebounceTimer);
   previewDebounceTimer = null;
-  if (previewAbortCtrl) {
+  if (previewAbortCtrl && previewInFlightKey !== key) {
     try { previewAbortCtrl.abort(); } catch {}
     previewAbortCtrl = null;
+    previewInFlightKey = "";
   }
   S.previewKey = key;
   S.previewTurns = [];
@@ -1021,14 +1023,15 @@ export async function loadPreview(s, force = false, silent = false) {
   clearTimeout(previewDebounceTimer);
   previewDebounceTimer = null;
   const switched = S.previewKey !== key;
-  if (switched || force) {
-    if (previewAbortCtrl) {
-      try { previewAbortCtrl.abort(); } catch {}
-      previewAbortCtrl = null;
-    }
+  if (!switched && previewInFlightKey === key) return;
+  if (switched && previewAbortCtrl) {
+    try { previewAbortCtrl.abort(); } catch {}
+    previewAbortCtrl = null;
+    previewInFlightKey = "";
   }
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
   previewAbortCtrl = ctrl;
+  previewInFlightKey = key;
   S.previewKey = key;
   if (switched) {
     S.previewTurns = [];
@@ -1042,8 +1045,11 @@ export async function loadPreview(s, force = false, silent = false) {
   }
   try {
     const data = await api(sessionPath(s, "/turns?limit=24&tools=1"), ctrl ? { signal: ctrl.signal } : {});
+    if (previewAbortCtrl === ctrl) {
+      previewAbortCtrl = null;
+      previewInFlightKey = "";
+    }
     if (S.previewKey !== key) return;
-    if (previewAbortCtrl === ctrl) previewAbortCtrl = null;
     const nextTurns = data.turns || [];
     const changed = switched || S.previewLoading || S.previewError || turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
     S.previewTurns = nextTurns;
@@ -1051,9 +1057,12 @@ export async function loadPreview(s, force = false, silent = false) {
     S.previewError = "";
     if (changed) renderPreview();
   } catch (err) {
+    if (previewAbortCtrl === ctrl) {
+      previewAbortCtrl = null;
+      previewInFlightKey = "";
+    }
     if (err && err.name === "AbortError") return;
     if (S.previewKey !== key) return;
-    if (previewAbortCtrl === ctrl) previewAbortCtrl = null;
     S.previewLoading = false;
     if (S.previewTurns.length > 0) {
       return;
@@ -1073,13 +1082,14 @@ export async function loadPreview(s, force = false, silent = false) {
 export function syncRowSelectionInPlace(prevCursor = -1) {
   const list = $("sessions-list");
   if (!list || S.visual) return false;
-  if (list.childElementCount !== S.rows.length) return false;
+  const kids = list.children;
+  if (!kids || kids.length !== S.rows.length) return false;
   const focusCls = S.focus === "sessions" ? "selected-focus" : "selected-blur";
-  const prevEl = prevCursor >= 0
-    ? list.querySelector(`[data-ri="${prevCursor}"]`)
-    : list.querySelector(".selected-focus, .selected-blur");
-  const curEl = list.querySelector(`[data-ri="${S.cursor}"]`);
-  if (!curEl) return false;
+  let prevEl = (prevCursor >= 0 && prevCursor < kids.length) ? kids[prevCursor] : null;
+  if (prevEl && Number(prevEl.dataset.ri) !== prevCursor) prevEl = null;
+  if (!prevEl) prevEl = list.querySelector(".selected-focus, .selected-blur");
+  const curEl = kids[S.cursor];
+  if (!curEl || Number(curEl.dataset.ri) !== S.cursor) return false;
   if (prevEl && prevEl !== curEl) {
     prevEl.classList.remove("selected-focus", "selected-blur");
     const pri = Number(prevEl.dataset.ri);
@@ -1106,13 +1116,13 @@ export function syncRowSelectionInPlace(prevCursor = -1) {
     }
   }
   const hdr = $("col-header");
-  if (hdr) {
+  if (hdr && hdr.children) {
     const wantIdx = S.focus === "sessions" ? S.selCol : -1;
-    const curSel = hdr.querySelector(".col-h.selected");
-    const curIdx = curSel ? Number(curSel.dataset.col) : -1;
-    if (curIdx !== wantIdx) {
-      if (curSel) curSel.classList.remove("selected");
-      if (wantIdx >= 0) hdr.querySelector(`.col-h[data-col="${wantIdx}"]`)?.classList.add("selected");
+    const targetCol = wantIdx >= 0 ? hdr.children[wantIdx + 1] : null;
+    if ((wantIdx >= 0 && (!targetCol || !targetCol.classList.contains("selected"))) || wantIdx < 0) {
+      const curSel = hdr.querySelector(".col-h.selected");
+      if (curSel && curSel !== targetCol) curSel.classList.remove("selected");
+      if (targetCol) targetCol.classList.add("selected");
       hdr._lastHTML = null;
     }
   }
@@ -1134,6 +1144,15 @@ export function moveSessionCursor(idx, marksChanged = false, immediatePreview = 
     } else if (!cur) {
       clearTimeout(previewDebounceTimer);
       previewDebounceTimer = null;
+      if (previewAbortCtrl) {
+        try { previewAbortCtrl.abort(); } catch {}
+        previewAbortCtrl = null;
+      }
+      previewInFlightKey = "";
+      S.previewKey = "";
+      S.previewTurns = [];
+      S.previewLoading = false;
+      S.previewError = "";
       renderPreview();
     } else {
       renderFooter();
@@ -1144,6 +1163,19 @@ export function moveSessionCursor(idx, marksChanged = false, immediatePreview = 
   if (cur && S.selectedSessionKey !== S.previewKey) {
     if (immediatePreview) loadPreview(cur);
     else scheduleLoadPreview(cur, 75);
+  } else if (!cur) {
+    clearTimeout(previewDebounceTimer);
+    previewDebounceTimer = null;
+    if (previewAbortCtrl) {
+      try { previewAbortCtrl.abort(); } catch {}
+      previewAbortCtrl = null;
+    }
+    previewInFlightKey = "";
+    S.previewKey = "";
+    S.previewTurns = [];
+    S.previewLoading = false;
+    S.previewError = "";
+    renderPreview();
   }
 }
 
@@ -1162,20 +1194,23 @@ export function selectColDelta(delta) {
   }
   const clamped = Math.max(0, Math.min(S.columns.length - 1, next));
   if (clamped === S.selCol && S.focus === "sessions") return;
+  const prevCol = S.selCol;
   S.selCol = clamped;
   const hdr = $("col-header");
-  if (hdr && S.focus === "sessions") {
-    hdr.querySelector(".col-h.selected")?.classList.remove("selected");
-    const h = hdr.querySelector(`.col-h[data-col="${S.selCol}"]`);
-    if (h) {
-      h.classList.add("selected");
-      h.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (hdr && hdr.children && S.focus === "sessions") {
+    const prevEl = hdr.children[prevCol + 1];
+    const nextEl = hdr.children[S.selCol + 1];
+    if (nextEl && Number(nextEl.dataset.col) === S.selCol) {
+      if (prevEl && prevEl.classList.contains("selected")) prevEl.classList.remove("selected");
+      else hdr.querySelector(".col-h.selected")?.classList.remove("selected");
+      nextEl.classList.add("selected");
+      nextEl.scrollIntoView({ block: "nearest", inline: "nearest" });
       hdr._lastHTML = null;
       return;
     }
   }
   render();
-  const h = hdr?.querySelector(`.col-h[data-col="${S.selCol}"]`);
+  const h = hdr?.children?.[S.selCol + 1] || hdr?.querySelector(`.col-h[data-col="${S.selCol}"]`);
   if (h) h.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
@@ -1270,7 +1305,14 @@ export function cycleGroup() {
   recomputeAndRender();
 }
 
+let cachedHostsSnap = null;
+let cachedHostsGen = -1;
+let cachedHostsList = null;
+
 export function availableHosts() {
+  if (cachedHostsSnap === S.snap && cachedHostsGen === S.snapGen && cachedHostsList) {
+    return cachedHostsList;
+  }
   const peerStatus = S.snap?.peer_status || {};
   const suppressed = (name) => peerStatus[name] === "self" || peerStatus[name] === "duplicate";
   const hosts = new Set(["local"]);
@@ -1279,7 +1321,10 @@ export function availableHosts() {
     const name = typeof h === "string" ? h : h?.name;
     if (name && !suppressed(name)) hosts.add(name);
   }
-  return [...hosts];
+  cachedHostsSnap = S.snap;
+  cachedHostsGen = S.snapGen;
+  cachedHostsList = [...hosts];
+  return cachedHostsList;
 }
 
 export function cycleHostFilter() {
@@ -1594,6 +1639,7 @@ export function scrollPreview(deltaPx) {
 export async function refreshSnapshot() {
   try {
     S.snap = await api("/api/v1/sessions?archived=1");
+    S.snapGen++;
     syncUIPrefsFromSnapshot(S.snap, false);
     recomputeAndRender();
   } catch (err) {

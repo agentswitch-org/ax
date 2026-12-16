@@ -132,7 +132,7 @@ function revokeAttachmentBlobs(st) {
 }
 
 function quotePathForPrompt(p) {
-  const s = String(p || "");
+  const s = String(p || "").replace(/[\x00-\x1f\x7f]/g, "");
   if (!s) return "";
   if (/^[A-Za-z0-9_./:@+-]+$/.test(s)) return s;
   return "'" + s.replace(/'/g, "'\\''") + "'";
@@ -191,8 +191,10 @@ export function createTargetState(layout, opts = {}) {
     modalChord: "", // "" | "root" | "pane" | "resize" | "target"
     resizeUntil: 0,
     resizeHold: null,
-    resizeState: { inFlight: false, paneId: "", dx: 0, dy: 0, epoch: 0, lastLayout: null },
+    resizeState: { inFlight: false, paneId: "", dx: 0, dy: 0, epoch: 0, gen: 0, predicted: true, lastLayout: null },
     resizeDirty: false,
+    attachOnlyPanes: new Set(),
+    focusQueue: Promise.resolve(),
     pollTimer: null,
     layoutRefreshing: null,
     dormantSession: opts.dormantSession || null,
@@ -257,6 +259,7 @@ export async function openSessionWorkspace(s, opts = {}) {
   return fetchLayout(sessionPath(s, "/target"), {}, (layout) => {
     if (opts.forceTerminal && S.terminalEnabled && layout.active_pane_id) {
       if (!opts.fromURL || layout.live) {
+        if (opts.fromURL) T.attachOnlyPanes.add(layout.active_pane_id);
         T.paneModes[layout.active_pane_id] = "pty";
       } else {
         flash("Session is stopped — switch to PTY manually to resume");
@@ -386,8 +389,12 @@ export async function refreshTargetLayout(preserveActive = true) {
         : null;
   if (path) {
     return fetchLayout(path, {}, (next) => {
-      if (isPaneResizing(T) || (T.resizeState && T.resizeState.epoch !== startResizeEpoch)) {
+      if (isPaneResizing(T)) {
         T.resizeDirty = true;
+        return;
+      }
+      if (T.resizeState && T.resizeState.epoch !== startResizeEpoch) {
+        refreshTargetLayout(preserveActive);
         return;
       }
       return applyNewTargetLayout(next, { preserveActive });
@@ -599,15 +606,24 @@ function reconcileResizeLayout(T, nextLayout) {
   }
 }
 
+function resetResizeQueue(T) {
+  if (!T || !T.resizeState) return;
+  T.resizeState.gen++;
+  T.resizeState.dx = 0;
+  T.resizeState.dy = 0;
+  T.resizeState.lastLayout = null;
+}
+
 async function flushPendingResize(T) {
   const rs = T && T.resizeState;
   if (!rs || rs.inFlight) return;
   rs.inFlight = true;
   const myNavGen = S.navGen;
+  const myGen = rs.gen;
   let lastLayout = null;
   let lastEpoch = rs.epoch;
   try {
-    while (S.target === T && S.navGen === myNavGen && (rs.dx !== 0 || rs.dy !== 0)) {
+    while (S.target === T && S.navGen === myNavGen && rs.gen === myGen && (rs.dx !== 0 || rs.dy !== 0)) {
       let direction = "";
       let amount = 0;
       if (rs.dx !== 0) {
@@ -634,12 +650,17 @@ async function flushPendingResize(T) {
         amount,
       };
       lastLayout = await api("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) });
+      if (S.target === T && S.navGen === myNavGen && rs.gen === myGen && T.resizeHold && !rs.predicted && lastLayout) {
+        reconcileResizeLayout(T, lastLayout);
+      }
     }
   } catch (err) {
-    rs.dx = 0;
-    rs.dy = 0;
-    rs.lastLayout = null;
-    if (S.target === T && S.navGen === myNavGen) {
+    if (rs.gen === myGen) {
+      rs.dx = 0;
+      rs.dy = 0;
+      rs.lastLayout = null;
+    }
+    if (S.target === T && S.navGen === myNavGen && rs.gen === myGen) {
       flash(err.message, true);
       rs.inFlight = false;
       refreshTargetLayout(true);
@@ -648,10 +669,16 @@ async function flushPendingResize(T) {
   } finally {
     rs.inFlight = false;
   }
-  if (S.target !== T || S.navGen !== myNavGen) {
-    rs.dx = 0;
-    rs.dy = 0;
-    rs.lastLayout = null;
+  if (S.target !== T) return;
+  if (rs.gen !== myGen || S.navGen !== myNavGen) {
+    if (rs.gen === myGen) {
+      rs.dx = 0;
+      rs.dy = 0;
+      rs.lastLayout = null;
+    }
+    if (rs.dx !== 0 || rs.dy !== 0) {
+      flushPendingResize(T);
+    }
     return;
   }
   if (rs.dx !== 0 || rs.dy !== 0) {
@@ -660,7 +687,8 @@ async function flushPendingResize(T) {
   }
   if (lastLayout) {
     if (T.resizeHold) {
-      rs.lastLayout = lastLayout;
+      if (!rs.predicted) reconcileResizeLayout(T, lastLayout);
+      else rs.lastLayout = lastLayout;
     } else if (rs.epoch === lastEpoch) {
       rs.lastLayout = null;
       reconcileResizeLayout(T, lastLayout);
@@ -684,12 +712,15 @@ export function queuePaneResize(direction, amount, paneId = "") {
   const moved = applyOptimisticPaneResize(T.layout, pid, direction, amount);
   if (moved) updatePaneGeometryDOM();
 
-  const rs = T.resizeState || (T.resizeState = { inFlight: false, paneId: "", dx: 0, dy: 0, epoch: 0, lastLayout: null });
+  const rs = T.resizeState || (T.resizeState = { inFlight: false, paneId: "", dx: 0, dy: 0, epoch: 0, gen: 0, predicted: true, lastLayout: null });
   if (rs.paneId && rs.paneId !== pid) {
+    rs.gen++;
     rs.dx = 0;
     rs.dy = 0;
+    rs.lastLayout = null;
   }
   rs.paneId = pid;
+  rs.predicted = moved;
   rs.epoch++;
   if (direction === "right") rs.dx += amount;
   else if (direction === "left") rs.dx -= amount;
@@ -757,40 +788,36 @@ export function findAdjacentPane(layout, paneId, direction) {
   if (!cur) return null;
   const cLeft = cur.left, cRight = cur.left + cur.width;
   const cTop = cur.top, cBot = cur.top + cur.height;
-  let best = null;
-  let bestScore = Infinity;
+  let minDist = Infinity;
+  let atMin = [];
   for (const p of panes) {
     if (p.pane_id === cur.pane_id) continue;
     const pLeft = p.left, pRight = p.left + p.width;
     const pTop = p.top, pBot = p.top + p.height;
     let dist = -1;
     let overlap = 0;
-    let edgeDiff = 0;
     if (direction === "left" && pRight < cLeft) {
       dist = cLeft - pRight;
       overlap = Math.min(cBot, pBot) - Math.max(cTop, pTop);
-      edgeDiff = Math.abs(pTop - cTop);
     } else if (direction === "right" && pLeft > cRight) {
       dist = pLeft - cRight;
       overlap = Math.min(cBot, pBot) - Math.max(cTop, pTop);
-      edgeDiff = Math.abs(pTop - cTop);
     } else if (direction === "up" && pBot < cTop) {
       dist = cTop - pBot;
       overlap = Math.min(cRight, pRight) - Math.max(cLeft, pLeft);
-      edgeDiff = Math.abs(pLeft - cLeft);
     } else if (direction === "down" && pTop > cBot) {
       dist = pTop - cBot;
       overlap = Math.min(cRight, pRight) - Math.max(cLeft, pLeft);
-      edgeDiff = Math.abs(pLeft - cLeft);
     }
     if (dist < 0 || overlap <= 0) continue;
-    const score = dist * 10000 + edgeDiff;
-    if (score < bestScore) {
-      bestScore = score;
-      best = p;
+    if (dist < minDist) {
+      minDist = dist;
+      atMin = [p];
+    } else if (dist === minDist) {
+      atMin.push(p);
     }
   }
-  return best;
+  return atMin.length === 1 ? atMin[0] : null;
 }
 
 export async function runTargetAction(action, extra = {}) {
@@ -801,11 +828,7 @@ export async function runTargetAction(action, extra = {}) {
     return;
   }
   stopResizeHold();
-  if (T.resizeState) {
-    T.resizeState.dx = 0;
-    T.resizeState.dy = 0;
-    T.resizeState.lastLayout = null;
-  }
+  resetResizeQueue(T);
   const ap = activeTargetPane();
   if (action === "focus_pane" && extra.direction && !T.layout?.zoomed) {
     const neighbor = findAdjacentPane(T.layout, extra.pane_id || (ap ? ap.pane_id : ""), extra.direction);
@@ -868,12 +891,9 @@ export function togglePaneMode(paneId) {
     return;
   }
   stopResizeHold();
-  if (T.resizeState) {
-    T.resizeState.dx = 0;
-    T.resizeState.dy = 0;
-    T.resizeState.lastLayout = null;
-  }
+  resetResizeQueue(T);
   S.navGen++;
+  T.attachOnlyPanes?.delete(paneId);
   T.paneModes[paneId] = next;
   if (next === "surface") {
     disposePanePTY(paneId);
@@ -974,13 +994,10 @@ export async function selectTargetPane(paneId, syncMux = true) {
   const changed = T.activePaneId !== paneId;
   if (changed || focusMux) {
     stopResizeHold();
-    if (T.resizeState) {
-      T.resizeState.dx = 0;
-      T.resizeState.dy = 0;
-      T.resizeState.lastLayout = null;
-    }
+    resetResizeQueue(T);
     S.navGen++;
   }
+  const myNavGen = S.navGen;
   if (changed) {
     T.activePaneId = paneId;
     const singlePane = isMobile() || !!(T.layout && T.layout.zoomed);
@@ -996,19 +1013,31 @@ export async function selectTargetPane(paneId, syncMux = true) {
     }
   }
   if (focusMux) {
-    try {
-      await api("/api/v1/targets/action", {
-        method: "POST",
-        body: JSON.stringify({
-          location: serializeLocation(T.layout.location),
-          pane_id: paneId,
-          action: "focus_pane",
-        }),
-      });
-    } catch (err) {
-      if (S.target === T && T.activePaneId === paneId) flash(err.message, true);
-      return;
-    }
+    const prevQueue = T.focusQueue || Promise.resolve();
+    const run = prevQueue.catch(() => {}).then(async () => {
+      if (S.target !== T || S.navGen !== myNavGen) return;
+      try {
+        const nextLayout = await api("/api/v1/targets/action", {
+          method: "POST",
+          body: JSON.stringify({
+            location: serializeLocation(T.layout.location),
+            pane_id: paneId,
+            action: "focus_pane",
+          }),
+        });
+        if (S.target === T && S.navGen === myNavGen && nextLayout) {
+          applyNewTargetLayout(nextLayout, { preserveActive: false });
+        }
+      } catch (err) {
+        if (S.target === T && S.navGen === myNavGen) {
+          flash(err.message, true);
+          refreshTargetLayout(false);
+        }
+      }
+    });
+    T.focusQueue = run;
+    await run;
+    if (S.target !== T || S.navGen !== myNavGen) return;
   }
   if (changed && S.target === T && T.activePaneId === paneId) return visitActivePane();
 }
@@ -1385,9 +1414,11 @@ export function renderTargetCanvas() {
     } else {
       if (T.ptyMap[pid]) disposePanePTY(pid);
       const st = ensurePaneTurnState(pane);
-      const remounted = prevMode !== "surface";
+      const curSessKey = sessionKey(paneSession(pane));
+      const remounted = prevMode !== "surface" || body.dataset.sessKey !== curSessKey;
       if (remounted) {
         body.dataset.mode = "surface";
+        body.dataset.sessKey = curSessKey;
         buildPaneSurfaceDOM(body, pane);
         if (st) st.sig = "";
       }
@@ -1677,7 +1708,8 @@ export async function uploadPaneFiles(pane, fileList) {
   const pid = pane.pane_id;
   const sess = paneSession(pane);
   const sessKeyBefore = sessionKey(sess);
-  const gen = S.navGen;
+  const locBefore = serializeLocation(T.layout?.location);
+  const locBeforeKey = `${locBefore.instance || ""}|${locBefore.session_id || ""}|${locBefore.window_id || ""}`;
   const uploadURL = sess && sessKeyBefore ? sessionPath(sess, "/attachments") : "/api/v1/attachments";
   const fd = new FormData();
   for (const f of files) fd.append("file", f, f.name || "attachment");
@@ -1696,13 +1728,21 @@ export async function uploadPaneFiles(pane, fileList) {
   const uploaded = Array.isArray(data.attachments) ? data.attachments : [];
   if (!uploaded.length) return;
   const quoted = uploaded.map((a) => quotePathForPrompt(a.path));
-  const rawJoined = uploaded.map((a) => a.path).join("\n");
-  try { await navigator.clipboard?.writeText(rawJoined); } catch {}
+  const rawJoined = uploaded.map((a) => String(a.path || "").replace(/[\x00-\x1f\x7f]/g, "")).join("\n");
+  let copied = false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(rawJoined);
+      copied = true;
+    }
+  } catch {}
 
-  if (S.target !== T || S.navGen !== gen) return;
+  if (S.target !== T) return;
+  const locNow = serializeLocation(T.layout?.location);
+  const locNowKey = `${locNow.instance || ""}|${locNow.session_id || ""}|${locNow.window_id || ""}`;
   const curPane = targetPaneById(pid);
-  if (!curPane || sessionKey(paneSession(curPane)) !== sessKeyBefore) {
-    flash(`uploaded & copied ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`}`);
+  if (locNowKey !== locBeforeKey || !curPane || sessionKey(paneSession(curPane)) !== sessKeyBefore) {
+    flash(`${copied ? "uploaded & copied" : "uploaded"} ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`}`);
     return;
   }
   const mode = effectivePaneMode(curPane);
@@ -1714,7 +1754,7 @@ export async function uploadPaneFiles(pane, fileList) {
       try { ptySt.xterm?.focus(); } catch {}
       flash(`attached & pasted ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`}`);
     } else {
-      flash(`uploaded & copied ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`} (PTY not connected)`, true);
+      flash(`${copied ? "uploaded & copied" : "uploaded"} ${uploaded.length === 1 ? uploaded[0].path : `${uploaded.length} paths`} (PTY not connected)`, true);
     }
     return;
   }
@@ -1736,7 +1776,7 @@ export async function uploadPaneFiles(pane, fileList) {
     st.draft = (st.draft || "") + lead + quoted.join(" ") + " ";
   }
   renderPaneAttachments(curPane);
-  flash(`attached & copied ${uploaded.length === 1 ? uploaded[0].name : `${uploaded.length} files`}`);
+  flash(`${copied ? "attached & copied" : "attached"} ${uploaded.length === 1 ? uploaded[0].name : `${uploaded.length} files`}`);
 }
 
 function hasFilePayload(dt) {
@@ -1954,8 +1994,15 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
     if (S.target === T && T.paneTurns[pane.pane_id] === st) {
       keptOnFailure = true;
       st.attachments = prevAttachments.concat(st.attachments || []);
-      st.draft = text;
-      if (ta && ta.isConnected) { ta.value = text; if (autoSize) autoSize(); }
+      const liveTa = T.tileEls[pane.pane_id]?.querySelector(".surf-cmd-in") || (ta && ta.isConnected ? ta : null);
+      const currentDraft = (liveTa ? liveTa.value : st.draft) || "";
+      const merged = currentDraft && currentDraft !== text ? `${text}\n${currentDraft}` : text;
+      st.draft = merged;
+      if (liveTa) {
+        liveTa.value = merged;
+        liveTa.style.height = "auto";
+        liveTa.style.height = liveTa.scrollHeight + "px";
+      }
       renderPaneAttachments(pane);
     }
     flash(err.message, true);
@@ -2178,6 +2225,7 @@ export function mountPanePTY(pane, mount) {
   } else if (pane.session_id) {
     wsPath = sessionPath(sess, "/terminal");
     params.set("status", "off");
+    if (T.attachOnlyPanes?.has(pid)) params.set("attach_only", "1");
     if (T.termOpts && T.termOpts.yolo) params.set("yolo", "1");
     if (T.termOpts && T.termOpts.args) params.set("args", T.termOpts.args);
   } else {
@@ -2198,7 +2246,7 @@ export function mountPanePTY(pane, mount) {
     transportKey: panePTYTransportKey(pane, T),
     xterm, fit, ws, ro: null, roRaf: 0,
     cleanupMouse: null,
-    reconnect: () => mountPanePTY(pane, mount),
+    reconnect: () => { T.attachOnlyPanes?.delete(pid); mountPanePTY(pane, mount); },
     status: "connecting",
     exited: false,
     exitCode: 0,
