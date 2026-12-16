@@ -328,7 +328,7 @@ export function renderLocations() {
   if (grpBtn) {
     grpBtn.hidden = grpDims.length <= 1;
     grpBtn.classList.toggle("active-filter", activeLocGroup !== "none");
-    grpBtn.innerHTML = `<span class="c-dim">Grp</span> <b>${esc(locGroupLabel(activeLocGroup))}</b> <span class="c-dim">▾</span>`;
+    grpBtn.innerHTML = `<span class="c-dim">Group</span> <b>${esc(locGroupLabel(activeLocGroup))}</b> <span class="c-dim">▾</span>`;
     grpBtn.title = `Group Locations by ${locGroupLabel(activeLocGroup)} (click or press b to cycle)`;
   }
   filterRow.classList.toggle("active", !!(S.locTyping || S.locQuery));

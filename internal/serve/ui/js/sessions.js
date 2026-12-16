@@ -389,7 +389,7 @@ export function renderNavbar() {
     S.readOnly ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Read-only server mode (mutations disabled)">Read-only</span>` : "",
     connWarn,
     `<span class="bar-sep"></span>`,
-    !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" title="New Session (c)" style="height:28px"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
+    !S.readOnly ? `<button type="button" class="term-btn sm nav-new-btn" id="nav-new" title="New Session (c)"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
     `<button type="button" class="nav-pill icon-btn" id="nav-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}">${themeIcon}</button>`,
   ];
   $("nav-right").innerHTML = right.filter(Boolean).join("");
@@ -507,7 +507,7 @@ export function renderSessions() {
       if (r.cost > 0 && S.columns.includes("cost")) info.push(costShort(r.cost));
       if (r.latest) info.push(ageOf(new Date(r.latest).toISOString()));
       return `<div class="group-row ${cls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
-        <span class="c-cyan-b">${arr} ${esc(r.label)}</span>
+        <span class="group-row-title"><span class="group-arrow">${arr}</span>${esc(r.label)}</span>
         <span class="c-dim mono" style="font-size:11.5px">${mob ? info[0] : info.join(" · ")}</span>
       </div>`;
     }
@@ -821,7 +821,7 @@ export function renderPreview() {
       const text = t.Text || t.text || "";
       const ts = t.Time || t.time || "";
       let whoLbl = role, whoCls = "c-dim", turnCls = "";
-      if (role === "user") { whoLbl = "You"; whoCls = "c-cyan"; turnCls = "user"; }
+      if (role === "user") { whoLbl = "You"; whoCls = "c-bold"; turnCls = "user"; }
       else if (role === "assistant") { whoLbl = "Agent"; whoCls = "c-bold"; turnCls = "assistant"; }
       else if (role === "screen") { whoLbl = "Screen capture"; whoCls = "c-dim"; turnCls = "pv-screen"; }
       else if (role === "tool" || role === "toolResult") { whoLbl = "Tool"; whoCls = "c-dim"; turnCls = "pv-tool"; }

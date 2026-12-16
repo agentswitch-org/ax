@@ -158,7 +158,7 @@ export const isMobile = () => MOBILE_MQ.matches;
 
 export function syncThemeMeta() {
   const meta = $("meta-theme-color");
-  if (meta) meta.setAttribute("content", S.theme === "light" ? "#eceff4" : "#171a21");
+  if (meta) meta.setAttribute("content", S.theme === "light" ? "#f3f5f8" : "#161920");
 }
 
 
