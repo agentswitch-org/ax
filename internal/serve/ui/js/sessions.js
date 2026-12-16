@@ -1,6 +1,6 @@
 import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, pickRandomBuiltInTheme, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
-import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
+import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
@@ -828,10 +828,15 @@ export function renderPreview() {
     turnsHTML = `<div class="c-red">${esc(S.previewError)}</div>`;
   } else if (S.previewKey === sessionKey(s) && S.previewTurns.length) {
     let prevDay = "";
+    let pvTraceIdx = 0;
     turnsHTML = S.previewTurns.map((t) => {
       const role = t.Role || t.role || "?";
       const text = t.Text || t.text || "";
       const ts = t.Time || t.time || "";
+      const traceItems = Array.isArray(t.trace || t.Trace) ? (t.trace || t.Trace) : null;
+      if (role === "trace" && traceItems && traceItems.length) {
+        return `<div class="pv-trace-wrap">${renderTraceClusterHTML(traceItems, `pv:${pvTraceIdx++}`, { q, sess: s })}</div>`;
+      }
       let whoLbl = role, whoCls = "c-dim", turnCls = "";
       if (role === "user") { whoLbl = "You"; whoCls = "c-bold"; turnCls = "user"; }
       else if (role === "assistant") { whoLbl = "Agent"; whoCls = "c-bold"; turnCls = "assistant"; }

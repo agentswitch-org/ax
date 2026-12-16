@@ -1,4 +1,4 @@
-import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, yoloIconSVG } from "./state.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 import { openForkSessionModal, openSettingsModal } from "./modals.js";
@@ -1164,6 +1164,12 @@ export function ensurePaneTurnState(pane) {
       liveStatus: null,
       statusSig: "",
       stepsExpanded: false,
+      liveGutsOpen: false,
+      openLiveItems: new Set(),
+      closedLiveItems: new Set(),
+      openTraces: new Set(),
+      closedTraces: new Set(),
+      traceExpandAll: false,
       localQueued: [],
       workingSince: 0,
       loaded: false,
@@ -2013,7 +2019,26 @@ export function buildPaneSurfaceDOM(body, pane) {
     if (p) syncSurfacePosition(sc, ensurePaneTurnState(p));
   };
   sc.addEventListener("scroll", syncStickyFromScroll, { passive: true });
-  sc.addEventListener("toggle", syncStickyFromScroll, true);
+  sc.addEventListener("toggle", (ev) => {
+    if (!sc._rendering) {
+      const det = ev.target;
+      const tk = det && det.dataset ? det.dataset.traceKey : "";
+      if (tk) {
+        const p = targetPaneById(pid);
+        if (p) {
+          const st = ensurePaneTurnState(p);
+          if (det.open) {
+            st.openTraces.add(tk);
+            st.closedTraces.delete(tk);
+          } else {
+            st.openTraces.delete(tk);
+            st.closedTraces.add(tk);
+          }
+        }
+      }
+    }
+    syncStickyFromScroll();
+  }, true);
   jumpBtn.addEventListener("click", () => {
     const p = targetPaneById(pid);
     if (p) pinSurfaceBottom(sc, ensurePaneTurnState(p));
@@ -2096,7 +2121,8 @@ export function buildPaneSurfaceDOM(body, pane) {
     fileIn.value = "";
   });
 
-  body.querySelector(".surf-status-dock")?.addEventListener("click", (e) => {
+  const statusDock = body.querySelector(".surf-status-dock");
+  statusDock?.addEventListener("click", (e) => {
     const stopBtn = e.target.closest('[data-act="int"]');
     if (stopBtn) {
       e.stopPropagation();
@@ -2104,16 +2130,34 @@ export function buildPaneSurfaceDOM(body, pane) {
       if (p) interruptPane(p);
       return;
     }
-    const stepsBtn = e.target.closest('[data-act="toggle-steps"]');
-    if (stepsBtn) {
+    if (e.target.closest(".chat-code-copy")) return;
+    const toggleBtn = e.target.closest('[data-act="toggle-live-guts"], [data-act="toggle-steps"]');
+    if (toggleBtn) {
       e.stopPropagation();
       const p = targetPaneById(pid);
       if (!p) return;
       const st = ensurePaneTurnState(p);
-      st.stepsExpanded = !st.stepsExpanded;
+      st.liveGutsOpen = !st.liveGutsOpen;
+      st.stepsExpanded = st.liveGutsOpen;
       renderPaneStatusDock(body.querySelector(".surf-wrap"), p, paneSession(p), st);
     }
   });
+  statusDock?.addEventListener("toggle", (ev) => {
+    if (statusDock._rendering) return;
+    const det = ev.target;
+    const lk = det && det.dataset ? det.dataset.liveKey : "";
+    if (!lk) return;
+    const p = targetPaneById(pid);
+    if (!p) return;
+    const st = ensurePaneTurnState(p);
+    if (det.open) {
+      st.openLiveItems.add(lk);
+      st.closedLiveItems.delete(lk);
+    } else {
+      st.openLiveItems.delete(lk);
+      st.closedLiveItems.add(lk);
+    }
+  }, true);
   renderPaneAttachments(pane);
 }
 
@@ -2230,6 +2274,327 @@ function stepGlyphHTML(status) {
   }
 }
 
+function encodeCopyB64(str) {
+  try {
+    return btoa(unescape(encodeURIComponent(String(str || ""))));
+  } catch {
+    return "";
+  }
+}
+
+export function formatTraceDuration(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  const sec = n / 1000;
+  if (sec < 60) return sec < 10 ? `${sec.toFixed(1)}s` : `${Math.round(sec)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m ${s}s`;
+}
+
+function traceCategoryLabel(cat, kind) {
+  if (kind === "thought") return "THOUGHT";
+  if (kind === "plan") return "PLAN";
+  if (kind === "subagent" || cat === "subagent") return "AGENT";
+  switch (cat) {
+    case "cmd": return "CMD";
+    case "read": return "READ";
+    case "edit": return "EDIT";
+    case "write": return "WRITE";
+    case "search": return "SEARCH";
+    case "web": return "WEB";
+    default: return "TOOL";
+  }
+}
+
+function traceInputLabel(cat, kind) {
+  if (kind === "subagent" || cat === "subagent") return "Prompt";
+  switch (cat) {
+    case "cmd": return "Command";
+    case "edit": return "Patch";
+    case "write": return "File";
+    case "read": return "Target";
+    case "search": return "Query";
+    default: return "Input";
+  }
+}
+
+export function traceItemMatches(it, q) {
+  if (!it || !q) return false;
+  const ql = q.toLowerCase();
+  const hay = [it.summary, it.text, it.name, it.input, it.output];
+  if (Array.isArray(it.steps)) {
+    for (const s of it.steps) hay.push(s.title);
+  }
+  for (const h of hay) {
+    if (h && String(h).toLowerCase().includes(ql)) return true;
+  }
+  return false;
+}
+
+function isDiffText(cat, raw) {
+  if (cat === "edit") return true;
+  if (!raw) return false;
+  return raw.includes("*** Begin Patch") || (/^- /m.test(raw) && /^\+ /m.test(raw));
+}
+
+function renderTracePreBody(raw, diffLike, q) {
+  const text = String(raw || "");
+  if (!diffLike) return applyHighlight(text, q);
+  return text.split("\n").map((ln) => {
+    if (ln.startsWith("+") && !ln.startsWith("+++")) {
+      return `<span class="md-diff-add">${applyHighlight(ln, q)}</span>`;
+    }
+    if (ln.startsWith("-") && !ln.startsWith("---")) {
+      return `<span class="md-diff-del">${applyHighlight(ln, q)}</span>`;
+    }
+    if (ln.startsWith("@@") || ln.startsWith("*** ")) {
+      return `<span class="md-diff-hunk">${applyHighlight(ln, q)}</span>`;
+    }
+    return applyHighlight(ln, q);
+  }).join("\n");
+}
+
+function traceLineMeta(raw) {
+  const s = String(raw || "");
+  if (!s) return "";
+  const lines = s.split("\n").length;
+  if (lines > 1) return `${lines} lines`;
+  return `${s.length} chars`;
+}
+
+export function renderTraceItemHTML(item, itemKey, opts = {}) {
+  if (!item) return "";
+  const q = opts.q || "";
+  const sess = opts.sess || null;
+  const open = !!opts.open;
+  const keyAttr = opts.liveAttr ? `data-live-key="${esc(itemKey)}"` : `data-trace-key="${esc(itemKey)}"`;
+  const kind = item.kind || "tool";
+  const cat = item.category || (kind === "subagent" ? "subagent" : "tool");
+  const st = item.status || "done";
+
+  if (kind === "thought") {
+    const bodyText = item.text || item.summary || "";
+    const meta = traceLineMeta(bodyText);
+    const copyBtn = bodyText
+      ? `<button type="button" class="chat-code-copy surf-tr-copy" data-copy-b64="${encodeCopyB64(bodyText)}" title="Copy reasoning text">Copy</button>`
+      : "";
+    return `<details class="surf-tr-item is-thought" ${keyAttr}${open ? " open" : ""}>
+      <summary class="surf-tr-head">
+        <span class="surf-tr-chev" aria-hidden="true">▸</span>
+        <span class="surf-tr-ico is-thought" aria-hidden="true">◇</span>
+        <span class="surf-tr-cat is-thought">THOUGHT</span>
+        <span class="surf-tr-sum">${applyHighlight(item.summary || "Reasoning", q)}</span>
+        ${meta ? `<span class="surf-tr-meta">${esc(meta)}</span>` : ""}
+      </summary>
+      <div class="surf-tr-body">
+        <div class="surf-tr-sec-head">
+          <span class="surf-tr-sec-lbl">Chain of thought</span>
+          ${copyBtn}
+        </div>
+        <div class="surf-thought-body">${renderMarkdown(bodyText, q, sess)}</div>
+      </div>
+    </details>`;
+  }
+
+  if (kind === "plan") {
+    const steps = Array.isArray(item.steps) ? item.steps : [];
+    const done = steps.filter((s) => s.status === "done").length;
+    const rows = steps.map((s) => `<div class="surf-step-row is-${esc(s.status || "pending")}">${stepGlyphHTML(s.status)}<span class="surf-step-title">${applyHighlight(s.title || "", q)}</span></div>`).join("");
+    return `<details class="surf-tr-item is-plan" ${keyAttr}${open ? " open" : ""}>
+      <summary class="surf-tr-head">
+        <span class="surf-tr-chev" aria-hidden="true">▸</span>
+        <span class="surf-tr-ico is-plan" aria-hidden="true">☑</span>
+        <span class="surf-tr-cat is-plan">PLAN</span>
+        <span class="surf-tr-sum">${applyHighlight(item.summary || `${done}/${steps.length} steps`, q)}</span>
+        <span class="surf-tr-meta">${done}/${steps.length}</span>
+      </summary>
+      <div class="surf-tr-body">
+        <div class="surf-tr-plan">${rows || `<div class="surf-tr-empty">No plan steps recorded.</div>`}</div>
+      </div>
+    </details>`;
+  }
+
+  let ico = `<span class="surf-tr-ico is-done" aria-label="done">✓</span>`;
+  if (st === "running") ico = `<span class="surf-tr-ico is-running spin-glyph" aria-label="running">${SPINNER[S.frame % SPINNER.length]}</span>`;
+  else if (st === "error") ico = `<span class="surf-tr-ico is-error" aria-label="error">×</span>`;
+
+  const catLbl = traceCategoryLabel(cat, kind);
+  const durStr = formatTraceDuration(item.duration_ms);
+  const showToolName = item.name && item.name.toLowerCase() !== catLbl.toLowerCase();
+
+  const sections = [];
+  if (item.input) {
+    const inLbl = traceInputLabel(cat, kind);
+    sections.push(`<div class="surf-tr-sec">
+      <div class="surf-tr-sec-head">
+        <span class="surf-tr-sec-lbl">${esc(inLbl)}${item.name ? ` · <span class="mono">${esc(item.name)}</span>` : ""}</span>
+        <button type="button" class="chat-code-copy surf-tr-copy" data-copy-b64="${encodeCopyB64(item.input)}" title="Copy ${esc(inLbl.toLowerCase())}">Copy</button>
+      </div>
+      <pre class="surf-tr-pre">${renderTracePreBody(item.input, isDiffText(cat, item.input), q)}</pre>
+    </div>`);
+  }
+  if (item.output) {
+    const outLbl = st === "error" ? "Error output" : "Output";
+    const outMeta = traceLineMeta(item.output);
+    sections.push(`<div class="surf-tr-sec${st === "error" ? " is-err" : ""}">
+      <div class="surf-tr-sec-head">
+        <span class="surf-tr-sec-lbl">${esc(outLbl)}${outMeta ? ` <span class="surf-tr-sec-dim">(${esc(outMeta)})</span>` : ""}</span>
+        <button type="button" class="chat-code-copy surf-tr-copy" data-copy-b64="${encodeCopyB64(item.output)}" title="Copy output">Copy</button>
+      </div>
+      <pre class="surf-tr-pre${st === "error" ? " is-err" : ""}">${applyHighlight(item.output, q)}</pre>
+    </div>`);
+  } else if (st === "running") {
+    sections.push(`<div class="surf-tr-running"><span class="spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span><span>Executing ${esc(item.name || "tool")}…</span></div>`);
+  }
+  if (!sections.length) {
+    sections.push(`<div class="surf-tr-empty">No captured arguments or output.</div>`);
+  }
+
+  return `<details class="surf-tr-item is-${esc(kind)} is-st-${esc(st)}" ${keyAttr}${open ? " open" : ""}>
+    <summary class="surf-tr-head">
+      <span class="surf-tr-chev" aria-hidden="true">▸</span>
+      ${ico}
+      <span class="surf-tr-cat is-${esc(cat)}">${esc(catLbl)}</span>
+      <span class="surf-tr-sum">${applyHighlight(item.summary || item.name || "Action", q)}</span>
+      ${showToolName ? `<span class="surf-tr-toolname">${esc(item.name)}</span>` : ""}
+      ${durStr ? `<span class="surf-tr-dur">${esc(durStr)}</span>` : ""}
+    </summary>
+    <div class="surf-tr-body surf-tr-io">${sections.join("")}</div>
+  </details>`;
+}
+
+export function summarizeTraceCluster(items) {
+  let thoughts = 0, tools = 0, plans = 0, errors = 0, totalDur = 0;
+  let running = null;
+  let latestPlan = null;
+  const cats = new Map();
+  for (const it of items || []) {
+    if (!it) continue;
+    if (it.kind === "thought") {
+      thoughts++;
+    } else if (it.kind === "plan") {
+      plans++;
+      latestPlan = it;
+    } else {
+      tools++;
+      const cat = it.category || (it.kind === "subagent" ? "subagent" : "tool");
+      cats.set(cat, (cats.get(cat) || 0) + 1);
+      if (it.status === "running") running = it;
+      if (it.status === "error") errors++;
+      if (it.duration_ms > 0) totalDur += it.duration_ms;
+    }
+  }
+  let headline = "";
+  if (running) {
+    headline = running.summary || `Running ${running.name || "tool"}…`;
+  } else if ((items || []).length === 1) {
+    const only = items[0];
+    if (only.kind === "thought") headline = `Thought · ${only.summary || "Reasoning"}`;
+    else if (only.kind === "plan") headline = `Plan · ${only.summary || ""}`;
+    else headline = only.summary || only.name || "1 action";
+  } else {
+    const bits = [];
+    if (thoughts) bits.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`);
+    if (tools) bits.push(`${tools} ${tools === 1 ? "tool" : "tools"}`);
+    if (latestPlan && Array.isArray(latestPlan.steps) && latestPlan.steps.length) {
+      const done = latestPlan.steps.filter((s) => s.status === "done").length;
+      bits.push(`${done}/${latestPlan.steps.length} steps`);
+    } else if (plans) {
+      bits.push("plan");
+    }
+    headline = bits.join(" · ") || "Execution trace";
+  }
+  const pills = [];
+  if (running) {
+    const doneTools = Math.max(0, tools - 1);
+    if (doneTools > 0) pills.push({ cls: "", text: `${doneTools} done` });
+  }
+  const catOrder = ["cmd", "edit", "write", "read", "search", "web", "subagent", "tool"];
+  let shown = 0;
+  for (const c of catOrder) {
+    const cnt = cats.get(c);
+    if (!cnt) continue;
+    pills.push({ cls: `is-${c}`, text: `${traceCategoryLabel(c, c === "subagent" ? "subagent" : "tool")}${cnt > 1 ? ` ×${cnt}` : ""}` });
+    if (++shown >= 4) break;
+  }
+  if (errors > 0) pills.push({ cls: "is-err", text: `${errors} ${errors === 1 ? "error" : "errors"}` });
+  const durStr = formatTraceDuration(totalDur);
+  if (durStr) pills.push({ cls: "is-dur", text: durStr });
+  return { headline, pills, running, errors, thoughts, tools, plans, totalDur };
+}
+
+export function renderTraceClusterHTML(items, clusterKey, opts = {}) {
+  if (!Array.isArray(items) || !items.length) return "";
+  const q = opts.q || "";
+  const sess = opts.sess || null;
+  const openSet = opts.openSet || null;
+  const closedSet = opts.closedSet || null;
+  const expandAll = !!opts.expandAll;
+  const info = summarizeTraceCluster(items);
+
+  const anyMatch = q ? items.some((it) => traceItemMatches(it, q)) : false;
+  let clusterOpen = false;
+  if (q) clusterOpen = anyMatch;
+  else if (openSet && openSet.has(clusterKey)) clusterOpen = true;
+  else if (closedSet && closedSet.has(clusterKey)) clusterOpen = false;
+  else clusterOpen = expandAll;
+
+  const pillHTML = info.pills.map((p) => `<span class="surf-trace-pill ${p.cls}">${esc(p.text)}</span>`).join("");
+  const leadIco = info.running
+    ? `<span class="spin-glyph surf-trace-spin" aria-hidden="true">${SPINNER[S.frame % SPINNER.length]}</span>`
+    : `<span class="surf-trace-chev" aria-hidden="true">▸</span>`;
+
+  const rowsHTML = items.map((it, idx) => {
+    const ik = it.id ? `${clusterKey}:id:${it.id}` : `${clusterKey}:i:${idx}`;
+    const match = q ? traceItemMatches(it, q) : false;
+    let itemOpen = false;
+    if (q) itemOpen = match;
+    else if (openSet && openSet.has(ik)) itemOpen = true;
+    else if (closedSet && closedSet.has(ik)) itemOpen = false;
+    else itemOpen = expandAll || (items.length === 1 && clusterOpen);
+    return renderTraceItemHTML(it, ik, { q, sess, open: itemOpen });
+  }).join("");
+
+  return `<details class="surf-trace${info.running ? " is-live" : ""}${info.errors ? " is-err" : ""}" data-trace-key="${esc(clusterKey)}"${clusterOpen ? " open" : ""}>
+    <summary class="surf-trace-head" title="Click to inspect thoughts, tool inputs, outputs, and plans (press e to toggle all)">
+      ${leadIco}
+      <span class="surf-trace-label">${applyHighlight(info.headline, q)}</span>
+      ${pillHTML ? `<span class="surf-trace-pills">${pillHTML}</span>` : ""}
+    </summary>
+    <div class="surf-trace-list">${rowsHTML}</div>
+  </details>`;
+}
+
+export function toggleAllPaneTraces() {
+  const ap = activeTargetPane();
+  if (!ap || effectivePaneMode(ap) !== "surface") return;
+  const st = ensurePaneTurnState(ap);
+  if (!st) return;
+  st.traceExpandAll = !st.traceExpandAll;
+  st.openTraces.clear();
+  st.closedTraces.clear();
+  renderPaneSurface(ap);
+  flash(st.traceExpandAll ? "Expanded execution traces" : "Collapsed execution traces");
+}
+
+function renderAssistantMetaHTML(turn) {
+  const model = turn.model || turn.Model || "";
+  const tok = turn.tokens || turn.Tokens || null;
+  const parts = [];
+  if (model) parts.push(`<span class="surf-meta-model">${esc(model)}</span>`);
+  if (tok && (tok.in > 0 || tok.out > 0)) {
+    const tokBits = [];
+    if (tok.in > 0) tokBits.push(`${humanTok(tok.in)} in`);
+    if (tok.out > 0) tokBits.push(`${humanTok(tok.out)} out`);
+    if (tok.cache_read > 0) tokBits.push(`${humanTok(tok.cache_read)} cached`);
+    parts.push(`<span class="surf-meta-tok">${esc(tokBits.join(" · "))}</span>`);
+  }
+  if (!parts.length) return "";
+  return `<div class="surf-out-meta">${parts.join(`<span class="surf-meta-dot" aria-hidden="true">·</span>`)}</div>`;
+}
+
 export function renderPaneStatusDock(wrap, pane, sess, st) {
   if (!wrap || !st) return;
   const dockWrap = wrap.querySelector(".surf-dock");
@@ -2242,10 +2607,13 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   const working = isSessionActiveWorking(sess, ls);
   const queued = isLive ? mergeQueuedMessages(ls, st.localQueued) : [];
   const steps = Array.isArray(ls?.steps) ? ls.steps : [];
+  const activeItems = Array.isArray(ls?.active) ? ls.active : [];
+  const liveThinking = String(ls?.thinking || "").trim();
   const phase = ls?.phase || (working ? "working" : "");
   const waitingPhase = phase === "waiting_input" || phase === "waiting_auth";
   const showActiveBar = working || (!!ls?.summary && !waitingPhase);
   const showDock = showActiveBar || queued.length > 0;
+  const hasGuts = showActiveBar && (!!liveThinking || activeItems.length > 0 || steps.length > 0);
 
   if (sendBtn) {
     const mode = working ? "queue" : "send";
@@ -2283,6 +2651,7 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
     else if (st.workingSince > 0) sinceMs = st.workingSince;
   }
   const canStop = !S.readOnly && !!sess && sess.state === "live" && working;
+  const gutsOpen = hasGuts && !!(st.liveGutsOpen || st.stepsExpanded);
 
   const sig = JSON.stringify([
     showActiveBar ? 1 : 0,
@@ -2290,7 +2659,10 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
     summary,
     sinceMs ? Math.floor(sinceMs / 1000) : 0,
     canStop ? 1 : 0,
-    st.stepsExpanded ? 1 : 0,
+    gutsOpen ? 1 : 0,
+    liveThinking.length,
+    liveThinking.slice(-32),
+    activeItems.map((it) => `${it.kind || ""}:${it.status || ""}:${(it.input || "").length}:${(it.output || "").length}:${it.summary || ""}`),
     steps.map((s) => `${s.status || ""}:${s.title || ""}`),
     queued,
   ]);
@@ -2301,7 +2673,10 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   if (showActiveBar) {
     const doneCount = steps.filter((s) => s.status === "done").length;
     const stepsBtn = steps.length
-      ? `<button type="button" class="surf-steps-toggle" data-act="toggle-steps" aria-expanded="${st.stepsExpanded}" title="${st.stepsExpanded ? "Hide live steps" : "Show live steps"}">${doneCount}/${steps.length} steps ${st.stepsExpanded ? "▴" : "▾"}</button>`
+      ? `<button type="button" class="surf-steps-toggle" data-act="toggle-steps" aria-expanded="${gutsOpen}" title="${gutsOpen ? "Hide live execution trace" : "Inspect live thoughts, tools, and steps"}">${doneCount}/${steps.length} steps</button>`
+      : "";
+    const inspectBadge = hasGuts
+      ? `<span class="surf-inspect-pill">${gutsOpen ? "Hide ▴" : "Inspect ▾"}</span>`
       : "";
     const elapsedText = sinceMs ? formatLiveElapsed(sinceMs) : "";
     const elapsedEl = sinceMs
@@ -2310,27 +2685,71 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
     const stopBtn = canStop
       ? `<button type="button" class="surf-stop-btn" data-act="int" title="Stop active turn (sends Ctrl-C)" aria-label="Stop active turn">${STOP_SQUARE_SVG}<span>Stop</span></button>`
       : "";
-    parts.push(`<div class="surf-live-bar">
+    parts.push(`<div class="surf-live-bar${hasGuts ? " is-inspectable" : ""}${gutsOpen ? " is-open" : ""}"${hasGuts ? ` data-act="toggle-live-guts" title="Click to ${gutsOpen ? "hide" : "inspect"} live train of thought, active tools, and plan"` : ""}>
       <div class="surf-live-main">
         <span class="spin-glyph surf-live-spin" aria-hidden="true">${SPINNER[S.frame % SPINNER.length]}</span>
         <span class="surf-live-summary" title="${esc(summary)}">${esc(summary)}</span>
         ${stepsBtn}
       </div>
       <div class="surf-live-meta">
+        ${inspectBadge}
         ${elapsedEl}
         ${stopBtn}
       </div>
     </div>`);
-    if (st.stepsExpanded && steps.length) {
-      const rows = steps.map((s) => `<div class="surf-step-row is-${esc(s.status || "pending")}">${stepGlyphHTML(s.status)}<span class="surf-step-title">${esc(s.title)}</span></div>`).join("");
-      parts.push(`<div class="surf-live-steps">${rows}</div>`);
+
+    if (gutsOpen) {
+      const gutsSections = [];
+      if (liveThinking) {
+        gutsSections.push(`<div class="surf-guts-sec">
+          <div class="surf-guts-head">
+            <span class="surf-tr-cat is-thought">TRAIN OF THOUGHT</span>
+            <button type="button" class="chat-code-copy surf-tr-copy" data-copy-b64="${encodeCopyB64(liveThinking)}" title="Copy reasoning text">Copy</button>
+          </div>
+          <div class="surf-thought-body surf-live-thought">${renderMarkdown(liveThinking, "", sess)}</div>
+        </div>`);
+      }
+      const actionItems = activeItems.filter((it) => !(it.kind === "thought" && liveThinking && (it.text || "").trim() === liveThinking));
+      if (actionItems.length) {
+        const rows = actionItems.map((it, idx) => {
+          const lk = it.id ? `live:id:${it.id}` : `live:i:${idx}:${it.name || it.kind}`;
+          const isRunning = it.status === "running";
+          let itemOpen = false;
+          if (st.openLiveItems?.has(lk)) itemOpen = true;
+          else if (st.closedLiveItems?.has(lk)) itemOpen = false;
+          else itemOpen = isRunning;
+          return renderTraceItemHTML(it, lk, { sess, open: itemOpen, liveAttr: true });
+        }).join("");
+        gutsSections.push(`<div class="surf-guts-sec">
+          <div class="surf-guts-head">
+            <span class="surf-guts-lbl">LIVE EXECUTION TRACE</span>
+            <span class="surf-guts-cnt">${actionItems.length} ${actionItems.length === 1 ? "action" : "actions"}</span>
+          </div>
+          <div class="surf-trace-list surf-live-trace-list">${rows}</div>
+        </div>`);
+      }
+      if (steps.length) {
+        const rows = steps.map((s) => `<div class="surf-step-row is-${esc(s.status || "pending")}">${stepGlyphHTML(s.status)}<span class="surf-step-title">${esc(s.title)}</span></div>`).join("");
+        gutsSections.push(`<div class="surf-guts-sec">
+          <div class="surf-guts-head">
+            <span class="surf-tr-cat is-plan">PLAN</span>
+            <span class="surf-guts-cnt">${doneCount}/${steps.length} done</span>
+          </div>
+          <div class="surf-tr-plan">${rows}</div>
+        </div>`);
+      }
+      if (gutsSections.length) {
+        parts.push(`<div class="surf-live-guts">${gutsSections.join("")}</div>`);
+      }
     }
   }
   if (queued.length) {
     const qRows = queued.map((q) => `<div class="surf-queue-row" title="${esc(q)}"><span class="surf-queue-badge">↳ Queued</span><span class="surf-queue-text">${esc(q)}</span></div>`).join("");
     parts.push(`<div class="surf-queue-list">${qRows}</div>`);
   }
+  statusEl._rendering = true;
   statusEl.innerHTML = parts.join("");
+  statusEl._rendering = false;
 }
 
 export function renderPaneSurface(pane) {
@@ -2371,16 +2790,12 @@ export function renderPaneSurface(pane) {
 
   const sc = wrap.querySelector(".surf-scroll");
   const q = (st.searchQuery || "").trim();
-  const lastTurn = st.turns.length ? st.turns[st.turns.length - 1] : null;
-  const lastTxt = lastTurn ? (lastTurn.Text || lastTurn.text || "") : "";
   const sig = [
     sessionKey(sess),
     st.loading ? "L" : "",
     st.error || "",
-    st.turns.length,
-    lastTxt.length,
-    lastTxt.slice(-48),
-    lastTurn ? (lastTurn.Time || lastTurn.time || "") : "",
+    turnsSignature(st.turns),
+    st.traceExpandAll ? "E1" : "E0",
     q,
     st.searchIdx,
   ].join("|");
@@ -2401,14 +2816,25 @@ export function renderPaneSurface(pane) {
   } else {
     const blocks = [];
     let toolBatch = [];
+    let traceClusterNum = 0;
     const flushTools = () => {
       if (!toolBatch.length) return;
-      const firstLine = (toolBatch[0].text || "").split("\n")[0].slice(0, 76);
-      const lbl = toolBatch.length === 1
-        ? `▸ ${firstLine || "action"}`
-        : `▸ ${toolBatch.length} actions · ${firstLine || "expand"}`;
-      const body = toolBatch.map((it) => `<div class="chat-tool-item">${applyHighlight(it.text, q)}</div>`).join("");
-      blocks.push(`<details class="surf-tools"${q ? " open" : ""}><summary title="Click to expand or collapse tool output">${esc(lbl)}</summary>${body}</details>`);
+      const legacyItems = toolBatch.map((it, idx) => ({
+        kind: "tool",
+        id: `legacy_${traceClusterNum}_${idx}`,
+        category: "tool",
+        summary: (it.text || "").split("\n")[0].slice(0, 76) || "Tool output",
+        output: it.text || "",
+        status: "done",
+      }));
+      const ck = `c:${traceClusterNum++}`;
+      blocks.push(renderTraceClusterHTML(legacyItems, ck, {
+        q,
+        sess,
+        openSet: st.openTraces,
+        closedSet: st.closedTraces,
+        expandAll: st.traceExpandAll,
+      }));
       toolBatch = [];
     };
 
@@ -2417,6 +2843,19 @@ export function renderPaneSurface(pane) {
       const role = t.Role || t.role || "?";
       const text = t.Text || t.text || "";
       const ts = t.Time || t.time || "";
+      const traceItems = Array.isArray(t.trace || t.Trace) ? (t.trace || t.Trace) : null;
+      if (role === "trace" && traceItems && traceItems.length) {
+        flushTools();
+        const ck = `c:${traceClusterNum++}`;
+        blocks.push(renderTraceClusterHTML(traceItems, ck, {
+          q,
+          sess,
+          openSet: st.openTraces,
+          closedSet: st.closedTraces,
+          expandAll: st.traceExpandAll,
+        }));
+        continue;
+      }
       if (role === "tool" || role === "toolResult") {
         toolBatch.push({ role, text, ts });
         continue;
@@ -2441,7 +2880,8 @@ export function renderPaneSurface(pane) {
       } else if (role === "screen") {
         blocks.push(`<div class="surf-screen"><div class="surf-screen-head">Screen capture</div><pre>${applyHighlight(text, q)}</pre></div>`);
       } else {
-        blocks.push(`<div class="surf-output">${renderMarkdown(text, q, sess)}</div>`);
+        const metaHTML = renderAssistantMetaHTML(t);
+        blocks.push(`<div class="surf-output">${renderMarkdown(text, q, sess)}${metaHTML}</div>`);
       }
     }
     flushTools();
@@ -2449,7 +2889,9 @@ export function renderPaneSurface(pane) {
     streamHTML = `<div class="surf-stream">${blocks.join("")}</div>`;
   }
 
+  sc._rendering = true;
   sc.innerHTML = streamHTML;
+  sc._rendering = false;
 
   const cntEl = wrap.querySelector(".surf-search-cnt");
   if (q) {

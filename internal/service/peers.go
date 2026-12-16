@@ -161,13 +161,26 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 	if !ok || !validPeerSessionID(id) {
 		return nil, session.LiveStatus{}, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
 	}
-	cmd, err := remoteAXCommand(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
+	args := []string{"read", id, "--limit", strconv.Itoa(limit), "--format", "json"}
+	if includeTools {
+		args = append(args, "--trace")
+	}
+	cmd, err := remoteAXCommand(h, false, args...)
 	if err != nil {
 		return nil, session.LiveStatus{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
-	defer cancel()
-	out, err := execRemoteHost(ctx, cmd)
+	pctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
+	out, err := execRemoteHost(pctx, cmd)
+	cancel()
+	if err != nil && includeTools && strings.Contains(err.Error(), `unknown flag "--trace"`) {
+		fallbackCmd, fErr := remoteAXCommand(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
+		if fErr != nil {
+			return nil, session.LiveStatus{}, fErr
+		}
+		fctx, fCancel := context.WithTimeout(ctx, peerFetchTimeout)
+		out, err = execRemoteHost(fctx, fallbackCmd)
+		fCancel()
+	}
 	if err != nil {
 		return nil, session.LiveStatus{}, peerExecErr("read peer Session", host, err)
 	}
@@ -184,11 +197,23 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 	}
 	turns := make([]session.Turn, 0, len(row.Turns))
 	for _, turn := range row.Turns {
-		if !includeTools && turn.Role == "tool" {
+		if !includeTools && (turn.Role == "tool" || turn.Role == "trace") {
 			continue
 		}
 		at, _ := time.Parse(time.RFC3339Nano, turn.Ts)
-		turns = append(turns, session.Turn{Role: turn.Role, Text: turn.Text, Time: at})
+		var tok *session.NormTokens
+		if turn.Tokens.In != 0 || turn.Tokens.Out != 0 || turn.Tokens.CacheRead != 0 || turn.Tokens.CacheWrite != 0 {
+			cp := turn.Tokens
+			tok = &cp
+		}
+		turns = append(turns, session.Turn{
+			Role:   turn.Role,
+			Text:   turn.Text,
+			Time:   at,
+			Model:  turn.Model,
+			Tokens: tok,
+			Trace:  turn.Trace,
+		})
 	}
 	var ls session.LiveStatus
 	if row.LiveStatus != nil {

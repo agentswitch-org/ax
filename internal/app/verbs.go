@@ -318,6 +318,7 @@ type readOpts struct {
 	withContent bool
 	active      bool
 	fromNow     bool
+	trace       bool
 	format      string
 	events      map[string]bool
 	timeout     time.Duration
@@ -521,8 +522,8 @@ func parseReadArgs(args []string) (readOpts, string) {
 	var events, id string
 	pos, err := parseFlags(args, map[string]any{
 		"--since": &o.since, "--limit": &o.limit, "--follow": &o.follow, "--active": &o.active,
-		"--from-now": &o.fromNow, "--with-content": &o.withContent, "--format": &o.format,
-		"--timeout": &o.timeout, "--events": &events,
+		"--from-now": &o.fromNow, "--with-content": &o.withContent, "--trace": &o.trace,
+		"--format": &o.format, "--timeout": &o.timeout, "--events": &events,
 	}, true)
 	exitOnError(err, 2, "ax read:")
 	if o.format != "json" && o.format != "text" {
@@ -548,6 +549,32 @@ func parseReadArgs(args []string) (readOpts, string) {
 }
 
 func readOnce(target follow.Target, o readOpts, ls *session.LiveStatus) {
+	if o.trace && o.format == "json" {
+		limit := o.limit
+		if limit <= 0 {
+			limit = 200
+		}
+		rawTurns := session.RecentTurnsWithTrace(target.Format, target.ID, target.File, target.Database, target.Isolated, limit)
+		turns := make([]session.NormTurn, 0, len(rawTurns))
+		for i, t := range rawTurns {
+			nt := session.NormTurn{
+				Seq:   i + 1,
+				Role:  t.Role,
+				Model: t.Model,
+				Text:  t.Text,
+				Trace: t.Trace,
+			}
+			if !t.Time.IsZero() {
+				nt.Ts = t.Time.UTC().Format(time.RFC3339Nano)
+			}
+			if t.Tokens != nil {
+				nt.Tokens = *t.Tokens
+			}
+			turns = append(turns, nt)
+		}
+		exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: target.ID, Turns: turns, Cursor: target.Cursor(), LiveStatus: ls}), 1, "ax:")
+		return
+	}
 	since := o.since
 	if o.fromNow {
 		since = target.Cursor()

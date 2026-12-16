@@ -161,6 +161,7 @@ function helpGridData() {
           ["Ctrl-s z / x", "zoom pane / close pane"],
           ["Ctrl-s n / p / c", "next / prev / new Target"],
           ["Ctrl-s t / t", "toggle pane between Pretty & PTY"],
+          ["e", "expand / collapse execution traces in Pretty"],
           ["F", "fork active Session (host / harness / model)"],
           ["Ctrl-s a", "return to Sessions list"],
         ],

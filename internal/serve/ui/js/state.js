@@ -1265,7 +1265,20 @@ export function turnsSignature(turns) {
   if (!turns || !turns.length) return "0";
   const last = turns[turns.length - 1];
   const txt = String(last.Text || last.text || "");
-  return `${turns.length}|${txt.length}|${txt.slice(-48)}|${last.Time || last.time || ""}`;
+  const tr = Array.isArray(last.trace || last.Trace) ? (last.trace || last.Trace) : null;
+  let trSig = "";
+  if (tr && tr.length) {
+    trSig = tr.map((it) => `${it.kind || ""}:${it.status || ""}:${(it.text || "").length}:${(it.input || "").length}:${(it.output || "").length}:${(it.steps || []).length}`).join(",");
+  }
+  let totalTrace = 0;
+  for (let i = Math.max(0, turns.length - 6); i < turns.length; i++) {
+    const arr = turns[i].trace || turns[i].Trace;
+    if (Array.isArray(arr)) {
+      totalTrace += arr.length;
+      for (const it of arr) totalTrace += (it.output || "").length + (it.status === "running" ? 1 : 0);
+    }
+  }
+  return `${turns.length}|${last.Role || last.role || ""}|${txt.length}|${txt.slice(-48)}|${last.Time || last.time || ""}|${totalTrace}|${trSig}`;
 }
 
 

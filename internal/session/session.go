@@ -858,9 +858,12 @@ func ParseByFormat(format, path string) *Session {
 }
 
 type Turn struct {
-	Role string
-	Text string
-	Time time.Time
+	Role   string
+	Text   string
+	Time   time.Time
+	Model  string      `json:"model,omitempty"`
+	Tokens *NormTokens `json:"tokens,omitempty"`
+	Trace  []TraceItem `json:"trace,omitempty"`
 }
 
 func RecentTextForSession(format, id, path string, n int, includeTools ...bool) []Turn {

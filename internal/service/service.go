@@ -768,7 +768,12 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 				return turns, ls, nil
 			}
 			format := cmp.Or(sess.Format, sess.Harness)
-			turns := session.RecentTextForSession(format, sess.ID, sess.File, limit, includeTools)
+			var turns []session.Turn
+			if includeTools {
+				turns = session.RecentTurnsWithTrace(format, sess.ID, sess.File, sess.Database, sess.Isolated, limit)
+			} else {
+				turns = session.RecentTextForSession(format, sess.ID, sess.File, limit, false)
+			}
 			ls := s.localLiveStatus(cfg, m, sess, sessions)
 			return turns, ls, nil
 		}

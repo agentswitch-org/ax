@@ -7,12 +7,13 @@ import (
 )
 
 type NormTurn struct {
-	Seq    int        `json:"seq"`
-	Role   string     `json:"role"`
-	Model  string     `json:"model,omitempty"`
-	Ts     string     `json:"ts,omitempty"`
-	Text   string     `json:"text,omitempty"`
-	Tokens NormTokens `json:"tokens"`
+	Seq    int         `json:"seq"`
+	Role   string      `json:"role"`
+	Model  string      `json:"model,omitempty"`
+	Ts     string      `json:"ts,omitempty"`
+	Text   string      `json:"text,omitempty"`
+	Tokens NormTokens  `json:"tokens"`
+	Trace  []TraceItem `json:"trace,omitempty"`
 }
 
 type NormTokens struct {

@@ -700,6 +700,51 @@ func TestServeForkEndpoint(t *testing.T) {
 	}
 }
 
+func TestServeTurnsIncludesStructuredTraceAndLiveGuts(t *testing.T) {
+	srv, _, mu, sessions := newTestServer(t, false)
+	const tok = "test-secret-token-0123456789abcdef"
+
+	mu.Lock()
+	transcriptPath := (*sessions)[0].File
+	mu.Unlock()
+	raw := strings.Join([]string{
+		`{"type":"user","timestamp":"2026-12-16T05:00:00Z","message":{"role":"user","content":"trace test"}}`,
+		`{"type":"assistant","timestamp":"2026-12-16T05:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"thinking","thinking":"Investigating trace extraction.\nChecking edge cases."},{"type":"tool_use","id":"tr1","name":"Bash","input":{"command":"go test ./..."}}]}}`,
+		`{"type":"user","timestamp":"2026-12-16T05:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tr1","content":"PASS"}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-16T05:00:03Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tr2","name":"Read","input":{"file_path":"/work/trace.go"}}]}}`,
+	}, "\n")
+	if err := os.WriteFile(transcriptPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("GET", "/api/v1/sessions/s1/turns?limit=20&tools=1", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET turns = %d %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Turns      []session.Turn      `json:"turns"`
+		LiveStatus *session.LiveStatus `json:"live_status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Turns) != 2 || payload.Turns[1].Role != "trace" || len(payload.Turns[1].Trace) != 3 {
+		t.Fatalf("unexpected trace turns: %+v", payload.Turns)
+	}
+	if payload.Turns[1].Trace[0].Kind != "thought" || !strings.Contains(payload.Turns[1].Trace[0].Text, "Checking edge cases.") {
+		t.Fatalf("unexpected thought in HTTP trace: %+v", payload.Turns[1].Trace[0])
+	}
+	if payload.Turns[1].Trace[1].Output != "PASS" || payload.Turns[1].Trace[2].Status != "running" {
+		t.Fatalf("unexpected tools in HTTP trace: %+v", payload.Turns[1].Trace)
+	}
+	if payload.LiveStatus == nil || !strings.Contains(payload.LiveStatus.Thinking, "Checking edge cases.") || len(payload.LiveStatus.Active) != 3 {
+		t.Fatalf("unexpected live_status guts: %+v", payload.LiveStatus)
+	}
+}
+
 func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
