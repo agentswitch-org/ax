@@ -1821,6 +1821,42 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   font-size: 11px;
   color: var(--dimmer);
 }
+.set-check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface-1);
+  color: var(--fg);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 90ms ease, border-color 90ms ease;
+}
+.set-check-row:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+.set-checkbox {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.theme-random-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 8px 11px;
+  border: 1px solid var(--border-focus);
+  border-radius: 3px;
+  background: var(--hl-focus-bg);
+}
 .theme-auto-rows {
   display: flex;
   flex-direction: column;

@@ -552,7 +552,7 @@ func TestWebThemeProfilesAndSelection(t *testing.T) {
 		t.Fatalf("unknown webTheme PATCH = %d, want 400", badRec.Code)
 	}
 
-	autoReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"webThemeAuto":true,"webThemeDark":"og-steam","webThemeLight":"win95"}`))
+	autoReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"webThemeAuto":true,"webThemeRandom":true,"webThemeDark":"og-steam","webThemeLight":"win95"}`))
 	autoReq.Header.Set("Authorization", "Bearer "+tok)
 	autoRec := httptest.NewRecorder()
 	srv.ServeHTTP(autoRec, autoReq)
@@ -582,7 +582,7 @@ func TestWebThemeProfilesAndSelection(t *testing.T) {
 	if snap.WebTheme.Active != "my-custom" || len(snap.WebTheme.Profiles) != 8 || !strings.HasSuffix(snap.WebTheme.ThemesDir, "themes") {
 		t.Fatalf("unexpected web_theme snapshot: active=%q profiles=%d dir=%q", snap.WebTheme.Active, len(snap.WebTheme.Profiles), snap.WebTheme.ThemesDir)
 	}
-	if !snap.UIPrefs.WebThemeAuto || snap.UIPrefs.WebThemeDark != "og-steam" || snap.UIPrefs.WebThemeLight != "win95" {
+	if !snap.UIPrefs.WebThemeAuto || !snap.UIPrefs.WebThemeRandom || snap.UIPrefs.WebThemeDark != "og-steam" || snap.UIPrefs.WebThemeLight != "win95" {
 		t.Fatalf("unexpected webThemeAuto prefs: %+v", snap.UIPrefs)
 	}
 }

@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, pickRandomBuiltInTheme, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
@@ -1338,6 +1338,8 @@ export function selectThemeProfile(id, persist = true) {
   const profiles = S.webTheme?.profiles || [];
   const prof = profiles.find((p) => p.id === id);
   S.themeAuto = false;
+  S.themeRandom = false;
+  S.randomThemeId = "";
   if (prof) {
     S.themeId = prof.id;
     if (prof.appearance === "light") S.themeLight = prof.id;
@@ -1357,23 +1359,59 @@ export function setThemeAutoMode(enabled, opts = {}, persist = true) {
   const profiles = S.webTheme?.profiles || [];
   if (opts.darkId) S.themeDark = opts.darkId;
   if (opts.lightId) S.themeLight = opts.lightId;
+  if (opts.darkId || opts.lightId) {
+    S.themeRandom = false;
+    S.randomThemeId = "";
+  }
   const nextAuto = !!enabled;
-  if (!nextAuto && S.themeAuto) {
+  if (!nextAuto && S.themeAuto && !S.themeRandom) {
     const current = activeThemeProfile();
     if (current) S.themeId = current.id;
   } else if (nextAuto && !S.themeAuto) {
-    const current = activeThemeProfile();
-    if (current) {
-      if (current.appearance === "light" && !opts.lightId && !profiles.some((p) => p.id === S.themeLight)) {
-        S.themeLight = current.id;
-      } else if (current.appearance !== "light" && !opts.darkId && !profiles.some((p) => p.id === S.themeDark)) {
-        S.themeDark = current.id;
+    if (S.themeRandom) {
+      S.randomThemeId = "";
+    } else {
+      const current = activeThemeProfile();
+      if (current) {
+        if (current.appearance === "light" && !opts.lightId && !profiles.some((p) => p.id === S.themeLight)) {
+          S.themeLight = current.id;
+        } else if (current.appearance !== "light" && !opts.darkId && !profiles.some((p) => p.id === S.themeDark)) {
+          S.themeDark = current.id;
+        }
       }
     }
   }
   S.themeAuto = nextAuto;
   applyResolvedTheme();
   saveWebThemePref(persist);
+  applyTermTheme();
+  renderNavbar();
+  if (S.target) renderTargetBar();
+}
+
+export function setThemeRandomMode(enabled, persist = true) {
+  const nextRandom = !!enabled;
+  const current = activeThemeProfile();
+  if (nextRandom) {
+    S.themeRandom = true;
+    pickRandomBuiltInTheme(S.webTheme?.profiles || [], current?.id || "", S.themeAuto);
+  } else {
+    S.themeRandom = false;
+    S.randomThemeId = "";
+    if (!S.themeAuto && current) S.themeId = current.id;
+  }
+  applyResolvedTheme();
+  saveWebThemePref(persist);
+  applyTermTheme();
+  renderNavbar();
+  if (S.target) renderTargetBar();
+}
+
+export function rollRandomTheme() {
+  if (!S.themeRandom) return;
+  const current = activeThemeProfile();
+  pickRandomBuiltInTheme(S.webTheme?.profiles || [], current?.id || "", S.themeAuto);
+  applyResolvedTheme();
   applyTermTheme();
   renderNavbar();
   if (S.target) renderTargetBar();

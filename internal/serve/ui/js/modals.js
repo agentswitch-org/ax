@@ -1,6 +1,6 @@
 import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, canMutateSession, colWidth, esc, flash, harnessClass, isMobile, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, systemAppearance, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectedLocRow, unusedClosedLocations } from "./locations.js";
-import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession, selectThemeProfile, setThemeAutoMode } from "./sessions.js";
+import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
@@ -1482,7 +1482,19 @@ export function renderSettingsModal() {
   const sunIcon = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
 
   let themeControlHTML = "";
-  if (S.themeAuto) {
+  if (S.themeRandom) {
+    const rolled = activeProf;
+    const rollMeta = rolled ? `${rolled.appearance === "light" ? "light" : "dark"} · predefined` : "";
+    const rollIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`;
+    themeControlHTML = `<div class="theme-random-card">
+      ${themeSwatchesHTML(rolled)}
+      <span class="theme-card-text">
+        <span class="theme-card-name">${esc(rolled?.name || rolled?.id || "Random")}</span>
+        <span class="theme-card-meta">${esc(rollMeta)}</span>
+      </span>
+      <button type="button" class="term-btn sm ghost" id="set-theme-roll" title="Pick another predefined theme now">${rollIcon}Roll</button>
+    </div>`;
+  } else if (S.themeAuto) {
     const darkProf = profileForAppearance(S.themeDark, "dark", profiles);
     const lightProf = profileForAppearance(S.themeLight, "light", profiles);
     const darkOpts = themeOptionsFor(profiles, "dark", darkProf?.id);
@@ -1519,7 +1531,12 @@ export function renderSettingsModal() {
     themeControlHTML = `<div class="theme-grid">${cards || '<div class="c-dim">No theme profiles loaded.</div>'}</div>`;
   }
 
-  const headRight = S.themeAuto ? `System · ${sysMode}` : `${profiles.length} available`;
+  const headRight = S.themeRandom
+    ? (S.themeAuto ? `Random · ${sysMode}` : "Random on reload")
+    : (S.themeAuto ? `System · ${sysMode}` : `${profiles.length} available`);
+  const randomSub = S.themeAuto
+    ? `Pick a random built-in ${sysMode} theme on each reload`
+    : "Pick a random built-in theme on each reload";
   const body = `<div class="set-section">
     <div class="set-sec-head">
       <span class="set-sec-title">Theme</span>
@@ -1532,6 +1549,13 @@ export function renderSettingsModal() {
       </span>
       <span class="ns-switch${S.themeAuto ? " on" : ""}"><span class="ns-toggle-pill"></span></span>
     </button>
+    <label class="set-check-row" for="set-theme-random">
+      <input type="checkbox" class="set-checkbox" id="set-theme-random"${S.themeRandom ? " checked" : ""}>
+      <span class="set-toggle-text">
+        <span class="set-toggle-title">Random theme on reload</span>
+        <span class="set-toggle-sub">${esc(randomSub)}</span>
+      </span>
+    </label>
     ${themeControlHTML}
     <div class="set-file-row">
       <span class="c-dimmer">Custom profiles:</span>
@@ -1569,6 +1593,14 @@ export function renderSettingsModal() {
 
   $("set-theme-auto")?.addEventListener("click", () => {
     setThemeAutoMode(!S.themeAuto, {}, !S.readOnly);
+    renderSettingsModal();
+  });
+  $("set-theme-random")?.addEventListener("change", (e) => {
+    setThemeRandomMode(e.target.checked, !S.readOnly);
+    renderSettingsModal();
+  });
+  $("set-theme-roll")?.addEventListener("click", () => {
+    rollRandomTheme();
     renderSettingsModal();
   });
   $("set-theme-dark")?.addEventListener("change", (e) => {

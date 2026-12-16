@@ -20,6 +20,7 @@ type Prefs struct {
 	Layout                string                  `json:"layout,omitempty"`
 	WebTheme              string                  `json:"webTheme,omitempty"`
 	WebThemeAuto          bool                    `json:"webThemeAuto,omitempty"`
+	WebThemeRandom        bool                    `json:"webThemeRandom,omitempty"`
 	WebThemeDark          string                  `json:"webThemeDark,omitempty"`
 	WebThemeLight         string                  `json:"webThemeLight,omitempty"`
 	GroupBy               string                  `json:"groupBy,omitempty"`
@@ -47,6 +48,7 @@ type Patch struct {
 	Layout                *string                  `json:"layout,omitempty"`
 	WebTheme              *string                  `json:"webTheme,omitempty"`
 	WebThemeAuto          *bool                    `json:"webThemeAuto,omitempty"`
+	WebThemeRandom        *bool                    `json:"webThemeRandom,omitempty"`
 	WebThemeDark          *string                  `json:"webThemeDark,omitempty"`
 	WebThemeLight         *string                  `json:"webThemeLight,omitempty"`
 	GroupBy               *string                  `json:"groupBy,omitempty"`
@@ -141,6 +143,9 @@ func Update(patch Patch) (Prefs, error) {
 		if patch.WebThemeAuto != nil {
 			p.WebThemeAuto = *patch.WebThemeAuto
 		}
+		if patch.WebThemeRandom != nil {
+			p.WebThemeRandom = *patch.WebThemeRandom
+		}
 		if patch.WebThemeDark != nil {
 			p.WebThemeDark = *patch.WebThemeDark
 		}
@@ -200,6 +205,7 @@ func Equal(a, b Prefs) bool {
 		a.Layout == b.Layout &&
 		a.WebTheme == b.WebTheme &&
 		a.WebThemeAuto == b.WebThemeAuto &&
+		a.WebThemeRandom == b.WebThemeRandom &&
 		a.WebThemeDark == b.WebThemeDark &&
 		a.WebThemeLight == b.WebThemeLight &&
 		a.GroupBy == b.GroupBy &&

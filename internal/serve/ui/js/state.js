@@ -69,6 +69,8 @@ export const S = {
   theme: readStore("ax_ui_theme", "dark") || "dark",
   themeId: readStore("ax_ui_theme_id") || readStore("ax_ui_theme", "dark") || "dark",
   themeAuto: readStore("ax_ui_theme_auto") === "1",
+  themeRandom: readStore("ax_ui_theme_random") === "1",
+  randomThemeId: "",
   themeDark: readStore("ax_ui_theme_dark") || readStore("ax_ui_last_dark") || "dark",
   themeLight: readStore("ax_ui_theme_light") || readStore("ax_ui_last_light") || "light",
   muxFilter: "", // "" = all active muxes, or specific mux name
@@ -186,9 +188,37 @@ export function profileForAppearance(wantId, appearance, profiles = S.webTheme?.
     || profiles[0];
 }
 
+export function pickRandomBuiltInTheme(profiles = S.webTheme?.profiles || [], excludeId = "", matchSystem = S.themeAuto) {
+  if (!profiles.length) return null;
+  let pool = profiles.filter((p) => p && p.built_in);
+  if (!pool.length) pool = [...profiles];
+  if (matchSystem) {
+    const wantLight = systemAppearance() === "light";
+    const matched = pool.filter((p) => (p.appearance === "light") === wantLight);
+    if (matched.length) pool = matched;
+  }
+  const avoid = excludeId || readStore("ax_ui_last_random", "");
+  const filtered = pool.length > 1 && avoid ? pool.filter((p) => p.id !== avoid) : pool;
+  const list = filtered.length ? filtered : pool;
+  const chosen = list[Math.floor(Math.random() * list.length)];
+  if (chosen) {
+    S.randomThemeId = chosen.id;
+    writeStore("ax_ui_last_random", chosen.id);
+  }
+  return chosen || null;
+}
+
 export function activeThemeProfile() {
   const profiles = S.webTheme?.profiles || [];
   if (!profiles.length) return null;
+  if (S.themeRandom) {
+    const wantLight = systemAppearance() === "light";
+    let prof = S.randomThemeId
+      ? profiles.find((p) => p.id === S.randomThemeId && p.built_in && (!S.themeAuto || (p.appearance === "light") === wantLight))
+      : null;
+    if (!prof) prof = pickRandomBuiltInTheme(profiles, "", S.themeAuto);
+    if (prof) return prof;
+  }
   if (S.themeAuto) {
     const mode = systemAppearance();
     return profileForAppearance(mode === "light" ? S.themeLight : S.themeDark, mode, profiles);
@@ -253,7 +283,7 @@ export function applyThemeProfile(profile, tokens = null) {
   if (!profile || !profile.colors) return;
   const isLight = profile.appearance === "light";
   S.theme = isLight ? "light" : "dark";
-  if (!S.themeAuto) {
+  if (!S.themeAuto && !S.themeRandom) {
     S.themeId = profile.id;
     writeStore("ax_ui_theme_id", S.themeId);
   }
@@ -349,6 +379,7 @@ export function applyResolvedTheme(tokens = null) {
 
 export function saveWebThemePref(persist = true) {
   writeStore("ax_ui_theme_auto", S.themeAuto ? "1" : "0");
+  writeStore("ax_ui_theme_random", S.themeRandom ? "1" : "0");
   writeStore("ax_ui_theme_dark", S.themeDark || "dark");
   writeStore("ax_ui_theme_light", S.themeLight || "light");
   writeStore("ax_ui_theme_id", S.themeId || "dark");
@@ -361,6 +392,7 @@ export function saveWebThemePref(persist = true) {
     persistUIPrefs({
       webTheme: S.themeId || "dark",
       webThemeAuto: !!S.themeAuto,
+      webThemeRandom: !!S.themeRandom,
       webThemeDark: S.themeDark || "dark",
       webThemeLight: S.themeLight || "light",
     });
@@ -374,6 +406,7 @@ export function syncWebThemeFromSnapshot(snap, force = false) {
     web_theme: snap.web_theme,
     webTheme: prefs.webTheme || "",
     webThemeAuto: !!prefs.webThemeAuto,
+    webThemeRandom: !!prefs.webThemeRandom,
     webThemeDark: prefs.webThemeDark || "",
     webThemeLight: prefs.webThemeLight || "",
   });
@@ -387,11 +420,15 @@ export function syncWebThemeFromSnapshot(snap, force = false) {
     const manualProf = profiles.find((p) => p.id === manualId);
     S.themeId = manualProf ? manualProf.id : (profiles[0]?.id || "dark");
     S.themeAuto = !!prefs.webThemeAuto;
+    const nextRandom = !!prefs.webThemeRandom;
+    if (!nextRandom) S.randomThemeId = "";
+    S.themeRandom = nextRandom;
     const fallbackDark = manualProf && manualProf.appearance !== "light" ? manualProf.id : "dark";
     const fallbackLight = manualProf && manualProf.appearance === "light" ? manualProf.id : "light";
     S.themeDark = profileForAppearance(prefs.webThemeDark || fallbackDark, "dark", profiles)?.id || "dark";
     S.themeLight = profileForAppearance(prefs.webThemeLight || fallbackLight, "light", profiles)?.id || "light";
     writeStore("ax_ui_theme_auto", S.themeAuto ? "1" : "0");
+    writeStore("ax_ui_theme_random", S.themeRandom ? "1" : "0");
     writeStore("ax_ui_theme_dark", S.themeDark);
     writeStore("ax_ui_theme_light", S.themeLight);
     writeStore("ax_ui_theme_id", S.themeId);
@@ -1102,6 +1139,7 @@ export function initThemeAndViewport(onMobileChange, onThemeChange) {
   });
   COLOR_SCHEME_MQ.addEventListener("change", () => {
     if (!S.themeAuto) return;
+    if (S.themeRandom) S.randomThemeId = "";
     applyResolvedTheme();
     if (onThemeChange) onThemeChange();
   });
