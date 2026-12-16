@@ -778,10 +778,10 @@ func sanitizePortableConversation(conv convert.Conversation) convert.Conversatio
 	}
 }
 
-func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.Conversation, error) {
+func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.Conversation, *peerlink.Conn, error) {
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
-		return convert.Conversation{}, err
+		return convert.Conversation{}, nil, err
 	}
 	rctx, cancel := context.WithTimeout(ctx, forkTransferTimeout)
 	defer cancel()
@@ -791,11 +791,11 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.C
 		if errors.As(err, &re) && strings.Contains(re.Message, "unknown rpc method") {
 			var legacy peerlink.ExportIRRes
 			if lErr := rp.conn.Call(rctx, peerlink.MethodExportIR, peerlink.ExportIRReq{SessionID: id}, &legacy); lErr != nil {
-				return convert.Conversation{}, mapRelayErr("export peer Session", host, lErr)
+				return convert.Conversation{}, nil, mapRelayErr("export peer Session", host, lErr)
 			}
-			return sanitizePortableConversation(legacy.Conversation), nil
+			return sanitizePortableConversation(legacy.Conversation), rp.conn, nil
 		}
-		return convert.Conversation{}, mapRelayErr("export peer Session", host, err)
+		return convert.Conversation{}, nil, mapRelayErr("export peer Session", host, err)
 	}
 	if beginRes.Size < 0 || beginRes.Size > maxForkIRBytes {
 		if beginRes.HandleID != "" {
@@ -803,7 +803,7 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.C
 			_ = rp.conn.Call(cctx, peerlink.MethodExportIRClose, peerlink.ExportIRCloseReq{HandleID: beginRes.HandleID}, nil)
 			ccancel()
 		}
-		return convert.Conversation{}, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
+		return convert.Conversation{}, nil, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
 	}
 	if beginRes.HandleID != "" && !beginRes.EOF {
 		defer func() {
@@ -814,7 +814,7 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.C
 	}
 	var buf bytes.Buffer
 	if int64(len(beginRes.Data)) > maxForkIRBytes {
-		return convert.Conversation{}, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
+		return convert.Conversation{}, nil, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
 	}
 	if len(beginRes.Data) > 0 {
 		buf.Write(beginRes.Data)
@@ -826,10 +826,10 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.C
 				HandleID: beginRes.HandleID,
 				Limit:    peerlink.TransferChunkCap,
 			}, &chunk); err != nil {
-				return convert.Conversation{}, mapRelayErr("export peer Session", host, err)
+				return convert.Conversation{}, nil, mapRelayErr("export peer Session", host, err)
 			}
 			if int64(buf.Len())+int64(len(chunk.Data)) > maxForkIRBytes {
-				return convert.Conversation{}, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
+				return convert.Conversation{}, nil, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
 			}
 			if len(chunk.Data) > 0 {
 				buf.Write(chunk.Data)
@@ -838,24 +838,27 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.C
 				break
 			}
 			if len(chunk.Data) == 0 {
-				return convert.Conversation{}, fmt.Errorf("export peer Session on %s: truncated transfer", host)
+				return convert.Conversation{}, nil, fmt.Errorf("export peer Session on %s: truncated transfer", host)
 			}
 		}
 	}
 	if beginRes.Size > 0 && int64(buf.Len()) != beginRes.Size {
-		return convert.Conversation{}, fmt.Errorf("export peer Session on %s: incomplete transfer (%d/%d bytes)", host, buf.Len(), beginRes.Size)
+		return convert.Conversation{}, nil, fmt.Errorf("export peer Session on %s: incomplete transfer (%d/%d bytes)", host, buf.Len(), beginRes.Size)
 	}
 	var conv convert.Conversation
 	if err := json.Unmarshal(buf.Bytes(), &conv); err != nil {
-		return convert.Conversation{}, fmt.Errorf("export peer Session on %s: decode transcript: %w", host, err)
+		return convert.Conversation{}, nil, fmt.Errorf("export peer Session on %s: decode transcript: %w", host, err)
 	}
-	return sanitizePortableConversation(conv), nil
+	return sanitizePortableConversation(conv), rp.conn, nil
 }
 
-func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.ImportIRReq) (ForkResult, *peerlink.Conn, error) {
+func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.ImportIRReq, expectedConn *peerlink.Conn) (ForkResult, *peerlink.Conn, error) {
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
 		return ForkResult{}, nil, err
+	}
+	if expectedConn != nil && rp.conn != expectedConn {
+		return ForkResult{}, nil, fmt.Errorf("%w: peer connection changed during fork on %s", ErrNotFound, host)
 	}
 	payload, err := json.Marshal(sanitizePortableConversation(req.Conversation))
 	if err != nil {
@@ -1163,6 +1166,9 @@ func (s *Service) OpenRelayPTY(ctx context.Context, plan TerminalPlan, cols, row
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
 		return nil, err
+	}
+	if plan.peerRelayConn != nil && rp.conn != plan.peerRelayConn {
+		return nil, fmt.Errorf("%w: peer connection changed before attach", ErrNotFound)
 	}
 	st, err := rp.conn.OpenPTY(peerlink.PTYOpenReq{
 		SessionID:  remoteID,

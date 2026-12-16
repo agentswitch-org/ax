@@ -922,7 +922,7 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 		}
 		if ls.Empty() {
 			rtKey := host + "/" + cmp.Or(resolvedID, targetID)
-			if rt, ok := s.peerSessionRuntime(host, rtKey); ok {
+			if rt, ok := s.peerSessionRuntimeForOwner(host, rtKey, wantOwner, ownerConn, ownerTarget); ok {
 				ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
 			}
 		}

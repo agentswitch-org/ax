@@ -36,6 +36,8 @@ type TerminalPlan struct {
 	Options         TerminalOptions   `json:"-"`
 	location        mux.Location
 	paneID          string
+	peerSSHTarget   string
+	peerRelayConn   any
 }
 
 // TerminalOptions controls how a Session is attached into a browser PTY.
@@ -53,7 +55,7 @@ type TerminalOptions struct {
 //   - Live Herdr panes attach via `hc attach`.
 //   - Stopped local sessions resume into active tmux first (when available) so
 //     persistence stays in Layer 2, then attach via grouped tmux viewer.
-func (s *Service) peerSessionRuntime(host, key string) (state.Runtime, bool) {
+func (s *Service) peerSessionRuntimeForOwner(host, key, wantOwner string, wantConn any, wantTarget string) (state.Runtime, bool) {
 	if s.peers == nil {
 		return state.Runtime{}, false
 	}
@@ -61,6 +63,15 @@ func (s *Service) peerSessionRuntime(host, key string) (state.Runtime, bool) {
 	defer s.peers.mu.Unlock()
 	peer := s.peers.entries[host]
 	if peer == nil {
+		return state.Runtime{}, false
+	}
+	if wantOwner != "" && peer.ownerKind != "" && peer.ownerKind != wantOwner {
+		return state.Runtime{}, false
+	}
+	if wantOwner == "relay" && wantConn != nil && peer.ownerConn != nil && peer.ownerConn != wantConn {
+		return state.Runtime{}, false
+	}
+	if wantOwner == "ssh" && wantTarget != "" && peer.ownerTarget != "" && peer.ownerTarget != wantTarget {
 		return state.Runtime{}, false
 	}
 	if rt, ok := peer.runtimes[key]; ok {
@@ -71,11 +82,6 @@ func (s *Service) peerSessionRuntime(host, key string) (state.Runtime, bool) {
 		return pending.rt, true
 	}
 	return state.Runtime{}, false
-}
-
-func (s *Service) isPeerSessionLive(host, key string) bool {
-	rt, ok := s.peerSessionRuntime(host, key)
-	return ok && rt.State == state.Live
 }
 
 func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts TerminalOptions) (TerminalPlan, error) {
@@ -91,29 +97,43 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 		if pErr != nil {
 			return TerminalPlan{}, pErr
 		}
+		wantOwner := "ssh"
+		var (
+			rp         *relayPeer
+			wantConn   any
+			wantTarget string
+		)
+		if useRelay {
+			wantOwner = "relay"
+			rp, err = s.requireRelayConn(host)
+			if err != nil {
+				return TerminalPlan{}, err
+			}
+			wantConn = rp.conn
+		} else if h, ok := findConfiguredHost(cfg, host); ok {
+			wantTarget = sshTargetKey(h)
+		}
 		if opts.AttachOnly {
 			if opts.Yolo || strings.TrimSpace(opts.Args) != "" {
 				return TerminalPlan{}, fmt.Errorf("%w: attach-only terminal cannot apply resume options", ErrInvalidInput)
 			}
-			sess, _, err := s.resolveSession(cfg, id)
+			sess, _, err := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner)
 			if err != nil {
 				return TerminalPlan{}, err
 			}
-			if !s.isPeerSessionLive(host, session.Key(sess)) {
+			if rt, ok := s.peerSessionRuntimeForOwner(host, session.Key(sess), wantOwner, wantConn, wantTarget); !ok || rt.State != state.Live {
 				return TerminalPlan{}, fmt.Errorf("%w: Session is not live", ErrInvalidInput)
 			}
 		}
 		if useRelay {
-			if _, err := s.requireRelayConn(host); err != nil {
-				return TerminalPlan{}, err
-			}
 			key := host + "/" + remoteID
 			return TerminalPlan{
-				Label:     key,
-				Target:    host,
-				Mode:      "relay-pty",
-				SessionID: key,
-				Options:   opts,
+				Label:         key,
+				Target:        host,
+				Mode:          "relay-pty",
+				SessionID:     key,
+				Options:       opts,
+				peerRelayConn: rp.conn,
 			}, nil
 		}
 		return peerTerminalPlan(cfg, host, remoteID, opts)
@@ -198,7 +218,7 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 			if err != nil {
 				return TerminalPlan{}, err
 			}
-			if ready.NeedsTmuxResume || ready.Mode != plan.Mode || ready.paneID != plan.paneID || !sameTargetLocation(ready.location, plan.location) {
+			if ready.NeedsTmuxResume || ready.Mode != plan.Mode || ready.paneID != plan.paneID || !sameTargetLocation(ready.location, plan.location) || ready.peerSSHTarget != plan.peerSSHTarget || ready.peerRelayConn != plan.peerRelayConn {
 				return TerminalPlan{}, fmt.Errorf("%w: Session pane changed before attach", ErrNotFound)
 			}
 			return ready, nil
@@ -227,6 +247,10 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 		}
 		if useRelay {
 			return TerminalPlan{}, fmt.Errorf("%w: peer transport changed before attach", ErrNotFound)
+		}
+		h, ok := findConfiguredHost(cfg, host)
+		if !ok || (plan.peerSSHTarget != "" && sshTargetKey(h) != plan.peerSSHTarget) {
+			return TerminalPlan{}, fmt.Errorf("%w: peer endpoint changed before attach", ErrNotFound)
 		}
 		if err := peerResume(ctx, cfg, host, remoteID, ResumeOptions{
 			ID:      plan.SessionID,

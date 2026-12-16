@@ -1007,3 +1007,77 @@ func TestRepointedSSHHostRejectsStaleEndpointReport(t *testing.T) {
 		t.Fatalf("stale SSH endpoint launch leaked into repointed host pendingLaunches")
 	}
 }
+
+func TestFinalizeSessionTerminalRejectsRepointedSSHEndpoint(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	oldHost := config.Host{Name: "worker-a", Transport: "ssh old-box"}
+	newHost := config.Host{Name: "worker-a", Transport: "ssh new-box"}
+	var cfgMu sync.Mutex
+	curCfg := config.Config{Mux: "none", Hosts: []config.Host{oldHost}}
+	svc := New(Options{
+		Mux: mux.New("none"),
+		LoadConfig: func() (config.Config, error) {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
+			return curCfg, nil
+		},
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+
+	directPlan, err := svc.PlanSessionTerminal(t.Context(), "worker-a/sess-1", TerminalOptions{})
+	if err != nil {
+		t.Fatalf("PlanSessionTerminal direct: %v", err)
+	}
+	resumePlan, err := svc.PlanSessionTerminal(t.Context(), "worker-a/sess-1", TerminalOptions{Yolo: true})
+	if err != nil {
+		t.Fatalf("PlanSessionTerminal resume: %v", err)
+	}
+
+	cfgMu.Lock()
+	curCfg = config.Config{Mux: "none", Hosts: []config.Host{newHost}}
+	cfgMu.Unlock()
+
+	if _, err := svc.FinalizeSessionTerminal(t.Context(), directPlan); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FinalizeSessionTerminal direct err = %v, want ErrNotFound", err)
+	}
+	if _, err := svc.FinalizeSessionTerminal(t.Context(), resumePlan); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FinalizeSessionTerminal resume err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRelayTerminalAndImportRejectReplacedConn(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	svc := New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return config.Config{Mux: "none"}, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+
+	conn1 := &peerlink.Conn{}
+	unreg1, err := svc.ActivateRelayPeer("worker-a", "node-1", true, conn1, wire.Capability{OS: "darwin"})
+	if err != nil {
+		t.Fatalf("ActivateRelayPeer conn1: %v", err)
+	}
+	plan, err := svc.PlanSessionTerminal(t.Context(), "worker-a/sess-1", TerminalOptions{})
+	if err != nil {
+		t.Fatalf("PlanSessionTerminal relay: %v", err)
+	}
+
+	unreg1()
+	conn2 := &peerlink.Conn{}
+	unreg2, err := svc.ActivateRelayPeer("worker-a", "node-2", true, conn2, wire.Capability{OS: "darwin"})
+	if err != nil {
+		t.Fatalf("ActivateRelayPeer conn2: %v", err)
+	}
+	defer unreg2()
+
+	if _, err := svc.OpenRelayPTY(t.Context(), plan, 80, 24); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("OpenRelayPTY replaced conn err = %v, want ErrNotFound", err)
+	}
+	if _, err := svc.FinalizeSessionTerminal(t.Context(), plan); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FinalizeSessionTerminal replaced conn err = %v, want ErrNotFound", err)
+	}
+	if _, _, err := svc.relayImportIR(t.Context(), "worker-a", peerlink.ImportIRReq{Harness: "codex", Dir: "/work"}, conn1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relayImportIR replaced conn err = %v, want ErrNotFound", err)
+	}
+}

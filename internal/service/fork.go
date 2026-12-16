@@ -66,9 +66,12 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 	}
 
 	var (
-		srcHost string
-		srcSess session.Session
-		conv    convert.Conversation
+		srcHost      string
+		srcOwnerKind string
+		srcRelayConn *peerlink.Conn
+		srcSSHTarget string
+		srcSess      session.Session
+		conv         convert.Conversation
 	)
 	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
 		if pErr != nil {
@@ -79,12 +82,16 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		if useRelay {
 			wantOwner = "relay"
 		}
+		srcOwnerKind = wantOwner
 		if resolved, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner); rErr == nil {
 			srcSess = resolved
 		}
 		if useRelay {
-			conv, err = s.relayExportIR(ctx, host, remoteID)
+			conv, srcRelayConn, err = s.relayExportIR(ctx, host, remoteID)
 		} else {
+			if h, ok := findConfiguredHost(cfg, host); ok {
+				srcSSHTarget = sshTargetKey(h)
+			}
 			conv, err = peerExportIR(ctx, cfg, host, remoteID)
 		}
 		if err != nil {
@@ -232,7 +239,20 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		return res, nil
 	}
 
-	if s.isRelayHost(cfg, destHost) {
+	samePeerHost := srcHost != "" && destHost == srcHost
+	useDestRelay := s.isRelayHost(cfg, destHost)
+	var expectedRelayConn *peerlink.Conn
+	if samePeerHost {
+		if srcOwnerKind == "relay" {
+			useDestRelay = true
+			expectedRelayConn = srcRelayConn
+		} else if srcOwnerKind == "ssh" {
+			if useDestRelay {
+				return ForkResult{}, fmt.Errorf("%w: peer ownership changed during fork on %s", ErrNotFound, destHost)
+			}
+		}
+	}
+	if useDestRelay {
 		conv.Source.Dir = dstDir
 		if dstName != "" && conv.Source.Title == "" {
 			conv.Source.Title = dstName
@@ -249,7 +269,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			Location:     toPeerLinkLocation(opts.Location, destHost),
 			Launch:       shouldLaunch,
 			Focus:        opts.Focus,
-		})
+		}, expectedRelayConn)
 		if err != nil {
 			return ForkResult{}, err
 		}
@@ -270,6 +290,9 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 	dstHostCfg, ok := findConfiguredHost(cfg, destHost)
 	if !ok {
 		return ForkResult{}, fmt.Errorf("%w: unknown destination host %q", ErrInvalidInput, destHost)
+	}
+	if samePeerHost && srcOwnerKind == "ssh" && srcSSHTarget != "" && sshTargetKey(dstHostCfg) != srcSSHTarget {
+		return ForkResult{}, fmt.Errorf("%w: peer endpoint changed during fork on %s", ErrNotFound, destHost)
 	}
 	resolvedDir, dirErr := verifyRemoteDir(ctx, dstHostCfg, dstDir)
 	if dirErr != nil {

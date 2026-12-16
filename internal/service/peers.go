@@ -1248,6 +1248,7 @@ func peerTerminalPlan(cfg config.Config, host, id string, opts TerminalOptions) 
 		NeedsTmuxResume: needsResume,
 		SessionID:       key,
 		Options:         opts,
+		peerSSHTarget:   sshTargetKey(h),
 	}, nil
 }
 
