@@ -218,12 +218,15 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 		return TerminalPlan{}, err
 	}
 	if plan.Mode == "remote-ssh" {
-		host, remoteID, isPeer, _, pErr := s.resolvePeerKey(cfg, plan.SessionID)
+		host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, plan.SessionID)
 		if pErr != nil {
 			return TerminalPlan{}, pErr
 		}
 		if !isPeer {
 			return TerminalPlan{}, fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)
+		}
+		if useRelay {
+			return TerminalPlan{}, fmt.Errorf("%w: peer transport changed before attach", ErrNotFound)
 		}
 		if err := peerResume(ctx, cfg, host, remoteID, ResumeOptions{
 			ID:      plan.SessionID,

@@ -566,13 +566,17 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 		return nil, err
 	}
 
-	trimmedID := s.CanonicalSessionKey(id)
+	trimmedID := strings.TrimSpace(id)
 	if trimmedID != "" {
 		if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
 			if pErr != nil {
 				return nil, pErr
 			}
-			if _, _, err := s.resolveSessionFresh(ctx, cfg, trimmedID); err != nil {
+			wantOwner := "ssh"
+			if useRelay {
+				wantOwner = "relay"
+			}
+			if _, _, err := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner); err != nil {
 				return nil, err
 			}
 			if useRelay {
@@ -798,7 +802,11 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		if pErr != nil {
 			return nil, pErr
 		}
-		sess, _, err := s.resolveSessionFresh(ctx, cfg, host+"/"+remoteID)
+		wantOwner := "ssh"
+		if useRelay {
+			wantOwner = "relay"
+		}
+		sess, _, err := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner)
 		if err != nil {
 			return nil, err
 		}

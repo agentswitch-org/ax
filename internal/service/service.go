@@ -743,17 +743,28 @@ func (s *Service) recordLocalLaunchAlias(launchID, realID string) {
 }
 
 func (s *Service) resolveSessionFresh(ctx context.Context, cfg config.Config, id string) (session.Session, []session.Session, error) {
-	sess, sessions, err := s.resolveSession(cfg, id)
+	wantOwner := ""
+	if host, _, isPeer, err := splitPeerKey(id); isPeer && err == nil {
+		wantOwner = "ssh"
+		if s.isRelayHost(cfg, host) {
+			wantOwner = "relay"
+		}
+	}
+	return s.resolveSessionFreshForOwner(ctx, cfg, id, wantOwner)
+}
+
+func (s *Service) resolveSessionFreshForOwner(ctx context.Context, cfg config.Config, id, wantOwner string) (session.Session, []session.Session, error) {
+	sess, sessions, err := s.resolveSessionForOwner(cfg, id, wantOwner)
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return sess, sessions, err
 	}
 	if host, _, isPeer, pErr := splitPeerKey(id); isPeer && pErr == nil {
-		if s.isRelayHost(cfg, host) {
+		if wantOwner == "relay" || (wantOwner == "" && s.isRelayHost(cfg, host)) {
 			if s.relayRefreshNow(ctx, host) {
-				return s.resolveSession(cfg, id)
+				return s.resolveSessionForOwner(cfg, id, wantOwner)
 			}
 		} else if h, ok := findConfiguredHost(cfg, host); ok && s.refreshPeerNow(ctx, h) {
-			return s.resolveSession(cfg, id)
+			return s.resolveSessionForOwner(cfg, id, wantOwner)
 		}
 	}
 	return sess, sessions, err
@@ -868,41 +879,51 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 	if err != nil {
 		return nil, session.LiveStatus{}, err
 	}
+	if host, remoteID, isPeer, useRelay, pErr := s.resolvePeerKey(cfg, id); isPeer {
+		if pErr != nil {
+			return nil, session.LiveStatus{}, pErr
+		}
+		wantOwner := "ssh"
+		if useRelay {
+			wantOwner = "relay"
+		}
+		targetID := remoteID
+		if sess, _, rErr := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner); rErr == nil && sess.Host == host && sess.ID != "" {
+			targetID = sess.ID
+		} else if rErr != nil && !errors.Is(rErr, ErrNotFound) {
+			return nil, session.LiveStatus{}, rErr
+		}
+		var (
+			turns      []session.Turn
+			ls         session.LiveStatus
+			resolvedID string
+			tErr       error
+		)
+		if useRelay {
+			turns, ls, resolvedID, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools)
+		} else {
+			turns, ls, resolvedID, tErr = peerTurnsResolved(ctx, cfg, host, targetID, limit, includeTools)
+		}
+		if tErr != nil {
+			return nil, session.LiveStatus{}, tErr
+		}
+		if resolvedID != "" && resolvedID != targetID {
+			s.recordPeerLaunchAlias(host, targetID, resolvedID)
+		}
+		if ls.Empty() {
+			rtKey := host + "/" + cmp.Or(resolvedID, targetID)
+			if rt, ok := s.peerSessionRuntime(host, rtKey); ok {
+				ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
+			}
+		}
+		return turns, ls, nil
+	}
 	id = s.CanonicalSessionKey(id)
 	var sessions []session.Session
 	if !adopt.IsNativeID(id) {
 		var sess session.Session
-		sess, sessions, err = s.resolveSessionFresh(ctx, cfg, id)
+		sess, sessions, err = s.resolveLocalSession(cfg, id)
 		if err == nil {
-			if sess.Host != "" {
-				var (
-					turns      []session.Turn
-					ls         session.LiveStatus
-					resolvedID string
-					pErr       error
-				)
-				if s.isRelayHost(cfg, sess.Host) {
-					turns, ls, resolvedID, pErr = s.relayTurns(ctx, sess.Host, sess.ID, limit, includeTools)
-				} else {
-					turns, ls, resolvedID, pErr = peerTurnsResolved(ctx, cfg, sess.Host, sess.ID, limit, includeTools)
-				}
-				if pErr != nil {
-					return nil, session.LiveStatus{}, pErr
-				}
-				if resolvedID != "" && resolvedID != sess.ID {
-					s.recordPeerLaunchAlias(sess.Host, sess.ID, resolvedID)
-				}
-				if ls.Empty() {
-					rtKey := session.Key(sess)
-					if resolvedID != "" {
-						rtKey = sess.Host + "/" + resolvedID
-					}
-					if rt, ok := s.peerSessionRuntime(sess.Host, rtKey); ok {
-						ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
-					}
-				}
-				return turns, ls, nil
-			}
 			format := cmp.Or(sess.Format, sess.Harness)
 			var turns []session.Turn
 			if includeTools {
@@ -915,38 +936,6 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 		}
 		if !errors.Is(err, ErrNotFound) {
 			return nil, session.LiveStatus{}, err
-		}
-		if host, remoteID, remote := strings.Cut(id, "/"); remote {
-			useRelay := s.isRelayHost(cfg, host)
-			wantOwner := "ssh"
-			if useRelay {
-				wantOwner = "relay"
-			}
-			remoteID = s.canonicalPeerIDForOwner(host, remoteID, wantOwner)
-			var (
-				turns      []session.Turn
-				ls         session.LiveStatus
-				resolvedID string
-				pErr       error
-			)
-			if useRelay {
-				turns, ls, resolvedID, pErr = s.relayTurns(ctx, host, remoteID, limit, includeTools)
-			} else {
-				turns, ls, resolvedID, pErr = peerTurnsResolved(ctx, cfg, host, remoteID, limit, includeTools)
-			}
-			if pErr != nil {
-				return nil, session.LiveStatus{}, pErr
-			}
-			if resolvedID != "" && resolvedID != remoteID {
-				s.recordPeerLaunchAlias(host, remoteID, resolvedID)
-			}
-			if ls.Empty() {
-				rtKey := host + "/" + cmp.Or(resolvedID, remoteID)
-				if rt, ok := s.peerSessionRuntime(host, rtKey); ok {
-					ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
-				}
-			}
-			return turns, ls, nil
 		}
 	}
 	if m != nil && m.Active() {
