@@ -21,7 +21,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
-	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -135,7 +134,7 @@ func (s *Service) PrepareRelayPeer(name, nodeID string, pinned bool) error {
 		return fmt.Errorf("%w: peer cannot connect to itself", ErrInvalidInput)
 	}
 	if !pinned {
-		for _, h := range hostreg.Merge(cfg.Hosts) {
+		for _, h := range cfg.Hosts {
 			if strings.EqualFold(strings.TrimSpace(h.Name), name) {
 				return fmt.Errorf("%w: shared peer token cannot claim configured host %q", ErrInvalidInput, name)
 			}
@@ -356,7 +355,7 @@ func (s *Service) allPeerHosts(cfg config.Config) []config.Host {
 	if s.localOnly {
 		return nil
 	}
-	hosts := hostreg.Merge(cfg.Hosts)
+	hosts := slices.Clone(cfg.Hosts)
 	seen := make(map[string]bool, len(hosts))
 	for _, h := range hosts {
 		seen[h.Name] = true
@@ -549,20 +548,20 @@ func (s *Service) relaySend(ctx context.Context, host, id string, opts SendOptio
 	return mapRelayErr("send to peer Session", host, err)
 }
 
-func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host string, opts LaunchOptions) (LaunchResult, error) {
+func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host string, opts LaunchOptions) (LaunchResult, *peerlink.Conn, error) {
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
-		return LaunchResult{}, err
+		return LaunchResult{}, nil, err
 	}
 	hName := cmp.Or(strings.TrimSpace(opts.Harness), cfg.DefaultHarness)
 	if strings.EqualFold(hName, "shell") {
-		return LaunchResult{}, fmt.Errorf("%w: plain shell launch is only supported on local multiplexer Targets; choose an agent harness for remote hosts", ErrInvalidInput)
+		return LaunchResult{}, nil, fmt.Errorf("%w: plain shell launch is only supported on local multiplexer Targets; choose an agent harness for remote hosts", ErrInvalidInput)
 	}
 	if opts.Location != nil {
 		if inst := strings.TrimSpace(opts.Location.Instance); inst != "" {
 			prefix, _, tagged := strings.Cut(inst, "::")
 			if !tagged || prefix != host {
-				return LaunchResult{}, fmt.Errorf("%w: target location does not belong to host %q", ErrInvalidInput, host)
+				return LaunchResult{}, nil, fmt.Errorf("%w: target location does not belong to host %q", ErrInvalidInput, host)
 			}
 		}
 	}
@@ -580,10 +579,10 @@ func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host strin
 		Focus:    opts.Focus,
 	}, &res)
 	if err != nil {
-		return LaunchResult{}, mapRelayErr("launch peer Session", host, err)
+		return LaunchResult{}, nil, mapRelayErr("launch peer Session", host, err)
 	}
 	if !validPeerSessionID(res.ID) {
-		return LaunchResult{}, fmt.Errorf("launch peer Session on %s: invalid returned Session id %q", host, res.ID)
+		return LaunchResult{}, nil, fmt.Errorf("launch peer Session on %s: invalid returned Session id %q", host, res.ID)
 	}
 	return LaunchResult{
 		ID:       res.ID,
@@ -592,7 +591,7 @@ func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host strin
 		Dir:      cmp.Or(res.Dir, strings.TrimSpace(opts.Dir)),
 		PaneID:   "remote:" + host + "/" + res.ID,
 		Location: fromPeerLinkLocation(res.Location, host),
-	}, nil
+	}, rp.conn, nil
 }
 
 func (s *Service) relayResume(ctx context.Context, host, id string, opts ResumeOptions) error {
@@ -853,17 +852,17 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.C
 	return sanitizePortableConversation(conv), nil
 }
 
-func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.ImportIRReq) (ForkResult, error) {
+func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.ImportIRReq) (ForkResult, *peerlink.Conn, error) {
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
-		return ForkResult{}, err
+		return ForkResult{}, nil, err
 	}
 	payload, err := json.Marshal(sanitizePortableConversation(req.Conversation))
 	if err != nil {
-		return ForkResult{}, err
+		return ForkResult{}, nil, err
 	}
 	if len(payload) > maxForkIRBytes {
-		return ForkResult{}, fmt.Errorf("%w: transcript exceeds %d MiB fork transfer limit", ErrInvalidInput, maxForkIRBytes>>20)
+		return ForkResult{}, nil, fmt.Errorf("%w: transcript exceeds %d MiB fork transfer limit", ErrInvalidInput, maxForkIRBytes>>20)
 	}
 	rctx, cancel := context.WithTimeout(ctx, forkTransferTimeout)
 	defer cancel()
@@ -887,7 +886,7 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 			legacyReq.Conversation = sanitizePortableConversation(req.Conversation)
 			var legacyRes peerlink.ImportIRRes
 			if lErr := rp.conn.Call(rctx, peerlink.MethodImportIR, legacyReq, &legacyRes); lErr != nil {
-				return ForkResult{}, mapRelayErr("import peer Session", host, lErr)
+				return ForkResult{}, nil, mapRelayErr("import peer Session", host, lErr)
 			}
 			return ForkResult{
 				ID:          legacyRes.ID,
@@ -904,9 +903,9 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 				Location:    fromPeerLinkLocation(legacyRes.Location, host),
 				Losses:      legacyRes.Losses,
 				Notes:       legacyRes.Notes,
-			}, nil
+			}, rp.conn, nil
 		}
-		return ForkResult{}, mapRelayErr("import peer Session", host, err)
+		return ForkResult{}, nil, mapRelayErr("import peer Session", host, err)
 	}
 	abortImport := func() {
 		actx, acancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -920,7 +919,7 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 			Data:       payload[off:end],
 		}, nil); err != nil {
 			abortImport()
-			return ForkResult{}, mapRelayErr("import peer Session", host, err)
+			return ForkResult{}, nil, mapRelayErr("import peer Session", host, err)
 		}
 	}
 	var res peerlink.ImportIRRes
@@ -928,7 +927,7 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 		TransferID: beginRes.TransferID,
 	}, &res); err != nil {
 		abortImport()
-		return ForkResult{}, mapRelayErr("import peer Session", host, err)
+		return ForkResult{}, nil, mapRelayErr("import peer Session", host, err)
 	}
 	return ForkResult{
 		ID:          res.ID,
@@ -945,7 +944,7 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 		Location:    fromPeerLinkLocation(res.Location, host),
 		Losses:      res.Losses,
 		Notes:       res.Notes,
-	}, nil
+	}, rp.conn, nil
 }
 
 func (s *Service) relaySaveAttachments(ctx context.Context, host, remoteID string, batch []AttachmentUpload) ([]AttachmentResult, error) {
@@ -1431,7 +1430,7 @@ func (s *Service) ListConnections(ctx context.Context) ([]ConnectionInfo, error)
 		}
 	}
 	configuredSSH := map[string]bool{}
-	for _, h := range hostreg.Merge(cfg.Hosts) {
+	for _, h := range cfg.Hosts {
 		if n := strings.TrimSpace(h.Name); n != "" {
 			configuredSSH[n] = true
 		}

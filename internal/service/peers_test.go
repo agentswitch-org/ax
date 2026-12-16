@@ -558,7 +558,7 @@ func TestPeerPendingLaunchSurvivesFailedRefreshAndNodeIDDedup(t *testing.T) {
 	}
 
 	// Pending launch survives a transient failed refresh until confirmed or deadline expires.
-	svc.recordLaunchedPeerSession("worker-a", LaunchResult{ID: "booting-1", Host: "worker-a", Harness: "codex", Dir: "/work"})
+	svc.recordLaunchedPeerSession("worker-a", LaunchResult{ID: "booting-1", Host: "worker-a", Harness: "codex", Dir: "/work"}, "ssh", nil, sshTargetKey(hPrimary))
 	failPrimary = true
 	svc.refreshPeerAsync(hPrimary)
 	rows, _, _, _ := svc.peerSnapshot([]config.Host{hPrimary}, "local-node-uuid")
@@ -655,7 +655,7 @@ func TestPeerLaunchAliasResolvesTurnsTargetAndUploads(t *testing.T) {
 		Harness:  "codex",
 		Dir:      "/work",
 		Location: &tloc,
-	})
+	}, "ssh", nil, sshTargetKey(host))
 
 	adopted.Store(true)
 	svc.refreshPeerAsync(host)
@@ -993,5 +993,17 @@ func TestRepointedSSHHostRejectsStaleEndpointReport(t *testing.T) {
 	svc.peers.mu.Unlock()
 	if slices.Contains(ids, "old-box-sess") {
 		t.Fatalf("stale SSH endpoint polluted repointed host: %v", ids)
+	}
+	svc.recordLaunchedPeerSession("worker-a", LaunchResult{
+		ID:      "late-old-launch",
+		Host:    "worker-a",
+		Harness: "codex",
+		Dir:     "/work",
+	}, "ssh", nil, sshTargetKey(oldHost))
+	svc.peers.mu.Lock()
+	_, leakedPending := svc.peers.entries["worker-a"].pendingLaunches["late-old-launch"]
+	svc.peers.mu.Unlock()
+	if leakedPending {
+		t.Fatalf("stale SSH endpoint launch leaked into repointed host pendingLaunches")
 	}
 }

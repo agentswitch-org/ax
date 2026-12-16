@@ -18,7 +18,6 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
-	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/wire"
@@ -111,7 +110,7 @@ func (s *Service) ListHosts(ctx context.Context) ([]string, error) {
 }
 
 func configuredHostNames(cfg config.Config) []string {
-	hosts := hostreg.Merge(cfg.Hosts)
+	hosts := cfg.Hosts
 	out := make([]string, 0, len(hosts)+1)
 	out = append(out, "local")
 	for _, h := range hosts {
@@ -140,7 +139,7 @@ func visibleHostNames(cfg config.Config, peerStatus map[string]string) []string 
 
 func findConfiguredHost(cfg config.Config, name string) (config.Host, bool) {
 	name = strings.TrimSpace(name)
-	for _, h := range hostreg.Merge(cfg.Hosts) {
+	for _, h := range cfg.Hosts {
 		if h.Name == name {
 			return h, true
 		}

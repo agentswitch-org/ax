@@ -724,12 +724,33 @@ func (s *Service) invalidatePeer(cfg config.Config, host string) {
 	s.NotifyRefresh()
 }
 
-func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
-	if s.peers == nil || host == "" || !validPeerSessionID(res.ID) {
+func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult, ownerKind string, ownerConn any, ownerTarget string) {
+	if s.peers == nil || host == "" || ownerKind == "" || !validPeerSessionID(res.ID) {
 		return
 	}
+	if ownerKind == "relay" && ownerConn == nil {
+		return
+	}
+	var (
+		cfg       config.Config
+		cfgErr    error
+		curTarget string
+	)
+	if ownerKind == "ssh" {
+		cfg, _, cfgErr = s.configAndMux()
+		if cfgErr != nil {
+			return
+		}
+		curH, okSSH := findConfiguredHost(cfg, host)
+		if !okSSH {
+			return
+		}
+		curTarget = sshTargetKey(curH)
+		if ownerTarget != "" && curTarget != ownerTarget {
+			return
+		}
+	}
 	key := host + "/" + res.ID
-	s.markRecentlyOpened(key)
 	now := time.Now().UTC()
 	sess := session.Session{
 		Details: session.Details{
@@ -742,15 +763,47 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
 		Host:       host,
 		LastOpened: now,
 	}
+	if s.relay != nil {
+		s.relay.mu.RLock()
+		defer s.relay.mu.RUnlock()
+	}
 	s.peers.mu.Lock()
+	defer s.peers.mu.Unlock()
+	if ownerKind == "ssh" && s.relayOwnsHostLocked(cfg, cfgErr, host) {
+		return
+	}
+	if ownerKind == "relay" {
+		if s.relay == nil {
+			return
+		}
+		rp := s.relay.peers[host]
+		if rp == nil || rp.conn != ownerConn {
+			return
+		}
+	}
 	if s.peers.entries == nil {
 		s.peers.entries = map[string]*peerSnapshot{}
 	}
 	e, ok := s.peers.entries[host]
 	if !ok {
-		e = &peerSnapshot{status: "online"}
+		e = &peerSnapshot{status: "online", ownerKind: ownerKind, ownerConn: ownerConn, ownerTarget: curTarget}
 		s.peers.entries[host] = e
+	} else if e.ownerKind != "" && e.ownerKind != ownerKind {
+		return
+	} else if ownerKind == "relay" && e.ownerConn != nil && e.ownerConn != ownerConn {
+		return
+	} else if ownerKind == "ssh" && e.ownerTarget != "" && e.ownerTarget != curTarget {
+		return
+	} else {
+		if e.ownerKind == "" {
+			e.ownerKind = ownerKind
+			e.ownerConn = ownerConn
+		}
+		if ownerKind == "ssh" && e.ownerTarget == "" {
+			e.ownerTarget = curTarget
+		}
 	}
+	s.markRecentlyOpened(key)
 	if e.status == "" || e.status == "checking" {
 		e.status = "online"
 	}
@@ -796,7 +849,6 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult) {
 		priorAgents: priorAgents,
 		expiresAt:   now.Add(pendingLaunchTTL),
 	}
-	s.peers.mu.Unlock()
 }
 
 func sshOwnerTargetMatches(cfg config.Config, host string, peer *peerSnapshot) bool {

@@ -189,6 +189,7 @@ func (s *Service) configAndMux() (config.Config, mux.Multiplexer, error) {
 	if err != nil {
 		return config.Config{}, nil, err
 	}
+	cfg.Hosts = hostreg.Merge(cfg.Hosts)
 	harness.SetConfiguredAdapters(cfg.Adapters)
 	mux.SetConfiguredAdapters(cfg.Adapters)
 	m := s.fixedMux
@@ -1834,18 +1835,26 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 	hostName := strings.TrimSpace(opts.Host)
 	if hostName != "" && !strings.EqualFold(hostName, "local") {
 		var (
-			res LaunchResult
-			err error
+			res         LaunchResult
+			ownerKind   string
+			ownerConn   any
+			ownerTarget string
+			err         error
 		)
 		if s.isRelayHost(cfg, hostName) {
-			res, err = s.relayLaunch(ctx, cfg, hostName, opts)
+			ownerKind = "relay"
+			res, ownerConn, err = s.relayLaunch(ctx, cfg, hostName, opts)
 		} else {
+			ownerKind = "ssh"
+			if h, ok := findConfiguredHost(cfg, hostName); ok {
+				ownerTarget = sshTargetKey(h)
+			}
 			res, err = peerLaunch(ctx, cfg, hostName, opts)
 		}
 		if err != nil {
 			return LaunchResult{}, err
 		}
-		s.recordLaunchedPeerSession(res.Host, res)
+		s.recordLaunchedPeerSession(res.Host, res, ownerKind, ownerConn, ownerTarget)
 		s.invalidatePeer(cfg, res.Host)
 		return res, nil
 	}

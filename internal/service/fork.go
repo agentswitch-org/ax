@@ -237,7 +237,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		if dstName != "" && conv.Source.Title == "" {
 			conv.Source.Title = dstName
 		}
-		res, err := s.relayImportIR(ctx, destHost, peerlink.ImportIRReq{
+		res, rConn, err := s.relayImportIR(ctx, destHost, peerlink.ImportIRReq{
 			Conversation: conv,
 			Harness:      dstHarnessName,
 			Dir:          dstDir,
@@ -260,7 +260,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 				Harness:  res.Harness,
 				Dir:      res.Dir,
 				Location: res.Location,
-			})
+			}, "relay", rConn, "")
 		}
 		s.invalidatePeer(cfg, destHost)
 		s.NotifyRefresh()
@@ -314,7 +314,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 				Host:    destHost,
 				Harness: res.Harness,
 				Dir:     dstDir,
-			})
+			}, "ssh", nil, sshTargetKey(dstHostCfg))
 		}
 	}
 	s.invalidatePeer(cfg, destHost)
