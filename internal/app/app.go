@@ -782,7 +782,7 @@ func (a App) Attach(args []string) {
 			exitf(2, "ax: a live terminal can be focused without launch arguments")
 			return
 		}
-		if argv, err := a.sshAttachNativePane(cfg.Mux, id, cfg.HarnessNames()); err != nil {
+		if argv, err := a.sshAttachNativePane(cfg, id); err != nil {
 			reportAttachError(id, "attach over SSH", err)
 			exitFn(1)
 			return
@@ -807,7 +807,7 @@ func (a App) Attach(args []string) {
 	i := slices.IndexFunc(sessions, func(s session.Session) bool { return s.ID == id })
 	if i < 0 {
 		if !yolo && override == nil {
-			if argv, err := a.sshAttachLivePane(cfg.Mux, id); err != nil {
+			if argv, err := a.sshAttachLivePane(cfg, id); err != nil {
 				reportAttachError(id, "attach over SSH", err)
 				exitFn(1)
 				return
