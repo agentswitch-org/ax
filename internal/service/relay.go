@@ -149,9 +149,9 @@ func (s *Service) PrepareRelayPeer(name, nodeID string, pinned bool) error {
 			s.relay.mu.RLock()
 			dynCount := 0
 			existingPeer := s.relay.peers[name]
-			if existingPeer != nil && existingPeer.nodeID != "" && existingPeer.nodeID != nodeID {
+			if existingPeer != nil {
 				s.relay.mu.RUnlock()
-				return fmt.Errorf("%w: peer alias %q is already active on another node", ErrInvalidInput, name)
+				return fmt.Errorf("%w: peer alias %q is already active", ErrInvalidInput, name)
 			}
 			for _, existing := range s.relay.peers {
 				if existing != nil && !existing.pinned {
@@ -196,9 +196,9 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 	}
 	prev := s.relay.peers[name]
 	if !pinned {
-		if prev != nil && prev.nodeID != "" && prev.nodeID != nodeID {
+		if prev != nil {
 			s.relay.mu.Unlock()
-			return nil, fmt.Errorf("%w: peer alias %q is already active on another node", ErrInvalidInput, name)
+			return nil, fmt.Errorf("%w: peer alias %q is already active", ErrInvalidInput, name)
 		}
 		dynCount := 0
 		for _, existing := range s.relay.peers {
@@ -221,9 +221,16 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 		e = &peerSnapshot{}
 		s.peers.entries[name] = e
 	}
+	e.ownerKind = "relay"
+	e.ownerConn = conn
 	e.nodeID = nodeID
 	cp := cap
 	e.capability = &cp
+	e.sessions = nil
+	e.runtimes = nil
+	e.locations = nil
+	e.pendingLaunches = nil
+	e.launchAliases = nil
 	e.status = "online"
 	e.failCount = 0
 	e.lastFetched = now
@@ -243,11 +250,14 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 			delete(s.relay.peers, name)
 			removed = true
 			s.peers.mu.Lock()
-			if e := s.peers.entries[name]; e != nil {
+			if e := s.peers.entries[name]; e != nil && e.ownerConn == conn {
 				e.status = "offline"
+				e.ownerConn = nil
 				e.sessions = nil
 				e.runtimes = nil
 				e.locations = nil
+				e.pendingLaunches = nil
+				e.launchAliases = nil
 			}
 			s.peers.mu.Unlock()
 		}

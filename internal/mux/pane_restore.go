@@ -2,13 +2,17 @@ package mux
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
@@ -186,6 +190,11 @@ func ttyShellIdle(procs []ttyProc, shellPID int) bool {
 // RestorePane atomically replaces a verified idle shell pane inside dst with
 // the resumed Session command, applying AX's standard @ax_session tag and
 // remain-on-exit / pane-died shell fallback hook.
+func paneRestoreLockPath(sock, rawPane string) string {
+	sum := sha256.Sum256([]byte(sock + "\x00" + rawPane))
+	return filepath.Join(axdir.State("restore-locks"), hex.EncodeToString(sum[:12])+".lock")
+}
+
 func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentPlacement) error {
 	rawPane, ok := RawTmuxPaneID(paneID)
 	if !ok || strings.TrimSpace(a.Command) == "" {
@@ -195,69 +204,75 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 		return errors.New("missing tmux Target for in-place pane restore")
 	}
 	sock := a.Socket
-	out, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane,
-		"#{session_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pane_tty}")...)
-	if err != nil {
-		return err
-	}
-	parts := strings.SplitN(out, "\t", 6)
-	if len(parts) < 5 {
-		return errors.New("unexpected tmux pane state before restore")
-	}
-	if parts[0] != dst.SessionID || parts[1] != dst.WindowID {
-		return errors.New("target pane moved before restore; refusing to overwrite")
-	}
-	if parts[4] != "0" {
-		return errors.New("pane is dead; cannot verify idle shell")
-	}
-	gotPID, _ := strconv.Atoi(parts[2])
-	if expectedPID > 0 && gotPID != expectedPID {
-		return errors.New("pane process changed before restore; refusing to overwrite")
-	}
-	if !isInteractiveShell(parts[3]) {
-		return fmt.Errorf("pane foreground is %q, not an idle shell; refusing to overwrite", parts[3])
-	}
-	if runtime.GOOS != "windows" {
-		if len(parts) < 6 || !strings.HasPrefix(parts[5], "/dev/") || gotPID <= 0 {
-			return errors.New("cannot verify pane shell tty; refusing to overwrite")
+	lockPath := paneRestoreLockPath(sock, rawPane)
+	if err := axdir.WithLock(lockPath, func() error {
+		out, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane,
+			"#{session_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pane_tty}")...)
+		if err != nil {
+			return err
 		}
-		short := strings.TrimPrefix(parts[5], "/dev/")
-		norm := normalizeTTYName(short)
-		procs, pErr := psShellTTYBatch([]string{short})
-		if pErr != nil {
-			return fmt.Errorf("cannot verify pane shell idle state: %w; refusing to overwrite", pErr)
+		parts := strings.SplitN(out, "\t", 6)
+		if len(parts) < 5 {
+			return errors.New("unexpected tmux pane state before restore")
 		}
-		if !ttyShellIdle(procs[norm], gotPID) {
-			return errors.New("pane shell has an active foreground or child process; refusing to overwrite")
+		if parts[0] != dst.SessionID || parts[1] != dst.WindowID {
+			return errors.New("target pane moved before restore; refusing to overwrite")
 		}
-	}
+		if parts[4] != "0" {
+			return errors.New("pane is dead; cannot verify idle shell")
+		}
+		gotPID, _ := strconv.Atoi(parts[2])
+		if expectedPID > 0 && gotPID != expectedPID {
+			return errors.New("pane process changed before restore; refusing to overwrite")
+		}
+		if !isInteractiveShell(parts[3]) {
+			return fmt.Errorf("pane foreground is %q, not an idle shell; refusing to overwrite", parts[3])
+		}
+		if runtime.GOOS != "windows" {
+			if len(parts) < 6 || !strings.HasPrefix(parts[5], "/dev/") || gotPID <= 0 {
+				return errors.New("cannot verify pane shell tty; refusing to overwrite")
+			}
+			short := strings.TrimPrefix(parts[5], "/dev/")
+			norm := normalizeTTYName(short)
+			procs, pErr := psShellTTYBatch([]string{short})
+			if pErr != nil {
+				return fmt.Errorf("cannot verify pane shell idle state: %w; refusing to overwrite", pErr)
+			}
+			if !ttyShellIdle(procs[norm], gotPID) {
+				return errors.New("pane shell has an active foreground or child process; refusing to overwrite")
+			}
+		}
 
-	cfg, err := config.Load()
-	if err != nil {
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
+		command, err := tmuxWindowCommand(a.Command, a.Agent, cfg)
+		if err != nil {
+			return err
+		}
+		command, cleanup, err := spillLongCmd(command)
+		if err != nil {
+			return err
+		}
+		args := []string{"respawn-pane", "-k", "-t", rawPane}
+		if a.Dir != "" {
+			args = append(args, "-c", tmuxLiteralName(a.Dir))
+		}
+		args = append(args, "/bin/sh", "-c", command)
+		if err := runTmux(tmuxWithSocket(sock, args...)...); err != nil {
+			cleanup()
+			return err
+		}
+		if a.Agent != "" {
+			_ = runTmux(tmuxWithSocket(sock, "set-option", "-p", "-t", rawPane, "@ax_session", a.Agent)...)
+		}
+		if a.Title != "" {
+			_ = runTmux(tmuxWithSocket(sock, "select-pane", "-t", rawPane, "-T", tmuxLiteralName(a.Title))...)
+		}
+		return nil
+	}); err != nil {
 		return err
-	}
-	command, err := tmuxWindowCommand(a.Command, a.Agent, cfg)
-	if err != nil {
-		return err
-	}
-	command, cleanup, err := spillLongCmd(command)
-	if err != nil {
-		return err
-	}
-	args := []string{"respawn-pane", "-k", "-t", rawPane}
-	if a.Dir != "" {
-		args = append(args, "-c", tmuxLiteralName(a.Dir))
-	}
-	args = append(args, "/bin/sh", "-c", command)
-	if err := runTmux(tmuxWithSocket(sock, args...)...); err != nil {
-		cleanup()
-		return err
-	}
-	if a.Agent != "" {
-		_ = runTmux(tmuxWithSocket(sock, "set-option", "-p", "-t", rawPane, "@ax_session", a.Agent)...)
-	}
-	if a.Title != "" {
-		_ = runTmux(tmuxWithSocket(sock, "select-pane", "-t", rawPane, "-T", tmuxLiteralName(a.Title))...)
 	}
 	if _, err := rememberPlacedPaneWithPlacement(dst, rawPane, a); err != nil {
 		return err

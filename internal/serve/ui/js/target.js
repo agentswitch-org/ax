@@ -1530,56 +1530,7 @@ function upgradePaneSessionIdentity(pane, resolvedKey) {
   syncTargetURL(true);
 }
 
-export function reconcileTargetPanesFromSnapshot() {
-  const T = S.target;
-  if (!T || !T.layout || !S.snap) return;
-  const sessions = S.snap.sessions || [];
-  const locations = S.snap.locations || [];
-  const claimedKeys = new Set();
-  const unresolvedByLoc = new Map();
-  const pending = [];
-  for (const p of (T.layout.panes || [])) {
-    if (p?.session_id) claimedKeys.add(sessionKey(paneSession(p)));
-  }
-  for (const pane of (T.layout.panes || [])) {
-    if (!pane?.session_id) continue;
-    const sess = paneSession(pane);
-    if (!sess) continue;
-    const curKey = sessionKey(sess);
-    if (sessions.some((x) => sessionKey(x) === curKey)) continue;
-    const ll = sess.launch_location || pane.session?.launch_location;
-    if (!ll || !ll.session_id || !ll.window_id) continue;
-    const host = sessionHost(sess);
-    const locView = locations.find((lv) =>
-      (lv.host || "") === host &&
-      lv.session_id === ll.session_id &&
-      lv.window_id === ll.window_id &&
-      (!ll.instance || lv.instance === ll.instance || (host && lv.instance === `${host}::${ll.instance}`))
-    );
-    if (!locView || !locView.key) continue;
-    const groupKey = `${host}\0${locView.key}`;
-    unresolvedByLoc.set(groupKey, (unresolvedByLoc.get(groupKey) || 0) + 1);
-    pending.push({ pane, sess, curKey, host, locKey: locView.key, groupKey });
-  }
-  for (const item of pending) {
-    if (unresolvedByLoc.get(item.groupKey) !== 1) continue;
-    const candidates = sessions.filter((x) => {
-      const k = sessionKey(x);
-      return x.state === "live" &&
-        (x.host || "") === item.host &&
-        x.location_key === item.locKey &&
-        k !== item.curKey &&
-        !claimedKeys.has(k) &&
-        (!item.sess.harness || !x.harness || x.harness === item.sess.harness);
-    });
-    if (candidates.length === 1) {
-      const nextKey = sessionKey(candidates[0]);
-      claimedKeys.add(nextKey);
-      upgradePaneSessionIdentity(item.pane, nextKey);
-      if (effectivePaneMode(item.pane) === "surface") loadPaneTurns(item.pane, false);
-    }
-  }
-}
+export function reconcileTargetPanesFromSnapshot() {}
 
 export async function loadPaneTurns(pane, showSpinner = false) {
   const T = S.target;

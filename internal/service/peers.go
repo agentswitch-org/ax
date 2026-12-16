@@ -50,6 +50,8 @@ type launchAlias struct {
 type peerSnapshot struct {
 	nodeID            string
 	capability        *wire.Capability
+	ownerKind         string
+	ownerConn         any
 	sessions          []session.Session
 	runtimes          map[string]state.Runtime
 	locations         []LocationView
@@ -853,15 +855,19 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 	for _, lv := range locs {
 		locByKey[lv.Key] = lv
 	}
-	sessByID := make(map[string]session.Session, len(sessions))
-	for _, cur := range sessions {
-		sessByID[cur.ID] = cur
-		delete(e.pendingLaunches, cur.ID)
-	}
 	pendingByLoc := map[string]int{}
 	for _, pending := range e.pendingLaunches {
 		if pending.locationKey != "" {
 			pendingByLoc[pending.locationKey]++
+		}
+	}
+	sessByID := make(map[string]session.Session, len(sessions))
+	exactMatched := map[string]bool{}
+	for _, cur := range sessions {
+		sessByID[cur.ID] = cur
+		if _, wasPending := e.pendingLaunches[cur.ID]; wasPending {
+			exactMatched[cur.ID] = true
+			delete(e.pendingLaunches, cur.ID)
 		}
 	}
 	for launchID, pending := range e.pendingLaunches {
@@ -878,7 +884,7 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 				continue
 			}
 			prefix, realID, hasHost := strings.Cut(agentKey, "/")
-			if !hasHost || prefix != host || !validPeerSessionID(realID) || realID == launchID {
+			if !hasHost || prefix != host || !validPeerSessionID(realID) || realID == launchID || exactMatched[realID] {
 				continue
 			}
 			if pending.sess.Harness != "" {
@@ -1085,6 +1091,14 @@ func (s *Service) peerSnapshot(hosts []config.Host, localNodeID string) ([]sessi
 		rp := activeRelays[h.Name]
 		relayActive := rp != nil && (rp.pinned || h.Transport == relayTransportMarker)
 		isRelay := relayActive || h.Transport == relayTransportMarker
+		nextOwnerKind := "ssh"
+		var nextOwnerConn any
+		if isRelay {
+			nextOwnerKind = "relay"
+			if relayActive {
+				nextOwnerConn = rp.conn
+			}
+		}
 		if !ok {
 			st := "checking"
 			if isRelay {
@@ -1094,8 +1108,24 @@ func (s *Service) peerSnapshot(hosts []config.Host, localNodeID string) ([]sessi
 					st = "offline"
 				}
 			}
-			e = &peerSnapshot{status: st}
+			e = &peerSnapshot{status: st, ownerKind: nextOwnerKind, ownerConn: nextOwnerConn}
 			s.peers.entries[h.Name] = e
+		} else if e.ownerKind != "" && (e.ownerKind != nextOwnerKind || (nextOwnerKind == "relay" && nextOwnerConn != nil && e.ownerConn != nextOwnerConn)) {
+			e.ownerKind = nextOwnerKind
+			e.ownerConn = nextOwnerConn
+			e.nodeID = ""
+			e.capability = nil
+			e.sessions = nil
+			e.runtimes = nil
+			e.locations = nil
+			e.pendingLaunches = nil
+			e.launchAliases = nil
+			e.nextRefresh = time.Time{}
+		} else {
+			e.ownerKind = nextOwnerKind
+			if nextOwnerConn != nil {
+				e.ownerConn = nextOwnerConn
+			}
 		}
 		if isRelay {
 			if relayActive {
