@@ -116,7 +116,6 @@ var boundedRoutes = map[string]string{
 	"GET /api/v1/metrics":                    "/api/v1/metrics",
 	"GET /api/v1/events":                     "/api/v1/events",
 	"PATCH /api/v1/ui-prefs":                 "/api/v1/ui-prefs",
-	"PUT /api/v1/web-palette":                "/api/v1/web-palette",
 }
 
 func isStreamingRoute(route string) bool {

@@ -513,35 +513,43 @@ func TestServeUIPrefsAndSharedColumnRegistry(t *testing.T) {
 	}
 }
 
-func TestWebPaletteEndpoint(t *testing.T) {
+func TestWebThemeProfilesAndSelection(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv("AX_CONFIG", filepath.Join(cfgDir, "config.toml"))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	themesDir := filepath.Join(cfgDir, "themes")
+	if err := os.MkdirAll(themesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(themesDir, "my-custom.toml"), []byte("name = \"My Custom\"\nappearance = \"dark\"\n[colors]\nbg = \"#10121a\"\naccent = \"#88c0d0\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	srv, _, _, _ := newTestServer(t, false)
 	const tok = "test-secret-token-0123456789abcdef"
 
-	putReq := httptest.NewRequest("PUT", "/api/v1/web-palette", strings.NewReader(`{"dark":{"bg":"#0c0e13","accent":"#7dd3fc"},"light":{"bg":"#fbfcfd"}}`))
-	putReq.Header.Set("Authorization", "Bearer "+tok)
-	putRec := httptest.NewRecorder()
-	srv.ServeHTTP(putRec, putReq)
-	if putRec.Code != http.StatusOK {
-		t.Fatalf("PUT /api/v1/web-palette = %d %s", putRec.Code, putRec.Body.String())
+	patchReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"webTheme":"tokyo-night"}`))
+	patchReq.Header.Set("Authorization", "Bearer "+tok)
+	patchRec := httptest.NewRecorder()
+	srv.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH tokyo-night = %d %s", patchRec.Code, patchRec.Body.String())
 	}
 
-	badColor := httptest.NewRequest("PUT", "/api/v1/web-palette", strings.NewReader(`{"dark":{"bg":"red;}"}}`))
-	badColor.Header.Set("Authorization", "Bearer "+tok)
-	badColorRec := httptest.NewRecorder()
-	srv.ServeHTTP(badColorRec, badColor)
-	if badColorRec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid color PUT = %d, want 400", badColorRec.Code)
+	patchCustom := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"webTheme":"my-custom"}`))
+	patchCustom.Header.Set("Authorization", "Bearer "+tok)
+	patchCustomRec := httptest.NewRecorder()
+	srv.ServeHTTP(patchCustomRec, patchCustom)
+	if patchCustomRec.Code != http.StatusOK {
+		t.Fatalf("PATCH my-custom = %d %s", patchCustomRec.Code, patchCustomRec.Body.String())
 	}
 
-	badKey := httptest.NewRequest("PUT", "/api/v1/web-palette", strings.NewReader(`{"dark":{"bogus":"#111111"}}`))
-	badKey.Header.Set("Authorization", "Bearer "+tok)
-	badKeyRec := httptest.NewRecorder()
-	srv.ServeHTTP(badKeyRec, badKey)
-	if badKeyRec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid token PUT = %d, want 400", badKeyRec.Code)
+	badReq := httptest.NewRequest("PATCH", "/api/v1/ui-prefs", strings.NewReader(`{"webTheme":"nonexistent-theme"}`))
+	badReq.Header.Set("Authorization", "Bearer "+tok)
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown webTheme PATCH = %d, want 400", badRec.Code)
 	}
 
 	getReq := httptest.NewRequest("GET", "/api/v1/sessions", nil)
@@ -555,19 +563,7 @@ func TestWebPaletteEndpoint(t *testing.T) {
 	if err := json.Unmarshal(getRec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.WebTheme.Palette.Dark["bg"] != "#0c0e13" || snap.WebTheme.Palette.Dark["accent"] != "#7dd3fc" || snap.WebTheme.Palette.Light["bg"] != "#fbfcfd" {
-		t.Fatalf("unexpected snapshot web_theme palette: %+v", snap.WebTheme.Palette)
-	}
-	if len(snap.WebTheme.Tokens) == 0 || !strings.HasSuffix(snap.WebTheme.FilePath, "web-palette.toml") {
-		t.Fatalf("unexpected snapshot web_theme metadata: tokens=%d path=%q", len(snap.WebTheme.Tokens), snap.WebTheme.FilePath)
-	}
-
-	roSrv, _, _, _ := newTestServer(t, true)
-	roReq := httptest.NewRequest("PUT", "/api/v1/web-palette", strings.NewReader(`{"dark":{"bg":"#000000"}}`))
-	roReq.Header.Set("Authorization", "Bearer "+tok)
-	roRec := httptest.NewRecorder()
-	roSrv.ServeHTTP(roRec, roReq)
-	if roRec.Code != http.StatusForbidden {
-		t.Fatalf("read-only PUT /api/v1/web-palette = %d, want 403", roRec.Code)
+	if snap.WebTheme.Active != "my-custom" || len(snap.WebTheme.Profiles) != 4 || !strings.HasSuffix(snap.WebTheme.ThemesDir, "themes") {
+		t.Fatalf("unexpected web_theme snapshot: active=%q profiles=%d dir=%q", snap.WebTheme.Active, len(snap.WebTheme.Profiles), snap.WebTheme.ThemesDir)
 	}
 }

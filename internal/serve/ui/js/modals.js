@@ -1,7 +1,7 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, api, applyWebPalette, canMutateSession, colWidth, esc, flash, harnessClass, isMobile, isValidCSSColor, keyFor, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, syncWebThemeFromSnapshot, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, isMobile, keyFor, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectedLocRow, unusedClosedLocations } from "./locations.js";
-import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession, toggleTheme } from "./sessions.js";
-import { applyTermTheme, openLocationTerminal, openSessionWorkspace } from "./target.js";
+import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession, selectThemeProfile } from "./sessions.js";
+import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
 export function closeModal() {
@@ -1421,52 +1421,8 @@ export function openMoveOrSwapLocationModal(verb) {
   });
 }
 
-function cssColorToHex(raw, fallback = "#000000") {
-  const v = String(raw || "").trim();
-  if (/^#[0-9a-fA-F]{6}$/.test(v)) return v.toLowerCase();
-  if (/^#[0-9a-fA-F]{8}$/.test(v)) return v.slice(0, 7).toLowerCase();
-  if (/^#[0-9a-fA-F]{3,4}$/.test(v)) {
-    return "#" + v[1] + v[1] + v[2] + v[2] + v[3] + v[3];
-  }
-  const m = v.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([^)]+))?\s*\)$/);
-  if (m) {
-    const h = (n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, "0");
-    return "#" + h(m[1]) + h(m[2]) + h(m[3]);
-  }
-  return fallback;
-}
-
-function applyHexPreservingAlpha(prevVal, hex) {
-  const m = String(prevVal || "").trim().match(/^rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*([^)]+)\s*\)$/);
-  if (!m) return hex.toLowerCase();
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return `rgba(${r}, ${g}, ${b}, ${m[1].trim()})`;
-}
-
 export function openSettingsModal() {
-  const wt = S.webTheme || S.snap?.web_theme;
-  if (!wt || !Array.isArray(wt.tokens) || !wt.tokens.length) {
-    flash("Settings palette not loaded yet", true);
-    return;
-  }
-  const draft = {
-    dark: { ...(wt.palette?.dark || {}) },
-    light: { ...(wt.palette?.light || {}) },
-  };
-  S.modal = {
-    type: "settings",
-    mode: S.theme === "light" ? "light" : "dark",
-    draft,
-    saved: false,
-    onClose() {
-      if (!this.saved && S.webTheme) {
-        applyWebPalette(S.webTheme.palette, S.webTheme.tokens);
-        applyTermTheme();
-      }
-    },
-  };
+  S.modal = { type: "settings" };
   renderSettingsModal();
 }
 
@@ -1474,61 +1430,40 @@ function renderSettingsModal() {
   const m = S.modal;
   if (!m || m.type !== "settings") return;
   const wt = S.webTheme || S.snap?.web_theme || {};
-  const tokens = wt.tokens || [];
-  const mode = m.mode === "light" ? "light" : "dark";
-  const activeMap = m.draft[mode] || {};
-  const groups = [];
-  const byGroup = new Map();
-  let modifiedCount = 0;
-  for (const t of tokens) {
-    if (!byGroup.has(t.group)) {
-      byGroup.set(t.group, []);
-      groups.push(t.group);
-    }
-    byGroup.get(t.group).push(t);
-    const defVal = (mode === "light" ? t.light : t.dark).toLowerCase();
-    const curVal = String(activeMap[t.key] || defVal).trim().toLowerCase();
-    if (curVal !== defVal) modifiedCount++;
-  }
-
+  const profiles = Array.isArray(wt.profiles) ? wt.profiles : [];
+  const themesDir = wt.themes_dir ? tildeTail(wt.themes_dir, 0) : "~/.config/ax/themes";
   const ro = !!S.readOnly;
   const disAttr = ro ? " disabled" : "";
-  const filePath = wt.file_path ? tildeTail(wt.file_path, 0) : "~/.config/ax/web-palette.toml";
 
-  const sectionsHTML = groups.map((g) => {
-    const items = byGroup.get(g).map((t) => {
-      const defVal = mode === "light" ? t.light : t.dark;
-      const val = activeMap[t.key] || defVal;
-      const isMod = val.trim().toLowerCase() !== defVal.trim().toLowerCase();
-      const valid = isValidCSSColor(val);
-      const hex = cssColorToHex(val, cssColorToHex(defVal));
-      return `<div class="pal-item" data-pal-key="${esc(t.key)}">
-        <label class="pal-swatch-wrap" title="Pick color for ${esc(t.label)} (${esc(t.css_var)})">
-          <span class="pal-swatch" style="background:${esc(valid ? val : defVal)}"></span>
-          <input type="color" class="pal-picker" data-pal-pick="${esc(t.key)}" value="${esc(hex)}"${disAttr}>
-        </label>
-        <div class="pal-meta">
-          <span class="pal-lbl" title="${esc(t.css_var)}">${esc(t.label)}</span>
-          <input type="text" class="pal-hex${valid ? "" : " invalid"}" data-pal-text="${esc(t.key)}" value="${esc(val)}" spellcheck="false" autocomplete="off" aria-label="${esc(t.label)} color"${disAttr}>
-        </div>
-        ${!ro && isMod ? `<button type="button" class="pal-reset-one" data-pal-reset="${esc(t.key)}" title="Reset ${esc(t.label)} to default (${esc(defVal)})" aria-label="Reset ${esc(t.label)}">↺</button>` : `<span class="pal-reset-spacer"></span>`}
-      </div>`;
-    }).join("");
-    return `<div class="pal-group">
-      <div class="pal-group-title">${esc(g)}</div>
-      <div class="pal-grid">${items}</div>
-    </div>`;
+  const cards = profiles.map((p) => {
+    const active = p.id === S.themeId;
+    const c = p.colors || {};
+    const sw = [c.bg, c.surface_1, c.accent, c.fg].filter(Boolean);
+    const dots = sw.map((hex) => `<span class="theme-dot" style="background:${esc(hex)}"></span>`).join("");
+    const meta = [p.appearance === "light" ? "light" : "dark", p.built_in ? "" : "custom"].filter(Boolean).join(" · ");
+    return `<button type="button" class="theme-card${active ? " active" : ""}" data-theme-id="${esc(p.id)}" title="Use ${esc(p.name)} (${esc(p.id)})">
+      <span class="theme-swatches">${dots}</span>
+      <span class="theme-card-text">
+        <span class="theme-card-name">${esc(p.name || p.id)}</span>
+        <span class="theme-card-meta">${esc(meta)}</span>
+      </span>
+      <span class="theme-card-check">${active ? "✓" : ""}</span>
+    </button>`;
   }).join("");
 
-  const body = `<div class="set-top">
+  const body = `<div class="set-section">
+    <div class="set-sec-head">
+      <span class="set-sec-title">Theme profile</span>
+      <span class="c-dimmer" style="font-size:11px">${profiles.length} available</span>
+    </div>
+    <div class="theme-grid">${cards || '<div class="c-dim">No theme profiles loaded.</div>'}</div>
+    <div class="set-file-row">
+      <span class="c-dimmer">Custom profiles:</span>
+      <code class="set-file-path" title="Drop .toml theme files here to add or override profiles">${esc(themesDir)}/*.toml</code>
+    </div>
+  </div>
+  <div class="set-section">
     <div class="set-ctrl-row">
-      <div class="set-field">
-        <span class="set-lbl">Theme</span>
-        <div class="seg-group">
-          <button type="button" class="seg-btn${S.theme !== "light" ? " active" : ""}" id="set-theme-dark">Dark</button>
-          <button type="button" class="seg-btn${S.theme === "light" ? " active" : ""}" id="set-theme-light">Light</button>
-        </div>
-      </div>
       <div class="set-field">
         <span class="set-lbl">Layout</span>
         <div class="seg-group">
@@ -1541,41 +1476,18 @@ function renderSettingsModal() {
         <button type="button" class="term-btn sm ghost" id="set-open-help" title="View keyboard shortcuts (?)">Shortcuts</button>
       </div>
     </div>
-    <div class="set-file-row">
-      <span class="c-dim">Palette config</span>
-      <code class="set-file-path" title="Edit this TOML file directly for live reload or save below">${esc(filePath)}</code>
-      <span class="c-dimmer">${modifiedCount ? `${modifiedCount} custom` : "defaults"}</span>
-    </div>
-  </div>
-  <div class="pal-sections">${sectionsHTML}</div>`;
+  </div>`;
 
-  const foot = ro
-    ? `<span class="c-dim">Read-only mode — edit ${esc(filePath)} on the host</span>`
-    : `<button type="button" class="term-btn sm ghost" id="set-reset-mode" title="Reset ${esc(mode)} palette colors to defaults">Reset ${esc(mode)}</button>`;
-  const actions = ro
-    ? `<button type="button" class="term-btn sm" id="set-cancel">Close</button>`
-    : `<button type="button" class="term-btn sm ghost" id="set-cancel">Cancel</button>
-       <button type="button" class="term-btn sm primary" id="set-save">Save to config</button>`;
+  const actions = `<button type="button" class="term-btn sm" id="set-close">Done</button>`;
+  showModal("Settings", "", body, "", 480, actions);
 
-  showModal("Settings", `${mode === "light" ? "Light" : "Dark"} palette`, body, foot, 720, actions);
-
-  const previewDraft = () => {
-    applyWebPalette(m.draft, tokens);
-    if (S.webTheme) {
-      const prev = S.webTheme.palette;
-      S.webTheme = { ...S.webTheme, palette: m.draft };
-      applyTermTheme();
-      S.webTheme = { ...S.webTheme, palette: prev };
-    }
-  };
-
-  const setThemeMode = (next) => {
-    if (S.theme !== next) toggleTheme();
-    m.mode = next;
-    renderSettingsModal();
-  };
-  $("set-theme-dark")?.addEventListener("click", () => setThemeMode("dark"));
-  $("set-theme-light")?.addEventListener("click", () => setThemeMode("light"));
+  $("modal-backdrop").querySelectorAll("[data-theme-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.themeId;
+      selectThemeProfile(id, !S.readOnly);
+      renderSettingsModal();
+    });
+  });
   $("set-layout-stacked")?.addEventListener("click", () => {
     if (S.layout === "stacked") return;
     S.layout = "stacked";
@@ -1592,85 +1504,5 @@ function renderSettingsModal() {
   });
   $("set-open-cols")?.addEventListener("click", () => { closeModal(); openColumnsModal(); });
   $("set-open-help")?.addEventListener("click", () => { closeModal(); openHelpModal(); });
-  $("set-cancel")?.addEventListener("click", closeModal);
-
-  $("set-reset-mode")?.addEventListener("click", () => {
-    const next = {};
-    for (const t of tokens) next[t.key] = mode === "light" ? t.light : t.dark;
-    m.draft[mode] = next;
-    previewDraft();
-    renderSettingsModal();
-  });
-
-  const modalBody = $("modal-backdrop").querySelector(".modal-body");
-  modalBody?.querySelectorAll("[data-pal-pick]").forEach((inp) => {
-    inp.addEventListener("input", () => {
-      const key = inp.dataset.palPick;
-      const val = applyHexPreservingAlpha(m.draft[mode][key], inp.value);
-      m.draft[mode][key] = val;
-      const row = inp.closest(".pal-item");
-      const sw = row?.querySelector(".pal-swatch");
-      const txt = row?.querySelector(`[data-pal-text="${key}"]`);
-      if (sw) sw.style.background = val;
-      if (txt) { txt.value = val; txt.classList.remove("invalid"); }
-      previewDraft();
-    });
-    inp.addEventListener("change", () => renderSettingsModal());
-  });
-  modalBody?.querySelectorAll("[data-pal-text]").forEach((inp) => {
-    inp.addEventListener("input", () => {
-      const key = inp.dataset.palText;
-      const val = inp.value.trim();
-      m.draft[mode][key] = val;
-      const valid = isValidCSSColor(val);
-      inp.classList.toggle("invalid", !valid);
-      if (valid) {
-        const row = inp.closest(".pal-item");
-        const sw = row?.querySelector(".pal-swatch");
-        const pk = row?.querySelector(`[data-pal-pick="${key}"]`);
-        if (sw) sw.style.background = val;
-        if (pk) pk.value = cssColorToHex(val, pk.value);
-        previewDraft();
-      }
-    });
-  });
-  modalBody?.querySelectorAll("[data-pal-reset]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const key = btn.dataset.palReset;
-      const spec = tokens.find((t) => t.key === key);
-      if (!spec) return;
-      m.draft[mode][key] = mode === "light" ? spec.light : spec.dark;
-      previewDraft();
-      renderSettingsModal();
-    });
-  });
-
-  $("set-save")?.addEventListener("click", async () => {
-    for (const md of ["dark", "light"]) {
-      for (const t of tokens) {
-        const v = String(m.draft[md]?.[t.key] || "").trim();
-        if (v && !isValidCSSColor(v)) {
-          flash(`Invalid color for ${md}.${t.key}: ${v}`, true);
-          return;
-        }
-      }
-    }
-    const btn = $("set-save");
-    if (btn) btn.disabled = true;
-    try {
-      const res = await api("/api/v1/web-palette", {
-        method: "PUT",
-        body: JSON.stringify(m.draft),
-      });
-      m.saved = true;
-      if (S.snap) S.snap.web_theme = res;
-      syncWebThemeFromSnapshot({ web_theme: res }, true);
-      applyTermTheme();
-      closeModal();
-      flash("Saved palette to web-palette.toml");
-    } catch (err) {
-      if (btn) btn.disabled = false;
-      flash(err.message, true);
-    }
-  });
+  $("set-close")?.addEventListener("click", closeModal);
 }

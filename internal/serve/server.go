@@ -28,7 +28,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/uistate"
-	"github.com/agentswitch-org/ax/internal/webtheme"
 )
 
 //go:embed ui/index.html
@@ -283,7 +282,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/locations/focus", s.requireWrite(s.handleFocusLocation))
 	s.mux.HandleFunc("POST /api/v1/locations/action", s.requireWrite(s.handleChangeLocation))
 	s.mux.HandleFunc("PATCH /api/v1/ui-prefs", s.requireWrite(s.handlePatchUIPrefs))
-	s.mux.HandleFunc("PUT /api/v1/web-palette", s.requireWrite(s.handlePutWebPalette))
 }
 
 func (s *Server) authenticate(r *http.Request) (Identity, bool) {
@@ -553,20 +551,6 @@ func (s *Server) handlePatchUIPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, prefs)
-}
-
-func (s *Server) handlePutWebPalette(w http.ResponseWriter, r *http.Request) {
-	var pal webtheme.Palette
-	if err := s.decodeJSON(r, &pal); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	res, err := s.svc.UpdateWebPalette(r.Context(), pal)
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleAdapters(w http.ResponseWriter, r *http.Request) {

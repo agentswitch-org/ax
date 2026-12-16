@@ -1,10 +1,12 @@
-import { $, S, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, settingsIconSVG, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail, yoloIconSVG } from "./state.js";
+import { $, S, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, settingsIconSVG, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail, yoloIconSVG } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 import { openSettingsModal } from "./modals.js";
 
 export function xtermTheme() {
-  const d = S.webTheme?.palette?.dark || {};
+  const prof = activeThemeProfile();
+  const useProfile = prof && prof.appearance !== "light";
+  const d = useProfile ? (prof.colors || {}) : {};
   return {
     background: d.pty_bg || "#0a0c10",
     foreground: d.fg || "#dce2ec",
@@ -655,7 +657,7 @@ export function renderTargetBar() {
       `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>`
     : "";
   const themeBtn = `<button type="button" class="target-icon-btn" id="tb-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}">${themeToggleIconSVG()}</button>`;
-  const settingsBtn = `<button type="button" class="target-icon-btn" id="tb-settings" title="Settings & color palette" aria-label="Settings">${settingsIconSVG()}</button>`;
+  const settingsBtn = `<button type="button" class="target-icon-btn" id="tb-settings" title="Settings & themes" aria-label="Settings">${settingsIconSVG()}</button>`;
   const reloadBtn = S.needsReload
     ? `<button type="button" class="term-btn" id="tb-reload" title="Reload page to load newly rebuilt AX Web UI">Reload</button>`
     : "";

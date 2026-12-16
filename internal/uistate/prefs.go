@@ -18,6 +18,7 @@ type Prefs struct {
 	StackedPreviewPercent int                     `json:"stackedPreviewPercent,omitempty"`
 	SidePreviewPercent    int                     `json:"sidePreviewPercent,omitempty"`
 	Layout                string                  `json:"layout,omitempty"`
+	WebTheme              string                  `json:"webTheme,omitempty"`
 	GroupBy               string                  `json:"groupBy,omitempty"`
 	SortCol               string                  `json:"sortCol,omitempty"`
 	SortDesc              *bool                   `json:"sortDesc,omitempty"`
@@ -41,6 +42,7 @@ type Patch struct {
 	StackedPreviewPercent *int                     `json:"stackedPreviewPercent,omitempty"`
 	SidePreviewPercent    *int                     `json:"sidePreviewPercent,omitempty"`
 	Layout                *string                  `json:"layout,omitempty"`
+	WebTheme              *string                  `json:"webTheme,omitempty"`
 	GroupBy               *string                  `json:"groupBy,omitempty"`
 	SortCol               *string                  `json:"sortCol,omitempty"`
 	SortDesc              *bool                    `json:"sortDesc,omitempty"`
@@ -127,6 +129,9 @@ func Update(patch Patch) (Prefs, error) {
 		if patch.Layout != nil {
 			p.Layout = *patch.Layout
 		}
+		if patch.WebTheme != nil {
+			p.WebTheme = *patch.WebTheme
+		}
 		if patch.GroupBy != nil {
 			if p.GroupBy != *patch.GroupBy && patch.Collapsed == nil && patch.Expanded == nil {
 				p.Collapsed = nil
@@ -178,6 +183,7 @@ func Equal(a, b Prefs) bool {
 		a.StackedPreviewPercent == b.StackedPreviewPercent &&
 		a.SidePreviewPercent == b.SidePreviewPercent &&
 		a.Layout == b.Layout &&
+		a.WebTheme == b.WebTheme &&
 		a.GroupBy == b.GroupBy &&
 		a.SortCol == b.SortCol &&
 		boolPtrEqual(a.SortDesc, b.SortDesc) &&

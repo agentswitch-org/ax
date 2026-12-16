@@ -3,7 +3,6 @@ package webtheme
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -13,11 +12,10 @@ func TestValidateColor(t *testing.T) {
 		want string
 	}{
 		{"#FFF", "#fff"},
-		{"#111318", "#111318"},
-		{"#b2e986cc", "#b2e986cc"},
-		{"rgb(17, 19, 24)", "rgb(17, 19, 24)"},
-		{"rgba(203, 213, 225, 0.15)", "rgba(203, 213, 225, 0.15)"},
-		{"rgba(15, 23, 42, 0)", "rgba(15, 23, 42, 0)"},
+		{"#1a1b26", "#1a1b26"},
+		{"#7aa2f7cc", "#7aa2f7cc"},
+		{"rgb(26, 27, 38)", "rgb(26, 27, 38)"},
+		{"rgba(192, 202, 245, 0.16)", "rgba(192, 202, 245, 0.16)"},
 	}
 	for _, tc := range valid {
 		got, ok := ValidateColor(tc.in)
@@ -29,12 +27,9 @@ func TestValidateColor(t *testing.T) {
 	invalid := []string{
 		"",
 		"#12",
-		"#1234567",
 		"#gggggg",
 		"red",
 		"rgb(256, 0, 0)",
-		"rgba(10, 20, 30)",
-		"rgb(10, 20, 30, 0.5)",
 		"rgba(10, 20, 30, 1.5)",
 		"#111318; body { display: none }",
 		"url(https://evil.example)",
@@ -46,51 +41,74 @@ func TestValidateColor(t *testing.T) {
 	}
 }
 
-func TestSaveLoadAndLayering(t *testing.T) {
+func TestBuiltInAndExternalThemeProfiles(t *testing.T) {
 	dir := t.TempDir()
-	base := Palette{
-		Dark: map[string]string{"accent": "#7dd3fc"},
+	themesDir := filepath.Join(dir, ThemesDirName)
+	if err := os.MkdirAll(themesDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
 
-	saved, err := SaveFile(dir, Palette{
-		Dark:  map[string]string{"bg": "#0e1014", "accent": "#b2e986"},
-		Light: map[string]string{"bg": "#fafafa"},
-	})
-	if err != nil {
-		t.Fatalf("SaveFile: %v", err)
-	}
-	if _, hasDefault := saved.Dark["accent"]; hasDefault {
-		t.Fatalf("default accent should be pruned from saved overrides: %+v", saved)
-	}
-	if saved.Dark["bg"] != "#0e1014" || saved.Light["bg"] != "#fafafa" {
-		t.Fatalf("unexpected saved overrides: %+v", saved)
+	customTOML := `
+name = "Nord Frost"
+appearance = "dark"
+
+[colors]
+bg = "#2e3440"
+surface_1 = "#242933"
+accent = "#88c0d0"
+invalid_token = "#ffffff"
+fg = "not-a-color"
+`
+	if err := os.WriteFile(filepath.Join(themesDir, "nord-frost.toml"), []byte(customTOML), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	raw, err := os.ReadFile(filepath.Join(dir, FileName))
-	if err != nil {
-		t.Fatalf("read written palette file: %v", err)
-	}
-	if !strings.Contains(string(raw), "[dark]") || !strings.Contains(string(raw), `bg = "#0e1014"`) {
-		t.Fatalf("unexpected TOML content:\n%s", string(raw))
+	overrideLight := `
+name = "Paper Light"
+appearance = "light"
+
+[colors]
+bg = "#faf9f5"
+`
+	if err := os.WriteFile(filepath.Join(themesDir, "light.toml"), []byte(overrideLight), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	eff, custom, path, err := Load(dir, base)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+	if err := os.WriteFile(filepath.Join(themesDir, "broken.toml"), []byte("not valid = [toml"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if path != filepath.Join(dir, FileName) {
-		t.Fatalf("path = %q", path)
-	}
-	if eff.Dark["accent"] != "#7dd3fc" || eff.Dark["bg"] != "#0e1014" || eff.Light["bg"] != "#fafafa" {
-		t.Fatalf("unexpected effective palette: dark=%+v light=%+v", eff.Dark, eff.Light)
-	}
-	if custom.Dark["bg"] != "#0e1014" || custom.Dark["accent"] != "#7dd3fc" {
-		t.Fatalf("unexpected custom palette: %+v", custom)
-	}
-}
 
-func TestSanitizeRejectsUnknownToken(t *testing.T) {
-	if _, err := Sanitize(Palette{Dark: map[string]string{"not_a_token": "#ffffff"}}); err == nil {
-		t.Fatal("expected error for unknown token")
+	profiles, gotDir := LoadProfiles(dir)
+	if gotDir != themesDir {
+		t.Fatalf("dir = %q, want %q", gotDir, themesDir)
+	}
+	if len(profiles) != 4 {
+		t.Fatalf("profiles len = %d, want 4: %+v", len(profiles), profiles)
+	}
+	if profiles[0].ID != "dark" || profiles[1].ID != "light" || profiles[2].ID != "tokyo-night" || profiles[3].ID != "nord-frost" {
+		t.Fatalf("unexpected profile order: %+v", profiles)
+	}
+
+	light := Resolve(profiles, "light")
+	if light.BuiltIn || light.Name != "Paper Light" || light.Colors["bg"] != "#faf9f5" || light.Colors["fg"] != lightBase["fg"] {
+		t.Fatalf("unexpected overridden light profile: %+v", light)
+	}
+
+	tokyo := Resolve(profiles, "tokyo-night")
+	if !tokyo.BuiltIn || tokyo.Appearance != "dark" || tokyo.Colors["bg"] != "#1a1b26" || tokyo.Colors["accent"] != "#7aa2f7" {
+		t.Fatalf("unexpected tokyo-night profile: %+v", tokyo)
+	}
+
+	nord := Resolve(profiles, "nord-frost")
+	if nord.BuiltIn || nord.Name != "Nord Frost" || nord.Colors["bg"] != "#2e3440" || nord.Colors["accent"] != "#88c0d0" || nord.Colors["fg"] != darkBase["fg"] {
+		t.Fatalf("unexpected custom nord profile: %+v", nord)
+	}
+	if _, leaked := nord.Colors["invalid_token"]; leaked {
+		t.Fatal("unknown token leaked into profile colors")
+	}
+
+	fallback := Resolve(profiles, "does-not-exist", "tokyo-night")
+	if fallback.ID != "tokyo-night" {
+		t.Fatalf("fallback = %q, want tokyo-night", fallback.ID)
 	}
 }

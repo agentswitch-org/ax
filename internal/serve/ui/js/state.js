@@ -59,6 +59,9 @@ export const S = {
   es: null,
   frame: 0,
   theme: localStorage.getItem("ax_ui_theme") || "dark",
+  themeId: localStorage.getItem("ax_ui_theme_id") || localStorage.getItem("ax_ui_theme") || "dark",
+  lastDarkTheme: localStorage.getItem("ax_ui_last_dark") || "dark",
+  lastLightTheme: localStorage.getItem("ax_ui_last_light") || "light",
   muxFilter: "", // "" = all active muxes, or specific mux name
 
   // Multi-pane Mux Target state (Pretty / PTY panes)
@@ -158,12 +161,20 @@ export const S = {
 export const MOBILE_MQ = window.matchMedia("(max-width: 768px)");
 export const isMobile = () => MOBILE_MQ.matches;
 
+export function activeThemeProfile() {
+  const profiles = S.webTheme?.profiles || [];
+  if (!profiles.length) return null;
+  return profiles.find((p) => p.id === S.themeId)
+    || profiles.find((p) => p.id === S.webTheme?.active)
+    || profiles[0];
+}
+
 export function syncThemeMeta() {
   const meta = $("meta-theme-color");
   if (!meta) return;
-  const pal = S.webTheme?.palette;
+  const prof = activeThemeProfile();
   const fallback = S.theme === "light" ? "#f3f5f8" : "#161920";
-  const c = S.theme === "light" ? pal?.light?.surface_1 : pal?.dark?.surface_1;
+  const c = prof?.colors?.surface_1;
   meta.setAttribute("content", isValidCSSColor(c) ? c : fallback);
 }
 
@@ -183,11 +194,27 @@ export function isValidCSSColor(raw) {
   return v.startsWith("rgba(") && Number(m[4]) >= 0 && Number(m[4]) <= 1;
 }
 
-export function applyWebPalette(palette, tokens = null) {
-  if (typeof document === "undefined" || !document.head) return;
-  let styleEl = document.getElementById("ax-palette-style");
-  if (!palette || (!palette.dark && !palette.light)) {
-    if (styleEl) styleEl.textContent = "";
+export function applyThemeProfile(profile, tokens = null) {
+  if (!profile || !profile.colors) return;
+  const isLight = profile.appearance === "light";
+  S.themeId = profile.id;
+  S.theme = isLight ? "light" : "dark";
+  try {
+    localStorage.setItem("ax_ui_theme_id", S.themeId);
+    localStorage.setItem("ax_ui_theme", S.theme);
+    if (isLight) {
+      S.lastLightTheme = profile.id;
+      localStorage.setItem("ax_ui_last_light", profile.id);
+    } else {
+      S.lastDarkTheme = profile.id;
+      localStorage.setItem("ax_ui_last_dark", profile.id);
+    }
+  } catch {}
+  if (typeof document !== "undefined" && document.documentElement) {
+    if (isLight) document.documentElement.setAttribute("data-theme", "light");
+    else document.documentElement.removeAttribute("data-theme");
+  }
+  if (typeof document === "undefined" || !document.head) {
     syncThemeMeta();
     return;
   }
@@ -198,56 +225,50 @@ export function applyWebPalette(palette, tokens = null) {
       keyToVar.set(t.key, t.css_var);
     }
   }
-  const buildVars = (modeMap, isLight) => {
-    if (!modeMap || typeof modeMap !== "object") return "";
-    const lines = [];
-    for (const [k, raw] of Object.entries(modeMap)) {
-      const cssVar = keyToVar.get(k);
-      if (!cssVar || !isValidCSSColor(raw)) continue;
-      lines.push(`  ${cssVar}: ${raw.trim()};`);
+  const colors = profile.colors;
+  const lines = [];
+  for (const [k, raw] of Object.entries(colors)) {
+    const cssVar = keyToVar.get(k);
+    if (!cssVar || !isValidCSSColor(raw)) continue;
+    lines.push(`  ${cssVar}: ${raw.trim()};`);
+  }
+  if (colors.accent && isValidCSSColor(colors.accent)) {
+    lines.push(`  --accent-soft: color-mix(in srgb, var(--accent) ${isLight ? "24%" : "11%"}, transparent);`);
+    lines.push(`  --row-sel: color-mix(in srgb, var(--accent) ${isLight ? "15%" : "7.5%"}, transparent);`);
+    lines.push(`  --hl-focus-bg: color-mix(in srgb, var(--accent) ${isLight ? "24%" : "11%"}, transparent);`);
+    if (isLight) {
+      lines.push(`  --accent-border: color-mix(in srgb, var(--accent) 72%, #244010);`);
     }
-    if (!lines.length) return "";
-    if (modeMap.accent && isValidCSSColor(modeMap.accent)) {
-      lines.push(`  --accent-soft: color-mix(in srgb, var(--accent) ${isLight ? "24%" : "11%"}, transparent);`);
-      lines.push(`  --row-sel: color-mix(in srgb, var(--accent) ${isLight ? "15%" : "7.5%"}, transparent);`);
-      lines.push(`  --hl-focus-bg: color-mix(in srgb, var(--accent) ${isLight ? "24%" : "11%"}, transparent);`);
-      if (isLight) {
-        lines.push(`  --accent-border: color-mix(in srgb, var(--accent) 72%, #244010);`);
-      }
-    }
-    if (modeMap.border_focus && isValidCSSColor(modeMap.border_focus)) {
-      lines.push(`  --hl-focus-rail: var(--border-focus);`);
-    }
-    if (modeMap.cyan && isValidCSSColor(modeMap.cyan)) {
-      lines.push(`  --cyan-soft: color-mix(in srgb, var(--cyan) ${isLight ? "24%" : "14%"}, transparent);`);
-    }
-    if (modeMap.bright && isValidCSSColor(modeMap.bright)) {
-      lines.push(`  --hl-focus-fg: var(--bright);`);
-    }
-    if (modeMap.fg && isValidCSSColor(modeMap.fg)) {
-      lines.push(`  --hl-blur-fg: var(--fg);`);
-    }
-    if (modeMap.green && isValidCSSColor(modeMap.green)) {
-      lines.push(`  --green-soft: color-mix(in srgb, var(--green) ${isLight ? "10%" : "13%"}, transparent);`);
-    }
-    if (modeMap.red && isValidCSSColor(modeMap.red)) {
-      lines.push(`  --red-soft: color-mix(in srgb, var(--red) ${isLight ? "9%" : "13%"}, transparent);`);
-    }
-    if (modeMap.yellow && isValidCSSColor(modeMap.yellow)) {
-      lines.push(`  --yellow-soft: color-mix(in srgb, var(--yellow) ${isLight ? "10%" : "13%"}, transparent);`);
-      lines.push(`  --bright-yellow: ${isLight ? "var(--yellow)" : "color-mix(in srgb, var(--yellow) 84%, #ffffff)"};`);
-    }
-    if (modeMap.magenta && isValidCSSColor(modeMap.magenta)) {
-      lines.push(`  --magenta-soft: color-mix(in srgb, var(--magenta) ${isLight ? "10%" : "14%"}, transparent);`);
-      lines.push(`  --hl-mark-bg: color-mix(in srgb, var(--magenta) ${isLight ? "10%" : "15%"}, transparent);`);
-    }
-    return lines.join("\n");
-  };
-  const darkBlock = buildVars(palette.dark, false);
-  const lightBlock = buildVars(palette.light, true);
-  let css = "";
-  if (darkBlock) css += `:root {\n${darkBlock}\n}\n`;
-  if (lightBlock) css += `html[data-theme="light"] {\n${lightBlock}\n}\n`;
+  }
+  if (colors.border_focus && isValidCSSColor(colors.border_focus)) {
+    lines.push(`  --hl-focus-rail: var(--border-focus);`);
+  }
+  if (colors.cyan && isValidCSSColor(colors.cyan)) {
+    lines.push(`  --cyan-soft: color-mix(in srgb, var(--cyan) ${isLight ? "24%" : "14%"}, transparent);`);
+  }
+  if (colors.bright && isValidCSSColor(colors.bright)) {
+    lines.push(`  --hl-focus-fg: var(--bright);`);
+  }
+  if (colors.fg && isValidCSSColor(colors.fg)) {
+    lines.push(`  --hl-blur-fg: var(--fg);`);
+  }
+  if (colors.green && isValidCSSColor(colors.green)) {
+    lines.push(`  --green-soft: color-mix(in srgb, var(--green) ${isLight ? "10%" : "13%"}, transparent);`);
+  }
+  if (colors.red && isValidCSSColor(colors.red)) {
+    lines.push(`  --red-soft: color-mix(in srgb, var(--red) ${isLight ? "9%" : "13%"}, transparent);`);
+  }
+  if (colors.yellow && isValidCSSColor(colors.yellow)) {
+    lines.push(`  --yellow-soft: color-mix(in srgb, var(--yellow) ${isLight ? "10%" : "13%"}, transparent);`);
+    lines.push(`  --bright-yellow: ${isLight ? "var(--yellow)" : "color-mix(in srgb, var(--yellow) 84%, #ffffff)"};`);
+  }
+  if (colors.magenta && isValidCSSColor(colors.magenta)) {
+    lines.push(`  --magenta-soft: color-mix(in srgb, var(--magenta) ${isLight ? "10%" : "14%"}, transparent);`);
+    lines.push(`  --hl-mark-bg: color-mix(in srgb, var(--magenta) ${isLight ? "10%" : "15%"}, transparent);`);
+  }
+  const selector = isLight ? `html[data-theme="light"]` : `:root`;
+  const css = lines.length ? `${selector} {\n${lines.join("\n")}\n}\n` : "";
+  let styleEl = document.getElementById("ax-palette-style");
   if (!styleEl) {
     styleEl = document.createElement("style");
     styleEl.id = "ax-palette-style";
@@ -257,15 +278,24 @@ export function applyWebPalette(palette, tokens = null) {
   syncThemeMeta();
 }
 
+export function saveWebThemePref() {
+  persistUIPrefs({ webTheme: S.themeId || "dark" });
+}
+
 export function syncWebThemeFromSnapshot(snap, force = false) {
-  if (!snap || !snap.web_theme) return false;
+  if (!snap || !snap.web_theme || !Array.isArray(snap.web_theme.profiles)) return false;
   const sig = JSON.stringify(snap.web_theme);
   if (!force && sig === S.webThemeSig) return false;
   S.webTheme = snap.web_theme;
   S.webThemeSig = sig;
-  if (!S.modal || S.modal.type !== "settings") {
-    applyWebPalette(snap.web_theme.palette, snap.web_theme.tokens);
-  }
+  const profiles = snap.web_theme.profiles;
+  const wantId = (S.prefsPending > 0 || S.prefsInFlight)
+    ? S.themeId
+    : (snap.ui_prefs?.webTheme || snap.web_theme.active || S.themeId);
+  const prof = profiles.find((p) => p.id === wantId)
+    || profiles.find((p) => p.id === snap.web_theme.active)
+    || profiles[0];
+  if (prof) applyThemeProfile(prof, snap.web_theme.tokens);
   return true;
 }
 

@@ -226,10 +226,10 @@ type LocationView struct {
 }
 
 type WebThemeSnapshot struct {
-	FilePath string               `json:"file_path,omitempty"`
-	Tokens   []webtheme.TokenSpec `json:"tokens,omitempty"`
-	Palette  webtheme.Palette     `json:"palette"`
-	Custom   webtheme.Palette     `json:"custom,omitempty"`
+	Active    string               `json:"active"`
+	ThemesDir string               `json:"themes_dir,omitempty"`
+	Tokens    []webtheme.TokenSpec `json:"tokens,omitempty"`
+	Profiles  []webtheme.Profile   `json:"profiles"`
 }
 
 // Snapshot is a complete point-in-time view of AX sessions and Layer-2 Locations.
@@ -523,12 +523,13 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	for _, name := range active {
 		controls[name] = mux.Controls(name)
 	}
-	effPal, customPal, palPath, _ := webtheme.Load(filepath.Dir(config.Path()), cfg.Server.Palette)
+	themeProfiles, themesDir := webtheme.LoadProfiles(filepath.Dir(config.Path()))
+	activeTheme := webtheme.Resolve(themeProfiles, prefs.WebTheme, cfg.Server.Theme, "dark")
 	webTheme := WebThemeSnapshot{
-		FilePath: palPath,
-		Tokens:   webtheme.Tokens(),
-		Palette:  effPal,
-		Custom:   customPal,
+		Active:    activeTheme.ID,
+		ThemesDir: themesDir,
+		Tokens:    webtheme.Tokens(),
+		Profiles:  themeProfiles,
 	}
 	return Snapshot{
 		MuxControls:     controls,
@@ -2045,6 +2046,16 @@ func (s *Service) UpdateUIPrefs(ctx context.Context, patch uistate.Patch) (uista
 		}
 		patch.Layout = &v
 	}
+	if patch.WebTheme != nil {
+		v := strings.ToLower(strings.TrimSpace(*patch.WebTheme))
+		if v != "" {
+			profiles, _ := webtheme.LoadProfiles(filepath.Dir(config.Path()))
+			if !webtheme.HasProfile(profiles, v) {
+				return uistate.Prefs{}, fmt.Errorf("%w: unknown webTheme %q", ErrInvalidInput, v)
+			}
+		}
+		patch.WebTheme = &v
+	}
 	if patch.LocationsGroupBy != nil {
 		v := strings.TrimSpace(*patch.LocationsGroupBy)
 		if v != "" && v != "none" && v != "host" && v != "mux" {
@@ -2117,35 +2128,6 @@ func (s *Service) UpdateUIPrefs(ctx context.Context, patch uistate.Patch) (uista
 	}
 	s.NotifyRefresh()
 	return updated, nil
-}
-
-func (s *Service) UpdateWebPalette(ctx context.Context, p webtheme.Palette) (WebThemeSnapshot, error) {
-	if err := ctx.Err(); err != nil {
-		return WebThemeSnapshot{}, err
-	}
-	cfg, _, err := s.configAndMux()
-	if err != nil {
-		return WebThemeSnapshot{}, err
-	}
-	cleanBase, _ := webtheme.Sanitize(cfg.Server.Palette)
-	if _, err := webtheme.SanitizeAgainst(p, cleanBase); err != nil {
-		return WebThemeSnapshot{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
-	}
-	dir := filepath.Dir(config.Path())
-	if _, err := webtheme.SaveFileWithBase(dir, cfg.Server.Palette, p); err != nil {
-		return WebThemeSnapshot{}, err
-	}
-	eff, custom, path, err := webtheme.Load(dir, cfg.Server.Palette)
-	if err != nil {
-		return WebThemeSnapshot{}, err
-	}
-	s.NotifyRefresh()
-	return WebThemeSnapshot{
-		FilePath: path,
-		Tokens:   webtheme.Tokens(),
-		Palette:  eff,
-		Custom:   custom,
-	}, nil
 }
 
 func resolveColumnLayout(cfg config.Config) ([]string, map[string]int) {

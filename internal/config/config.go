@@ -59,22 +59,22 @@ func (a Adapter) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
 
 // ServerConfig configures the optional `ax serve` HTTP/SSE API and Web Companion.
 type ServerConfig struct {
-	Listen         string           `toml:"listen"`
-	MetricsListen  string           `toml:"metrics_listen"`
-	Unix           string           `toml:"unix"`
-	LogLevel       string           `toml:"log_level"`
-	AllowRemote    bool             `toml:"allow_remote"`
-	ReadOnly       bool             `toml:"read_only"`
-	NoTerminal     bool             `toml:"no_terminal"`
-	NoUI           bool             `toml:"no_ui"`
-	Poll           string           `toml:"poll"`
-	PublicURL      string           `toml:"public_url"`
-	TrustedProxies []string         `toml:"trusted_proxies"`
-	TrustedOrigins []string         `toml:"trusted_origins"`
-	TokenAuth      *bool            `toml:"token_auth"`
-	Users          []ServerUser     `toml:"user"`
-	SSO            ServerSSOConfig  `toml:"sso"`
-	Palette        webtheme.Palette `toml:"palette"`
+	Listen         string          `toml:"listen"`
+	MetricsListen  string          `toml:"metrics_listen"`
+	Unix           string          `toml:"unix"`
+	LogLevel       string          `toml:"log_level"`
+	AllowRemote    bool            `toml:"allow_remote"`
+	ReadOnly       bool            `toml:"read_only"`
+	NoTerminal     bool            `toml:"no_terminal"`
+	NoUI           bool            `toml:"no_ui"`
+	Poll           string          `toml:"poll"`
+	PublicURL      string          `toml:"public_url"`
+	TrustedProxies []string        `toml:"trusted_proxies"`
+	TrustedOrigins []string        `toml:"trusted_origins"`
+	TokenAuth      *bool           `toml:"token_auth"`
+	Users          []ServerUser    `toml:"user"`
+	SSO            ServerSSOConfig `toml:"sso"`
+	Theme          string          `toml:"theme"`
 }
 
 // TokenAuthOn reports whether bearer/query token authentication is enabled
@@ -489,8 +489,9 @@ func (s *ServerConfig) Validate() error {
 			}
 		}
 	}
-	if _, err := webtheme.Sanitize(s.Palette); err != nil {
-		return fmt.Errorf("server.%w", err)
+	s.Theme = strings.ToLower(strings.TrimSpace(s.Theme))
+	if s.Theme != "" && !webtheme.ValidProfileID(s.Theme) {
+		return fmt.Errorf("server.theme must be a valid theme profile id, got %q", s.Theme)
 	}
 	return nil
 }

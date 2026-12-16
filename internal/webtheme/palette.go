@@ -1,99 +1,198 @@
 package webtheme
 
 import (
-	"errors"
+	"cmp"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
-	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
-const FileName = "web-palette.toml"
-
-type Palette struct {
-	Dark  map[string]string `json:"dark,omitempty" toml:"dark"`
-	Light map[string]string `json:"light,omitempty" toml:"light"`
-}
+const ThemesDirName = "themes"
 
 type TokenSpec struct {
 	Key    string `json:"key"`
 	CSSVar string `json:"css_var"`
-	Group  string `json:"group"`
-	Label  string `json:"label"`
-	Dark   string `json:"dark"`
-	Light  string `json:"light"`
 }
 
-var defaultTokens = []TokenSpec{
-	{Key: "bg", CSSVar: "--bg", Group: "Surfaces", Label: "Workspace", Dark: "#111318", Light: "#ffffff"},
-	{Key: "surface_1", CSSVar: "--surface-1", Group: "Surfaces", Label: "Chrome rail", Dark: "#161920", Light: "#f3f5f8"},
-	{Key: "surface_2", CSSVar: "--surface-2", Group: "Surfaces", Label: "Control fill", Dark: "#1d212b", Light: "#e8ecf2"},
-	{Key: "surface_3", CSSVar: "--surface-3", Group: "Surfaces", Label: "Control hover", Dark: "#262b38", Light: "#dde2ec"},
-	{Key: "modal_bg", CSSVar: "--modal-bg", Group: "Surfaces", Label: "Modal", Dark: "#181c24", Light: "#ffffff"},
-	{Key: "code_bg", CSSVar: "--code-bg", Group: "Surfaces", Label: "Code block", Dark: "#0d1016", Light: "#f5f7fa"},
-	{Key: "pty_bg", CSSVar: "--pty-bg", Group: "Surfaces", Label: "Terminal", Dark: "#0a0c10", Light: "#0c0e14"},
-
-	{Key: "bright", CSSVar: "--bright", Group: "Text", Label: "Headings", Dark: "#f4f6fa", Light: "#0f131a"},
-	{Key: "fg", CSSVar: "--fg", Group: "Text", Label: "Primary text", Dark: "#dce1ea", Light: "#1d232e"},
-	{Key: "dim", CSSVar: "--dim", Group: "Text", Label: "Secondary text", Dark: "#949eae", Light: "#525d70"},
-	{Key: "dimmer", CSSVar: "--dimmer", Group: "Text", Label: "Muted hints", Dark: "#7d8799", Light: "#5e697c"},
-
-	{Key: "accent", CSSVar: "--accent", Group: "Accent & Brand", Label: "Primary button", Dark: "#b2e986", Light: "#b2e986"},
-	{Key: "accent_ink", CSSVar: "--accent-ink", Group: "Accent & Brand", Label: "Button text", Dark: "#132100", Light: "#132100"},
-	{Key: "brand_fg", CSSVar: "--brand-fg", Group: "Accent & Brand", Label: "AX wordmark", Dark: "#b2e986", Light: "#0f131a"},
-	{Key: "border_focus", CSSVar: "--border-focus", Group: "Accent & Brand", Label: "Focus rail", Dark: "#b2e986", Light: "#5ba83a"},
-	{Key: "cyan", CSSVar: "--cyan", Group: "Accent & Brand", Label: "Accent ink", Dark: "#b2e986", Light: "#2d6b1e"},
-
-	{Key: "border", CSSVar: "--border", Group: "Borders", Label: "Hairline", Dark: "rgba(203, 213, 225, 0.08)", Light: "rgba(15, 23, 42, 0.08)"},
-	{Key: "border_strong", CSSVar: "--border-strong", Group: "Borders", Label: "Divider", Dark: "rgba(203, 213, 225, 0.15)", Light: "rgba(15, 23, 42, 0.15)"},
-	{Key: "pane_seam", CSSVar: "--pane-seam", Group: "Borders", Label: "Pane seam", Dark: "rgba(203, 213, 225, 0.22)", Light: "rgba(15, 23, 42, 0.22)"},
-
-	{Key: "green", CSSVar: "--green", Group: "Status", Label: "Live / working", Dark: "#52d282", Light: "#167a3e"},
-	{Key: "yellow", CSSVar: "--yellow", Group: "Status", Label: "Warning / YOLO", Dark: "#f2c464", Light: "#945800"},
-	{Key: "red", CSSVar: "--red", Group: "Status", Label: "Attention / error", Dark: "#f47272", Light: "#b92b27"},
-	{Key: "magenta", CSSVar: "--magenta", Group: "Status", Label: "Marked rows", Dark: "#cfa3ff", Light: "#6e249c"},
-
-	{Key: "h_claude", CSSVar: "--h-claude", Group: "Harnesses", Label: "Claude", Dark: "#f0a868", Light: "#a84e00"},
-	{Key: "h_pi", CSSVar: "--h-pi", Group: "Harnesses", Label: "Pi", Dark: "#c69ef5", Light: "#672399"},
-	{Key: "h_codex", CSSVar: "--h-codex", Group: "Harnesses", Label: "Codex", Dark: "#72d488", Light: "#167a3e"},
-	{Key: "h_opencode", CSSVar: "--h-opencode", Group: "Harnesses", Label: "OpenCode", Dark: "#7cb9f2", Light: "#13539d"},
-	{Key: "h_grok", CSSVar: "--h-grok", Group: "Harnesses", Label: "Grok", Dark: "#f08989", Light: "#b02441"},
-	{Key: "h_agy", CSSVar: "--h-agy", Group: "Harnesses", Label: "Agy", Dark: "#62d8cf", Light: "#0b6b6b"},
+type Profile struct {
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	Appearance string            `json:"appearance"`
+	BuiltIn    bool              `json:"built_in"`
+	Colors     map[string]string `json:"colors"`
 }
 
-var tokenIndex = func() map[string]TokenSpec {
-	m := make(map[string]TokenSpec, len(defaultTokens))
-	for _, t := range defaultTokens {
-		m[t.Key] = t
+type fileProfile struct {
+	Name       string            `toml:"name"`
+	Appearance string            `toml:"appearance"`
+	Colors     map[string]string `toml:"colors"`
+}
+
+var tokenSpecs = []TokenSpec{
+	{Key: "bg", CSSVar: "--bg"},
+	{Key: "surface_1", CSSVar: "--surface-1"},
+	{Key: "surface_2", CSSVar: "--surface-2"},
+	{Key: "surface_3", CSSVar: "--surface-3"},
+	{Key: "modal_bg", CSSVar: "--modal-bg"},
+	{Key: "code_bg", CSSVar: "--code-bg"},
+	{Key: "pty_bg", CSSVar: "--pty-bg"},
+	{Key: "bright", CSSVar: "--bright"},
+	{Key: "fg", CSSVar: "--fg"},
+	{Key: "dim", CSSVar: "--dim"},
+	{Key: "dimmer", CSSVar: "--dimmer"},
+	{Key: "accent", CSSVar: "--accent"},
+	{Key: "accent_ink", CSSVar: "--accent-ink"},
+	{Key: "brand_fg", CSSVar: "--brand-fg"},
+	{Key: "border_focus", CSSVar: "--border-focus"},
+	{Key: "cyan", CSSVar: "--cyan"},
+	{Key: "border", CSSVar: "--border"},
+	{Key: "border_strong", CSSVar: "--border-strong"},
+	{Key: "pane_seam", CSSVar: "--pane-seam"},
+	{Key: "green", CSSVar: "--green"},
+	{Key: "yellow", CSSVar: "--yellow"},
+	{Key: "red", CSSVar: "--red"},
+	{Key: "magenta", CSSVar: "--magenta"},
+	{Key: "h_claude", CSSVar: "--h-claude"},
+	{Key: "h_pi", CSSVar: "--h-pi"},
+	{Key: "h_codex", CSSVar: "--h-codex"},
+	{Key: "h_opencode", CSSVar: "--h-opencode"},
+	{Key: "h_grok", CSSVar: "--h-grok"},
+	{Key: "h_agy", CSSVar: "--h-agy"},
+}
+
+var allowedTokens = func() map[string]bool {
+	m := make(map[string]bool, len(tokenSpecs))
+	for _, t := range tokenSpecs {
+		m[t.Key] = true
 	}
 	return m
 }()
 
+var darkBase = map[string]string{
+	"bg":            "#111318",
+	"surface_1":     "#161920",
+	"surface_2":     "#1d212b",
+	"surface_3":     "#262b38",
+	"modal_bg":      "#181c24",
+	"code_bg":       "#0d1016",
+	"pty_bg":        "#0a0c10",
+	"bright":        "#f4f6fa",
+	"fg":            "#dce1ea",
+	"dim":           "#949eae",
+	"dimmer":        "#7d8799",
+	"accent":        "#b2e986",
+	"accent_ink":    "#132100",
+	"brand_fg":      "#b2e986",
+	"border_focus":  "#b2e986",
+	"cyan":          "#b2e986",
+	"border":        "rgba(203, 213, 225, 0.08)",
+	"border_strong": "rgba(203, 213, 225, 0.15)",
+	"pane_seam":     "rgba(203, 213, 225, 0.22)",
+	"green":         "#52d282",
+	"yellow":        "#f2c464",
+	"red":           "#f47272",
+	"magenta":       "#cfa3ff",
+	"h_claude":      "#f0a868",
+	"h_pi":          "#c69ef5",
+	"h_codex":       "#72d488",
+	"h_opencode":    "#7cb9f2",
+	"h_grok":        "#f08989",
+	"h_agy":         "#62d8cf",
+}
+
+var lightBase = map[string]string{
+	"bg":            "#ffffff",
+	"surface_1":     "#f3f5f8",
+	"surface_2":     "#e8ecf2",
+	"surface_3":     "#dde2ec",
+	"modal_bg":      "#ffffff",
+	"code_bg":       "#f5f7fa",
+	"pty_bg":        "#0c0e14",
+	"bright":        "#0f131a",
+	"fg":            "#1d232e",
+	"dim":           "#525d70",
+	"dimmer":        "#5e697c",
+	"accent":        "#b2e986",
+	"accent_ink":    "#132100",
+	"brand_fg":      "#0f131a",
+	"border_focus":  "#5ba83a",
+	"cyan":          "#2d6b1e",
+	"border":        "rgba(15, 23, 42, 0.08)",
+	"border_strong": "rgba(15, 23, 42, 0.15)",
+	"pane_seam":     "rgba(15, 23, 42, 0.22)",
+	"green":         "#167a3e",
+	"yellow":        "#945800",
+	"red":           "#b92b27",
+	"magenta":       "#6e249c",
+	"h_claude":      "#a84e00",
+	"h_pi":          "#672399",
+	"h_codex":       "#167a3e",
+	"h_opencode":    "#13539d",
+	"h_grok":        "#b02441",
+	"h_agy":         "#0b6b6b",
+}
+
+var tokyoNightColors = map[string]string{
+	"bg":            "#1a1b26",
+	"surface_1":     "#16161e",
+	"surface_2":     "#24283b",
+	"surface_3":     "#2f3549",
+	"modal_bg":      "#1f2335",
+	"code_bg":       "#16161e",
+	"pty_bg":        "#13141c",
+	"bright":        "#e2e8ff",
+	"fg":            "#c0caf5",
+	"dim":           "#9aa5ce",
+	"dimmer":        "#7c86ad",
+	"accent":        "#7aa2f7",
+	"accent_ink":    "#11131d",
+	"brand_fg":      "#7aa2f7",
+	"border_focus":  "#7aa2f7",
+	"cyan":          "#7dcfff",
+	"border":        "rgba(192, 202, 245, 0.08)",
+	"border_strong": "rgba(192, 202, 245, 0.16)",
+	"pane_seam":     "rgba(192, 202, 245, 0.24)",
+	"green":         "#9ece6a",
+	"yellow":        "#e0af68",
+	"red":           "#f7768e",
+	"magenta":       "#bb9af7",
+	"h_claude":      "#ff9e64",
+	"h_pi":          "#bb9af7",
+	"h_codex":       "#9ece6a",
+	"h_opencode":    "#7aa2f7",
+	"h_grok":        "#f7768e",
+	"h_agy":         "#73daca",
+}
+
 var (
 	hexColorRe  = regexp.MustCompile(`^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
 	rgbaColorRe = regexp.MustCompile(`^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+|1\.0+))?\s*\)$`)
+	profileIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
 func Tokens() []TokenSpec {
-	out := make([]TokenSpec, len(defaultTokens))
-	copy(out, defaultTokens)
+	out := make([]TokenSpec, len(tokenSpecs))
+	copy(out, tokenSpecs)
 	return out
 }
 
-func Defaults() Palette {
-	dark := make(map[string]string, len(defaultTokens))
-	light := make(map[string]string, len(defaultTokens))
-	for _, t := range defaultTokens {
-		dark[t.Key] = t.Dark
-		light[t.Key] = t.Light
+func BuiltInProfiles() []Profile {
+	return []Profile{
+		{ID: "dark", Name: "AX Dark", Appearance: "dark", BuiltIn: true, Colors: maps.Clone(darkBase)},
+		{ID: "light", Name: "AX Light", Appearance: "light", BuiltIn: true, Colors: maps.Clone(lightBase)},
+		{ID: "tokyo-night", Name: "Tokyo Night", Appearance: "dark", BuiltIn: true, Colors: maps.Clone(tokyoNightColors)},
 	}
-	return Palette{Dark: dark, Light: light}
+}
+
+func ValidProfileID(id string) bool {
+	return profileIDRe.MatchString(id)
 }
 
 func ValidateColor(raw string) (string, bool) {
@@ -130,180 +229,151 @@ func ValidateColor(raw string) (string, bool) {
 	return fmt.Sprintf("rgba(%d, %d, %d, %s)", r, g, b, m[4]), true
 }
 
-func sanitizeModeAgainst(mode string, raw, base map[string]string) (map[string]string, error) {
-	if len(raw) == 0 {
-		return nil, nil
+func ThemesDir(configDir string) string {
+	return filepath.Join(filepath.Clean(configDir), ThemesDirName)
+}
+
+func parseProfileFile(id string, data []byte) (Profile, error) {
+	var raw fileProfile
+	if _, err := toml.Decode(string(data), &raw); err != nil {
+		return Profile{}, err
 	}
-	out := make(map[string]string, len(raw))
-	for k, v := range raw {
+	appearance := strings.ToLower(strings.TrimSpace(raw.Appearance))
+	if appearance == "" {
+		appearance = "dark"
+	}
+	if appearance != "dark" && appearance != "light" {
+		return Profile{}, fmt.Errorf("invalid appearance %q", raw.Appearance)
+	}
+	colors := maps.Clone(darkBase)
+	if appearance == "light" {
+		colors = maps.Clone(lightBase)
+	}
+	for k, v := range raw.Colors {
 		key := strings.ToLower(strings.TrimSpace(k))
-		spec, ok := tokenIndex[key]
-		if !ok {
-			return nil, fmt.Errorf("palette.%s: unknown color token %q", mode, k)
-		}
-		trimmed := strings.TrimSpace(v)
-		if trimmed == "" {
+		if !allowedTokens[key] {
 			continue
 		}
-		clean, valid := ValidateColor(trimmed)
-		if !valid {
-			return nil, fmt.Errorf("palette.%s.%s: invalid color %q", mode, key, v)
+		if clean, ok := ValidateColor(v); ok {
+			colors[key] = clean
 		}
-		def := spec.Dark
-		if mode == "light" {
-			def = spec.Light
-		}
-		if baseVal, ok := base[key]; ok && baseVal != "" {
-			def = baseVal
-		}
-		if clean == strings.ToLower(def) {
-			continue
-		}
-		out[key] = clean
 	}
-	if len(out) == 0 {
-		return nil, nil
+	name := strings.TrimSpace(raw.Name)
+	if name == "" {
+		name = titleFromID(id)
 	}
-	return out, nil
+	return Profile{
+		ID:         id,
+		Name:       name,
+		Appearance: appearance,
+		BuiltIn:    false,
+		Colors:     colors,
+	}, nil
 }
 
-func Sanitize(p Palette) (Palette, error) {
-	return SanitizeAgainst(p, Palette{})
+func titleFromID(id string) string {
+	parts := strings.FieldsFunc(id, func(r rune) bool { return r == '-' || r == '_' })
+	for i, part := range parts {
+		if len(part) > 0 {
+			parts[i] = strings.ToUpper(part[:1]) + part[1:]
+		}
+	}
+	return cmp.Or(strings.Join(parts, " "), id)
 }
 
-func SanitizeAgainst(p, base Palette) (Palette, error) {
-	dark, err := sanitizeModeAgainst("dark", p.Dark, base.Dark)
+func LoadProfiles(configDir string) ([]Profile, string) {
+	profiles := BuiltInProfiles()
+	index := make(map[string]int, len(profiles))
+	for i, p := range profiles {
+		index[p.ID] = i
+	}
+	dir := ThemesDir(configDir)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return Palette{}, err
+		return profiles, dir
 	}
-	light, err := sanitizeModeAgainst("light", p.Light, base.Light)
-	if err != nil {
-		return Palette{}, err
-	}
-	return Palette{Dark: dark, Light: light}, nil
-}
-
-func Merge(layers ...Palette) Palette {
-	eff := Defaults()
-	for _, layer := range layers {
-		for k, v := range layer.Dark {
-			if _, ok := tokenIndex[k]; ok {
-				if clean, valid := ValidateColor(v); valid {
-					eff.Dark[k] = clean
-				}
-			}
-		}
-		for k, v := range layer.Light {
-			if _, ok := tokenIndex[k]; ok {
-				if clean, valid := ValidateColor(v); valid {
-					eff.Light[k] = clean
-				}
-			}
-		}
-	}
-	return eff
-}
-
-func FilePath(configDir string) string {
-	return filepath.Join(filepath.Clean(configDir), FileName)
-}
-
-func LoadFile(configDir string) (Palette, error) {
-	dir := filepath.Clean(configDir)
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return Palette{}, nil
-		}
-		return Palette{}, err
+		return profiles, dir
 	}
 	defer root.Close()
-	data, err := root.ReadFile(FileName)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return Palette{}, nil
+
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
 		}
-		return Palette{}, err
+		name := entry.Name()
+		if !strings.HasSuffix(strings.ToLower(name), ".toml") {
+			continue
+		}
+		names = append(names, name)
 	}
-	var raw Palette
-	if _, err := toml.Decode(string(data), &raw); err != nil {
-		return Palette{}, fmt.Errorf("decode %s: %w", FileName, err)
+	slices.Sort(names)
+
+	for _, name := range names {
+		id := strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
+		if !ValidProfileID(id) {
+			continue
+		}
+		data, err := root.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		prof, err := parseProfileFile(id, data)
+		if err != nil {
+			continue
+		}
+		if idx, exists := index[id]; exists {
+			profiles[idx] = prof
+		} else {
+			index[id] = len(profiles)
+			profiles = append(profiles, prof)
+		}
 	}
-	return Sanitize(raw)
+	return profiles, dir
 }
 
-func Load(configDir string, base Palette) (effective Palette, custom Palette, path string, err error) {
-	path = FilePath(configDir)
-	cleanBase, err := Sanitize(base)
-	if err != nil {
-		return Defaults(), Palette{}, path, err
-	}
-	filePal, fileErr := LoadFile(configDir)
-	if fileErr != nil {
-		return Merge(cleanBase), cleanBase, path, fileErr
-	}
-	custom = Palette{}
-	if len(cleanBase.Dark) > 0 || len(filePal.Dark) > 0 {
-		custom.Dark = map[string]string{}
-		maps.Copy(custom.Dark, cleanBase.Dark)
-		maps.Copy(custom.Dark, filePal.Dark)
-	}
-	if len(cleanBase.Light) > 0 || len(filePal.Light) > 0 {
-		custom.Light = map[string]string{}
-		maps.Copy(custom.Light, cleanBase.Light)
-		maps.Copy(custom.Light, filePal.Light)
-	}
-	return Merge(cleanBase, filePal), custom, path, nil
-}
-
-func FormatTOML(p Palette) string {
-	var b strings.Builder
-	writeSection := func(name string, vals map[string]string) {
-		if len(vals) == 0 {
-			return
+func Resolve(profiles []Profile, candidates ...string) Profile {
+	for _, want := range candidates {
+		id := strings.ToLower(strings.TrimSpace(want))
+		if id == "" {
+			continue
 		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		fmt.Fprintf(&b, "[%s]\n", name)
-		for _, spec := range defaultTokens {
-			if v, ok := vals[spec.Key]; ok && v != "" {
-				fmt.Fprintf(&b, "%s = %q\n", spec.Key, v)
+		for _, p := range profiles {
+			if p.ID == id {
+				return p
 			}
 		}
 	}
-	writeSection("dark", p.Dark)
-	writeSection("light", p.Light)
-	return b.String()
+	if len(profiles) > 0 {
+		return profiles[0]
+	}
+	return BuiltInProfiles()[0]
 }
 
-func SaveFile(configDir string, p Palette) (Palette, error) {
-	return SaveFileWithBase(configDir, Palette{}, p)
+func HasProfile(profiles []Profile, id string) bool {
+	want := strings.ToLower(strings.TrimSpace(id))
+	for _, p := range profiles {
+		if p.ID == want {
+			return true
+		}
+	}
+	return false
 }
 
-func SaveFileWithBase(configDir string, base, p Palette) (Palette, error) {
-	cleanBase, _ := Sanitize(base)
-	clean, err := SanitizeAgainst(p, cleanBase)
-	if err != nil {
-		return Palette{}, err
+func ProfilesEqual(a, b []Profile) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	dir := filepath.Clean(configDir)
-	if dir == "" || dir == "." {
-		return Palette{}, errors.New("invalid config directory")
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Name != b[i].Name ||
+			a[i].Appearance != b[i].Appearance ||
+			a[i].BuiltIn != b[i].BuiltIn ||
+			!maps.Equal(a[i].Colors, b[i].Colors) {
+			return false
+		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return Palette{}, err
-	}
-	lockPath := filepath.Join(dir, ".web-palette.lock")
-	err = axdir.WithLock(lockPath, func() error {
-		return axdir.WriteFileAtomic(filepath.Join(dir, FileName), []byte(FormatTOML(clean)), 0o600)
-	})
-	if err != nil {
-		return Palette{}, err
-	}
-	return clean, nil
-}
-
-func Equal(a, b Palette) bool {
-	return maps.Equal(a.Dark, b.Dark) && maps.Equal(a.Light, b.Light)
+	return true
 }

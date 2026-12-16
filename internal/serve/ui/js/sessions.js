@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, syncUIPrefsFromSnapshot, themeToggleIconSVG, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, applyThemeProfile, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, syncUIPrefsFromSnapshot, themeToggleIconSVG, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
@@ -324,7 +324,7 @@ export function renderNavbar() {
       connBadge,
       !S.readOnly ? `<button type="button" class="term-btn sm primary" id="nav-new" title="New Session" aria-label="New Session"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
       `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="Toggle theme">${themeIcon}</button>`,
-      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-settings" title="Settings & color palette" aria-label="Settings">${settingsIcon}</button>`,
+      `<button type="button" class="nav-pill icon-btn mob-nav-btn" id="nav-settings" title="Settings & themes" aria-label="Settings">${settingsIcon}</button>`,
     ].filter(Boolean).join("");
 
     $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
@@ -394,7 +394,7 @@ export function renderNavbar() {
     `<span class="bar-sep"></span>`,
     !S.readOnly ? `<button type="button" class="term-btn sm nav-new-btn" id="nav-new" title="New Session (c)"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
     `<button type="button" class="nav-pill icon-btn" id="nav-theme" title="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}" aria-label="${S.theme === "light" ? "Switch to dark theme" : "Switch to light theme"}">${themeIcon}</button>`,
-    `<button type="button" class="nav-pill icon-btn" id="nav-settings" title="Settings & color palette" aria-label="Settings">${settingsIcon}</button>`,
+    `<button type="button" class="nav-pill icon-btn" id="nav-settings" title="Settings & themes" aria-label="Settings">${settingsIcon}</button>`,
   ];
   $("nav-right").innerHTML = right.filter(Boolean).join("");
 
@@ -1339,15 +1339,38 @@ export function resetView() {
   flash("view reset");
 }
 
-export function toggleTheme() {
-  S.theme = S.theme === "light" ? "dark" : "light";
-  localStorage.setItem("ax_ui_theme", S.theme);
-  if (S.theme === "light") document.documentElement.setAttribute("data-theme", "light");
-  else document.documentElement.removeAttribute("data-theme");
-  syncThemeMeta();
+export function selectThemeProfile(id, persist = true) {
+  const profiles = S.webTheme?.profiles || [];
+  const prof = profiles.find((p) => p.id === id);
+  if (prof) {
+    applyThemeProfile(prof, S.webTheme?.tokens);
+    if (persist) saveWebThemePref();
+  } else {
+    const isLight = id === "light";
+    S.theme = isLight ? "light" : "dark";
+    S.themeId = S.theme;
+    localStorage.setItem("ax_ui_theme", S.theme);
+    localStorage.setItem("ax_ui_theme_id", S.themeId);
+    if (isLight) document.documentElement.setAttribute("data-theme", "light");
+    else document.documentElement.removeAttribute("data-theme");
+    syncThemeMeta();
+  }
   applyTermTheme();
   renderNavbar();
   if (S.target) renderTargetBar();
+}
+
+export function toggleTheme() {
+  const profiles = S.webTheme?.profiles || [];
+  if (S.theme === "light") {
+    const target = profiles.find((p) => p.id === S.lastDarkTheme && p.appearance !== "light")
+      || profiles.find((p) => p.appearance !== "light");
+    selectThemeProfile(target ? target.id : "dark", true);
+  } else {
+    const target = profiles.find((p) => p.id === S.lastLightTheme && p.appearance === "light")
+      || profiles.find((p) => p.appearance === "light");
+    selectThemeProfile(target ? target.id : "light", true);
+  }
 }
 
 // --- Prompts (Filter / Column Filter / Transcript Search / Location Filter) ---
