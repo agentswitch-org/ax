@@ -61,20 +61,6 @@ func TestOpenCodeClientRouteOverridesLaunchIdentity(t *testing.T) {
 	if live.OpenCodeSessions()["ses_next"] {
 		t.Fatal("stale TUI heartbeat still live")
 	}
-
-	zellijPane := Pane{Cmd: "opencode", PID: 0, Tag: original, Start: "opencode --session " + original}
-	write(original)
-	if got := paneSessionID(zellijPane, names, true); got != original {
-		t.Fatalf("zellij active OpenCode tab = %q, want %q", got, original)
-	}
-	write("")
-	if got := paneSessionID(zellijPane, names, true); got != "" {
-		t.Fatalf("zellij OpenCode home screen = %q, want empty", got)
-	}
-	write("ses_next")
-	if got := paneSessionID(zellijPane, names, true); got != "" {
-		t.Fatalf("zellij OpenCode switched session = %q, want empty for stale tag", got)
-	}
 }
 
 func TestOpenCodeShortSessionFlag(t *testing.T) {

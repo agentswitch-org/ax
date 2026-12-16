@@ -20,20 +20,32 @@ type PaneRestorer interface {
 	RestoreSplit(dst Location, a AgentPlacement) error
 }
 
-type SplitRestorer interface {
-	RestoreSplit(dst Location, a AgentPlacement) error
-}
-
 type ScrollbackReader interface {
 	ReadScrollback(target string, lines int) (string, error)
 }
 
 var (
 	_ PaneRestorer     = tmux{}
-	_ SplitRestorer    = tmux{}
-	_ SplitRestorer    = zellij{}
 	_ ScrollbackReader = tmux{}
 )
+
+func CanRestoreSplit(backend Multiplexer, dst Location) bool {
+	if backend == nil {
+		return false
+	}
+	if comp, ok := backend.(*compositeMux); ok {
+		m, _, err := comp.locationOwner(dst)
+		if err != nil {
+			return false
+		}
+		backend = m.backend
+	}
+	if _, ok := backend.(PaneRestorer); ok {
+		return true
+	}
+	_, ok := backend.(AgentPlacer)
+	return ok
+}
 
 func ParseTmuxInstanceTime(instance string) int64 {
 	if _, raw, ok := unwrapComposite(instance); ok {
@@ -94,10 +106,6 @@ func resolvedTmuxRestoreLockPath(sock string) string {
 		scope = "tmux:" + sock
 	}
 	return locationHistoryPath(scope) + ".restore.lock"
-}
-
-func resolvedZellijRestoreLockPath() string {
-	return filepath.Join(axdir.State("locks"), "zellij-restore.lock")
 }
 
 func restoreAgentTag(agent string) string {
@@ -275,8 +283,8 @@ func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 }
 
 func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPlacement) error {
-	if sr, ok := backend.(SplitRestorer); ok {
-		return sr.RestoreSplit(dst, req)
+	if pr, ok := backend.(PaneRestorer); ok {
+		return pr.RestoreSplit(dst, req)
 	}
 	placer, ok := backend.(AgentPlacer)
 	if !ok {

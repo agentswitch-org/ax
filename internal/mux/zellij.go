@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/shell"
@@ -415,76 +414,6 @@ func (z zellij) StagePane(dst Location, command string) error {
 
 func (z zellij) NewPane(dst Location, command string) error {
 	return z.splitPane(dst, command, true)
-}
-
-func (z zellij) RestoreSplit(dst Location, a AgentPlacement) error {
-	if dst.Instance != "" {
-		return fmt.Errorf("location belongs to another multiplexer instance %q", dst.Instance)
-	}
-	if dst.SessionID == "" || dst.WindowID == "" {
-		return errors.New("missing Zellij session or tab")
-	}
-	if strings.TrimSpace(a.Command) == "" {
-		return fmt.Errorf("refusing to open empty zellij command for session %s", a.Agent)
-	}
-	if err := checkZellijNewPaneSupport(); err != nil {
-		return err
-	}
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-	lockPath := resolvedZellijRestoreLockPath()
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return err
-	}
-	return axdir.WithLock(lockPath, func() error {
-		inv, err := z.Inventory()
-		if err != nil {
-			return err
-		}
-		if inventoryHasLiveSession(inv, a.Agent) {
-			return nil
-		}
-		rec, exists := inv.Windows[dst.Key()]
-		if !exists || (dst.Session != "" && rec.Session != dst.Session) || (dst.Window != "" && rec.Window != dst.Window) {
-			return errors.New("confirmed target no longer exists")
-		}
-		dir := a.Dir
-		if dir == "" {
-			for _, p := range inv.Panes {
-				if p.Location.Key() == dst.Key() && p.Cwd != "" {
-					dir = p.Cwd
-					break
-				}
-			}
-		}
-		args := []string{"action", "new-pane", "--tab-id", dst.WindowID, "--no-focus"}
-		if cfg.MuxCloseOnExit {
-			args = append(args, "--close-on-exit")
-		}
-		if a.Agent != "" && !strings.ContainsAny(a.Agent, "\x00\r\n") {
-			args = append(args, "--name", "ax-session:"+a.Agent)
-		}
-		if dir != "" {
-			args = append(args, "--cwd", dir)
-		}
-		runner, argv := shell.ExecReplaceArgs(a.Command)
-		args = append(args, "--", runner)
-		args = append(args, argv[1:]...)
-		if a.Agent != "" && runner == "/bin/sh" {
-			args = append(args, restoreWrapperMarker(a.Agent))
-		}
-		pane, err := zellijOutput(dst.SessionID, args...)
-		if err == nil {
-			_, _, err = splitZellijTarget(dst.SessionID + "/" + pane)
-		}
-		if err != nil {
-			return fmt.Errorf("Zellij split restore unconfirmed in %q, tab %s. Check the tab before retrying: %w", dst.SessionID, dst.WindowID, err)
-		}
-		rememberPane("zellij", dst.SessionID, pane, a.Agent)
-		return nil
-	})
 }
 
 func (z zellij) splitPane(dst Location, command string, focus bool) error {

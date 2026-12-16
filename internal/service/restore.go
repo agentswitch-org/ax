@@ -730,7 +730,7 @@ func (s *Service) PlanRestoreFrom(
 							SavedLocation:  toTargetLocation(saved.Location),
 							PriorInstance:  saved.Instance,
 						})
-					} else if createMissing {
+					} else if createMissing && mux.CanRestoreSplit(m, liveTarget.Location) {
 						claimedSessions[up.pr.SessionID] = true
 						plan.Restorable = append(plan.Restorable, RestoreEntry{
 							SessionID:      up.pr.SessionID,
@@ -749,12 +749,16 @@ func (s *Service) PlanRestoreFrom(
 							PriorInstance:  saved.Instance,
 						})
 					} else {
+						reason := "no dead pane available in target; preserving live panes"
+						if createMissing {
+							reason = "multiplexer does not support splitting live Targets for restore"
+						}
 						plan.Skipped = append(plan.Skipped, RestoreSkipped{
 							SessionID: up.pr.SessionID,
 							Harness:   cmp.Or(up.sess.Harness, up.pr.Harness),
 							Title:     up.title,
 							Target:    toTargetLocation(liveTarget.Location),
-							Reason:    "no dead pane available in target; preserving live panes",
+							Reason:    reason,
 						})
 					}
 				}
@@ -833,7 +837,7 @@ func (s *Service) PlanRestoreFrom(
 					inferPanes = append(inferPanes, dp)
 				}
 			}
-			if createMissing {
+			if createMissing && mux.CanRestoreSplit(m, lt.Location) {
 				for _, lp := range panesByTarget[lt.Key()] {
 					pKey := lp.Target()
 					if lp.Shell() && lp.SessionID == "" && lp.Agent == "" && !claimedPanes[pKey] {
@@ -1036,9 +1040,9 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 				execErr = pr.RestorePane(entry.Target.ToMux(), entry.PaneID, entry.PanePID, placement)
 			}
 		case RestoreSplitTarget:
-			if sr, ok := m.(mux.SplitRestorer); ok {
+			if pr, ok := m.(mux.PaneRestorer); ok {
 				unlock := s.lockSession(entry.SessionID)
-				execErr = sr.RestoreSplit(entry.Target.ToMux(), placement)
+				execErr = pr.RestoreSplit(entry.Target.ToMux(), placement)
 				unlock()
 			} else if _, canPlace := m.(mux.AgentPlacer); canPlace {
 				unlock := s.lockSession(entry.SessionID)

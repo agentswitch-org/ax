@@ -44,34 +44,6 @@ func OpenCodeRoute(pid int) (id string, observed bool) {
 	return string(data), true
 }
 
-func OpenCodeRoutesObserved() (sessions map[string]bool, observed bool) {
-	entries, err := os.ReadDir(axdir.StatePath("opencode-tui"))
-	if err != nil {
-		return nil, false
-	}
-	active := map[string]bool{}
-	for _, entry := range entries {
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 0 {
-			continue
-		}
-		path := axdir.StatePath("opencode-tui", entry.Name())
-		st, err := os.Stat(path)
-		if err != nil || !st.Mode().IsRegular() {
-			continue
-		}
-		start := ProcessStartedAt(pid)
-		if start.IsZero() || st.ModTime().Before(start.Add(-2*time.Second)) {
-			continue
-		}
-		observed = true
-		if id, _ := OpenCodeRoute(pid); id != "" {
-			active[id] = true
-		}
-	}
-	return active, observed
-}
-
 // OpenCodeSessions is presence only. Never use a PID from a route file to
 // signal a process or target input; those require an independent owner check.
 func OpenCodeSessions() map[string]bool {

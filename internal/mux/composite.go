@@ -73,7 +73,6 @@ var (
 	_ AgentPlacer      = (*compositeMux)(nil)
 	_ WindowRestorer   = (*compositeMux)(nil)
 	_ PaneRestorer     = (*compositeMux)(nil)
-	_ SplitRestorer    = (*compositeMux)(nil)
 	_ ScreenReader     = (*compositeMux)(nil)
 	_ ScrollbackReader = (*compositeMux)(nil)
 	_ locationManager  = (*compositeMux)(nil)
@@ -578,7 +577,7 @@ func (c *compositeMux) RestoreSplit(dst Location, req AgentPlacement) error {
 	if err != nil {
 		return err
 	}
-	if restorer, ok := m.backend.(SplitRestorer); ok {
+	if restorer, ok := m.backend.(PaneRestorer); ok {
 		return restorer.RestoreSplit(rawDst, req)
 	}
 	return RestoreSplitWithAgentPlacer(m.backend, rawDst, req)
