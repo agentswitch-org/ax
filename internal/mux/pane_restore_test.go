@@ -260,3 +260,50 @@ func TestRestoreSplitWithAgentPlacerRejectsUntaggedWindowActionsOnly(t *testing.
 		t.Fatalf("expected 0 NewPane calls, got %v", zm.newCmds)
 	}
 }
+
+type activePaneRestorerMock struct {
+	none
+}
+
+func (activePaneRestorerMock) Active() bool                                                  { return true }
+func (activePaneRestorerMock) RestorePane(Location, string, int, AgentPlacement) error       { return nil }
+func (activePaneRestorerMock) RestoreSplit(Location, AgentPlacement) error                   { return nil }
+
+func TestCanRestoreSplitGatesBackendsDeterministically(t *testing.T) {
+	t.Setenv("TMUX", "")
+	t.Setenv("ZELLIJ", "")
+	dst := Location{Instance: "1:2", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+	if CanRestoreSplit(zellij{}, dst) {
+		t.Fatal("expected zellij not to support RestoreSplit")
+	}
+	if CanRestoreSplit(&externalMux{}, dst) {
+		t.Fatal("expected externalMux not to support RestoreSplit")
+	}
+	if err := RestoreSplitWithAgentPlacer(&externalMux{}, dst, AgentPlacement{Agent: "sess-ext", Command: "claude"}); err == nil {
+		t.Fatal("expected RestoreSplitWithAgentPlacer to reject externalMux")
+	}
+	if !CanRestoreSplit(tmux{}, dst) {
+		t.Fatal("expected tmux to support RestoreSplit")
+	}
+	if !CanRestoreSplit(herdr{}, dst) {
+		t.Fatal("expected herdr to support RestoreSplit")
+	}
+	if !CanRestoreSplit(desktop{}, dst) {
+		t.Fatal("expected herdr desktop to support RestoreSplit")
+	}
+
+	c := newCompositeMembers([]compositeMember{
+		{name: "tmux", backend: activePaneRestorerMock{}},
+		{name: "zellij", backend: zellij{}},
+		{name: "wezterm", backend: &externalMux{}},
+	})
+	if !CanRestoreSplit(c, wrapCompositeLocation("tmux", dst)) {
+		t.Fatal("expected active composite tmux target to support RestoreSplit")
+	}
+	if CanRestoreSplit(c, wrapCompositeLocation("zellij", dst)) {
+		t.Fatal("expected composite zellij target not to support RestoreSplit")
+	}
+	if CanRestoreSplit(c, wrapCompositeLocation("wezterm", dst)) {
+		t.Fatal("expected composite externalMux target not to support RestoreSplit")
+	}
+}

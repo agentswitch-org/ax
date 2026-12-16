@@ -1044,7 +1044,7 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 				unlock := s.lockSession(entry.SessionID)
 				execErr = pr.RestoreSplit(entry.Target.ToMux(), placement)
 				unlock()
-			} else if _, canPlace := m.(mux.AgentPlacer); canPlace {
+			} else if mux.CanRestoreSplit(m, entry.Target.ToMux()) {
 				unlock := s.lockSession(entry.SessionID)
 				execErr = mux.RestoreSplitWithAgentPlacer(m, entry.Target.ToMux(), placement)
 				unlock()

@@ -34,11 +34,20 @@ func CanRestoreSplit(backend Multiplexer, dst Location) bool {
 		return false
 	}
 	if comp, ok := backend.(*compositeMux); ok {
-		m, _, err := comp.locationOwner(dst)
-		if err != nil {
+		if owner, _, wrapped := unwrapCompositeLocation(dst); wrapped {
+			m, found := comp.memberByName(owner)
+			if !found {
+				return false
+			}
+			backend = m.backend
+		} else if m, active := comp.primaryActive(); active {
+			backend = m.backend
+		} else {
 			return false
 		}
-		backend = m.backend
+	}
+	if _, ok := backend.(*externalMux); ok {
+		return false
 	}
 	if _, ok := backend.(PaneRestorer); ok {
 		return true
@@ -283,6 +292,9 @@ func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 }
 
 func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPlacement) error {
+	if _, ok := backend.(*externalMux); ok {
+		return errors.New("multiplexer does not support splitting live Targets for restore")
+	}
 	if pr, ok := backend.(PaneRestorer); ok {
 		return pr.RestoreSplit(dst, req)
 	}

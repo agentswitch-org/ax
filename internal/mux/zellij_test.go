@@ -842,18 +842,3 @@ func TestCompositeZellijLaunchInParentAndRejectsForeignInstance(t *testing.T) {
 		t.Fatalf("expected zellij new-pane agent launch in composite parent launch:\n%s", calls)
 	}
 }
-
-func TestCanRestoreSplitExcludesZellij(t *testing.T) {
-	dst := Location{SessionID: "fixture", Session: "fixture", WindowID: "3", Window: "work"}
-	if CanRestoreSplit(zellij{}, dst) {
-		t.Fatal("expected zellij not to advertise RestoreSplit support")
-	}
-	c := NewComposite([]string{"tmux", "zellij"})
-	if CanRestoreSplit(c, wrapCompositeLocation("zellij", dst)) {
-		t.Fatal("expected composite zellij target not to advertise RestoreSplit support")
-	}
-	tmuxDst := wrapCompositeLocation("tmux", Location{Instance: "1:2", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"})
-	if !CanRestoreSplit(c, tmuxDst) {
-		t.Fatal("expected composite tmux target to advertise RestoreSplit support")
-	}
-}
