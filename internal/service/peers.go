@@ -858,8 +858,14 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 		sessByID[cur.ID] = cur
 		delete(e.pendingLaunches, cur.ID)
 	}
+	pendingByLoc := map[string]int{}
+	for _, pending := range e.pendingLaunches {
+		if pending.locationKey != "" {
+			pendingByLoc[pending.locationKey]++
+		}
+	}
 	for launchID, pending := range e.pendingLaunches {
-		if pending.locationKey == "" {
+		if pending.locationKey == "" || pendingByLoc[pending.locationKey] != 1 {
 			continue
 		}
 		lv, ok := locByKey[pending.locationKey]
@@ -966,6 +972,7 @@ func (s *Service) searchablePeerHosts(hosts []config.Host) ([]config.Host, []ses
 		cached         []session.Session
 		skippedOffline int
 	)
+	activeRelays := s.relay.snapshot()
 	s.peers.mu.Lock()
 	for _, h := range hosts {
 		e := s.peers.entries[h.Name]
@@ -975,7 +982,8 @@ func (s *Service) searchablePeerHosts(hosts []config.Host) ([]config.Host, []ses
 		if e != nil && len(e.sessions) > 0 {
 			cached = append(cached, e.sessions...)
 		}
-		if s.relay.get(h.Name) != nil {
+		rp := activeRelays[h.Name]
+		if rp != nil && (rp.pinned || h.Transport == relayTransportMarker) {
 			continue
 		}
 		if h.Transport == relayTransportMarker {
@@ -1060,6 +1068,7 @@ func (s *Service) peerSnapshot(hosts []config.Host, localNodeID string) ([]sessi
 	statuses := make(map[string]string, len(hosts))
 	seenNodeIDs := map[string]string{}
 
+	activeRelays := s.relay.snapshot()
 	s.peers.mu.Lock()
 	if s.peers.entries == nil {
 		s.peers.entries = map[string]*peerSnapshot{}
@@ -1073,11 +1082,13 @@ func (s *Service) peerSnapshot(hosts []config.Host, localNodeID string) ([]sessi
 	// earlier offline alias pointing at the same node never hides the online one.
 	for _, h := range hosts {
 		e, ok := s.peers.entries[h.Name]
-		isRelay := s.relay.get(h.Name) != nil || h.Transport == relayTransportMarker
+		rp := activeRelays[h.Name]
+		relayActive := rp != nil && (rp.pinned || h.Transport == relayTransportMarker)
+		isRelay := relayActive || h.Transport == relayTransportMarker
 		if !ok {
 			st := "checking"
 			if isRelay {
-				if s.relay.get(h.Name) != nil {
+				if relayActive {
 					st = "online"
 				} else {
 					st = "offline"
@@ -1087,7 +1098,7 @@ func (s *Service) peerSnapshot(hosts []config.Host, localNodeID string) ([]sessi
 			s.peers.entries[h.Name] = e
 		}
 		if isRelay {
-			if s.relay.get(h.Name) != nil {
+			if relayActive {
 				e.status = "online"
 			} else {
 				e.status = "offline"

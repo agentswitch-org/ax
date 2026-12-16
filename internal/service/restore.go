@@ -1254,7 +1254,7 @@ func matchLiveTarget(saved mux.LocationRecord, liveTargets []mux.LocationRecord,
 				return lt, true
 			}
 		}
-		return nameMatches[0], true
+		return mux.LocationRecord{}, false
 	}
 
 	// 2. Fallback: exact (Session, WindowIndex) when automatic-rename changed

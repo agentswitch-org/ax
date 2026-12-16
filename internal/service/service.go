@@ -1092,7 +1092,7 @@ func (s *Service) Search(ctx context.Context, query string, limit int) ([]Search
 	eligiblePeers, cachedPeerSessions, skippedOffline := s.searchablePeerHosts(hosts)
 	var relaySearchHosts []string
 	for _, h := range hosts {
-		if s.relay.get(h.Name) != nil {
+		if s.isRelayHost(cfg, h.Name) && s.relay.get(h.Name) != nil {
 			relaySearchHosts = append(relaySearchHosts, h.Name)
 		}
 	}

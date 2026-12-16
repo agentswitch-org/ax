@@ -79,6 +79,22 @@ func (h *relayHub) get(name string) *relayPeer {
 	return h.peers[name]
 }
 
+func (h *relayHub) snapshot() map[string]*relayPeer {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if len(h.peers) == 0 {
+		return nil
+	}
+	out := make(map[string]*relayPeer, len(h.peers))
+	for k, v := range h.peers {
+		out[k] = v
+	}
+	return out
+}
+
 func (h *relayHub) names() []string {
 	if h == nil {
 		return nil
@@ -132,14 +148,18 @@ func (s *Service) PrepareRelayPeer(name, nodeID string, pinned bool) error {
 		if s.relay != nil {
 			s.relay.mu.RLock()
 			dynCount := 0
-			_, replacing := s.relay.peers[name]
+			existingPeer := s.relay.peers[name]
+			if existingPeer != nil && existingPeer.nodeID != "" && existingPeer.nodeID != nodeID {
+				s.relay.mu.RUnlock()
+				return fmt.Errorf("%w: peer alias %q is already active on another node", ErrInvalidInput, name)
+			}
 			for _, existing := range s.relay.peers {
 				if existing != nil && !existing.pinned {
 					dynCount++
 				}
 			}
 			s.relay.mu.RUnlock()
-			if !replacing && dynCount >= maxDynamicRelayPeers {
+			if existingPeer == nil && dynCount >= maxDynamicRelayPeers {
 				return fmt.Errorf("%w: dynamic peer limit reached", ErrInvalidInput)
 			}
 		}
@@ -175,6 +195,22 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 		s.relay.peers = map[string]*relayPeer{}
 	}
 	prev := s.relay.peers[name]
+	if !pinned {
+		if prev != nil && prev.nodeID != "" && prev.nodeID != nodeID {
+			s.relay.mu.Unlock()
+			return nil, fmt.Errorf("%w: peer alias %q is already active on another node", ErrInvalidInput, name)
+		}
+		dynCount := 0
+		for _, existing := range s.relay.peers {
+			if existing != nil && !existing.pinned {
+				dynCount++
+			}
+		}
+		if prev == nil && dynCount >= maxDynamicRelayPeers {
+			s.relay.mu.Unlock()
+			return nil, fmt.Errorf("%w: dynamic peer limit reached", ErrInvalidInput)
+		}
+	}
 	s.relay.peers[name] = rp
 	s.peers.mu.Lock()
 	if s.peers.entries == nil {
@@ -227,12 +263,19 @@ func (s *Service) ApplyRelayReport(name string, conn *peerlink.Conn, rep wire.Re
 	if s.peers == nil || s.relay == nil || name == "" || conn == nil {
 		return
 	}
+	cfg, _, cfgErr := s.configAndMux()
 	now := time.Now()
 	s.relay.mu.RLock()
 	rp := s.relay.peers[name]
 	if rp == nil || rp.conn != conn {
 		s.relay.mu.RUnlock()
 		return
+	}
+	if cfgErr == nil && !rp.pinned {
+		if _, isSSH := findConfiguredHost(cfg, name); isSSH {
+			s.relay.mu.RUnlock()
+			return
+		}
 	}
 	if repNode := strings.TrimSpace(rep.NodeID); repNode != "" && rp.nodeID != "" && repNode != rp.nodeID {
 		s.relay.mu.RUnlock()
@@ -726,6 +769,14 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string) (convert.C
 	defer cancel()
 	var beginRes peerlink.ExportIRBeginRes
 	if err := rp.conn.Call(rctx, peerlink.MethodExportIRBegin, peerlink.ExportIRReq{SessionID: id}, &beginRes); err != nil {
+		var re *peerlink.RPCError
+		if errors.As(err, &re) && strings.Contains(re.Message, "unknown rpc method") {
+			var legacy peerlink.ExportIRRes
+			if lErr := rp.conn.Call(rctx, peerlink.MethodExportIR, peerlink.ExportIRReq{SessionID: id}, &legacy); lErr != nil {
+				return convert.Conversation{}, mapRelayErr("export peer Session", host, lErr)
+			}
+			return sanitizePortableConversation(legacy.Conversation), nil
+		}
 		return convert.Conversation{}, mapRelayErr("export peer Session", host, err)
 	}
 	if beginRes.Size < 0 || beginRes.Size > maxForkIRBytes {
@@ -811,6 +862,31 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 		Focus:    req.Focus,
 		Size:     int64(len(payload)),
 	}, &beginRes); err != nil {
+		var re *peerlink.RPCError
+		if errors.As(err, &re) && strings.Contains(re.Message, "unknown rpc method") {
+			legacyReq := req
+			legacyReq.Conversation = sanitizePortableConversation(req.Conversation)
+			var legacyRes peerlink.ImportIRRes
+			if lErr := rp.conn.Call(rctx, peerlink.MethodImportIR, legacyReq, &legacyRes); lErr != nil {
+				return ForkResult{}, mapRelayErr("import peer Session", host, lErr)
+			}
+			return ForkResult{
+				ID:          legacyRes.ID,
+				Key:         host + "/" + legacyRes.ID,
+				Host:        host,
+				Harness:     cmp.Or(legacyRes.Harness, req.Harness),
+				Dir:         cmp.Or(legacyRes.Dir, req.Dir),
+				Model:       cmp.Or(legacyRes.Model, req.Model),
+				Name:        cmp.Or(legacyRes.Name, req.Name),
+				Messages:    legacyRes.Messages,
+				Launched:    legacyRes.Launched,
+				LaunchError: legacyRes.LaunchError,
+				PaneID:      legacyRes.PaneID,
+				Location:    fromPeerLinkLocation(legacyRes.Location, host),
+				Losses:      legacyRes.Losses,
+				Notes:       legacyRes.Notes,
+			}, nil
+		}
 		return ForkResult{}, mapRelayErr("import peer Session", host, err)
 	}
 	abortImport := func() {
@@ -1041,7 +1117,7 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 	if int64(len(data)) != expectedBytes {
 		return nil, fmt.Errorf("read peer media on %s: incomplete stream (%d/%d bytes)", host, len(data), expectedBytes)
 	}
-	if sliceStart == 0 && len(data) > 0 && !validateMediaHeader(ext, data[:min(len(data), 4096)]) {
+	if sliceStart == 0 && len(data) > 0 && (int64(len(data)) == openRes.Size || len(data) >= 4096) && !validateMediaHeader(ext, data[:min(len(data), 4096)]) {
 		return nil, fmt.Errorf("%w: remote file contents do not match media type %s", ErrInvalidInput, ext)
 	}
 	return &MediaFile{
@@ -1105,13 +1181,16 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		}
 	}
 	sessions := make([]wire.Session, 0, len(snap.Sessions))
-	liveLocalIDs := make(map[string]bool, len(snap.Sessions))
+	liveByLoc := map[string]map[string]bool{}
 	for _, sv := range snap.Sessions {
 		if sv.Host != "" || strings.Contains(sv.ID, "/") {
 			continue
 		}
-		if sv.State == state.Live {
-			liveLocalIDs[sv.ID] = true
+		if sv.State == state.Live && sv.LocationKey != "" {
+			if liveByLoc[sv.LocationKey] == nil {
+				liveByLoc[sv.LocationKey] = map[string]bool{}
+			}
+			liveByLoc[sv.LocationKey][sv.ID] = true
 		}
 		rt := state.Runtime{
 			State:       sv.State,
@@ -1140,9 +1219,10 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		if lv.Remote || lv.Host != "" || !lv.Live {
 			continue
 		}
+		liveAtLoc := liveByLoc[lv.Key]
 		var localAgents []string
 		for _, a := range lv.Agents {
-			if a != "" && !strings.Contains(a, "/") && liveLocalIDs[a] {
+			if a != "" && !strings.Contains(a, "/") && liveAtLoc[a] {
 				localAgents = append(localAgents, a)
 			}
 		}
@@ -1154,7 +1234,7 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 			Window:      lv.Window,
 			DisplayName: lv.DisplayName,
 			DisplayPath: lv.DisplayPath,
-			ShellOnly:   len(localAgents) == 0,
+			ShellOnly:   lv.ShellOnly && len(localAgents) == 0,
 			Agents:      localAgents,
 			Dirs:        slices.Clone(lv.Dirs),
 		})

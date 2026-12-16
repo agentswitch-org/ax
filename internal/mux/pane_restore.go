@@ -217,10 +217,17 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	if !isInteractiveShell(parts[3]) {
 		return fmt.Errorf("pane foreground is %q, not an idle shell; refusing to overwrite", parts[3])
 	}
-	if len(parts) >= 6 && strings.HasPrefix(parts[5], "/dev/") && gotPID > 0 && runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" {
+		if len(parts) < 6 || !strings.HasPrefix(parts[5], "/dev/") || gotPID <= 0 {
+			return errors.New("cannot verify pane shell tty; refusing to overwrite")
+		}
 		short := strings.TrimPrefix(parts[5], "/dev/")
 		norm := normalizeTTYName(short)
-		if procs, pErr := psShellTTYBatch([]string{short}); pErr == nil && !ttyShellIdle(procs[norm], gotPID) {
+		procs, pErr := psShellTTYBatch([]string{short})
+		if pErr != nil {
+			return fmt.Errorf("cannot verify pane shell idle state: %w; refusing to overwrite", pErr)
+		}
+		if !ttyShellIdle(procs[norm], gotPID) {
 			return errors.New("pane shell has an active foreground or child process; refusing to overwrite")
 		}
 	}

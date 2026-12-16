@@ -1536,6 +1536,8 @@ export function reconcileTargetPanesFromSnapshot() {
   const sessions = S.snap.sessions || [];
   const locations = S.snap.locations || [];
   const claimedKeys = new Set();
+  const unresolvedByLoc = new Map();
+  const pending = [];
   for (const p of (T.layout.panes || [])) {
     if (p?.session_id) claimedKeys.add(sessionKey(paneSession(p)));
   }
@@ -1555,20 +1557,26 @@ export function reconcileTargetPanesFromSnapshot() {
       (!ll.instance || lv.instance === ll.instance || (host && lv.instance === `${host}::${ll.instance}`))
     );
     if (!locView || !locView.key) continue;
+    const groupKey = `${host}\0${locView.key}`;
+    unresolvedByLoc.set(groupKey, (unresolvedByLoc.get(groupKey) || 0) + 1);
+    pending.push({ pane, sess, curKey, host, locKey: locView.key, groupKey });
+  }
+  for (const item of pending) {
+    if (unresolvedByLoc.get(item.groupKey) !== 1) continue;
     const candidates = sessions.filter((x) => {
       const k = sessionKey(x);
       return x.state === "live" &&
-        (x.host || "") === host &&
-        x.location_key === locView.key &&
-        k !== curKey &&
+        (x.host || "") === item.host &&
+        x.location_key === item.locKey &&
+        k !== item.curKey &&
         !claimedKeys.has(k) &&
-        (!sess.harness || !x.harness || x.harness === sess.harness);
+        (!item.sess.harness || !x.harness || x.harness === item.sess.harness);
     });
     if (candidates.length === 1) {
       const nextKey = sessionKey(candidates[0]);
       claimedKeys.add(nextKey);
-      upgradePaneSessionIdentity(pane, nextKey);
-      if (effectivePaneMode(pane) === "surface") loadPaneTurns(pane, false);
+      upgradePaneSessionIdentity(item.pane, nextKey);
+      if (effectivePaneMode(item.pane) === "surface") loadPaneTurns(item.pane, false);
     }
   }
 }

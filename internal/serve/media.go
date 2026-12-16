@@ -129,26 +129,29 @@ func parseMediaOpenOptions(r *http.Request) service.MediaOpenOptions {
 	}
 	spec := strings.TrimSpace(strings.TrimPrefix(rawRange, "bytes="))
 	if spec == "" || strings.Contains(spec, ",") {
-		opts.HasRange = true
 		return opts
+	}
+	a, b, ok := strings.Cut(spec, "-")
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if !ok || a == "" {
+		return opts
+	}
+	start, err := strconv.ParseInt(a, 10, 64)
+	if err != nil || start < 0 {
+		return opts
+	}
+	end := int64(-1)
+	if b != "" {
+		parsedEnd, err := strconv.ParseInt(b, 10, 64)
+		if err != nil || parsedEnd < start {
+			return opts
+		}
+		end = parsedEnd
 	}
 	opts.HasRange = true
-	a, b, ok := strings.Cut(spec, "-")
-	if !ok {
-		return opts
-	}
-	if a != "" {
-		if start, err := strconv.ParseInt(strings.TrimSpace(a), 10, 64); err == nil && start >= 0 {
-			opts.RangeStart = start
-		}
-	}
-	if b != "" {
-		if end, err := strconv.ParseInt(strings.TrimSpace(b), 10, 64); err == nil && end >= opts.RangeStart {
-			opts.RangeEnd = end
-		}
-	} else {
-		opts.RangeEnd = -1
-	}
+	opts.RangeStart = start
+	opts.RangeEnd = end
 	return opts
 }
 

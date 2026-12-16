@@ -393,14 +393,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	readOnly := s.readOnly || (authed && id.ReadOnly)
 	methods := s.auth.Methods()
 	resp := map[string]any{
-		"ok":               true,
-		"version":          build.Display(),
-		"boot_id":          s.bootID,
-		"read_only":        readOnly,
-		"terminal_enabled": !readOnly && !s.noTerminal && terminalSupported(),
-		"auth_required":    len(methods) > 0,
-		"auth_methods":     methods,
-		"authenticated":    authed,
+		"ok":                     true,
+		"version":                build.Display(),
+		"boot_id":                s.bootID,
+		"read_only":              readOnly,
+		"terminal_enabled":       !readOnly && !s.noTerminal && terminalSupported(),
+		"relay_terminal_enabled": !readOnly && !s.noTerminal && s.peerAuth != nil,
+		"auth_required":          len(methods) > 0,
+		"auth_methods":           methods,
+		"authenticated":          authed,
 	}
 	if authed {
 		resp["identity"] = id

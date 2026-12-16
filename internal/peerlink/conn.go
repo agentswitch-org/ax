@@ -517,7 +517,9 @@ func (c *Conn) Call(ctx context.Context, method string, req any, resp any) error
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		_ = c.SendFrame(Frame{Type: FrameRPCCancel, ID: id})
+		cancelCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = c.SendFrameCtx(cancelCtx, Frame{Type: FrameRPCCancel, ID: id})
+		stopCancel()
 		return ctx.Err()
 	case <-c.closed:
 		return ErrClosed

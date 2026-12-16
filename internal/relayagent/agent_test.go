@@ -397,6 +397,16 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 		t.Fatalf("GET media range mismatch: got %q, want %q", string(rangeBody), string(largePayload[100:200]))
 	}
 
+	shortResp, shortBody := apiDo(http.MethodGet, mediaPath, map[string]string{"Range": "bytes=0-1"})
+	if shortResp.StatusCode != http.StatusPartialContent || !bytes.Equal(shortBody, largePayload[0:2]) {
+		t.Fatalf("GET short prefix range status=%d body=%x want=%x", shortResp.StatusCode, shortBody, largePayload[0:2])
+	}
+
+	suffixResp, suffixBody := apiDo(http.MethodGet, mediaPath, map[string]string{"Range": "bytes=-10"})
+	if suffixResp.StatusCode != http.StatusPartialContent || !bytes.Equal(suffixBody, largePayload[len(largePayload)-10:]) {
+		t.Fatalf("GET suffix range status=%d body=%q want=%q", suffixResp.StatusCode, string(suffixBody), string(largePayload[len(largePayload)-10:]))
+	}
+
 	metricsRec := httptest.NewRecorder()
 	srv.MetricsHandler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(metricsRec.Body.String(), `ax_serve_peers{status="online"} 1`) ||
@@ -525,6 +535,15 @@ func TestPeerRelayRejectsSSHCaptureSelfLoopAndBoundsMetrics(t *testing.T) {
 		t.Fatalf("expected valid dynamic shared-token peer to connect: %v", err)
 	}
 	defer dynWS.Close()
+
+	if hijackerWS, err := dialHello("shared-peer-secret", peerlink.HelloMsg{
+		Proto:  peerlink.ProtoVersion,
+		Name:   "ephemeral-box",
+		NodeID: "dyn-node-other",
+	}); err == nil {
+		_ = hijackerWS.Close()
+		t.Fatalf("expected second dynamic node claiming active alias to be rejected")
+	}
 
 	metricsRec := httptest.NewRecorder()
 	srv.MetricsHandler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
