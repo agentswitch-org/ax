@@ -823,8 +823,8 @@ func (s *Service) canonicalPeerIDForOwner(host, id, wantOwner string) string {
 	return id
 }
 
-func (s *Service) recordPeerLaunchAlias(host, launchID, realID string) {
-	if s.peers == nil || host == "" || !validPeerSessionID(launchID) || !validPeerSessionID(realID) || launchID == realID {
+func (s *Service) recordPeerLaunchAlias(host, launchID, realID, ownerKind string) {
+	if s.peers == nil || host == "" || ownerKind == "" || !validPeerSessionID(launchID) || !validPeerSessionID(realID) || launchID == realID {
 		return
 	}
 	now := time.Now()
@@ -834,8 +834,13 @@ func (s *Service) recordPeerLaunchAlias(host, launchID, realID string) {
 	}
 	e, ok := s.peers.entries[host]
 	if !ok {
-		e = &peerSnapshot{status: "online"}
+		e = &peerSnapshot{status: "online", ownerKind: ownerKind}
 		s.peers.entries[host] = e
+	} else if e.ownerKind != "" && e.ownerKind != ownerKind {
+		s.peers.mu.Unlock()
+		return
+	} else if e.ownerKind == "" {
+		e.ownerKind = ownerKind
 	}
 	if e.launchAliases == nil {
 		e.launchAliases = map[string]launchAlias{}
@@ -943,11 +948,8 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 	if s.peers == nil || h.Name == "" {
 		return false
 	}
-	if s.relay.get(h.Name) != nil {
-		return s.relayRefreshNow(ctx, h.Name)
-	}
 	if h.Transport == relayTransportMarker {
-		return false
+		return s.relayRefreshNow(ctx, h.Name)
 	}
 	now := time.Now()
 	s.peers.mu.Lock()
@@ -979,8 +981,15 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 	s.peers.mu.Lock()
 	e, ok = s.peers.entries[h.Name]
 	if !ok {
-		e = &peerSnapshot{}
+		e = &peerSnapshot{ownerKind: "ssh"}
 		s.peers.entries[h.Name] = e
+	} else if e.ownerKind != "" && e.ownerKind != "ssh" {
+		e.ownerKind = "ssh"
+		e.ownerConn = nil
+		e.pendingLaunches = nil
+		e.launchAliases = nil
+	} else {
+		e.ownerKind = "ssh"
 	}
 	applyPeerReportLocked(e, h.Name, rep, nil, done)
 	s.peers.mu.Unlock()

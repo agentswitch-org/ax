@@ -908,7 +908,7 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 			return nil, session.LiveStatus{}, tErr
 		}
 		if resolvedID != "" && resolvedID != targetID {
-			s.recordPeerLaunchAlias(host, targetID, resolvedID)
+			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner)
 		}
 		if ls.Empty() {
 			rtKey := host + "/" + cmp.Or(resolvedID, targetID)
