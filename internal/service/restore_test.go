@@ -744,3 +744,60 @@ func TestRestoreCodexFooterAmbiguityIncludesSeenCurrent(t *testing.T) {
 		t.Fatalf("expected ambiguous Codex footer with seenCurrent session A not to resume B, got %+v", plan.Restorable)
 	}
 }
+
+type agentPlacerOnlyMux struct {
+	fakeMux
+	placed []restorePlaceCall
+}
+
+func (m *agentPlacerOnlyMux) PlaceAgent(dst mux.Location, a mux.AgentPlacement) (mux.Location, error) {
+	m.placed = append(m.placed, restorePlaceCall{dst: dst, req: a})
+	return dst, nil
+}
+
+func TestRestoreSplitTargetFallsBackToAgentPlacerForNonTmuxMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "herdr:/tmp/herdr.sock"
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "tab"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo}, "sess-herdr", "claude", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "tab"}
+	hm := &agentPlacerOnlyMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+				Panes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1001},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-herdr", Harness: "claude", Dir: repo, Title: "Herdr split"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           hm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if res.Restored != 1 || len(hm.placed) != 1 || hm.placed[0].dst.Key() != newW.Key() || hm.placed[0].req.Agent != "sess-herdr" {
+		t.Fatalf("expected AgentPlacer fallback for Herdr split_target, got res=%+v placed=%+v", res, hm.placed)
+	}
+}

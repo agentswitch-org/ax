@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -518,7 +519,11 @@ type WindowRestorer interface {
 }
 
 func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error {
-	lock, err := os.OpenFile(locationHistoryPath(locationScope("tmux"))+".restore.lock", os.O_RDWR|os.O_CREATE, 0600)
+	lockPath := resolvedTmuxRestoreLockPath(a.Socket)
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
@@ -526,7 +531,7 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 	if err = axdir.Lock(lock, true); err != nil {
 		return err
 	}
-	inv, err := t.Inventory()
+	inv, err := t.inventory(a.Socket)
 	if err != nil {
 		return err
 	}

@@ -180,4 +180,9 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 	if len(panesAfterDup) != 5 {
 		t.Fatalf("expected duplicate RestoreSplit not to create a second pane, got %v", panesAfterDup)
 	}
+	if sockPath := strings.TrimPrefix(inv.Scope, "tmux:"); sockPath != "" {
+		if gotEmpty, gotSock := resolvedTmuxRestoreLockPath(""), resolvedTmuxRestoreLockPath(sockPath); gotEmpty != gotSock {
+			t.Fatalf("restore lock paths diverged with TMUX unset: %q vs %q", gotEmpty, gotSock)
+		}
+	}
 }

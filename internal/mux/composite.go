@@ -577,11 +577,11 @@ func (c *compositeMux) RestoreSplit(dst Location, req AgentPlacement) error {
 	if err != nil {
 		return err
 	}
-	restorer, ok := m.backend.(PaneRestorer)
-	if !ok {
-		return fmt.Errorf("multiplexer %q cannot split a live Target for restore", m.name)
+	if restorer, ok := m.backend.(PaneRestorer); ok {
+		return restorer.RestoreSplit(rawDst, req)
 	}
-	return restorer.RestoreSplit(rawDst, req)
+	_, err = c.PlaceAgent(dst, req)
+	return err
 }
 
 func (c *compositeMux) ReadScrollback(target string, lines int) (string, error) {

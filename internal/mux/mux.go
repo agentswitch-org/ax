@@ -505,12 +505,18 @@ func (t tmux) Panes() []Pane {
 	return inv.Panes
 }
 
-func (tmux) Inventory() (Inventory, error) {
-	inv := Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}
-	// SSH need not forward a UTF-8 locale. Without -u, tmux can replace
-	// the tab separators in this machine-readable format with underscores.
-	out, err := tmuxStdout("-u", "list-panes", "-a", "-F",
-		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}")
+func (t tmux) Inventory() (Inventory, error) {
+	return t.inventory("")
+}
+
+func (tmux) inventory(sock string) (Inventory, error) {
+	scope := locationScope("tmux")
+	if sock != "" {
+		scope = "tmux:" + sock
+	}
+	inv := Inventory{Scope: scope, Windows: map[string]LocationRecord{}}
+	out, err := tmuxStdout(tmuxWithSocket(sock, "-u", "list-panes", "-a", "-F",
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}")...)
 	if err != nil {
 		return inv, err
 	}

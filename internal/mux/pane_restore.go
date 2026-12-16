@@ -56,7 +56,15 @@ func (tmux) ReadScrollback(target string, lines int) (string, error) {
 	return string(out), err
 }
 
-func tmuxRestoreLockPath(sock string) string {
+func resolvedTmuxRestoreLockPath(sock string) string {
+	sock = strings.TrimSpace(sock)
+	if sock == "" {
+		if envSock, _, ok := strings.Cut(os.Getenv("TMUX"), ","); ok && strings.TrimSpace(envSock) != "" {
+			sock = strings.TrimSpace(envSock)
+		} else if out, err := tmuxOutput("display-message", "-p", "#{socket_path}"); err == nil && strings.TrimSpace(out) != "" {
+			sock = strings.TrimSpace(out)
+		}
+	}
 	scope := locationScope("tmux")
 	if sock != "" {
 		scope = "tmux:" + sock
@@ -98,6 +106,21 @@ func tmuxQuoteArg(s string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+func appendPaneTagCommands(b *strings.Builder, rawPane string, a AgentPlacement) {
+	if a.Agent != "" && !strings.ContainsAny(a.Agent, "\x00\r\n") {
+		b.WriteString(" ; set-option -p -t ")
+		b.WriteString(rawPane)
+		b.WriteString(" @ax_session ")
+		b.WriteString(tmuxQuoteArg(a.Agent))
+	}
+	if a.Title != "" && !strings.ContainsAny(a.Title, "\x00\r\n") {
+		b.WriteString(" ; select-pane -t ")
+		b.WriteString(rawPane)
+		b.WriteString(" -T ")
+		b.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Title)))
+	}
 }
 
 func spillRestoreScript(dir, cmd string) (string, func(), error) {
@@ -171,26 +194,12 @@ func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 	if agent == "" {
 		return false, nil
 	}
-	inv, err := t.Inventory()
+	inv, err := t.inventory(sock)
 	if err != nil {
 		return false, err
 	}
-	if _, ok := SessionPane(inv.Panes, agent); ok {
-		return true, nil
-	}
-	if sock != "" {
-		out, err := tmuxOutput(tmuxWithSocket(sock, "list-panes", "-a", "-F", "#{@ax_session}\t#{pane_dead}")...)
-		if err != nil {
-			return false, err
-		}
-		for line := range strings.SplitSeq(out, "\n") {
-			tag, dead, ok := strings.Cut(line, "\t")
-			if ok && strings.TrimSpace(tag) == agent && strings.TrimSpace(dead) == "0" {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
+	_, ok := SessionPane(inv.Panes, agent)
+	return ok, nil
 }
 
 func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentPlacement) error {
@@ -223,9 +232,10 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	}
 	respawn.WriteString(" /bin/sh ")
 	respawn.WriteString(tmuxQuoteArg(scriptPath))
+	appendPaneTagCommands(&respawn, rawPane, a)
 
 	sock := a.Socket
-	lockPath := tmuxRestoreLockPath(sock)
+	lockPath := resolvedTmuxRestoreLockPath(sock)
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		cleanup()
 		return err
@@ -246,12 +256,6 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 		}
 		if strings.TrimSpace(out) == "AX_RESTORE_REJECTED" {
 			return errors.New("target pane moved or is still active; refusing to overwrite")
-		}
-		if a.Agent != "" {
-			_ = runTmux(tmuxWithSocket(sock, "set-option", "-p", "-t", rawPane, "@ax_session", a.Agent)...)
-		}
-		if a.Title != "" {
-			_ = runTmux(tmuxWithSocket(sock, "select-pane", "-t", rawPane, "-T", tmuxLiteralName(a.Title))...)
 		}
 		_, err = rememberPlacedPaneWithPlacement(dst, rawPane, a)
 		return err
@@ -297,7 +301,7 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	split.WriteString(tmuxQuoteArg(scriptPath))
 
 	sock := a.Socket
-	lockPath := tmuxRestoreLockPath(sock)
+	lockPath := resolvedTmuxRestoreLockPath(sock)
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		cleanup()
 		return err
@@ -320,11 +324,16 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 		if pane == "AX_RESTORE_REJECTED" || !isValidTmuxID(pane, '%') {
 			return errors.New("confirmed tmux target changed or no longer exists")
 		}
-		if a.Agent != "" {
-			_ = runTmux(tmuxWithSocket(sock, "set-option", "-p", "-t", pane, "@ax_session", a.Agent)...)
-		}
-		if a.Title != "" {
-			_ = runTmux(tmuxWithSocket(sock, "select-pane", "-t", pane, "-T", tmuxLiteralName(a.Title))...)
+		var tagCmd strings.Builder
+		appendPaneTagCommands(&tagCmd, pane, a)
+		if cmds := strings.TrimPrefix(tagCmd.String(), " ; "); cmds != "" {
+			tagOut, tagErr := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", pane, cond, cmds, "display-message -p AX_RESTORE_REJECTED")...)
+			if tagErr != nil {
+				return tagErr
+			}
+			if strings.TrimSpace(tagOut) == "AX_RESTORE_REJECTED" {
+				return errors.New("confirmed tmux target changed before tagging restored pane")
+			}
 		}
 		_, err = rememberPlacedPaneWithPlacement(dst, pane, a)
 		return err
