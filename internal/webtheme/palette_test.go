@@ -82,11 +82,19 @@ bg = "#faf9f5"
 	if gotDir != themesDir {
 		t.Fatalf("dir = %q, want %q", gotDir, themesDir)
 	}
-	if len(profiles) != 4 {
-		t.Fatalf("profiles len = %d, want 4: %+v", len(profiles), profiles)
+	wantOrder := []string{"dark", "light", "tokyo-night", "dracula", "alucard", "og-steam", "win95", "nord-frost"}
+	if len(profiles) != len(wantOrder) {
+		t.Fatalf("profiles len = %d, want %d: %+v", len(profiles), len(wantOrder), profiles)
 	}
-	if profiles[0].ID != "dark" || profiles[1].ID != "light" || profiles[2].ID != "tokyo-night" || profiles[3].ID != "nord-frost" {
-		t.Fatalf("unexpected profile order: %+v", profiles)
+	for i, wantID := range wantOrder {
+		if profiles[i].ID != wantID {
+			t.Fatalf("profiles[%d].ID = %q, want %q", i, profiles[i].ID, wantID)
+		}
+		for _, tok := range Tokens() {
+			if _, ok := ValidateColor(profiles[i].Colors[tok.Key]); !ok {
+				t.Fatalf("profile %q has invalid color for %q: %q", profiles[i].ID, tok.Key, profiles[i].Colors[tok.Key])
+			}
+		}
 	}
 
 	light := Resolve(profiles, "light")
@@ -97,6 +105,26 @@ bg = "#faf9f5"
 	tokyo := Resolve(profiles, "tokyo-night")
 	if !tokyo.BuiltIn || tokyo.Appearance != "dark" || tokyo.Colors["bg"] != "#1a1b26" || tokyo.Colors["accent"] != "#7aa2f7" {
 		t.Fatalf("unexpected tokyo-night profile: %+v", tokyo)
+	}
+
+	dracula := Resolve(profiles, "dracula")
+	if !dracula.BuiltIn || dracula.Appearance != "dark" || dracula.Colors["bg"] != "#282a36" || dracula.Colors["accent"] != "#bd93f9" {
+		t.Fatalf("unexpected dracula profile: %+v", dracula)
+	}
+
+	alucard := Resolve(profiles, "alucard")
+	if !alucard.BuiltIn || alucard.Appearance != "light" || alucard.Colors["bg"] != "#fffbeb" || alucard.Colors["accent"] != "#644ac9" {
+		t.Fatalf("unexpected alucard profile: %+v", alucard)
+	}
+
+	ogSteam := Resolve(profiles, "og-steam")
+	if !ogSteam.BuiltIn || ogSteam.Appearance != "dark" || ogSteam.Colors["bg"] != "#3e4637" || ogSteam.Colors["accent"] != "#c4b550" {
+		t.Fatalf("unexpected og-steam profile: %+v", ogSteam)
+	}
+
+	win95 := Resolve(profiles, "win95")
+	if !win95.BuiltIn || win95.Appearance != "light" || win95.Colors["surface_1"] != "#c0c0c0" || win95.Colors["accent"] != "#000080" {
+		t.Fatalf("unexpected win95 profile: %+v", win95)
 	}
 
 	nord := Resolve(profiles, "nord-frost")

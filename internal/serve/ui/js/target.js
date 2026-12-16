@@ -7,8 +7,9 @@ export function xtermTheme() {
   const prof = activeThemeProfile();
   const useProfile = prof && prof.appearance !== "light";
   const d = useProfile ? (prof.colors || {}) : {};
+  const bg = (prof && prof.colors && prof.colors.pty_bg) || "#0a0c10";
   return {
-    background: d.pty_bg || "#0a0c10",
+    background: bg,
     foreground: d.fg || "#dce2ec",
     cursor: d.accent || "#b2e986",
     selectionBackground: "#263628",

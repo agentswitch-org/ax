@@ -223,6 +223,32 @@ export function isValidCSSColor(raw) {
   return v.startsWith("rgba(") && Number(m[4]) >= 0 && Number(m[4]) <= 1;
 }
 
+function hexLuminance(raw) {
+  const v = String(raw || "").trim();
+  let r, g, b;
+  if (v.startsWith("#")) {
+    const h = v.slice(1);
+    if (h.length === 3 || h.length === 4) {
+      r = parseInt(h[0] + h[0], 16);
+      g = parseInt(h[1] + h[1], 16);
+      b = parseInt(h[2] + h[2], 16);
+    } else if (h.length === 6 || h.length === 8) {
+      r = parseInt(h.slice(0, 2), 16);
+      g = parseInt(h.slice(2, 4), 16);
+      b = parseInt(h.slice(4, 6), 16);
+    }
+  } else {
+    const m = v.match(RGBA_COLOR_RE);
+    if (m) { r = Number(m[1]); g = Number(m[2]); b = Number(m[3]); }
+  }
+  if (r === undefined || Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return 0.5;
+  const lin = (c) => {
+    const n = c / 255;
+    return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
 export function applyThemeProfile(profile, tokens = null) {
   if (!profile || !profile.colors) return;
   const isLight = profile.appearance === "light";
@@ -255,11 +281,15 @@ export function applyThemeProfile(profile, tokens = null) {
     lines.push(`  ${cssVar}: ${raw.trim()};`);
   }
   if (colors.accent && isValidCSSColor(colors.accent)) {
-    lines.push(`  --accent-soft: color-mix(in srgb, var(--accent) ${isLight ? "24%" : "11%"}, transparent);`);
-    lines.push(`  --row-sel: color-mix(in srgb, var(--accent) ${isLight ? "15%" : "7.5%"}, transparent);`);
-    lines.push(`  --hl-focus-bg: color-mix(in srgb, var(--accent) ${isLight ? "24%" : "11%"}, transparent);`);
+    const darkAccent = hexLuminance(colors.accent) < 0.35;
+    const softPct = isLight ? (darkAccent ? "12%" : "24%") : "11%";
+    const rowPct = isLight ? (darkAccent ? "9%" : "15%") : "7.5%";
+    const focusPct = isLight ? (darkAccent ? "14%" : "24%") : "11%";
+    lines.push(`  --accent-soft: color-mix(in srgb, var(--accent) ${softPct}, transparent);`);
+    lines.push(`  --row-sel: color-mix(in srgb, var(--accent) ${rowPct}, transparent);`);
+    lines.push(`  --hl-focus-bg: color-mix(in srgb, var(--accent) ${focusPct}, transparent);`);
     if (isLight) {
-      lines.push(`  --accent-border: color-mix(in srgb, var(--accent) 72%, #244010);`);
+      lines.push(`  --accent-border: color-mix(in srgb, var(--accent) 76%, #000000);`);
     }
   }
   if (colors.border_focus && isValidCSSColor(colors.border_focus)) {

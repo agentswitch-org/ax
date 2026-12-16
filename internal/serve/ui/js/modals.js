@@ -12,24 +12,39 @@ export function closeModal() {
   if (prev && typeof prev.onClose === "function") prev.onClose();
 }
 
-export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640, actions = "") {
+export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640, actions = "", opts = {}) {
   const bd = $("modal-backdrop");
+  const onBack = typeof opts.onBack === "function" ? opts.onBack : null;
+  const backLabel = opts.backLabel || "Back";
+  const backIcon = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`;
   bd.innerHTML = `<div class="modal-box" role="dialog" aria-label="${esc(title)}" style="width:min(${widthPx}px, calc(100vw - 24px))">
     <div class="modal-head">
-      <span class="c-cyan-b">${esc(title)}</span>
-      <span class="c-dim">${esc(subtitle || "")}</span>
-      ${actions ? "" : '<button type="button" class="mobile-only rail-icon-btn modal-close" title="Close (Esc)" aria-label="Close">×</button>'}
+      <div class="modal-head-left">
+        ${onBack ? `<button type="button" class="modal-back" title="Back to ${esc(backLabel)}" aria-label="Back to ${esc(backLabel)}">${backIcon}<span>${esc(backLabel)}</span></button><span class="modal-head-sep" aria-hidden="true">/</span>` : ""}
+        <span class="modal-head-title c-cyan-b">${esc(title)}</span>
+      </div>
+      <div class="modal-head-right">
+        ${subtitle ? `<span class="modal-head-sub c-dim">${esc(subtitle)}</span>` : ""}
+        <button type="button" class="rail-icon-btn modal-close" title="Close (Esc)" aria-label="Close">×</button>
+      </div>
     </div>
     <div class="modal-body">${bodyHTML}</div>
     ${actions ? `<div class="modal-actions">${actions}</div>` : ""}
     <div class="modal-foot">${footHTML || '<span><kbd class="kbd">esc</kbd> close</span>'}</div>
   </div>`;
+  bd.querySelector(".modal-back")?.addEventListener("click", () => onBack());
   bd.querySelector(".modal-close")?.addEventListener("click", closeModal);
   bd.hidden = false;
 }
 
-export function openHelpModal() {
-  S.modal = { type: "help", filter: "", typing: false };
+export function openHelpModal(opts = {}) {
+  S.modal = {
+    type: "help",
+    filter: "",
+    typing: false,
+    onBack: typeof opts.onBack === "function" ? opts.onBack : null,
+    backLabel: opts.backLabel || "Back",
+  };
   renderHelpModal();
 }
 
@@ -225,7 +240,7 @@ export function renderHelpModal() {
   showModal(`ax ${(S.snap && S.snap.version) || ""}`, "Keybindings",
     `${filterHTML}<div id="help-grid-host">${html}</div>`,
     `<span id="help-modal-foot"><kbd class="kbd">/</kbd> search  <kbd class="kbd">esc</kbd> ${m.typing ? "done" : "close"}  <kbd class="kbd">?</kbd> <kbd class="kbd">q</kbd> close</span><span class="c-dim">Mirrors ~/.config/ax/config.toml</span>`,
-    860);
+    860, "", { onBack: m.onBack, backLabel: m.backLabel });
 
   const inp = $("help-filter-in");
   if (inp) {
@@ -250,8 +265,15 @@ export function renderHelpModal() {
   }
 }
 
-export function openColumnsModal() {
-  S.modal = { type: "columns", cursor: 0, filter: "", typing: false };
+export function openColumnsModal(opts = {}) {
+  S.modal = {
+    type: "columns",
+    cursor: 0,
+    filter: "",
+    typing: false,
+    onBack: typeof opts.onBack === "function" ? opts.onBack : null,
+    backLabel: opts.backLabel || "Back",
+  };
   renderColumnsModal();
 }
 
@@ -288,7 +310,8 @@ export function renderColumnsModal() {
   }).join("") || `<div class="c-dim">No matching columns</div>`;
 
   showModal("Columns", `${S.columns.length} visible`, filterHTML + rowsHTML,
-    `<span><b class="c-bold">space/enter</b> toggle  <b class="c-bold">J/K</b> reorder  <b class="c-bold">i</b> filter  <b class="c-bold">esc</b> close</span>`, 680);
+    `<span><b class="c-bold">space/enter</b> toggle  <b class="c-bold">J/K</b> reorder  <b class="c-bold">i</b> filter  <b class="c-bold">esc</b> close</span>`,
+    680, "", { onBack: m.onBack, backLabel: m.backLabel });
 
   const bd = $("modal-backdrop");
   bd.querySelectorAll(".pop-row[data-pi]").forEach((el) => {
@@ -1529,10 +1552,20 @@ export function renderSettingsModal() {
         <button type="button" class="term-btn sm ghost" id="set-open-help" title="View keyboard shortcuts (?)">Shortcuts</button>
       </div>
     </div>
+  </div>
+  <div class="set-section set-about-row">
+    <span class="set-about-meta">
+      ${S.snap?.version ? `<span class="mono">${esc(S.snap.version)}</span><span class="set-about-dot" aria-hidden="true">·</span>` : ""}
+      <a class="set-about-link" href="https://github.com/agentswitch-org/ax/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+    </span>
+    <span class="set-about-links">
+      <a class="set-about-link" href="https://agentswitch.org" target="_blank" rel="noopener noreferrer"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>agentswitch.org</a>
+      <a class="set-about-link" href="https://github.com/agentswitch-org/ax" target="_blank" rel="noopener noreferrer"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1.5a10.5 10.5 0 0 0-3.32 20.46c.53.1.72-.23.72-.5v-1.78c-2.92.64-3.54-1.4-3.54-1.4-.48-1.22-1.17-1.54-1.17-1.54-.95-.65.07-.64.07-.64 1.06.08 1.61 1.09 1.61 1.09.94 1.61 2.46 1.15 3.06.88.1-.68.37-1.15.67-1.41-2.33-.27-4.78-1.17-4.78-5.19 0-1.15.41-2.09 1.09-2.82-.11-.27-.47-1.34.1-2.79 0 0 .88-.28 2.89 1.08a10.05 10.05 0 0 1 5.26 0c2-1.36 2.89-1.08 2.89-1.08.57 1.45.21 2.52.1 2.79.68.73 1.09 1.67 1.09 2.82 0 4.03-2.46 4.92-4.8 5.18.38.33.71.97.71 1.96v2.9c0 .28.19.61.73.5A10.5 10.5 0 0 0 12 1.5z"/></svg>GitHub</a>
+    </span>
   </div>`;
 
   const actions = `<button type="button" class="term-btn sm" id="set-close">Done</button>`;
-  showModal("Settings", "", body, "", 480, actions);
+  showModal("Settings", "", body, "", 520, actions);
 
   $("set-theme-auto")?.addEventListener("click", () => {
     setThemeAutoMode(!S.themeAuto, {}, !S.readOnly);
@@ -1567,7 +1600,7 @@ export function renderSettingsModal() {
     render();
     renderSettingsModal();
   });
-  $("set-open-cols")?.addEventListener("click", () => { closeModal(); openColumnsModal(); });
-  $("set-open-help")?.addEventListener("click", () => { closeModal(); openHelpModal(); });
+  $("set-open-cols")?.addEventListener("click", () => openColumnsModal({ onBack: openSettingsModal, backLabel: "Settings" }));
+  $("set-open-help")?.addEventListener("click", () => openHelpModal({ onBack: openSettingsModal, backLabel: "Settings" }));
   $("set-close")?.addEventListener("click", closeModal);
 }
