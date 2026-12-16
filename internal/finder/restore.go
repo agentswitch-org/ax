@@ -135,6 +135,8 @@ func (p *picker) restoreModalBox(items []RestoreItem, btn int, top *int, menu *m
 		slot := "[new target]"
 		if it.InPlace {
 			slot = fmt.Sprintf("[pane %d]", it.PaneIndex)
+		} else if it.Action == "split_target" {
+			slot = "[split]"
 		}
 		var tags []string
 		if it.Harness != "" {

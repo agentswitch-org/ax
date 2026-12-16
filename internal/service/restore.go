@@ -43,8 +43,9 @@ const (
 type RestoreActionKind string
 
 const (
-	RestoreInPlace   RestoreActionKind = "in_place"
-	RestoreNewWindow RestoreActionKind = "new_window"
+	RestoreInPlace     RestoreActionKind = "in_place"
+	RestoreSplitTarget RestoreActionKind = "split_target"
+	RestoreNewWindow   RestoreActionKind = "new_window"
 )
 
 // RestoreOptions parameterizes planning and executing a full post-restart restore.
@@ -739,7 +740,7 @@ func (s *Service) PlanRestoreFrom(
 							Host:           hostName,
 							RemoteEndpoint: remoteEndpoint,
 							Yolo:           up.yolo,
-							Action:         RestoreNewWindow,
+							Action:         RestoreSplitTarget,
 							Confidence:     RestoreExact,
 							Reason:         "split pane in target",
 							Target:         toTargetLocation(liveTarget.Location),
@@ -864,7 +865,7 @@ func (s *Service) PlanRestoreFrom(
 				entry.PaneID = lp.ID
 				entry.PanePID = lp.PID
 			} else {
-				entry.Action = RestoreNewWindow
+				entry.Action = RestoreSplitTarget
 				entry.SavedLocation = toTargetLocation(lp.Location)
 			}
 			return entry
@@ -1033,6 +1034,13 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 				execErr = errors.New("multiplexer does not support in-place pane restore")
 			} else {
 				execErr = pr.RestorePane(entry.Target.ToMux(), entry.PaneID, entry.PanePID, placement)
+			}
+		case RestoreSplitTarget:
+			ap, ok := m.(mux.AgentPlacer)
+			if !ok {
+				execErr = errors.New("multiplexer does not support splitting live Targets")
+			} else {
+				_, execErr = ap.PlaceAgent(entry.Target.ToMux(), placement)
 			}
 		case RestoreNewWindow:
 			wr, ok := m.(mux.WindowRestorer)
@@ -1468,7 +1476,7 @@ func matchUniqueCodexTitle(
 	var exact string
 	exactN := 0
 	for id, s := range sessionByKey {
-		if s.Archived || liveKeys[id] || claimed[id] || seenCurrent[id] || cmp.Or(s.Format, s.Harness) != "codex" {
+		if s.Archived || cmp.Or(s.Format, s.Harness) != "codex" {
 			continue
 		}
 		if !sameCleanPath(s.Dir, cwd) {
@@ -1481,6 +1489,9 @@ func matchUniqueCodexTitle(
 		}
 	}
 	if exactN == 1 {
+		if liveKeys[exact] || claimed[exact] || seenCurrent[exact] {
+			return ""
+		}
 		return exact
 	}
 	if exactN > 1 {
@@ -1500,7 +1511,7 @@ func matchUniqueCodexTitle(
 	var prefMatch string
 	prefN := 0
 	for id, s := range sessionByKey {
-		if s.Archived || liveKeys[id] || claimed[id] || seenCurrent[id] || cmp.Or(s.Format, s.Harness) != "codex" {
+		if s.Archived || cmp.Or(s.Format, s.Harness) != "codex" {
 			continue
 		}
 		if !sameCleanPath(s.Dir, cwd) {
@@ -1513,6 +1524,9 @@ func matchUniqueCodexTitle(
 		}
 	}
 	if prefN == 1 {
+		if liveKeys[prefMatch] || claimed[prefMatch] || seenCurrent[prefMatch] {
+			return ""
+		}
 		return prefMatch
 	}
 	return ""

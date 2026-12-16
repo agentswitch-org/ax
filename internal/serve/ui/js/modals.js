@@ -2410,7 +2410,7 @@ export function renderRestoreModal() {
   const noun = items.length === 1 ? "session" : "sessions";
   const rowsHTML = items.map((e) => {
     const target = e.target?.display_path || `${e.target?.session || ""} / ${e.target?.window || ""}`.trim();
-    const slot = e.action === "in_place" ? `pane ${e.pane_index}` : "new target";
+    const slot = e.action === "in_place" ? `pane ${e.pane_index}` : e.action === "split_target" ? "split" : "new target";
     const badges = [];
     if (e.harness) badges.push(`<span class="restore-badge ${harnessClass(e.harness)}">${esc(e.harness)}</span>`);
     if (e.yolo) badges.push(`<span class="restore-badge restore-yolo">YOLO</span>`);

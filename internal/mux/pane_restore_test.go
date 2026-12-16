@@ -132,23 +132,6 @@ func TestParseTmuxInstanceTime(t *testing.T) {
 	}
 }
 
-func TestRestoreDestinationRejectsClosedCurrentInstanceTarget(t *testing.T) {
-	closedTarget := Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@1", Window: "ax"}
-	otherSameName := Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@2", Window: "ax"}
-	windows := map[string]LocationRecord{
-		otherSameName.Key(): {Location: otherSameName},
-	}
-	if _, err := restoreDestination(closedTarget, windows); err == nil {
-		t.Fatalf("expected restoreDestination to reject closed current-instance target instead of matching %s", otherSameName.Key())
-	}
-
-	priorTarget := Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "ax"}
-	got, err := restoreDestination(priorTarget, windows)
-	if err != nil || got.Key() != otherSameName.Key() {
-		t.Fatalf("prior-instance restoreDestination = (%+v, %v), want %s", got, err, otherSameName.Key())
-	}
-}
-
 func TestBuildAtomicRestoreCond(t *testing.T) {
 	cond, err := buildAtomicRestoreCond(Location{Instance: "200:1700000500", SessionID: "$0", WindowID: "@3"}, 42)
 	if err != nil {

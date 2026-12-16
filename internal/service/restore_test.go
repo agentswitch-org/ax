@@ -18,7 +18,13 @@ type restoreTestMux struct {
 	fakeMux
 	scrollbacks map[string]string
 	paneCalls   []restorePaneCall
+	placeCalls  []restorePlaceCall
 	winCalls    []restoreWinCall
+}
+
+type restorePlaceCall struct {
+	dst mux.Location
+	req mux.AgentPlacement
 }
 
 type restorePaneCall struct {
@@ -37,6 +43,11 @@ type restoreWinCall struct {
 func (m *restoreTestMux) RestorePane(dst mux.Location, paneID string, expectedPID int, a mux.AgentPlacement) error {
 	m.paneCalls = append(m.paneCalls, restorePaneCall{dst: dst, paneID: paneID, expectedPID: expectedPID, req: a})
 	return nil
+}
+
+func (m *restoreTestMux) PlaceAgent(dst mux.Location, a mux.AgentPlacement) (mux.Location, error) {
+	m.placeCalls = append(m.placeCalls, restorePlaceCall{dst: dst, req: a})
+	return dst, nil
 }
 
 func (m *restoreTestMux) RestoreWindow(saved mux.Location, a mux.AgentPlacement, focus bool) error {
@@ -623,8 +634,8 @@ func TestRestorePreservesLiveShellPanesViaNonDestructiveSplit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
-	if res.Restored != 1 || len(rm.paneCalls) != 0 || len(rm.winCalls) != 1 || rm.winCalls[0].req.Agent != "sess-live-shell" {
-		t.Fatalf("expected non-destructive RestoreWindow without RestorePane, got res=%+v paneCalls=%+v winCalls=%+v", res, rm.paneCalls, rm.winCalls)
+	if res.Restored != 1 || len(rm.paneCalls) != 0 || len(rm.winCalls) != 0 || len(rm.placeCalls) != 1 || rm.placeCalls[0].dst.Key() != newW.Key() || rm.placeCalls[0].req.Agent != "sess-live-shell" {
+		t.Fatalf("expected strict PlaceAgent split on confirmed live Target, got res=%+v paneCalls=%+v placeCalls=%+v winCalls=%+v", res, rm.paneCalls, rm.placeCalls, rm.winCalls)
 	}
 }
 
@@ -678,5 +689,58 @@ func TestRestoreScrollbackSkipsCleanExitOnCurrentServer(t *testing.T) {
 	}
 	if len(plan.Restorable) != 0 {
 		t.Fatalf("expected cleanly exited current-instance session not to be relaunched from scrollback, got %+v", plan.Restorable)
+	}
+}
+
+func TestRestoreCodexFooterAmbiguityIncludesSeenCurrent(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/restore-codex-ambig.sock"
+
+	win := mux.Location{Instance: "300:1700000900", SessionID: "$0", Session: "dev", WindowID: "@1", Window: "code"}
+	if _, err := mux.RememberLocations(mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows: map[string]mux.LocationRecord{
+			win.Key(): {Location: win, WindowIndex: 1, Dirs: []string{repo}, Agents: []string{"codex-a"}, Latest: []string{"codex-a"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   win,
+				Windows:  map[string]mux.LocationRecord{win.Key(): {Location: win, WindowIndex: 1, Dirs: []string{repo}}},
+				Panes: []mux.Pane{
+					{Location: win, WindowIndex: 1, PaneIndex: 0, ID: "%1", Window: "@1", Locator: "dev:1.0", Cmd: "zsh", Cwd: repo, PID: 101},
+				},
+			},
+		},
+		scrollbacks: map[string]string{
+			"%1": "──────────────────────\ngpt-5.4 high · " + repo + " · Shared thread title\nuser@host % ",
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "codex-a", Harness: "codex", Dir: repo, Title: "Shared thread title"}},
+		{Details: session.Details{ID: "codex-b", Harness: "codex", Dir: repo, Title: "Shared thread title"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if len(plan.Restorable) != 0 {
+		t.Fatalf("expected ambiguous Codex footer with seenCurrent session A not to resume B, got %+v", plan.Restorable)
 	}
 }
