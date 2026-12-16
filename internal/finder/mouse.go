@@ -137,8 +137,11 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 					l.filterRows()
 					p.recompute()
 				}
-			} else if row, hit := p.locationAt(m, g); hit && row.sectionHeader == "" {
+			} else if row, hit := p.locationAt(m, g); hit {
 				p.chooseLocation(row)
+				if row.sectionHeader != "" {
+					p.toggleLocationFold()
+				}
 			}
 			p.lastClickKey = ""
 		}

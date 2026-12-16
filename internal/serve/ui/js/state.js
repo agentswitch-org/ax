@@ -473,6 +473,8 @@ export function syncVisualViewport() {
   const h = Math.round(vv ? vv.height : window.innerHeight);
   if (h > 0) style.setProperty("--vvh", h + "px");
   style.setProperty("--vv-top", Math.round(vv?.offsetTop || 0) + "px");
+  const kbOpen = isMobile() && !!vv && (window.innerHeight - vv.height) > 120;
+  document.body?.classList.toggle("kb-open", kbOpen);
 }
 
 let prefsPatchQueue = {};

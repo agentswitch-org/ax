@@ -1,5 +1,5 @@
 import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
-import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
+import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
@@ -293,14 +293,17 @@ export function connectSSE() {
     if (S.target && S.target.layout) {
       renderMobilePaneStrip();
       const panes = S.target.layout.panes || [];
+      let activeMatched = false;
       panes.forEach((p) => {
         if (sessionKey(paneSession(p)) === key) {
           p.session = ev.session;
+          if (p.pane_id === S.target.activePaneId) activeMatched = true;
           const tile = S.target.tileEls[p.pane_id];
           if (tile) renderPaneFoot(tile, p, effectivePaneMode(p), panes.length);
           if (effectivePaneMode(p) === "surface") loadPaneTurns(p, false);
         }
       });
+      if (activeMatched) renderTargetBar();
     }
   };
   es.addEventListener("session.updated", onSessionEv);
@@ -1220,7 +1223,9 @@ export function initEvents() {
         case "focus_locations": e.preventDefault(); return;
         case "focus_sessions":
           e.preventDefault();
-          if (curLoc.kind === "parent" && curLoc.childCount > 0 && curLoc.collapsed) {
+          if (curLoc.kind === "group" && curLoc.collapsed) {
+            toggleLocGroupFold(curLoc.groupKey);
+          } else if (curLoc.kind === "parent" && curLoc.childCount > 0 && curLoc.collapsed) {
             toggleLocParentFold(curLoc.parentKey);
           } else {
             S.focus = "sessions";
@@ -1251,10 +1256,17 @@ export function initEvents() {
       }
       if (nk === "left" || nk === "h") {
         e.preventDefault();
-        if (curLoc.kind === "parent" && curLoc.childCount > 0 && !curLoc.collapsed) {
+        if (curLoc.kind === "group" && !curLoc.collapsed) {
+          toggleLocGroupFold(curLoc.groupKey);
+        } else if (curLoc.kind === "parent" && curLoc.childCount > 0 && !curLoc.collapsed) {
           toggleLocParentFold(curLoc.parentKey);
         } else if (curLoc.kind === "target" && curLoc.parentKey) {
           S.locSelectedKey = "parent:" + curLoc.parentKey;
+          S.forceScrollLoc = true;
+          S.forceScrollCursor = true;
+          recomputeAndRender();
+        } else if (curLoc.kind === "parent" && curLoc.groupKey) {
+          S.locSelectedKey = "grp:" + curLoc.groupKey;
           S.forceScrollLoc = true;
           S.forceScrollCursor = true;
           recomputeAndRender();
@@ -1263,7 +1275,9 @@ export function initEvents() {
       }
       if (nk === "right" || nk === "l") {
         e.preventDefault();
-        if (curLoc.kind === "parent" && curLoc.childCount > 0 && curLoc.collapsed) {
+        if (curLoc.kind === "group" && curLoc.collapsed) {
+          toggleLocGroupFold(curLoc.groupKey);
+        } else if (curLoc.kind === "parent" && curLoc.childCount > 0 && curLoc.collapsed) {
           toggleLocParentFold(curLoc.parentKey);
         } else {
           S.focus = "sessions";
@@ -1718,6 +1732,13 @@ export function initEvents() {
     if (!rowEl) return;
     const idx = Number(rowEl.dataset.i);
     const row = S.locRows[idx];
+    if (row && row.kind === "group" && row.groupKey) {
+      S.focus = "locations";
+      S.locSelectedKey = row.key;
+      S.forceScrollLoc = true;
+      toggleLocGroupFold(row.groupKey);
+      return;
+    }
     const locKey = (row && row.key) || String(idx);
     const now = Date.now();
     const isDouble = S.lastLocClick.key === locKey && (now - S.lastLocClick.at) < 550;

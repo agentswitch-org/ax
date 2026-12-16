@@ -1233,3 +1233,107 @@ func TestLocationsGroupByHostAndRemoteFiltering(t *testing.T) {
 		t.Fatalf("clearing hostFilter did not restore activeGroupBy=host, got %q", p.locations.activeGroupBy())
 	}
 }
+
+func TestLocationsGroupByHostAccordionCollapse(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := mousePicker(t, "stacked")
+	p.Config.DefaultLocation = "all"
+	localTarget := mux.Location{Instance: "s1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	remoteTarget := mux.Location{Instance: "worker-a::tmux", SessionID: "$0", Session: "lab", WindowID: "@1", Window: "agent"}
+
+	p.Sessions = []session.Session{
+		{Details: session.Details{ID: "l1", Harness: "codex"}},
+		{Details: session.Details{ID: "r1", Harness: "codex"}, Host: "worker-a"},
+	}
+	p.Meta = map[string]view.RowMeta{
+		"l1":          {Runtime: state.Runtime{State: state.Live}},
+		"worker-a/r1": {Runtime: state.Runtime{State: state.Live}},
+	}
+	p.Hosts = []view.HostStatus{
+		{Name: "local", State: view.HostLocal, Sessions: 1},
+		{Name: "worker-a", State: view.HostOnline, Sessions: 1},
+	}
+	p.RemoteLocations = []RemoteLocation{
+		{
+			LocationRecord: mux.LocationRecord{
+				Location: remoteTarget,
+				Agents:   []string{"worker-a/r1"},
+				Latest:   []string{"worker-a/r1"},
+			},
+			Host: "worker-a",
+		},
+	}
+	inv := mux.Inventory{
+		Scope: "tmux:fixture",
+		Windows: map[string]mux.LocationRecord{
+			localTarget.Key(): {Location: localTarget, Agents: []string{"l1"}, Latest: []string{"l1"}},
+		},
+		LiveSessions: map[string]mux.Pane{
+			"l1": {ID: "%1", Location: localTarget, SessionID: "l1"},
+		},
+	}
+	p.syncLocationPeers()
+	p.applyLocations(&inv, nil)
+	p.locations.focused = true
+	p.handle(ev{t: evRune, r: 'b'})
+	if p.locations.activeGroupBy() != "host" {
+		t.Fatalf("expected host grouping, got %q", p.locations.activeGroupBy())
+	}
+
+	var workerHdr locationRow
+	for _, r := range p.locations.visible {
+		if r.sectionHeader == "worker-a" {
+			workerHdr = r
+			break
+		}
+	}
+	if workerHdr.sectionHeader == "" || workerHdr.groupKey != "group:host:worker-a" {
+		t.Fatalf("missing worker-a accordion header: %+v", p.locations.visible)
+	}
+	p.chooseLocation(workerHdr)
+	if _, kind := p.locations.creation(); kind != "" {
+		t.Fatalf("group header must not allow creation, got %q", kind)
+	}
+	if len(p.matches) != 1 || session.Key(p.Sessions[p.matches[0]]) != "worker-a/r1" {
+		t.Fatalf("selecting worker-a group filtered matches = %v, want worker-a/r1", p.matches)
+	}
+
+	beforeVis := len(p.locations.visible)
+	p.handleLocationKey(ev{t: evRune, r: ' '})
+	if len(p.locations.visible) != beforeVis-2 {
+		t.Fatalf("collapsing worker-a should hide parent + target: got %d, want %d", len(p.locations.visible), beforeVis-2)
+	}
+	if saved := loadPrefs(); !slices.Contains(saved.CollapsedLocations, "group:host:worker-a") {
+		t.Fatalf("expected group:host:worker-a persisted in ui.json, got %+v", saved.CollapsedLocations)
+	}
+
+	p.locations.query = "agent"
+	p.locations.filterRows()
+	if len(p.locations.visible) != 1 || p.locations.visible[0].Window != "agent" {
+		t.Fatalf("filter should reveal Target inside collapsed host group, got %+v", p.locations.visible)
+	}
+	p.locations.query = ""
+	p.locations.filterRows()
+	p.chooseLocation(workerHdr)
+
+	p.handleLocationKey(ev{t: evRune, r: 'l'})
+	if len(p.locations.visible) != beforeVis || !p.locations.focused {
+		t.Fatalf("first l on collapsed host group should expand and stay focused: rows=%d focused=%v", len(p.locations.visible), p.locations.focused)
+	}
+	p.handleLocationKey(ev{t: evRune, r: 'l'})
+	if p.locations.focused {
+		t.Fatal("second l on expanded host group should focus Sessions")
+	}
+
+	p.locations.focused = true
+	p.handleLocationKey(ev{t: evRune, r: '-'})
+	for _, r := range p.locations.visible {
+		if r.SessionID != "" {
+			t.Fatalf("collapse all should hide all grouped Locations, found %+v", r)
+		}
+	}
+	p.handleLocationKey(ev{t: evRune, r: '='})
+	if len(p.locations.visible) != beforeVis {
+		t.Fatalf("expand all should restore all Locations: got %d, want %d", len(p.locations.visible), beforeVis)
+	}
+}

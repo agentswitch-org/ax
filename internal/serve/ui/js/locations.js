@@ -1,10 +1,25 @@
 import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, patchKeyedList, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSplits, sessionKey } from "./state.js";
 import { recomputeAndRender, renderNavbar, renderPromptAndHints } from "./sessions.js";
 
+const GROUP_CHEV_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25L8 9.75l3.5-3.5"/></svg>`;
+const FOLD_CHEV_SVG = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25L8 9.75l3.5-3.5"/></svg>`;
+
+export function locGroupKey(dim, name) {
+  return `group:${dim}:${name}`;
+}
+
 export function toggleLocParentFold(parentKey) {
   if (!parentKey) return;
   if (S.locCollapsed.has(parentKey)) S.locCollapsed.delete(parentKey);
   else S.locCollapsed.add(parentKey);
+  saveLocCollapsed();
+  recomputeAndRender();
+}
+
+export function toggleLocGroupFold(groupKey) {
+  if (!groupKey) return;
+  if (S.locCollapsed.has(groupKey)) S.locCollapsed.delete(groupKey);
+  else S.locCollapsed.add(groupKey);
   saveLocCollapsed();
   recomputeAndRender();
 }
@@ -14,6 +29,7 @@ export function setAllLocParentsCollapsed(collapse) {
     S.locCollapsed.clear();
   } else {
     for (const r of (S.allLocRows || [])) {
+      if (r.kind === "group" && r.groupKey) S.locCollapsed.add(r.groupKey);
       if (r.kind === "parent" && r.childCount > 0) S.locCollapsed.add(r.parentKey);
     }
   }
@@ -251,36 +267,109 @@ export function buildLocationRows() {
     { kind: "all", key: "__all__", label: "All Locations", path: "All Locations", live: true },
     { kind: "live", key: "__live__", label: "Live Locations", path: "Live Locations", live: true },
   ];
-  for (const p of sortedParents) {
-    const kids = (children.get(p.parent_key) || []).sort(cmpLoc);
-    const collapsed = kids.length > 0 && S.locCollapsed.has(p.parent_key);
-    rows.push({
-      kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key,
-      label: p.session || p.session_id, path: p.session || p.session_id,
-      live: p.live, closed: !p.live, loc: p, attn: attnByParent.get(p.parent_key) || 0,
-      childCount: kids.length, collapsed, groupHeader: groupHeaderFor(p),
-    });
-    kids.forEach((k, idx) => {
+  const peerStatus = S.snap?.peer_status || {};
+  if (activeLocGroup !== "none") {
+    const buckets = [];
+    const byBucket = new Map();
+    for (const p of sortedParents) {
+      const sec = groupHeaderFor(p);
+      let b = byBucket.get(sec);
+      if (!b) {
+        b = { name: sec, parents: [] };
+        byBucket.set(sec, b);
+        buckets.push(b);
+      }
+      b.parents.push(p);
+    }
+    buckets.forEach((bucket, bIdx) => {
+      const gk = locGroupKey(activeLocGroup, bucket.name);
+      const grpCollapsed = S.locCollapsed.has(gk);
+      let leafCount = 0;
+      let grpAttn = 0;
+      let anyLive = false;
+      for (const p of bucket.parents) {
+        const kids = children.get(p.parent_key) || [];
+        leafCount += Math.max(1, kids.length);
+        grpAttn = Math.max(grpAttn, attnByParent.get(p.parent_key) || 0);
+        if (p.live) anyLive = true;
+      }
+      let hostState = "";
+      if (activeLocGroup === "host") {
+        if (bucket.name === "local") hostState = "local";
+        else hostState = peerStatus[bucket.name] || (anyLive ? "online" : "offline");
+      }
       rows.push({
-        kind: "target", key: "loc:" + k.key, locKey: k.key, parentKey: k.parent_key,
-        label: k.window || k.window_id, path: k.display_path,
-        live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only && !occupied.has(k.key),
-        lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc.get(k.key) || 0,
-        hiddenByFold: collapsed,
+        kind: "group",
+        key: "grp:" + gk,
+        groupKey: gk,
+        groupDim: activeLocGroup,
+        groupName: bucket.name,
+        label: bucket.name,
+        path: bucket.name,
+        live: true,
+        collapsed: grpCollapsed,
+        count: leafCount,
+        attn: grpAttn,
+        hostState,
+        firstGroup: bIdx === 0,
       });
+      for (const p of bucket.parents) {
+        const kids = (children.get(p.parent_key) || []).sort(cmpLoc);
+        const collapsed = kids.length > 0 && S.locCollapsed.has(p.parent_key);
+        rows.push({
+          kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key,
+          groupKey: gk, inGroup: true,
+          label: p.session || p.session_id, path: p.session || p.session_id,
+          live: p.live, closed: !p.live, loc: p, attn: attnByParent.get(p.parent_key) || 0,
+          childCount: kids.length, collapsed, groupHeader: bucket.name,
+          hiddenByFold: grpCollapsed,
+        });
+        kids.forEach((k, idx) => {
+          rows.push({
+            kind: "target", key: "loc:" + k.key, locKey: k.key, parentKey: k.parent_key,
+            groupKey: gk, inGroup: true,
+            label: k.window || k.window_id, path: k.display_path,
+            live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only && !occupied.has(k.key),
+            lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc.get(k.key) || 0,
+            hiddenByFold: grpCollapsed || collapsed,
+          });
+        });
+      }
     });
+  } else {
+    for (const p of sortedParents) {
+      const kids = (children.get(p.parent_key) || []).sort(cmpLoc);
+      const collapsed = kids.length > 0 && S.locCollapsed.has(p.parent_key);
+      rows.push({
+        kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key,
+        label: p.session || p.session_id, path: p.session || p.session_id,
+        live: p.live, closed: !p.live, loc: p, attn: attnByParent.get(p.parent_key) || 0,
+        childCount: kids.length, collapsed, groupHeader: "",
+      });
+      kids.forEach((k, idx) => {
+        rows.push({
+          kind: "target", key: "loc:" + k.key, locKey: k.key, parentKey: k.parent_key,
+          label: k.window || k.window_id, path: k.display_path,
+          live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only && !occupied.has(k.key),
+          lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc.get(k.key) || 0,
+          hiddenByFold: collapsed,
+        });
+      });
+    }
   }
   rows.push({ kind: "none", key: "__none__", label: "No Location", path: "No Location", live: true });
 
   S.allLocRows = rows;
   const q = S.locQuery.trim().toLowerCase();
   S.locRows = q
-    ? rows.filter((r) => r.path.toLowerCase().includes(q) || r.label.toLowerCase().includes(q) || (r.loc?.host || "").toLowerCase().includes(q))
+    ? rows.filter((r) => r.kind !== "group" && (r.path.toLowerCase().includes(q) || r.label.toLowerCase().includes(q) || (r.loc?.host || "").toLowerCase().includes(q)))
     : rows.filter((r) => !r.hiddenByFold);
   if (S.locRows.length && !S.locRows.some((r) => r.key === S.locSelectedKey)) {
     const hidden = rows.find((r) => r.key === S.locSelectedKey);
     if (hidden && hidden.parentKey && S.locRows.some((r) => r.key === "parent:" + hidden.parentKey)) {
       S.locSelectedKey = "parent:" + hidden.parentKey;
+    } else if (hidden && hidden.groupKey && S.locRows.some((r) => r.key === "grp:" + hidden.groupKey)) {
+      S.locSelectedKey = "grp:" + hidden.groupKey;
     } else {
       S.locSelectedKey = S.locRows[0].key;
     }
@@ -356,12 +445,8 @@ function scrollLocationRowIntoView(list, activeEl, idx) {
   const visTop = listRect.top;
   const visBottom = listRect.top + list.clientHeight;
   const rowRect = activeEl.getBoundingClientRect();
-  const prevSib = activeEl.previousElementSibling;
-  const topTarget = prevSib && prevSib.classList.contains("loc-group-hdr")
-    ? prevSib.getBoundingClientRect().top
-    : rowRect.top;
-  if (topTarget < visTop) {
-    list.scrollTop = Math.max(0, list.scrollTop - Math.ceil(visTop - topTarget));
+  if (rowRect.top < visTop) {
+    list.scrollTop = Math.max(0, list.scrollTop - Math.ceil(visTop - rowRect.top));
   } else if (rowRect.bottom > visBottom) {
     list.scrollTop = Math.min(maxTop, list.scrollTop + Math.ceil(rowRect.bottom - visBottom));
   }
@@ -430,16 +515,60 @@ export function renderLocations() {
   const list = $("locations-list");
   const idx = locIndex();
   const selectedKeys = new Set(locSelection().map((x) => x.key));
-  let lastGroupHdr = "";
   const entries = [];
   for (let i = 0; i < S.locRows.length; i++) {
     const r = S.locRows[i];
     const sel = i === idx;
     const marked = S.locMarks.has(r.key) || selectedKeys.has(r.key);
+
+    if (r.kind === "none" || (i === 2 && (r.kind === "parent" || r.kind === "group"))) {
+      entries.push({ key: `__sep__:${r.key}`, html: `<div class="loc-sep"></div>` });
+    }
+
+    if (r.kind === "group") {
+      if (!r.firstGroup) {
+        entries.push({ key: `__gsep__:${r.key}`, html: `<div class="loc-group-sep"></div>` });
+      }
+      const gCls = [
+        "loc-row",
+        "is-group",
+        r.collapsed ? "is-collapsed" : "is-expanded",
+        r.firstGroup ? "is-first-group" : "",
+        sel ? (S.focus === "locations" ? "selected-focus" : "selected-blur") : "",
+      ].filter(Boolean).join(" ");
+      const hostDot = r.groupDim === "host" && r.hostState
+        ? `<span class="loc-host-dot is-${esc(r.hostState)}" aria-hidden="true"></span>`
+        : "";
+      let gAttn = "";
+      if (r.collapsed && r.attn === 2) gAttn = `<span class="attn-dot red" title="Session needs your attention"></span>`;
+      else if (r.collapsed && r.attn === 1) gAttn = `<span class="attn-dot yellow" title="Updated Session"></span>`;
+      const tip = `${r.label} (${r.count} Location${r.count === 1 ? "" : "s"} · click or Space to ${r.collapsed ? "expand" : "collapse"})`;
+      const rowIdx = i;
+      const html = `<div class="${gCls}" role="button" aria-expanded="${!r.collapsed}" title="${esc(tip)}">
+        <span class="loc-group-chev" aria-hidden="true">${GROUP_CHEV_SVG}</span>
+        ${hostDot}
+        <span class="loc-group-name">${esc(r.label)}</span>
+        <span class="loc-group-right">
+          ${gAttn}
+          <span class="loc-group-cnt">${r.count}</span>
+        </span>
+      </div>`;
+      entries.push({
+        key: r.key,
+        html,
+        sync: (el) => {
+          const si = String(rowIdx);
+          if (el.dataset.i !== si) el.dataset.i = si;
+        },
+      });
+      continue;
+    }
+
     const cls = [
       "loc-row",
       r.kind === "parent" ? "is-parent" : "",
       r.kind === "target" ? "is-child" : "",
+      r.inGroup && !filtering ? "in-group" : "",
       sel ? (S.focus === "locations" ? "selected-focus" : "selected-blur") : "",
       marked ? "marked" : "",
     ].filter(Boolean).join(" ");
@@ -458,7 +587,7 @@ export function renderLocations() {
 
     const foldBtn = r.kind === "parent" && !filtering
       ? (r.childCount > 0
-          ? `<button type="button" class="loc-fold-btn" data-fold-i="" aria-expanded="${!r.collapsed}" aria-label="${r.collapsed ? "Expand" : "Collapse"} ${esc(r.label)}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${r.collapsed ? "▸" : "▾"}</button>`
+          ? `<button type="button" class="loc-fold-btn${r.collapsed ? " is-collapsed" : ""}" data-fold-i="" aria-expanded="${!r.collapsed}" aria-label="${r.collapsed ? "Expand" : "Collapse"} ${esc(r.label)}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${FOLD_CHEV_SVG}</button>`
           : `<span class="loc-fold-spacer"></span>`)
       : "";
     const countTag = r.kind === "parent" && r.collapsed && r.childCount > 0 && !filtering
@@ -479,14 +608,6 @@ export function renderLocations() {
       rowTip = `${hostPrefix}${r.path} · ${r.live ? "Live Location" : "Closed Location"}${r.childCount ? ` (${r.childCount} Target${r.childCount === 1 ? "" : "s"} · Space to ${r.collapsed ? "expand" : "collapse"})` : ""}`;
     } else if (r.kind === "target") {
       rowTip = `${hostPrefix}${r.path} · ${r.live ? (r.shellOnly && !isRemote ? "Live shell Target (Enter or double-click to open)" : "Live Target (click to filter Sessions)") : "Closed Target (history)"}`;
-    }
-
-    if (r.kind === "none" || (i === 2 && r.kind === "parent")) {
-      entries.push({ key: `__sep__:${r.key}`, html: `<div class="loc-sep"></div>` });
-    }
-    if (!filtering && activeLocGroup !== "none" && r.kind === "parent" && r.groupHeader && r.groupHeader !== lastGroupHdr) {
-      lastGroupHdr = r.groupHeader;
-      entries.push({ key: `__grp__:${r.groupHeader}`, html: `<div class="loc-group-hdr">${esc(r.groupHeader)}</div>` });
     }
 
     const rowIdx = i;

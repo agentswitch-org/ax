@@ -1,7 +1,7 @@
 import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
-import { openForkSessionModal, openSettingsModal } from "./modals.js";
+import { closeModal, openForkSessionModal, openSettingsModal, showModal } from "./modals.js";
 
 export function xtermTheme() {
   const prof = activeThemeProfile();
@@ -1604,26 +1604,97 @@ export function renderTargetBar() {
   const activeSess = paneSession(ap) || T.dormantSession;
   const activeHost = sessionHost(activeSess);
 
-  const backSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`;
+  const backSvg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`;
   const plusSvg = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>`;
   const splitVSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>`;
   const splitHSvg = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>`;
   const forkSvg = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="3.5" r="1.75"/><circle cx="11" cy="3.5" r="1.75"/><circle cx="8" cy="12.5" r="1.75"/><path d="M5 5.25v1.4c0 1.4 3 1.7 3 3.35v.75M11 5.25v1.4c0 1.4-3 1.7-3 3.35"/></svg>`;
 
   const label = layout.label || "Target";
+  const reloadBtn = S.needsReload
+    ? `<button type="button" class="tb-action-btn" id="tb-reload" title="Reload page to load newly rebuilt AX Web UI">Reload</button>`
+    : "";
+
+  if (isMobile()) {
+    const activeMode = ap ? effectivePaneMode(ap) : "surface";
+    const mobTitle = (activeSess ? displayName(activeSess) : "") || (ap && (ap.title || ap.cmd)) || label;
+    const harness = (activeSess && activeSess.harness) || (ap && ap.harness) || (ap && ap.kind === "shell" ? "shell" : "");
+    const st = ap ? T.paneTurns?.[ap.pane_id] : null;
+    const isWorking = isSessionActiveWorking(activeSess, st?.liveStatus);
+    const yoloPend = activeSess ? yoloPendingMode(activeSess) : "";
+
+    let dotCls = "is-idle";
+    let stateWord = "";
+    if (activeMode === "pty" && ap && T.ptyMap?.[ap.pane_id]) {
+      const ps = T.ptyMap[ap.pane_id];
+      if (ps.status === "connecting") { dotCls = "is-warn"; stateWord = "connecting"; }
+      else if (ps.exited || ps.status === "closed") { dotCls = "is-err"; stateWord = "closed"; }
+      else { dotCls = "is-live"; stateWord = "PTY"; }
+    } else if (activeMode === "pty") {
+      dotCls = "is-live";
+      stateWord = "PTY";
+    } else if (activeSess) {
+      if (activeSess.waiting === "auth") { dotCls = "is-warn"; stateWord = "auth needed"; }
+      else if (activeSess.waiting === "input") { dotCls = "is-warn"; stateWord = "needs input"; }
+      else if (isWorking) { dotCls = "is-working"; stateWord = "working"; }
+      else if (activeSess.state === "live") { dotCls = "is-live"; }
+    }
+
+    const subTokens = [];
+    if (harness) subTokens.push(`<span class="${harnessClass(harness)}">${esc(harness)}</span>`);
+    if (activeHost) subTokens.push(`<span>${esc(activeHost)}</span>`);
+    const activeSib = siblings.find((sb) => sb.active);
+    const shortTarget = (activeSib && activeSib.label) || (loc.window || "");
+    if (siblings.length > 1 && shortTarget && shortTarget !== mobTitle && !shortTarget.startsWith("ax-ssh-")) {
+      subTokens.push(`<span>${esc(shortTarget)}</span>`);
+    }
+    if (stateWord) subTokens.push(`<span>${esc(stateWord)}</span>`);
+    const yoloMark = activeSess && (activeSess.yolo || yoloPend)
+      ? `<span class="mob-head-yolo${yoloPend ? " is-pending" : ""}" aria-label="YOLO mode">${yoloIconSVG("yolo-svg")}</span>`
+      : "";
+    const subHTML = `<span class="mob-head-dot ${dotCls}" aria-hidden="true"></span><span class="mob-head-sub-txt">${subTokens.join(`<span class="mob-head-sep" aria-hidden="true">·</span>`)}</span>${yoloMark}`;
+
+    const left = $("term-bar-left");
+    const leftHTML = [
+      `<button type="button" class="mob-icon-btn" id="tb-detach" aria-label="Return to Sessions">${backSvg}</button>`,
+      `<button type="button" class="mob-head-title-btn" id="tb-mob-title" aria-label="Session menu">
+        <span class="mob-head-title">${esc(mobTitle)}</span>
+        <span class="mob-head-sub">${subHTML}</span>
+      </button>`,
+    ].join("");
+    if (left && left._lastHTML !== leftHTML) {
+      left._lastHTML = leftHTML;
+      left._siblings = siblings;
+      left.innerHTML = leftHTML;
+      $("tb-detach")?.addEventListener("click", () => closeWorkspace(true));
+      $("tb-mob-title")?.addEventListener("click", openMobileTargetMenu);
+    }
+
+    const canFlipPretty = activeMode === "pty" && S.terminalEnabled && ap && (ap.kind === "agent" || ap.session_id);
+    const prettyBtn = canFlipPretty
+      ? `<button type="button" class="mob-head-pill" id="tb-mob-pretty" aria-label="Switch to Pretty view">Pretty</button>`
+      : "";
+    const menuBtn = `<button type="button" class="mob-icon-btn" id="tb-mob-menu" aria-label="Session menu">${MORE_DOTS_SVG}</button>`;
+    const rightEl = $("term-bar-right");
+    const rightHTML = [prettyBtn, reloadBtn, menuBtn].filter(Boolean).join("");
+    if (rightEl && rightEl._lastHTML !== rightHTML) {
+      rightEl._lastHTML = rightHTML;
+      rightEl.innerHTML = rightHTML;
+      $("tb-mob-pretty")?.addEventListener("click", () => {
+        const cur = activeTargetPane();
+        if (cur) togglePaneMode(cur.pane_id);
+      });
+      $("tb-reload")?.addEventListener("click", () => location.reload());
+      $("tb-mob-menu")?.addEventListener("click", openMobileTargetMenu);
+    }
+    return;
+  }
+
   const newTarget = layout.controllable && !S.readOnly && siblings.length
     ? `<button type="button" class="tb-tab-add" id="tb-new-target" title="New Target in ${esc(parentName)} (Ctrl-s c)" aria-label="New Target">${plusSvg}</button>` : "";
   const hostPill = activeHost ? `<span class="tb-host-pill" title="Remote host: ${esc(activeHost)}">${esc(activeHost)}</span>` : "";
   let tabsHTML = `<div class="tb-crumb">${hostPill}<span class="target-label" title="${esc(label)}">${esc(label)}</span></div>`;
-  if (isMobile()) {
-    if (siblings.length > 1) {
-      const options = siblings.map((sb, idx) => `<option value="${idx}"${sb.active ? " selected" : ""}>${esc(sb.label)}</option>`).join("");
-      const active = siblings.some((sb) => sb.active);
-      tabsHTML = `<select id="tb-target" aria-label="Target">${active ? "" : `<option selected disabled value="">${esc(label)}</option>`}${options}</select>${newTarget}`;
-    } else if (newTarget) {
-      tabsHTML += newTarget;
-    }
-  } else if (siblings.length) {
+  if (siblings.length) {
     const tabs = siblings.map((sb, idx) => {
       const cnt = sb.agents > 0 ? `<span class="tab-cnt" title="${sb.agents} agent Session${sb.agents === 1 ? "" : "s"} in this Target">${sb.agents}</span>` : "";
       const sbTip = `${sb.active ? "Active Target" : "Switch to Target"}: ${sb.label}${sb.agents > 0 ? ` (${sb.agents} Session${sb.agents === 1 ? "" : "s"})` : ""} · Ctrl-s n/p`;
@@ -1651,11 +1722,6 @@ export function renderTargetBar() {
     left.innerHTML = leftHTML;
     $("tb-detach")?.addEventListener("click", () => closeWorkspace(true));
     $("tb-new-target")?.addEventListener("click", () => runTargetAction("new_target"));
-    $("tb-target")?.addEventListener("change", (event) => {
-      const sb = siblings[event.target.value];
-      event.target.selectedIndex = Math.max(0, siblings.findIndex((item) => item.active));
-      if (sb?.location && !sb.active) switchTargetSibling(sb.location);
-    });
     left.querySelectorAll(".target-tab[data-sib-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sb = siblings[Number(btn.dataset.sibIdx)];
@@ -1688,9 +1754,6 @@ export function renderTargetBar() {
       `</div>`
     : "";
   const settingsBtn = `<button type="button" class="target-icon-btn tb-settings-btn" id="tb-settings" title="Settings & themes" aria-label="Settings">${settingsIconSVG()}</button>`;
-  const reloadBtn = S.needsReload
-    ? `<button type="button" class="tb-action-btn" id="tb-reload" title="Reload page to load newly rebuilt AX Web UI">Reload</button>`
-    : "";
 
   const hasTools = !!(forkBtn || splitBtns || zoomBadge);
   const rightEl = $("term-bar-right");
@@ -1713,6 +1776,185 @@ export function renderTargetBar() {
     $("tb-split-h")?.addEventListener("click", () => runTargetAction("split_h"));
     $("tb-split-v")?.addEventListener("click", () => runTargetAction("split_v"));
   }
+}
+
+export function openMobileTargetMenu() {
+  const T = S.target;
+  if (!T || !T.layout) return;
+  const layout = T.layout;
+  const loc = layout.location || {};
+  const ap = activeTargetPane();
+  const sess = paneSession(ap) || T.dormantSession;
+  const mode = ap ? effectivePaneMode(ap) : "surface";
+  const panes = layout.panes || [];
+  const siblings = layout.siblings || [];
+  const host = sessionHost(sess);
+  const harness = (sess && sess.harness) || (ap && ap.harness) || (ap && ap.kind === "shell" ? "shell" : "");
+  const title = (sess ? displayName(sess) : "") || (ap && (ap.title || ap.cmd)) || layout.label || "Session";
+  const cwd = (sess && sess.dir) || (ap && ap.cwd) || "";
+  const model = (sess && sess.model) || "";
+  const hasCtx = Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
+  const ctxPct = (sess && sess.ctx_pct) || 0;
+  const ctxCls = ctxPct >= 85 ? "crit" : ctxPct >= 60 ? "warn" : "";
+  const st = ap ? T.paneTurns?.[ap.pane_id] : null;
+  const working = isSessionActiveWorking(sess, st?.liveStatus);
+  const canStop = !S.readOnly && !!sess && sess.state === "live" && working && !!ap;
+  const canFork = !S.readOnly && !!sess && !!sess.id && !sess.live_pane;
+  const canYolo = !!sess && ap?.kind === "agent" && !S.readOnly;
+  const yoloPend = sess ? yoloPendingMode(sess) : "";
+  const canSwitchMode = S.terminalEnabled && !!ap && (ap.kind === "agent" || !!ap.session_id);
+  const canClosePane = panes.length > 1 && layout.controllable && !S.readOnly && !!ap;
+  const forkSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="3.5" r="1.75"/><circle cx="11" cy="3.5" r="1.75"/><circle cx="8" cy="12.5" r="1.75"/><path d="M5 5.25v1.4c0 1.4 3 1.7 3 3.35v.75M11 5.25v1.4c0 1.4-3 1.7-3 3.35"/></svg>`;
+  const searchSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></svg>`;
+  const traceSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M3 8h7M3 11.5h10"/></svg>`;
+  const plusSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>`;
+
+  const sections = [];
+
+  const metaBits = [];
+  if (model) metaBits.push(`<span class="mob-meta-item">${esc(model)}</span>`);
+  if (hasCtx) {
+    metaBits.push(`<span class="mob-meta-item"><span class="chat-ctx-bar"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span></span>`);
+  }
+  if (cwd) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(cwd, 0))}</span>`);
+  if (metaBits.length) {
+    sections.push(`<div class="mob-sheet-meta">${metaBits.join("")}</div>`);
+  }
+
+  if (canSwitchMode) {
+    sections.push(`<div class="mob-seg" role="group" aria-label="View mode">
+      <button type="button" class="mob-seg-btn${mode === "surface" ? " active" : ""}" data-mt-act="mode-surface" aria-pressed="${mode === "surface"}">Pretty</button>
+      <button type="button" class="mob-seg-btn${mode === "pty" ? " active" : ""}" data-mt-act="mode-pty" aria-pressed="${mode === "pty"}">Terminal</button>
+    </div>`);
+  }
+
+  const actionRows = [];
+  if (canYolo) {
+    const stateLabel = yoloPend ? (yoloPend === "off" ? "Disabling…" : "Enabling…") : (sess.yolo ? "On" : "Off");
+    const pillCls = yoloPend ? " is-pending" : (sess.yolo ? " is-on" : "");
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="yolo">
+      <span class="mob-sheet-ico${sess.yolo || yoloPend ? " is-yolo" : ""}">${yoloIconSVG("yolo-svg")}</span>
+      <span class="mob-sheet-lbl">YOLO Mode</span>
+      <span class="mob-sheet-pill${pillCls}">${esc(stateLabel)}</span>
+    </button>`);
+  }
+  if (canStop) {
+    actionRows.push(`<button type="button" class="mob-sheet-row is-danger" data-mt-act="stop">
+      <span class="mob-sheet-ico">${STOP_SQUARE_SVG}</span>
+      <span class="mob-sheet-lbl">Stop active turn</span>
+    </button>`);
+  }
+  if (mode === "pty" && !S.readOnly && ap) {
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="pty-attach">
+      <span class="mob-sheet-ico">${ATTACH_CLIP_SVG}</span>
+      <span class="mob-sheet-lbl">Attach file</span>
+    </button>`);
+  }
+  if (mode === "surface" && ap) {
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="search">
+      <span class="mob-sheet-ico">${searchSvg}</span>
+      <span class="mob-sheet-lbl">Search transcript</span>
+    </button>`);
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="traces">
+      <span class="mob-sheet-ico">${traceSvg}</span>
+      <span class="mob-sheet-lbl">${st?.traceExpandAll ? "Collapse execution traces" : "Expand execution traces"}</span>
+    </button>`);
+  }
+  if (canFork) {
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="fork">
+      <span class="mob-sheet-ico">${forkSvg}</span>
+      <span class="mob-sheet-lbl">Fork Session</span>
+    </button>`);
+  }
+  if (canClosePane) {
+    actionRows.push(`<button type="button" class="mob-sheet-row is-danger" data-mt-act="close-pane">
+      <span class="mob-sheet-ico">×</span>
+      <span class="mob-sheet-lbl">Close pane</span>
+    </button>`);
+  }
+  if (actionRows.length) {
+    sections.push(`<div class="mob-sheet-group">${actionRows.join("")}</div>`);
+  }
+
+  if (siblings.length > 1 || (layout.controllable && !S.readOnly && siblings.length)) {
+    const parentName = loc.session || loc.session_id || "";
+    const sibRows = siblings.map((sb, idx) => {
+      const cnt = sb.agents > 0 ? `<span class="mob-sheet-dim">${sb.agents}</span>` : "";
+      const check = sb.active ? `<span class="mob-sheet-check">✓</span>` : "";
+      return `<button type="button" class="mob-sheet-row${sb.active ? " is-active" : ""}" data-mt-sib="${idx}">
+        <span class="mob-sheet-lbl">${esc(sb.label)}</span>
+        ${cnt}${check}
+      </button>`;
+    });
+    if (layout.controllable && !S.readOnly) {
+      sibRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="new-target">
+        <span class="mob-sheet-ico">${plusSvg}</span>
+        <span class="mob-sheet-lbl">New Target</span>
+      </button>`);
+    }
+    sections.push(`<div class="mob-sheet-sec">
+      <div class="mob-sheet-sec-lbl">${esc(parentName ? `Targets · ${parentName}` : "Targets")}</div>
+      <div class="mob-sheet-group">${sibRows.join("")}</div>
+    </div>`);
+  }
+
+  sections.push(`<div class="mob-sheet-group">
+    <button type="button" class="mob-sheet-row" data-mt-act="settings">
+      <span class="mob-sheet-ico">${settingsIconSVG()}</span>
+      <span class="mob-sheet-lbl">Settings &amp; Connections</span>
+      <span class="mob-sheet-dim">›</span>
+    </button>
+  </div>`);
+
+  const sub = [harness, host].filter(Boolean).join(" · ");
+  S.modal = { type: "plain" };
+  showModal(title, sub, `<div class="mob-target-sheet">${sections.join("")}</div>`, "", 460);
+  const box = $("modal-backdrop")?.querySelector(".modal-box");
+  box?.classList.add("is-mob-sheet");
+
+  const bd = $("modal-backdrop");
+  bd?.querySelectorAll("[data-mt-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.mtAct;
+      closeModal();
+      const cur = activeTargetPane();
+      const curSess = paneSession(cur) || S.target?.dormantSession;
+      if (act === "mode-surface" && cur && effectivePaneMode(cur) !== "surface") {
+        togglePaneMode(cur.pane_id);
+      } else if (act === "mode-pty" && cur && effectivePaneMode(cur) !== "pty") {
+        togglePaneMode(cur.pane_id);
+      } else if (act === "yolo" && curSess) {
+        toggleYoloBySession(curSess);
+      } else if (act === "stop" && cur) {
+        interruptPane(cur);
+      } else if (act === "pty-attach" && cur) {
+        S.target?.tileEls?.[cur.pane_id]?.querySelector(".pane-file-in")?.click();
+      } else if (act === "search" && cur) {
+        const curSt = ensurePaneTurnState(cur);
+        curSt.searchOpen = true;
+        renderPaneSurface(cur);
+        const sin = S.target?.tileEls?.[cur.pane_id]?.querySelector(".surf-search-in");
+        sin?.focus();
+      } else if (act === "traces") {
+        toggleAllPaneTraces();
+      } else if (act === "fork" && curSess) {
+        openForkSessionModal(curSess);
+      } else if (act === "close-pane" && cur) {
+        runTargetAction("close_pane", { pane_id: cur.pane_id });
+      } else if (act === "new-target") {
+        runTargetAction("new_target");
+      } else if (act === "settings") {
+        openSettingsModal();
+      }
+    });
+  });
+  bd?.querySelectorAll("[data-mt-sib]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sb = siblings[Number(btn.dataset.mtSib)];
+      closeModal();
+      if (sb?.location && !sb.active) switchTargetSibling(sb.location);
+    });
+  });
 }
 
 export function renderMobilePaneStrip() {
@@ -2102,10 +2344,24 @@ function pinSurfaceBottom(sc, st) {
 }
 
 const ATTACH_CLIP_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
+const ATTACH_PLUS_SVG = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>`;
+const MORE_DOTS_SVG = `<svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.2" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.8" cy="8" r="1.25"/></svg>`;
 const ATTACH_FILE_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5h5.5L13 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M9.5 2.5V6H13"/></svg>`;
 const SEND_ARROW_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3.5M4 7.5L8 3.5l4 4"/></svg>`;
 const QUEUE_ARROW_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 3.5v4.5a2 2 0 0 0 2 2h7"/><path d="M9.5 7l3 3-3 3"/></svg>`;
 const STOP_SQUARE_SVG = `<svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1.5"/></svg>`;
+
+function syncComposerButtons(wrap) {
+  if (!wrap) return;
+  const ta = wrap.querySelector(".surf-cmd-in");
+  const sendBtn = wrap.querySelector(".surf-send-btn");
+  const mobStopBtn = wrap.querySelector(".surf-mob-stop-btn");
+  const hasText = !!(ta && ta.value.trim());
+  if (sendBtn) sendBtn.classList.toggle("is-empty", !hasText);
+  const showMobStop = wrap.dataset.canStop === "1" && !hasText;
+  if (mobStopBtn) mobStopBtn.hidden = !showMobStop;
+  if (sendBtn) sendBtn.classList.toggle("mob-hidden", showMobStop);
+}
 
 export function removeQuotedToken(text, token) {
   const src = String(text || "");
@@ -2226,7 +2482,7 @@ function renderPaneAttachments(pane) {
           st.draft = ta.value;
           ta.style.height = "auto";
           ta.style.height = ta.scrollHeight + "px";
-          tile.querySelector(".surf-send-btn")?.classList.toggle("is-empty", !ta.value.trim());
+          syncComposerButtons(tile.querySelector(".surf-wrap"));
         } else if (removed.quoted && st.draft) {
           st.draft = removeQuotedToken(st.draft, removed.quoted);
         }
@@ -2376,7 +2632,7 @@ export async function uploadPaneFiles(pane, fileList) {
   if (ta && ta.isConnected) {
     insertPathsIntoTextarea(ta, quoted);
     curSt.draft = ta.value;
-    tile?.querySelector(".surf-send-btn")?.classList.toggle("is-empty", !ta.value.trim());
+    syncComposerButtons(tile?.querySelector(".surf-wrap"));
   } else {
     const lead = curSt.draft && !/\s$/.test(curSt.draft) ? " " : "";
     curSt.draft = (curSt.draft || "") + lead + quoted.join(" ") + " ";
@@ -2444,6 +2700,7 @@ export function buildPaneSurfaceDOM(body, pane) {
       <span class="c-cyan-b">/</span>
       <input class="surf-search-in" type="text" title="Search output in this pane (Enter next match, Esc close)" placeholder="search output (Enter jump, Esc close)" autocomplete="off" spellcheck="false">
       <span class="surf-search-cnt c-dim mono" style="font-size:11px"></span>
+      <button type="button" class="surf-search-close" aria-label="Close search" title="Close search (Esc)">×</button>
     </div>
     <div class="surf-alert" hidden></div>
     <div class="surf-body">
@@ -2458,14 +2715,16 @@ export function buildPaneSurfaceDOM(body, pane) {
         <form class="surf-cmd"${S.readOnly ? " hidden" : ""}>
           <div class="surf-composer-card">
             <div class="surf-attach-strip" hidden></div>
-            <textarea class="surf-cmd-in" rows="2" aria-label="Message agent" title="Send a message to this Session (Enter sends · Shift+Enter newline · Drop or paste files)" placeholder="Message agent…" autocomplete="off"></textarea>
+            <textarea class="surf-cmd-in" rows="1" aria-label="Message agent" title="Send a message to this Session (Enter sends · Shift+Enter newline · Drop or paste files)" placeholder="Message agent…" autocomplete="off"></textarea>
             <input type="file" class="surf-file-in" multiple hidden>
             <div class="surf-composer-bar">
               <div class="surf-composer-left">
-                <button type="button" class="surf-tool-btn" data-act="attach" title="Attach files or images (or drag &amp; drop / paste)" aria-label="Attach files">${ATTACH_CLIP_SVG}<span>Attach</span></button>
+                <button type="button" class="surf-tool-btn" data-act="attach" title="Attach files or images (or drag &amp; drop / paste)" aria-label="Attach files"><span class="surf-attach-desk">${ATTACH_CLIP_SVG}<span>Attach</span></span><span class="surf-attach-mob">${ATTACH_PLUS_SVG}</span></button>
+                <span class="surf-mob-meta"></span>
                 <span class="surf-composer-hint">Enter send · Shift+Enter newline · drop or paste files</span>
               </div>
               <div class="surf-composer-right">
+                <button type="button" class="surf-mob-stop-btn" data-act="mob-stop" aria-label="Stop active turn" title="Stop active turn (Ctrl-C)" hidden>${STOP_SQUARE_SVG}</button>
                 <button type="submit" class="surf-send-btn is-empty" aria-label="Send message" title="Send message (Enter)">${SEND_ARROW_SVG}<span>Send</span></button>
               </div>
             </div>
@@ -2535,12 +2794,20 @@ export function buildPaneSurfaceDOM(body, pane) {
     st.searchIdx = 0;
     renderPaneSurface(p);
   });
+  body.querySelector(".surf-search-close")?.addEventListener("click", () => {
+    const p = targetPaneById(pid);
+    if (!p) return;
+    const st = ensurePaneTurnState(p);
+    st.searchOpen = false;
+    st.searchQuery = "";
+    st.searchIdx = -1;
+    searchIn.value = "";
+    renderPaneSurface(p);
+  });
 
+  const wrapEl = body.querySelector(".surf-wrap");
   const ta = body.querySelector(".surf-cmd-in");
-  const sendBtn = body.querySelector(".surf-send-btn");
-  const syncSendEmpty = () => {
-    if (sendBtn) sendBtn.classList.toggle("is-empty", !ta.value.trim());
-  };
+  const syncSendEmpty = () => syncComposerButtons(wrapEl);
   const autoSize = () => {
     ta.style.height = "auto";
     ta.style.height = ta.scrollHeight + "px";
@@ -2556,6 +2823,12 @@ export function buildPaneSurfaceDOM(body, pane) {
     if (p) ensurePaneTurnState(p).draft = ta.value;
     autoSize();
     syncSendEmpty();
+  });
+  body.querySelector('[data-act="mob-stop"]')?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const p = targetPaneById(pid);
+    if (p) interruptPane(p);
   });
   ta.addEventListener("focus", () => selectTargetPane(pid, true));
   ta.addEventListener("keydown", (e) => {
@@ -2642,7 +2915,7 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   if (ta) {
     ta.value = "";
     autoSize?.();
-    T.tileEls[pane.pane_id]?.querySelector(".surf-send-btn")?.classList.add("is-empty");
+    syncComposerButtons(T.tileEls[pane.pane_id]?.querySelector(".surf-wrap"));
   }
   renderPaneAttachments(pane);
   const gen = S.navGen;
@@ -3066,6 +3339,16 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   const showDock = showActiveBar || queued.length > 0;
   const hasGuts = showActiveBar && (!!liveThinking || activeItems.length > 0 || steps.length > 0);
 
+  const canStop = !S.readOnly && !!sess && sess.state === "live" && working;
+  wrap.dataset.canStop = canStop ? "1" : "0";
+  const mobMeta = wrap.querySelector(".surf-mob-meta");
+  if (mobMeta) {
+    const metaLabel = (sess && sess.model) || (sess && sess.harness) || pane.harness || "";
+    const hasCtx = Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
+    const metaText = hasCtx && metaLabel ? `${metaLabel} · ${sess.ctx_pct || 0}%` : metaLabel;
+    if (mobMeta.textContent !== metaText) mobMeta.textContent = metaText;
+  }
+
   if (sendBtn) {
     const mode = working ? "queue" : "send";
     if (sendBtn.dataset.mode !== mode) {
@@ -3075,10 +3358,10 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
       sendBtn.title = working ? "Queue follow-up message (Enter)" : "Send message (Enter)";
       sendBtn.setAttribute("aria-label", working ? "Queue follow-up message" : "Send message");
     }
-    if (ta) sendBtn.classList.toggle("is-empty", !ta.value.trim());
   }
+  syncComposerButtons(wrap);
   if (ta) {
-    const ph = working ? "Queue a follow-up message…" : "Message agent…";
+    const ph = working ? "Queue a follow-up…" : "Message agent…";
     if (ta.placeholder !== ph) ta.placeholder = ph;
   }
 
@@ -3103,7 +3386,6 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
     if (Number.isFinite(parsed) && parsed > 0) sinceMs = parsed;
     else if (st.workingSince > 0) sinceMs = st.workingSince;
   }
-  const canStop = !S.readOnly && !!sess && sess.state === "live" && working;
   const gutsOpen = hasGuts && !!(st.liveGutsOpen || st.stepsExpanded);
 
   const sig = JSON.stringify([
@@ -3661,6 +3943,7 @@ export function mountPanePTY(pane, mount) {
     const tile = S.target && S.target.tileEls[pid];
     const curPane = targetPaneById(pid) || pane;
     if (tile && curPane) renderPaneFoot(tile, curPane, effectivePaneMode(curPane), (S.target.layout.panes || []).length);
+    if (S.target && S.target.activePaneId === pid) renderTargetBar();
   };
 
   ws.onopen = () => {

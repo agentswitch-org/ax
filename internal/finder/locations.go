@@ -23,8 +23,14 @@ type locationRow struct {
 	mux.Location
 	host                        string
 	closed, unlocated, liveOnly bool
-	action                      string // synthetic menu row; never a mux address
-	sectionHeader               string // non-selectable Locations group header
+	action                      string
+	sectionHeader               string
+	groupKey                    string
+	groupDim                    string
+}
+
+func locGroupKey(dim, name string) string {
+	return "group:" + dim + ":" + name
 }
 
 func (r locationRow) remote() bool { return r.host != "" }
@@ -39,6 +45,9 @@ func (r locationRow) includes(l mux.Location) bool {
 }
 
 func (r locationRow) label() string {
+	if r.sectionHeader != "" {
+		return r.sectionHeader
+	}
 	if r.liveOnly {
 		return "Live Locations"
 	}
@@ -88,6 +97,7 @@ type locationSidebar struct {
 	marks                                          map[string]bool
 	collapsed                                      map[string]bool
 	childCounts                                    map[string]int
+	groupCounts                                    map[string]int
 	agents                                         map[string]bool
 	activity                                       map[string]locationActivity
 	records, live                                  map[string]mux.LocationRecord
@@ -191,18 +201,40 @@ func (l *locationSidebar) activityDot(row locationRow) string {
 	return ""
 }
 
+func (l *locationSidebar) groupActivity(gk string) locationActivity {
+	var best locationActivity
+	for _, r := range l.rows {
+		if r.sectionHeader == "" && r.groupKey == gk && r.SessionID != "" {
+			best = max(best, l.activity[r.Key()])
+		}
+	}
+	return best
+}
+
 func (l *locationSidebar) selectRow(r locationRow) {
 	l.selected = r
 	l.agents = nil
-	if r.SessionID == "" && !r.unlocated && !r.liveOnly && l.muxFilter == "" {
+	if r.SessionID == "" && !r.unlocated && !r.liveOnly && r.sectionHeader == "" && l.muxFilter == "" {
 		return
 	}
 	l.agents = map[string]bool{}
-	allInMux := r.SessionID == "" && !r.unlocated && !r.liveOnly && l.muxFilter != ""
+	allInMux := r.SessionID == "" && !r.unlocated && !r.liveOnly && r.sectionHeader == "" && l.muxFilter != ""
+	inSection := func(loc mux.Location, host string) bool {
+		if r.sectionHeader == "" {
+			return false
+		}
+		if r.groupDim == "host" {
+			return cmp.Or(host, "local") == r.sectionHeader
+		}
+		if host != "" {
+			return host == r.sectionHeader
+		}
+		return cmp.Or(locationOwner(loc), l.backend(), "mux") == r.sectionHeader
+	}
 	for key, pane := range l.native {
 		if r.unlocated {
 			l.agents[key] = true
-		} else if (allInMux || r.liveOnly || r.includes(pane.Location)) && l.paneMatchesMux(pane) {
+		} else if (allInMux || r.liveOnly || inSection(pane.Location, "") || (r.sectionHeader == "" && r.includes(pane.Location))) && l.paneMatchesMux(pane) {
 			l.agents[key] = true
 		}
 	}
@@ -218,9 +250,10 @@ func (l *locationSidebar) selectRow(r locationRow) {
 			continue
 		}
 		resurrected, hasResurrected := l.resurrectedLiveFor(record)
-		matches := r.unlocated || allInMux || r.includes(record.Location) ||
+		matches := r.unlocated || allInMux || inSection(record.Location, "") ||
+			(r.sectionHeader == "" && r.includes(record.Location)) ||
 			(r.liveOnly && (live || hasResurrected) && record.IsTarget()) ||
-			(hasResurrected && r.includes(resurrected.Location))
+			(hasResurrected && r.sectionHeader == "" && r.includes(resurrected.Location))
 		if matches {
 			for _, id := range record.Agents {
 				if _, running := l.native[id]; !running && (!latest[id] || slices.Contains(record.Latest, id)) {
@@ -232,23 +265,33 @@ func (l *locationSidebar) selectRow(r locationRow) {
 	for key, loc := range l.remoteLive {
 		if r.unlocated {
 			l.agents[key] = true
-		} else if l.muxFilter == "" && (r.liveOnly || r.includes(loc)) {
-			l.agents[key] = true
+		} else if l.muxFilter == "" {
+			host, _, _ := strings.Cut(key, "/")
+			if r.liveOnly || inSection(loc, host) || (r.sectionHeader == "" && r.includes(loc)) {
+				l.agents[key] = true
+			}
 		}
 	}
 }
 
-// A saved membership is useful when browsing history, never evidence that
-// a Session is running here. All/No Location have their own semantics.
 func (l *locationSidebar) historyRow(key string) bool {
 	_, liveLocal := l.native[key]
 	_, liveRemote := l.remoteLive[key]
-	return !liveLocal && !liveRemote && (l.selected.liveOnly || l.selected.SessionID != "") && l.agents[key]
+	return !liveLocal && !liveRemote && (l.selected.liveOnly || l.selected.sectionHeader != "" || l.selected.SessionID != "") && l.agents[key]
 }
 
 func (p *picker) includeLocationRow(key string, m view.RowMeta) bool {
 	if p.locations.selected.liveOnly && !p.locations.unavailable && p.locations.muxFilter == "" && strings.Contains(key, "/") && m.State == state.Live {
 		return true
+	}
+	if p.locations.selected.sectionHeader != "" && p.locations.selected.groupDim == "host" && !p.locations.unavailable && p.locations.muxFilter == "" && m.State == state.Live {
+		host, _, hasHost := strings.Cut(key, "/")
+		if !hasHost {
+			host = "local"
+		}
+		if host == p.locations.selected.sectionHeader {
+			return true
+		}
 	}
 	return p.locations.matches(key) && (!p.locations.historyRow(key) || !p.locations.hideClosed && m.State != state.Live)
 }
@@ -423,19 +466,31 @@ func (l *locationSidebar) rebuild() {
 	slices.SortFunc(groups, order)
 	l.rows = []locationRow{{}, {liveOnly: true}}
 	l.childCounts = make(map[string]int, len(groups))
+	l.groupCounts = make(map[string]int)
 	lastSection := ""
 	for _, parent := range groups {
+		gk := ""
 		if activeGroup != "" {
 			sec := groupHeaderFor(parent)
+			gk = locGroupKey(activeGroup, sec)
 			if sec != lastSection {
 				lastSection = sec
-				l.rows = append(l.rows, locationRow{sectionHeader: sec})
+				l.rows = append(l.rows, locationRow{sectionHeader: sec, groupKey: gk, groupDim: activeGroup})
 			}
 		}
 		pk := parent.ParentKey()
 		group := children[pk]
 		slices.SortFunc(group, order)
 		l.childCounts[pk] = len(group)
+		if gk != "" {
+			l.groupCounts[gk] += max(1, len(group))
+			parent.groupKey = gk
+			parent.groupDim = activeGroup
+			for i := range group {
+				group[i].groupKey = gk
+				group[i].groupDim = activeGroup
+			}
+		}
 		l.rows = append(l.rows, parent)
 		l.rows = append(l.rows, group...)
 	}
@@ -474,38 +529,38 @@ func (l *locationSidebar) filterRows() {
 	} else if len(l.collapsed) > 0 {
 		vis := make([]locationRow, 0, len(l.rows))
 		for _, r := range l.rows {
+			if r.sectionHeader == "" && r.groupKey != "" && l.collapsed[r.groupKey] {
+				continue
+			}
 			if r.WindowID != "" && l.collapsed[r.ParentKey()] {
 				continue
 			}
 			vis = append(vis, r)
 		}
 		l.visible = vis
-		if l.selected.WindowID != "" && l.collapsed[l.selected.ParentKey()] {
+		if l.selected.sectionHeader == "" && l.selected.groupKey != "" && l.collapsed[l.selected.groupKey] {
+			for _, r := range vis {
+				if r.sectionHeader != "" && r.groupKey == l.selected.groupKey {
+					l.selected = r
+					break
+				}
+			}
+		} else if l.selected.WindowID != "" && l.collapsed[l.selected.ParentKey()] {
 			l.selected.WindowID, l.selected.Window = "", ""
 		}
 	} else {
 		l.visible = l.rows
 	}
 	if len(l.visible) > 0 {
-		idx := l.index()
-		if l.visible[idx].sectionHeader != "" {
-			for j := idx; j < len(l.visible); j++ {
-				if l.visible[j].sectionHeader == "" {
-					idx = j
-					break
-				}
-			}
-		}
-		l.selectRow(l.visible[idx])
+		l.selectRow(l.visible[l.index()])
 	}
-	// A refresh or sort must not silently add other rows to a range.
 	if previous != nil && !maps.Equal(previous, l.selection()) {
 		l.marks, l.visualKey = previous, ""
 	}
 }
 
 func (l *locationSidebar) firstRowY() int {
-	first := 2 // row 0 is global navbar; row 1 is always the Locations filter/group toolbar
+	first := 2
 	if l.unavailable && l.hideClosed {
 		first++
 	}
@@ -514,7 +569,10 @@ func (l *locationSidebar) firstRowY() int {
 
 func (l *locationSidebar) index() int {
 	return max(0, slices.IndexFunc(l.visible, func(r locationRow) bool {
-		return r.sectionHeader == "" && r.liveOnly == l.selected.liveOnly && r.unlocated == l.selected.unlocated && r.Key() == l.selected.Key()
+		if l.selected.sectionHeader != "" || r.sectionHeader != "" {
+			return r.sectionHeader == l.selected.sectionHeader && r.groupKey == l.selected.groupKey
+		}
+		return r.liveOnly == l.selected.liveOnly && r.unlocated == l.selected.unlocated && r.Key() == l.selected.Key()
 	}))
 }
 
@@ -773,7 +831,30 @@ func (p *picker) drawLocations(lines []string, w int) {
 		case i >= 0 && i < len(l.visible):
 			row := l.visible[i]
 			if row.sectionHeader != "" {
-				label = "  " + view.ANSI("1;36", view.Truncate(row.sectionHeader, max(0, w-3), "…"))
+				isCollapsed := l.collapsed[row.groupKey]
+				chev := "▾ "
+				if isCollapsed {
+					chev = "▸ "
+				}
+				suffix := ""
+				if isCollapsed {
+					switch l.groupActivity(row.groupKey) {
+					case locationNeedsInput:
+						suffix += " " + view.ANSI("31", "•")
+					case locationUnread:
+						suffix += " " + view.ANSI("33", "•")
+					}
+				}
+				if cnt := l.groupCounts[row.groupKey]; cnt > 0 {
+					suffix += view.ANSI("2", fmt.Sprintf(" %d", cnt))
+				}
+				room := max(0, w-3-view.Width(suffix)-view.Width(chev))
+				head := view.ANSI("36", chev) + view.ANSI("1;36", view.Truncate(row.sectionHeader, room, "…"))
+				head = rowWithSuffix(head, suffix, w-3)
+				label = "  " + head
+				if i == selected {
+					label = view.HighlightRow(view.ANSI("1;36", "›")+" "+head, w-1, l.focused)
+				}
 				break
 			}
 			dot := l.activityDot(row)
@@ -1287,6 +1368,10 @@ func (p *picker) handleLocationKey(e ev) bool {
 		if p.loading || len(l.visible) == 0 {
 			return false
 		}
+		if l.selected.sectionHeader != "" {
+			p.toggleLocationFold()
+			return false
+		}
 		switch p.locationEnterAction() {
 		case enterFocus:
 			return p.focusShellTarget()
@@ -1411,6 +1496,10 @@ func (p *picker) handleLocationKey(e ev) bool {
 		p.moveLocation(l.index() - max(1, p.listHeight()/2))
 		return false
 	case keys.FocusSessions:
+		if l.selected.sectionHeader != "" && l.collapsed[l.selected.groupKey] {
+			p.toggleLocationFold()
+			return false
+		}
 		if l.selected.SessionID != "" && l.selected.WindowID == "" && l.collapsed[l.selected.ParentKey()] {
 			p.toggleLocationFold()
 			return false
@@ -1440,17 +1529,30 @@ func (p *picker) handleLocationKey(e ev) bool {
 			l.focused = false
 		}
 	case "left", "h":
-		if l.selected.SessionID != "" {
+		if l.selected.sectionHeader != "" {
+			if !l.collapsed[l.selected.groupKey] {
+				p.toggleLocationFold()
+			}
+		} else if l.selected.SessionID != "" {
 			if l.selected.WindowID == "" && !l.collapsed[l.selected.ParentKey()] && l.childCounts[l.selected.ParentKey()] > 0 {
 				p.toggleLocationFold()
 			} else if l.selected.WindowID != "" {
 				parent := l.selected
 				parent.WindowID, parent.Window = "", ""
 				p.chooseLocation(parent)
+			} else if l.selected.groupKey != "" {
+				for _, r := range l.visible {
+					if r.sectionHeader != "" && r.groupKey == l.selected.groupKey {
+						p.chooseLocation(r)
+						break
+					}
+				}
 			}
 		}
 	case "right", "l":
-		if l.selected.SessionID != "" && l.selected.WindowID == "" && l.collapsed[l.selected.ParentKey()] {
+		if l.selected.sectionHeader != "" && l.collapsed[l.selected.groupKey] {
+			p.toggleLocationFold()
+		} else if l.selected.SessionID != "" && l.selected.WindowID == "" && l.collapsed[l.selected.ParentKey()] {
 			p.toggleLocationFold()
 		} else {
 			l.focused = false
@@ -1521,32 +1623,30 @@ func (p *picker) moveLocation(i int) {
 	if len(l.visible) == 0 {
 		return
 	}
-	cur := l.index()
 	target := clamp(i, 0, len(l.visible)-1)
-	if l.visible[target].sectionHeader != "" {
-		dir := 1
-		if target < cur {
-			dir = -1
-		}
-		for target+dir >= 0 && target+dir < len(l.visible) && l.visible[target].sectionHeader != "" {
-			target += dir
-		}
-		if l.visible[target].sectionHeader != "" {
-			for j := range l.visible {
-				if l.visible[j].sectionHeader == "" {
-					target = j
-					break
-				}
-			}
-		}
-	}
-	if l.visible[target].sectionHeader == "" {
-		p.chooseLocation(l.visible[target])
-	}
+	p.chooseLocation(l.visible[target])
 }
 
 func (p *picker) toggleLocationFold() {
 	l := &p.locations
+	if l.selected.sectionHeader != "" {
+		gk := l.selected.groupKey
+		if gk == "" {
+			return
+		}
+		if l.collapsed == nil {
+			l.collapsed = map[string]bool{}
+		}
+		if l.collapsed[gk] {
+			delete(l.collapsed, gk)
+		} else {
+			l.collapsed[gk] = true
+		}
+		l.filterRows()
+		p.saveCurrentPrefs()
+		p.recompute()
+		return
+	}
 	if l.selected.SessionID == "" {
 		return
 	}
@@ -1574,6 +1674,11 @@ func (p *picker) setLocationsCollapsedAll(collapse bool) {
 	}
 	clear(l.collapsed)
 	if collapse {
+		for _, r := range l.rows {
+			if r.sectionHeader != "" && r.groupKey != "" {
+				l.collapsed[r.groupKey] = true
+			}
+		}
 		for pk, n := range l.childCounts {
 			if n > 0 {
 				l.collapsed[pk] = true
@@ -1586,6 +1691,9 @@ func (p *picker) setLocationsCollapsedAll(collapse bool) {
 }
 
 func (l *locationSidebar) hasFoldableParents() bool {
+	if len(l.groupCounts) > 0 {
+		return true
+	}
 	for _, n := range l.childCounts {
 		if n > 0 {
 			return true
@@ -1596,7 +1704,16 @@ func (l *locationSidebar) hasFoldableParents() bool {
 
 func (l *locationSidebar) foldHint() string {
 	r := l.selected
-	if r.SessionID == "" || l.query != "" {
+	if l.query != "" {
+		return ""
+	}
+	if r.sectionHeader != "" {
+		if l.collapsed[r.groupKey] {
+			return "expand"
+		}
+		return "collapse"
+	}
+	if r.SessionID == "" {
 		return ""
 	}
 	pk := r.ParentKey()
@@ -1694,7 +1811,7 @@ func (p *picker) refreshLocations() bool {
 // creation resolves both the displayed hint and the native operation. An empty
 // kind means there is no destination; never fall back to some other parent.
 func (l *locationSidebar) creation() (parent mux.Location, kind string) {
-	if l.unavailable || len(l.visible) == 0 || l.selected.unlocated || l.selected.remote() {
+	if l.unavailable || len(l.visible) == 0 || l.selected.unlocated || l.selected.remote() || l.selected.sectionHeader != "" {
 		return
 	}
 	controls := l.selectedControls()

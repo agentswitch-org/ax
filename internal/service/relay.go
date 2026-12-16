@@ -298,8 +298,13 @@ func (s *Service) ApplyRelayReport(name string, conn *peerlink.Conn, rep wire.Re
 	}
 	e, ok := s.peers.entries[name]
 	if !ok {
-		e = &peerSnapshot{}
+		e = &peerSnapshot{ownerKind: "relay", ownerConn: conn}
 		s.peers.entries[name] = e
+	} else if e.ownerKind != "relay" || e.ownerConn != conn {
+		e.ownerKind = "relay"
+		e.ownerConn = conn
+		e.pendingLaunches = nil
+		e.launchAliases = nil
 	}
 	applyPeerReportLocked(e, name, rep, nil, now)
 	s.peers.mu.Unlock()

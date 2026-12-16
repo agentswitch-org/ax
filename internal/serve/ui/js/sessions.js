@@ -1,5 +1,5 @@
 import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
-import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
+import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
@@ -28,9 +28,15 @@ export function recomputeRows(enterLocation = false) {
     const key = sessionKey(s);
     const places = membership.get(key);
     const stopped = s.state !== "live";
-    const historyDim = stopped && ["live", "parent", "target"].includes(selLoc.kind);
+    const historyDim = stopped && ["live", "parent", "target", "group"].includes(selLoc.kind);
     if (historyDim && S.locHideClosed) continue;
     if (selLoc.kind === "none" && places.length) continue;
+    if (selLoc.kind === "group") {
+      const ok = selLoc.groupDim === "host"
+        ? (places.some((l) => (l.remote ? (l.host || "remote") : "local") === selLoc.groupName) || (!stopped && (sessionHost(s) || "local") === selLoc.groupName))
+        : places.some((l) => (l.remote ? (l.host || "remote") : (locationOwner(l) || "mux")) === selLoc.groupName);
+      if (!ok) continue;
+    }
     if (selLoc.kind === "parent" && !places.some((l) => l.parent_key === selLoc.parentKey)) continue;
     if (selLoc.kind === "target" && !places.some((l) => l.key === selLoc.locKey)) continue;
     const liveRemoteUnlocated = !stopped && !S.muxFilter && !!sessionHost(s);
@@ -712,7 +718,9 @@ export function renderPromptAndHints() {
       const r = selectedLocRow();
       const isRemote = !!(r.loc && r.loc.remote);
       const ctrl = locationControls(r.loc);
-      if (r.kind === "target" && r.live && r.shellOnly && !isRemote && !S.readOnly) {
+      if (r.kind === "group") {
+        add(left, "enter", r.collapsed ? "expand" : "collapse", () => toggleLocGroupFold(r.groupKey));
+      } else if (r.kind === "target" && r.live && r.shellOnly && !isRemote && !S.readOnly) {
         add(left, "enter", "focus", activateLocationEnter);
       } else {
         add(left, "enter", "show Sessions", activateLocationEnter);
@@ -1472,7 +1480,9 @@ export function cycleMuxFilter() {
 export function toggleFold() {
   if (S.focus === "locations") {
     const r = selectedLocRow();
-    if (r.kind === "parent" && r.childCount > 0) {
+    if (r.kind === "group" && r.groupKey) {
+      toggleLocGroupFold(r.groupKey);
+    } else if (r.kind === "parent" && r.childCount > 0) {
       toggleLocParentFold(r.parentKey);
     } else if (r.kind === "target" && r.parentKey) {
       S.locCollapsed.add(r.parentKey);
@@ -1750,6 +1760,11 @@ export async function refreshSnapshot() {
 
 
 export async function activateLocationEnter() {
+  const cur = selectedLocRow();
+  if (cur.kind === "group" && cur.groupKey) {
+    toggleLocGroupFold(cur.groupKey);
+    return;
+  }
   S.stateFilter = "All";
   clearFilter({ enterLocation: true });
   const r = selectedLocRow();

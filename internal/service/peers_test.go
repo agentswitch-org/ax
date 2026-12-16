@@ -15,6 +15,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/wire"
@@ -722,5 +723,102 @@ func TestPeerOnDemandRefreshResolvesBrandNewSession(t *testing.T) {
 	}
 	if layout.ActivePaneID != "remote:worker-a/fresh-remote-1" || !layout.Live {
 		t.Fatalf("unexpected layout: %+v", layout)
+	}
+}
+
+func TestLateSSHRefreshDoesNotClobberSharedTokenRelay(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "worker-a", Transport: "ssh worker-a"}
+	var cfgMu sync.Mutex
+	curCfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	svc := New(Options{
+		Mux: mux.New("none"),
+		LoadConfig: func() (config.Config, error) {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
+			return curCfg, nil
+		},
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			select {
+			case <-fetchStarted:
+			default:
+				close(fetchStarted)
+			}
+			<-releaseFetch
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				NodeID:        "ssh-node",
+				Sessions: []wire.Session{{
+					Details: session.Details{ID: "stale-ssh-sess", Harness: "codex", Dir: "/ssh"},
+					Runtime: state.Runtime{State: state.Live},
+				}},
+			}, nil
+		},
+	})
+
+	doneAsync := make(chan struct{})
+	go func() {
+		defer close(doneAsync)
+		svc.refreshPeerAsync(host)
+	}()
+	<-fetchStarted
+
+	cfgMu.Lock()
+	curCfg = config.Config{Mux: "none"}
+	cfgMu.Unlock()
+
+	relayConn := &peerlink.Conn{}
+	unreg, err := svc.ActivateRelayPeer("worker-a", "relay-node", false, relayConn, wire.Capability{OS: "darwin"})
+	if err != nil {
+		t.Fatalf("ActivateRelayPeer: %v", err)
+	}
+	defer unreg()
+	svc.ApplyRelayReport("worker-a", relayConn, wire.Report{
+		SchemaVersion: wire.SchemaVersion,
+		NodeID:        "relay-node",
+		Sessions: []wire.Session{{
+			Details: session.Details{ID: "relay-sess-1", Harness: "codex", Dir: "/relay"},
+			Runtime: state.Runtime{State: state.Live},
+		}},
+	})
+	svc.recordPeerLaunchAlias("worker-a", "relay-launch-1", "relay-sess-1", "relay", relayConn)
+
+	close(releaseFetch)
+	<-doneAsync
+
+	if svc.refreshPeerNow(t.Context(), host) {
+		t.Fatalf("refreshPeerNow should skip when shared-token relay owns host")
+	}
+	svc.recordPeerLaunchAlias("worker-a", "ssh-launch-1", "stale-ssh-sess", "ssh", nil)
+
+	svc.peers.mu.Lock()
+	e := svc.peers.entries["worker-a"]
+	if e == nil {
+		svc.peers.mu.Unlock()
+		t.Fatalf("expected peer snapshot")
+	}
+	ownerKind := e.ownerKind
+	ownerConn := e.ownerConn
+	sessCount := len(e.sessions)
+	sessID := ""
+	if sessCount > 0 {
+		sessID = e.sessions[0].ID
+	}
+	_, hasRelayAlias := e.launchAliases["relay-launch-1"]
+	_, hasSSHAlias := e.launchAliases["ssh-launch-1"]
+	svc.peers.mu.Unlock()
+
+	if ownerKind != "relay" || ownerConn != relayConn {
+		t.Fatalf("expected relay ownership preserved, got kind=%q conn=%v", ownerKind, ownerConn)
+	}
+	if sessCount != 1 || sessID != "relay-sess-1" {
+		t.Fatalf("expected relay session preserved, got count=%d id=%q", sessCount, sessID)
+	}
+	if !hasRelayAlias || hasSSHAlias {
+		t.Fatalf("unexpected launch aliases: relay=%v ssh=%v", hasRelayAlias, hasSSHAlias)
 	}
 }
