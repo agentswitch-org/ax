@@ -702,7 +702,14 @@ func (s *Service) CanonicalSessionKey(id string) string {
 		return ""
 	}
 	if host, remoteID, isPeer, err := splitPeerKey(id); isPeer && err == nil {
-		if canon := s.canonicalPeerID(host, remoteID); canon != "" && canon != remoteID {
+		wantOwner := ""
+		if cfg, _, cfgErr := s.configAndMux(); cfgErr == nil {
+			wantOwner = "ssh"
+			if s.isRelayHost(cfg, host) {
+				wantOwner = "relay"
+			}
+		}
+		if canon := s.canonicalPeerIDForOwner(host, remoteID, wantOwner); canon != "" && canon != remoteID {
 			return host + "/" + canon
 		}
 		return id
@@ -752,13 +759,22 @@ func (s *Service) resolveSessionFresh(ctx context.Context, cfg config.Config, id
 }
 
 func (s *Service) resolveSession(cfg config.Config, id string) (session.Session, []session.Session, error) {
-	id = s.CanonicalSessionKey(id)
+	wantOwner := ""
+	if host, remoteID, isPeer, err := splitPeerKey(id); isPeer && err == nil {
+		wantOwner = "ssh"
+		if s.isRelayHost(cfg, host) {
+			wantOwner = "relay"
+		}
+		id = host + "/" + s.canonicalPeerIDForOwner(host, remoteID, wantOwner)
+	} else {
+		id = s.CanonicalSessionKey(id)
+	}
 	sessions := s.indexFn(cfg)
 	if host, _, remote := strings.Cut(id, "/"); remote {
 		if s.hasPeerHost(cfg, host) {
 			now := time.Now()
 			s.peers.mu.Lock()
-			if peer := s.peers.entries[host]; peer != nil {
+			if peer := s.peers.entries[host]; peer != nil && (wantOwner == "" || peer.ownerKind == "" || peer.ownerKind == wantOwner) {
 				sessions = append(slices.Clip(sessions), peer.sessions...)
 				for _, pending := range peer.pendingLaunches {
 					if now.After(pending.expiresAt) {
