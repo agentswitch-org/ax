@@ -1739,8 +1739,10 @@ export function initEvents() {
   // Auth form
 
   setInterval(() => {
-    if (!$("auth-gate").hidden) return;
-    const nodes = document.querySelectorAll(".spin-glyph");
+    if (document.hidden || !$("auth-gate").hidden) return;
+    const root = S.target ? $("term-overlay") : $("app");
+    if (!root) return;
+    const nodes = root.querySelectorAll(".spin-glyph");
     if (!nodes.length) return;
     S.frame = (S.frame + 1) % SPINNER.length;
     const glyph = SPINNER[S.frame];

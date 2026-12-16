@@ -108,6 +108,7 @@ var boundedRoutes = map[string]string{
 	"DELETE /api/v1/sessions/{id}":           "/api/v1/sessions/{id}",
 	"GET /api/v1/targets/layout":             "/api/v1/targets/layout",
 	"GET /api/v1/targets/pane-stream":        "/api/v1/targets/pane-stream",
+	"GET /api/v1/targets/control":            "/api/v1/targets/control",
 	"POST /api/v1/targets/action":            "/api/v1/targets/action",
 	"GET /api/v1/search":                     "/api/v1/search",
 	"GET /api/v1/locations":                  "/api/v1/locations",
@@ -126,7 +127,7 @@ var boundedRoutes = map[string]string{
 
 func isStreamingRoute(route string) bool {
 	switch route {
-	case "/api/v1/events", "/api/v1/sessions/{id}/terminal", "/api/v1/locations/terminal", "/api/v1/targets/pane-stream":
+	case "/api/v1/events", "/api/v1/sessions/{id}/terminal", "/api/v1/locations/terminal", "/api/v1/targets/pane-stream", "/api/v1/targets/control":
 		return true
 	default:
 		return false

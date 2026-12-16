@@ -144,11 +144,153 @@ function humanBytes(n) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const targetLayoutCache = new Map();
+
+function locCacheKey(loc) {
+  if (!loc) return "";
+  const s = serializeLocation(loc);
+  if (!s.session_id || !s.window_id) return "";
+  return `${s.instance || ""}|${s.session_id}|${s.window_id}`;
+}
+
+function cacheTargetLayout(layout) {
+  if (!layout || layout.closed || !layout.controllable) return;
+  const k = locCacheKey(layout.location);
+  if (!k) return;
+  targetLayoutCache.delete(k);
+  targetLayoutCache.set(k, layout);
+  while (targetLayoutCache.size > 24) {
+    const oldest = targetLayoutCache.keys().next().value;
+    targetLayoutCache.delete(oldest);
+  }
+}
+
+function closeTargetControlWS(T) {
+  if (!T) return;
+  const ctrl = T.control;
+  if (!ctrl) return;
+  T.control = null;
+  if (ctrl.reconnectTimer) clearTimeout(ctrl.reconnectTimer);
+  for (const [, pending] of ctrl.pending) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error("control channel closed"));
+  }
+  ctrl.pending.clear();
+  if (ctrl.ws) {
+    try { ctrl.ws.onopen = ctrl.ws.onmessage = ctrl.ws.onerror = ctrl.ws.onclose = null; } catch {}
+    try { ctrl.ws.close(); } catch {}
+  }
+}
+
+export function ensureTargetControlWS(T = S.target) {
+  if (!T || S.readOnly || typeof WebSocket !== "function" || !location?.host) return null;
+  let ctrl = T.control;
+  if (ctrl && ctrl.ws && (ctrl.ws.readyState === WebSocket.OPEN || ctrl.ws.readyState === WebSocket.CONNECTING)) {
+    return ctrl;
+  }
+  if (!ctrl) {
+    ctrl = { ws: null, nextId: 1, pending: new Map(), reconnectTimer: null, backoff: 350 };
+    T.control = ctrl;
+  }
+  if (ctrl.reconnectTimer) {
+    clearTimeout(ctrl.reconnectTimer);
+    ctrl.reconnectTimer = null;
+  }
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  let ws;
+  try {
+    ws = new WebSocket(`${proto}//${location.host}/api/v1/targets/control`);
+  } catch {
+    return ctrl;
+  }
+  ctrl.ws = ws;
+  ws.onopen = () => {
+    if (S.target !== T || T.control !== ctrl) { try { ws.close(); } catch {} return; }
+    ctrl.backoff = 350;
+  };
+  ws.onmessage = (ev) => {
+    if (S.target !== T || T.control !== ctrl || typeof ev.data !== "string") return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    const p = ctrl.pending.get(msg.req_id);
+    if (!p) return;
+    ctrl.pending.delete(msg.req_id);
+    clearTimeout(p.timer);
+    if (msg.ok && msg.layout) p.resolve(msg.layout);
+    else p.reject(new Error(msg.error || "target control error"));
+  };
+  const onDrop = () => {
+    if (ctrl.ws === ws) ctrl.ws = null;
+    for (const [id, p] of ctrl.pending) {
+      clearTimeout(p.timer);
+      ctrl.pending.delete(id);
+      p.reject(new Error("control channel disconnected"));
+    }
+    if (S.target === T && T.control === ctrl && !S.readOnly) {
+      const wait = ctrl.backoff;
+      ctrl.backoff = Math.min(4000, ctrl.backoff * 2);
+      ctrl.reconnectTimer = setTimeout(() => {
+        if (S.target === T && T.control === ctrl) ensureTargetControlWS(T);
+      }, wait);
+    }
+  };
+  ws.onerror = () => {};
+  ws.onclose = onDrop;
+  return ctrl;
+}
+
+function sendTargetControlRPC(T, payload) {
+  const ctrl = ensureTargetControlWS(T);
+  if (!ctrl || !ctrl.ws || ctrl.ws.readyState !== WebSocket.OPEN) {
+    return null;
+  }
+  const reqId = ctrl.nextId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ctrl.pending.delete(reqId);
+      reject(new Error("target control timeout"));
+    }, 10000);
+    ctrl.pending.set(reqId, { resolve, reject, timer });
+    try {
+      ctrl.ws.send(JSON.stringify({ req_id: reqId, ...payload }));
+    } catch (err) {
+      clearTimeout(timer);
+      ctrl.pending.delete(reqId);
+      reject(err);
+    }
+  });
+}
+
+async function callTargetActionAPI(T, body) {
+  const wsPromise = sendTargetControlRPC(T, { op: "action", action: body });
+  if (wsPromise) {
+    try {
+      return await wsPromise;
+    } catch (err) {
+      if (S.target !== T || !String(err?.message || "").includes("control channel")) throw err;
+    }
+  }
+  return api("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) });
+}
+
+async function callTargetLayoutAPI(T, loc) {
+  const wsPromise = sendTargetControlRPC(T, { op: "layout", location: serializeLocation(loc) });
+  if (wsPromise) {
+    try {
+      return await wsPromise;
+    } catch (err) {
+      if (S.target !== T || !String(err?.message || "").includes("control channel")) throw err;
+    }
+  }
+  return api(locationPath(loc));
+}
+
 export function closeWorkspace(reloadIfNeeded = true, opts = {}) {
   S.navGen++;
   const T = S.target;
   if (T) {
     stopResizeHold();
+    closeTargetControlWS(T);
     clearTimeout(T.prefixTimer);
     if (T.pollTimer) clearInterval(T.pollTimer);
     if (T.elapsedTimer) clearInterval(T.elapsedTimer);
@@ -201,6 +343,7 @@ export function createTargetState(layout, opts = {}) {
     layoutRefreshing: null,
     dormantSession: opts.dormantSession || null,
     termOpts: { yolo: !!opts.yolo, args: opts.args || "" },
+    control: null,
   };
 }
 
@@ -251,6 +394,7 @@ export async function openSessionWorkspace(s, opts = {}) {
     args: opts.args,
   });
   S.target = T;
+  ensureTargetControlWS(T);
   if (!opts.fromURL) {
     syncBrowserURL(sessionRouteURL(s, opts.forceTerminal ? "pty" : ""), !!opts.replaceURL);
   }
@@ -317,6 +461,8 @@ export async function openLocationTerminal(loc, label, extra = {}) {
     const hasWanted = !!wantedPane && (layout.panes || []).some((p) => p.pane_id === wantedPane);
     const activePane = hasWanted ? wantedPane : layout.active_pane_id;
     S.target = createTargetState(layout, { preferPaneId: activePane });
+    ensureTargetControlWS(S.target);
+    cacheTargetLayout(layout);
     syncBrowserURL(targetRouteURL(layout.location || loc, activePane), !!extra.fromURL || !!extra.replaceURL);
     $("term-overlay").hidden = false;
     renderTargetCanvas();
@@ -346,6 +492,7 @@ export function applyNewTargetLayout(layout, opts = {}) {
     T.dormantSession = null;
   }
   T.layout = layout;
+  cacheTargetLayout(layout);
   if (opts.preserveActive && prevActive && (layout.panes || []).some((p) => p.pane_id === prevActive)) {
     T.activePaneId = prevActive;
   } else if (layout.active_pane_id && (layout.panes || []).some((p) => p.pane_id === layout.active_pane_id)) {
@@ -382,13 +529,33 @@ export async function refreshTargetLayout(preserveActive = true) {
   const loc = T.layout?.location;
   const sess = paneSession(activeTargetPane()) || T.dormantSession;
   const useLocation = !!T.layout?.controllable && loc?.session_id && loc.window_id && !sessionHost(sess);
-  const path = useLocation
-    ? locationPath(loc)
-    : sess && sessionKey(sess)
-      ? sessionPath(sess, "/target")
-      : loc?.session_id && loc.window_id && !sessionHost(T.dormantSession)
-        ? locationPath(loc)
-        : null;
+  if (useLocation) {
+    const gen = S.navGen;
+    T.layoutRefreshing = gen;
+    try {
+      const next = await callTargetLayoutAPI(T, loc);
+      if (!next || (!next.closed && !next.panes?.length)) return;
+      if (S.navGen !== gen || S.target !== T) return;
+      if (isPaneResizing(T)) {
+        T.resizeDirty = true;
+        return;
+      }
+      if (T.resizeState && T.resizeState.epoch !== startResizeEpoch) {
+        refreshTargetLayout(preserveActive);
+        return;
+      }
+      return applyNewTargetLayout(next, { preserveActive });
+    } catch {
+      return;
+    } finally {
+      if (T.layoutRefreshing === gen) T.layoutRefreshing = null;
+    }
+  }
+  const path = sess && sessionKey(sess)
+    ? sessionPath(sess, "/target")
+    : loc?.session_id && loc.window_id && !sessionHost(T.dormantSession)
+      ? locationPath(loc)
+      : null;
   if (path) {
     return fetchLayout(path, {}, (next) => {
       if (isPaneResizing(T)) {
@@ -651,7 +818,7 @@ async function flushPendingResize(T) {
         direction,
         amount,
       };
-      lastLayout = await api("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) });
+      lastLayout = await callTargetActionAPI(T, body);
       if (S.target === T && S.navGen === myNavGen && rs.gen === myGen && T.resizeHold && !rs.predicted && lastLayout) {
         reconcileResizeLayout(T, lastLayout);
       }
@@ -840,10 +1007,29 @@ export async function runTargetAction(action, extra = {}) {
       return done;
     }
   }
+  if (action === "next_target" || action === "prev_target") {
+    const sibs = T.layout?.siblings || [];
+    if (sibs.length > 1) {
+      const curIdx = Math.max(0, sibs.findIndex((sb) => sb.active));
+      const delta = action === "prev_target" ? -1 : 1;
+      const nextSib = sibs[(curIdx + delta + sibs.length) % sibs.length];
+      if (nextSib?.location) {
+        return switchTargetSibling(nextSib.location);
+      }
+    }
+  }
   const loc = (T.layout && T.layout.location) || {};
   const sess = paneSession(ap) || T.dormantSession;
   if (sess && !canMutateLocalSession(sess)) return;
+  const prevZoomed = !!T.layout?.zoomed;
+  const optimisticZoom = action === "zoom_pane" && !!T.layout?.controllable && (T.layout.panes || []).length > 1;
+  if (optimisticZoom) {
+    T.layout.zoomed = !prevZoomed;
+    updatePaneGeometryDOM();
+    renderTargetBar();
+  }
   S.navGen++;
+  const gen = S.navGen;
   const body = {
     location: serializeLocation(loc),
     session_id: sessionKey(sess),
@@ -854,16 +1040,64 @@ export async function runTargetAction(action, extra = {}) {
     dir: extra.dir || (ap && ap.cwd) || "",
     harness: extra.harness || "",
   };
-  return fetchLayout("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) }, (next) => {
+  T.layoutRefreshing = gen;
+  try {
+    const next = await callTargetActionAPI(T, body);
+    if (!next || (!next.closed && !next.panes?.length)) throw new Error("Target layout has no panes");
+    if (S.navGen !== gen || S.target !== T) return;
     applyNewTargetLayout(next);
     focusActivePaneInputOrPTY(["split_h", "split_v", "focus_pane", "new_target"].includes(action));
-  });
+  } catch (err) {
+    if (S.navGen === gen && S.target === T) {
+      if (optimisticZoom && T.layout) {
+        T.layout.zoomed = prevZoomed;
+        updatePaneGeometryDOM();
+        renderTargetBar();
+      }
+      flash(err.message, true);
+    }
+  } finally {
+    if (T.layoutRefreshing === gen) T.layoutRefreshing = null;
+  }
 }
 
 export async function switchTargetSibling(loc) {
-  if (!S.target || !loc) return;
+  const T = S.target;
+  if (!T || !loc) return;
+  stopResizeHold();
+  resetResizeQueue(T);
+  const k = locCacheKey(loc);
+  const cached = k ? targetLayoutCache.get(k) : null;
+  if (cached && cached.panes?.length) {
+    const copy = {
+      ...cached,
+      siblings: (T.layout?.siblings || cached.siblings || []).map((sb) => ({
+        ...sb,
+        active: locCacheKey(sb.location) === k,
+      })),
+    };
+    applyNewTargetLayout(copy, { visit: false });
+  } else if (T.layout?.siblings?.length) {
+    T.layout.siblings = T.layout.siblings.map((sb) => ({
+      ...sb,
+      active: locCacheKey(sb.location) === k,
+    }));
+    renderTargetBar();
+  }
   S.navGen++;
-  return fetchLayout(locationPath(loc), {}, applyNewTargetLayout);
+  const gen = S.navGen;
+  T.layoutRefreshing = gen;
+  try {
+    const next = await callTargetLayoutAPI(T, loc);
+    if (!next || (!next.closed && !next.panes?.length)) throw new Error("Target layout has no panes");
+    if (S.navGen === gen && S.target === T) {
+      applyNewTargetLayout(next);
+    }
+  } catch (err) {
+    if (S.navGen === gen && S.target === T) flash(err.message, true);
+  } finally {
+    if (T.layoutRefreshing === gen) T.layoutRefreshing = null;
+  }
 }
 
 export function focusActivePaneInputOrPTY(shouldFocusPTY = false) {
@@ -1019,13 +1253,10 @@ export async function selectTargetPane(paneId, syncMux = true) {
     const run = prevQueue.catch(() => {}).then(async () => {
       if (S.target !== T || S.navGen !== myNavGen) return;
       try {
-        const nextLayout = await api("/api/v1/targets/action", {
-          method: "POST",
-          body: JSON.stringify({
-            location: serializeLocation(T.layout.location),
-            pane_id: paneId,
-            action: "focus_pane",
-          }),
+        const nextLayout = await callTargetActionAPI(T, {
+          location: serializeLocation(T.layout.location),
+          pane_id: paneId,
+          action: "focus_pane",
         });
         if (S.target === T && S.navGen === myNavGen && nextLayout) {
           applyNewTargetLayout(nextLayout, { preserveActive: false });
@@ -1344,7 +1575,8 @@ export function renderTargetBar() {
     : "";
 
   const hasTools = !!(forkBtn || splitBtns || zoomBadge);
-  $("term-bar-right").innerHTML = [
+  const rightEl = $("term-bar-right");
+  const rightHTML = [
     prefBadge,
     forkBtn,
     zoomBadge,
@@ -1353,13 +1585,16 @@ export function renderTargetBar() {
     settingsBtn,
     reloadBtn,
   ].filter(Boolean).join("");
-
-  $("tb-fork")?.addEventListener("click", () => openForkSessionModal(paneSession(activeTargetPane()) || S.target?.dormantSession));
-  $("tb-reload")?.addEventListener("click", () => location.reload());
-  $("tb-settings")?.addEventListener("click", openSettingsModal);
-  $("tb-unzoom")?.addEventListener("click", () => runTargetAction("zoom_pane"));
-  $("tb-split-h")?.addEventListener("click", () => runTargetAction("split_h"));
-  $("tb-split-v")?.addEventListener("click", () => runTargetAction("split_v"));
+  if (rightEl && rightEl._lastHTML !== rightHTML) {
+    rightEl._lastHTML = rightHTML;
+    rightEl.innerHTML = rightHTML;
+    $("tb-fork")?.addEventListener("click", () => openForkSessionModal(paneSession(activeTargetPane()) || S.target?.dormantSession));
+    $("tb-reload")?.addEventListener("click", () => location.reload());
+    $("tb-settings")?.addEventListener("click", openSettingsModal);
+    $("tb-unzoom")?.addEventListener("click", () => runTargetAction("zoom_pane"));
+    $("tb-split-h")?.addEventListener("click", () => runTargetAction("split_h"));
+    $("tb-split-v")?.addEventListener("click", () => runTargetAction("split_v"));
+  }
 }
 
 export function renderMobilePaneStrip() {

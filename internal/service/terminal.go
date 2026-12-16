@@ -275,7 +275,7 @@ func (s *Service) PlanLocationTerminal(ctx context.Context, loc mux.Location) (T
 // PlanLocationTerminalWithOptions builds a grouped tmux viewer PTY plan for a
 // live tmux Location and optional specific pane ID.
 func (s *Service) PlanLocationTerminalWithOptions(ctx context.Context, loc mux.Location, paneID string, opts TerminalOptions) (TerminalPlan, error) {
-	target, err := s.verifiedTmuxTarget(ctx, loc, paneID)
+	target, err := s.verifiedTmuxTarget(ctx, loc, paneID, false)
 	if err != nil {
 		return TerminalPlan{}, err
 	}
@@ -405,15 +405,32 @@ func isCanonicalTmuxPaneID(s string) bool {
 	return len(s) >= 2 && s[0] == '%' && isAllASCIIUint(s[1:])
 }
 
-func (s *Service) resolveTmuxSocket(m mux.Multiplexer, loc mux.Location) (string, error) {
+func (s *Service) resolveTmuxSocket(m mux.Multiplexer, loc mux.Location, allowCache bool) (string, error) {
 	inspector, ok := m.(mux.Inspector)
 	if !ok || !m.Active() {
 		return "", fmt.Errorf("%w: no active tmux inventory", ErrInvalidInput)
 	}
+	if allowCache {
+		s.targetCacheMu.Lock()
+		if s.targetInvMux == m && time.Since(s.targetInvAt) < 2*time.Second {
+			if socket, hit := s.targetInv.TmuxSocket(loc); hit {
+				s.targetCacheMu.Unlock()
+				return socket, nil
+			}
+		}
+		s.targetCacheMu.Unlock()
+	}
+
 	inv, err := inspector.Inventory()
 	if err != nil {
 		return "", fmt.Errorf("verify tmux inventory: %w", err)
 	}
+	s.targetCacheMu.Lock()
+	s.targetInv = inv
+	s.targetInvMux = m
+	s.targetInvAt = time.Now()
+	s.targetCacheMu.Unlock()
+
 	socket, ok := inv.TmuxSocket(loc)
 	if !ok {
 		return "", fmt.Errorf("%w: Target does not belong to the live tmux instance", ErrInvalidInput)

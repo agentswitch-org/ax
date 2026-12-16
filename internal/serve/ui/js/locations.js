@@ -1,4 +1,4 @@
-import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSplits, sessionKey } from "./state.js";
+import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, patchKeyedList, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSplits, sessionKey } from "./state.js";
 import { recomputeAndRender, renderNavbar, renderPromptAndHints } from "./sessions.js";
 
 export function toggleLocParentFold(parentKey) {
@@ -328,7 +328,11 @@ export function renderLocations() {
   if (grpBtn) {
     grpBtn.hidden = grpDims.length <= 1;
     grpBtn.classList.toggle("active-filter", activeLocGroup !== "none");
-    grpBtn.innerHTML = `<span class="c-dim">Group</span> <b>${esc(locGroupLabel(activeLocGroup))}</b> <span class="c-dim">▾</span>`;
+    const grpHTML = `<span class="c-dim">Group</span> <b>${esc(locGroupLabel(activeLocGroup))}</b> <span class="c-dim">▾</span>`;
+    if (grpBtn._lastHTML !== grpHTML) {
+      grpBtn._lastHTML = grpHTML;
+      grpBtn.innerHTML = grpHTML;
+    }
     grpBtn.title = `Group Locations by ${locGroupLabel(activeLocGroup)} (click or press b to cycle)`;
   }
   filterRow.classList.toggle("active", !!(S.locTyping || S.locQuery));
@@ -342,7 +346,9 @@ export function renderLocations() {
   const idx = locIndex();
   const selectedKeys = new Set(locSelection().map((x) => x.key));
   let lastGroupHdr = "";
-  const html = S.locRows.map((r, i) => {
+  const entries = [];
+  for (let i = 0; i < S.locRows.length; i++) {
+    const r = S.locRows[i];
     const sel = i === idx;
     const marked = S.locMarks.has(r.key) || selectedKeys.has(r.key);
     const cls = [
@@ -367,11 +373,11 @@ export function renderLocations() {
 
     const foldBtn = r.kind === "parent" && !filtering
       ? (r.childCount > 0
-          ? `<button type="button" class="loc-fold-btn" data-fold-i="${i}" aria-expanded="${!r.collapsed}" aria-label="${r.collapsed ? "Expand" : "Collapse"} ${esc(r.label)}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${r.collapsed ? "▸" : "▾"}</button>`
+          ? `<button type="button" class="loc-fold-btn" data-fold-i="" aria-expanded="${!r.collapsed}" aria-label="${r.collapsed ? "Expand" : "Collapse"} ${esc(r.label)}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${r.collapsed ? "▸" : "▾"}</button>`
           : `<span class="loc-fold-spacer"></span>`)
       : "";
     const countTag = r.kind === "parent" && r.collapsed && r.childCount > 0 && !filtering
-      ? `<button type="button" class="loc-count-tag" data-fold-i="${i}" title="Expand ${r.childCount} collapsed Target${r.childCount === 1 ? "" : "s"}">${r.childCount}</button>`
+      ? `<button type="button" class="loc-count-tag" data-fold-i="" title="Expand ${r.childCount} collapsed Target${r.childCount === 1 ? "" : "s"}">${r.childCount}</button>`
       : "";
 
     let suffix = "";
@@ -390,14 +396,16 @@ export function renderLocations() {
       rowTip = `${hostPrefix}${r.path} · ${r.live ? (r.shellOnly && !isRemote ? "Live shell Target (Enter or double-click to open)" : "Live Target (click to filter Sessions)") : "Closed Target (history)"}`;
     }
 
-    const sepBefore = (r.kind === "none" || (i === 2 && r.kind === "parent")) ? `<div class="loc-sep"></div>` : "";
-    let groupHdr = "";
+    if (r.kind === "none" || (i === 2 && r.kind === "parent")) {
+      entries.push({ key: `__sep__:${r.key}`, html: `<div class="loc-sep"></div>` });
+    }
     if (!filtering && activeLocGroup !== "none" && r.kind === "parent" && r.groupHeader && r.groupHeader !== lastGroupHdr) {
       lastGroupHdr = r.groupHeader;
-      groupHdr = `<div class="loc-group-hdr">${esc(r.groupHeader)}</div>`;
+      entries.push({ key: `__grp__:${r.groupHeader}`, html: `<div class="loc-group-hdr">${esc(r.groupHeader)}</div>` });
     }
 
-    return `${sepBefore}${groupHdr}<div class="${cls}" data-i="${i}" title="${esc(rowTip)}">
+    const rowIdx = i;
+    const html = `<div class="${cls}" title="${esc(rowTip)}">
       ${foldBtn}
       <span class="loc-icon" style="${r.kind === "live" ? "color:var(--green)" : ""}">${marked ? `<span class="c-mag-b">+</span>` : icon}</span>
       <span class="loc-label ${lblCls}">${esc(r.label)}</span>
@@ -407,16 +415,35 @@ export function renderLocations() {
       ${closedTag}
       ${suffix ? `<span class="loc-suffix">${suffix}</span>` : ""}
     </div>`;
-  }).join("") || `<div class="loc-row c-dim">No matching Locations</div>`;
+    entries.push({
+      key: r.key,
+      html,
+      sync: (el) => {
+        const si = String(rowIdx);
+        if (el.dataset.i !== si) el.dataset.i = si;
+        const folds = el.querySelectorAll("[data-fold-i]");
+        for (let k = 0; k < folds.length; k++) {
+          if (folds[k].dataset.foldI !== si) folds[k].dataset.foldI = si;
+        }
+      },
+    });
+  }
 
-  if (list._lastHTML !== html) {
-    list._lastHTML = html;
-    list.innerHTML = html;
+  if (!entries.length) {
+    const emptyHTML = `<div class="loc-row c-dim">No matching Locations</div>`;
+    if (list._lastHTML !== emptyHTML || list._keyedMap) {
+      list._keyedMap = null;
+      list._lastHTML = emptyHTML;
+      list.innerHTML = emptyHTML;
+    }
+  } else {
+    list._lastHTML = null;
+    patchKeyedList(list, entries);
   }
 
   if (S.locSelectedKey !== S.lastScrolledLocKey) {
     S.lastScrolledLocKey = S.locSelectedKey;
-    const activeEl = list.querySelector(`.loc-row[data-i="${idx}"]`);
+    const activeEl = list._keyedMap ? list._keyedMap.get(S.locSelectedKey) : list.querySelector(`.loc-row[data-i="${idx}"]`);
     if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
   }
 }

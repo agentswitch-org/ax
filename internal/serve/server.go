@@ -268,6 +268,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/terminal", s.requireWrite(s.handleSessionTerminal))
 	s.mux.HandleFunc("GET /api/v1/locations/terminal", s.requireWrite(s.handleLocationTerminal))
 	s.mux.HandleFunc("GET /api/v1/targets/pane-stream", s.requireWrite(s.handlePaneStream))
+	s.mux.HandleFunc("GET /api/v1/targets/control", s.requireWrite(s.handleTargetControl))
 
 	// Authenticated mutating endpoints (enforce Origin check + !readOnly).
 	s.mux.HandleFunc("POST /api/v1/targets/action", s.requireWrite(s.handleTargetAction))

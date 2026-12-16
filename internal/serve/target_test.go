@@ -92,3 +92,28 @@ func TestServeSessionTargetEndpoint(t *testing.T) {
 		t.Fatalf("TargetLocation must serialize snake_case keys, got %s", locJSON)
 	}
 }
+
+func TestTargetControlDispatchAndReadOnlyRejection(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, false)
+	respBad := srv.dispatchTargetControlMessage(t.Context(), []byte(`not-json`))
+	if respBad.OK || respBad.Error == "" {
+		t.Fatalf("expected error for malformed JSON, got %+v", respBad)
+	}
+	respUnknown := srv.dispatchTargetControlMessage(t.Context(), []byte(`{"req_id":7,"op":"bogus"}`))
+	if respUnknown.OK || respUnknown.ReqID != 7 || respUnknown.Error == "" {
+		t.Fatalf("expected error for unknown op, got %+v", respUnknown)
+	}
+	respMissing := srv.dispatchTargetControlMessage(t.Context(), []byte(`{"req_id":8,"op":"action"}`))
+	if respMissing.OK || respMissing.ReqID != 8 {
+		t.Fatalf("expected error for missing action, got %+v", respMissing)
+	}
+
+	roSrv, _, _, _ := newTestServer(t, true)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/targets/control", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+	rec := httptest.NewRecorder()
+	roSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for read-only target control WS, got %d", rec.Code)
+	}
+}

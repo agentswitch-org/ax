@@ -100,6 +100,19 @@ type Service struct {
 	cachedMuxAt  time.Time
 	cachedMuxID  string
 	muxProbeDone chan struct{}
+
+	targetCacheMu sync.Mutex
+	targetInv     mux.Inventory
+	targetInvMux  mux.Multiplexer
+	targetInvAt   time.Time
+	verifiedPanes map[string]verifiedPaneSet
+	snapCache     *Snapshot
+	snapCacheAt   time.Time
+}
+
+type verifiedPaneSet struct {
+	panes map[string]bool
+	at    time.Time
 }
 
 // lockSession serializes concurrent mutating operations targeting the same
@@ -183,7 +196,11 @@ func (s *Service) configAndMux() (config.Config, mux.Multiplexer, error) {
 		key := muxConfigCacheKey(cfg)
 		for {
 			s.muxCacheMu.Lock()
-			if s.cachedMux != nil && s.cachedMuxID == key && time.Since(s.cachedMuxAt) < 1500*time.Millisecond {
+			ttl := 1500 * time.Millisecond
+			if s.cachedMux != nil && s.cachedMux.Active() {
+				ttl = 5 * time.Second
+			}
+			if s.cachedMux != nil && s.cachedMuxID == key && time.Since(s.cachedMuxAt) < ttl {
 				m = s.cachedMux
 				s.muxCacheMu.Unlock()
 				return cfg, m, nil
@@ -578,7 +595,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		Tokens:    webtheme.Tokens(),
 		Profiles:  themeProfiles,
 	}
-	return Snapshot{
+	snap := Snapshot{
 		MuxControls:     controls,
 		GeneratedAt:     time.Now().UTC(),
 		Version:         build.Display(),
@@ -603,7 +620,15 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		Controls:        mux.Controls(muxName),
 		Sessions:        views,
 		Locations:       locViews,
-	}, nil
+	}
+	if opts.IncludeArchived && opts.Harness == "" && opts.State == "" && opts.LocationKey == "" {
+		cp := snap
+		s.targetCacheMu.Lock()
+		s.snapCache = &cp
+		s.snapCacheAt = time.Now()
+		s.targetCacheMu.Unlock()
+	}
+	return snap, nil
 }
 
 func sessionUnread(sess session.Session, rt state.Runtime) bool {

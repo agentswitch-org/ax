@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, pickRandomBuiltInTheme, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
@@ -376,7 +376,15 @@ export function renderNavbar() {
   if (S.marks.size > 0) {
     parts.push(`<span class="nav-pill" style="color:var(--magenta);border-color:color-mix(in srgb,var(--magenta) 40%,transparent)" title="${S.marks.size} marked session${S.marks.size === 1 ? "" : "s"} for batch actions (Esc to clear)">${S.marks.size} marked</span>`);
   }
-  $("nav-left").innerHTML = parts.filter(Boolean).join("");
+  const navLeft = $("nav-left");
+  const navLeftHTML = parts.filter(Boolean).join("");
+  if (navLeft && navLeft._lastHTML !== navLeftHTML) {
+    navLeft._lastHTML = navLeftHTML;
+    navLeft.innerHTML = navLeftHTML;
+    $("nav-host-flt")?.addEventListener("click", () => cycleHostFilter());
+    $("nav-mux-flt")?.addEventListener("click", () => cycleMuxFilter());
+    $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
+  }
 
   const countStr = visSessions !== all.length ? `${visSessions}/${all.length} sessions` : `${all.length} sessions`;
   const liveStr = liveN > 0 ? ` · ${liveN} live` : "";
@@ -392,13 +400,14 @@ export function renderNavbar() {
     !S.readOnly ? `<button type="button" class="term-btn sm nav-new-btn" id="nav-new" title="New Session (c)"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
     `<button type="button" class="nav-pill icon-btn" id="nav-settings" title="Settings & themes" aria-label="Settings">${settingsIcon}</button>`,
   ];
-  $("nav-right").innerHTML = right.filter(Boolean).join("");
-
-  $("nav-host-flt")?.addEventListener("click", () => cycleHostFilter());
-  $("nav-mux-flt")?.addEventListener("click", () => cycleMuxFilter());
-  $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
-  $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
-  $("nav-settings")?.addEventListener("click", openSettingsModal);
+  const navRight = $("nav-right");
+  const navRightHTML = right.filter(Boolean).join("");
+  if (navRight && navRight._lastHTML !== navRightHTML) {
+    navRight._lastHTML = navRightHTML;
+    navRight.innerHTML = navRightHTML;
+    $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
+    $("nav-settings")?.addEventListener("click", openSettingsModal);
+  }
   renderSessionsToolbar();
 }
 
@@ -406,7 +415,10 @@ export function renderSessionsToolbar() {
   const bar = $("sessions-toolbar");
   if (!bar) return;
   if (isMobile()) {
-    bar.innerHTML = "";
+    if (bar._lastHTML !== "") {
+      bar._lastHTML = "";
+      bar.innerHTML = "";
+    }
     return;
   }
   const dims = availableGroupDims();
@@ -428,14 +440,18 @@ export function renderSessionsToolbar() {
   if (curLoc && !["all", "live", "empty"].includes(curLoc.kind)) {
     right.push(`<span class="nav-pill muted" id="toolbar-loc-clr" title="Filtered by Location ${esc(curLoc.path)} — click to show All Locations"><span class="c-dim">in</span> <b>${esc(curLoc.path)}</b> <span class="c-dim">×</span></span>`);
   }
-  bar.innerHTML = `<div class="toolbar-left">${left.join("")}</div><div class="toolbar-right">${right.join("")}</div>`;
-  $("nav-state")?.addEventListener("click", () => cycleState());
-  $("nav-group")?.addEventListener("click", () => cycleGroup());
-  $("nav-clear-flt")?.addEventListener("click", () => clearFilter());
-  $("toolbar-loc-clr")?.addEventListener("click", () => {
-    S.locSelectedKey = "__all__";
-    recomputeAndRender();
-  });
+  const barHTML = `<div class="toolbar-left">${left.join("")}</div><div class="toolbar-right">${right.join("")}</div>`;
+  if (bar._lastHTML !== barHTML) {
+    bar._lastHTML = barHTML;
+    bar.innerHTML = barHTML;
+    $("nav-state")?.addEventListener("click", () => cycleState());
+    $("nav-group")?.addEventListener("click", () => cycleGroup());
+    $("nav-clear-flt")?.addEventListener("click", () => clearFilter());
+    $("toolbar-loc-clr")?.addEventListener("click", () => {
+      S.locSelectedKey = "__all__";
+      recomputeAndRender();
+    });
+  }
 }
 
 
@@ -483,7 +499,8 @@ export function renderSessions() {
         ${!S.readOnly ? `<button type="button" class="term-btn sm primary" id="empty-new" title="Launch new Session (${esc(keyFor("new", "c"))})">New Session${mob ? "" : ` (${esc(keyFor("new", "c"))})`}</button>` : ""}
       </div>
     </div>`;
-    if (list._lastHTML !== emptyHTML) {
+    if (list._lastHTML !== emptyHTML || list._keyedMap) {
+      list._keyedMap = null;
       list._lastHTML = emptyHTML;
       list.innerHTML = emptyHTML;
       $("empty-reset")?.addEventListener("click", resetView);
@@ -492,8 +509,10 @@ export function renderSessions() {
     return;
   }
 
+  list._lastHTML = null;
   const targetSelected = mob && selectedLocRow().kind === "target";
-  const html = S.rows.map((r, i) => {
+  const entries = S.rows.map((r, i) => {
+    const rk = rowKey(r);
     const isCur = i === S.cursor;
     if (r.kind === "group") {
       const cls = isCur ? (S.focus === "sessions" ? "selected-focus" : "selected-blur") : "";
@@ -506,10 +525,15 @@ export function renderSessions() {
       else if (r.live) info.push(`${r.live} live`);
       if (r.cost > 0 && S.columns.includes("cost")) info.push(costShort(r.cost));
       if (r.latest) info.push(ageOf(new Date(r.latest).toISOString()));
-      return `<div class="group-row ${cls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
+      const html = `<div class="group-row ${cls}" data-row-key="${esc(rk)}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
         <span class="group-row-title"><span class="group-arrow">${arr}</span>${esc(r.label)}</span>
         <span class="c-dimmer mono" style="font-size:11px">${mob ? info[0] : info.join(" · ")}</span>
       </div>`;
+      return {
+        key: rk,
+        html,
+        sync: (el) => { if (el.dataset.ri !== String(i)) el.dataset.ri = String(i); },
+      };
     }
 
     const s = r.s;
@@ -527,8 +551,8 @@ export function renderSessions() {
       const age = ageOf(ts) || "";
       const path = targetSelected ? "" : s.location_path || tildeTail(s.dir, 0);
       const yoloMark = s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : "";
-      const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="${i}" title="Session actions" aria-label="Session actions">⋯</button>` : "";
-      return `<div class="sess-card ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}">
+      const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="" title="Session actions" aria-label="Session actions">⋯</button>` : "";
+      const html = `<div class="sess-card ${selCls}${extraCls}" data-row-key="${esc(rk)}">
         <div class="sess-card-body">
           <div class="sess-card-top">
             ${mark}
@@ -544,36 +568,49 @@ export function renderSessions() {
         </div>
         ${actBtn}
       </div>`;
+      return {
+        key: `m:${rk}`,
+        html,
+        sync: (el) => {
+          const si = String(i);
+          if (el.dataset.ri !== si) el.dataset.ri = si;
+          const mb = el.querySelector("[data-mob-act]");
+          if (mb && mb.dataset.mobAct !== si) mb.dataset.mobAct = si;
+        },
+      };
     }
 
-    const cells = S.columns.map((key) => {
-      const w = colWidth(key);
-      const wPx = colWidthPx(key);
+    const cells = S.columns.map((ck) => {
+      const w = colWidth(ck);
+      const wPx = colWidthPx(ck);
       const cls = [
         "sess-cell",
-        TABULAR_COLS.has(key) ? "mono-cell" : "",
-        key === "name" ? "name-cell" : "",
-        key === "yolo" ? "yolo-cell" : "",
-        key === "spin" ? "center" : "",
+        TABULAR_COLS.has(ck) ? "mono-cell" : "",
+        ck === "name" ? "name-cell" : "",
+        ck === "yolo" ? "yolo-cell" : "",
+        ck === "spin" ? "center" : "",
       ].filter(Boolean).join(" ");
-      const tip = cellTooltip(key, s);
-      return `<span class="${cls}" style="width:${wPx}px;flex:0 0 ${wPx}px"${tip ? ` title="${esc(tip)}"` : ""}><span class="cell-clip">${cellHTML(key, s, w)}</span></span>`;
+      const tip = cellTooltip(ck, s);
+      return `<span class="${cls}" style="width:${wPx}px;flex:0 0 ${wPx}px"${tip ? ` title="${esc(tip)}"` : ""}><span class="cell-clip">${cellHTML(ck, s, w)}</span></span>`;
     }).join("");
 
-    return `<div class="sess-row ${selCls}${extraCls}" data-ri="${i}" data-row-key="${esc(rowKey(r))}">
+    const html = `<div class="sess-row ${selCls}${extraCls}" data-row-key="${esc(rk)}">
       <span class="sess-gutter">${mark}${indicator}</span>${cells}
     </div>`;
-  }).join("");
+    return {
+      key: rk,
+      html,
+      sync: (el) => { if (el.dataset.ri !== String(i)) el.dataset.ri = String(i); },
+    };
+  });
 
-  if (list._lastHTML !== html) {
-    list._lastHTML = html;
-    list.innerHTML = html;
+  if (patchKeyedList(list, entries)) {
     syncSpinGlyphs(list);
   }
 
   if (S.cursor !== S.lastScrolledCursor) {
     S.lastScrolledCursor = S.cursor;
-    const curEl = list.querySelector(`[data-ri="${S.cursor}"]`);
+    const curEl = list.children[S.cursor];
     if (curEl) curEl.scrollIntoView({ block: "nearest" });
   }
 }
@@ -988,8 +1025,10 @@ export function recomputeAndRender(enterLocation = false) {
   }
   render();
   const cur = currentSession();
-  if (cur && sessionKey(cur) !== S.previewKey) loadPreview(cur);
-  else if (!cur) { S.previewKey = ""; S.previewTurns = []; renderPreview(); }
+  if (cur && sessionKey(cur) !== S.previewKey) {
+    if (!S.previewKey || enterLocation) loadPreview(cur);
+    else scheduleLoadPreview(cur, 65);
+  } else if (!cur) { S.previewKey = ""; S.previewTurns = []; renderPreview(); }
 }
 
 
@@ -1100,9 +1139,11 @@ export function syncRowSelectionInPlace(prevCursor = -1) {
     const pri = Number(prevEl.dataset.ri);
     const pr = S.rows[pri];
     if (pr && pr.kind === "session" && S.marks.has(sessionKey(pr.s))) prevEl.classList.add("marked");
+    prevEl._keyedHTML = "";
   }
   curEl.classList.remove("marked", "selected-focus", "selected-blur");
   curEl.classList.add(focusCls);
+  curEl._keyedHTML = "";
   list._lastHTML = null;
   if (S.cursor !== S.lastScrolledCursor) {
     S.lastScrolledCursor = S.cursor;
@@ -1116,6 +1157,7 @@ export function syncRowSelectionInPlace(prevCursor = -1) {
       if (!activeLoc.classList.contains(wantLocCls)) {
         activeLoc.classList.remove("selected-focus", "selected-blur");
         activeLoc.classList.add(wantLocCls);
+        activeLoc._keyedHTML = "";
         locList._lastHTML = null;
       }
     }

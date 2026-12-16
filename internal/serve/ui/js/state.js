@@ -1282,6 +1282,57 @@ export function turnsSignature(turns) {
 }
 
 
+export function patchKeyedList(container, entries) {
+  if (!container) return false;
+  if (!container._keyedMap) {
+    container._keyedMap = new Map();
+    container.innerHTML = "";
+  }
+  const map = container._keyedMap;
+  const nextKeys = new Set();
+  for (let i = 0; i < entries.length; i++) nextKeys.add(entries[i].key);
+  let mutated = false;
+  for (const [k, node] of map) {
+    if (!nextKeys.has(k)) {
+      node.remove();
+      map.delete(k);
+      mutated = true;
+    }
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const { key, html } = entry;
+    let node = map.get(key);
+    if (!node) {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html;
+      node = tpl.content.firstElementChild;
+      if (!node) continue;
+      node._keyedHTML = html;
+      map.set(key, node);
+      mutated = true;
+    } else if (node._keyedHTML !== html) {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html;
+      const fresh = tpl.content.firstElementChild;
+      if (fresh) {
+        fresh._keyedHTML = html;
+        node.replaceWith(fresh);
+        node = fresh;
+        map.set(key, node);
+        mutated = true;
+      }
+    }
+    if (entry.sync) entry.sync(node);
+    const cur = container.children[i];
+    if (cur !== node) {
+      container.insertBefore(node, cur || null);
+      mutated = true;
+    }
+  }
+  return mutated;
+}
+
 export function serializeLocation(loc) {
   if (!loc || typeof loc !== "object") return {};
   const out = {};
