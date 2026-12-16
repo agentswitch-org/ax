@@ -34,16 +34,6 @@ type restoreWinCall struct {
 	focus bool
 }
 
-func (m *restoreTestMux) IdleShells(panes []mux.Pane) map[string]bool {
-	out := make(map[string]bool, len(panes))
-	for _, p := range panes {
-		if k := p.Target(); k != "" && p.Shell() && p.SessionID == "" && p.Agent == "" {
-			out[k] = true
-		}
-	}
-	return out
-}
-
 func (m *restoreTestMux) RestorePane(dst mux.Location, paneID string, expectedPID int, a mux.AgentPlacement) error {
 	m.paneCalls = append(m.paneCalls, restorePaneCall{dst: dst, paneID: paneID, expectedPID: expectedPID, req: a})
 	return nil
@@ -119,9 +109,11 @@ func TestRestoreFullPostResurrectAndIdempotency(t *testing.T) {
 	// - work / api was NOT resurrected -> should recreate via RestoreWindow!
 	newW1 := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@0", Window: "zsh"}
 	livePanes := []mux.Pane{
-		{Location: newW1, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@0", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 5001},
 		{Location: newW1, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@0", Locator: "work:1.1", Cmd: "vim", Cwd: repoA, PID: 5002},
-		{Location: newW1, WindowIndex: 1, PaneIndex: 2, ID: "%12", Window: "@0", Locator: "work:1.2", Cmd: "zsh", Cwd: repoA, PID: 5003},
+	}
+	deadPanes := []mux.Pane{
+		{Location: newW1, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@0", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 5001, Dead: true},
+		{Location: newW1, WindowIndex: 1, PaneIndex: 2, ID: "%12", Window: "@0", Locator: "work:1.2", Cmd: "zsh", Cwd: repoA, PID: 5003, Dead: true},
 	}
 	rm := &restoreTestMux{
 		fakeMux: fakeMux{
@@ -133,7 +125,8 @@ func TestRestoreFullPostResurrectAndIdempotency(t *testing.T) {
 				Windows: map[string]mux.LocationRecord{
 					newW1.Key(): {Location: newW1, WindowIndex: 1, Dirs: []string{repoA}},
 				},
-				Panes: livePanes,
+				Panes:     livePanes,
+				DeadPanes: deadPanes,
 			},
 		},
 	}
@@ -233,10 +226,10 @@ func TestRestoreScrollbackInferenceAndJSONGuard(t *testing.T) {
 				Scope:    scope,
 				Complete: true,
 				Windows:  map[string]mux.LocationRecord{win.Key(): {Location: win, WindowIndex: 1, Dirs: []string{repo}}},
-				Panes: []mux.Pane{
-					{Location: win, WindowIndex: 1, PaneIndex: 0, ID: "%1", Window: "@1", Locator: "dev:1.0", Cmd: "zsh", Cwd: repo, PID: 101},
-					{Location: win, WindowIndex: 1, PaneIndex: 1, ID: "%2", Window: "@1", Locator: "dev:1.1", Cmd: "zsh", Cwd: repo, PID: 102},
-					{Location: win, WindowIndex: 1, PaneIndex: 2, ID: "%3", Window: "@1", Locator: "dev:1.2", Cmd: "zsh", Cwd: repo, PID: 103},
+				DeadPanes: []mux.Pane{
+					{Location: win, WindowIndex: 1, PaneIndex: 0, ID: "%1", Window: "@1", Locator: "dev:1.0", Cmd: "zsh", Cwd: repo, PID: 101, Dead: true},
+					{Location: win, WindowIndex: 1, PaneIndex: 1, ID: "%2", Window: "@1", Locator: "dev:1.1", Cmd: "zsh", Cwd: repo, PID: 102, Dead: true},
+					{Location: win, WindowIndex: 1, PaneIndex: 2, ID: "%3", Window: "@1", Locator: "dev:1.2", Cmd: "zsh", Cwd: repo, PID: 103, Dead: true},
 				},
 			},
 		},
@@ -304,9 +297,9 @@ func TestRestoreLegacyLatestFallbackAndDismiss(t *testing.T) {
 					newA.Key(): {Location: newA, WindowIndex: 1, Dirs: []string{repoA}},
 					newB.Key(): {Location: newB, WindowIndex: 2, Dirs: []string{repoB}},
 				},
-				Panes: []mux.Pane{
-					{Location: newA, WindowIndex: 1, PaneIndex: 0, ID: "%1", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 201},
-					{Location: newB, WindowIndex: 2, PaneIndex: 0, ID: "%2", Window: "@2", Locator: "work:2.0", Cmd: "zsh", Cwd: repoB, PID: 202},
+				DeadPanes: []mux.Pane{
+					{Location: newA, WindowIndex: 1, PaneIndex: 0, ID: "%1", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 201, Dead: true},
+					{Location: newB, WindowIndex: 2, PaneIndex: 0, ID: "%2", Window: "@2", Locator: "work:2.0", Cmd: "zsh", Cwd: repoB, PID: 202, Dead: true},
 				},
 			},
 		},
@@ -389,9 +382,9 @@ func TestRestoreConfirmationBindsIDsTargetsAndYolo(t *testing.T) {
 				Complete: true,
 				Origin:   newW,
 				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
-				Panes: []mux.Pane{
-					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1001},
-					{Location: newW, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@10", Locator: "work:1.1", Cmd: "zsh", Cwd: repo, PID: 1002},
+				DeadPanes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1001, Dead: true},
+					{Location: newW, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@10", Locator: "work:1.1", Cmd: "zsh", Cwd: repo, PID: 1002, Dead: true},
 				},
 			},
 		},
@@ -480,9 +473,9 @@ func TestRestoreHereMatchesExactTargetKeyAndRejectsUnknownScope(t *testing.T) {
 					newW1.Key(): {Location: newW1, WindowIndex: 1, Dirs: []string{repoA}},
 					newW2.Key(): {Location: newW2, WindowIndex: 2, Dirs: []string{repoB}},
 				},
-				Panes: []mux.Pane{
-					{Location: newW1, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 1001},
-					{Location: newW2, WindowIndex: 2, PaneIndex: 0, ID: "%11", Window: "@11", Locator: "work:2.0", Cmd: "zsh", Cwd: repoB, PID: 1002},
+				DeadPanes: []mux.Pane{
+					{Location: newW1, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repoA, PID: 1001, Dead: true},
+					{Location: newW2, WindowIndex: 2, PaneIndex: 0, ID: "%11", Window: "@11", Locator: "work:2.0", Cmd: "zsh", Cwd: repoB, PID: 1002, Dead: true},
 				},
 			},
 		},
@@ -532,8 +525,8 @@ func TestRestoreConfirmationRejectsRepointedSSHEndpoint(t *testing.T) {
 				Complete: true,
 				Origin:   newW,
 				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
-				Panes: []mux.Pane{
-					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1001},
+				DeadPanes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1001, Dead: true},
 				},
 			},
 		},
@@ -577,5 +570,60 @@ func TestRestoreConfirmationRejectsRepointedSSHEndpoint(t *testing.T) {
 
 	if _, _, err := buildRestoreEntryCommand(curCfg, nil, map[string]config.Host{"devbox": curCfg.Hosts[0]}, nil, e); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("buildRestoreEntryCommand repointed err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRestorePreservesLiveShellPanesViaNonDestructiveSplit(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/restore-live-shell.sock"
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "ax"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo}, "sess-live-shell", "claude", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "ax"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+				Panes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "bash", Cwd: repo, PID: 1001},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-live-shell", Harness: "claude", Dir: repo, Title: "Keep shell safe"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	noCreatePlan, err := svc.PlanRestore(context.Background(), RestoreOptions{CreateMissing: BoolPtr(false), StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore noCreate: %v", err)
+	}
+	if len(noCreatePlan.Restorable) != 0 || len(noCreatePlan.Skipped) != 1 {
+		t.Fatalf("expected live shell preserved and skipped when createMissing=false, got %+v", noCreatePlan)
+	}
+
+	res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if res.Restored != 1 || len(rm.paneCalls) != 0 || len(rm.winCalls) != 1 || rm.winCalls[0].req.Agent != "sess-live-shell" {
+		t.Fatalf("expected non-destructive RestoreWindow without RestorePane, got res=%+v paneCalls=%+v winCalls=%+v", res, rm.paneCalls, rm.winCalls)
 	}
 }

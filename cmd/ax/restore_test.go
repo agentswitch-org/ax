@@ -29,15 +29,6 @@ func (m *cliRestoreMux) PaneTail(string, int) string                            
 func (m *cliRestoreMux) MoveWindow(string, string) error                         { return nil }
 func (m *cliRestoreMux) CloseWindow(string) error                                { return nil }
 func (m *cliRestoreMux) Inventory() (mux.Inventory, error)                       { return m.inv, nil }
-func (m *cliRestoreMux) IdleShells(panes []mux.Pane) map[string]bool {
-	out := make(map[string]bool, len(panes))
-	for _, p := range panes {
-		if k := p.Target(); k != "" && p.Shell() && p.SessionID == "" && p.Agent == "" {
-			out[k] = true
-		}
-	}
-	return out
-}
 func (m *cliRestoreMux) RestorePane(_ mux.Location, paneID string, _ int, a mux.AgentPlacement) error {
 	m.paneCalls = append(m.paneCalls, paneID+"="+a.Agent)
 	return nil
@@ -69,7 +60,7 @@ func TestRunRestoreCommandDryRunAndExecute(t *testing.T) {
 			Scope:    scope,
 			Complete: true,
 			Windows:  map[string]mux.LocationRecord{newWin.Key(): {Location: newWin, WindowIndex: 1, Dirs: []string{repo}}},
-			Panes:    []mux.Pane{{Location: newWin, WindowIndex: 1, PaneIndex: 0, ID: "%9", Window: "@0", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1234}},
+			DeadPanes: []mux.Pane{{Location: newWin, WindowIndex: 1, PaneIndex: 0, ID: "%9", Window: "@0", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1234, Dead: true}},
 		},
 	}
 	cfg := config.Config{

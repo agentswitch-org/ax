@@ -120,35 +120,7 @@ func TestRememberCompositePreservesPaneRecords(t *testing.T) {
 	}
 }
 
-func TestTTYShellIdleAndParseTmuxInstanceTime(t *testing.T) {
-	if !ttyShellIdle([]ttyProc{{pid: 42, ppid: 1, pgid: 42, tpgid: 42, stat: "Ss+", args: "-zsh"}}, 42) {
-		t.Fatal("expected single sleeping interactive shell owning tpgid to be idle")
-	}
-	if !ttyShellIdle([]ttyProc{{pid: 42, ppid: 1, pgid: 42, tpgid: 42, stat: "Is+", args: "/bin/bash --login"}}, 42) {
-		t.Fatal("expected login bash shell to be idle")
-	}
-	if ttyShellIdle([]ttyProc{{pid: 42, ppid: 1, pgid: 42, tpgid: 42, stat: "Rs+", args: "-zsh"}}, 42) {
-		t.Fatal("expected running shell loop to be busy")
-	}
-	if ttyShellIdle([]ttyProc{{pid: 42, ppid: 1, pgid: 42, tpgid: 42, stat: "Ss+", args: "/bin/sh -c read x"}}, 42) {
-		t.Fatal("expected non-interactive -c shell to be busy")
-	}
-	if ttyShellIdle([]ttyProc{
-		{pid: 42, ppid: 1, pgid: 42, tpgid: 99, stat: "Ss", args: "-zsh"},
-		{pid: 99, ppid: 42, pgid: 99, tpgid: 99, stat: "S+", args: "sleep 30"},
-	}, 42) {
-		t.Fatal("expected shell with active child process to be busy")
-	}
-	if ttyShellIdle([]ttyProc{
-		{pid: 42, ppid: 1, pgid: 42, tpgid: 42, stat: "Ss+", args: "-zsh"},
-		{pid: 77, ppid: 42, pgid: 77, tpgid: 42, stat: "S", args: "sleep 30"},
-	}, 42) {
-		t.Fatal("expected shell with background child process to be busy")
-	}
-	if ttyShellIdle(nil, 42) {
-		t.Fatal("expected empty tty proc list to not claim idle")
-	}
-
+func TestParseTmuxInstanceTime(t *testing.T) {
 	if got := ParseTmuxInstanceTime("3021:1797268688"); got != 1797268688 {
 		t.Fatalf("ParseTmuxInstanceTime plain = %d, want 1797268688", got)
 	}
@@ -157,27 +129,5 @@ func TestTTYShellIdleAndParseTmuxInstanceTime(t *testing.T) {
 	}
 	if got := ParseTmuxInstanceTime("not-a-tmux-instance"); got != 0 {
 		t.Fatalf("ParseTmuxInstanceTime invalid = %d, want 0", got)
-	}
-
-	if !tmuxPromptConfirmed("1700000100", "0", "", "", "0", "0", "0") {
-		t.Fatal("expected initial OSC 133 prompt to be confirmed")
-	}
-	if !tmuxPromptConfirmed("1700000105", "0", "1700000101", "1700000104", "0", "0", "0") {
-		t.Fatal("expected post-command OSC 133 prompt to be confirmed")
-	}
-	if tmuxPromptConfirmed("", "0", "", "", "0", "0", "0") {
-		t.Fatal("expected missing OSC 133 prompt time to be unconfirmed")
-	}
-	if tmuxPromptConfirmed("1700000100", "1", "1700000101", "", "0", "0", "0") {
-		t.Fatal("expected running command (133;C) to be unconfirmed")
-	}
-	if tmuxPromptConfirmed("1700000100", "0", "1700000101", "1700000102", "0", "0", "0") {
-		t.Fatal("expected prompt older than command end to be unconfirmed")
-	}
-	if tmuxPromptConfirmed("1700000105", "0", "", "", "1", "0", "0") {
-		t.Fatal("expected copy-mode pane to be unconfirmed")
-	}
-	if tmuxPromptConfirmed("1700000105", "0", "", "", "0", "1", "0") {
-		t.Fatal("expected alternate screen pane to be unconfirmed")
 	}
 }

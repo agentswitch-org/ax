@@ -356,6 +356,7 @@ func (s *Service) PlanRestoreFrom(
 	liveInstancesByOwner := map[string]map[string]bool{}
 	seenInCurrentByOwner := map[string]map[string]bool{}
 	panesByTarget := map[string][]mux.Pane{}
+	deadPanesByTarget := map[string][]mux.Pane{}
 
 	for _, p := range inv.Panes {
 		if p.Location.IsTarget() {
@@ -363,8 +364,20 @@ func (s *Service) PlanRestoreFrom(
 			panesByTarget[k] = append(panesByTarget[k], p)
 		}
 	}
+	for _, p := range inv.DeadPanes {
+		if p.Location.IsTarget() {
+			p.Dead = true
+			k := p.Location.Key()
+			deadPanesByTarget[k] = append(deadPanesByTarget[k], p)
+		}
+	}
 	for k := range panesByTarget {
 		slices.SortFunc(panesByTarget[k], func(a, b mux.Pane) int {
+			return cmp.Or(cmp.Compare(a.PaneIndex, b.PaneIndex), strings.Compare(a.ID, b.ID))
+		})
+	}
+	for k := range deadPanesByTarget {
+		slices.SortFunc(deadPanesByTarget[k], func(a, b mux.Pane) int {
 			return cmp.Or(cmp.Compare(a.PaneIndex, b.PaneIndex), strings.Compare(a.ID, b.ID))
 		})
 	}
@@ -413,13 +426,6 @@ func (s *Service) PlanRestoreFrom(
 				seenInCurrentByOwner[owner][id] = true
 			}
 		}
-	}
-
-	var idleShells map[string]bool
-	if det, ok := m.(mux.IdleShellDetector); ok {
-		idleShells = det.IdleShells(inv.Panes)
-	} else {
-		idleShells = mux.TmuxIdleShellPanes(inv.Panes)
 	}
 
 	// Group persisted records from prior instances by owner -> instance.
@@ -577,8 +583,8 @@ func (s *Service) PlanRestoreFrom(
 				matchedLiveTarget[liveTarget.Key()] = true
 				tier1Targets[liveTarget.Key()] = true
 				targetPanes := panesByTarget[liveTarget.Key()]
+				deadTargetPanes := deadPanesByTarget[liveTarget.Key()]
 
-				// Pass 1: exact PaneIndex match inside the resurrected Target.
 				type pendingPane struct {
 					pr      mux.PaneRecord
 					sess    session.Session
@@ -592,8 +598,6 @@ func (s *Service) PlanRestoreFrom(
 
 				for _, pr := range saved.Panes {
 					if seenCurrent[pr.SessionID] && !liveKeys[pr.SessionID] {
-						// Already observed on the current server instance and since
-						// cleanly exited — do not revive it from an older crash.
 						continue
 					}
 					sess, _, isRem, hostCfg, title, dir, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
@@ -615,18 +619,17 @@ func (s *Service) PlanRestoreFrom(
 						hostName, _, _ = strings.Cut(pr.SessionID, "/")
 						remoteEndpoint = remoteEndpointFingerprint(hostCfg)
 					}
-					// Look for live pane with exact PaneIndex.
-					idxMatch := -1
-					for i, lp := range targetPanes {
-						if lp.PaneIndex == pr.PaneIndex {
-							idxMatch = i
+					deadIdx := -1
+					for i, dp := range deadTargetPanes {
+						if dp.PaneIndex == pr.PaneIndex {
+							deadIdx = i
 							break
 						}
 					}
-					if idxMatch >= 0 {
-						lp := targetPanes[idxMatch]
-						pKey := lp.Target()
-						if idleShells[pKey] && !claimedPanes[pKey] {
+					if deadIdx >= 0 {
+						dp := deadTargetPanes[deadIdx]
+						pKey := dp.Target()
+						if !claimedPanes[pKey] {
 							claimedPanes[pKey] = true
 							claimedSessions[pr.SessionID] = true
 							plan.Restorable = append(plan.Restorable, RestoreEntry{
@@ -641,16 +644,25 @@ func (s *Service) PlanRestoreFrom(
 								Confidence:     RestoreExact,
 								Reason:         "exact pane match",
 								Target:         toTargetLocation(liveTarget.Location),
-								PaneID:         lp.ID,
-								PaneIndex:      lp.PaneIndex,
-								PanePID:        lp.PID,
+								PaneID:         dp.ID,
+								PaneIndex:      dp.PaneIndex,
+								PanePID:        dp.PID,
 								SavedLocation:  toTargetLocation(saved.Location),
 								PriorInstance:  saved.Instance,
 							})
 							continue
 						}
-						// Pane exists at the exact index, but is busy (e.g. vim, ssh, or another agent).
-						if !claimedPanes[pKey] && !idleShells[pKey] {
+					}
+					liveIdx := -1
+					for i, lp := range targetPanes {
+						if lp.PaneIndex == pr.PaneIndex {
+							liveIdx = i
+							break
+						}
+					}
+					if liveIdx >= 0 {
+						lp := targetPanes[liveIdx]
+						if !lp.Shell() {
 							reason := fmt.Sprintf("pane busy (running %s)", cmp.Or(lp.Cmd, "process"))
 							plan.Skipped = append(plan.Skipped, RestoreSkipped{
 								SessionID: pr.SessionID,
@@ -666,8 +678,6 @@ func (s *Service) PlanRestoreFrom(
 					unmatched = append(unmatched, pendingPane{pr: pr, sess: sess, isRem: isRem, hostCfg: hostCfg, title: title, dir: dir, yolo: useYolo})
 				}
 
-				// Pass 2: match remaining PaneRecords in this Target by Cwd or any
-				// remaining idle shell pane, or split via RestoreNewWindow if CreateMissing.
 				for _, up := range unmatched {
 					var hostName, remoteEndpoint string
 					if up.isRem {
@@ -677,22 +687,21 @@ func (s *Service) PlanRestoreFrom(
 					wantDir := cmp.Or(up.pr.Cwd, up.dir)
 					var matchedPane mux.Pane
 					foundPane := false
-					// First prefer unique idle shell pane matching Cwd.
 					if wantDir != "" {
-						for _, lp := range targetPanes {
-							pKey := lp.Target()
-							if idleShells[pKey] && !claimedPanes[pKey] && sameCleanPath(lp.Cwd, wantDir) {
-								matchedPane = lp
+						for _, dp := range deadTargetPanes {
+							pKey := dp.Target()
+							if !claimedPanes[pKey] && sameCleanPath(dp.Cwd, wantDir) {
+								matchedPane = dp
 								foundPane = true
 								break
 							}
 						}
 					}
 					if !foundPane {
-						for _, lp := range targetPanes {
-							pKey := lp.Target()
-							if idleShells[pKey] && !claimedPanes[pKey] {
-								matchedPane = lp
+						for _, dp := range deadTargetPanes {
+							pKey := dp.Target()
+							if !claimedPanes[pKey] {
+								matchedPane = dp
 								foundPane = true
 								break
 							}
@@ -712,7 +721,7 @@ func (s *Service) PlanRestoreFrom(
 							Yolo:           up.yolo,
 							Action:         RestoreInPlace,
 							Confidence:     RestoreExact,
-							Reason:         "matched idle shell in target",
+							Reason:         "matched dead pane in target",
 							Target:         toTargetLocation(liveTarget.Location),
 							PaneID:         matchedPane.ID,
 							PaneIndex:      matchedPane.PaneIndex,
@@ -732,7 +741,7 @@ func (s *Service) PlanRestoreFrom(
 							Yolo:           up.yolo,
 							Action:         RestoreNewWindow,
 							Confidence:     RestoreExact,
-							Reason:         "split missing pane in target",
+							Reason:         "split pane in target",
 							Target:         toTargetLocation(liveTarget.Location),
 							PaneIndex:      up.pr.PaneIndex,
 							SavedLocation:  toTargetLocation(liveTarget.Location),
@@ -744,7 +753,7 @@ func (s *Service) PlanRestoreFrom(
 							Harness:   cmp.Or(up.sess.Harness, up.pr.Harness),
 							Title:     up.title,
 							Target:    toTargetLocation(liveTarget.Location),
-							Reason:    "no idle shell pane available in target",
+							Reason:    "no dead pane available in target; preserving live panes",
 						})
 					}
 				}
@@ -817,10 +826,18 @@ func (s *Service) PlanRestoreFrom(
 			if !matchesScope(lt.Location, lt.WindowIndex) {
 				continue
 			}
-			for _, lp := range panesByTarget[lt.Key()] {
-				pKey := lp.Target()
-				if idleShells[pKey] && !claimedPanes[pKey] {
-					inferPanes = append(inferPanes, lp)
+			for _, dp := range deadPanesByTarget[lt.Key()] {
+				pKey := dp.Target()
+				if !claimedPanes[pKey] {
+					inferPanes = append(inferPanes, dp)
+				}
+			}
+			if createMissing {
+				for _, lp := range panesByTarget[lt.Key()] {
+					pKey := lp.Target()
+					if lp.Shell() && lp.SessionID == "" && lp.Agent == "" && !claimedPanes[pKey] {
+						inferPanes = append(inferPanes, lp)
+					}
 				}
 			}
 		}
@@ -828,46 +845,48 @@ func (s *Service) PlanRestoreFrom(
 			continue
 		}
 
-		// Capture scrollback in parallel for candidate idle shells that have
-		// scrollback (or when a ScreenReader/ScrollbackReader is available).
 		scrollbacks := readPaneScrollbacks(m, inferPanes)
-
-		// Index all prior records for this owner by (Session, Window) and (Session, WindowIndex)
-		// for legacy Latest fallback when no PaneRecord existed.
 		allPriorRecs := flattenPriorRecords(priorInstances)
+
+		makeInferEntry := func(lp mux.Pane, matchedID, hName, title, dir, reason string) RestoreEntry {
+			entry := RestoreEntry{
+				SessionID:  matchedID,
+				Harness:    hName,
+				Title:      title,
+				Dir:        dir,
+				Confidence: RestoreInferred,
+				Reason:     reason,
+				Target:     toTargetLocation(lp.Location),
+				PaneIndex:  lp.PaneIndex,
+			}
+			if lp.Dead {
+				entry.Action = RestoreInPlace
+				entry.PaneID = lp.ID
+				entry.PanePID = lp.PID
+			} else {
+				entry.Action = RestoreNewWindow
+				entry.SavedLocation = toTargetLocation(lp.Location)
+			}
+			return entry
+		}
 
 		for _, lp := range inferPanes {
 			pKey := lp.Target()
 			if claimedPanes[pKey] {
 				continue
 			}
-			// 2a. Explicit ID or Codex footer title from resurrected scrollback.
 			if sb := scrollbacks[pKey]; sb != "" {
 				if matchedID, reason := matchSessionFromScrollback(sb, lp.Cwd, sessionByKey, liveKeys, claimedSessions); matchedID != "" {
 					sess, _, _, _, title, dir, skipReason := validateCandidate(matchedID, "", false)
 					if skipReason == "" {
 						claimedPanes[pKey] = true
 						claimedSessions[matchedID] = true
-						plan.Restorable = append(plan.Restorable, RestoreEntry{
-							SessionID:  matchedID,
-							Harness:    sess.Harness,
-							Title:      title,
-							Dir:        dir,
-							Action:     RestoreInPlace,
-							Confidence: RestoreInferred,
-							Reason:     reason,
-							Target:     toTargetLocation(lp.Location),
-							PaneID:     lp.ID,
-							PaneIndex:  lp.PaneIndex,
-							PanePID:    lp.PID,
-						})
+						plan.Restorable = append(plan.Restorable, makeInferEntry(lp, matchedID, sess.Harness, title, dir, reason))
 						continue
 					}
 				}
 			}
 
-			// 2b. Legacy LocationRecord.Latest + Cwd match (for history saved before
-			// PaneRecord tracking existed). Skip if this Target already had Tier 1 records.
 			if tier1Targets[lp.Location.Key()] || lp.Cwd == "" {
 				continue
 			}
@@ -876,19 +895,7 @@ func (s *Service) PlanRestoreFrom(
 				if skipReason == "" {
 					claimedPanes[pKey] = true
 					claimedSessions[matchedID] = true
-					plan.Restorable = append(plan.Restorable, RestoreEntry{
-						SessionID:  matchedID,
-						Harness:    sess.Harness,
-						Title:      title,
-						Dir:        dir,
-						Action:     RestoreInPlace,
-						Confidence: RestoreInferred,
-						Reason:     "last session in target matching directory",
-						Target:     toTargetLocation(lp.Location),
-						PaneID:     lp.ID,
-						PaneIndex:  lp.PaneIndex,
-						PanePID:    lp.PID,
-					})
+					plan.Restorable = append(plan.Restorable, makeInferEntry(lp, matchedID, sess.Harness, title, dir, "last session in target matching directory"))
 				}
 			} else if skipMsg != "" {
 				plan.Skipped = append(plan.Skipped, RestoreSkipped{

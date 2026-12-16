@@ -92,6 +92,7 @@ type Inventory struct {
 	Scope          string
 	Windows        map[string]LocationRecord
 	Panes          []Pane
+	DeadPanes      []Pane
 	LiveSessions   map[string]Pane
 }
 

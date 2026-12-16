@@ -286,6 +286,7 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 	}
 	var allNames []string
 	var allPanes []Pane
+	var allDeadPanes []Pane
 	var firstErr error
 	activeOK := 0
 	allComplete := true
@@ -343,6 +344,18 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 			}
 			allPanes = append(allPanes, wp)
 		}
+		for _, p := range res.inv.DeadPanes {
+			wp := p
+			wp.Location = wrapCompositeLocation(res.member.name, p.Location)
+			wp.ID = wrapComposite(res.member.name, p.ID)
+			wp.Window = wrapComposite(res.member.name, p.Window)
+			if p.Locator != "" {
+				wp.Locator = res.member.name + ":" + p.Locator
+			} else if rawTarget := p.Target(); rawTarget != "" {
+				wp.Locator = res.member.name + ":" + rawTarget
+			}
+			allDeadPanes = append(allDeadPanes, wp)
+		}
 	}
 
 	// Use the configured member list (not activeNames) so one backend going
@@ -350,6 +363,7 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 	// file path for sessions owned by other backends.
 	merged.Scope = "composite:" + strings.Join(allNames, "+")
 	merged.Panes = allPanes
+	merged.DeadPanes = allDeadPanes
 	merged.Complete = activeOK > 0 && allComplete
 	merged.memberScopes = memberScopes
 	merged.memberComplete = memberComplete
