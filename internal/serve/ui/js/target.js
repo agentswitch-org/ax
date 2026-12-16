@@ -165,6 +165,13 @@ function cacheTargetLayout(layout) {
   }
 }
 
+function makeControlError(message, transmitted) {
+  const err = new Error(message);
+  err.controlChannel = true;
+  err.transmitted = !!transmitted;
+  return err;
+}
+
 function closeTargetControlWS(T) {
   if (!T) return;
   const ctrl = T.control;
@@ -173,7 +180,7 @@ function closeTargetControlWS(T) {
   if (ctrl.reconnectTimer) clearTimeout(ctrl.reconnectTimer);
   for (const [, pending] of ctrl.pending) {
     clearTimeout(pending.timer);
-    pending.reject(new Error("control channel closed"));
+    pending.reject(makeControlError("control channel closed", true));
   }
   ctrl.pending.clear();
   if (ctrl.ws) {
@@ -224,7 +231,7 @@ export function ensureTargetControlWS(T = S.target) {
     for (const [id, p] of ctrl.pending) {
       clearTimeout(p.timer);
       ctrl.pending.delete(id);
-      p.reject(new Error("control channel disconnected"));
+      p.reject(makeControlError("control channel disconnected", true));
     }
     if (S.target === T && T.control === ctrl && !S.readOnly) {
       const wait = ctrl.backoff;
@@ -248,7 +255,7 @@ function sendTargetControlRPC(T, payload) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       ctrl.pending.delete(reqId);
-      reject(new Error("target control timeout"));
+      reject(makeControlError("target control timeout", true));
     }, 10000);
     ctrl.pending.set(reqId, { resolve, reject, timer });
     try {
@@ -256,7 +263,7 @@ function sendTargetControlRPC(T, payload) {
     } catch (err) {
       clearTimeout(timer);
       ctrl.pending.delete(reqId);
-      reject(err);
+      reject(makeControlError(err?.message || "control channel send failed", false));
     }
   });
 }
@@ -267,7 +274,17 @@ async function callTargetActionAPI(T, body) {
     try {
       return await wsPromise;
     } catch (err) {
-      if (S.target !== T || !String(err?.message || "").includes("control channel")) throw err;
+      if (S.target !== T) throw err;
+      if (err && err.controlChannel && err.transmitted === false) {
+        return api("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) });
+      }
+      if (err && (err.controlChannel || String(err?.message || "").includes("control channel"))) {
+        if (body && body.location) {
+          return api(locationPath(body.location));
+        }
+        return null;
+      }
+      throw err;
     }
   }
   return api("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) });
@@ -279,7 +296,7 @@ async function callTargetLayoutAPI(T, loc) {
     try {
       return await wsPromise;
     } catch (err) {
-      if (S.target !== T || !String(err?.message || "").includes("control channel")) throw err;
+      if (S.target !== T || (!err?.controlChannel && !String(err?.message || "").includes("control channel"))) throw err;
     }
   }
   return api(locationPath(loc));
@@ -1336,47 +1353,92 @@ export function isSessionActiveWorking(sess, liveStatus) {
   return ph === "working" || ph === "thinking";
 }
 
+function countUserTurns(turns, normText) {
+  if (!Array.isArray(turns) || !normText) return 0;
+  let n = 0;
+  for (const t of turns) {
+    const role = t.Role || t.role || "";
+    if (role === "user" && normQueueText(t.Text || t.text || "") === normText) n++;
+  }
+  return n;
+}
+
 export function reconcileLocalQueue(localQueued, turns, liveStatus, sess, nowMs = Date.now()) {
   if (!Array.isArray(localQueued) || !localQueued.length) return [];
-  const serverSet = new Set((liveStatus?.queued || []).map(normQueueText).filter(Boolean));
-  const recentUsers = new Set();
-  const tail = Array.isArray(turns) ? turns.slice(-12) : [];
-  for (const t of tail) {
+  const serverCounts = new Map();
+  for (const q of (liveStatus?.queued || [])) {
+    const nt = normQueueText(q);
+    if (nt) serverCounts.set(nt, (serverCounts.get(nt) || 0) + 1);
+  }
+  const allTurns = Array.isArray(turns) ? turns : [];
+  const turnCounts = new Map();
+  const timedUserTurns = new Map();
+  for (const t of allTurns) {
     const role = t.Role || t.role || "";
-    if (role === "user") {
-      const nt = normQueueText(t.Text || t.text || "");
-      if (nt) recentUsers.add(nt);
+    if (role !== "user") continue;
+    const nt = normQueueText(t.Text || t.text || "");
+    if (!nt) continue;
+    turnCounts.set(nt, (turnCounts.get(nt) || 0) + 1);
+    const rawTs = t.Time || t.time || t.ts || "";
+    const ms = rawTs ? Date.parse(rawTs) : NaN;
+    if (Number.isFinite(ms)) {
+      let arr = timedUserTurns.get(nt);
+      if (!arr) {
+        arr = [];
+        timedUserTurns.set(nt, arr);
+      }
+      arr.push(ms);
     }
   }
   const active = isSessionActiveWorking(sess, liveStatus);
+  const consumedTimed = new Map();
   return localQueued.filter((item) => {
     const nt = normQueueText(item?.text);
     if (!nt) return false;
-    if (serverSet.has(nt)) return false;
-    if (recentUsers.has(nt)) return false;
     const age = nowMs - (item.sentAt || 0);
     if (age > 300000) return false;
     if (!active && age > 2500) return false;
+    const sc = serverCounts.get(nt) || 0;
+    if (sc > 0) {
+      serverCounts.set(nt, sc - 1);
+      return false;
+    }
+    if (typeof item.priorUsers === "number") {
+      if ((turnCounts.get(nt) || 0) > item.priorUsers) return false;
+    } else if (item.sentAt) {
+      const times = timedUserTurns.get(nt) || [];
+      let idx = consumedTimed.get(nt) || 0;
+      while (idx < times.length && times[idx] < item.sentAt - 1000) idx++;
+      if (idx < times.length) {
+        consumedTimed.set(nt, idx + 1);
+        return false;
+      }
+    }
     return true;
   });
 }
 
 export function mergeQueuedMessages(liveStatus, localQueued) {
   const out = [];
-  const seen = new Set();
+  const serverCounts = new Map();
   for (const q of (liveStatus?.queued || [])) {
-    const nt = normQueueText(q);
-    if (nt && !seen.has(nt)) {
-      seen.add(nt);
-      out.push(String(q).trim());
+    const trimmed = String(q || "").trim();
+    const nt = normQueueText(trimmed);
+    if (nt) {
+      serverCounts.set(nt, (serverCounts.get(nt) || 0) + 1);
+      out.push(trimmed);
     }
   }
   for (const item of (localQueued || [])) {
-    const nt = normQueueText(item?.text);
-    if (nt && !seen.has(nt)) {
-      seen.add(nt);
-      out.push(String(item.text).trim());
+    const trimmed = String(item?.text || "").trim();
+    const nt = normQueueText(trimmed);
+    if (!nt) continue;
+    const sc = serverCounts.get(nt) || 0;
+    if (sc > 0) {
+      serverCounts.set(nt, sc - 1);
+      continue;
     }
+    out.push(trimmed);
   }
   return out.slice(0, 8);
 }
@@ -1404,6 +1466,8 @@ export function ensurePaneTurnState(pane) {
       localQueued: [],
       workingSince: 0,
       loaded: false,
+      inFlight: false,
+      reqSeq: 0,
       pendingVisit: null,
       loading: false,
       error: "",
@@ -1424,6 +1488,9 @@ export async function loadPaneTurns(pane, showSpinner = false) {
   const T = S.target;
   if (!T || !pane || !pane.session_id) return;
   const st = ensurePaneTurnState(pane);
+  if (!showSpinner && st.inFlight) return;
+  const seq = ++st.reqSeq;
+  st.inFlight = true;
   if (showSpinner && !st.turns.length) {
     st.loading = true;
     st.error = "";
@@ -1431,7 +1498,7 @@ export async function loadPaneTurns(pane, showSpinner = false) {
   }
   try {
     const data = await api(sessionPath(paneSession(pane), "/turns?limit=80&tools=1"));
-    if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
+    if (S.target !== T || T.paneTurns[pane.pane_id] !== st || st.reqSeq !== seq) return;
     const sess = paneSession(pane);
     st.turns = data.turns || [];
     st.liveStatus = data.live_status || null;
@@ -1455,12 +1522,10 @@ export async function loadPaneTurns(pane, showSpinner = false) {
     st.pendingVisit = null;
     if (pending && T.activePaneId === pane.pane_id) return acknowledgeSession(pending);
   } catch (err) {
-    if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
+    if (S.target !== T || T.paneTurns[pane.pane_id] !== st || st.reqSeq !== seq) return;
     st.loading = false;
     st.failCount = (st.failCount || 0) + 1;
     if (st.turns.length > 0) {
-      // Never wipe a visible conversation on a transient restart/network blip;
-      // surface a non-blocking banner only after repeated failures.
       st.error = st.failCount >= 3 ? err.message : "";
       renderPaneSurface(pane);
       return;
@@ -1471,6 +1536,8 @@ export async function loadPaneTurns(pane, showSpinner = false) {
     }
     st.error = err.message;
     renderPaneSurface(pane);
+  } finally {
+    if (st.reqSeq === seq) st.inFlight = false;
   }
 }
 
@@ -2435,7 +2502,9 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
     if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
     if (queuedSend) {
       if (!Array.isArray(st.localQueued)) st.localQueued = [];
-      st.localQueued.push({ text: text.trim(), sentAt: Date.now() });
+      const nt = normQueueText(text);
+      const priorQueued = st.localQueued.filter((q) => normQueueText(q?.text) === nt).length;
+      st.localQueued.push({ text: text.trim(), sentAt: Date.now(), priorUsers: countUserTurns(st.turns, nt) + priorQueued });
       flash("Queued follow-up message");
     } else {
       st.stickToBottom = true;
@@ -3152,12 +3221,27 @@ function panePTYTransportKey(pane, T = S.target) {
   return "";
 }
 
-const TERMINAL_PROBE_REPLY_RE = /\x1b\[\?[0-9;]*c|\x1b\[>[0-9;]*c|\x1bP!\|[0-9A-Fa-f]*\x1b\\|\x1bP[01][\$+]r[^\x1b]*\x1b\\|\x1b\[\??[0-9]+;[0-9]+R|\x1b\[[03]n|\x1b\[\??[0-9;]*\$y|\x1b\](?:4|10|11|12|17|19);[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP>\|[^\x1b]*\x1b\\|\x1b\[\?[0-9]+u|\x1b\[[48];[0-9;]*t/g;
+const TERMINAL_PROBE_REPLY_RE = /\x1b\[\?[0-9;]*c|\x1b\[>[0-9;]*c|\x1bP!\|[0-9A-Fa-f]*\x1b\\|\x1bP[01][\$+]r[^\x1b]*\x1b\\|\x1b\[[03]n|\x1b\[\??[0-9;]*\$y|\x1b\](?:4|10|11|12|17|19);[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP>\|[^\x1b]*\x1b\\|\x1b\[\?[0-9]+u|\x1b\[[48];[0-9;]*t/g;
+const TERMINAL_CPR_REPLY_RE = /\x1b\[\??[0-9]+;[0-9]+R/g;
 
-export function stripTerminalProbeReplies(data) {
+export function stripTerminalProbeReplies(data, allowCPR = false) {
   const s = String(data || "");
   if (!s || !s.includes("\x1b")) return s;
-  return s.replace(TERMINAL_PROBE_REPLY_RE, "");
+  let out = s.replace(TERMINAL_PROBE_REPLY_RE, "");
+  if (allowCPR && out.includes("\x1b")) {
+    out = out.replace(TERMINAL_CPR_REPLY_RE, "");
+  }
+  return out;
+}
+
+function bytesContainCPRProbe(buf) {
+  const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  for (let i = 0; i + 3 < u8.length; i++) {
+    if (u8[i] !== 0x1b || u8[i + 1] !== 0x5b) continue;
+    if (u8[i + 2] === 0x36 && u8[i + 3] === 0x6e) return true;
+    if (i + 4 < u8.length && u8[i + 2] === 0x3f && u8[i + 3] === 0x36 && u8[i + 4] === 0x6e) return true;
+  }
+  return false;
 }
 
 export function computeFittedFontSize(availW, availH, cols, rows, baseSize = 13, minSize = 9.5) {
@@ -3265,6 +3349,7 @@ export function mountPanePTY(pane, mount) {
     serverCols: initCols,
     serverRows: initRows,
     serverResizable: false,
+    lastCPRProbeAt: 0,
     sendBytes: (bytes) => { if (ws.readyState === WebSocket.OPEN) ws.send(bytes); },
     syncSize: () => {
       if (!mount.isConnected) return;
@@ -3377,7 +3462,8 @@ export function mountPanePTY(pane, mount) {
 
   xterm.onData((data) => {
     if (pState.exited) return;
-    const out = isLiveTmuxPane ? stripTerminalProbeReplies(data) : data;
+    const allowCPR = pState.lastCPRProbeAt > 0 && (Date.now() - pState.lastCPRProbeAt) < 1000;
+    const out = isLiveTmuxPane ? stripTerminalProbeReplies(data, allowCPR) : data;
     if (out) pState.sendBytes(encoder.encode(out));
   });
   xterm.onBinary((data) => {
@@ -3415,8 +3501,12 @@ export function mountPanePTY(pane, mount) {
   ws.onmessage = (ev) => {
     if (!S.target || S.target.ptyMap[pid] !== pState) return;
     if (ev.data instanceof ArrayBuffer) {
+      const chunk = new Uint8Array(ev.data);
+      if (isLiveTmuxPane && bytesContainCPRProbe(chunk)) {
+        pState.lastCPRProbeAt = Date.now();
+      }
       pState.inFlightWrites++;
-      xterm.write(new Uint8Array(ev.data), () => {
+      xterm.write(chunk, () => {
         pState.inFlightWrites = Math.max(0, pState.inFlightWrites - 1);
       });
       return;

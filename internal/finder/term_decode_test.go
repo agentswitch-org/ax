@@ -78,7 +78,7 @@ func TestDecodeSequences(t *testing.T) {
 		{"alt key is esc plus rune", "\x1bf", []ev{{t: evEsc}, {t: evRune, r: 'f'}}},
 		{"plain keys unchanged", "\r\t\x7f\x03\x0ea", []ev{{t: evEnter}, {t: evTab}, {t: evBack}, {t: evCtrlC}, {t: evCtrl, r: 'n'}, {t: evRune, r: 'a'}}},
 		{"utf8 rune", "é", []ev{{t: evRune, r: 'é'}}},
-		{"wide utf8 runes", "界🙂", []ev{{t: evRune, r: '界'}, {t: evRune, r: '🙂'}}},
+		{"wide utf8 runes", "界\U0001f642", []ev{{t: evRune, r: '界'}, {t: evRune, r: '\U0001f642'}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,7 +124,7 @@ func TestDecodePreservesSlowFragmentedUTF8(t *testing.T) {
 		defer close(done)
 		decodeBytes(bytes, out, stop)
 	}()
-	for _, r := range "é🙂" {
+	for _, r := range "é\U0001f642" {
 		for _, b := range []byte(string(r)) {
 			bytes <- b
 			time.Sleep(3 * escSeqTimeout)

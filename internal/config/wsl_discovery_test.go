@@ -96,8 +96,8 @@ func TestAntigravityWSLStores(t *testing.T) {
 }
 
 func TestWSLDistroNamesPreserveUnicode(t *testing.T) {
-	want := []string{"Ubuntu-开发", "仕事-🚀"}
-	input := "Ubuntu-开发\r\n仕事-🚀\r\n"
+	want := []string{"Ubuntu-开发", "仕事-\U0001f680"}
+	input := "Ubuntu-开发\r\n仕事-\U0001f680\r\n"
 	for _, bom := range []bool{false, true} {
 		var raw []byte
 		if bom {

@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -13,6 +15,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/wire"
 )
 
 type forkTestMux struct {
@@ -119,14 +122,17 @@ func TestServiceForkRemoteToRemote(t *testing.T) {
 		Harnesses: config.Default().Harnesses,
 	}
 
+	var callsMu sync.Mutex
 	var calls [][]string
 	var importedPayload []byte
 	restoreExec := setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
-		calls = append(calls, argv)
 		joined := strings.Join(argv, " ")
+		callsMu.Lock()
+		calls = append(calls, argv)
+		callsMu.Unlock()
 		if strings.Contains(joined, "--export-ir") {
 			conv := convert.Conversation{
-				Source: session.Session{Details: session.Details{ID: "src-1", Harness: "claude", Dir: "/work/a", Title: "Remote chat"}},
+				Source: session.Session{Details: session.Details{ID: "src-1", Harness: "claude", Dir: "/work/a", Title: "Remote chat"}, File: "/secret/local.jsonl"},
 				Messages: []convert.Message{
 					{Role: "user", Parts: []convert.Part{{Kind: "text", Text: "hello from a"}}},
 					{Role: "assistant", Parts: []convert.Part{{Kind: "text", Text: "reply on a"}}},
@@ -140,8 +146,10 @@ func TestServiceForkRemoteToRemote(t *testing.T) {
 	remoteHostExecMu.Lock()
 	prevStdin := remoteHostExecStdin
 	remoteHostExecStdin = func(_ context.Context, argv []string, stdin []byte) ([]byte, error) {
+		callsMu.Lock()
 		calls = append(calls, argv)
 		importedPayload = append([]byte(nil), stdin...)
+		callsMu.Unlock()
 		return json.Marshal(convert.Result{ID: "22222222-2222-4222-8222-222222222222", Harness: "pi", Messages: 2})
 	}
 	remoteHostExecMu.Unlock()
@@ -155,6 +163,7 @@ func TestServiceForkRemoteToRemote(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           &forkTestMux{},
 		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer:     func(context.Context, config.Host) (wire.Report, error) { return wire.Report{}, nil },
 	})
 
 	res, err := svc.Fork(context.Background(), ForkOptions{
@@ -183,5 +192,64 @@ func TestServiceForkRemoteToRemote(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(calls[2], " "), "worker-b") || !strings.Contains(strings.Join(calls[2], " "), "--model=qwen4-coder") || !strings.Contains(strings.Join(calls[2], " "), "--yolo") {
 		t.Fatalf("unexpected detached resume call: %v", calls[2])
+	}
+	var sentConv convert.Conversation
+	if err := json.Unmarshal(importedPayload, &sentConv); err != nil {
+		t.Fatalf("unmarshal imported payload: %v", err)
+	}
+	if sentConv.Source.ID != "" || sentConv.Source.File != "" || sentConv.Source.Database != "" {
+		t.Fatalf("unexpected local metadata leaked in remote fork transfer: %+v", sentConv.Source)
+	}
+}
+
+func TestForkRejectsInvalidArgsAndReportsNoMuxLaunchFailure(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+
+	srcDir := filepath.Join(home, "repo")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(home, "src.jsonl")
+	if err := os.WriteFile(srcFile, []byte(`{"type":"user","timestamp":"2026-12-16T05:00:00Z","message":{"role":"user","content":"hi"}}`+"\n"+`{"type":"assistant","timestamp":"2026-12-16T05:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Mux = "none"
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        mux.New("none"),
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{
+				Details: session.Details{ID: "src-1", Harness: "claude", Dir: srcDir, Title: "Src"},
+				Format:  "claude",
+				File:    srcFile,
+			}}
+		},
+	})
+	if _, err := svc.Fork(context.Background(), ForkOptions{
+		ID:      "src-1",
+		Harness: "codex",
+		Dir:     srcDir,
+		Args:    `--flag "unclosed`,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for malformed fork args, got %v", err)
+	}
+
+	launchTrue := true
+	res, err := svc.Fork(context.Background(), ForkOptions{
+		ID:      "src-1",
+		Harness: "codex",
+		Dir:     srcDir,
+		Launch:  &launchTrue,
+	})
+	if err != nil {
+		t.Fatalf("Fork without mux failed: %v", err)
+	}
+	if res.Key == "" || res.Launched || res.LaunchError == "" {
+		t.Fatalf("expected created key with LaunchError when mux is inactive, got %+v", res)
 	}
 }

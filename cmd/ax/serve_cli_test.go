@@ -29,8 +29,8 @@ func TestRunServeHashPasswordPiped(t *testing.T) {
 }
 
 func TestReachableServeURLs(t *testing.T) {
-	urls := reachableServeURLs("0.0.0.0:7742", "https://ax.zng.ninja/")
-	if len(urls) < 2 || urls[0] != "https://ax.zng.ninja" {
+	urls := reachableServeURLs("0.0.0.0:7742", "https://ax.example.com/")
+	if len(urls) < 2 || urls[0] != "https://ax.example.com" {
 		t.Fatalf("expected public_url first, got %v", urls)
 	}
 	for _, u := range urls {

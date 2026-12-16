@@ -14,6 +14,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -125,6 +126,11 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 	if !noControlChars(dstArgs) {
 		return ForkResult{}, fmt.Errorf("%w: invalid launch arguments", ErrInvalidInput)
 	}
+	if dstArgs != "" {
+		if _, err := shell.SplitPosix(dstArgs); err != nil {
+			return ForkResult{}, fmt.Errorf("%w: invalid launch arguments: %v", ErrInvalidInput, err)
+		}
+	}
 
 	shouldLaunch := opts.Launch == nil || *opts.Launch
 
@@ -167,45 +173,49 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			Losses:   writeRes.Losses,
 			Notes:    writeRes.Notes,
 		}
-		if shouldLaunch && m != nil && m.Active() && m.HasWindows() {
-			newSess := session.Session{
-				Details: session.Details{
-					ID:      writeRes.ID,
-					Harness: dstH.Name,
-					Dir:     absDir,
-					Model:   dstModel,
-					Name:    dstName,
-					Title:   cmp.Or(dstName, conv.Source.Title, filepath.Base(absDir)),
-				},
-				Format:   dstH.Format,
-				File:     writeRes.Path,
-				Database: antigravitySummaryDB(dstH),
-			}
-			cmd, placeDir, bErr := buildResumeCommandWithModel(cfg, dstH, newSess, dstModel, opts.Yolo, dstArgs)
-			if bErr != nil {
-				res.LaunchError = bErr.Error()
+		if shouldLaunch {
+			if m == nil || !m.Active() || !m.HasWindows() {
+				res.LaunchError = ErrNoMux.Error()
 			} else {
-				var (
-					placedLoc mux.Location
-					paneID    string
-					openErr   error
-				)
-				if opts.Location != nil {
-					placedLoc, paneID, openErr = s.placeAgentInLocation(cfg, m, opts.Location, placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), newSess.ID, cmd)
-				} else {
-					target := cmp.Or(strings.TrimSpace(opts.Target), cfg.MuxGroup)
-					openErr = m.Open(placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), cmd, newSess.ID, target, opts.Focus)
+				newSess := session.Session{
+					Details: session.Details{
+						ID:      writeRes.ID,
+						Harness: dstH.Name,
+						Dir:     absDir,
+						Model:   dstModel,
+						Name:    dstName,
+						Title:   cmp.Or(dstName, conv.Source.Title, filepath.Base(absDir)),
+					},
+					Format:   dstH.Format,
+					File:     writeRes.Path,
+					Database: antigravitySummaryDB(dstH),
 				}
-				if openErr != nil {
-					res.LaunchError = openErr.Error()
+				cmd, placeDir, bErr := buildResumeCommandWithModel(cfg, dstH, newSess, dstModel, opts.Yolo, dstArgs)
+				if bErr != nil {
+					res.LaunchError = bErr.Error()
 				} else {
-					res.Launched = true
-					res.PaneID = paneID
-					if placedLoc.SessionID != "" || placedLoc.Session != "" {
-						tl := toTargetLocation(placedLoc)
-						res.Location = &tl
+					var (
+						placedLoc mux.Location
+						paneID    string
+						openErr   error
+					)
+					if opts.Location != nil {
+						placedLoc, paneID, openErr = s.placeAgentInLocation(cfg, m, opts.Location, placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), newSess.ID, cmd)
+					} else {
+						target := cmp.Or(strings.TrimSpace(opts.Target), cfg.MuxGroup)
+						openErr = m.Open(placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), cmd, newSess.ID, target, opts.Focus)
 					}
-					s.markRecentlyOpened(newSess.ID)
+					if openErr != nil {
+						res.LaunchError = openErr.Error()
+					} else {
+						res.Launched = true
+						res.PaneID = paneID
+						if placedLoc.IsTarget() {
+							tl := toTargetLocation(placedLoc)
+							res.Location = &tl
+						}
+						s.markRecentlyOpened(newSess.ID)
+					}
 				}
 			}
 		}
@@ -215,11 +225,6 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 
 	if _, ok := findConfiguredHost(cfg, destHost); !ok {
 		return ForkResult{}, fmt.Errorf("%w: unknown destination host %q", ErrInvalidInput, destHost)
-	}
-	if !convert.SupportsWrite(dstHarnessName) {
-		if dstH, ok := lookupHarness(cfg.Harnesses, dstHarnessName); !ok || !convert.SupportsWrite(dstH.Format) {
-			return ForkResult{}, fmt.Errorf("%w: forking into %s is not supported natively; choose claude, codex, pi, or agy", ErrInvalidInput, dstHarnessName)
-		}
 	}
 	conv.Source.Dir = dstDir
 	if dstName != "" && conv.Source.Title == "" {
@@ -306,7 +311,23 @@ func peerImportIR(ctx context.Context, cfg config.Config, host string, conv conv
 	if !ok {
 		return convert.Result{}, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
 	}
-	payload, err := json.Marshal(conv)
+	transfer := convert.Conversation{
+		Source: session.Session{
+			Details: session.Details{
+				Harness: conv.Source.Harness,
+				Dir:     conv.Source.Dir,
+				Model:   conv.Source.Model,
+				Name:    conv.Source.Name,
+				Title:   conv.Source.Title,
+				Last:    conv.Source.Last,
+			},
+			Format: conv.Source.Format,
+		},
+		Messages: conv.Messages,
+		Losses:   conv.Losses,
+		Notes:    conv.Notes,
+	}
+	payload, err := json.Marshal(transfer)
 	if err != nil {
 		return convert.Result{}, err
 	}

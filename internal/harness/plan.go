@@ -85,10 +85,14 @@ func ResolveOpenCodeArgv(h config.Harness, argv []string) []string {
 // PlanLaunch builds the canonical command plan for starting a new session.
 func PlanLaunch(cfg config.Config, h config.Harness, opts LaunchPlanOptions) (CommandPlan, error) {
 	extra := slices.Clone(opts.Args)
+	var rawWords []string
 	if strings.TrimSpace(opts.RawArgs) != "" {
-		if words, err := shell.SplitPosix(opts.RawArgs); err == nil {
-			extra = append(extra, words...)
+		words, err := shell.SplitPosix(opts.RawArgs)
+		if err != nil {
+			return CommandPlan{}, fmt.Errorf("invalid launch arguments: %w", err)
 		}
+		rawWords = words
+		extra = append(extra, words...)
 	}
 	if strings.HasPrefix(h.Format, "adapter:") {
 		extPlan, handled, err := PlanExternalLaunch(cfg, h, opts.Dir, opts.Model, opts.Yolo, extra)
@@ -123,8 +127,8 @@ func PlanLaunch(cfg config.Config, h config.Harness, opts LaunchPlanOptions) (Co
 		if len(opts.Args) > 0 {
 			argv = append(argv, opts.Args...)
 		}
-		if strings.TrimSpace(opts.RawArgs) != "" {
-			argv = appendRawArgs(argv, opts.RawArgs)
+		if len(rawWords) > 0 {
+			argv = append(argv, rawWords...)
 		}
 		p.Argv = argv
 		appendCodexNoUpdateCheck(h, &p)
@@ -135,11 +139,11 @@ func PlanLaunch(cfg config.Config, h config.Harness, opts LaunchPlanOptions) (Co
 		return p, fmt.Errorf("harness %q has no launch command", h.Name)
 	}
 	if opts.LegacyCmd != nil && !opts.Yolo && strings.TrimSpace(opts.Model) == "" {
-		words := make([]string, 0, len(opts.Args)+1)
-		for _, arg := range opts.Args {
+		words := make([]string, 0, len(extra))
+		for _, arg := range extra {
 			words = append(words, shell.Quote(arg))
 		}
-		raw := strings.TrimSpace(strings.Join(append(words, opts.RawArgs), " "))
+		raw := strings.TrimSpace(strings.Join(words, " "))
 		_, p.Argv = shell.ExecReplaceArgs(opts.LegacyCmd(h, &raw, opts.NewID, opts.Dir))
 		return p, nil
 	}
@@ -154,11 +158,8 @@ func PlanLaunch(cfg config.Config, h config.Harness, opts LaunchPlanOptions) (Co
 			}
 		}
 	}
-	for _, a := range opts.Args {
+	for _, a := range extra {
 		quotedExtra = append(quotedExtra, shell.Quote(a))
-	}
-	if strings.TrimSpace(opts.RawArgs) != "" {
-		quotedExtra = append(quotedExtra, strings.TrimSpace(opts.RawArgs))
 	}
 	cmd := strings.TrimSpace(strings.NewReplacer(
 		"{newid}", shell.Quote(opts.NewID),
@@ -176,9 +177,11 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 	extraStr := strings.TrimSpace(opts.Args)
 	var extra []string
 	if extraStr != "" {
-		if words, err := shell.SplitPosix(extraStr); err == nil {
-			extra = words
+		words, err := shell.SplitPosix(extraStr)
+		if err != nil {
+			return CommandPlan{}, fmt.Errorf("invalid resume arguments: %w", err)
 		}
+		extra = words
 	}
 	model := strings.TrimSpace(opts.Model)
 	if strings.HasPrefix(h.Format, "adapter:") {
@@ -215,22 +218,29 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 				argv = append(argv, words...)
 			}
 		}
-		if extraStr != "" {
-			argv = appendRawArgs(argv, extraStr)
+		if len(extra) > 0 {
+			argv = append(argv, extra...)
 		}
 		p.Argv = argv
 		appendCodexNoUpdateCheck(h, &p)
 	} else if strings.TrimSpace(h.Resume) != "" {
-		if opts.LegacyCmd != nil && !opts.Yolo && model == "" {
+		if opts.LegacyCmd != nil && !opts.Yolo && model == "" && len(extra) == 0 {
 			_, p.Argv = shell.ExecReplaceArgs(opts.LegacyCmd(h, s, opts.Override))
 		} else {
 			vals := ResumeTemplateValues(h, s)
-			raw := extraStr
-			if opts.Yolo && strings.TrimSpace(h.SkipPermissions) != "" {
-				raw = strings.TrimSpace(h.SkipPermissions + " " + raw)
-			}
+			var quotedExtra []string
 			if model != "" && !HasModelFlag(extra) {
-				raw = strings.TrimSpace("--model " + shell.Quote(model) + " " + raw)
+				quotedExtra = append(quotedExtra, "--model", shell.Quote(model))
+			}
+			if opts.Yolo && strings.TrimSpace(h.SkipPermissions) != "" {
+				if words, err := shell.SplitPosix(h.SkipPermissions); err == nil {
+					for _, w := range words {
+						quotedExtra = append(quotedExtra, shell.Quote(w))
+					}
+				}
+			}
+			for _, a := range extra {
+				quotedExtra = append(quotedExtra, shell.Quote(a))
 			}
 			cmd := strings.TrimSpace(strings.NewReplacer(
 				"{id}", shell.Quote(vals["id"]),
@@ -239,7 +249,7 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 				"{dir}", shell.Quote(cmp.Or(vals["dir"], ".")),
 				"{model}", shell.Quote(cmp.Or(model, vals["model"])),
 				"{isolation}", vals["isolation"],
-				"{args}", raw,
+				"{args}", strings.Join(quotedExtra, " "),
 			).Replace(h.Resume))
 			p.ShellCmd = cmd
 			_, p.Argv = shell.ExecReplaceArgs(cmd)

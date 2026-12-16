@@ -20,7 +20,7 @@ func TestHighlightUnicodeByteBoundaries(t *testing.T) {
 }
 
 func TestPadANSIWideEmojiDoesNotPanic(t *testing.T) {
-	got := Pad("\x1b[32m👨‍👩‍👧abc\x1b[0m", 4)
+	got := Pad("\x1b[32m\U0001f468\u200d\U0001f469\u200d\U0001f467abc\x1b[0m", 4)
 	if Width(got) != 4 {
 		t.Fatalf("Pad ZWJ width = %d (%q), want 4", Width(got), got)
 	}

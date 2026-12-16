@@ -47,9 +47,26 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 	}
 
 	var harnesses []string
-	for _, h := range cfg.Harnesses {
-		if convert.SupportsWrite(h.Format) && !slices.Contains(harnesses, h.Name) {
-			harnesses = append(harnesses, h.Name)
+	if destHost != "local" {
+		if hCfg, ok := hostsByName(cfg.Hosts)[destHost]; ok {
+			if rep, st, _ := fetchHostReportFn(hCfg); st == view.HostOnline && len(rep.Capability.Harnesses) > 0 {
+				for _, name := range rep.Capability.Harnesses {
+					lo := strings.ToLower(strings.TrimSpace(name))
+					if lo == "" || lo == "shell" || lo == "grok" || lo == "opencode" {
+						continue
+					}
+					if !slices.Contains(harnesses, name) {
+						harnesses = append(harnesses, name)
+					}
+				}
+			}
+		}
+	}
+	if len(harnesses) == 0 {
+		for _, h := range cfg.Harnesses {
+			if convert.SupportsWrite(h.Format) && !slices.Contains(harnesses, h.Name) {
+				harnesses = append(harnesses, h.Name)
+			}
 		}
 	}
 	if len(harnesses) == 0 {

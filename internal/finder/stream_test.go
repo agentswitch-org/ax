@@ -197,12 +197,12 @@ func TestLiveLocationsIncludesDetachedLiveRemotePeerSessions(t *testing.T) {
 		Config: p.Config,
 		Sessions: []session.Session{
 			local,
-			{Host: "cx-001", Details: session.Details{ID: "remote-live", Harness: "pi"}},
-			{Host: "cx-001", Details: session.Details{ID: "remote-idle", Harness: "codex"}},
+			{Host: "worker-a", Details: session.Details{ID: "remote-live", Harness: "pi"}},
+			{Host: "worker-a", Details: session.Details{ID: "remote-idle", Harness: "codex"}},
 		},
 		RemoteState: map[string]state.Runtime{
-			"cx-001/remote-live": {State: state.Live},
-			"cx-001/remote-idle": {},
+			"worker-a/remote-live": {State: state.Live},
+			"worker-a/remote-idle": {},
 		},
 	})
 	got := testMatchIDs(p)

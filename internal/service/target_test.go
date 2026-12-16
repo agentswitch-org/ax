@@ -393,10 +393,14 @@ func TestTargetActionBatchesTmuxAndCachesVerifiedTarget(t *testing.T) {
 	forceTmuxBatch = true
 
 	var calls [][]string
+	panePresent := true
 	paneRow := "%10\t0\t0\t120\t40\t120\t40\t1\t1\tclaude\t/tmp\tClaude\tsess-1\t0\n"
 	tmuxQueryRunner = func(_ context.Context, _, _ string, args ...string) ([]byte, error) {
 		calls = append(calls, slices.Clone(args))
 		if slices.Contains(args, "#{session_id}\t#{window_id}\t#{pane_id}") {
+			if !panePresent {
+				return []byte("$1\t@5\t%20\n"), nil
+			}
 			return []byte("$1\t@5\t%10\n"), nil
 		}
 		return []byte(paneRow), nil
@@ -433,17 +437,27 @@ func TestTargetActionBatchesTmuxAndCachesVerifiedTarget(t *testing.T) {
 	if err != nil || len(lay2.Panes) != 1 {
 		t.Fatalf("second resize_pane: %+v %v", lay2, err)
 	}
-	if len(calls)-callsAfterFirst != 1 {
-		t.Fatalf("expected 1 batched tmux invocation for cached resize_pane, got %d: %v", len(calls)-callsAfterFirst, calls[callsAfterFirst:])
+	if len(calls)-callsAfterFirst != 2 {
+		t.Fatalf("expected live verify + 1 batched tmux invocation for resize_pane, got %d: %v", len(calls)-callsAfterFirst, calls[callsAfterFirst:])
 	}
-	batched := calls[callsAfterFirst]
+	batched := calls[callsAfterFirst+1]
 	if !slices.Contains(batched, ";") || !slices.Contains(batched, "resize-pane") || !slices.Contains(batched, "list-panes") {
 		t.Fatalf("expected batched resize-pane ; list-panes, got %v", batched)
 	}
 	if cm.invCalls-invBefore != 1 {
 		t.Fatalf("expected Inventory() called once across both actions via socket cache, got %d", cm.invCalls-invBefore)
 	}
+	panePresent = false
+	beforeMoved := len(calls)
+	if _, err := svc.TargetAction(ctx, TargetActionOptions{Location: toTargetLocation(loc), PaneID: "%10", Action: "resize_pane", Direction: "right", Amount: 2}); err == nil {
+		t.Fatalf("expected moved pane %%10 to be rejected immediately")
+	}
+	for _, c := range calls[beforeMoved:] {
+		if slices.Contains(c, "resize-pane") {
+			t.Fatalf("moved pane must never receive resize-pane: %v", c)
+		}
+	}
 	if _, err := svc.TargetAction(ctx, TargetActionOptions{Location: toTargetLocation(loc), PaneID: "%99", Action: "zoom_pane"}); err == nil {
-		t.Fatalf("expected foreign pane %%99 to miss cache and be rejected")
+		t.Fatalf("expected foreign pane %%99 to be rejected")
 	}
 }

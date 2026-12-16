@@ -48,7 +48,7 @@ func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 	p.hostMux = "tmux"
 	p.locations = locationSidebar{scope: "composite:fixture", muxNames: []string{"herdr", "tmux"}}
 	p.locations.rebuild()
-	p.Hosts = []view.HostStatus{{Name: "local"}, {Name: "cx-001"}}
+	p.Hosts = []view.HostStatus{{Name: "local"}, {Name: "worker-a"}}
 	p.scope, p.archive = stateChoices[0].scope, stateChoices[0].archive
 	g := p.geometry()
 	findNavControl := func(name string) int {
@@ -445,7 +445,7 @@ func TestCellWindowPreservesColumns(t *testing.T) {
 		want          string
 	}{
 		{"ab界de", 2, 3, "界d"}, {"ab界de", 3, 3, " de"}, {"\x1b[31mabcdef\x1b[0m", 2, 3, "cde"},
-		{"a👩‍💻bc", 1, 3, "👩‍💻b"}, {"a👩‍💻bc", 2, 3, " bc"}, {"éxyz", 1, 2, "xy"},
+		{"a\U0001f469\u200d\U0001f4bbbc", 1, 3, "\U0001f469\u200d\U0001f4bbb"}, {"a\U0001f469\u200d\U0001f4bbbc", 2, 3, " bc"}, {"e\u0301xyz", 1, 2, "xy"},
 	} {
 		if got := view.StripANSI(view.CellWindow(tc.s, tc.offset, tc.width)); got != tc.want {
 			t.Fatalf("got %q want %q", got, tc.want)

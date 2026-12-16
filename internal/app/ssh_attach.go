@@ -60,13 +60,11 @@ func (a App) sshTmuxCommand(name string, h config.Harness, s session.Session, ov
 	// SIGWINCH on attach and future client resizes so the TUI always fills the
 	// attached viewport.
 	if pids := findSessionSignalPIDs(s.ID, pid); len(pids) > 0 {
-		target := argv[3]
 		var parts []string
 		for _, p := range pids {
 			parts = append(parts, strconv.Itoa(p))
 		}
 		winch := "kill -WINCH " + strings.Join(parts, " ") + " 2>/dev/null || true"
-		_ = exec.Command(path, "set-hook", "-t", target, "client-resized", "run-shell -b '"+winch+"'").Run()
 		_ = exec.Command(path, "run-shell", "-b", "sleep 0.15; "+winch).Run()
 	}
 	return argv, nil
@@ -236,13 +234,16 @@ func (a App) sshAttachNativePane(cfg config.Config, id string) ([]string, error)
 	}
 	sock, _ := inv.TmuxSocket(p.Location)
 	if p.PID > 0 {
-		winch := "kill -WINCH " + strconv.Itoa(p.PID) + " 2>/dev/null || true"
 		var hookArgs []string
 		if sock != "" {
 			hookArgs = append(hookArgs, "-S", sock)
 		}
-		_ = exec.Command(path, append(append([]string(nil), hookArgs...), "set-hook", "-t", pid, "client-resized", "run-shell -b '"+winch+"'")...).Run()
-		_ = exec.Command(path, append(append([]string(nil), hookArgs...), "run-shell", "-b", "sleep 0.15; "+winch)...).Run()
+		nudge := "cur=$(" + shell.QuotePosix(path)
+		if sock != "" {
+			nudge += " -S " + shell.QuotePosix(sock)
+		}
+		nudge += " display-message -p -t " + shell.QuotePosix(pid) + " '#{pane_pid}' 2>/dev/null); [ \"$cur\" = " + strconv.Itoa(p.PID) + " ] && kill -WINCH " + strconv.Itoa(p.PID) + " 2>/dev/null || true"
+		_ = exec.Command(path, append(append([]string(nil), hookArgs...), "run-shell", "-b", "sleep 0.15; "+nudge)...).Run()
 	}
 	return tmuxAttachPaneArgv(path, sock, p.Location.SessionID, p.Location.WindowID, pid), nil
 }

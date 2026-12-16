@@ -530,6 +530,10 @@ func parseReadArgs(args []string) (readOpts, string) {
 		exitf(2, "ax read: --format must be json or text, got %q", o.format)
 		return o, ""
 	}
+	if o.trace && (o.since > 0 || o.fromNow || o.follow) {
+		exitf(2, "ax read: --trace cannot be combined with --since, --from-now, or --follow")
+		return o, ""
+	}
 	if len(pos) > 1 {
 		exitf(2, "ax read: unexpected argument %q", pos[1])
 		return o, ""
@@ -554,6 +558,7 @@ func readOnce(target follow.Target, o readOpts, ls *session.LiveStatus) {
 		if limit <= 0 {
 			limit = 200
 		}
+		cursor := target.Cursor()
 		rawTurns := session.RecentTurnsWithTrace(target.Format, target.ID, target.File, target.Database, target.Isolated, limit)
 		turns := make([]session.NormTurn, 0, len(rawTurns))
 		for i, t := range rawTurns {
@@ -572,7 +577,7 @@ func readOnce(target follow.Target, o readOpts, ls *session.LiveStatus) {
 			}
 			turns = append(turns, nt)
 		}
-		exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: target.ID, Turns: turns, Cursor: target.Cursor(), LiveStatus: ls}), 1, "ax:")
+		exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: target.ID, Turns: turns, Cursor: cursor, LiveStatus: ls}), 1, "ax:")
 		return
 	}
 	since := o.since

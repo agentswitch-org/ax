@@ -1740,7 +1740,7 @@ export function initEvents() {
 
   setInterval(() => {
     if (document.hidden || !$("auth-gate").hidden) return;
-    const root = S.target ? $("term-overlay") : $("app");
+    const root = S.target ? $("term-overlay") : $("shell");
     if (!root) return;
     const nodes = root.querySelectorAll(".spin-glyph");
     if (!nodes.length) return;

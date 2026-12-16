@@ -242,3 +242,32 @@ func TestAntigravityBackgroundTaskCompletionResolvesRunningSpinner(t *testing.T)
 		t.Fatalf("expected resolved background task, got %+v", it)
 	}
 }
+
+func TestAntigravityBackgroundTaskSurvivesFlushedAssistantTurn(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "agy_bg_flush.jsonl")
+	data := strings.Join([]string{
+		`{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-16T06:00:00Z","content":"run build"}`,
+		`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-16T06:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test ./...\"","toolSummary":"\"Run tests\""}}]}`,
+		`{"step_index":3,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-16T06:00:02Z","content":"Created At: 2026-12-16T06:00:02Z\nTool is running as a background task with task id: conv-1/task-99\n"}`,
+		`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-16T06:00:03Z","content":"Started background tests, checking another file meanwhile."}`,
+		`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-16T06:00:04Z","tool_calls":[{"name":"read_file","args":{"Path":"\"README.md\""}}]}`,
+		`{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-16T06:00:05Z","content":"readme content"}`,
+		`{"step_index":7,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-16T06:00:15Z","content":"<SYSTEM_MESSAGE>\nTask id \"conv-1/task-99\" finished with result:\nDuration: 13s\nCommand exited with code 0.\n\nCommand output:\nPASS all tests\n</SYSTEM_MESSAGE>"}`,
+		`{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-16T06:00:16Z","content":"Done."}`,
+	}, "\n")
+	if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	turns := RecentTurnsWithTrace("antigravity", "bg2", p, "", false, 20)
+	if len(turns) != 5 {
+		t.Fatalf("expected 5 turns (user, trace1, assistant1, trace2, assistant2), got %d: %+v", len(turns), turns)
+	}
+	bg := turns[1].Trace[0]
+	if bg.Name != "run_command" || bg.Status != "done" || bg.Duration != 13000 || !strings.Contains(bg.Output, "PASS all tests") {
+		t.Fatalf("expected background completion attached to turn 1 tool, got %+v", bg)
+	}
+	later := turns[3].Trace[0]
+	if later.Name != "read_file" || !strings.Contains(later.Output, "readme content") || strings.Contains(later.Output, "PASS all tests") {
+		t.Fatalf("expected later tool unaffected by earlier background completion, got %+v", later)
+	}
+}

@@ -811,7 +811,13 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		return nil, err
 	}
 
+	if strings.HasPrefix(cleanReq, `\\`) || strings.HasPrefix(cleanReq, "//") {
+		return nil, fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
+	}
 	expanded := config.ExpandHome(cleanReq)
+	if strings.HasPrefix(expanded, `\\`) || strings.HasPrefix(expanded, "//") {
+		return nil, fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
+	}
 	if !filepath.IsAbs(expanded) {
 		if strings.TrimSpace(sess.Dir) == "" {
 			return nil, fmt.Errorf("%w: relative media path without session directory", ErrInvalidInput)
@@ -819,26 +825,18 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		expanded = filepath.Join(sess.Dir, expanded)
 	}
 	expanded = filepath.Clean(expanded)
-
-	expandedCandidates := []string{expanded}
-	if realParent, pErr := filepath.EvalSymlinks(filepath.Dir(expanded)); pErr == nil && realParent != "" {
-		alt := filepath.Join(realParent, filepath.Base(expanded))
-		if alt != expanded {
-			expandedCandidates = append(expandedCandidates, alt)
-		}
+	if strings.HasPrefix(expanded, `\\`) || strings.HasPrefix(expanded, "//") {
+		return nil, fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
 	}
 
+	reqVol := filepath.VolumeName(expanded)
 	roots := sessionMediaRoots(sess.Dir, sess.File)
 	for _, rootDir := range roots {
-		var rel string
-		for _, cand := range expandedCandidates {
-			r, rErr := filepath.Rel(rootDir, cand)
-			if rErr == nil && r != "" && r != "." && filepath.IsLocal(r) {
-				rel = r
-				break
-			}
+		if !strings.EqualFold(filepath.VolumeName(rootDir), reqVol) {
+			continue
 		}
-		if rel == "" {
+		rel, rErr := filepath.Rel(rootDir, expanded)
+		if rErr != nil || rel == "" || rel == "." || !filepath.IsLocal(rel) {
 			continue
 		}
 		root, oErr := os.OpenRoot(rootDir)

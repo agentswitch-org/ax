@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -76,8 +77,40 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 	reqCols, _ := strconv.Atoi(q.Get("cols"))
 	reqRows, _ := strconv.Atoi(q.Get("rows"))
 	initState := queryTmuxPaneState(runCtx, cfg)
+	if !initState.matchesTarget(cfg) {
+		_ = writer.text(map[string]any{"type": "error", "message": "pane moved out of Target"})
+		return
+	}
+	var (
+		winSizeMu       sync.Mutex
+		didResizeWindow bool
+		origWindowSize  string
+	)
+	resizeIfDetached := func(cols, rows int) bool {
+		winSizeMu.Lock()
+		defer winSizeMu.Unlock()
+		if !didResizeWindow {
+			origWindowSize = queryTmuxWindowSizeOption(runCtx, cfg)
+		}
+		if resizeDetachedTmuxWindow(runCtx, cfg, cols, rows) != nil {
+			return false
+		}
+		didResizeWindow = true
+		return true
+	}
+	defer func() {
+		winSizeMu.Lock()
+		shouldRestore := didResizeWindow
+		orig := origWindowSize
+		winSizeMu.Unlock()
+		if shouldRestore {
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer rcancel()
+			restoreTmuxWindowSizeOption(rctx, cfg, orig)
+		}
+	}()
 	if initState.Resizable && reqCols >= 20 && reqRows >= 5 && (reqCols != initState.Cols || reqRows != initState.Rows) {
-		if resizeDetachedTmuxWindow(runCtx, cfg, reqCols, reqRows) == nil {
+		if resizeIfDetached(reqCols, reqRows) {
 			initState = queryTmuxPaneState(runCtx, cfg)
 		}
 	}
@@ -156,6 +189,49 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		return writer.write(websocket.BinaryMessage, chunk)
 	}
 
+	var (
+		cprProbeMu     sync.Mutex
+		lastCPRProbeAt time.Time
+		ownerMu        sync.Mutex
+		lastOwnerAt    = time.Now()
+		detached       atomic.Bool
+	)
+	noteCPRProbe := func(chunk []byte) {
+		if bytes.Contains(chunk, []byte("\x1b[6n")) || bytes.Contains(chunk, []byte("\x1b[?6n")) {
+			cprProbeMu.Lock()
+			lastCPRProbeAt = time.Now()
+			cprProbeMu.Unlock()
+		}
+	}
+	hasRecentCPRProbe := func() bool {
+		cprProbeMu.Lock()
+		defer cprProbeMu.Unlock()
+		if lastCPRProbeAt.IsZero() || time.Since(lastCPRProbeAt) > time.Second {
+			return false
+		}
+		return true
+	}
+	verifyOwnership := func(force bool) bool {
+		if detached.Load() {
+			return false
+		}
+		ownerMu.Lock()
+		defer ownerMu.Unlock()
+		if detached.Load() {
+			return false
+		}
+		if !force && time.Since(lastOwnerAt) < 400*time.Millisecond {
+			return true
+		}
+		st := queryTmuxPaneState(runCtx, cfg)
+		if !st.matchesTarget(cfg) {
+			detached.Store(true)
+			return false
+		}
+		lastOwnerAt = time.Now()
+		return true
+	}
+
 	outputPrefix := "%output " + cfg.PaneID + " "
 	var sizeMu sync.Mutex
 	lastCols, lastRows := initState.Cols, initState.Rows
@@ -185,6 +261,7 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 			line := sc.Text()
 			if raw, ok := strings.CutPrefix(line, outputPrefix); ok {
 				decoded := unescapeTmuxOutput(raw)
+				noteCPRProbe(decoded)
 				if err := deliverOutput(decoded); err != nil {
 					return
 				}
@@ -193,9 +270,21 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(line, "%layout-change ") ||
 				strings.HasPrefix(line, "%window-pane-changed ") ||
 				strings.HasPrefix(line, "%window-close ") ||
+				strings.HasPrefix(line, "%unlinked-window-close ") ||
+				strings.HasPrefix(line, "%session-window-changed ") ||
 				strings.HasPrefix(line, "%window-add ") {
+				st := queryTmuxPaneState(runCtx, cfg)
+				if !st.matchesTarget(cfg) {
+					detached.Store(true)
+					_ = writer.text(map[string]any{"type": "layout_changed"})
+					_ = writer.text(map[string]any{"type": "exit", "code": 0})
+					return
+				}
+				ownerMu.Lock()
+				lastOwnerAt = time.Now()
+				ownerMu.Unlock()
 				if strings.HasPrefix(line, "%layout-change ") {
-					emitPaneSize(queryTmuxPaneState(runCtx, cfg))
+					emitPaneSize(st)
 				}
 				if time.Since(lastLayoutEmit) >= 120*time.Millisecond {
 					lastLayoutEmit = time.Now()
@@ -217,6 +306,12 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	snapState := queryTmuxPaneState(runCtx, cfg)
+	if !snapState.matchesTarget(cfg) {
+		detached.Store(true)
+		_ = writer.text(map[string]any{"type": "exit", "code": 0})
+		cancel()
+		return
+	}
 	emitPaneSize(snapState)
 	initBytes := captureTmuxPaneSnapshot(runCtx, cfg, snapState)
 	snapMu.Lock()
@@ -240,7 +335,6 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// WebSocket input -> hex-encoded `send-keys -H` over tmux control stdin.
 	for {
 		msgType, data, err := conn.ReadMessage()
 		if err != nil {
@@ -250,9 +344,19 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		switch msgType {
 		case websocket.BinaryMessage:
-			filtered := stripTmuxClientProbeReplies(data)
+			if !verifyOwnership(false) {
+				_ = writer.text(map[string]any{"type": "exit", "code": 0})
+				cancel()
+				return
+			}
+			filtered := stripTmuxClientProbeRepliesWithCPR(data, hasRecentCPRProbe())
 			if len(filtered) == 0 {
 				continue
+			}
+			if detached.Load() {
+				_ = writer.text(map[string]any{"type": "exit", "code": 0})
+				cancel()
+				return
 			}
 			if err := sendHexKeys(sendCmd, cfg.PaneID, filtered); err != nil {
 				cancel()
@@ -263,8 +367,14 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal(data, &ctrl); err == nil {
 				if ctrl.Type == "resize" && ctrl.Cols >= 20 && ctrl.Rows >= 5 {
 					st := queryTmuxPaneState(runCtx, cfg)
+					if !st.matchesTarget(cfg) {
+						detached.Store(true)
+						_ = writer.text(map[string]any{"type": "exit", "code": 0})
+						cancel()
+						return
+					}
 					if st.Resizable && (ctrl.Cols != st.Cols || ctrl.Rows != st.Rows) {
-						if resizeDetachedTmuxWindow(runCtx, cfg, ctrl.Cols, ctrl.Rows) == nil {
+						if resizeIfDetached(ctrl.Cols, ctrl.Rows) {
 							emitPaneSize(queryTmuxPaneState(runCtx, cfg))
 						}
 					} else {
@@ -282,7 +392,6 @@ var tmuxClientProbeReplyRe = regexp.MustCompile(
 		`|\x1b\[>[0-9;]*c` +
 		`|\x1bP!\|[0-9A-Fa-f]*\x1b\\` +
 		`|\x1bP[01][\$+]r[^\x1b]*\x1b\\` +
-		`|\x1b\[\??[0-9]+;[0-9]+R` +
 		`|\x1b\[[03]n` +
 		`|\x1b\[\??[0-9;]*\$y` +
 		`|\x1b\](?:4|10|11|12|17|19);[^\x07\x1b]*(?:\x07|\x1b\\)` +
@@ -291,26 +400,46 @@ var tmuxClientProbeReplyRe = regexp.MustCompile(
 		`|\x1b\[[48];[0-9;]*t`,
 )
 
+var tmuxClientCPRReplyRe = regexp.MustCompile(`\x1b\[\??[0-9]+;[0-9]+R`)
+
 func stripTmuxClientProbeReplies(data []byte) []byte {
+	return stripTmuxClientProbeRepliesWithCPR(data, false)
+}
+
+func stripTmuxClientProbeRepliesWithCPR(data []byte, allowCPR bool) []byte {
 	if len(data) == 0 || !bytes.ContainsRune(data, '\x1b') {
 		return data
 	}
-	return tmuxClientProbeReplyRe.ReplaceAll(data, nil)
+	out := tmuxClientProbeReplyRe.ReplaceAll(data, nil)
+	if allowCPR && bytes.ContainsRune(out, '\x1b') {
+		out = tmuxClientCPRReplyRe.ReplaceAll(out, nil)
+	}
+	return out
 }
 
 type tmuxPaneState struct {
-	Cols        int
-	Rows        int
-	CursorX     int
-	CursorY     int
-	AlternateOn bool
-	CursorShown bool
-	WindowPanes int
-	Resizable   bool
+	SessionID    string
+	WindowID     string
+	Cols         int
+	Rows         int
+	CursorX      int
+	CursorY      int
+	AlternateOn  bool
+	CursorShown  bool
+	WindowPanes  int
+	WindowLinked bool
+	Resizable    bool
+}
+
+func (st tmuxPaneState) matchesTarget(cfg service.PaneStreamConfig) bool {
+	if st.SessionID == "" || st.WindowID == "" {
+		return false
+	}
+	return st.SessionID == cfg.SessionID && st.WindowID == cfg.WindowID
 }
 
 func runTmuxPaneQuery(ctx context.Context, cfg service.PaneStreamConfig, args ...string) ([]byte, error) {
-	argv := make([]string, 0, len(args)+2)
+	argv := []string{}
 	if cfg.Socket != "" {
 		argv = append(argv, "-S", cfg.Socket)
 	}
@@ -322,24 +451,34 @@ func runTmuxPaneQuery(ctx context.Context, cfg service.PaneStreamConfig, args ..
 
 func queryTmuxPaneState(ctx context.Context, cfg service.PaneStreamConfig) tmuxPaneState {
 	st := tmuxPaneState{CursorShown: true}
-	out, err := runTmuxPaneQuery(ctx, cfg, "display-message", "-p", "-t", cfg.PaneID, "#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{cursor_flag}\t#{window_panes}")
+	out, err := runTmuxPaneQuery(ctx, cfg, "display-message", "-p", "-t", cfg.PaneID, "#{session_id}\t#{window_id}\t#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{cursor_flag}\t#{window_panes}\t#{window_linked}")
 	if err == nil {
-		if f := strings.SplitN(strings.TrimSpace(string(out)), "\t", 7); len(f) == 7 {
-			st.Cols, _ = strconv.Atoi(f[0])
-			st.Rows, _ = strconv.Atoi(f[1])
-			st.CursorX, _ = strconv.Atoi(f[2])
-			st.CursorY, _ = strconv.Atoi(f[3])
-			st.AlternateOn = f[4] == "1"
-			st.CursorShown = f[5] != "0"
-			st.WindowPanes, _ = strconv.Atoi(f[6])
+		if f := strings.SplitN(strings.TrimSpace(string(out)), "\t", 10); len(f) == 10 {
+			st.SessionID = f[0]
+			st.WindowID = f[1]
+			st.Cols, _ = strconv.Atoi(f[2])
+			st.Rows, _ = strconv.Atoi(f[3])
+			st.CursorX, _ = strconv.Atoi(f[4])
+			st.CursorY, _ = strconv.Atoi(f[5])
+			st.AlternateOn = f[6] == "1"
+			st.CursorShown = f[7] != "0"
+			st.WindowPanes, _ = strconv.Atoi(f[8])
+			st.WindowLinked = f[9] == "1"
 		}
 	}
-	if st.WindowPanes == 1 {
-		cOut, cErr := runTmuxPaneQuery(ctx, cfg, "list-clients", "-t", cfg.SessionID, "-F", "#{client_control_mode}")
+	if st.matchesTarget(cfg) && st.WindowPanes == 1 && !st.WindowLinked {
+		cOut, cErr := runTmuxPaneQuery(ctx, cfg, "list-clients", "-F", "#{client_control_mode}\t#{session_id}\t#{window_id}")
 		if cErr == nil {
 			interactive := 0
 			for _, ln := range strings.Split(strings.TrimSpace(string(cOut)), "\n") {
-				if ln != "" && ln != "1" {
+				if ln == "" {
+					continue
+				}
+				cf := strings.SplitN(ln, "\t", 3)
+				if len(cf) != 3 || cf[0] == "1" {
+					continue
+				}
+				if cf[1] == cfg.SessionID || cf[2] == cfg.WindowID {
 					interactive++
 				}
 			}
@@ -347,6 +486,24 @@ func queryTmuxPaneState(ctx context.Context, cfg service.PaneStreamConfig) tmuxP
 		}
 	}
 	return st
+}
+
+func queryTmuxWindowSizeOption(ctx context.Context, cfg service.PaneStreamConfig) string {
+	target := cfg.SessionID + ":" + cfg.WindowID
+	out, err := runTmuxPaneQuery(ctx, cfg, "show-window-options", "-t", target, "-v", "window-size")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func restoreTmuxWindowSizeOption(ctx context.Context, cfg service.PaneStreamConfig, orig string) {
+	target := cfg.SessionID + ":" + cfg.WindowID
+	if orig == "" {
+		_, _ = runTmuxPaneQuery(ctx, cfg, "set-window-option", "-t", target, "-u", "window-size")
+		return
+	}
+	_, _ = runTmuxPaneQuery(ctx, cfg, "set-window-option", "-t", target, "window-size", orig)
 }
 
 func resizeDetachedTmuxWindow(ctx context.Context, cfg service.PaneStreamConfig, cols, rows int) error {

@@ -153,7 +153,7 @@ func TestTerminalReaderDeadlinesAndBuffering(t *testing.T) {
 		write("q")
 		expect(ev{t: evRune, r: 'q'})
 	}
-	for _, r := range "界🙂" {
+	for _, r := range "界\U0001f642" {
 		for _, b := range []byte(string(r)) {
 			write(string([]byte{b}))
 			time.Sleep(3 * escSeqTimeout)
@@ -165,11 +165,11 @@ func TestTerminalReaderDeadlinesAndBuffering(t *testing.T) {
 		time.Sleep(escSeqTimeout / 4)
 	}
 	expect(ev{t: evMouse, m: mouseEvent{x: 119, y: 39, action: mouseDrag}})
-	burst := strings.Repeat("界🙂\x1b[A", 300)
+	burst := strings.Repeat("界\U0001f642\x1b[A", 300)
 	write(burst)
 	for range 300 {
 		expect(ev{t: evRune, r: '界'})
-		expect(ev{t: evRune, r: '🙂'})
+		expect(ev{t: evRune, r: '\U0001f642'})
 		expect(ev{t: evUp})
 	}
 	write("z")

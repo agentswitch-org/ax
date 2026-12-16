@@ -15,8 +15,8 @@ func TestFitPreservesWholeGraphemes(t *testing.T) {
 		width int
 		want  string
 	}{
-		{"a👩‍💻Z", 3, "a👩‍💻"},
-		{"\x1b[32ma👩‍💻Z\x1b[0m", 3, "a👩‍💻"},
+		{"a\U0001f469\u200d\U0001f4bbZ", 3, "a\U0001f469\u200d\U0001f4bb"},
+		{"\x1b[32ma\U0001f469\u200d\U0001f4bbZ\x1b[0m", 3, "a\U0001f469\u200d\U0001f4bb"},
 		{"\x1b[32mabcdef", 3, "abc"},
 		{"éxy", 1, "é"},
 		{"a界b", 2, "a"},

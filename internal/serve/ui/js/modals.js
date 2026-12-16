@@ -581,11 +581,13 @@ function defaultDirForNewSession(m) {
   return (m.dirChoices || [])[0] || (m.hostState && m.hostState.home) || "";
 }
 
-const FORK_WRITABLE_HARNESSES = new Set(["claude", "codex", "pi", "agy", "antigravity"]);
+const FORK_UNWRITABLE_HARNESSES = new Set(["shell", "grok", "opencode"]);
 
 function filterForkHarnesses(list) {
-  const out = (list || []).filter((h) => FORK_WRITABLE_HARNESSES.has(String(h || "").toLowerCase()));
-  return out.length ? out : ["claude", "codex", "pi", "agy"];
+  return (list || []).filter((h) => {
+    const lo = String(h || "").trim().toLowerCase();
+    return lo && !FORK_UNWRITABLE_HARNESSES.has(lo);
+  });
 }
 
 export function openForkSessionModal(srcSession) {

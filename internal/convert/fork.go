@@ -176,7 +176,12 @@ func loadOpenCodeForFork(source session.Session) (Conversation, error) {
 
 func loadFallbackTurnsForFork(format string, source session.Session) (Conversation, error) {
 	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-	turns := session.RecentTextForSession(format, source.ID, source.File, 500, false)
+	const maxFallbackTurns = 500
+	turns := session.RecentTextForSession(format, source.ID, source.File, maxFallbackTurns+1, false)
+	if len(turns) > maxFallbackTurns {
+		turns = turns[len(turns)-maxFallbackTurns:]
+		c.Losses["older turns omitted (fallback export capped at 500 turns)"]++
+	}
 	for _, t := range turns {
 		if t.Role != "user" && t.Role != "assistant" {
 			continue

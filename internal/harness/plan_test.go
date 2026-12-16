@@ -135,3 +135,39 @@ func TestCodexGlobalFlagsBeforeSubcommand(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanLaunchAndResumeRejectShellInjectionArgs(t *testing.T) {
+	hArgv := config.Harness{
+		Name:       "codex",
+		Format:     "codex",
+		LaunchArgv: []string{"codex"},
+		ResumeArgv: []string{"codex", "resume", "{id}"},
+	}
+	if _, err := PlanLaunch(config.Config{}, hArgv, LaunchPlanOptions{RawArgs: `--flag "unterminated`}); err == nil {
+		t.Fatal("expected PlanLaunch to reject malformed RawArgs")
+	}
+	if _, err := PlanResume(config.Config{}, hArgv, session.Session{Details: session.Details{ID: "s1"}}, ResumePlanOptions{Args: `--flag "unterminated`}); err == nil {
+		t.Fatal("expected PlanResume to reject malformed Args")
+	}
+
+	hLegacy := config.Harness{
+		Name:   "custom",
+		Format: "codex",
+		Launch: "custom-bin {args}",
+		Resume: "custom-bin resume {id} {args}",
+	}
+	lp, err := PlanLaunch(config.Config{}, hLegacy, LaunchPlanOptions{RawArgs: `--msg '; id'`})
+	if err != nil {
+		t.Fatalf("PlanLaunch legacy: %v", err)
+	}
+	if strings.Contains(lp.ShellCmd, " --msg ; id") || !strings.Contains(lp.ShellCmd, `'; id'`) {
+		t.Fatalf("legacy launch command did not quote args safely: %q", lp.ShellCmd)
+	}
+	rp, err := PlanResume(config.Config{}, hLegacy, session.Session{Details: session.Details{ID: "s1"}}, ResumePlanOptions{Args: `--msg '; id'`})
+	if err != nil {
+		t.Fatalf("PlanResume legacy: %v", err)
+	}
+	if strings.Contains(rp.ShellCmd, " --msg ; id") || !strings.Contains(rp.ShellCmd, `'; id'`) {
+		t.Fatalf("legacy resume command did not quote args safely: %q", rp.ShellCmd)
+	}
+}

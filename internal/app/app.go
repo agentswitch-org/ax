@@ -1231,7 +1231,7 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 		}
 	}
 	// If the chosen Location's parent/window name references a configured host
-	// (e.g. tmux session "Lab cx-001"), put that host first as the default.
+	// (e.g. tmux session "Lab worker-a"), put that host first as the default.
 	if inferred := inferHostFromLocation(dst.Location, names); inferred != "" {
 		names = slices.DeleteFunc(names, func(n string) bool { return n == inferred })
 		names = append([]string{inferred}, names...)
@@ -1291,7 +1291,7 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 }
 
 // inferHostFromLocation checks whether a mux Location's parent or window label
-// references a configured remote host name (for example "Lab cx-001" -> "cx-001").
+// references a configured remote host name (for example "Lab worker-a" -> "worker-a").
 func inferHostFromLocation(loc mux.Location, hosts []string) string {
 	haystack := strings.ToLower(strings.TrimSpace(loc.Session + " " + loc.Window))
 	if haystack == "" {

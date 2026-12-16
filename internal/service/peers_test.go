@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -26,7 +27,7 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 			return config.Config{
 				Mux: "none",
 				Hosts: []config.Host{
-					{Name: "cx-001", Transport: "ssh cx-001"},
+					{Name: "worker-a", Transport: "ssh worker-a"},
 					{Name: "offline-box", Transport: "ssh offline-box"},
 				},
 			}, nil
@@ -49,7 +50,7 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 			}()
 			return wire.Report{
 				SchemaVersion: wire.SchemaVersion,
-				Hostname:      "cx-001",
+				Hostname:      "worker-a",
 				ActiveMuxes:   []string{"tmux"},
 				Sessions: []wire.Session{
 					{
@@ -58,7 +59,7 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 					},
 					{
 						// Transitively forwarded session from a third host must be dropped!
-						Details: session.Details{ID: "cx-004/forwarded-99", Harness: "claude", Name: "Should drop"},
+						Details: session.Details{ID: "worker-b/forwarded-99", Harness: "claude", Name: "Should drop"},
 						Runtime: state.Runtime{State: state.Live},
 					},
 				},
@@ -71,7 +72,7 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 						Window:      "codex",
 						DisplayName: "codex",
 						DisplayPath: "work / codex",
-						Agents:      []string{"rem-1", "cx-004/forwarded-99"},
+						Agents:      []string{"rem-1", "worker-b/forwarded-99"},
 						Dirs:        []string{"/home/worker/proj"},
 					},
 				},
@@ -101,23 +102,23 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if snap2.PeerStatus["cx-001"] == "online" {
+		if snap2.PeerStatus["worker-a"] == "online" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	if snap2.PeerStatus["cx-001"] != "online" {
-		t.Fatalf("cx-001 peer status = %q, want online", snap2.PeerStatus["cx-001"])
+	if snap2.PeerStatus["worker-a"] != "online" {
+		t.Fatalf("worker-a peer status = %q, want online", snap2.PeerStatus["worker-a"])
 	}
 	var foundRem, foundForwarded bool
 	var remLocKey string
 	for _, s := range snap2.Sessions {
-		if s.Host == "cx-001" && s.ID == "rem-1" {
+		if s.Host == "worker-a" && s.ID == "rem-1" {
 			foundRem = true
 			remLocKey = s.LocationKey
 		}
-		if s.ID == "cx-004/forwarded-99" {
+		if s.ID == "worker-b/forwarded-99" {
 			foundForwarded = true
 		}
 	}
@@ -127,14 +128,14 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 	if foundForwarded {
 		t.Fatalf("transitively forwarded session was not stripped")
 	}
-	if len(snap2.Locations) != 1 || !snap2.Locations[0].Remote || snap2.Locations[0].Host != "cx-001" {
+	if len(snap2.Locations) != 1 || !snap2.Locations[0].Remote || snap2.Locations[0].Host != "worker-a" {
 		t.Fatalf("unexpected peer locations: %+v", snap2.Locations)
 	}
 	if remLocKey != snap2.Locations[0].Key {
 		t.Fatalf("remote session LocationKey = %q, want %q", remLocKey, snap2.Locations[0].Key)
 	}
-	if len(snap2.Locations[0].Agents) != 1 || snap2.Locations[0].Agents[0] != "cx-001/rem-1" {
-		t.Fatalf("remote location agents = %v, want [cx-001/rem-1]", snap2.Locations[0].Agents)
+	if len(snap2.Locations[0].Agents) != 1 || snap2.Locations[0].Agents[0] != "worker-a/rem-1" {
+		t.Fatalf("remote location agents = %v, want [worker-a/rem-1]", snap2.Locations[0].Agents)
 	}
 
 	// Mutating a remote peer Location locally must be rejected cleanly.
@@ -247,7 +248,7 @@ func TestSharedPeerTargetSelectsExactSession(t *testing.T) {
 
 func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	host := config.Host{Name: "cx-001", Transport: "ssh cx-001", Ax: "/home/worker/.local/bin/ax"}
+	host := config.Host{Name: "worker-a", Transport: "ssh worker-a", Ax: "/home/ops/.local/bin/ax"}
 	cfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
 	svc := New(Options{
 		Mux:        mux.New("none"),
@@ -264,8 +265,8 @@ func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 	svc.refreshPeerAsync(host)
 
 	// Unlocated live remote peer session must still report Live: true in SessionTargetLayout.
-	layout, err := svc.SessionTargetLayout(t.Context(), "cx-001/qwen-1")
-	if err != nil || !layout.Live || layout.ActivePaneID != "remote:cx-001/qwen-1" {
+	layout, err := svc.SessionTargetLayout(t.Context(), "worker-a/qwen-1")
+	if err != nil || !layout.Live || layout.ActivePaneID != "remote:worker-a/qwen-1" {
 		t.Fatalf("unexpected remote SessionTargetLayout: %+v err=%v", layout, err)
 	}
 
@@ -275,20 +276,20 @@ func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 		gotArgv = slices.Clone(argv)
 		return nil, nil
 	}))
-	if err := svc.Send(t.Context(), SendOptions{ID: "cx-001/qwen-1", Text: "hello qwen", Enter: true}); err != nil {
+	if err := svc.Send(t.Context(), SendOptions{ID: "worker-a/qwen-1", Text: "hello qwen", Enter: true}); err != nil {
 		t.Fatalf("Send(peer) failed: %v", err)
 	}
-	wantSend := []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "cx-001", "'/home/worker/.local/bin/ax' 'send' 'qwen-1' '--' 'hello qwen'"}
+	wantSend := []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "worker-a", "'/home/ops/.local/bin/ax' 'send' 'qwen-1' '--' 'hello qwen'"}
 	if !slices.Equal(gotArgv, wantSend) {
 		t.Fatalf("Send(peer) argv = %q, want %q", gotArgv, wantSend)
 	}
 
 	// PlanSessionTerminal builds an interactive SSH attach plan without requiring a local mux.
-	plan, err := svc.PlanSessionTerminal(t.Context(), "cx-001/qwen-1", TerminalOptions{})
+	plan, err := svc.PlanSessionTerminal(t.Context(), "worker-a/qwen-1", TerminalOptions{})
 	if err != nil {
 		t.Fatalf("PlanSessionTerminal(peer) failed: %v", err)
 	}
-	wantTerm := []string{"ssh", "-t", "cx-001", "'/home/worker/.local/bin/ax' 'attach' 'qwen-1'"}
+	wantTerm := []string{"ssh", "-t", "worker-a", "'/home/ops/.local/bin/ax' 'attach' 'qwen-1'"}
 	if plan.Mode != "remote-ssh" || !slices.Equal(plan.Argv, wantTerm) {
 		t.Fatalf("PlanSessionTerminal(peer) = %+v, want Mode=remote-ssh Argv=%q", plan, wantTerm)
 	}
@@ -580,5 +581,32 @@ func TestPeerPendingLaunchSurvivesFailedRefreshAndNodeIDDedup(t *testing.T) {
 	svc.peers.mu.Unlock()
 	if _, err := svc.Search(t.Context(), "needle", 20); err == nil {
 		t.Fatalf("expected Search error when all configured peers are in backoff outage")
+	}
+}
+
+func TestPeerTurnsFallbackOnExitErrorStderr(t *testing.T) {
+	cfg := config.Config{
+		Hosts: []config.Host{{Name: "worker-a", Transport: "ssh worker-a"}},
+	}
+	calls := 0
+	t.Cleanup(setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			if !strings.Contains(strings.Join(argv, " "), "--trace") {
+				t.Fatalf("expected --trace on first call, got %v", argv)
+			}
+			return nil, &exec.ExitError{Stderr: []byte(`ax read: unknown flag "--trace"` + "\n")}
+		}
+		if strings.Contains(strings.Join(argv, " "), "--trace") {
+			t.Fatalf("expected fallback call without --trace, got %v", argv)
+		}
+		return []byte(`{"id":"s1","turns":[{"seq":1,"role":"user","text":"hello"}]}`), nil
+	}))
+	turns, _, err := peerTurns(t.Context(), cfg, "worker-a", "s1", 20, true)
+	if err != nil {
+		t.Fatalf("peerTurns fallback failed: %v", err)
+	}
+	if calls != 2 || len(turns) != 1 || turns[0].Text != "hello" {
+		t.Fatalf("unexpected fallback result: calls=%d turns=%+v", calls, turns)
 	}
 }

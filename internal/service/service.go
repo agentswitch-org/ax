@@ -105,14 +105,8 @@ type Service struct {
 	targetInv     mux.Inventory
 	targetInvMux  mux.Multiplexer
 	targetInvAt   time.Time
-	verifiedPanes map[string]verifiedPaneSet
 	snapCache     *Snapshot
 	snapCacheAt   time.Time
-}
-
-type verifiedPaneSet struct {
-	panes map[string]bool
-	at    time.Time
 }
 
 // lockSession serializes concurrent mutating operations targeting the same
@@ -1422,6 +1416,11 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if strings.TrimSpace(opts.Args) != "" {
+		if _, err := shell.SplitPosix(strings.TrimSpace(opts.Args)); err != nil {
+			return fmt.Errorf("%w: invalid resume arguments: %v", ErrInvalidInput, err)
+		}
+	}
 	cmd, dir, err := buildResumeCommandWithModel(cfg, h, sess, opts.Model, opts.Yolo, opts.Args)
 	if err != nil {
 		return err
@@ -1491,15 +1490,18 @@ func (s *Service) placeAgentInLocation(cfg config.Config, m mux.Multiplexer, loc
 			req.ExactTitle = true
 		}
 		if handled, pErr := mux.LaunchInParent(m, dst, req); handled {
-			return dst, "", pErr
+			return mux.Location{}, "", pErr
 		}
 		if placed, pid, ok, pErr := placeWithPane(m, dst, req); ok {
+			if !placed.IsTarget() {
+				placed = mux.Location{}
+			}
 			return placed, pid, pErr
 		}
 		if err := m.Open(placeDir, req.Title, cmd, agentID, cmp.Or(dst.Session, dst.SessionID), false); err != nil {
 			return mux.Location{}, "", err
 		}
-		return dst, "", nil
+		return mux.Location{}, "", nil
 	}
 	return mux.Location{}, "", fmt.Errorf("%w: destination location requires a parent session or target", ErrInvalidInput)
 }

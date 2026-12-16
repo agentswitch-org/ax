@@ -141,7 +141,7 @@ func TestReconcileDoesNotDuplicateLinkedPaneSessions(t *testing.T) {
 }
 
 func TestReconcileDoesNotExposeSSHAsHarness(t *testing.T) {
-	locPi := mux.Location{Instance: "1:1", SessionID: "$1", Session: "antigravity", WindowID: "@10", Window: "cx-001:general-research·pi"}
+	locPi := mux.Location{Instance: "1:1", SessionID: "$1", Session: "antigravity", WindowID: "@10", Window: "worker-a:general-research·pi"}
 	locUnknown := mux.Location{Instance: "1:1", SessionID: "$1", Session: "antigravity", WindowID: "@11", Window: "custom-window"}
 	inv := &mux.Inventory{
 		Scope: "tmux:test",
@@ -150,8 +150,8 @@ func TestReconcileDoesNotExposeSSHAsHarness(t *testing.T) {
 			locUnknown.Key(): {Location: locUnknown},
 		},
 		Panes: []mux.Pane{
-			{ID: "%45", Location: locPi, Window: "@10", Locator: "antigravity:10.1", SessionID: "cx-001/559d76e6", Tag: "cx-001/559d76e6", Agent: "ssh", Cmd: "ssh", PID: 101},
-			{ID: "%46", Location: locUnknown, Window: "@11", Locator: "antigravity:11.1", SessionID: "cx-001/other", Tag: "cx-001/other", Agent: "ssh", Cmd: "ssh", PID: 102},
+			{ID: "%45", Location: locPi, Window: "@10", Locator: "antigravity:10.1", SessionID: "worker-a/559d76e6", Tag: "worker-a/559d76e6", Agent: "ssh", Cmd: "ssh", PID: 101},
+			{ID: "%46", Location: locUnknown, Window: "@11", Locator: "antigravity:11.1", SessionID: "worker-a/other", Tag: "worker-a/other", Agent: "ssh", Cmd: "ssh", PID: 102},
 		},
 	}
 	got := reconcile(nil, nil, map[string]bool{"pi": true, "codex": true}, inv, map[string]string{})

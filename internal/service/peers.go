@@ -156,6 +156,23 @@ func peerExecErr(action, host string, err error) error {
 	return fmt.Errorf("%s on %s: %w", action, host, err)
 }
 
+func isUnsupportedTraceFlagErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	check := func(s string) bool {
+		return strings.Contains(s, `unknown flag "--trace"`) || strings.Contains(s, "flag provided but not defined: -trace")
+	}
+	if check(err.Error()) {
+		return true
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && check(string(ee.Stderr)) {
+		return true
+	}
+	return false
+}
+
 func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, error) {
 	h, ok := findConfiguredHost(cfg, host)
 	if !ok || !validPeerSessionID(id) {
@@ -172,7 +189,7 @@ func peerTurns(ctx context.Context, cfg config.Config, host, id string, limit in
 	pctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
 	out, err := execRemoteHost(pctx, cmd)
 	cancel()
-	if err != nil && includeTools && strings.Contains(err.Error(), `unknown flag "--trace"`) {
+	if err != nil && includeTools && isUnsupportedTraceFlagErr(err) {
 		fallbackCmd, fErr := remoteAXCommand(h, false, "read", id, "--limit", strconv.Itoa(limit), "--format", "json")
 		if fErr != nil {
 			return nil, session.LiveStatus{}, fErr

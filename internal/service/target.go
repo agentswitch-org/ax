@@ -155,63 +155,8 @@ func canBatchTmuxQueries() bool {
 	return reflect.ValueOf(tmuxQueryRunner).Pointer() == reflect.ValueOf(defaultTmuxQueryRunner).Pointer()
 }
 
-func verifiedWindowKey(sock, sid, wid string) string {
-	return sock + "\x00" + sid + "\x00" + wid
-}
-
-func (s *Service) hasVerifiedPane(sock, sid, wid, pid string) bool {
-	s.targetCacheMu.Lock()
-	defer s.targetCacheMu.Unlock()
-	if s.verifiedPanes == nil {
-		return false
-	}
-	entry, ok := s.verifiedPanes[verifiedWindowKey(sock, sid, wid)]
-	if !ok || time.Since(entry.at) > 2*time.Second {
-		return false
-	}
-	if pid == "" {
-		return len(entry.panes) > 0
-	}
-	return entry.panes[pid]
-}
-
-func (s *Service) recordVerifiedPanes(sock, sid, wid string, paneIDs []string) {
-	if sid == "" || wid == "" || len(paneIDs) == 0 {
-		return
-	}
-	set := make(map[string]bool, len(paneIDs))
-	for _, p := range paneIDs {
-		if p != "" {
-			set[p] = true
-		}
-	}
-	if len(set) == 0 {
-		return
-	}
-	s.targetCacheMu.Lock()
-	if s.verifiedPanes == nil {
-		s.verifiedPanes = map[string]verifiedPaneSet{}
-	}
-	s.verifiedPanes[verifiedWindowKey(sock, sid, wid)] = verifiedPaneSet{panes: set, at: time.Now()}
-	s.targetCacheMu.Unlock()
-}
-
-func (s *Service) recordVerifiedRawPanes(sock, sid, wid string, raw []rawTmuxPane) {
-	if len(raw) == 0 {
-		return
-	}
-	ids := make([]string, 0, len(raw))
-	for _, rp := range raw {
-		ids = append(ids, rp.PaneID)
-	}
-	s.recordVerifiedPanes(sock, sid, wid, ids)
-}
-
 func (s *Service) invalidateTargetCache(sock, sid, wid string) {
 	s.targetCacheMu.Lock()
-	if s.verifiedPanes != nil {
-		delete(s.verifiedPanes, verifiedWindowKey(sock, sid, wid))
-	}
 	s.targetInvAt = time.Time{}
 	s.targetCacheMu.Unlock()
 }
@@ -263,20 +208,11 @@ func (s *Service) verifiedTmuxTargetWithMux(ctx context.Context, m mux.Multiplex
 	if err != nil {
 		return PaneStreamConfig{}, fmt.Errorf("tmux not found in PATH: %w", err)
 	}
-	if allowCache && s.hasVerifiedPane(sock, loc.SessionID, loc.WindowID, pid) {
-		return PaneStreamConfig{
-			TmuxBin:   tmuxBin,
-			Socket:    sock,
-			SessionID: loc.SessionID,
-			WindowID:  loc.WindowID,
-			PaneID:    pid,
-		}, nil
-	}
-	canonSession, canonWindow, canonPane, allPanes, err := verifyPaneInTarget(ctx, tmuxBin, sock, loc.SessionID, loc.WindowID, pid)
+	canonSession, canonWindow, canonPane, _, err := verifyPaneInTarget(ctx, tmuxBin, sock, loc.SessionID, loc.WindowID, pid)
 	if err != nil {
+		s.invalidateTargetCache(sock, loc.SessionID, loc.WindowID)
 		return PaneStreamConfig{}, err
 	}
-	s.recordVerifiedPanes(sock, canonSession, canonWindow, allPanes)
 	return PaneStreamConfig{
 		TmuxBin:   tmuxBin,
 		Socket:    sock,
@@ -481,7 +417,6 @@ func (s *Service) finishTmuxTargetLayout(cfg config.Config, snap Snapshot, loc m
 		s.invalidateTargetCache(target.Socket, target.SessionID, target.WindowID)
 		return TargetLayout{}, fmt.Errorf("%w: target %q is closed", ErrNotFound, label)
 	}
-	s.recordVerifiedRawPanes(target.Socket, target.SessionID, target.WindowID, rawPanes)
 	return assembleTmuxTargetLayout(cfg, snap, normLoc, label, siblings, rawPanes, preferPaneID), nil
 }
 
@@ -517,7 +452,6 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 			s.invalidateTargetCache(target.Socket, target.SessionID, target.WindowID)
 			return TargetLayout{}, fmt.Errorf("%w: target %q is closed", ErrNotFound, label)
 		}
-		s.recordVerifiedRawPanes(target.Socket, target.SessionID, target.WindowID, rawPanes)
 		return assembleTmuxTargetLayout(cfg, snap, normLoc, label, siblings, rawPanes, preferPaneID), nil
 	}
 
@@ -646,8 +580,7 @@ func queryTmuxWindowPanes(ctx context.Context, tmuxBin, socket, windowID string)
 }
 
 func runTmuxActionAndListPanes(ctx context.Context, tmuxBin, socket, windowTarget string, actionArgs []string) ([]rawTmuxPane, error) {
-	args := make([]string, 0, len(actionArgs)+7)
-	args = append(args, "-u")
+	args := []string{"-u"}
 	args = append(args, actionArgs...)
 	args = append(args, ";", "list-panes", "-t", windowTarget, "-F", tmuxWindowPanesFormat)
 	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, args...)
@@ -912,8 +845,8 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		}
 	}
 
-	allowVerifyCache := opts.Action == "resize_pane" || opts.Action == "focus_pane" || opts.Action == "zoom_pane" || opts.Action == "swap_pane" || opts.Action == "next_layout" || opts.Action == "next_target" || opts.Action == "prev_target"
-	target, err := s.verifiedTmuxTargetWithMux(ctx, m, loc, paneID, allowVerifyCache)
+	allowSocketCache := opts.Action == "resize_pane" || opts.Action == "focus_pane" || opts.Action == "zoom_pane" || opts.Action == "swap_pane" || opts.Action == "next_layout" || opts.Action == "next_target" || opts.Action == "prev_target"
+	target, err := s.verifiedTmuxTargetWithMux(ctx, m, loc, paneID, allowSocketCache)
 	if err != nil {
 		return TargetLayout{}, err
 	}

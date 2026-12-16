@@ -401,13 +401,13 @@ listen = "0.0.0.0:7742"
 allow_remote = true
 read_only = false
 poll = "2s"
-public_url = "https://ax.zng.ninja/"
+public_url = "https://ax.example.com/"
 trusted_proxies = ["127.0.0.1/32", "10.0.0.5", "100.64.0.0/10"]
-trusted_origins = ["https://ax.zng.ninja/"]
+trusted_origins = ["https://ax.example.com/"]
 token_auth = false
 
 [[server.user]]
-username = "noah"
+username = "alice"
 password_hash = "pbkdf2-sha256$210000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA"
 read_only = false
 
@@ -424,8 +424,8 @@ logout_url = "/oauth2/sign_out"
 issuer_url = "https://login.microsoftonline.com/tenant/v2.0/"
 client_id = "app-client-id"
 client_secret_env = "AX_SSO_SECRET"
-allowed_users = ["noah@zng.ninja"]
-read_only_users = ["viewer@zng.ninja"]
+allowed_users = ["alice@example.com"]
+read_only_users = ["viewer@example.com"]
 `
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -442,13 +442,13 @@ read_only_users = ["viewer@zng.ninja"]
 	if sc.Listen != "0.0.0.0:7742" || !sc.AllowRemote || sc.TokenAuthOn() {
 		t.Fatalf("unexpected server basics: %+v", sc)
 	}
-	if sc.PublicURL != "https://ax.zng.ninja" {
+	if sc.PublicURL != "https://ax.example.com" {
 		t.Fatalf("public_url trailing slash not trimmed: %q", sc.PublicURL)
 	}
-	if len(sc.TrustedProxies) != 3 || len(sc.TrustedOrigins) != 1 || sc.TrustedOrigins[0] != "https://ax.zng.ninja" {
+	if len(sc.TrustedProxies) != 3 || len(sc.TrustedOrigins) != 1 || sc.TrustedOrigins[0] != "https://ax.example.com" {
 		t.Fatalf("unexpected proxy/origin lists: %+v %+v", sc.TrustedProxies, sc.TrustedOrigins)
 	}
-	if len(sc.Users) != 2 || sc.Users[0].Username != "noah" || !sc.Users[1].ReadOnly {
+	if len(sc.Users) != 2 || sc.Users[0].Username != "alice" || !sc.Users[1].ReadOnly {
 		t.Fatalf("unexpected server users: %+v", sc.Users)
 	}
 	if !sc.SSO.HasHeader() || !sc.SSO.HasOIDC() || sc.SSO.IssuerURL != "https://login.microsoftonline.com/tenant/v2.0" {

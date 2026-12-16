@@ -122,7 +122,7 @@ func TestPadMaintainsCellWidth(t *testing.T) {
 }
 
 func TestFitKeepsConfiguredCharacterWidths(t *testing.T) {
-	for _, text := range []string{"αβγ", "界界", "a👩‍💻Z", "éxy"} {
+	for _, text := range []string{"αβγ", "界界", "a\U0001f469\u200d\U0001f4bbZ", "e\u0301xy"} {
 		for width := 0; width < 8; width++ {
 			got := Fit("\x1b[31m"+text, width)
 			want := terminal.Truncate(text, width, "")

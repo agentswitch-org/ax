@@ -150,26 +150,40 @@ func (a *TokenAuthenticator) Logout(w http.ResponseWriter, r *http.Request) erro
 
 func safeRelativeReturnPath(raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" || !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") || strings.ContainsAny(s, "\\\x00\r\n") {
+	if s == "" || strings.ContainsAny(s, "\\\x00\r\n") {
 		return "/"
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Scheme != "" || u.Host != "" {
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" {
 		return "/"
 	}
-	if u.Path != "/" && u.Path != "/target" && !strings.HasPrefix(u.Path, "/s/") {
-		return "/"
-	}
-	escPath := u.EscapedPath()
-	if escPath == "" || !strings.HasPrefix(escPath, "/") || strings.HasPrefix(escPath, "//") {
+	var destPath string
+	switch {
+	case u.Path == "/":
+		destPath = "/"
+	case u.Path == "/target":
+		destPath = "/target"
+	case strings.HasPrefix(u.Path, "/s/"):
+		tail := strings.TrimPrefix(u.Path, "/s/")
+		segs := strings.Split(tail, "/")
+		if len(segs) == 0 || len(segs) > 4 {
+			return "/"
+		}
+		clean := make([]string, 0, len(segs))
+		for _, seg := range segs {
+			if seg == "" || seg == "." || seg == ".." {
+				return "/"
+			}
+			clean = append(clean, seg)
+		}
+		destPath = "/s/" + strings.Join(clean, "/")
+	default:
 		return "/"
 	}
 	q := u.Query()
 	q.Del("token")
-	if enc := q.Encode(); enc != "" {
-		return escPath + "?" + enc
-	}
-	return escPath
+	dest := &url.URL{Path: destPath, RawQuery: q.Encode()}
+	return dest.RequestURI()
 }
 
 func (a *TokenAuthenticator) HandleQueryLogin(w http.ResponseWriter, r *http.Request) bool {

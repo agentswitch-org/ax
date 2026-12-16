@@ -133,6 +133,12 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 	if _, err := svc.OpenSessionMedia(ctx, "sess-media", escapeLink); err == nil {
 		t.Fatal("expected symlink escape outside session root to be rejected")
 	}
+	if _, err := svc.OpenSessionMedia(ctx, "sess-media", `\\evil-host\share\photo.png`); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for UNC backslash media path, got %v", err)
+	}
+	if _, err := svc.OpenSessionMedia(ctx, "sess-media", `//evil-host/share/photo.png`); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for UNC slash media path, got %v", err)
+	}
 }
 
 func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
@@ -162,10 +168,10 @@ func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
 		if idx >= 0 {
 			rest := cmdStr[idx+len(" _ '"):]
 			if end := strings.IndexByte(rest, '\''); end >= 0 {
-				return []byte("/home/worker/.local/state/ax/uploads/" + rest[:end] + "\n"), nil
+				return []byte("/home/ops/.local/state/ax/uploads/" + rest[:end] + "\n"), nil
 			}
 		}
-		return []byte("/home/worker/.local/state/ax/uploads/fallback-notes.txt\n"), nil
+		return []byte("/home/ops/.local/state/ax/uploads/fallback-notes.txt\n"), nil
 	}
 	remoteHostExec = func(_ context.Context, argv []string) ([]byte, error) {
 		cleanupCalls++
@@ -215,14 +221,14 @@ func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SaveSessionAttachment(remote): %v", err)
 	}
-	if !strings.HasPrefix(att.Path, "/home/worker/.local/state/ax/uploads/") || !strings.HasSuffix(att.Path, "-notes.txt") {
+	if !strings.HasPrefix(att.Path, "/home/ops/.local/state/ax/uploads/") || !strings.HasSuffix(att.Path, "-notes.txt") {
 		t.Fatalf("unexpected remote path: %+v", att)
 	}
 	if !bytes.Equal(gotStdin, payload) || len(gotArgv) == 0 || gotArgv[0] != "ssh" || !strings.HasPrefix(gotArgv[len(gotArgv)-1], "sh -c ") {
 		t.Fatalf("unexpected remote exec: argv=%v stdin=%q", gotArgv, string(gotStdin))
 	}
 
-	maliciousResp = "banner\n/home/worker/.local/state/ax/uploads/bad\x1b[31m-notes.txt\n"
+	maliciousResp = "banner\n/home/ops/.local/state/ax/uploads/bad\x1b[31m-notes.txt\n"
 	if _, err := svc.SaveSessionAttachment(context.Background(), "worker-a/r1", "notes.txt", "text/plain", payload); err == nil {
 		t.Fatal("expected multiline/control remote staged path to be rejected")
 	}

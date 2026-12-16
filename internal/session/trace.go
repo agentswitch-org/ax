@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"database/sql"
@@ -82,17 +83,14 @@ func readTailOrFullTrace(path string, limit int, parse func(io.Reader) []Turn) [
 	if info.Size() > traceTailBytes {
 		start := info.Size() - traceTailBytes
 		if _, err := f.Seek(start, io.SeekStart); err == nil {
-			var skipBuf [1]byte
+			br := bufio.NewReaderSize(f, 64*1024)
 			for {
-				n, rErr := f.Read(skipBuf[:])
-				if n > 0 && skipBuf[0] == '\n' {
-					break
-				}
-				if rErr != nil {
+				_, rErr := br.ReadSlice('\n')
+				if rErr != bufio.ErrBufferFull {
 					break
 				}
 			}
-			turns := parse(f)
+			turns := parse(br)
 			if len(turns) >= limit {
 				return turns[len(turns)-limit:]
 			}
@@ -101,7 +99,7 @@ func readTailOrFullTrace(path string, limit int, parse func(io.Reader) []Turn) [
 			return nil
 		}
 	}
-	turns := parse(f)
+	turns := parse(bufio.NewReaderSize(f, 64*1024))
 	if limit > 0 && len(turns) > limit {
 		return turns[len(turns)-limit:]
 	}
@@ -601,18 +599,20 @@ func readAntigravityTrace(r io.Reader) []Turn {
 	dec := newRecordDecoder[agyTraceRec](r)
 	ts := newTraceStream()
 	type batchEntry struct {
-		loc       traceLoc
+		callID    string
 		hasItem   bool
 		isPlan    bool
 		done      bool
 		startedAt time.Time
 	}
 	var batch []batchEntry
-	bgTasks := map[string]traceLoc{}
+	bgTasks := map[string]string{}
+	bgCallIDs := map[string]bool{}
+	nextCallSeq := 0
 	settleBatch := func() {
 		for i := range batch {
-			if !batch[i].done && batch[i].hasItem {
-				ts.updateAt(batch[i].loc, func(it *TraceItem) {
+			if !batch[i].done && batch[i].hasItem && !bgCallIDs[batch[i].callID] {
+				ts.updateByID(batch[i].callID, func(it *TraceItem) {
 					if it.Status == "running" {
 						it.Status = "done"
 					}
@@ -632,9 +632,10 @@ func readAntigravityTrace(r io.Reader) []Turn {
 			ts.addMessage("user", text, at, "", nil)
 		case "SYSTEM_MESSAGE":
 			if taskID, st, out, durMs, ok := parseAgyTaskCompletion(rec.Content); ok {
-				if loc, exists := bgTasks[taskID]; exists {
+				if callID, exists := bgTasks[taskID]; exists {
 					delete(bgTasks, taskID)
-					ts.updateAt(loc, func(it *TraceItem) {
+					delete(bgCallIDs, callID)
+					ts.updateByID(callID, func(it *TraceItem) {
 						it.Status = st
 						if out != "" {
 							it.Output = clipTraceBody(out, maxTraceBodyBytes)
@@ -660,8 +661,11 @@ func readAntigravityTrace(r io.Reader) []Turn {
 					if tc.Name == "update_steps" {
 						steps := parseAgyChecklist(tc.Args["steps"])
 						if len(steps) > 0 {
-							loc := ts.addTrace(TraceItem{
+							nextCallSeq++
+							cid := "agy-call-" + strconv.Itoa(nextCallSeq)
+							ts.addTrace(TraceItem{
 								Kind:     "plan",
+								ID:       cid,
 								Name:     tc.Name,
 								Category: "plan",
 								Summary:  planSummary(steps),
@@ -669,7 +673,7 @@ func readAntigravityTrace(r io.Reader) []Turn {
 								Status:   "done",
 								Time:     at,
 							})
-							batch = append(batch, batchEntry{loc: loc, hasItem: true, isPlan: true, startedAt: at})
+							batch = append(batch, batchEntry{callID: cid, hasItem: true, isPlan: true, startedAt: at})
 						} else {
 							batch = append(batch, batchEntry{isPlan: true, startedAt: at})
 						}
@@ -680,8 +684,11 @@ func readAntigravityTrace(r io.Reader) []Turn {
 					if cat == "subagent" {
 						kind = "subagent"
 					}
-					loc := ts.addTrace(TraceItem{
+					nextCallSeq++
+					cid := "agy-call-" + strconv.Itoa(nextCallSeq)
+					ts.addTrace(TraceItem{
 						Kind:     kind,
+						ID:       cid,
 						Name:     tc.Name,
 						Category: cat,
 						Summary:  summarizeToolCall(tc.Name, tc.Args, ""),
@@ -689,7 +696,7 @@ func readAntigravityTrace(r io.Reader) []Turn {
 						Status:   "running",
 						Time:     at,
 					})
-					batch = append(batch, batchEntry{loc: loc, hasItem: true, startedAt: at})
+					batch = append(batch, batchEntry{callID: cid, hasItem: true, startedAt: at})
 				}
 			}
 			if body := strings.TrimSpace(rec.Content); body != "" {
@@ -717,10 +724,11 @@ func readAntigravityTrace(r io.Reader) []Turn {
 					} else if strings.EqualFold(rec.Status, "RUNNING") {
 						status = "running"
 						if tid := extractAgyBackgroundTaskID(rec.Content); tid != "" {
-							bgTasks[tid] = batch[i].loc
+							bgTasks[tid] = batch[i].callID
+							bgCallIDs[batch[i].callID] = true
 						}
 					}
-					ts.updateAt(batch[i].loc, func(it *TraceItem) {
+					ts.updateByID(batch[i].callID, func(it *TraceItem) {
 						it.Output = clipTraceBody(outBody, maxTraceBodyBytes)
 						it.Status = status
 						if dur > 0 {
@@ -732,7 +740,13 @@ func readAntigravityTrace(r io.Reader) []Turn {
 			}
 		}
 	}
-	return ts.finish()
+	turns := ts.finish()
+	for _, cid := range bgTasks {
+		ts.updateByID(cid, func(it *TraceItem) {
+			it.Status = "running"
+		})
+	}
+	return turns
 }
 
 type blockTraceContent struct {

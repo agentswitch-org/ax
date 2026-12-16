@@ -29,7 +29,7 @@ func TestForegroundClient(t *testing.T) {
 }
 
 func TestTmuxMoveFollowsWindowIdentityNotName(t *testing.T) {
-	a := Location{Instance: "server", Session: "agentswitch", SessionID: "$1", Window: "cx-001", WindowID: "@6"}
+	a := Location{Instance: "server", Session: "agentswitch", SessionID: "$1", Window: "worker-a", WindowID: "@6"}
 	b := a
 	b.Session, b.SessionID = "Lab", "$3"
 	other := a

@@ -85,6 +85,30 @@ func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	pingEvery := s.pingEvery
+	if pingEvery <= 0 {
+		pingEvery = 25 * time.Second
+	}
+	readTimeout := pingEvery * 3
+	if readTimeout < 75*time.Second {
+		readTimeout = 75 * time.Second
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+
+	isWriteAuthorized := func() bool {
+		if s.readOnly {
+			return false
+		}
+		cur, ok := s.authenticate(r)
+		if !ok || cur.ReadOnly {
+			return false
+		}
+		return true
+	}
+
 	var writeMu sync.Mutex
 	writeJSONMsg := func(v any) error {
 		data, mErr := json.Marshal(v)
@@ -103,10 +127,6 @@ func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
 		return conn.WriteMessage(websocket.PingMessage, nil)
 	}
 
-	pingEvery := s.pingEvery
-	if pingEvery <= 0 {
-		pingEvery = 25 * time.Second
-	}
 	go func() {
 		ticker := time.NewTicker(pingEvery)
 		defer ticker.Stop()
@@ -115,7 +135,7 @@ func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if writeControlPing() != nil {
+				if !isWriteAuthorized() || writeControlPing() != nil {
 					cancel()
 					return
 				}
@@ -128,8 +148,13 @@ func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
 		if rErr != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		if msgType != websocket.TextMessage {
 			continue
+		}
+		if !isWriteAuthorized() {
+			_ = writeJSONMsg(targetControlResp{OK: false, Error: "authentication expired"})
+			return
 		}
 		resp := s.dispatchTargetControlMessage(ctx, data)
 		if writeJSONMsg(resp) != nil {

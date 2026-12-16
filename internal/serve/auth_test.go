@@ -208,7 +208,7 @@ func TestPasswordHashAuthRBACAndRateLimit(t *testing.T) {
 	proxy := DefaultProxyPolicy()
 	cookies := NewSessionCookies(bytes.Repeat([]byte{0x42}, 32), proxy, time.Hour)
 	pwAuth, err := NewPasswordAuthenticator([]PasswordUser{
-		{Username: "noah", PasswordHash: adminHash, ReadOnly: false},
+		{Username: "alice", PasswordHash: adminHash, ReadOnly: false},
 		{Username: "guest", PasswordHash: viewerHash, ReadOnly: true},
 	}, cookies)
 	if err != nil {
@@ -271,7 +271,7 @@ func TestPasswordHashAuthRBACAndRateLimit(t *testing.T) {
 
 	// Repeated failed password logins trigger 429 rate limiting per client IP.
 	for i := 0; i < loginFailureLimit; i++ {
-		badReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth", strings.NewReader(`{"method":"password","username":"noah","password":"bad"}`))
+		badReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth", strings.NewReader(`{"method":"password","username":"alice","password":"bad"}`))
 		badReq.RemoteAddr = "198.51.100.9:5555"
 		badRec := httptest.NewRecorder()
 		srv.ServeHTTP(badRec, badReq)
@@ -279,7 +279,7 @@ func TestPasswordHashAuthRBACAndRateLimit(t *testing.T) {
 			t.Fatalf("failure %d = %d, want 401", i, badRec.Code)
 		}
 	}
-	limitedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth", strings.NewReader(`{"method":"password","username":"noah","password":"s3cr3t-admin-pass"}`))
+	limitedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth", strings.NewReader(`{"method":"password","username":"alice","password":"s3cr3t-admin-pass"}`))
 	limitedReq.RemoteAddr = "198.51.100.9:5555"
 	limitedRec := httptest.NewRecorder()
 	srv.ServeHTTP(limitedRec, limitedReq)
@@ -295,7 +295,7 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 		Mux:           mux.New("none"),
 		IndexSessions: func(config.Config) []session.Session { return nil },
 	})
-	proxy, err := NewProxyPolicy([]string{"127.0.0.1/32", "10.0.0.0/8"}, "https://ax.zng.ninja", []string{"https://extra.zng.ninja"})
+	proxy, err := NewProxyPolicy([]string{"127.0.0.1/32", "10.0.0.0/8"}, "https://ax.example.com", []string{"https://extra.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,8 +303,8 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 		Header:        "X-Auth-Request-Email",
 		Label:         "Entra SSO",
 		LoginURL:      "/oauth2/start?rd=/",
-		AllowedUsers:  []string{"noah@zng.ninja", "viewer@zng.ninja"},
-		ReadOnlyUsers: []string{"viewer@zng.ninja"},
+		AllowedUsers:  []string{"alice@example.com", "viewer@example.com"},
+		ReadOnlyUsers: []string{"viewer@example.com"},
 		Proxy:         proxy,
 	})
 	if err != nil {
@@ -318,7 +318,7 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 	// Untrusted direct caller CANNOT spoof X-Auth-Request-Email or X-Forwarded-Proto.
 	spoofReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions", nil)
 	spoofReq.RemoteAddr = "203.0.113.44:9000"
-	spoofReq.Header.Set("X-Auth-Request-Email", "noah@zng.ninja")
+	spoofReq.Header.Set("X-Auth-Request-Email", "alice@example.com")
 	spoofReq.Header.Set("X-Forwarded-Proto", "https")
 	spoofRec := httptest.NewRecorder()
 	srv.ServeHTTP(spoofRec, spoofReq)
@@ -332,9 +332,9 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 	// Trusted proxy IP (oauth2-proxy in 10.0.0.0/8) authenticates allowed user cleanly.
 	okReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
 	okReq.RemoteAddr = "10.0.0.12:4180"
-	okReq.Header.Set("X-Auth-Request-Email", "noah@zng.ninja")
+	okReq.Header.Set("X-Auth-Request-Email", "alice@example.com")
 	okReq.Header.Set("X-Forwarded-Proto", "https")
-	okReq.Header.Set("X-Forwarded-Host", "ax.zng.ninja")
+	okReq.Header.Set("X-Forwarded-Host", "ax.example.com")
 	okRec := httptest.NewRecorder()
 	srv.ServeHTTP(okRec, okReq)
 	var health struct {
@@ -346,7 +346,7 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 	if err := json.Unmarshal(okRec.Body.Bytes(), &health); err != nil {
 		t.Fatal(err)
 	}
-	if !health.Authenticated || health.ReadOnly || health.Identity.Subject != "noah@zng.ninja" {
+	if !health.Authenticated || health.ReadOnly || health.Identity.Subject != "alice@example.com" {
 		t.Fatalf("unexpected trusted proxy health: %+v", health)
 	}
 	if len(health.AuthMethods) != 1 || health.AuthMethods[0].Type != "oauth2" || health.AuthMethods[0].LoginURL != "/oauth2/start?rd=/" {
@@ -366,8 +366,8 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 	// Read-only user from trusted proxy is denied mutations, while public_url Origin passes sameOrigin.
 	roMut := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/s1/focus", nil)
 	roMut.RemoteAddr = "10.0.0.12:4180"
-	roMut.Header.Set("Origin", "https://ax.zng.ninja")
-	roMut.Header.Set("X-Auth-Request-Email", "viewer@zng.ninja")
+	roMut.Header.Set("Origin", "https://ax.example.com")
+	roMut.Header.Set("X-Auth-Request-Email", "viewer@example.com")
 	roRec := httptest.NewRecorder()
 	srv.ServeHTTP(roRec, roMut)
 	if roRec.Code != http.StatusForbidden {
@@ -376,7 +376,7 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 
 	// Logout returns configured logout_url when Origin matches trusted_origins.
 	outReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
-	outReq.Header.Set("Origin", "https://extra.zng.ninja")
+	outReq.Header.Set("Origin", "https://extra.example.com")
 	outRec := httptest.NewRecorder()
 	srv.ServeHTTP(outRec, outReq)
 	if outRec.Code != http.StatusOK || !strings.Contains(outRec.Body.String(), `"/oauth2/sign_out"`) {
@@ -436,7 +436,7 @@ func TestOIDCPKCECallbackFlow(t *testing.T) {
 		Mux:           mux.New("none"),
 		IndexSessions: func(config.Config) []session.Session { return nil },
 	})
-	proxy, err := NewProxyPolicy([]string{"127.0.0.1/32"}, "https://ax.zng.ninja", nil)
+	proxy, err := NewProxyPolicy([]string{"127.0.0.1/32"}, "https://ax.example.com", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +445,7 @@ func TestOIDCPKCECallbackFlow(t *testing.T) {
 	var (
 		capturedChallenge string
 		capturedNonce     string
-		tokenSubject      = "noah@zng.ninja"
+		tokenSubject      = "alice@example.com"
 		signKey           = priv
 		tokenIssuer       = "https://idp.example.com/v2.0"
 	)
@@ -463,7 +463,7 @@ func TestOIDCPKCECallbackFlow(t *testing.T) {
 				if vals.Get("client_id") != "ax-client" || vals.Get("client_secret") != "top-secret" {
 					return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header)}, nil
 				}
-				if vals.Get("redirect_uri") != "https://ax.zng.ninja/api/v1/auth/callback" {
+				if vals.Get("redirect_uri") != "https://ax.example.com/api/v1/auth/callback" {
 					t.Errorf("unexpected redirect_uri: %q", vals.Get("redirect_uri"))
 				}
 				sum := sha256.Sum256([]byte(vals.Get("code_verifier")))
@@ -491,7 +491,7 @@ func TestOIDCPKCECallbackFlow(t *testing.T) {
 		IssuerURL:     "https://idp.example.com/v2.0",
 		ClientID:      "ax-client",
 		ClientSecret:  "top-secret",
-		AllowedUsers:  []string{"noah@zng.ninja"},
+		AllowedUsers:  []string{"alice@example.com"},
 		ReadOnlyUsers: []string{},
 		Proxy:         proxy,
 		Cookies:       cookies,
@@ -570,7 +570,7 @@ func TestOIDCPKCECallbackFlow(t *testing.T) {
 	if err := json.Unmarshal(hRec.Body.Bytes(), &health); err != nil {
 		t.Fatal(err)
 	}
-	if !health.Authenticated || health.Identity.Subject != "noah@zng.ninja" || health.Identity.Provider != "oidc" {
+	if !health.Authenticated || health.Identity.Subject != "alice@example.com" || health.Identity.Provider != "oidc" {
 		t.Fatalf("unexpected OIDC health: %+v", health)
 	}
 
@@ -618,7 +618,7 @@ func TestCookieRevocationPersistsAcrossRestartAndCredentialRotation(t *testing.T
 	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth", nil)
-	c1.IssueWithFingerprint(rec, req, Identity{Subject: "noah", Provider: "password"}, credentialFingerprint("pw", "hash-v1"))
+	c1.IssueWithFingerprint(rec, req, Identity{Subject: "alice", Provider: "password"}, credentialFingerprint("pw", "hash-v1"))
 	cookie := rec.Result().Cookies()[0]
 
 	authReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions", nil)

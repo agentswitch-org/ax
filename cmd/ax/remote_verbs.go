@@ -459,9 +459,17 @@ func runForkCommand(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 			fmt.Fprintf(stderr, "ax fork: encode result: %v\n", err)
 			return 1
 		}
+		if launch && res.LaunchError != "" {
+			fmt.Fprintf(stderr, "ax fork: created %s, but launch failed: %s\n", res.Key, res.LaunchError)
+			return 1
+		}
 		return 0
 	}
 	fmt.Fprintln(stdout, res.Key)
+	if launch && res.LaunchError != "" {
+		fmt.Fprintf(stderr, "ax fork: launch failed: %s\n", res.LaunchError)
+		return 1
+	}
 	return 0
 }
 
