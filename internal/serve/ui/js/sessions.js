@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, hasTextSelection, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, syncUIPrefsFromSnapshot, themeToggleIconSVG, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, ageOf, api, applyHighlight, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, shortModel, statusHTML, statusRank, stripCompositeJS, syncThemeMeta, syncUIPrefsFromSnapshot, themeToggleIconSVG, tildeTail, turnsSignature, yoloIconSVG } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openTagSessionModal, showModal } from "./modals.js";
@@ -394,10 +394,10 @@ export function renderNavbar() {
   ];
   $("nav-right").innerHTML = right.filter(Boolean).join("");
 
-  $("nav-host-flt")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) cycleHostFilter(); });
-  $("nav-mux-flt")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) cycleMuxFilter(); });
-  $("nav-need")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) { S.stateFilter = "Needs you"; recomputeAndRender(); } });
-  $("nav-new")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) openNewSessionModal(false); });
+  $("nav-host-flt")?.addEventListener("click", () => cycleHostFilter());
+  $("nav-mux-flt")?.addEventListener("click", () => cycleMuxFilter());
+  $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
+  $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
   $("nav-theme")?.addEventListener("click", toggleTheme);
   renderSessionsToolbar();
 }
@@ -429,11 +429,10 @@ export function renderSessionsToolbar() {
     right.push(`<span class="nav-pill muted" id="toolbar-loc-clr" title="Filtered by Location ${esc(curLoc.path)} — click to show All Locations"><span class="c-dim">in</span> <b>${esc(curLoc.path)}</b> <span class="c-dim">×</span></span>`);
   }
   bar.innerHTML = `<div class="toolbar-left">${left.join("")}</div><div class="toolbar-right">${right.join("")}</div>`;
-  $("nav-state")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) cycleState(); });
-  $("nav-group")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) cycleGroup(); });
-  $("nav-clear-flt")?.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) clearFilter(); });
-  $("toolbar-loc-clr")?.addEventListener("click", (e) => {
-    if (hasTextSelection(e.currentTarget)) return;
+  $("nav-state")?.addEventListener("click", () => cycleState());
+  $("nav-group")?.addEventListener("click", () => cycleGroup());
+  $("nav-clear-flt")?.addEventListener("click", () => clearFilter());
+  $("toolbar-loc-clr")?.addEventListener("click", () => {
     S.locSelectedKey = "__all__";
     recomputeAndRender();
   });
@@ -742,7 +741,7 @@ export function renderPromptAndHints() {
       `<span class="hint-item" data-hi="${i}" title="${esc(`Shortcut ${it.key} — ${it.lbl}`)}"><kbd class="kbd">${esc(it.key)}</kbd><span class="hint-lbl">${esc(it.lbl)}</span></span>`
     ).join("");
     el.querySelectorAll(".hint-item").forEach((node) => {
-      node.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) items[Number(node.dataset.hi)].fn(); });
+      node.addEventListener("click", () => items[Number(node.dataset.hi)].fn());
     });
   };
   mount($("hints-left"), left);
@@ -921,7 +920,7 @@ export function renderFooter() {
     `<span class="hint-item" data-fa="${i}" title="${esc(`Shortcut ${a.key} — ${a.lbl}`)}"><kbd class="kbd">${esc(a.key)}</kbd><span class="hint-lbl">${esc(a.lbl)}</span></span>`
   ).join("");
   fr.querySelectorAll(".hint-item").forEach((el) => {
-    el.addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) acts[Number(el.dataset.fa)].fn(); });
+    el.addEventListener("click", () => acts[Number(el.dataset.fa)].fn());
   });
 }
 

@@ -1,4 +1,4 @@
-import { $, S, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, hasTextSelection, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail, yoloIconSVG } from "./state.js";
+import { $, S, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, statusHTML, stripCompositeJS, themeToggleIconSVG, tildeTail, yoloIconSVG } from "./state.js";
 import { acknowledgeSession, refreshSnapshot, toggleTheme, toggleYoloBySession } from "./sessions.js";
 import { startDrag } from "./events.js";
 
@@ -986,18 +986,15 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
 
   foot.querySelector('[data-act="yolo"]')?.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (hasTextSelection(e.currentTarget)) return;
     if (sess) toggleYoloBySession(sess);
   });
   foot.querySelector('[data-act="flip"]:not([aria-pressed="true"])')?.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (hasTextSelection(e.currentTarget)) return;
     selectTargetPane(pane.pane_id, false);
     togglePaneMode(pane.pane_id);
   });
   foot.querySelector('[data-act="close"]')?.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (hasTextSelection(e.currentTarget)) return;
     runTargetAction("close_pane", { pane_id: pane.pane_id });
   });
 }

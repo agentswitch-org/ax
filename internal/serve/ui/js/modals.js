@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, hasTextSelection, isMobile, keyFor, saveColumnsPrefs, serializeLocation, sessionHost, sessionPath, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, api, canMutateSession, colWidth, esc, flash, harnessClass, isMobile, keyFor, saveColumnsPrefs, serializeLocation, sessionHost, sessionPath, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, resumeSession } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
@@ -1212,9 +1212,8 @@ export function renderConfirmModal() {
     `<span><b class="c-bold">←/→</b> choose  <b class="c-bold">enter</b> ${m.choice ? esc(m.dangerLabel) : "cancel"}  <b class="c-bold">y</b> confirm  <b class="c-bold">n / esc</b> cancel</span>`, 460,
     `<button type="button" class="term-btn${!m.choice ? " primary" : ""}" id="cf-no" title="Cancel (Esc)">${isMobile() ? "Cancel" : "no (esc)"}</button>
      <button type="button" class="term-btn danger${m.choice ? " primary" : ""}" id="cf-yes" title="${esc(m.dangerLabel)} (y)">${esc(m.dangerLabel)}${isMobile() ? "" : " (y)"}</button>`);
-  $("cf-no").addEventListener("click", (e) => { if (!hasTextSelection(e.currentTarget)) closeModal(); });
-  $("cf-yes").addEventListener("click", async (e) => {
-    if (hasTextSelection(e.currentTarget)) return;
+  $("cf-no").addEventListener("click", () => closeModal());
+  $("cf-yes").addEventListener("click", async () => {
     const fn = m.onConfirm;
     closeModal();
     await fn();

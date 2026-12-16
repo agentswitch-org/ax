@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, hasTextSelection, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionKey, sessionPath, setMobileDrawer, syncUIPrefsFromSnapshot } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionKey, sessionPath, setMobileDrawer, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, paneSession, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, toggleActivePaneMode } from "./target.js";
@@ -1268,23 +1268,19 @@ export function initEvents() {
     $("loc-filter-input").value = "";
     recomputeAndRender();
   });
-  $("loc-group-btn")?.addEventListener("click", (e) => {
-    if (hasTextSelection(e.currentTarget)) return;
+  $("loc-group-btn")?.addEventListener("click", () => {
     S.focus = "locations";
     cycleLocGroup();
   });
-  $("loc-collapse-all")?.addEventListener("click", (e) => {
-    if (hasTextSelection(e.currentTarget)) return;
+  $("loc-collapse-all")?.addEventListener("click", () => {
     S.focus = "locations";
     setAllLocParentsCollapsed(true);
   });
-  $("loc-expand-all")?.addEventListener("click", (e) => {
-    if (hasTextSelection(e.currentTarget)) return;
+  $("loc-expand-all")?.addEventListener("click", () => {
     S.focus = "locations";
     setAllLocParentsCollapsed(false);
   });
-  $("loc-add-btn")?.addEventListener("click", (e) => {
-    if (hasTextSelection(e.currentTarget)) return;
+  $("loc-add-btn")?.addEventListener("click", () => {
     S.focus = "locations";
     openCreateLocationModal();
   });
@@ -1319,7 +1315,6 @@ export function initEvents() {
   // Delegated actions for column header sort/resize, preview buttons, markdown code/file copy.
   $("col-header").addEventListener("click", (e) => {
     if (e.target.closest(".col-h-sep")) return;
-    if (hasTextSelection(e.currentTarget)) return;
     const el = e.target.closest(".col-h[data-col]");
     if (!el) return;
     const ci = Number(el.dataset.col);
@@ -1350,13 +1345,13 @@ export function initEvents() {
 
   $("preview-scroll").addEventListener("click", (e) => {
     const enterBtn = e.target.closest("#pv-enter-btn");
-    if (enterBtn) { if (!hasTextSelection(enterBtn)) activateSessionEnter(); return; }
+    if (enterBtn) { activateSessionEnter(); return; }
     const yoloBtn = e.target.closest("#pv-yolo-btn");
-    if (yoloBtn) { if (!hasTextSelection(yoloBtn)) toggleYoloCurrent(); return; }
+    if (yoloBtn) { toggleYoloCurrent(); return; }
     const renameBtn = e.target.closest("#pv-rename-btn");
-    if (renameBtn) { if (!hasTextSelection(renameBtn)) openRenameSessionModal(); return; }
+    if (renameBtn) { openRenameSessionModal(); return; }
     const stopBtn = e.target.closest("#pv-stop-btn");
-    if (stopBtn) { if (!hasTextSelection(stopBtn)) confirmKillSelected(); return; }
+    if (stopBtn) { confirmKillSelected(); return; }
     if (e.target.closest("button, a")) return;
     if (S.focus !== "preview") { S.focus = "preview"; render(); }
   });

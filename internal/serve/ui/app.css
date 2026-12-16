@@ -119,16 +119,18 @@ html, body {
   user-select: text;
   -webkit-user-select: text;
 }
-#navbar, #navbar *, #sessions-toolbar, #sessions-toolbar *, #loc-header, #loc-header *,
-#term-bar, #term-bar *, #footer-bar, #footer-bar *, #hint-bar, #hint-bar *,
-#auth-gate, #auth-gate *, #modal-backdrop, .modal-box, .modal-box *, #flash-error, #flash-error *,
-.surf-alert, .surf-alert *, .pane-foot, .pane-foot *, .empty-state, .empty-state *,
-.sess-row, .sess-row *, .loc-row, .loc-row *, .pv-body, .pv-body *, .pv-head-bar, .pv-head-bar *,
-.pop-row, .pop-row *, .help-row, .help-row *, .ns-row, .ns-row *,
-button, .nav-pill, .target-tab {
+#auth-gate, .modal-box, #flash-error, .surf-alert, .pane-foot, .empty-state,
+.sess-row, .loc-row, .pv-body, .pv-head-bar, .pop-row, .help-row, .ns-row,
+.brand-mark, .nav-pill.muted, #footer-left {
   user-select: text;
   -webkit-user-select: text;
 }
+button, button *,
+.nav-pill:not(.muted), .nav-pill:not(.muted) *,
+#toolbar-loc-clr, #toolbar-loc-clr *,
+.target-tab, .target-tab *,
+.hint-item, .hint-item *,
+.col-h, .col-h *,
 .v-divider, .h-divider, .col-h-sep {
   user-select: none;
   -webkit-user-select: none;
