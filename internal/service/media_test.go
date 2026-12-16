@@ -63,10 +63,10 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 			t.Fatalf("expected symlink to filesystem root to be rejected, got %q", r)
 		}
 	}
-	if got := transcriptArtifactRoot("/work/.system_generated-backup/logs/t.jsonl"); got != "/work/.system_generated-backup/logs" {
+	if got := transcriptArtifactRoot(filepath.FromSlash("/work/.system_generated-backup/logs/t.jsonl")); got != filepath.FromSlash("/work/.system_generated-backup/logs") {
 		t.Fatalf("unexpected transcript root for .system_generated-backup: %q", got)
 	}
-	if got := transcriptArtifactRoot("/work/brain/s1/.system_generated/logs/t.jsonl"); got != "/work/brain/s1" {
+	if got := transcriptArtifactRoot(filepath.FromSlash("/work/brain/s1/.system_generated/logs/t.jsonl")); got != filepath.FromSlash("/work/brain/s1") {
 		t.Fatalf("unexpected transcript root for .system_generated/logs: %q", got)
 	}
 

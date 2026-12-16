@@ -1081,20 +1081,20 @@ func runPeerMediaPython(ctx context.Context, h config.Host, mode string, offset,
 }
 
 type remoteMediaReadSeeker struct {
-	ctx       context.Context
-	host      config.Host
-	reqPath   string
-	sessDir   string
-	sessID    string
-	sessFile  string
-	size      int64
-	modTime   time.Time
-	pos       int64
-	head      []byte
-	bufStart  int64
-	buf       []byte
-	rangeEnd  int64
-	hasRange  bool
+	ctx      context.Context
+	host     config.Host
+	reqPath  string
+	sessDir  string
+	sessID   string
+	sessFile string
+	size     int64
+	modTime  time.Time
+	pos      int64
+	head     []byte
+	bufStart int64
+	buf      []byte
+	rangeEnd int64
+	hasRange bool
 }
 
 func (r *remoteMediaReadSeeker) Seek(offset int64, whence int) (int64, error) {
