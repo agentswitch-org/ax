@@ -158,4 +158,26 @@ func TestTTYShellIdleAndParseTmuxInstanceTime(t *testing.T) {
 	if got := ParseTmuxInstanceTime("not-a-tmux-instance"); got != 0 {
 		t.Fatalf("ParseTmuxInstanceTime invalid = %d, want 0", got)
 	}
+
+	if !tmuxPromptConfirmed("1700000100", "0", "", "", "0", "0", "0") {
+		t.Fatal("expected initial OSC 133 prompt to be confirmed")
+	}
+	if !tmuxPromptConfirmed("1700000105", "0", "1700000101", "1700000104", "0", "0", "0") {
+		t.Fatal("expected post-command OSC 133 prompt to be confirmed")
+	}
+	if tmuxPromptConfirmed("", "0", "", "", "0", "0", "0") {
+		t.Fatal("expected missing OSC 133 prompt time to be unconfirmed")
+	}
+	if tmuxPromptConfirmed("1700000100", "1", "1700000101", "", "0", "0", "0") {
+		t.Fatal("expected running command (133;C) to be unconfirmed")
+	}
+	if tmuxPromptConfirmed("1700000100", "0", "1700000101", "1700000102", "0", "0", "0") {
+		t.Fatal("expected prompt older than command end to be unconfirmed")
+	}
+	if tmuxPromptConfirmed("1700000105", "0", "", "", "1", "0", "0") {
+		t.Fatal("expected copy-mode pane to be unconfirmed")
+	}
+	if tmuxPromptConfirmed("1700000105", "0", "", "", "0", "1", "0") {
+		t.Fatal("expected alternate screen pane to be unconfirmed")
+	}
 }

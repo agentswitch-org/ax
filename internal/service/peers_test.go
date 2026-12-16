@@ -1164,3 +1164,44 @@ func TestDisconnectedDynamicRelayPeerEvictsCacheEntry(t *testing.T) {
 		t.Fatalf("expected 0 cached dynamic peer entries after disconnect, got %d", remaining)
 	}
 }
+
+func TestOfflineRelayRejectsSendAndKillWithoutWildcard(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := config.Config{
+		Mux: "none",
+		Server: config.ServerConfig{
+			Peers: []config.ServerPeer{
+				{Name: "worker-a", Token: "secret-token-1234567890"},
+			},
+		},
+	}
+	svc := New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+
+	if _, _, _, _, _, err := svc.resolvePeerKey(cfg, "worker-a/sess-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("resolvePeerKey offline relay err = %v, want ErrNotFound", err)
+	}
+	if err := svc.Send(t.Context(), SendOptions{ID: "worker-a/sess-1", Text: "hello"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Send offline relay err = %v, want ErrNotFound", err)
+	}
+	if err := svc.Kill(t.Context(), "worker-a/sess-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Kill offline relay err = %v, want ErrNotFound", err)
+	}
+
+	conn := &peerlink.Conn{}
+	unreg, err := svc.ActivateRelayPeer("worker-a", "node-1", true, conn, wire.Capability{OS: "linux"})
+	if err != nil {
+		t.Fatalf("ActivateRelayPeer: %v", err)
+	}
+	defer unreg()
+
+	if _, err := svc.requireExpectedRelayConn("worker-a", nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("requireExpectedRelayConn nil err = %v, want ErrNotFound", err)
+	}
+	if _, err := svc.OpenRelayPTY(t.Context(), TerminalPlan{SessionID: "worker-a/sess-1", Mode: "relay-pty"}, 80, 24); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("OpenRelayPTY nil conn err = %v, want ErrNotFound", err)
+	}
+}

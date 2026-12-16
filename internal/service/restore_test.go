@@ -509,3 +509,73 @@ func TestRestoreHereMatchesExactTargetKeyAndRejectsUnknownScope(t *testing.T) {
 		t.Fatalf("PlanRestore bogus scope err = %v, want ErrInvalidInput", err)
 	}
 }
+
+func TestRestoreConfirmationRejectsRepointedSSHEndpoint(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/restore-ssh-ep.sock"
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "rem"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo}, "devbox/rem-9", "ssh", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "rem"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+				Panes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 1001},
+				},
+			},
+		},
+	}
+
+	curCfg := testRestoreConfig(t)
+	curCfg.Hosts = []config.Host{{Name: "devbox", Transport: "ssh old-box", Shell: "posix"}}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return curCfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil || len(plan.Restorable) != 1 || plan.Restorable[0].RemoteEndpoint == "" {
+		t.Fatalf("PlanRestore = %+v, err=%v", plan, err)
+	}
+	e := plan.Restorable[0]
+
+	curCfg.Hosts = []config.Host{{Name: "devbox", Transport: "ssh new-box", Shell: "posix"}}
+
+	res, err := svc.Restore(context.Background(), RestoreOptions{
+		StaggerMS: -1,
+		Confirmed: []RestoreConfirmation{{
+			SessionID:      e.SessionID,
+			Action:         e.Action,
+			Target:         e.Target,
+			PaneID:         e.PaneID,
+			PaneIndex:      e.PaneIndex,
+			Yolo:           e.Yolo,
+			PriorInstance:  e.PriorInstance,
+			RemoteEndpoint: e.RemoteEndpoint,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if res.Restored != 0 || res.Skipped != 1 || len(rm.paneCalls) != 0 {
+		t.Fatalf("expected repointed SSH endpoint to be skipped, got res=%+v calls=%+v", res, rm.paneCalls)
+	}
+
+	if _, _, err := buildRestoreEntryCommand(curCfg, nil, map[string]config.Host{"devbox": curCfg.Hosts[0]}, nil, e); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("buildRestoreEntryCommand repointed err = %v, want ErrNotFound", err)
+	}
+}

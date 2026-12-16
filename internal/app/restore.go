@@ -58,10 +58,11 @@ func (a App) runPickerRestore(items []finder.RestoreItem) (int, int, error) {
 				WindowID:  it.TargetLoc.WindowID,
 				Window:    it.TargetLoc.Window,
 			},
-			PaneID:        it.PaneID,
-			PaneIndex:     it.PaneIndex,
-			Yolo:          it.Yolo,
-			PriorInstance: it.PriorInstance,
+			PaneID:         it.PaneID,
+			PaneIndex:      it.PaneIndex,
+			Yolo:           it.Yolo,
+			PriorInstance:  it.PriorInstance,
+			RemoteEndpoint: it.RemoteEndpoint,
 		})
 	}
 	svc := service.New(service.Options{Mux: a.mux})
@@ -99,9 +100,10 @@ func toFinderRestoreSummary(plan service.RestorePlan) finder.RestoreSummary {
 			Action:        string(e.Action),
 			Yolo:          e.Yolo,
 			InPlace:       e.Action == service.RestoreInPlace,
-			Inferred:      e.Confidence == service.RestoreInferred,
-			PriorInstance: e.PriorInstance,
-			Reason:        e.Reason,
+			Inferred:       e.Confidence == service.RestoreInferred,
+			PriorInstance:  e.PriorInstance,
+			RemoteEndpoint: e.RemoteEndpoint,
+			Reason:         e.Reason,
 		})
 	}
 	return out

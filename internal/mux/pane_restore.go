@@ -73,6 +73,27 @@ func (tmux) ReadScrollback(target string, lines int) (string, error) {
 // TmuxIdleShellPanes returns a set of pane targets (keyed by p.Target()) that
 // are verified idle interactive shells with no active foreground or child
 // processes on their TTY. Uses a single batched `ps` invocation on Unix.
+func tmuxPromptConfirmed(lastPrompt, cmdRunning, cmdStart, cmdEnd, inMode, altOn, inputOff string) bool {
+	if strings.TrimSpace(inMode) != "0" || strings.TrimSpace(altOn) != "0" || strings.TrimSpace(inputOff) != "0" {
+		return false
+	}
+	if strings.TrimSpace(cmdRunning) != "0" {
+		return false
+	}
+	lpt, err := strconv.ParseInt(strings.TrimSpace(lastPrompt), 10, 64)
+	if err != nil || lpt <= 0 {
+		return false
+	}
+	if s := strings.TrimSpace(cmdStart); s != "" {
+		cst, err1 := strconv.ParseInt(s, 10, 64)
+		cet, err2 := strconv.ParseInt(strings.TrimSpace(cmdEnd), 10, 64)
+		if err1 != nil || err2 != nil || cet < cst || lpt < cet {
+			return false
+		}
+	}
+	return true
+}
+
 func TmuxIdleShellPanes(panes []Pane) map[string]bool {
 	out := make(map[string]bool, len(panes))
 	if len(panes) == 0 || runtime.GOOS == "windows" {
@@ -90,7 +111,7 @@ func TmuxIdleShellPanes(panes []Pane) map[string]bool {
 	var ttyArgs []string
 	for _, p := range panes {
 		key := p.Target()
-		if key == "" || !p.Shell() || p.SessionID != "" || p.Agent != "" {
+		if key == "" || !p.Shell() || !p.PromptConfirmed || p.SessionID != "" || p.Agent != "" {
 			continue
 		}
 		if p.PID <= 0 || !strings.HasPrefix(p.TTY, "/dev/") {
@@ -192,7 +213,7 @@ func isInteractiveShellArgs(raw string) bool {
 	}
 	for _, arg := range fields[1:] {
 		switch arg {
-		case "-i", "-l", "-il", "-li", "--login", "--interactive":
+		case "-i", "-l", "-il", "-li", "--login", "--interactive", "--norc", "--noprofile":
 		default:
 			return false
 		}
@@ -237,12 +258,12 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	lockPath := paneRestoreLockPath(sock, rawPane)
 	if err := axdir.WithLock(lockPath, func() error {
 		out, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane,
-			"#{session_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pane_tty}\t#{pane_in_mode}\t#{alternate_on}\t#{cursor_x}\t#{pane_input_off}")...)
+			"#{session_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pane_tty}\t#{pane_last_prompt_time}\t#{pane_command_running}\t#{pane_command_start_time}\t#{pane_command_end_time}\t#{pane_in_mode}\t#{alternate_on}\t#{cursor_x}\t#{pane_input_off}")...)
 		if err != nil {
 			return err
 		}
-		parts := strings.SplitN(out, "\t", 10)
-		if len(parts) < 10 {
+		parts := strings.SplitN(out, "\t", 14)
+		if len(parts) < 14 {
 			return errors.New("unexpected tmux pane state before restore")
 		}
 		if parts[0] != dst.SessionID || parts[1] != dst.WindowID {
@@ -251,10 +272,10 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 		if parts[4] != "0" {
 			return errors.New("pane is dead; cannot verify idle shell")
 		}
-		if parts[6] != "0" || parts[7] != "0" || parts[9] != "0" {
-			return errors.New("pane is active in mode or alternate screen; refusing to overwrite")
+		if !tmuxPromptConfirmed(parts[6], parts[7], parts[8], parts[9], parts[10], parts[11], parts[13]) {
+			return errors.New("pane shell prompt not confirmed; refusing to overwrite")
 		}
-		if cx, cxErr := strconv.Atoi(parts[8]); cxErr != nil || cx <= 0 {
+		if cx, cxErr := strconv.Atoi(parts[12]); cxErr != nil || cx <= 0 {
 			return errors.New("pane shell prompt not established; refusing to overwrite")
 		}
 		gotPID, _ := strconv.Atoi(parts[2])

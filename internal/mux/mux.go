@@ -68,6 +68,7 @@ type Pane struct {
 	TTY                           string
 	HistorySize                   int
 	PID                           int
+	PromptConfirmed               bool
 }
 
 func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
@@ -509,7 +510,7 @@ func (tmux) Inventory() (Inventory, error) {
 	// SSH need not forward a UTF-8 locale. Without -u, tmux can replace
 	// the tab separators in this machine-readable format with underscores.
 	out, err := tmuxStdout("-u", "list-panes", "-a", "-F",
-		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}")
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}\t#{pane_last_prompt_time}\t#{pane_command_running}\t#{pane_command_start_time}\t#{pane_command_end_time}\t#{pane_in_mode}\t#{alternate_on}\t#{pane_input_off}")
 	if err != nil {
 		return inv, err
 	}
@@ -523,7 +524,7 @@ func (tmux) Inventory() (Inventory, error) {
 	var ttys []string
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-		fields := strings.SplitN(line, "\t", 21)
+		fields := strings.SplitN(line, "\t", 28)
 		if len(fields) < 15 {
 			return inv, fmt.Errorf("invalid tmux pane inventory")
 		}
@@ -571,21 +572,26 @@ func (tmux) Inventory() (Inventory, error) {
 		if len(fields) >= 21 {
 			historySize, _ = strconv.Atoi(strings.TrimSpace(fields[20]))
 		}
+		promptConfirmed := false
+		if len(fields) >= 28 {
+			promptConfirmed = tmuxPromptConfirmed(fields[21], fields[22], fields[23], fields[24], fields[25], fields[26], fields[27])
+		}
 		pane := Pane{
-			Location:    loc,
-			WindowIndex: winIdx,
-			PaneIndex:   paneIdx,
-			ID:          f[0],
-			Window:      f[4],
-			Locator:     f[1] + ":" + f[2] + "." + f[3],
-			Tag:         strings.TrimSpace(f[5]),
-			Cmd:         f[6],
-			Cwd:         f[7],
-			Title:       paneTitle,
-			TTY:         f[10],
-			HistorySize: historySize,
-			PID:         pid,
-			Start:       tmuxStartCommand(f[11]),
+			Location:        loc,
+			WindowIndex:     winIdx,
+			PaneIndex:       paneIdx,
+			ID:              f[0],
+			Window:          f[4],
+			Locator:         f[1] + ":" + f[2] + "." + f[3],
+			Tag:             strings.TrimSpace(f[5]),
+			Cmd:             f[6],
+			Cwd:             f[7],
+			Title:           paneTitle,
+			TTY:             f[10],
+			HistorySize:     historySize,
+			PID:             pid,
+			Start:           tmuxStartCommand(f[11]),
+			PromptConfirmed: promptConfirmed,
 		}
 		if len(fields) >= 19 && fields[18] == "1" {
 			pane.WindowLayout = fields[17] + ":" + pane.ID

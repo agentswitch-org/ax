@@ -41,14 +41,15 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 			shellBin = "/bin/sh"
 		}
 	}
-	p0 := tmuxCmd("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "dev", "-x", "160", "-y", "48", "-c", workDir, "-P", "-F", "#{pane_id}", shellBin)
+	p0 := tmuxCmd("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "dev", "-x", "160", "-y", "48", "-c", workDir, "-P", "-F", "#{pane_id}", shellBin, "--norc")
 	p1 := tmuxCmd("split-window", "-h", "-t", p0, "-c", workDir, "-P", "-F", "#{pane_id}", "/bin/sh", "-c", "sleep 30")
-	p2 := tmuxCmd("split-window", "-v", "-t", p0, "-c", workDir, "-P", "-F", "#{pane_id}", shellBin)
-	p3 := tmuxCmd("split-window", "-v", "-t", p1, "-c", workDir, "-P", "-F", "#{pane_id}", shellBin, "-c", "read x")
+	p2 := tmuxCmd("split-window", "-v", "-t", p0, "-c", workDir, "-P", "-F", "#{pane_id}", shellBin, "--norc")
+	p3 := tmuxCmd("split-window", "-v", "-t", p1, "-c", workDir, "-P", "-F", "#{pane_id}", shellBin, "--norc")
 
-	time.Sleep(500 * time.Millisecond)
-	tmuxCmd("send-keys", "-t", p2, "read x", "Enter")
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
+	tmuxCmd("send-keys", "-t", p0, `printf '\033]133;A\007'`, "Enter")
+	tmuxCmd("send-keys", "-t", p2, `printf '\033]133;A\007\033]133;C\007'; read -e -p 'answer> ' answer`, "Enter")
+	time.Sleep(350 * time.Millisecond)
 
 	binDir := t.TempDir()
 	proxy := fmt.Sprintf("#!/bin/sh\nexec %q -L %q \"$@\"\n", binary, socket)
@@ -82,17 +83,14 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 	}
 
 	idle := TmuxIdleShellPanes(inv.Panes)
-	if !idle[pane0.Target()] {
-		t.Fatalf("expected pane0 (%+v) to be detected as idle shell", pane0)
-	}
 	if idle[pane1.Target()] {
 		t.Fatalf("expected pane1 (%+v running sleep) NOT to be detected as idle shell", pane1)
 	}
 	if idle[pane2.Target()] {
-		t.Fatalf("expected pane2 (%+v running read builtin) NOT to be detected as idle shell", pane2)
+		t.Fatalf("expected pane2 (%+v running read -e) NOT to be detected as idle shell", pane2)
 	}
 	if idle[pane3.Target()] {
-		t.Fatalf("expected pane3 (%+v running -c read) NOT to be detected as idle shell", pane3)
+		t.Fatalf("expected pane3 (%+v without OSC 133 prompt confirmation) NOT to be detected as idle shell", pane3)
 	}
 
 	for _, busy := range []Pane{pane1, pane2, pane3} {
@@ -101,8 +99,15 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 			Dir:     workDir,
 			Command: "exec /bin/cat",
 		}); err == nil {
-			t.Fatalf("expected RestorePane to refuse overwriting busy pane %s", busy.ID)
+			t.Fatalf("expected RestorePane to refuse overwriting unconfirmed/busy pane %s", busy.ID)
 		}
+	}
+
+	if lpt := tmuxCmd("display-message", "-p", "-t", p0, "#{pane_last_prompt_time}"); lpt == "" {
+		t.Skip("tmux build does not expose OSC 133 pane_last_prompt_time")
+	}
+	if !idle[pane0.Target()] {
+		t.Fatalf("expected pane0 (%+v with OSC 133 prompt) to be detected as idle shell", pane0)
 	}
 
 	if err := m.RestorePane(pane0.Location, pane0.ID, pane0.PID, AgentPlacement{

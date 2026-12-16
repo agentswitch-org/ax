@@ -2468,6 +2468,7 @@ export async function executeRestoreFromModal() {
     pane_index: e.pane_index || 0,
     yolo: !!e.yolo,
     prior_instance: e.prior_instance || "",
+    remote_endpoint: e.remote_endpoint || "",
   }));
   try {
     const res = await api("/api/v1/restore", { method: "POST", body: JSON.stringify({ confirmed }) });

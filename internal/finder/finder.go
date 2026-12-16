@@ -39,9 +39,10 @@ type RestoreItem struct {
 	Action        string
 	Yolo          bool
 	InPlace       bool
-	Inferred      bool
-	PriorInstance string
-	Reason        string
+	Inferred       bool
+	PriorInstance  string
+	RemoteEndpoint string
+	Reason         string
 }
 
 type RestoreSummary struct {

@@ -3,6 +3,8 @@ package service
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -49,13 +51,14 @@ const (
 // Nil boolean pointers default to true so bare `ax restore` performs a full
 // restore matching the pre-crash state.
 type RestoreConfirmation struct {
-	SessionID     string            `json:"session_id"`
-	Action        RestoreActionKind `json:"action,omitempty"`
-	Target        TargetLocation    `json:"target,omitempty"`
-	PaneID        string            `json:"pane_id,omitempty"`
-	PaneIndex     int               `json:"pane_index,omitempty"`
-	Yolo          bool              `json:"yolo"`
-	PriorInstance string            `json:"prior_instance,omitempty"`
+	SessionID      string            `json:"session_id"`
+	Action         RestoreActionKind `json:"action,omitempty"`
+	Target         TargetLocation    `json:"target,omitempty"`
+	PaneID         string            `json:"pane_id,omitempty"`
+	PaneIndex      int               `json:"pane_index,omitempty"`
+	Yolo           bool              `json:"yolo"`
+	PriorInstance  string            `json:"prior_instance,omitempty"`
+	RemoteEndpoint string            `json:"remote_endpoint,omitempty"`
 }
 
 type RestoreOptions struct {
@@ -78,9 +81,10 @@ type RestoreEntry struct {
 	SessionID     string            `json:"session_id"`
 	Harness       string            `json:"harness,omitempty"`
 	Title         string            `json:"title,omitempty"`
-	Dir           string            `json:"dir,omitempty"`
-	Host          string            `json:"host,omitempty"`
-	Yolo          bool              `json:"yolo,omitempty"`
+	Dir            string            `json:"dir,omitempty"`
+	Host           string            `json:"host,omitempty"`
+	RemoteEndpoint string            `json:"remote_endpoint,omitempty"`
+	Yolo           bool              `json:"yolo,omitempty"`
 	Action        RestoreActionKind `json:"action"`
 	Confidence    RestoreConfidence `json:"confidence"`
 	Reason        string            `json:"reason,omitempty"`
@@ -576,12 +580,13 @@ func (s *Service) PlanRestoreFrom(
 
 				// Pass 1: exact PaneIndex match inside the resurrected Target.
 				type pendingPane struct {
-					pr    mux.PaneRecord
-					sess  session.Session
-					isRem bool
-					title string
-					dir   string
-					yolo  bool
+					pr      mux.PaneRecord
+					sess    session.Session
+					isRem   bool
+					hostCfg config.Host
+					title   string
+					dir     string
+					yolo    bool
 				}
 				var unmatched []pendingPane
 
@@ -591,7 +596,7 @@ func (s *Service) PlanRestoreFrom(
 						// cleanly exited — do not revive it from an older crash.
 						continue
 					}
-					sess, _, isRem, _, title, dir, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
+					sess, _, isRem, hostCfg, title, dir, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
 					if skipReason != "" {
 						if skipReason != "already live" && skipReason != "already scheduled" {
 							plan.Skipped = append(plan.Skipped, RestoreSkipped{
@@ -605,9 +610,10 @@ func (s *Service) PlanRestoreFrom(
 						continue
 					}
 					useYolo := pr.Yolo && preserveYolo
-					var hostName string
+					var hostName, remoteEndpoint string
 					if isRem {
 						hostName, _, _ = strings.Cut(pr.SessionID, "/")
+						remoteEndpoint = remoteEndpointFingerprint(hostCfg)
 					}
 					// Look for live pane with exact PaneIndex.
 					idxMatch := -1
@@ -624,21 +630,22 @@ func (s *Service) PlanRestoreFrom(
 							claimedPanes[pKey] = true
 							claimedSessions[pr.SessionID] = true
 							plan.Restorable = append(plan.Restorable, RestoreEntry{
-								SessionID:     pr.SessionID,
-								Harness:       cmp.Or(sess.Harness, pr.Harness),
-								Title:         title,
-								Dir:           dir,
-								Host:          hostName,
-								Yolo:          useYolo,
-								Action:        RestoreInPlace,
-								Confidence:    RestoreExact,
-								Reason:        "exact pane match",
-								Target:        toTargetLocation(liveTarget.Location),
-								PaneID:        lp.ID,
-								PaneIndex:     lp.PaneIndex,
-								PanePID:       lp.PID,
-								SavedLocation: toTargetLocation(saved.Location),
-								PriorInstance: saved.Instance,
+								SessionID:      pr.SessionID,
+								Harness:        cmp.Or(sess.Harness, pr.Harness),
+								Title:          title,
+								Dir:            dir,
+								Host:           hostName,
+								RemoteEndpoint: remoteEndpoint,
+								Yolo:           useYolo,
+								Action:         RestoreInPlace,
+								Confidence:     RestoreExact,
+								Reason:         "exact pane match",
+								Target:         toTargetLocation(liveTarget.Location),
+								PaneID:         lp.ID,
+								PaneIndex:      lp.PaneIndex,
+								PanePID:        lp.PID,
+								SavedLocation:  toTargetLocation(saved.Location),
+								PriorInstance:  saved.Instance,
 							})
 							continue
 						}
@@ -656,15 +663,16 @@ func (s *Service) PlanRestoreFrom(
 							continue
 						}
 					}
-					unmatched = append(unmatched, pendingPane{pr: pr, sess: sess, isRem: isRem, title: title, dir: dir, yolo: useYolo})
+					unmatched = append(unmatched, pendingPane{pr: pr, sess: sess, isRem: isRem, hostCfg: hostCfg, title: title, dir: dir, yolo: useYolo})
 				}
 
 				// Pass 2: match remaining PaneRecords in this Target by Cwd or any
 				// remaining idle shell pane, or split via RestoreNewWindow if CreateMissing.
 				for _, up := range unmatched {
-					var hostName string
+					var hostName, remoteEndpoint string
 					if up.isRem {
 						hostName, _, _ = strings.Cut(up.pr.SessionID, "/")
+						remoteEndpoint = remoteEndpointFingerprint(up.hostCfg)
 					}
 					wantDir := cmp.Or(up.pr.Cwd, up.dir)
 					var matchedPane mux.Pane
@@ -695,38 +703,40 @@ func (s *Service) PlanRestoreFrom(
 						claimedPanes[pKey] = true
 						claimedSessions[up.pr.SessionID] = true
 						plan.Restorable = append(plan.Restorable, RestoreEntry{
-							SessionID:     up.pr.SessionID,
-							Harness:       cmp.Or(up.sess.Harness, up.pr.Harness),
-							Title:         up.title,
-							Dir:           up.dir,
-							Host:          hostName,
-							Yolo:          up.yolo,
-							Action:        RestoreInPlace,
-							Confidence:    RestoreExact,
-							Reason:        "matched idle shell in target",
-							Target:        toTargetLocation(liveTarget.Location),
-							PaneID:        matchedPane.ID,
-							PaneIndex:     matchedPane.PaneIndex,
-							PanePID:       matchedPane.PID,
-							SavedLocation: toTargetLocation(saved.Location),
-							PriorInstance: saved.Instance,
+							SessionID:      up.pr.SessionID,
+							Harness:        cmp.Or(up.sess.Harness, up.pr.Harness),
+							Title:          up.title,
+							Dir:            up.dir,
+							Host:           hostName,
+							RemoteEndpoint: remoteEndpoint,
+							Yolo:           up.yolo,
+							Action:         RestoreInPlace,
+							Confidence:     RestoreExact,
+							Reason:         "matched idle shell in target",
+							Target:         toTargetLocation(liveTarget.Location),
+							PaneID:         matchedPane.ID,
+							PaneIndex:      matchedPane.PaneIndex,
+							PanePID:        matchedPane.PID,
+							SavedLocation:  toTargetLocation(saved.Location),
+							PriorInstance:  saved.Instance,
 						})
 					} else if createMissing {
 						claimedSessions[up.pr.SessionID] = true
 						plan.Restorable = append(plan.Restorable, RestoreEntry{
-							SessionID:     up.pr.SessionID,
-							Harness:       cmp.Or(up.sess.Harness, up.pr.Harness),
-							Title:         up.title,
-							Dir:           up.dir,
-							Host:          hostName,
-							Yolo:          up.yolo,
-							Action:        RestoreNewWindow,
-							Confidence:    RestoreExact,
-							Reason:        "split missing pane in target",
-							Target:        toTargetLocation(liveTarget.Location),
-							PaneIndex:     up.pr.PaneIndex,
-							SavedLocation: toTargetLocation(liveTarget.Location),
-							PriorInstance: saved.Instance,
+							SessionID:      up.pr.SessionID,
+							Harness:        cmp.Or(up.sess.Harness, up.pr.Harness),
+							Title:          up.title,
+							Dir:            up.dir,
+							Host:           hostName,
+							RemoteEndpoint: remoteEndpoint,
+							Yolo:           up.yolo,
+							Action:         RestoreNewWindow,
+							Confidence:     RestoreExact,
+							Reason:         "split missing pane in target",
+							Target:         toTargetLocation(liveTarget.Location),
+							PaneIndex:      up.pr.PaneIndex,
+							SavedLocation:  toTargetLocation(liveTarget.Location),
+							PriorInstance:  saved.Instance,
 						})
 					} else {
 						plan.Skipped = append(plan.Skipped, RestoreSkipped{
@@ -750,7 +760,7 @@ func (s *Service) PlanRestoreFrom(
 				if seenCurrent[pr.SessionID] && !liveKeys[pr.SessionID] {
 					continue
 				}
-				sess, _, isRem, _, title, dir, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
+				sess, _, isRem, hostCfg, title, dir, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
 				if skipReason != "" {
 					if skipReason != "already live" && skipReason != "already scheduled" {
 						plan.Skipped = append(plan.Skipped, RestoreSkipped{
@@ -773,25 +783,27 @@ func (s *Service) PlanRestoreFrom(
 					})
 					continue
 				}
-				var hostName string
+				var hostName, remoteEndpoint string
 				if isRem {
 					hostName, _, _ = strings.Cut(pr.SessionID, "/")
+					remoteEndpoint = remoteEndpointFingerprint(hostCfg)
 				}
 				claimedSessions[pr.SessionID] = true
 				plan.Restorable = append(plan.Restorable, RestoreEntry{
-					SessionID:     pr.SessionID,
-					Harness:       cmp.Or(sess.Harness, pr.Harness),
-					Title:         title,
-					Dir:           dir,
-					Host:          hostName,
-					Yolo:          pr.Yolo && preserveYolo,
-					Action:        RestoreNewWindow,
-					Confidence:    RestoreExact,
-					Reason:        "recreate missing target",
-					Target:        toTargetLocation(saved.Location),
-					PaneIndex:     pr.PaneIndex,
-					SavedLocation: toTargetLocation(saved.Location),
-					PriorInstance: saved.Instance,
+					SessionID:      pr.SessionID,
+					Harness:        cmp.Or(sess.Harness, pr.Harness),
+					Title:          title,
+					Dir:            dir,
+					Host:           hostName,
+					RemoteEndpoint: remoteEndpoint,
+					Yolo:           pr.Yolo && preserveYolo,
+					Action:         RestoreNewWindow,
+					Confidence:     RestoreExact,
+					Reason:         "recreate missing target",
+					Target:         toTargetLocation(saved.Location),
+					PaneIndex:      pr.PaneIndex,
+					SavedLocation:  toTargetLocation(saved.Location),
+					PriorInstance:  saved.Instance,
 				})
 			}
 		}
@@ -1165,6 +1177,9 @@ func buildRestoreEntryCommand(
 		hc, found := hostByName[hostName]
 		if !found {
 			return "", "", fmt.Errorf("unknown remote host %q", hostName)
+		}
+		if entry.RemoteEndpoint != "" && remoteEndpointFingerprint(hc) != entry.RemoteEndpoint {
+			return "", "", fmt.Errorf("%w: remote host %q endpoint changed before restore", ErrNotFound, hostName)
 		}
 		fields, _, err := hc.TransportFields(true)
 		if err != nil {
@@ -1562,12 +1577,20 @@ func matchLegacyLatestForPane(
 	return "", ""
 }
 
+func remoteEndpointFingerprint(h config.Host) string {
+	sum := sha256.Sum256([]byte(sshTargetKey(h)))
+	return hex.EncodeToString(sum[:16])
+}
+
 func matchesRestoreConfirmation(confirmed []RestoreConfirmation, e RestoreEntry) bool {
 	for _, c := range confirmed {
 		if strings.TrimSpace(c.SessionID) == "" || c.SessionID != e.SessionID {
 			continue
 		}
 		if c.Yolo != e.Yolo || c.Action != e.Action || c.PriorInstance != e.PriorInstance || c.PaneID != e.PaneID || c.PaneIndex != e.PaneIndex {
+			continue
+		}
+		if c.RemoteEndpoint != e.RemoteEndpoint || (e.Host != "" && c.RemoteEndpoint == "") {
 			continue
 		}
 		if c.Target.Instance != e.Target.Instance ||

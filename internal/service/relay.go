@@ -499,20 +499,34 @@ func fromPeerLinkLocation(loc *peerlink.TargetLocation, host string) *TargetLoca
 }
 
 func (s *Service) requireExpectedRelayConn(host string, expected *peerlink.Conn) (*relayPeer, error) {
+	if expected == nil {
+		return nil, fmt.Errorf("%w: host %s is offline", ErrNotFound, host)
+	}
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
 		return nil, err
 	}
-	if expected != nil && rp.conn != expected {
+	if rp.conn != expected {
 		return nil, fmt.Errorf("%w: peer connection changed for %s", ErrNotFound, host)
 	}
 	return rp, nil
 }
 
 func (s *Service) relayRefreshNow(ctx context.Context, host string, expectedConn *peerlink.Conn) bool {
-	rp, err := s.requireExpectedRelayConn(host, expectedConn)
-	if err != nil {
-		return false
+	var (
+		rp  *relayPeer
+		err error
+	)
+	if expectedConn != nil {
+		rp, err = s.requireExpectedRelayConn(host, expectedConn)
+		if err != nil {
+			return false
+		}
+	} else {
+		rp = s.relay.get(host)
+		if rp == nil {
+			return false
+		}
 	}
 	rctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
 	defer cancel()
@@ -1178,12 +1192,10 @@ func (s *Service) OpenRelayPTY(ctx context.Context, plan TerminalPlan, cols, row
 	if err != nil || !isPeer {
 		return nil, fmt.Errorf("%w: invalid relay terminal session", ErrInvalidInput)
 	}
-	rp, err := s.requireRelayConn(host)
+	expected, _ := plan.peerRelayConn.(*peerlink.Conn)
+	rp, err := s.requireExpectedRelayConn(host, expected)
 	if err != nil {
 		return nil, err
-	}
-	if plan.peerRelayConn != nil && rp.conn != plan.peerRelayConn {
-		return nil, fmt.Errorf("%w: peer connection changed before attach", ErrNotFound)
 	}
 	st, err := rp.conn.OpenPTY(peerlink.PTYOpenReq{
 		SessionID:  remoteID,

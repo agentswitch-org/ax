@@ -140,7 +140,11 @@ func (s *Service) resolvePeerKey(cfg config.Config, id string) (host, remoteID s
 			useRelay = true
 		}
 		if useRelay {
-			if relayConn != nil && s.peers != nil {
+			if relayConn == nil {
+				s.relay.mu.RUnlock()
+				return "", "", true, true, nil, fmt.Errorf("%w: host %s is offline", ErrNotFound, host)
+			}
+			if s.peers != nil {
 				s.peers.mu.Lock()
 				if e := s.peers.entries[host]; e != nil && e.ownerKind == "relay" && e.ownerConn == relayConn {
 					now := time.Now()
