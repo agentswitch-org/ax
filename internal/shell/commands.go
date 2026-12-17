@@ -735,10 +735,8 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 			}
 			for _, word := range node.Args {
 				walkWordSubsts(word, st)
-				if st.nounset {
-					if _, lit := staticWord(word); !lit {
-						safe = false
-					}
+				if _, lit := staticWord(word); !lit {
+					safe = false
 				}
 			}
 			argv := make([]string, len(node.Args))

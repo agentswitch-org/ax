@@ -4072,8 +4072,8 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(planAttachArgs.Restorable) != 1 || planAttachArgs.Restorable[0].SessionID != idB {
-		t.Fatalf("expected ax attach B --args '-d' not to be treated as detached and to select B, got %+v", planAttachArgs.Restorable)
+	if len(planAttachArgs.Restorable) != 0 {
+		t.Fatalf("expected ax attach B --args '-d' not to be treated as detached or restore B, got %+v", planAttachArgs.Restorable)
 	}
 
 	for _, cmd := range []string{
@@ -4320,9 +4320,17 @@ func TestCodexRoundTwentyEightHardeningService(t *testing.T) {
 		})
 
 		for _, sb := range []string{
+			"$ ax attach " + idB + "\n$ ",
+			"$ ax attach " + idB + " --yolo\n$ ",
+			"$ ax attach --args '--model foo' " + idB + "\n$ ",
+			"$ codex resume " + idA + "\n$ ax attach " + idB + "\n$ ",
 			"$ codex resume " + idA + "\n$ ax attach " + idB + " -d\n$ ",
 			"$ codex resume " + idA + "\n$ ax attach " + idB + " --restore-target\n$ ",
 			"$ codex resume " + idA + "\n$ ax attach " + idB + " --args\n$ ",
+			"$ mode=--detach; ax attach " + idB + " \"$mode\"\n$ ",
+			"$ codex resume " + idA + "\n$ mode=--detach; ax attach " + idB + " \"$mode\"\n$ ",
+			"$ codex resume " + idA + "\n$ flag=--args; ax attach $flag --detach " + idB + "\n$ ",
+			"$ codex resume " + idA + "\n$ flag=--help; codex resume " + idB + " \"$flag\"\n$ ",
 			"$ codex resume " + idA + "\n$ bash -ec 'codex resume " + idB + " < /dev/null/input'\n$ ",
 			"$ codex resume " + idA + "\n$ codex resume " + idB + " < /dev/null/input\n$ ",
 			"$ codex resume " + idA + "\n$ bash -c 'codex resume " + idB + "' < /dev/null/input\n$ ",
@@ -4332,25 +4340,41 @@ func TestCodexRoundTwentyEightHardeningService(t *testing.T) {
 			if err != nil {
 				t.Fatalf("sb=%q PlanRestore: %v", sb, err)
 			}
-			for _, e := range plan.Restorable {
-				if e.SessionID == idB {
-					t.Fatalf("sb=%q: expected non-executed command not to restore B, got %+v", sb, plan.Restorable)
-				}
+			if len(plan.Restorable) != 0 {
+				t.Fatalf("sb=%q: expected ambiguous/non-local command not to restore any session, got %+v", sb, plan.Restorable)
 			}
 		}
 
-		for _, sb := range []string{
-			"$ ax attach " + idB + " --yolo\n$ ",
-			"$ ax attach --args '--model foo' " + idB + "\n$ ",
-		} {
-			rm.scrollbacks["%10"] = sb
-			plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
-			if err != nil {
-				t.Fatalf("sb=%q PlanRestore: %v", sb, err)
-			}
-			if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != idB {
-				t.Fatalf("sb=%q: expected valid ax attach to restore B, got %+v", sb, plan.Restorable)
-			}
+		rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n$ ax attach --detach " + idB + "\n$ "
+		planDetached, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatalf("detached ax attach PlanRestore: %v", err)
+		}
+		if len(planDetached.Restorable) != 1 || planDetached.Restorable[0].SessionID != idA {
+			t.Fatalf("expected static ax attach --detach B after codex resume A to restore A, got %+v", planDetached.Restorable)
 		}
 	})
+}
+
+func TestCodexRoundTwentyNineHardeningService(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	emptyPathHost := config.Host{Name: "p", Transport: "env PATH=:/usr/bin transport exec -it pod --", RawArgv: true}
+	if err := os.Chdir(dirA); err != nil {
+		t.Fatal(err)
+	}
+	fpA := remoteEndpointFingerprint(emptyPathHost)
+	if err := os.Chdir(dirB); err != nil {
+		t.Fatal(err)
+	}
+	fpB := remoteEndpointFingerprint(emptyPathHost)
+	if fpA == fpB {
+		t.Fatalf("expected empty PATH component to produce distinct restore fingerprints across dirs, got %q", fpA)
+	}
 }

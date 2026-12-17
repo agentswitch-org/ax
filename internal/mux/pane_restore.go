@@ -313,14 +313,30 @@ func liveSessionPane(inv Inventory, agent string) (Pane, bool) {
 }
 
 func liveSessionPaneForEndpoint(inv Inventory, agent, wantEndpoint string) (Pane, bool) {
+	return liveSessionPaneForEndpointMode(inv, agent, wantEndpoint, false, config.Config{})
+}
+
+func liveSessionPaneForEndpointMode(inv Inventory, agent, wantEndpoint string, endpointChanged bool, cfg config.Config) (Pane, bool) {
 	if agent == "" {
 		return Pane{}, false
 	}
-	if p, ok := inv.LiveSessions[agent]; ok {
+	matchesEP := func(p Pane) bool {
+		if wantEndpoint == "" || !strings.Contains(agent, "/") {
+			return true
+		}
+		if p.Endpoint == "" {
+			return !endpointChanged
+		}
+		if p.Endpoint == wantEndpoint {
+			return true
+		}
+		return !endpointChanged && sessionEndpointMatchesConfig(cfg, agent, p.Endpoint, p.Cwd)
+	}
+	if p, ok := inv.LiveSessions[agent]; ok && matchesEP(p) {
 		return p, true
 	}
 	for _, p := range inv.Panes {
-		if p.SessionID == agent || isRestoreWrapperPaneForEndpoint(p, agent, wantEndpoint) {
+		if (p.SessionID == agent && matchesEP(p)) || isRestoreWrapperPaneForEndpoint(p, agent, wantEndpoint) {
 			return p, true
 		}
 	}
@@ -332,7 +348,7 @@ func inventoryHasLiveSession(inv Inventory, agent string) bool {
 	return ok
 }
 
-func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint string) (bool, error) {
+func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint, dir string, cfg config.Config) (bool, error) {
 	if agent == "" {
 		return false, nil
 	}
@@ -340,10 +356,17 @@ func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint string) (boo
 	if err != nil {
 		return false, err
 	}
-	if _, ok := liveSessionPaneForEndpoint(inv, agent, wantEndpoint); ok {
+	endpointChanged := wantEndpoint != "" && strings.Contains(agent, "/") && !sessionEndpointMatchesConfig(cfg, agent, wantEndpoint, dir)
+	if _, ok := liveSessionPaneForEndpointMode(inv, agent, wantEndpoint, endpointChanged, cfg); ok {
 		return true, nil
 	}
-	if inv.unverifiedTags[agent] {
+	if endpointChanged {
+		for _, p := range inv.Panes {
+			if p.Tag == agent && p.Endpoint == wantEndpoint && !p.Shell() {
+				return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
+			}
+		}
+	} else if inv.unverifiedTags[agent] {
 		return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
 	}
 	if inv.unverifiedPi && !strings.Contains(agent, "/") && (harness == "" || isPiHarnessName(harness, nil)) {
@@ -373,9 +396,9 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 	}
 	return axdir.WithLock(lockPath, func() error {
 		if checker, ok := backend.(interface {
-			hasLiveSessionForRestore(string, string) (bool, error)
+			hasLiveSessionForRestore(string, string, string, string) (bool, error)
 		}); ok {
-			liveNow, err := checker.hasLiveSessionForRestore(req.Agent, req.Harness)
+			liveNow, err := checker.hasLiveSessionForRestore(req.Agent, req.Harness, req.Endpoint, req.Dir)
 			if err != nil {
 				return err
 			}
@@ -389,9 +412,9 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 				return err
 			}
 			if _, hasStrictChecker := backend.(interface {
-				hasLiveSessionForRestore(string, string) (bool, error)
+				hasLiveSessionForRestore(string, string, string, string) (bool, error)
 			}); !hasStrictChecker {
-				if inventoryHasLiveSession(inv, req.Agent) {
+				if _, ok := liveSessionPaneForEndpoint(inv, req.Agent, req.Endpoint); ok {
 					return ErrAlreadyLive
 				}
 				if inv.unverifiedTags[req.Agent] {
@@ -461,7 +484,7 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	}
 	alreadyLive := false
 	if err := axdir.WithLock(lockPath, func() error {
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint)
+		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint, a.Dir, cfg)
 		if err != nil {
 			return err
 		}
@@ -537,7 +560,7 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	}
 	alreadyLive := false
 	if err := axdir.WithLock(lockPath, func() error {
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint)
+		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint, a.Dir, cfg)
 		if err != nil {
 			return err
 		}

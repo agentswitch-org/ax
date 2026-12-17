@@ -103,18 +103,77 @@ func sameCleanDir(a, b string) bool {
 }
 
 func transportExecMatches(wantBin, gotBin string, allowRelativeMatch bool) bool {
+	return transportExecMatchesInDir(wantBin, gotBin, "", allowRelativeMatch)
+}
+
+func transportExecMatchesInDir(wantBin, gotBin, relWD string, allowRelativeMatch bool) bool {
 	if execPathMatches(wantBin, gotBin) {
 		return true
 	}
 	if allowRelativeMatch && strings.ContainsAny(wantBin, `/\`) && !filepath.IsAbs(wantBin) {
-		if filepath.Clean(wantBin) == filepath.Clean(gotBin) {
+		if strings.ContainsAny(gotBin, `/\`) && !filepath.IsAbs(gotBin) && filepath.Clean(wantBin) == filepath.Clean(gotBin) {
 			return true
 		}
-		if wd, err := os.Getwd(); err == nil && wd != "" && filepath.IsAbs(gotBin) {
+		wd := strings.TrimSpace(relWD)
+		if wd == "" {
+			wd, _ = os.Getwd()
+		}
+		if wd != "" && filepath.IsAbs(gotBin) {
 			return filepath.Clean(filepath.Join(wd, wantBin)) == filepath.Clean(gotBin)
 		}
 	}
 	return false
+}
+
+func effectiveTransportWD(fields, execFields []string, launchWD string) string {
+	cur := strings.TrimSpace(launchWD)
+	envPrefixLen := len(fields) - len(execFields)
+	if envPrefixLen <= 0 {
+		return cur
+	}
+	envTokens := fields[:envPrefixLen]
+	applyDir := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			return
+		}
+		if filepath.IsAbs(d) {
+			cur = filepath.Clean(d)
+		} else if cur != "" {
+			cur = filepath.Clean(filepath.Join(cur, d))
+		}
+	}
+	for i := 0; i < len(envTokens); i++ {
+		tok := envTokens[i]
+		if (tok == "-C" || tok == "--chdir") && i+1 < len(envTokens) {
+			applyDir(envTokens[i+1])
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-C") && len(tok) > 2 {
+			applyDir(tok[2:])
+			continue
+		}
+		if strings.HasPrefix(tok, "--chdir=") {
+			applyDir(tok[len("--chdir="):])
+			continue
+		}
+	}
+	return cur
+}
+
+func isValidRemoteAttachTailWords(extra []string, quoted bool) bool {
+	if len(extra) == 0 {
+		return true
+	}
+	if !quoted {
+		return isValidRemoteAttachTailArgv(extra)
+	}
+	return isValidRemoteAttachTailString(strings.Join(extra, " "))
+}
+
+func RemoteAttachTailMatches(rest []string, h config.Host, remoteID string) bool {
+	return remoteAttachTailMatchesSlice(rest, h, remoteID)
 }
 
 func startMatchesFullTransport(start string, fields []string, h config.Host, remoteID string) bool {
@@ -122,37 +181,18 @@ func startMatchesFullTransport(start string, fields []string, h config.Host, rem
 }
 
 func startMatchesFullTransportMode(start string, fields []string, h config.Host, remoteID string, allowRelativeMatch bool) bool {
+	return startMatchesFullTransportInDir(start, fields, h, remoteID, "", allowRelativeMatch)
+}
+
+func startMatchesFullTransportInDir(start string, fields []string, h config.Host, remoteID, relWD string, allowRelativeMatch bool) bool {
 	argv := finalRawShellArgv(start)
 	if len(fields) == 0 || len(argv) <= len(fields) {
 		return false
 	}
-	if !transportExecMatches(fields[0], argv[0], allowRelativeMatch) || !slices.Equal(argv[1:len(fields)], fields[1:]) {
+	if !transportExecMatchesInDir(fields[0], argv[0], relWD, allowRelativeMatch) || !slices.Equal(argv[1:len(fields)], fields[1:]) {
 		return false
 	}
-	rest := argv[len(fields):]
-	checkSeq := func(got, want []string, yoloWord string) bool {
-		if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
-			return false
-		}
-		extra := got[len(want):]
-		return len(extra) == 0 || (len(extra) == 1 && (extra[0] == "--yolo" || (yoloWord != "" && extra[0] == yoloWord)))
-	}
-	axWords := h.AXWords("attach", remoteID)
-	yoloWords := h.AXWords("--yolo")
-	yoloWord := ""
-	if len(yoloWords) > 0 {
-		yoloWord = yoloWords[len(yoloWords)-1]
-	}
-	plainWords := []string{cmp.Or(h.Ax, "ax"), "attach", remoteID}
-	if checkSeq(rest, axWords, yoloWord) || checkSeq(rest, plainWords, yoloWord) {
-		return true
-	}
-	if len(rest) == 1 {
-		if inner, err := shell.Split(rest[0]); err == nil && checkSeq(inner, plainWords, "") {
-			return true
-		}
-	}
-	return false
+	return remoteAttachTailMatchesSlice(argv[len(fields):], h, remoteID)
 }
 
 func isRelativePathToken(val string) bool {
@@ -209,7 +249,11 @@ func transportHasRelativeEnv(fields, execFields []string) bool {
 			continue
 		}
 		isPathVar := isPathEnvVarName(key)
+		isPATH := strings.EqualFold(strings.TrimSpace(key), "PATH")
 		for part := range strings.SplitSeq(val, ":") {
+			if isPATH && part == "" {
+				return true
+			}
 			if isRelativePathToken(part) {
 				return true
 			}
@@ -549,26 +593,36 @@ func startHasDifferentEnvTransport(start string, fields, execFields []string, h 
 	return remoteAttachTailMatchesSlice(argvExec[len(execFields):], h, remoteID)
 }
 
+func sessionEndpointMatchesConfig(cfg config.Config, sessionID, recorded, dir string) bool {
+	host, id, ok := strings.Cut(sessionID, "/")
+	if !ok || host == "" || id == "" {
+		return true
+	}
+	for _, h := range hostreg.Merge(cfg.Hosts) {
+		if h.Name == host {
+			if dir != "" && recorded != "" && recorded == RemoteEndpointTagInDir(h, dir) {
+				return true
+			}
+			return RemoteEndpointTagMatches(h, recorded, dir)
+		}
+	}
+	return false
+}
+
 func remoteAttachTailMatchesSlice(rest []string, h config.Host, remoteID string) bool {
-	checkSeq := func(got, want []string, yoloWord string) bool {
+	checkSeq := func(got, want []string, quoted bool) bool {
 		if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
 			return false
 		}
-		extra := got[len(want):]
-		return len(extra) == 0 || (len(extra) == 1 && (extra[0] == "--yolo" || (yoloWord != "" && extra[0] == yoloWord)))
+		return isValidRemoteAttachTailWords(got[len(want):], quoted)
 	}
 	axWords := h.AXWords("attach", remoteID)
-	yoloWords := h.AXWords("--yolo")
-	yoloWord := ""
-	if len(yoloWords) > 0 {
-		yoloWord = yoloWords[len(yoloWords)-1]
-	}
 	plainWords := []string{cmp.Or(h.Ax, "ax"), "attach", remoteID}
-	if checkSeq(rest, axWords, yoloWord) || checkSeq(rest, plainWords, yoloWord) {
+	if checkSeq(rest, axWords, !h.RawArgv) || checkSeq(rest, plainWords, false) {
 		return true
 	}
 	if len(rest) == 1 {
-		if inner, err := shell.Split(rest[0]); err == nil && checkSeq(inner, plainWords, "") {
+		if inner, ok := shell.FinalCommand(rest[0]); ok && checkSeq(inner, plainWords, false) {
 			return true
 		}
 	}
@@ -594,7 +648,29 @@ type tmuxAttachSpec struct {
 	execFields []string
 	axCmd      string
 	rawArgv    []string
+	relWD      string
 	allowRel   bool
+}
+
+func (s tmuxAttachSpec) execBin() string {
+	if len(s.rawArgv) > 0 {
+		return s.rawArgv[0]
+	}
+	if len(s.execFields) > 0 {
+		return s.execFields[0]
+	}
+	if af := strings.Fields(s.line); len(af) > 0 {
+		return af[0]
+	}
+	return ""
+}
+
+func (s tmuxAttachSpec) execBase() string {
+	bin := s.execBin()
+	if bin == "" {
+		return ""
+	}
+	return filepath.Base(bin)
 }
 
 func isValidRemoteAttachTailArgv(extra []string) bool {
@@ -636,15 +712,67 @@ func isValidRemoteAttachTailString(tail string) bool {
 	return isValidRemoteAttachTailArgv(parts[1:])
 }
 
-func flattenedAttachLineMatches(rawArgs, attach string) bool {
+func isValidFlattenedRemoteAttachTail(tail string) bool {
+	trimmed := strings.TrimSpace(tail)
+	if trimmed == "" {
+		return true
+	}
+	if isValidRemoteAttachTailString(trimmed) {
+		return true
+	}
+	fields := strings.Fields(trimmed)
+	for _, f := range fields {
+		tok := strings.Trim(f, `"'`)
+		if tok == "--yolo" {
+			continue
+		}
+		if v, ok := strings.CutPrefix(tok, "--yolo="); ok {
+			if _, err := strconv.ParseBool(v); err != nil {
+				return false
+			}
+			continue
+		}
+		if tok == "--args" || strings.HasPrefix(tok, "--args=") {
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+func flattenedAttachLineMatches(rawArgs, attach, attachExecBin string, allowFlattenedArgs bool) bool {
+	checkTail := func(tail string) bool {
+		if allowFlattenedArgs {
+			return isValidFlattenedRemoteAttachTail(tail)
+		}
+		return isValidRemoteAttachTailString(tail)
+	}
 	if rawArgs == attach {
 		return true
 	}
 	if strings.HasPrefix(rawArgs, attach+" ") {
-		return isValidRemoteAttachTailString(rawArgs[len(attach)+1:])
+		return checkTail(rawArgs[len(attach)+1:])
 	}
-	_, rawRest, rawHasRest := strings.Cut(strings.TrimSpace(rawArgs), " ")
-	_, attachRest, attachHasRest := strings.Cut(strings.TrimSpace(attach), " ")
+	trimmedRaw := strings.TrimSpace(rawArgs)
+	trimmedAttach := strings.TrimSpace(attach)
+	if attachExecBin != "" && strings.ContainsAny(attachExecBin, " \t") {
+		rawHasBin := trimmedRaw == attachExecBin || strings.HasPrefix(trimmedRaw, attachExecBin+" ")
+		attachHasBin := trimmedAttach == attachExecBin || strings.HasPrefix(trimmedAttach, attachExecBin+" ")
+		if !rawHasBin || !attachHasBin {
+			return false
+		}
+		rawRest := strings.TrimSpace(strings.TrimPrefix(trimmedRaw, attachExecBin))
+		attachRest := strings.TrimSpace(strings.TrimPrefix(trimmedAttach, attachExecBin))
+		if rawRest == attachRest {
+			return true
+		}
+		if strings.HasPrefix(rawRest, attachRest+" ") {
+			return checkTail(rawRest[len(attachRest)+1:])
+		}
+		return false
+	}
+	_, rawRest, rawHasRest := strings.Cut(trimmedRaw, " ")
+	_, attachRest, attachHasRest := strings.Cut(trimmedAttach, " ")
 	if !rawHasRest || !attachHasRest {
 		return !rawHasRest && !attachHasRest
 	}
@@ -654,7 +782,7 @@ func flattenedAttachLineMatches(rawArgs, attach string) bool {
 		return true
 	}
 	if strings.HasPrefix(rawRest, attachRest+" ") {
-		return isValidRemoteAttachTailString(rawRest[len(attachRest)+1:])
+		return checkTail(rawRest[len(attachRest)+1:])
 	}
 	return false
 }
@@ -678,18 +806,23 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 				relEnv := transportHasRelativeEnv(fields, execFields)
 				relArg := transportHasRelativeArg(execFields)
 				wdMatch := true
-				if (relEnv || relArg) && p.Cwd != "" {
+				relWD := ""
+				if relEnv || relArg {
 					if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
-						wdMatch = sameCleanDir(p.Cwd, wd)
+						relWD = effectiveTransportWD(fields, execFields, wd)
+						if p.Cwd != "" && relWD != "" {
+							wdMatch = sameCleanDir(p.Cwd, relWD)
+						}
 					}
 				}
-				epMatches := p.Endpoint != "" && RemoteEndpointTagMatches(h, p.Endpoint, p.Cwd) && wdMatch
+				epTagMatched := p.Endpoint != "" && RemoteEndpointTagMatches(h, p.Endpoint, p.Cwd)
+				epMatches := epTagMatched && wdMatch
 				legacyEP := ""
 				if relEnv || relArg {
 					legacyEP = legacyRemoteEndpointTag(h)
 				}
-				epLegacyRel := (relEnv || relArg) && p.Endpoint != "" && legacyEP != "" && p.Endpoint == legacyEP && !epMatches
-				epMismatch := p.Endpoint != "" && wantEP != "" && !epMatches && !epLegacyRel
+				epLegacyRel := (relEnv || relArg) && p.Endpoint != "" && legacyEP != "" && p.Endpoint == legacyEP && !epTagMatched
+				epMismatch := p.Endpoint != "" && wantEP != "" && !epTagMatched && !epLegacyRel
 				if !epMismatch {
 					axWords := h.AXWords("attach", id)
 					words := append(slices.Clone(execFields), axWords...)
@@ -698,16 +831,18 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 							line:       strings.Join(words, " "),
 							execFields: slices.Clone(execFields),
 							axCmd:      strings.Join(axWords, " "),
+							relWD:      relWD,
 							allowRel:   epMatches,
 						}
 						if h.RawArgv {
 							spec.rawArgv = words
 						}
-					} else if (p.Endpoint == "" || epLegacyRel) && (relEnv || relArg || !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id)) {
+					} else if (p.Endpoint == "" || epLegacyRel || (epTagMatched && !wdMatch)) && (relEnv || relArg || !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id)) {
 						spec = tmuxAttachSpec{
 							line:       strings.Join(words, " "),
 							execFields: slices.Clone(execFields),
 							axCmd:      strings.Join(axWords, " "),
+							relWD:      relWD,
 							allowRel:   true,
 						}
 						if h.RawArgv {
@@ -846,8 +981,7 @@ func applyTmuxForegroundListingDetailWithSpecForConfig(p *Pane, listing string, 
 		}
 	}
 	if attach != "" {
-		attachFields := strings.Fields(attach)
-		if len(attachFields) > 0 && name == filepath.Base(attachFields[0]) {
+		if wantBase := spec.execBase(); wantBase != "" && name == wantBase {
 			host, _, _ := strings.Cut(p.Tag, "/")
 			label := strings.ToUpper(name)
 			if name == "ssh" {
@@ -943,8 +1077,8 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 	applyPending := func(w pending, listing string) {
 		if w.envUnverified {
 			_, name, _, _, _, interpUnv, _, _ := foregroundClientStatusWithAttachSpecForConfig(listing, panes[w.idx].Cmd, "", names, harnesses, w.spec)
-			attachFields := strings.Fields(w.spec.line)
-			if interpUnv || (name != "" && len(attachFields) > 0 && name == filepath.Base(attachFields[0])) {
+			wantBase := w.spec.execBase()
+			if interpUnv || (name != "" && wantBase != "" && name == wantBase) {
 				markUnverified(panes[w.idx].Tag)
 			}
 			return
@@ -1558,18 +1692,8 @@ func foregroundClientStatusWithAttachSpecForConfig(listing, paneCmd, paneTag str
 			}
 		}
 	}
-	attachCmd := ""
-	attachExecBin := ""
-	if len(attachArgv) > 0 {
-		attachExecBin = attachArgv[0]
-		attachCmd = filepath.Base(attachArgv[0])
-	} else if len(spec.execFields) > 0 {
-		attachExecBin = spec.execFields[0]
-		attachCmd = filepath.Base(spec.execFields[0])
-	} else if af := strings.Fields(attach); len(af) > 0 {
-		attachExecBin = af[0]
-		attachCmd = filepath.Base(af[0])
-	}
+	attachExecBin := spec.execBin()
+	attachCmd := spec.execBase()
 	for line := range strings.SplitSeq(listing, "\n") {
 		f := ttyRow.FindStringSubmatch(line)
 		if f == nil || f[2] != f[3] {
@@ -1599,30 +1723,30 @@ func foregroundClientStatusWithAttachSpecForConfig(listing, paneCmd, paneTag str
 		cmd := filepath.Base(argv[0])
 		name := ""
 		switch {
-		case attachCmd != "" && cmd == attachCmd:
+		case attachCmd != "" && (cmd == attachCmd || (!exactArgv && strings.ContainsAny(attachExecBin, " \t") && (rawArgs == attachExecBin || strings.HasPrefix(rawArgs, attachExecBin+" ")))):
 			if len(attachArgv) > 0 {
 				if exactArgv {
 					if len(argv) >= len(attachArgv) &&
-						transportExecMatches(attachArgv[0], argv[0], spec.allowRel) &&
+						transportExecMatchesInDir(attachArgv[0], argv[0], spec.relWD, spec.allowRel) &&
 						slices.Equal(argv[1:len(attachArgv)], attachArgv[1:]) &&
 						isValidRemoteAttachTailArgv(argv[len(attachArgv):]) {
 						name = attachCmd
 					}
-				} else if transportExecMatches(attachArgv[0], argv[0], true) &&
-					flattenedAttachLineMatches(rawArgs, attach) {
+				} else if (strings.ContainsAny(attachExecBin, " \t") || transportExecMatchesInDir(attachArgv[0], argv[0], spec.relWD, true)) &&
+					flattenedAttachLineMatches(rawArgs, attach, attachExecBin, true) {
 					interpUnverified = true
 				}
 			} else if exactArgv && len(spec.execFields) > 0 && spec.axCmd != "" {
 				if len(argv) > len(spec.execFields) &&
-					transportExecMatches(spec.execFields[0], argv[0], spec.allowRel) &&
+					transportExecMatchesInDir(spec.execFields[0], argv[0], spec.relWD, spec.allowRel) &&
 					slices.Equal(argv[1:len(spec.execFields)], spec.execFields[1:]) {
 					remoteCmd := strings.TrimSpace(strings.Join(argv[len(spec.execFields):], " "))
 					if remoteCmd == spec.axCmd || (strings.HasPrefix(remoteCmd, spec.axCmd+" ") && isValidRemoteAttachTailString(remoteCmd[len(spec.axCmd)+1:])) {
 						name = attachCmd
 					}
 				}
-			} else if transportExecMatches(attachExecBin, argv[0], spec.allowRel) &&
-				flattenedAttachLineMatches(rawArgs, attach) {
+			} else if (strings.ContainsAny(attachExecBin, " \t") || transportExecMatchesInDir(attachExecBin, argv[0], spec.relWD, spec.allowRel)) &&
+				flattenedAttachLineMatches(rawArgs, attach, attachExecBin, false) {
 				name = attachCmd
 			}
 		case paneCmd == "agy" && cmd == "agy" && names["agy"]:

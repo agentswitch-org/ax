@@ -2111,98 +2111,21 @@ func isOpaqueScrollbackAgentCommand(raw []string) bool {
 	return false
 }
 
-func parseScrollbackAXAttach(args []string) (id string, detached, remote, valid bool) {
+func parseScrollbackAXAttachDetached(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			break
+			return false
 		}
 		if a == "--detach" {
-			return "", true, false, true
+			return true
 		}
 		switch a {
 		case "--host", "--args", "--model", "--target", "--location-json":
 			i++
 		}
 	}
-	host := ""
-	firstBare := true
-	afterDashDash := false
-	invalidLocalFlag := false
-	var pos []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if afterDashDash {
-			pos = append(pos, a)
-			continue
-		}
-		if a == "--" {
-			afterDashDash = true
-			continue
-		}
-		if a == "--host" {
-			if i+1 >= len(args) || args[i+1] == "" {
-				return "", false, false, false
-			}
-			next := args[i+1]
-			if host != "" && host != next {
-				return "", false, false, false
-			}
-			host = next
-			i++
-			continue
-		}
-		if v, ok := strings.CutPrefix(a, "--host="); ok {
-			if v == "" || (host != "" && host != v) {
-				return "", false, false, false
-			}
-			host = v
-			continue
-		}
-		if a == "--args" {
-			if i+1 >= len(args) {
-				invalidLocalFlag = true
-				continue
-			}
-			i++
-			continue
-		}
-		if strings.HasPrefix(a, "--args=") {
-			continue
-		}
-		if a == "--yolo" {
-			continue
-		}
-		if v, ok := strings.CutPrefix(a, "--yolo="); ok {
-			if _, err := strconv.ParseBool(v); err != nil {
-				invalidLocalFlag = true
-			}
-			continue
-		}
-		if strings.HasPrefix(a, "-") {
-			invalidLocalFlag = true
-			continue
-		}
-		if firstBare {
-			firstBare = false
-			if h, remID, ok := strings.Cut(a, "/"); ok && h != "" {
-				if host != "" && host != h {
-					return "", false, false, false
-				}
-				host = h
-				pos = append(pos, remID)
-				continue
-			}
-		}
-		pos = append(pos, a)
-	}
-	if host != "" {
-		return "", false, true, true
-	}
-	if invalidLocalFlag || len(pos) == 0 {
-		return "", false, false, false
-	}
-	return pos[0], false, false, true
+	return false
 }
 
 func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
@@ -2243,16 +2166,12 @@ func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 				continue
 			}
 			id := ""
-			if len(raw) >= 3 && raw[1] == "attach" {
-				parsedID, detached, remoteHost, valid := parseScrollbackAXAttach(raw[2:])
-				if detached {
+			if len(raw) >= 2 && raw[1] == "attach" {
+				if safe && parseScrollbackAXAttachDetached(raw[2:]) {
 					continue
 				}
-				if remoteHost || !valid {
-					sawUnresolvedAgent = true
-					continue
-				}
-				id = parsedID
+				sawUnresolvedAgent = true
+				continue
 			} else if len(raw) >= 2 {
 				sub := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[1])), ".exe")
 				if sub != "ax" && names[sub] {
@@ -2674,29 +2593,7 @@ func finalShellArgv(start string) []string {
 }
 
 func remoteAttachTailMatches(rest []string, hc config.Host, remoteID string) bool {
-	checkSeq := func(got, want []string, yoloWord string) bool {
-		if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
-			return false
-		}
-		extra := got[len(want):]
-		return len(extra) == 0 || (len(extra) == 1 && (extra[0] == "--yolo" || (yoloWord != "" && extra[0] == yoloWord)))
-	}
-	axWords := hc.AXWords("attach", remoteID)
-	yoloWords := hc.AXWords("--yolo")
-	yoloWord := ""
-	if len(yoloWords) > 0 {
-		yoloWord = yoloWords[len(yoloWords)-1]
-	}
-	plainWords := []string{cmp.Or(hc.Ax, "ax"), "attach", remoteID}
-	if checkSeq(rest, axWords, yoloWord) || checkSeq(rest, plainWords, yoloWord) {
-		return true
-	}
-	if len(rest) == 1 {
-		if inner, err := shell.Split(rest[0]); err == nil && checkSeq(inner, plainWords, "") {
-			return true
-		}
-	}
-	return false
+	return mux.RemoteAttachTailMatches(rest, hc, remoteID)
 }
 
 func remoteAttachMatchesArgv(argv, wantFields []string, hc config.Host, remoteID string) bool {

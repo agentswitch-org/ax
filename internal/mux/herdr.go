@@ -678,9 +678,21 @@ func flattenedRemoteTransportMatches(rawStart string, wantFields []string, h con
 	if trimmed == "" || len(wantFields) == 0 {
 		return false
 	}
-	firstTok, rest, _ := strings.Cut(trimmed, " ")
-	if !transportExecMatches(wantFields[0], firstTok, true) {
-		return false
+	var firstTok, rest string
+	if strings.ContainsAny(wantFields[0], " \t") {
+		if trimmed == wantFields[0] {
+			firstTok = wantFields[0]
+		} else if strings.HasPrefix(trimmed, wantFields[0]+" ") {
+			firstTok = wantFields[0]
+			rest = strings.TrimSpace(trimmed[len(wantFields[0])+1:])
+		} else {
+			return false
+		}
+	} else {
+		firstTok, rest, _ = strings.Cut(trimmed, " ")
+		if !transportExecMatches(wantFields[0], firstTok, true) {
+			return false
+		}
 	}
 	checkWords := func(tailWords []string) bool {
 		wantRest := strings.Join(append(slices.Clone(wantFields[1:]), tailWords...), " ")
@@ -691,7 +703,7 @@ func flattenedRemoteTransportMatches(rawStart string, wantFields []string, h con
 			return true
 		}
 		if strings.HasPrefix(rest, wantRest+" ") {
-			return isValidRemoteAttachTailString(rest[len(wantRest)+1:])
+			return isValidFlattenedRemoteAttachTail(rest[len(wantRest)+1:])
 		}
 		return false
 	}
@@ -728,18 +740,23 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, host
 		relEnv := transportHasRelativeEnv(fields, execFields)
 		relArg := transportHasRelativeArg(execFields)
 		wdMatch := true
-		if (relEnv || relArg) && pane.Cwd != "" {
+		relWD := ""
+		if relEnv || relArg {
 			if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
-				wdMatch = sameCleanDir(pane.Cwd, wd)
+				relWD = effectiveTransportWD(fields, execFields, wd)
+				if pane.Cwd != "" && relWD != "" {
+					wdMatch = sameCleanDir(pane.Cwd, relWD)
+				}
 			}
 		}
-		epMatches := pane.Endpoint != "" && RemoteEndpointTagMatches(h, pane.Endpoint, pane.Cwd) && wdMatch
+		epTagMatched := pane.Endpoint != "" && RemoteEndpointTagMatches(h, pane.Endpoint, pane.Cwd)
+		epMatches := epTagMatched && wdMatch
 		legacyEP := ""
 		if relEnv || relArg {
 			legacyEP = legacyRemoteEndpointTag(h)
 		}
-		epLegacyRel := (relEnv || relArg) && pane.Endpoint != "" && legacyEP != "" && pane.Endpoint == legacyEP && !epMatches
-		if pane.Endpoint != "" && wantEP != "" && !epMatches && !epLegacyRel {
+		epLegacyRel := (relEnv || relArg) && pane.Endpoint != "" && legacyEP != "" && pane.Endpoint == legacyEP && !epTagMatched
+		if pane.Endpoint != "" && wantEP != "" && !epTagMatched && !epLegacyRel {
 			return false, false
 		}
 		if pane.PID > 0 && strings.TrimSpace(pane.Start) == "" {
@@ -752,8 +769,8 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, host
 			if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 				return false, true
 			}
-			if startMatchesFullTransportMode(pane.Start, fields, h, remoteID, true) ||
-				(len(execFields) < len(fields) && startMatchesFullTransportMode(pane.Start, execFields, h, remoteID, true)) ||
+			if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) ||
+				(len(execFields) < len(fields) && startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true)) ||
 				flattenedRemoteTransportMatches(pane.Start, fields, h, remoteID) ||
 				(len(execFields) < len(fields) && flattenedRemoteTransportMatches(pane.Start, execFields, h, remoteID)) {
 				return false, true
@@ -762,22 +779,22 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, host
 		}
 		if len(execFields) < len(fields) || relEnv || relArg {
 			if epMatches {
-				return startMatchesFullTransportMode(pane.Start, execFields, h, remoteID, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
+				return startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
 			}
-			if pane.Endpoint == "" || epLegacyRel {
-				if !relEnv && !relArg && startMatchesFullTransportMode(pane.Start, fields, h, remoteID, false) {
+			if pane.Endpoint == "" || epLegacyRel || (epTagMatched && !wdMatch) {
+				if !relEnv && !relArg && startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, false) {
 					return true, false
 				}
 				if !relEnv && !relArg && startHasDifferentEnvTransport(pane.Start, fields, execFields, h, remoteID) {
 					return false, false
 				}
-				if startMatchesFullTransportMode(pane.Start, fields, h, remoteID, true) || startMatchesFullTransportMode(pane.Start, execFields, h, remoteID, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
+				if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) || startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 					return false, true
 				}
 			}
 			return false, false
 		}
-		return startMatchesFullTransportMode(pane.Start, fields, h, remoteID, false) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
+		return startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, false) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
 	}
 	return false, false
 }
@@ -1348,7 +1365,7 @@ func (h herdr) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
 	return h.placeAgent(dst, a, false)
 }
 
-func (h herdr) hasLiveSessionForRestore(agent, harness string) (bool, error) {
+func (h herdr) hasLiveSessionForRestore(agent, harness, wantEndpoint, dir string) (bool, error) {
 	if agent == "" {
 		return false, nil
 	}
@@ -1356,11 +1373,11 @@ func (h herdr) hasLiveSessionForRestore(agent, harness string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, liveNow, err := h.liveSessionPaneForRestore(snap, agent, harness)
+	_, liveNow, err := h.liveSessionPaneForRestore(snap, agent, harness, wantEndpoint, dir)
 	return liveNow, err
 }
 
-func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent, harness string) (Pane, bool, error) {
+func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent, harness, wantEndpoint, dir string) (Pane, bool, error) {
 	if agent == "" {
 		return Pane{}, false, nil
 	}
@@ -1372,6 +1389,7 @@ func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent, harness stri
 	running := live.Snapshot()
 	hosts := hostreg.Merge(cfg.Hosts)
 	inv := h.locations(snap)
+	endpointChanged := wantEndpoint != "" && strings.Contains(agent, "/") && !sessionEndpointMatchesConfig(cfg, agent, wantEndpoint, dir)
 	for _, p := range snap.Panes {
 		info, err := h.processInfo(p.ID)
 		if err != nil {
@@ -1381,6 +1399,22 @@ func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent, harness stri
 		loc := Location{Instance: h.socket, SessionID: p.Workspace, WindowID: p.Tab}
 		if rec, ok := inv.Windows[loc.Key()]; ok {
 			pane.Location = rec.Location
+		}
+		if wantEndpoint != "" && strings.Contains(agent, "/") {
+			if pane.Endpoint != "" && pane.Endpoint != wantEndpoint {
+				if endpointChanged || !sessionEndpointMatchesConfig(cfg, agent, pane.Endpoint, pane.Cwd) {
+					continue
+				}
+			}
+			if endpointChanged {
+				if pane.Endpoint == wantEndpoint && herdrSession(p.Tokens) == agent && !pane.Shell() {
+					return Pane{}, false, fmt.Errorf("could not verify live foreground transport for %q", agent)
+				}
+				if isRestoreWrapperPaneForEndpoint(pane, agent, wantEndpoint) {
+					return pane, true, nil
+				}
+				continue
+			}
 		}
 		owns, unverified := herdrPaneOwnsSessionStatusForHarness(pane, p, agent, harness, names, cfg.Harnesses, hosts, running)
 		if unverified {
@@ -1541,7 +1575,7 @@ func (h herdr) RestoreSplit(dst Location, a AgentPlacement) error {
 		return err
 	}
 	if a.Agent != "" {
-		_, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness)
+		_, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness, a.Endpoint, a.Dir)
 		if err != nil {
 			return err
 		}
@@ -1578,7 +1612,7 @@ func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
 		return err
 	}
 	if a.Agent != "" {
-		pane, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness)
+		pane, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness, a.Endpoint, a.Dir)
 		if err != nil {
 			return err
 		}
