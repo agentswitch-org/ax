@@ -5683,7 +5683,7 @@ func TestCodexRoundThirtySixHardeningMux(t *testing.T) {
 		}
 		t.Setenv("AX_CONFIG", cfgPath)
 		ep := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"})
-		sockDir, err := os.MkdirTemp("/tmp", "ax-r36-*")
+		sockDir, err := os.MkdirTemp("", "r36-*")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5840,6 +5840,329 @@ func TestCodexRoundThirtySixHardeningMux(t *testing.T) {
 			if err != nil || !opaque {
 				t.Fatalf("expected %q to set opaque=true, got opaque=%v err=%v", line, opaque, err)
 			}
+		}
+	})
+}
+
+func TestCodexRoundThirtySevenHardeningMux(t *testing.T) {
+	t.Run("zellij-open-with-endpoint-refuses-repointed-host-focus", func(t *testing.T) {
+		logPath, invPath := fakeZellij(t)
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		hostA := config.Host{Name: "devbox", Transport: "ssh -t host-a", Shell: "posix"}
+		epA := RemoteEndpointTag(hostA)
+		cfgBody := "[[host]]\nname = \"devbox\"\ntransport = \"ssh -t host-b\"\nshell = \"posix\"\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		writeZellijPanes(t, invPath, []zellijPane{{
+			ID:      7,
+			TabID:   3,
+			TabName: "b",
+			Title:   "ax-session:devbox/rem-1",
+			Command: "",
+			Start:   `/bin/sh -c 'ssh' '-t' 'host-b' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`,
+		}})
+		if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := (zellij{}).OpenWithEndpoint("", "a", "echo launch", "devbox/rem-1", "", epA, true); err == nil {
+			t.Fatal("expected OpenWithEndpoint to refuse focusing endpoint B when launched for endpoint A")
+		}
+		logged, _ := os.ReadFile(logPath)
+		if strings.Contains(string(logged), "focus-pane-id") || strings.Contains(string(logged), "new-tab") {
+			t.Fatalf("expected neither focus nor new-tab on endpoint change, log=%s", logged)
+		}
+	})
+
+	t.Run("zellij-concurrent-opens-serialize-and-launch-once", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", dir)
+		cfgPath := filepath.Join(dir, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t devbox\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		t.Setenv("ZELLIJ", "1")
+		t.Setenv("ZELLIJ_SESSION_NAME", "fixture")
+		t.Setenv("ZELLIJ_PANE_ID", "1")
+		logPath := filepath.Join(dir, "zellij.log")
+		panesPath := filepath.Join(dir, "panes.json")
+		panesAnchorPath := filepath.Join(dir, "panes_anchor.json")
+		panesAfterPath := filepath.Join(dir, "panes_after.json")
+		writeZellijPanes(t, panesAnchorPath, []zellijPane{{ID: 9, TabID: 3, TabName: "t", Title: "anchor", Command: "zsh", Start: "zsh"}})
+		writeZellijPanes(t, panesAfterPath, []zellijPane{{ID: 9, TabID: 3, TabName: "t", Title: "ax-session:devbox/rem-1", Command: "", Start: `/bin/sh -c 'ssh' '-t' 'devbox' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`}})
+		t.Setenv("AX_ZELLIJ_LOG", logPath)
+		t.Setenv("AX_ZELLIJ_PANES", panesPath)
+		t.Setenv("AX_ZELLIJ_PANES_ANCHOR", panesAnchorPath)
+		t.Setenv("AX_ZELLIJ_PANES_AFTER", panesAfterPath)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		script := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_ZELLIJ_LOG"
+printf '\n' >> "$AX_ZELLIJ_LOG"
+if [ "$1" = --session ]; then shift 2; fi
+case "$1:$2" in
+ list-sessions:*) printf 'fixture [Created 1s ago]\n' ;;
+ action:list-panes) cat "$AX_ZELLIJ_PANES" ;;
+ action:new-tab)
+   sleep 0.1
+   cp "$AX_ZELLIJ_PANES_ANCHOR" "$AX_ZELLIJ_PANES"
+   printf '3\n' ;;
+ action:new-pane)
+   if [ "$3" = --help ]; then
+     printf '%s\n' '--pane-id --no-focus'
+   else
+     cp "$AX_ZELLIJ_PANES_AFTER" "$AX_ZELLIJ_PANES"
+     printf 'terminal_9\n'
+   fi ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(dir, "zellij"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(panesPath, []byte("[]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ep := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"})
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				errs[idx] = (zellij{}).OpenWithEndpoint("", "dev", "'ssh' '-t' 'devbox' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", "devbox/rem-1", "", ep, false)
+			}(i)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent open %d failed: %v", i, err)
+			}
+		}
+		logged, _ := os.ReadFile(logPath)
+		if got := strings.Count(string(logged), "<new-tab>"); got != 1 {
+			t.Fatalf("expected concurrent Zellij opens to create exactly 1 tab, got %d; log=%s", got, logged)
+		}
+	})
+
+	t.Run("zellij-env-wrapped-transport-empty-start-marks-unverified", func(t *testing.T) {
+		kHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
+		matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(
+			Pane{ID: "s/terminal_1", Tag: "podbox/rem-1", Cmd: "kubectl"},
+			`'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`,
+			"",
+			"podbox/rem-1",
+			[]config.Host{kHost},
+		)
+		if matched || !unv {
+			t.Fatalf("expected missing terminal_command with matching env-wrapped foreground command to mark unverified, got matched=%v unv=%v", matched, unv)
+		}
+	})
+
+	t.Run("unverified-pi-session-error-guard", func(t *testing.T) {
+		inv := Inventory{unverifiedPi: true}
+		if err := inv.UnverifiedSessionError("sess-b", "pi", nil); err == nil {
+			t.Fatal("expected UnverifiedSessionError to block pi session when unverifiedPi is true")
+		}
+		if err := inv.UnverifiedSessionError("sess-b", "claude", nil); err != nil {
+			t.Fatalf("expected non-pi session unaffected by unverifiedPi, got %v", err)
+		}
+	})
+
+	t.Run("pane-endpoint-upgrade-clears-legacy-empty-agent-endpoint", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		scope := "tmux:/tmp/r37-upgrade-ep.sock"
+		loc := Location{Instance: "200:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "k8s"}
+		now := time.Now().UTC()
+
+		seed1 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed1.RecordPaneBinding(Pane{Location: loc, WindowIndex: 1, PaneIndex: 0, ID: "%9", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+		if _, err := RememberLocations(seed1); err != nil {
+			t.Fatal(err)
+		}
+		seed2 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed2.RecordPaneBinding(Pane{Location: loc, WindowIndex: 1, PaneIndex: 0, ID: "%9", Endpoint: "ep-a", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(time.Second))
+		recs, err := RememberLocations(seed2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eps := recs[loc.Key()].AgentEndpoints["podbox/rem-1"]
+		if !slices.Equal(eps, []string{"ep-a"}) {
+			t.Fatalf("expected upgraded pane to replace empty AgentEndpoints entry with [ep-a], got %q", eps)
+		}
+	})
+
+	t.Run("foreign-attach-parses-ssh-post-dest-port-and-rejects-kubectl-vim", func(t *testing.T) {
+		hostB := config.Host{Name: "devbox", Transport: "ssh -t host-b", Shell: "posix"}
+		kHostB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/b.yaml kubectl exec -it pod --", RawArgv: true}
+
+		if !startHasForeignRemoteAttach(`'ssh' 'host-a' '-p' '2222' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`, "ssh", "rem-1", []config.Host{hostB}, "devbox") {
+			t.Fatal("expected ssh host -p 2222 ax attach rem-1 to match foreign remote attach")
+		}
+		if startHasForeignRemoteAttach(`'kubectl' 'exec' 'pod' '--' 'vim' 'ax' 'attach' 'rem-1'`, "kubectl", "rem-1", []config.Host{kHostB}, "podbox") {
+			t.Fatal("expected kubectl exec pod -- vim ax attach rem-1 to be rejected")
+		}
+		if startHasForeignRemoteAttach(`'kubectl' 'exec' 'pod' 'vim' 'ax' 'attach' 'rem-1'`, "kubectl", "rem-1", []config.Host{kHostB}, "podbox") {
+			t.Fatal("expected kubectl exec pod vim ax attach rem-1 to be rejected")
+		}
+		if startHasForeignRemoteAttach(`'docker' 'exec' '-it' 'c' 'vim' 'ax' 'attach' 'rem-1'`, "docker", "rem-1", []config.Host{kHostB}, "podbox") {
+			t.Fatal("expected docker exec -it c vim ax attach rem-1 to be rejected")
+		}
+		if !startHasForeignRemoteAttach(`'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`, "kubectl", "rem-1", []config.Host{kHostB}, "podbox") {
+			t.Fatal("expected kubectl exec -it pod -- ax attach rem-1 to match")
+		}
+	})
+
+	t.Run("desktop-launch-fails-when-attach-exits-during-tab-rename", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket desktop fixture")
+		}
+		root := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+		cfgPath := filepath.Join(root, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t devbox\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		ep := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"})
+		sockDir, err := os.MkdirTemp("", "r37-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "hc.sock")
+		t.Setenv("HC_SOCKET", sock)
+		renamedFlag := filepath.Join(root, "renamed")
+		launchedTabFile := filepath.Join(root, "tab")
+		binDir := filepath.Join(root, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		appScript := "#!/bin/sh\nif [ \"$1\" = do ] && [ \"$2\" = tab.rename ]; then\n  touch " + shell.QuotePosix(renamedFlag) + "\n  printf '{}'\n  exit 0\nfi\nif [ \"$1\" = ls ]; then\n  if [ -f " + shell.QuotePosix(launchedTabFile) + " ]; then\n    tabid=$(cat " + shell.QuotePosix(launchedTabFile) + ")\n    tname=\"\"\n    if [ -f " + shell.QuotePosix(renamedFlag) + " ]; then tname=\"dev\"; fi\n    printf '{\"spaces\":[{\"id\":\"sp1\",\"name\":\"work\",\"tabs\":[{\"id\":\"%s\",\"name\":\"%s\",\"terminals\":[{\"pane\":\"p1\",\"terminal\":\"t9a\"}]}]}]}' \"$tabid\" \"$tname\"\n  else\n    printf '{\"spaces\":[{\"id\":\"sp1\",\"name\":\"work\",\"tabs\":[]}]}'\n  fi\n  exit 0\nfi\nprintf '{}'\n"
+		if err := os.WriteFile(filepath.Join(binDir, "herdr-app"), []byte(appScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		var mu sync.Mutex
+		var tabID string
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var req struct {
+						ID     int            `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if err := json.NewDecoder(c).Decode(&req); err != nil {
+						return
+					}
+					var res any
+					switch req.Method {
+					case "hello":
+						res = map[string]any{"generation": 1, "core": map[string]any{"id": "core-r37"}}
+					case "terminal.run":
+						if lbls, ok := req.Params["labels"].(map[string]any); ok {
+							if tid, ok := lbls["herdr.tab"].(string); ok {
+								mu.Lock()
+								tabID = tid
+								mu.Unlock()
+								_ = os.WriteFile(launchedTabFile, []byte(tid), 0o600)
+							}
+						}
+						res = map[string]any{"address": "t9a", "state": "live"}
+					case "terminal.list":
+						mu.Lock()
+						tid := tabID
+						mu.Unlock()
+						if tid == "" {
+							res = map[string]any{"terminals": []any{}}
+						} else if _, err := os.Stat(renamedFlag); err == nil {
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t9a",
+								"state":      "live",
+								"cwd":        "/tmp",
+								"labels":     map[string]string{"herdr.space": "sp1", "herdr.tab": tid},
+								"foreground": map[string]any{"pid": 602, "name": "zsh", "cwd": "/tmp", "argv": []string{"-zsh"}},
+							}}}
+						} else {
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t9a",
+								"state":      "live",
+								"cwd":        "/tmp",
+								"labels":     map[string]string{"herdr.space": "sp1", "herdr.tab": tid, desktopAgent: "devbox/rem-1", desktopEndpoint: ep, desktopPID: "601"},
+								"foreground": map[string]any{"pid": 601, "name": "ssh", "cwd": "/tmp", "argv": []string{"ssh", "-t", "devbox", "'ax'", "'attach'", "'rem-1'"}},
+							}}}
+						}
+					default:
+						res = map[string]any{}
+					}
+					_ = json.NewEncoder(c).Encode(map[string]any{"id": req.ID, "result": res})
+				}(conn)
+			}
+		}()
+
+		dst := Location{Instance: "core-r37", SessionID: "sp1", Session: "work"}
+		if _, err := (desktop{}).PlaceAgent(dst, AgentPlacement{Agent: "devbox/rem-1", Title: "dev", Command: "'ssh' '-t' 'devbox' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", Endpoint: ep}); err == nil {
+			t.Fatal("expected PlaceAgent launch to fail when attach exits to fallback shell during tab.rename")
+		}
+		recs, err := EditLocationHistory("herdr-app:core-r37", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rec := range recs {
+			if len(rec.Panes) > 0 {
+				t.Fatalf("expected no pane binding persisted after failed launch during rename, got %+v", rec.Panes)
+			}
+		}
+	})
+
+	t.Run("nested-env-chdir-resolves-relative-path-for-inner-env", func(t *testing.T) {
+		parent := filepath.Join(t.TempDir(), "coreutils", "libexec")
+		gnuDir := filepath.Join(parent, "gnubin")
+		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gnuDir, "env"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h := config.Host{
+			Name:      "podbox",
+			Transport: "genv -C " + shell.QuotePosix(parent) + " PATH=gnubin OPT= env -S 'kubectl ${OPT} exec -it pod --'",
+			RawArgv:   true,
+		}
+		fields, _, ok := ResolveHostTransport(h, "")
+		if !ok {
+			t.Fatal("expected ResolveHostTransport with genv -C + relative PATH=gnubin to succeed")
+		}
+		if !slices.Contains(fields, "") {
+			t.Fatalf("expected inner env resolved via -C + relative PATH=gnubin to preserve defined-empty arg, got %q", fields)
+		}
+	})
+
+	t.Run("scrollback-rejects-bsd-P-on-genv", func(t *testing.T) {
+		uuid := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
+		for _, line := range []string{
+			"genv -P /bin codex resume " + uuid,
+			"genv -iP /bin codex resume " + uuid,
+		} {
+			cmds, _, opaque, err := shell.ScrollbackResumeCommands(line)
+			if err != nil || len(cmds) != 0 || opaque {
+				t.Fatalf("expected %q to emit no commands and not opaque, got cmds=%q opaque=%v err=%v", line, cmds, opaque, err)
+			}
+		}
+		cmds, _, _, err := shell.ScrollbackResumeCommands("env -P /bin codex resume " + uuid)
+		if err != nil || len(cmds) != 1 || cmds[0][0] != "codex" {
+			t.Fatalf("expected BSD env -P to still unwrap codex resume, got cmds=%q err=%v", cmds, err)
 		}
 	})
 }

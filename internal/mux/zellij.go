@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
@@ -146,12 +147,18 @@ func zellijSessions() ([]string, error) {
 	return sessions, nil
 }
 
+var _ EndpointOpener = zellij{}
+
 func (z zellij) Open(dir, title, command, sessionID, target string, focus bool) error {
+	return z.OpenWithEndpoint(dir, title, command, sessionID, target, "", focus)
+}
+
+func (z zellij) OpenWithEndpoint(dir, title, command, sessionID, target, endpoint string, focus bool) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	return z.openWithConfig(cfg, dir, prefixedName(title, cfg.MuxPrefix, "ax:"), command, sessionID, prefixedName(target, cfg.MuxPrefix, "ax:"), true, focus)
+	return z.openWithConfig(cfg, dir, prefixedName(title, cfg.MuxPrefix, "ax:"), command, sessionID, prefixedName(target, cfg.MuxPrefix, "ax:"), endpoint, true, focus)
 }
 
 func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
@@ -159,13 +166,19 @@ func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
 		return fmt.Errorf("location belongs to another multiplexer instance %q", parent.Instance)
 	}
 	if parent.SessionID == "" && parent.Session != "" && a.ExactTitle && parent.WindowID == "" {
-		if err := z.checkRemoteOpenAllowed(a.Agent, true); err != nil {
-			if errors.Is(err, errZellijAlreadyFocused) {
-				return nil
+		return z.withOpenLock(a.Agent, func() error {
+			cfg, err := config.Load()
+			if err != nil {
+				return err
 			}
-			return err
-		}
-		return z.launchNewPath(parent.Session, a, true)
+			if err := z.checkRemoteOpenAllowed(cfg, a.Dir, a.Agent, a.Endpoint, true); err != nil {
+				if errors.Is(err, errZellijAlreadyFocused) {
+					return nil
+				}
+				return err
+			}
+			return z.launchNewPath(parent.Session, a, true)
+		})
 	}
 	if parent.SessionID == "" || parent.SessionID != parent.Session || parent.WindowID != "" {
 		return errors.New("invalid Zellij session destination")
@@ -180,7 +193,7 @@ func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
 	if !a.ExactTitle {
 		title = prefixedName(title, cfg.MuxPrefix, "ax:")
 	}
-	return z.openWithConfig(cfg, a.Dir, title, a.Command, a.Agent, parent.SessionID, false, true)
+	return z.openWithConfig(cfg, a.Dir, title, a.Command, a.Agent, parent.SessionID, a.Endpoint, false, true)
 }
 
 func (z zellij) open(dir, title, command, sessionID, owner string, allowCreateOwner, focus bool) error {
@@ -188,16 +201,33 @@ func (z zellij) open(dir, title, command, sessionID, owner string, allowCreateOw
 	if err != nil {
 		return err
 	}
-	return z.openWithConfig(cfg, dir, title, command, sessionID, owner, allowCreateOwner, focus)
+	return z.openWithConfig(cfg, dir, title, command, sessionID, owner, "", allowCreateOwner, focus)
 }
 
 var errZellijAlreadyFocused = errors.New("zellij session already focused")
 
-func (z zellij) checkRemoteOpenAllowed(sessionID string, focus bool) error {
+func (zellij) withOpenLock(sessionID string, fn func() error) error {
+	if sessionID == "" || !strings.Contains(sessionID, "/") {
+		return fn()
+	}
+	lockPath := filepath.Join(axdir.State("locks"), "zellij-open-"+restoreAgentTag(sessionID)+".lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return err
+	}
+	return axdir.WithLock(lockPath, fn)
+}
+
+func (z zellij) checkRemoteOpenAllowed(cfg config.Config, dir, sessionID, endpoint string, focus bool) error {
 	if sessionID == "" || !strings.Contains(sessionID, "/") {
 		return nil
 	}
-	inv, err := z.Inventory()
+	if endpoint != "" {
+		hosts := hostreg.Merge(cfg.Hosts)
+		if !sessionEndpointMatchesHosts(hosts, sessionID, endpoint, dir) {
+			return fmt.Errorf("remote host endpoint for %q changed before launch", sessionID)
+		}
+	}
+	inv, err := z.inventoryWithConfig(cfg)
 	if err != nil {
 		return err
 	}
@@ -215,76 +245,85 @@ func (z zellij) checkRemoteOpenAllowed(sessionID string, focus bool) error {
 	return nil
 }
 
-func (z zellij) openWithConfig(cfg config.Config, dir, title, command, sessionID, owner string, allowCreateOwner, focus bool) error {
+func (z zellij) openWithConfig(cfg config.Config, dir, title, command, sessionID, owner, endpoint string, allowCreateOwner, focus bool) error {
 	if strings.TrimSpace(command) == "" {
 		return fmt.Errorf("refusing to open empty zellij command for session %s", sessionID)
 	}
 	if err := checkZellijNewPaneSupport(); err != nil {
 		return err
 	}
-	if err := z.checkRemoteOpenAllowed(sessionID, focus); err != nil {
-		if errors.Is(err, errZellijAlreadyFocused) {
-			return nil
+	return z.withOpenLock(sessionID, func() error {
+		if sessionID != "" && strings.Contains(sessionID, "/") {
+			freshCfg, err := config.Load()
+			if err != nil {
+				return err
+			}
+			cfg = freshCfg
+			if err := z.checkRemoteOpenAllowed(cfg, dir, sessionID, endpoint, focus); err != nil {
+				if errors.Is(err, errZellijAlreadyFocused) {
+					return nil
+				}
+				return err
+			}
 		}
-		return err
-	}
-	current := os.Getenv("ZELLIJ_SESSION_NAME")
-	if current == "" {
-		return fmt.Errorf("run inside Zellij to open a session")
-	}
-	a := AgentPlacement{Title: title, Dir: dir, Command: command, Agent: sessionID}
-	if owner == "" {
-		owner = current
-	} else {
-		names, err := zellijSessions()
+		current := os.Getenv("ZELLIJ_SESSION_NAME")
+		if current == "" {
+			return fmt.Errorf("run inside Zellij to open a session")
+		}
+		a := AgentPlacement{Title: title, Dir: dir, Command: command, Agent: sessionID, Endpoint: endpoint}
+		if owner == "" {
+			owner = current
+		} else {
+			names, err := zellijSessions()
+			if err != nil {
+				return err
+			}
+			if !slices.Contains(names, owner) {
+				if !allowCreateOwner {
+					return fmt.Errorf("Zellij session %q no longer exists", owner)
+				}
+				return z.launchNewPath(owner, a, focus)
+			}
+		}
+		args := append([]string{"action", "new-tab", "--no-focus"}, zellijNameFlag(title)...)
+		if dir != "" {
+			args = append(args, "--cwd", dir)
+		}
+		out, err := zellijOutput(owner, args...)
 		if err != nil {
 			return err
 		}
-		if !slices.Contains(names, owner) {
-			if !allowCreateOwner {
-				return fmt.Errorf("Zellij session %q no longer exists", owner)
+		tab, err := strconv.Atoi(out)
+		if err != nil || tab < 0 {
+			return fmt.Errorf("zellij returned invalid tab ID %q", out)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			panes, err := zellijPanes(owner)
+			if err != nil {
+				return rollbackZellijTab(owner, tab, err)
 			}
-			return z.launchNewPath(owner, a, focus)
-		}
-	}
-	args := append([]string{"action", "new-tab", "--no-focus"}, zellijNameFlag(title)...)
-	if dir != "" {
-		args = append(args, "--cwd", dir)
-	}
-	out, err := zellijOutput(owner, args...)
-	if err != nil {
-		return err
-	}
-	tab, err := strconv.Atoi(out)
-	if err != nil || tab < 0 {
-		return fmt.Errorf("zellij returned invalid tab ID %q", out)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		panes, err := zellijPanes(owner)
-		if err != nil {
-			return rollbackZellijTab(owner, tab, err)
-		}
-		var anchor *zellijPane
-		for i := range panes {
-			p := &panes[i]
-			if p.TabID == tab && !p.Plugin && !p.Exited && !p.Suppressed && (anchor == nil || p.Focused) {
-				anchor = p
-			}
-		}
-		if anchor != nil {
-			if focus {
-				if err := z.Focus(owner + "/terminal_" + strconv.Itoa(anchor.ID)); err != nil {
-					return rollbackZellijTab(owner, tab, err)
+			var anchor *zellijPane
+			for i := range panes {
+				p := &panes[i]
+				if p.TabID == tab && !p.Plugin && !p.Exited && !p.Suppressed && (anchor == nil || p.Focused) {
+					anchor = p
 				}
 			}
-			return launchZellijPane(owner, *anchor, a, cfg)
+			if anchor != nil {
+				if focus {
+					if err := z.Focus(owner + "/terminal_" + strconv.Itoa(anchor.ID)); err != nil {
+						return rollbackZellijTab(owner, tab, err)
+					}
+				}
+				return launchZellijPane(owner, *anchor, a, cfg)
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("Zellij did not confirm a terminal in session %q, tab %d. Check the tab before retrying", owner, tab)
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("Zellij did not confirm a terminal in session %q, tab %d. Check the tab before retrying", owner, tab)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	})
 }
 
 func rollbackZellijTab(owner string, tab int, cause error) error {
@@ -327,15 +366,19 @@ func (z zellij) Panes() []Pane {
 	return inv.Panes
 }
 
-func (zellij) Inventory() (Inventory, error) {
+func (z zellij) Inventory() (Inventory, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return Inventory{Scope: locationScope("zellij"), Windows: map[string]LocationRecord{}}, err
+	}
+	return z.inventoryWithConfig(cfg)
+}
+
+func (zellij) inventoryWithConfig(cfg config.Config) (Inventory, error) {
 	inv := Inventory{Scope: locationScope("zellij"), Windows: map[string]LocationRecord{}}
 	names, err := zellijSessions()
 	if err != nil {
 		axlog.Printf("zellij sessions: %v", err)
-		return inv, err
-	}
-	cfg, err := config.Load()
-	if err != nil {
 		return inv, err
 	}
 	harnesses := cfg.HarnessNames()
@@ -617,7 +660,7 @@ func zellijPaneMatchesRemoteTransportStatus(pane Pane, rawCmd, rawStart, agent s
 					return false, false
 				}
 				if rawStart == "" {
-					return false, false
+					return false, true
 				}
 				return zellijTextMatchesTransport(rawStart, fields, expanded, execFields, usedEnv, h, remoteID, wd, allowRel)
 			}

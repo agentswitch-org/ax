@@ -1370,6 +1370,7 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 	if len(argv) == 0 {
 		return nil, false, false
 	}
+	isGenv := strings.TrimSuffix(strings.ToLower(filepath.Base(argv[0])), ".exe") == "genv"
 	rest := argv[1:]
 	inAssigns := false
 	for len(rest) > 0 {
@@ -1395,7 +1396,13 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 				return nil, false, false
 			}
 			return nil, false, true
-		case "-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0":
+		case "-P":
+			if isGenv || len(rest) < 2 {
+				return nil, false, false
+			}
+			rest = rest[2:]
+			continue
+		case "-u", "-C", "-a", "--unset", "--chdir", "--argv0":
 			if len(rest) < 2 {
 				return nil, false, false
 			}
@@ -1424,7 +1431,15 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 						return nil, false, true
 					}
 					return nil, false, false
-				case 'u', 'C', 'P', 'a':
+				case 'P':
+					if isGenv {
+						return nil, false, false
+					}
+					if j+1 == len(arg) {
+						takesNext = true
+					}
+					j = len(arg)
+				case 'u', 'C', 'a':
 					if j+1 == len(arg) {
 						takesNext = true
 					}

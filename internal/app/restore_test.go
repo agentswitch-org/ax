@@ -235,3 +235,45 @@ esac
 		t.Fatalf("expected openWindows not to create a duplicate Zellij tab, log=%s", logged)
 	}
 }
+
+func TestCodexRoundThirtySevenUnverifiedPiBlocksPickerOpen(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	t.Setenv("AX_CONFIG", filepath.Join(dir, "config.toml"))
+	t.Setenv("TMUX", filepath.Join(dir, "tmux.sock")+",1234,0")
+	t.Setenv("TMUX_PANE", "%9")
+	logPath := filepath.Join(dir, "tmux.log")
+	t.Setenv("AX_TMUX_LOG", logPath)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tmuxScript := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_TMUX_LOG"
+printf '\n' >> "$AX_TMUX_LOG"
+if [ "$1" = -u ]; then shift; fi
+if [ "$1" = list-panes ]; then
+  printf '100:1\t$0\tpi\t%%1\twork\t1\t0\t@1\tpi-sess-a\tnode\t%s\t1234\t0\t/dev/tty-broken\tpi --session-id pi-sess-a\t0\t%s\tlayout:0:1\t1\tpi\t0\t\n' "$PWD" "$PWD/tmux.sock"
+  exit 0
+fi
+exit 0
+`
+	psScript := "#!/bin/sh\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(tmuxScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte(psScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	piA := session.Session{Details: session.Details{ID: "pi-sess-a", Harness: "pi", Dir: dir}}
+	piB := session.Session{Details: session.Details{ID: "pi-sess-b", Harness: "pi", Dir: dir}}
+	cfg := config.Default()
+	a := App{mux: mux.New("tmux")}
+	opened, err := a.openWindows(cfg, []session.Session{piB}, []session.Session{piA, piB}, nil)
+	if err == nil || opened != 0 || !strings.Contains(err.Error(), "Pi session") {
+		t.Fatalf("expected openWindows to block duplicate Pi session when unverifiedPi is set, got opened=%d err=%v", opened, err)
+	}
+	logged, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logged), "new-window") {
+		t.Fatalf("expected openWindows not to create a duplicate tmux window for unverified Pi session, log=%s", logged)
+	}
+}

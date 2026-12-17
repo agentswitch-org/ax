@@ -164,8 +164,8 @@ func (a App) act(choice finder.Choice) error {
 			}
 			continue
 		}
-		if windowInv.HasUnverifiedTag(key) {
-			fail(key, "open window", fmt.Errorf("could not verify live foreground transport for %q", key))
+		if uErr := windowInv.UnverifiedSessionError(key, s.Harness, cfg.Harnesses); uErr != nil {
+			fail(key, "open window", uErr)
 			continue
 		}
 		if s.Host == "" {
@@ -555,10 +555,9 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session, 
 		if slices.Contains(openedKeys, key) || windowFor(s, "") != "" {
 			continue
 		}
-		if windowInv.HasUnverifiedTag(key) {
-			err := fmt.Errorf("could not verify live foreground transport for %q", key)
-			axlog.Printf("open window %s: %v", key, err)
-			errs = append(errs, fmt.Errorf("%s: %w", key, err))
+		if uErr := windowInv.UnverifiedSessionError(key, s.Harness, cfg.Harnesses); uErr != nil {
+			axlog.Printf("open window %s: %v", key, uErr)
+			errs = append(errs, fmt.Errorf("%s: %w", key, uErr))
 			continue
 		}
 		var err error
@@ -713,8 +712,8 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			identified = true
 		}
 		if !identified {
-			if inventory.HasUnverifiedTag(key) {
-				failed[key] = fmt.Errorf("could not verify live foreground transport for %q", key)
+			if uErr := inventory.UnverifiedSessionError(key, s.Harness, cfg.Harnesses); uErr != nil {
+				failed[key] = uErr
 				continue
 			}
 			entry := running[key]
@@ -912,8 +911,8 @@ func (a App) Attach(args []string) {
 			}
 			return
 		}
-		if windowInv.HasUnverifiedTag(session.Key(s)) {
-			reportAttachError(s.ID, "attach", fmt.Errorf("could not verify live foreground transport for %q", session.Key(s)))
+		if uErr := windowInv.UnverifiedSessionError(session.Key(s), s.Harness, cfg.Harnesses); uErr != nil {
+			reportAttachError(s.ID, "attach", uErr)
 			exitFn(1)
 			return
 		}

@@ -107,6 +107,20 @@ func (i Inventory) HasUnverifiedTag(agent string) bool {
 	return agent != "" && i.unverifiedTags[agent]
 }
 
+func (i Inventory) HasUnverifiedPi() bool {
+	return i.unverifiedPi
+}
+
+func (i Inventory) UnverifiedSessionError(agent, harness string, harnesses []config.Harness) error {
+	if i.HasUnverifiedTag(agent) {
+		return fmt.Errorf("could not verify live foreground transport for %q", agent)
+	}
+	if i.unverifiedPi && agent != "" && !strings.Contains(agent, "/") && (harness == "" || isPiHarnessName(harness, harnesses)) {
+		return fmt.Errorf("could not verify live Pi session for %q", agent)
+	}
+	return nil
+}
+
 func (i Inventory) MemberScopes() map[string]string {
 	if !strings.HasPrefix(i.Scope, "composite:") {
 		if len(i.memberScopes) == 0 {
@@ -303,6 +317,69 @@ func mergeAgentEndpoints(dst *map[string][]string, src map[string][]string) bool
 			if recordAgentEndpoint(dst, id, ep) {
 				changed = true
 			}
+		}
+	}
+	return changed
+}
+
+func samePhysicalPaneRecord(a, b PaneRecord) bool {
+	if a.PaneID != "" && b.PaneID != "" {
+		return a.PaneID == b.PaneID
+	}
+	return a.PaneIndex == b.PaneIndex
+}
+
+func reconcileAgentEndpoints(dst *map[string][]string, oldPanes, nextPanes []PaneRecord, nextEndpoints map[string][]string) bool {
+	changed := false
+	upgradedIDs := map[string]bool{}
+	stillUnpinnedIDs := map[string]bool{}
+	for _, np := range nextPanes {
+		if strings.Contains(np.SessionID, "/") && np.Endpoint == "" {
+			stillUnpinnedIDs[np.SessionID] = true
+		}
+	}
+	for _, old := range oldPanes {
+		if !strings.Contains(old.SessionID, "/") {
+			continue
+		}
+		if old.Endpoint == "" {
+			upgraded := false
+			for _, np := range nextPanes {
+				if np.SessionID == old.SessionID && np.Endpoint != "" && samePhysicalPaneRecord(old, np) {
+					upgraded = true
+					break
+				}
+			}
+			if upgraded {
+				upgradedIDs[old.SessionID] = true
+				continue
+			}
+			stillUnpinnedIDs[old.SessionID] = true
+		}
+		if recordAgentEndpoint(dst, old.SessionID, old.Endpoint) {
+			changed = true
+		}
+	}
+	if recordPaneEndpoints(dst, nextPanes) {
+		changed = true
+	}
+	if mergeAgentEndpoints(dst, nextEndpoints) {
+		changed = true
+	}
+	for id := range upgradedIDs {
+		if stillUnpinnedIDs[id] || *dst == nil {
+			continue
+		}
+		eps := (*dst)[id]
+		before := len(eps)
+		eps = slices.DeleteFunc(eps, func(ep string) bool { return ep == "" })
+		if len(eps) != before {
+			if len(eps) == 0 {
+				delete(*dst, id)
+			} else {
+				(*dst)[id] = eps
+			}
+			changed = true
 		}
 	}
 	return changed
@@ -1019,9 +1096,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					r.Latest = append(r.Latest, id)
 				}
 			}
-			epChanged := recordPaneEndpoints(&r.AgentEndpoints, r.Panes)
-			epChanged = recordPaneEndpoints(&r.AgentEndpoints, nextPanes) || epChanged
-			epChanged = mergeAgentEndpoints(&r.AgentEndpoints, next.AgentEndpoints) || epChanged
+			epChanged := reconcileAgentEndpoints(&r.AgentEndpoints, r.Panes, nextPanes, next.AgentEndpoints)
 			panesChanged := !paneRecordsSemanticallyEqual(r.Panes, nextPanes)
 			if panesChanged {
 				for i := range nextPanes {

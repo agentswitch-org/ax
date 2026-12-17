@@ -497,17 +497,18 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	if newSpace || newTab {
 		s, err = d.waitLocation(id, func(now desktopSnapshot) bool {
 			l := now.shown[id]
-			if l.Key() != dst.Key() || (newSpace && l.Session != dst.Session) || (newTab && dst.Window != "" && l.Window != dst.Window) {
-				return false
-			}
-			if !launched && !isConfirmed(now) {
-				return false
-			}
-			return true
+			return l.Key() == dst.Key() && (!newSpace || l.Session == dst.Session) && (!newTab || dst.Window == "" || l.Window == dst.Window)
 		})
 		if err != nil {
 			return Location{}, err
 		}
+	}
+	if a.Agent != "" && !isConfirmed(s) {
+		exitErr := errors.New("Herdr Desktop agent process exited before confirmation")
+		if !launched {
+			return Location{}, d.recoverMove(id, src, exitErr)
+		}
+		return Location{}, exitErr
 	}
 	loc := s.shown[id]
 	s.add(loc, a.Agent)
