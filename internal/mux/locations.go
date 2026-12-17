@@ -90,6 +90,7 @@ type Inventory struct {
 	memberScopes   map[string]string // composite mode: member name -> native member Scope
 	memberComplete map[string]bool   // composite mode: member name -> native member Complete
 	unverifiedTags map[string]bool
+	unverifiedPi   bool
 	Origin         Location
 	OriginPane     string // exact source terminal, not the temporary picker pane
 	Scope          string

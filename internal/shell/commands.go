@@ -11,6 +11,54 @@ import (
 
 func Commands(source string) ([][]string, error) { return commands(source, 0) }
 
+func IsSafeScrollbackResumeSyntax(source string) bool {
+	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
+	if err != nil {
+		return false
+	}
+	safe := true
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if !safe {
+			return false
+		}
+		bin, ok := node.(*syntax.BinaryCmd)
+		if !ok {
+			return true
+		}
+		switch bin.Op {
+		case syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
+			safe = false
+			return false
+		case syntax.AndStmt:
+			if !isSafePreResumeStmt(bin.X) {
+				safe = false
+				return false
+			}
+		}
+		return true
+	})
+	return safe
+}
+
+func isSafePreResumeStmt(stmt *syntax.Stmt) bool {
+	if stmt == nil || stmt.Cmd == nil {
+		return false
+	}
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.BinaryCmd:
+		return cmd.Op == syntax.AndStmt && isSafePreResumeStmt(cmd.X) && isSafePreResumeStmt(cmd.Y)
+	case *syntax.CallExpr:
+		if len(cmd.Args) == 0 {
+			return len(cmd.Assigns) > 0
+		}
+		switch filepath.Base(literalWord(cmd.Args[0])) {
+		case "cd", "pushd", "export", "unset":
+			return true
+		}
+	}
+	return false
+}
+
 func RawCommands(source string) ([][]string, error) { return rawCommands(source, 0) }
 
 func rawCommands(source string, depth int) ([][]string, error) {

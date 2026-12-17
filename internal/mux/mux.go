@@ -558,20 +558,23 @@ func interpreterScriptArg(bin string, args []string) (string, bool) {
 	return arg, idx >= 0
 }
 
-func bundledShortHasInlineFlag(arg, inlineChars, valueChars string) bool {
+func bundledShortFlagEffect(arg, inlineChars, reqValueChars, optInlineChars string) (inlineEval, takesNextArg bool) {
 	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
-		return false
+		return false, false
 	}
 	for i := 1; i < len(arg); i++ {
 		c := arg[i]
 		if strings.IndexByte(inlineChars, c) >= 0 {
-			return true
+			return true, false
 		}
-		if strings.IndexByte(valueChars, c) >= 0 {
-			return false
+		if strings.IndexByte(reqValueChars, c) >= 0 {
+			return false, i == len(arg)-1
+		}
+		if strings.IndexByte(optInlineChars, c) >= 0 {
+			return false, false
 		}
 	}
-	return false
+	return false, false
 }
 
 func interpreterScriptArgIndex(bin string, args []string) (string, int) {
@@ -594,8 +597,13 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 		flag, _, hasEq := strings.Cut(arg, "=")
 		switch base {
 		case "python":
-			if flag == "-c" || flag == "-m" || bundledShortHasInlineFlag(arg, "cm", "WX") {
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "cm", "WX", "")
+			if flag == "-c" || flag == "-m" || inlineEval {
 				return "", -1
+			}
+			if takesNext {
+				i++
+				continue
 			}
 			switch flag {
 			case "-W", "-X", "--check-hash-based-pycs":
@@ -605,19 +613,29 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 				continue
 			}
 		case "ruby":
-			if flag == "-e" || bundledShortHasInlineFlag(arg, "e", "IrCFKixE") {
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "e", "IrCFE", "ixTWK")
+			if flag == "-e" || inlineEval {
 				return "", -1
 			}
+			if takesNext {
+				i++
+				continue
+			}
 			switch flag {
-			case "-I", "-r", "-C", "-F", "-K", "--encoding", "--external-encoding", "--internal-encoding":
+			case "-I", "-r", "-C", "-F", "-E", "-K", "--encoding", "--external-encoding", "--internal-encoding":
 				if !hasEq {
 					i++
 				}
 				continue
 			}
 		case "perl":
-			if flag == "-e" || flag == "-E" || bundledShortHasInlineFlag(arg, "eE", "IMmFiDCx") {
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "eE", "I", "MmFiDCxldV")
+			if flag == "-e" || flag == "-E" || inlineEval {
 				return "", -1
+			}
+			if takesNext {
+				i++
+				continue
 			}
 			switch flag {
 			case "-I", "-M", "-m":
@@ -627,8 +645,13 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 				continue
 			}
 		case "node":
-			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || bundledShortHasInlineFlag(arg, "ep", "rC") {
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "ep", "rC", "")
+			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || inlineEval {
 				return "", -1
+			}
+			if takesNext {
+				i++
+				continue
 			}
 			switch flag {
 			case "-r", "--require", "--import", "--loader", "--env-file", "--env-file-if-exists", "--conditions", "-C", "--input-type", "--title", "--redirect-warnings", "--diagnostic-dir":
@@ -638,8 +661,13 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 				continue
 			}
 		case "bun":
-			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || bundledShortHasInlineFlag(arg, "ep", "rcb") {
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "ep", "rcb", "")
+			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || inlineEval {
 				return "", -1
+			}
+			if takesNext {
+				i++
+				continue
 			}
 			switch flag {
 			case "-r", "--preload", "--env-file", "-c", "--config", "--cwd", "--conditions", "--tsconfig-override", "--define", "--loader", "-b":
@@ -890,6 +918,22 @@ func IsCodexPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harn
 	return isCodexPaneForConfig(p, names, harnesses)
 }
 
+func isPiHarnessName(name string, harnesses []config.Harness) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if name == "pi" {
+		return true
+	}
+	if harnesses == nil {
+		if cfg, err := config.Load(); err == nil {
+			harnesses = cfg.Harnesses
+		}
+	}
+	return buildFormatHarnessMatcher(harnesses, "pi").names[name]
+}
+
 func IsCodexHarnessName(name string) bool {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -954,8 +998,100 @@ func sessionIDFromCmdForConfig(cmd string, names map[string]bool, harnesses []co
 }
 
 func sessionIDFromCommandsForConfig(commands [][]string, names map[string]bool, harnesses []config.Harness) string {
-	var ocMatcher *formatHarnessMatcher
-	var cxMatcher *formatHarnessMatcher
+	return sessionIDFromCommandsModeForConfig(commands, names, harnesses, false)
+}
+
+func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, harnesses []config.Harness, fromFlattenedPS bool) (string, bool) {
+	if harnesses == nil {
+		if cfg, err := config.Load(); err == nil {
+			harnesses = cfg.Harnesses
+		}
+	}
+	ocMatcher := buildFormatHarnessMatcher(harnesses, "opencode")
+	cxMatcher := buildFormatHarnessMatcher(harnesses, "codex")
+	base := normalizeExecBase(effective)
+	isOC := effective == "opencode" || ocMatcher.names[effective] || ocMatcher.execs[base] || ocMatcher.scriptBases[filepath.Base(effective)]
+	allowResumeSub := ax || base == "codex" || cxMatcher.names[effective] || cxMatcher.execs[base] || cxMatcher.scriptBases[filepath.Base(effective)]
+	id := ""
+	seenPositional := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			break
+		}
+		flag, value, inline := strings.Cut(args[i], "=")
+		switch flag {
+		case "--resume", "--conversation", "-r", "--session", "--session-id":
+		case "resume":
+			if !allowResumeSub || seenPositional {
+				if fromFlattenedPS {
+					return id, true
+				}
+				seenPositional = true
+				continue
+			}
+		case "-s":
+			if !isOC {
+				if allowResumeSub && !inline && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+		case "attach":
+			if !ax || seenPositional {
+				if fromFlattenedPS {
+					return id, true
+				}
+				seenPositional = true
+				continue
+			}
+		default:
+			if strings.HasPrefix(flag, "-") {
+				if fromFlattenedPS {
+					switch flag {
+					case "--prompt", "--system-prompt", "--append-system-prompt", "-c", "--config", "-C", "--cd", "--dir", "--cwd", "--title", "--add-dir", "--tools":
+						return id, true
+					case "-p":
+						if !allowResumeSub {
+							return id, true
+						}
+						if !inline && i+1 < len(args) {
+							i++
+						}
+					case "-m", "--model", "-a", "--ask-for-approval", "--sandbox", "--profile", "--provider", "--thinking", "--permission-mode", "--mode", "--extension":
+						if !inline && i+1 < len(args) {
+							i++
+						}
+					}
+					continue
+				}
+				if allowResumeSub && !inline && i+1 < len(args) {
+					switch flag {
+					case "-c", "--config", "-m", "--model", "-a", "--ask-for-approval", "--sandbox", "-p", "--profile", "-C", "--cd":
+						i++
+					}
+				}
+				continue
+			}
+			if fromFlattenedPS {
+				return id, true
+			}
+			seenPositional = true
+			continue
+		}
+		if !inline && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		value = sessionArgumentID(value)
+		if value == "" || strings.HasPrefix(value, "-") || id != "" && value != id {
+			return "", false
+		}
+		id = value
+	}
+	return id, true
+}
+
+func sessionIDFromCommandsModeForConfig(commands [][]string, names map[string]bool, harnesses []config.Harness, fromFlattenedPS bool) string {
 	var loadedHarnesses []config.Harness
 	harnessesLoaded := harnesses != nil
 	if harnessesLoaded {
@@ -969,28 +1105,6 @@ func sessionIDFromCommandsForConfig(commands [][]string, names map[string]bool, 
 			}
 		}
 		return loadedHarnesses
-	}
-	isOpenCodeShortFlag := func(eff string) bool {
-		if eff == "opencode" {
-			return true
-		}
-		if ocMatcher == nil {
-			m := buildFormatHarnessMatcher(getHarnesses(), "opencode")
-			ocMatcher = &m
-		}
-		base := normalizeExecBase(eff)
-		return ocMatcher.names[eff] || ocMatcher.execs[base] || ocMatcher.scriptBases[filepath.Base(eff)]
-	}
-	isCodexSubcommand := func(eff string) bool {
-		if normalizeExecBase(eff) == "codex" {
-			return true
-		}
-		if cxMatcher == nil {
-			m := buildFormatHarnessMatcher(getHarnesses(), "codex")
-			cxMatcher = &m
-		}
-		base := normalizeExecBase(eff)
-		return cxMatcher.names[eff] || cxMatcher.execs[base] || cxMatcher.scriptBases[filepath.Base(eff)]
 	}
 	id := ""
 	for _, raw := range commands {
@@ -1024,54 +1138,15 @@ func sessionIDFromCommandsForConfig(commands [][]string, names map[string]bool, 
 		if !recognized {
 			continue
 		}
-		allowResumeSub := ax || isCodexSubcommand(effective)
-		seenPositional := false
-		for i := argStart; i < len(args); i++ {
-			if args[i] == "--" {
-				break
-			}
-			flag, value, inline := strings.Cut(args[i], "=")
-			switch flag {
-			case "--resume", "--conversation", "-r", "--session", "--session-id":
-			case "resume":
-				if !allowResumeSub || seenPositional {
-					seenPositional = true
-					continue
-				}
-			case "-s":
-				if !isOpenCodeShortFlag(effective) {
-					if allowResumeSub && !inline && i+1 < len(args) {
-						i++
-					}
-					continue
-				}
-			case "attach":
-				if !ax || seenPositional {
-					seenPositional = true
-					continue
-				}
-			default:
-				if strings.HasPrefix(flag, "-") {
-					if allowResumeSub && !inline && i+1 < len(args) {
-						switch flag {
-						case "-c", "--config", "-m", "--model", "-a", "--ask-for-approval", "--sandbox", "-p", "--profile", "-C", "--cd":
-							i++
-						}
-					}
-					continue
-				}
-				seenPositional = true
-				continue
-			}
-			if !inline && i+1 < len(args) {
-				i++
-				value = args[i]
-			}
-			value = sessionArgumentID(value)
-			if value == "" || strings.HasPrefix(value, "-") || id != "" && value != id {
+		got, ok := sessionIDFromFlagArgsForConfig(effective, ax, args[argStart:], getHarnesses(), fromFlattenedPS)
+		if !ok {
+			return ""
+		}
+		if got != "" {
+			if id != "" && got != id {
 				return ""
 			}
-			id = value
+			id = got
 		}
 	}
 	return id
@@ -1239,6 +1314,14 @@ func (tmux) inventory(sock string) (Inventory, error) {
 		ttys = append(ttys, f[10])
 	}
 	inv.unverifiedTags = inspectTmuxForegroundBatchForConfig(ps, ttys, names, cfg.Harnesses, hosts)
+	for _, p := range ps {
+		if p.PID > 0 && (p.Agent == "pi" || isFormatPaneForConfig(p, names, cfg.Harnesses, "pi")) {
+			if launch, _, fresh := live.PiRouteStatus(p.PID); launch != "" && !fresh {
+				inv.unverifiedPi = true
+				break
+			}
+		}
+	}
 	IdentifyPanes(ps, cfg.Harnesses)
 	inv.indexPanes(ps)
 	inv.DeadPanes = deadPS

@@ -295,3 +295,47 @@ func TestCodexSharedDaemonLinksByUniqueFooterTitle(t *testing.T) {
 		t.Fatalf("expected unchanged FD-verified native Codex thread to pass VerifyNativePane: %v", err)
 	}
 }
+
+func TestCodexScreenPreservesDoubleSpacedTitle(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	const idShort = "01a268ed-1e67-7941-a666-6b71533ed6e1"
+	const idLong = "01a26890-1de5-7dc2-9a42-dc4a40ea315a"
+	cwd := t.TempDir()
+	oldFn := codexLoadedThreadsFn
+	t.Cleanup(func() { codexLoadedThreadsFn = oldFn })
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{
+			{ID: idShort, Name: "Review", Cwd: cwd},
+			{ID: idLong, Name: "Review  warning handling", Cwd: cwd},
+		}
+	}
+	screens := []string{
+		"› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/src/ax · Review  warning handling     ⚠ 1 warning · f2 to view\n  ← for agents · ? for shortcuts",
+		"› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/src/ax · Review  warning handling\n  ← for agents · ? for shortcuts",
+	}
+	sessions := []session.Session{
+		{Details: session.Details{ID: idShort, Harness: "codex", Dir: cwd, Title: "Review"}},
+		{Details: session.Details{ID: idLong, Harness: "codex", Dir: cwd, Title: "Review  warning handling"}},
+	}
+	for _, screen := range screens {
+		if got := codexScreen(screen).threadTitle; got != "Review  warning handling" {
+			t.Fatalf("threadTitle = %q, want %q", got, "Review  warning handling")
+		}
+		p := mux.Pane{Agent: "codex", ID: "%35", Cwd: cwd, Locator: "codex:1.1", Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+		m := &modelScreenMux{inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{p}}}, screen: screen}
+		_, loc, inv, err := Discover(m, sessions, map[string]bool{"codex": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loc[idLong] != "codex:1.1" || loc[idShort] != "" || inv.LiveSessions[idLong].ID != "%35" {
+			t.Fatalf("expected double-spaced title to resolve %s instead of %s: loc=%v inv=%+v", idLong, idShort, loc, inv.LiveSessions)
+		}
+		if err := VerifyPaneSession(m, p, idShort, map[string]bool{"codex": true}); err == nil {
+			t.Fatal("expected VerifyPaneSession to reject shorter thread Review while Review  warning handling is active")
+		}
+		if err := VerifyPaneSession(m, p, idLong, map[string]bool{"codex": true}); err != nil {
+			t.Fatalf("expected VerifyPaneSession to accept Review  warning handling: %v", err)
+		}
+	}
+}

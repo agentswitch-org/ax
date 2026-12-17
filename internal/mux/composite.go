@@ -378,6 +378,9 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 			}
 			merged.unverifiedTags[tag] = true
 		}
+		if res.inv.unverifiedPi {
+			merged.unverifiedPi = true
+		}
 	}
 
 	// Use the configured member list (not activeNames) so one backend going

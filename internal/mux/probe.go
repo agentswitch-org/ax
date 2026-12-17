@@ -392,8 +392,8 @@ func (p *probedHerdr) RestoreSplit(dst Location, req AgentPlacement) error {
 func (p *probedHerdr) RestoreWindow(dst Location, req AgentPlacement, focus bool) error {
 	return p.resolve().RestoreWindow(dst, req, focus)
 }
-func (p *probedHerdr) hasLiveSessionForRestore(agent string) (bool, error) {
-	return p.resolve().hasLiveSessionForRestore(agent)
+func (p *probedHerdr) hasLiveSessionForRestore(agent, harness string) (bool, error) {
+	return p.resolve().hasLiveSessionForRestore(agent, harness)
 }
 func (p *probedHerdr) createLocation(parent Location, name string) (Location, error) {
 	return p.resolve().createLocation(parent, name)

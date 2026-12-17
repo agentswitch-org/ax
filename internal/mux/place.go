@@ -560,6 +560,9 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 	if inv.unverifiedTags[a.Agent] {
 		return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
 	}
+	if inv.unverifiedPi && (a.Harness == "" || isPiHarnessName(a.Harness, cfg.Harnesses)) {
+		return fmt.Errorf("could not verify live Pi session for %q", a.Agent)
+	}
 	dst, err := restoreDestination(saved, inv.Windows)
 	if err != nil {
 		return err

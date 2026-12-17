@@ -1927,37 +1927,95 @@ func isCodexFooterSegment(seg string) bool {
 }
 
 func stripCodexFooterBadge(line string) string {
-	if gapIdx := strings.LastIndex(line, "  "); gapIdx >= 0 {
+	for {
+		gapIdx := strings.LastIndex(line, "  ")
+		if gapIdx < 0 {
+			return line
+		}
 		r := strings.TrimSpace(line[gapIdx+2:])
-		if r == "" || scrollbackCodexBadgeRe.MatchString(r) {
-			return strings.TrimSpace(line[:gapIdx])
+		if r != "" && !scrollbackCodexBadgeRe.MatchString(r) {
+			return line
 		}
+		line = strings.TrimSpace(line[:gapIdx])
 	}
-	return line
 }
 
-func stripScrollbackPromptPrefix(line string) string {
-	for _, p := range []string{"$ ", "% ", "# ", "> "} {
+func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
+	if prefix == "" {
+		return true
+	}
+	if strings.ContainsAny(prefix, "\"'`;|&<>=") {
+		return false
+	}
+	trimmed := strings.TrimSpace(prefix)
+	if trimmed == "" {
+		return true
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) > 3 {
+		return false
+	}
+	first := strings.ToLower(filepath.Base(fields[0]))
+	switch first {
+	case "echo", "printf", "cat", "grep", "rg", "sed", "awk", "head", "tail", "less", "more":
+		if len(fields) > 1 || strings.HasSuffix(prefix, " ") {
+			return false
+		}
+	}
+	if sigil == '#' && strings.HasSuffix(prefix, " ") && !strings.ContainsAny(trimmed, "@~/]") {
+		return false
+	}
+	if sigil == '%' && !strings.HasSuffix(prefix, " ") {
+		last := strings.TrimLeft(fields[len(fields)-1], "([+-")
+		if last != "" && strings.Trim(last, "0123456789.") == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func stripScrollbackPromptPrefix(line string) (string, bool) {
+	for _, p := range []string{"$ ", "% ", "# ", "> ", "❯ ", "➜ "} {
 		if rest, ok := strings.CutPrefix(line, p); ok {
-			return strings.TrimSpace(rest)
+			return strings.TrimSpace(rest), true
 		}
 	}
-	for _, sep := range []string{" $ ", " % ", " # "} {
-		if idx := strings.Index(line, sep); idx >= 0 {
-			return strings.TrimSpace(line[idx+len(sep):])
+	for i, r := range line {
+		if r != '$' && r != '%' && r != '#' && r != '❯' && r != '➜' {
+			continue
+		}
+		next := i + utf8.RuneLen(r)
+		if next >= len(line) || (line[next] != ' ' && line[next] != '\t') {
+			continue
+		}
+		if isValidScrollbackPromptPrefix(line[:i], r) {
+			return strings.TrimSpace(line[next:]), true
 		}
 	}
-	return line
+	return line, false
 }
 
-func scrollbackResumeCommandIDs(line string) []string {
-	cmdText := stripScrollbackPromptPrefix(line)
+func isPrecededByResumeHint(lines []string, idx int) bool {
+	for p := idx - 1; p >= 0; p-- {
+		prev := strings.TrimSpace(lines[p])
+		if prev == "" {
+			continue
+		}
+		lower := strings.ToLower(prev)
+		return strings.HasSuffix(lower, "resume this session with:") ||
+			strings.HasSuffix(lower, "to continue this session, run:")
+	}
+	return false
+}
+
+func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
+	cmdText, hasPrompt := stripScrollbackPromptPrefix(line)
 	if cmdText == "" {
-		return nil
+		return nil, hasPrompt, false
 	}
 	commands, err := shell.Commands(cmdText)
 	if err != nil || len(commands) == 0 {
-		return nil
+		return nil, hasPrompt, false
 	}
 	var ids []string
 	names := map[string]bool{
@@ -1973,10 +2031,18 @@ func scrollbackResumeCommandIDs(line string) []string {
 			quoted = append(quoted, shell.QuotePosix(tok))
 		}
 		if id := mux.SessionIDFromCmd(strings.Join(quoted, " "), names); id != "" && scrollbackSessionIDRe.MatchString(id) {
-			ids = append(ids, id)
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
 		}
 	}
-	return ids
+	if len(ids) == 0 {
+		return nil, hasPrompt, false
+	}
+	if len(ids) > 1 || !shell.IsSafeScrollbackResumeSyntax(cmdText) {
+		return nil, hasPrompt, true
+	}
+	return ids, hasPrompt, false
 }
 
 func isCodexTUIPromptOrStatusLine(line string) bool {
@@ -2055,17 +2121,19 @@ func matchSessionFromScrollback(
 			return id, "matched session id in resurrected scrollback", true
 		}
 		if !isCodexTUIPromptOrStatusLine(line) {
-			ids := scrollbackResumeCommandIDs(line)
-			for j := len(ids) - 1; j >= 0; j-- {
-				id := ids[j]
-				sess, ok := sessionByKey[id]
-				if !ok {
-					continue
+			ids, hasPrompt, ambiguous := scrollbackResumeCommandIDs(line)
+			if hasPrompt || isPrecededByResumeHint(lines, i) {
+				if ambiguous {
+					return "", "", true
 				}
-				if paneCwd != "" && sess.Dir != "" && !sameCleanPath(sess.Dir, paneCwd) {
-					continue
+				if len(ids) == 1 {
+					id := ids[0]
+					sess, ok := sessionByKey[id]
+					if !ok || (paneCwd != "" && sess.Dir != "" && !sameCleanPath(sess.Dir, paneCwd)) {
+						return "", "", true
+					}
+					return id, "matched session id in resurrected scrollback", true
 				}
-				return id, "matched session id in resurrected scrollback", true
 			}
 			if paneCwd != "" && scrollbackCodexLineRe.MatchString(line) {
 				body := stripCodexFooterBadge(line)

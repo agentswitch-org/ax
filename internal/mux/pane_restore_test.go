@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -1743,6 +1744,20 @@ func TestCodexRoundFifteenHardeningMux(t *testing.T) {
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 
 	t.Run("tmux-fg-argv-overrides-stale-tag-and-identifies-untagged-and-blocks-viewer-native", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(pid int) []string {
+			switch pid {
+			case 901, 902:
+				return []string{"node", "/opt/pi/pi", "--session-id", "sess-b"}
+			case 903:
+				return []string{"node", "/opt/viewer/cli.js"}
+			case 904, 905:
+				return []string{"node", "/opt/pi/pi"}
+			default:
+				return nil
+			}
+		}
 		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
 		names := map[string]bool{"pi": true, "node": true}
 
@@ -1906,6 +1921,182 @@ func TestCodexRoundSixteenHardeningMux(t *testing.T) {
 		owns, unverified := herdrPaneOwnsSessionStatus(p, raw, activeB, map[string]bool{"pi": true}, nil, nil, live.Snapshot())
 		if !owns || unverified {
 			t.Fatalf("expected moved Pi pane with rawTag=B and fresh active=B to own B, got owns=%v unverified=%v", owns, unverified)
+		}
+	})
+}
+
+func TestCodexRoundSeventeenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("nil-argv-blocks-prompt-spoofing-and-marks-unverified-for-restore", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+		uuidB := "019bb000-1111-7222-8333-444444444444"
+
+		promptPane := Pane{ID: "%1", Cmd: "node", Start: "node /opt/pi/pi", Tag: "", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&promptPane, names, harnesses, nil)
+		_, unvPrompt := applyTmuxForegroundListingFullForConfig(&promptPane, "910 500 500 node /opt/pi/pi Explain --session-id "+uuidB+"\n", names, harnesses, "")
+		if promptPane.SessionID != "" || len(unvPrompt) != 0 {
+			t.Fatalf("expected prompt with --session-id when ProcessArgv is nil to leave SessionID and unverified empty, got SessionID=%q unv=%v", promptPane.SessionID, unvPrompt)
+		}
+
+		realPane := Pane{ID: "%2", Cmd: "node", Start: "zsh", Tag: "", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&realPane, names, harnesses, nil)
+		_, unvReal := applyTmuxForegroundListingFullForConfig(&realPane, "911 500 500 node /opt/pi/pi --session-id "+uuidB+"\n", names, harnesses, "")
+		if realPane.SessionID != "" {
+			t.Fatalf("expected missing ProcessArgv never to populate SessionID from flattened ps, got %q", realPane.SessionID)
+		}
+		if !slices.Contains(unvReal, uuidB) {
+			t.Fatalf("expected missing ProcessArgv on --session-id B to mark B unverified for restore dedup, got %v", unvReal)
+		}
+	})
+
+	t.Run("tagged-shell-or-wrapper-pane-with-bare-pi-or-opencode-clears-stale-tag", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(pid int) []string {
+			switch pid {
+			case 920, 921:
+				return []string{"node", "/opt/pi/pi"}
+			case 922:
+				return []string{"node", "/opt/opencode/oc"}
+			default:
+				return nil
+			}
+		}
+		harnesses := []config.Harness{
+			{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"},
+			{Name: "opencode", Format: "opencode", Launch: "node /opt/opencode/oc"},
+		}
+		names := map[string]bool{"pi": true, "opencode": true, "node": true}
+
+		for idx, start := range []string{"zsh", "/bin/sh /tmp/wrapper.sh"} {
+			p := Pane{ID: "%1", Cmd: "node", Start: start, Tag: "sess-a", SessionID: "sess-a", PID: 1}
+			_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+			applyTmuxForegroundListingForConfig(&p, strconv.Itoa(920+idx)+" 500 500 node /opt/pi/pi\n", names, harnesses, "")
+			if p.SessionID != "" {
+				t.Fatalf("start=%q: expected bare Pi in tagged shell/wrapper pane not to inherit stale Tag sess-a, got %q", start, p.SessionID)
+			}
+			if err := tmuxPaneMatchesExpected(p, "sess-a", names); err == nil {
+				t.Fatalf("start=%q: expected repeated send verification for sess-a to reject bare Pi", start)
+			}
+		}
+
+		oc := Pane{ID: "%3", Cmd: "node", Start: "zsh", Tag: "ses_a", SessionID: "ses_a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&oc, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&oc, "922 500 500 node /opt/opencode/oc\n", names, harnesses, "")
+		if oc.SessionID != "" {
+			t.Fatalf("expected bare OpenCode in tagged shell pane without route not to inherit stale Tag ses_a, got %q", oc.SessionID)
+		}
+	})
+
+	t.Run("spaced-configured-script-path-matched-with-exact-argv-and-fails-closed-without-argv", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		uuidB := "019cc000-1111-7222-8333-444444444444"
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: `node "/opt/Agent Tools/pi.js"`}}
+		names := map[string]bool{"pi": true, "node": true}
+
+		processArgvFn = func(pid int) []string {
+			if pid == 930 {
+				return []string{"node", "/opt/Agent Tools/pi.js", "--session-id", uuidB}
+			}
+			return nil
+		}
+		exactPane := Pane{ID: "%1", Cmd: "node", Start: `node "/opt/Agent Tools/pi.js"`, PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&exactPane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&exactPane, "930 500 500 node /opt/Agent Tools/pi.js --session-id "+uuidB+"\n", names, harnesses, "")
+		if exactPane.Agent != "pi" || exactPane.SessionID != uuidB || exactPane.fgRejected {
+			t.Fatalf("expected exact OS argv to match spaced script path and identify %s, got Agent=%q SessionID=%q fgRejected=%v", uuidB, exactPane.Agent, exactPane.SessionID, exactPane.fgRejected)
+		}
+
+		processArgvFn = func(int) []string { return nil }
+		bsdPane := Pane{ID: "%2", Cmd: "node", Start: `node "/opt/Agent Tools/pi.js"`, PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&bsdPane, names, harnesses, nil)
+		_, unvBSD := applyTmuxForegroundListingFullForConfig(&bsdPane, "931 500 500 node /opt/Agent Tools/pi.js --session-id "+uuidB+"\n", names, harnesses, "")
+		if bsdPane.Agent != "pi" || bsdPane.SessionID != "" || !slices.Contains(unvBSD, uuidB) {
+			t.Fatalf("expected nil-argv spaced script to match Agent=pi, clear SessionID, and mark %s unverified, got Agent=%q SessionID=%q unv=%v", uuidB, bsdPane.Agent, bsdPane.SessionID, unvBSD)
+		}
+
+		nonCanon := Pane{ID: "%3", Cmd: "node", Start: "zsh", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&nonCanon, names, harnesses, nil)
+		_, unvNonCanon := applyTmuxForegroundListingFullForConfig(&nonCanon, "932 500 500 node /opt/Agent Tools/./pi.js --session-id "+uuidB+"\n", names, harnesses, "")
+		if !slices.Contains(unvNonCanon, uuidB) {
+			t.Fatalf("expected zero-match spaced interpreter without ProcessArgv to mark %s unverified, got %v", uuidB, unvNonCanon)
+		}
+	})
+
+	t.Run("bundled-short-value-flags-consume-operand-in-python-ruby-perl", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "py-agent", Format: "pi", Launch: "python3 /opt/agent.py"},
+			{Name: "rb-agent", Format: "pi", Launch: "ruby /opt/agent.rb"},
+			{Name: "pl-agent", Format: "pi", Launch: "perl /opt/agent.pl"},
+		}
+		names := map[string]bool{"py-agent": true, "rb-agent": true, "pl-agent": true, "python3": true, "ruby": true, "perl": true}
+
+		if got := sessionIDFromCmdForConfig("python3 -IX /opt/agent.py viewer.py --session sess-b", names, harnesses); got != "" {
+			t.Fatalf("expected python3 -IX /opt/agent.py viewer.py not to identify /opt/agent.py as executing script, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("python3 -IX utf8 /opt/agent.py --session sess-b", names, harnesses); got != "sess-b" {
+			t.Fatalf("expected python3 -IX utf8 /opt/agent.py to resolve sess-b, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("ruby -wI /opt/agent.rb viewer.rb --session sess-b", names, harnesses); got != "" {
+			t.Fatalf("expected ruby -wI /opt/agent.rb viewer.rb not to identify /opt/agent.rb, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("perl -wI /opt/agent.pl viewer.pl --session sess-b", names, harnesses); got != "" {
+			t.Fatalf("expected perl -wI /opt/agent.pl viewer.pl not to identify /opt/agent.pl, got %q", got)
+		}
+	})
+
+	t.Run("expired-pi-heartbeat-blocks-duplicate-herdr-restore-for-third-session-c", func(t *testing.T) {
+		piPID := os.Getpid()
+		if live.ProcessStartedAt(piPID).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		launchA := "019dd000-1111-7222-8333-444444444441"
+		activeB := "019dd000-1111-7222-8333-444444444442"
+		sessionC := "019dd000-1111-7222-8333-444444444443"
+		claudeID := "019dd000-1111-7222-8333-444444444444"
+		if err := live.StartDirect(launchA, piPID, "pi --extension /tmp/pi-tui/route.ts --session-id "+launchA); err != nil {
+			t.Fatal(err)
+		}
+		piRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui")
+		if err := os.MkdirAll(piRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		routeFile := filepath.Join(piRouteDir, strconv.Itoa(piPID))
+		if err := os.WriteFile(routeFile, []byte(launchA+"\t"+activeB), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-20 * time.Second)
+		if err := os.Chtimes(routeFile, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		p := Pane{ID: "p-pi-stale", PID: piPID, Cmd: "pi", Agent: "pi", Start: "pi --session-id " + launchA}
+		raw := herdrPane{ID: "p-pi-stale", Agent: "pi", Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte(launchA))}}
+		names := map[string]bool{"pi": true, "claude": true}
+
+		ownsC, unvC := herdrPaneOwnsSessionStatusForHarness(p, raw, sessionC, "pi", names, nil, nil, live.Snapshot())
+		if ownsC || !unvC {
+			t.Fatalf("expected expired Pi heartbeat (launch=A, active=B) to fail closed as unverified for Pi session C, got owns=%v unverified=%v", ownsC, unvC)
+		}
+		ownsEmpty, unvEmpty := herdrPaneOwnsSessionStatus(p, raw, sessionC, names, nil, nil, live.Snapshot())
+		if ownsEmpty || !unvEmpty {
+			t.Fatalf("expected expired Pi heartbeat with untyped targetHarness to fail closed as unverified for C, got owns=%v unverified=%v", ownsEmpty, unvEmpty)
+		}
+		ownsClaude, unvClaude := herdrPaneOwnsSessionStatusForHarness(p, raw, claudeID, "claude", names, nil, nil, live.Snapshot())
+		if ownsClaude || unvClaude {
+			t.Fatalf("expected expired Pi heartbeat not to block unrelated Claude session restore, got owns=%v unverified=%v", ownsClaude, unvClaude)
+		}
+		ownsB, unvB := herdrPaneOwnsSessionStatusForHarness(p, raw, activeB, "pi", names, nil, nil, live.Snapshot())
+		if !ownsB || unvB {
+			t.Fatalf("expected expired Pi heartbeat last reporting B to still treat B as owned, got owns=%v unverified=%v", ownsB, unvB)
 		}
 	})
 }

@@ -21,6 +21,8 @@ import (
 
 const psForegroundTimeout = 3 * time.Second
 
+var processArgvFn = live.ProcessArgv
+
 var museBinary = regexp.MustCompile(`^muse-bin-[0-9]+(\.[0-9]+)+(-R[0-9]+(\.[0-9]+)*)?$`)
 var ttyRow = regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+(-?\d+)\s+(.+)$`)
 var batchTTYRow = regexp.MustCompile(`^\s*(\S+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(.+)$`)
@@ -254,12 +256,24 @@ func applyTmuxForegroundListingForConfig(p *Pane, listing string, names map[stri
 }
 
 func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) bool {
-	pid, name, fgArgs, ambiguous := foregroundClientStatusForConfig(listing, p.Cmd, names, harnesses, attach)
+	ambig, _ := applyTmuxForegroundListingFullForConfig(p, listing, names, harnesses, attach)
+	return ambig
+}
+
+func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) (bool, []string) {
+	pid, name, fgArgs, fgArgv, ambiguous, interpUnverified, unvCandidates := foregroundClientStatusForConfig(listing, p.Cmd, names, harnesses, attach)
 	if name == "" {
 		if (interpreter(p.Cmd) || isOpenCodePaneForConfig(*p, names, harnesses)) && attach == "" {
 			p.fgRejected = true
 		}
-		return ambiguous
+		var unverified []string
+		if ambiguous || interpUnverified {
+			if p.Tag != "" {
+				unverified = append(unverified, p.Tag)
+			}
+			unverified = append(unverified, unvCandidates...)
+		}
+		return ambiguous, unverified
 	}
 	p.fgRejected = false
 	origOpenCode := isOpenCodePaneForConfig(*p, names, harnesses)
@@ -270,39 +284,56 @@ func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names ma
 	nowCodex := isCodexPaneForConfig(*p, names, harnesses)
 	harnessSwitched := (origOpenCode && !nowOpenCode) ||
 		(origHarness != "" && origHarness != name && !(origOpenCode && nowOpenCode) && !(origCodex && nowCodex))
+	var unverified []string
 	if attach == "" {
 		fgSessionID := ""
-		if realArgv := live.ProcessArgv(p.PID); len(realArgv) > 0 && strings.Join(realArgv, " ") == strings.TrimSpace(fgArgs) {
-			fgSessionID = sessionIDFromArgvForConfig(realArgv, names, harnesses)
-		} else {
-			fgSessionID = sessionIDFromCmdForConfig(fgArgs, names, harnesses)
+		if len(fgArgv) > 0 {
+			fgSessionID = sessionIDFromArgvForConfig(fgArgv, names, harnesses)
 		}
 		startSessionID := sessionIDFromCmdForConfig(p.Start, names, harnesses)
+		pidOwnsTag := func() bool {
+			if p.Tag == "" || strings.Contains(p.Tag, "/") || p.PID <= 0 {
+				return false
+			}
+			entry, ok := live.Lookup(p.Tag)
+			return ok && live.Running(entry) && entry.PID == p.PID
+		}
+		verified := false
 		if nowOpenCode {
-			if harnessSwitched {
-				p.SessionID = ""
-				if p.PID > 0 {
-					if id, observed := live.OpenCodeRoute(p.PID); observed {
-						p.SessionID = id
-					}
-				}
-			} else if id, observed := live.OpenCodeRoute(p.PID); observed {
+			if id, observed := live.OpenCodeRoute(p.PID); observed {
 				p.SessionID = id
+				verified = true
 			} else if fgSessionID != "" {
 				p.SessionID = fgSessionID
-			} else if startSessionID != "" || p.Tag == "" {
-				p.SessionID = ""
+				verified = true
+			} else if !harnessSwitched && pidOwnsTag() {
+				p.SessionID = p.Tag
+				verified = true
 			} else {
-				p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
+				p.SessionID = ""
 			}
 		} else if name == "grok" {
 			p.SessionID = ""
 		} else if fgSessionID != "" {
 			p.SessionID = fgSessionID
-		} else if harnessSwitched || startSessionID != "" || p.Tag == "" {
-			p.SessionID = ""
+			verified = true
+		} else if harnessSwitched || startSessionID != "" || p.Tag == "" || name == "pi" || interpreter(p.Cmd) || nowCodex || name == "claude" || name == "agy" {
+			if !harnessSwitched && p.Tag != "" && !strings.Contains(p.Tag, "/") && pidOwnsTag() {
+				p.SessionID = p.Tag
+				verified = true
+			} else {
+				p.SessionID = ""
+			}
 		} else if p.SessionID == "" && !strings.Contains(p.Tag, "/") {
 			p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
+		}
+		if len(fgArgv) == 0 && !verified {
+			if p.Tag != "" {
+				unverified = append(unverified, p.Tag)
+			}
+			if cand := sessionIDFromFlattenedPSForConfig(fgArgs, names, harnesses); cand != "" {
+				unverified = append(unverified, cand)
+			}
 		}
 	}
 	if attach != "" {
@@ -316,7 +347,7 @@ func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names ma
 			p.SessionID, p.AgentName = p.Tag, host+" · "+label
 		}
 	}
-	return false
+	return false, unverified
 }
 
 func runPSForTTYs(ttys []string, withTTYCol bool) (string, error) {
@@ -376,7 +407,10 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 			}
 			return
 		}
-		ambig := applyTmuxForegroundListingStatusForConfig(&panes[w.idx], listing, names, harnesses, w.attach)
+		ambig, unvIDs := applyTmuxForegroundListingFullForConfig(&panes[w.idx], listing, names, harnesses, w.attach)
+		for _, id := range unvIDs {
+			markUnverified(id)
+		}
 		if (w.isOpenCode && panes[w.idx].Agent == "") || (w.isInterp && ambig) {
 			markUnverified(panes[w.idx].Tag)
 		}
@@ -553,6 +587,180 @@ func harnessNameForScript(script string, harnesses []config.Harness) string {
 	return ""
 }
 
+type spacedInterpreterScript struct {
+	name   string
+	script string
+}
+
+func configuredSpacedInterpreterScripts(harnesses []config.Harness) []spacedInterpreterScript {
+	var out []spacedInterpreterScript
+	for _, h := range harnesses {
+		for _, spec := range []struct {
+			argv []string
+			text string
+		}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
+			cmds, err := shell.ArgvCommands(spec.argv)
+			if len(spec.argv) == 0 {
+				cmds, err = shell.Commands(spec.text)
+			}
+			if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
+				continue
+			}
+			argv := unwrapEnvFields(cmds[len(cmds)-1])
+			if len(argv) < 2 || !interpreter(normalizeExecBase(argv[0])) {
+				continue
+			}
+			if arg, ok := interpreterScriptArg(argv[0], argv[1:]); ok && strings.ContainsAny(arg, " \t") {
+				out = append(out, spacedInterpreterScript{name: h.Name, script: arg})
+			}
+		}
+	}
+	return out
+}
+
+func hasSpacedInterpreterScript(harnesses []config.Harness) bool {
+	return len(configuredSpacedInterpreterScripts(harnesses)) > 0
+}
+
+func stripRawTokensPrefix(raw string, tokens []string) (string, bool) {
+	pos := 0
+	for _, tok := range tokens {
+		for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
+			pos++
+		}
+		if !strings.HasPrefix(raw[pos:], tok) {
+			return "", false
+		}
+		pos += len(tok)
+	}
+	for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
+		pos++
+	}
+	return raw[pos:], true
+}
+
+func matchFlattenedInterpreterScript(rawLine, cmd string, argv []string, harnesses []config.Harness) (string, string, string, bool) {
+	_, idx := interpreterScriptArgIndex(cmd, argv[1:])
+	if idx < 0 {
+		return "", "", "", false
+	}
+	rest, ok := stripRawTokensPrefix(strings.TrimSpace(rawLine), argv[:1+idx])
+	if !ok || rest == "" {
+		return "", "", "", false
+	}
+	matchedName := ""
+	matchedScript := ""
+	matchedTail := ""
+	for _, entry := range configuredSpacedInterpreterScripts(harnesses) {
+		for _, cand := range []string{entry.script, filepath.Clean(entry.script)} {
+			if cand == "" {
+				continue
+			}
+			if rest == cand || (strings.HasPrefix(rest, cand) && (rest[len(cand)] == ' ' || rest[len(cand)] == '\t')) {
+				if matchedName != "" && matchedName != entry.name {
+					return "", "", "", true
+				}
+				matchedName = entry.name
+				matchedScript = cand
+				matchedTail = strings.TrimSpace(rest[len(cand):])
+				break
+			}
+		}
+	}
+	return matchedName, matchedScript, matchedTail, false
+}
+
+func scanUnmatchedSpacedCandidateIDs(rawLine string) []string {
+	fields := strings.Fields(rawLine)
+	var out []string
+	for i := 0; i < len(fields); i++ {
+		if fields[i] == "--" {
+			break
+		}
+		flag, val, inline := strings.Cut(fields[i], "=")
+		switch flag {
+		case "--resume", "--conversation", "-r", "--session", "--session-id", "-s":
+			if !inline && i+1 < len(fields) {
+				i++
+				val = fields[i]
+			}
+			val = sessionArgumentID(val)
+			if val != "" && !strings.HasPrefix(val, "-") && !slices.Contains(out, val) {
+				out = append(out, val)
+			}
+		}
+	}
+	return out
+}
+
+func sessionIDFromFlattenedPSForConfig(fgArgs string, names map[string]bool, harnesses []config.Harness) string {
+	raw := strings.TrimSpace(fgArgs)
+	if raw == "" {
+		return ""
+	}
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	args := unwrapEnvFields(fields)
+	if len(args) == 0 {
+		return ""
+	}
+	if harnesses == nil {
+		if cfg, err := config.Load(); err == nil {
+			harnesses = cfg.Harnesses
+		}
+	}
+	rawCmd := raw
+	if skipped := len(fields) - len(args); skipped > 0 {
+		if stripped, ok := stripRawTokensPrefix(raw, fields[:skipped]); ok {
+			rawCmd = stripped
+		}
+	}
+	name := filepath.Base(args[0])
+	baseLower := normalizeExecBase(args[0])
+	ax := baseLower == "ax"
+	effective := name
+	var restArgs []string
+	recognized := (!interpreter(name) && names[name]) || ax ||
+		(names["claude"] && semverBinaryName(baseLower)) ||
+		(names["grok"] && live.IsGrokBinary(name))
+	if recognized {
+		restArgs = args[1:]
+	}
+	if !recognized && !interpreter(name) && !isInteractiveShell(name) {
+		if hName := harnessNameForExec(name, harnesses); hName != "" {
+			recognized = true
+			effective = hName
+			restArgs = args[1:]
+		}
+	}
+	if !recognized && interpreter(name) && len(args) > 1 {
+		if script, idx := interpreterScriptArgIndex(name, args[1:]); idx >= 0 {
+			if hName := matchInterpreterScriptHarness(script, names, harnesses); hName != "" {
+				recognized = true
+				effective = hName
+				restArgs = args[idx+2:]
+			}
+		}
+		if !recognized {
+			if hName, _, tail, ambig := matchFlattenedInterpreterScript(rawCmd, name, args, harnesses); !ambig && hName != "" && (len(names) == 0 || names[hName]) {
+				recognized = true
+				effective = hName
+				restArgs = strings.Fields(tail)
+			}
+		}
+	}
+	if !recognized {
+		return ""
+	}
+	id, ok := sessionIDFromFlagArgsForConfig(effective, ax, restArgs, harnesses, true)
+	if !ok {
+		return ""
+	}
+	return id
+}
+
 // ps renders argv with spaces. The SSH match uses the exact configured
 // endpoint and quoted remote executable, verb and ID generated for launch.
 func foregroundClient(listing, paneCmd string, names map[string]bool, attach string) (int, string) {
@@ -560,11 +768,11 @@ func foregroundClient(listing, paneCmd string, names map[string]bool, attach str
 }
 
 func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string) {
-	pid, agent, _, _ := foregroundClientStatusForConfig(listing, paneCmd, names, harnesses, attach)
+	pid, agent, _, _, _, _, _ := foregroundClientStatusForConfig(listing, paneCmd, names, harnesses, attach)
 	return pid, agent
 }
 
-func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, bool) {
+func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, []string, bool, bool, []string) {
 	if harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
 			harnesses = cfg.Harnesses
@@ -573,6 +781,10 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 	var pid int
 	var agent string
 	var fgArgs string
+	var fgArgv []string
+	interpUnverified := false
+	var unvCandidates []string
+	spacedConfigured := hasSpacedInterpreterScript(harnesses)
 	attachCmd := ""
 	if af := strings.Fields(attach); len(af) > 0 {
 		attachCmd = filepath.Base(af[0])
@@ -582,7 +794,19 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 		if f == nil || f[2] != f[3] {
 			continue
 		}
-		argv := strings.Fields(f[4])
+		n, err := strconv.Atoi(f[1])
+		if err != nil || n <= 0 {
+			continue
+		}
+		rawArgs := strings.TrimSpace(f[4])
+		var argv []string
+		exactArgv := false
+		if realArgv := processArgvFn(n); len(realArgv) > 0 && strings.TrimSpace(strings.Join(realArgv, " ")) == rawArgs {
+			argv = realArgv
+			exactArgv = true
+		} else {
+			argv = strings.Fields(f[4])
+		}
 		if len(argv) == 0 {
 			continue
 		}
@@ -611,11 +835,37 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 					name = hName
 				}
 			}
+			if name == "" && !exactArgv {
+				hName, script, _, ambig := matchFlattenedInterpreterScript(rawArgs, cmd, argv, harnesses)
+				if ambig {
+					return 0, "", "", nil, true, false, nil
+				}
+				if hName != "" && filepath.Base(script) == paneCmd && (len(names) == 0 || names[hName]) {
+					name = hName
+				}
+			}
 		case interpreter(paneCmd):
 			if interpreter(cmd) && len(argv) > 1 {
 				if a, ok := interpreterScriptArg(cmd, argv[1:]); ok {
 					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
 						name = hName
+					}
+				}
+				if name == "" && !exactArgv {
+					hName, _, _, ambig := matchFlattenedInterpreterScript(rawArgs, cmd, argv, harnesses)
+					if ambig {
+						return 0, "", "", nil, true, false, nil
+					}
+					if hName != "" && (len(names) == 0 || names[hName]) {
+						name = hName
+					}
+				}
+				if name == "" && !exactArgv && spacedConfigured {
+					interpUnverified = true
+					for _, id := range scanUnmatchedSpacedCandidateIDs(rawArgs) {
+						if !slices.Contains(unvCandidates, id) {
+							unvCandidates = append(unvCandidates, id)
+						}
 					}
 				}
 			} else if !interpreter(cmd) && names[cmd] {
@@ -625,14 +875,18 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 		if name == "" {
 			continue
 		}
-		n, err := strconv.Atoi(f[1])
-		if err != nil || n <= 0 {
-			return 0, "", "", false
-		}
 		if pid != 0 {
-			return 0, "", "", true
+			return 0, "", "", nil, true, false, nil
 		}
 		pid, agent, fgArgs = n, name, f[4]
+		if exactArgv {
+			fgArgv = argv
+		} else {
+			fgArgv = nil
+		}
 	}
-	return pid, agent, fgArgs, false
+	if pid != 0 {
+		return pid, agent, fgArgs, fgArgv, false, false, nil
+	}
+	return 0, "", "", nil, false, interpUnverified, unvCandidates
 }

@@ -3470,3 +3470,94 @@ func TestServiceSendNativeCodexCachedSwitchAndFDVerifiedUnindexed(t *testing.T) 
 		t.Fatalf("expected zero sends when discovery screen read failed, got %v", mUnreadable.sent)
 	}
 }
+
+func TestCodexRoundSeventeenHardeningService(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	repo := t.TempDir()
+	cfg := config.Default()
+	idA := "019aa111-1111-7222-8333-444444444441"
+	idB := "019bb111-1111-7222-8333-444444444442"
+	idUnindexed := "019cc111-1111-7222-8333-444444444443"
+	curW := mux.Location{Instance: "200:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    "tmux:/tmp/round17-scrollback.sock",
+				Complete: true,
+				Origin:   curW,
+				Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+				DeadPanes: []mux.Pane{
+					{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 9001, Dead: true},
+				},
+			},
+		},
+		scrollbacks: map[string]string{},
+	}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        rm,
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{
+				{Details: session.Details{ID: idA, Harness: "codex", Dir: repo, Title: "Session A"}},
+				{Details: session.Details{ID: idB, Harness: "codex", Dir: repo, Title: "Session B"}},
+			}
+		},
+	})
+
+	rm.scrollbacks["%10"] = "$ echo codex resume " + idB + "\ncodex resume " + idB + "\n$ "
+	planEchoOnly, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planEchoOnly.Restorable) != 0 {
+		t.Fatalf("expected full echo transcript including echoed output line not to select B, got %+v", planEchoOnly.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n$ echo codex resume " + idB + "\ncodex resume " + idB + "\n$ "
+	planEchoAfterA, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planEchoAfterA.Restorable) != 1 || planEchoAfterA.Restorable[0].SessionID != idA {
+		t.Fatalf("expected full echo transcript after real resume A to select A, got %+v", planEchoAfterA.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + " || codex resume " + idB + "\n$ "
+	planOr, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planOr.Restorable) != 0 {
+		t.Fatalf("expected ambiguous codex resume A || codex resume B not to select B or A, got %+v", planOr.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\nuser@host:~/repo$ /usr/local/bin/codex resume " + idB + "\n"
+	planBashPrompt, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planBashPrompt.Restorable) != 1 || planBashPrompt.Restorable[0].SessionID != idB {
+		t.Fatalf("expected attached Bash prompt user@host:~/repo$ /usr/local/bin/codex resume B to select B over older A, got %+v", planBashPrompt.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\nuser@host:~/repo$ /usr/local/bin/codex resume " + idUnindexed + "\n"
+	planBashUnindexed, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planBashUnindexed.Restorable) != 0 {
+		t.Fatalf("expected newer unindexed resume at attached Bash prompt to stop fallback to older A, got %+v", planBashUnindexed.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "100% codex resume " + idB + "\n$ "
+	planPct, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planPct.Restorable) != 0 {
+		t.Fatalf("expected progress output 100%% not to be stripped as a zsh prompt, got %+v", planPct.Restorable)
+	}
+}

@@ -1074,7 +1074,7 @@ func (h herdr) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
 	return h.placeAgent(dst, a, false)
 }
 
-func (h herdr) hasLiveSessionForRestore(agent string) (bool, error) {
+func (h herdr) hasLiveSessionForRestore(agent, harness string) (bool, error) {
 	if agent == "" {
 		return false, nil
 	}
@@ -1082,11 +1082,11 @@ func (h herdr) hasLiveSessionForRestore(agent string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, liveNow, err := h.liveSessionPaneForRestore(snap, agent)
+	_, liveNow, err := h.liveSessionPaneForRestore(snap, agent, harness)
 	return liveNow, err
 }
 
-func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent string) (Pane, bool, error) {
+func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent, harness string) (Pane, bool, error) {
 	if agent == "" {
 		return Pane{}, false, nil
 	}
@@ -1108,7 +1108,7 @@ func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent string) (Pane
 		if rec, ok := inv.Windows[loc.Key()]; ok {
 			pane.Location = rec.Location
 		}
-		owns, unverified := herdrPaneOwnsSessionStatus(pane, p, agent, names, cfg.Harnesses, hosts, running)
+		owns, unverified := herdrPaneOwnsSessionStatusForHarness(pane, p, agent, harness, names, cfg.Harnesses, hosts, running)
 		if unverified {
 			return Pane{}, false, fmt.Errorf("could not verify live foreground transport for %q", agent)
 		}
@@ -1125,6 +1125,10 @@ func herdrPaneOwnsSession(pane Pane, raw herdrPane, agent string, names map[stri
 }
 
 func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names map[string]bool, harnesses []config.Harness, hosts []config.Host, running map[string]live.Entry) (bool, bool) {
+	return herdrPaneOwnsSessionStatusForHarness(pane, raw, agent, "", names, harnesses, hosts, running)
+}
+
+func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targetHarness string, names map[string]bool, harnesses []config.Harness, hosts []config.Host, running map[string]live.Entry) (bool, bool) {
 	wantEP := herdrEndpointForAgent(agent, hosts)
 	if pane.Shell() {
 		return isRestoreWrapperPaneForEndpoint(pane, agent, wantEP), false
@@ -1145,7 +1149,7 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 			return routeID == agent, false
 		}
 	}
-	if pane.Agent == "pi" || pane.Harness(names) == "pi" {
+	if pane.Agent == "pi" || pane.Harness(names) == "pi" || isFormatPaneForConfig(pane, names, harnesses, "pi") {
 		if launch, active, fresh := live.PiRouteStatus(pane.PID); launch != "" {
 			if fresh {
 				return active != "" && active == agent, false
@@ -1153,9 +1157,10 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 			if active == agent {
 				return true, false
 			}
-			if launch == agent || rawTag == agent {
+			if launch == agent || rawTag == agent || targetHarness == "" || isPiHarnessName(targetHarness, harnesses) {
 				return false, true
 			}
+			return false, false
 		}
 	}
 	if pane.Harness(names) != "" {
@@ -1211,7 +1216,7 @@ func (h herdr) RestoreSplit(dst Location, a AgentPlacement) error {
 		return err
 	}
 	if a.Agent != "" {
-		_, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent)
+		_, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness)
 		if err != nil {
 			return err
 		}
@@ -1248,7 +1253,7 @@ func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
 		return err
 	}
 	if a.Agent != "" {
-		pane, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent)
+		pane, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness)
 		if err != nil {
 			return err
 		}

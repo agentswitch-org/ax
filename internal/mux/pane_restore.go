@@ -331,7 +331,7 @@ func inventoryHasLiveSession(inv Inventory, agent string) bool {
 	return ok
 }
 
-func (t tmux) sessionAlreadyLive(sock, agent, wantEndpoint string) (bool, error) {
+func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint string) (bool, error) {
 	if agent == "" {
 		return false, nil
 	}
@@ -344,6 +344,9 @@ func (t tmux) sessionAlreadyLive(sock, agent, wantEndpoint string) (bool, error)
 	}
 	if inv.unverifiedTags[agent] {
 		return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
+	}
+	if inv.unverifiedPi && (harness == "" || isPiHarnessName(harness, nil)) {
+		return false, fmt.Errorf("could not verify live Pi session for %q", agent)
 	}
 	return false, nil
 }
@@ -369,9 +372,9 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 	}
 	return axdir.WithLock(lockPath, func() error {
 		if checker, ok := backend.(interface {
-			hasLiveSessionForRestore(string) (bool, error)
+			hasLiveSessionForRestore(string, string) (bool, error)
 		}); ok {
-			liveNow, err := checker.hasLiveSessionForRestore(req.Agent)
+			liveNow, err := checker.hasLiveSessionForRestore(req.Agent, req.Harness)
 			if err != nil {
 				return err
 			}
@@ -385,13 +388,16 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 				return err
 			}
 			if _, hasStrictChecker := backend.(interface {
-				hasLiveSessionForRestore(string) (bool, error)
+				hasLiveSessionForRestore(string, string) (bool, error)
 			}); !hasStrictChecker {
 				if inventoryHasLiveSession(inv, req.Agent) {
 					return ErrAlreadyLive
 				}
 				if inv.unverifiedTags[req.Agent] {
 					return fmt.Errorf("could not verify live foreground transport for %q", req.Agent)
+				}
+				if inv.unverifiedPi && (req.Harness == "" || isPiHarnessName(req.Harness, nil)) {
+					return fmt.Errorf("could not verify live Pi session for %q", req.Agent)
 				}
 			}
 			if _, exists := inv.Windows[dst.Key()]; !exists {
@@ -446,7 +452,7 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	}
 	alreadyLive := false
 	if err := axdir.WithLock(lockPath, func() error {
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, endpoint)
+		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint)
 		if err != nil {
 			return err
 		}
@@ -514,7 +520,7 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	}
 	alreadyLive := false
 	if err := axdir.WithLock(lockPath, func() error {
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, endpoint)
+		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint)
 		if err != nil {
 			return err
 		}

@@ -13,6 +13,22 @@ var codexFooter = regexp.MustCompile(`(?i)^(gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0
 
 var codexWorkingLine = regexp.MustCompile(`^[•◦] .+ \((?:[0-9]+h )?(?:[0-9]+m )?[0-9]+s [•·] esc to interrupt\)(?: [•·] .+)?$`)
 
+var codexFooterBadgeRe = regexp.MustCompile(`(?i)^(?:⚠\s*[0-9]+\s+warnings?(?:\s+·\s+.*)?|[0-9]{1,3}%\s+(?:left|used))$`)
+
+func stripCodexFooterBadge(line string) string {
+	for {
+		gapIdx := strings.LastIndex(line, "  ")
+		if gapIdx < 0 {
+			return line
+		}
+		r := strings.TrimSpace(line[gapIdx+2:])
+		if r != "" && !codexFooterBadgeRe.MatchString(r) {
+			return line
+		}
+		line = strings.TrimSpace(line[:gapIdx])
+	}
+}
+
 func codexScreen(screen string) modelSample {
 	lines := strings.Split(strings.TrimSpace(screen), "\n")
 	last := strings.TrimSpace(lines[len(lines)-1])
@@ -78,7 +94,7 @@ func codexScreen(screen string) modelSample {
 	if composer < len(lines)-2 && (controls == "? for shortcuts" || controls == "← for agents · ? for shortcuts") {
 		footer = strings.TrimSpace(lines[len(lines)-2])
 	}
-	footerLeft, _, _ := strings.Cut(footer, "  ")
+	footerLeft := stripCodexFooterBadge(footer)
 	for _, part := range strings.Split(footerLeft, " · ") {
 		id := strings.TrimSpace(part)
 		if len(id) == 36 && uuid.Validate(id) == nil {
