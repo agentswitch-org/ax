@@ -339,6 +339,7 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 	srv.ServeHTTP(okRec, okReq)
 	var health struct {
 		Authenticated bool         `json:"authenticated"`
+		CanLogout     bool         `json:"can_logout"`
 		ReadOnly      bool         `json:"read_only"`
 		Identity      Identity     `json:"identity"`
 		AuthMethods   []AuthMethod `json:"auth_methods"`
@@ -346,7 +347,7 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 	if err := json.Unmarshal(okRec.Body.Bytes(), &health); err != nil {
 		t.Fatal(err)
 	}
-	if !health.Authenticated || health.ReadOnly || health.Identity.Subject != "alice@example.com" {
+	if !health.Authenticated || !health.CanLogout || health.ReadOnly || health.Identity.Subject != "alice@example.com" {
 		t.Fatalf("unexpected trusted proxy health: %+v", health)
 	}
 	if len(health.AuthMethods) != 1 || health.AuthMethods[0].Type != "oauth2" || health.AuthMethods[0].LoginURL != "/oauth2/start?rd=/" {
@@ -381,6 +382,52 @@ func TestTrustedHeaderProxyPolicyAndSpoofingBlocked(t *testing.T) {
 	srv.ServeHTTP(outRec, outReq)
 	if outRec.Code != http.StatusOK || !strings.Contains(outRec.Body.String(), `"/oauth2/sign_out"`) {
 		t.Fatalf("logout response = %d body=%s", outRec.Code, outRec.Body.String())
+	}
+}
+
+func TestHealthCanLogoutTrustedHeaderWithoutLogoutURL(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	svc := service.New(service.Options{
+		LoadConfig:    func() (config.Config, error) { return config.Default(), nil },
+		Mux:           mux.New("none"),
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	proxy, err := NewProxyPolicy([]string{"10.0.0.0/8"}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := NewTrustedHeaderAuthenticator(TrustedHeaderConfig{
+		Header:       "X-Auth-Request-Email",
+		Label:        "SSO",
+		AllowedUsers: []string{"alice@example.com"},
+		Proxy:        proxy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Options{
+		Service: svc,
+		Auth:    auth,
+		Proxy:   proxy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	req.RemoteAddr = "10.0.0.12:4180"
+	req.Header.Set("X-Auth-Request-Email", "alice@example.com")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var health struct {
+		Authenticated bool `json:"authenticated"`
+		AuthRequired  bool `json:"auth_required"`
+		CanLogout     bool `json:"can_logout"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatal(err)
+	}
+	if !health.Authenticated || !health.AuthRequired || health.CanLogout {
+		t.Fatalf("expected can_logout=false without logout_url, got %+v", health)
 	}
 }
 

@@ -402,6 +402,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"auth_required":          len(methods) > 0,
 		"auth_methods":           methods,
 		"authenticated":          authed,
+		"can_logout":             len(methods) > 0 && authed && (id.Provider != "header" || s.logoutURL != ""),
 	}
 	if authed {
 		resp["identity"] = id

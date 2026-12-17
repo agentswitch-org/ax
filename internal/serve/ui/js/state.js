@@ -152,6 +152,7 @@ export const S = {
   mobSelectMode: false,
   authRequired: false,
   authIdentity: null,
+  canLogout: false,
   filterColKey: "",
   query: "",
   searchHits: null,

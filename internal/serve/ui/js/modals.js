@@ -492,7 +492,7 @@ function promptNewSessionTarget(m, parent) {
   });
 }
 
-export function openNewSessionModal(withArgs) {
+export function openNewSessionModal(withArgs, explicitLocRow = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
   const baseHarnesses = (S.snap && S.snap.harnesses && S.snap.harnesses.length)
     ? S.snap.harnesses.slice()
@@ -505,7 +505,8 @@ export function openNewSessionModal(withArgs) {
   const remoteHosts = allHosts.filter((h) => h !== "local");
   const hosts = (!hasLocalMux && remoteHosts.length) ? remoteHosts : allHosts;
   const cur = currentSession();
-  const selLoc = selectedLocRow();
+  const selLoc = explicitLocRow || selectedLocRow();
+  const fromLoc = !!explicitLocRow || S.focus === "locations";
   const allSessions = (S.snap && S.snap.sessions) || [];
   const allLocs = (S.snap && S.snap.locations) || [];
 
@@ -513,6 +514,10 @@ export function openNewSessionModal(withArgs) {
   let defHost = hosts[0] || "local";
   if (selLoc.loc && selLoc.loc.remote && selLoc.loc.host && hosts.includes(selLoc.loc.host)) {
     defHost = selLoc.loc.host;
+  } else if (explicitLocRow && explicitLocRow.loc && !explicitLocRow.loc.remote) {
+    const inferred = inferHostFromText(selLoc.path || selLoc.label || "", hosts);
+    if (inferred && hosts.includes(inferred)) defHost = inferred;
+    else if (hosts.includes("local")) defHost = "local";
   } else if (S.hostFilter && hosts.includes(S.hostFilter)) {
     defHost = S.hostFilter;
   } else if (S.focus === "locations" && (selLoc.kind === "parent" || selLoc.kind === "target")) {
@@ -529,8 +534,13 @@ export function openNewSessionModal(withArgs) {
   const localDirSet = new Set();
   const addLocalDir = (d) => { if (d && typeof d === "string" && d.trim()) localDirSet.add(d.trim()); };
   if (defHost === "local") {
-    if (cur && !cur.host && cur.dir) addLocalDir(cur.dir);
-    if (selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs) selLoc.loc.dirs.forEach(addLocalDir);
+    if (explicitLocRow) {
+      if (selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs) selLoc.loc.dirs.forEach(addLocalDir);
+      if (cur && !cur.host && cur.dir) addLocalDir(cur.dir);
+    } else {
+      if (cur && !cur.host && cur.dir) addLocalDir(cur.dir);
+      if (selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs) selLoc.loc.dirs.forEach(addLocalDir);
+    }
   }
   allSessions.forEach((s) => { if (!s.host) addLocalDir(s.dir); });
   allLocs.forEach((l) => { if (!l.remote) (l.dirs || []).forEach(addLocalDir); });
@@ -546,15 +556,17 @@ export function openNewSessionModal(withArgs) {
 
   const activeHarnesses = defHost === "local" ? localHarnesses : remoteHarnesses;
   const defHarness = (cur && cur.harness && activeHarnesses.includes(cur.harness)) ? cur.harness : activeHarnesses[0];
+  const locDir = selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs && selLoc.loc.dirs[0];
+  const curDir = cur && !cur.host && cur.dir;
   const defDir = defHost === "local"
-    ? ((cur && !cur.host && cur.dir) || (selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs && selLoc.loc.dirs[0]) || localDirs[0] || "")
+    ? ((explicitLocRow ? (locDir || curDir) : (curDir || locDir)) || localDirs[0] || "")
     : "";
   const liveRows = liveTargetRows();
   const selected = defHost === "local" ? liveRows.find((r) => r.key === selLoc.key) : null;
-  const parent = defHost === "local" && S.focus === "locations" && selected?.kind === "parent" ? selected.loc : null;
+  const parent = defHost === "local" && fromLoc && selected?.kind === "parent" ? selected.loc : null;
   const target = defHost === "local"
     ? (selected?.kind === "target" ? selected
-      : S.focus === "sessions" && cur?.state === "live" && !sessionHost(cur) && cur.location_key
+      : !fromLoc && S.focus === "sessions" && cur?.state === "live" && !sessionHost(cur) && cur.location_key
         ? liveRows.find((r) => r.kind === "target" && r.loc.key === cur.location_key) : null)
     : null;
   const remoteSelLoc = defHost !== "local" && selLoc.loc && selLoc.loc.remote && selLoc.loc.host === defHost && selLoc.loc.live
@@ -1677,7 +1689,10 @@ export function confirmKillSelected(explicitSessions = null) {
   if (!selected || !selected.length) return;
   const live = selected.filter((s) => s.state === "live");
   if (!live.length) { flash("no live sessions selected", true); return; }
-  openConfirmModal("Stop Session", `Stop ${live.length} running Session${live.length === 1 ? "" : "s"} and close pane?`, "Stop", async () => {
+  const msg = live.length === 1
+    ? `Stop "${displayName(live[0])}" and close pane?`
+    : `Stop ${live.length} running Sessions and close panes?`;
+  openConfirmModal("Stop Session", msg, "Stop", async () => {
     try {
       await Promise.all(live.map((s) => api(sessionPath(s), { method: "DELETE" })));
       if (!explicit) clearSelection();
@@ -1850,7 +1865,7 @@ export function openLocationActionsModal(rowIdx) {
   if (!S.readOnly) {
     acts.push({
       label: "New Session here…",
-      fn: () => { setMobileDrawer(false); openNewSessionModal(false); },
+      fn: () => { setMobileDrawer(false); openNewSessionModal(false, r); },
     });
   }
   if (!S.readOnly && !isRemote) {
@@ -2222,6 +2237,9 @@ export function renderSettingsModal() {
           </span>
           <span class="set-link-right"><kbd class="kbd">\\</kbd>${icons.chev}</span>
         </button>`;
+    const authAction = S.canLogout
+      ? `<button type="button" class="term-btn sm ghost ghost-danger" id="set-logout-btn">Sign out</button>`
+      : (S.authIdentity?.provider === "header" ? `<span class="c-dimmer" style="font-size:12px">Managed by proxy</span>` : "");
     const authSec = S.authRequired ? `<div class="set-section">
       <div class="set-sec-head"><span class="set-sec-title">Account</span></div>
       <div class="set-row-card">
@@ -2229,7 +2247,7 @@ export function renderSettingsModal() {
           <span class="set-toggle-title">${esc(S.authIdentity?.subject || "Signed in")}</span>
           <span class="set-toggle-sub">${esc(S.authIdentity?.provider ? `Authenticated via ${S.authIdentity.provider}` : "Active session")}</span>
         </div>
-        <button type="button" class="term-btn sm ghost ghost-danger" id="set-logout-btn">Sign out</button>
+        ${authAction}
       </div>
     </div>` : "";
     paneHTML = `<div class="set-pane-head">
@@ -2475,12 +2493,24 @@ export function renderSettingsModal() {
   $("set-logout-btn")?.addEventListener("click", async () => {
     try {
       const res = await api("/api/v1/auth/logout", { method: "POST" });
-      closeModal();
-      if (S.es) { try { S.es.close(); } catch {} S.es = null; }
       if (res && res.logout_url && isSafeAuthURL(res.logout_url)) {
+        closeModal();
+        if (S.es) { try { S.es.close(); } catch {} S.es = null; }
         location.assign(res.logout_url);
         return;
       }
+      const h = await api("/api/v1/health");
+      S.authMethods = h.auth_methods || S.authMethods;
+      S.authRequired = !!h.auth_required;
+      S.authIdentity = h.identity || null;
+      S.canLogout = !!h.can_logout;
+      if (h.authenticated) {
+        renderSettingsModal();
+        flash("Session is still authenticated by your proxy or client", true);
+        return;
+      }
+      closeModal();
+      if (S.es) { try { S.es.close(); } catch {} S.es = null; }
       showAuthGate(S.authMethods);
     } catch (err) {
       flash(err.message, true);

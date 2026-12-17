@@ -1599,6 +1599,7 @@ export function renderTargetBar() {
   const loc = layout.location || {};
   renderMobilePaneStrip();
   const parentName = loc.session || loc.session_id || "";
+  const panes = layout.panes || [];
   const siblings = layout.siblings || [];
   const ap = activeTargetPane();
   const activeSess = paneSession(ap) || T.dormantSession;

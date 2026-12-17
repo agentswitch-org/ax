@@ -233,6 +233,7 @@ export function connectSSE() {
         const h = await api("/api/v1/health");
         S.authRequired = !!h.auth_required;
         S.authIdentity = h.identity || null;
+        S.canLogout = !!h.can_logout;
         if (!h.authenticated) {
           showAuthGate(h.auth_methods);
           return;
@@ -397,6 +398,7 @@ export async function boot() {
     S.authMethods = health.auth_methods || [];
     S.authRequired = !!health.auth_required;
     S.authIdentity = health.identity || null;
+    S.canLogout = !!health.can_logout;
     if (!health.authenticated) {
       showAuthGate(health.auth_methods);
       return;
@@ -1525,22 +1527,23 @@ export function initEvents() {
   });
 
   $("preview-scroll").addEventListener("click", (e) => {
+    const pv = currentSession();
     const enterBtn = e.target.closest("#pv-enter-btn");
     if (enterBtn) { activateSessionEnter(); return; }
     const forkBtn = e.target.closest("#pv-fork-btn");
-    if (forkBtn) { openForkSessionModal(); return; }
+    if (forkBtn) { if (pv) openForkSessionModal(pv); return; }
     const yoloBtn = e.target.closest("#pv-yolo-btn");
     if (yoloBtn) { toggleYoloCurrent(); return; }
     const renameBtn = e.target.closest("#pv-rename-btn");
-    if (renameBtn) { openRenameSessionModal(); return; }
+    if (renameBtn) { if (pv) openRenameSessionModal(pv); return; }
     const tagBtn = e.target.closest("#pv-tag-btn");
-    if (tagBtn) { openTagSessionModal(); return; }
+    if (tagBtn) { if (pv) openTagSessionModal([pv]); return; }
     const copyIdBtn = e.target.closest("#pv-copy-id-btn");
-    if (copyIdBtn) { yankSessionID(); return; }
+    if (copyIdBtn) { if (pv) yankSessionID(pv); return; }
     const argsBtn = e.target.closest("#pv-args-btn");
-    if (argsBtn) { openResumeArgsModal(); return; }
+    if (argsBtn) { if (pv) openResumeArgsModal(pv); return; }
     const stopBtn = e.target.closest("#pv-stop-btn");
-    if (stopBtn) { confirmKillSelected(); return; }
+    if (stopBtn) { if (pv) confirmKillSelected([pv]); return; }
     if (e.target.closest("button, a")) return;
     if (S.focus !== "preview") { S.focus = "preview"; render(); }
   });
