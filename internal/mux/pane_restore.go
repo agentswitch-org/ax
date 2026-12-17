@@ -352,7 +352,7 @@ func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint, dir string,
 	if agent == "" {
 		return false, nil
 	}
-	inv, err := t.inventory(sock)
+	inv, err := t.inventoryWithConfig(sock, cfg)
 	if err != nil {
 		return false, err
 	}
@@ -484,7 +484,11 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	}
 	alreadyLive := false
 	if err := axdir.WithLock(lockPath, func() error {
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint, a.Dir, cfg)
+		invCfg, cfgErr := config.Load()
+		if cfgErr != nil {
+			return cfgErr
+		}
+		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint, a.Dir, invCfg)
 		if err != nil {
 			return err
 		}
@@ -560,7 +564,11 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	}
 	alreadyLive := false
 	if err := axdir.WithLock(lockPath, func() error {
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint, a.Dir, cfg)
+		invCfg, cfgErr := config.Load()
+		if cfgErr != nil {
+			return cfgErr
+		}
+		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint, a.Dir, invCfg)
 		if err != nil {
 			return err
 		}

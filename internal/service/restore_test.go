@@ -4377,4 +4377,33 @@ func TestCodexRoundTwentyNineHardeningService(t *testing.T) {
 	if fpA == fpB {
 		t.Fatalf("expected empty PATH component to produce distinct restore fingerprints across dirs, got %q", fpA)
 	}
+
+	chdirHost := config.Host{Name: "p", Transport: "env --chdir=cluster KUBECONFIG=config kubectl exec -it pod --", RawArgv: true}
+	if err := os.Chdir(dirA); err != nil {
+		t.Fatal(err)
+	}
+	fpChdirA := remoteEndpointFingerprint(chdirHost)
+	_, gotDir, gotEP, err := buildRestoreEntryCommand(
+		config.Config{Hosts: []config.Host{chdirHost}},
+		nil,
+		map[string]config.Host{"p": chdirHost},
+		nil,
+		RestoreEntry{SessionID: "p/rem-1", Host: "p"},
+	)
+	if err != nil {
+		t.Fatalf("buildRestoreEntryCommand --chdir: %v", err)
+	}
+	if !sameCleanPath(gotDir, dirA) {
+		t.Fatalf("expected --chdir placement dir %q, got %q", dirA, gotDir)
+	}
+	if wantEP := mux.RemoteEndpointTagInDir(chdirHost, gotDir); gotEP != wantEP {
+		t.Fatalf("expected --chdir pinned endpoint %q, got %q", wantEP, gotEP)
+	}
+	if err := os.Chdir(dirB); err != nil {
+		t.Fatal(err)
+	}
+	fpChdirB := remoteEndpointFingerprint(chdirHost)
+	if fpChdirA == fpChdirB {
+		t.Fatalf("expected env --chdir=cluster to produce distinct restore fingerprints across dirs, got %q", fpChdirA)
+	}
 }

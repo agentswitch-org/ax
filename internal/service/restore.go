@@ -2538,47 +2538,7 @@ func expectedHarnessNames(harnessName string, harnessByName map[string]config.Ha
 }
 
 func unwrapEnvArgv(fields []string) []string {
-	i := 0
-	for i < len(fields) {
-		bin := trimExeLower(fields[i])
-		if bin == "env" {
-			i++
-			for i < len(fields) {
-				arg := fields[i]
-				if arg == "--" {
-					i++
-					break
-				}
-				if arg == "-i" || arg == "-" || arg == "-0" || arg == "-v" {
-					i++
-					continue
-				}
-				if (arg == "-u" || arg == "-C" || arg == "-S" || arg == "-P") && i+1 < len(fields) {
-					i += 2
-					continue
-				}
-				if strings.HasPrefix(arg, "-u") || strings.HasPrefix(arg, "-C") {
-					i++
-					continue
-				}
-				if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
-					i++
-					continue
-				}
-				break
-			}
-			continue
-		}
-		if strings.Contains(fields[i], "=") && !strings.HasPrefix(fields[i], "-") {
-			i++
-			continue
-		}
-		break
-	}
-	if i >= len(fields) {
-		return fields
-	}
-	return fields[i:]
+	return mux.UnwrapEnvFields(fields)
 }
 
 func finalShellArgv(start string) []string {

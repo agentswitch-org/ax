@@ -550,7 +550,7 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 	if err != nil {
 		return err
 	}
-	inv, err := t.inventory(a.Socket)
+	inv, err := t.inventoryWithConfig(a.Socket, cfg)
 	if err != nil {
 		return err
 	}

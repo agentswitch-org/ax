@@ -742,6 +742,7 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, host
 		wdMatch := true
 		relWD := ""
 		if relEnv || relArg {
+			wdMatch = false
 			if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
 				relWD = effectiveTransportWD(fields, execFields, wd)
 				if pane.Cwd != "" && relWD != "" {
@@ -1402,16 +1403,21 @@ func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent, harness, wan
 		}
 		if wantEndpoint != "" && strings.Contains(agent, "/") {
 			if pane.Endpoint != "" && pane.Endpoint != wantEndpoint {
-				if endpointChanged || !sessionEndpointMatchesConfig(cfg, agent, pane.Endpoint, pane.Cwd) {
+				if endpointChanged || (!sessionEndpointMatchesConfig(cfg, agent, pane.Endpoint, pane.Cwd) && !sessionEndpointIsLegacyRelative(cfg, agent, pane.Endpoint)) {
 					continue
 				}
 			}
 			if endpointChanged {
-				if pane.Endpoint == wantEndpoint && herdrSession(p.Tokens) == agent && !pane.Shell() {
-					return Pane{}, false, fmt.Errorf("could not verify live foreground transport for %q", agent)
-				}
-				if isRestoreWrapperPaneForEndpoint(pane, agent, wantEndpoint) {
-					return pane, true, nil
+				rawTag := herdrSession(p.Tokens)
+				if pane.Endpoint == wantEndpoint && rawTag == agent {
+					wrapperPane := pane
+					wrapperPane.Tag = rawTag
+					if isRestoreWrapperPaneForEndpoint(wrapperPane, agent, wantEndpoint) {
+						return wrapperPane, true, nil
+					}
+					if !pane.Shell() {
+						return Pane{}, false, fmt.Errorf("could not verify live foreground transport for %q", agent)
+					}
 				}
 				continue
 			}

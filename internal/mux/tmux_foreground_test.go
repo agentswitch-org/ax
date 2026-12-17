@@ -3,23 +3,35 @@ package mux
 import "testing"
 
 func TestForegroundClient(t *testing.T) {
+	oldArgv := processArgvFn
+	t.Cleanup(func() { processArgvFn = oldArgv })
 	const route = "ssh -t box '/worker/ax' 'attach' 'abc'"
-	for _, tc := range []struct{ desc, cmd, ps, name string }{
-		{"shell wrapping SSH", "bash", "1 1 1 /bin/sh -c " + route + "\n2 1 1 " + route + " '--args' ''", "ssh"},
-		{"different host", "bash", "2 1 1 ssh -t other '/worker/ax' 'attach' 'abc'", ""},
-		{"different session", "ssh", "2 1 1 ssh -t box '/worker/ax' 'attach' 'abcd'", ""},
-		{"background", "bash", "2 1 3 " + route, ""},
-		{"two processes", "bash", "2 1 1 " + route + "\n3 1 1 " + route, ""},
-		{"only wrapper remains", "bash", "1 1 1 /bin/sh -c " + route, ""},
-		{"versioned muse", "muse-bin-1.4.28", "2 2 2 /home/me/.local/bin/muse-bin-1.4.28-R10562.1", "muse"},
-		{"unrelated binary", "muse-bin-1.4.28", "2 2 2 /bin/muse-bin-1.4.28-test", ""},
-		{"node harness", "node", "2 2 2 node /somewhere/pi", "pi"},
-		{"Pi process title", "node", "2 2 2 pi", "pi"},
-		{"native Pi", "pi", "2 2 2 pi", "pi"},
-		{"background Pi", "node", "2 2 3 pi", ""},
-		{"ambiguous Pi", "node", "2 2 2 pi\n3 2 2 pi", ""},
+	for _, tc := range []struct {
+		desc, cmd, ps, name string
+		argv                map[int][]string
+	}{
+		{"shell wrapping SSH", "bash", "1 1 1 /bin/sh -c " + route + "\n2 1 1 " + route + " '--args' ''", "ssh", map[int][]string{2: {"ssh", "-t", "box", "'/worker/ax' 'attach' 'abc' '--args' ''"}}},
+		{"BSD flattened SSH fails closed", "bash", "2 1 1 " + route, "", nil},
+		{"different host", "bash", "2 1 1 ssh -t other '/worker/ax' 'attach' 'abc'", "", map[int][]string{2: {"ssh", "-t", "other", "'/worker/ax' 'attach' 'abc'"}}},
+		{"different session", "ssh", "2 1 1 ssh -t box '/worker/ax' 'attach' 'abcd'", "", map[int][]string{2: {"ssh", "-t", "box", "'/worker/ax' 'attach' 'abcd'"}}},
+		{"background", "bash", "2 1 3 " + route, "", map[int][]string{2: {"ssh", "-t", "box", "'/worker/ax' 'attach' 'abc'"}}},
+		{"two processes", "bash", "2 1 1 " + route + "\n3 1 1 " + route, "", map[int][]string{2: {"ssh", "-t", "box", "'/worker/ax' 'attach' 'abc'"}, 3: {"ssh", "-t", "box", "'/worker/ax' 'attach' 'abc'"}}},
+		{"only wrapper remains", "bash", "1 1 1 /bin/sh -c " + route, "", nil},
+		{"versioned muse", "muse-bin-1.4.28", "2 2 2 /home/me/.local/bin/muse-bin-1.4.28-R10562.1", "muse", nil},
+		{"unrelated binary", "muse-bin-1.4.28", "2 2 2 /bin/muse-bin-1.4.28-test", "", nil},
+		{"node harness", "node", "2 2 2 node /somewhere/pi", "pi", nil},
+		{"Pi process title", "node", "2 2 2 pi", "pi", nil},
+		{"native Pi", "pi", "2 2 2 pi", "pi", nil},
+		{"background Pi", "node", "2 2 3 pi", "", nil},
+		{"ambiguous Pi", "node", "2 2 2 pi\n3 2 2 pi", "", nil},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
+			processArgvFn = func(pid int) []string {
+				if tc.argv != nil {
+					return tc.argv[pid]
+				}
+				return nil
+			}
 			pid, name := foregroundClient(tc.ps, tc.cmd, map[string]bool{"pi": true}, route)
 			if name != tc.name || (name != "" && pid != 2) {
 				t.Fatalf("got pid=%d agent=%q", pid, name)

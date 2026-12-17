@@ -1249,7 +1249,19 @@ func (t tmux) Inventory() (Inventory, error) {
 	return t.inventory("")
 }
 
-func (tmux) inventory(sock string) (Inventory, error) {
+func (t tmux) inventory(sock string) (Inventory, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		scope := locationScope("tmux")
+		if sock != "" {
+			scope = "tmux:" + sock
+		}
+		return Inventory{Scope: scope, Windows: map[string]LocationRecord{}}, err
+	}
+	return t.inventoryWithConfig(sock, cfg)
+}
+
+func (tmux) inventoryWithConfig(sock string, cfg config.Config) (Inventory, error) {
 	scope := locationScope("tmux")
 	if sock != "" {
 		scope = "tmux:" + sock
@@ -1257,10 +1269,6 @@ func (tmux) inventory(sock string) (Inventory, error) {
 	inv := Inventory{Scope: scope, Windows: map[string]LocationRecord{}}
 	out, err := tmuxStdout(tmuxWithSocket(sock, "-u", "list-panes", "-a", "-F",
 		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}\t#{@ax_endpoint}")...)
-	if err != nil {
-		return inv, err
-	}
-	cfg, err := config.Load()
 	if err != nil {
 		return inv, err
 	}
