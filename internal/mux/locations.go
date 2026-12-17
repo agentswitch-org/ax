@@ -1062,6 +1062,16 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				}
 			}
 		}
+		hasExplicitUnv := false
+		hasExplicitUnvPi := false
+		for _, p := range inv.Panes {
+			if p.paneUnverified {
+				hasExplicitUnv = true
+			}
+			if p.paneUnverifiedPi {
+				hasExplicitUnvPi = true
+			}
+		}
 		liveUnpinnedPanes := map[paneEndpointKey]bool{}
 		for _, row := range inv.Windows {
 			for _, pr := range row.Panes {
@@ -1076,7 +1086,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					liveUpgradedEndpoints[paneEndpointKey{p.Location.Instance, p.ID, p.SessionID}] = p.Endpoint
 				} else if p.Endpoint == "" && strings.Contains(p.SessionID, "/") {
 					liveUnpinnedPanes[paneEndpointKey{p.Location.Instance, p.ID, p.SessionID}] = true
-				} else if p.SessionID == "" && !p.Shell() && strings.Contains(p.Tag, "/") && inv.unverifiedTags[p.Tag] {
+				} else if p.SessionID == "" && !p.Shell() && strings.Contains(p.Tag, "/") && inv.unverifiedTags[p.Tag] && (!hasExplicitUnv || p.paneUnverified) {
 					liveUnpinnedPanes[paneEndpointKey{p.Location.Instance, p.ID, p.Tag}] = true
 				}
 			}
@@ -1154,16 +1164,6 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			if recChanged {
 				records[k] = record
 				changed = true
-			}
-		}
-		hasExplicitUnv := false
-		hasExplicitUnvPi := false
-		for _, p := range inv.Panes {
-			if p.paneUnverified {
-				hasExplicitUnv = true
-			}
-			if p.paneUnverifiedPi {
-				hasExplicitUnvPi = true
 			}
 		}
 		for k, next := range inv.Windows {

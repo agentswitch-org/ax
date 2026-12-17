@@ -21,6 +21,7 @@ type AgentPlacement struct {
 	ExactTitle                       bool // user-named child: do not add the automatic mux prefix
 	Yolo                             bool
 	NoRelocate                       bool
+	RequireEndpoint                  bool
 	Harness                          string
 	Socket                           string
 	Endpoint                         string
@@ -764,24 +765,43 @@ func tmuxQuoteCmdArg(s string) string {
 	return `"` + r.Replace(s) + `"`
 }
 
-func tmuxMoveGuardCondition(a AgentPlacement) string {
-	if a.Agent == "" {
+func tmuxMoveGuardCondition(a AgentPlacement, gotSession, paneCmd string, panePID int, strictEP bool) string {
+	var parts []string
+	if panePID > 0 && (a.Agent != "" || a.NativePID != 0) {
+		parts = append(parts, "#{==:#{pane_dead},0}", fmt.Sprintf("#{==:#{pane_pid},%d}", panePID))
+		if paneCmd != "" {
+			parts = append(parts, fmt.Sprintf("#{==:#{pane_current_command},%s}", escapeTmuxFormatLiteral(paneCmd)))
+		}
+	}
+	if a.Agent != "" {
+		if strings.Contains(a.Agent, "/") {
+			parts = append(parts, fmt.Sprintf("#{==:#{@ax_session},%s}", escapeTmuxFormatLiteral(a.Agent)))
+			if a.Endpoint != "" {
+				escEP := escapeTmuxFormatLiteral(a.Endpoint)
+				if strictEP {
+					parts = append(parts, fmt.Sprintf("#{==:#{@ax_endpoint},%s}", escEP))
+				} else {
+					parts = append(parts, fmt.Sprintf("#{||:#{==:#{@ax_endpoint},},#{==:#{@ax_endpoint},%s}}", escEP))
+				}
+			}
+		} else {
+			parts = append(parts, fmt.Sprintf("#{==:#{@ax_session},%s}", escapeTmuxFormatLiteral(gotSession)))
+		}
+	} else if a.NativePID != 0 {
+		parts = append(parts, fmt.Sprintf("#{==:#{@ax_session},%s}", escapeTmuxFormatLiteral(gotSession)))
+	}
+	if len(parts) == 0 {
 		return ""
 	}
-	escAgent := escapeTmuxFormatLiteral(a.Agent)
-	if strings.Contains(a.Agent, "/") {
-		sessCond := fmt.Sprintf("#{==:#{@ax_session},%s}", escAgent)
-		if a.Endpoint != "" {
-			escEP := escapeTmuxFormatLiteral(a.Endpoint)
-			return fmt.Sprintf("#{&&:%s,#{||:#{==:#{@ax_endpoint},},#{==:#{@ax_endpoint},%s}}}", sessCond, escEP)
-		}
-		return sessCond
+	cond := parts[0]
+	for _, p := range parts[1:] {
+		cond = fmt.Sprintf("#{&&:%s,%s}", cond, p)
 	}
-	return fmt.Sprintf("#{||:#{==:#{@ax_session},},#{==:#{@ax_session},%s}}", escAgent)
+	return cond
 }
 
-func runGuardedTmuxMove(a AgentPlacement, moveArgs []string) error {
-	cond := tmuxMoveGuardCondition(a)
+func runGuardedTmuxMove(a AgentPlacement, gotSession, paneCmd string, panePID int, strictEP bool, moveArgs []string) error {
+	cond := tmuxMoveGuardCondition(a, gotSession, paneCmd, panePID, strictEP)
 	if cond == "" {
 		return runTmux(moveArgs...)
 	}
@@ -801,23 +821,40 @@ func runGuardedTmuxMove(a AgentPlacement, moveArgs []string) error {
 }
 
 func movePaneToLocation(dst Location, a AgentPlacement) error {
-	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}\tok")
+	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\tok")
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(info, "\t", 5)
-	if len(parts) < 5 || parts[0] != a.Pane || parts[4] != "ok" {
+	parts := strings.SplitN(info, "\t", 8)
+	if len(parts) < 8 || parts[0] != a.Pane || parts[7] != "ok" {
 		return fmt.Errorf("source pane %s is no longer available", a.Pane)
 	}
 	count := parts[1]
+	gotSession := strings.TrimSpace(parts[2])
+	gotEndpoint := strings.TrimSpace(parts[3])
+	panePID, _ := strconv.Atoi(strings.TrimSpace(parts[4]))
+	paneDead := strings.TrimSpace(parts[5])
+	paneCmd := strings.TrimSpace(parts[6])
+	strictEP := a.RequireEndpoint
+	if a.NativePID != 0 {
+		if paneDead != "0" || panePID <= 0 || (panePID != a.NativePID && !live.IsAncestorPID(panePID, a.NativePID)) {
+			return fmt.Errorf("source pane %s process changed before move", a.Pane)
+		}
+	}
 	if a.Agent != "" {
-		gotSession := strings.TrimSpace(parts[2])
-		gotEndpoint := strings.TrimSpace(parts[3])
 		if strings.Contains(a.Agent, "/") {
-			if gotSession != a.Agent || (a.Endpoint != "" && gotEndpoint != "" && gotEndpoint != a.Endpoint) {
+			if gotSession != a.Agent {
 				return fmt.Errorf("source pane %s endpoint changed before move", a.Pane)
 			}
-		} else if gotSession != "" && gotSession != a.Agent {
+			if a.Endpoint != "" {
+				if a.RequireEndpoint || gotEndpoint != "" {
+					if gotEndpoint != a.Endpoint {
+						return fmt.Errorf("source pane %s endpoint changed before move", a.Pane)
+					}
+					strictEP = true
+				}
+			}
+		} else if gotSession != "" && gotSession != a.Agent && a.NativePID == 0 {
 			return fmt.Errorf("source pane %s belongs to another Session", a.Pane)
 		}
 	}
@@ -830,7 +867,7 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 			return nil
 		}
 		if dst.WindowID != "" {
-			return runGuardedTmuxMove(a, []string{"join-pane", "-d", "-s", a.Pane, "-t", dst.tmuxTarget()})
+			return runGuardedTmuxMove(a, gotSession, paneCmd, panePID, strictEP, []string{"join-pane", "-d", "-s", a.Pane, "-t", dst.tmuxTarget()})
 		}
 	}
 	var seed string
@@ -850,7 +887,7 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 		// Unlike new-window -n, tmux break-pane -n treats the name literally.
 		args = append(args, "-n", a.Title)
 	}
-	err = runGuardedTmuxMove(a, args)
+	err = runGuardedTmuxMove(a, gotSession, paneCmd, panePID, strictEP, args)
 	if seed != "" {
 		err = errors.Join(err, runTmux("kill-pane", "-t", seed))
 	}

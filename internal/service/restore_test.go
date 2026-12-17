@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -4811,5 +4812,21 @@ func TestCodexRoundThirtyNineSuccessiveMoveUpgradeRestoresB(t *testing.T) {
 	}
 	if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != "podbox/rem-1" {
 		t.Fatalf("expected endpoint B prior record restorable after successive move+upgrade+close of %%8 on epA, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
+	}
+}
+
+func TestCodexRoundFortyOneDynamicPathEnvPStopsScrollbackFallback(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("Linux env always rejects -P deterministically")
+	}
+	uuidA := "019ff8ea-876e-7941-8aa3-1316b0cd0041"
+	uuidB := "019ff8ea-876e-7941-8aa3-1316b0cd0042"
+	sessions := map[string]session.Session{
+		uuidA: {Details: session.Details{ID: uuidA, Harness: "codex", Dir: "/tmp"}},
+		uuidB: {Details: session.Details{ID: uuidB, Harness: "codex", Dir: "/tmp"}},
+	}
+	scrollback := "$ codex resume " + uuidA + "\n$ PATH=/usr/bin:$PATH env -P /opt/bin codex resume " + uuidB
+	if id, _, _ := matchSessionFromScrollback(scrollback, "/tmp", sessions); id != "" {
+		t.Fatalf("expected indeterminate dynamic PATH env -P to stop inference instead of falling back to older session A, got %q", id)
 	}
 }

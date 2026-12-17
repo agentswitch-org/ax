@@ -2152,7 +2152,7 @@ func sshOptionDisablesCommand(opt string) bool {
 	}
 	unquote := func(s string) string {
 		s = strings.TrimSpace(s)
-		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
 			return strings.TrimSpace(s[1 : len(s)-1])
 		}
 		return s
@@ -2304,7 +2304,7 @@ func kubectlExecCommandArgs(argv []string) []string {
 	return nil
 }
 
-func containerExecCommandArgs(argv []string) []string {
+func containerExecCommandArgs(argv []string, skipPostContainerDashDash bool) []string {
 	i := 1
 	for i < len(argv) {
 		arg := argv[i]
@@ -2357,6 +2357,12 @@ func containerExecCommandArgs(argv []string) []string {
 		return nil
 	}
 	i++
+	if skipPostContainerDashDash && argv[i] == "--" {
+		if i+1 >= len(argv) {
+			return nil
+		}
+		i++
+	}
 	return argv[i:]
 }
 
@@ -2461,8 +2467,10 @@ func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Hos
 		return matchesShellCommand(strings.Join(remArgs, " "))
 	case "kubectl":
 		return matchesRemoteSlice(kubectlExecCommandArgs(execArgv), false)
-	case "docker", "podman", "nerdctl":
-		return matchesRemoteSlice(containerExecCommandArgs(execArgv), false)
+	case "docker", "podman":
+		return matchesRemoteSlice(containerExecCommandArgs(execArgv, false), false)
+	case "nerdctl":
+		return matchesRemoteSlice(containerExecCommandArgs(execArgv, true), false)
 	}
 	if !matchesHostBin {
 		return false

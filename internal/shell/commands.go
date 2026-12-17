@@ -1500,17 +1500,17 @@ func searchShellEnvPathList(tok, pathList, curWD string) string {
 	return ""
 }
 
-func envRejectsDashP(envToken string, st *shellEnvState) bool {
+func envRejectsDashP(envToken string, st *shellEnvState) (bool, bool) {
 	tok := strings.TrimSpace(envToken)
 	if tok == "" {
-		return false
+		return false, false
 	}
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(tok)), ".exe")
 	if base == "genv" {
-		return true
+		return true, false
 	}
 	if runtime.GOOS == "linux" {
-		return true
+		return true, false
 	}
 	isGNUPath := func(p string) bool {
 		if p == "" {
@@ -1520,7 +1520,7 @@ func envRejectsDashP(envToken string, st *shellEnvState) bool {
 		return strings.Contains(cleaned, "/gnubin/") || strings.Contains(cleaned, "/coreutils/") || strings.HasSuffix(cleaned, "/genv")
 	}
 	if isGNUPath(tok) {
-		return true
+		return true, false
 	}
 	resolved := ""
 	curWD := ""
@@ -1542,7 +1542,7 @@ func envRejectsDashP(envToken string, st *shellEnvState) bool {
 	} else if altPath != "" {
 		resolved = searchShellEnvPathList(tok, altPath, curWD)
 	} else if unknownPath {
-		return true
+		return true, true
 	} else if envMap != nil {
 		if pathVal, ok := envMap["PATH"]; ok {
 			resolved = searchShellEnvPathList(tok, pathVal, curWD)
@@ -1555,14 +1555,14 @@ func envRejectsDashP(envToken string, st *shellEnvState) bool {
 		resolved = filepath.Clean(found)
 	}
 	if isGNUPath(resolved) {
-		return true
+		return true, false
 	}
 	if resolved != "" {
 		if target, err := filepath.EvalSymlinks(resolved); err == nil && isGNUPath(target) {
-			return true
+			return true, false
 		}
 	}
-	return false
+	return false, false
 }
 
 func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
@@ -1575,7 +1575,7 @@ func unwrapEnvPrefixArgvWithState(argv []string, st *shellEnvState) ([]string, b
 	if len(argv) == 0 {
 		return nil, false, false
 	}
-	rejectsDashP := envRejectsDashP(argv[0], st)
+	rejectsDashP, indeterminateDashP := envRejectsDashP(argv[0], st)
 	if st != nil {
 		st.altPath = ""
 	}
@@ -1615,7 +1615,10 @@ func unwrapEnvPrefixArgvWithState(argv []string, st *shellEnvState) ([]string, b
 			}
 			return nil, false, true
 		case "-P":
-			if rejectsDashP || len(rest) < 2 {
+			if rejectsDashP {
+				return nil, false, indeterminateDashP
+			}
+			if len(rest) < 2 {
 				return nil, false, false
 			}
 			pendingAltPath = rest[1]
@@ -1676,7 +1679,7 @@ func unwrapEnvPrefixArgvWithState(argv []string, st *shellEnvState) ([]string, b
 					return nil, false, false
 				case 'P':
 					if rejectsDashP {
-						return nil, false, false
+						return nil, false, indeterminateDashP
 					}
 					if j+1 < len(arg) {
 						pendingAltPath = arg[j+1:]

@@ -807,7 +807,10 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 		if identified && s.Host != "" {
 			if h, ok := hosts[s.Host]; ok {
 				spec.Endpoint = cmp.Or(pane.Endpoint, mux.RemoteEndpointTagInDir(h, pane.Cwd))
+				spec.RequireEndpoint = pane.Endpoint != ""
 			}
+		} else if identified && s.Host == "" {
+			spec.NativePID = pane.PID
 		}
 		if s.LivePane != "" {
 			spec.Agent = pane.SessionID
