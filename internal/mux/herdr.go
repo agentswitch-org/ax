@@ -670,7 +670,7 @@ func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
 				if focus {
 					return h.Focus(p.ID)
 				}
-				return nil
+				return ErrAlreadyLive
 			}
 		}
 	}

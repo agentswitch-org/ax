@@ -16,10 +16,11 @@ import (
 
 type restoreTestMux struct {
 	fakeMux
-	scrollbacks map[string]string
-	paneCalls   []restorePaneCall
-	placeCalls  []restorePlaceCall
-	winCalls    []restoreWinCall
+	scrollbacks     map[string]string
+	paneCalls       []restorePaneCall
+	placeCalls      []restorePlaceCall
+	winCalls        []restoreWinCall
+	onRestoreWindow func(mux.Location, mux.AgentPlacement, bool) error
 }
 
 type restorePlaceCall struct {
@@ -52,6 +53,9 @@ func (m *restoreTestMux) RestoreSplit(dst mux.Location, a mux.AgentPlacement) er
 
 func (m *restoreTestMux) RestoreWindow(saved mux.Location, a mux.AgentPlacement, focus bool) error {
 	m.winCalls = append(m.winCalls, restoreWinCall{saved: saved, req: a, focus: focus})
+	if m.onRestoreWindow != nil {
+		return m.onRestoreWindow(saved, a, focus)
+	}
 	return nil
 }
 
@@ -802,8 +806,8 @@ func TestRestoreSplitTargetFallsBackToAgentPlacerForNonTmuxMux(t *testing.T) {
 	}
 
 	hm.inv.LiveSessions = map[string]mux.Pane{"sess-herdr": {ID: "%99", SessionID: "sess-herdr"}}
-	if err := mux.RestoreSplitWithAgentPlacer(hm, newW, mux.AgentPlacement{Agent: "sess-herdr", Command: "claude"}); err != nil {
-		t.Fatalf("RestoreSplitWithAgentPlacer already live: %v", err)
+	if err := mux.RestoreSplitWithAgentPlacer(hm, newW, mux.AgentPlacement{Agent: "sess-herdr", Command: "claude"}); !errors.Is(err, mux.ErrAlreadyLive) {
+		t.Fatalf("RestoreSplitWithAgentPlacer already live err = %v, want ErrAlreadyLive", err)
 	}
 	if len(hm.placed) != 1 {
 		t.Fatalf("expected live Herdr session not to be duplicated or relocated, got placed=%+v", hm.placed)
@@ -931,12 +935,13 @@ func TestPartialRestoreMissingTargetOffersSplitForUncheckedSibling(t *testing.T)
 	rm.inv.Panes[1].SessionID = ""
 	rm.inv.Panes[1].Cmd = "vim"
 	rm.inv.Panes[1].Tag = "sess-b"
+	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
 	vimPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
 	if err != nil {
 		t.Fatalf("vim PlanRestore: %v", err)
 	}
 	if len(vimPlan.Restorable) != 0 || len(vimPlan.Skipped) != 1 || vimPlan.Skipped[0].SessionID != "sess-a" {
-		t.Fatalf("expected vim pane with stale tag to skip sess-a as busy, got restorable=%+v skipped=%+v", vimPlan.Restorable, vimPlan.Skipped)
+		t.Fatalf("expected finalized vim pane with stale tag to skip sess-a as busy, got restorable=%+v skipped=%+v", vimPlan.Restorable, vimPlan.Skipped)
 	}
 }
 
@@ -989,5 +994,114 @@ func TestHistoricalExitedSiblingDoesNotBypassBusyPaneCheck(t *testing.T) {
 	}
 	if len(plan.Restorable) != 0 || len(plan.Skipped) != 1 || plan.Skipped[0].SessionID != "sess-a" {
 		t.Fatalf("expected historical exited sibling sess-b not to bypass busy check for sess-a, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
+	}
+}
+
+func TestRestorePersistsMarkerBeforeStaggerCancelAndScopesTargetAndSkipsAlreadyLive(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/restore-markers.sock"
+	now := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+
+	oldWork := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	oldLinked := mux.Location{Instance: "100:1700000100", SessionID: "$1", Session: "z", WindowID: "@1", Window: "api"}
+	oldOther := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@2", Window: "web"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldWork, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "A"}, "sess-a", "claude", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldWork, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo, Title: "B"}, "sess-b", "codex", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldLinked, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo, Title: "B"}, "sess-b", "codex", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldOther, WindowIndex: 2, PaneIndex: 0, ID: "%3", Cwd: repo, Title: "C"}, "sess-c", "claude", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	shellW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@9", Window: "shell"}
+	ctx, cancel := context.WithCancel(context.Background())
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   shellW,
+				Windows: map[string]mux.LocationRecord{
+					shellW.Key(): {Location: shellW, WindowIndex: 0, Dirs: []string{repo}},
+				},
+				Panes: []mux.Pane{
+					{Location: shellW, WindowIndex: 0, PaneIndex: 0, ID: "%9", Window: "@9", Locator: "work:0.0", Cmd: "zsh", Cwd: repo, PID: 4000},
+				},
+			},
+		},
+		onRestoreWindow: func(_ mux.Location, a mux.AgentPlacement, _ bool) error {
+			if a.Agent == "sess-b" {
+				cancel()
+			}
+			return nil
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-a", Harness: "claude", Dir: repo, Title: "Session A"}},
+		{Details: session.Details{ID: "sess-b", Harness: "codex", Dir: repo, Title: "Session B"}},
+		{Details: session.Details{ID: "sess-c", Harness: "claude", Dir: repo, Title: "Session C"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	var confirm []RestoreConfirmation
+	for _, e := range plan.Restorable {
+		if e.SessionID == "sess-b" || e.SessionID == "sess-c" {
+			confirm = append(confirm, RestoreConfirmation{
+				SessionID:     e.SessionID,
+				Action:        e.Action,
+				Target:        e.Target,
+				PaneID:        e.PaneID,
+				PaneIndex:     e.PaneIndex,
+				Yolo:          e.Yolo,
+				PriorInstance: e.PriorInstance,
+			})
+		}
+	}
+	res, err := svc.Restore(ctx, RestoreOptions{StaggerMS: 200, Confirmed: confirm})
+	if !errors.Is(err, context.Canceled) || res.Restored != 1 {
+		t.Fatalf("expected cancel after first launch with Restored=1, got res=%+v err=%v", res, err)
+	}
+	recs, err := mux.EditLocationHistory(scope, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs[oldWork.Key()].RestoredPanes; len(got) != 1 || got[0] != "sess-b" {
+		t.Fatalf("expected oldWork RestoredPanes=[sess-b] persisted before cancel, got %v", got)
+	}
+	if got := recs[oldLinked.Key()].RestoredPanes; len(got) != 0 {
+		t.Fatalf("expected linked target z/api RestoredPanes empty, got %v", got)
+	}
+
+	rm.onRestoreWindow = func(_ mux.Location, a mux.AgentPlacement, _ bool) error {
+		if a.Agent == "sess-c" {
+			return mux.ErrAlreadyLive
+		}
+		return nil
+	}
+	res2, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1, SessionIDs: []string{"sess-c"}})
+	if err != nil {
+		t.Fatalf("Restore already-live: %v", err)
+	}
+	if res2.Restored != 0 || res2.Skipped == 0 {
+		t.Fatalf("expected already-live no-op not counted as restored, got %+v", res2)
+	}
+	recs2, err := mux.EditLocationHistory(scope, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs2[oldOther.Key()].RestoredPanes; len(got) != 0 {
+		t.Fatalf("expected already-live no-op not to record RestoredPanes, got %v", got)
 	}
 }

@@ -351,7 +351,7 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 			if !p.Location.IsTarget() {
 				return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
 			}
-			return p.Location, nil
+			return p.Location, ErrAlreadyLive
 		}
 	} else if p, ok := SessionPane(s.Panes, a.Agent); ok {
 		if mode != moveDesktop {
@@ -360,6 +360,8 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 			}
 			if focus {
 				err = d.Focus(p.ID)
+			} else if mode == restoreDesktop {
+				err = ErrAlreadyLive
 			}
 			return p.Location, err
 		}

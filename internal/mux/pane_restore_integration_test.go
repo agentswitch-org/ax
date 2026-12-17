@@ -3,6 +3,7 @@
 package mux
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -173,8 +174,8 @@ func TestTmuxRestorePaneInPlaceIntegration(t *testing.T) {
 		Title:   "split-agent",
 		Harness: "codex",
 		Command: "printf 'AX_SPLIT_DUP\\n'; exec /bin/cat",
-	}); err != nil {
-		t.Fatalf("duplicate RestoreSplit(sess-split-ok): %v", err)
+	}); !errors.Is(err, ErrAlreadyLive) {
+		t.Fatalf("duplicate RestoreSplit(sess-split-ok) err = %v, want ErrAlreadyLive", err)
 	}
 	panesAfterDup := strings.Split(tmuxCmd("list-panes", "-t", "work:dev", "-F", "#{pane_id}"), "\n")
 	if len(panesAfterDup) != 5 {

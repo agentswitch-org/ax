@@ -538,7 +538,7 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 		if focus {
 			return t.Focus(pane.Target())
 		}
-		return nil
+		return ErrAlreadyLive
 	}
 	dst, err := restoreDestination(saved, inv.Windows)
 	if err != nil {

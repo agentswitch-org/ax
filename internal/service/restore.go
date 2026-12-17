@@ -324,6 +324,7 @@ func (s *Service) PlanRestoreFrom(
 	// Build session index and live sets.
 	sessionByKey := make(map[string]session.Session, len(sessions))
 	harnessByName := make(map[string]config.Harness, len(cfg.Harnesses))
+	harnessNames := cfg.HarnessNames()
 	for _, h := range cfg.Harnesses {
 		harnessByName[h.Name] = h
 	}
@@ -665,7 +666,7 @@ func (s *Service) PlanRestoreFrom(
 					}
 					if liveIdx >= 0 {
 						lp := targetPanes[liveIdx]
-						if !lp.Shell() && !paneOccupiedByRestoredSibling(lp, pr.SessionID, saved, inv, paneSessionsByLocator) {
+						if !lp.Shell() && !paneOccupiedByRestoredSibling(lp, pr.SessionID, saved, inv, paneSessionsByLocator, harnessNames) {
 							reason := fmt.Sprintf("pane busy (running %s)", cmp.Or(lp.Cmd, "process"))
 							plan.Skipped = append(plan.Skipped, RestoreSkipped{
 								SessionID: pr.SessionID,
@@ -1002,7 +1003,6 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 		entries = append(entries, e)
 	}
 
-	restoredPrior := map[string]map[string]bool{} // priorInstance -> set of sessionIDs
 	for i, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -1071,20 +1071,28 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 			execErr = fmt.Errorf("unsupported restore action %q", entry.Action)
 		}
 
+		if errors.Is(execErr, mux.ErrAlreadyLive) {
+			res.Skipped++
+			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "skipped", Error: "already live"})
+			continue
+		}
 		if execErr != nil {
 			res.Failed++
 			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: execErr.Error()})
 			continue
 		}
 		s.markRecentlyOpened(entry.SessionID)
-		if entry.PriorInstance != "" {
-			if restoredPrior[entry.PriorInstance] == nil {
-				restoredPrior[entry.PriorInstance] = map[string]bool{}
-			}
-			restoredPrior[entry.PriorInstance][entry.SessionID] = true
-		}
 		res.Restored++
 		res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "restored"})
+		if entry.PriorInstance != "" && inv != nil && inv.Scope != "" {
+			savedKey := ""
+			if savedLoc := entry.SavedLocation.ToMux(); savedLoc.IsTarget() {
+				savedKey = savedLoc.Key()
+			}
+			if clearErr := clearRestoredPriorPane(inv.Scope, entry.PriorInstance, savedKey, entry.SessionID); clearErr != nil {
+				return res, clearErr
+			}
+		}
 
 		if stagger > 0 && i+1 < len(entries) {
 			timer := time.NewTimer(stagger)
@@ -1097,9 +1105,6 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 		}
 	}
 
-	if len(restoredPrior) > 0 && inv != nil && inv.Scope != "" {
-		clearRestoredPriorPanes(inv.Scope, restoredPrior)
-	}
 	return res, nil
 }
 
@@ -1129,34 +1134,31 @@ func (s *Service) DismissRestore(ctx context.Context) error {
 	return nil
 }
 
-func clearRestoredPriorPanes(scope string, restoredByInst map[string]map[string]bool) {
-	if scope == "" || len(restoredByInst) == 0 {
-		return
+func clearRestoredPriorPane(scope, priorInstance, savedKey, sessionID string) error {
+	if scope == "" || priorInstance == "" || sessionID == "" {
+		return nil
 	}
-	_, _ = mux.EditLocationHistory(scope, func(records map[string]mux.LocationRecord) bool {
+	_, err := mux.EditLocationHistory(scope, func(records map[string]mux.LocationRecord) bool {
 		changed := false
 		for k, rec := range records {
-			sessions := restoredByInst[rec.Instance]
-			if len(sessions) == 0 || len(rec.Panes) == 0 {
+			if rec.Instance != priorInstance || len(rec.Panes) == 0 {
 				continue
 			}
 			before := len(rec.Panes)
 			rec.Panes = slices.DeleteFunc(rec.Panes, func(pr mux.PaneRecord) bool {
-				if !sessions[pr.SessionID] {
-					return false
-				}
-				if !slices.Contains(rec.RestoredPanes, pr.SessionID) {
-					rec.RestoredPanes = append(rec.RestoredPanes, pr.SessionID)
-				}
-				return true
+				return pr.SessionID == sessionID
 			})
 			if len(rec.Panes) != before {
+				if savedKey != "" && k == savedKey && !slices.Contains(rec.RestoredPanes, sessionID) {
+					rec.RestoredPanes = append(rec.RestoredPanes, sessionID)
+				}
 				records[k] = rec
 				changed = true
 			}
 		}
 		return changed
 	})
+	return err
 }
 
 func clearPriorPaneRecords(inv *mux.Inventory, onlySessions map[string]bool, clearAllPrior bool) {
@@ -1650,7 +1652,14 @@ func currentLivePaneSessions(lp mux.Pane, inv *mux.Inventory, byLoc map[string][
 	return out
 }
 
-func paneOccupiedByRestoredSibling(lp mux.Pane, wantSessionID string, saved mux.LocationRecord, inv *mux.Inventory, byLoc map[string][]string) bool {
+func paneRunningSessionProcess(lp mux.Pane, sessionID string, harnessNames map[string]bool) bool {
+	if strings.Contains(sessionID, "/") {
+		return lp.Agent == "ssh" || strings.EqualFold(filepath.Base(strings.TrimSpace(lp.Cmd)), "ssh")
+	}
+	return lp.Harness(harnessNames) != ""
+}
+
+func paneOccupiedByRestoredSibling(lp mux.Pane, wantSessionID string, saved mux.LocationRecord, inv *mux.Inventory, byLoc map[string][]string, harnessNames map[string]bool) bool {
 	if len(saved.RestoredPanes) == 0 {
 		return false
 	}
@@ -1658,6 +1667,9 @@ func paneOccupiedByRestoredSibling(lp mux.Pane, wantSessionID string, saved mux.
 	if len(liveIDs) > 0 {
 		for _, id := range liveIDs {
 			if id == wantSessionID || !slices.Contains(saved.RestoredPanes, id) {
+				return false
+			}
+			if !paneRunningSessionProcess(lp, id, harnessNames) && !mux.IsRestoreWrapperPane(lp, id) {
 				return false
 			}
 		}

@@ -15,6 +15,8 @@ import (
 	"github.com/agentswitch-org/ax/internal/shell"
 )
 
+var ErrAlreadyLive = errors.New("session already live")
+
 type PaneRestorer interface {
 	RestorePane(dst Location, paneID string, expectedPID int, a AgentPlacement) error
 	RestoreSplit(dst Location, a AgentPlacement) error
@@ -325,7 +327,7 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 				return err
 			}
 			if inventoryHasLiveSession(inv, req.Agent) {
-				return nil
+				return ErrAlreadyLive
 			}
 			if _, exists := inv.Windows[dst.Key()]; !exists {
 				return errors.New("confirmed target no longer exists")
@@ -401,6 +403,7 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	}
 	if alreadyLive {
 		cleanup()
+		return ErrAlreadyLive
 	}
 	return nil
 }
@@ -480,6 +483,7 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	}
 	if alreadyLive {
 		cleanup()
+		return ErrAlreadyLive
 	}
 	return nil
 }
