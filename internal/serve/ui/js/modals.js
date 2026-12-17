@@ -2595,9 +2595,21 @@ export async function refreshRestorePlan(force = false) {
   }
 }
 
+let restoreModalOpening = false;
+let restoreModalOpenSeq = 0;
+
 export async function openRestoreModal() {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const plan = await refreshRestorePlan(true);
+  if (S.modal?.type === "restore" || restoreModalOpening) return;
+  restoreModalOpening = true;
+  const seq = ++restoreModalOpenSeq;
+  let plan = null;
+  try {
+    plan = await refreshRestorePlan(true);
+  } finally {
+    if (restoreModalOpenSeq === seq) restoreModalOpening = false;
+  }
+  if (restoreModalOpenSeq !== seq || S.modal) return;
   const items = plan?.restorable || [];
   if (!items.length) {
     flash("no dead sessions to restore");
@@ -2651,9 +2663,15 @@ export function restoreFilteredItems(m = S.modal) {
   });
 }
 
-export function moveRestoreCursor(delta, absolute = false) {
+export function moveRestoreCursor(delta, absolute = false, focusList = true) {
   const m = S.modal;
   if (!m || m.type !== "restore" || m.busy) return;
+  if (focusList) {
+    const listEl = $("rs-list");
+    if (listEl && document.activeElement !== listEl) {
+      listEl.focus?.({ preventScroll: true });
+    }
+  }
   const visible = restoreFilteredItems(m);
   if (!visible.length) return;
   const raw = absolute ? delta : (m.cursor || 0) + delta;
@@ -2812,7 +2830,7 @@ export function renderRestoreModal() {
         <span class="restore-count c-dim" id="rs-count"></span>
       </div>
     </div>
-    <div class="restore-list" id="rs-list" role="listbox" aria-multiselectable="true"></div>
+    <div class="restore-list" id="rs-list" role="listbox" aria-multiselectable="true" tabindex="-1"></div>
     ${skipNote}`;
   const actions = `
     <button type="button" class="term-btn ghost" id="rs-dismiss" title="Dismiss restore prompt (d)">${isMobile() ? "Dismiss" : "dismiss (d)"}</button>
@@ -2848,6 +2866,7 @@ export function renderRestoreModal() {
     m.cursor = Number(row.dataset.rsVis) || 0;
     if (m.selected.has(idx)) m.selected.delete(idx);
     else m.selected.add(idx);
+    $("rs-list")?.focus?.({ preventScroll: true });
     renderRestoreList(false);
   });
   $("rs-list")?.addEventListener("change", (e) => {
@@ -2859,12 +2878,14 @@ export function renderRestoreModal() {
     if (row) m.cursor = Number(row.dataset.rsVis) || 0;
     if (cb.checked) m.selected.add(idx);
     else m.selected.delete(idx);
+    $("rs-list")?.focus?.({ preventScroll: true });
     renderRestoreList(false);
   });
   $("rs-cancel")?.addEventListener("click", () => closeModal());
   $("rs-dismiss")?.addEventListener("click", () => dismissRestorePrompt());
   $("rs-confirm")?.addEventListener("click", () => executeRestoreFromModal());
   renderRestoreList(false);
+  $("rs-list")?.focus?.({ preventScroll: true });
 }
 
 export async function executeRestoreFromModal() {

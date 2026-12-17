@@ -152,7 +152,7 @@ func (p *picker) openRestoreModal() {
 		menu.viewport(len(matches), bodyRows)
 		box := p.restoreModalBox(items, matches, selected, query, notice, menu)
 		p.sc.render(p.overlay(box))
-		e, handled := menu.nextFiltered(p.sc, len(matches), ev{t: evCtrl, r: 't'})
+		e, handled := menu.nextFiltered(p.sc, len(matches), ev{t: evAction, r: 't'})
 		notice = ""
 		if handled {
 			continue
@@ -186,6 +186,28 @@ func (p *picker) openRestoreModal() {
 			if !menu.filter.navigating() {
 				query, menu.cursor, menu.top = dropLastRune(query), 0, 0
 			}
+		case evAction:
+			switch e.r {
+			case 't':
+				if curIdx >= 0 {
+					selected[curIdx] = !selected[curIdx]
+				}
+			case 'a':
+				toggleAllRestore(selected, matches)
+			case 'r':
+				chosen := selectedRestoreItems(items, selected)
+				if len(chosen) == 0 {
+					notice = "Select at least one session to restore"
+					continue
+				}
+				p.executeRestore(chosen)
+				return
+			case 'x':
+				p.dismissRestore()
+				return
+			case 'q':
+				return
+			}
 		case evCtrl:
 			switch e.r {
 			case 'h':
@@ -210,23 +232,10 @@ func (p *picker) openRestoreModal() {
 				if len(matches) > 0 {
 					menu.cursor = min(len(matches)-1, menu.cursor+bodyRows)
 				}
-			case 't':
-				if curIdx >= 0 {
-					selected[curIdx] = !selected[curIdx]
-				}
 			case 'a':
-				toggleAllRestore(selected, matches)
-			case 'r':
-				chosen := selectedRestoreItems(items, selected)
-				if len(chosen) == 0 {
-					notice = "Select at least one session to restore"
-					continue
+				if menu.filter.navigating() {
+					toggleAllRestore(selected, matches)
 				}
-				p.executeRestore(chosen)
-				return
-			case 'x':
-				p.dismissRestore()
-				return
 			}
 		case evRune:
 			if !menu.filter.navigating() {
@@ -362,10 +371,10 @@ func (p *picker) restoreModalBox(items []RestoreItem, matches []int, selected []
 		restoreLbl = view.ANSI("2", restoreLbl)
 	}
 	menu.controls = []menuControl{
-		{text: restoreLbl, event: ev{t: evCtrl, r: 'r'}},
-		{text: allLbl, event: ev{t: evCtrl, r: 'a'}},
-		{text: " dismiss (d) ", event: ev{t: evCtrl, r: 'x'}},
-		{text: " cancel ", event: ev{t: evCtrlC}},
+		{text: restoreLbl, event: ev{t: evAction, r: 'r'}},
+		{text: allLbl, event: ev{t: evAction, r: 'a'}},
+		{text: " dismiss (d) ", event: ev{t: evAction, r: 'x'}},
+		{text: " cancel ", event: ev{t: evAction, r: 'q'}},
 	}
 	footer := []string{view.ANSI("2", view.Clip(help, inner))}
 	return menu.box(p.sc, inner, heading, body, footer)

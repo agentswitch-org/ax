@@ -809,3 +809,99 @@ func TestRestoreSplitTargetFallsBackToAgentPlacerForNonTmuxMux(t *testing.T) {
 		t.Fatalf("expected live Herdr session not to be duplicated or relocated, got placed=%+v", hm.placed)
 	}
 }
+
+func TestPartialRestoreMissingTargetOffersSplitForUncheckedSibling(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/partial-missing.sock"
+	now := time.Date(2026, 12, 16, 19, 0, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "A"}, "sess-a", "claude", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo, Title: "B"}, "sess-b", "codex", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	otherW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@9", Window: "shell"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   otherW,
+				Windows: map[string]mux.LocationRecord{
+					otherW.Key(): {Location: otherW, WindowIndex: 0, Dirs: []string{repo}},
+				},
+				Panes: []mux.Pane{
+					{Location: otherW, WindowIndex: 0, PaneIndex: 0, ID: "%9", Window: "@9", Locator: "work:0.0", Cmd: "zsh", Cwd: repo, PID: 4000},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-a", Harness: "claude", Dir: repo, Title: "Session A"}},
+		{Details: session.Details{ID: "sess-b", Harness: "codex", Dir: repo, Title: "Session B"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	firstPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("first PlanRestore: %v", err)
+	}
+	if len(firstPlan.Restorable) != 2 {
+		t.Fatalf("first Restorable = %+v, want 2", firstPlan.Restorable)
+	}
+	var entryB RestoreEntry
+	for _, e := range firstPlan.Restorable {
+		if e.SessionID == "sess-b" {
+			entryB = e
+		}
+	}
+	res, err := svc.Restore(context.Background(), RestoreOptions{
+		StaggerMS: -1,
+		Confirmed: []RestoreConfirmation{{
+			SessionID:     entryB.SessionID,
+			Action:        entryB.Action,
+			Target:        entryB.Target,
+			PaneID:        entryB.PaneID,
+			PaneIndex:     entryB.PaneIndex,
+			Yolo:          entryB.Yolo,
+			PriorInstance: entryB.PriorInstance,
+		}},
+	})
+	if err != nil || res.Restored != 1 {
+		t.Fatalf("partial Restore B failed: res=%+v err=%v", res, err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "api"}
+	rm.inv.Windows[newW.Key()] = mux.LocationRecord{Location: newW, WindowIndex: 1, Dirs: []string{repo}, Agents: []string{"sess-b"}}
+	rm.inv.Panes = append(rm.inv.Panes, mux.Pane{
+		Location:    newW,
+		WindowIndex: 1,
+		PaneIndex:   0,
+		ID:          "%10",
+		Window:      "@10",
+		Locator:     "work:1.0",
+		Tag:         "sess-b",
+		Cmd:         "codex",
+		Cwd:         repo,
+		PID:         4010,
+	})
+	rm.inv.LiveSessions = map[string]mux.Pane{"sess-b": {ID: "%10", SessionID: "sess-b"}}
+
+	secondPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("second PlanRestore: %v", err)
+	}
+	if len(secondPlan.Restorable) != 1 || secondPlan.Restorable[0].SessionID != "sess-a" || secondPlan.Restorable[0].Action != RestoreSplitTarget {
+		t.Fatalf("expected sess-a offered as split_target after restoring sibling sess-b, got restorable=%+v skipped=%+v", secondPlan.Restorable, secondPlan.Skipped)
+	}
+}

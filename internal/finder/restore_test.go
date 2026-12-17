@@ -123,6 +123,41 @@ func TestRestoreModalFilterSelectAndOverflowScroll(t *testing.T) {
 	}
 }
 
+func TestRestoreModalFilterInsertIgnoresCtrlRAndCtrlX(t *testing.T) {
+	items := []RestoreItem{
+		{SessionID: "s1", Harness: "claude", Title: "Alpha API", Target: "work / api", PaneIndex: 0, InPlace: true},
+		{SessionID: "s2", Harness: "codex", Title: "Beta Web", Target: "work / web", PaneIndex: 1, InPlace: true},
+	}
+	p := newTestPicker(nil, nil)
+	p.RestorePlan = RestoreSummary{Items: items}
+	restored := false
+	dismissed := false
+	p.OnRestore = func(chosen []RestoreItem) (int, int, error) {
+		restored = true
+		return len(chosen), 0, nil
+	}
+	p.OnDismissRestore = func() error {
+		dismissed = true
+		return nil
+	}
+	events := make(chan ev, 16)
+	events <- ev{t: evRune, r: '/'}
+	events <- ev{t: evRune, r: 'a'}
+	events <- ev{t: evCtrl, r: 'r'}
+	events <- ev{t: evCtrl, r: 'x'}
+	events <- ev{t: evCtrl, r: 'a'}
+	events <- ev{t: evCtrlC}
+	close(events)
+	p.sc = &screen{rows: 20, cols: 90, events: events}
+	p.openRestoreModal()
+	if restored || dismissed {
+		t.Fatalf("expected physical Ctrl+r/Ctrl+x in filter mode not to restore or dismiss, got restored=%v dismissed=%v", restored, dismissed)
+	}
+	if p.restoreCount() != 2 {
+		t.Fatalf("expected RestorePlan unchanged, got %d", p.restoreCount())
+	}
+}
+
 func TestHistoryToggleShowsPreCrashSessionsInResurrectedTargets(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := mousePicker(t, "stacked")

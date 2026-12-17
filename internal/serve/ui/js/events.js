@@ -896,17 +896,21 @@ export function initEvents() {
               m.cursor = 0;
               renderRestoreList(false);
             } else {
-              filt.blur();
+              const listEl = $("rs-list");
+              if (listEl) listEl.focus?.({ preventScroll: true });
+              else filt.blur();
             }
           } else if (e.key === "Enter") {
             e.preventDefault();
-            filt.blur();
+            const listEl = $("rs-list");
+            if (listEl) listEl.focus?.({ preventScroll: true });
+            else filt.blur();
           } else if (e.key === "ArrowDown") {
             e.preventDefault();
-            moveRestoreCursor(1);
+            moveRestoreCursor(1, false, false);
           } else if (e.key === "ArrowUp") {
             e.preventDefault();
-            moveRestoreCursor(-1);
+            moveRestoreCursor(-1, false, false);
           }
           return;
         }
@@ -931,7 +935,7 @@ export function initEvents() {
         else if (e.key === "Home" || e.key === "g") { e.preventDefault(); moveRestoreCursor(0, true); }
         else if (e.key === "End" || e.key === "G") { e.preventDefault(); moveRestoreCursor(Infinity, true); }
         else if (e.key === " ") { e.preventDefault(); toggleRestoreCursor(); }
-        else if (e.key === "a" || e.key === "A") { e.preventDefault(); toggleAllRestoreInModal(); }
+        else if (e.key === "a" || e.key === "A") { e.preventDefault(); $("rs-list")?.focus?.({ preventScroll: true }); toggleAllRestoreInModal(); }
         else if (e.key === "Enter" || e.key === "y" || e.key === "Y" || e.key === "r" || e.key === "R") { e.preventDefault(); executeRestoreFromModal(); }
         else if (e.key === "d" || e.key === "D") { e.preventDefault(); dismissRestorePrompt(); }
         return;

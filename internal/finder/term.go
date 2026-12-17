@@ -30,6 +30,7 @@ const (
 	evMouse
 	evResize
 	evCycle // popup binding, not a terminal escape sequence
+	evAction
 	evEOF
 )
 

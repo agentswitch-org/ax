@@ -339,12 +339,14 @@ func (s *Service) PlanRestoreFrom(
 	}
 
 	liveKeys := map[string]bool{}
+	paneSessionsByLocator := map[string][]string{}
 	for k := range inv.LiveSessions {
 		liveKeys[k] = true
 	}
 	for k, loc := range locators {
 		if loc != "" {
 			liveKeys[k] = true
+			paneSessionsByLocator[loc] = append(paneSessionsByLocator[loc], k)
 		}
 	}
 	for k := range live.LiveIDs() {
@@ -663,7 +665,7 @@ func (s *Service) PlanRestoreFrom(
 					}
 					if liveIdx >= 0 {
 						lp := targetPanes[liveIdx]
-						if !lp.Shell() {
+						if !lp.Shell() && !paneOccupiedBySavedSibling(lp, pr.SessionID, saved, liveTarget, records[liveTarget.Key()], paneSessionsByLocator) {
 							reason := fmt.Sprintf("pane busy (running %s)", cmp.Or(lp.Cmd, "process"))
 							plan.Skipped = append(plan.Skipped, RestoreSkipped{
 								SessionID: pr.SessionID,
@@ -745,7 +747,7 @@ func (s *Service) PlanRestoreFrom(
 							Reason:         "split pane in target",
 							Target:         toTargetLocation(liveTarget.Location),
 							PaneIndex:      up.pr.PaneIndex,
-							SavedLocation:  toTargetLocation(liveTarget.Location),
+							SavedLocation:  toTargetLocation(saved.Location),
 							PriorInstance:  saved.Instance,
 						})
 					} else {
@@ -1140,7 +1142,13 @@ func clearRestoredPriorPanes(scope string, restoredByInst map[string]map[string]
 			}
 			before := len(rec.Panes)
 			rec.Panes = slices.DeleteFunc(rec.Panes, func(pr mux.PaneRecord) bool {
-				return sessions[pr.SessionID]
+				if !sessions[pr.SessionID] {
+					return false
+				}
+				if !slices.Contains(rec.Agents, pr.SessionID) {
+					rec.Agents = append(rec.Agents, pr.SessionID)
+				}
+				return true
 			})
 			if len(rec.Panes) != before {
 				records[k] = rec
@@ -1602,6 +1610,50 @@ func matchLegacyLatestForPane(
 		}
 	}
 	return "", ""
+}
+
+func savedTargetHasSession(saved mux.LocationRecord, sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	if slices.Contains(saved.Agents, sessionID) || slices.Contains(saved.Latest, sessionID) {
+		return true
+	}
+	for _, pr := range saved.Panes {
+		if pr.SessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+func paneOccupiedBySavedSibling(lp mux.Pane, wantSessionID string, saved, liveTarget, storedLive mux.LocationRecord, byLoc map[string][]string) bool {
+	check := func(id string) bool {
+		id = strings.TrimSpace(id)
+		return id != "" && id != wantSessionID && savedTargetHasSession(saved, id)
+	}
+	if check(lp.Agent) || check(lp.SessionID) || check(lp.Tag) {
+		return true
+	}
+	for _, loc := range []string{lp.ID, lp.Target(), lp.Locator} {
+		if loc == "" {
+			continue
+		}
+		for _, id := range byLoc[loc] {
+			if check(id) {
+				return true
+			}
+		}
+	}
+	for _, rec := range []mux.LocationRecord{liveTarget, storedLive} {
+		for _, pr := range rec.Panes {
+			samePane := (lp.ID != "" && pr.PaneID != "" && pr.PaneID == lp.ID) || ((lp.ID == "" || pr.PaneID == "") && pr.PaneIndex == lp.PaneIndex)
+			if samePane && check(pr.SessionID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func remoteEndpointFingerprint(h config.Host) string {
