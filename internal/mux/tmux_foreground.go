@@ -42,7 +42,20 @@ func isEnvBinaryName(tok string) bool {
 	return bin == "env" || bin == "genv"
 }
 
-func lookupEnvBinaryPath(envToken string, envMap map[string]string) string {
+func searchExecutableInPathList(tok, pathList string) string {
+	for _, dir := range filepath.SplitList(pathList) {
+		if dir == "" {
+			dir = "."
+		}
+		cand := filepath.Join(dir, tok)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return filepath.Clean(cand)
+		}
+	}
+	return ""
+}
+
+func lookupEnvBinaryPath(envToken string, envMap map[string]string, altPath string) string {
 	tok := strings.TrimSpace(envToken)
 	if tok == "" {
 		return ""
@@ -50,19 +63,17 @@ func lookupEnvBinaryPath(envToken string, envMap map[string]string) string {
 	if strings.ContainsAny(tok, `/\`) {
 		return filepath.Clean(tok)
 	}
+	if altPath != "" {
+		return searchExecutableInPathList(tok, altPath)
+	}
 	if envMap != nil {
 		if pathVal, ok := envMap["PATH"]; ok {
-			for _, dir := range filepath.SplitList(pathVal) {
-				if dir == "" {
-					dir = "."
-				}
-				cand := filepath.Join(dir, tok)
-				if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-					return filepath.Clean(cand)
-				}
-			}
-			return ""
+			return searchExecutableInPathList(tok, pathVal)
 		}
+		if runtime.GOOS != "windows" {
+			return searchExecutableInPathList(tok, "/usr/bin:/bin:/usr/sbin:/sbin")
+		}
+		return ""
 	}
 	if resolved, err := exec.LookPath(tok); err == nil {
 		return filepath.Clean(resolved)
@@ -70,7 +81,7 @@ func lookupEnvBinaryPath(envToken string, envMap map[string]string) string {
 	return ""
 }
 
-func envSplitPreservesEmptyVar(envToken string, envMap map[string]string) bool {
+func envSplitPreservesEmptyVar(envToken string, envMap map[string]string, altPath string) bool {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(envToken))), ".exe")
 	if base == "genv" {
 		return true
@@ -88,7 +99,7 @@ func envSplitPreservesEmptyVar(envToken string, envMap map[string]string) bool {
 	if isGNUPath(envToken) {
 		return true
 	}
-	resolved := lookupEnvBinaryPath(envToken, envMap)
+	resolved := lookupEnvBinaryPath(envToken, envMap, altPath)
 	if isGNUPath(resolved) {
 		return true
 	}
@@ -327,13 +338,16 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 	i := 0
 	expandedAny := false
 	usedEnvAny := false
+	nextAltPath := ""
 	for i < len(fields) {
 		if isEnvBinaryName(fields[i]) {
-			preserveEmpty := envSplitPreservesEmptyVar(fields[i], envMap)
+			preserveEmpty := envSplitPreservesEmptyVar(fields[i], envMap, nextAltPath)
+			nextAltPath = ""
 			out = append(out, fields[i])
 			i++
 			pendingIgnore := false
 			inAssigns := false
+			pendingAltPath := ""
 			var pendingUnset []string
 			var pendingAssigns [][2]string
 			for i < len(fields) {
@@ -373,7 +387,17 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 					}
 					i++
 					continue
-				case "-C", "-P", "-a", "--chdir", "--argv0":
+				case "-P":
+					out = append(out, arg)
+					if i+1 < len(fields) {
+						pendingAltPath = fields[i+1]
+						out = append(out, fields[i+1])
+						i += 2
+						continue
+					}
+					i++
+					continue
+				case "-C", "-a", "--chdir", "--argv0":
 					out = append(out, arg)
 					if i+1 < len(fields) {
 						out = append(out, fields[i+1])
@@ -434,6 +458,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 					var prefixFlags strings.Builder
 					var splitVal string
 					var shortUnset string
+					var shortAltPath string
 					shortIgnore := false
 					for j := 1; j < len(arg); j++ {
 						switch arg[j] {
@@ -461,7 +486,15 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 								shortUnset = fields[i+1]
 							}
 							j = len(arg)
-						case 'C', 'P', 'a':
+						case 'P':
+							if j+1 < len(arg) {
+								shortAltPath = arg[j+1:]
+							} else if i+1 < len(fields) {
+								takesNext = true
+								shortAltPath = fields[i+1]
+							}
+							j = len(arg)
+						case 'C', 'a':
 							if j+1 == len(arg) {
 								takesNext = true
 							}
@@ -499,6 +532,9 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 						if shortUnset != "" {
 							pendingUnset = append(pendingUnset, shortUnset)
 						}
+						if shortAltPath != "" {
+							pendingAltPath = shortAltPath
+						}
 						out = append(out, arg)
 						if takesNext && i+1 < len(fields) {
 							out = append(out, fields[i+1])
@@ -533,6 +569,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 					m[kv[0]] = kv[1]
 				}
 			}
+			nextAltPath = pendingAltPath
 			continue
 		}
 		if k, v, ok := strings.Cut(fields[i], "="); ok && !strings.HasPrefix(fields[i], "-") {
@@ -1987,6 +2024,48 @@ func prepareTmuxForegroundWithArgvForConfig(p *Pane, names map[string]bool, harn
 	return spec.line, spec.rawArgv, needPS, envUnverified
 }
 
+func sshRemoteCommandArgs(argv []string) []string {
+	if len(argv) < 3 {
+		return nil
+	}
+	i := 1
+	for i < len(argv) {
+		arg := argv[i]
+		if arg == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			break
+		}
+		takesArg := false
+		for j := 1; j < len(arg); j++ {
+			switch arg[j] {
+			case '4', '6', 'A', 'a', 'C', 'f', 'G', 'g', 'K', 'k', 'M', 'N', 'n', 'q', 's', 'T', 't', 'V', 'v', 'X', 'x', 'Y', 'y':
+			case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'P', 'p', 'Q', 'R', 'S', 'W', 'w':
+				if j+1 == len(arg) {
+					takesArg = true
+				}
+				j = len(arg)
+			default:
+				return nil
+			}
+		}
+		if takesArg {
+			if i+1 >= len(argv) {
+				return nil
+			}
+			i += 2
+		} else {
+			i++
+		}
+	}
+	if i+1 >= len(argv) {
+		return nil
+	}
+	return argv[i+1:]
+}
+
 func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Host, hostName string) bool {
 	argv := finalRawShellArgv(start)
 	if len(argv) < 2 {
@@ -1999,21 +2078,23 @@ func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Hos
 	gotHead := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(execArgv[0]))), ".exe")
 	if cmd != "" {
 		cmdBase := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(cmd))), ".exe")
-		if cmdBase != gotHead && !isEnvBinaryName(cmdBase) && cmdBase != "sh" {
+		argv0 := envArgv0Override(argv)
+		argv0Base := ""
+		if argv0 != "" {
+			argv0Base = strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(argv0))), ".exe")
+		}
+		if cmdBase != gotHead && (argv0Base == "" || cmdBase != argv0Base) && !isEnvBinaryName(cmdBase) && cmdBase != "sh" {
 			return false
 		}
 	}
-	for i := 1; i+2 < len(execArgv); i++ {
-		if execArgv[i+1] == "attach" && execArgv[i+2] == remoteID && isValidRemoteAttachTailArgv(execArgv[i+3:]) {
-			return true
-		}
-	}
+	configuredAx := ""
 	matchesHostBin := gotHead == "ssh"
-	if !matchesHostBin {
-		for _, h := range hosts {
-			if h.Name != hostName {
-				continue
-			}
+	for _, h := range hosts {
+		if h.Name != hostName {
+			continue
+		}
+		configuredAx = strings.TrimSpace(h.Ax)
+		if !matchesHostBin {
 			if fields, _, err := h.TransportFields(true); err == nil && len(fields) > 0 {
 				if ef := unwrapEnvFields(fields); len(ef) > 0 {
 					wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(ef[0])), ".exe")
@@ -2022,16 +2103,81 @@ func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Hos
 					}
 				}
 			}
-			break
+		}
+		break
+	}
+	isAXBin := func(tok string) bool {
+		t := strings.TrimSpace(tok)
+		if t == "" || strings.HasPrefix(t, "-") {
+			return false
+		}
+		base := strings.TrimSuffix(strings.ToLower(filepath.Base(t)), ".exe")
+		if base == "ax" {
+			return true
+		}
+		if configuredAx != "" {
+			if t == configuredAx {
+				return true
+			}
+			cfgBase := strings.TrimSuffix(strings.ToLower(filepath.Base(configuredAx)), ".exe")
+			if cfgBase != "" && base == cfgBase {
+				return true
+			}
+		}
+		return false
+	}
+	matchesAttachArgv := func(parsed []string) bool {
+		return len(parsed) >= 3 && isAXBin(parsed[0]) && parsed[1] == "attach" && parsed[2] == remoteID && isValidRemoteAttachTailArgv(parsed[3:])
+	}
+	matchesShellCommand := func(raw string) bool {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return false
+		}
+		if parsed, ok := shell.DirectLiteralCommand(trimmed); ok && matchesAttachArgv(parsed) {
+			return true
+		}
+		if parsed, ok := parsePwshSimpleCommand(trimmed); ok && matchesAttachArgv(parsed) {
+			return true
+		}
+		return false
+	}
+	if gotHead == "ssh" {
+		remArgs := sshRemoteCommandArgs(execArgv)
+		if len(remArgs) == 0 {
+			return false
+		}
+		if matchesAttachArgv(remArgs) {
+			return true
+		}
+		return matchesShellCommand(strings.Join(remArgs, " "))
+	}
+	for i := 1; i+2 < len(execArgv); i++ {
+		if gotHead == "kubectl" && !slices.Contains(execArgv[1:i], "exec") {
+			continue
+		}
+		if matchesAttachArgv(execArgv[i:]) {
+			return true
 		}
 	}
 	if matchesHostBin {
-		tail := strings.TrimSpace(execArgv[len(execArgv)-1])
-		if parsed, ok := shell.DirectLiteralCommand(tail); ok && len(parsed) >= 3 && parsed[1] == "attach" && parsed[2] == remoteID && isValidRemoteAttachTailArgv(parsed[3:]) {
+		if matchesShellCommand(execArgv[len(execArgv)-1]) {
 			return true
 		}
-		if parsed, ok := parsePwshSimpleCommand(tail); ok && len(parsed) >= 3 && parsed[1] == "attach" && parsed[2] == remoteID && isValidRemoteAttachTailArgv(parsed[3:]) {
-			return true
+		for i := 1; i+2 < len(execArgv); i++ {
+			if gotHead == "kubectl" && !slices.Contains(execArgv[1:i], "exec") {
+				continue
+			}
+			head := strings.TrimSpace(execArgv[i])
+			headIsAX := false
+			if w, ok := shell.DirectLiteralCommand(head); ok && len(w) == 1 && isAXBin(w[0]) {
+				headIsAX = true
+			} else if w, ok := parsePwshSimpleCommand(head); ok && len(w) == 1 && isAXBin(w[0]) {
+				headIsAX = true
+			}
+			if headIsAX && matchesShellCommand(strings.Join(execArgv[i:], " ")) {
+				return true
+			}
 		}
 	}
 	return false

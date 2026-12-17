@@ -616,6 +616,17 @@ func (s *Service) PlanRestoreFrom(
 				return false
 			}
 		}
+		if eps := rec.AgentEndpoints[id]; len(eps) > 0 {
+			sawForID = true
+			for _, ep := range eps {
+				if ep == "" {
+					return false
+				}
+				if hasHost && mux.RemoteEndpointTagMatches(hc, ep, rec.Dirs...) {
+					return false
+				}
+			}
+		}
 		return sawForID
 	}
 
@@ -1611,13 +1622,28 @@ func clearRestoredPriorPane(scope string, memberScopes map[string]string, priorI
 			if rec.Instance != priorInstance || len(rec.Panes) == 0 {
 				continue
 			}
+			hasMatchingPinned := false
+			if restoredEndpoint != "" {
+				for _, pr := range rec.Panes {
+					if pr.SessionID != sessionID || pr.Endpoint == "" {
+						continue
+					}
+					if pr.Endpoint == restoredEndpoint || (hasHost && mux.RemoteEndpointTagMatches(hostCfg, pr.Endpoint, pr.Cwd)) {
+						hasMatchingPinned = true
+						break
+					}
+				}
+			}
 			before := len(rec.Panes)
 			rec.Panes = slices.DeleteFunc(rec.Panes, func(pr mux.PaneRecord) bool {
 				if pr.SessionID != sessionID {
 					return false
 				}
-				if restoredEndpoint != "" && pr.Endpoint != "" && pr.Endpoint != restoredEndpoint {
-					if !hasHost || !mux.RemoteEndpointTagMatches(hostCfg, pr.Endpoint, pr.Cwd) {
+				if restoredEndpoint != "" {
+					if pr.Endpoint == "" {
+						return (savedKey == "" || k == savedKey) && !hasMatchingPinned
+					}
+					if pr.Endpoint != restoredEndpoint && (!hasHost || !mux.RemoteEndpointTagMatches(hostCfg, pr.Endpoint, pr.Cwd)) {
 						return false
 					}
 				}

@@ -123,6 +123,7 @@ func (a App) act(choice finder.Choice) error {
 
 	single, windows := len(choice.Picked) == 1, muxHasWindows(a.mux)
 	var windowFor func(session.Session, string) string
+	var windowInv mux.Inventory
 	failed := false
 	fail := func(id, action string, err error) {
 		reportAttachError(id, action, err)
@@ -149,7 +150,7 @@ func (a App) act(choice finder.Choice) error {
 		}
 		if windowFor == nil {
 			var err error
-			windowFor, err = a.sessionWindows(cfg, choice.Sessions)
+			windowFor, windowInv, err = a.sessionWindowsWithInventory(cfg, choice.Sessions)
 			if err != nil {
 				fail(key, "read mux inventory", err)
 				break
@@ -161,6 +162,10 @@ func (a App) act(choice finder.Choice) error {
 					fail(key, "focus pane", err)
 				}
 			}
+			continue
+		}
+		if windowInv.HasUnverifiedTag(key) {
+			fail(key, "open window", fmt.Errorf("could not verify live foreground transport for %q", key))
 			continue
 		}
 		if s.Host == "" {
@@ -427,12 +432,19 @@ func (a App) applyArchiveChanges(hostByName map[string]config.Host, fed *federat
 }
 
 func (a App) sessionWindows(cfg config.Config, sessions []session.Session) (func(session.Session, string) string, error) {
+	fn, _, err := a.sessionWindowsWithInventory(cfg, sessions)
+	return fn, err
+}
+
+func (a App) sessionWindowsWithInventory(cfg config.Config, sessions []session.Session) (func(session.Session, string) string, mux.Inventory, error) {
+	var inv mux.Inventory
 	var panes []mux.Pane
 	if muxHasWindows(a.mux) {
 		if inspector, ok := a.mux.(mux.Inspector); ok {
-			inv, err := inspector.Inventory()
+			var err error
+			inv, err = inspector.Inventory()
 			if err != nil {
-				return nil, err
+				return nil, inv, err
 			}
 			panes = inv.Panes
 		} else {
@@ -451,7 +463,7 @@ func (a App) sessionWindows(cfg config.Config, sessions []session.Session) (func
 			return p.Target()
 		}
 		return ""
-	}, nil
+	}, inv, nil
 }
 
 func (a App) focusSession(s session.Session, window string) error {
@@ -531,7 +543,7 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session, 
 	empty := ""
 	var errs []error
 	var openedKeys []string
-	windowFor, err := a.sessionWindows(cfg, sessions)
+	windowFor, windowInv, err := a.sessionWindowsWithInventory(cfg, sessions)
 	if err != nil {
 		return 0, fmt.Errorf("read mux inventory: %w", err)
 	}
@@ -541,6 +553,12 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session, 
 		}
 		key := session.Key(s)
 		if slices.Contains(openedKeys, key) || windowFor(s, "") != "" {
+			continue
+		}
+		if windowInv.HasUnverifiedTag(key) {
+			err := fmt.Errorf("could not verify live foreground transport for %q", key)
+			axlog.Printf("open window %s: %v", key, err)
+			errs = append(errs, fmt.Errorf("%s: %w", key, err))
 			continue
 		}
 		var err error
@@ -695,6 +713,10 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			identified = true
 		}
 		if !identified {
+			if inventory.HasUnverifiedTag(key) {
+				failed[key] = fmt.Errorf("could not verify live foreground transport for %q", key)
+				continue
+			}
 			entry := running[key]
 			if locators[key] != "" {
 				for _, candidate := range inventory.Panes {
@@ -878,7 +900,7 @@ func (a App) Attach(args []string) {
 		}
 	}
 	if !yolo && os.Getenv("AX_SESSION_ID") != s.ID {
-		windowFor, err := a.sessionWindows(cfg, sessions)
+		windowFor, windowInv, err := a.sessionWindowsWithInventory(cfg, sessions)
 		if err != nil {
 			exitf(1, "ax: read mux inventory: %v", err)
 			return
@@ -888,6 +910,11 @@ func (a App) Attach(args []string) {
 				reportAttachError(s.ID, "focus pane", err)
 				exitFn(1)
 			}
+			return
+		}
+		if windowInv.HasUnverifiedTag(session.Key(s)) {
+			reportAttachError(s.ID, "attach", fmt.Errorf("could not verify live foreground transport for %q", session.Key(s)))
+			exitFn(1)
 			return
 		}
 	}

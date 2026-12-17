@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -439,18 +440,16 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	if wantEP != "" && isRemote {
 		labels[desktopEndpoint] = wantEP
 	}
-	if id == "" {
+	launched := id == ""
+	if launched {
 		id, err = s.launch(a, labels)
 	} else {
-		err = d.relocate(s, id, src, dst, a, labels)
+		err = d.relocate(s, id, src, dst, a, labels, hosts, wantEP, endpointChanged)
 	}
 	if err != nil {
 		return Location{}, err
 	}
-	s, err = d.waitLocation(id, func(now desktopSnapshot) bool {
-		if now.shown[id].Key() != dst.Key() {
-			return false
-		}
+	isConfirmed := func(now desktopSnapshot) bool {
 		if a.Agent == "" {
 			return true
 		}
@@ -458,11 +457,29 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 			if p, found := liveSessionPaneForEndpointHosts(now.Inventory, a.Agent, wantEP, endpointChanged, hosts); found && p.ID == id {
 				return true
 			}
+			if !launched {
+				return false
+			}
 			t, exists := now.terminals[id]
-			return exists && t.Labels[desktopAgent] == a.Agent && (wantEP == "" || t.Labels[desktopEndpoint] == wantEP)
+			if !exists || t.Labels[desktopAgent] != a.Agent || (wantEP != "" && t.Labels[desktopEndpoint] != wantEP) {
+				return false
+			}
+			if t.Foreground != nil {
+				fgBase := strings.TrimPrefix(filepath.Base(t.Foreground.Name), "-")
+				if isInteractiveShell(fgBase) && !(len(t.Foreground.Argv) >= 2 && t.Foreground.Argv[1] == "-c") {
+					return false
+				}
+			}
+			return true
 		}
 		p, found := SessionPane(now.Panes, a.Agent)
 		return found && p.ID == id
+	}
+	s, err = d.waitLocation(id, func(now desktopSnapshot) bool {
+		if now.shown[id].Key() != dst.Key() {
+			return false
+		}
+		return isConfirmed(now)
 	})
 	if err != nil {
 		return Location{}, d.recoverMove(id, src, err)
@@ -480,7 +497,13 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	if newSpace || newTab {
 		s, err = d.waitLocation(id, func(now desktopSnapshot) bool {
 			l := now.shown[id]
-			return l.Key() == dst.Key() && (!newSpace || l.Session == dst.Session) && (!newTab || dst.Window == "" || l.Window == dst.Window)
+			if l.Key() != dst.Key() || (newSpace && l.Session != dst.Session) || (newTab && dst.Window != "" && l.Window != dst.Window) {
+				return false
+			}
+			if !launched && !isConfirmed(now) {
+				return false
+			}
+			return true
 		})
 		if err != nil {
 			return Location{}, err
@@ -496,7 +519,7 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 				break
 			}
 		}
-		if !hasBinding {
+		if !hasBinding && launched {
 			ep := wantEP
 			if ep == "" {
 				ep = strings.TrimSpace(s.terminals[id].Labels[desktopEndpoint])
@@ -590,7 +613,7 @@ func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (str
 	return t.Address, nil
 }
 
-func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a AgentPlacement, labels map[string]string) error {
+func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a AgentPlacement, labels map[string]string, hosts []config.Host, wantEP string, endpointChanged bool) error {
 	agent := a.Agent
 	t, ok := s.terminals[id]
 	if !ok || t.Foreground == nil {
@@ -604,7 +627,7 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 		if a.Endpoint != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != a.Endpoint {
 			return errors.New("Herdr Desktop agent terminal endpoint changed")
 		}
-		if p, identified := SessionPane(s.Panes, agent); !identified || p.ID != id {
+		if p, identified := liveSessionPaneForEndpointHosts(s.Inventory, agent, wantEP, endpointChanged, hosts); !identified || p.ID != id {
 			return errors.New("cannot verify the Herdr Desktop agent process")
 		}
 	} else if p, identified := SessionPane(s.Panes, agent); !identified || p.ID != id {
@@ -626,12 +649,28 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 		if err := desktopAction("terminal.park", desktopArgs{"terminal": id}, nil); err != nil {
 			return err
 		}
-		_, err := d.waitLocation(id, func(now desktopSnapshot) bool {
+		parked, err := d.waitLocation(id, func(now desktopSnapshot) bool {
 			_, visible := now.shown[id]
 			return !visible && now.terminals[id].Labels["herdr.space"] == ""
 		})
 		if err != nil {
 			return d.recoverMove(id, src, fmt.Errorf("parking terminal: %w", err))
+		}
+		pt, stillExists := parked.terminals[id]
+		if !stillExists || pt.Foreground == nil || pt.Foreground.PID != t.Foreground.PID {
+			return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
+		}
+		if a.NativePID == 0 && agent != "" {
+			if strings.Contains(agent, "/") {
+				if p, identified := liveSessionPaneForEndpointHosts(parked.Inventory, agent, wantEP, endpointChanged, hosts); !identified || p.ID != id {
+					return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
+				}
+			} else if p, identified := SessionPane(parked.Panes, agent); !identified || p.ID != id {
+				entry := live.Snapshot()[agent]
+				if pt.Foreground.PID != entry.PID || !live.Running(entry) {
+					return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
+				}
+			}
 		}
 	}
 	if agent != "" {

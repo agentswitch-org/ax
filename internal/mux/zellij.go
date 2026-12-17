@@ -159,6 +159,12 @@ func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
 		return fmt.Errorf("location belongs to another multiplexer instance %q", parent.Instance)
 	}
 	if parent.SessionID == "" && parent.Session != "" && a.ExactTitle && parent.WindowID == "" {
+		if err := z.checkRemoteOpenAllowed(a.Agent, true); err != nil {
+			if errors.Is(err, errZellijAlreadyFocused) {
+				return nil
+			}
+			return err
+		}
 		return z.launchNewPath(parent.Session, a, true)
 	}
 	if parent.SessionID == "" || parent.SessionID != parent.Session || parent.WindowID != "" {
@@ -185,11 +191,41 @@ func (z zellij) open(dir, title, command, sessionID, owner string, allowCreateOw
 	return z.openWithConfig(cfg, dir, title, command, sessionID, owner, allowCreateOwner, focus)
 }
 
+var errZellijAlreadyFocused = errors.New("zellij session already focused")
+
+func (z zellij) checkRemoteOpenAllowed(sessionID string, focus bool) error {
+	if sessionID == "" || !strings.Contains(sessionID, "/") {
+		return nil
+	}
+	inv, err := z.Inventory()
+	if err != nil {
+		return err
+	}
+	if inv.HasUnverifiedTag(sessionID) {
+		return fmt.Errorf("could not verify live foreground transport for %q", sessionID)
+	}
+	if p, ok := SessionPane(inv.Panes, sessionID); ok {
+		if focus {
+			if err := z.Focus(p.Target()); err != nil {
+				return err
+			}
+		}
+		return errZellijAlreadyFocused
+	}
+	return nil
+}
+
 func (z zellij) openWithConfig(cfg config.Config, dir, title, command, sessionID, owner string, allowCreateOwner, focus bool) error {
 	if strings.TrimSpace(command) == "" {
 		return fmt.Errorf("refusing to open empty zellij command for session %s", sessionID)
 	}
 	if err := checkZellijNewPaneSupport(); err != nil {
+		return err
+	}
+	if err := z.checkRemoteOpenAllowed(sessionID, focus); err != nil {
+		if errors.Is(err, errZellijAlreadyFocused) {
+			return nil
+		}
 		return err
 	}
 	current := os.Getenv("ZELLIJ_SESSION_NAME")
@@ -341,8 +377,11 @@ func (zellij) Inventory() (Inventory, error) {
 				Window: name + "/" + strconv.Itoa(p.TabID), Locator: fmt.Sprintf("%s:%s.%d", name, p.TabName, p.ID),
 				Tag: tag, Cmd: command, Start: start, Cwd: p.Cwd}
 			if strings.Contains(tag, "/") {
-				if matched, unv := zellijPaneMatchesRemoteTransportStatus(pane, tag, hosts); matched {
+				if matched, unv, matchedBin := zellijPaneMatchesRemoteTransportStatus(pane, p.Command, p.Start, tag, hosts); matched {
 					pane.SessionID = tag
+					if matchedBin != "" && (pane.Cmd == "" || strings.EqualFold(pane.Cmd, "sh")) {
+						pane.Cmd = matchedBin
+					}
 				} else if unv {
 					if inv.unverifiedTags == nil {
 						inv.unverifiedTags = map[string]bool{}
@@ -359,13 +398,117 @@ func (zellij) Inventory() (Inventory, error) {
 	return inv, firstErr
 }
 
-func zellijPaneMatchesRemoteTransportStatus(pane Pane, agent string, hosts []config.Host) (bool, bool) {
-	if pane.Shell() {
-		return false, false
+func cutShellSpace(s string) (string, string, bool) {
+	s = strings.TrimSpace(s)
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' {
+			return s[:i], strings.TrimSpace(s[i+1:]), true
+		}
 	}
+	return s, "", false
+}
+
+func zellijDashCScript(raw string) (string, bool) {
+	first, rest, ok := cutShellSpace(raw)
+	if !ok {
+		return "", false
+	}
+	if strings.TrimSuffix(strings.ToLower(filepath.Base(first)), ".exe") != "sh" {
+		return "", false
+	}
+	flag, script, ok := cutShellSpace(rest)
+	if !ok || flag != "-c" || script == "" {
+		return "", false
+	}
+	return script, true
+}
+
+func unwrapHoldLaunchFailureScript(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	inner, ok := strings.CutPrefix(trimmed, "(\n(\n")
+	if !ok {
+		return "", false
+	}
+	cmd, tail, ok := strings.Cut(inner, "\n)\nax_status=$?\n")
+	if !ok || strings.TrimSpace(cmd) == "" {
+		return "", false
+	}
+	if !strings.Contains(tail, `if [ "$ax_status" -ne 0 ]; then`) || !strings.HasSuffix(strings.TrimSpace(tail), "exit \"$ax_status\"\n)") {
+		return "", false
+	}
+	return strings.TrimSpace(cmd), true
+}
+
+func zellijCommandCandidates(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var cands []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !slices.Contains(cands, s) {
+			cands = append(cands, s)
+		}
+	}
+	add(trimmed)
+	if unwrapped, ok := unwrapHoldLaunchFailureScript(trimmed); ok {
+		add(unwrapped)
+	}
+	if script, ok := zellijDashCScript(trimmed); ok {
+		add(script)
+		if unwrapped, ok := unwrapHoldLaunchFailureScript(script); ok {
+			add(unwrapped)
+		}
+	}
+	return cands
+}
+
+func zellijTextMatchesTransport(raw string, fields, expanded, execFields []string, usedEnv bool, h config.Host, remoteID, relWD string, allowRel bool) (bool, bool) {
+	sawUnv := false
+	for _, cand := range zellijCommandCandidates(raw) {
+		if usedEnv {
+			if startMatchesFullTransportInDir(cand, expanded, h, remoteID, relWD, allowRel) {
+				return true, false
+			}
+			if startMatchesFullTransportInDir(cand, fields, h, remoteID, relWD, true) {
+				sawUnv = true
+			}
+			continue
+		}
+		if startMatchesFullTransportInDir(cand, fields, h, remoteID, relWD, allowRel) {
+			return true, false
+		}
+		if !hasEnvWrapper(fields) && startMatchesFullTransportInDir(cand, execFields, h, remoteID, relWD, allowRel) {
+			return true, false
+		}
+	}
+	return false, sawUnv
+}
+
+func zellijTextMatchesExecTransport(raw string, execFields []string, h config.Host, remoteID, relWD, argv0 string, allowRel bool) bool {
+	for _, cand := range zellijCommandCandidates(raw) {
+		if startMatchesFullTransportWithArgv0(cand, execFields, h, remoteID, relWD, argv0, allowRel) {
+			return true
+		}
+	}
+	return false
+}
+
+func zellijPaneMatchesRemoteTransportStatus(pane Pane, rawCmd, rawStart, agent string, hosts []config.Host) (bool, bool, string) {
 	hostName, remoteID, isRem := strings.Cut(agent, "/")
 	if !isRem || hostName == "" || remoteID == "" {
-		return false, false
+		return false, false, ""
+	}
+	rawCmd = strings.TrimSpace(rawCmd)
+	rawStart = strings.TrimSpace(rawStart)
+	var cmdArgs []string
+	if rawCmd != "" {
+		if parsed, err := shell.Split(rawCmd); err == nil && len(parsed) > 0 {
+			cmdArgs = parsed
+		} else {
+			cmdArgs = strings.Fields(rawCmd)
+		}
 	}
 	for _, h := range hosts {
 		if h.Name != hostName {
@@ -373,59 +516,127 @@ func zellijPaneMatchesRemoteTransportStatus(pane Pane, agent string, hosts []con
 		}
 		fields, _, err := h.TransportFields(true)
 		if err != nil || len(fields) == 0 {
-			return false, false
+			return false, false, ""
 		}
 		expanded, usedEnv, splitOK := expandEnvSplitStringWithMeta(fields)
 		if !splitOK {
-			return false, true
+			if rawCmd == "" && rawStart == "" {
+				return false, false, ""
+			}
+			if len(cmdArgs) > 0 {
+				gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(cmdArgs[0])), ".exe")
+				if gotBin == "sh" {
+					src := rawStart
+					if len(cmdArgs) > 1 {
+						src = rawCmd
+					}
+					if _, isDashC := zellijDashCScript(src); !isDashC {
+						return false, false, ""
+					}
+				} else if isInteractiveShell(gotBin) {
+					return false, false, ""
+				}
+			}
+			return false, true, ""
 		}
 		execFields := unwrapEnvFieldsExpanded(expanded)
 		if len(execFields) == 0 {
-			return false, false
+			return false, false, ""
 		}
 		argv0 := envArgv0Override(fields)
 		wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(execFields[0])), ".exe")
-		gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(pane.Cmd)), ".exe")
-		cmdOK := gotBin == wantBin ||
-			(argv0 != "" && gotBin == strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")) ||
-			(hasEnvWrapper(fields) && isEnvBinaryName(gotBin))
-		if !cmdOK {
-			return false, false
+		cmdMatchesHead := func(tok string) bool {
+			gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(tok))), ".exe")
+			return gotBin == wantBin ||
+				(argv0 != "" && gotBin == strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")) ||
+				(hasEnvWrapper(fields) && isEnvBinaryName(gotBin))
+		}
+		verifyRaw := ""
+		needEnvStartAlso := false
+		switch {
+		case len(cmdArgs) == 0:
+			if rawStart == "" {
+				return false, false, ""
+			}
+			verifyRaw = rawStart
+		case len(cmdArgs) == 1:
+			gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(cmdArgs[0])), ".exe")
+			if gotBin == "sh" {
+				if _, isDashC := zellijDashCScript(rawStart); !isDashC {
+					return false, false, ""
+				}
+				verifyRaw = rawStart
+			} else if isInteractiveShell(gotBin) {
+				return false, false, ""
+			} else {
+				if !cmdMatchesHead(cmdArgs[0]) {
+					return false, false, ""
+				}
+				if rawStart == "" {
+					return false, false, ""
+				}
+				verifyRaw = rawStart
+			}
+		default:
+			gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(cmdArgs[0])), ".exe")
+			if gotBin == "sh" {
+				if _, isDashC := zellijDashCScript(rawCmd); !isDashC {
+					return false, false, ""
+				}
+				verifyRaw = rawCmd
+			} else if isInteractiveShell(gotBin) {
+				return false, false, ""
+			} else {
+				if !cmdMatchesHead(cmdArgs[0]) {
+					return false, false, ""
+				}
+				verifyRaw = rawCmd
+				if hasEnvWrapper(fields) && !isEnvBinaryName(gotBin) {
+					needEnvStartAlso = true
+				}
+			}
 		}
 		relEnv := transportHasRelativeEnv(fields, execFields)
 		relArg := transportHasRelativeArg(execFields)
 		relWD := ""
+		missingRelCwd := false
 		if relEnv || relArg {
 			wd, wdErr := os.Getwd()
-			if wdErr != nil || wd == "" {
-				return false, true
-			}
-			relWD = effectiveTransportWD(fields, execFields, wd)
-			if pane.Cwd == "" {
-				return false, true
-			}
-			if relWD == "" || !sameCleanDir(pane.Cwd, relWD) {
-				return false, false
+			if wdErr != nil || wd == "" || pane.Cwd == "" {
+				missingRelCwd = true
+			} else {
+				relWD = effectiveTransportWD(fields, execFields, wd)
+				if relWD == "" || !sameCleanDir(pane.Cwd, relWD) {
+					return false, false, ""
+				}
 			}
 		}
-		if usedEnv {
-			if startMatchesFullTransportInDir(pane.Start, expanded, h, remoteID, relWD, relEnv || relArg) {
-				return true, false
+		checkMatch := func(wd string, allowRel bool) (bool, bool) {
+			if needEnvStartAlso {
+				if !zellijTextMatchesExecTransport(verifyRaw, execFields, h, remoteID, wd, argv0, allowRel) {
+					return false, false
+				}
+				if rawStart == "" {
+					return false, false
+				}
+				return zellijTextMatchesTransport(rawStart, fields, expanded, execFields, usedEnv, h, remoteID, wd, allowRel)
 			}
-			if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) {
-				return false, true
+			return zellijTextMatchesTransport(verifyRaw, fields, expanded, execFields, usedEnv, h, remoteID, wd, allowRel)
+		}
+		if missingRelCwd {
+			m, u := checkMatch("", true)
+			if m || u {
+				return false, true, ""
 			}
-			return false, false
+			return false, false, ""
 		}
-		if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, relEnv || relArg) {
-			return true, false
+		m, u := checkMatch(relWD, relEnv || relArg)
+		if m {
+			return true, false, wantBin
 		}
-		if !hasEnvWrapper(fields) && startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, relEnv || relArg) {
-			return true, false
-		}
-		return false, false
+		return false, u, ""
 	}
-	return false, false
+	return false, false, ""
 }
 
 func splitZellijTarget(target string) (string, string, error) {

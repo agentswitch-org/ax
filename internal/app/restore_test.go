@@ -187,3 +187,51 @@ func TestCodexRoundThirtyTwoPickerEndpointPinning(t *testing.T) {
 		t.Fatalf("expected outside-mux remoteInteractiveCommand not to leak expanded secret to stdout, got %q", printedCmd)
 	}
 }
+
+func TestCodexRoundThirtySixUnverifiedZellijBlocksDuplicateOpen(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"relbox\"\ntransport = \"./bin/ssh -t relbox\"\nshell = \"posix\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", cfgPath)
+	t.Setenv("ZELLIJ", "1")
+	t.Setenv("ZELLIJ_SESSION_NAME", "fixture")
+	t.Setenv("ZELLIJ_PANE_ID", "1")
+	logPath := filepath.Join(dir, "zellij.log")
+	panesPath := filepath.Join(dir, "panes.json")
+	t.Setenv("AX_ZELLIJ_LOG", logPath)
+	t.Setenv("AX_ZELLIJ_PANES", panesPath)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_ZELLIJ_LOG"
+printf '\n' >> "$AX_ZELLIJ_LOG"
+if [ "$1" = --session ]; then shift 2; fi
+case "$1:$2" in
+ list-sessions:*) printf 'fixture [Created 1s ago]\n' ;;
+ action:list-panes) cat "$AX_ZELLIJ_PANES" ;;
+ action:new-pane) printf '%s\n' '--pane-id --no-focus' ;;
+ action:new-tab) printf '3\n' ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "zellij"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	panesJSON := `[{"id":7,"tab_id":3,"tab_name":"rel","title":"ax-session:relbox/rem-1","pane_command":"","terminal_command":"/bin/sh -c './bin/ssh' '-t' 'relbox' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''","pane_cwd":""}]`
+	if err := os.WriteFile(panesPath, []byte(panesJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{Hosts: []config.Host{{Name: "relbox", Transport: "./bin/ssh -t relbox", Shell: "posix"}}}
+	sess := session.Session{Host: "relbox", Details: session.Details{ID: "rem-1", Harness: "claude", Dir: "/tmp"}}
+	a := App{mux: mux.New("zellij")}
+	opened, err := a.openWindows(cfg, []session.Session{sess}, []session.Session{sess}, nil)
+	if err == nil || opened != 0 {
+		t.Fatalf("expected openWindows to fail and open 0 windows when Zellij pane is unverified, got opened=%d err=%v", opened, err)
+	}
+	logged, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logged), "new-tab") {
+		t.Fatalf("expected openWindows not to create a duplicate Zellij tab, log=%s", logged)
+	}
+}

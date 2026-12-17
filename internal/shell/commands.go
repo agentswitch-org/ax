@@ -534,14 +534,14 @@ func ScrollbackResumeCommands(source string) ([][]string, bool, bool, error) {
 	return scrollbackResumeCommands(source, 0, false, false)
 }
 
-func unwrapExecEnvPrefixesIdx(argv []string) int {
+func unwrapExecEnvPrefixesIdx(argv []string) (int, bool) {
 	i := 0
 	for i < len(argv) {
 		switch filepath.Base(argv[i]) {
 		case "env", "genv":
-			rest, ok := unwrapEnvPrefixArgv(argv[i:])
+			rest, ok, splitString := unwrapEnvPrefixArgvEx(argv[i:])
 			if !ok {
-				return len(argv)
+				return len(argv), splitString
 			}
 			i = len(argv) - len(rest)
 		case "nohup":
@@ -550,10 +550,10 @@ func unwrapExecEnvPrefixesIdx(argv []string) int {
 				i++
 			}
 		default:
-			return i
+			return i, false
 		}
 	}
-	return i
+	return i, false
 }
 
 func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset bool) ([][]string, bool, bool, error) {
@@ -834,7 +834,11 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 					}
 				}
 			}
-			if cmdOff := unwrapExecEnvPrefixesIdx(unwrapped); cmdOff < len(unwrappedWords) {
+			if cmdOff, splitString := unwrapExecEnvPrefixesIdx(unwrapped); splitString {
+				safe = false
+				opaque = true
+				return false
+			} else if cmdOff < len(unwrappedWords) {
 				if _, lit := staticWord(unwrappedWords[cmdOff]); !lit {
 					safe = false
 					opaque = true
@@ -1358,8 +1362,13 @@ func argvCommands(argv []string, depth int, result [][]string) ([][]string, erro
 }
 
 func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
+	rest, ok, _ := unwrapEnvPrefixArgvEx(argv)
+	return rest, ok
+}
+
+func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 	if len(argv) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	rest := argv[1:]
 	inAssigns := false
@@ -1377,16 +1386,24 @@ func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
 			break
 		}
 		switch arg {
-		case "-i", "-", "-0", "-v", "--ignore-environment", "--null", "--debug", "--list-signal-handling",
+		case "-i", "-", "-v", "--ignore-environment", "--debug", "--list-signal-handling",
 			"--block-signal", "--default-signal", "--ignore-signal":
 			rest = rest[1:]
 			continue
+		case "-S", "--split-string":
+			if len(rest) < 2 {
+				return nil, false, false
+			}
+			return nil, false, true
 		case "-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0":
 			if len(rest) < 2 {
-				return nil, false
+				return nil, false, false
 			}
 			rest = rest[2:]
 			continue
+		}
+		if strings.HasPrefix(arg, "--split-string=") {
+			return nil, false, true
 		}
 		if strings.HasPrefix(arg, "--unset=") ||
 			strings.HasPrefix(arg, "--chdir=") ||
@@ -1401,19 +1418,24 @@ func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
 			takesNext := false
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'i', '0', 'v':
+				case 'i', 'v':
+				case 'S':
+					if j+1 < len(arg) || len(rest) >= 2 {
+						return nil, false, true
+					}
+					return nil, false, false
 				case 'u', 'C', 'P', 'a':
 					if j+1 == len(arg) {
 						takesNext = true
 					}
 					j = len(arg)
 				default:
-					return nil, false
+					return nil, false, false
 				}
 			}
 			if takesNext {
 				if len(rest) < 2 {
-					return nil, false
+					return nil, false, false
 				}
 				rest = rest[2:]
 			} else {
@@ -1422,7 +1444,7 @@ func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			return nil, false
+			return nil, false, false
 		}
 		if strings.Contains(arg, "=") {
 			inAssigns = true
@@ -1431,7 +1453,7 @@ func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
 		}
 		break
 	}
-	return rest, len(rest) > 0
+	return rest, len(rest) > 0, false
 }
 
 func literalWord(word *syntax.Word) string {

@@ -74,14 +74,15 @@ type PaneRecord struct {
 
 type LocationRecord struct {
 	Location
-	WindowIndex   int          `json:"window_index,omitempty"`
-	WindowLayout  string       `json:"window_layout,omitempty"`
-	LastSeen      time.Time    `json:"last_seen,omitzero"`
-	Agents        []string     `json:",omitempty"`
-	Latest        []string     `json:",omitempty"`
-	Dirs          []string     `json:",omitempty"`
-	Panes         []PaneRecord `json:"panes,omitempty"`
-	RestoredPanes []string     `json:"restored_panes,omitempty"`
+	WindowIndex    int                 `json:"window_index,omitempty"`
+	WindowLayout   string              `json:"window_layout,omitempty"`
+	LastSeen       time.Time           `json:"last_seen,omitzero"`
+	Agents         []string            `json:",omitempty"`
+	Latest         []string            `json:",omitempty"`
+	Dirs           []string            `json:",omitempty"`
+	Panes          []PaneRecord        `json:"panes,omitempty"`
+	RestoredPanes  []string            `json:"restored_panes,omitempty"`
+	AgentEndpoints map[string][]string `json:"agent_endpoints,omitempty"`
 }
 
 type Inventory struct {
@@ -100,6 +101,10 @@ type Inventory struct {
 	Panes                []Pane
 	DeadPanes            []Pane
 	LiveSessions         map[string]Pane
+}
+
+func (i Inventory) HasUnverifiedTag(agent string) bool {
+	return agent != "" && i.unverifiedTags[agent]
 }
 
 func (i Inventory) MemberScopes() map[string]string {
@@ -206,6 +211,17 @@ func (i *Inventory) Disassociate(p Pane, agent string) {
 	r.Panes = slices.DeleteFunc(r.Panes, func(pr PaneRecord) bool {
 		return pr.SessionID == agent && (p.ID == "" || pr.PaneID == "" || pr.PaneID == p.ID)
 	})
+	if r.AgentEndpoints != nil {
+		delete(r.AgentEndpoints, agent)
+		for _, pr := range r.Panes {
+			if pr.SessionID == agent {
+				recordAgentEndpoint(&r.AgentEndpoints, pr.SessionID, pr.Endpoint)
+			}
+		}
+		if len(r.AgentEndpoints) == 0 {
+			r.AgentEndpoints = nil
+		}
+	}
 	i.Windows[key] = r
 }
 
@@ -244,10 +260,63 @@ func (i *Inventory) RecordPaneBinding(p Pane, sessionID, harness string, yolo bo
 		UpdatedAt: now,
 	}
 	r.Panes = upsertPaneRecord(r.Panes, rec)
+	if rec.Endpoint != "" {
+		recordAgentEndpoint(&r.AgentEndpoints, sessionID, rec.Endpoint)
+	}
 	if !now.IsZero() {
 		r.LastSeen = now
 	}
 	i.Windows[key] = r
+}
+
+func recordAgentEndpoint(dst *map[string][]string, sessionID, endpoint string) bool {
+	if !strings.Contains(sessionID, "/") {
+		return false
+	}
+	if *dst == nil {
+		*dst = map[string][]string{}
+	}
+	if slices.Contains((*dst)[sessionID], endpoint) {
+		return false
+	}
+	(*dst)[sessionID] = append((*dst)[sessionID], endpoint)
+	return true
+}
+
+func recordPaneEndpoints(dst *map[string][]string, panes []PaneRecord) bool {
+	changed := false
+	for _, pr := range panes {
+		if recordAgentEndpoint(dst, pr.SessionID, pr.Endpoint) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func mergeAgentEndpoints(dst *map[string][]string, src map[string][]string) bool {
+	if len(src) == 0 {
+		return false
+	}
+	changed := false
+	for id, eps := range src {
+		for _, ep := range eps {
+			if recordAgentEndpoint(dst, id, ep) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func cloneAgentEndpoints(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(src))
+	for id, eps := range src {
+		out[id] = slices.Clone(eps)
+	}
+	return out
 }
 
 func isNativePaneID(id string) bool {
@@ -596,6 +665,7 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 		rawRec := rec
 		rawRec.Location = rawLoc
 		rawRec.Panes = unwrapCompositePaneRecords(rec.Panes)
+		rawRec.AgentEndpoints = cloneAgentEndpoints(rec.AgentEndpoints)
 		byOwner[owner][rawRec.Key()] = rawRec
 	}
 	for _, p := range inv.Panes {
@@ -657,6 +727,7 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 			wrapped := rec
 			wrapped.Location = wrapCompositeLocation(owner, rec.Location)
 			wrapped.Panes = wrapCompositePaneRecords(owner, rec.Panes)
+			wrapped.AgentEndpoints = cloneAgentEndpoints(rec.AgentEndpoints)
 			merged[wrapped.Key()] = wrapped
 		}
 	}
@@ -751,6 +822,16 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			// as the crash-time snapshot for `ax restore`.
 			if inv.Complete && record.Instance != "" && liveInstances[record.Instance] {
 				if _, stillLive := inv.Windows[k]; !stillLive && (len(record.Panes) > 0 || len(record.RestoredPanes) > 0) {
+					recordPaneEndpoints(&record.AgentEndpoints, record.Panes)
+					for _, pr := range record.Panes {
+						if pr.Cwd != "" {
+							dir := filepath.Clean(pr.Cwd)
+							if !slices.Contains(record.Dirs, dir) {
+								record.Dirs = append(record.Dirs, dir)
+								slices.Sort(record.Dirs)
+							}
+						}
+					}
 					record.Panes = nil
 					record.RestoredPanes = nil
 					recChanged = true
@@ -938,6 +1019,9 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					r.Latest = append(r.Latest, id)
 				}
 			}
+			epChanged := recordPaneEndpoints(&r.AgentEndpoints, r.Panes)
+			epChanged = recordPaneEndpoints(&r.AgentEndpoints, nextPanes) || epChanged
+			epChanged = mergeAgentEndpoints(&r.AgentEndpoints, next.AgentEndpoints) || epChanged
 			panesChanged := !paneRecordsSemanticallyEqual(r.Panes, nextPanes)
 			if panesChanged {
 				for i := range nextPanes {
@@ -956,7 +1040,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				r.WindowLayout = next.WindowLayout
 			}
 			needTimestamp := r.LastSeen.IsZero() && (len(r.Panes) > 0 || len(r.Agents) > 0 || len(r.Latest) > 0)
-			if !ok || r.Location != next.Location || before != len(r.Agents) || oldLatest != len(r.Latest) || dirsChanged || panesChanged || winIdxChanged || layoutChanged || needTimestamp {
+			if !ok || r.Location != next.Location || before != len(r.Agents) || oldLatest != len(r.Latest) || dirsChanged || panesChanged || epChanged || winIdxChanged || layoutChanged || needTimestamp {
 				r.Location = next.Location
 				if panesChanged || !ok || r.LastSeen.IsZero() {
 					if !next.LastSeen.IsZero() {
@@ -1106,6 +1190,8 @@ func followMovedWindows(records, windows map[string]LocationRecord) bool {
 		next.Agents = unionIDs(next.Agents, r.Agents)
 		next.Latest = unionIDs(next.Latest, r.Latest)
 		next.RestoredPanes = unionIDs(next.RestoredPanes, r.RestoredPanes)
+		mergeAgentEndpoints(&next.AgentEndpoints, r.AgentEndpoints)
+		recordPaneEndpoints(&next.AgentEndpoints, r.Panes)
 		if len(r.Panes) > 0 {
 			if len(next.Panes) == 0 {
 				next.Panes = clonePaneRecords(r.Panes)
