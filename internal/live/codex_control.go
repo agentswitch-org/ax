@@ -84,27 +84,34 @@ func codexLoadedThreads(harnesses []config.Harness, useCache bool) []CodexLoaded
 			if useCache {
 				out = append(out, cachedCodexLoadedThreads(socket)...)
 			} else {
-				out = append(out, freshCodexLoadedThreads(socket)...)
+				threads, err := freshCodexLoadedThreads(socket)
+				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "connection refused") {
+						return nil
+					}
+					continue
+				}
+				out = append(out, threads...)
 			}
 		}
 	}
 	return out
 }
 
-func freshCodexLoadedThreads(socket string) []CodexLoadedThread {
+func freshCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 	threads, err := ReadCodexLoadedThreads(socket)
 	codexLoadedCache.Lock()
 	if err != nil {
 		delete(codexLoadedCache.bySocket, socket)
 		codexLoadedCache.Unlock()
-		return nil
+		return nil, err
 	}
 	if len(codexLoadedCache.bySocket) >= 32 {
 		clear(codexLoadedCache.bySocket)
 	}
 	codexLoadedCache.bySocket[socket] = codexLoadedCacheEntry{at: time.Now(), threads: threads}
 	codexLoadedCache.Unlock()
-	return threads
+	return threads, nil
 }
 
 func cachedCodexLoadedThreads(socket string) []CodexLoadedThread {
@@ -200,6 +207,7 @@ func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 	loaded := map[string]bool{}
 	var order []string
 	cursor := ""
+	truncated := true
 	for range 16 {
 		var r struct {
 			Data       []string
@@ -219,9 +227,13 @@ func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 			}
 		}
 		if r.NextCursor == "" {
+			truncated = false
 			break
 		}
 		cursor = r.NextCursor
+	}
+	if truncated {
+		return nil, errors.New("Codex loaded thread list truncated")
 	}
 	if len(order) == 0 {
 		return nil, nil
@@ -274,6 +286,9 @@ func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 			}
 			cursor = r.NextCursor
 		}
+	}
+	if len(byID) < len(order) {
+		return nil, fmt.Errorf("incomplete Codex loaded thread metadata: %d of %d", len(byID), len(order))
 	}
 	out := make([]CodexLoadedThread, 0, len(byID))
 	for _, id := range order {

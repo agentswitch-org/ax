@@ -17,6 +17,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 )
 
 type Location struct {
@@ -1701,6 +1702,14 @@ func locationScope(backend string) string {
 // panes into the inventory's Windows map.
 func (i *Inventory) Finalize(panes []Pane, names map[string]bool, harnesses []config.Harness) {
 	for index, p := range panes {
+		if p.PID > 0 {
+			if launch, _, fresh := live.PiRouteStatus(p.PID); launch != "" && !fresh {
+				i.unverifiedPi = true
+				panes[index].paneUnverifiedPi = true
+				panes[index].SessionID = ""
+				continue
+			}
+		}
 		if p.SessionID == "" {
 			panes[index].SessionID = paneSessionIDForConfig(p, names, harnesses, true)
 		}

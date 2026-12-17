@@ -209,11 +209,11 @@ func (h herdr) inventoryFromSnapshotOpts(snap herdrSnapshot, strictProcessInfo b
 }
 
 func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID string, strictProcessInfo bool) (Inventory, string, map[string]Pane, config.Config, error) {
-	inv, lastAttempted, rawByID, cfg, _, _, err := h.inventoryFromSnapshotTargetLastDetail(snap, targetPaneID, strictProcessInfo)
+	inv, lastAttempted, rawByID, cfg, _, _, _, err := h.inventoryFromSnapshotTargetLastDetail(snap, targetPaneID, strictProcessInfo)
 	return inv, lastAttempted, rawByID, cfg, err
 }
 
-func (h herdr) inventoryFromSnapshotTargetLastDetail(snap herdrSnapshot, targetPaneID string, strictProcessInfo bool) (Inventory, string, map[string]Pane, config.Config, herdrPane, error, error) {
+func (h herdr) inventoryFromSnapshotTargetLastDetail(snap herdrSnapshot, targetPaneID string, strictProcessInfo bool) (Inventory, string, map[string]Pane, config.Config, []config.Host, herdrPane, error, error) {
 	inv := h.locations(snap)
 	var panes []Pane
 	rawByID := map[string]Pane{}
@@ -221,7 +221,7 @@ func (h herdr) inventoryFromSnapshotTargetLastDetail(snap herdrSnapshot, targetP
 	var targetErr error
 	cfg, err := config.Load()
 	if err != nil {
-		return inv, "", rawByID, cfg, targetRaw, err, err
+		return inv, "", rawByID, cfg, nil, targetRaw, err, err
 	}
 	names := cfg.HarnessNames()
 	hosts := hostreg.Merge(cfg.Hosts)
@@ -335,7 +335,7 @@ func (h herdr) inventoryFromSnapshotTargetLastDetail(snap herdrSnapshot, targetP
 	}
 	inv.Finalize(panes, names, cfg.Harnesses)
 	inv.Complete = inspectErr == nil
-	return inv, lastAttempted, rawByID, cfg, targetRaw, targetErr, inspectErr
+	return inv, lastAttempted, rawByID, cfg, hosts, targetRaw, targetErr, inspectErr
 }
 
 func hasEnabledHarnessAdapter(cfg config.Config) bool {
@@ -1895,10 +1895,11 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	}
 	var inv Inventory
 	var preCfg config.Config
+	var preHosts []config.Host
 	var preTargetRaw herdrPane
 	if a.Pane != "" {
 		var targetErr error
-		inv, _, _, preCfg, preTargetRaw, targetErr, _ = h.inventoryFromSnapshotTargetLastDetail(snap, a.Pane, true)
+		inv, _, _, preCfg, preHosts, preTargetRaw, targetErr, _ = h.inventoryFromSnapshotTargetLastDetail(snap, a.Pane, true)
 		if targetErr != nil {
 			return Location{}, targetErr
 		}
@@ -1933,14 +1934,12 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	pane := herdrPane{ID: a.Pane}
 	preMovePID := 0
 	preMoveEP := ""
-	var preHosts []config.Host
 	if a.Pane == "" {
 		pane, err = h.launchOpts(workspace, replaceTab, a, focus && dst.WindowID == "", directExit)
 		if err != nil {
 			return Location{}, err
 		}
 	} else {
-		preHosts = hostreg.Merge(preCfg.Hosts)
 		preSrc, preLive, vErr := verifyHerdrMovePane(snap, inv, a.Pane, a, false, 0, "", h.ReadScreen, preCfg, preHosts)
 		if vErr != nil {
 			return Location{}, vErr
@@ -1991,10 +1990,11 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		return Location{}, err
 	}
 	var postCfg config.Config
+	var postHosts []config.Host
 	var postTargetRaw herdrPane
 	if a.Pane != "" {
 		var targetErr error
-		inv, _, _, postCfg, postTargetRaw, targetErr, _ = h.inventoryFromSnapshotTargetLastDetail(snap, pane.ID, true)
+		inv, _, _, postCfg, postHosts, postTargetRaw, targetErr, _ = h.inventoryFromSnapshotTargetLastDetail(snap, pane.ID, true)
 		if targetErr != nil {
 			return Location{}, targetErr
 		}
@@ -2017,7 +2017,7 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	var postSrc herdrPane
 	var postLive Pane
 	if a.Pane != "" {
-		verifyHosts := hostreg.Merge(postCfg.Hosts)
+		verifyHosts := postHosts
 		if strings.Contains(a.Agent, "/") {
 			verifyHosts = preHosts
 		}

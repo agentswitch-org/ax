@@ -1983,6 +1983,80 @@ func hasCodexChromeAt(lines []string, idx int) bool {
 	return false
 }
 
+func codexFooterPathMatchesCwd(seg, cwd string) bool {
+	seg = strings.TrimSpace(seg)
+	cwd = strings.TrimSpace(cwd)
+	if seg == "" || cwd == "" {
+		return false
+	}
+	expandTilde := func(p string) (string, bool) {
+		if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+			home, err := os.UserHomeDir()
+			if err != nil || home == "" {
+				return "", false
+			}
+			if p == "~" {
+				return filepath.Clean(home), true
+			}
+			return filepath.Clean(filepath.Join(home, p[2:])), true
+		}
+		return filepath.Clean(p), true
+	}
+	ellip := ""
+	if strings.Contains(seg, "…") {
+		ellip = "…"
+	} else if strings.Contains(seg, "...") {
+		ellip = "..."
+	}
+	if ellip == "" {
+		expanded, ok := expandTilde(seg)
+		if !ok {
+			return false
+		}
+		return sameCleanPath(expanded, cwd)
+	}
+	before, after, _ := strings.Cut(seg, ellip)
+	if strings.Contains(after, ellip) {
+		return false
+	}
+	candidates := []string{filepath.ToSlash(filepath.Clean(cwd))}
+	if real, err := filepath.EvalSymlinks(cwd); err == nil {
+		if rs := filepath.ToSlash(filepath.Clean(real)); rs != candidates[0] {
+			candidates = append(candidates, rs)
+		}
+	}
+	home, _ := os.UserHomeDir()
+	homeSlash := ""
+	if home != "" {
+		homeSlash = filepath.ToSlash(filepath.Clean(home))
+	}
+	matchPrefix := func(cand string) bool {
+		if before == "" {
+			return true
+		}
+		if strings.HasPrefix(before, "~") {
+			if homeSlash == "" {
+				return false
+			}
+			b := strings.Replace(filepath.ToSlash(before), "~", homeSlash, 1)
+			return strings.HasPrefix(cand, b)
+		}
+		return strings.HasPrefix(cand, filepath.ToSlash(before))
+	}
+	matchSuffix := func(cand string) bool {
+		if after == "" {
+			return true
+		}
+		return strings.HasSuffix(cand, filepath.ToSlash(after))
+	}
+	for _, cand := range candidates {
+		if matchPrefix(cand) && matchSuffix(cand) {
+			return true
+		}
+	}
+	return false
+}
+
 func isCodexPathSegment(seg string) bool {
 	if !scrollbackCodexPathSegRe.MatchString(seg) {
 		return false
@@ -2378,20 +2452,27 @@ func matchSessionFromScrollback(
 					}
 				}
 			}
-			if paneCwd != "" && scrollbackCodexLineRe.MatchString(line) {
+			if scrollbackCodexLineRe.MatchString(line) {
 				var titles []string
+				sawFooter := false
 				for _, body := range stripCodexFooterBadgeCandidates(line) {
 					parts := strings.Split(body, " · ")
 					if len(parts) >= 3 && isCodexPathSegment(strings.TrimSpace(parts[1])) {
 						title := strings.TrimSpace(strings.Join(parts[2:], " · "))
-						if title != "" && !slices.Contains(titles, title) {
+						if title == "" {
+							continue
+						}
+						sawFooter = true
+						if effectiveCwd != "" && codexFooterPathMatchesCwd(strings.TrimSpace(parts[1]), effectiveCwd) && !slices.Contains(titles, title) {
 							titles = append(titles, title)
 						}
 					}
 				}
-				if len(titles) > 0 {
-					if id, _ := matchUniqueCodexTitleCandidates(titles, paneCwd, sessionByKey); id != "" {
-						return id, "matched Codex footer title in resurrected scrollback", true
+				if sawFooter {
+					if len(titles) > 0 {
+						if id, _ := matchUniqueCodexTitleCandidates(titles, effectiveCwd, sessionByKey); id != "" {
+							return id, "matched Codex footer title in resurrected scrollback", true
+						}
 					}
 					return "", "", true
 				}

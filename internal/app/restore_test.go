@@ -641,4 +641,40 @@ func TestCodexRoundFortyFourPlaceSessionsRejectsInferredAndMismatchedHarness(t *
 			t.Fatalf("expected PlaceAgent not to be called for mismatched harness/re-exec PID, got %+v", rm.winCalls)
 		}
 	})
+
+	t.Run("codex-pane-showing-unindexed-thread-b-not-moved-as-a", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		repo := t.TempDir()
+		idA := "019aa999-1111-7222-8333-444444444451"
+		idUnindexedB := "019bb999-1111-7222-8333-444444444452"
+		srcLoc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "src"}
+		dstLoc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "dst"}
+		rm := &appRestoreTestMux{
+			inv: mux.Inventory{
+				Scope:    "tmux:/tmp/r45-unindexed-codex.sock",
+				Complete: true,
+				Windows: map[string]mux.LocationRecord{
+					srcLoc.Key(): {Location: srcLoc, WindowIndex: 1},
+					dstLoc.Key(): {Location: dstLoc, WindowIndex: 2},
+				},
+				Panes: []mux.Pane{{
+					Location: srcLoc, ID: "%5", Window: "@1", Locator: "work:1.0",
+					Cmd: "codex", Agent: "codex", Cwd: repo, PID: 7788,
+					Tag: idA, SessionID: idA, SessionVerified: false,
+				}},
+			},
+			screens: map[string]string{
+				"%5": "› \n  gpt-5.4 high · " + repo + " · " + idUnindexedB + "\n  ? for shortcuts\n",
+			},
+		}
+		sessA := session.Session{Details: session.Details{ID: idA, Harness: "codex", Dir: repo, Title: "A"}}
+		a := App{mux: rm}
+		_, _ = a.placeSessions(config.Default(), []session.Session{sessA}, []session.Session{sessA}, dstLoc)
+		for _, call := range rm.winCalls {
+			if call.Pane == "%5" {
+				t.Fatalf("expected placeSessions not to move Codex pane %%5 displaying unindexed thread B under A's identity, got %+v", call)
+			}
+		}
+	})
 }

@@ -27,15 +27,19 @@ func (piAdapter) MatchBinary(argv0 string) bool {
 
 func (piAdapter) NeedsOpenFDs(mux.Pane) bool { return false }
 
-func (piAdapter) IdentifyPanes(panes []mux.Pane, _ []config.Harness, _ map[int]live.ProcOpenFiles) {
-	identifyPiPanes(panes)
+func (piAdapter) IdentifyPanes(panes []mux.Pane, harnesses []config.Harness, _ map[int]live.ProcOpenFiles) {
+	identifyPiPanesForConfig(panes, harnesses)
 }
 
 func identifyPiPanes(panes []mux.Pane) {
+	identifyPiPanesForConfig(panes, nil)
+}
+
+func identifyPiPanesForConfig(panes []mux.Pane, harnesses []config.Harness) {
 	routes := map[string]string{}
 	for i := range panes {
 		p := &panes[i]
-		if p.Agent != "pi" || strings.Contains(p.Tag, "/") {
+		if !mux.IsPiPaneForConfig(*p, nil, harnesses) || strings.Contains(p.Tag, "/") {
 			continue
 		}
 		launch, active := live.PiRoute(p.PID)

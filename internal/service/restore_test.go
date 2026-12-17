@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/wire"
@@ -4859,4 +4861,87 @@ func TestCodexRoundFortyOneDynamicPathEnvPStopsScrollbackFallback(t *testing.T) 
 			t.Fatalf("expected lower cd /tmp line to invalidate pane cwd for earlier relative PATH line instead of falling back to A, got %q", id)
 		}
 	}
+}
+
+func TestCodexRoundFortyFiveServiceMoveAndScrollbackFooterCwd(t *testing.T) {
+	t.Run("move-session-blocks-on-expired-pi-heartbeat", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		repo := t.TempDir()
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		const launchID = "12345678-1234-4321-9876-000000000045"
+		const sessID = "12345678-1234-4321-9876-000000000046"
+		if err := live.StartDirect(launchID, pid, "pi --extension /state/ax/pi-tui/route.ts --session-id "+launchID); err != nil {
+			t.Fatal(err)
+		}
+		piDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui")
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		routeFile := filepath.Join(piDir, strconv.Itoa(pid))
+		if err := os.WriteFile(routeFile, []byte(launchID+"\t"+sessID), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		expired := time.Now().Add(-time.Minute)
+		if err := os.Chtimes(routeFile, expired, expired); err != nil {
+			t.Fatal(err)
+		}
+		src := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "src"}
+		dst := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "dst"}
+		inv := mux.Inventory{
+			Scope:    "tmux:/tmp/r45-move-pi.sock",
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				src.Key(): {Location: src, WindowIndex: 1},
+				dst.Key(): {Location: dst, WindowIndex: 2},
+			},
+			Panes: []mux.Pane{{Location: src, ID: "%1", Window: "@1", Locator: "work:1.0", Cmd: "pi", Agent: "pi", PID: pid, Cwd: repo}},
+		}
+		inv.Finalize(inv.Panes, config.Default().HarnessNames(), config.Default().Harnesses)
+		fm := &fakeMux{active: true, inv: inv}
+		sess := session.Session{Details: session.Details{ID: sessID, Harness: "pi", Dir: repo, Title: "Pi Work"}}
+		cfg := config.Default()
+		svc := New(Options{
+			Mux:           fm,
+			LoadConfig:    func() (config.Config, error) { return cfg, nil },
+			IndexSessions: func(config.Config) []session.Session { return []session.Session{sess} },
+		})
+		if _, err := svc.MoveSession(t.Context(), sessID, dst); err == nil {
+			t.Fatalf("expected MoveSession to fail closed when Pi heartbeat is expired instead of duplicating, placed=%+v", fm.placed)
+		}
+		if len(fm.placed) != 0 {
+			t.Fatalf("expected MoveSession not to launch duplicate Pi session, got placed=%+v", fm.placed)
+		}
+	})
+
+	t.Run("scrollback-codex-footer-checks-footer-path-and-effective-cwd", func(t *testing.T) {
+		root := t.TempDir()
+		repoA := filepath.Join(root, "repo-a")
+		repoB := filepath.Join(root, "repo-b")
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repoB, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sessions := map[string]session.Session{
+			"codex-a": {Details: session.Details{ID: "codex-a", Harness: "codex", Dir: repoA, Title: "Review"}},
+			"codex-b": {Details: session.Details{ID: "codex-b", Harness: "codex", Dir: repoB, Title: "Review"}},
+		}
+		afterCd := "gpt-5.4 high · " + repoA + " · Review\n$ cd " + repoB
+		if id, _, _ := matchSessionFromScrollback(afterCd, repoB, sessions); id != "" {
+			t.Fatalf("expected older footer above cd %s not to restore %s Review session, got %q", repoB, repoB, id)
+		}
+		mismatchedFooter := "gpt-5.4 high · " + repoA + " · Review"
+		if id, _, _ := matchSessionFromScrollback(mismatchedFooter, repoB, sessions); id != "" {
+			t.Fatalf("expected footer path %s not to restore %s Review session, got %q", repoA, repoB, id)
+		}
+		matchedFooter := "gpt-5.4 high · " + repoB + " · Review"
+		if id, _, _ := matchSessionFromScrollback(matchedFooter, repoB, sessions); id != "codex-b" {
+			t.Fatalf("expected matching footer path %s to restore codex-b, got %q", repoB, id)
+		}
+	})
 }

@@ -441,6 +441,9 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 	}
 	for _, p := range panes {
 		if p.SessionID == id {
+			if p.ScreenObserved && !p.SessionVerified && p.ScreenThreadID != "" && p.ScreenThreadID != id {
+				continue
+			}
 			if p.Tag == id {
 				return p, true
 			}
@@ -456,9 +459,11 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			idFallback = p
 			continue
 		}
-		if !strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) {
+		if !strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) && !(p.ScreenObserved && p.ScreenThreadID != id) {
 			n, hs := loadCfg()
-			if !isOpenCodePaneForConfig(p, n, hs) && !isFormatPaneForConfig(p, n, hs, "pi") {
+			checkPane := p
+			checkPane.fgRejected = false
+			if !isOpenCodePaneForConfig(checkPane, n, hs) && !isFormatPaneForConfig(checkPane, n, hs, "pi") {
 				idFallback = p
 			}
 		}
@@ -1146,9 +1151,6 @@ func PaneMatchesRegisteredEntryWithArgv(p Pane, fgArgv []string, entry live.Entr
 	if len(fgArgv) > 0 {
 		return registeredEntryMatchesArgv(entry.Cmd, fgArgv)
 	}
-	if p.Start != "" {
-		return registeredEntryMatchesFlattenedArgs(entry.Cmd, p.Start)
-	}
 	return false
 }
 
@@ -1197,6 +1199,10 @@ func IsCodexPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harn
 	return isCodexPaneForConfig(p, names, harnesses)
 }
 
+func IsPiPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
+	return p.Agent == "pi" || isFormatPaneForConfig(p, names, harnesses, "pi")
+}
+
 func isPiHarnessName(name string, harnesses []config.Harness) bool {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -1238,6 +1244,19 @@ func paneSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Ha
 		}
 		if id, observed := live.OpenCodeRoute(p.PID); observed {
 			return id
+		}
+	}
+	if IsPiPaneForConfig(p, names, harnesses) {
+		if p.PID > 0 {
+			if launch, active, fresh := live.PiRouteStatus(p.PID); launch != "" {
+				if !fresh || active == "" || (p.Tag != "" && p.Tag != launch) {
+					return ""
+				}
+				if active != launch && live.LaunchPendingOrRunning(active) {
+					return ""
+				}
+				return active
+			}
 		}
 	}
 	if p.Tag != "" && !strings.Contains(p.Tag, "/") && (!checkStale || paneCmdMayOwnTagForConfig(p, names, harnesses)) {

@@ -769,8 +769,9 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			}
 		}
 		pane, identified := mux.SessionPane(inventory.Panes, key)
-		if identified && s.LivePane == "" && s.Host == "" && s.Harness != "" && !pane.SessionVerified {
-			if !mux.PaneCmdMayOwnHarnessForConfig(pane, s.Harness, cfg.HarnessNames(), cfg.Harnesses) {
+		if identified && s.LivePane == "" && s.Host == "" && !pane.SessionVerified {
+			if (pane.ScreenObserved && pane.ScreenThreadID != "" && pane.ScreenThreadID != key) ||
+				(s.Harness != "" && !mux.PaneCmdMayOwnHarnessForConfig(pane, s.Harness, cfg.HarnessNames(), cfg.Harnesses)) {
 				pane, identified = mux.Pane{}, false
 			}
 		}

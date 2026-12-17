@@ -202,6 +202,23 @@ func (t desktopTerminal) paneWithHosts(loc Location, names map[string]bool, host
 	return t.paneWithConfigAndHosts(loc, names, nil, hosts)
 }
 
+func desktopForegroundSessionID(p Pane, strippedArgv, rawArgv []string, names map[string]bool, harnesses []config.Harness) string {
+	for _, argv := range [][]string{strippedArgv, rawArgv} {
+		if len(argv) == 0 {
+			continue
+		}
+		if sid := sessionIDFromArgvForConfig(argv, names, harnesses); sid != "" {
+			return sid
+		}
+		if p.PID > 0 && semverBinaryName(normalizeExecBase(argv[0])) {
+			if sid, ok := sessionIDFromFlagArgsForConfig("claude", false, argv[1:], harnesses, false); ok && sid != "" {
+				return sid
+			}
+		}
+	}
+	return ""
+}
+
 func (t desktopTerminal) paneWithConfigAndHosts(loc Location, names map[string]bool, harnesses []config.Harness, hosts []config.Host) Pane {
 	p := Pane{ID: t.Address, Locator: t.Address, Window: loc.WindowID, Location: loc, Cwd: t.Cwd, Endpoint: strings.TrimSpace(t.Labels[desktopEndpoint])}
 	f := t.Foreground
@@ -233,6 +250,12 @@ func (t desktopTerminal) paneWithConfigAndHosts(loc Location, names map[string]b
 			p.foreignTag = p.Tag
 		}
 		return p
+	}
+	if !isOpenCodePaneForConfig(p, names, harnesses) && !IsPiPaneForConfig(p, names, harnesses) {
+		if fgID := desktopForegroundSessionID(p, argv, f.Argv, names, harnesses); fgID != "" {
+			p.SessionID = fgID
+			return p
+		}
 	}
 	p.SessionID = paneSessionIDForConfig(p, names, harnesses, true)
 	return p
@@ -334,9 +357,14 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 			s.unverifiedTags[p.Tag] = true
 		}
 		if p.PID > 0 {
-			if launch, _, fresh := live.PiRouteStatus(p.PID); launch != "" && !fresh {
-				s.unverifiedPi = true
-				p.paneUnverifiedPi = true
+			if launch, active, fresh := live.PiRouteStatus(p.PID); launch != "" {
+				if !fresh {
+					s.unverifiedPi = true
+					p.paneUnverifiedPi = true
+					p.SessionID = ""
+				} else if active == "" {
+					p.SessionID = ""
+				}
 			}
 		}
 		if v, ok := s.views[t.Address]; ok && !p.Shell() && (t.Status.State != "" || v.Status != "") {

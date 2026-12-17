@@ -2540,7 +2540,8 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 				livePane = p
 			}
 		} else if p, ok := mux.SessionPane(inv.Panes, key); ok {
-			if sess.Host != "" || sess.Harness == "" || p.SessionVerified || mux.PaneCmdMayOwnHarnessForConfig(p, sess.Harness, cfg.HarnessNames(), cfg.Harnesses) {
+			screenMismatch := sess.Host == "" && !p.SessionVerified && p.ScreenObserved && p.ScreenThreadID != "" && p.ScreenThreadID != key
+			if !screenMismatch && (sess.Host != "" || sess.Harness == "" || p.SessionVerified || mux.PaneCmdMayOwnHarnessForConfig(p, sess.Harness, cfg.HarnessNames(), cfg.Harnesses)) {
 				livePane = p
 			}
 		} else if locators[key] != "" {
@@ -2571,6 +2572,11 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 			}
 		}
 		if livePane.ID == "" {
+			if inv != nil {
+				if uErr := inv.UnverifiedSessionError(key, sess.Harness, cfg.Harnesses); uErr != nil {
+					return mux.Location{}, uErr
+				}
+			}
 			if locators[key] != "" || s.wasRecentlyOpened(key) {
 				return mux.Location{}, fmt.Errorf("%w: session %q already has an owner but no movable pane", ErrInvalidInput, key)
 			}
