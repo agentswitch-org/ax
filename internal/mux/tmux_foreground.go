@@ -885,9 +885,29 @@ func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
 	if len(launchArgs) == 0 {
 		return false
 	}
+	for _, tok := range launchArgs {
+		if strings.ContainsAny(tok, " \t") {
+			return false
+		}
+	}
 	bin := filepath.Base(launchArgs[0])
+	post := launchArgs[1:]
 	if interpreter(bin) {
 		if _, idx := interpreterScriptArgIndex(bin, launchArgs[1:]); idx != 0 {
+			return false
+		}
+		post = launchArgs[2:]
+	}
+	if len(post) != 0 {
+		if len(post) != 2 {
+			return false
+		}
+		switch post[0] {
+		case "--session-id", "--session", "--resume", "--conversation", "-r":
+			if post[1] == "" || strings.HasPrefix(post[1], "-") {
+				return false
+			}
+		default:
 			return false
 		}
 	}
@@ -1021,13 +1041,19 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 			expiredPi = true
 		}
 		rawArgs := strings.TrimSpace(f[4])
+		psFields := strings.Fields(f[4])
 		var argv []string
 		exactArgv := false
-		if realArgv := processArgvFn(n); len(realArgv) > 0 && strings.TrimSpace(strings.Join(realArgv, " ")) == rawArgs {
-			argv = realArgv
-			exactArgv = true
-		} else {
-			argv = strings.Fields(f[4])
+		if realArgv := processArgvFn(n); len(realArgv) > 0 {
+			joinedReal := strings.TrimSpace(strings.Join(realArgv, " "))
+			if joinedReal == rawArgs || (len(psFields) > 0 && filepath.Base(realArgv[0]) == filepath.Base(psFields[0])) {
+				argv = realArgv
+				rawArgs = joinedReal
+				exactArgv = true
+			}
+		}
+		if !exactArgv {
+			argv = psFields
 		}
 		if len(argv) == 0 {
 			continue
@@ -1036,7 +1062,7 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 		name := ""
 		switch {
 		case attachCmd != "" && cmd == attachCmd:
-			if f[4] == attach || strings.HasPrefix(f[4], attach+" ") {
+			if rawArgs == attach || strings.HasPrefix(rawArgs, attach+" ") {
 				name = attachCmd
 			}
 		case paneCmd == "agy" && cmd == "agy" && names["agy"]:
@@ -1148,7 +1174,7 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 			ambiguous = true
 			continue
 		}
-		pid, agent, fgArgs = n, name, f[4]
+		pid, agent, fgArgs = n, name, rawArgs
 		if exactArgv {
 			fgArgv = argv
 		} else {

@@ -669,9 +669,7 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 		procArgv = proc.Argv
 	}
 	if exactArgv := herdrVerifiedProcessArgv(pane, procArgv); len(exactArgv) > 0 {
-		if !strings.Contains(pane.Start, "ax-restore-") {
-			pane.Start = quoteShellArgv(exactArgv)
-		}
+		pane.Start = quoteShellArgv(exactArgv)
 		procArgv = exactArgv
 	}
 	if strictProcessInfo && pane.PID <= 0 {

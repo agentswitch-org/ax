@@ -3983,4 +3983,19 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 	if len(planTime.Restorable) != 1 || planTime.Restorable[0].SessionID != idB {
 		t.Fatalf("expected time codex resume B to select newer B over older A, got %+v", planTime.Restorable)
 	}
+
+	for _, cmd := range []string{
+		"$ codex resume " + idA + "\n$ sh -c 'command exit 0; codex resume " + idB + "'\n$ ",
+		"$ codex resume " + idA + "\n$ eval 'codex resume " + idB + "'\n$ ",
+		"$ codex resume " + idA + "\n$ command eval 'codex resume " + idB + "'\n$ ",
+	} {
+		rm.scrollbacks["%10"] = cmd
+		planWrap, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planWrap.Restorable) != 0 {
+			t.Fatalf("cmd=%q: expected wrapped exit/eval to stop inference and restore neither B nor older A, got %+v", cmd, planWrap.Restorable)
+		}
+	}
 }

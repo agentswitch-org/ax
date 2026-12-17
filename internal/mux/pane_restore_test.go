@@ -16,6 +16,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 func TestRememberLocationsCrashSafePaneOccupancy(t *testing.T) {
@@ -2669,6 +2670,100 @@ func TestCodexRoundTwentyTwoHardeningMux(t *testing.T) {
 		unv, expiredPi := inspectTmuxForegroundBatchStatusForConfig(panes, []string{""}, names, harnesses, nil)
 		if !expiredPi || !unv["sess-a"] {
 			t.Fatalf("expected missing TTY / failed ps on interpreter pane to set unverifiedPi=true, got expiredPi=%v unv=%v", expiredPi, unv)
+		}
+	})
+}
+
+func TestCodexRoundTwentyThreeHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("inactive-if-branches-never-leak-into-yolo-or-endpoint-matching", func(t *testing.T) {
+		cmds, err := shell.Commands("if false; then claude --dangerously-skip-permissions; fi; claude --resume sess-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, argv := range cmds {
+			if slices.Contains(argv, "--dangerously-skip-permissions") {
+				t.Fatalf("expected shell.Commands not to emit flags from inactive if-branch, got %+v", cmds)
+			}
+		}
+
+		clusterA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/a kubectl exec -it pod --", RawArgv: true}
+		fieldsA, _, err := clusterA.TransportFields(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		branchedStart := "if true; then env KUBECONFIG=/tmp/b kubectl exec -it pod -- ax attach rem-1; else env KUBECONFIG=/tmp/a kubectl exec -it pod -- ax attach rem-1; fi"
+		if startMatchesFullTransport(branchedStart, fieldsA, clusterA, "rem-1") {
+			t.Fatal("expected inactive else transport branch not to satisfy startMatchesFullTransport")
+		}
+	})
+
+	t.Run("reexec-contradicting-ps-uses-newer-exact-argv-and-bsd-extra-flag-rejected", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		harnesses := []config.Harness{
+			{Name: "agent", Format: "pi", Launch: "agent"},
+			{Name: "my-agent", Format: "pi", Launch: "node /opt/agent.js"},
+		}
+		names := map[string]bool{"agent": true, "my-agent": true, "node": true}
+
+		if err := live.StartDirect("sess-a", pid, "agent sess-a"); err != nil {
+			t.Fatal(err)
+		}
+		processArgvFn = func(p int) []string {
+			if p == pid {
+				return []string{"agent", "sess-b"}
+			}
+			return nil
+		}
+		racePane := Pane{ID: "%1", Cmd: "agent", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&racePane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&racePane, strconv.Itoa(pid)+" 500 500 agent sess-a\n", names, harnesses, "")
+		if racePane.SessionID != "" {
+			t.Fatalf("expected newer exact argv ['agent','sess-b'] contradicting stale ps 'agent sess-a' to reject sess-a, got %q", racePane.SessionID)
+		}
+
+		if err := live.StartDirect("sess-title-a", pid, "node /opt/agent.js --title work --session-id sess-title-a"); err != nil {
+			t.Fatal(err)
+		}
+		processArgvFn = func(int) []string { return nil }
+		titlePane := Pane{ID: "%2", Cmd: "node", Start: "zsh", Tag: "sess-title-a", SessionID: "sess-title-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&titlePane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&titlePane, strconv.Itoa(pid)+" 500 500 node /opt/agent.js --title work --session-id sess-title-a\n", names, harnesses, "")
+		if titlePane.Agent != "" || titlePane.SessionID != "" || !titlePane.fgRejected {
+			t.Fatalf("expected BSD flattened launch with extra --title flag not to authenticate, got pane=%+v", titlePane)
+		}
+	})
+
+	t.Run("herdr-prompt-containing-ax-restore-substring-never-disables-argv-quoting", func(t *testing.T) {
+		names := map[string]bool{"claude": true}
+		harnesses := []config.Harness{{Name: "claude", Format: "claude", Launch: "claude"}}
+		raw := herdrPane{ID: "p9", Agent: "claude"}
+		info := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     557,
+				Name:    "claude",
+				Cmdline: "claude explain ax-restore- and --resume sess-a",
+				Argv:    []string{"claude", "explain ax-restore- and --resume sess-a"},
+			}},
+		}
+		pane := herdrInventoryPane(raw, info, names, nil, nil)
+		pane.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t9"}
+		inv := Inventory{Windows: map[string]LocationRecord{pane.Location.Key(): {Location: pane.Location}}}
+		inv.Finalize([]Pane{pane}, names, harnesses)
+		if _, okA := SessionPane(inv.Panes, "sess-a"); inv.Panes[0].SessionID != "" || okA {
+			t.Fatalf("expected prompt containing ax-restore- substring never to become SessionID sess-a, got pane=%+v okA=%v", inv.Panes[0], okA)
 		}
 	})
 }

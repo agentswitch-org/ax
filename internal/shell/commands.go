@@ -147,7 +147,7 @@ func shellDashCScript(argv []string) (string, bool, bool) {
 	return script, hasDashC, noexec
 }
 
-func callEnablesNoexec(argv []string) bool {
+func unwrapBuiltinOrCommand(argv []string) ([]string, bool) {
 	i := 0
 	for i < len(argv) {
 		base := filepath.Base(argv[i])
@@ -167,7 +167,7 @@ func callEnablesNoexec(argv []string) bool {
 					break
 				}
 				if strings.ContainsAny(arg[1:], "vV") {
-					return false
+					return nil, false
 				}
 				i++
 			}
@@ -175,18 +175,26 @@ func callEnablesNoexec(argv []string) bool {
 		}
 		break
 	}
-	if i >= len(argv) || filepath.Base(argv[i]) != "set" {
+	if i >= len(argv) {
+		return nil, false
+	}
+	return argv[i:], true
+}
+
+func callEnablesNoexec(argv []string) bool {
+	rest, ok := unwrapBuiltinOrCommand(argv)
+	if !ok || filepath.Base(rest[0]) != "set" {
 		return false
 	}
 	noexec := false
-	for j := i + 1; j < len(argv); j++ {
-		arg := argv[j]
+	for j := 1; j < len(rest); j++ {
+		arg := rest[j]
 		if arg == "--" || arg == "-" || (!strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "+")) {
 			break
 		}
 		if arg == "-o" {
-			if j+1 < len(argv) {
-				if argv[j+1] == "noexec" {
+			if j+1 < len(rest) {
+				if rest[j+1] == "noexec" {
 					noexec = true
 				}
 				j++
@@ -194,8 +202,8 @@ func callEnablesNoexec(argv []string) bool {
 			continue
 		}
 		if arg == "+o" {
-			if j+1 < len(argv) {
-				if argv[j+1] == "noexec" {
+			if j+1 < len(rest) {
+				if rest[j+1] == "noexec" {
 					noexec = false
 				}
 				j++
@@ -227,29 +235,30 @@ func callEnablesNoexec(argv []string) bool {
 	return noexec
 }
 
-func IsSafeScrollbackResumeSyntax(source string) bool {
-	return isSafeScrollbackResumeSyntax(source, 0)
+func ScrollbackResumeCommands(source string) ([][]string, bool, error) {
+	return scrollbackResumeCommands(source, 0)
 }
 
-func isSafeScrollbackResumeSyntax(source string, depth int) bool {
+func scrollbackResumeCommands(source string, depth int) ([][]string, bool, error) {
 	if depth > 8 {
-		return false
+		return nil, false, fmt.Errorf("shell command nesting exceeds 8")
 	}
 	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
 	if err != nil {
-		return false
+		return nil, false, err
 	}
+	var result [][]string
 	safe := true
 	var walkStmt func(stmt *syntax.Stmt, stopped *bool)
 	var walkCmd func(cmd syntax.Command, stopped *bool)
 	walkStmt = func(stmt *syntax.Stmt, stopped *bool) {
-		if !safe || *stopped || stmt == nil || stmt.Cmd == nil {
+		if err != nil || *stopped || stmt == nil || stmt.Cmd == nil {
 			return
 		}
 		walkCmd(stmt.Cmd, stopped)
 	}
 	walkCmd = func(cmd syntax.Command, stopped *bool) {
-		if !safe || *stopped || cmd == nil {
+		if err != nil || *stopped || cmd == nil {
 			return
 		}
 		switch node := cmd.(type) {
@@ -257,11 +266,9 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 			switch node.Op {
 			case syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
 				safe = false
-				return
 			case syntax.AndStmt:
 				if !isSafePreResumeStmt(node.X) {
 					safe = false
-					return
 				}
 			}
 			walkStmt(node.X, stopped)
@@ -277,6 +284,42 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 			}
 		case *syntax.TimeClause:
 			walkStmt(node.Stmt, stopped)
+		case *syntax.IfClause:
+			safe = false
+			for cur := node; cur != nil; cur = cur.Else {
+				condStopped := false
+				for _, s := range cur.Cond {
+					walkStmt(s, &condStopped)
+				}
+				thenStopped := false
+				for _, s := range cur.Then {
+					walkStmt(s, &thenStopped)
+				}
+			}
+		case *syntax.WhileClause:
+			safe = false
+			condStopped := false
+			for _, s := range node.Cond {
+				walkStmt(s, &condStopped)
+			}
+			doStopped := false
+			for _, s := range node.Do {
+				walkStmt(s, &doStopped)
+			}
+		case *syntax.ForClause:
+			safe = false
+			doStopped := false
+			for _, s := range node.Do {
+				walkStmt(s, &doStopped)
+			}
+		case *syntax.CaseClause:
+			safe = false
+			for _, item := range node.Items {
+				itemStopped := false
+				for _, s := range item.Stmts {
+					walkStmt(s, &itemStopped)
+				}
+			}
 		case *syntax.CallExpr:
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {
@@ -286,18 +329,38 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 				*stopped = true
 				return
 			}
-			if len(argv) > 0 {
-				switch filepath.Base(argv[0]) {
-				case "eval", "exit", "return":
+			if unwrapped, ok := unwrapBuiltinOrCommand(argv); ok {
+				switch filepath.Base(unwrapped[0]) {
+				case "eval":
+					safe = false
+					evalArgs := unwrapped[1:]
+					if len(evalArgs) > 0 && evalArgs[0] == "--" {
+						evalArgs = evalArgs[1:]
+					}
+					if joined := strings.TrimSpace(strings.Join(evalArgs, " ")); joined != "" {
+						if nested, _, nErr := scrollbackResumeCommands(joined, depth+1); nErr == nil {
+							result = append(result, nested...)
+						}
+					}
+					return
+				case "exit", "return", "source", ".":
 					safe = false
 					return
 				}
 			}
 			if nested, ok := nestedShellScriptArg(argv); ok {
-				if !isSafeScrollbackResumeSyntax(nested, depth+1) {
+				nestedCmds, nestedSafe, nErr := scrollbackResumeCommands(nested, depth+1)
+				if nErr != nil {
+					err = nErr
+					return
+				}
+				if !nestedSafe {
 					safe = false
 				}
+				result = append(result, nestedCmds...)
+				return
 			}
+			result, err = argvCommands(argv, depth, result)
 		default:
 			safe = false
 		}
@@ -306,7 +369,12 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 	for _, s := range file.Stmts {
 		walkStmt(s, &stopped)
 	}
-	return safe
+	return result, safe, err
+}
+
+func IsSafeScrollbackResumeSyntax(source string) bool {
+	_, safe, err := scrollbackResumeCommands(source, 0)
+	return err == nil && safe
 }
 
 func nestedShellScriptArg(argv []string) (string, bool) {
@@ -421,38 +489,6 @@ func rawCommands(source string, depth int) ([][]string, error) {
 			}
 		case *syntax.TimeClause:
 			walkStmt(node.Stmt, stopped)
-		case *syntax.IfClause:
-			for cur := node; cur != nil; cur = cur.Else {
-				condStopped := false
-				for _, s := range cur.Cond {
-					walkStmt(s, &condStopped)
-				}
-				thenStopped := false
-				for _, s := range cur.Then {
-					walkStmt(s, &thenStopped)
-				}
-			}
-		case *syntax.WhileClause:
-			condStopped := false
-			for _, s := range node.Cond {
-				walkStmt(s, &condStopped)
-			}
-			doStopped := false
-			for _, s := range node.Do {
-				walkStmt(s, &doStopped)
-			}
-		case *syntax.ForClause:
-			doStopped := false
-			for _, s := range node.Do {
-				walkStmt(s, &doStopped)
-			}
-		case *syntax.CaseClause:
-			for _, item := range node.Items {
-				itemStopped := false
-				for _, s := range item.Stmts {
-					walkStmt(s, &itemStopped)
-				}
-			}
 		case *syntax.CallExpr:
 			argv := make([]string, 0, len(node.Assigns)+len(node.Args))
 			for _, as := range node.Assigns {
@@ -556,38 +592,6 @@ func commands(source string, depth int) ([][]string, error) {
 			}
 		case *syntax.TimeClause:
 			walkStmt(node.Stmt, stopped)
-		case *syntax.IfClause:
-			for cur := node; cur != nil; cur = cur.Else {
-				condStopped := false
-				for _, s := range cur.Cond {
-					walkStmt(s, &condStopped)
-				}
-				thenStopped := false
-				for _, s := range cur.Then {
-					walkStmt(s, &thenStopped)
-				}
-			}
-		case *syntax.WhileClause:
-			condStopped := false
-			for _, s := range node.Cond {
-				walkStmt(s, &condStopped)
-			}
-			doStopped := false
-			for _, s := range node.Do {
-				walkStmt(s, &doStopped)
-			}
-		case *syntax.ForClause:
-			doStopped := false
-			for _, s := range node.Do {
-				walkStmt(s, &doStopped)
-			}
-		case *syntax.CaseClause:
-			for _, item := range node.Items {
-				itemStopped := false
-				for _, s := range item.Stmts {
-					walkStmt(s, &itemStopped)
-				}
-			}
 		case *syntax.CallExpr:
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {

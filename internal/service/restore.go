@@ -2067,7 +2067,7 @@ func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 	if cmdText == "" {
 		return nil, hasPrompt, false
 	}
-	commands, err := shell.Commands(cmdText)
+	commands, safe, err := shell.ScrollbackResumeCommands(cmdText)
 	if err != nil || len(commands) == 0 {
 		return nil, hasPrompt, false
 	}
@@ -2093,7 +2093,7 @@ func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 	if len(ids) == 0 {
 		return nil, hasPrompt, false
 	}
-	if len(ids) > 1 || !shell.IsSafeScrollbackResumeSyntax(cmdText) {
+	if len(ids) > 1 || !safe {
 		return nil, hasPrompt, true
 	}
 	return ids, hasPrompt, false
