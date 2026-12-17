@@ -4829,4 +4829,18 @@ func TestCodexRoundFortyOneDynamicPathEnvPStopsScrollbackFallback(t *testing.T) 
 	if id, _, _ := matchSessionFromScrollback(scrollback, "/tmp", sessions); id != "" {
 		t.Fatalf("expected indeterminate dynamic PATH env -P to stop inference instead of falling back to older session A, got %q", id)
 	}
+
+	if runtime.GOOS == "darwin" {
+		rootSessions := map[string]session.Session{
+			uuidA: {Details: session.Details{ID: uuidA, Harness: "codex", Dir: "/"}},
+			uuidB: {Details: session.Details{ID: uuidB, Harness: "codex", Dir: "/"}},
+		}
+		relScrollback := "$ codex resume " + uuidA + "\n$ PATH=usr/bin env -P /opt/bin codex resume " + uuidB
+		if id, _, _ := matchSessionFromScrollback(relScrollback, "/", rootSessions); id != uuidB {
+			t.Fatalf("expected relative PATH=usr/bin from pane cwd / to resolve BSD /usr/bin/env and select newer B, got %q", id)
+		}
+		if id, _, _ := matchSessionFromScrollback(relScrollback, "", rootSessions); id != "" {
+			t.Fatalf("expected relative PATH=usr/bin with unknown pane cwd to stop inference instead of falling back to older A, got %q", id)
+		}
+	}
 }

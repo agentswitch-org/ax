@@ -429,7 +429,7 @@ func (zellij) inventoryWithConfigAndHosts(cfg config.Config, hosts []config.Host
 						inv.unverifiedTags = map[string]bool{}
 					}
 					inv.unverifiedTags[tag] = true
-					pane.paneUnverified = true
+					pane.markUnverified(tag)
 				}
 			}
 			panes = append(panes, pane)

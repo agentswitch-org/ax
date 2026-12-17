@@ -2141,14 +2141,14 @@ func prepareTmuxForegroundWithArgvForConfig(p *Pane, names map[string]bool, harn
 	return spec.line, spec.rawArgv, needPS, envUnverified
 }
 
-func sshOptionDisablesCommand(opt string) bool {
+func sshOptionSessionType(opt string) string {
 	trimmed := strings.TrimSpace(opt)
 	if trimmed == "" {
-		return false
+		return ""
 	}
 	idx := strings.IndexAny(trimmed, "= \t")
 	if idx <= 0 {
-		return false
+		return ""
 	}
 	unquote := func(s string) string {
 		s = strings.TrimSpace(s)
@@ -2159,18 +2159,18 @@ func sshOptionDisablesCommand(opt string) bool {
 	}
 	key := strings.ToLower(unquote(trimmed[:idx]))
 	if key != "sessiontype" {
-		return false
+		return ""
 	}
 	rest := strings.TrimSpace(strings.TrimLeft(trimmed[idx:], "= \t"))
 	if rest == "" {
-		return false
+		return ""
 	}
 	var val, tail string
 	if rest[0] == '"' || rest[0] == '\'' {
 		q := rest[0]
 		end := strings.IndexByte(rest[1:], q)
 		if end < 0 {
-			return false
+			return ""
 		}
 		val = rest[1 : 1+end]
 		tail = rest[2+end:]
@@ -2185,11 +2185,16 @@ func sshOptionDisablesCommand(opt string) bool {
 	if tail != "" {
 		trimmedTail := strings.TrimSpace(tail)
 		if trimmedTail != "" && (!strings.HasPrefix(trimmedTail, "#") || (tail[0] != ' ' && tail[0] != '\t')) {
-			return false
+			return ""
 		}
 	}
 	val = strings.ToLower(strings.TrimSpace(val))
-	return val == "none" || val == "subsystem"
+	switch val {
+	case "default", "none", "subsystem":
+		return val
+	default:
+		return ""
+	}
 }
 
 func sshRemoteCommandArgs(argv []string) []string {
@@ -2198,6 +2203,7 @@ func sshRemoteCommandArgs(argv []string) []string {
 	}
 	i := 1
 	sawEndOfOpts := false
+	sessionType := ""
 	parseOpts := func() bool {
 		for i < len(argv) {
 			arg := argv[i]
@@ -2223,8 +2229,10 @@ func sshRemoteCommandArgs(argv []string) []string {
 					} else {
 						return false
 					}
-					if sshOptionDisablesCommand(optVal) {
-						return false
+					if sessionType == "" {
+						if st := sshOptionSessionType(optVal); st != "" {
+							sessionType = st
+						}
 					}
 					j = len(arg)
 				case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'P', 'p', 'Q', 'R', 'S', 'w':
@@ -2257,6 +2265,9 @@ func sshRemoteCommandArgs(argv []string) []string {
 		if !parseOpts() {
 			return nil
 		}
+	}
+	if sessionType == "none" || sessionType == "subsystem" {
+		return nil
 	}
 	if i >= len(argv) {
 		return nil
@@ -2881,7 +2892,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 			wantBase := w.spec.execBase()
 			if interpUnv || (name != "" && wantBase != "" && name == wantBase) {
 				markUnverified(panes[w.idx].Tag)
-				panes[w.idx].paneUnverified = true
+				panes[w.idx].markUnverified(panes[w.idx].Tag)
 			}
 			return
 		}
@@ -2892,11 +2903,11 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 		}
 		for _, id := range unvIDs {
 			markUnverified(id)
-			panes[w.idx].paneUnverified = true
+			panes[w.idx].markUnverified(id)
 		}
 		if (w.isOpenCode && panes[w.idx].Agent == "") || (w.isInterp && ambig) {
 			markUnverified(panes[w.idx].Tag)
-			panes[w.idx].paneUnverified = true
+			panes[w.idx].markUnverified(panes[w.idx].Tag)
 		}
 	}
 	for i := range panes {
@@ -2906,7 +2917,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 		spec, needPS, envUnverified := prepareTmuxForegroundWithSpecForConfig(&panes[i], names, harnesses, hosts)
 		if spec.splitFailed {
 			markUnverified(panes[i].Tag)
-			panes[i].paneUnverified = true
+			panes[i].markUnverified(panes[i].Tag)
 			continue
 		}
 		if !needPS {
@@ -2920,7 +2931,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 				}
 			}
 			markUnverified(panes[i].Tag)
-			panes[i].paneUnverified = true
+			panes[i].markUnverified(panes[i].Tag)
 			if maybePi && spec.line == "" {
 				expiredPi = true
 				panes[i].paneUnverifiedPi = true
@@ -2999,7 +3010,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 				}
 			}
 			markUnverified(panes[w.idx].Tag)
-			panes[w.idx].paneUnverified = true
+			panes[w.idx].markUnverified(panes[w.idx].Tag)
 			if w.maybePi && w.spec.line == "" {
 				expiredPi = true
 				panes[w.idx].paneUnverifiedPi = true

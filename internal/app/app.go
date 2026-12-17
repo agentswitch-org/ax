@@ -753,7 +753,7 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 	empty := ""
 	for _, s := range picked {
 		key := session.Key(s)
-		locators, inventory, err := adopt.Snapshot(a.mux, all, cfg.HarnessNames())
+		_, locators, inventory, err := adopt.Discover(a.mux, all, cfg.HarnessNames())
 		if err != nil {
 			failed[key] = err
 			continue
@@ -769,6 +769,17 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			}
 		}
 		pane, identified := mux.SessionPane(inventory.Panes, key)
+		if !identified {
+			if lp, ok := inventory.LiveSessions[key]; ok {
+				pane, identified = lp, true
+			}
+		}
+		if identified && s.LivePane == "" && s.Host == "" && pane.SessionID == "" {
+			entry := running[key]
+			if !mux.PaneCmdMayOwnTag(pane, cfg.HarnessNames()) && !(live.Running(entry) && pane.PID == entry.PID) {
+				pane, identified = mux.Pane{}, false
+			}
+		}
 		if s.LivePane != "" {
 			pane, err = adopt.NativePane(inventory, key, cfg.HarnessNames())
 			if err != nil {
@@ -803,15 +814,21 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 		if backend != "tmux" || !wasSession {
 			title = view.Clip(strings.Join(strings.Fields(cmp.Or(s.Name, s.Title, title)), " "), 48)
 		}
-		spec := mux.AgentPlacement{Agent: key, Pane: pane.ID, Title: title}
+		spec := mux.AgentPlacement{Agent: key, Pane: pane.ID, Title: title, Harness: s.Harness}
 		if identified && s.Host != "" {
 			if h, ok := hosts[s.Host]; ok {
 				spec.Endpoint = cmp.Or(pane.Endpoint, mux.RemoteEndpointTagInDir(h, pane.Cwd))
 				spec.RequireEndpoint = pane.Endpoint != ""
 			}
+			spec.NativePID = pane.PID
 		} else if identified && s.Host == "" {
 			spec.NativePID = pane.PID
-			spec.ScreenVerified = pane.ScreenObserved && pane.ScreenThreadID == key
+			if pane.ScreenObserved && pane.ScreenThreadID == key {
+				wantKey, fallbackCwd := key, pane.Cwd
+				spec.VerifyScreen = func(text, cwd string) bool {
+					return adopt.VerifyCodexScreenText(text, cmp.Or(cwd, fallbackCwd), wantKey)
+				}
+			}
 		}
 		if s.LivePane != "" {
 			spec.Agent = pane.SessionID

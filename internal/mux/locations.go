@@ -992,6 +992,19 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 	return merged, firstErr
 }
 
+func paneMatchesUnverifiedSession(p Pane, sessionID string, unverifiedTags map[string]bool, hasExplicitUnv bool) bool {
+	if !unverifiedTags[sessionID] {
+		return false
+	}
+	if hasExplicitUnv && !p.paneUnverified {
+		return false
+	}
+	if p.paneUnverifiedIDs != "" {
+		return p.hasUnverifiedID(sessionID)
+	}
+	return p.Tag == "" || p.Tag == sessionID
+}
+
 func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 	now := time.Now().UTC()
 	persisted, err := editSingleLocationHistory(inv.Scope, func(records map[string]LocationRecord) bool {
@@ -1088,7 +1101,13 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				} else if p.Endpoint == "" && strings.Contains(p.SessionID, "/") {
 					liveUnpinnedPanes[paneEndpointKey{p.Location.Instance, p.ID, p.SessionID}] = true
 				} else if p.SessionID == "" && !p.Shell() && (!hasExplicitUnv || p.paneUnverified) {
-					if strings.Contains(p.Tag, "/") && inv.unverifiedTags[p.Tag] {
+					if p.paneUnverifiedIDs != "" {
+						for uid := range strings.SplitSeq(p.paneUnverifiedIDs, "\x00") {
+							if strings.Contains(uid, "/") && inv.unverifiedTags[uid] {
+								liveUnpinnedPanes[paneEndpointKey{p.Location.Instance, p.ID, uid}] = true
+							}
+						}
+					} else if strings.Contains(p.Tag, "/") && inv.unverifiedTags[p.Tag] {
 						liveUnpinnedPanes[paneEndpointKey{p.Location.Instance, p.ID, p.Tag}] = true
 					} else if p.Tag == "" && p.paneUnverified {
 						liveUnverifiedEmptyTagPanes[paneIDKey{p.Location.Instance, p.ID}] = true
@@ -1256,7 +1275,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 									return p, true
 								}
 							}
-							if isTagUnv && (p.Tag == "" || p.Tag == old.SessionID) && (!hasExplicitUnv || p.paneUnverified) {
+							if isTagUnv && paneMatchesUnverifiedSession(p, old.SessionID, inv.unverifiedTags, hasExplicitUnv) {
 								return p, true
 							}
 						}

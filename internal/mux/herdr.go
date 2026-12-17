@@ -209,12 +209,19 @@ func (h herdr) inventoryFromSnapshotOpts(snap herdrSnapshot, strictProcessInfo b
 }
 
 func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID string, strictProcessInfo bool) (Inventory, string, map[string]Pane, config.Config, error) {
+	inv, lastAttempted, rawByID, cfg, _, _, err := h.inventoryFromSnapshotTargetLastDetail(snap, targetPaneID, strictProcessInfo)
+	return inv, lastAttempted, rawByID, cfg, err
+}
+
+func (h herdr) inventoryFromSnapshotTargetLastDetail(snap herdrSnapshot, targetPaneID string, strictProcessInfo bool) (Inventory, string, map[string]Pane, config.Config, herdrPane, error, error) {
 	inv := h.locations(snap)
 	var panes []Pane
 	rawByID := map[string]Pane{}
+	var targetRaw herdrPane
+	var targetErr error
 	cfg, err := config.Load()
 	if err != nil {
-		return inv, "", rawByID, cfg, err
+		return inv, "", rawByID, cfg, targetRaw, err, err
 	}
 	names := cfg.HarnessNames()
 	hosts := hostreg.Merge(cfg.Hosts)
@@ -238,7 +245,9 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 		if strictProcessInfo && targetPaneID != "" && p.ID == targetPaneID && i > 0 {
 			freshSnap, sErr := h.snapshot()
 			if sErr != nil {
-				inspectErr = errors.Join(inspectErr, fmt.Errorf("refresh Herdr snapshot for pane %s: %w", p.ID, sErr))
+				err := fmt.Errorf("refresh Herdr snapshot for pane %s: %w", p.ID, sErr)
+				inspectErr = errors.Join(inspectErr, err)
+				targetErr = errors.Join(targetErr, err)
 				continue
 			}
 			found := false
@@ -250,6 +259,7 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 				}
 			}
 			if !found {
+				targetErr = fmt.Errorf("Herdr source pane %s no longer exists", targetPaneID)
 				continue
 			}
 			freshInv := h.locations(freshSnap)
@@ -259,15 +269,25 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 			}
 			running = live.Snapshot()
 		}
+		if targetPaneID != "" && p.ID == targetPaneID {
+			targetRaw = p
+		}
 		loc := Location{Instance: h.socket, SessionID: p.Workspace, WindowID: p.Tab}
 		record, ok := inv.Windows[loc.Key()]
 		if !ok {
+			if targetPaneID != "" && p.ID == targetPaneID {
+				targetErr = fmt.Errorf("Herdr destination disappeared for pane %s", p.ID)
+			}
 			continue
 		}
 		lastAttempted = p.ID
 		pane, err := h.inspect(p, names, hosts, running, strictProcessInfo)
 		if err != nil {
-			inspectErr = errors.Join(inspectErr, fmt.Errorf("inspect Herdr pane %s: %w", p.ID, err))
+			iErr := fmt.Errorf("inspect Herdr pane %s: %w", p.ID, err)
+			inspectErr = errors.Join(inspectErr, iErr)
+			if targetPaneID != "" && p.ID == targetPaneID {
+				targetErr = errors.Join(targetErr, iErr)
+			}
 			continue
 		}
 		pane.Location = record.Location
@@ -282,7 +302,7 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 				inv.unverifiedTags = map[string]bool{}
 			}
 			inv.unverifiedTags[id] = true
-			pane.paneUnverified = true
+			pane.markUnverified(id)
 		}
 		if pane.unverifiedStart || (pane.PID > 0 && strings.TrimSpace(pane.Start) == "") {
 			if pane.unverifiedStart {
@@ -315,7 +335,7 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 	}
 	inv.Finalize(panes, names, cfg.Harnesses)
 	inv.Complete = inspectErr == nil
-	return inv, lastAttempted, rawByID, cfg, inspectErr
+	return inv, lastAttempted, rawByID, cfg, targetRaw, targetErr, inspectErr
 }
 
 func hasEnabledHarnessAdapter(cfg config.Config) bool {
@@ -1747,7 +1767,7 @@ func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location,
 	return h.placeAgentOpts(dst, a, focus, false)
 }
 
-func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a AgentPlacement, postMove bool, expectedPID int, harnesses []config.Harness, hosts []config.Host) (herdrPane, Pane, error) {
+func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a AgentPlacement, postMove bool, expectedPID int, preMoveEP string, readScreen func(string) (string, error), cfg config.Config, hosts []config.Host) (herdrPane, Pane, error) {
 	var src herdrPane
 	foundRaw := false
 	for _, p := range snap.Panes {
@@ -1789,7 +1809,14 @@ func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a Age
 			return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
 		}
 		if postMove && paneID != a.Pane && rawTag == "" {
-			if expectedPID <= 0 || !foundLive || livePane.PID != expectedPID || livePane.Shell() || !herdrPaneMatchesRemoteTransport(livePane, a.Agent, hosts) {
+			if expectedPID <= 0 || !foundLive || livePane.PID != expectedPID || livePane.Shell() {
+				return herdrPane{}, Pane{}, errors.New("cannot verify moved Herdr remote pane")
+			}
+			checkPane := livePane
+			if checkPane.Endpoint == "" {
+				checkPane.Endpoint = cmp.Or(preMoveEP, a.Endpoint)
+			}
+			if !herdrPaneMatchesRemoteTransport(checkPane, a.Agent, hosts) {
 				return herdrPane{}, Pane{}, errors.New("cannot verify moved Herdr remote pane")
 			}
 			return src, livePane, nil
@@ -1812,16 +1839,25 @@ func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a Age
 		return src, livePane, nil
 	}
 	if livePane.SessionID != "" {
-		if a.ScreenVerified && !livePane.SessionVerified && isCodexPaneForConfig(livePane, nil, harnesses) && a.NativePID > 0 && livePane.PID == a.NativePID {
-			return src, livePane, nil
+		if a.VerifyScreen != nil && readScreen != nil && !livePane.SessionVerified && isCodexPaneForConfig(livePane, nil, cfg.Harnesses) && a.NativePID > 0 && livePane.PID == a.NativePID {
+			text, sErr := readScreen(paneID)
+			if sErr == nil && a.VerifyScreen(text, livePane.Cwd) {
+				return src, livePane, nil
+			}
 		}
 		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
 	}
-	if isOpenCodePaneForConfig(livePane, nil, harnesses) || isFormatPaneForConfig(livePane, nil, harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
+	if isOpenCodePaneForConfig(livePane, nil, cfg.Harnesses) || isFormatPaneForConfig(livePane, nil, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
 		return herdrPane{}, Pane{}, errors.New("Herdr pane has no active Session")
 	}
 	if rawTag != "" && rawTag != a.Agent {
 		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
+	}
+	if a.Harness != "" && !PaneCmdMayOwnTag(livePane, cfg.HarnessNames()) {
+		entry := live.Snapshot()[a.Agent]
+		if !live.Running(entry) || livePane.PID != entry.PID {
+			return herdrPane{}, Pane{}, errors.New("Herdr pane is no longer running expected harness")
+		}
 	}
 	if p, ok := SessionPane(inv.Panes, a.Agent); ok && p.ID != paneID {
 		return herdrPane{}, Pane{}, errors.New("Herdr Session moved to another pane")
@@ -1836,10 +1872,20 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	}
 	var inv Inventory
 	var preCfg config.Config
+	var preTargetRaw herdrPane
 	if a.Pane != "" {
-		inv, _, _, preCfg, err = h.inventoryFromSnapshotTargetLast(snap, "", true)
-		if err != nil {
-			return Location{}, err
+		var targetErr error
+		inv, _, _, preCfg, preTargetRaw, targetErr, _ = h.inventoryFromSnapshotTargetLastDetail(snap, a.Pane, true)
+		if targetErr != nil {
+			return Location{}, targetErr
+		}
+		if preTargetRaw.ID == a.Pane {
+			for i := range snap.Panes {
+				if snap.Panes[i].ID == a.Pane {
+					snap.Panes[i] = preTargetRaw
+					break
+				}
+			}
 		}
 	} else {
 		inv = h.locations(snap)
@@ -1870,7 +1916,7 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 			return Location{}, err
 		}
 	} else {
-		preSrc, preLive, vErr := verifyHerdrMovePane(snap, inv, a.Pane, a, false, 0, preCfg.Harnesses, hostreg.Merge(preCfg.Hosts))
+		preSrc, preLive, vErr := verifyHerdrMovePane(snap, inv, a.Pane, a, false, 0, "", h.ReadScreen, preCfg, hostreg.Merge(preCfg.Hosts))
 		if vErr != nil {
 			return Location{}, vErr
 		}
@@ -1920,10 +1966,20 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		return Location{}, err
 	}
 	var postCfg config.Config
+	var postTargetRaw herdrPane
 	if a.Pane != "" {
-		inv, _, _, postCfg, err = h.inventoryFromSnapshotTargetLast(snap, "", true)
-		if err != nil {
-			return Location{}, err
+		var targetErr error
+		inv, _, _, postCfg, postTargetRaw, targetErr, _ = h.inventoryFromSnapshotTargetLastDetail(snap, pane.ID, true)
+		if targetErr != nil {
+			return Location{}, targetErr
+		}
+		if postTargetRaw.ID == pane.ID {
+			for i := range snap.Panes {
+				if snap.Panes[i].ID == pane.ID {
+					snap.Panes[i] = postTargetRaw
+					break
+				}
+			}
 		}
 	} else {
 		inv = h.locations(snap)
@@ -1936,7 +1992,7 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	var postSrc herdrPane
 	var postLive Pane
 	if a.Pane != "" {
-		postSrc, postLive, err = verifyHerdrMovePane(snap, inv, pane.ID, a, true, preMovePID, postCfg.Harnesses, hostreg.Merge(postCfg.Hosts))
+		postSrc, postLive, err = verifyHerdrMovePane(snap, inv, pane.ID, a, true, preMovePID, preMoveEP, h.ReadScreen, postCfg, hostreg.Merge(postCfg.Hosts))
 		if err != nil {
 			return Location{}, err
 		}

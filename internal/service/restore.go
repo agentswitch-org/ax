@@ -2197,12 +2197,12 @@ func parseScrollbackAXAttachDetached(args []string) bool {
 	return false
 }
 
-func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
+func scrollbackResumeCommandIDs(line, paneCwd string) ([]string, bool, bool) {
 	cmdText, hasPrompt := stripScrollbackPromptPrefix(line)
 	if cmdText == "" {
 		return nil, hasPrompt, false
 	}
-	commands, safe, opaque, err := shell.ScrollbackResumeCommands(cmdText)
+	commands, safe, opaque, err := shell.ScrollbackResumeCommandsInDir(cmdText, paneCwd)
 	if err != nil {
 		return nil, hasPrompt, false
 	}
@@ -2358,7 +2358,7 @@ func matchSessionFromScrollback(
 			return id, "matched session id in resurrected scrollback", true
 		}
 		if !isCodexTUIPromptOrStatusLine(line) {
-			ids, hasPrompt, ambiguous := scrollbackResumeCommandIDs(line)
+			ids, hasPrompt, ambiguous := scrollbackResumeCommandIDs(line, paneCwd)
 			if hasPrompt || isPrecededByResumeHint(lines, i) {
 				if ambiguous {
 					return "", "", true

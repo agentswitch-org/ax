@@ -17,6 +17,7 @@ import (
 
 type appRestoreTestMux struct {
 	inv       mux.Inventory
+	screens   map[string]string
 	winCalls  []mux.AgentPlacement
 	openCalls []struct {
 		dir      string
@@ -61,6 +62,9 @@ func (m *appRestoreTestMux) RestoreWindow(_ mux.Location, req mux.AgentPlacement
 func (m *appRestoreTestMux) PlaceAgent(dst mux.Location, req mux.AgentPlacement) (mux.Location, error) {
 	m.winCalls = append(m.winCalls, req)
 	return dst, nil
+}
+func (m *appRestoreTestMux) ReadScreen(target string) (string, error) {
+	return m.screens[target], nil
 }
 
 func TestAppRunPickerRestoreRestoresConfirmedRemoteSubagent(t *testing.T) {
@@ -514,4 +518,49 @@ exit 0
 			t.Fatalf("expected sshTmuxRouteWithInventory to block PID-only match when unverifiedPi is set, got argv=%q", argv)
 		}
 	})
+}
+
+func TestCodexRoundFortyThreePlaceSessionsUsesDiscoverAndVerifyScreen(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	repo := t.TempDir()
+	idA := "019aa999-1111-7222-8333-444444444441"
+	idB := "019bb999-1111-7222-8333-444444444442"
+	srcLoc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "src"}
+	dstLoc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "dst"}
+	rm := &appRestoreTestMux{
+		inv: mux.Inventory{
+			Scope:    "tmux:/tmp/r43-place-discover.sock",
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				srcLoc.Key(): {Location: srcLoc, WindowIndex: 1},
+				dstLoc.Key(): {Location: dstLoc, WindowIndex: 2},
+			},
+			Panes: []mux.Pane{{
+				Location: srcLoc, ID: "%5", Window: "@1", Locator: "work:1.0",
+				Cmd: "codex", Agent: "codex", Cwd: repo, PID: 7777,
+				Tag: idA, SessionID: idA, SessionVerified: false,
+			}},
+		},
+		screens: map[string]string{
+			"%5": "› \n  gpt-5.4 high · " + repo + " · " + idB + "\n  ? for shortcuts\n",
+		},
+	}
+	sessA := session.Session{Details: session.Details{ID: idA, Harness: "codex", Dir: repo, Title: "A"}}
+	sessB := session.Session{Details: session.Details{ID: idB, Harness: "codex", Dir: repo, Title: "B"}}
+	a := App{mux: rm}
+	cfg := config.Default()
+	_, failed := a.placeSessions(cfg, []session.Session{sessB}, []session.Session{sessA, sessB}, dstLoc)
+	if len(failed) != 0 {
+		t.Fatalf("placeSessions failed: %+v", failed)
+	}
+	if len(rm.winCalls) != 1 || rm.winCalls[0].Pane != "%5" || rm.winCalls[0].Command != "" {
+		t.Fatalf("expected placeSessions to move live screen-switched Codex pane %%5 instead of launching duplicate, got %+v", rm.winCalls)
+	}
+	if rm.winCalls[0].VerifyScreen == nil || !rm.winCalls[0].VerifyScreen(rm.screens["%5"], repo) {
+		t.Fatal("expected VerifyScreen callback to verify live screen displaying idB")
+	}
+	if rm.winCalls[0].VerifyScreen("› \n  gpt-5.4 high · "+repo+" · 019cc999-1111-7222-8333-444444444443\n  ? for shortcuts\n", repo) {
+		t.Fatal("expected VerifyScreen callback to reject screen switched to idC")
+	}
 }

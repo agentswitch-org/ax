@@ -2544,9 +2544,15 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 			NativePID:       livePane.PID,
 			Endpoint:        livePane.Endpoint,
 			RequireEndpoint: livePane.Endpoint != "",
-			ScreenVerified:  livePane.ScreenObserved && livePane.ScreenThreadID == key,
+			Harness:         sess.Harness,
 			Title:           view.WindowTitle(sess, mux.BackendName(m, cfg)),
 			Dir:             sess.Dir,
+		}
+		if livePane.ID != "" && livePane.ScreenObserved && livePane.ScreenThreadID == key {
+			wantKey, fallbackCwd := key, livePane.Cwd
+			req.VerifyScreen = func(text, cwd string) bool {
+				return adopt.VerifyCodexScreenText(text, cmp.Or(cwd, fallbackCwd), wantKey)
+			}
 		}
 		if livePane.ID == "" {
 			if locators[key] != "" || s.wasRecentlyOpened(key) {

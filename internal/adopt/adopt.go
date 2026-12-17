@@ -641,6 +641,18 @@ func CodexScreenThreadID(mx mux.Multiplexer, p mux.Pane, names map[string]bool) 
 	return resolvedID, nil
 }
 
+func VerifyCodexScreenText(text, cwd, wantID string) bool {
+	if text == "" || wantID == "" {
+		return false
+	}
+	sample := codexScreen(text)
+	resolvedID := sample.threadID
+	if resolvedID == "" && len(sample.threadTitles) > 0 && cwd != "" {
+		resolvedID = matchCodexLoadedThreadCandidates(codexLoadedThreadsFn(), cwd, sample.threadTitles)
+	}
+	return resolvedID == wantID
+}
+
 func VerifyPaneSession(mx mux.Multiplexer, p mux.Pane, expectedID string, names map[string]bool) error {
 	if expectedID == "" {
 		return nil

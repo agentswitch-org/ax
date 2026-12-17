@@ -535,7 +535,15 @@ func applySetFailFast(argv []string, errexit, nounset *bool) bool {
 }
 
 func ScrollbackResumeCommands(source string) ([][]string, bool, bool, error) {
-	return scrollbackResumeCommands(source, 0, false, false, shellEnvState{})
+	return ScrollbackResumeCommandsInDir(source, "")
+}
+
+func ScrollbackResumeCommandsInDir(source, dir string) ([][]string, bool, bool, error) {
+	var initEnv shellEnvState
+	if trimmed := strings.TrimSpace(dir); trimmed != "" {
+		initEnv.curWD = filepath.Clean(trimmed)
+	}
+	return scrollbackResumeCommands(source, 0, false, false, initEnv)
 }
 
 func unwrapExecEnvPrefixesIdx(argv []string) (int, bool) {
@@ -795,9 +803,18 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 				case "cd":
 					if len(unwrapped) >= 2 {
 						dirArg := unwrapped[len(unwrapped)-1]
-						if !strings.HasPrefix(dirArg, "-") && dirArg != "" {
+						if _, lit := staticWord(unwrappedWords[len(unwrappedWords)-1]); !lit {
+							st.envSt.curWD = ""
+							st.envSt.unknownWD = true
+						} else if !strings.HasPrefix(dirArg, "-") && dirArg != "" {
 							applyShellChdir(&st.envSt, dirArg)
+						} else {
+							st.envSt.curWD = ""
+							st.envSt.unknownWD = true
 						}
+					} else {
+						st.envSt.curWD = ""
+						st.envSt.unknownWD = true
 					}
 					return false
 				case "eval":
@@ -1408,6 +1425,7 @@ type shellEnvState struct {
 	altPath     string
 	curWD       string
 	unknownPath bool
+	unknownWD   bool
 }
 
 func cloneProcessEnvMap() map[string]string {
@@ -1422,7 +1440,7 @@ func cloneProcessEnvMap() map[string]string {
 }
 
 func cloneShellEnvState(st shellEnvState) shellEnvState {
-	out := shellEnvState{altPath: st.altPath, curWD: st.curWD, unknownPath: st.unknownPath}
+	out := shellEnvState{altPath: st.altPath, curWD: st.curWD, unknownPath: st.unknownPath, unknownWD: st.unknownWD}
 	if st.envMap != nil {
 		out.envMap = make(map[string]string, len(st.envMap))
 		for k, v := range st.envMap {
@@ -1439,17 +1457,18 @@ func applyShellChdir(st *shellEnvState, dir string) {
 	}
 	if filepath.IsAbs(d) {
 		st.curWD = filepath.Clean(d)
+		st.unknownWD = false
+		return
+	}
+	if st.unknownWD {
 		return
 	}
 	base := st.curWD
 	if base == "" {
-		base, _ = os.Getwd()
+		st.unknownWD = true
+		return
 	}
-	if base != "" {
-		st.curWD = filepath.Clean(filepath.Join(base, d))
-	} else {
-		st.curWD = filepath.Clean(d)
-	}
+	st.curWD = filepath.Clean(filepath.Join(base, d))
 }
 
 func envStateFromAssigns(assigns []*syntax.Assign) shellEnvState {
@@ -1484,20 +1503,23 @@ func mergeEnvAssigns(base shellEnvState, assigns []*syntax.Assign) shellEnvState
 	return st
 }
 
-func searchShellEnvPathList(tok, pathList, curWD string) string {
+func searchShellEnvPathList(tok, pathList, curWD string, unknownWD bool) (string, bool) {
 	for _, dir := range filepath.SplitList(pathList) {
 		if dir == "" {
 			dir = "."
 		}
-		if !filepath.IsAbs(dir) && curWD != "" {
+		if !filepath.IsAbs(dir) {
+			if unknownWD || curWD == "" {
+				return "", true
+			}
 			dir = filepath.Join(curWD, dir)
 		}
 		cand := filepath.Join(dir, tok)
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return filepath.Clean(cand)
+			return filepath.Clean(cand), false
 		}
 	}
-	return ""
+	return "", false
 }
 
 func envRejectsDashP(envToken string, st *shellEnvState) (bool, bool) {
@@ -1523,36 +1545,45 @@ func envRejectsDashP(envToken string, st *shellEnvState) (bool, bool) {
 		return true, false
 	}
 	resolved := ""
+	indeterminate := false
 	curWD := ""
 	altPath := ""
 	unknownPath := false
+	unknownWD := false
 	var envMap map[string]string
 	if st != nil {
 		curWD = st.curWD
 		altPath = st.altPath
 		unknownPath = st.unknownPath
+		unknownWD = st.unknownWD
 		envMap = st.envMap
 	}
 	if strings.ContainsAny(tok, `/\`) {
-		if !filepath.IsAbs(tok) && curWD != "" {
+		if !filepath.IsAbs(tok) {
+			if unknownWD || curWD == "" {
+				return true, true
+			}
 			resolved = filepath.Clean(filepath.Join(curWD, tok))
 		} else {
 			resolved = filepath.Clean(tok)
 		}
 	} else if altPath != "" {
-		resolved = searchShellEnvPathList(tok, altPath, curWD)
+		resolved, indeterminate = searchShellEnvPathList(tok, altPath, curWD, unknownWD)
 	} else if unknownPath {
 		return true, true
 	} else if envMap != nil {
 		if pathVal, ok := envMap["PATH"]; ok {
-			resolved = searchShellEnvPathList(tok, pathVal, curWD)
+			resolved, indeterminate = searchShellEnvPathList(tok, pathVal, curWD, unknownWD)
 		} else if runtime.GOOS != "windows" {
-			resolved = searchShellEnvPathList(tok, "/usr/bin:/bin:/usr/sbin:/sbin", curWD)
+			resolved, indeterminate = searchShellEnvPathList(tok, "/usr/bin:/bin:/usr/sbin:/sbin", curWD, unknownWD)
 		}
-	} else if curWD != "" {
-		resolved = searchShellEnvPathList(tok, os.Getenv("PATH"), curWD)
+	} else if curWD != "" || unknownWD {
+		resolved, indeterminate = searchShellEnvPathList(tok, os.Getenv("PATH"), curWD, unknownWD)
 	} else if found, err := exec.LookPath(tok); err == nil {
 		resolved = filepath.Clean(found)
+	}
+	if indeterminate {
+		return true, true
 	}
 	if resolved == "" && runtime.GOOS != "windows" {
 		return true, false

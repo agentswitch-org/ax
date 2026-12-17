@@ -76,14 +76,37 @@ type Pane struct {
 	HistorySize                   int
 	PID                           int
 	rootPID                       int
+	rawCmd                        string
 	Dead                          bool
 	SessionVerified               bool
 	fgRejected                    bool
 	unverifiedStart               bool
 	paneUnverified                bool
+	paneUnverifiedIDs             string
 	paneUnverifiedPi              bool
 	foreignTag                    string
 	fgCwd                         string
+}
+
+func (p *Pane) markUnverified(id string) {
+	p.paneUnverified = true
+	if id == "" {
+		return
+	}
+	if p.paneUnverifiedIDs == "" {
+		p.paneUnverifiedIDs = id
+		return
+	}
+	if !p.hasUnverifiedID(id) {
+		p.paneUnverifiedIDs += "\x00" + id
+	}
+}
+
+func (p Pane) hasUnverifiedID(id string) bool {
+	if p.paneUnverifiedIDs == "" || id == "" {
+		return false
+	}
+	return strings.Contains("\x00"+p.paneUnverifiedIDs+"\x00", "\x00"+id+"\x00")
 }
 
 func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
@@ -411,7 +434,7 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			}
 			continue
 		}
-		if (p.ID == id || (!strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd))) && idFallback.Locator == "" {
+		if (p.ID == id || (!strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) && p.Agent != "pi" && p.Agent != "opencode" && !strings.EqualFold(p.Cmd, "pi") && !strings.EqualFold(p.Cmd, "opencode"))) && idFallback.Locator == "" {
 			idFallback = p
 		}
 	}
@@ -1384,6 +1407,7 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 			Tag:         strings.TrimSpace(f[5]),
 			Endpoint:    endpoint,
 			Cmd:         f[6],
+			rawCmd:      f[6],
 			Cwd:         f[7],
 			Title:       paneTitle,
 			TTY:         f[10],
@@ -1422,7 +1446,7 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 				inv.unverifiedTags = map[string]bool{}
 			}
 			inv.unverifiedTags[ps[i].Tag] = true
-			ps[i].paneUnverified = true
+			ps[i].markUnverified(ps[i].Tag)
 		}
 	}
 	IdentifyPanes(ps, cfg.Harnesses)

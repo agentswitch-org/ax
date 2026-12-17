@@ -224,7 +224,7 @@ func (t desktopTerminal) paneWithHosts(loc Location, names map[string]bool, host
 		if matched, unv := herdrPaneMatchesRemoteTransportStatus(p, p.Tag, p.Tag, hosts); matched {
 			p.SessionID = p.Tag
 		} else if unv {
-			p.paneUnverified = true
+			p.markUnverified(p.Tag)
 		} else if paneLooksLikeForeignRemoteAttach(p, p.Tag, hosts) {
 			p.foreignTag = p.Tag
 		}
