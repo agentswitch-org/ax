@@ -202,7 +202,28 @@ func TestCodexSharedDaemonLinksByUniqueFooterTitle(t *testing.T) {
 	}
 
 	piPane := mux.Pane{ID: "%9", Cmd: "pi", Agent: "pi", PID: 412, SessionID: "unindexed-pi-1", Tag: "unindexed-pi-1", Location: mux.Location{Instance: "100:1", SessionID: "$0", WindowID: "@1"}}
-	if err := VerifyNativePane(m, piPane, piPane, map[string]bool{"pi": true}); err != nil {
+	if err := VerifyNativePane(m, piPane, "", piPane, map[string]bool{"pi": true}); err != nil {
 		t.Fatalf("expected unchanged native Pi pane with unindexed SessionID to pass VerifyNativePane: %v", err)
+	}
+
+	relabeledCodex := mux.Pane{ID: "%35", Cmd: "codex", Agent: "custom-ext", SessionID: idB, Tag: idB, Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+	m.screen = "› prompt\n\n──────────────\n  " + idA + " · fixture-model default"
+	if err := VerifyPaneSession(m, relabeledCodex, idB, map[string]bool{"codex": true}); err == nil {
+		t.Fatal("expected relabeled Agent on Cmd=codex pane still to enforce Codex screen verification")
+	}
+
+	unindexedUUID := "019cc111-2222-7333-8444-555555555555"
+	nativeCodex := mux.Pane{ID: "%35", Cmd: "codex", Agent: "codex", PID: 901, Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+	m.screen = "› prompt\n\n──────────────\n  " + unindexedUUID + " · fixture-model default"
+	origScreenID, err := CodexScreenThreadID(m, nativeCodex, map[string]bool{"codex": true})
+	if err != nil || origScreenID != unindexedUUID {
+		t.Fatalf("CodexScreenThreadID = %q, %v; want %q", origScreenID, err, unindexedUUID)
+	}
+	if err := VerifyNativePane(m, nativeCodex, origScreenID, nativeCodex, map[string]bool{"codex": true}); err != nil {
+		t.Fatalf("expected unchanged unindexed native Codex thread to pass VerifyNativePane: %v", err)
+	}
+	m.screen = "Approve command? [y/n]"
+	if err := VerifyNativePane(m, nativeCodex, origScreenID, nativeCodex, map[string]bool{"codex": true}); err == nil {
+		t.Fatal("expected unindexed native Codex approval prompt without FD verification to fail VerifyNativePane")
 	}
 }

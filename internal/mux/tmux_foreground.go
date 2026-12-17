@@ -243,7 +243,7 @@ func applyTmuxForegroundListing(p *Pane, listing string, names map[string]bool, 
 		return
 	}
 	p.Agent, p.PID = name, pid
-	if name == "opencode" || (p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && name != "grok") {
+	if isOpenCodePane(*p, names) || (p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && name != "grok") {
 		p.SessionID = paneSessionID(*p, names, true)
 	}
 	if attach != "" {

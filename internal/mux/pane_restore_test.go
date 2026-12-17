@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 )
 
 func TestRememberLocationsCrashSafePaneOccupancy(t *testing.T) {
@@ -706,6 +708,7 @@ func TestHerdrWindowAndSplitRestoreSerializeOnPlacementLock(t *testing.T) {
 }
 
 func TestUpgradeEnvTransportAndBackgroundPSFailClosedAndHerdrHarnessSwitch(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake ps")
 	}
@@ -884,6 +887,45 @@ esac
 	if isRestoreWrapperPaneForEndpoint(Pane{Tag: "ses_a", SessionID: "", Cmd: "opencode", Start: ocSpill}, "ses_a", "") {
 		t.Fatal("expected restored OpenCode pane on home screen not to suppress ses_a")
 	}
+	piSpill := "/bin/sh /tmp/" + restoreWrapperMarker("pi-a") + "123.sh"
+	if isRestoreWrapperPaneForEndpoint(Pane{Tag: "pi-a", SessionID: "", Cmd: "node", Start: piSpill}, "pi-a", "") {
+		t.Fatal("expected restored Pi node pane with cleared SessionID not to suppress pi-a")
+	}
+
+	ocPID := os.Getpid()
+	if !live.ProcessStartedAt(ocPID).IsZero() {
+		ocRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "opencode-tui")
+		if err := os.MkdirAll(ocRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ocRouteDir, strconv.Itoa(ocPID)), []byte("ses_bun_live"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bunPane := Pane{ID: "p-bun", Cmd: "bun", Start: "bun /fixture/bin/opencode", PID: ocPID}
+		ownsBun, _ := herdrPaneOwnsSessionStatus(bunPane, herdrPane{ID: "p-bun"}, "ses_bun_live", map[string]bool{"opencode": true}, nil, nil, nil)
+		if !ownsBun {
+			t.Fatal("expected herdrPaneOwnsSessionStatus to recognize interpreter-launched bun opencode route")
+		}
+	}
+
+	moveWinScope := "tmux:/tmp/follow-moved-win-ep.sock"
+	srcWin := Location{Instance: "100:1", SessionID: "$1", Session: "s1", WindowID: "@7", Window: "rem"}
+	dstWin := Location{Instance: "100:1", SessionID: "$2", Session: "s2", WindowID: "@7", Window: "rem"}
+	mwInit := Inventory{Scope: moveWinScope, Complete: false, Windows: map[string]LocationRecord{}}
+	mwInit.RecordPaneBinding(Pane{Location: srcWin, WindowIndex: 1, PaneIndex: 0, ID: "%5", Cwd: t.TempDir(), Endpoint: "ep-src"}, "podbox/rem-1", "ssh", false, time.Now().UTC())
+	mwInit.RecordPaneBinding(Pane{Location: dstWin, WindowIndex: 1, PaneIndex: 1, ID: "%6", Cwd: t.TempDir()}, "local-other", "claude", false, time.Now().UTC())
+	if _, err := RememberLocations(mwInit); err != nil {
+		t.Fatal(err)
+	}
+	mwAfter := Inventory{Scope: moveWinScope, Complete: true, completeTmux: true, Windows: map[string]LocationRecord{}}
+	mwAfter.RecordPaneBinding(Pane{Location: dstWin, WindowIndex: 1, PaneIndex: 0, ID: "%5", Cwd: t.TempDir(), Endpoint: ""}, "podbox/rem-1", "ssh", false, time.Now().UTC())
+	mwSaved, err := RememberLocations(mwAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mwSaved[dstWin.Key()].Panes; len(got) != 1 || got[0].Endpoint != "ep-src" {
+		t.Fatalf("expected followMovedWindows with pre-existing destination pane record to preserve ep-src, got %+v", got)
+	}
 
 	if runtime.GOOS != "windows" {
 		sockDir, err := os.MkdirTemp("/tmp", "axhp-*")
@@ -895,7 +937,8 @@ esac
 		ln, err := net.Listen("unix", sockPath)
 		if err == nil {
 			defer ln.Close()
-			var sentCount atomic.Int32
+			var sendInputCount atomic.Int32
+			var sendKeysCount atomic.Int32
 			var procMode atomic.Int32
 			var procCalls atomic.Int32
 			go func() {
@@ -909,7 +952,7 @@ esac
 						dec := json.NewDecoder(c)
 						enc := json.NewEncoder(c)
 						var req struct {
-							ID     any    `json:"id"`
+							ID     string `json:"id"`
 							Method string `json:"method"`
 						}
 						if dec.Decode(&req) != nil {
@@ -918,14 +961,13 @@ esac
 						switch req.Method {
 						case "session.snapshot":
 							_ = enc.Encode(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      req.ID,
+								"id": req.ID,
 								"result": map[string]any{
 									"snapshot": map[string]any{
-										"workspaces": []map[string]any{{"id": "w1", "label": "work"}},
-										"tabs":       []map[string]any{{"id": "t1", "workspace_id": "w1", "label": "dev"}},
+										"workspaces": []map[string]any{{"workspace_id": "w1", "label": "work"}},
+										"tabs":       []map[string]any{{"tab_id": "t1", "workspace_id": "w1", "label": "dev"}},
 										"panes": []map[string]any{{
-											"id":            "p1",
+											"pane_id":       "p1",
 											"workspace_id":  "w1",
 											"tab_id":        "t1",
 											"agent":         "claude",
@@ -938,36 +980,50 @@ esac
 						case "pane.process_info":
 							call := procCalls.Add(1)
 							mode := procMode.Load()
-							if mode == 0 {
+							switch mode {
+							case 0:
 								_ = enc.Encode(map[string]any{
-									"jsonrpc": "2.0",
-									"id":      req.ID,
-									"error":   map[string]any{"code": -32000, "message": "process info unavailable"},
+									"id":    req.ID,
+									"error": map[string]any{"code": "unavailable", "message": "process info unavailable"},
 								})
-							} else if call%2 == 1 {
+							case 1:
 								_ = enc.Encode(map[string]any{
-									"jsonrpc": "2.0",
-									"id":      req.ID,
+									"id": req.ID,
 									"result": map[string]any{
 										"process_info": map[string]any{
-											"processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": "claude --resume sess-a"}},
+											"foreground_processes": []map[string]any{{"pid": 555, "name": "vim", "cmdline": "vim notes.txt"}},
 										},
 									},
 								})
-							} else {
+							case 2:
+								cmd := "claude --resume sess-a"
+								if call >= 2 {
+									cmd = "claude --resume sess-b"
+								}
 								_ = enc.Encode(map[string]any{
-									"jsonrpc": "2.0",
-									"id":      req.ID,
+									"id": req.ID,
 									"result": map[string]any{
 										"process_info": map[string]any{
-											"processes": []map[string]any{{"pid": 555, "name": "vim", "cmdline": "vim notes.txt"}},
+											"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd}},
+										},
+									},
+								})
+							case 3:
+								_ = enc.Encode(map[string]any{
+									"id": req.ID,
+									"result": map[string]any{
+										"process_info": map[string]any{
+											"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "2.1.42 --resume sess-a"}},
 										},
 									},
 								})
 							}
-						case "pane.send_input", "pane.send_keys":
-							sentCount.Add(1)
-							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+						case "pane.send_input":
+							sendInputCount.Add(1)
+							_ = enc.Encode(map[string]any{"id": req.ID, "result": map[string]any{}})
+						case "pane.send_keys":
+							sendKeysCount.Add(1)
+							_ = enc.Encode(map[string]any{"id": req.ID, "result": map[string]any{}})
 						}
 					}(conn)
 				}
@@ -980,12 +1036,24 @@ esac
 				t.Fatal("expected Herdr InterruptVerified to fail when process_info fails")
 			}
 			procMode.Store(1)
-			procCalls.Store(0)
-			if err := h.SendVerified("p1", "sess-a", "never send when foreground switched to vim at same PID", true); err == nil {
-				t.Fatal("expected Herdr SendVerified to fail when second process_info reports vim at same PID")
+			if err := h.SendVerified("p1", "sess-a", "never send to vim", true); err == nil {
+				t.Fatal("expected Herdr SendVerified to fail when foreground is vim")
 			}
-			if sentCount.Load() != 0 {
-				t.Fatalf("expected zero Herdr send calls after process_info failure or vim switch, got %d", sentCount.Load())
+			if sendInputCount.Load() != 0 || sendKeysCount.Load() != 0 {
+				t.Fatalf("expected zero Herdr sends after error/vim, input=%d keys=%d", sendInputCount.Load(), sendKeysCount.Load())
+			}
+			procMode.Store(2)
+			procCalls.Store(0)
+			if err := h.SendVerified("p1", "sess-a", "abort before enter on session switch", true); err == nil {
+				t.Fatal("expected Herdr SendVerified to abort Enter when foreground switched from sess-a to sess-b at same PID")
+			}
+			if sendKeysCount.Load() != 0 {
+				t.Fatalf("expected zero Enter keys sent after same-PID session switch, got %d", sendKeysCount.Load())
+			}
+			procMode.Store(3)
+			procCalls.Store(0)
+			if err := h.SendVerified("p1", "sess-a", "deliver to versioned claude", true); err != nil {
+				t.Fatalf("expected versioned Claude 2.1.42 send to succeed: %v", err)
 			}
 		}
 	}

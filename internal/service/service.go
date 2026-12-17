@@ -2102,8 +2102,12 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 			return adopt.VerifyPaneSession(m, p, expectedSessionID, harnessNames)
 		}
 	} else if isNativeTarget {
+		origCodexID, cErr := adopt.CodexScreenThreadID(m, origNativePane, harnessNames)
+		if cErr != nil {
+			return cErr
+		}
 		verify = func(p mux.Pane) error {
-			return adopt.VerifyNativePane(m, origNativePane, p, harnessNames)
+			return adopt.VerifyNativePane(m, origNativePane, origCodexID, p, harnessNames)
 		}
 	}
 	if opts.Interrupt {

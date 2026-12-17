@@ -186,14 +186,22 @@ func (h herdr) locations(s herdrSnapshot) Inventory {
 }
 
 func (h herdr) Inventory() (Inventory, error) {
+	return h.inventory(false)
+}
+
+func (h herdr) inventory(strictProcessInfo bool) (Inventory, error) {
 	snap, err := h.snapshot()
 	if err != nil {
 		return h.locations(snap), err
 	}
-	return h.inventoryFromSnapshot(snap)
+	return h.inventoryFromSnapshotOpts(snap, strictProcessInfo)
 }
 
 func (h herdr) inventoryFromSnapshot(snap herdrSnapshot) (Inventory, error) {
+	return h.inventoryFromSnapshotOpts(snap, false)
+}
+
+func (h herdr) inventoryFromSnapshotOpts(snap herdrSnapshot, strictProcessInfo bool) (Inventory, error) {
 	inv := h.locations(snap)
 	var panes []Pane
 	cfg, err := config.Load()
@@ -210,7 +218,7 @@ func (h herdr) inventoryFromSnapshot(snap herdrSnapshot) (Inventory, error) {
 		if !ok {
 			continue
 		}
-		pane, err := h.inspect(p, names, hosts, running)
+		pane, err := h.inspect(p, names, hosts, running, strictProcessInfo)
 		if err != nil {
 			inspectErr = errors.Join(inspectErr, fmt.Errorf("inspect Herdr pane %s: %w", p.ID, err))
 			continue
@@ -286,9 +294,9 @@ func (h herdr) currentPane() string {
 	return h.caller(snap).ID
 }
 
-func (h herdr) inspect(p herdrPane, names map[string]bool, hosts []config.Host, running map[string]live.Entry) (Pane, error) {
+func (h herdr) inspect(p herdrPane, names map[string]bool, hosts []config.Host, running map[string]live.Entry, strictProcessInfo bool) (Pane, error) {
 	info, err := h.processInfo(p.ID)
-	if err != nil && p.Agent == "" {
+	if err != nil && (strictProcessInfo || p.Agent == "") {
 		return Pane{}, err
 	}
 	return herdrInventoryPane(p, info, names, hosts, running), nil
@@ -593,26 +601,16 @@ func (h herdr) agentPane(id string) (Pane, error) {
 }
 
 func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]bool, verify PaneVerifier) (Pane, error) {
-	inv, err := h.Inventory()
-	if err != nil {
+	inv, err := h.inventory(true)
+	if err != nil && len(inv.Panes) == 0 {
 		return Pane{}, err
 	}
 	p, ok := SessionPane(inv.Panes, id)
 	if !ok || p.PID <= 0 || p.Shell() {
-		return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
-	}
-	info, err := h.processInfo(p.ID)
-	if err != nil {
-		return Pane{}, fmt.Errorf("session %q: cannot verify Herdr foreground process: %w", cmp.Or(expectedSessionID, id), err)
-	}
-	recheck := herdrInventoryPane(herdrPane{ID: p.ID, Tab: p.Window, Cwd: p.Cwd}, info, names, nil, nil)
-	if recheck.PID <= 0 || recheck.Shell() || recheck.PID != p.PID || recheck.Cmd != p.Cmd || (recheck.Cmd != "" && !paneCmdMayOwnTag(recheck, names)) {
-		return Pane{}, fmt.Errorf("session %q: Herdr pane foreground is not the expected harness process", cmp.Or(expectedSessionID, id))
-	}
-	if origHarness := p.Harness(names); origHarness != "" {
-		if recheckHarness := recheck.Harness(names); recheckHarness != "" && recheckHarness != origHarness {
-			return Pane{}, fmt.Errorf("session %q: Herdr pane foreground switched harness before input delivery", cmp.Or(expectedSessionID, id))
+		if err != nil {
+			return Pane{}, fmt.Errorf("session %q: cannot verify Herdr foreground process: %w", cmp.Or(expectedSessionID, id), err)
 		}
+		return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
 	}
 	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
 	if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
@@ -647,7 +645,7 @@ func (h herdr) SendChecked(id, expectedSessionID, text string, enter bool, verif
 			if err != nil {
 				return err
 			}
-			if cur.ID != p.ID || cur.Cmd != p.Cmd || (p.PID > 0 && cur.PID != p.PID) {
+			if cur.ID != p.ID || cur.Cmd != p.Cmd || cur.Start != p.Start || cur.SessionID != p.SessionID || (p.PID > 0 && cur.PID != p.PID) {
 				return fmt.Errorf("session %q: Herdr pane changed before input delivery", cmp.Or(expectedSessionID, id))
 			}
 		}
@@ -954,7 +952,7 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 	if hostName, remoteID, isRem := strings.Cut(agent, "/"); isRem && hostName != "" && remoteID != "" {
 		return herdrPaneMatchesRemoteTransportStatus(pane, agent, hosts)
 	}
-	if names["opencode"] && (pane.Cmd == "opencode" || pane.Agent == "opencode") {
+	if isOpenCodePaneForConfig(pane, names, harnesses) {
 		if routeID, observed := live.OpenCodeRoute(pane.PID); observed {
 			return routeID == agent, false
 		}

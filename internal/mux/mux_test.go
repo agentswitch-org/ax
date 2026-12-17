@@ -919,4 +919,13 @@ esac
 	if !isOpenCodePane(bunOpenCode, config.Default().HarnessNames()) {
 		t.Fatal("expected isOpenCodePane to recognize bun /fixture/bin/opencode")
 	}
+	ocHarnesses := []config.Harness{{Name: "oc", Format: "opencode", LaunchArgv: []string{"oc"}}}
+	ocNames := map[string]bool{"oc": true}
+	ocAliasPane := Pane{Cmd: "oc", Tag: "ses_alias", PID: 0}
+	if got := paneSessionIDForConfig(ocAliasPane, ocNames, ocHarnesses, true); got != "" {
+		t.Fatalf("expected PID-less custom OpenCode alias to produce empty SessionID, got %q", got)
+	}
+	if !isOpenCodePaneForConfig(ocAliasPane, ocNames, ocHarnesses) {
+		t.Fatal("expected isOpenCodePaneForConfig to recognize custom Format=opencode alias")
+	}
 }

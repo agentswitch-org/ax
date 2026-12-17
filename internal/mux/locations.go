@@ -645,17 +645,6 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 	now := time.Now().UTC()
 	persisted, err := editSingleLocationHistory(inv.Scope, func(records map[string]LocationRecord) bool {
-		changed := inv.completeTmux && followMovedWindows(records, inv.Windows)
-		observed := map[string]bool{}
-		liveInstances := map[string]bool{}
-		for _, row := range inv.Windows {
-			if row.Instance != "" {
-				liveInstances[row.Instance] = true
-			}
-			for _, agent := range row.Latest {
-				observed[agent] = true
-			}
-		}
 		type paneEndpointKey struct {
 			instance  string
 			paneID    string
@@ -667,6 +656,17 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				if pr.Endpoint != "" && pr.PaneID != "" && strings.Contains(pr.SessionID, "/") {
 					knownEndpoints[paneEndpointKey{rec.Instance, pr.PaneID, pr.SessionID}] = pr.Endpoint
 				}
+			}
+		}
+		changed := inv.completeTmux && followMovedWindows(records, inv.Windows)
+		observed := map[string]bool{}
+		liveInstances := map[string]bool{}
+		for _, row := range inv.Windows {
+			if row.Instance != "" {
+				liveInstances[row.Instance] = true
+			}
+			for _, agent := range row.Latest {
+				observed[agent] = true
 			}
 		}
 		for k, record := range records {
@@ -847,8 +847,16 @@ func followMovedWindows(records, windows map[string]LocationRecord) bool {
 		next.Agents = unionIDs(next.Agents, r.Agents)
 		next.Latest = unionIDs(next.Latest, r.Latest)
 		next.RestoredPanes = unionIDs(next.RestoredPanes, r.RestoredPanes)
-		if len(next.Panes) == 0 && len(r.Panes) > 0 {
-			next.Panes = clonePaneRecords(r.Panes)
+		if len(r.Panes) > 0 {
+			if len(next.Panes) == 0 {
+				next.Panes = clonePaneRecords(r.Panes)
+			} else {
+				merged := clonePaneRecords(next.Panes)
+				for _, pr := range r.Panes {
+					merged = upsertPaneRecord(merged, pr)
+				}
+				next.Panes = merged
+			}
 		}
 		if next.LastSeen.IsZero() {
 			next.LastSeen = r.LastSeen
@@ -1010,7 +1018,7 @@ func locationScope(backend string) string {
 func (i *Inventory) Finalize(panes []Pane, names map[string]bool, harnesses []config.Harness) {
 	for index, p := range panes {
 		if p.SessionID == "" {
-			panes[index].SessionID = paneSessionID(p, names, true)
+			panes[index].SessionID = paneSessionIDForConfig(p, names, harnesses, true)
 		}
 	}
 	IdentifyPanes(panes, harnesses)

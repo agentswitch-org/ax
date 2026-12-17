@@ -3013,5 +3013,14 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 		if len(plan.Restorable) != 0 {
 			t.Fatalf("expected newer unindexed Codex footer to stop restore of older thread, got %+v", plan.Restorable)
 		}
+
+		rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Older Indexed Thread\nmore text\n019ff999-1111-7222-8333-444444444444 · gpt-5.4 high\nuser@host % "
+		planUUID, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planUUID.Restorable) != 0 {
+			t.Fatalf("expected newer unindexed UUID-only Codex footer to stop restore of older thread, got %+v", planUUID.Restorable)
+		}
 	})
 }

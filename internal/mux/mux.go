@@ -529,15 +529,64 @@ func paneCmdMayOwnTag(p Pane, names map[string]bool) bool {
 	return paneCmdLaunchedForTag(p)
 }
 
-func isOpenCodePane(p Pane, names map[string]bool) bool {
+func openCodeHarnessNames(harnesses []config.Harness) map[string]bool {
+	out := map[string]bool{"opencode": true}
+	for _, h := range harnesses {
+		if !strings.EqualFold(strings.TrimSpace(h.Format), "opencode") {
+			continue
+		}
+		if name := strings.TrimSpace(h.Name); name != "" {
+			out[name] = true
+		}
+		for _, spec := range []struct {
+			argv []string
+			text string
+		}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
+			cmds, err := shell.ArgvCommands(spec.argv)
+			if len(spec.argv) == 0 {
+				cmds, err = shell.Commands(spec.text)
+			}
+			if err == nil && len(cmds) > 0 && len(cmds[len(cmds)-1]) > 0 && cmds[len(cmds)-1][0] != "" {
+				out[filepath.Base(cmds[len(cmds)-1][0])] = true
+			}
+		}
+	}
+	return out
+}
+
+func isOpenCodePaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
 	if strings.Contains(p.Tag, "/") {
 		return false
 	}
-	return p.Cmd == "opencode" || p.Agent == "opencode" || p.Harness(names) == "opencode"
+	if harnesses == nil {
+		if cfg, err := config.Load(); err == nil {
+			harnesses = cfg.Harnesses
+		}
+	}
+	ocNames := openCodeHarnessNames(harnesses)
+	if ocNames[filepath.Base(strings.TrimSpace(p.Cmd))] || ocNames[strings.TrimSpace(p.Agent)] {
+		return true
+	}
+	if h := p.Harness(names); h != "" && ocNames[h] {
+		return true
+	}
+	return false
+}
+
+func isOpenCodePane(p Pane, names map[string]bool) bool {
+	return isOpenCodePaneForConfig(p, names, nil)
+}
+
+func IsOpenCodePane(p Pane, names map[string]bool) bool {
+	return isOpenCodePaneForConfig(p, names, nil)
 }
 
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
-	if names["opencode"] && isOpenCodePane(p, names) {
+	return paneSessionIDForConfig(p, names, nil, checkStale)
+}
+
+func paneSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Harness, checkStale bool) string {
+	if isOpenCodePaneForConfig(p, names, harnesses) {
 		if p.PID <= 0 {
 			return ""
 		}
@@ -753,7 +802,7 @@ func (tmux) inventory(sock string) (Inventory, error) {
 		if len(fields) >= 19 && fields[18] == "1" {
 			pane.WindowLayout = fields[17] + ":" + pane.ID
 		}
-		pane.SessionID = paneSessionID(pane, names, true)
+		pane.SessionID = paneSessionIDForConfig(pane, names, cfg.Harnesses, true)
 		// window_activity includes sibling panes. The PTY's modification
 		// time belongs to this pane alone, even in a split Target.
 		if tty := f[10]; strings.HasPrefix(tty, "/dev/") {

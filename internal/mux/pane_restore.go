@@ -12,6 +12,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
 
@@ -288,10 +289,9 @@ func isRestoreWrapperPaneForEndpoint(p Pane, agent, wantEndpoint string) bool {
 		return false
 	}
 	if isSpillRestoreScriptStart(p.Start, agent) && !isInteractiveShell(p.Cmd) {
-		if p.Cmd == "opencode" || p.Agent == "opencode" {
-			return false
-		}
-		if interpreter(p.Cmd) && strings.Contains(strings.ToLower(p.Start), "opencode") {
+		names := loadHarnessNamesForSend()
+		base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
+		if p.Agent != "" || p.Harness(names) != "" || isOpenCodePane(p, names) || interpreter(base) || live.IsGrokBinary(base) || semverBinaryName(base) {
 			return false
 		}
 		return true
