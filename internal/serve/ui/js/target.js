@@ -2877,6 +2877,10 @@ export function buildPaneSurfaceDOM(body, pane) {
   const ta = body.querySelector(".surf-cmd-in");
   const syncSendEmpty = () => syncComposerButtons(wrapEl);
   const autoSize = () => {
+    if (!ta.value) {
+      ta.style.height = "";
+      return;
+    }
     ta.style.height = "auto";
     ta.style.height = ta.scrollHeight + "px";
   };
@@ -2898,7 +2902,13 @@ export function buildPaneSurfaceDOM(body, pane) {
     const p = targetPaneById(pid);
     if (p) interruptPane(p);
   });
-  ta.addEventListener("focus", () => selectTargetPane(pid, true));
+  ta.addEventListener("focus", () => {
+    selectTargetPane(pid, true);
+    requestAnimationFrame(() => { if (ta.isConnected) autoSize(); });
+  });
+  ta.addEventListener("blur", () => {
+    setTimeout(() => { if (ta.isConnected) autoSize(); }, 150);
+  });
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();

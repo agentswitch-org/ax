@@ -5193,9 +5193,12 @@ strong > .md-code { font-weight: 600; }
 @media (max-width: 768px) {
   html {
     --mobile-input-size: 13px;
-    --viewport-height: min(100dvh, var(--vvh, 100dvh));
+    --viewport-height: var(--vvh, 100dvh);
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
+  }
+  html, body {
+    height: var(--viewport-height);
   }
   @supports (-webkit-touch-callout: none) {
     html { --mobile-input-size: 16px; }
@@ -5228,7 +5231,7 @@ strong > .md-code { font-weight: 600; }
     background: var(--surface-1);
     border-top: 1px solid var(--border);
   }
-  body.kb-open .pty-touch-bar { padding-bottom: 6px; }
+  body.kb-open .pty-touch-bar { padding: 4px 8px 4px; }
   .pty-key { height: 36px; min-width: 36px; padding: 0 6px; font-size: 12px; }
   button, .loc-row, .pop-row, .ns-row, .group-row, summary {
     touch-action: manipulation;
@@ -5520,7 +5523,52 @@ strong > .md-code { font-weight: 600; }
     background: var(--bg);
     padding: 4px 10px calc(8px + env(safe-area-inset-bottom));
   }
-  body.kb-open .surf-dock { padding: 4px 10px 6px; }
+  body.kb-open .surf-dock { padding: 2px 8px 4px; }
+  body.kb-open .surf-scroll { padding-bottom: 6px; }
+  body.kb-open #mobile-pane-strip { padding: 3px 10px; }
+  body.kb-open .mob-pane-tab { height: 28px; }
+  body.kb-open .surf-composer-card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    align-items: end;
+    column-gap: 6px;
+    row-gap: 0;
+    padding: 5px 6px;
+    border-radius: 22px;
+  }
+  body.kb-open .surf-composer-card .surf-attach-strip {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    padding: 3px 6px 6px;
+    margin-bottom: 4px;
+  }
+  body.kb-open .surf-composer-bar { display: contents; }
+  body.kb-open .surf-composer-left {
+    grid-column: 1;
+    grid-row: 2;
+    flex: none;
+    gap: 0;
+  }
+  body.kb-open .surf-cmd-in {
+    grid-column: 2;
+    grid-row: 2;
+    min-height: 32px;
+    max-height: min(116px, var(--viewport-height) * 0.24);
+    padding: max(4px, calc((32px - 1.38em) / 2)) 4px;
+    line-height: 1.38;
+  }
+  body.kb-open .surf-cmd-in::placeholder { font-size: inherit; }
+  body.kb-open .surf-composer-right {
+    grid-column: 3;
+    grid-row: 2;
+    gap: 4px;
+  }
+  body.kb-open .surf-mob-meta { display: none; }
+  body.kb-open #table-scroll { padding-bottom: 0; }
+  body.kb-open #locations-pane { padding-bottom: 0; }
+  body.kb-open #modal-backdrop:not(:has(.is-mob-sheet)) { padding-bottom: 8px; }
+  body.kb-open .modal-box.is-mob-sheet { padding-bottom: 4px; }
   .surf-composer-wrap { gap: 4px; }
   .surf-live-bar { padding: 7px 11px; gap: 8px; min-height: 36px; }
   .surf-live-summary { font-size: 12px; }
