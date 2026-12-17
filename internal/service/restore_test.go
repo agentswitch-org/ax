@@ -890,12 +890,12 @@ func TestPartialRestoreMissingTargetOffersSplitForUncheckedSibling(t *testing.T)
 		ID:          "%10",
 		Window:      "@10",
 		Locator:     "work:1.0",
+		SessionID:   "sess-b",
 		Tag:         "sess-b",
 		Cmd:         "codex",
 		Cwd:         repo,
 		PID:         4010,
 	})
-	rm.inv.LiveSessions = map[string]mux.Pane{"sess-b": {ID: "%10", SessionID: "sess-b"}}
 
 	secondPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
 	if err != nil {
@@ -903,5 +903,91 @@ func TestPartialRestoreMissingTargetOffersSplitForUncheckedSibling(t *testing.T)
 	}
 	if len(secondPlan.Restorable) != 1 || secondPlan.Restorable[0].SessionID != "sess-a" || secondPlan.Restorable[0].Action != RestoreSplitTarget {
 		t.Fatalf("expected sess-a offered as split_target after restoring sibling sess-b, got restorable=%+v skipped=%+v", secondPlan.Restorable, secondPlan.Skipped)
+	}
+
+	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].Cmd = "tmux"
+	rm.inv.Panes[1].Start = `/bin/sh -c "exec codex" ` + mux.RestoreWrapperMarker("sess-b") + "123.sh"
+	wrapperPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("wrapper PlanRestore: %v", err)
+	}
+	if len(wrapperPlan.Restorable) != 1 || wrapperPlan.Restorable[0].SessionID != "sess-a" || wrapperPlan.Restorable[0].Action != RestoreSplitTarget {
+		t.Fatalf("expected verified startup wrapper for restored sibling sess-b to offer split_target for sess-a, got restorable=%+v skipped=%+v", wrapperPlan.Restorable, wrapperPlan.Skipped)
+	}
+	rm.inv.Panes[1].Start = ""
+
+	rm.inv.Panes[1].SessionID = "sess-c"
+	rm.inv.Panes[1].Cmd = "opencode"
+	rm.inv.Panes[1].Tag = "sess-b"
+	switchedPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("switched PlanRestore: %v", err)
+	}
+	if len(switchedPlan.Restorable) != 0 || len(switchedPlan.Skipped) != 1 || switchedPlan.Skipped[0].SessionID != "sess-a" {
+		t.Fatalf("expected stale tag on pane running sess-c to skip sess-a as busy, got restorable=%+v skipped=%+v", switchedPlan.Restorable, switchedPlan.Skipped)
+	}
+
+	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].Cmd = "vim"
+	rm.inv.Panes[1].Tag = "sess-b"
+	vimPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("vim PlanRestore: %v", err)
+	}
+	if len(vimPlan.Restorable) != 0 || len(vimPlan.Skipped) != 1 || vimPlan.Skipped[0].SessionID != "sess-a" {
+		t.Fatalf("expected vim pane with stale tag to skip sess-a as busy, got restorable=%+v skipped=%+v", vimPlan.Restorable, vimPlan.Skipped)
+	}
+}
+
+func TestHistoricalExitedSiblingDoesNotBypassBusyPaneCheck(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/historical-sibling.sock"
+	now := time.Date(2026, 12, 16, 19, 30, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.Associate(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo}, "sess-b")
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "A"}, "sess-a", "claude", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "api"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows: map[string]mux.LocationRecord{
+					newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}, Agents: []string{"sess-b"}},
+				},
+				Panes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", SessionID: "sess-b", Tag: "sess-b", Cmd: "codex", Cwd: repo, PID: 4010},
+				},
+				LiveSessions: map[string]mux.Pane{"sess-b": {ID: "%10", SessionID: "sess-b"}},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-a", Harness: "claude", Dir: repo, Title: "Session A"}},
+		{Details: session.Details{ID: "sess-b", Harness: "codex", Dir: repo, Title: "Session B"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if len(plan.Restorable) != 0 || len(plan.Skipped) != 1 || plan.Skipped[0].SessionID != "sess-a" {
+		t.Fatalf("expected historical exited sibling sess-b not to bypass busy check for sess-a, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
 	}
 }

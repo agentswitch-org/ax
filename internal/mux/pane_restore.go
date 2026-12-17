@@ -122,6 +122,10 @@ func restoreAgentTag(agent string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
+func RestoreWrapperMarker(agent string) string {
+	return restoreWrapperMarker(agent)
+}
+
 func restoreWrapperMarker(agent string) string {
 	return "ax-restore-" + restoreAgentTag(agent) + "-"
 }
@@ -246,6 +250,10 @@ func buildAtomicSplitCond(dst Location) (string, error) {
 		return "", errors.New("missing or invalid tmux Instance ID for live Target split")
 	}
 	return fmt.Sprintf("#{&&:#{==:#{pid}:#{start_time},%s},#{&&:#{==:#{session_id},%s},#{==:#{window_id},%s}}}", rawInst, dst.SessionID, dst.WindowID), nil
+}
+
+func IsRestoreWrapperPane(p Pane, agent string) bool {
+	return isRestoreWrapperPane(p, agent)
 }
 
 func isRestoreWrapperPane(p Pane, agent string) bool {

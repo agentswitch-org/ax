@@ -73,13 +73,14 @@ type PaneRecord struct {
 
 type LocationRecord struct {
 	Location
-	WindowIndex  int          `json:"window_index,omitempty"`
-	WindowLayout string       `json:"window_layout,omitempty"`
-	LastSeen     time.Time    `json:"last_seen,omitzero"`
-	Agents       []string     `json:",omitempty"`
-	Latest       []string     `json:",omitempty"`
-	Dirs         []string     `json:",omitempty"`
-	Panes        []PaneRecord `json:"panes,omitempty"`
+	WindowIndex   int          `json:"window_index,omitempty"`
+	WindowLayout  string       `json:"window_layout,omitempty"`
+	LastSeen      time.Time    `json:"last_seen,omitzero"`
+	Agents        []string     `json:",omitempty"`
+	Latest        []string     `json:",omitempty"`
+	Dirs          []string     `json:",omitempty"`
+	Panes         []PaneRecord `json:"panes,omitempty"`
+	RestoredPanes []string     `json:"restored_panes,omitempty"`
 }
 
 type Inventory struct {
@@ -612,8 +613,9 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			// from prior dead Instances are NEVER cleared — they remain frozen
 			// as the crash-time snapshot for `ax restore`.
 			if inv.Complete && record.Instance != "" && liveInstances[record.Instance] {
-				if _, stillLive := inv.Windows[k]; !stillLive && len(record.Panes) > 0 {
+				if _, stillLive := inv.Windows[k]; !stillLive && (len(record.Panes) > 0 || len(record.RestoredPanes) > 0) {
 					record.Panes = nil
+					record.RestoredPanes = nil
 					recChanged = true
 				}
 			}
@@ -757,6 +759,7 @@ func followMovedWindows(records, windows map[string]LocationRecord) bool {
 		next.Location = windows[dst].Location
 		next.Agents = unionIDs(next.Agents, r.Agents)
 		next.Latest = unionIDs(next.Latest, r.Latest)
+		next.RestoredPanes = unionIDs(next.RestoredPanes, r.RestoredPanes)
 		if len(next.Panes) == 0 && len(r.Panes) > 0 {
 			next.Panes = clonePaneRecords(r.Panes)
 		}

@@ -665,7 +665,7 @@ func (s *Service) PlanRestoreFrom(
 					}
 					if liveIdx >= 0 {
 						lp := targetPanes[liveIdx]
-						if !lp.Shell() && !paneOccupiedBySavedSibling(lp, pr.SessionID, saved, liveTarget, records[liveTarget.Key()], paneSessionsByLocator) {
+						if !lp.Shell() && !paneOccupiedByRestoredSibling(lp, pr.SessionID, saved, inv, paneSessionsByLocator) {
 							reason := fmt.Sprintf("pane busy (running %s)", cmp.Or(lp.Cmd, "process"))
 							plan.Skipped = append(plan.Skipped, RestoreSkipped{
 								SessionID: pr.SessionID,
@@ -1145,8 +1145,8 @@ func clearRestoredPriorPanes(scope string, restoredByInst map[string]map[string]
 				if !sessions[pr.SessionID] {
 					return false
 				}
-				if !slices.Contains(rec.Agents, pr.SessionID) {
-					rec.Agents = append(rec.Agents, pr.SessionID)
+				if !slices.Contains(rec.RestoredPanes, pr.SessionID) {
+					rec.RestoredPanes = append(rec.RestoredPanes, pr.SessionID)
 				}
 				return true
 			})
@@ -1172,11 +1172,12 @@ func clearPriorPaneRecords(inv *mux.Inventory, onlySessions map[string]bool, cle
 	_, _ = mux.EditLocationHistory(inv.Scope, func(records map[string]mux.LocationRecord) bool {
 		changed := false
 		for k, rec := range records {
-			if rec.Instance == "" || liveInstances[rec.Instance] || len(rec.Panes) == 0 {
+			if rec.Instance == "" || liveInstances[rec.Instance] || (len(rec.Panes) == 0 && len(rec.RestoredPanes) == 0) {
 				continue
 			}
 			if clearAllPrior {
 				rec.Panes = nil
+				rec.RestoredPanes = nil
 				records[k] = rec
 				changed = true
 				continue
@@ -1612,45 +1613,59 @@ func matchLegacyLatestForPane(
 	return "", ""
 }
 
-func savedTargetHasSession(saved mux.LocationRecord, sessionID string) bool {
-	if sessionID == "" {
-		return false
+func sameLivePane(a, b mux.Pane) bool {
+	if a.ID != "" && b.ID != "" {
+		return a.ID == b.ID
 	}
-	if slices.Contains(saved.Agents, sessionID) || slices.Contains(saved.Latest, sessionID) {
-		return true
-	}
-	for _, pr := range saved.Panes {
-		if pr.SessionID == sessionID {
-			return true
-		}
+	if a.Locator != "" && b.Locator != "" {
+		return a.Locator == b.Locator
 	}
 	return false
 }
 
-func paneOccupiedBySavedSibling(lp mux.Pane, wantSessionID string, saved, liveTarget, storedLive mux.LocationRecord, byLoc map[string][]string) bool {
-	check := func(id string) bool {
+func currentLivePaneSessions(lp mux.Pane, inv *mux.Inventory, byLoc map[string][]string) []string {
+	var out []string
+	add := func(id string) {
 		id = strings.TrimSpace(id)
-		return id != "" && id != wantSessionID && savedTargetHasSession(saved, id)
+		if id != "" && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
 	}
-	if check(lp.Agent) || check(lp.SessionID) || check(lp.Tag) {
-		return true
+	add(lp.SessionID)
+	if inv != nil {
+		for id, p := range inv.LiveSessions {
+			if sameLivePane(lp, p) {
+				add(id)
+			}
+		}
 	}
-	for _, loc := range []string{lp.ID, lp.Target(), lp.Locator} {
+	for _, loc := range []string{lp.ID, lp.Locator} {
 		if loc == "" {
 			continue
 		}
 		for _, id := range byLoc[loc] {
-			if check(id) {
-				return true
-			}
+			add(id)
 		}
 	}
-	for _, rec := range []mux.LocationRecord{liveTarget, storedLive} {
-		for _, pr := range rec.Panes {
-			samePane := (lp.ID != "" && pr.PaneID != "" && pr.PaneID == lp.ID) || ((lp.ID == "" || pr.PaneID == "") && pr.PaneIndex == lp.PaneIndex)
-			if samePane && check(pr.SessionID) {
-				return true
+	return out
+}
+
+func paneOccupiedByRestoredSibling(lp mux.Pane, wantSessionID string, saved mux.LocationRecord, inv *mux.Inventory, byLoc map[string][]string) bool {
+	if len(saved.RestoredPanes) == 0 {
+		return false
+	}
+	liveIDs := currentLivePaneSessions(lp, inv, byLoc)
+	if len(liveIDs) > 0 {
+		for _, id := range liveIDs {
+			if id == wantSessionID || !slices.Contains(saved.RestoredPanes, id) {
+				return false
 			}
+		}
+		return true
+	}
+	for _, id := range saved.RestoredPanes {
+		if id != "" && id != wantSessionID && mux.IsRestoreWrapperPane(lp, id) {
+			return true
 		}
 	}
 	return false
