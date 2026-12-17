@@ -1014,7 +1014,7 @@ esac
 									"id": req.ID,
 									"result": map[string]any{
 										"process_info": map[string]any{
-											"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "2.1.42 --resume sess-a"}},
+											"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "/home/user/.local/share/claude/versions/2.1.42 --resume sess-a"}},
 										},
 									},
 								})
@@ -1142,7 +1142,7 @@ func TestCodexRoundElevenHardeningMux(t *testing.T) {
 								"id": req.ID,
 								"result": map[string]any{
 									"process_info": map[string]any{
-										"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "2.1.42 --resume sess-b"}},
+										"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "/home/user/.local/share/claude/versions/2.1.42 --resume sess-b"}},
 									},
 								},
 							})
@@ -1393,7 +1393,7 @@ func TestCodexRoundTwelveHardeningMux(t *testing.T) {
 		}
 		running := live.Snapshot()
 		names := map[string]bool{"claude": true}
-		conflictPane := Pane{ID: "p1", PID: os.Getpid(), Cmd: "2.1.42", Start: "2.1.42 --resume sess-b", Agent: "claude"}
+		conflictPane := Pane{ID: "p1", PID: os.Getpid(), Cmd: "2.1.42", Start: "/home/user/.local/share/claude/versions/2.1.42 --resume sess-b", Agent: "claude"}
 		raw := herdrPane{ID: "p1", Agent: "claude", AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"}}
 		if owns, _ := herdrPaneOwnsSessionStatus(conflictPane, raw, "sess-a", names, nil, nil, running); owns {
 			t.Fatal("expected herdrPaneOwnsSessionStatus to reject sess-a when PID runs 2.1.42 --resume sess-b")
@@ -2306,6 +2306,119 @@ func TestCodexRoundNineteenHardeningMux(t *testing.T) {
 		isAmbig, unv := applyTmuxForegroundListingFullForConfig(&p, "964 500 500 node /opt/pi/pi --session-id "+uuidB+"\n965 500 500 node /opt/pi/pi\n", names, harnesses, "")
 		if !isAmbig || p.SessionID != "" || !p.fgRejected || !slices.Contains(unv, uuidB) {
 			t.Fatalf("expected ambiguous untagged foreground listing to refuse send and mark %s unverified, ambig=%v pane=%+v unv=%v", uuidB, isAmbig, p, unv)
+		}
+	})
+}
+
+func TestCodexRoundTwentyHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("direct-pi-start-and-bare-semver-never-bypass-failed-ps-or-herdr", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "pi", Format: "pi", Launch: "pi"},
+			{Name: "claude", Format: "claude", Launch: "claude"},
+		}
+		names := map[string]bool{"pi": true, "claude": true}
+
+		piPanes := []Pane{{ID: "%1", Cmd: "pi", Start: "pi --session-id sess-a", Tag: "sess-a", SessionID: "sess-a", PID: 1}}
+		unvPi := inspectTmuxForegroundBatchForConfig(piPanes, []string{""}, names, harnesses, nil)
+		if piPanes[0].SessionID != "" || !piPanes[0].fgRejected || !unvPi["sess-a"] {
+			t.Fatalf("expected direct pi --session-id A on failed ps not to reinstate A, got pane=%+v unv=%v", piPanes[0], unvPi)
+		}
+
+		semverPanes := []Pane{{ID: "%2", Cmd: "1.2.3", Start: "1.2.3 --session-id sess-b", Tag: "", SessionID: "", PID: 1}}
+		_ = inspectTmuxForegroundBatchForConfig(semverPanes, []string{""}, names, harnesses, nil)
+		if semverPanes[0].SessionID != "" || !semverPanes[0].fgRejected {
+			t.Fatalf("expected bare semver 1.2.3 --session-id B not to recover sess-b on failed ps, got pane=%+v", semverPanes[0])
+		}
+		if got := sessionIDFromCmdForConfig("1.2.3 --session-id sess-b", names, harnesses); got != "" {
+			t.Fatalf("expected bare semver 1.2.3 not to match claude, got %q", got)
+		}
+		if herdrCmdMatchesAgent(Pane{Cmd: "1.2.3", Start: "1.2.3 --session-id sess-b"}, "claude", names) {
+			t.Fatal("expected herdrCmdMatchesAgent to reject bare numeric executable 1.2.3 as claude")
+		}
+	})
+
+	t.Run("flattened-python-option-value-cannot-become-native-agent", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		harnesses := []config.Harness{{Name: "py-agent", Format: "pi", Launch: "python3 /opt/agent.py"}}
+		names := map[string]bool{"py-agent": true, "python3": true}
+		p := Pane{ID: "%3", Cmd: "python3", Start: "zsh", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&p, "970 500 500 python3 -X note /opt/agent.py\n", names, harnesses, "")
+		if p.Agent != "" || !p.fgRejected || p.Harness(names) != "" {
+			t.Fatalf("expected flattened python3 -X 'note /opt/agent.py' not to receive Agent=py-agent, got pane=%+v", p)
+		}
+	})
+
+	t.Run("bsd-interpreter-rejects-expired-opencode-route-and-accepts-registered-ax-pid", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		harnesses := []config.Harness{
+			{Name: "opencode", Format: "opencode", Launch: "node /opt/opencode/oc"},
+			{Name: "my-agent", Format: "pi", Launch: "node /opt/agent.js"},
+		}
+		names := map[string]bool{"opencode": true, "my-agent": true, "node": true}
+
+		ocRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "opencode-tui")
+		if err := os.MkdirAll(ocRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ocFile := filepath.Join(ocRouteDir, strconv.Itoa(pid))
+		if err := os.WriteFile(ocFile, []byte("ses_stale_123456"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-20 * time.Second)
+		if err := os.Chtimes(ocFile, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		staleViewer := Pane{ID: "%4", Cmd: "node", Start: "zsh", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&staleViewer, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&staleViewer, strconv.Itoa(pid)+" 500 500 node /opt/agent.js --extra\n", names, harnesses, "")
+		if staleViewer.Agent != "" || !staleViewer.fgRejected {
+			t.Fatalf("expected expired OpenCode route file not to authorize flattened script match, got pane=%+v", staleViewer)
+		}
+
+		if err := live.StartDirect("sess-reg-a", pid, "node /opt/agent.js --session-id sess-reg-a"); err != nil {
+			t.Fatal(err)
+		}
+		regPane := Pane{ID: "%5", Cmd: "node", Start: "zsh", Tag: "sess-reg-a", SessionID: "sess-reg-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&regPane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&regPane, strconv.Itoa(pid)+" 500 500 node /opt/agent.js --session-id sess-reg-a\n", names, harnesses, "")
+		if regPane.Agent != "my-agent" || regPane.SessionID != "sess-reg-a" || regPane.fgRejected {
+			t.Fatalf("expected registered AX PID to authenticate tagged interpreter pane on BSD, got pane=%+v", regPane)
+		}
+	})
+
+	t.Run("mixed-foreground-rows-and-dash-in-spaced-transcript-path-preserve-unverified", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		uuidB := "019ff444-1111-7222-8333-444444444444"
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+
+		mixed := Pane{ID: "%6", Cmd: "node", Start: "zsh", Tag: "", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&mixed, names, harnesses, nil)
+		isAmbig, unvMixed := applyTmuxForegroundListingFullForConfig(&mixed, "971 500 500 node /opt/pi/pi\n972 500 500 node /opt/pi/pi --session-id "+uuidB+"\n", names, harnesses, "")
+		if !isAmbig || mixed.SessionID != "" || !mixed.fgRejected || !slices.Contains(unvMixed, uuidB) {
+			t.Fatalf("expected mixed accepted+unresolved rows to fail closed and keep %s in unverified, ambig=%v pane=%+v unv=%v", uuidB, isAmbig, mixed, unvMixed)
+		}
+
+		dashed := Pane{ID: "%7", Cmd: "node", Start: "zsh", Tag: "", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&dashed, names, harnesses, nil)
+		_, unvDash := applyTmuxForegroundListingFullForConfig(&dashed, "973 500 500 node /opt/pi/pi --session Client - Archive/"+uuidB+".jsonl\n", names, harnesses, "")
+		if dashed.SessionID != "" || !slices.Contains(unvDash, uuidB) {
+			t.Fatalf("expected --session 'Client - Archive/<uuid>.jsonl' to mark %s unverified, got SessionID=%q unv=%v", uuidB, dashed.SessionID, unvDash)
 		}
 	})
 }

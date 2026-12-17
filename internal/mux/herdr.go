@@ -19,6 +19,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 type herdr struct{ socket string }
@@ -480,7 +481,26 @@ func herdrCmdMatchesAgent(pane Pane, reportedAgent string, names map[string]bool
 		return true
 	}
 	if strings.EqualFold(reportedAgent, "claude") && semverBinaryName(base) {
-		return true
+		if pane.PID > 0 {
+			if argv := processArgvFn(pane.PID); len(argv) > 0 && isClaudeVersionedPath(argv[0]) {
+				return true
+			}
+			if cfg, err := config.Load(); err == nil {
+				birth := live.ProcessStartedAt(pane.PID)
+				for _, h := range cfg.Harnesses {
+					if h.Format == "claude" && live.ClaudeSession(h, pane.PID, birth) != "" {
+						return true
+					}
+				}
+			}
+		}
+		if cmds, err := shell.Commands(pane.Start); err == nil && len(cmds) > 0 {
+			args := unwrapEnvFields(cmds[len(cmds)-1])
+			if len(args) > 0 && isClaudeVersionedPath(args[0]) {
+				return true
+			}
+		}
+		return false
 	}
 	if interpreter(base) {
 		noAgent := pane

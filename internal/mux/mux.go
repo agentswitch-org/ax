@@ -1087,7 +1087,7 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 		}
 		if fromFlattenedPS && value != "" && !strings.HasSuffix(value, ".jsonl") && !isCanonicalSessionIDToken(value) {
 			for k := i + 1; k < len(args); k++ {
-				if args[k] == "--" || strings.HasPrefix(args[k], "-") {
+				if isFlattenedPathStopToken(args[k]) {
 					break
 				}
 				if strings.HasSuffix(args[k], ".jsonl") {
@@ -1108,6 +1108,26 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 	return id, true
 }
 
+func isFlattenedPathStopToken(tok string) bool {
+	if tok == "--" {
+		return true
+	}
+	if !strings.HasPrefix(tok, "--") {
+		return false
+	}
+	flag, _, _ := strings.Cut(tok, "=")
+	switch flag {
+	case "--resume", "--conversation", "--session", "--session-id",
+		"--model", "--prompt", "--system-prompt", "--append-system-prompt",
+		"--config", "--cd", "--dir", "--cwd", "--sandbox", "--profile",
+		"--title", "--provider", "--thinking", "--permission-mode",
+		"--mode", "--tools", "--extension", "--add-dir",
+		"--ask-for-approval", "--yolo", "--dangerously-skip-permissions", "--full-auto":
+		return true
+	}
+	return false
+}
+
 func isCanonicalSessionIDToken(s string) bool {
 	if len(s) == 36 {
 		_, err := uuid.Parse(s)
@@ -1119,9 +1139,6 @@ func isCanonicalSessionIDToken(s string) bool {
 func isClaudeVersionedPath(argv0 string) bool {
 	if !semverBinaryName(normalizeExecBase(argv0)) {
 		return false
-	}
-	if !strings.ContainsAny(argv0, `/\`) {
-		return true
 	}
 	slash := filepath.ToSlash(strings.ToLower(argv0))
 	return strings.Contains(slash, "/claude/versions/") || strings.Contains(slash, "/.claude/")

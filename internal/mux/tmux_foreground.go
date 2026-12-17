@@ -260,7 +260,7 @@ func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names ma
 }
 
 func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) (bool, []string) {
-	pid, name, fgArgs, fgArgv, ambiguous, interpUnverified, unvCandidates := foregroundClientStatusForConfig(listing, p.Cmd, names, harnesses, attach)
+	pid, name, fgArgs, fgArgv, ambiguous, interpUnverified, unvCandidates := foregroundClientStatusForConfig(listing, p.Cmd, p.Tag, names, harnesses, attach)
 	if name == "" {
 		if attach == "" && !p.Shell() {
 			p.fgRejected = true
@@ -284,6 +284,11 @@ func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[
 	harnessSwitched := (origOpenCode && !nowOpenCode) ||
 		(origHarness != "" && origHarness != name && !(origOpenCode && nowOpenCode) && !(origCodex && nowCodex))
 	var unverified []string
+	for _, id := range unvCandidates {
+		if id != "" && !slices.Contains(unverified, id) {
+			unverified = append(unverified, id)
+		}
+	}
 	if attach == "" {
 		fgSessionID := ""
 		if len(fgArgv) > 0 {
@@ -369,6 +374,8 @@ func directStartSessionIDForConfig(p Pane, names map[string]bool, harnesses []co
 	if p.Start == "" || p.Cmd == "" || p.Shell() || interpreter(p.Cmd) ||
 		isOpenCodePaneForConfig(p, names, harnesses) ||
 		isCodexPaneForConfig(p, names, harnesses) ||
+		isFormatPaneForConfig(p, names, harnesses, "pi") ||
+		p.Cmd == "pi" ||
 		p.Cmd == "grok" || strings.HasPrefix(p.Cmd, "grok-") {
 		return ""
 	}
@@ -377,6 +384,9 @@ func directStartSessionIDForConfig(p Pane, names map[string]bool, harnesses []co
 		return ""
 	}
 	if filepath.Base(args[0]) != filepath.Base(strings.TrimSpace(p.Cmd)) {
+		return ""
+	}
+	if semverBinaryName(normalizeExecBase(args[0])) && !isClaudeVersionedPath(args[0]) {
 		return ""
 	}
 	sid := sessionIDFromArgvForConfig(args, names, harnesses)
@@ -709,7 +719,7 @@ func scanUnmatchedSpacedCandidateIDs(rawLine string) []string {
 			}
 			if val != "" && !strings.HasSuffix(val, ".jsonl") && !isCanonicalSessionIDToken(val) {
 				for k := i + 1; k < len(fields); k++ {
-					if fields[k] == "--" || strings.HasPrefix(fields[k], "-") {
+					if isFlattenedPathStopToken(fields[k]) {
 						break
 					}
 					if strings.HasSuffix(fields[k], ".jsonl") {
@@ -805,8 +815,48 @@ func foregroundClient(listing, paneCmd string, names map[string]bool, attach str
 }
 
 func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string) {
-	pid, agent, _, _, _, _, _ := foregroundClientStatusForConfig(listing, paneCmd, names, harnesses, attach)
+	pid, agent, _, _, _, _, _ := foregroundClientStatusForConfig(listing, paneCmd, "", names, harnesses, attach)
 	return pid, agent
+}
+
+func isOpenCodeHarnessName(name string, harnesses []config.Harness) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if name == "opencode" {
+		return true
+	}
+	return buildFormatHarnessMatcher(harnesses, "opencode").names[name]
+}
+
+func harnessFromRegisteredPID(paneTag string, pid int, names map[string]bool, harnesses []config.Harness) string {
+	if paneTag == "" || strings.Contains(paneTag, "/") || pid <= 0 {
+		return ""
+	}
+	entry, ok := live.Lookup(paneTag)
+	if !ok || entry.PID != pid || !live.Running(entry) {
+		return ""
+	}
+	cmds, err := shell.Commands(entry.Cmd)
+	if err != nil || len(cmds) == 0 {
+		return ""
+	}
+	args := unwrapEnvFields(cmds[len(cmds)-1])
+	if len(args) == 0 {
+		return ""
+	}
+	bin := filepath.Base(args[0])
+	if !interpreter(bin) {
+		if names[bin] {
+			return bin
+		}
+		return harnessNameForExec(bin, harnesses)
+	}
+	if script, ok := interpreterScriptArg(bin, args[1:]); ok {
+		return matchInterpreterScriptHarness(script, names, harnesses)
+	}
+	return ""
 }
 
 func isClaudeVersionedForeground(argv0 string, pid int, harnesses []config.Harness) bool {
@@ -823,11 +873,10 @@ func isClaudeVersionedForeground(argv0 string, pid int, harnesses []config.Harne
 			}
 		}
 	}
-	slash := filepath.ToSlash(strings.ToLower(argv0))
-	return strings.Contains(slash, "/claude/versions/") || strings.Contains(slash, "/.claude/")
+	return isClaudeVersionedPath(argv0)
 }
 
-func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, []string, bool, bool, []string) {
+func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, []string, bool, bool, []string) {
 	if harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
 			harnesses = cfg.Harnesses
@@ -918,19 +967,21 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 				}
 			} else {
 				a, idx := interpreterScriptArgIndex(cmd, argv[1:])
-				soleScript := idx >= 0 && idx == len(argv[1:])-1
+				soleScript := idx == 0 && len(argv) == 2
 				if soleScript && filepath.Base(a) == paneCmd {
 					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
 						name = hName
 					} else if hName := harnessNameForExec(paneCmd, harnesses); hName != "" {
 						name = hName
 					}
-				} else if _, obs := live.OpenCodeRoute(n); obs && idx >= 0 && filepath.Base(a) == paneCmd {
-					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+				} else if reg := harnessFromRegisteredPID(paneTag, n, names, harnesses); reg != "" {
+					name = reg
+				} else if ocID, _ := live.OpenCodeRoute(n); ocID != "" && idx >= 0 && filepath.Base(a) == paneCmd {
+					if hName := matchInterpreterScriptHarness(a, names, harnesses); isOpenCodeHarnessName(hName, harnesses) {
 						name = hName
 					}
-				} else if launch, _ := live.PiRoute(n); launch != "" && idx >= 0 && filepath.Base(a) == paneCmd {
-					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+				} else if launch, active := live.PiRoute(n); launch != "" && active != "" && idx >= 0 && filepath.Base(a) == paneCmd {
+					if hName := matchInterpreterScriptHarness(a, names, harnesses); isPiHarnessName(hName, harnesses) {
 						name = hName
 					}
 				}
@@ -963,17 +1014,19 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 					}
 				} else {
 					a, idx := interpreterScriptArgIndex(cmd, argv[1:])
-					soleScript := idx >= 0 && idx == len(argv[1:])-1
+					soleScript := idx == 0 && len(argv) == 2
 					if soleScript {
 						if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
 							name = hName
 						}
-					} else if _, obs := live.OpenCodeRoute(n); obs && idx >= 0 {
-						if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+					} else if reg := harnessFromRegisteredPID(paneTag, n, names, harnesses); reg != "" {
+						name = reg
+					} else if ocID, _ := live.OpenCodeRoute(n); ocID != "" && idx >= 0 {
+						if hName := matchInterpreterScriptHarness(a, names, harnesses); isOpenCodeHarnessName(hName, harnesses) {
 							name = hName
 						}
-					} else if launch, _ := live.PiRoute(n); launch != "" && idx >= 0 {
-						if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+					} else if launch, active := live.PiRoute(n); launch != "" && active != "" && idx >= 0 {
+						if hName := matchInterpreterScriptHarness(a, names, harnesses); isPiHarnessName(hName, harnesses) {
 							name = hName
 						}
 					}
@@ -1007,14 +1060,14 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 			fgArgv = nil
 		}
 	}
-	if ambiguous {
+	if ambiguous || (pid != 0 && interpUnverified) {
 		for _, id := range unvCandidates {
 			addUnique(&matchedCandidates, id)
 		}
-		return 0, "", "", nil, true, false, matchedCandidates
+		return 0, "", "", nil, true, interpUnverified, matchedCandidates
 	}
 	if pid != 0 {
-		return pid, agent, fgArgs, fgArgv, false, false, nil
+		return pid, agent, fgArgs, fgArgv, false, false, unvCandidates
 	}
 	return 0, "", "", nil, false, interpUnverified, unvCandidates
 }

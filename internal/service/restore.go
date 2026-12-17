@@ -1983,6 +1983,9 @@ func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
 			return false
 		}
 	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.Contains(trimmed, "@") {
+		return false
+	}
 	if strings.HasSuffix(prefix, " ") {
 		return strings.ContainsAny(trimmed, "@~/")
 	}
@@ -1996,9 +1999,6 @@ func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
 		return true
 	}
 	if len(fields) == 1 {
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			return false
-		}
 		if idx := strings.IndexByte(trimmed, ':'); idx > 0 && idx < len(trimmed)-1 {
 			return true
 		}
@@ -2205,7 +2205,8 @@ func matchUniqueCodexTitleCandidates(
 	cwd string,
 	sessionByKey map[string]session.Session,
 ) (string, bool) {
-	matchedIDs := map[string]bool{}
+	positiveIDs := map[string]bool{}
+	conflictIDs := map[string]bool{}
 	var matched string
 	for _, title := range titles {
 		if title == "" {
@@ -2220,7 +2221,8 @@ func matchUniqueCodexTitleCandidates(
 			}
 			label := cmp.Or(s.Name, s.Title)
 			if label == title {
-				matchedIDs[id] = true
+				positiveIDs[id] = true
+				conflictIDs[id] = true
 				matched = id
 			}
 		}
@@ -2232,7 +2234,8 @@ func matchUniqueCodexTitleCandidates(
 		} else {
 			continue
 		}
-		if utf8.RuneCountInString(prefix) < 6 {
+		nRunes := utf8.RuneCountInString(prefix)
+		if nRunes == 0 {
 			continue
 		}
 		for id, s := range sessionByKey {
@@ -2244,15 +2247,18 @@ func matchUniqueCodexTitleCandidates(
 			}
 			label := cmp.Or(s.Name, s.Title)
 			if strings.HasPrefix(label, prefix) {
-				matchedIDs[id] = true
-				matched = id
+				conflictIDs[id] = true
+				if nRunes >= 6 {
+					positiveIDs[id] = true
+					matched = id
+				}
 			}
 		}
 	}
-	if len(matchedIDs) == 1 {
+	if len(positiveIDs) == 1 && len(conflictIDs) == 1 {
 		return matched, true
 	}
-	if len(matchedIDs) > 1 {
+	if len(conflictIDs) > 1 {
 		return "", true
 	}
 	return "", false

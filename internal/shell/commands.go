@@ -119,6 +119,14 @@ func shellDashCScript(argv []string) (string, bool, bool) {
 			}
 			continue
 		}
+		if strings.HasPrefix(arg, "+") && !strings.HasPrefix(arg, "++") {
+			for j := 1; j < len(arg); j++ {
+				if arg[j] == 'n' {
+					noexec = false
+				}
+			}
+			continue
+		}
 		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
@@ -139,6 +147,63 @@ func shellDashCScript(argv []string) (string, bool, bool) {
 	return script, hasDashC, noexec
 }
 
+func callEnablesNoexec(argv []string) bool {
+	i := 0
+	for i < len(argv) && filepath.Base(argv[i]) == "builtin" {
+		i++
+	}
+	if i >= len(argv) || filepath.Base(argv[i]) != "set" {
+		return false
+	}
+	noexec := false
+	for j := i + 1; j < len(argv); j++ {
+		arg := argv[j]
+		if arg == "--" || arg == "-" || (!strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "+")) {
+			break
+		}
+		if arg == "-o" {
+			if j+1 < len(argv) {
+				if argv[j+1] == "noexec" {
+					noexec = true
+				}
+				j++
+			}
+			continue
+		}
+		if arg == "+o" {
+			if j+1 < len(argv) {
+				if argv[j+1] == "noexec" {
+					noexec = false
+				}
+				j++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-o") {
+			if arg[2:] == "noexec" {
+				noexec = true
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "+o") {
+			if arg[2:] == "noexec" {
+				noexec = false
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") {
+			if strings.ContainsRune(arg[1:], 'n') {
+				noexec = true
+			}
+		} else if strings.HasPrefix(arg, "+") && !strings.HasPrefix(arg, "++") {
+			if strings.ContainsRune(arg[1:], 'n') {
+				noexec = false
+			}
+		}
+	}
+	return noexec
+}
+
 func IsSafeScrollbackResumeSyntax(source string) bool {
 	return isSafeScrollbackResumeSyntax(source, 0)
 }
@@ -152,8 +217,9 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 		return false
 	}
 	safe := true
+	stopped := false
 	syntax.Walk(file, func(node syntax.Node) bool {
-		if !safe {
+		if !safe || stopped {
 			return false
 		}
 		switch node := node.(type) {
@@ -173,6 +239,10 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {
 				argv[i] = literalWord(word)
+			}
+			if callEnablesNoexec(argv) {
+				stopped = true
+				return false
 			}
 			if nested, ok := nestedShellScriptArg(argv); ok {
 				if !isSafeScrollbackResumeSyntax(nested, depth+1) {
@@ -272,8 +342,9 @@ func rawCommands(source string, depth int) ([][]string, error) {
 		return nil, err
 	}
 	var result [][]string
+	stopped := false
 	syntax.Walk(file, func(node syntax.Node) bool {
-		if err != nil {
+		if err != nil || stopped {
 			return false
 		}
 		switch node := node.(type) {
@@ -292,6 +363,10 @@ func rawCommands(source string, depth int) ([][]string, error) {
 			}
 			for _, word := range node.Args {
 				argv = append(argv, literalWord(word))
+			}
+			if callEnablesNoexec(argv) {
+				stopped = true
+				return false
 			}
 			result, err = rawArgvCommands(argv, depth, result)
 		}
@@ -348,8 +423,9 @@ func commands(source string, depth int) ([][]string, error) {
 		return nil, err
 	}
 	var result [][]string
+	stopped := false
 	syntax.Walk(file, func(node syntax.Node) bool {
-		if err != nil {
+		if err != nil || stopped {
 			return false
 		}
 		switch node := node.(type) {
@@ -359,6 +435,10 @@ func commands(source string, depth int) ([][]string, error) {
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {
 				argv[i] = literalWord(word)
+			}
+			if callEnablesNoexec(argv) {
+				stopped = true
+				return false
 			}
 			result, err = argvCommands(argv, depth, result)
 		}

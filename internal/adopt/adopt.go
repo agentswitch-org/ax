@@ -55,7 +55,8 @@ func matchCodexLoadedThreadCandidates(threads []live.CodexLoadedThread, cwd stri
 	if cwd == "" || len(titles) == 0 || len(threads) == 0 {
 		return ""
 	}
-	matchedIDs := map[string]bool{}
+	positiveIDs := map[string]bool{}
+	conflictIDs := map[string]bool{}
 	var matched string
 	for _, title := range titles {
 		if title == "" {
@@ -63,7 +64,8 @@ func matchCodexLoadedThreadCandidates(threads []live.CodexLoadedThread, cwd stri
 		}
 		for _, t := range threads {
 			if t.Name != "" && t.Name == title && sameCleanPath(t.Cwd, cwd) {
-				matchedIDs[t.ID] = true
+				positiveIDs[t.ID] = true
+				conflictIDs[t.ID] = true
 				matched = t.ID
 			}
 		}
@@ -73,17 +75,21 @@ func matchCodexLoadedThreadCandidates(threads []live.CodexLoadedThread, cwd stri
 		} else if cut, ok := strings.CutSuffix(title, "..."); ok {
 			prefix = cut
 		}
-		if utf8.RuneCountInString(prefix) < 6 {
+		nRunes := utf8.RuneCountInString(prefix)
+		if nRunes == 0 {
 			continue
 		}
 		for _, t := range threads {
 			if t.Name != "" && strings.HasPrefix(t.Name, prefix) && sameCleanPath(t.Cwd, cwd) {
-				matchedIDs[t.ID] = true
-				matched = t.ID
+				conflictIDs[t.ID] = true
+				if nRunes >= 6 {
+					positiveIDs[t.ID] = true
+					matched = t.ID
+				}
 			}
 		}
 	}
-	if len(matchedIDs) == 1 {
+	if len(positiveIDs) == 1 && len(conflictIDs) == 1 {
 		return matched
 	}
 	return ""
