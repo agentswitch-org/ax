@@ -8,8 +8,53 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/google/uuid"
 )
+
+func codexCommMatches(h config.Harness, comm string) bool {
+	got := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(comm)), ".exe")
+	if got == "" {
+		return false
+	}
+	if got == "codex" {
+		return true
+	}
+	matchName := func(raw string) bool {
+		cand := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(raw))), ".exe")
+		if cand == "" {
+			return false
+		}
+		switch cand {
+		case "node", "bun", "deno", "python", "python3", "ruby", "sh", "bash", "zsh", "fish", "env":
+			return false
+		}
+		return got == cand || (len(cand) > 15 && got == cand[:15])
+	}
+	if matchName(h.Name) {
+		return true
+	}
+	for _, spec := range []struct {
+		argv []string
+		text string
+	}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
+		cmds, err := shell.ArgvCommands(spec.argv)
+		if len(spec.argv) == 0 {
+			cmds, err = shell.Commands(spec.text)
+		}
+		if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
+			continue
+		}
+		argv := cmds[len(cmds)-1]
+		for len(argv) > 0 && (strings.EqualFold(filepath.Base(argv[0]), "env") || (strings.Contains(argv[0], "=") && !strings.HasPrefix(argv[0], "-"))) {
+			argv = argv[1:]
+		}
+		if len(argv) > 0 && matchName(argv[0]) {
+			return true
+		}
+	}
+	return false
+}
 
 // An embedded Codex client owns the rollout and its native writer lock. A
 // shared-daemon TUI does not: never substitute the daemon's PID for the TUI.
@@ -17,8 +62,7 @@ func CodexOwnedSession(h config.Harness, pid int) string {
 	if h.Format != "codex" || pid <= 0 {
 		return ""
 	}
-	files, _ := ownerFiles(pid, "codex", isCodexOwnerFile)
-	return codexFileOwner(h, files)
+	return CodexOwnedSessionFromBatch(h, pid, BatchOpenFiles([]int{pid}))
 }
 
 // CodexOwnedSessionFromBatch resolves an embedded Codex PID from pre-fetched FDs.
@@ -30,7 +74,7 @@ func CodexOwnedSessionFromBatch(h config.Harness, pid int, batch map[int]ProcOpe
 		return CodexOwnedSession(h, pid)
 	}
 	proc, ok := batch[pid]
-	if !ok || proc.Comm != "codex" {
+	if !ok || !codexCommMatches(h, proc.Comm) {
 		return ""
 	}
 	var files []string

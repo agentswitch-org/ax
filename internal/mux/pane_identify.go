@@ -24,6 +24,13 @@ func SetPaneIdentifier(fn PaneIdentifier) {
 	paneIdentifierMu.Unlock()
 }
 
+func hasPaneIdentifier() bool {
+	paneIdentifierMu.RLock()
+	fn := paneIdentifier
+	paneIdentifierMu.RUnlock()
+	return fn != nil
+}
+
 // IdentifyPanes invokes the registered harness-layer pane identifier if set.
 func IdentifyPanes(panes []Pane, harnesses []config.Harness) {
 	if len(panes) == 0 {

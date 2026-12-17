@@ -28,6 +28,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/agentswitch-org/ax/internal/wire"
+	"github.com/google/uuid"
 )
 
 const defaultRestoreStagger = 150 * time.Millisecond
@@ -1859,9 +1860,61 @@ var (
 	scrollbackFooterIDRe         = regexp.MustCompile(`(?:^|\s)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s+·\s+`)
 	scrollbackFooterTrailingIDRe = regexp.MustCompile(`\s+·\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\s|$)`)
 	scrollbackCodexModelRe       = regexp.MustCompile(`(?i)(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))?\b`)
-	scrollbackCodexPathRe        = regexp.MustCompile(` · (?:~|/|[A-Z]:\\)`)
+	scrollbackCodexPathRe        = regexp.MustCompile(`^(?:~|/|[A-Z]:\\)[^\s]* · `)
 	scrollbackCodexLineRe        = regexp.MustCompile(`(?i)(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))? · (?:~|/|[A-Z]:\\)[^\n]*`)
 )
+
+func isCodexFooterMatch(line, id string, trailing bool) bool {
+	if trailing {
+		return scrollbackCodexModelRe.MatchString(line) || scrollbackCodexPathRe.MatchString(line)
+	}
+	return strings.HasPrefix(line, id+" · ") || scrollbackCodexModelRe.MatchString(line) || scrollbackCodexPathRe.MatchString(line)
+}
+
+func isCodexRuleLine(s string) bool {
+	s = strings.TrimSpace(s)
+	return len([]rune(s)) >= 9 && strings.Trim(s, "─") == ""
+}
+
+func isCodexControlsLine(s string) bool {
+	controls, _, _ := strings.Cut(strings.TrimSpace(s), "  ")
+	return controls == "? for shortcuts" || controls == "← for agents · ? for shortcuts"
+}
+
+func bareUUIDFooterAt(lines []string, idx int) (id string, ok bool, hasChrome bool) {
+	line := strings.TrimSpace(lines[idx])
+	left, right, hasGap := strings.Cut(line, "  ")
+	cand := strings.TrimSpace(left)
+	if len(cand) != 36 || uuid.Validate(cand) != nil {
+		return "", false, false
+	}
+	if hasGap && !strings.Contains(right, "⚠") && !strings.Contains(strings.ToLower(right), "warning") {
+		return "", false, false
+	}
+	for p := idx - 1; p >= max(0, idx-3); p-- {
+		t := strings.TrimSpace(lines[p])
+		if t == "" {
+			continue
+		}
+		if isCodexRuleLine(t) {
+			hasChrome = true
+		}
+		break
+	}
+	if !hasChrome {
+		for n := idx + 1; n < min(len(lines), idx+3); n++ {
+			t := strings.TrimSpace(lines[n])
+			if t == "" {
+				continue
+			}
+			if isCodexControlsLine(t) {
+				hasChrome = true
+			}
+			break
+		}
+	}
+	return cand, true, hasChrome
+}
 
 func matchSessionFromScrollback(
 	raw string,
@@ -1876,13 +1929,27 @@ func matchSessionFromScrollback(
 		if line == "" || strings.HasPrefix(line, `"`) || strings.HasPrefix(line, "{") {
 			continue
 		}
+		if bareID, isBare, hasChrome := bareUUIDFooterAt(lines, i); isBare && hasChrome {
+			if sess, ok := sessionByKey[bareID]; ok {
+				if paneCwd == "" || sess.Dir == "" || sameCleanPath(sess.Dir, paneCwd) {
+					return bareID, "matched session id in resurrected scrollback", true
+				}
+			} else {
+				return "", "", true
+			}
+		}
 		for _, re := range []*regexp.Regexp{scrollbackFooterIDRe, scrollbackFooterTrailingIDRe, scrollbackResumeIDRe} {
 			matches := re.FindAllStringSubmatch(line, -1)
 			for j := len(matches) - 1; j >= 0; j-- {
 				id := matches[j][1]
+				if re == scrollbackFooterIDRe || re == scrollbackFooterTrailingIDRe {
+					if !isCodexFooterMatch(line, id, re == scrollbackFooterTrailingIDRe) {
+						continue
+					}
+				}
 				sess, ok := sessionByKey[id]
 				if !ok {
-					if (re == scrollbackFooterIDRe || re == scrollbackFooterTrailingIDRe) && (strings.HasPrefix(line, id+" · ") || scrollbackCodexModelRe.MatchString(line) || scrollbackCodexPathRe.MatchString(line)) {
+					if re == scrollbackFooterIDRe || re == scrollbackFooterTrailingIDRe {
 						return "", "", true
 					}
 					continue

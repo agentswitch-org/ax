@@ -202,16 +202,17 @@ func (h herdr) inventoryFromSnapshot(snap herdrSnapshot) (Inventory, error) {
 }
 
 func (h herdr) inventoryFromSnapshotOpts(snap herdrSnapshot, strictProcessInfo bool) (Inventory, error) {
-	inv, _, err := h.inventoryFromSnapshotTargetLast(snap, "", strictProcessInfo)
+	inv, _, _, _, err := h.inventoryFromSnapshotTargetLast(snap, "", strictProcessInfo)
 	return inv, err
 }
 
-func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID string, strictProcessInfo bool) (Inventory, string, error) {
+func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID string, strictProcessInfo bool) (Inventory, string, map[string]Pane, config.Config, error) {
 	inv := h.locations(snap)
 	var panes []Pane
+	rawByID := map[string]Pane{}
 	cfg, err := config.Load()
 	if err != nil {
-		return inv, "", err
+		return inv, "", rawByID, cfg, err
 	}
 	names := cfg.HarnessNames()
 	hosts := hostreg.Merge(cfg.Hosts)
@@ -230,7 +231,7 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 		ordered = append(ordered, *targetPane)
 	}
 	var inspectErr error
-	lastInspected := ""
+	lastAttempted := ""
 	for i, p := range ordered {
 		if strictProcessInfo && targetPaneID != "" && p.ID == targetPaneID && i > 0 {
 			freshSnap, sErr := h.snapshot()
@@ -261,6 +262,7 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 		if !ok {
 			continue
 		}
+		lastAttempted = p.ID
 		pane, err := h.inspect(p, names, hosts, running, strictProcessInfo)
 		if err != nil {
 			inspectErr = errors.Join(inspectErr, fmt.Errorf("inspect Herdr pane %s: %w", p.ID, err))
@@ -270,12 +272,91 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 		if pane.ID == cmp.Or(os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_ACTIVE_PANE_ID")) {
 			inv.Origin, inv.OriginPane = pane.Location, pane.ID
 		}
+		rawByID[pane.ID] = pane
 		panes = append(panes, pane)
-		lastInspected = pane.ID
 	}
 	inv.Finalize(panes, names, cfg.Harnesses)
 	inv.Complete = inspectErr == nil
-	return inv, lastInspected, inspectErr
+	return inv, lastAttempted, rawByID, cfg, inspectErr
+}
+
+func hasEnabledHarnessAdapter(cfg config.Config) bool {
+	for _, a := range cfg.Adapters {
+		if a.IsEnabled() && a.Kind == "harness" {
+			return true
+		}
+	}
+	return false
+}
+
+func anyPaneNeedsOpenFDs(panes []Pane, harnesses []config.Harness) bool {
+	for _, p := range panes {
+		if p.PID <= 0 {
+			continue
+		}
+		if p.Cmd == "agy" || isCodexPaneForConfig(p, nil, harnesses) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h herdr) reverifyTargetUnchanged(finalized, origRaw Pane, names map[string]bool, harnesses []config.Harness, hosts []config.Host) error {
+	freshSnap, err := h.snapshot()
+	if err != nil {
+		return err
+	}
+	var freshRaw herdrPane
+	found := false
+	for _, fp := range freshSnap.Panes {
+		if fp.ID == finalized.ID {
+			freshRaw = fp
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("Herdr pane %q disappeared before input delivery", finalized.ID)
+	}
+	freshPane, err := h.inspect(freshRaw, names, hosts, live.Snapshot(), true)
+	if err != nil {
+		return err
+	}
+	if freshPane.PID <= 0 || freshPane.Shell() ||
+		freshPane.PID != origRaw.PID ||
+		freshPane.Cmd != origRaw.Cmd ||
+		freshPane.Start != origRaw.Start ||
+		freshPane.Tag != origRaw.Tag ||
+		freshPane.Agent != origRaw.Agent ||
+		freshPane.Endpoint != origRaw.Endpoint {
+		return fmt.Errorf("Herdr pane %q changed before input delivery", finalized.ID)
+	}
+	if isOpenCodePaneForConfig(freshPane, names, harnesses) {
+		if routeID, observed := live.OpenCodeRoute(freshPane.PID); observed && routeID != finalized.SessionID {
+			return fmt.Errorf("Herdr pane %q changed OpenCode session before input delivery", finalized.ID)
+		}
+	}
+	if freshPane.Agent == "claude" || freshPane.Cmd == "claude" || semverBinaryName(normalizeExecBase(freshPane.Cmd)) {
+		birth := live.ProcessStartedAt(freshPane.PID)
+		for _, hc := range harnesses {
+			if hc.Format == "claude" {
+				if id := live.ClaudeSession(hc, freshPane.PID, birth); id != "" && id != finalized.SessionID {
+					return fmt.Errorf("Herdr pane %q changed Claude session before input delivery", finalized.ID)
+				}
+			}
+		}
+	}
+	if freshPane.Agent == "pi" {
+		if launch, active := live.PiRoute(freshPane.PID); launch != "" && active != finalized.SessionID {
+			return fmt.Errorf("Herdr pane %q changed Pi session before input delivery", finalized.ID)
+		}
+	}
+	if freshPane.Agent == "grok" || live.IsGrokBinary(freshPane.Cmd) {
+		if id := live.ReadGrokOwners(harnesses).SessionFor(freshPane.PID, live.ProcessStartedAt(freshPane.PID).UnixMicro()); id != "" && id != finalized.SessionID {
+			return fmt.Errorf("Herdr pane %q changed Grok session before input delivery", finalized.ID)
+		}
+	}
+	return nil
 }
 
 type herdrProcessInfo struct {
@@ -664,7 +745,7 @@ func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]b
 			break
 		}
 	}
-	inv, lastInspected, err := h.inventoryFromSnapshotTargetLast(snap, targetPaneID, true)
+	inv, lastAttempted, rawByID, cfg, err := h.inventoryFromSnapshotTargetLast(snap, targetPaneID, true)
 	if err != nil && len(inv.Panes) == 0 {
 		return Pane{}, err
 	}
@@ -675,12 +756,12 @@ func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]b
 		}
 		return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
 	}
-	if lastInspected != p.ID {
+	if lastAttempted != p.ID {
 		freshSnap, sErr := h.snapshot()
 		if sErr != nil {
 			return Pane{}, sErr
 		}
-		inv, _, err = h.inventoryFromSnapshotTargetLast(freshSnap, p.ID, true)
+		inv, _, rawByID, cfg, err = h.inventoryFromSnapshotTargetLast(freshSnap, p.ID, true)
 		if err != nil && len(inv.Panes) == 0 {
 			return Pane{}, err
 		}
@@ -695,6 +776,11 @@ func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]b
 	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
 	if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
 		return Pane{}, err
+	}
+	if hasPaneIdentifier() || hasEnabledHarnessAdapter(cfg) || anyPaneNeedsOpenFDs(inv.Panes, cfg.Harnesses) {
+		if err := h.reverifyTargetUnchanged(p, rawByID[p.ID], cfg.HarnessNames(), cfg.Harnesses, hostreg.Merge(cfg.Hosts)); err != nil {
+			return Pane{}, err
+		}
 	}
 	return p, nil
 }
@@ -1037,19 +1123,22 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 			return routeID == agent, false
 		}
 	}
+	if pane.Harness(names) != "" {
+		probe := []Pane{pane}
+		IdentifyPanes(probe, harnesses)
+		if probe[0].SessionID != "" {
+			return probe[0].SessionID == agent, false
+		}
+	}
+	cmdID := sessionIDFromCmdForConfig(pane.Start, names, harnesses)
+	if cmdID != "" {
+		return cmdID == agent, false
+	}
 	if entry, ok := running[agent]; ok && live.Running(entry) && pane.PID > 0 && pane.PID == entry.PID {
 		return true, false
 	}
 	if pane.Harness(names) == "" {
 		return false, false
-	}
-	probe := []Pane{pane}
-	IdentifyPanes(probe, harnesses)
-	if probe[0].SessionID != "" {
-		return probe[0].SessionID == agent, false
-	}
-	if cmdID := sessionIDFromCmd(pane.Start, names); cmdID != "" {
-		return cmdID == agent, false
 	}
 	if repID != "" {
 		return repID == agent, false

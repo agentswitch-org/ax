@@ -283,7 +283,7 @@ func upsertPaneRecord(panes []PaneRecord, next PaneRecord) []PaneRecord {
 		if next.Title == "" {
 			next.Title = prev.Title
 		}
-		if next.Endpoint == "" && prev.SessionID == next.SessionID {
+		if next.Endpoint == "" && prev.SessionID == next.SessionID && (prev.PaneID == "" || next.PaneID == "" || prev.PaneID == next.PaneID) {
 			next.Endpoint = prev.Endpoint
 		}
 		if next.UpdatedAt.IsZero() {
@@ -861,10 +861,11 @@ func mergeMovedPaneRecords(dstPanes []PaneRecord, dstLastSeen time.Time, srcPane
 	for _, src := range srcPanes {
 		idx := -1
 		for i, existing := range merged {
-			if (src.PaneID != "" && existing.PaneID == src.PaneID) ||
-				(src.PaneID == "" && existing.PaneIndex == src.PaneIndex && existing.SessionID == src.SessionID) ||
+			bothHavePaneID := src.PaneID != "" && existing.PaneID != ""
+			if (bothHavePaneID && existing.PaneID == src.PaneID) ||
+				(!bothHavePaneID && existing.PaneIndex == src.PaneIndex && existing.SessionID == src.SessionID) ||
 				(existing.PaneID == "" && src.PaneID == "" && existing.PaneIndex == src.PaneIndex) ||
-				existing.SessionID == src.SessionID {
+				(!bothHavePaneID && existing.SessionID == src.SessionID) {
 				idx = i
 				break
 			}

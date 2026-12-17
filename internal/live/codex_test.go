@@ -20,4 +20,13 @@ func TestCodexFileOwnerRequiresBothHandles(t *testing.T) {
 			t.Fatalf("%v: %q", tc, got)
 		}
 	}
+
+	alias := config.Harness{Name: "cx", Format: "codex", Launch: "cx", Stores: h.Stores}
+	batch := map[int]ProcOpenFiles{4242: {Comm: "cx", Files: []string{l, r}}}
+	if got := CodexOwnedSessionFromBatch(alias, 4242, batch); got != id {
+		t.Fatalf("expected Codex alias cx comm to pass FD verification, got %q", got)
+	}
+	if got := CodexOwnedSessionFromBatch(alias, 4242, map[int]ProcOpenFiles{4242: {Comm: "vim", Files: []string{l, r}}}); got != "" {
+		t.Fatalf("expected unrelated comm vim to be rejected, got %q", got)
+	}
 }

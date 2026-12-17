@@ -3042,19 +3042,57 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 		if len(planTrailing.Restorable) != 0 {
 			t.Fatalf("expected newer unindexed trailing UUID footer without effort to stop restore of older thread, got %+v", planTrailing.Restorable)
 		}
+
+		rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Older Indexed Thread\n────────────────────\n019ff999-1111-7222-8333-444444444444\n? for shortcuts\nuser@host % "
+		planBare, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planBare.Restorable) != 0 {
+			t.Fatalf("expected bare thread-id footer to stop restore of older thread, got %+v", planBare.Restorable)
+		}
+
+		indexedUUID := "019ee111-2222-7333-8444-555555555555"
+		svcProse := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: indexedUUID, Harness: "codex", Dir: repo, Title: "Indexed UUID"}},
+				}
+			},
+		})
+		rm.scrollbacks["%10"] = "Related session · " + indexedUUID + "\nuser@host % "
+		planProse, err := svcProse.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planProse.Restorable) != 0 {
+			t.Fatalf("expected ordinary prose Related session · UUID not to restore session, got %+v", planProse.Restorable)
+		}
 	})
 }
 
 type nativeCodexSendMux struct {
 	fakeMux
-	mu     sync.Mutex
-	screen string
-	sent   []string
+	mu          sync.Mutex
+	screen      string
+	screenErr   error
+	failFirst   bool
+	screenReads int
+	sent        []string
 }
 
 func (m *nativeCodexSendMux) ReadScreen(string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.screenReads++
+	if m.failFirst && m.screenReads == 1 {
+		return "", errors.New("screen temporarily unavailable")
+	}
+	if m.screenErr != nil {
+		return "", m.screenErr
+	}
 	return m.screen, nil
 }
 
@@ -3185,5 +3223,44 @@ func TestServiceSendNativeCodexCachedSwitchAndFDVerifiedUnindexed(t *testing.T) 
 	}
 	if len(mFD.sent) != 1 || mFD.sent[0] != "deliver to unchanged FD-verified thread" {
 		t.Fatalf("expected 1 delivered send, got %v", mFD.sent)
+	}
+
+	paneUnreadable := mux.Pane{Location: loc, ID: "%53", Window: "@1", Locator: "work:1.2", Cmd: "codex", Agent: "codex", Cwd: repo, PID: 1203}
+	mUnreadable := &nativeCodexSendMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:   "tmux:/tmp/native-codex-unreadable-discover.sock",
+				Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+				Panes:   []mux.Pane{paneUnreadable},
+			},
+		},
+		screen:    "› prompt\n\n──────────────\n  " + indexedB + " · gpt-5.4 high · " + repo,
+		failFirst: true,
+	}
+	unreadableRows, _, _, err := adopt.Discover(mUnreadable, sessions, cfg.HarnessNames())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeUnreadable := ""
+	for _, r := range unreadableRows {
+		if adopt.IsNativeID(r.ID) {
+			nativeUnreadable = r.ID
+			break
+		}
+	}
+	if nativeUnreadable == "" {
+		t.Fatalf("expected native row when discovery screen read failed, got %+v", unreadableRows)
+	}
+	svcUnreadable := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           mUnreadable,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+	if err := svcUnreadable.Send(context.Background(), SendOptions{ID: nativeUnreadable, Text: "must not adopt switched B", Enter: true}); err == nil {
+		t.Fatal("expected native Codex send after failed discovery ReadScreen to fail closed instead of adopting B")
+	}
+	if len(mUnreadable.sent) != 0 {
+		t.Fatalf("expected zero sends when discovery screen read failed, got %v", mUnreadable.sent)
 	}
 }

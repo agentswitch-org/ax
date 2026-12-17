@@ -1309,3 +1309,237 @@ func TestCodexRoundElevenHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundTwelveHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("AX_CONFIG", cfgPath)
+
+	t.Run("tmux-opencode-failed-or-ambiguous-ps-clears-stale-tag", func(t *testing.T) {
+		harnesses := []config.Harness{{Name: "oc", Format: "opencode", Launch: "oc"}}
+		names := map[string]bool{"oc": true, "opencode": true}
+
+		ambigPane := Pane{ID: "%1", Cmd: "oc", Tag: "ses_a", SessionID: "ses_a", PID: 1}
+		_, needPS, _ := prepareTmuxForegroundForConfig(&ambigPane, names, harnesses, nil)
+		if !needPS || ambigPane.SessionID != "" {
+			t.Fatalf("expected prepareTmuxForegroundForConfig to clear stale OpenCode SessionID and require ps, got needPS=%v SessionID=%q", needPS, ambigPane.SessionID)
+		}
+		applyTmuxForegroundListingForConfig(&ambigPane, "101 500 500 /usr/local/bin/oc\n102 500 500 /usr/local/bin/oc\n", names, harnesses, "")
+		if ambigPane.SessionID != "" {
+			t.Fatalf("expected ambiguous OpenCode ps listing to leave SessionID empty, got %q", ambigPane.SessionID)
+		}
+		if err := tmuxPaneMatchesExpected(ambigPane, "ses_a", names); err == nil {
+			t.Fatal("expected stale ses_a send to fail after ambiguous ps listing")
+		}
+
+		noTTY := []Pane{{ID: "%2", Cmd: "oc", Tag: "ses_a", SessionID: "ses_a", PID: 1}}
+		unverified := inspectTmuxForegroundBatchForConfig(noTTY, []string{""}, names, harnesses, nil)
+		if noTTY[0].SessionID != "" || !unverified["ses_a"] {
+			t.Fatalf("expected missing TTY on OpenCode pane to clear SessionID and mark tag unverified, got SessionID=%q unverified=%v", noTTY[0].SessionID, unverified)
+		}
+	})
+
+	t.Run("versioned-grok-and-muse-match-foreground-client", func(t *testing.T) {
+		names := map[string]bool{"grok": true, "claude": true}
+		pidG, nameG := foregroundClientForConfig("777 777 777 /usr/local/bin/grok-1.2.3-macos-arm64\n", "grok-1.2.3-macos-arm64", names, nil, "")
+		if pidG != 777 || nameG != "grok" {
+			t.Fatalf("expected full versioned Grok binary to match grok, got pid=%d name=%q", pidG, nameG)
+		}
+		pidM, nameM := foregroundClientForConfig("888 888 888 /usr/local/bin/muse-bin-1.0.0\n", "muse-bin-1.0.0", names, nil, "")
+		if pidM != 888 || nameM != "muse" {
+			t.Fatalf("expected full versioned Muse binary to match muse, got pid=%d name=%q", pidM, nameM)
+		}
+	})
+
+	t.Run("interpreter-node-in-names-and-bun-run-subcommand", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "oc-node", Format: "opencode", Launch: "node /fixture/opencode"},
+			{Name: "oc-bun", Format: "opencode", Launch: "bun run /apps/opencode.ts"},
+			{Name: "pi-bun", Format: "pi", Launch: "bun run /apps/pi.ts"},
+		}
+		names := map[string]bool{"node": true, "bun": true, "oc-node": true, "oc-bun": true, "pi-bun": true, "opencode": true}
+
+		if got := sessionIDFromCmdForConfig("node viewer.js --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected unrelated node viewer.js not to claim sess-a, got %q", got)
+		}
+		if got := (Pane{Cmd: "node", Start: "node viewer.js --session sess-a"}).Harness(names); got != "" {
+			t.Fatalf("expected unrelated node viewer.js Pane.Harness to be empty, got %q", got)
+		}
+
+		piBun := Pane{ID: "z1", Cmd: "bun", Start: "bun run /apps/pi.ts", Tag: "pi-1", PID: 0}
+		if isOpenCodePaneForConfig(piBun, names, harnesses) {
+			t.Fatal("expected bun run /apps/pi.ts not to be classified as OpenCode")
+		}
+		if got := paneSessionIDForConfig(piBun, names, harnesses, true); got != "pi-1" {
+			t.Fatalf("expected bun run /apps/pi.ts to preserve SessionID pi-1, got %q", got)
+		}
+		ocBun := Pane{ID: "z2", Cmd: "bun", Start: "bun run /apps/opencode.ts", Tag: "oc-1", PID: 0}
+		if !isOpenCodePaneForConfig(ocBun, names, harnesses) {
+			t.Fatal("expected bun run /apps/opencode.ts to be classified as OpenCode")
+		}
+		if got := paneSessionIDForConfig(ocBun, names, harnesses, true); got != "" {
+			t.Fatalf("expected PID-less bun run /apps/opencode.ts to clear SessionID, got %q", got)
+		}
+	})
+
+	t.Run("herdr-failed-sibling-rechecks-target-and-restore-rejects-versioned-conflict", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket fixture")
+		}
+		if err := live.StartDirect("sess-a", os.Getpid(), "claude"); err != nil {
+			t.Fatal(err)
+		}
+		running := live.Snapshot()
+		names := map[string]bool{"claude": true}
+		conflictPane := Pane{ID: "p1", PID: os.Getpid(), Cmd: "2.1.42", Start: "2.1.42 --resume sess-b", Agent: "claude"}
+		raw := herdrPane{ID: "p1", Agent: "claude", AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"}}
+		if owns, _ := herdrPaneOwnsSessionStatus(conflictPane, raw, "sess-a", names, nil, nil, running); owns {
+			t.Fatal("expected herdrPaneOwnsSessionStatus to reject sess-a when PID runs 2.1.42 --resume sess-b")
+		}
+
+		sockDir, err := os.MkdirTemp("/tmp", "axh12-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(sockDir)
+		sockPath := filepath.Join(sockDir, "h.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		var switched atomic.Bool
+		var sendInputCount atomic.Int32
+		var sendKeysCount atomic.Int32
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					dec := json.NewDecoder(c)
+					enc := json.NewEncoder(c)
+					var req struct {
+						ID     string          `json:"id"`
+						Method string          `json:"method"`
+						Params json.RawMessage `json:"params"`
+					}
+					if dec.Decode(&req) != nil {
+						return
+					}
+					switch req.Method {
+					case "session.snapshot":
+						_ = enc.Encode(map[string]any{
+							"id": req.ID,
+							"result": map[string]any{
+								"snapshot": map[string]any{
+									"workspaces": []map[string]any{{"workspace_id": "w1", "label": "work"}},
+									"tabs":       []map[string]any{{"tab_id": "t1", "workspace_id": "w1", "label": "dev"}},
+									"panes": []map[string]any{
+										{
+											"pane_id":       "p1",
+											"workspace_id":  "w1",
+											"tab_id":        "t1",
+											"agent":         "claude",
+											"agent_session": map[string]any{"kind": "id", "value": "sess-a"},
+											"tokens":        map[string]any{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a"))},
+										},
+										{
+											"pane_id":      "p2",
+											"workspace_id": "w1",
+											"tab_id":       "t1",
+											"agent":        "claude",
+										},
+									},
+								},
+							},
+						})
+					case "pane.process_info":
+						var p struct {
+							PaneID string `json:"pane_id"`
+						}
+						_ = json.Unmarshal(req.Params, &p)
+						if p.PaneID == "p2" {
+							switched.Store(true)
+							_ = enc.Encode(map[string]any{
+								"id":    req.ID,
+								"error": map[string]any{"code": "unavailable", "message": "sibling failed"},
+							})
+							return
+						}
+						cmd := "claude --resume sess-a"
+						if switched.Load() {
+							cmd = "claude --resume sess-b"
+						}
+						_ = enc.Encode(map[string]any{
+							"id": req.ID,
+							"result": map[string]any{
+								"process_info": map[string]any{
+									"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd}},
+								},
+							},
+						})
+					case "pane.send_input":
+						sendInputCount.Add(1)
+						_ = enc.Encode(map[string]any{"id": req.ID, "result": map[string]any{}})
+					case "pane.send_keys":
+						sendKeysCount.Add(1)
+						_ = enc.Encode(map[string]any{"id": req.ID, "result": map[string]any{}})
+					}
+				}(conn)
+			}
+		}()
+
+		h := herdr{socket: sockPath}
+		if err := h.SendVerified("sess-a", "sess-a", "must fail when sibling error hid switch", true); err == nil {
+			t.Fatal("expected Herdr SendVerified by Session ID to recheck target even after sibling process_info error")
+		}
+		if sendInputCount.Load() != 0 || sendKeysCount.Load() != 0 {
+			t.Fatalf("expected zero sends after failed sibling switch, got input=%d keys=%d", sendInputCount.Load(), sendKeysCount.Load())
+		}
+
+		switched.Store(false)
+		paneIdentifierMu.RLock()
+		prevIdentifier := paneIdentifier
+		paneIdentifierMu.RUnlock()
+		t.Cleanup(func() { SetPaneIdentifier(prevIdentifier) })
+		SetPaneIdentifier(func(panes []Pane, _ []config.Harness) {
+			switched.Store(true)
+		})
+		if err := h.SendVerified("p1", "sess-a", "must fail when finalize adapter blocks during switch", true); err == nil {
+			t.Fatal("expected Herdr SendVerified to reject target switched while Finalize/IdentifyPanes ran")
+		}
+		if sendInputCount.Load() != 0 || sendKeysCount.Load() != 0 {
+			t.Fatalf("expected zero sends after Finalize switch, got input=%d keys=%d", sendInputCount.Load(), sendKeysCount.Load())
+		}
+	})
+
+	t.Run("window-move-does-not-copy-pin-between-distinct-pane-ids", func(t *testing.T) {
+		t1 := time.Date(2026, 12, 17, 5, 0, 0, 0, time.UTC)
+		t2 := t1.Add(5 * time.Minute)
+		srcWin := Location{Instance: "100:1", SessionID: "$1", Session: "s1", WindowID: "@7", Window: "rem"}
+		dstWin := Location{Instance: "100:1", SessionID: "$2", Session: "s2", WindowID: "@7", Window: "rem"}
+		scope := "tmux:/tmp/follow-moved-distinct-pane-id.sock"
+
+		initInv := Inventory{Scope: scope, Complete: false, Windows: map[string]LocationRecord{}}
+		initInv.RecordPaneBinding(Pane{Location: srcWin, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: "/tmp", Endpoint: "ep-old"}, "podbox/rem-1", "ssh", false, t1)
+		initInv.RecordPaneBinding(Pane{Location: dstWin, WindowIndex: 1, PaneIndex: 0, ID: "%2", Cwd: "/tmp", Endpoint: ""}, "podbox/rem-1", "ssh", false, t2)
+		if _, err := RememberLocations(initInv); err != nil {
+			t.Fatal(err)
+		}
+		after := Inventory{Scope: scope, Complete: true, completeTmux: true, Windows: map[string]LocationRecord{}}
+		after.RecordPaneBinding(Pane{Location: dstWin, WindowIndex: 1, PaneIndex: 0, ID: "%2", Cwd: "/tmp", Endpoint: ""}, "podbox/rem-1", "ssh", false, t2.Add(time.Minute))
+		saved, err := RememberLocations(after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := saved[dstWin.Key()].Panes
+		if len(got) != 1 || got[0].PaneID != "%2" || got[0].Endpoint != "" {
+			t.Fatalf("expected distinct physical pane %%2 not to inherit %%1 endpoint pin, got %+v", got)
+		}
+	})
+}

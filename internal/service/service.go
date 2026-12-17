@@ -2103,7 +2103,13 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 		}
 	} else if isNativeTarget {
 		origCodexID := origNativePane.ScreenThreadID
-		if !origNativePane.ScreenObserved {
+		if !origNativePane.ScreenObserved && mux.IsCodexPane(origNativePane, harnessNames) {
+			if origNativePane.SessionVerified && origNativePane.SessionID != "" {
+				origCodexID = origNativePane.SessionID
+			} else if _, canRead := m.(mux.ScreenReader); canRead {
+				return fmt.Errorf("cannot verify native codex screen during discovery before input delivery")
+			}
+		} else if !origNativePane.ScreenObserved {
 			var cErr error
 			origCodexID, cErr = adopt.CodexScreenThreadID(m, origNativePane, harnessNames)
 			if cErr != nil {

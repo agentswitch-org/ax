@@ -411,24 +411,44 @@ func Live(panes []Pane) map[string]string {
 }
 
 func (p Pane) Harness(names map[string]bool) string {
+	return p.harnessForConfig(names, nil)
+}
+
+func (p Pane) harnessForConfig(names map[string]bool, harnesses []config.Harness) string {
 	if p.Agent != "" {
 		return p.Agent
 	}
 	if p.Shell() {
 		return ""
 	}
-	if cmd := filepath.Base(p.Cmd); names[cmd] {
+	if cmd := filepath.Base(p.Cmd); !interpreter(cmd) && names[cmd] {
 		return cmd
 	}
 	if interpreter(p.Cmd) {
 		commands, _ := shell.Commands(p.Start)
-		for _, argv := range commands {
-			if name := filepath.Base(argv[0]); names[name] {
-				return name
+		for _, raw := range commands {
+			argv := unwrapEnvFields(raw)
+			if len(argv) == 0 {
+				continue
 			}
-			if interpreter(argv[0]) && len(argv) > 1 && !strings.HasPrefix(argv[1], "-") {
-				if name := filepath.Base(argv[1]); names[name] {
-					return name
+			base := filepath.Base(argv[0])
+			if !interpreter(base) && names[base] {
+				return base
+			}
+			if interpreter(base) {
+				if script, ok := interpreterScriptArg(base, argv[1:]); ok {
+					if name := filepath.Base(script); !interpreter(name) && names[name] {
+						return name
+					}
+					hs := harnesses
+					if hs == nil {
+						if cfg, err := config.Load(); err == nil {
+							hs = cfg.Harnesses
+						}
+					}
+					if hName := harnessNameForScript(script, hs); hName != "" && (len(names) == 0 || names[hName]) {
+						return hName
+					}
 				}
 			}
 		}
@@ -512,13 +532,17 @@ func paneCmdLaunchedForTag(p Pane) bool {
 }
 
 func paneCmdMayOwnTag(p Pane, names map[string]bool) bool {
+	return paneCmdMayOwnTagForConfig(p, names, nil)
+}
+
+func paneCmdMayOwnTagForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
 	if isInteractiveShell(p.Cmd) {
 		return false
 	}
 	if p.Cmd == "" || p.Agent != "" {
 		return true
 	}
-	if p.Harness(names) != "" {
+	if p.harnessForConfig(names, harnesses) != "" {
 		return true
 	}
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
@@ -529,6 +553,78 @@ func paneCmdMayOwnTag(p Pane, names map[string]bool) bool {
 		return true
 	}
 	return paneCmdLaunchedForTag(p)
+}
+
+func interpreterScriptArg(bin string, args []string) (string, bool) {
+	base := normalizeExecBase(bin)
+	subcommandSkipped := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", false
+		}
+		switch arg {
+		case "-e", "--eval", "-p", "--print":
+			return "", false
+		case "-c":
+			if base == "python" || base == "python3" || base == "ruby" {
+				return "", false
+			}
+			i++
+			continue
+		case "-r", "--require", "--import", "--loader", "--preload", "--env-file", "--config", "-I", "--cwd", "-C", "--conditions", "--tsconfig-override":
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if !subcommandSkipped && (base == "bun" || base == "deno") && (arg == "run" || arg == "x" || arg == "exec") {
+			subcommandSkipped = true
+			continue
+		}
+		return arg, true
+	}
+	return "", false
+}
+
+func interpreterScriptArgIndex(bin string, args []string) (string, int) {
+	base := normalizeExecBase(bin)
+	subcommandSkipped := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) {
+				return args[i+1], i + 1
+			}
+			return "", -1
+		}
+		switch arg {
+		case "-e", "--eval", "-p", "--print":
+			return "", -1
+		case "-c":
+			if base == "python" || base == "python3" || base == "ruby" {
+				return "", -1
+			}
+			i++
+			continue
+		case "-r", "--require", "--import", "--loader", "--preload", "--env-file", "--config", "-I", "--cwd", "-C", "--conditions", "--tsconfig-override":
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if !subcommandSkipped && (base == "bun" || base == "deno") && (arg == "run" || arg == "x" || arg == "exec") {
+			subcommandSkipped = true
+			continue
+		}
+		return arg, i
+	}
+	return "", -1
 }
 
 type formatHarnessMatcher struct {
@@ -575,10 +671,7 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 			}
 			bin := normalizeExecBase(argv[0])
 			if interpreter(bin) {
-				for _, arg := range argv[1:] {
-					if strings.HasPrefix(arg, "-") {
-						continue
-					}
+				if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
 					sBase := filepath.Base(arg)
 					if matchFmt {
 						m.scriptPaths[filepath.Clean(arg)] = true
@@ -588,7 +681,6 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 					} else {
 						otherBases[sBase] = true
 					}
-					break
 				}
 				continue
 			}
@@ -639,14 +731,10 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool) bool {
 				}
 				continue
 			}
-			for _, arg := range argv[1:] {
-				if strings.HasPrefix(arg, "-") {
-					continue
-				}
+			if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
 				if m.scriptPaths[filepath.Clean(arg)] || m.scriptBases[filepath.Base(arg)] {
 					return true
 				}
-				break
 			}
 		}
 	}
@@ -716,11 +804,11 @@ func paneSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Ha
 			return id
 		}
 	}
-	if p.Tag != "" && (!checkStale || paneCmdMayOwnTag(p, names)) {
+	if p.Tag != "" && (!checkStale || paneCmdMayOwnTagForConfig(p, names, harnesses)) {
 		return p.Tag
 	}
 	id := sessionIDFromCmdForConfig(p.Start, names, harnesses)
-	if p.Tag != "" && id == p.Tag && (!checkStale || paneCmdMayOwnTag(p, names) || isInteractiveShell(p.Cmd)) {
+	if p.Tag != "" && id == p.Tag && (!checkStale || paneCmdMayOwnTagForConfig(p, names, harnesses) || isInteractiveShell(p.Cmd)) {
 		return id
 	}
 	if p.Tag == "" && !isInteractiveShell(p.Cmd) {
@@ -779,7 +867,7 @@ func sessionIDFromCmdForConfig(cmd string, names map[string]bool, harnesses []co
 		ax := baseLower == "ax"
 		argStart := 1
 		effective := name
-		recognized := names[name] || ax ||
+		recognized := (!interpreter(name) && names[name]) || ax ||
 			(names["claude"] && semverBinaryName(baseLower)) ||
 			(names["grok"] && live.IsGrokBinary(name))
 		if !recognized && !interpreter(name) && !isInteractiveShell(name) {
@@ -789,21 +877,17 @@ func sessionIDFromCmdForConfig(cmd string, names map[string]bool, harnesses []co
 			}
 		}
 		if !recognized && interpreter(name) && len(args) > 1 {
-			for k := 1; k < len(args); k++ {
-				if strings.HasPrefix(args[k], "-") {
-					continue
-				}
-				scriptBase := filepath.Base(args[k])
-				if names[scriptBase] {
+			if script, idx := interpreterScriptArgIndex(name, args[1:]); idx >= 0 {
+				scriptBase := filepath.Base(script)
+				if !interpreter(scriptBase) && names[scriptBase] {
 					recognized = true
 					effective = scriptBase
-					argStart = k + 1
-				} else if hName := harnessNameForScript(args[k], getHarnesses()); hName != "" {
+					argStart = idx + 2
+				} else if hName := harnessNameForScript(script, getHarnesses()); hName != "" {
 					recognized = true
 					effective = hName
-					argStart = k + 1
+					argStart = idx + 2
 				}
-				break
 			}
 		}
 		if !recognized {
