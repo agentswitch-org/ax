@@ -152,6 +152,11 @@ func toggleRestoreSessions(items []RestoreItem, selected []bool, matches []int) 
 	if len(matches) == 0 {
 		return
 	}
+	_, subTotal := countRestoreKinds(items)
+	if subTotal == 0 {
+		toggleAllRestore(selected, matches)
+		return
+	}
 	hasReg := false
 	for _, idx := range matches {
 		if !items[idx].Subagent {
@@ -160,7 +165,9 @@ func toggleRestoreSessions(items []RestoreItem, selected []bool, matches []int) 
 		}
 	}
 	if !hasReg {
-		toggleAllRestore(selected, matches)
+		for _, idx := range matches {
+			selected[idx] = false
+		}
 		return
 	}
 	clearAll := onlyRegularMatchesSelected(items, selected, matches)

@@ -1,16 +1,19 @@
 package mux
 
 import (
+	"cmp"
 	"context"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 const psForegroundTimeout = 3 * time.Second
@@ -68,6 +71,53 @@ func unwrapEnvFields(fields []string) []string {
 	return fields[i:]
 }
 
+func finalRawShellArgv(start string) []string {
+	if strings.TrimSpace(start) == "" {
+		return nil
+	}
+	commands, err := shell.RawCommands(start)
+	if err != nil || len(commands) == 0 {
+		return nil
+	}
+	return commands[len(commands)-1]
+}
+
+func startMatchesFullTransport(start string, fields []string, h config.Host, remoteID string) bool {
+	argv := finalRawShellArgv(start)
+	if len(fields) == 0 || len(argv) <= len(fields) {
+		return false
+	}
+	wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[0]))), ".exe")
+	gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(argv[0]))), ".exe")
+	if gotBin != wantBin || !slices.Equal(argv[1:len(fields)], fields[1:]) {
+		return false
+	}
+	rest := argv[len(fields):]
+	checkSeq := func(got, want []string, yoloWord string) bool {
+		if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+			return false
+		}
+		extra := got[len(want):]
+		return len(extra) == 0 || (len(extra) == 1 && (extra[0] == "--yolo" || (yoloWord != "" && extra[0] == yoloWord)))
+	}
+	axWords := h.AXWords("attach", remoteID)
+	yoloWords := h.AXWords("--yolo")
+	yoloWord := ""
+	if len(yoloWords) > 0 {
+		yoloWord = yoloWords[len(yoloWords)-1]
+	}
+	plainWords := []string{cmp.Or(h.Ax, "ax"), "attach", remoteID}
+	if checkSeq(rest, axWords, yoloWord) || checkSeq(rest, plainWords, yoloWord) {
+		return true
+	}
+	if len(rest) == 1 {
+		if inner, err := shell.Split(rest[0]); err == nil && checkSeq(inner, plainWords, "") {
+			return true
+		}
+	}
+	return false
+}
+
 func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) (attach string, needPS bool) {
 	host, id, qualified := strings.Cut(p.Tag, "/")
 	if qualified && id != "" {
@@ -78,7 +128,9 @@ func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) 
 			if fields, _, err := h.TransportFields(true); err == nil && len(fields) > 0 {
 				execFields := unwrapEnvFields(fields)
 				p.SessionID = ""
-				attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
+				if len(execFields) == len(fields) || startMatchesFullTransport(p.Start, fields, h, id) {
+					attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
+				}
 			}
 			break
 		}
@@ -128,7 +180,7 @@ func runPSForTTYs(ttys []string, withTTYCol bool) (string, error) {
 	return string(out), err
 }
 
-func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bool, hosts []config.Host) {
+func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bool, hosts []config.Host) map[string]bool {
 	type pending struct {
 		idx    int
 		tty    string
@@ -138,9 +190,25 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 	var want []pending
 	seen := map[string]bool{}
 	var ttyArgs []string
+	var unverified map[string]bool
+	markUnverified := func(tag string) {
+		if tag == "" {
+			return
+		}
+		if unverified == nil {
+			unverified = map[string]bool{}
+		}
+		unverified[tag] = true
+	}
 	for i := range panes {
 		attach, needPS := prepareTmuxForeground(&panes[i], names, hosts)
-		if !needPS || i >= len(ttys) || !strings.HasPrefix(ttys[i], "/dev/") {
+		if !needPS {
+			continue
+		}
+		if i >= len(ttys) || !strings.HasPrefix(ttys[i], "/dev/") {
+			if attach != "" {
+				markUnverified(panes[i].Tag)
+			}
 			continue
 		}
 		short := strings.TrimPrefix(ttys[i], "/dev/")
@@ -151,17 +219,22 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 		}
 	}
 	if len(want) == 0 {
-		return
+		return unverified
 	}
 	if len(ttyArgs) == 1 {
 		out, err := runPSForTTYs(ttyArgs, false)
 		if err != nil {
-			return
+			for _, w := range want {
+				if w.attach != "" {
+					markUnverified(panes[w.idx].Tag)
+				}
+			}
+			return unverified
 		}
 		for _, w := range want {
 			applyTmuxForegroundListing(&panes[w.idx], out, names, w.attach)
 		}
-		return
+		return unverified
 	}
 	if out, err := runPSForTTYs(ttyArgs, true); err == nil {
 		grouped := map[string]*strings.Builder{}
@@ -190,23 +263,32 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 				applyTmuxForegroundListing(&panes[w.idx], b.String(), names, w.attach)
 			}
 		}
-		return
+		return unverified
 	}
-	// Fallback per-tty if a disappearing tty caused the batched ps call to error.
 	byTTY := map[string]string{}
+	byErr := map[string]bool{}
 	for _, w := range want {
 		listing, ok := byTTY[w.tty]
-		if !ok {
+		if !ok && !byErr[w.tty] {
 			out, err := runPSForTTYs([]string{w.tty}, false)
 			if err == nil {
 				listing = out
+				byTTY[w.tty] = listing
+			} else {
+				byErr[w.tty] = true
 			}
-			byTTY[w.tty] = listing
+		}
+		if byErr[w.tty] {
+			if w.attach != "" {
+				markUnverified(panes[w.idx].Tag)
+			}
+			continue
 		}
 		if listing != "" {
 			applyTmuxForegroundListing(&panes[w.idx], listing, names, w.attach)
 		}
 	}
+	return unverified
 }
 
 // ps renders argv with spaces. The SSH match uses the exact configured

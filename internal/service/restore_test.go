@@ -1249,6 +1249,18 @@ func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t 
 	if len(envPlan.Restorable) != 1 || envPlan.Restorable[0].SessionID != "sess-a" || envPlan.Restorable[0].Action != RestoreSplitTarget {
 		t.Fatalf("expected env-wrapped kubectl sibling to offer split_target for sess-a, got restorable=%+v skipped=%+v", envPlan.Restorable, envPlan.Skipped)
 	}
+
+	cfg.Hosts[len(cfg.Hosts)-1] = config.Host{Name: "podbox", Transport: "env KUBECONFIG=/cluster-b kubectl exec -it pod --", RawArgv: true}
+	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].Start = `/bin/sh -c "exec 'env' 'KUBECONFIG=/cluster-a' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`
+	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
+	kubeChangedPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore changed KUBECONFIG: %v", err)
+	}
+	if len(kubeChangedPlan.Restorable) != 0 || len(kubeChangedPlan.Skipped) != 1 || kubeChangedPlan.Skipped[0].SessionID != "sess-a" {
+		t.Fatalf("expected changed KUBECONFIG not to validate cluster-a sibling, got restorable=%+v skipped=%+v", kubeChangedPlan.Restorable, kubeChangedPlan.Skipped)
+	}
 }
 
 func TestRestoreRejectsScopeChangeBetweenPlanAndExecute(t *testing.T) {
@@ -1380,5 +1392,107 @@ func TestRestoreSubagentsOptInAndSelectiveConfirmation(t *testing.T) {
 	})
 	if err != nil || res.Restored != 1 || len(rm.paneCalls) != 1 || rm.paneCalls[0].req.Agent != "sess-sub" {
 		t.Fatalf("expected confirmed subagent restore to launch sess-sub only, got res=%+v calls=%+v err=%v", res, rm.paneCalls, err)
+	}
+
+	reclassCalls := 0
+	svcReclass := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        rm,
+		IndexSessions: func(config.Config) []session.Session {
+			reclassCalls++
+			isSub := reclassCalls >= 2
+			return []session.Session{
+				{Details: session.Details{ID: "sess-main", Harness: "claude", Dir: repo, Title: "Main Session", Subagent: isSub}},
+			}
+		},
+	})
+	var confirmMain RestoreConfirmation
+	for _, e := range fullPlan.Restorable {
+		if !e.Subagent {
+			confirmMain = RestoreConfirmation{
+				SessionID:     e.SessionID,
+				Action:        e.Action,
+				Target:        e.Target,
+				PaneID:        e.PaneID,
+				PaneIndex:     e.PaneIndex,
+				Yolo:          e.Yolo,
+				Subagent:      false,
+				PriorInstance: e.PriorInstance,
+			}
+		}
+	}
+	resReclass, err := svcReclass.Restore(context.Background(), RestoreOptions{
+		StaggerMS:        -1,
+		IncludeSubagents: BoolPtr(true),
+		Confirmed:        []RestoreConfirmation{confirmMain},
+	})
+	if err != nil || resReclass.Restored != 0 || resReclass.Failed != 1 {
+		t.Fatalf("expected reclassified regular->subagent session to fail before launch, got res=%+v err=%v", resReclass, err)
+	}
+}
+
+func TestRestoreDefaultExcludesKnownRemoteSubagentAndKeepsAmbiguityWithSubagents(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/remote-sub-ambig.sock"
+	now := time.Date(2026, 12, 16, 21, 15, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "rem"}
+	oldLegacy := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@2", Window: "legacy"}
+	oldInv := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows: map[string]mux.LocationRecord{
+			oldLegacy.Key(): {Location: oldLegacy, WindowIndex: 2, Dirs: []string{repo}, Agents: []string{"reg-1", "sub-1"}, Latest: []string{"reg-1", "sub-1"}},
+		},
+	}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "Remote Child"}, "devbox/child-9", "ssh", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "rem"}
+	newLegacy := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@11", Window: "legacy"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows: map[string]mux.LocationRecord{
+					newW.Key():      {Location: newW, WindowIndex: 1, Dirs: []string{repo}},
+					newLegacy.Key(): {Location: newLegacy, WindowIndex: 2, Dirs: []string{repo}},
+				},
+				DeadPanes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 5001, Dead: true},
+					{Location: newLegacy, WindowIndex: 2, PaneIndex: 0, ID: "%11", Window: "@11", Locator: "work:2.0", Cmd: "zsh", Cwd: repo, PID: 5002, Dead: true},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "reg-1", Harness: "codex", Dir: repo, Title: "Shared Title"}},
+		{Details: session.Details{ID: "sub-1", Harness: "codex", Dir: repo, Title: "Shared Title", Subagent: true, Parent: "reg-1"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+	svc.peers.entries["devbox"] = &peerSnapshot{
+		status: "online",
+		sessions: []session.Session{
+			{Host: "devbox", Details: session.Details{ID: "child-9", Harness: "codex", Subagent: true, Parent: "root-1"}},
+		},
+	}
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if len(plan.Restorable) != 0 {
+		t.Fatalf("expected remote child excluded and shared-title legacy pane ambiguous, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
 	}
 }

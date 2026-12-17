@@ -551,6 +551,44 @@ func TestTmuxSendRefusesShellForegroundPane(t *testing.T) {
 	}
 }
 
+func TestTmuxSendUsesBracketedPasteForSingleLinePrompts(t *testing.T) {
+	installFakeTmux(t)
+	logPath := filepath.Join(t.TempDir(), "tmux.log")
+	t.Setenv("TMUX_FAKE_LOG", logPath)
+	id := "019ff8ea-876e-7941-8aa3-1316b0cd0018"
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\t"+id+"\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n")
+
+	if err := (tmux{}).Send(id, "single line prompt without newline", true); err != nil {
+		t.Fatalf("tmux.Send prompt: %v", err)
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := string(raw)
+	if !strings.Contains(logged, "paste-buffer -d -p -b ") || !strings.Contains(logged, "send-keys -t %96 Enter") {
+		t.Fatalf("expected bracketed paste-buffer -p + Enter for single-line prompt, got:\n%s", logged)
+	}
+	if strings.Contains(logged, "send-keys -t %96 -l") {
+		t.Fatalf("expected single-line prompt not to burst via send-keys -l, got:\n%s", logged)
+	}
+
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := (tmux{}).Send(id, "y", true); err != nil {
+		t.Fatalf("tmux.Send single char: %v", err)
+	}
+	raw2, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged2 := string(raw2)
+	if !strings.Contains(logged2, "send-keys -t %96 -l -- y") || !strings.Contains(logged2, "send-keys -t %96 Enter") {
+		t.Fatalf("expected single-char confirmation to use send-keys -l + Enter, got:\n%s", logged2)
+	}
+}
+
 func TestLocatePaneFallbackSkipsShellPane(t *testing.T) {
 	installFakeTmux(t)
 	id := "019ff8ea-876e-7941-8aa3-1316b0cd0017"

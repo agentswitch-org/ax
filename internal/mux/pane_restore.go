@@ -298,7 +298,13 @@ func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return inventoryHasLiveSession(inv, agent), nil
+	if inventoryHasLiveSession(inv, agent) {
+		return true, nil
+	}
+	if inv.unverifiedTags[agent] {
+		return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
+	}
+	return false, nil
 }
 
 func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPlacement) error {
@@ -321,13 +327,31 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 		return err
 	}
 	return axdir.WithLock(lockPath, func() error {
+		if checker, ok := backend.(interface {
+			hasLiveSessionForRestore(string) (bool, error)
+		}); ok {
+			liveNow, err := checker.hasLiveSessionForRestore(req.Agent)
+			if err != nil {
+				return err
+			}
+			if liveNow {
+				return ErrAlreadyLive
+			}
+		}
 		if insp, ok := backend.(Inspector); ok {
 			inv, err := insp.Inventory()
 			if err != nil {
 				return err
 			}
-			if inventoryHasLiveSession(inv, req.Agent) {
-				return ErrAlreadyLive
+			if _, hasStrictChecker := backend.(interface {
+				hasLiveSessionForRestore(string) (bool, error)
+			}); !hasStrictChecker {
+				if inventoryHasLiveSession(inv, req.Agent) {
+					return ErrAlreadyLive
+				}
+				if inv.unverifiedTags[req.Agent] {
+					return fmt.Errorf("could not verify live foreground transport for %q", req.Agent)
+				}
 			}
 			if _, exists := inv.Windows[dst.Key()]; !exists {
 				return errors.New("confirmed target no longer exists")

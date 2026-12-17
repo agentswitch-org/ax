@@ -88,6 +88,7 @@ type Inventory struct {
 	Complete       bool              // authoritative full mux snapshot; allows auto-pruning empty closed Locations
 	memberScopes   map[string]string // composite mode: member name -> native member Scope
 	memberComplete map[string]bool   // composite mode: member name -> native member Complete
+	unverifiedTags map[string]bool
 	Origin         Location
 	OriginPane     string // exact source terminal, not the temporary picker pane
 	Scope          string
@@ -95,6 +96,26 @@ type Inventory struct {
 	Panes          []Pane
 	DeadPanes      []Pane
 	LiveSessions   map[string]Pane
+}
+
+func (i Inventory) ScopeSignature() string {
+	if len(i.memberScopes) == 0 {
+		return i.Scope
+	}
+	names := make([]string, 0, len(i.memberScopes))
+	for name := range i.memberScopes {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var b strings.Builder
+	b.WriteString(i.Scope)
+	for _, name := range names {
+		b.WriteByte('\x00')
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(i.memberScopes[name])
+	}
+	return b.String()
 }
 
 func (i Inventory) TmuxSocket(loc Location) (string, bool) {

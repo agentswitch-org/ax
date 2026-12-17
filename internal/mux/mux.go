@@ -23,7 +23,7 @@ import (
 	"github.com/google/uuid"
 )
 
-const submitDelay = 150 * time.Millisecond
+const submitDelay = 200 * time.Millisecond
 
 type Multiplexer interface {
 	Active() bool
@@ -637,7 +637,7 @@ func (tmux) inventory(sock string) (Inventory, error) {
 		ps = append(ps, pane)
 		ttys = append(ttys, f[10])
 	}
-	inspectTmuxForegroundBatch(ps, ttys, names, hosts)
+	inv.unverifiedTags = inspectTmuxForegroundBatch(ps, ttys, names, hosts)
 	IdentifyPanes(ps, cfg.Harnesses)
 	inv.indexPanes(ps)
 	inv.DeadPanes = deadPS
@@ -719,7 +719,7 @@ func (t tmux) Send(sessionID, text string, enter bool) error {
 		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it — the text would run as shell commands", sessionID, p.Cmd)
 	}
 
-	if strings.Contains(text, "\n") {
+	if strings.ContainsAny(text, "\r\n") || len(text) > 1 {
 		buffer := fmt.Sprintf("axsend-%d-%d-%d", os.Getpid(), time.Now().UnixNano(), pasteSequence.Add(1))
 		if err := runTmux("set-buffer", "-b", buffer, "--", text); err != nil {
 			return err

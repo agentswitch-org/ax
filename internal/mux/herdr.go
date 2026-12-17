@@ -19,7 +19,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
-	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 type herdr struct{ socket string }
@@ -654,6 +653,18 @@ func (h herdr) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
 	return h.placeAgent(dst, a, false)
 }
 
+func (h herdr) hasLiveSessionForRestore(agent string) (bool, error) {
+	if agent == "" {
+		return false, nil
+	}
+	snap, err := h.snapshot()
+	if err != nil {
+		return false, err
+	}
+	_, liveNow, err := h.liveSessionPaneForRestore(snap, agent)
+	return liveNow, err
+}
+
 func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent string) (Pane, bool, error) {
 	if agent == "" {
 		return Pane{}, false, nil
@@ -667,11 +678,6 @@ func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent string) (Pane
 	hosts := hostreg.Merge(cfg.Hosts)
 	inv := h.locations(snap)
 	for _, p := range snap.Panes {
-		rawTag := herdrSession(p.Tokens)
-		repID := herdrReportedID(p)
-		if rawTag != agent && repID != agent && p.Agent == "" {
-			continue
-		}
 		info, err := h.processInfo(p.ID)
 		if err != nil {
 			return Pane{}, false, fmt.Errorf("inspect Herdr pane %s: %w", p.ID, err)
@@ -686,63 +692,6 @@ func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent string) (Pane
 		}
 	}
 	return Pane{}, false, nil
-}
-
-func herdrRemoteStartMatches(start string, execFields []string, h config.Host, remoteID string) bool {
-	if strings.TrimSpace(start) == "" || len(execFields) == 0 {
-		return false
-	}
-	commands, err := shell.Commands(start)
-	if err != nil || len(commands) == 0 {
-		return false
-	}
-	argv := commands[len(commands)-1]
-	if len(argv) > 1 && argv[0] == "exec" {
-		argv = argv[1:]
-	}
-	argv = unwrapEnvFields(argv)
-	if len(argv) <= len(execFields) {
-		return false
-	}
-	wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(execFields[0])), ".exe")
-	gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(argv[0])), ".exe")
-	if gotBin != wantBin {
-		return false
-	}
-	for i := 1; i < len(execFields); i++ {
-		if argv[i] != execFields[i] {
-			return false
-		}
-	}
-	rest := argv[len(execFields):]
-	checkSeq := func(got, want []string, yoloWord string) bool {
-		if len(got) < len(want) {
-			return false
-		}
-		for i := range want {
-			if got[i] != want[i] {
-				return false
-			}
-		}
-		extra := got[len(want):]
-		return len(extra) == 0 || (len(extra) == 1 && (extra[0] == "--yolo" || (yoloWord != "" && extra[0] == yoloWord)))
-	}
-	axWords := h.AXWords("attach", remoteID)
-	yoloWords := h.AXWords("--yolo")
-	yoloWord := ""
-	if len(yoloWords) > 0 {
-		yoloWord = yoloWords[len(yoloWords)-1]
-	}
-	plainWords := []string{cmp.Or(h.Ax, "ax"), "attach", remoteID}
-	if checkSeq(rest, axWords, yoloWord) || checkSeq(rest, plainWords, yoloWord) {
-		return true
-	}
-	if len(rest) == 1 {
-		if inner, err := shell.Split(rest[0]); err == nil && checkSeq(inner, plainWords, "") {
-			return true
-		}
-	}
-	return false
 }
 
 func herdrPaneOwnsSession(pane Pane, raw herdrPane, agent string, names map[string]bool, harnesses []config.Harness, hosts []config.Host, running map[string]live.Entry) bool {
@@ -772,9 +721,14 @@ func herdrPaneOwnsSession(pane Pane, raw herdrPane, agent string, names map[stri
 			if gotBin != wantBin {
 				return false
 			}
-			return strings.Contains(pane.Start, restoreWrapperMarker(agent)) || herdrRemoteStartMatches(pane.Start, execFields, h, remoteID)
+			return (len(execFields) == len(fields) && strings.Contains(pane.Start, restoreWrapperMarker(agent))) || startMatchesFullTransport(pane.Start, fields, h, remoteID)
 		}
 		return false
+	}
+	if names["opencode"] && (pane.Cmd == "opencode" || pane.Agent == "opencode") {
+		if routeID, observed := live.OpenCodeRoute(pane.PID); observed {
+			return routeID == agent
+		}
 	}
 	if entry, ok := running[agent]; ok && live.Running(entry) && pane.PID > 0 && pane.PID == entry.PID {
 		return true

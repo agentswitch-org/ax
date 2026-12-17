@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/agentswitch-org/ax/internal/config"
 )
 
 func TestRememberLocationsCrashSafePaneOccupancy(t *testing.T) {
@@ -435,5 +437,39 @@ func TestHerdrRestoreWindowIgnoresExitedFallbackShellMetadata(t *testing.T) {
 	err = h.RestoreWindow(dst, AgentPlacement{Agent: "sess-exited", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-exited"}, false)
 	if !errors.Is(err, ErrAlreadyLive) {
 		t.Fatalf("expected live Herdr claude pane to return ErrAlreadyLive, got %v", err)
+	}
+
+	if err := RestoreSplitWithAgentPlacer(h, dst, AgentPlacement{Agent: "sess-exited", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-exited"}); !errors.Is(err, ErrAlreadyLive) {
+		t.Fatalf("expected Herdr split restore with live claude pane to return ErrAlreadyLive, got %v", err)
+	}
+	procMode.Store(3)
+	if err := RestoreSplitWithAgentPlacer(h, dst, AgentPlacement{Agent: "sess-exited", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-exited"}); err == nil || errors.Is(err, ErrAlreadyLive) {
+		t.Fatalf("expected Herdr split restore to propagate process_info error, got %v", err)
+	}
+}
+
+func TestTmuxForegroundEnvEndpointChangeAndPSFailure(t *testing.T) {
+	hosts := []config.Host{
+		{Name: "podbox", Transport: "env KUBECONFIG=/tmp/cluster-b kubectl exec -it pod --", RawArgv: true},
+	}
+	staleClusterA := Pane{
+		Tag:   "podbox/rem-1",
+		Cmd:   "kubectl",
+		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=/tmp/cluster-a' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
+	}
+	attach, _ := prepareTmuxForeground(&staleClusterA, map[string]bool{"claude": true}, hosts)
+	if attach != "" || staleClusterA.SessionID != "" {
+		t.Fatalf("expected changed KUBECONFIG not to validate cluster-a pane, attach=%q sid=%q", attach, staleClusterA.SessionID)
+	}
+
+	sameClusterB := Pane{
+		Tag:   "podbox/rem-1",
+		Cmd:   "kubectl",
+		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=/tmp/cluster-b' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
+	}
+	ps := []Pane{sameClusterB}
+	unverified := inspectTmuxForegroundBatch(ps, []string{"/dev/nonexistent-ax-tty"}, map[string]bool{"claude": true}, hosts)
+	if !unverified["podbox/rem-1"] {
+		t.Fatalf("expected failed ps lookup on configured transport pane to mark unverifiedTags, got %+v", unverified)
 	}
 }

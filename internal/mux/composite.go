@@ -357,6 +357,12 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 			}
 			allDeadPanes = append(allDeadPanes, wp)
 		}
+		for tag := range res.inv.unverifiedTags {
+			if merged.unverifiedTags == nil {
+				merged.unverifiedTags = map[string]bool{}
+			}
+			merged.unverifiedTags[tag] = true
+		}
 	}
 
 	// Use the configured member list (not activeNames) so one backend going

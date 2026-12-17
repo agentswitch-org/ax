@@ -204,6 +204,20 @@ func TestRestoreModalDefaultsUncheckedWithSessionsVsSubagentsToggle(t *testing.T
 	if len(got) != 3 {
 		t.Fatalf("expected 's'+Enter to restore all sessions + subagents, got %+v", got)
 	}
+
+	subOnly := []RestoreItem{
+		{SessionID: "sub1", Harness: "codex", Title: "Worker Sub", Target: "work / sub", PaneIndex: 0, Subagent: true, Parent: "s1"},
+	}
+	selSubOnly := make([]bool, len(subOnly))
+	toggleRestoreSessions(subOnly, selSubOnly, []int{0})
+	if selSubOnly[0] {
+		t.Fatalf("expected 'Sessions' toggle never to select subagents on a subagent-only list")
+	}
+	selFilteredSub := []bool{false, false, false}
+	toggleRestoreSessions(items, selFilteredSub, restoreMatches(items, "subagent"))
+	if selFilteredSub[2] {
+		t.Fatalf("expected 'Sessions' toggle never to select subagents when filtered to subagents")
+	}
 }
 
 func TestHistoryToggleShowsPreCrashSessionsInResurrectedTargets(t *testing.T) {

@@ -540,6 +540,9 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 		}
 		return ErrAlreadyLive
 	}
+	if inv.unverifiedTags[a.Agent] {
+		return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
+	}
 	dst, err := restoreDestination(saved, inv.Windows)
 	if err != nil {
 		return err

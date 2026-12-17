@@ -11,6 +11,83 @@ import (
 
 func Commands(source string) ([][]string, error) { return commands(source, 0) }
 
+func RawCommands(source string) ([][]string, error) { return rawCommands(source, 0) }
+
+func rawCommands(source string, depth int) ([][]string, error) {
+	if depth > 8 {
+		return nil, fmt.Errorf("shell command nesting exceeds 8")
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
+	if err != nil {
+		return nil, err
+	}
+	var result [][]string
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if err != nil {
+			return false
+		}
+		switch node := node.(type) {
+		case *syntax.File, *syntax.Stmt, *syntax.BinaryCmd, *syntax.Block, *syntax.Subshell:
+			return true
+		case *syntax.CallExpr:
+			argv := make([]string, 0, len(node.Assigns)+len(node.Args))
+			for _, as := range node.Assigns {
+				if as.Name != nil {
+					val := ""
+					if as.Value != nil {
+						val = literalWord(as.Value)
+					}
+					argv = append(argv, as.Name.Value+"="+val)
+				}
+			}
+			for _, word := range node.Args {
+				argv = append(argv, literalWord(word))
+			}
+			result, err = rawArgvCommands(argv, depth, result)
+		}
+		return false
+	})
+	return result, err
+}
+
+func rawArgvCommands(argv []string, depth int, result [][]string) ([][]string, error) {
+	for len(argv) > 0 {
+		switch filepath.Base(argv[0]) {
+		case "exec":
+			argv = argv[1:]
+			for len(argv) > 0 {
+				if argv[0] == "--" {
+					argv = argv[1:]
+					break
+				}
+				if argv[0] == "-a" && len(argv) >= 2 {
+					argv = argv[2:]
+					continue
+				}
+				if argv[0] == "-c" || argv[0] == "-l" {
+					argv = argv[1:]
+					continue
+				}
+				break
+			}
+		case "sh", "bash", "zsh", "dash", "ksh":
+			for i := 1; i+1 < len(argv); i++ {
+				if !strings.HasPrefix(argv[i], "-") || argv[i] == "--" {
+					break
+				}
+				if !strings.HasPrefix(argv[i], "--") && strings.Contains(argv[i], "c") {
+					nested, err := rawCommands(argv[i+1], depth+1)
+					return append(result, nested...), err
+				}
+			}
+			return append(result, argv), nil
+		default:
+			return append(result, argv), nil
+		}
+	}
+	return result, nil
+}
+
 func ArgvCommands(argv []string) ([][]string, error) { return argvCommands(argv, 0, nil) }
 
 func commands(source string, depth int) ([][]string, error) {

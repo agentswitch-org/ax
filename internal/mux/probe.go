@@ -376,6 +376,9 @@ func (p *probedHerdr) PlaceAgent(dst Location, l AgentPlacement) (Location, erro
 func (p *probedHerdr) RestoreWindow(dst Location, req AgentPlacement, focus bool) error {
 	return p.resolve().RestoreWindow(dst, req, focus)
 }
+func (p *probedHerdr) hasLiveSessionForRestore(agent string) (bool, error) {
+	return p.resolve().hasLiveSessionForRestore(agent)
+}
 func (p *probedHerdr) createLocation(parent Location, name string) (Location, error) {
 	return p.resolve().createLocation(parent, name)
 }

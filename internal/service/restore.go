@@ -119,6 +119,7 @@ type RestorePlan struct {
 	Restorable      []RestoreEntry   `json:"restorable"`
 	Skipped         []RestoreSkipped `json:"skipped,omitempty"`
 	scope           string
+	scopeSig        string
 }
 
 // RestoreOutcome records the execution result for a single planned entry.
@@ -264,7 +265,22 @@ func (s *Service) PlanRestore(ctx context.Context, opts RestoreOptions) (Restore
 	if invErr != nil {
 		return plan, invErr
 	}
+	if peerSessions := s.cachedPeerSessions(cfg); len(peerSessions) > 0 {
+		sessions = append(sessions, peerSessions...)
+	}
 	return s.PlanRestoreFrom(ctx, cfg, m, sessions, locators, inv, opts)
+}
+
+func (s *Service) cachedPeerSessions(cfg config.Config) []session.Session {
+	if s.peers == nil {
+		return nil
+	}
+	hosts := s.allPeerHosts(cfg)
+	if len(hosts) == 0 {
+		return nil
+	}
+	_, cached, _ := s.searchablePeerHosts(hosts)
+	return cached
 }
 
 // PlanRestoreFrom computes a RestorePlan using an already-fetched mux inventory
@@ -286,6 +302,7 @@ func (s *Service) PlanRestoreFrom(
 		return plan, nil
 	}
 	plan.scope = inv.Scope
+	plan.scopeSig = inv.ScopeSignature()
 
 	records, err := mux.EditLocationHistory(inv.Scope, nil)
 	if err != nil {
@@ -330,7 +347,6 @@ func (s *Service) PlanRestoreFrom(
 
 	// Build session index and live sets.
 	sessionByKey := make(map[string]session.Session, len(sessions))
-	inferSessionByKey := make(map[string]session.Session, len(sessions))
 	remoteSubagents := map[string]string{}
 	harnessByName := make(map[string]config.Harness, len(cfg.Harnesses))
 	harnessNames := cfg.HarnessNames()
@@ -347,11 +363,7 @@ func (s *Service) PlanRestoreFrom(
 			}
 			continue
 		}
-		k := session.Key(sess)
-		sessionByKey[k] = sess
-		if includeSubagents || !sess.Subagent {
-			inferSessionByKey[k] = sess
-		}
+		sessionByKey[session.Key(sess)] = sess
 	}
 	hostByName := map[string]config.Host{}
 	for _, h := range hostreg.Merge(cfg.Hosts) {
@@ -924,7 +936,7 @@ func (s *Service) PlanRestoreFrom(
 				continue
 			}
 			if sb := scrollbacks[pKey]; sb != "" {
-				if matchedID, reason := matchSessionFromScrollback(sb, lp.Cwd, inferSessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
+				if matchedID, reason := matchSessionFromScrollback(sb, lp.Cwd, sessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
 					sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", false)
 					if skipReason == "" {
 						claimedPanes[pKey] = true
@@ -938,7 +950,7 @@ func (s *Service) PlanRestoreFrom(
 			if tier1Targets[lp.Location.Key()] || lp.Cwd == "" {
 				continue
 			}
-			if matchedID, skipMsg := matchLegacyLatestForPane(lp, allPriorRecs, inferSessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
+			if matchedID, skipMsg := matchLegacyLatestForPane(lp, allPriorRecs, sessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
 				sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", false)
 				if skipReason == "" {
 					claimedPanes[pKey] = true
@@ -1000,10 +1012,21 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 	}
 	sessions := s.indexFn(cfg)
 	includeSubagents := optBool(opts.IncludeSubagents, false)
+	allLocalSessions := make(map[string]session.Session, len(sessions))
 	sessionByKey := make(map[string]session.Session, len(sessions))
 	for _, sess := range sessions {
-		if sess.Host == "" && sess.LivePane == "" && (includeSubagents || !sess.Subagent) {
-			sessionByKey[session.Key(sess)] = sess
+		if sess.Host == "" && sess.LivePane == "" {
+			k := session.Key(sess)
+			allLocalSessions[k] = sess
+			if includeSubagents || !sess.Subagent {
+				sessionByKey[k] = sess
+			}
+		}
+	}
+	remoteSubagents := map[string]bool{}
+	for _, sess := range s.cachedPeerSessions(cfg) {
+		if sess.Host != "" && sess.LivePane == "" && sess.Subagent {
+			remoteSubagents[session.Key(sess)] = true
 		}
 	}
 	harnessByName := make(map[string]config.Harness, len(cfg.Harnesses))
@@ -1024,6 +1047,9 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 		}
 		if scope != "" && got.Scope != "" && got.Scope != scope {
 			return res, fmt.Errorf("%w: multiplexer scope changed from %q to %q", ErrInvalidInput, scope, got.Scope)
+		}
+		if plan.scopeSig != "" && got.ScopeSignature() != "" && got.ScopeSignature() != plan.scopeSig {
+			return res, fmt.Errorf("%w: multiplexer member scope changed before restore", ErrInvalidInput)
 		}
 		inv = &got
 		if scope == "" {
@@ -1056,6 +1082,21 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 	for i, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return res, err
+		}
+		if entry.Host != "" {
+			isSub := remoteSubagents[entry.SessionID]
+			if isSub != entry.Subagent || (isSub && !includeSubagents) {
+				res.Failed++
+				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "session classification changed before restore"})
+				continue
+			}
+		} else {
+			curSess, ok := allLocalSessions[entry.SessionID]
+			if !ok || curSess.Subagent != entry.Subagent || (curSess.Subagent && !includeSubagents) {
+				res.Failed++
+				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "session classification changed before restore"})
+				continue
+			}
 		}
 		cmd, dir, buildErr := buildRestoreEntryCommand(cfg, harnessByName, hostByName, sessionByKey, entry)
 		if buildErr != nil {
@@ -1782,32 +1823,15 @@ func unwrapEnvArgv(fields []string) []string {
 	return fields[i:]
 }
 
-func finalShellArgv(start string, depth int) []string {
-	if strings.TrimSpace(start) == "" || depth > 2 {
+func finalShellArgv(start string) []string {
+	if strings.TrimSpace(start) == "" {
 		return nil
 	}
-	commands, err := shell.Commands(start)
+	commands, err := shell.RawCommands(start)
 	if err != nil || len(commands) == 0 {
 		return nil
 	}
-	argv := commands[len(commands)-1]
-	if len(argv) == 0 {
-		return nil
-	}
-	if argv[0] == "exec" && len(argv) > 1 {
-		argv = argv[1:]
-	}
-	argv = unwrapEnvArgv(argv)
-	if len(argv) == 0 {
-		return nil
-	}
-	bin := trimExeLower(argv[0])
-	if (bin == "sh" || bin == "bash" || bin == "zsh") && len(argv) >= 3 && argv[1] == "-c" {
-		if inner := finalShellArgv(argv[2], depth+1); len(inner) > 0 {
-			return inner
-		}
-	}
-	return argv
+	return commands[len(commands)-1]
 }
 
 func remoteAttachTailMatches(rest []string, hc config.Host, remoteID string) bool {
@@ -1836,22 +1860,17 @@ func remoteAttachTailMatches(rest []string, hc config.Host, remoteID string) boo
 	return false
 }
 
-func remoteAttachMatchesArgv(argv, execFields []string, hc config.Host, remoteID string) bool {
-	if len(execFields) == 0 || len(argv) <= len(execFields) {
+func remoteAttachMatchesArgv(argv, wantFields []string, hc config.Host, remoteID string) bool {
+	if len(wantFields) == 0 || len(argv) <= len(wantFields) {
 		return false
 	}
-	if trimExeLower(argv[0]) != trimExeLower(execFields[0]) {
+	if trimExeLower(argv[0]) != trimExeLower(wantFields[0]) {
 		return false
 	}
-	if !slices.Equal(argv[1:len(execFields)], execFields[1:]) {
+	if !slices.Equal(argv[1:len(wantFields)], wantFields[1:]) {
 		return false
 	}
-	return remoteAttachTailMatches(argv[len(execFields):], hc, remoteID)
-}
-
-func remoteAttachMatchesStart(start string, execFields []string, hc config.Host, remoteID string) bool {
-	argv := finalShellArgv(start, 0)
-	return remoteAttachMatchesArgv(argv, execFields, hc, remoteID)
+	return remoteAttachTailMatches(argv[len(wantFields):], hc, remoteID)
 }
 
 func paneRunningSessionProcess(
@@ -1882,10 +1901,13 @@ func paneRunningSessionProcess(
 		if trimExeLower(lp.Agent) == wantBin {
 			return true
 		}
-		if final := finalShellArgv(lp.Start, 0); len(final) > 0 && trimExeLower(final[0]) == wantBin {
-			return remoteAttachMatchesArgv(final, execFields, hc, remoteID)
+		if final := finalShellArgv(lp.Start); len(final) > 0 {
+			finalExec := unwrapEnvArgv(final)
+			if len(finalExec) > 0 && trimExeLower(finalExec[0]) == wantBin {
+				return remoteAttachMatchesArgv(final, fields, hc, remoteID)
+			}
 		}
-		if strings.Contains(lp.Start, mux.RestoreWrapperMarker(sessionID)) {
+		if len(execFields) == len(fields) && strings.Contains(lp.Start, mux.RestoreWrapperMarker(sessionID)) {
 			return true
 		}
 		return false

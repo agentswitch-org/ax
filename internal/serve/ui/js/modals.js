@@ -2707,11 +2707,18 @@ function onlyRegularVisibleSelected(m, visible) {
 export function toggleRestoreSessionsInModal() {
   const m = S.modal;
   if (!m || m.type !== "restore" || m.busy) return;
+  const items = m.plan?.restorable || [];
   const visible = restoreFilteredItems(m);
   if (!visible.length) return;
+  const hasSubPlan = items.some((e) => e.subagent);
+  if (!hasSubPlan) {
+    toggleAllRestoreInModal();
+    return;
+  }
   const hasReg = visible.some((e) => !e.subagent);
   if (!hasReg) {
-    toggleAllRestoreInModal();
+    for (const e of visible) m.selected.delete(e._idx);
+    renderRestoreList(false);
     return;
   }
   const clearAll = onlyRegularVisibleSelected(m, visible);
@@ -2785,8 +2792,8 @@ export function renderRestoreList(scrollCursor = false) {
   const regVisSelected = onlyRegularVisibleSelected(m, visible);
   const hasVisReg = visible.some((e) => !e.subagent);
   if (sessBtn) {
-    sessBtn.disabled = !!m.busy || visible.length === 0;
-    const active = hasVisReg ? regVisSelected : allVisSelected;
+    sessBtn.disabled = !!m.busy || visible.length === 0 || (subTotal > 0 && !hasVisReg);
+    const active = subTotal > 0 ? (hasVisReg && regVisSelected) : allVisSelected;
     sessBtn.classList.toggle("is-active", active);
     sessBtn.setAttribute("aria-pressed", String(active));
     if (subTotal > 0) {
