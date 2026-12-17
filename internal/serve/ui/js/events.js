@@ -2,7 +2,7 @@ import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMut
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
-import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -886,7 +886,52 @@ export function initEvents() {
           if (e.key === "Escape") { e.preventDefault(); closeModal(); }
           return;
         }
-        if (e.key === "Escape" || e.key === "n" || e.key === "N" || e.key === "q") { e.preventDefault(); closeModal(); }
+        const filt = $("rs-filter");
+        const inFilter = document.activeElement === filt;
+        if (inFilter) {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            if (m.query) {
+              m.query = "";
+              m.cursor = 0;
+              renderRestoreList(false);
+            } else {
+              filt.blur();
+            }
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            filt.blur();
+          } else if (e.key === "ArrowDown") {
+            e.preventDefault();
+            moveRestoreCursor(1);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            moveRestoreCursor(-1);
+          }
+          return;
+        }
+        const activeCtrl = document.activeElement && $("modal-backdrop")?.contains(document.activeElement) && (document.activeElement.tagName === "BUTTON" || document.activeElement.tagName === "INPUT");
+        if (activeCtrl && (e.key === "Enter" || e.key === " ")) {
+          return;
+        }
+        if (e.key === "Escape" || e.key === "n" || e.key === "N" || e.key === "q") {
+          e.preventDefault();
+          if (e.key === "Escape" && m.query) {
+            m.query = "";
+            m.cursor = 0;
+            renderRestoreList(false);
+            return;
+          }
+          closeModal();
+        } else if (e.key === "/" || e.key === "i") { e.preventDefault(); focusRestoreFilter(); }
+        else if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); moveRestoreCursor(1); }
+        else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); moveRestoreCursor(-1); }
+        else if (e.key === "PageDown") { e.preventDefault(); moveRestoreCursor(6); }
+        else if (e.key === "PageUp") { e.preventDefault(); moveRestoreCursor(-6); }
+        else if (e.key === "Home" || e.key === "g") { e.preventDefault(); moveRestoreCursor(0, true); }
+        else if (e.key === "End" || e.key === "G") { e.preventDefault(); moveRestoreCursor(Infinity, true); }
+        else if (e.key === " ") { e.preventDefault(); toggleRestoreCursor(); }
+        else if (e.key === "a" || e.key === "A") { e.preventDefault(); toggleAllRestoreInModal(); }
         else if (e.key === "Enter" || e.key === "y" || e.key === "Y" || e.key === "r" || e.key === "R") { e.preventDefault(); executeRestoreFromModal(); }
         else if (e.key === "d" || e.key === "D") { e.preventDefault(); dismissRestorePrompt(); }
         return;

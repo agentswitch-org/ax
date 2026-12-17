@@ -2603,16 +2603,186 @@ export async function openRestoreModal() {
     flash("no dead sessions to restore");
     return;
   }
+  const restorable = items.map((e, idx) => ({
+    ...e,
+    _idx: idx,
+    target: e.target ? { ...e.target } : null,
+  }));
   S.modal = {
     type: "restore",
     busy: false,
+    query: "",
+    cursor: 0,
+    selected: new Set(restorable.map((e) => e._idx)),
     plan: {
       mux: plan?.mux || "",
-      restorable: items.map((e) => ({ ...e, target: e.target ? { ...e.target } : null })),
+      restorable,
       skipped: (plan?.skipped || []).slice(),
     },
   };
   renderRestoreModal();
+}
+
+function restoreSlotName(e) {
+  return e.action === "in_place" ? `pane ${e.pane_index}` : e.action === "split_target" ? "split" : "new target";
+}
+
+function restoreTargetText(e) {
+  return e.target?.display_path || `${e.target?.session || ""} / ${e.target?.window || ""}`.trim();
+}
+
+export function restoreFilteredItems(m = S.modal) {
+  if (!m || m.type !== "restore") return [];
+  const items = m.plan?.restorable || [];
+  const terms = String(m.query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return items;
+  return items.filter((e) => {
+    const hay = [
+      restoreTargetText(e),
+      restoreSlotName(e),
+      e.title || "",
+      e.session_id || "",
+      e.harness || "",
+      e.dir || "",
+      e.yolo ? "yolo" : "",
+      e.confidence || "",
+    ].join(" ").toLowerCase();
+    return terms.every((t) => hay.includes(t));
+  });
+}
+
+export function moveRestoreCursor(delta, absolute = false) {
+  const m = S.modal;
+  if (!m || m.type !== "restore" || m.busy) return;
+  const visible = restoreFilteredItems(m);
+  if (!visible.length) return;
+  const raw = absolute ? delta : (m.cursor || 0) + delta;
+  m.cursor = Math.max(0, Math.min(visible.length - 1, raw));
+  renderRestoreList(true);
+}
+
+export function toggleRestoreCursor() {
+  const m = S.modal;
+  if (!m || m.type !== "restore" || m.busy) return;
+  const visible = restoreFilteredItems(m);
+  const item = visible[m.cursor || 0];
+  if (!item) return;
+  if (m.selected.has(item._idx)) m.selected.delete(item._idx);
+  else m.selected.add(item._idx);
+  renderRestoreList(false);
+}
+
+export function toggleAllRestoreInModal() {
+  const m = S.modal;
+  if (!m || m.type !== "restore" || m.busy) return;
+  const visible = restoreFilteredItems(m);
+  if (!visible.length) return;
+  const allOn = visible.every((e) => m.selected.has(e._idx));
+  for (const e of visible) {
+    if (allOn) m.selected.delete(e._idx);
+    else m.selected.add(e._idx);
+  }
+  renderRestoreList(false);
+}
+
+export function focusRestoreFilter() {
+  const inp = $("rs-filter");
+  if (!inp || inp.disabled) return;
+  inp.focus();
+  inp.select?.();
+}
+
+export function renderRestoreList(scrollCursor = false) {
+  const m = S.modal;
+  if (!m || m.type !== "restore") return;
+  const items = m.plan?.restorable || [];
+  const visible = restoreFilteredItems(m);
+  m.cursor = Math.max(0, Math.min(Math.max(0, visible.length - 1), m.cursor || 0));
+
+  const selTotal = items.reduce((acc, e) => acc + (m.selected.has(e._idx) ? 1 : 0), 0);
+  const visSel = visible.reduce((acc, e) => acc + (m.selected.has(e._idx) ? 1 : 0), 0);
+  const hasFilter = !!String(m.query || "").trim();
+  const noun = items.length === 1 ? "session" : "sessions";
+
+  const headTitle = $("modal-backdrop")?.querySelector(".modal-head-title");
+  if (headTitle) {
+    headTitle.textContent = selTotal === items.length
+      ? `↺ Restore ${items.length} dead ${noun}?`
+      : `↺ Restore ${selTotal}/${items.length} dead ${noun}?`;
+  }
+
+  const clrBtn = $("rs-filter-clr");
+  if (clrBtn) clrBtn.hidden = !m.query;
+  const filtIn = $("rs-filter");
+  if (filtIn) {
+    filtIn.disabled = !!m.busy;
+    if (filtIn.value !== m.query) filtIn.value = m.query;
+  }
+
+  const allCb = $("rs-select-all");
+  const allTxt = $("rs-select-all-txt");
+  const allVisSelected = visible.length > 0 && visSel === visible.length;
+  if (allCb) {
+    allCb.checked = allVisSelected;
+    allCb.indeterminate = visSel > 0 && visSel < visible.length;
+    allCb.disabled = !!m.busy || visible.length === 0;
+  }
+  if (allTxt) {
+    allTxt.textContent = hasFilter
+      ? (allVisSelected ? "Deselect shown" : "Select shown")
+      : (allVisSelected ? "Deselect all" : "Select all");
+  }
+
+  const countEl = $("rs-count");
+  if (countEl) {
+    countEl.textContent = `${selTotal} of ${items.length} selected${hasFilter ? ` · ${visible.length} shown` : ""}`;
+  }
+
+  const listEl = $("rs-list");
+  if (listEl) {
+    const prevTop = listEl.scrollTop;
+    if (!visible.length) {
+      listEl.innerHTML = `<div class="restore-empty c-dim">No sessions match "${esc(m.query.trim())}"</div>`;
+    } else {
+      listEl.innerHTML = visible.map((e, vi) => {
+        const target = restoreTargetText(e);
+        const slot = restoreSlotName(e);
+        const checked = m.selected.has(e._idx);
+        const badges = [];
+        if (e.harness) badges.push(`<span class="restore-badge ${harnessClass(e.harness)}">${esc(e.harness)}</span>`);
+        if (e.yolo) badges.push(`<span class="restore-badge restore-yolo">YOLO</span>`);
+        if (e.confidence === "inferred") badges.push(`<span class="restore-badge">inferred</span>`);
+        const title = e.title || e.session_id;
+        const tip = [target, title, e.dir || ""].filter(Boolean).join(" · ");
+        return `<div class="restore-row${checked ? " is-selected" : " is-unchecked"}${vi === m.cursor ? " is-cursor" : ""}" role="option" aria-selected="${checked}" data-rs-idx="${e._idx}" data-rs-vis="${vi}" title="${esc(tip)}">
+          <input type="checkbox" class="restore-cb" data-rs-cb="${e._idx}" ${checked ? "checked" : ""} ${m.busy ? "disabled" : ""} tabindex="-1" aria-label="Select ${esc(title)}">
+          <div class="restore-row-main">
+            <span class="restore-target">${esc(target)}</span>
+            <span class="restore-slot">[${esc(slot)}]</span>
+            <span class="c-dim">→</span>
+            <span class="restore-title">${esc(title)}</span>
+          </div>
+          <div class="restore-row-meta">${badges.join("")}</div>
+        </div>`;
+      }).join("");
+    }
+    listEl.scrollTop = prevTop;
+    if (scrollCursor) {
+      const curRow = listEl.querySelector(".restore-row.is-cursor");
+      curRow?.scrollIntoView?.({ block: "nearest" });
+    }
+  }
+
+  const confirmBtn = $("rs-confirm");
+  if (confirmBtn) {
+    confirmBtn.disabled = !!m.busy || selTotal === 0;
+    const selNoun = selTotal === 1 ? "session" : "sessions";
+    confirmBtn.textContent = m.busy ? "Restoring…" : (selTotal === 0 ? "Select sessions" : `Restore ${selTotal} ${selNoun}`);
+  }
+  const dismissBtn = $("rs-dismiss");
+  if (dismissBtn) dismissBtn.disabled = !!m.busy;
+  const cancelBtn = $("rs-cancel");
+  if (cancelBtn) cancelBtn.disabled = !!m.busy;
 }
 
 export function renderRestoreModal() {
@@ -2626,53 +2796,96 @@ export function renderRestoreModal() {
     return;
   }
   const noun = items.length === 1 ? "session" : "sessions";
-  const rowsHTML = items.map((e) => {
-    const target = e.target?.display_path || `${e.target?.session || ""} / ${e.target?.window || ""}`.trim();
-    const slot = e.action === "in_place" ? `pane ${e.pane_index}` : e.action === "split_target" ? "split" : "new target";
-    const badges = [];
-    if (e.harness) badges.push(`<span class="restore-badge ${harnessClass(e.harness)}">${esc(e.harness)}</span>`);
-    if (e.yolo) badges.push(`<span class="restore-badge restore-yolo">YOLO</span>`);
-    if (e.confidence === "inferred") badges.push(`<span class="restore-badge">inferred</span>`);
-    const title = e.title || e.session_id;
-    return `<div class="restore-row">
-      <div class="restore-row-main">
-        <span class="restore-target">${esc(target)}</span>
-        <span class="restore-slot">[${esc(slot)}]</span>
-        <span class="c-dim">→</span>
-        <span class="restore-title">${esc(title)}</span>
-      </div>
-      <div class="restore-row-meta">${badges.join("")}</div>
-    </div>`;
-  }).join("");
-
   const skipNote = skipped.length
     ? `<div class="c-dim restore-note">${skipped.length} skipped (pane busy, missing dir, or ambiguous)</div>`
     : "";
-  const body = `<div class="restore-list">${rowsHTML}</div>${skipNote}`;
+  const body = `<div class="restore-toolbar">
+      <div class="restore-filter-wrap">
+        <input id="rs-filter" class="term-input restore-filter-in" type="search" value="${esc(m.query || "")}" placeholder="Filter by title, target, harness, dir…" autocomplete="off" spellcheck="false" aria-label="Filter restorable sessions">
+        <button type="button" class="restore-filter-clr" id="rs-filter-clr" aria-label="Clear filter" hidden>×</button>
+      </div>
+      <div class="restore-bulk-bar">
+        <label class="restore-all-lbl">
+          <input type="checkbox" id="rs-select-all">
+          <span id="rs-select-all-txt">Select all</span>
+        </label>
+        <span class="restore-count c-dim" id="rs-count"></span>
+      </div>
+    </div>
+    <div class="restore-list" id="rs-list" role="listbox" aria-multiselectable="true"></div>
+    ${skipNote}`;
   const actions = `
-    <button type="button" class="term-btn ghost" id="rs-dismiss" ${m.busy ? "disabled" : ""} title="Dismiss restore prompt (d)">${isMobile() ? "Dismiss" : "dismiss (d)"}</button>
-    <button type="button" class="term-btn" id="rs-cancel" ${m.busy ? "disabled" : ""} title="Cancel (Esc)">${isMobile() ? "Cancel" : "cancel (esc)"}</button>
-    <button type="button" class="term-btn primary" id="rs-confirm" ${m.busy ? "disabled" : ""} title="Restore all (Enter / y)">${m.busy ? "Restoring…" : `Restore ${items.length} ${noun}`}</button>`;
-  const foot = `<span><b class="c-bold">enter / y</b> restore  <b class="c-bold">d</b> dismiss  <b class="c-bold">esc</b> cancel</span>`;
-  showModal(`↺ Restore ${items.length} dead ${noun}?`, plan.mux || "", body, foot, 680, actions);
+    <button type="button" class="term-btn ghost" id="rs-dismiss" title="Dismiss restore prompt (d)">${isMobile() ? "Dismiss" : "dismiss (d)"}</button>
+    <button type="button" class="term-btn" id="rs-cancel" title="Cancel (Esc)">${isMobile() ? "Cancel" : "cancel (esc)"}</button>
+    <button type="button" class="term-btn primary" id="rs-confirm" title="Restore selected (Enter / y)">Restore ${items.length} ${noun}</button>`;
+  const foot = `<span><b class="c-bold">space</b> toggle  <b class="c-bold">a</b> all/none  <b class="c-bold">/</b> filter  <b class="c-bold">j/k</b> scroll  <b class="c-bold">enter</b> restore  <b class="c-bold">d</b> dismiss</span>`;
+  showModal(`↺ Restore ${items.length} dead ${noun}?`, plan.mux || "", body, foot, 720, actions);
+  if (isMobile()) $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
 
+  $("rs-filter")?.addEventListener("input", (e) => {
+    if (S.modal !== m || m.busy) return;
+    m.query = e.target.value;
+    m.cursor = 0;
+    renderRestoreList(false);
+  });
+  $("rs-filter-clr")?.addEventListener("click", () => {
+    if (S.modal !== m || m.busy) return;
+    m.query = "";
+    m.cursor = 0;
+    renderRestoreList(false);
+    $("rs-filter")?.focus();
+  });
+  $("rs-select-all")?.addEventListener("change", () => {
+    if (S.modal !== m || m.busy) return;
+    toggleAllRestoreInModal();
+  });
+  $("rs-list")?.addEventListener("click", (e) => {
+    if (S.modal !== m || m.busy) return;
+    const row = e.target.closest(".restore-row[data-rs-idx]");
+    if (!row) return;
+    if (e.target.closest(".restore-cb")) return;
+    const idx = Number(row.dataset.rsIdx);
+    m.cursor = Number(row.dataset.rsVis) || 0;
+    if (m.selected.has(idx)) m.selected.delete(idx);
+    else m.selected.add(idx);
+    renderRestoreList(false);
+  });
+  $("rs-list")?.addEventListener("change", (e) => {
+    if (S.modal !== m || m.busy) return;
+    const cb = e.target.closest(".restore-cb[data-rs-cb]");
+    if (!cb) return;
+    const idx = Number(cb.dataset.rsCb);
+    const row = cb.closest(".restore-row[data-rs-vis]");
+    if (row) m.cursor = Number(row.dataset.rsVis) || 0;
+    if (cb.checked) m.selected.add(idx);
+    else m.selected.delete(idx);
+    renderRestoreList(false);
+  });
   $("rs-cancel")?.addEventListener("click", () => closeModal());
   $("rs-dismiss")?.addEventListener("click", () => dismissRestorePrompt());
   $("rs-confirm")?.addEventListener("click", () => executeRestoreFromModal());
+  renderRestoreList(false);
 }
 
 export async function executeRestoreFromModal() {
   if (S.readOnly) return;
-  const planItems = S.modal?.type === "restore" && Array.isArray(S.modal.plan?.restorable)
-    ? S.modal.plan.restorable.slice()
+  const m = S.modal;
+  const planItems = m?.type === "restore" && Array.isArray(m.plan?.restorable)
+    ? m.plan.restorable
     : [];
-  if (planItems.length === 0) return;
-  if (S.modal?.type === "restore") {
-    if (S.modal.busy) return;
-    S.modal.busy = true;
-    renderRestoreModal();
+  const chosen = m?.selected instanceof Set
+    ? planItems.filter((e) => m.selected.has(e._idx))
+    : planItems.slice();
+  if (!chosen.length) {
+    flash("select at least one session to restore", true);
+    return;
   }
-  const confirmed = planItems.map((e) => ({
+  if (m?.type === "restore") {
+    if (m.busy) return;
+    m.busy = true;
+    renderRestoreList(false);
+  }
+  const confirmed = chosen.map((e) => ({
     session_id: e.session_id,
     action: e.action || "",
     target: e.target ? {
@@ -2690,10 +2903,7 @@ export async function executeRestoreFromModal() {
   }));
   try {
     const res = await api("/api/v1/restore", { method: "POST", body: JSON.stringify({ confirmed }) });
-    S.restorePlan = { restorable: [], skipped: [] };
-    S.restorePlanAt = Date.now();
     closeModal();
-    renderSessionsToolbar();
     await refreshSnapshot();
     const n = res?.restored || 0;
     const failed = res?.failed || 0;
@@ -2704,11 +2914,11 @@ export async function executeRestoreFromModal() {
     } else {
       flash("nothing to restore");
     }
-    refreshRestorePlan(true);
+    await refreshRestorePlan(true);
   } catch (err) {
-    if (S.modal?.type === "restore") {
-      S.modal.busy = false;
-      renderRestoreModal();
+    if (S.modal === m && m?.type === "restore") {
+      m.busy = false;
+      renderRestoreList(false);
     }
     flash("restore failed: " + err.message, true);
   }

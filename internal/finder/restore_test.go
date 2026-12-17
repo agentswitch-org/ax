@@ -1,6 +1,7 @@
 package finder
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -38,14 +39,14 @@ func TestPickerRestoreBannerAndKeyDispatch(t *testing.T) {
 		t.Fatalf("hintLine = %q, want restore hint", hints)
 	}
 
-	// Render modal box directly and verify content (monochrome, includes target + YOLO).
 	p.sc = &screen{rows: 30, cols: 100}
-	top := 0
-	menu := &menuState{}
-	box := strings.Join(p.restoreModalBox(p.RestorePlan.Items, 0, &top, menu), "\n")
+	menu := &menuState{filter: filterNormal}
+	matches := restoreMatches(p.RestorePlan.Items, "")
+	selected := []bool{true, true}
+	box := strings.Join(p.restoreModalBox(p.RestorePlan.Items, matches, selected, "", "", menu), "\n")
 	p.sc = nil
 	plain := view.StripANSI(box)
-	for _, want := range []string{"Restore 2 dead sessions?", "work / ax [pane 0]", "Demo (claude, YOLO)", "work / api [new target]", "restore", "dismiss", "cancel"} {
+	for _, want := range []string{"Restore 2 dead sessions?", "filter ❯", "[x] work / ax [pane 0]", "Demo (claude, YOLO)", "[x] work / api [new target]", "restore 2", "none (a)", "dismiss", "cancel"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("restore modal missing %q:\n%s", want, plain)
 		}
@@ -67,6 +68,58 @@ func TestPickerRestoreBannerAndKeyDispatch(t *testing.T) {
 	}
 	if !strings.Contains(view.StripANSI(p.flashText), "Restored 2 sessions") {
 		t.Fatalf("unexpected flashText = %q", view.StripANSI(p.flashText))
+	}
+}
+
+func TestRestoreModalFilterSelectAndOverflowScroll(t *testing.T) {
+	items := []RestoreItem{
+		{SessionID: "s1", Harness: "claude", Title: "Alpha API", Target: "work / api", PaneIndex: 0, InPlace: true, Yolo: true},
+		{SessionID: "s2", Harness: "codex", Title: "Beta Web", Target: "work / web", PaneIndex: 1, InPlace: true},
+		{SessionID: "s3", Harness: "pi", Title: "Gamma CLI", Target: "ops / cli", PaneIndex: 0, Action: "split_target"},
+		{SessionID: "s4", Harness: "codex", Title: "Delta Auth", Target: "ops / auth", PaneIndex: 0},
+		{SessionID: "s5", Harness: "claude", Title: "Epsilon Docs", Target: "docs / site", PaneIndex: 0},
+		{SessionID: "s6", Harness: "grok", Title: "Zeta Tests", Target: "qa / tests", PaneIndex: 0},
+	}
+	matches := restoreMatches(items, "codex")
+	if len(matches) != 2 || matches[0] != 1 || matches[1] != 3 {
+		t.Fatalf("restoreMatches(codex) = %v, want [1 3]", matches)
+	}
+	selected := make([]bool, len(items))
+	toggleAllRestore(selected, matches)
+	if countSelectedRestore(selected) != 2 || !selected[1] || !selected[3] || selected[0] {
+		t.Fatalf("filtered select all failed: %v", selected)
+	}
+	toggleAllRestore(selected, matches)
+	if countSelectedRestore(selected) != 0 {
+		t.Fatalf("filtered deselect all failed: %v", selected)
+	}
+	toggleAllRestore(selected, restoreMatches(items, ""))
+	if countSelectedRestore(selected) != len(items) {
+		t.Fatalf("full select all failed: %v", selected)
+	}
+
+	p := newTestPicker(nil, nil)
+	p.RestorePlan = RestoreSummary{Items: items}
+	var got []RestoreItem
+	p.OnRestore = func(chosen []RestoreItem) (int, int, error) {
+		got = slices.Clone(chosen)
+		return len(chosen), 0, nil
+	}
+	p.sc = &screen{rows: 16, cols: 88}
+	menu := &menuState{filter: filterNormal, cursor: 5}
+	allIdx := restoreMatches(items, "")
+	box := view.StripANSI(strings.Join(p.restoreModalBox(items, allIdx, selected, "", "", menu), "\n"))
+	p.sc = nil
+	if !strings.Contains(box, "showing ") || !strings.Contains(box, "Zeta Tests") {
+		t.Fatalf("expected scrolled overflow viewport showing last item:\n%s", box)
+	}
+
+	p.executeRestore([]RestoreItem{items[1], items[3]})
+	if len(got) != 2 || got[0].SessionID != "s2" || got[1].SessionID != "s4" {
+		t.Fatalf("unexpected subset restored: %+v", got)
+	}
+	if p.restoreCount() != 4 {
+		t.Fatalf("expected 4 unchecked items remaining in RestorePlan, got %d", p.restoreCount())
 	}
 }
 
