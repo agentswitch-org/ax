@@ -773,6 +773,41 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				}
 			}
 			if inv.Complete {
+				if (len(inv.unverifiedTags) > 0 || inv.unverifiedPi) && len(r.Panes) > 0 {
+					hasLiveNonShellPane := func(winKey, paneID, sessID string) bool {
+						for _, p := range inv.Panes {
+							if p.Location.Key() != winKey || p.Shell() {
+								continue
+							}
+							if p.Tag != "" && p.Tag != sessID {
+								continue
+							}
+							if paneID == "" || p.ID == paneID {
+								return true
+							}
+						}
+						return false
+					}
+					for _, old := range r.Panes {
+						if old.SessionID == "" {
+							continue
+						}
+						isUnv := inv.unverifiedTags[old.SessionID] || (inv.unverifiedPi && !strings.Contains(old.SessionID, "/") && (old.Harness == "" || isPiHarnessName(old.Harness, nil)))
+						if !isUnv || !hasLiveNonShellPane(k, old.PaneID, old.SessionID) {
+							continue
+						}
+						present := false
+						for _, np := range nextPanes {
+							if np.SessionID == old.SessionID {
+								present = true
+								break
+							}
+						}
+						if !present {
+							nextPanes = append(nextPanes, old)
+						}
+					}
+				}
 				sortPaneRecords(nextPanes)
 			} else if len(nextPanes) > 0 {
 				mergedPanes := clonePaneRecords(r.Panes)

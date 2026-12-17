@@ -13,6 +13,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
@@ -317,6 +318,10 @@ func liveSessionPaneForEndpoint(inv Inventory, agent, wantEndpoint string) (Pane
 }
 
 func liveSessionPaneForEndpointMode(inv Inventory, agent, wantEndpoint string, endpointChanged bool, cfg config.Config) (Pane, bool) {
+	return liveSessionPaneForEndpointHosts(inv, agent, wantEndpoint, endpointChanged, hostreg.Merge(cfg.Hosts))
+}
+
+func liveSessionPaneForEndpointHosts(inv Inventory, agent, wantEndpoint string, endpointChanged bool, hosts []config.Host) (Pane, bool) {
 	if agent == "" {
 		return Pane{}, false
 	}
@@ -330,7 +335,7 @@ func liveSessionPaneForEndpointMode(inv Inventory, agent, wantEndpoint string, e
 		if p.Endpoint == wantEndpoint {
 			return true
 		}
-		return !endpointChanged && sessionEndpointMatchesConfig(cfg, agent, p.Endpoint, p.Cwd)
+		return !endpointChanged && sessionEndpointMatchesHosts(hosts, agent, p.Endpoint, p.Cwd)
 	}
 	if p, ok := inv.LiveSessions[agent]; ok && matchesEP(p) {
 		return p, true
@@ -352,12 +357,13 @@ func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint, dir string,
 	if agent == "" {
 		return false, nil
 	}
-	inv, err := t.inventoryWithConfig(sock, cfg)
+	hosts := hostreg.Merge(cfg.Hosts)
+	inv, err := t.inventoryWithConfigAndHosts(sock, cfg, hosts)
 	if err != nil {
 		return false, err
 	}
-	endpointChanged := wantEndpoint != "" && strings.Contains(agent, "/") && !sessionEndpointMatchesConfig(cfg, agent, wantEndpoint, dir)
-	if _, ok := liveSessionPaneForEndpointMode(inv, agent, wantEndpoint, endpointChanged, cfg); ok {
+	endpointChanged := wantEndpoint != "" && strings.Contains(agent, "/") && !sessionEndpointMatchesHosts(hosts, agent, wantEndpoint, dir)
+	if _, ok := liveSessionPaneForEndpointHosts(inv, agent, wantEndpoint, endpointChanged, hosts); ok {
 		return true, nil
 	}
 	if endpointChanged {
@@ -366,8 +372,17 @@ func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint, dir string,
 				return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
 			}
 		}
-	} else if inv.unverifiedTags[agent] {
-		return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
+	} else {
+		if inv.unverifiedTags[agent] {
+			return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
+		}
+		if strings.Contains(agent, "/") {
+			for _, p := range inv.Panes {
+				if p.Tag == agent && sessionEndpointIsLegacyRelativeHosts(hosts, agent, p.Endpoint) && isRestoreWrapperPaneForEndpoint(p, agent, "") {
+					return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
+				}
+			}
+		}
 	}
 	if inv.unverifiedPi && !strings.Contains(agent, "/") && (harness == "" || isPiHarnessName(harness, nil)) {
 		return false, fmt.Errorf("could not verify live Pi session for %q", agent)

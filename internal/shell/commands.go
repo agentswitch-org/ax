@@ -11,6 +11,30 @@ import (
 
 func Commands(source string) ([][]string, error) { return commands(source, 0) }
 
+func DirectLiteralCommand(source string) ([]string, bool) {
+	file, err := syntax.NewParser().Parse(strings.NewReader(strings.TrimSpace(source)), "")
+	if err != nil || len(file.Stmts) != 1 {
+		return nil, false
+	}
+	stmt := file.Stmts[0]
+	if stmt == nil || stmt.Background || stmt.Negated || len(stmt.Redirs) > 0 {
+		return nil, false
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Assigns) > 0 || len(call.Args) == 0 {
+		return nil, false
+	}
+	argv := make([]string, len(call.Args))
+	for i, word := range call.Args {
+		lit, ok := staticWord(word)
+		if !ok {
+			return nil, false
+		}
+		argv[i] = lit
+	}
+	return argv, true
+}
+
 func DirectCommand(source string) ([]string, bool) {
 	file, err := syntax.NewParser().Parse(strings.NewReader(strings.TrimSpace(source)), "")
 	if err != nil || len(file.Stmts) != 1 {

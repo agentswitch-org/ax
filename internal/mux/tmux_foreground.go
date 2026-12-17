@@ -33,11 +33,193 @@ func normalizeTTYName(tty string) string {
 	return strings.TrimPrefix(t, "tty")
 }
 
+func hasEnvWrapper(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[0]))), ".exe")
+	return bin == "env" || (strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "-"))
+}
+
+func expandEnvSplitString(fields []string) ([]string, bool) {
+	return expandEnvSplitStringDepth(fields, 0)
+}
+
+func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
+	if depth > 4 || len(fields) == 0 {
+		return fields, depth <= 4
+	}
+	var out []string
+	i := 0
+	expandedAny := false
+	for i < len(fields) {
+		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[i]))), ".exe")
+		if bin == "env" {
+			out = append(out, fields[i])
+			i++
+			for i < len(fields) {
+				arg := fields[i]
+				if arg == "--" {
+					out = append(out, arg)
+					i++
+					break
+				}
+				switch arg {
+				case "-i", "-", "-0", "-v", "--ignore-environment", "--null", "--debug", "--list-signal-handling",
+					"--block-signal", "--default-signal", "--ignore-signal":
+					out = append(out, arg)
+					i++
+					continue
+				case "-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0":
+					out = append(out, arg)
+					if i+1 < len(fields) {
+						out = append(out, fields[i+1])
+						i += 2
+						continue
+					}
+					i++
+					continue
+				case "-S", "--split-string":
+					if i+1 >= len(fields) {
+						return fields, false
+					}
+					parts, err := shell.Split(fields[i+1])
+					if err != nil {
+						return fields, false
+					}
+					rest := append(slices.Clone(parts), fields[i+2:]...)
+					out = append(out, rest...)
+					expandedAny = true
+					i = len(fields)
+					break
+				}
+				if expandedAny {
+					break
+				}
+				if v, ok := strings.CutPrefix(arg, "--split-string="); ok {
+					parts, err := shell.Split(v)
+					if err != nil {
+						return fields, false
+					}
+					rest := append(slices.Clone(parts), fields[i+1:]...)
+					out = append(out, rest...)
+					expandedAny = true
+					i = len(fields)
+					break
+				}
+				if strings.HasPrefix(arg, "--unset=") ||
+					strings.HasPrefix(arg, "--chdir=") ||
+					strings.HasPrefix(arg, "--argv0=") ||
+					strings.HasPrefix(arg, "--block-signal=") ||
+					strings.HasPrefix(arg, "--default-signal=") ||
+					strings.HasPrefix(arg, "--ignore-signal=") {
+					out = append(out, arg)
+					i++
+					continue
+				}
+				if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+					validShort := true
+					takesNext := false
+					splitFound := false
+					var prefixFlags strings.Builder
+					var splitVal string
+					for j := 1; j < len(arg); j++ {
+						switch arg[j] {
+						case 'i', '0', 'v':
+							prefixFlags.WriteByte(arg[j])
+						case 'S':
+							splitFound = true
+							if j+1 < len(arg) {
+								splitVal = arg[j+1:]
+							} else if i+1 < len(fields) {
+								takesNext = true
+								splitVal = fields[i+1]
+							} else {
+								return fields, false
+							}
+							j = len(arg)
+						case 'u', 'C', 'P', 'a':
+							if j+1 == len(arg) {
+								takesNext = true
+							}
+							j = len(arg)
+						default:
+							validShort = false
+						}
+						if !validShort {
+							break
+						}
+					}
+					if validShort && splitFound {
+						if prefixFlags.Len() > 0 {
+							out = append(out, "-"+prefixFlags.String())
+						}
+						parts, err := shell.Split(splitVal)
+						if err != nil {
+							return fields, false
+						}
+						nextIdx := i + 1
+						if takesNext {
+							nextIdx = i + 2
+						}
+						rest := append(slices.Clone(parts), fields[nextIdx:]...)
+						out = append(out, rest...)
+						expandedAny = true
+						i = len(fields)
+						break
+					}
+					if validShort {
+						out = append(out, arg)
+						if takesNext && i+1 < len(fields) {
+							out = append(out, fields[i+1])
+							i += 2
+						} else {
+							i++
+						}
+						continue
+					}
+				}
+				if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+					out = append(out, arg)
+					i++
+					continue
+				}
+				break
+			}
+			if expandedAny {
+				break
+			}
+			continue
+		}
+		if strings.Contains(fields[i], "=") && !strings.HasPrefix(fields[i], "-") {
+			out = append(out, fields[i])
+			i++
+			continue
+		}
+		break
+	}
+	if expandedAny {
+		return expandEnvSplitStringDepth(out, depth+1)
+	}
+	if i < len(fields) {
+		out = append(out, fields[i:]...)
+	}
+	return out, true
+}
+
 func UnwrapEnvFields(fields []string) []string {
 	return unwrapEnvFields(fields)
 }
 
 func unwrapEnvFields(fields []string) []string {
+	expanded, ok := expandEnvSplitString(fields)
+	if !ok {
+		return fields
+	}
+	return unwrapEnvFieldsExpanded(expanded)
+}
+
+func unwrapEnvFieldsExpanded(fields []string) []string {
 	i := 0
 	for i < len(fields) {
 		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[i]))), ".exe")
@@ -50,10 +232,11 @@ func unwrapEnvFields(fields []string) []string {
 					break
 				}
 				switch arg {
-				case "-i", "-", "-0", "-v", "--ignore-environment", "--null", "--debug", "--list-signal-handling":
+				case "-i", "-", "-0", "-v", "--ignore-environment", "--null", "--debug", "--list-signal-handling",
+					"--block-signal", "--default-signal", "--ignore-signal":
 					i++
 					continue
-				case "-u", "-C", "-S", "-P", "-a", "--unset", "--chdir", "--split-string", "--argv0", "--block-signal", "--default-signal", "--ignore-signal":
+				case "-u", "-C", "-S", "-P", "-a", "--unset", "--chdir", "--split-string", "--argv0":
 					if i+1 < len(fields) {
 						i += 2
 						continue
@@ -118,6 +301,55 @@ func unwrapEnvFields(fields []string) []string {
 	return fields[i:]
 }
 
+func envArgv0Override(fields []string) string {
+	expanded, ok := expandEnvSplitString(fields)
+	if !ok {
+		return ""
+	}
+	execFields := unwrapEnvFieldsExpanded(expanded)
+	envPrefixLen := len(expanded) - len(execFields)
+	if envPrefixLen <= 0 {
+		return ""
+	}
+	envTokens := expanded[:envPrefixLen]
+	override := ""
+	for i := 0; i < len(envTokens); i++ {
+		tok := envTokens[i]
+		if (tok == "-a" || tok == "--argv0") && i+1 < len(envTokens) {
+			override = envTokens[i+1]
+			i++
+			continue
+		}
+		if v, ok := strings.CutPrefix(tok, "--argv0="); ok {
+			override = v
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
+			for j := 1; j < len(tok); j++ {
+				switch tok[j] {
+				case 'i', '0', 'v':
+				case 'a':
+					if j+1 < len(tok) {
+						override = tok[j+1:]
+					} else if i+1 < len(envTokens) {
+						i++
+						override = envTokens[i]
+					}
+					j = len(tok)
+				case 'u', 'C', 'S', 'P':
+					if j+1 == len(tok) && i+1 < len(envTokens) {
+						i++
+					}
+					j = len(tok)
+				default:
+					j = len(tok)
+				}
+			}
+		}
+	}
+	return override
+}
+
 func finalRawShellArgv(start string) []string {
 	if strings.TrimSpace(start) == "" {
 		return nil
@@ -166,13 +398,18 @@ func transportExecMatchesInDir(wantBin, gotBin, relWD string, allowRelativeMatch
 	return false
 }
 
-func effectiveTransportWD(fields, execFields []string, launchWD string) string {
+func effectiveTransportWD(fields, _ []string, launchWD string) string {
 	cur := strings.TrimSpace(launchWD)
-	envPrefixLen := len(fields) - len(execFields)
+	expanded, ok := expandEnvSplitString(fields)
+	if !ok {
+		return cur
+	}
+	expExec := unwrapEnvFieldsExpanded(expanded)
+	envPrefixLen := len(expanded) - len(expExec)
 	if envPrefixLen <= 0 {
 		return cur
 	}
-	envTokens := fields[:envPrefixLen]
+	envTokens := expanded[:envPrefixLen]
 	applyDir := func(d string) {
 		d = strings.TrimSpace(d)
 		if d == "" {
@@ -195,21 +432,6 @@ func effectiveTransportWD(fields, execFields []string, launchWD string) string {
 			applyDir(tok[len("--chdir="):])
 			continue
 		}
-		if (tok == "-S" || tok == "--split-string") && i+1 < len(envTokens) {
-			if parts, err := shell.Split(envTokens[i+1]); err == nil && len(parts) > 0 {
-				padded := append(append([]string{"env"}, parts...), "__ax_env_cmd__")
-				cur = effectiveTransportWD(padded, unwrapEnvFields(padded), cur)
-			}
-			i++
-			continue
-		}
-		if v, ok := strings.CutPrefix(tok, "--split-string="); ok {
-			if parts, err := shell.Split(v); err == nil && len(parts) > 0 {
-				padded := append(append([]string{"env"}, parts...), "__ax_env_cmd__")
-				cur = effectiveTransportWD(padded, unwrapEnvFields(padded), cur)
-			}
-			continue
-		}
 		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
 			for j := 1; j < len(tok); j++ {
 				switch tok[j] {
@@ -222,20 +444,7 @@ func effectiveTransportWD(fields, execFields []string, launchWD string) string {
 						applyDir(envTokens[i])
 					}
 					j = len(tok)
-				case 'S':
-					val := ""
-					if j+1 < len(tok) {
-						val = tok[j+1:]
-					} else if i+1 < len(envTokens) {
-						i++
-						val = envTokens[i]
-					}
-					if parts, err := shell.Split(val); err == nil && len(parts) > 0 {
-						padded := append(append([]string{"env"}, parts...), "__ax_env_cmd__")
-						cur = effectiveTransportWD(padded, unwrapEnvFields(padded), cur)
-					}
-					j = len(tok)
-				case 'u', 'P', 'a':
+				case 'u', 'S', 'P', 'a':
 					if j+1 == len(tok) && i+1 < len(envTokens) {
 						i++
 					}
@@ -247,16 +456,6 @@ func effectiveTransportWD(fields, execFields []string, launchWD string) string {
 		}
 	}
 	return cur
-}
-
-func isValidRemoteAttachTailWords(extra []string, quoted bool) bool {
-	if len(extra) == 0 {
-		return true
-	}
-	if !quoted {
-		return isValidRemoteAttachTailArgv(extra)
-	}
-	return isValidRemoteAttachTailString(strings.Join(extra, " "))
 }
 
 func RemoteAttachTailMatches(rest []string, h config.Host, remoteID string) bool {
@@ -272,11 +471,19 @@ func startMatchesFullTransportMode(start string, fields []string, h config.Host,
 }
 
 func startMatchesFullTransportInDir(start string, fields []string, h config.Host, remoteID, relWD string, allowRelativeMatch bool) bool {
+	return startMatchesFullTransportWithArgv0(start, fields, h, remoteID, relWD, "", allowRelativeMatch)
+}
+
+func startMatchesFullTransportWithArgv0(start string, fields []string, h config.Host, remoteID, relWD, argv0Override string, allowRelativeMatch bool) bool {
 	argv := finalRawShellArgv(start)
 	if len(fields) == 0 || len(argv) <= len(fields) {
 		return false
 	}
-	if !transportExecMatchesInDir(fields[0], argv[0], relWD, allowRelativeMatch) || !slices.Equal(argv[1:len(fields)], fields[1:]) {
+	binMatch := transportExecMatchesInDir(fields[0], argv[0], relWD, allowRelativeMatch)
+	if !binMatch && argv0Override != "" {
+		binMatch = argv[0] == argv0Override
+	}
+	if !binMatch || !slices.Equal(argv[1:len(fields)], fields[1:]) {
 		return false
 	}
 	return remoteAttachTailMatchesSlice(argv[len(fields):], h, remoteID)
@@ -319,12 +526,17 @@ func pathListHasRelativeEntry(val string, emptyMeansCwd bool) bool {
 	return false
 }
 
-func transportHasRelativeEnv(fields, execFields []string) bool {
-	envPrefixLen := len(fields) - len(execFields)
+func transportHasRelativeEnv(fields, _ []string) bool {
+	expanded, ok := expandEnvSplitString(fields)
+	if !ok {
+		return true
+	}
+	expExec := unwrapEnvFieldsExpanded(expanded)
+	envPrefixLen := len(expanded) - len(expExec)
 	if envPrefixLen <= 0 {
 		return false
 	}
-	envTokens := fields[:envPrefixLen]
+	envTokens := expanded[:envPrefixLen]
 	for i := 0; i < len(envTokens); i++ {
 		tok := envTokens[i]
 		if (tok == "-C" || tok == "--chdir") && i+1 < len(envTokens) {
@@ -336,31 +548,6 @@ func transportHasRelativeEnv(fields, execFields []string) bool {
 		}
 		if strings.HasPrefix(tok, "--chdir=") {
 			if !filepath.IsAbs(tok[len("--chdir="):]) {
-				return true
-			}
-			continue
-		}
-		if (tok == "-S" || tok == "--split-string") && i+1 < len(envTokens) {
-			parts, err := shell.Split(envTokens[i+1])
-			if err != nil {
-				return true
-			}
-			padded := append(append([]string{"env"}, parts...), "__ax_env_cmd__")
-			subExec := unwrapEnvFields(padded)
-			if transportHasRelativeEnv(padded, subExec) || (len(subExec) > 1 && transportHasRelativeArg(subExec[:len(subExec)-1])) {
-				return true
-			}
-			i++
-			continue
-		}
-		if v, ok := strings.CutPrefix(tok, "--split-string="); ok {
-			parts, err := shell.Split(v)
-			if err != nil {
-				return true
-			}
-			padded := append(append([]string{"env"}, parts...), "__ax_env_cmd__")
-			subExec := unwrapEnvFields(padded)
-			if transportHasRelativeEnv(padded, subExec) || (len(subExec) > 1 && transportHasRelativeArg(subExec[:len(subExec)-1])) {
 				return true
 			}
 			continue
@@ -390,24 +577,6 @@ func transportHasRelativeEnv(fields, execFields []string) bool {
 						val = envTokens[i]
 					}
 					if pathListHasRelativeEntry(val, true) {
-						return true
-					}
-					j = len(tok)
-				case 'S':
-					val := ""
-					if j+1 < len(tok) {
-						val = tok[j+1:]
-					} else if i+1 < len(envTokens) {
-						i++
-						val = envTokens[i]
-					}
-					parts, err := shell.Split(val)
-					if err != nil {
-						return true
-					}
-					padded := append(append([]string{"env"}, parts...), "__ax_env_cmd__")
-					subExec := unwrapEnvFields(padded)
-					if transportHasRelativeEnv(padded, subExec) || (len(subExec) > 1 && transportHasRelativeArg(subExec[:len(subExec)-1])) {
 						return true
 					}
 					j = len(tok)
@@ -722,11 +891,15 @@ func remoteEndpointTagForSession(cfg config.Config, sessionID string) string {
 }
 
 func remoteEndpointTagForSessionInDir(cfg config.Config, sessionID, dir string) string {
+	return remoteEndpointTagForSessionHostsInDir(hostreg.Merge(cfg.Hosts), sessionID, dir)
+}
+
+func remoteEndpointTagForSessionHostsInDir(hosts []config.Host, sessionID, dir string) string {
 	host, id, ok := strings.Cut(sessionID, "/")
 	if !ok || host == "" || id == "" {
 		return ""
 	}
-	for _, h := range hostreg.Merge(cfg.Hosts) {
+	for _, h := range hosts {
 		if h.Name == host {
 			return RemoteEndpointTagInDir(h, dir)
 		}
@@ -748,17 +921,17 @@ func remoteEndpointUsesRelativePaths(cfg config.Config, sessionID string) bool {
 }
 
 func startHasDifferentEnvTransport(start string, fields, execFields []string, h config.Host, remoteID string) bool {
-	if len(execFields) >= len(fields) {
+	if !hasEnvWrapper(fields) {
 		return false
 	}
 	argv := finalRawShellArgv(start)
 	if len(argv) == 0 {
 		return false
 	}
-	argvExec := unwrapEnvFields(argv)
-	if len(argvExec) == len(argv) {
+	if !hasEnvWrapper(argv) {
 		return false
 	}
+	argvExec := unwrapEnvFields(argv)
 	if startMatchesFullTransport(start, fields, h, remoteID) {
 		return false
 	}
@@ -772,11 +945,15 @@ func startHasDifferentEnvTransport(start string, fields, execFields []string, h 
 }
 
 func sessionEndpointMatchesConfig(cfg config.Config, sessionID, recorded, dir string) bool {
+	return sessionEndpointMatchesHosts(hostreg.Merge(cfg.Hosts), sessionID, recorded, dir)
+}
+
+func sessionEndpointMatchesHosts(hosts []config.Host, sessionID, recorded, dir string) bool {
 	host, id, ok := strings.Cut(sessionID, "/")
 	if !ok || host == "" || id == "" {
 		return true
 	}
-	for _, h := range hostreg.Merge(cfg.Hosts) {
+	for _, h := range hosts {
 		if h.Name == host {
 			if dir != "" && recorded != "" && recorded == RemoteEndpointTagInDir(h, dir) {
 				return true
@@ -788,6 +965,10 @@ func sessionEndpointMatchesConfig(cfg config.Config, sessionID, recorded, dir st
 }
 
 func sessionEndpointIsLegacyRelative(cfg config.Config, sessionID, recorded string) bool {
+	return sessionEndpointIsLegacyRelativeHosts(hostreg.Merge(cfg.Hosts), sessionID, recorded)
+}
+
+func sessionEndpointIsLegacyRelativeHosts(hosts []config.Host, sessionID, recorded string) bool {
 	if recorded == "" {
 		return false
 	}
@@ -795,12 +976,82 @@ func sessionEndpointIsLegacyRelative(cfg config.Config, sessionID, recorded stri
 	if !ok || host == "" || id == "" {
 		return false
 	}
-	for _, h := range hostreg.Merge(cfg.Hosts) {
+	for _, h := range hosts {
 		if h.Name == host {
 			return HostTransportUsesRelativePaths(h) && recorded == legacyRemoteEndpointTag(h)
 		}
 	}
 	return false
+}
+
+func parsePwshSimpleCommand(src string) ([]string, bool) {
+	s := strings.TrimSpace(src)
+	if s == "" {
+		return nil, false
+	}
+	if after, ok := strings.CutPrefix(s, "&"); ok && (after == "" || after[0] == ' ' || after[0] == '\t') {
+		s = strings.TrimSpace(after)
+	}
+	if s == "" {
+		return nil, false
+	}
+	isPwshSingleQuote := func(r rune) bool {
+		switch r {
+		case '\'', '‘', '’', '‚', '‛':
+			return true
+		}
+		return false
+	}
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	runes := []rune(s)
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		if r == ' ' || r == '\t' {
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			i++
+			continue
+		}
+		if isPwshSingleQuote(r) {
+			inToken = true
+			i++
+			closed := false
+			for i < len(runes) {
+				if isPwshSingleQuote(runes[i]) {
+					if i+1 < len(runes) && isPwshSingleQuote(runes[i+1]) {
+						cur.WriteRune(runes[i])
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				cur.WriteRune(runes[i])
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			continue
+		}
+		switch r {
+		case ';', '|', '&', '<', '>', '$', '`', '(', ')', '{', '}', '"', '#', '\n', '\r':
+			return nil, false
+		}
+		inToken = true
+		cur.WriteRune(r)
+		i++
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, len(args) > 0
 }
 
 func remoteAttachTailMatchesSlice(rest []string, h config.Host, remoteID string) bool {
@@ -819,11 +1070,12 @@ func remoteAttachTailMatchesSlice(rest []string, h config.Host, remoteID string)
 		return false
 	}
 	if h.Shell == "pwsh" {
-		if after, ok := strings.CutPrefix(remoteCmd, "& "); ok {
-			remoteCmd = strings.TrimSpace(after)
+		if parsed, ok := parsePwshSimpleCommand(remoteCmd); ok && checkSeq(parsed, plainWords) {
+			return true
 		}
+		return false
 	}
-	if parsed, ok := shell.FinalCommand(remoteCmd); ok && checkSeq(parsed, plainWords) {
+	if parsed, ok := shell.DirectLiteralCommand(remoteCmd); ok && checkSeq(parsed, plainWords) {
 		return true
 	}
 	return false
@@ -849,10 +1101,15 @@ type tmuxAttachSpec struct {
 	axCmd      string
 	rawArgv    []string
 	relWD      string
+	argv0      string
+	isPwsh     bool
 	allowRel   bool
 }
 
 func (s tmuxAttachSpec) execBin() string {
+	if s.argv0 != "" {
+		return s.argv0
+	}
 	if len(s.rawArgv) > 0 {
 		return s.rawArgv[0]
 	}
@@ -901,11 +1158,22 @@ func isValidRemoteAttachTailArgv(extra []string) bool {
 }
 
 func isValidRemoteAttachTailString(tail string) bool {
+	return isValidRemoteAttachTailStringMode(tail, false)
+}
+
+func isValidRemoteAttachTailStringMode(tail string, isPwsh bool) bool {
 	trimmed := strings.TrimSpace(tail)
 	if trimmed == "" {
 		return true
 	}
-	parts, ok := shell.FinalCommand("ax " + trimmed)
+	if isPwsh {
+		parts, ok := parsePwshSimpleCommand("ax " + trimmed)
+		if !ok || len(parts) < 2 {
+			return false
+		}
+		return isValidRemoteAttachTailArgv(parts[1:])
+	}
+	parts, ok := shell.DirectLiteralCommand("ax " + trimmed)
 	if !ok || len(parts) < 2 {
 		return false
 	}
@@ -1026,13 +1294,20 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 				epMismatch := p.Endpoint != "" && wantEP != "" && !epTagMatched && !epLegacyRel
 				if !epMismatch {
 					axWords := h.AXWords("attach", id)
+					argv0 := envArgv0Override(fields)
 					words := append(slices.Clone(execFields), axWords...)
-					if epMatches || (!relEnv && !relArg && (len(execFields) == len(fields) || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id)))) {
+					if argv0 != "" && len(words) > 0 {
+						words[0] = argv0
+					}
+					wrappedEnv := hasEnvWrapper(fields)
+					if epMatches || (!relEnv && !relArg && (!wrappedEnv || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id)))) {
 						spec = tmuxAttachSpec{
 							line:       strings.Join(words, " "),
 							execFields: slices.Clone(execFields),
 							axCmd:      strings.Join(axWords, " "),
 							relWD:      relWD,
+							argv0:      argv0,
+							isPwsh:     h.Shell == "pwsh",
 							allowRel:   epMatches,
 						}
 						if h.RawArgv {
@@ -1044,6 +1319,8 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 							execFields: slices.Clone(execFields),
 							axCmd:      strings.Join(axWords, " "),
 							relWD:      relWD,
+							argv0:      argv0,
+							isPwsh:     h.Shell == "pwsh",
 							allowRel:   true,
 						}
 						if h.RawArgv {
@@ -1925,24 +2202,30 @@ func foregroundClientStatusWithAttachSpecForConfig(listing, paneCmd, paneTag str
 		name := ""
 		switch {
 		case attachCmd != "" && (cmd == attachCmd || (!exactArgv && strings.ContainsAny(attachExecBin, " \t") && (rawArgs == attachExecBin || strings.HasPrefix(rawArgs, attachExecBin+" ")))):
+			binMatches := func(wantBin, gotBin string, allowRel bool) bool {
+				if spec.argv0 != "" {
+					return gotBin == spec.argv0
+				}
+				return transportExecMatchesInDir(wantBin, gotBin, spec.relWD, allowRel)
+			}
 			if exactArgv {
 				if len(attachArgv) > 0 {
 					if len(argv) >= len(attachArgv) &&
-						transportExecMatchesInDir(attachArgv[0], argv[0], spec.relWD, spec.allowRel) &&
+						binMatches(attachArgv[0], argv[0], spec.allowRel) &&
 						slices.Equal(argv[1:len(attachArgv)], attachArgv[1:]) &&
 						isValidRemoteAttachTailArgv(argv[len(attachArgv):]) {
 						name = attachCmd
 					}
 				} else if len(spec.execFields) > 0 && spec.axCmd != "" {
 					if len(argv) > len(spec.execFields) &&
-						transportExecMatchesInDir(spec.execFields[0], argv[0], spec.relWD, spec.allowRel) &&
+						binMatches(spec.execFields[0], argv[0], spec.allowRel) &&
 						slices.Equal(argv[1:len(spec.execFields)], spec.execFields[1:]) {
 						remoteCmd := strings.TrimSpace(strings.Join(argv[len(spec.execFields):], " "))
-						if remoteCmd == spec.axCmd || (strings.HasPrefix(remoteCmd, spec.axCmd+" ") && isValidRemoteAttachTailString(remoteCmd[len(spec.axCmd)+1:])) {
+						if remoteCmd == spec.axCmd || (strings.HasPrefix(remoteCmd, spec.axCmd+" ") && isValidRemoteAttachTailStringMode(remoteCmd[len(spec.axCmd)+1:], spec.isPwsh)) {
 							name = attachCmd
 						}
 					}
-				} else if transportExecMatchesInDir(attachExecBin, argv[0], spec.relWD, spec.allowRel) &&
+				} else if binMatches(attachExecBin, argv[0], spec.allowRel) &&
 					flattenedAttachLineMatches(rawArgs, attach, attachExecBin, false) {
 					name = attachCmd
 				}
@@ -1951,10 +2234,10 @@ func foregroundClientStatusWithAttachSpecForConfig(listing, paneCmd, paneTag str
 				execOK := false
 				if strings.ContainsAny(attachExecBin, " \t") {
 					if rawArgs == attachExecBin || strings.HasPrefix(rawArgs, attachExecBin+" ") {
-						execOK = transportExecMatchesInDir(attachExecBin, attachExecBin, spec.relWD, true)
+						execOK = binMatches(attachExecBin, attachExecBin, true)
 					}
 				} else {
-					execOK = transportExecMatchesInDir(attachExecBin, gotBin, spec.relWD, true)
+					execOK = binMatches(attachExecBin, gotBin, true)
 				}
 				if execOK && flattenedAttachLineMatches(rawArgs, attach, attachExecBin, len(attachArgv) > 0) {
 					interpUnverified = true

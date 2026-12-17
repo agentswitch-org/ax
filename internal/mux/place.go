@@ -12,6 +12,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 )
 
@@ -550,13 +551,14 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 	if err != nil {
 		return err
 	}
-	inv, err := t.inventoryWithConfig(a.Socket, cfg)
+	hosts := hostreg.Merge(cfg.Hosts)
+	inv, err := t.inventoryWithConfigAndHosts(a.Socket, cfg, hosts)
 	if err != nil {
 		return err
 	}
-	wantEP := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
-	endpointChanged := wantEP != "" && strings.Contains(a.Agent, "/") && !sessionEndpointMatchesConfig(cfg, a.Agent, wantEP, a.Dir)
-	if pane, ok := liveSessionPaneForEndpointMode(inv, a.Agent, wantEP, endpointChanged, cfg); ok {
+	wantEP := cmp.Or(a.Endpoint, remoteEndpointTagForSessionHostsInDir(hosts, a.Agent, a.Dir))
+	endpointChanged := wantEP != "" && strings.Contains(a.Agent, "/") && !sessionEndpointMatchesHosts(hosts, a.Agent, wantEP, a.Dir)
+	if pane, ok := liveSessionPaneForEndpointHosts(inv, a.Agent, wantEP, endpointChanged, hosts); ok {
 		if focus {
 			return t.Focus(pane.Target())
 		}
@@ -568,8 +570,17 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 				return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
 			}
 		}
-	} else if inv.unverifiedTags[a.Agent] {
-		return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
+	} else {
+		if inv.unverifiedTags[a.Agent] {
+			return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
+		}
+		if strings.Contains(a.Agent, "/") {
+			for _, p := range inv.Panes {
+				if p.Tag == a.Agent && sessionEndpointIsLegacyRelativeHosts(hosts, a.Agent, p.Endpoint) && isRestoreWrapperPaneForEndpoint(p, a.Agent, "") {
+					return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
+				}
+			}
+		}
 	}
 	if inv.unverifiedPi && !strings.Contains(a.Agent, "/") && (a.Harness == "" || isPiHarnessName(a.Harness, cfg.Harnesses)) {
 		return fmt.Errorf("could not verify live Pi session for %q", a.Agent)
@@ -582,6 +593,9 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 		if _, err := tmuxDestination(dst); err != nil {
 			return err
 		}
+	}
+	if a.Endpoint == "" && wantEP != "" {
+		a.Endpoint = wantEP
 	}
 	pane, err := launchAtLocation(dst, a, cfg)
 	if err != nil {

@@ -76,6 +76,7 @@ type Pane struct {
 	SessionVerified               bool
 	fgRejected                    bool
 	unverifiedStart               bool
+	fgCwd                         string
 }
 
 func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
@@ -1261,7 +1262,11 @@ func (t tmux) inventory(sock string) (Inventory, error) {
 	return t.inventoryWithConfig(sock, cfg)
 }
 
-func (tmux) inventoryWithConfig(sock string, cfg config.Config) (Inventory, error) {
+func (t tmux) inventoryWithConfig(sock string, cfg config.Config) (Inventory, error) {
+	return t.inventoryWithConfigAndHosts(sock, cfg, hostreg.Merge(cfg.Hosts))
+}
+
+func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []config.Host) (Inventory, error) {
 	scope := locationScope("tmux")
 	if sock != "" {
 		scope = "tmux:" + sock
@@ -1273,7 +1278,6 @@ func (tmux) inventoryWithConfig(sock string, cfg config.Config) (Inventory, erro
 		return inv, err
 	}
 	names := cfg.HarnessNames()
-	hosts := hostreg.Merge(cfg.Hosts)
 	var ps []Pane
 	var deadPS []Pane
 	var ttys []string

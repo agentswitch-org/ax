@@ -4406,4 +4406,21 @@ func TestCodexRoundTwentyNineHardeningService(t *testing.T) {
 	if fpChdirA == fpChdirB {
 		t.Fatalf("expected env --chdir=cluster to produce distinct restore fingerprints across dirs, got %q", fpChdirA)
 	}
+
+	for _, h := range []config.Host{
+		{Name: "p", Transport: "env -S 'kubectl --kubeconfig' config exec -it pod --", RawArgv: true},
+		{Name: "p", Transport: "env --default-signal ./transport exec -it pod --", RawArgv: true},
+	} {
+		if err := os.Chdir(dirA); err != nil {
+			t.Fatal(err)
+		}
+		fA := remoteEndpointFingerprint(h)
+		if err := os.Chdir(dirB); err != nil {
+			t.Fatal(err)
+		}
+		fB := remoteEndpointFingerprint(h)
+		if fA == fB {
+			t.Fatalf("expected %q to produce distinct restore fingerprints across dirs, got %q", h.Transport, fA)
+		}
+	}
 }
