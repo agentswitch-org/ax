@@ -574,26 +574,66 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 	}
 	var walkStmt func(stmt *syntax.Stmt, st *walkState)
 	var walkCmd func(cmd syntax.Command, st *walkState) bool
+	walkWordSubsts := func(word *syntax.Word, st *walkState) {
+		if word == nil {
+			return
+		}
+		syntax.Walk(word, func(n syntax.Node) bool {
+			switch sub := n.(type) {
+			case *syntax.CmdSubst:
+				beforeLen := len(result)
+				subSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+				for _, s := range sub.Stmts {
+					walkStmt(s, subSt)
+				}
+				if len(result) > beforeLen {
+					safe = false
+				}
+				return false
+			case *syntax.ProcSubst:
+				beforeLen := len(result)
+				subSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+				for _, s := range sub.Stmts {
+					walkStmt(s, subSt)
+				}
+				if len(result) > beforeLen {
+					safe = false
+				}
+				return false
+			}
+			return true
+		})
+	}
 	walkStmt = func(stmt *syntax.Stmt, st *walkState) {
-		if err != nil || st.stopped || stmt == nil || stmt.Cmd == nil {
+		if err != nil || st.stopped || stmt == nil {
 			return
 		}
 		if st.afterExec || st.seenUnderFailFst {
 			safe = false
 		}
-		if st.nounset {
-			for _, r := range stmt.Redirs {
-				if r.Word != nil {
+		for _, r := range stmt.Redirs {
+			if r.Word != nil {
+				walkWordSubsts(r.Word, st)
+				if st.nounset {
 					if _, lit := staticWord(r.Word); !lit {
 						safe = false
 					}
 				}
-				if r.Hdoc != nil {
+			}
+			if r.Hdoc != nil {
+				walkWordSubsts(r.Hdoc, st)
+				if st.nounset {
 					if _, lit := staticWord(r.Hdoc); !lit {
 						safe = false
 					}
 				}
 			}
+		}
+		if stmt.Cmd == nil {
+			if len(stmt.Redirs) > 0 && (st.errexit || st.nounset) {
+				st.seenUnderFailFst = true
+			}
+			return
 		}
 		isSet := walkCmd(stmt.Cmd, st)
 		if !isSet && (st.errexit || st.nounset) {
@@ -682,38 +722,8 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 				}
 			}
 		case *syntax.CallExpr:
-			walkWordSubsts := func(word *syntax.Word) {
-				if word == nil {
-					return
-				}
-				syntax.Walk(word, func(n syntax.Node) bool {
-					switch sub := n.(type) {
-					case *syntax.CmdSubst:
-						beforeLen := len(result)
-						subSt := &walkState{errexit: st.errexit, nounset: st.nounset}
-						for _, s := range sub.Stmts {
-							walkStmt(s, subSt)
-						}
-						if len(result) > beforeLen {
-							safe = false
-						}
-						return false
-					case *syntax.ProcSubst:
-						beforeLen := len(result)
-						subSt := &walkState{errexit: st.errexit, nounset: st.nounset}
-						for _, s := range sub.Stmts {
-							walkStmt(s, subSt)
-						}
-						if len(result) > beforeLen {
-							safe = false
-						}
-						return false
-					}
-					return true
-				})
-			}
 			for _, as := range node.Assigns {
-				walkWordSubsts(as.Value)
+				walkWordSubsts(as.Value, st)
 				if st.nounset && as.Value != nil {
 					if _, lit := staticWord(as.Value); !lit {
 						safe = false
@@ -721,7 +731,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 				}
 			}
 			for _, word := range node.Args {
-				walkWordSubsts(word)
+				walkWordSubsts(word, st)
 				if st.nounset {
 					if _, lit := staticWord(word); !lit {
 						safe = false

@@ -4040,6 +4040,8 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 	for _, cmd := range []string{
 		"$ codex resume " + idA + "\n$ ax codex\n$ ",
 		"$ codex resume " + idA + "\n$ ax status\n$ ",
+		"$ codex resume " + idA + "\n$ ax resume " + idB + "\n$ ",
+		"$ ax resume " + idB + "\n$ ",
 		"$ codex resume " + idA + "\n$ ax custom-harness resume " + idB + "\n$ ",
 		"$ codex resume " + idA + "\n$ ax \"fix the bug\"\n$ ",
 		"$ sh -ec 'false; exec codex resume " + idB + "'\n$ ",
@@ -4048,6 +4050,8 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 		"$ sh -uc 'exec codex resume " + idB + " \"$MISSING\"'\n$ ",
 		"$ sh -uc 'FOO=\"$MISSING\" codex resume " + idB + "'\n$ ",
 		"$ sh -c 'set -u; codex resume " + idB + " \"$MISSING\"'\n$ ",
+		"$ bash -uc '< \"$MISSING\"; codex resume " + idB + "'\n$ ",
+		"$ bash -ec '< /nonexistent; codex resume " + idB + "'\n$ ",
 		"$ sh -c 'set -e; (false); codex resume " + idB + "'\n$ ",
 		"$ ax send " + idA + " explain --resume " + idB + "\n$ ",
 	} {
@@ -4059,6 +4063,15 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 		if len(planStop.Restorable) != 0 {
 			t.Fatalf("cmd=%q: expected ax native launch / errexit / nounset / ax send not to restore wrong session, got %+v", cmd, planStop.Restorable)
 		}
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n$ ax attach " + idB + " --args '-d'\n$ "
+	planAttachArgs, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planAttachArgs.Restorable) != 1 || planAttachArgs.Restorable[0].SessionID != idB {
+		t.Fatalf("expected ax attach B --args '-d' not to be treated as detached and to select B, got %+v", planAttachArgs.Restorable)
 	}
 
 	for _, cmd := range []string{
@@ -4087,5 +4100,24 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 		if len(planSafe.Restorable) != 1 || planSafe.Restorable[0].SessionID != idB {
 			t.Fatalf("cmd=%q: expected reachable errexit-safe resume to restore B, got %+v", cmd, planSafe.Restorable)
 		}
+	}
+
+	relHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./config kubectl exec -it pod --", RawArgv: true}
+	_, gotDir, err := buildRestoreEntryCommand(
+		config.Config{Hosts: []config.Host{relHost}},
+		nil,
+		map[string]config.Host{"podbox": relHost},
+		nil,
+		RestoreEntry{SessionID: "podbox/rem-1", Host: "podbox"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDir != wantWD {
+		t.Fatalf("expected relative remote restore to pass AX cwd %q as placement dir, got %q", wantWD, gotDir)
 	}
 }

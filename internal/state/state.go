@@ -163,7 +163,10 @@ func yoloArgv(argv []string) bool {
 	if len(argv) == 0 {
 		return false
 	}
-	openCode := strings.EqualFold(strings.TrimSuffix(filepath.Base(argv[0]), ".exe"), "opencode")
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(argv[0]), ".exe"))
+	openCode := base == "opencode"
+	codex := base == "codex"
+	claude := base == "claude"
 	for i := 1; i < len(argv) && argv[i] != "--"; i++ {
 		arg := argv[i]
 		switch arg {
@@ -176,27 +179,38 @@ func yoloArgv(argv []string) bool {
 				return true
 			}
 		case "--sandbox", "-s", "--permission-mode":
-			if i+1 < len(argv) {
-				if (arg == "--permission-mode" && argv[i+1] == "bypassPermissions") || ((arg == "--sandbox" || (arg == "-s" && !openCode)) && argv[i+1] == "danger-full-access") {
-					return true
+			if i+1 >= len(argv) || argv[i+1] == "--" {
+				return false
+			}
+			if (arg == "--permission-mode" && argv[i+1] == "bypassPermissions") || ((arg == "--sandbox" || (arg == "-s" && !openCode)) && argv[i+1] == "danger-full-access") {
+				return true
+			}
+			i++
+		case "-c", "-p":
+			if codex {
+				if i+1 >= len(argv) || argv[i+1] == "--" {
+					return false
 				}
 				i++
+			} else if !claude {
+				return false
 			}
 		case "--session-id", "--session", "--resume", "-r", "--conversation",
 			"--system-prompt", "--append-system-prompt", "--system-prompt-file", "--append-system-prompt-file",
 			"--model", "-m", "--effort", "--reasoning-effort", "--fallback-model",
 			"--agent", "--agents", "--add-dir", "--tools",
 			"--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--allow", "--deny",
-			"--project", "--config", "-c", "--cd", "-C", "--dir", "--cwd",
-			"--profile", "-p", "--prompt", "--ask-for-approval", "-a",
+			"--project", "--config", "--cd", "-C", "--dir", "--cwd",
+			"--profile", "--prompt", "--ask-for-approval", "-a",
 			"--provider", "--local-provider", "--thinking", "--mode", "--approval-mode",
 			"--extension", "--title", "--max-turns", "--output-format", "--input-format",
 			"--mcp-config", "--settings", "--setting-sources", "--betas", "--json-schema",
 			"--plugin-dir", "--image", "-i", "--output-last-message", "-o", "--color",
 			"--port", "--hostname", "--log-level", "--workspace":
-			if i+1 < len(argv) {
-				i++
+			if i+1 >= len(argv) || argv[i+1] == "--" {
+				return false
 			}
+			i++
 		case "--skip-git-repo-check", "--standalone", "--no-memory", "--no-subagents",
 			"--disable-web-search", "--no-plan", "--search", "--no-alt-screen", "--no-daemon",
 			"--debug", "--verbose", "-v", "--continue", "--print", "--full-auto",

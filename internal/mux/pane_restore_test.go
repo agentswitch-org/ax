@@ -3154,3 +3154,169 @@ func TestCodexRoundTwentySixHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundTwentySevenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("herdr-opencode-switch-and-empty-start-never-bind-stale-session", func(t *testing.T) {
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		if err := live.StartDirect("ses_a", pid, "opencode"); err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{"opencode": true, "claude": true}
+		harnesses := []config.Harness{
+			{Name: "opencode", Format: "opencode", Launch: "opencode"},
+			{Name: "claude", Format: "claude", Launch: "claude"},
+		}
+		rawOC := herdrPane{
+			ID:           "p20",
+			Agent:        "opencode",
+			AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "ses_a"},
+			Tokens:       map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("ses_a"))},
+		}
+		infoOC := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     pid,
+				Name:    "opencode",
+				Cmdline: "opencode --session ses_b",
+				Argv:    []string{"opencode", "--session", "ses_b"},
+			}},
+		}
+		ocPane := herdrInventoryPane(rawOC, infoOC, names, nil, live.Snapshot())
+		ocPane.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t20"}
+		invOC := Inventory{Windows: map[string]LocationRecord{ocPane.Location.Key(): {Location: ocPane.Location}}}
+		invOC.Finalize([]Pane{ocPane}, names, harnesses)
+		if invOC.Panes[0].Tag != "" || invOC.Panes[0].SessionID != "ses_b" {
+			t.Fatalf("expected opencode --session ses_b with stale AgentSession=ses_a not to assign Tag/SessionID ses_a, got %+v", invOC.Panes[0])
+		}
+
+		rawEmpty := herdrPane{
+			ID:     "p21",
+			Agent:  "claude",
+			Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a"))},
+		}
+		infoEmpty := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:  565,
+				Name: "claude",
+			}},
+		}
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		emptyPane := herdrInventoryPane(rawEmpty, infoEmpty, names, nil, nil)
+		emptyPane.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t21"}
+		invEmpty := Inventory{Windows: map[string]LocationRecord{emptyPane.Location.Key(): {Location: emptyPane.Location}}}
+		invEmpty.Finalize([]Pane{emptyPane}, names, harnesses)
+		if invEmpty.Panes[0].Tag != "" || invEmpty.Panes[0].SessionID != "" {
+			t.Fatalf("expected empty-Start Herdr claude pane without PID proof not to assign Tag/SessionID, got %+v", invEmpty.Panes[0])
+		}
+		if owns, unv := herdrPaneOwnsSessionStatus(invEmpty.Panes[0], rawEmpty, "sess-a", names, harnesses, nil, nil); owns || !unv {
+			t.Fatalf("expected empty-Start Herdr claude pane to fail closed as unverified on restore, got owns=%v unv=%v", owns, unv)
+		}
+	})
+
+	t.Run("kubectl-boolean-i-flag-and-preupgrade-relative-endpoint-hash", func(t *testing.T) {
+		kHost := config.Host{Name: "podbox", Transport: "kubectl exec -i -t pod --", RawArgv: true}
+		if HostTransportUsesRelativePaths(kHost) {
+			t.Fatal("expected kubectl exec -i -t pod -- not to treat -t as a relative path")
+		}
+		if epA, epB := RemoteEndpointTagInDir(kHost, "/clusters/a"), RemoteEndpointTagInDir(kHost, "/clusters/b"); epA != epB {
+			t.Fatalf("expected kubectl exec -i -t endpoint tag to be cwd-independent, got %q != %q", epA, epB)
+		}
+
+		relHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./config kubectl exec -it pod --", RawArgv: true}
+		legacyEP := legacyRemoteEndpointTag(relHost)
+		p := Pane{ID: "%1", Cmd: "kubectl", Start: "env KUBECONFIG=./config kubectl exec -it pod -- ax attach rem-1", Tag: "podbox/rem-1", Endpoint: legacyEP}
+		attach, _, _, envUnv := prepareTmuxForegroundWithArgvForConfig(&p, map[string]bool{"claude": true}, nil, []config.Host{relHost})
+		if attach == "" || !envUnv {
+			t.Fatalf("expected pre-upgrade cwd-independent endpoint hash on relative transport to mark envUnverified instead of epMismatch, got attach=%q envUnv=%v", attach, envUnv)
+		}
+	})
+
+	t.Run("raw-argv-boundary-preserved-on-tmux-and-spaced-kubeconfig-on-herdr", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		host := config.Host{Name: "podbox", Transport: "kubectl exec -it pod --", RawArgv: true}
+		p := Pane{ID: "%1", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: RemoteEndpointTag(host)}
+		attach, attachArgv, _, _ := prepareTmuxForegroundWithArgvForConfig(&p, map[string]bool{"claude": true}, nil, []config.Host{host})
+		processArgvFn = func(pid int) []string {
+			if pid == 981 {
+				return []string{"kubectl", "exec", "-it", "pod", "--", "ax", "attach rem-1"}
+			}
+			return nil
+		}
+		applyTmuxForegroundListingDetailWithAttachArgvForConfig(&p, "981 500 500 kubectl exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, attach, attachArgv)
+		if p.SessionID != "" || p.Agent != "" {
+			t.Fatalf("expected exact kernel argv ['...','ax','attach rem-1'] not to match raw-argv ['...','ax','attach','rem-1'], got %+v", p)
+		}
+
+		processArgvFn = func(int) []string { return nil }
+		spacedHost := config.Host{Name: "podbox", Transport: "kubectl --kubeconfig '/opt/Client Files/config' exec -it pod --", RawArgv: true}
+		rawRem := herdrPane{
+			ID:     "p22",
+			Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("podbox/rem-1"))},
+		}
+		infoSpaced := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     566,
+				Name:    "kubectl",
+				Cmdline: "kubectl --kubeconfig /opt/Client Files/config exec -it pod -- ax attach rem-1",
+			}},
+		}
+		spacedPane := herdrInventoryPane(rawRem, infoSpaced, map[string]bool{"claude": true}, []config.Host{spacedHost}, nil)
+		if owns, unv := herdrPaneOwnsSessionStatus(spacedPane, rawRem, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{spacedHost}, nil); owns || !unv {
+			t.Fatalf("expected flattened spaced --kubeconfig Herdr pane to fail closed as unverified, got owns=%v unv=%v", owns, unv)
+		}
+	})
+
+	t.Run("relative-interpreter-script-rejected-across-cwd-changes", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		if err := live.StartDirect("sess-rel", pid, "/usr/bin/node ./agent.js"); err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{"my-agent": true, "node": true}
+		harnesses := []config.Harness{{Name: "my-agent", Format: "pi", Launch: "/usr/bin/node ./agent.js"}}
+		processArgvFn = func(p int) []string {
+			if p == pid {
+				return []string{"/usr/bin/node", "./agent.js"}
+			}
+			return nil
+		}
+		exactPane := Pane{ID: "%1", Cmd: "node", Start: "zsh", Tag: "sess-rel", SessionID: "sess-rel", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&exactPane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&exactPane, strconv.Itoa(pid)+" 500 500 /usr/bin/node ./agent.js\n", names, harnesses, "")
+		if exactPane.SessionID != "" {
+			t.Fatalf("expected relative interpreter script /usr/bin/node ./agent.js not to authenticate via exact argv, got %q", exactPane.SessionID)
+		}
+
+		processArgvFn = func(int) []string { return nil }
+		bsdPane := Pane{ID: "%2", Cmd: "node", Start: "zsh", Tag: "sess-rel", SessionID: "sess-rel", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&bsdPane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&bsdPane, strconv.Itoa(pid)+" 500 500 /usr/bin/node ./agent.js\n", names, harnesses, "")
+		if bsdPane.SessionID != "" {
+			t.Fatalf("expected relative interpreter script /usr/bin/node ./agent.js not to authenticate on BSD, got %q", bsdPane.SessionID)
+		}
+	})
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1656,8 +1657,16 @@ func buildRestoreEntryCommand(
 		if entry.Yolo {
 			attachArgs = append(attachArgs, "--yolo")
 		}
+		dir := ""
+		if mux.HostTransportUsesRelativePaths(hc) {
+			wd, wdErr := os.Getwd()
+			if wdErr != nil || wd == "" {
+				return "", "", fmt.Errorf("resolve working directory for remote host %q: %w", hostName, wdErr)
+			}
+			dir = wd
+		}
 		argv := append(fields, hc.AXWords(attachArgs...)...)
-		return renderExecArgv(argv), "", nil
+		return renderExecArgv(argv), dir, nil
 	}
 	sess, ok := sessionByKey[entry.SessionID]
 	if !ok {
@@ -2137,28 +2146,31 @@ func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 				continue
 			}
 			id := ""
-			if len(raw) >= 3 && (raw[1] == "attach" || raw[1] == "resume") {
-				if raw[1] == "attach" {
-					detached := false
-					remoteHost := false
-					for _, a := range raw[2:] {
-						if a == "--" {
-							break
-						}
-						if a == "--detach" || a == "-d" {
-							detached = true
-						}
-						if a == "--host" || strings.HasPrefix(a, "--host=") {
-							remoteHost = true
-						}
+			if len(raw) >= 3 && raw[1] == "attach" {
+				detached := false
+				remoteHost := false
+				for i := 2; i < len(raw); i++ {
+					a := raw[i]
+					if a == "--" {
+						break
 					}
-					if detached {
-						continue
+					if a == "--detach" {
+						detached = true
 					}
-					if remoteHost {
-						sawUnresolvedAgent = true
-						continue
+					if a == "--host" || strings.HasPrefix(a, "--host=") {
+						remoteHost = true
 					}
+					switch a {
+					case "--host", "--args", "--model", "--target", "--location-json":
+						i++
+					}
+				}
+				if detached {
+					continue
+				}
+				if remoteHost {
+					sawUnresolvedAgent = true
+					continue
 				}
 				id = mux.SessionIDFromCmd(quoteSlice(raw), names)
 			} else if len(raw) >= 2 {
@@ -2724,7 +2736,11 @@ func paneOccupiedByRestoredSibling(
 }
 
 func remoteEndpointFingerprint(h config.Host) string {
-	sum := sha256.Sum256([]byte(sshTargetKey(h)))
+	key := sshTargetKey(h)
+	if mux.HostTransportUsesRelativePaths(h) {
+		key += "\x00ep=" + mux.RemoteEndpointTag(h)
+	}
+	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:16])
 }
 

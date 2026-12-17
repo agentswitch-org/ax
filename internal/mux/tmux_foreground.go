@@ -195,30 +195,41 @@ func isDotRelativePathToken(val string) bool {
 	return v == "." || v == ".." || strings.HasPrefix(v, "./") || strings.HasPrefix(v, "../") || strings.HasPrefix(v, `.\`) || strings.HasPrefix(v, `..\`)
 }
 
-func isPathFlagName(flag string) bool {
+func isPathFlagName(bin, flag string) bool {
 	switch flag {
-	case "-F", "-i", "-S", "-E", "--kubeconfig", "--certificate-authority",
+	case "--kubeconfig", "--certificate-authority",
 		"--client-certificate", "--client-key", "--config", "--context-file", "--tls-ca-cert":
 		return true
+	case "-F", "-i", "-S", "-E":
+		return bin == "ssh"
 	}
 	return false
 }
 
 func transportHasRelativeArg(fields []string) bool {
-	for i := 0; i < len(fields); i++ {
+	if len(fields) == 0 {
+		return false
+	}
+	bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[0]))), ".exe")
+	for i := 1; i < len(fields); i++ {
 		tok := fields[i]
+		if tok == "--" {
+			break
+		}
 		if flag, val, ok := strings.Cut(tok, "="); ok && strings.HasPrefix(flag, "-") {
-			if isDotRelativePathToken(val) || (isPathFlagName(flag) && val != "" && !filepath.IsAbs(val) && !strings.HasPrefix(val, "~")) {
+			if isDotRelativePathToken(val) || (isPathFlagName(bin, flag) && val != "" && !filepath.IsAbs(val) && !strings.HasPrefix(val, "~")) {
 				return true
 			}
 			continue
 		}
-		if isPathFlagName(tok) && i+1 < len(fields) {
+		if isPathFlagName(bin, tok) && i+1 < len(fields) {
 			val := strings.TrimSpace(fields[i+1])
-			if val != "" && !filepath.IsAbs(val) && !strings.HasPrefix(val, "~") {
+			if val != "" && !strings.HasPrefix(val, "-") && !filepath.IsAbs(val) && !strings.HasPrefix(val, "~") {
 				return true
 			}
-			i++
+			if val != "" && !strings.HasPrefix(val, "-") {
+				i++
+			}
 			continue
 		}
 		if isDotRelativePathToken(tok) {
@@ -228,7 +239,30 @@ func transportHasRelativeArg(fields []string) bool {
 	return false
 }
 
+func HostTransportUsesRelativePaths(h config.Host) bool {
+	fields, _, err := h.TransportFields(true)
+	if err != nil || len(fields) == 0 {
+		return false
+	}
+	execFields := unwrapEnvFields(fields)
+	return transportHasRelativeEnv(fields, execFields) || transportHasRelativeArg(execFields)
+}
+
+func legacyRemoteEndpointTag(h config.Host) string {
+	fields, _, err := h.TransportFields(true)
+	if err != nil || len(fields) == 0 {
+		return ""
+	}
+	payload := strings.Join(fields, "\x00") + "\x01" + cmp.Or(h.Ax, "ax") + "\x01" + h.Shell
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:8])
+}
+
 func RemoteEndpointTag(h config.Host) string {
+	return RemoteEndpointTagInDir(h, "")
+}
+
+func RemoteEndpointTagInDir(h config.Host, dir string) string {
 	fields, _, err := h.TransportFields(true)
 	if err != nil || len(fields) == 0 {
 		return ""
@@ -236,7 +270,11 @@ func RemoteEndpointTag(h config.Host) string {
 	execFields := unwrapEnvFields(fields)
 	payload := strings.Join(fields, "\x00") + "\x01" + cmp.Or(h.Ax, "ax") + "\x01" + h.Shell
 	if transportHasRelativeEnv(fields, execFields) || transportHasRelativeArg(execFields) {
-		if wd, wErr := os.Getwd(); wErr == nil && wd != "" {
+		wd := strings.TrimSpace(dir)
+		if wd == "" {
+			wd, _ = os.Getwd()
+		}
+		if wd != "" {
 			payload += "\x01wd=" + filepath.Clean(wd)
 		}
 	}
@@ -245,16 +283,33 @@ func RemoteEndpointTag(h config.Host) string {
 }
 
 func remoteEndpointTagForSession(cfg config.Config, sessionID string) string {
+	return remoteEndpointTagForSessionInDir(cfg, sessionID, "")
+}
+
+func remoteEndpointTagForSessionInDir(cfg config.Config, sessionID, dir string) string {
 	host, id, ok := strings.Cut(sessionID, "/")
 	if !ok || host == "" || id == "" {
 		return ""
 	}
 	for _, h := range hostreg.Merge(cfg.Hosts) {
 		if h.Name == host {
-			return RemoteEndpointTag(h)
+			return RemoteEndpointTagInDir(h, dir)
 		}
 	}
 	return ""
+}
+
+func remoteEndpointUsesRelativePaths(cfg config.Config, sessionID string) bool {
+	host, id, ok := strings.Cut(sessionID, "/")
+	if !ok || host == "" || id == "" {
+		return false
+	}
+	for _, h := range hostreg.Merge(cfg.Hosts) {
+		if h.Name == host {
+			return HostTransportUsesRelativePaths(h)
+		}
+	}
+	return false
 }
 
 func startHasDifferentEnvTransport(start string, fields, execFields []string, h config.Host, remoteID string) bool {
@@ -319,6 +374,11 @@ func prepareTmuxForegroundEx(p *Pane, names map[string]bool, hosts []config.Host
 }
 
 func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []config.Harness, hosts []config.Host) (attach string, needPS bool, envUnverified bool) {
+	attach, _, needPS, envUnverified = prepareTmuxForegroundWithArgvForConfig(p, names, harnesses, hosts)
+	return attach, needPS, envUnverified
+}
+
+func prepareTmuxForegroundWithArgvForConfig(p *Pane, names map[string]bool, harnesses []config.Harness, hosts []config.Host) (attach string, attachArgv []string, needPS bool, envUnverified bool) {
 	host, id, qualified := strings.Cut(p.Tag, "/")
 	if qualified && id != "" {
 		for _, h := range hosts {
@@ -329,14 +389,26 @@ func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []
 				execFields := unwrapEnvFields(fields)
 				p.SessionID = ""
 				wantEP := RemoteEndpointTag(h)
-				epMismatch := p.Endpoint != "" && wantEP != "" && p.Endpoint != wantEP
 				relEnv := transportHasRelativeEnv(fields, execFields)
 				relArg := transportHasRelativeArg(execFields)
+				legacyEP := ""
+				if relEnv || relArg {
+					legacyEP = legacyRemoteEndpointTag(h)
+				}
+				epLegacyRel := (relEnv || relArg) && p.Endpoint != "" && legacyEP != "" && p.Endpoint == legacyEP && p.Endpoint != wantEP
+				epMismatch := p.Endpoint != "" && wantEP != "" && p.Endpoint != wantEP && !epLegacyRel
 				if !epMismatch {
+					words := append(slices.Clone(execFields), h.AXWords("attach", id)...)
 					if (p.Endpoint != "" && p.Endpoint == wantEP) || (!relEnv && !relArg && (len(execFields) == len(fields) || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id)))) {
-						attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
-					} else if p.Endpoint == "" && (relEnv || relArg || !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id)) {
-						attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
+						attach = strings.Join(words, " ")
+						if h.RawArgv {
+							attachArgv = words
+						}
+					} else if (p.Endpoint == "" || epLegacyRel) && (relEnv || relArg || !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id)) {
+						attach = strings.Join(words, " ")
+						if h.RawArgv {
+							attachArgv = words
+						}
 						envUnverified = true
 					}
 				}
@@ -356,7 +428,7 @@ func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []
 	if needPS && attach == "" && !p.Shell() {
 		p.SessionID = ""
 	}
-	return attach, needPS, envUnverified
+	return attach, attachArgv, needPS, envUnverified
 }
 
 func applyTmuxForegroundListing(p *Pane, listing string, names map[string]bool, attach string) {
@@ -378,7 +450,11 @@ func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[
 }
 
 func applyTmuxForegroundListingDetailForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) (bool, []string, bool) {
-	pid, name, fgArgs, fgArgv, ambiguous, interpUnverified, expiredPi, unvCandidates := foregroundClientStatusForConfig(listing, p.Cmd, p.Tag, names, harnesses, attach)
+	return applyTmuxForegroundListingDetailWithAttachArgvForConfig(p, listing, names, harnesses, attach, nil)
+}
+
+func applyTmuxForegroundListingDetailWithAttachArgvForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string, attachArgv []string) (bool, []string, bool) {
+	pid, name, fgArgs, fgArgv, ambiguous, interpUnverified, expiredPi, unvCandidates := foregroundClientStatusWithAttachArgvForConfig(listing, p.Cmd, p.Tag, names, harnesses, attach, attachArgv)
 	if name == "" {
 		if attach == "" && !p.Shell() {
 			p.fgRejected = true
@@ -535,6 +611,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 		tty           string
 		norm          string
 		attach        string
+		attachArgv    []string
 		envUnverified bool
 		isOpenCode    bool
 		isInterp      bool
@@ -556,14 +633,14 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 	}
 	applyPending := func(w pending, listing string) {
 		if w.envUnverified {
-			_, name := foregroundClientForConfig(listing, panes[w.idx].Cmd, names, harnesses, w.attach)
+			_, name, _, _, _, _, _, _ := foregroundClientStatusWithAttachArgvForConfig(listing, panes[w.idx].Cmd, "", names, harnesses, w.attach, w.attachArgv)
 			attachFields := strings.Fields(w.attach)
 			if name != "" && len(attachFields) > 0 && name == filepath.Base(attachFields[0]) {
 				markUnverified(panes[w.idx].Tag)
 			}
 			return
 		}
-		ambig, unvIDs, rowExpiredPi := applyTmuxForegroundListingDetailForConfig(&panes[w.idx], listing, names, harnesses, w.attach)
+		ambig, unvIDs, rowExpiredPi := applyTmuxForegroundListingDetailWithAttachArgvForConfig(&panes[w.idx], listing, names, harnesses, w.attach, w.attachArgv)
 		if rowExpiredPi {
 			expiredPi = true
 		}
@@ -578,7 +655,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 		isOC := isOpenCodePaneForConfig(panes[i], names, harnesses)
 		isInterp := interpreter(panes[i].Cmd)
 		maybePi := isInterp || panes[i].Cmd == "pi" || isFormatPaneForConfig(panes[i], names, harnesses, "pi")
-		attach, needPS, envUnverified := prepareTmuxForegroundForConfig(&panes[i], names, harnesses, hosts)
+		attach, attachArgv, needPS, envUnverified := prepareTmuxForegroundWithArgvForConfig(&panes[i], names, harnesses, hosts)
 		if !needPS {
 			continue
 		}
@@ -599,7 +676,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 			continue
 		}
 		short := strings.TrimPrefix(ttys[i], "/dev/")
-		want = append(want, pending{idx: i, tty: short, norm: normalizeTTYName(short), attach: attach, envUnverified: envUnverified, isOpenCode: isOC, isInterp: isInterp, maybePi: maybePi})
+		want = append(want, pending{idx: i, tty: short, norm: normalizeTTYName(short), attach: attach, attachArgv: attachArgv, envUnverified: envUnverified, isOpenCode: isOC, isInterp: isInterp, maybePi: maybePi})
 		if !seen[short] {
 			seen[short] = true
 			ttyArgs = append(ttyArgs, short)
@@ -1011,6 +1088,12 @@ func registeredEntryMatchesArgv(entryCmd string, fgArgv []string) bool {
 	if !execPathMatches(launchArgs[0], fgArgs[0]) {
 		return false
 	}
+	if bin := filepath.Base(launchArgs[0]); interpreter(bin) {
+		script, idx := interpreterScriptArgIndex(bin, launchArgs[1:])
+		if idx < 0 || !filepath.IsAbs(script) {
+			return false
+		}
+	}
 	return slices.Equal(fgArgs[1:], launchArgs[1:])
 }
 
@@ -1031,7 +1114,8 @@ func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
 	bin := filepath.Base(launchArgs[0])
 	post := launchArgs[1:]
 	if interpreter(bin) {
-		if _, idx := interpreterScriptArgIndex(bin, launchArgs[1:]); idx != 0 {
+		script, idx := interpreterScriptArgIndex(bin, launchArgs[1:])
+		if idx != 0 || !filepath.IsAbs(script) {
 			return false
 		}
 		post = launchArgs[2:]
@@ -1106,6 +1190,10 @@ func isClaudeVersionedForeground(argv0 string, pid int, harnesses []config.Harne
 }
 
 func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, []string, bool, bool, bool, []string) {
+	return foregroundClientStatusWithAttachArgvForConfig(listing, paneCmd, paneTag, names, harnesses, attach, nil)
+}
+
+func foregroundClientStatusWithAttachArgvForConfig(listing, paneCmd, paneTag string, names map[string]bool, harnesses []config.Harness, attach string, attachArgv []string) (int, string, string, []string, bool, bool, bool, []string) {
 	if harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
 			harnesses = cfg.Harnesses
@@ -1189,7 +1277,11 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 		name := ""
 		switch {
 		case attachCmd != "" && cmd == attachCmd:
-			if rawArgs == attach || strings.HasPrefix(rawArgs, attach+" ") {
+			if exactArgv && len(attachArgv) > 0 {
+				if len(argv) >= len(attachArgv) && filepath.Base(argv[0]) == filepath.Base(attachArgv[0]) && slices.Equal(argv[1:len(attachArgv)], attachArgv[1:]) {
+					name = attachCmd
+				}
+			} else if rawArgs == attach || strings.HasPrefix(rawArgs, attach+" ") {
 				name = attachCmd
 			}
 		case paneCmd == "agy" && cmd == "agy" && names["agy"]:

@@ -260,10 +260,14 @@ func tmuxPaneDiedHook() string {
 }
 
 func tmuxWindowCommand(cmd, sessionID string, cfg config.Config) (string, error) {
+	return tmuxWindowCommandInDir(cmd, sessionID, "", cfg)
+}
+
+func tmuxWindowCommandInDir(cmd, sessionID, dir string, cfg config.Config) (string, error) {
 	var setup []string
 	if sessionID != "" {
 		setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(sessionID))
-		if ep := remoteEndpointTagForSession(cfg, sessionID); ep != "" {
+		if ep := remoteEndpointTagForSessionInDir(cfg, sessionID, dir); ep != "" {
 			setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_endpoint `+shell.QuotePosix(ep))
 		} else {
 			setup = append(setup, `set-option -pu -t "$TMUX_PANE" @ax_endpoint`)
@@ -1019,7 +1023,7 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 	base := normalizeExecBase(effective)
 	isOC := effective == "opencode" || ocMatcher.names[effective] || ocMatcher.execs[base] || ocMatcher.scriptBases[filepath.Base(effective)]
 	allowResumeSub := ax || base == "codex" || cxMatcher.names[effective] || cxMatcher.execs[base] || cxMatcher.scriptBases[filepath.Base(effective)]
-	if ax && (len(args) == 0 || (args[0] != "attach" && args[0] != "resume")) {
+	if ax && (len(args) == 0 || args[0] != "attach") {
 		return "", true
 	}
 	id := ""

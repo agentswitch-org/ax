@@ -423,7 +423,14 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	if err != nil {
 		return err
 	}
-	command, err := tmuxWindowCommand(a.Command, a.Agent, cfg)
+	if a.Dir == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil || wd == "" {
+			return fmt.Errorf("resolve working directory for remote restore %q: %w", a.Agent, wdErr)
+		}
+		a.Dir = wd
+	}
+	command, err := tmuxWindowCommandInDir(a.Command, a.Agent, a.Dir, cfg)
 	if err != nil {
 		return err
 	}
@@ -439,7 +446,7 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 		respawn.WriteString(" -c ")
 		respawn.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Dir)))
 	}
-	endpoint := remoteEndpointTagForSession(cfg, a.Agent)
+	endpoint := remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir)
 	respawn.WriteString(" /bin/sh ")
 	respawn.WriteString(tmuxQuoteArg(scriptPath))
 	appendPaneTagCommands(&respawn, qualifiedPane, a, endpoint)

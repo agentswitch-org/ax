@@ -49,6 +49,10 @@ func TestIsYolo(t *testing.T) {
 		`claude --unknown-flag '--dangerously-skip-permissions'`,
 		`codex --sandbox '--yolo'`,
 		`claude --permission-mode '--dangerously-skip-permissions'`,
+		`claude -c -- --dangerously-skip-permissions`,
+		`claude -p -- --dangerously-skip-permissions`,
+		`claude --resume -- --dangerously-skip-permissions`,
+		`codex -c -- --yolo`,
 	}
 	for _, c := range yes {
 		if !IsYolo(c) {

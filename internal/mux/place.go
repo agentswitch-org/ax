@@ -678,7 +678,14 @@ func paneAtDestinationDetail(dst Location, pane, sock string) (Location, Pane, s
 }
 
 func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string, error) {
-	command, err := tmuxWindowCommand(a.Command, a.Agent, cfg)
+	if a.Dir == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil || wd == "" {
+			return "", fmt.Errorf("resolve working directory for remote launch %q: %w", a.Agent, wdErr)
+		}
+		a.Dir = wd
+	}
+	command, err := tmuxWindowCommandInDir(a.Command, a.Agent, a.Dir, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -707,7 +714,7 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 	}
 	if pane != "" && a.Agent != "" {
 		_ = runTmux("set-option", "-p", "-t", pane, "@ax_session", a.Agent)
-		if ep := remoteEndpointTagForSession(cfg, a.Agent); ep != "" {
+		if ep := remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir); ep != "" {
 			_ = runTmux("set-option", "-p", "-t", pane, "@ax_endpoint", ep)
 		} else {
 			_ = runTmux("set-option", "-pu", "-t", pane, "@ax_endpoint")
