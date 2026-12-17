@@ -173,7 +173,18 @@ func IdentifyPanes(panes []mux.Pane, harnesses []config.Harness) {
 	batch := live.BatchOpenFiles(fdPIDs)
 	for _, a := range adapters {
 		if pm, ok := a.(PaneMatcher); ok {
+			prevIDs := make([]string, len(panes))
+			for i := range panes {
+				prevIDs[i] = panes[i].SessionID
+			}
 			pm.IdentifyPanes(panes, harnesses, batch)
+			if a.Format() != "codex" {
+				for i := range panes {
+					if panes[i].SessionID != prevIDs[i] {
+						panes[i].SessionVerified = false
+					}
+				}
+			}
 		}
 	}
 	identifyExternalPanes(panes, harnesses)

@@ -606,8 +606,13 @@ func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]b
 		return Pane{}, fmt.Errorf("session %q: cannot verify Herdr foreground process: %w", cmp.Or(expectedSessionID, id), err)
 	}
 	recheck := herdrInventoryPane(herdrPane{ID: p.ID, Tab: p.Window, Cwd: p.Cwd}, info, names, nil, nil)
-	if recheck.PID <= 0 || recheck.Shell() || recheck.PID != p.PID {
+	if recheck.PID <= 0 || recheck.Shell() || recheck.PID != p.PID || recheck.Cmd != p.Cmd || (recheck.Cmd != "" && !paneCmdMayOwnTag(recheck, names)) {
 		return Pane{}, fmt.Errorf("session %q: Herdr pane foreground is not the expected harness process", cmp.Or(expectedSessionID, id))
+	}
+	if origHarness := p.Harness(names); origHarness != "" {
+		if recheckHarness := recheck.Harness(names); recheckHarness != "" && recheckHarness != origHarness {
+			return Pane{}, fmt.Errorf("session %q: Herdr pane foreground switched harness before input delivery", cmp.Or(expectedSessionID, id))
+		}
 	}
 	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
 	if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {

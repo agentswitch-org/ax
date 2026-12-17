@@ -2899,4 +2899,119 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 			t.Fatal("older SSH success overrode newer failed refresh")
 		}
 	})
+
+	t.Run("confirmed-inferred-split-preserved-when-remote-sibling-frees-dead-pane", func(t *testing.T) {
+		scope := "tmux:/tmp/r6-inferred-split.sock"
+		remCfg := testRestoreConfig(t)
+		remCfg.Hosts = []config.Host{{Name: "hosta", Transport: "ssh host-a", Shell: "posix"}}
+		oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+		curW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "dev"}
+		oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 2, ID: "%1", Cwd: repo}, "hosta/sess-1", "ssh", false, now)
+		if _, err := mux.RememberLocations(oldInv); err != nil {
+			t.Fatal(err)
+		}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Origin:   curW,
+					Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+					DeadPanes: []mux.Pane{
+						{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 6001, Dead: true},
+					},
+					Panes: []mux.Pane{
+						{Location: curW, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@10", Locator: "work:1.1", Cmd: "zsh", Cwd: repo, PID: 6002},
+					},
+				},
+			},
+			scrollbacks: map[string]string{
+				"%10": "$ claude --resume 019ff000-0000-7000-8000-000000000002\n",
+				"%11": "$ claude --resume 019ff000-0000-7000-8000-000000000002\n",
+			},
+		}
+		svc := New(Options{
+			LoadConfig: func() (config.Config, error) { return remCfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{{Details: session.Details{ID: "019ff000-0000-7000-8000-000000000002", Harness: "claude", Dir: repo}}}
+			},
+			FetchPeer: func(_ context.Context, h config.Host) (wire.Report, error) {
+				return wire.Report{SchemaVersion: wire.SchemaVersion, Hostname: h.Name, Sessions: []wire.Session{{Details: session.Details{ID: "sess-1", Harness: "codex"}}}}, nil
+			},
+		})
+		preview, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var confB []RestoreConfirmation
+		for _, e := range preview.Restorable {
+			if e.SessionID == "019ff000-0000-7000-8000-000000000002" {
+				if e.Action != RestoreSplitTarget {
+					t.Fatalf("expected inferred B offered as split_target in preview, got %+v", e)
+				}
+				confB = append(confB, RestoreConfirmation{
+					SessionID:     e.SessionID,
+					Action:        e.Action,
+					Target:        e.Target,
+					PaneID:        e.PaneID,
+					PaneIndex:     e.PaneIndex,
+					Yolo:          e.Yolo,
+					Subagent:      e.Subagent,
+					PriorInstance: e.PriorInstance,
+				})
+			}
+		}
+		res, err := svc.Restore(context.Background(), RestoreOptions{
+			StaggerMS:  -1,
+			SessionIDs: []string{"019ff000-0000-7000-8000-000000000002"},
+			Confirmed:  confB,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Restored != 1 || len(rm.placeCalls) != 1 || len(rm.paneCalls) != 0 {
+			t.Fatalf("expected confirmed inferred split restored without dead-pane hijack, res=%+v splits=%d panes=%d", res, len(rm.placeCalls), len(rm.paneCalls))
+		}
+	})
+
+	t.Run("newer-unindexed-codex-footer-stops-older-footer-restore", func(t *testing.T) {
+		scope := "tmux:/tmp/r6-unindexed-codex-footer.sock"
+		curW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "codex"}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Origin:   curW,
+					Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+					DeadPanes: []mux.Pane{
+						{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 7001, Dead: true},
+					},
+				},
+			},
+			scrollbacks: map[string]string{
+				"%10": "gpt-5.4 high · " + repo + " · Older Indexed Thread\nmore text\ngpt-5.4 high · " + repo + " · Brand New Unindexed Thread\nuser@host % ",
+			},
+		}
+		svc := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: "codex-older", Harness: "codex", Dir: repo, Title: "Older Indexed Thread"}},
+				}
+			},
+		})
+		plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Restorable) != 0 {
+			t.Fatalf("expected newer unindexed Codex footer to stop restore of older thread, got %+v", plan.Restorable)
+		}
+	})
 }

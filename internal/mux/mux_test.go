@@ -912,4 +912,11 @@ esac
 	if got := paneSessionID(Pane{Cmd: "opencode", Tag: "ses_orig", PID: 0}, config.Default().HarnessNames(), true); got != "" {
 		t.Fatalf("expected PID-less opencode launch title to produce empty SessionID, got %q", got)
 	}
+	bunOpenCode := Pane{Cmd: "bun", Start: "bun /fixture/bin/opencode", Tag: "ses_orig", PID: 0}
+	if got := paneSessionID(bunOpenCode, config.Default().HarnessNames(), true); got != "" {
+		t.Fatalf("expected PID-less interpreter-launched opencode to produce empty SessionID, got %q", got)
+	}
+	if !isOpenCodePane(bunOpenCode, config.Default().HarnessNames()) {
+		t.Fatal("expected isOpenCodePane to recognize bun /fixture/bin/opencode")
+	}
 }

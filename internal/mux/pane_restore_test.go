@@ -867,16 +867,22 @@ esac
 	if _, err := RememberLocations(epMove1); err != nil {
 		t.Fatal(err)
 	}
-	epMove2 := Inventory{Scope: epMoveScope, Complete: true, Windows: map[string]LocationRecord{
-		epSrc.Key(): {Location: epSrc, WindowIndex: 1},
-	}}
+	epMove2 := Inventory{Scope: epMoveScope, Complete: true, Windows: map[string]LocationRecord{}}
 	epMove2.RecordPaneBinding(Pane{Location: epDst, WindowIndex: 2, PaneIndex: 0, ID: "%5", Cwd: t.TempDir(), Endpoint: ""}, "podbox/rem-1", "ssh", false, time.Now().UTC())
 	savedMove, err := RememberLocations(epMove2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := savedMove[epDst.Key()].Panes; len(got) != 1 || got[0].Endpoint != "ep-old" {
-		t.Fatalf("expected complete inventory after moving pane between Targets to preserve ep-old, got %+v", got)
+		t.Fatalf("expected complete inventory after moving last pane out of disappeared source Target to preserve ep-old, got %+v", got)
+	}
+
+	ocSpill := "/bin/sh /tmp/" + restoreWrapperMarker("ses_a") + "123.sh"
+	if isRestoreWrapperPaneForEndpoint(Pane{Tag: "ses_a", SessionID: "ses_b", Cmd: "opencode", Start: ocSpill}, "ses_a", "") {
+		t.Fatal("expected restored OpenCode pane switched to ses_b not to suppress ses_a")
+	}
+	if isRestoreWrapperPaneForEndpoint(Pane{Tag: "ses_a", SessionID: "", Cmd: "opencode", Start: ocSpill}, "ses_a", "") {
+		t.Fatal("expected restored OpenCode pane on home screen not to suppress ses_a")
 	}
 
 	if runtime.GOOS != "windows" {
@@ -890,6 +896,8 @@ esac
 		if err == nil {
 			defer ln.Close()
 			var sentCount atomic.Int32
+			var procMode atomic.Int32
+			var procCalls atomic.Int32
 			go func() {
 				for {
 					conn, cErr := ln.Accept()
@@ -908,29 +916,55 @@ esac
 							return
 						}
 						switch req.Method {
-						case "workspace.snapshot":
+						case "session.snapshot":
 							_ = enc.Encode(map[string]any{
 								"jsonrpc": "2.0",
 								"id":      req.ID,
 								"result": map[string]any{
-									"workspaces": []map[string]any{{"id": "w1", "label": "work"}},
-									"tabs":       []map[string]any{{"id": "t1", "workspace_id": "w1", "label": "dev"}},
-									"panes": []map[string]any{{
-										"id":            "p1",
-										"workspace_id":  "w1",
-										"tab_id":        "t1",
-										"agent":         "claude",
-										"agent_session": map[string]any{"kind": "id", "value": "sess-a"},
-										"tokens":        map[string]any{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a"))},
-									}},
+									"snapshot": map[string]any{
+										"workspaces": []map[string]any{{"id": "w1", "label": "work"}},
+										"tabs":       []map[string]any{{"id": "t1", "workspace_id": "w1", "label": "dev"}},
+										"panes": []map[string]any{{
+											"id":            "p1",
+											"workspace_id":  "w1",
+											"tab_id":        "t1",
+											"agent":         "claude",
+											"agent_session": map[string]any{"kind": "id", "value": "sess-a"},
+											"tokens":        map[string]any{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a"))},
+										}},
+									},
 								},
 							})
 						case "pane.process_info":
-							_ = enc.Encode(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      req.ID,
-								"error":   map[string]any{"code": -32000, "message": "process info unavailable"},
-							})
+							call := procCalls.Add(1)
+							mode := procMode.Load()
+							if mode == 0 {
+								_ = enc.Encode(map[string]any{
+									"jsonrpc": "2.0",
+									"id":      req.ID,
+									"error":   map[string]any{"code": -32000, "message": "process info unavailable"},
+								})
+							} else if call%2 == 1 {
+								_ = enc.Encode(map[string]any{
+									"jsonrpc": "2.0",
+									"id":      req.ID,
+									"result": map[string]any{
+										"process_info": map[string]any{
+											"processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": "claude --resume sess-a"}},
+										},
+									},
+								})
+							} else {
+								_ = enc.Encode(map[string]any{
+									"jsonrpc": "2.0",
+									"id":      req.ID,
+									"result": map[string]any{
+										"process_info": map[string]any{
+											"processes": []map[string]any{{"pid": 555, "name": "vim", "cmdline": "vim notes.txt"}},
+										},
+									},
+								})
+							}
 						case "pane.send_input", "pane.send_keys":
 							sentCount.Add(1)
 							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
@@ -945,8 +979,13 @@ esac
 			if err := h.InterruptVerified("p1", "sess-a"); err == nil {
 				t.Fatal("expected Herdr InterruptVerified to fail when process_info fails")
 			}
+			procMode.Store(1)
+			procCalls.Store(0)
+			if err := h.SendVerified("p1", "sess-a", "never send when foreground switched to vim at same PID", true); err == nil {
+				t.Fatal("expected Herdr SendVerified to fail when second process_info reports vim at same PID")
+			}
 			if sentCount.Load() != 0 {
-				t.Fatalf("expected zero Herdr send calls after process_info failure, got %d", sentCount.Load())
+				t.Fatalf("expected zero Herdr send calls after process_info failure or vim switch, got %d", sentCount.Load())
 			}
 		}
 	}

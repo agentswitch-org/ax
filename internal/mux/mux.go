@@ -529,8 +529,15 @@ func paneCmdMayOwnTag(p Pane, names map[string]bool) bool {
 	return paneCmdLaunchedForTag(p)
 }
 
+func isOpenCodePane(p Pane, names map[string]bool) bool {
+	if strings.Contains(p.Tag, "/") {
+		return false
+	}
+	return p.Cmd == "opencode" || p.Agent == "opencode" || p.Harness(names) == "opencode"
+}
+
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
-	if names["opencode"] && (p.Cmd == "opencode" || p.Agent == "opencode") && !strings.Contains(p.Tag, "/") {
+	if names["opencode"] && isOpenCodePane(p, names) {
 		if p.PID <= 0 {
 			return ""
 		}
@@ -888,7 +895,7 @@ func tmuxPaneMatchesExpected(p Pane, expectedSessionID string, names map[string]
 		return fmt.Errorf("session %q: tmux pane is running %q, not the expected harness", expectedSessionID, p.Cmd)
 	}
 	if p.SessionID == "" {
-		if p.Cmd == "opencode" || p.Agent == "opencode" {
+		if isOpenCodePane(p, names) {
 			return fmt.Errorf("session %q: opencode pane is no longer on that session", expectedSessionID)
 		}
 		return fmt.Errorf("session %q: pane has no verified session identity", expectedSessionID)

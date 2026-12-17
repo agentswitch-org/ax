@@ -2103,7 +2103,7 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 		}
 	} else if isNativeTarget {
 		verify = func(p mux.Pane) error {
-			return adopt.VerifyNativePane(origNativePane, p, harnessNames)
+			return adopt.VerifyNativePane(m, origNativePane, p, harnessNames)
 		}
 	}
 	if opts.Interrupt {

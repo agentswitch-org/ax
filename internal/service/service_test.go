@@ -1003,4 +1003,44 @@ func TestSendSwitchedCodexThreadSucceedsThroughCheckedSender(t *testing.T) {
 	if err := nativeSvc.Send(t.Context(), SendOptions{ID: nativeID, Text: "do not hit claude", Enter: true}); err == nil || len(nativeMux.sent) != 0 {
 		t.Fatalf("expected native Pi send to reject replacement Claude process, err=%v sent=%v", err, nativeMux.sent)
 	}
+
+	codexNativeLoc := mux.Location{Instance: "100:1", SessionID: "$0", WindowID: "@3"}
+	codexNativePane := mux.Pane{ID: "%11", Cmd: "codex", Agent: "codex", PID: 700, Locator: "work:3.0", Location: codexNativeLoc}
+	codexNativeMux := &checkedSendFakeMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:   t.TempDir(),
+				Windows: map[string]mux.LocationRecord{codexNativeLoc.Key(): {Location: codexNativeLoc}},
+				Panes:   []mux.Pane{codexNativePane},
+			},
+			screens: map[string]string{"%11": "Welcome to Codex"},
+		},
+	}
+	codexNativeSvc := New(Options{
+		Mux:        codexNativeMux,
+		LoadConfig: func() (config.Config, error) { return config.Default(), nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{Details: session.Details{ID: curID, Harness: "codex"}}}
+		},
+	})
+	snapCodex, err := codexNativeSvc.Snapshot(t.Context(), ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nativeCodexID string
+	for _, s := range snapCodex.Sessions {
+		if strings.HasPrefix(s.ID, "pane-") {
+			nativeCodexID = s.ID
+		}
+	}
+	if nativeCodexID == "" {
+		t.Fatalf("expected native codex pane- session, got %+v", snapCodex.Sessions)
+	}
+	codexNativeMux.onSend = func() {
+		codexNativeMux.screens["%11"] = "› prompt\n\n──────────────\n  " + curID + " · fixture-model default"
+	}
+	if err := codexNativeSvc.Send(t.Context(), SendOptions{ID: nativeCodexID, Text: "do not cross into thread B", Enter: true}); err == nil || len(codexNativeMux.sent) != 0 {
+		t.Fatalf("expected native Codex send to reject thread switch into %s, err=%v sent=%v", curID, err, codexNativeMux.sent)
+	}
 }

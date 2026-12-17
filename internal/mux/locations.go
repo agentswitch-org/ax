@@ -656,6 +656,19 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				observed[agent] = true
 			}
 		}
+		type paneEndpointKey struct {
+			instance  string
+			paneID    string
+			sessionID string
+		}
+		knownEndpoints := map[paneEndpointKey]string{}
+		for _, rec := range records {
+			for _, pr := range rec.Panes {
+				if pr.Endpoint != "" && pr.PaneID != "" && strings.Contains(pr.SessionID, "/") {
+					knownEndpoints[paneEndpointKey{rec.Instance, pr.PaneID, pr.SessionID}] = pr.Endpoint
+				}
+			}
+		}
 		for k, record := range records {
 			before := len(record.Latest)
 			record.Latest = slices.DeleteFunc(record.Latest, func(id string) bool {
@@ -678,19 +691,6 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			if recChanged {
 				records[k] = record
 				changed = true
-			}
-		}
-		type paneEndpointKey struct {
-			instance  string
-			paneID    string
-			sessionID string
-		}
-		knownEndpoints := map[paneEndpointKey]string{}
-		for _, rec := range records {
-			for _, pr := range rec.Panes {
-				if pr.Endpoint != "" && pr.PaneID != "" && strings.Contains(pr.SessionID, "/") {
-					knownEndpoints[paneEndpointKey{rec.Instance, pr.PaneID, pr.SessionID}] = pr.Endpoint
-				}
 			}
 		}
 		for k, next := range inv.Windows {

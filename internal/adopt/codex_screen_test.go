@@ -182,4 +182,27 @@ func TestCodexSharedDaemonLinksByUniqueFooterTitle(t *testing.T) {
 	if err != nil || loc[idA] != "" || loc[idB] != "" || len(rows) != 3 {
 		t.Fatalf("ambiguous title should stay unlinked: loc=%v rows=%d err=%v", loc, len(rows), err)
 	}
+
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{{ID: idA, Name: "Shared Title", Cwd: cwd}}
+	}
+	m.screen = "› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/src/ax · Shared Title\n  ← for agents · ? for shortcuts"
+	m.inventoryMux.inv.Panes[0].PID++
+	m.inventoryMux.inv.Panes[0].SessionID = idB
+	m.inventoryMux.inv.Panes[0].SessionVerified = true
+	rows, loc, inv, err = Discover(m, sessions, map[string]bool{"codex": true})
+	if err != nil || loc[idB] != "codex:1.1" || loc[idA] != "" || inv.LiveSessions[idB].ID != "%35" {
+		t.Fatalf("expected FD-verified standalone Codex thread B not hijacked by daemon title A: loc=%v inv=%+v err=%v", loc, inv.LiveSessions, err)
+	}
+	if err := VerifyPaneSession(m, m.inventoryMux.inv.Panes[0], idA, map[string]bool{"codex": true}); err == nil {
+		t.Fatal("expected VerifyPaneSession to reject daemon title A for FD-verified standalone thread B")
+	}
+	if err := VerifyPaneSession(m, m.inventoryMux.inv.Panes[0], idB, map[string]bool{"codex": true}); err != nil {
+		t.Fatalf("expected VerifyPaneSession to accept FD-verified standalone thread B: %v", err)
+	}
+
+	piPane := mux.Pane{ID: "%9", Cmd: "pi", Agent: "pi", PID: 412, SessionID: "unindexed-pi-1", Tag: "unindexed-pi-1", Location: mux.Location{Instance: "100:1", SessionID: "$0", WindowID: "@1"}}
+	if err := VerifyNativePane(m, piPane, piPane, map[string]bool{"pi": true}); err != nil {
+		t.Fatalf("expected unchanged native Pi pane with unindexed SessionID to pass VerifyNativePane: %v", err)
+	}
 }

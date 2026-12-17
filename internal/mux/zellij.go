@@ -485,7 +485,7 @@ func (z zellij) resolvePaneChecked(id, expectedSessionID string, names map[strin
 	if isInteractiveShell(p.Cmd) {
 		return "", "", Pane{}, fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness", cmp.Or(expectedSessionID, id), p.Cmd)
 	}
-	if (p.Cmd == "opencode" || p.Agent == "opencode") && !strings.Contains(p.Tag, "/") && p.PID <= 0 {
+	if isOpenCodePane(p, names) && p.PID <= 0 {
 		return "", "", Pane{}, fmt.Errorf("session %q: opencode pane in zellij cannot verify active tab without PID", cmp.Or(expectedSessionID, id))
 	}
 	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)

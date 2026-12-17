@@ -1168,6 +1168,20 @@ func (s *Service) PlanRestoreFrom(
 			return entry
 		}
 
+		inferMatchesConfirmed := func(matchedID string, lp mux.Pane) bool {
+			conf, hasConf := confirmedBySession[matchedID]
+			if !hasConf {
+				return true
+			}
+			if conf.Action == RestoreInPlace {
+				return lp.Dead && (conf.PaneID == "" || conf.PaneID == lp.ID)
+			}
+			if conf.Action == RestoreSplitTarget {
+				return !lp.Dead && conf.Target.SessionID == lp.Location.SessionID && conf.Target.WindowID == lp.Location.WindowID
+			}
+			return true
+		}
+
 		for _, lp := range inferPanes {
 			pKey := lp.Target()
 			if claimedPanes[pKey] {
@@ -1179,7 +1193,7 @@ func (s *Service) PlanRestoreFrom(
 					if seenCurrent[matchedID] && !liveKeys[matchedID] {
 						continue
 					}
-					if conf, hasConf := confirmedBySession[matchedID]; hasConf && conf.Action == RestoreInPlace && conf.PaneID != "" && conf.PaneID != lp.ID {
+					if !inferMatchesConfirmed(matchedID, lp) {
 						continue
 					}
 					sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", false)
@@ -1208,6 +1222,9 @@ func (s *Service) PlanRestoreFrom(
 				continue
 			}
 			if matchedID, skipMsg := matchLegacyLatestForPane(lp, allPriorRecs, sessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
+				if !inferMatchesConfirmed(matchedID, lp) {
+					continue
+				}
 				sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", false)
 				if skipReason == "" {
 					claimedPanes[pKey] = true
@@ -1876,11 +1893,10 @@ func matchSessionFromScrollback(
 			if len(parts) >= 3 {
 				title := strings.TrimSpace(strings.Join(parts[2:], " · "))
 				if title != "" {
-					if id, blocked := matchUniqueCodexTitle(title, paneCwd, sessionByKey); id != "" {
+					if id, _ := matchUniqueCodexTitle(title, paneCwd, sessionByKey); id != "" {
 						return id, "matched Codex footer title in resurrected scrollback", true
-					} else if blocked {
-						return "", "", true
 					}
+					return "", "", true
 				}
 			}
 		}

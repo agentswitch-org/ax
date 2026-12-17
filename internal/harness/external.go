@@ -238,9 +238,15 @@ func identifyExternalPanes(panes []mux.Pane, harnesses []config.Harness) {
 				continue
 			}
 			if m.Agent != "" {
+				if panes[idx].Agent != "" && panes[idx].Agent != m.Agent {
+					panes[idx].SessionVerified = false
+				}
 				panes[idx].Agent = m.Agent
 			}
 			if m.SessionID != "" {
+				if panes[idx].SessionID != m.SessionID {
+					panes[idx].SessionVerified = false
+				}
 				panes[idx].SessionID = m.SessionID
 			}
 		}

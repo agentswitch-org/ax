@@ -281,10 +281,19 @@ func isRestoreWrapperPaneForEndpoint(p Pane, agent, wantEndpoint string) bool {
 	if agent == "" || p.Tag != agent {
 		return false
 	}
+	if p.SessionID != "" && p.SessionID != agent {
+		return false
+	}
 	if wantEndpoint != "" && p.Endpoint != "" && p.Endpoint != wantEndpoint {
 		return false
 	}
 	if isSpillRestoreScriptStart(p.Start, agent) && !isInteractiveShell(p.Cmd) {
+		if p.Cmd == "opencode" || p.Agent == "opencode" {
+			return false
+		}
+		if interpreter(p.Cmd) && strings.Contains(strings.ToLower(p.Start), "opencode") {
+			return false
+		}
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(p.Cmd)) {
