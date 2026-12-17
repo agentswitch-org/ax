@@ -441,6 +441,9 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	}
 	launched := id == ""
 	if launched {
+		if endpointChanged {
+			return Location{}, fmt.Errorf("remote host endpoint for %q changed before launch", a.Agent)
+		}
 		id, err = s.launch(a, labels)
 	} else {
 		err = d.relocate(s, id, src, dst, a, labels, hosts, wantEP, endpointChanged)
@@ -448,13 +451,24 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	if err != nil {
 		return Location{}, err
 	}
+	launchHarnessNames := cfg.HarnessNames()
 	isConfirmed := func(now desktopSnapshot) bool {
 		if a.Agent == "" {
 			return true
 		}
 		if isRemote {
-			p, found := liveSessionPaneForEndpointHosts(now.Inventory, a.Agent, wantEP, endpointChanged, hosts)
-			return found && p.ID == id
+			if p, found := liveSessionPaneForEndpointHosts(now.Inventory, a.Agent, wantEP, endpointChanged, hosts); found && p.ID == id {
+				return true
+			}
+			if launched {
+				if t, exists := now.terminals[id]; exists && t.State == "live" {
+					p := t.paneWithHosts(now.shown[id], launchHarnessNames, hosts)
+					if p.SessionID == a.Agent && (wantEP == "" || p.Endpoint == "" || p.Endpoint == wantEP) {
+						return true
+					}
+				}
+			}
+			return false
 		}
 		p, found := SessionPane(now.Panes, a.Agent)
 		return found && p.ID == id

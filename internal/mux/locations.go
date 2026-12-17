@@ -354,31 +354,43 @@ func samePhysicalPaneRecord(a, b PaneRecord) bool {
 	return a.PaneIndex == b.PaneIndex
 }
 
-func resolveUpgradedUnpinned(dst *map[string][]string, unpinned *map[string][]string, stillUnpinnedIDs map[string]bool, upgradedElsewhere func(string, string) string) bool {
-	if *unpinned == nil || upgradedElsewhere == nil {
+func resolveUpgradedUnpinned(dst *map[string][]string, unpinned *map[string][]string, stillUnpinnedIDs map[string]bool, upgradedElsewhere func(string, string) string, stillLiveUnpinned func(string, string) bool) bool {
+	if *unpinned == nil || (upgradedElsewhere == nil && stillLiveUnpinned == nil) {
 		return false
 	}
 	changed := false
 	for id, pids := range *unpinned {
 		upgradedAny := false
-		kept := pids[:0]
+		kept := make([]string, 0, len(pids))
 		for _, pid := range pids {
 			if pid != "" {
-				if ep := upgradedElsewhere(pid, id); ep != "" {
-					if recordAgentEndpoint(dst, id, ep) {
+				if upgradedElsewhere != nil {
+					if ep := upgradedElsewhere(pid, id); ep != "" {
+						if recordAgentEndpoint(dst, id, ep) {
+							changed = true
+						}
+						upgradedAny = true
 						changed = true
+						continue
 					}
-					upgradedAny = true
+				}
+				if stillLiveUnpinned != nil && !stillLiveUnpinned(pid, id) {
+					if !slices.Contains(kept, "") {
+						kept = append(kept, "")
+					}
 					changed = true
 					continue
 				}
 			}
-			kept = append(kept, pid)
+			if !slices.Contains(kept, pid) {
+				kept = append(kept, pid)
+			}
 		}
 		if len(kept) == 0 {
 			delete(*unpinned, id)
-		} else if len(kept) != len(pids) {
-			(*unpinned)[id] = slices.Clone(kept)
+		} else if !slices.Equal(kept, pids) {
+			(*unpinned)[id] = kept
+			changed = true
 		}
 		if upgradedAny && len(kept) == 0 && !stillUnpinnedIDs[id] && *dst != nil {
 			eps := (*dst)[id]
@@ -400,10 +412,21 @@ func resolveUpgradedUnpinned(dst *map[string][]string, unpinned *map[string][]st
 	return changed
 }
 
-func reconcileAgentEndpoints(dst *map[string][]string, unpinned *map[string][]string, oldPanes, nextPanes []PaneRecord, nextEndpoints map[string][]string, upgradedElsewhere func(string, string) string) bool {
+func reconcileAgentEndpoints(dst *map[string][]string, unpinned *map[string][]string, oldPanes, nextPanes []PaneRecord, nextEndpoints map[string][]string, upgradedElsewhere func(string, string) string, stillLiveUnpinned func(string, string) bool) bool {
 	changed := false
 	upgradedIDs := map[string]bool{}
 	stillUnpinnedIDs := map[string]bool{}
+	isLiveUnpinned := func(paneID, sessionID string) bool {
+		for _, np := range nextPanes {
+			if np.SessionID == sessionID && np.Endpoint == "" && np.PaneID == paneID {
+				return true
+			}
+		}
+		if stillLiveUnpinned == nil {
+			return true
+		}
+		return stillLiveUnpinned(paneID, sessionID)
+	}
 	for _, np := range nextPanes {
 		if strings.Contains(np.SessionID, "/") && np.Endpoint == "" {
 			stillUnpinnedIDs[np.SessionID] = true
@@ -451,7 +474,11 @@ func reconcileAgentEndpoints(dst *map[string][]string, unpinned *map[string][]st
 				continue
 			}
 			stillUnpinnedIDs[old.SessionID] = true
-			if recordAgentEndpoint(unpinned, old.SessionID, old.PaneID) {
+			paneTrack := old.PaneID
+			if stillLiveUnpinned != nil && paneTrack != "" && !isLiveUnpinned(paneTrack, old.SessionID) {
+				paneTrack = ""
+			}
+			if recordAgentEndpoint(unpinned, old.SessionID, paneTrack) {
 				changed = true
 			}
 		}
@@ -459,7 +486,11 @@ func reconcileAgentEndpoints(dst *map[string][]string, unpinned *map[string][]st
 			changed = true
 		}
 	}
-	if resolveUpgradedUnpinned(dst, unpinned, stillUnpinnedIDs, upgradedElsewhere) {
+	var liveCheck func(string, string) bool
+	if stillLiveUnpinned != nil {
+		liveCheck = isLiveUnpinned
+	}
+	if resolveUpgradedUnpinned(dst, unpinned, stillUnpinnedIDs, upgradedElsewhere, liveCheck) {
 		changed = true
 	}
 	if recordPaneEndpoints(dst, nextPanes) {
@@ -1031,9 +1062,23 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				}
 			}
 		}
+		liveUnpinnedPanes := map[paneEndpointKey]bool{}
+		for _, row := range inv.Windows {
+			for _, pr := range row.Panes {
+				if row.Instance != "" && pr.PaneID != "" && pr.Endpoint == "" && strings.Contains(pr.SessionID, "/") {
+					liveUnpinnedPanes[paneEndpointKey{row.Instance, pr.PaneID, pr.SessionID}] = true
+				}
+			}
+		}
 		for _, p := range inv.Panes {
-			if p.Location.Instance != "" && p.ID != "" && p.Endpoint != "" && strings.Contains(p.SessionID, "/") {
-				liveUpgradedEndpoints[paneEndpointKey{p.Location.Instance, p.ID, p.SessionID}] = p.Endpoint
+			if p.Location.Instance != "" && p.ID != "" {
+				if p.Endpoint != "" && strings.Contains(p.SessionID, "/") {
+					liveUpgradedEndpoints[paneEndpointKey{p.Location.Instance, p.ID, p.SessionID}] = p.Endpoint
+				} else if p.Endpoint == "" && strings.Contains(p.SessionID, "/") {
+					liveUnpinnedPanes[paneEndpointKey{p.Location.Instance, p.ID, p.SessionID}] = true
+				} else if p.SessionID == "" && !p.Shell() && strings.Contains(p.Tag, "/") && inv.unverifiedTags[p.Tag] {
+					liveUnpinnedPanes[paneEndpointKey{p.Location.Instance, p.ID, p.Tag}] = true
+				}
 			}
 		}
 		upgradedEndpointFor := func(instance, paneID, sessionID string) string {
@@ -1042,12 +1087,24 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			}
 			return liveUpgradedEndpoints[paneEndpointKey{instance, paneID, sessionID}]
 		}
+		var liveUnpinnedFor func(instance string) func(string, string) bool
+		if inv.Complete {
+			liveUnpinnedFor = func(instance string) func(string, string) bool {
+				return func(paneID, sessionID string) bool {
+					if instance == "" || paneID == "" || !strings.Contains(sessionID, "/") {
+						return false
+					}
+					return liveUnpinnedPanes[paneEndpointKey{instance, paneID, sessionID}]
+				}
+			}
+		}
 		for k, record := range records {
 			before := len(record.Latest)
 			record.Latest = slices.DeleteFunc(record.Latest, func(id string) bool {
 				return observed[id] && !slices.Contains(inv.Windows[k].Latest, id)
 			})
 			recChanged := len(record.Latest) != before
+			_, stillLive := inv.Windows[k]
 			// Crash-safe occupancy invariant: on a complete snapshot of a live
 			// mux server Instance, any window belonging to THAT SAME Instance
 			// that disappeared was explicitly closed before any crash, so clear
@@ -1055,10 +1112,14 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			// from prior dead Instances are NEVER cleared — they remain frozen
 			// as the crash-time snapshot for `ax restore`.
 			if inv.Complete && record.Instance != "" && liveInstances[record.Instance] {
-				if _, stillLive := inv.Windows[k]; !stillLive && (len(record.Panes) > 0 || len(record.RestoredPanes) > 0) {
+				if !stillLive && (len(record.Panes) > 0 || len(record.RestoredPanes) > 0) {
+					var unpFn func(string, string) bool
+					if liveUnpinnedFor != nil {
+						unpFn = liveUnpinnedFor(record.Instance)
+					}
 					reconcileAgentEndpoints(&record.AgentEndpoints, &record.UnpinnedPanes, record.Panes, nil, nil, func(paneID, sessionID string) string {
 						return upgradedEndpointFor(record.Instance, paneID, sessionID)
-					})
+					}, unpFn)
 					for _, pr := range record.Panes {
 						if pr.Cwd != "" {
 							dir := filepath.Clean(pr.Cwd)
@@ -1073,16 +1134,20 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					recChanged = true
 				}
 			}
-			if record.Instance != "" && liveInstances[record.Instance] && len(record.UnpinnedPanes) > 0 {
+			if !stillLive && record.Instance != "" && liveInstances[record.Instance] && len(record.UnpinnedPanes) > 0 {
 				stillUnp := map[string]bool{}
 				for _, pr := range record.Panes {
 					if strings.Contains(pr.SessionID, "/") && pr.Endpoint == "" {
 						stillUnp[pr.SessionID] = true
 					}
 				}
+				var unpFn func(string, string) bool
+				if liveUnpinnedFor != nil {
+					unpFn = liveUnpinnedFor(record.Instance)
+				}
 				if resolveUpgradedUnpinned(&record.AgentEndpoints, &record.UnpinnedPanes, stillUnp, func(paneID, sessionID string) string {
 					return upgradedEndpointFor(record.Instance, paneID, sessionID)
-				}) {
+				}, unpFn) {
 					recChanged = true
 				}
 			}
@@ -1268,9 +1333,13 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					r.Latest = append(r.Latest, id)
 				}
 			}
+			var unpFn func(string, string) bool
+			if liveUnpinnedFor != nil {
+				unpFn = liveUnpinnedFor(next.Instance)
+			}
 			epChanged := reconcileAgentEndpoints(&r.AgentEndpoints, &r.UnpinnedPanes, r.Panes, nextPanes, next.AgentEndpoints, func(paneID, sessionID string) string {
 				return upgradedEndpointFor(next.Instance, paneID, sessionID)
-			})
+			}, unpFn)
 			panesChanged := !paneRecordsSemanticallyEqual(r.Panes, nextPanes)
 			if panesChanged {
 				for i := range nextPanes {

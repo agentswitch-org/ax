@@ -2150,8 +2150,15 @@ func sshOptionDisablesCommand(opt string) bool {
 	if idx <= 0 {
 		return false
 	}
-	key := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
-	val := strings.ToLower(strings.TrimSpace(strings.TrimLeft(trimmed[idx:], "= \t")))
+	unquote := func(s string) string {
+		s = strings.TrimSpace(s)
+		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+			return strings.TrimSpace(s[1 : len(s)-1])
+		}
+		return s
+	}
+	key := strings.ToLower(unquote(trimmed[:idx]))
+	val := strings.ToLower(unquote(strings.TrimLeft(trimmed[idx:], "= \t")))
 	return key == "sessiontype" && (val == "none" || val == "subsystem")
 }
 
@@ -2190,11 +2197,13 @@ func sshRemoteCommandArgs(argv []string) []string {
 						return false
 					}
 					j = len(arg)
-				case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'P', 'p', 'Q', 'R', 'S', 'W', 'w':
+				case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'P', 'p', 'Q', 'R', 'S', 'w':
 					if j+1 == len(arg) {
 						takesArg = true
 					}
 					j = len(arg)
+				case 'W':
+					return false
 				default:
 					return false
 				}
@@ -2295,7 +2304,7 @@ func kubectlExecCommandArgs(argv []string) []string {
 	return nil
 }
 
-func containerExecCommandArgs(argv []string, skipPostContainerDashDash bool) []string {
+func containerExecCommandArgs(argv []string) []string {
 	i := 1
 	for i < len(argv) {
 		arg := argv[i]
@@ -2348,12 +2357,6 @@ func containerExecCommandArgs(argv []string, skipPostContainerDashDash bool) []s
 		return nil
 	}
 	i++
-	if skipPostContainerDashDash && argv[i] == "--" {
-		if i+1 >= len(argv) {
-			return nil
-		}
-		i++
-	}
 	return argv[i:]
 }
 
@@ -2458,10 +2461,8 @@ func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Hos
 		return matchesShellCommand(strings.Join(remArgs, " "))
 	case "kubectl":
 		return matchesRemoteSlice(kubectlExecCommandArgs(execArgv), false)
-	case "docker":
-		return matchesRemoteSlice(containerExecCommandArgs(execArgv, false), false)
-	case "podman", "nerdctl":
-		return matchesRemoteSlice(containerExecCommandArgs(execArgv, true), false)
+	case "docker", "podman", "nerdctl":
+		return matchesRemoteSlice(containerExecCommandArgs(execArgv), false)
 	}
 	if !matchesHostBin {
 		return false

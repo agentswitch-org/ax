@@ -6110,11 +6110,20 @@ func TestCodexRoundThirtyEightHardeningMux(t *testing.T) {
 		if startHasForeignRemoteAttach(`'docker' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "docker", "rem-1", []config.Host{dHost}, "cbox") {
 			t.Fatal("expected docker exec -it c-a -- ax attach rem-1 to be rejected")
 		}
-		if !startHasForeignRemoteAttach(`'podman' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "podman", "rem-1", []config.Host{dHost}, "cbox") {
-			t.Fatal("expected podman exec -it c-a -- ax attach rem-1 to match")
+		if startHasForeignRemoteAttach(`'podman' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "podman", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected podman exec -it c-a -- ax attach rem-1 to be rejected")
 		}
-		if !startHasForeignRemoteAttach(`'nerdctl' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "nerdctl", "rem-1", []config.Host{dHost}, "cbox") {
-			t.Fatal("expected nerdctl exec -it c-a -- ax attach rem-1 to match")
+		if startHasForeignRemoteAttach(`'nerdctl' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "nerdctl", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected nerdctl exec -it c-a -- ax attach rem-1 to be rejected")
+		}
+		if !startHasForeignRemoteAttach(`'docker' 'exec' '-it' '--' 'c-a' 'ax' 'attach' 'rem-1'`, "docker", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected docker exec -it -- c-a ax attach rem-1 to match")
+		}
+		if !startHasForeignRemoteAttach(`'podman' 'exec' '-it' '--' 'c-a' 'ax' 'attach' 'rem-1'`, "podman", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected podman exec -it -- c-a ax attach rem-1 to match")
+		}
+		if !startHasForeignRemoteAttach(`'nerdctl' 'exec' '-it' '--' 'c-a' 'ax' 'attach' 'rem-1'`, "nerdctl", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected nerdctl exec -it -- c-a ax attach rem-1 to match")
 		}
 		if !startHasForeignRemoteAttach(`'mytool' '--' 'target-a' 'ax' 'attach' 'rem-1'`, "mytool", "rem-1", []config.Host{toolHost}, "tbox") {
 			t.Fatal("expected custom tool -- target-a ax attach rem-1 to match after configured prefix")
@@ -6305,7 +6314,7 @@ printf '<%s>' "$@" >> "$AX_TMUX_LOG"
 printf '\n' >> "$AX_TMUX_LOG"
 if [ "$1" = -u ]; then shift; fi
 if [ "$1" = display-message ]; then
-  printf '%%7\t2\tdevbox/rem-1\tep-b\n'
+  printf '%%7\t2\tdevbox/rem-1\tep-b\tok\n'
   exit 0
 fi
 exit 0
@@ -6507,13 +6516,14 @@ exit 0
 
 	t.Run("effective-transport-wd-ignores-env-option-operand-named-env", func(t *testing.T) {
 		launchWD := filepath.Join(t.TempDir(), "origin")
-		got := effectiveTransportWD([]string{"genv", "-C", "/", "--unset", "env", "-C", ".", "./kubectl", "exec", "-it", "pod", "--"}, nil, launchWD)
+		absOther := t.TempDir()
+		got := effectiveTransportWD([]string{"genv", "-C", absOther, "--unset", "env", "-C", ".", "./kubectl", "exec", "-it", "pod", "--"}, nil, launchWD)
 		if got != filepath.Clean(launchWD) {
-			t.Fatalf("expected genv -C / --unset env -C . to stay in launchWD %q, got %q", filepath.Clean(launchWD), got)
+			t.Fatalf("expected genv -C %s --unset env -C . to stay in launchWD %q, got %q", absOther, filepath.Clean(launchWD), got)
 		}
-		gotNested := effectiveTransportWD([]string{"genv", "-C", "/", "env", "-C", ".", "./kubectl", "exec", "-it", "pod", "--"}, nil, launchWD)
-		if gotNested != string(filepath.Separator) {
-			t.Fatalf("expected nested genv -C / env -C . to resolve to /, got %q", gotNested)
+		gotNested := effectiveTransportWD([]string{"genv", "-C", absOther, "env", "-C", ".", "./kubectl", "exec", "-it", "pod", "--"}, nil, launchWD)
+		if gotNested != filepath.Clean(absOther) {
+			t.Fatalf("expected nested genv -C %s env -C . to resolve to %q, got %q", absOther, filepath.Clean(absOther), gotNested)
 		}
 	})
 
@@ -6535,6 +6545,287 @@ exit 0
 			"PATH=" + qPath + " env -P /bin codex resume " + uuid,
 			"env PATH=" + qPath + " sh -c 'env -P /bin codex resume " + uuid + "'",
 			"export PATH=" + qPath + "; env -P /bin codex resume " + uuid,
+		} {
+			cmds, _, opaque, err := shell.ScrollbackResumeCommands(line)
+			if err != nil || len(cmds) != 0 || opaque {
+				t.Fatalf("expected %q to reject GNU env -P and emit no commands, got cmds=%q opaque=%v err=%v", line, cmds, opaque, err)
+			}
+		}
+	})
+}
+
+func TestCodexRoundFortyHardeningMux(t *testing.T) {
+	t.Run("move-pane-checks-empty-endpoint-session-mismatch-and-atomic-if-shell", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix shell shim test")
+		}
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "tmux.log")
+		t.Setenv("AX_TMUX_LOG", logPath)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		script := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_TMUX_LOG"
+printf '\n' >> "$AX_TMUX_LOG"
+if [ "$1" = -u ]; then shift; fi
+if [ "$1" = display-message ]; then
+  printf '%%7\t2\tdevbox/other\t\tok\n'
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dst := Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "dst"}
+		if err := movePaneToLocation(dst, AgentPlacement{Agent: "devbox/rem-1", Pane: "%7", Endpoint: "ep-a"}); err == nil {
+			t.Fatal("expected movePaneToLocation to fail when @ax_endpoint is empty and @ax_session belongs to another Session")
+		}
+		logged, _ := os.ReadFile(logPath)
+		if strings.Contains(string(logged), "if-shell") || strings.Contains(string(logged), "join-pane") {
+			t.Fatalf("expected move aborted before if-shell/join-pane, log=%s", logged)
+		}
+
+		if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		scriptAtomic := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_TMUX_LOG"
+printf '\n' >> "$AX_TMUX_LOG"
+if [ "$1" = -u ]; then shift; fi
+if [ "$1" = display-message ]; then
+  printf '%%7\t2\tdevbox/rem-1\tep-a\tok\n'
+  exit 0
+fi
+if [ "$1" = list-panes ]; then
+  printf '%%9\n'
+  exit 0
+fi
+if [ "$1" = if-shell ]; then
+  printf 'MISMATCH\n'
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(scriptAtomic), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := movePaneToLocation(dst, AgentPlacement{Agent: "devbox/rem-1", Pane: "%7", Endpoint: "ep-a"}); err == nil {
+			t.Fatal("expected movePaneToLocation to fail when atomic if-shell reports MISMATCH")
+		}
+		logged, _ = os.ReadFile(logPath)
+		if !strings.Contains(string(logged), "<if-shell>") {
+			t.Fatalf("expected movePaneToLocation to use atomic if-shell guard, log=%s", logged)
+		}
+	})
+
+	t.Run("herdr-verify-move-pane-rejects-endpoint-and-owner-mismatch", func(t *testing.T) {
+		snap := herdrSnapshot{
+			Panes: []herdrPane{{
+				ID: "p1", Workspace: "w1", Tab: "t1",
+				Tokens: map[string]string{
+					"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("devbox/rem-1")),
+					"ax_endpoint":  "ep-b",
+				},
+			}},
+		}
+		inv := Inventory{
+			Panes: []Pane{{ID: "p1", SessionID: "devbox/rem-1", Endpoint: "ep-b"}},
+		}
+		if _, err := verifyHerdrMovePane(snap, inv, AgentPlacement{Pane: "p1", Agent: "devbox/rem-1", Endpoint: "ep-a"}); err == nil {
+			t.Fatal("expected verifyHerdrMovePane to reject endpoint mismatch ep-a vs ep-b")
+		}
+		if _, err := verifyHerdrMovePane(snap, inv, AgentPlacement{Pane: "p1", Agent: "devbox/other", Endpoint: "ep-b"}); err == nil {
+			t.Fatal("expected verifyHerdrMovePane to reject session owner mismatch")
+		}
+		if _, err := verifyHerdrMovePane(snap, inv, AgentPlacement{Pane: "p1", Agent: "devbox/rem-1", Endpoint: "ep-b"}); err != nil {
+			t.Fatalf("expected matching pane/endpoint to pass verifyHerdrMovePane, got %v", err)
+		}
+	})
+
+	t.Run("desktop-launch-refuses-changed-endpoint-before-run-and-confirms-mid-launch-change", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket desktop fixture")
+		}
+		root := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+		cfgPath := filepath.Join(root, "config.toml")
+		cfgA := "[[host]]\nname = \"devbox\"\ntransport = \"ssh -t host-a\"\nshell = \"posix\"\n"
+		cfgB := "[[host]]\nname = \"devbox\"\ntransport = \"ssh -t host-b\"\nshell = \"posix\"\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgB), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		epA := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t host-a", Shell: "posix"})
+		sockDir, err := os.MkdirTemp("", "r40-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "hc.sock")
+		t.Setenv("HC_SOCKET", sock)
+		launchedTabFile := filepath.Join(root, "tab")
+		renamedFlag := filepath.Join(root, "renamed")
+		binDir := filepath.Join(root, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		appScript := "#!/bin/sh\nif [ \"$1\" = do ] && [ \"$2\" = tab.rename ]; then\n  touch " + shell.QuotePosix(renamedFlag) + "\n  printf '{}'\n  exit 0\nfi\nif [ \"$1\" = ls ]; then\n  if [ -f " + shell.QuotePosix(launchedTabFile) + " ]; then\n    tabid=$(cat " + shell.QuotePosix(launchedTabFile) + ")\n    tname=\"\"\n    if [ -f " + shell.QuotePosix(renamedFlag) + " ]; then tname=\"dev\"; fi\n    printf '{\"spaces\":[{\"id\":\"sp1\",\"name\":\"work\",\"tabs\":[{\"id\":\"%s\",\"name\":\"%s\",\"terminals\":[{\"pane\":\"p1\",\"terminal\":\"t9d\"}]}]}]}' \"$tabid\" \"$tname\"\n  else\n    printf '{\"spaces\":[{\"id\":\"sp1\",\"name\":\"work\",\"tabs\":[]}]}'\n  fi\n  exit 0\nfi\nprintf '{}'\n"
+		if err := os.WriteFile(filepath.Join(binDir, "herdr-app"), []byte(appScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		var runCalls atomic.Int32
+		var flipToB atomic.Bool
+		var mu sync.Mutex
+		var tabID string
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var req struct {
+						ID     int            `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if err := json.NewDecoder(c).Decode(&req); err != nil {
+						return
+					}
+					var res any
+					switch req.Method {
+					case "hello":
+						res = map[string]any{"generation": 1, "core": map[string]any{"id": "core-r40"}}
+					case "terminal.run":
+						runCalls.Add(1)
+						if lbls, ok := req.Params["labels"].(map[string]any); ok {
+							if tid, ok := lbls["herdr.tab"].(string); ok {
+								mu.Lock()
+								tabID = tid
+								mu.Unlock()
+								_ = os.WriteFile(launchedTabFile, []byte(tid), 0o600)
+							}
+						}
+						if flipToB.Load() {
+							_ = os.WriteFile(cfgPath, []byte(cfgB), 0o600)
+						}
+						res = map[string]any{"address": "t9d", "state": "live"}
+					case "terminal.list":
+						mu.Lock()
+						tid := tabID
+						mu.Unlock()
+						if tid == "" {
+							res = map[string]any{"terminals": []any{}}
+						} else {
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t9d",
+								"state":      "live",
+								"cwd":        "/tmp",
+								"labels":     map[string]string{"herdr.space": "sp1", "herdr.tab": tid, desktopAgent: "devbox/rem-1", desktopEndpoint: epA, desktopPID: "601"},
+								"foreground": map[string]any{"pid": 601, "name": "ssh", "cwd": "/tmp", "argv": []string{"ssh", "-t", "host-a", "'ax'", "'attach'", "'rem-1'"}},
+							}}}
+						}
+					default:
+						res = map[string]any{}
+					}
+					_ = json.NewEncoder(c).Encode(map[string]any{"id": req.ID, "result": res})
+				}(conn)
+			}
+		}()
+
+		dst := Location{Instance: "core-r40", SessionID: "sp1", Session: "work"}
+		specA := AgentPlacement{Agent: "devbox/rem-1", Title: "dev", Command: "'ssh' '-t' 'host-a' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", Endpoint: epA}
+		if _, err := (desktop{}).PlaceAgent(dst, specA); err == nil {
+			t.Fatal("expected PlaceAgent to fail before launching when config already changed from A to B")
+		}
+		if runCalls.Load() != 0 {
+			t.Fatalf("expected zero terminal.run calls when endpoint already changed before launch, got %d", runCalls.Load())
+		}
+
+		if err := os.WriteFile(cfgPath, []byte(cfgA), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		flipToB.Store(true)
+		if _, err := (desktop{}).PlaceAgent(dst, specA); err != nil {
+			t.Fatalf("expected PlaceAgent to confirm already-launched A terminal even if config flips to B mid-launch, got %v", err)
+		}
+		if runCalls.Load() != 1 {
+			t.Fatalf("expected 1 terminal.run call, got %d", runCalls.Load())
+		}
+	})
+
+	t.Run("pane-reuse-after-unpinned-shell-exit-preserves-wildcard", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		scope := "tmux:/tmp/r40-pane-reuse.sock"
+		locX := Location{Instance: "200:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "x"}
+		now := time.Now().UTC()
+
+		snap1 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		snap1.RecordPaneBinding(Pane{Location: locX, WindowIndex: 1, PaneIndex: 0, ID: "%9", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+		if _, err := RememberLocations(snap1); err != nil {
+			t.Fatal(err)
+		}
+
+		snap2 := Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows:  map[string]LocationRecord{locX.Key(): {Location: locX, WindowIndex: 1, Dirs: []string{"/tmp"}}},
+			Panes:    []Pane{{Location: locX, WindowIndex: 1, PaneIndex: 0, ID: "%9", Cmd: "zsh", Cwd: "/tmp"}},
+		}
+		if _, err := RememberLocations(snap2); err != nil {
+			t.Fatal(err)
+		}
+
+		snap3 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		snap3.RecordPaneBinding(Pane{Location: locX, WindowIndex: 1, PaneIndex: 0, ID: "%9", Endpoint: "ep-b", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(2*time.Second))
+		recs, err := RememberLocations(snap3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eps := recs[locX.Key()].AgentEndpoints["podbox/rem-1"]
+		if !slices.Contains(eps, "") || !slices.Contains(eps, "ep-b") {
+			t.Fatalf("expected reused pane %%9 after shell exit to retain empty wildcard alongside ep-b, got %q", eps)
+		}
+	})
+
+	t.Run("foreign-attach-rejects-ssh-W-and-quoted-sessiontype", func(t *testing.T) {
+		sHost := config.Host{Name: "devbox", Transport: "ssh -t host-b", Shell: "posix"}
+		for _, start := range []string{
+			`'ssh' '-W' 'example.com:22' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' '-Wexample.com:22' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' '-o' 'SessionType="none"' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' '-o' 'SessionType="subsystem"' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' '-oSessionType="none"' 'host-a' 'ax' 'attach' 'rem-1'`,
+		} {
+			if startHasForeignRemoteAttach(start, "ssh", "rem-1", []config.Host{sHost}, "devbox") {
+				t.Fatalf("expected %q to be rejected by startHasForeignRemoteAttach", start)
+			}
+		}
+	})
+
+	t.Run("scrollback-dynamic-path-and-outer-env-dash-P-into-sh-c", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix env shim test")
+		}
+		uuid := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
+		gnuDir := filepath.Join(t.TempDir(), "coreutils", "libexec", "gnubin")
+		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gnuDir, "env"), []byte("#!/bin/sh\nexit 125\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range []string{
+			"PATH=" + shell.QuotePosix(gnuDir) + ":$PATH env -P /bin codex resume " + uuid,
+			"export PATH=" + shell.QuotePosix(gnuDir) + ":$PATH; env -P /bin codex resume " + uuid,
+			"/usr/bin/env -P /bin sh -c 'PATH=" + gnuDir + ":/bin env -P /bin codex resume " + uuid + "'",
 		} {
 			cmds, _, opaque, err := shell.ScrollbackResumeCommands(line)
 			if err != nil || len(cmds) != 0 || opaque {

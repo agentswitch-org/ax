@@ -754,21 +754,71 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 	return pane, nil
 }
 
-func movePaneToLocation(dst Location, a AgentPlacement) error {
-	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}")
+func escapeTmuxFormatLiteral(s string) string {
+	r := strings.NewReplacer("#", "##", ",", "#,", "}", "#}")
+	return r.Replace(s)
+}
+
+func tmuxQuoteCmdArg(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`)
+	return `"` + r.Replace(s) + `"`
+}
+
+func tmuxMoveGuardCondition(a AgentPlacement) string {
+	if a.Agent == "" {
+		return ""
+	}
+	escAgent := escapeTmuxFormatLiteral(a.Agent)
+	if strings.Contains(a.Agent, "/") {
+		sessCond := fmt.Sprintf("#{==:#{@ax_session},%s}", escAgent)
+		if a.Endpoint != "" {
+			escEP := escapeTmuxFormatLiteral(a.Endpoint)
+			return fmt.Sprintf("#{&&:%s,#{||:#{==:#{@ax_endpoint},},#{==:#{@ax_endpoint},%s}}}", sessCond, escEP)
+		}
+		return sessCond
+	}
+	return fmt.Sprintf("#{||:#{==:#{@ax_session},},#{==:#{@ax_session},%s}}", escAgent)
+}
+
+func runGuardedTmuxMove(a AgentPlacement, moveArgs []string) error {
+	cond := tmuxMoveGuardCondition(a)
+	if cond == "" {
+		return runTmux(moveArgs...)
+	}
+	quoted := make([]string, len(moveArgs))
+	for i, arg := range moveArgs {
+		quoted[i] = tmuxQuoteCmdArg(arg)
+	}
+	trueCmd := strings.Join(quoted, " ") + " ; display-message -p MOVED"
+	out, err := tmuxOutput("if-shell", "-t", a.Pane, "-F", cond, trueCmd, "display-message -p MISMATCH")
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(info, "\t", 4)
-	if len(parts) < 2 || parts[0] != a.Pane {
+	if out != "MOVED" {
+		return fmt.Errorf("source pane %s identity changed before move", a.Pane)
+	}
+	return nil
+}
+
+func movePaneToLocation(dst Location, a AgentPlacement) error {
+	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}\tok")
+	if err != nil {
+		return err
+	}
+	parts := strings.SplitN(info, "\t", 5)
+	if len(parts) < 5 || parts[0] != a.Pane || parts[4] != "ok" {
 		return fmt.Errorf("source pane %s is no longer available", a.Pane)
 	}
 	count := parts[1]
-	if a.Endpoint != "" && strings.Contains(a.Agent, "/") && len(parts) >= 4 {
+	if a.Agent != "" {
 		gotSession := strings.TrimSpace(parts[2])
 		gotEndpoint := strings.TrimSpace(parts[3])
-		if gotSession != a.Agent || (gotEndpoint != "" && gotEndpoint != a.Endpoint) {
-			return fmt.Errorf("source pane %s endpoint changed before move", a.Pane)
+		if strings.Contains(a.Agent, "/") {
+			if gotSession != a.Agent || (a.Endpoint != "" && gotEndpoint != "" && gotEndpoint != a.Endpoint) {
+				return fmt.Errorf("source pane %s endpoint changed before move", a.Pane)
+			}
+		} else if gotSession != "" && gotSession != a.Agent {
+			return fmt.Errorf("source pane %s belongs to another Session", a.Pane)
 		}
 	}
 	if dst.SessionID != "" {
@@ -780,7 +830,7 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 			return nil
 		}
 		if dst.WindowID != "" {
-			return runTmux("join-pane", "-d", "-s", a.Pane, "-t", dst.tmuxTarget())
+			return runGuardedTmuxMove(a, []string{"join-pane", "-d", "-s", a.Pane, "-t", dst.tmuxTarget()})
 		}
 	}
 	var seed string
@@ -800,7 +850,7 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 		// Unlike new-window -n, tmux break-pane -n treats the name literally.
 		args = append(args, "-n", a.Title)
 	}
-	err = runTmux(args...)
+	err = runGuardedTmuxMove(a, args)
 	if seed != "" {
 		err = errors.Join(err, runTmux("kill-pane", "-t", seed))
 	}

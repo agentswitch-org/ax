@@ -820,7 +820,9 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 						return false
 					}
 					if joined := strings.TrimSpace(strings.Join(evalArgs, " ")); joined != "" {
-						nested, _, nestedOpaque, nErr := scrollbackResumeCommands(joined, depth+1, st.errexit, st.nounset, cloneShellEnvState(callEnvSt))
+						evalEnv := cloneShellEnvState(callEnvSt)
+						evalEnv.altPath = ""
+						nested, _, nestedOpaque, nErr := scrollbackResumeCommands(joined, depth+1, st.errexit, st.nounset, evalEnv)
 						if nErr != nil {
 							opaque = true
 							return false
@@ -947,6 +949,7 @@ func nestedShellScriptWordIdxWithState(argv []string, unwrapWrappers bool, envSt
 			}
 		case "sh", "bash", "zsh", "dash", "ksh":
 			script, relIdx, hasDashC, noexec, errexit, nounset := shellDashCScriptIdx(argv[i:])
+			envSt.altPath = ""
 			if relIdx >= 0 {
 				return script, i + relIdx, hasDashC, noexec, errexit, nounset, envSt
 			}
@@ -1401,9 +1404,10 @@ func argvCommandsWithState(argv []string, depth int, result [][]string, envSt sh
 }
 
 type shellEnvState struct {
-	envMap  map[string]string
-	altPath string
-	curWD   string
+	envMap      map[string]string
+	altPath     string
+	curWD       string
+	unknownPath bool
 }
 
 func cloneProcessEnvMap() map[string]string {
@@ -1418,7 +1422,7 @@ func cloneProcessEnvMap() map[string]string {
 }
 
 func cloneShellEnvState(st shellEnvState) shellEnvState {
-	out := shellEnvState{altPath: st.altPath, curWD: st.curWD}
+	out := shellEnvState{altPath: st.altPath, curWD: st.curWD, unknownPath: st.unknownPath}
 	if st.envMap != nil {
 		out.envMap = make(map[string]string, len(st.envMap))
 		for k, v := range st.envMap {
@@ -1462,6 +1466,9 @@ func mergeEnvAssigns(base shellEnvState, assigns []*syntax.Assign) shellEnvState
 		if as.Value != nil {
 			lit, ok := staticWord(as.Value)
 			if !ok {
+				if as.Name.Value == "PATH" {
+					st.unknownPath = true
+				}
 				continue
 			}
 			val = lit
@@ -1470,6 +1477,9 @@ func mergeEnvAssigns(base shellEnvState, assigns []*syntax.Assign) shellEnvState
 			st.envMap = cloneProcessEnvMap()
 		}
 		st.envMap[as.Name.Value] = val
+		if as.Name.Value == "PATH" {
+			st.unknownPath = false
+		}
 	}
 	return st
 }
@@ -1515,10 +1525,12 @@ func envRejectsDashP(envToken string, st *shellEnvState) bool {
 	resolved := ""
 	curWD := ""
 	altPath := ""
+	unknownPath := false
 	var envMap map[string]string
 	if st != nil {
 		curWD = st.curWD
 		altPath = st.altPath
+		unknownPath = st.unknownPath
 		envMap = st.envMap
 	}
 	if strings.ContainsAny(tok, `/\`) {
@@ -1529,6 +1541,8 @@ func envRejectsDashP(envToken string, st *shellEnvState) bool {
 		}
 	} else if altPath != "" {
 		resolved = searchShellEnvPathList(tok, altPath, curWD)
+	} else if unknownPath {
+		return true
 	} else if envMap != nil {
 		if pathVal, ok := envMap["PATH"]; ok {
 			resolved = searchShellEnvPathList(tok, pathVal, curWD)
@@ -1730,12 +1744,19 @@ func unwrapEnvPrefixArgvWithState(argv []string, st *shellEnvState) ([]string, b
 			}
 			if pendingIgnore {
 				clear(st.envMap)
+				st.unknownPath = false
 			}
 			for _, u := range pendingUnset {
 				delete(st.envMap, u)
+				if u == "PATH" {
+					st.unknownPath = false
+				}
 			}
 			for _, kv := range pendingAssigns {
 				st.envMap[kv[0]] = kv[1]
+				if kv[0] == "PATH" {
+					st.unknownPath = false
+				}
 			}
 		}
 		if pendingChdir != "" {

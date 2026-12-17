@@ -1740,6 +1740,60 @@ func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location,
 	return h.placeAgentOpts(dst, a, focus, false)
 }
 
+func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, a AgentPlacement) (herdrPane, error) {
+	var src herdrPane
+	foundRaw := false
+	for _, p := range snap.Panes {
+		if p.ID == a.Pane {
+			src = p
+			foundRaw = true
+			break
+		}
+	}
+	if !foundRaw {
+		return herdrPane{}, fmt.Errorf("Herdr source pane %s no longer exists", a.Pane)
+	}
+	if a.Agent == "" {
+		return src, nil
+	}
+	rawTag := herdrSession(src.Tokens)
+	rawEP := strings.TrimSpace(src.Tokens["ax_endpoint"])
+	if rawTag != "" && rawTag != a.Agent {
+		return herdrPane{}, errors.New("Herdr pane belongs to another Session")
+	}
+	var livePane Pane
+	foundLive := false
+	for _, p := range inv.Panes {
+		if p.ID == a.Pane {
+			livePane = p
+			foundLive = true
+			break
+		}
+	}
+	if strings.Contains(a.Agent, "/") {
+		if rawTag != a.Agent {
+			return herdrPane{}, errors.New("Herdr pane Session identity changed before move")
+		}
+		if a.Endpoint != "" && rawEP != "" && rawEP != a.Endpoint {
+			return herdrPane{}, errors.New("Herdr pane endpoint changed before move")
+		}
+		if !foundLive || livePane.SessionID != a.Agent || (a.Endpoint != "" && livePane.Endpoint != "" && livePane.Endpoint != a.Endpoint) {
+			return herdrPane{}, errors.New("cannot verify Herdr remote pane before move")
+		}
+		return src, nil
+	}
+	if a.NativePID != 0 && (!foundLive || livePane.PID != a.NativePID) {
+		return herdrPane{}, errors.New("Herdr pane process changed before move")
+	}
+	if foundLive && livePane.SessionID != "" && livePane.SessionID != a.Agent {
+		return herdrPane{}, errors.New("Herdr pane belongs to another Session")
+	}
+	if p, ok := SessionPane(inv.Panes, a.Agent); ok && p.ID != a.Pane {
+		return herdrPane{}, errors.New("Herdr Session moved to another pane")
+	}
+	return src, nil
+}
+
 func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit bool) (Location, error) {
 	snap, err := h.snapshot()
 	if err != nil {
@@ -1769,6 +1823,11 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		if err != nil {
 			return Location{}, err
 		}
+	} else {
+		pane, err = verifyHerdrMovePane(snap, inv, a)
+		if err != nil {
+			return Location{}, err
+		}
 	}
 	if a.Pane != "" && workspace != "" && dst.WindowID == "" {
 		for _, src := range snap.Panes {
@@ -1783,9 +1842,6 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 				}
 			}
 			if sole {
-				if tag := herdrSession(src.Tokens); tag != "" && a.Agent != "" && tag != a.Agent {
-					return Location{}, errors.New("Herdr pane belongs to another Session")
-				}
 				pane = src
 				dst.WindowID = src.Tab
 			}
@@ -1825,6 +1881,9 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		return record.Location, nil
 	}
 	if a.Pane != "" {
+		if _, err := verifyHerdrMovePane(snap, inv, a); err != nil {
+			return Location{}, err
+		}
 		if err := h.tagPreservingEndpoint(pane.ID, a.Agent); err != nil {
 			return record.Location, err
 		}
