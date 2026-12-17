@@ -581,6 +581,20 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 		if st.afterExec || st.seenUnderFailFst {
 			safe = false
 		}
+		if st.nounset {
+			for _, r := range stmt.Redirs {
+				if r.Word != nil {
+					if _, lit := staticWord(r.Word); !lit {
+						safe = false
+					}
+				}
+				if r.Hdoc != nil {
+					if _, lit := staticWord(r.Hdoc); !lit {
+						safe = false
+					}
+				}
+			}
+		}
 		isSet := walkCmd(stmt.Cmd, st)
 		if !isSet && (st.errexit || st.nounset) {
 			st.seenUnderFailFst = true
@@ -700,9 +714,19 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 			}
 			for _, as := range node.Assigns {
 				walkWordSubsts(as.Value)
+				if st.nounset && as.Value != nil {
+					if _, lit := staticWord(as.Value); !lit {
+						safe = false
+					}
+				}
 			}
 			for _, word := range node.Args {
 				walkWordSubsts(word)
+				if st.nounset {
+					if _, lit := staticWord(word); !lit {
+						safe = false
+					}
+				}
 			}
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {

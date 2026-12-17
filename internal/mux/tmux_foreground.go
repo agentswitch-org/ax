@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -123,12 +124,122 @@ func startMatchesFullTransport(start string, fields []string, h config.Host, rem
 	return false
 }
 
+func isRelativePathToken(val string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" || strings.HasPrefix(v, "~") {
+		return false
+	}
+	if v == "." || v == ".." || strings.HasPrefix(v, "./") || strings.HasPrefix(v, "../") || strings.HasPrefix(v, `.\`) || strings.HasPrefix(v, `..\`) {
+		return true
+	}
+	return strings.ContainsAny(v, `/\`) && !filepath.IsAbs(v)
+}
+
+func isPathEnvVarName(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "KUBECONFIG", "SSH_AUTH_SOCK", "DOCKER_CONFIG", "AWS_SHARED_CREDENTIALS_FILE",
+		"AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "TALOSCONFIG",
+		"HELM_KUBECONFIG", "KUBECTL_KUBERC", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+		"XDG_DATA_HOME", "HOME", "PWD":
+		return true
+	}
+	return false
+}
+
+func transportHasRelativeEnv(fields, execFields []string) bool {
+	envPrefixLen := len(fields) - len(execFields)
+	if envPrefixLen <= 0 {
+		return false
+	}
+	envTokens := fields[:envPrefixLen]
+	for i := 0; i < len(envTokens); i++ {
+		tok := envTokens[i]
+		if (tok == "-C" || tok == "--chdir") && i+1 < len(envTokens) {
+			if !filepath.IsAbs(envTokens[i+1]) {
+				return true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-C") && len(tok) > 2 {
+			if !filepath.IsAbs(tok[2:]) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(tok, "--chdir=") {
+			if !filepath.IsAbs(tok[len("--chdir="):]) {
+				return true
+			}
+			continue
+		}
+		key, val, ok := strings.Cut(tok, "=")
+		if !ok || strings.HasPrefix(tok, "-") {
+			continue
+		}
+		isPathVar := isPathEnvVarName(key)
+		for part := range strings.SplitSeq(val, ":") {
+			if isRelativePathToken(part) {
+				return true
+			}
+			if isPathVar && part != "" && !filepath.IsAbs(part) && !strings.HasPrefix(part, "~") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDotRelativePathToken(val string) bool {
+	v := strings.TrimSpace(val)
+	return v == "." || v == ".." || strings.HasPrefix(v, "./") || strings.HasPrefix(v, "../") || strings.HasPrefix(v, `.\`) || strings.HasPrefix(v, `..\`)
+}
+
+func isPathFlagName(flag string) bool {
+	switch flag {
+	case "-F", "-i", "-S", "-E", "--kubeconfig", "--certificate-authority",
+		"--client-certificate", "--client-key", "--config", "--context-file", "--tls-ca-cert":
+		return true
+	}
+	return false
+}
+
+func transportHasRelativeArg(fields []string) bool {
+	for i := 0; i < len(fields); i++ {
+		tok := fields[i]
+		if flag, val, ok := strings.Cut(tok, "="); ok && strings.HasPrefix(flag, "-") {
+			if isDotRelativePathToken(val) || (isPathFlagName(flag) && val != "" && !filepath.IsAbs(val) && !strings.HasPrefix(val, "~")) {
+				return true
+			}
+			continue
+		}
+		if isPathFlagName(tok) && i+1 < len(fields) {
+			val := strings.TrimSpace(fields[i+1])
+			if val != "" && !filepath.IsAbs(val) && !strings.HasPrefix(val, "~") {
+				return true
+			}
+			i++
+			continue
+		}
+		if isDotRelativePathToken(tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func RemoteEndpointTag(h config.Host) string {
 	fields, _, err := h.TransportFields(true)
 	if err != nil || len(fields) == 0 {
 		return ""
 	}
+	execFields := unwrapEnvFields(fields)
 	payload := strings.Join(fields, "\x00") + "\x01" + cmp.Or(h.Ax, "ax") + "\x01" + h.Shell
+	if transportHasRelativeEnv(fields, execFields) || transportHasRelativeArg(execFields) {
+		if wd, wErr := os.Getwd(); wErr == nil && wd != "" {
+			payload += "\x01wd=" + filepath.Clean(wd)
+		}
+	}
 	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:8])
 }
@@ -219,10 +330,12 @@ func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []
 				p.SessionID = ""
 				wantEP := RemoteEndpointTag(h)
 				epMismatch := p.Endpoint != "" && wantEP != "" && p.Endpoint != wantEP
+				relEnv := transportHasRelativeEnv(fields, execFields)
+				relArg := transportHasRelativeArg(execFields)
 				if !epMismatch {
-					if len(execFields) == len(fields) || (p.Endpoint != "" && p.Endpoint == wantEP) || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id)) {
+					if (p.Endpoint != "" && p.Endpoint == wantEP) || (!relEnv && !relArg && (len(execFields) == len(fields) || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id)))) {
 						attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
-					} else if p.Endpoint == "" && !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id) {
+					} else if p.Endpoint == "" && (relEnv || relArg || !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id)) {
 						attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
 						envUnverified = true
 					}
@@ -865,10 +978,16 @@ func execPathMatches(launchBin, fgBin string) bool {
 	launchHasPath := strings.ContainsAny(launchBin, `/\`)
 	fgHasPath := strings.ContainsAny(fgBin, `/\`)
 	if launchHasPath {
-		return fgHasPath && filepath.Clean(launchBin) == filepath.Clean(fgBin)
+		if !filepath.IsAbs(launchBin) || !filepath.IsAbs(fgBin) {
+			return false
+		}
+		return filepath.Clean(launchBin) == filepath.Clean(fgBin)
 	}
 	if fgHasPath {
-		if resolved, err := exec.LookPath(launchBin); err == nil {
+		if !filepath.IsAbs(fgBin) {
+			return false
+		}
+		if resolved, err := exec.LookPath(launchBin); err == nil && filepath.IsAbs(resolved) {
 			return filepath.Clean(resolved) == filepath.Clean(fgBin)
 		}
 		return false

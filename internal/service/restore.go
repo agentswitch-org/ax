@@ -2062,6 +2062,23 @@ func isPrecededByResumeHint(lines []string, idx int) bool {
 	return false
 }
 
+func isNonLaunchingAXCommand(raw []string) bool {
+	if len(raw) < 2 {
+		return false
+	}
+	sub := raw[1]
+	switch sub {
+	case "kill", "list", "preview", "search", "convert", "archive", "unarchive",
+		"tag", "read", "send", "move", "metrics", "host", "config", "hook", "hookstate",
+		"skill", "adapter", "serve", "connect", "mcp", "bindings", "log", "models",
+		"version", "--version", "help", "-h", "--help":
+		return true
+	case "pick", "new", "attach", "permissions", "fork", "restore":
+		return len(raw) >= 3 && (raw[2] == "--help" || raw[2] == "-h")
+	}
+	return false
+}
+
 func isOpaqueScrollbackAgentCommand(raw []string) bool {
 	if len(raw) == 0 {
 		return false
@@ -2077,21 +2094,7 @@ func isOpaqueScrollbackAgentCommand(raw []string) bool {
 		}
 		return true
 	case "ax":
-		if len(raw) < 2 {
-			return true
-		}
-		if len(raw) >= 3 && (raw[2] == "--help" || raw[2] == "-h") {
-			return false
-		}
-		switch raw[1] {
-		case "list", "preview", "search", "read", "send", "move", "metrics",
-			"host", "config", "hook", "hookstate", "kill", "archive", "unarchive",
-			"tag", "convert", "version", "--version", "-v", "help", "-h", "--help",
-			"log", "skill", "adapter", "bindings", "restore", "serve", "connect",
-			"mcp", "status":
-			return false
-		}
-		return true
+		return !isNonLaunchingAXCommand(raw)
 	}
 	return false
 }
@@ -2128,13 +2131,55 @@ func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 			}
 			return strings.Join(quoted, " ")
 		}
-		id := mux.SessionIDFromCmd(quoteSlice(raw), names)
-		if id == "" && strings.TrimSuffix(strings.ToLower(filepath.Base(raw[0])), ".exe") == "ax" && len(raw) >= 2 {
-			sub := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[1])), ".exe")
-			if sub != "ax" && names[sub] {
-				id = mux.SessionIDFromCmd(quoteSlice(raw[1:]), names)
+		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[0])), ".exe")
+		if bin == "ax" {
+			if isNonLaunchingAXCommand(raw) {
+				continue
 			}
+			id := ""
+			if len(raw) >= 3 && (raw[1] == "attach" || raw[1] == "resume") {
+				if raw[1] == "attach" {
+					detached := false
+					remoteHost := false
+					for _, a := range raw[2:] {
+						if a == "--" {
+							break
+						}
+						if a == "--detach" || a == "-d" {
+							detached = true
+						}
+						if a == "--host" || strings.HasPrefix(a, "--host=") {
+							remoteHost = true
+						}
+					}
+					if detached {
+						continue
+					}
+					if remoteHost {
+						sawUnresolvedAgent = true
+						continue
+					}
+				}
+				id = mux.SessionIDFromCmd(quoteSlice(raw), names)
+			} else if len(raw) >= 2 {
+				sub := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[1])), ".exe")
+				if sub != "ax" && names[sub] {
+					id = mux.SessionIDFromCmd(quoteSlice(raw[1:]), names)
+					if id == "" && !isOpaqueScrollbackAgentCommand(raw[1:]) {
+						continue
+					}
+				}
+			}
+			if id != "" && scrollbackSessionIDRe.MatchString(id) {
+				if !slices.Contains(ids, id) {
+					ids = append(ids, id)
+				}
+				continue
+			}
+			sawUnresolvedAgent = true
+			continue
 		}
+		id := mux.SessionIDFromCmd(quoteSlice(raw), names)
 		if id != "" && scrollbackSessionIDRe.MatchString(id) {
 			if !slices.Contains(ids, id) {
 				ids = append(ids, id)

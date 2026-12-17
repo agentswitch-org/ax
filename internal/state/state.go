@@ -176,8 +176,35 @@ func yoloArgv(argv []string) bool {
 				return true
 			}
 		case "--sandbox", "-s", "--permission-mode":
-			if i+1 < len(argv) && ((arg == "--permission-mode" && argv[i+1] == "bypassPermissions") || (arg != "--permission-mode" && argv[i+1] == "danger-full-access")) {
-				return true
+			if i+1 < len(argv) {
+				if (arg == "--permission-mode" && argv[i+1] == "bypassPermissions") || ((arg == "--sandbox" || (arg == "-s" && !openCode)) && argv[i+1] == "danger-full-access") {
+					return true
+				}
+				i++
+			}
+		case "--session-id", "--session", "--resume", "-r", "--conversation",
+			"--system-prompt", "--append-system-prompt", "--system-prompt-file", "--append-system-prompt-file",
+			"--model", "-m", "--effort", "--reasoning-effort", "--fallback-model",
+			"--agent", "--agents", "--add-dir", "--tools",
+			"--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--allow", "--deny",
+			"--project", "--config", "-c", "--cd", "-C", "--dir", "--cwd",
+			"--profile", "-p", "--prompt", "--ask-for-approval", "-a",
+			"--provider", "--local-provider", "--thinking", "--mode", "--approval-mode",
+			"--extension", "--title", "--max-turns", "--output-format", "--input-format",
+			"--mcp-config", "--settings", "--setting-sources", "--betas", "--json-schema",
+			"--plugin-dir", "--image", "-i", "--output-last-message", "-o", "--color",
+			"--port", "--hostname", "--log-level", "--workspace":
+			if i+1 < len(argv) {
+				i++
+			}
+		case "--skip-git-repo-check", "--standalone", "--no-memory", "--no-subagents",
+			"--disable-web-search", "--no-plan", "--search", "--no-alt-screen", "--no-daemon",
+			"--debug", "--verbose", "-v", "--continue", "--print", "--full-auto",
+			"--no-session-persistence", "--strict-mcp-config", "--ide", "--chrome", "--no-chrome",
+			"--allow-dangerously-skip-permissions":
+		default:
+			if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") {
+				return false
 			}
 		}
 	}

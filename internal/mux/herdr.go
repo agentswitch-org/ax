@@ -275,7 +275,7 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 			inv.Origin, inv.OriginPane = pane.Location, pane.ID
 		}
 		rawByID[pane.ID] = pane
-		if pane.unverifiedStart && !herdrFlattenedCmdHasNoArgs(pane.Start) {
+		if pane.unverifiedStart {
 			addUnv := func(id string) {
 				if id == "" {
 					return
@@ -570,25 +570,33 @@ func herdrVerifiedProcessArgv(pane Pane, procArgv []string) []string {
 	return nil
 }
 
-func herdrFlattenedCmdHasNoArgs(start string) bool {
-	fields := strings.Fields(strings.TrimSpace(start))
-	if len(fields) <= 1 {
-		return true
-	}
-	if len(fields) == 2 && interpreter(filepath.Base(fields[0])) && !strings.HasPrefix(fields[1], "-") {
-		return true
-	}
-	return false
-}
-
 func herdrFlattenedUnverifiedCandidates(start string, names map[string]bool, harnesses []config.Harness) []string {
 	var out []string
 	if cand := sessionIDFromFlattenedPSForConfig(start, names, harnesses); cand != "" {
 		out = append(out, cand)
 	}
-	fields := unwrapEnvFields(strings.Fields(strings.TrimSpace(start)))
+	trimmed := strings.TrimSpace(start)
+	fields := unwrapEnvFields(strings.Fields(trimmed))
+	if len(fields) == 0 {
+		return out
+	}
+	cxMatcher := buildFormatHarnessMatcher(harnesses, "codex")
+	addResumeCands := func(toks []string) {
+		for i := 0; i < len(toks)-1; i++ {
+			if toks[i] == "--" {
+				break
+			}
+			if toks[i] == "resume" {
+				val := sessionArgumentID(toks[i+1])
+				if val != "" && !strings.HasPrefix(val, "-") && !slices.Contains(out, val) {
+					out = append(out, val)
+				}
+			}
+		}
+	}
 	argStart := 1
-	if len(fields) > 1 && interpreter(filepath.Base(fields[0])) {
+	interp := interpreter(filepath.Base(fields[0]))
+	if interp && len(fields) > 1 {
 		if _, idx := interpreterScriptArgIndex(filepath.Base(fields[0]), fields[1:]); idx >= 0 {
 			argStart = idx + 2
 		}
@@ -599,20 +607,27 @@ func herdrFlattenedUnverifiedCandidates(start string, names map[string]bool, har
 				out = append(out, cand)
 			}
 		}
-		if len(fields) > 0 {
-			base := normalizeExecBase(fields[0])
-			cxMatcher := buildFormatHarnessMatcher(harnesses, "codex")
-			if base == "codex" || cxMatcher.execs[base] || (argStart >= 2 && cxMatcher.scriptBases[filepath.Base(fields[argStart-1])]) {
-				for i := argStart; i < len(fields)-1; i++ {
-					if fields[i] == "--" {
-						break
+		base := normalizeExecBase(fields[0])
+		isCodex := base == "codex" || cxMatcher.execs[base]
+		if !isCodex && argStart >= 2 {
+			scriptTok := fields[argStart-1]
+			isCodex = cxMatcher.scriptPaths[filepath.Clean(scriptTok)] || cxMatcher.scriptBases[filepath.Base(scriptTok)]
+		}
+		if isCodex {
+			addResumeCands(fields[argStart:])
+		}
+	}
+	if interp {
+		if hName, _, tail, ambig := matchFlattenedInterpreterScript(trimmed, filepath.Base(fields[0]), fields, harnesses); !ambig && hName != "" {
+			tailFields := strings.Fields(tail)
+			if len(tailFields) > 0 && strings.HasPrefix(tailFields[0], "-") {
+				for _, cand := range scanUnmatchedSpacedCandidateIDs(tail) {
+					if !slices.Contains(out, cand) {
+						out = append(out, cand)
 					}
-					if fields[i] == "resume" {
-						val := sessionArgumentID(fields[i+1])
-						if val != "" && !strings.HasPrefix(val, "-") && !slices.Contains(out, val) {
-							out = append(out, val)
-						}
-					}
+				}
+				if cxMatcher.names[hName] || hName == "codex" {
+					addResumeCands(tailFields)
 				}
 			}
 		}
@@ -677,18 +692,29 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, agent string, hosts []conf
 		if pane.Endpoint != "" && wantEP != "" && pane.Endpoint != wantEP {
 			return false, false
 		}
-		if len(execFields) < len(fields) {
+		if pane.unverifiedStart {
+			if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
+				return false, true
+			}
+			if startMatchesFullTransport(pane.Start, fields, h, remoteID) || (len(execFields) < len(fields) && startMatchesFullTransport(pane.Start, execFields, h, remoteID)) {
+				return false, true
+			}
+			return false, false
+		}
+		relEnv := transportHasRelativeEnv(fields, execFields)
+		relArg := transportHasRelativeArg(execFields)
+		if len(execFields) < len(fields) || relEnv || relArg {
 			if pane.Endpoint != "" && pane.Endpoint == wantEP {
 				return startMatchesFullTransport(pane.Start, execFields, h, remoteID) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
 			}
 			if pane.Endpoint == "" {
-				if startMatchesFullTransport(pane.Start, fields, h, remoteID) {
+				if !relEnv && !relArg && startMatchesFullTransport(pane.Start, fields, h, remoteID) {
 					return true, false
 				}
-				if startHasDifferentEnvTransport(pane.Start, fields, execFields, h, remoteID) {
+				if !relEnv && !relArg && startHasDifferentEnvTransport(pane.Start, fields, execFields, h, remoteID) {
 					return false, false
 				}
-				if startMatchesFullTransport(pane.Start, execFields, h, remoteID) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
+				if startMatchesFullTransport(pane.Start, fields, h, remoteID) || startMatchesFullTransport(pane.Start, execFields, h, remoteID) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 					return false, true
 				}
 			}
@@ -778,22 +804,37 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 		return pane
 	}
 	cmdID := herdrPaneCmdSessionID(pane, procArgv, names, nil)
-	unverifiedArgs := pane.unverifiedStart && !herdrFlattenedCmdHasNoArgs(pane.Start)
 	if cmdID != "" && !isOpenCodePane(pane, names) && pane.Agent != "grok" {
 		pane.SessionID = cmdID
 	}
-	if !unverifiedArgs {
-		if entry, ok := running[tag]; ok && live.Running(entry) && (pane.PID == 0 || pane.PID == entry.PID) && (cmdID == "" || cmdID == tag) {
-			pane.Tag = tag
-			if pane.PID == 0 {
-				pane.PID, pane.Cmd = entry.PID, cmp.Or(p.Agent, filepath.Base(entry.Cmd))
-			}
+	entryMatchesPane := func(entry live.Entry) bool {
+		if !live.Running(entry) {
+			return false
 		}
-		if session := herdrReportedID(p); session != "" && !strings.Contains(tag, "/") && pane.Agent != "" && (pane.PID == 0 || pane.Harness(names) != "") {
-			if cmdID == "" || cmdID == session {
-				pane.Tag = session
-				pane.Cmd = cmp.Or(pane.Agent, pane.Cmd)
-			}
+		if pane.PID == 0 {
+			return true
+		}
+		if pane.PID != entry.PID {
+			return false
+		}
+		if len(procArgv) > 0 {
+			return registeredEntryMatchesArgv(entry.Cmd, procArgv) || cmdID != ""
+		}
+		if pane.unverifiedStart {
+			return registeredEntryMatchesFlattenedArgs(entry.Cmd, pane.Start)
+		}
+		return true
+	}
+	if entry, ok := running[tag]; ok && entryMatchesPane(entry) && (cmdID == "" || cmdID == tag) {
+		pane.Tag = tag
+		if pane.PID == 0 {
+			pane.PID, pane.Cmd = entry.PID, cmp.Or(p.Agent, filepath.Base(entry.Cmd))
+		}
+	}
+	if session := herdrReportedID(p); session != "" && !strings.Contains(tag, "/") && pane.Agent != "" && (pane.PID == 0 || pane.Harness(names) != "") {
+		if pane.PID == 0 || cmdID == session || (running[session].PID > 0 && entryMatchesPane(running[session])) {
+			pane.Tag = session
+			pane.Cmd = cmp.Or(pane.Agent, pane.Cmd)
 		}
 	}
 	tokHarness := strings.TrimSpace(p.Tokens["ax_harness"])
@@ -1344,7 +1385,7 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 	if cmdID != "" {
 		return cmdID == agent, false
 	}
-	if pane.unverifiedStart && !herdrFlattenedCmdHasNoArgs(pane.Start) {
+	if pane.unverifiedStart {
 		if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 			return true, false
 		}
@@ -1355,6 +1396,9 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 		isAgentCandidate := pane.Harness(names) != "" || interpreter(pane.Cmd) || semverBinaryName(normalizeExecBase(pane.Cmd))
 		if !isAgentCandidate {
 			return false, false
+		}
+		if entry, ok := running[agent]; ok && live.Running(entry) && pane.PID > 0 && pane.PID == entry.PID && registeredEntryMatchesFlattenedArgs(entry.Cmd, pane.Start) {
+			return true, false
 		}
 		if repID == agent || rawTag == agent {
 			return false, true
@@ -1371,6 +1415,12 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 		return false, false
 	}
 	if repID != "" {
+		if pane.PID > 0 {
+			if repID == agent {
+				return false, true
+			}
+			return false, false
+		}
 		return repID == agent, false
 	}
 	if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {

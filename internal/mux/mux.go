@@ -1019,6 +1019,9 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 	base := normalizeExecBase(effective)
 	isOC := effective == "opencode" || ocMatcher.names[effective] || ocMatcher.execs[base] || ocMatcher.scriptBases[filepath.Base(effective)]
 	allowResumeSub := ax || base == "codex" || cxMatcher.names[effective] || cxMatcher.execs[base] || cxMatcher.scriptBases[filepath.Base(effective)]
+	if ax && (len(args) == 0 || (args[0] != "attach" && args[0] != "resume")) {
+		return "", true
+	}
 	id := ""
 	seenPositional := false
 	for i := 0; i < len(args); i++ {

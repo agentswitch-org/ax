@@ -4039,12 +4039,17 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 
 	for _, cmd := range []string{
 		"$ codex resume " + idA + "\n$ ax codex\n$ ",
+		"$ codex resume " + idA + "\n$ ax status\n$ ",
 		"$ codex resume " + idA + "\n$ ax custom-harness resume " + idB + "\n$ ",
 		"$ codex resume " + idA + "\n$ ax \"fix the bug\"\n$ ",
 		"$ sh -ec 'false; exec codex resume " + idB + "'\n$ ",
 		"$ sh -c 'set -e; false; exec codex resume " + idB + "'\n$ ",
 		"$ sh -uc 'echo \"$MISSING\"; codex resume " + idB + "'\n$ ",
+		"$ sh -uc 'exec codex resume " + idB + " \"$MISSING\"'\n$ ",
+		"$ sh -uc 'FOO=\"$MISSING\" codex resume " + idB + "'\n$ ",
+		"$ sh -c 'set -u; codex resume " + idB + " \"$MISSING\"'\n$ ",
 		"$ sh -c 'set -e; (false); codex resume " + idB + "'\n$ ",
+		"$ ax send " + idA + " explain --resume " + idB + "\n$ ",
 	} {
 		rm.scrollbacks["%10"] = cmd
 		planStop, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -4052,17 +4057,22 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(planStop.Restorable) != 0 {
-			t.Fatalf("cmd=%q: expected ax native launch / errexit / nounset to stop inference, got %+v", cmd, planStop.Restorable)
+			t.Fatalf("cmd=%q: expected ax native launch / errexit / nounset / ax send not to restore wrong session, got %+v", cmd, planStop.Restorable)
 		}
 	}
 
-	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n$ ax list\n$ "
-	planAxList, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(planAxList.Restorable) != 1 || planAxList.Restorable[0].SessionID != idA {
-		t.Fatalf("expected read-only ax list after codex resume A to still restore A, got %+v", planAxList.Restorable)
+	for _, cmd := range []string{
+		"$ codex resume " + idA + "\n$ ax list\n$ ",
+		"$ codex resume " + idA + "\n$ ax send " + idA + " explain --resume " + idB + "\n$ ",
+	} {
+		rm.scrollbacks["%10"] = cmd
+		planAxRO, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planAxRO.Restorable) != 1 || planAxRO.Restorable[0].SessionID != idA {
+			t.Fatalf("cmd=%q: expected non-launching ax verb after codex resume A to still restore A, got %+v", cmd, planAxRO.Restorable)
+		}
 	}
 
 	for _, cmd := range []string{

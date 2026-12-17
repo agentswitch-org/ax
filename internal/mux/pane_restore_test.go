@@ -3023,3 +3023,134 @@ func TestCodexRoundTwentyFiveHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundTwentySixHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("herdr-bare-claude-with-stale-metadata-never-routes-without-pid-proof", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		names := map[string]bool{"claude": true}
+		harnesses := []config.Harness{{Name: "claude", Format: "claude", Launch: "claude"}}
+		rawA := herdrPane{
+			ID:           "p13",
+			Agent:        "claude",
+			AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"},
+			Tokens:       map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a"))},
+		}
+		infoBare := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     562,
+				Name:    "claude",
+				Cmdline: "claude",
+			}},
+		}
+		pane := herdrInventoryPane(rawA, infoBare, names, nil, nil)
+		pane.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t13"}
+		inv := Inventory{Windows: map[string]LocationRecord{pane.Location.Key(): {Location: pane.Location}}}
+		inv.Finalize([]Pane{pane}, names, harnesses)
+		if inv.Panes[0].Tag != "" || inv.Panes[0].SessionID != "" {
+			t.Fatalf("expected bare Cmdline claude with stale AgentSession=sess-a and no PID proof not to assign Tag/SessionID, got %+v", inv.Panes[0])
+		}
+		if ownsA, unvA := herdrPaneOwnsSessionStatus(inv.Panes[0], rawA, "sess-a", names, harnesses, nil, nil); ownsA || !unvA {
+			t.Fatalf("expected bare claude with stale AgentSession=sess-a to fail closed as unverified for restore, got owns=%v unv=%v", ownsA, unvA)
+		}
+	})
+
+	t.Run("herdr-flattened-remote-transport-never-reports-live", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		host := config.Host{Name: "podbox", Transport: "kubectl exec -it pod --", RawArgv: true}
+		rawRem := herdrPane{
+			ID:     "p14",
+			Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("podbox/rem-1"))},
+		}
+		infoFlat := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     563,
+				Name:    "kubectl",
+				Cmdline: "kubectl exec -it pod -- ax attach rem-1",
+			}},
+		}
+		pane := herdrInventoryPane(rawRem, infoFlat, map[string]bool{"claude": true}, []config.Host{host}, nil)
+		if pane.Tag != "" {
+			t.Fatalf("expected flattened Cmdline-only remote transport not to bind pane.Tag, got %+v", pane)
+		}
+		if owns, unv := herdrPaneOwnsSessionStatus(pane, rawRem, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{host}, nil); owns || !unv {
+			t.Fatalf("expected flattened Cmdline-only remote transport to fail closed as unverified (not ErrAlreadyLive), got owns=%v unv=%v", owns, unv)
+		}
+	})
+
+	t.Run("herdr-codex-configured-absolute-script-path-fails-closed", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		names := map[string]bool{"codex": true, "node": true}
+		harnesses := []config.Harness{{Name: "codex", Format: "codex", Launch: "node /opt/codex/cli.js"}}
+		rawA := herdrPane{
+			ID:           "p15",
+			Agent:        "codex",
+			AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"},
+		}
+		infoB := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     564,
+				Name:    "node",
+				Cmdline: "node /opt/codex/cli.js -c model=o3 resume sess-b",
+			}},
+		}
+		pane := herdrInventoryPane(rawA, infoB, names, nil, nil)
+		if ownsB, unvB := herdrPaneOwnsSessionStatus(pane, rawA, "sess-b", names, harnesses, nil, nil); ownsB || !unvB {
+			t.Fatalf("expected configured absolute script node /opt/codex/cli.js -c ... resume sess-b to fail closed as unverified, got owns=%v unv=%v", ownsB, unvB)
+		}
+	})
+
+	t.Run("tmux-relative-exec-path-and-relative-kubeconfig-without-cd-fail-closed", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		harnesses := []config.Harness{{Name: "agent", Format: "pi", Launch: "./agent"}}
+		names := map[string]bool{"agent": true}
+		if err := live.StartDirect("sess-a", pid, "./agent"); err != nil {
+			t.Fatal(err)
+		}
+		processArgvFn = func(p int) []string {
+			if p == pid {
+				return []string{"./agent"}
+			}
+			return nil
+		}
+		relPane := Pane{ID: "%1", Cmd: "agent", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&relPane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&relPane, strconv.Itoa(pid)+" 500 500 ./agent\n", names, harnesses, "")
+		if relPane.SessionID != "" {
+			t.Fatalf("expected relative executable path ./agent not to authenticate across cwd changes, got %q", relPane.SessionID)
+		}
+
+		relHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./config kubectl exec -it pod --", RawArgv: true}
+		directStart := "env KUBECONFIG=./config kubectl exec -it pod -- ax attach rem-1"
+		legacyPane := Pane{ID: "%2", Cmd: "kubectl", Start: directStart, Tag: "podbox/rem-1"}
+		_, _, envUnv := prepareTmuxForegroundForConfig(&legacyPane, map[string]bool{"claude": true}, nil, []config.Host{relHost})
+		if !envUnv {
+			t.Fatalf("expected legacy pane with relative KUBECONFIG=./config without cd to fail closed as envUnverified, got envUnv=%v", envUnv)
+		}
+	})
+}
