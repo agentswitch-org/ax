@@ -2535,7 +2535,23 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 	key := session.Key(sess)
 	var livePane mux.Pane
 	if inv != nil {
-		livePane = inv.LiveSessions[key]
+		if sess.LivePane != "" {
+			if p, nErr := adopt.NativePane(inv, key, cfg.HarnessNames()); nErr == nil {
+				livePane = p
+			}
+		} else if p, ok := mux.SessionPane(inv.Panes, key); ok {
+			if sess.Host != "" || sess.Harness == "" || p.SessionVerified || mux.PaneCmdMayOwnHarnessForConfig(p, sess.Harness, cfg.HarnessNames(), cfg.Harnesses) {
+				livePane = p
+			}
+		} else if locators[key] != "" {
+			entry := live.Snapshot()[key]
+			for _, candidate := range inv.Panes {
+				if candidate.Locator == locators[key] && mux.PaneMatchesRegisteredEntry(candidate, entry, sess.Harness, cfg.HarnessNames(), cfg.Harnesses) {
+					livePane = candidate
+					break
+				}
+			}
+		}
 	}
 	if placer, ok := m.(mux.AgentPlacer); ok {
 		req := mux.AgentPlacement{

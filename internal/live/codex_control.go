@@ -61,6 +61,14 @@ var codexLoadedCache = struct {
 // loaded threads. Results are briefly cached per socket to avoid repeated dials
 // during discovery ticks.
 func CodexLoadedThreads(harnesses []config.Harness) []CodexLoadedThread {
+	return codexLoadedThreads(harnesses, true)
+}
+
+func CodexLoadedThreadsFresh(harnesses []config.Harness) []CodexLoadedThread {
+	return codexLoadedThreads(harnesses, false)
+}
+
+func codexLoadedThreads(harnesses []config.Harness, useCache bool) []CodexLoadedThread {
 	seenSock := map[string]bool{}
 	var out []CodexLoadedThread
 	for _, h := range harnesses {
@@ -73,10 +81,30 @@ func CodexLoadedThreads(harnesses []config.Harness) []CodexLoadedThread {
 				continue
 			}
 			seenSock[socket] = true
-			out = append(out, cachedCodexLoadedThreads(socket)...)
+			if useCache {
+				out = append(out, cachedCodexLoadedThreads(socket)...)
+			} else {
+				out = append(out, freshCodexLoadedThreads(socket)...)
+			}
 		}
 	}
 	return out
+}
+
+func freshCodexLoadedThreads(socket string) []CodexLoadedThread {
+	threads, err := ReadCodexLoadedThreads(socket)
+	codexLoadedCache.Lock()
+	if err != nil {
+		delete(codexLoadedCache.bySocket, socket)
+		codexLoadedCache.Unlock()
+		return nil
+	}
+	if len(codexLoadedCache.bySocket) >= 32 {
+		clear(codexLoadedCache.bySocket)
+	}
+	codexLoadedCache.bySocket[socket] = codexLoadedCacheEntry{at: time.Now(), threads: threads}
+	codexLoadedCache.Unlock()
+	return threads
 }
 
 func cachedCodexLoadedThreads(socket string) []CodexLoadedThread {

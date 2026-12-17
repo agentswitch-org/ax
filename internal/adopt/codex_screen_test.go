@@ -1,14 +1,20 @@
 package adopt
 
 import (
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/gorilla/websocket"
 )
 
 const codexReady = "› Ask anything\n\n  GPT-6.3-Astra xhigh · ~/work · Review findings\n  ← for agents · ? for shortcuts      ⚠ 1 warning · f2 to view"
@@ -437,5 +443,100 @@ func TestCodexScreenBadgeShapedTitleFailsClosed(t *testing.T) {
 	}
 	if err := VerifyPaneSession(mShortCompete, p, idPlanLit, map[string]bool{"codex": true}); err == nil {
 		t.Fatal("expected VerifyPaneSession to reject Plan…  50% left when Plan migration is also loaded")
+	}
+}
+
+func TestCodexRoundFortyFourVerifyCodexScreenTextBypassesLoadedThreadCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix control socket")
+	}
+	const (
+		idA = "01a268ed-1e67-7941-a666-6b71533ed6a1"
+		idB = "01a26890-1de5-7dc2-9a42-dc4a40ea31b2"
+	)
+	tmpRoot, err := os.MkdirTemp("/tmp", "axc44")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpRoot)
+	sockDir := filepath.Join(tmpRoot, "app-server-control")
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(sockDir, "app-server-control.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	var mu sync.Mutex
+	loadedIDs := []string{idA}
+	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for {
+			var q struct {
+				ID     int
+				Method string
+				Params map[string]any
+			}
+			if ws.ReadJSON(&q) != nil {
+				return
+			}
+			switch q.Method {
+			case "initialized":
+				continue
+			case "initialize":
+				_ = ws.WriteJSON(map[string]any{"id": q.ID, "result": map[string]any{}})
+			case "thread/loaded/list":
+				mu.Lock()
+				ids := append([]string(nil), loadedIDs...)
+				mu.Unlock()
+				_ = ws.WriteJSON(map[string]any{"id": q.ID, "result": map[string]any{"data": ids}})
+			case "thread/read":
+				tid, _ := q.Params["threadId"].(string)
+				_ = ws.WriteJSON(map[string]any{"id": q.ID, "result": map[string]any{
+					"thread": map[string]any{"id": tid, "name": "Shared Title", "cwd": cwd},
+				}})
+			}
+		}
+	})}
+	go srv.Serve(l)
+	defer srv.Close()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", tmpRoot)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[[harness]]\nname = \"codex\"\nformat = \"codex\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", cfgPath)
+	oldFn := codexLoadedThreadsFn
+	codexLoadedThreadsFn = nil
+	t.Cleanup(func() { codexLoadedThreadsFn = oldFn })
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	primed := live.CodexLoadedThreads(cfg.Harnesses)
+	if len(primed) != 1 || primed[0].ID != idA {
+		t.Fatalf("expected primed cache to hold only idA, got %+v", primed)
+	}
+	screen := "› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/work · Shared Title\n  ← for agents · ? for shortcuts"
+	if !VerifyCodexScreenText(screen, cwd, idA) {
+		t.Fatal("expected VerifyCodexScreenText to accept unique idA before idB becomes active")
+	}
+	mu.Lock()
+	loadedIDs = []string{idA, idB}
+	mu.Unlock()
+	if cached := live.CodexLoadedThreads(cfg.Harnesses); len(cached) != 1 {
+		t.Fatalf("expected cached CodexLoadedThreads to still hold stale 1-thread entry within TTL, got %+v", cached)
+	}
+	if VerifyCodexScreenText(screen, cwd, idA) {
+		t.Fatal("expected VerifyCodexScreenText to bypass 2s cache and reject ambiguous Shared Title once idB is loaded")
 	}
 }

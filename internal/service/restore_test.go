@@ -4842,5 +4842,21 @@ func TestCodexRoundFortyOneDynamicPathEnvPStopsScrollbackFallback(t *testing.T) 
 		if id, _, _ := matchSessionFromScrollback(relScrollback, "", rootSessions); id != "" {
 			t.Fatalf("expected relative PATH=usr/bin with unknown pane cwd to stop inference instead of falling back to older A, got %q", id)
 		}
+		usrSessions := map[string]session.Session{
+			uuidA: {Details: session.Details{ID: uuidA, Harness: "codex", Dir: "/usr"}},
+			uuidB: {Details: session.Details{ID: uuidB, Harness: "codex", Dir: "/usr"}},
+		}
+		relCdScrollback := "$ codex resume " + uuidA + "\n$ cd usr && PATH=bin env -P /opt/bin codex resume " + uuidB
+		if id, _, _ := matchSessionFromScrollback(relCdScrollback, "/usr", usrSessions); id != "" {
+			t.Fatalf("expected relative cd usr not to be double-applied against final cwd /usr or fall back to older A, got %q", id)
+		}
+		absCdScrollback := "$ codex resume " + uuidA + "\n$ cd /usr && PATH=bin env -P /opt/bin codex resume " + uuidB
+		if id, _, _ := matchSessionFromScrollback(absCdScrollback, "/usr", usrSessions); id != uuidB {
+			t.Fatalf("expected absolute cd /usr && PATH=bin env -P to resolve BSD /usr/bin/env and select newer B, got %q", id)
+		}
+		laterCdScrollback := "$ codex resume " + uuidA + "\n$ PATH=usr/bin env -P /opt/bin codex resume " + uuidB + "\n$ cd /tmp"
+		if id, _, _ := matchSessionFromScrollback(laterCdScrollback, "/tmp", sessions); id != "" {
+			t.Fatalf("expected lower cd /tmp line to invalidate pane cwd for earlier relative PATH line instead of falling back to A, got %q", id)
+		}
 	}
 }

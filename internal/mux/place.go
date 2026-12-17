@@ -266,29 +266,43 @@ func (t tmux) PlaceAgentPane(dst Location, a AgentPlacement) (Location, string, 
 					return Location{}, "", fmt.Errorf("source pane %s endpoint changed before move", a.Pane)
 				}
 			} else {
-				if livePane.SessionID == a.Agent {
-					a.AllowMismatchedTag = true
-				} else if livePane.SessionID != "" {
-					if a.VerifyScreen != nil && !livePane.SessionVerified && isCodexPaneForConfig(livePane, nil, cfg.Harnesses) && a.NativePID > 0 && livePane.PID == a.NativePID {
+				harnessNames := cfg.HarnessNames()
+				if a.VerifyScreen != nil {
+					if livePane.SessionVerified {
+						if livePane.SessionID != a.Agent {
+							return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
+						}
+						a.AllowMismatchedTag = true
+					} else if isCodexPaneForConfig(livePane, harnessNames, cfg.Harnesses) && a.NativePID > 0 && livePane.PID == a.NativePID {
 						screenText, sErr := t.ReadScreen(a.Pane)
 						if sErr != nil || !a.VerifyScreen(screenText, livePane.Cwd) {
 							return Location{}, "", fmt.Errorf("source pane %s no longer displays Session %q", a.Pane, a.Agent)
 						}
 						a.AllowMismatchedTag = true
 					} else {
-						return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
+						return Location{}, "", fmt.Errorf("source pane %s no longer displays Session %q", a.Pane, a.Agent)
 					}
 				} else {
-					if isOpenCodePaneForConfig(livePane, nil, cfg.Harnesses) || isFormatPaneForConfig(livePane, nil, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
-						return Location{}, "", fmt.Errorf("source pane %s has no active Session", a.Pane)
+					if a.Harness != "" && !livePane.SessionVerified && !PaneCmdMayOwnHarnessForConfig(livePane, a.Harness, harnessNames, cfg.Harnesses) {
+						return Location{}, "", fmt.Errorf("source pane %s is no longer running harness %q", a.Pane, a.Harness)
 					}
-					if livePane.Tag != "" && livePane.Tag != a.Agent {
+					if livePane.SessionID == a.Agent {
+						a.AllowMismatchedTag = true
+					} else if livePane.SessionID != "" {
 						return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
-					}
-					if a.Harness != "" && !PaneCmdMayOwnTag(livePane, cfg.HarnessNames()) {
-						entry := live.Snapshot()[a.Agent]
-						if !live.Running(entry) || livePane.PID != entry.PID {
-							return Location{}, "", fmt.Errorf("source pane %s is no longer running harness %q", a.Pane, a.Harness)
+					} else {
+						if isOpenCodePaneForConfig(livePane, harnessNames, cfg.Harnesses) || isFormatPaneForConfig(livePane, harnessNames, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
+							return Location{}, "", fmt.Errorf("source pane %s has no active Session", a.Pane)
+						}
+						if livePane.Tag != "" && livePane.Tag != a.Agent {
+							return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
+						}
+						if livePane.Tag == a.Agent {
+							if livePane.fgRejected || livePane.paneUnverified || livePane.paneUnverifiedPi {
+								return Location{}, "", fmt.Errorf("source pane %s has no active Session", a.Pane)
+							}
+						} else if !PaneMatchesRegisteredEntry(livePane, live.Snapshot()[a.Agent], a.Harness, harnessNames, cfg.Harnesses) {
+							return Location{}, "", fmt.Errorf("source pane %s does not identify Session %q", a.Pane, a.Agent)
 						}
 					}
 				}

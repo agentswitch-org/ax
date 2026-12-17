@@ -2202,7 +2202,7 @@ func scrollbackResumeCommandIDs(line, paneCwd string) ([]string, bool, bool) {
 	if cmdText == "" {
 		return nil, hasPrompt, false
 	}
-	commands, safe, opaque, err := shell.ScrollbackResumeCommandsInDir(cmdText, paneCwd)
+	commands, safe, opaque, err := shell.ScrollbackResumeCommandsInFinalDir(cmdText, paneCwd)
 	if err != nil {
 		return nil, hasPrompt, false
 	}
@@ -2342,6 +2342,7 @@ func matchSessionFromScrollback(
 	clean := view.StripANSI(raw)
 	lines := strings.Split(clean, "\n")
 
+	effectiveCwd := paneCwd
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" || strings.HasPrefix(line, `"`) || strings.HasPrefix(line, "{") {
@@ -2358,7 +2359,7 @@ func matchSessionFromScrollback(
 			return id, "matched session id in resurrected scrollback", true
 		}
 		if !isCodexTUIPromptOrStatusLine(line) {
-			ids, hasPrompt, ambiguous := scrollbackResumeCommandIDs(line, paneCwd)
+			ids, hasPrompt, ambiguous := scrollbackResumeCommandIDs(line, effectiveCwd)
 			if hasPrompt || isPrecededByResumeHint(lines, i) {
 				if ambiguous {
 					return "", "", true
@@ -2370,6 +2371,11 @@ func matchSessionFromScrollback(
 						return "", "", true
 					}
 					return id, "matched session id in resurrected scrollback", true
+				}
+				if hasPrompt && effectiveCwd != "" {
+					if cmdText, _ := stripScrollbackPromptPrefix(line); cmdText != "" && shell.ScrollbackLineMayMutateDir(cmdText) {
+						effectiveCwd = ""
+					}
 				}
 			}
 			if paneCwd != "" && scrollbackCodexLineRe.MatchString(line) {

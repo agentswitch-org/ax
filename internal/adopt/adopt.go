@@ -21,12 +21,18 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
-var codexLoadedThreadsFn = loadCodexLoadedThreads
+var codexLoadedThreadsFn func() []live.CodexLoadedThread
 
-func loadCodexLoadedThreads() []live.CodexLoadedThread {
+func fetchCodexLoadedThreads(fresh bool) []live.CodexLoadedThread {
+	if codexLoadedThreadsFn != nil {
+		return codexLoadedThreadsFn()
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return nil
+	}
+	if fresh {
+		return live.CodexLoadedThreadsFresh(cfg.Harnesses)
 	}
 	return live.CodexLoadedThreads(cfg.Harnesses)
 }
@@ -365,7 +371,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 		if needCodexLoaded {
 			codexLoadedFetched = true
 			wg.Go(func() {
-				codexLoaded = codexLoadedThreadsFn()
+				codexLoaded = fetchCodexLoadedThreads(false)
 			})
 		}
 		if len(screenTasks) == 1 {
@@ -432,7 +438,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			resolvedID := sample.threadID
 			if parser == "codex" && !p.SessionVerified && resolvedID == "" && len(sample.threadTitles) > 0 && p.Cwd != "" && hasLocalCodex {
 				if !codexLoadedFetched {
-					codexLoaded = codexLoadedThreadsFn()
+					codexLoaded = fetchCodexLoadedThreads(false)
 					codexLoadedFetched = true
 				}
 				resolvedID = matchCodexLoadedThreadCandidates(codexLoaded, p.Cwd, sample.threadTitles)
@@ -636,7 +642,7 @@ func CodexScreenThreadID(mx mux.Multiplexer, p mux.Pane, names map[string]bool) 
 	sample := codexScreen(text)
 	resolvedID := sample.threadID
 	if !p.SessionVerified && resolvedID == "" && len(sample.threadTitles) > 0 && p.Cwd != "" {
-		resolvedID = matchCodexLoadedThreadCandidates(codexLoadedThreadsFn(), p.Cwd, sample.threadTitles)
+		resolvedID = matchCodexLoadedThreadCandidates(fetchCodexLoadedThreads(true), p.Cwd, sample.threadTitles)
 	}
 	return resolvedID, nil
 }
@@ -648,7 +654,7 @@ func VerifyCodexScreenText(text, cwd, wantID string) bool {
 	sample := codexScreen(text)
 	resolvedID := sample.threadID
 	if resolvedID == "" && len(sample.threadTitles) > 0 && cwd != "" {
-		resolvedID = matchCodexLoadedThreadCandidates(codexLoadedThreadsFn(), cwd, sample.threadTitles)
+		resolvedID = matchCodexLoadedThreadCandidates(fetchCodexLoadedThreads(true), cwd, sample.threadTitles)
 	}
 	return resolvedID == wantID
 }

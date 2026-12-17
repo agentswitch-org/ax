@@ -199,6 +199,10 @@ func (t desktopTerminal) pane(loc Location, names map[string]bool) Pane {
 }
 
 func (t desktopTerminal) paneWithHosts(loc Location, names map[string]bool, hosts []config.Host) Pane {
+	return t.paneWithConfigAndHosts(loc, names, nil, hosts)
+}
+
+func (t desktopTerminal) paneWithConfigAndHosts(loc Location, names map[string]bool, harnesses []config.Harness, hosts []config.Host) Pane {
 	p := Pane{ID: t.Address, Locator: t.Address, Window: loc.WindowID, Location: loc, Cwd: t.Cwd, Endpoint: strings.TrimSpace(t.Labels[desktopEndpoint])}
 	f := t.Foreground
 	if f == nil || f.PID <= 0 {
@@ -230,7 +234,7 @@ func (t desktopTerminal) paneWithHosts(loc Location, names map[string]bool, host
 		}
 		return p
 	}
-	p.SessionID = paneSessionID(p, names, true)
+	p.SessionID = paneSessionIDForConfig(p, names, harnesses, true)
 	return p
 }
 
@@ -322,7 +326,7 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 		if menus[t.Address] || (!shown && t.Labels[desktopAgent] == "" && t.Labels["herdr.space"] == "") {
 			continue
 		}
-		p := t.paneWithHosts(loc, names, hosts)
+		p := t.paneWithConfigAndHosts(loc, names, cfg.Harnesses, hosts)
 		if p.paneUnverified && p.Tag != "" {
 			if s.unverifiedTags == nil {
 				s.unverifiedTags = map[string]bool{}
@@ -348,7 +352,32 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 			}
 		}
 		if id := registered[p.PID]; id != "" && !p.Shell() && live.Running(running[id]) {
-			p.SessionID = cmp.Or(p.SessionID, id)
+			allowRegistered := paneCmdMayOwnTagForConfig(p, names, cfg.Harnesses)
+			if allowRegistered && t.Foreground != nil && len(t.Foreground.Argv) > 0 {
+				fgArgv := t.Foreground.Argv
+				stripped := fgArgv
+				if len(stripped) > 1 && !names[filepath.Base(stripped[0])] && names[filepath.Base(stripped[1])] {
+					stripped = stripped[1:]
+				}
+				if !registeredEntryMatchesArgv(running[id].Cmd, fgArgv) && (len(stripped) == len(fgArgv) || !registeredEntryMatchesArgv(running[id].Cmd, stripped)) {
+					allowRegistered = false
+				}
+			}
+			if allowRegistered && isOpenCodePaneForConfig(p, names, cfg.Harnesses) {
+				if _, observed := live.OpenCodeRoute(p.PID); observed {
+					allowRegistered = false
+				}
+			}
+			if allowRegistered && (isFormatPaneForConfig(p, names, cfg.Harnesses, "pi") || p.Agent == "pi") {
+				if p.paneUnverifiedPi {
+					allowRegistered = false
+				} else if launch, active, fresh := live.PiRouteStatus(p.PID); launch != "" && (!fresh || active != id) {
+					allowRegistered = false
+				}
+			}
+			if allowRegistered {
+				p.SessionID = cmp.Or(p.SessionID, id)
+			}
 			if p.AgentName == "" {
 				p.AgentName = piLaunchName(running[id].Cmd)
 			}

@@ -546,6 +546,111 @@ func ScrollbackResumeCommandsInDir(source, dir string) ([][]string, bool, bool, 
 	return scrollbackResumeCommands(source, 0, false, false, initEnv)
 }
 
+func fileHasTopLevelDirMutation(file *syntax.File) bool {
+	if file == nil {
+		return false
+	}
+	mutates := false
+	var walkStmt func(*syntax.Stmt)
+	var walkCmd func(syntax.Command)
+	walkStmt = func(stmt *syntax.Stmt) {
+		if mutates || stmt == nil || stmt.Cmd == nil {
+			return
+		}
+		walkCmd(stmt.Cmd)
+	}
+	walkCmd = func(cmd syntax.Command) {
+		if mutates || cmd == nil {
+			return
+		}
+		switch node := cmd.(type) {
+		case *syntax.BinaryCmd:
+			walkStmt(node.X)
+			walkStmt(node.Y)
+		case *syntax.Block:
+			for _, s := range node.Stmts {
+				walkStmt(s)
+			}
+		case *syntax.Subshell:
+			return
+		case *syntax.TimeClause:
+			walkStmt(node.Stmt)
+		case *syntax.IfClause:
+			for cur := node; cur != nil; cur = cur.Else {
+				for _, s := range cur.Cond {
+					walkStmt(s)
+				}
+				for _, s := range cur.Then {
+					walkStmt(s)
+				}
+			}
+		case *syntax.WhileClause:
+			for _, s := range node.Cond {
+				walkStmt(s)
+			}
+			for _, s := range node.Do {
+				walkStmt(s)
+			}
+		case *syntax.ForClause:
+			for _, s := range node.Do {
+				walkStmt(s)
+			}
+		case *syntax.CaseClause:
+			for _, item := range node.Items {
+				for _, s := range item.Stmts {
+					walkStmt(s)
+				}
+			}
+		case *syntax.CallExpr:
+			if len(node.Args) == 0 {
+				return
+			}
+			argv := make([]string, len(node.Args))
+			for i, w := range node.Args {
+				argv[i] = literalWord(w)
+			}
+			idx, ok := unwrapBuiltinOrCommandIdx(argv)
+			if !ok {
+				return
+			}
+			if _, lit := staticWord(node.Args[idx]); !lit {
+				mutates = true
+				return
+			}
+			switch filepath.Base(argv[idx]) {
+			case "cd", "pushd", "popd", "eval", "source", ".":
+				mutates = true
+			}
+		}
+	}
+	for _, stmt := range file.Stmts {
+		walkStmt(stmt)
+	}
+	return mutates
+}
+
+func ScrollbackLineMayMutateDir(source string) bool {
+	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
+	if err != nil {
+		return true
+	}
+	return fileHasTopLevelDirMutation(file)
+}
+
+func ScrollbackResumeCommandsInFinalDir(source, finalDir string) ([][]string, bool, bool, error) {
+	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
+	if err != nil {
+		return nil, false, false, err
+	}
+	var initEnv shellEnvState
+	if trimmed := strings.TrimSpace(finalDir); trimmed != "" && !fileHasTopLevelDirMutation(file) {
+		initEnv.curWD = filepath.Clean(trimmed)
+	} else {
+		initEnv.unknownWD = true
+	}
+	return scrollbackResumeCommands(source, 0, false, false, initEnv)
+}
+
 func unwrapExecEnvPrefixesIdx(argv []string) (int, bool) {
 	return unwrapExecEnvPrefixesIdxWithState(argv, shellEnvState{})
 }
@@ -816,6 +921,10 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 						st.envSt.curWD = ""
 						st.envSt.unknownWD = true
 					}
+					return false
+				case "pushd", "popd":
+					st.envSt.curWD = ""
+					st.envSt.unknownWD = true
 					return false
 				case "eval":
 					safe = false

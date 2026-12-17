@@ -1002,7 +1002,10 @@ func paneMatchesUnverifiedSession(p Pane, sessionID string, unverifiedTags map[s
 	if p.paneUnverifiedIDs != "" {
 		return p.hasUnverifiedID(sessionID)
 	}
-	return p.Tag == "" || p.Tag == sessionID
+	if p.Tag != "" {
+		return p.Tag == sessionID
+	}
+	return p.Start != "" && strings.Contains(p.Start, restoreWrapperMarker(sessionID))
 }
 
 func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
@@ -1086,7 +1089,6 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			}
 		}
 		liveUnpinnedPanes := map[paneEndpointKey]bool{}
-		liveUnverifiedEmptyTagPanes := map[paneIDKey]bool{}
 		for _, row := range inv.Windows {
 			for _, pr := range row.Panes {
 				if row.Instance != "" && pr.PaneID != "" && pr.Endpoint == "" && strings.Contains(pr.SessionID, "/") {
@@ -1109,8 +1111,6 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 						}
 					} else if strings.Contains(p.Tag, "/") && inv.unverifiedTags[p.Tag] {
 						liveUnpinnedPanes[paneEndpointKey{p.Location.Instance, p.ID, p.Tag}] = true
-					} else if p.Tag == "" && p.paneUnverified {
-						liveUnverifiedEmptyTagPanes[paneIDKey{p.Location.Instance, p.ID}] = true
 					}
 				}
 			}
@@ -1128,10 +1128,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					if instance == "" || paneID == "" || !strings.Contains(sessionID, "/") {
 						return false
 					}
-					if liveUnpinnedPanes[paneEndpointKey{instance, paneID, sessionID}] {
-						return true
-					}
-					return inv.unverifiedTags[sessionID] && liveUnverifiedEmptyTagPanes[paneIDKey{instance, paneID}]
+					return liveUnpinnedPanes[paneEndpointKey{instance, paneID, sessionID}]
 				}
 			}
 		}

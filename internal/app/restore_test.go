@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
@@ -563,4 +564,81 @@ func TestCodexRoundFortyThreePlaceSessionsUsesDiscoverAndVerifyScreen(t *testing
 	if rm.winCalls[0].VerifyScreen("› \n  gpt-5.4 high · "+repo+" · 019cc999-1111-7222-8333-444444444443\n  ? for shortcuts\n", repo) {
 		t.Fatal("expected VerifyScreen callback to reject screen switched to idC")
 	}
+}
+
+func TestCodexRoundFortyFourPlaceSessionsRejectsInferredAndMismatchedHarness(t *testing.T) {
+	t.Run("untagged-match-inferred-claude-pane-not-moved", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		repo := t.TempDir()
+		pid := os.Getpid()
+		started := live.ProcessStartedAt(pid)
+		if started.IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		srcLoc := mux.Location{Instance: "herdr-1", SessionID: "w1", Session: "work", WindowID: "t1", Window: "src"}
+		dstLoc := mux.Location{Instance: "herdr-1", SessionID: "w1", Session: "work", WindowID: "t2", Window: "dst"}
+		rm := &appRestoreTestMux{
+			inv: mux.Inventory{
+				Scope:    "herdr:/tmp/r44-inferred.sock",
+				Complete: true,
+				Windows: map[string]mux.LocationRecord{
+					srcLoc.Key(): {Location: srcLoc, WindowIndex: 1},
+					dstLoc.Key(): {Location: dstLoc, WindowIndex: 2},
+				},
+				Panes: []mux.Pane{{
+					Location: srcLoc, ID: "p-untagged", Window: "t1", Locator: "work:1.0",
+					Cmd: "claude", Cwd: repo, PID: pid,
+				}},
+			},
+		}
+		sess := session.Session{Details: session.Details{ID: "claude-inferred-1", Harness: "claude", Dir: repo, Title: "C"}, Created: started.Add(time.Second)}
+		a := App{mux: rm}
+		_, failed := a.placeSessions(config.Default(), []session.Session{sess}, []session.Session{sess}, dstLoc)
+		if failed["claude-inferred-1"] == nil {
+			t.Fatalf("expected placeSessions to reject moving untagged Match-inferred Claude pane, winCalls=%+v", rm.winCalls)
+		}
+		if len(rm.winCalls) != 0 {
+			t.Fatalf("expected PlaceAgent not to be called for untagged inferred pane, got %+v", rm.winCalls)
+		}
+	})
+
+	t.Run("stale-claude-tag-running-codex-and-reexec-pid-rejected", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		repo := t.TempDir()
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		if err := live.StartDirect("claude-reexec-1", pid, "/usr/bin/claude"); err != nil {
+			t.Fatal(err)
+		}
+		srcLoc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "src"}
+		dstLoc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "dst"}
+		rm := &appRestoreTestMux{
+			inv: mux.Inventory{
+				Scope:    "tmux:/tmp/r44-stale-harness.sock",
+				Complete: true,
+				Windows: map[string]mux.LocationRecord{
+					srcLoc.Key(): {Location: srcLoc, WindowIndex: 1},
+					dstLoc.Key(): {Location: dstLoc, WindowIndex: 2},
+				},
+				Panes: []mux.Pane{{
+					Location: srcLoc, ID: "%9", Window: "@1", Locator: "work:1.0",
+					Cmd: "codex", Agent: "codex", Cwd: repo, PID: pid,
+					Tag: "claude-reexec-1", SessionID: "",
+				}},
+			},
+		}
+		sess := session.Session{Details: session.Details{ID: "claude-reexec-1", Harness: "claude", Dir: repo, Title: "C"}}
+		a := App{mux: rm}
+		_, failed := a.placeSessions(config.Default(), []session.Session{sess}, []session.Session{sess}, dstLoc)
+		if failed["claude-reexec-1"] == nil {
+			t.Fatalf("expected placeSessions to refuse moving bare codex pane tagged as claude even with registered PID, winCalls=%+v", rm.winCalls)
+		}
+		if len(rm.winCalls) != 0 {
+			t.Fatalf("expected PlaceAgent not to be called for mismatched harness/re-exec PID, got %+v", rm.winCalls)
+		}
+	})
 }

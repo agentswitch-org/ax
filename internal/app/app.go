@@ -769,14 +769,8 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			}
 		}
 		pane, identified := mux.SessionPane(inventory.Panes, key)
-		if !identified {
-			if lp, ok := inventory.LiveSessions[key]; ok {
-				pane, identified = lp, true
-			}
-		}
-		if identified && s.LivePane == "" && s.Host == "" && pane.SessionID == "" {
-			entry := running[key]
-			if !mux.PaneCmdMayOwnTag(pane, cfg.HarnessNames()) && !(live.Running(entry) && pane.PID == entry.PID) {
+		if identified && s.LivePane == "" && s.Host == "" && s.Harness != "" && !pane.SessionVerified {
+			if !mux.PaneCmdMayOwnHarnessForConfig(pane, s.Harness, cfg.HarnessNames(), cfg.Harnesses) {
 				pane, identified = mux.Pane{}, false
 			}
 		}
@@ -796,7 +790,7 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			entry := running[key]
 			if locators[key] != "" {
 				for _, candidate := range inventory.Panes {
-					if candidate.Locator == locators[key] && candidate.PID == entry.PID && live.Running(entry) {
+					if candidate.Locator == locators[key] && mux.PaneMatchesRegisteredEntry(candidate, entry, s.Harness, cfg.HarnessNames(), cfg.Harnesses) {
 						pane, identified = candidate, true
 						break
 					}

@@ -470,20 +470,33 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 			}
 			return false
 		}
-		p, found := SessionPane(now.Panes, a.Agent)
-		if found && p.ID == id {
-			return true
-		}
-		if !launched && a.VerifyScreen != nil && a.NativePID > 0 {
-			if t, exists := now.terminals[id]; exists && t.Foreground != nil && t.Foreground.PID == a.NativePID {
-				for _, pane := range now.Panes {
-					if pane.ID == id && !pane.SessionVerified && isCodexPaneForConfig(pane, nil, cfg.Harnesses) {
-						if text, sErr := d.ReadScreen(id); sErr == nil && a.VerifyScreen(text, cmp.Or(pane.Cwd, t.Cwd)) {
-							return true
-						}
+		if !launched && a.VerifyScreen != nil {
+			t, exists := now.terminals[id]
+			if !exists || t.Foreground == nil || a.NativePID <= 0 || t.Foreground.PID != a.NativePID {
+				return false
+			}
+			for _, pane := range now.Panes {
+				if pane.ID != id {
+					continue
+				}
+				if pane.SessionVerified {
+					return pane.SessionID == a.Agent
+				}
+				if isCodexPaneForConfig(pane, launchHarnessNames, cfg.Harnesses) {
+					if text, sErr := d.ReadScreen(id); sErr == nil && a.VerifyScreen(text, cmp.Or(pane.Cwd, t.Cwd)) {
+						return true
 					}
 				}
+				return false
 			}
+			return false
+		}
+		p, found := SessionPane(now.Panes, a.Agent)
+		if found && p.ID == id {
+			if !launched && a.Harness != "" && !p.SessionVerified && !PaneCmdMayOwnHarnessForConfig(p, a.Harness, launchHarnessNames, cfg.Harnesses) {
+				return false
+			}
+			return true
 		}
 		return false
 	}
@@ -633,6 +646,11 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 		return errors.New("Herdr Desktop agent process disappeared")
 	}
 	verifyDesktopLocal := func(snap desktopSnapshot, fgPID int) bool {
+		cfg := config.Default()
+		if loaded, cErr := config.Load(); cErr == nil {
+			cfg = loaded
+		}
+		names := cfg.HarnessNames()
 		var curPane Pane
 		foundPane := false
 		for _, p := range snap.Panes {
@@ -642,37 +660,65 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 				break
 			}
 		}
+		if a.VerifyScreen != nil {
+			if !foundPane {
+				return false
+			}
+			if curPane.SessionVerified {
+				return curPane.SessionID == agent
+			}
+			if isCodexPaneForConfig(curPane, names, cfg.Harnesses) && a.NativePID > 0 && fgPID == a.NativePID {
+				if text, sErr := d.ReadScreen(id); sErr == nil && a.VerifyScreen(text, curPane.Cwd) {
+					return true
+				}
+			}
+			return false
+		}
 		if foundPane {
+			if isOpenCodePaneForConfig(curPane, names, cfg.Harnesses) {
+				if fgPID <= 0 {
+					return false
+				}
+				if active, observed := live.OpenCodeRoute(fgPID); observed && active != agent {
+					return false
+				}
+				if curPane.SessionID == "" {
+					return false
+				}
+			}
+			if isFormatPaneForConfig(curPane, names, cfg.Harnesses, "pi") || curPane.Agent == "pi" {
+				if launch, active, fresh := live.PiRouteStatus(fgPID); launch != "" && (!fresh || active != agent) {
+					return false
+				}
+				if curPane.SessionID == "" {
+					return false
+				}
+			}
+			if a.Harness != "" && !curPane.SessionVerified && !PaneCmdMayOwnHarnessForConfig(curPane, a.Harness, names, cfg.Harnesses) {
+				return false
+			}
 			if curPane.SessionID == agent {
 				return true
 			}
 			if curPane.SessionID != "" && curPane.SessionID != agent {
-				if a.VerifyScreen != nil && !curPane.SessionVerified && isCodexPaneForConfig(curPane, nil, nil) && a.NativePID > 0 && fgPID == a.NativePID {
-					if text, sErr := d.ReadScreen(id); sErr == nil && a.VerifyScreen(text, curPane.Cwd) {
-						return true
-					}
-				}
 				return false
-			}
-			if curPane.Agent == "pi" || curPane.Agent == "opencode" || strings.EqualFold(curPane.Cmd, "pi") || strings.EqualFold(curPane.Cmd, "opencode") {
-				return false
-			}
-			if a.Harness != "" {
-				names := config.Default().HarnessNames()
-				if c, cErr := config.Load(); cErr == nil {
-					names = c.HarnessNames()
-				}
-				if !PaneCmdMayOwnTag(curPane, names) {
-					entry := live.Snapshot()[agent]
-					return fgPID == entry.PID && live.Running(entry)
-				}
 			}
 		}
 		if p, identified := SessionPane(snap.Panes, agent); identified && p.ID == id {
+			if a.Harness != "" && !p.SessionVerified && !PaneCmdMayOwnHarnessForConfig(p, a.Harness, names, cfg.Harnesses) {
+				return false
+			}
 			return true
 		}
+		if !foundPane {
+			return false
+		}
+		var fgArgv []string
+		if term, okT := snap.terminals[id]; okT && term.Foreground != nil {
+			fgArgv = term.Foreground.Argv
+		}
 		entry := live.Snapshot()[agent]
-		return fgPID == entry.PID && live.Running(entry)
+		return PaneMatchesRegisteredEntryWithArgv(curPane, fgArgv, entry, a.Harness, names, cfg.Harnesses)
 	}
 	if a.NativePID != 0 && t.Foreground.PID != a.NativePID {
 		return errors.New("Herdr Desktop agent process changed")

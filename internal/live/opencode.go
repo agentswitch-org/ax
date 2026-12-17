@@ -60,16 +60,20 @@ func OpenCodeSessions() map[string]bool {
 }
 
 func staleOpenCodeLaunch(id string, e Entry) bool {
-	if !strings.HasPrefix(id, "ses_") || !strings.Contains(e.Cmd, "opencode") {
+	if !strings.HasPrefix(id, "ses_") {
+		return false
+	}
+	if Running(e) {
+		if active, observed := OpenCodeRoute(e.PID); observed {
+			return active != id
+		}
+	}
+	if !strings.Contains(e.Cmd, "opencode") {
 		return false
 	}
 	cmds, err := shell.Commands(strings.TrimPrefix(e.Cmd, "& "))
 	if err != nil || len(cmds) == 0 || len(cmds[0]) == 0 || !strings.EqualFold(strings.TrimSuffix(filepath.Base(cmds[0][0]), ".exe"), "opencode") {
 		return false
 	}
-	if !Running(e) {
-		return true
-	}
-	active, observed := OpenCodeRoute(e.PID)
-	return observed && active != id
+	return !Running(e)
 }

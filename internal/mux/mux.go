@@ -89,10 +89,10 @@ type Pane struct {
 }
 
 func (p *Pane) markUnverified(id string) {
-	p.paneUnverified = true
 	if id == "" {
 		return
 	}
+	p.paneUnverified = true
 	if p.paneUnverifiedIDs == "" {
 		p.paneUnverifiedIDs = id
 		return
@@ -424,6 +424,21 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 	if id == "" {
 		return fallback, false
 	}
+	var harnesses []config.Harness
+	var names map[string]bool
+	cfgLoaded := false
+	loadCfg := func() (map[string]bool, []config.Harness) {
+		if !cfgLoaded {
+			cfgLoaded = true
+			if cfg, err := config.Load(); err == nil {
+				harnesses = cfg.Harnesses
+				names = cfg.HarnessNames()
+			} else {
+				names = harnessNamesFromHarnesses(nil)
+			}
+		}
+		return names, harnesses
+	}
 	for _, p := range panes {
 		if p.SessionID == id {
 			if p.Tag == id {
@@ -434,8 +449,18 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			}
 			continue
 		}
-		if (p.ID == id || (!strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) && p.Agent != "pi" && p.Agent != "opencode" && !strings.EqualFold(p.Cmd, "pi") && !strings.EqualFold(p.Cmd, "opencode"))) && idFallback.Locator == "" {
+		if idFallback.Locator != "" {
+			continue
+		}
+		if p.ID == id {
 			idFallback = p
+			continue
+		}
+		if !strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) {
+			n, hs := loadCfg()
+			if !isOpenCodePaneForConfig(p, n, hs) && !isFormatPaneForConfig(p, n, hs, "pi") {
+				idFallback = p
+			}
 		}
 	}
 	if fallback.Locator != "" {
@@ -886,7 +911,7 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 	return m
 }
 
-func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool) bool {
+func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool, harnesses []config.Harness) bool {
 	if p.fgRejected || strings.Contains(p.Tag, "/") {
 		return false
 	}
@@ -899,14 +924,14 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool) bool {
 	if cmd := normalizeExecBase(p.Cmd); cmd != "" && m.execs[cmd] {
 		return true
 	}
-	if h := p.Harness(names); h != "" && m.names[h] {
+	if h := p.harnessForConfig(names, harnesses); h != "" && m.names[h] {
 		return true
 	}
 	conflictingHarness := agent != "" && m.otherNonAdapterNames[agent]
 	if !conflictingHarness {
 		noAgent := p
 		noAgent.Agent = ""
-		if h := noAgent.Harness(names); h != "" && m.names[h] {
+		if h := noAgent.harnessForConfig(names, harnesses); h != "" && m.names[h] {
 			return true
 		}
 		if p.Start != "" && (p.Cmd == "" || interpreter(p.Cmd)) {
@@ -934,6 +959,199 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool) bool {
 	return false
 }
 
+func harnessNamesFromHarnesses(harnesses []config.Harness) map[string]bool {
+	names := map[string]bool{
+		"claude": true, "codex": true, "pi": true, "opencode": true,
+		"grok": true, "agy": true, "antigravity": true,
+	}
+	for _, h := range harnesses {
+		if n := strings.TrimSpace(h.Name); n != "" {
+			names[n] = true
+		}
+	}
+	return names
+}
+
+func formatForHarnessName(wantHarness string, harnesses []config.Harness) string {
+	want := strings.TrimSpace(wantHarness)
+	if want == "" {
+		return ""
+	}
+	for _, h := range harnesses {
+		if strings.EqualFold(strings.TrimSpace(h.Name), want) {
+			return strings.ToLower(strings.TrimSpace(h.Format))
+		}
+	}
+	switch strings.ToLower(want) {
+	case "claude", "codex", "pi", "opencode", "grok", "antigravity", "muse":
+		return strings.ToLower(want)
+	case "agy":
+		return "antigravity"
+	}
+	return ""
+}
+
+func buildSpecificHarnessMatcher(wantHarness string, harnesses []config.Harness) formatHarnessMatcher {
+	want := strings.TrimSpace(wantHarness)
+	wantLower := strings.ToLower(want)
+	m := formatHarnessMatcher{
+		names:                map[string]bool{want: true, wantLower: true},
+		execs:                map[string]bool{normalizeExecBase(want): true},
+		scriptPaths:          map[string]bool{},
+		scriptBases:          map[string]bool{},
+		otherNonAdapterNames: map[string]bool{},
+	}
+	candBases := map[string]bool{}
+	otherBases := map[string]bool{}
+	for _, h := range harnesses {
+		name := strings.TrimSpace(h.Name)
+		match := strings.EqualFold(name, want)
+		if match && name != "" && !interpreter(name) && !isInteractiveShell(name) {
+			m.names[name] = true
+		} else if name != "" && !interpreter(name) && !isInteractiveShell(name) {
+			m.otherNonAdapterNames[name] = true
+		}
+		for _, spec := range []struct {
+			argv []string
+			text string
+		}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
+			cmds, err := shell.ArgvCommands(spec.argv)
+			if len(spec.argv) == 0 {
+				cmds, err = shell.Commands(spec.text)
+			}
+			if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
+				continue
+			}
+			argv := unwrapEnvFields(cmds[len(cmds)-1])
+			if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+				continue
+			}
+			bin := normalizeExecBase(argv[0])
+			if interpreter(bin) {
+				if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
+					hasDir := strings.ContainsAny(arg, `/\`)
+					sBase := filepath.Base(arg)
+					if match {
+						if hasDir {
+							m.scriptPaths[filepath.Clean(arg)] = true
+						} else if !interpreter(sBase) && !isInteractiveShell(sBase) {
+							candBases[sBase] = true
+						}
+					} else {
+						otherBases[sBase] = true
+					}
+				}
+				continue
+			}
+			if match && bin != "" && !isInteractiveShell(bin) && bin != "ax" {
+				m.execs[bin] = true
+			}
+		}
+	}
+	for b := range candBases {
+		if !otherBases[b] {
+			m.scriptBases[b] = true
+		}
+	}
+	return m
+}
+
+func PaneCmdMayOwnHarness(p Pane, wantHarness string, names map[string]bool) bool {
+	return PaneCmdMayOwnHarnessForConfig(p, wantHarness, names, nil)
+}
+
+func PaneCmdMayOwnHarnessForConfig(p Pane, wantHarness string, names map[string]bool, harnesses []config.Harness) bool {
+	if harnesses == nil {
+		if cfg, err := config.Load(); err == nil {
+			harnesses = cfg.Harnesses
+			if names == nil {
+				names = cfg.HarnessNames()
+			}
+		}
+	}
+	if names == nil {
+		names = harnessNamesFromHarnesses(harnesses)
+	}
+	if !paneCmdMayOwnTagForConfig(p, names, harnesses) {
+		return false
+	}
+	want := strings.TrimSpace(wantHarness)
+	if want == "" {
+		return true
+	}
+	if p.Agent == "" && strings.TrimSpace(p.Cmd) == "" {
+		return true
+	}
+	wantFmt := formatForHarnessName(want, harnesses)
+	var m formatHarnessMatcher
+	if wantFmt != "" && !strings.HasPrefix(wantFmt, "adapter:") {
+		m = buildFormatHarnessMatcher(harnesses, wantFmt)
+		m.names[want] = true
+		m.names[strings.ToLower(want)] = true
+		if wantFmt == "antigravity" {
+			m.names["agy"] = true
+			m.execs["agy"] = true
+		}
+	} else {
+		m = buildSpecificHarnessMatcher(want, harnesses)
+	}
+	if got := p.harnessForConfig(names, harnesses); got != "" {
+		return m.names[got] || m.names[strings.ToLower(got)] || strings.EqualFold(got, want)
+	}
+	if m.matchesPane(p, names, harnesses) {
+		return true
+	}
+	cmdBase := normalizeExecBase(p.Cmd)
+	if cmdBase == "ax" {
+		return true
+	}
+	if wantFmt == "claude" && semverBinaryName(cmdBase) {
+		return true
+	}
+	if wantFmt == "grok" && live.IsGrokBinary(cmdBase) {
+		return true
+	}
+	if (wantFmt == "muse" || strings.EqualFold(want, "muse")) && (cmdBase == "muse" || museBinary.MatchString(cmdBase)) {
+		return true
+	}
+	if paneCmdLaunchedForTag(p) {
+		for _, otherFmt := range []string{"claude", "codex", "pi", "opencode", "grok", "antigravity"} {
+			if otherFmt == wantFmt {
+				continue
+			}
+			om := buildFormatHarnessMatcher(harnesses, otherFmt)
+			if om.execs[cmdBase] || om.names[cmdBase] {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func PaneMatchesRegisteredEntry(p Pane, entry live.Entry, wantHarness string, names map[string]bool, harnesses []config.Harness) bool {
+	return PaneMatchesRegisteredEntryWithArgv(p, nil, entry, wantHarness, names, harnesses)
+}
+
+func PaneMatchesRegisteredEntryWithArgv(p Pane, fgArgv []string, entry live.Entry, wantHarness string, names map[string]bool, harnesses []config.Harness) bool {
+	if p.PID <= 0 || entry.PID != p.PID || !live.Running(entry) || p.Shell() || p.fgRejected {
+		return false
+	}
+	if wantHarness != "" && !PaneCmdMayOwnHarnessForConfig(p, wantHarness, names, harnesses) {
+		return false
+	}
+	if len(fgArgv) == 0 {
+		fgArgv = processArgvFn(p.PID)
+	}
+	if len(fgArgv) > 0 {
+		return registeredEntryMatchesArgv(entry.Cmd, fgArgv)
+	}
+	if p.Start != "" {
+		return registeredEntryMatchesFlattenedArgs(entry.Cmd, p.Start)
+	}
+	return false
+}
+
 func isFormatPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness, format string) bool {
 	if strings.Contains(p.Tag, "/") {
 		return false
@@ -941,9 +1159,18 @@ func isFormatPaneForConfig(p Pane, names map[string]bool, harnesses []config.Har
 	if harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
 			harnesses = cfg.Harnesses
+			if names == nil {
+				names = cfg.HarnessNames()
+			}
 		}
 	}
-	return buildFormatHarnessMatcher(harnesses, format).matchesPane(p, names)
+	if names == nil {
+		names = harnessNamesFromHarnesses(harnesses)
+		if format != "" {
+			names[format] = true
+		}
+	}
+	return buildFormatHarnessMatcher(harnesses, format).matchesPane(p, names, harnesses)
 }
 
 func isOpenCodePaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {

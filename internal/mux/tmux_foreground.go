@@ -2141,60 +2141,114 @@ func prepareTmuxForegroundWithArgvForConfig(p *Pane, names map[string]bool, harn
 	return spec.line, spec.rawArgv, needPS, envUnverified
 }
 
-func sshOptionSessionType(opt string) string {
-	trimmed := strings.TrimSpace(opt)
-	if trimmed == "" {
-		return ""
+func sshOptionSessionType(opt string) (string, bool) {
+	s := strings.TrimLeft(opt, " \t")
+	if s == "" {
+		return "", false
 	}
-	idx := strings.IndexAny(trimmed, "= \t")
-	if idx <= 0 {
-		return ""
-	}
-	unquote := func(s string) string {
-		s = strings.TrimSpace(s)
-		if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
-			return strings.TrimSpace(s[1 : len(s)-1])
-		}
-		return s
-	}
-	key := strings.ToLower(unquote(trimmed[:idx]))
-	if key != "sessiontype" {
-		return ""
-	}
-	rest := strings.TrimSpace(strings.TrimLeft(trimmed[idx:], "= \t"))
-	if rest == "" {
-		return ""
-	}
-	var val, tail string
-	if rest[0] == '"' || rest[0] == '\'' {
-		q := rest[0]
-		end := strings.IndexByte(rest[1:], q)
+	var key, rest string
+	if s[0] == '"' {
+		end := strings.IndexByte(s[1:], '"')
 		if end < 0 {
-			return ""
+			return "", false
 		}
-		val = rest[1 : 1+end]
-		tail = rest[2+end:]
+		key = s[1 : 1+end]
+		after := s[2+end:]
+		if after != "" && after[0] != ' ' && after[0] != '\t' {
+			if strings.EqualFold(key, "sessiontype") {
+				return "", true
+			}
+			return "", false
+		}
+		rest = strings.TrimLeft(after, " \t")
 	} else {
-		if sp := strings.IndexAny(rest, " \t"); sp >= 0 {
-			val = rest[:sp]
-			tail = rest[sp:]
-		} else {
-			val = rest
+		idx := strings.IndexAny(s, "= \t")
+		if idx <= 0 {
+			if strings.EqualFold(s, "sessiontype") {
+				return "", true
+			}
+			return "", false
 		}
-	}
-	if tail != "" {
-		trimmedTail := strings.TrimSpace(tail)
-		if trimmedTail != "" && (!strings.HasPrefix(trimmedTail, "#") || (tail[0] != ' ' && tail[0] != '\t')) {
-			return ""
+		key = s[:idx]
+		after := strings.TrimLeft(s[idx:], " \t")
+		if strings.HasPrefix(after, "=") {
+			after = strings.TrimLeft(after[1:], " \t")
 		}
+		rest = after
 	}
-	val = strings.ToLower(strings.TrimSpace(val))
-	switch val {
+	if !strings.EqualFold(key, "sessiontype") {
+		return "", false
+	}
+	tok, ok := sshParseSingleOptionArg(rest)
+	if !ok {
+		return "", true
+	}
+	switch strings.ToLower(tok) {
 	case "default", "none", "subsystem":
-		return val
+		return strings.ToLower(tok), true
 	default:
-		return ""
+		return "", true
 	}
+}
+
+func sshParseSingleOptionArg(s string) (string, bool) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
+	}
+	if i >= len(s) || s[i] == '#' {
+		return "", false
+	}
+	var buf strings.Builder
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			break
+		}
+		if c == '\'' {
+			i++
+			for i < len(s) && s[i] != '\'' {
+				buf.WriteByte(s[i])
+				i++
+			}
+			if i >= len(s) {
+				return "", false
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			i++
+			for i < len(s) && s[i] != '"' {
+				if s[i] == '\\' && i+1 < len(s) && s[i+1] == '"' {
+					buf.WriteByte('"')
+					i += 2
+					continue
+				}
+				buf.WriteByte(s[i])
+				i++
+			}
+			if i >= len(s) {
+				return "", false
+			}
+			i++
+			continue
+		}
+		if c == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\'') {
+			buf.WriteByte(s[i+1])
+			i += 2
+			continue
+		}
+		buf.WriteByte(c)
+		i++
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
+	}
+	if i < len(s) && s[i] != '#' {
+		return "", false
+	}
+	return buf.String(), true
 }
 
 func sshRemoteCommandArgs(argv []string) []string {
@@ -2229,8 +2283,11 @@ func sshRemoteCommandArgs(argv []string) []string {
 					} else {
 						return false
 					}
-					if sessionType == "" {
-						if st := sshOptionSessionType(optVal); st != "" {
+					if st, isST := sshOptionSessionType(optVal); isST {
+						if st == "" {
+							return false
+						}
+						if sessionType == "" {
 							sessionType = st
 						}
 					}

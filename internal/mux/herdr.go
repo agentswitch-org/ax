@@ -1808,9 +1808,18 @@ func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a Age
 		if a.Endpoint != "" && livePane.Endpoint != "" && livePane.Endpoint != a.Endpoint {
 			return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
 		}
-		if postMove && paneID != a.Pane && rawTag == "" {
+		if postMove {
 			if expectedPID <= 0 || !foundLive || livePane.PID != expectedPID || livePane.Shell() {
 				return herdrPane{}, Pane{}, errors.New("cannot verify moved Herdr remote pane")
+			}
+			if rawTag != "" && rawTag != a.Agent {
+				return herdrPane{}, Pane{}, errors.New("Herdr pane Session identity changed before move")
+			}
+			if paneID == a.Pane && rawTag != a.Agent {
+				return herdrPane{}, Pane{}, errors.New("Herdr pane Session identity changed before move")
+			}
+			if a.Endpoint != "" && a.RequireEndpoint && rawTag != "" && rawEP != a.Endpoint {
+				return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
 			}
 			checkPane := livePane
 			if checkPane.Endpoint == "" {
@@ -1835,29 +1844,43 @@ func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a Age
 	if !foundLive || livePane.Shell() {
 		return herdrPane{}, Pane{}, errors.New("cannot verify Herdr pane process before move")
 	}
-	if livePane.SessionID == a.Agent {
-		return src, livePane, nil
-	}
-	if livePane.SessionID != "" {
-		if a.VerifyScreen != nil && readScreen != nil && !livePane.SessionVerified && isCodexPaneForConfig(livePane, nil, cfg.Harnesses) && a.NativePID > 0 && livePane.PID == a.NativePID {
+	harnessNames := cfg.HarnessNames()
+	if a.VerifyScreen != nil {
+		if livePane.SessionVerified {
+			if livePane.SessionID == a.Agent {
+				return src, livePane, nil
+			}
+			return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
+		}
+		if readScreen != nil && isCodexPaneForConfig(livePane, harnessNames, cfg.Harnesses) && wantPID > 0 && livePane.PID == wantPID {
 			text, sErr := readScreen(paneID)
 			if sErr == nil && a.VerifyScreen(text, livePane.Cwd) {
 				return src, livePane, nil
 			}
 		}
+		return herdrPane{}, Pane{}, errors.New("Herdr pane no longer displays expected Session")
+	}
+	if a.Harness != "" && !livePane.SessionVerified && !PaneCmdMayOwnHarnessForConfig(livePane, a.Harness, harnessNames, cfg.Harnesses) {
+		return herdrPane{}, Pane{}, errors.New("Herdr pane is no longer running expected harness")
+	}
+	if livePane.SessionID == a.Agent {
+		return src, livePane, nil
+	}
+	if livePane.SessionID != "" {
 		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
 	}
-	if isOpenCodePaneForConfig(livePane, nil, cfg.Harnesses) || isFormatPaneForConfig(livePane, nil, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
+	if isOpenCodePaneForConfig(livePane, harnessNames, cfg.Harnesses) || isFormatPaneForConfig(livePane, harnessNames, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
 		return herdrPane{}, Pane{}, errors.New("Herdr pane has no active Session")
 	}
 	if rawTag != "" && rawTag != a.Agent {
 		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
 	}
-	if a.Harness != "" && !PaneCmdMayOwnTag(livePane, cfg.HarnessNames()) {
-		entry := live.Snapshot()[a.Agent]
-		if !live.Running(entry) || livePane.PID != entry.PID {
-			return herdrPane{}, Pane{}, errors.New("Herdr pane is no longer running expected harness")
+	if rawTag == "" {
+		if !(postMove && paneID != a.Pane && expectedPID > 0 && livePane.PID == expectedPID) && !PaneMatchesRegisteredEntry(livePane, live.Snapshot()[a.Agent], a.Harness, harnessNames, cfg.Harnesses) {
+			return herdrPane{}, Pane{}, errors.New("Herdr pane does not identify expected Session")
 		}
+	} else if livePane.fgRejected || livePane.paneUnverified || livePane.paneUnverifiedPi {
+		return herdrPane{}, Pane{}, errors.New("Herdr pane has no active Session")
 	}
 	if p, ok := SessionPane(inv.Panes, a.Agent); ok && p.ID != paneID {
 		return herdrPane{}, Pane{}, errors.New("Herdr Session moved to another pane")
@@ -1910,13 +1933,15 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	pane := herdrPane{ID: a.Pane}
 	preMovePID := 0
 	preMoveEP := ""
+	var preHosts []config.Host
 	if a.Pane == "" {
 		pane, err = h.launchOpts(workspace, replaceTab, a, focus && dst.WindowID == "", directExit)
 		if err != nil {
 			return Location{}, err
 		}
 	} else {
-		preSrc, preLive, vErr := verifyHerdrMovePane(snap, inv, a.Pane, a, false, 0, "", h.ReadScreen, preCfg, hostreg.Merge(preCfg.Hosts))
+		preHosts = hostreg.Merge(preCfg.Hosts)
+		preSrc, preLive, vErr := verifyHerdrMovePane(snap, inv, a.Pane, a, false, 0, "", h.ReadScreen, preCfg, preHosts)
 		if vErr != nil {
 			return Location{}, vErr
 		}
@@ -1992,7 +2017,11 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	var postSrc herdrPane
 	var postLive Pane
 	if a.Pane != "" {
-		postSrc, postLive, err = verifyHerdrMovePane(snap, inv, pane.ID, a, true, preMovePID, preMoveEP, h.ReadScreen, postCfg, hostreg.Merge(postCfg.Hosts))
+		verifyHosts := hostreg.Merge(postCfg.Hosts)
+		if strings.Contains(a.Agent, "/") {
+			verifyHosts = preHosts
+		}
+		postSrc, postLive, err = verifyHerdrMovePane(snap, inv, pane.ID, a, true, preMovePID, preMoveEP, h.ReadScreen, postCfg, verifyHosts)
 		if err != nil {
 			return Location{}, err
 		}
