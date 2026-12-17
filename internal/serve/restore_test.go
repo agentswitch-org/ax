@@ -55,9 +55,9 @@ func TestServeRestoreEndpoints(t *testing.T) {
 	newWin := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@0", Window: "web"}
 	sm := &serveRestoreMux{
 		inv: mux.Inventory{
-			Scope:    scope,
-			Complete: true,
-			Windows:  map[string]mux.LocationRecord{newWin.Key(): {Location: newWin, WindowIndex: 1, Dirs: []string{repo}}},
+			Scope:     scope,
+			Complete:  true,
+			Windows:   map[string]mux.LocationRecord{newWin.Key(): {Location: newWin, WindowIndex: 1, Dirs: []string{repo}}},
 			DeadPanes: []mux.Pane{{Location: newWin, WindowIndex: 1, PaneIndex: 0, ID: "%8", Window: "@0", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 444, Dead: true}},
 		},
 	}

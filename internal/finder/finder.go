@@ -29,16 +29,16 @@ type RemoteLocation struct {
 }
 
 type RestoreItem struct {
-	SessionID     string
-	Harness       string
-	Title         string
-	Target        string
-	TargetLoc     mux.Location
-	PaneID        string
-	PaneIndex     int
-	Action        string
-	Yolo          bool
-	InPlace       bool
+	SessionID      string
+	Harness        string
+	Title          string
+	Target         string
+	TargetLoc      mux.Location
+	PaneID         string
+	PaneIndex      int
+	Action         string
+	Yolo           bool
+	InPlace        bool
 	Inferred       bool
 	PriorInstance  string
 	RemoteEndpoint string

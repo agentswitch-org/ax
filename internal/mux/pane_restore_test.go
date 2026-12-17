@@ -242,7 +242,10 @@ type testWindowActionsMux struct {
 
 func (m *testWindowActionsMux) Inventory() (Inventory, error)          { return m.inv, nil }
 func (m *testWindowActionsMux) FocusLocation(Location) (string, error) { return "", nil }
-func (m *testWindowActionsMux) NewPane(_ Location, cmd string) error   { m.newCmds = append(m.newCmds, cmd); return nil }
+func (m *testWindowActionsMux) NewPane(_ Location, cmd string) error {
+	m.newCmds = append(m.newCmds, cmd)
+	return nil
+}
 
 func TestRestoreSplitWithAgentPlacerRejectsUntaggedWindowActionsOnly(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -265,9 +268,9 @@ type activePaneRestorerMock struct {
 	none
 }
 
-func (activePaneRestorerMock) Active() bool                                                  { return true }
-func (activePaneRestorerMock) RestorePane(Location, string, int, AgentPlacement) error       { return nil }
-func (activePaneRestorerMock) RestoreSplit(Location, AgentPlacement) error                   { return nil }
+func (activePaneRestorerMock) Active() bool                                            { return true }
+func (activePaneRestorerMock) RestorePane(Location, string, int, AgentPlacement) error { return nil }
+func (activePaneRestorerMock) RestoreSplit(Location, AgentPlacement) error             { return nil }
 
 func TestCanRestoreSplitGatesBackendsDeterministically(t *testing.T) {
 	t.Setenv("TMUX", "")

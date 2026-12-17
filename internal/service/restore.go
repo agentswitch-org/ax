@@ -79,22 +79,22 @@ type RestoreOptions struct {
 
 // RestoreEntry represents one restorable Session and its target mux pane/window.
 type RestoreEntry struct {
-	SessionID     string            `json:"session_id"`
-	Harness       string            `json:"harness,omitempty"`
-	Title         string            `json:"title,omitempty"`
+	SessionID      string            `json:"session_id"`
+	Harness        string            `json:"harness,omitempty"`
+	Title          string            `json:"title,omitempty"`
 	Dir            string            `json:"dir,omitempty"`
 	Host           string            `json:"host,omitempty"`
 	RemoteEndpoint string            `json:"remote_endpoint,omitempty"`
 	Yolo           bool              `json:"yolo,omitempty"`
-	Action        RestoreActionKind `json:"action"`
-	Confidence    RestoreConfidence `json:"confidence"`
-	Reason        string            `json:"reason,omitempty"`
-	Target        TargetLocation    `json:"target"`
-	PaneID        string            `json:"pane_id,omitempty"`
-	PaneIndex     int               `json:"pane_index"`
-	PanePID       int               `json:"-"`
-	SavedLocation TargetLocation    `json:"saved_location,omitempty"`
-	PriorInstance string            `json:"prior_instance,omitempty"`
+	Action         RestoreActionKind `json:"action"`
+	Confidence     RestoreConfidence `json:"confidence"`
+	Reason         string            `json:"reason,omitempty"`
+	Target         TargetLocation    `json:"target"`
+	PaneID         string            `json:"pane_id,omitempty"`
+	PaneIndex      int               `json:"pane_index"`
+	PanePID        int               `json:"-"`
+	SavedLocation  TargetLocation    `json:"saved_location,omitempty"`
+	PriorInstance  string            `json:"prior_instance,omitempty"`
 }
 
 // RestoreSkipped explains why a candidate pane or Session was not scheduled.

@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.8.0 - 2026-12-17
+
+- Add `ax restore` for post-resurrect Session recovery across CLI, TUI, and
+  Web UI (`r` hotkey, `↺ Restore N sessions? (r)` toolbar/mobile banner, and
+  `GET /api/v1/restore/plan` + `POST /api/v1/restore` +
+  `POST /api/v1/restore/dismiss`), with automatic pane occupancy snapshots,
+  dead-pane respawn and locked split/window restoration for tmux, locked
+  inventory-checked Target placement for Herdr, session-ID launch markers
+  preserving live shells, and `o` closed-history projection onto resurrected
+  Targets.
+- Add outbound `ax connect` peer relay (`relayagent` + `peerlink`) so machines
+  behind NAT or without an inbound SSH port can join an `ax serve` gateway
+  with session discovery, Pretty chat, file uploads, forking, YOLO controls,
+  and live PTY on Unix peers (macOS/Linux/BSD; interactive PTY is not
+  supported on Windows peers), plus a dedicated Connections tab in Settings.
+- Redesign Mobile Web UI with reading-first typography, flush iOS keyboard
+  composer pill and tightened idle safe-area spacing, collapsible Host
+  location accordions with 1-tap Host clear pill, and full Mobile/Desktop/TUI
+  feature parity (full State filters, full-text transcript search toggle, Sort,
+  Multi-select batch mode, per-row Location and Session action sheets,
+  Desktop Preview quick actions, Tag chips, Columns width/order controls, and
+  gated Account sign-out).
+- Replace tmux YOLO popup panes with in-place blinking skull status and top
+  notifications, harden peer ownership isolation and remote launch routing,
+  and allow stopping live adopted native pane sessions.
+
+## 0.7.0 - 2026-12-16
+
+- Add unified multi-harness execution traces, live status/queue dock,
+  cross-host/harness/model Session forking (`F`), session URL slugs,
+  drag-and-drop file attachments, and inline media previews with lightbox in
+  AX Web.
+- Add external file-based Web theme profiles (`~/.config/ax/themes/*.toml`)
+  with Settings theme selector, system-appearance auto-switching, random theme
+  on reload, and built-in Dark, Light, Tokyo Night, Dracula, Alucard, Gruvbox
+  Dark/Light, OG Steam, and Win95 presets.
+- Add Prometheus metrics scrape endpoint for `ax serve`, 3-level structured
+  `slog` server logging (`error`, `info`, `debug`), and CodeQL, `govulncheck`,
+  and Trivy CI security scanning workflows.
+- Batch tmux actions over a target control WebSocket, add smooth optimistic
+  key-hold pane resizing, bind `Ctrl-s \` and `Ctrl-s -` splits, unify TUI and
+  Web column state in `ui.json`, and add Group by Host in Locations.
+
 ## 0.6.2 - 2026-12-15
 
 - Add full stateless `ax serve` gateway mode (`mux = "none"`) with 1-hop SSH
