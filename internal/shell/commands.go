@@ -275,6 +275,8 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 			for _, s := range node.Stmts {
 				walkStmt(s, &subStopped)
 			}
+		case *syntax.TimeClause:
+			walkStmt(node.Stmt, stopped)
 		case *syntax.CallExpr:
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {
@@ -284,11 +286,20 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 				*stopped = true
 				return
 			}
+			if len(argv) > 0 {
+				switch filepath.Base(argv[0]) {
+				case "eval", "exit", "return":
+					safe = false
+					return
+				}
+			}
 			if nested, ok := nestedShellScriptArg(argv); ok {
 				if !isSafeScrollbackResumeSyntax(nested, depth+1) {
 					safe = false
 				}
 			}
+		default:
+			safe = false
 		}
 	}
 	stopped := false
@@ -408,6 +419,40 @@ func rawCommands(source string, depth int) ([][]string, error) {
 			for _, s := range node.Stmts {
 				walkStmt(s, &subStopped)
 			}
+		case *syntax.TimeClause:
+			walkStmt(node.Stmt, stopped)
+		case *syntax.IfClause:
+			for cur := node; cur != nil; cur = cur.Else {
+				condStopped := false
+				for _, s := range cur.Cond {
+					walkStmt(s, &condStopped)
+				}
+				thenStopped := false
+				for _, s := range cur.Then {
+					walkStmt(s, &thenStopped)
+				}
+			}
+		case *syntax.WhileClause:
+			condStopped := false
+			for _, s := range node.Cond {
+				walkStmt(s, &condStopped)
+			}
+			doStopped := false
+			for _, s := range node.Do {
+				walkStmt(s, &doStopped)
+			}
+		case *syntax.ForClause:
+			doStopped := false
+			for _, s := range node.Do {
+				walkStmt(s, &doStopped)
+			}
+		case *syntax.CaseClause:
+			for _, item := range node.Items {
+				itemStopped := false
+				for _, s := range item.Stmts {
+					walkStmt(s, &itemStopped)
+				}
+			}
 		case *syntax.CallExpr:
 			argv := make([]string, 0, len(node.Assigns)+len(node.Args))
 			for _, as := range node.Assigns {
@@ -508,6 +553,40 @@ func commands(source string, depth int) ([][]string, error) {
 			subStopped := false
 			for _, s := range node.Stmts {
 				walkStmt(s, &subStopped)
+			}
+		case *syntax.TimeClause:
+			walkStmt(node.Stmt, stopped)
+		case *syntax.IfClause:
+			for cur := node; cur != nil; cur = cur.Else {
+				condStopped := false
+				for _, s := range cur.Cond {
+					walkStmt(s, &condStopped)
+				}
+				thenStopped := false
+				for _, s := range cur.Then {
+					walkStmt(s, &thenStopped)
+				}
+			}
+		case *syntax.WhileClause:
+			condStopped := false
+			for _, s := range node.Cond {
+				walkStmt(s, &condStopped)
+			}
+			doStopped := false
+			for _, s := range node.Do {
+				walkStmt(s, &doStopped)
+			}
+		case *syntax.ForClause:
+			doStopped := false
+			for _, s := range node.Do {
+				walkStmt(s, &doStopped)
+			}
+		case *syntax.CaseClause:
+			for _, item := range node.Items {
+				itemStopped := false
+				for _, s := range item.Stmts {
+					walkStmt(s, &itemStopped)
+				}
 			}
 		case *syntax.CallExpr:
 			argv := make([]string, len(node.Args))

@@ -1983,16 +1983,27 @@ func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
 			return false
 		}
 	}
-	for idx, f := range fields {
-		if strings.HasPrefix(f, "[") && strings.HasSuffix(f, "]") && !strings.Contains(f, "@") {
-			if strings.HasSuffix(prefix, " ") || idx != len(fields)-1 {
-				return false
-			}
-			inner := f[1 : len(f)-1]
-			if !(strings.HasPrefix(inner, "/") || strings.HasPrefix(inner, "~")) {
+	for i := 0; i < len(trimmed); {
+		open := strings.IndexByte(trimmed[i:], '[')
+		if open < 0 {
+			break
+		}
+		open += i
+		closeIdx := strings.IndexByte(trimmed[open+1:], ']')
+		if closeIdx < 0 {
+			return false
+		}
+		closeIdx += open + 1
+		inner := trimmed[open+1 : closeIdx]
+		if !strings.Contains(inner, "@") {
+			isAttachedDir := !strings.HasSuffix(prefix, " ") &&
+				closeIdx == len(trimmed)-1 &&
+				(strings.HasPrefix(inner, "/") || strings.HasPrefix(inner, "~"))
+			if !isAttachedDir {
 				return false
 			}
 		}
+		i = closeIdx + 1
 	}
 	if strings.HasSuffix(prefix, " ") {
 		return strings.ContainsAny(trimmed, "@~/")
@@ -2227,12 +2238,13 @@ func matchUniqueCodexTitleCandidates(
 			if !sameCleanPath(s.Dir, cwd) {
 				continue
 			}
-			for _, label := range []string{s.Title, s.Name} {
-				if label != "" && label == title {
-					positiveIDs[id] = true
-					conflictIDs[id] = true
-					matched = id
-				}
+			if s.Title != "" && s.Title == title {
+				positiveIDs[id] = true
+				conflictIDs[id] = true
+				matched = id
+			}
+			if s.Name != "" && s.Name == title {
+				conflictIDs[id] = true
 			}
 		}
 		var prefix string
@@ -2254,14 +2266,15 @@ func matchUniqueCodexTitleCandidates(
 			if !sameCleanPath(s.Dir, cwd) {
 				continue
 			}
-			for _, label := range []string{s.Title, s.Name} {
-				if label != "" && strings.HasPrefix(label, prefix) {
-					conflictIDs[id] = true
-					if nRunes >= 6 {
-						positiveIDs[id] = true
-						matched = id
-					}
+			if s.Title != "" && strings.HasPrefix(s.Title, prefix) {
+				conflictIDs[id] = true
+				if nRunes >= 6 {
+					positiveIDs[id] = true
+					matched = id
 				}
+			}
+			if s.Name != "" && strings.HasPrefix(s.Name, prefix) {
+				conflictIDs[id] = true
 			}
 		}
 	}

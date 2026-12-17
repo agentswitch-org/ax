@@ -307,13 +307,10 @@ func applyTmuxForegroundListingDetailForConfig(p *Pane, listing string, names ma
 			if !ok || !live.Running(entry) || entry.PID != p.PID {
 				return false
 			}
-			if launchID := sessionIDFromCmdForConfig(entry.Cmd, names, harnesses); launchID != "" && len(fgArgv) > 0 && fgSessionID == "" {
-				return false
+			if len(fgArgv) > 0 {
+				return registeredEntryMatchesArgv(entry.Cmd, fgArgv)
 			}
-			if len(fgArgv) == 0 && !registeredEntryMatchesFlattenedArgs(entry.Cmd, fgArgs) {
-				return false
-			}
-			return true
+			return registeredEntryMatchesFlattenedArgs(entry.Cmd, fgArgs)
 		}
 		verified := false
 		if nowOpenCode {
@@ -428,6 +425,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 		envUnverified bool
 		isOpenCode    bool
 		isInterp      bool
+		maybePi       bool
 	}
 	var want []pending
 	seen := map[string]bool{}
@@ -466,6 +464,7 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 	for i := range panes {
 		isOC := isOpenCodePaneForConfig(panes[i], names, harnesses)
 		isInterp := interpreter(panes[i].Cmd)
+		maybePi := isInterp || panes[i].Cmd == "pi" || isFormatPaneForConfig(panes[i], names, harnesses, "pi")
 		attach, needPS, envUnverified := prepareTmuxForegroundForConfig(&panes[i], names, harnesses, hosts)
 		if !needPS {
 			continue
@@ -478,13 +477,16 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 				}
 			}
 			markUnverified(panes[i].Tag)
+			if maybePi && attach == "" {
+				expiredPi = true
+			}
 			if attach == "" && !panes[i].Shell() {
 				panes[i].fgRejected = true
 			}
 			continue
 		}
 		short := strings.TrimPrefix(ttys[i], "/dev/")
-		want = append(want, pending{idx: i, tty: short, norm: normalizeTTYName(short), attach: attach, envUnverified: envUnverified, isOpenCode: isOC, isInterp: isInterp})
+		want = append(want, pending{idx: i, tty: short, norm: normalizeTTYName(short), attach: attach, envUnverified: envUnverified, isOpenCode: isOC, isInterp: isInterp, maybePi: maybePi})
 		if !seen[short] {
 			seen[short] = true
 			ttyArgs = append(ttyArgs, short)
@@ -552,6 +554,9 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 				}
 			}
 			markUnverified(panes[w.idx].Tag)
+			if w.maybePi && w.attach == "" {
+				expiredPi = true
+			}
 			if w.attach == "" && !panes[w.idx].Shell() {
 				panes[w.idx].fgRejected = true
 			}
@@ -853,6 +858,24 @@ func isOpenCodeHarnessName(name string, harnesses []config.Harness) bool {
 	return buildFormatHarnessMatcher(harnesses, "opencode").names[name]
 }
 
+func registeredEntryMatchesArgv(entryCmd string, fgArgv []string) bool {
+	if len(fgArgv) == 0 {
+		return false
+	}
+	cmds, err := shell.Commands(entryCmd)
+	if err != nil || len(cmds) == 0 {
+		return false
+	}
+	launchArgs := unwrapEnvFields(cmds[len(cmds)-1])
+	if len(launchArgs) == 0 {
+		return false
+	}
+	if filepath.Base(fgArgv[0]) != filepath.Base(launchArgs[0]) {
+		return false
+	}
+	return slices.Equal(fgArgv[1:], launchArgs[1:])
+}
+
 func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
 	cmds, err := shell.Commands(entryCmd)
 	if err != nil || len(cmds) == 0 {
@@ -862,6 +885,12 @@ func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
 	if len(launchArgs) == 0 {
 		return false
 	}
+	bin := filepath.Base(launchArgs[0])
+	if interpreter(bin) {
+		if _, idx := interpreterScriptArgIndex(bin, launchArgs[1:]); idx != 0 {
+			return false
+		}
+	}
 	trimmedRaw := strings.TrimSpace(rawArgs)
 	if trimmedRaw == "" {
 		return false
@@ -870,7 +899,7 @@ func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
 		return true
 	}
 	firstTok, rest, _ := strings.Cut(trimmedRaw, " ")
-	if filepath.Base(firstTok) != filepath.Base(launchArgs[0]) {
+	if filepath.Base(firstTok) != bin {
 		return false
 	}
 	return strings.TrimSpace(rest) == strings.Join(launchArgs[1:], " ")

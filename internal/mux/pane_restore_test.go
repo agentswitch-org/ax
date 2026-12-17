@@ -2546,3 +2546,129 @@ func TestCodexRoundTwentyOneHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundTwentyTwoHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("exact-argv-reexec-and-bsd-pre-script-option-cannot-inherit-tag", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		harnesses := []config.Harness{
+			{Name: "agent", Format: "pi", Launch: "agent"},
+			{Name: "py-agent", Format: "pi", Launch: "python3 /opt/agent.py"},
+		}
+		names := map[string]bool{"agent": true, "py-agent": true, "python3": true}
+		if err := live.StartDirect("sess-a", pid, "agent sess-a"); err != nil {
+			t.Fatal(err)
+		}
+
+		processArgvFn = func(p int) []string {
+			if p == pid {
+				return []string{"agent", "sess-b"}
+			}
+			return nil
+		}
+		reexec := Pane{ID: "%1", Cmd: "agent", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&reexec, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&reexec, strconv.Itoa(pid)+" 500 500 agent sess-b\n", names, harnesses, "")
+		if reexec.SessionID != "" {
+			t.Fatalf("expected re-exec agent sess-b keeping PID not to retain sess-a, got %q", reexec.SessionID)
+		}
+
+		processArgvFn = func(p int) []string {
+			if p == pid {
+				return []string{"agent", "sess-a"}
+			}
+			return nil
+		}
+		same := Pane{ID: "%2", Cmd: "agent", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&same, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&same, strconv.Itoa(pid)+" 500 500 agent sess-a\n", names, harnesses, "")
+		if same.SessionID != "sess-a" {
+			t.Fatalf("expected unchanged agent sess-a to keep sess-a, got %q", same.SessionID)
+		}
+
+		if err := live.StartDirect("sess-py-opt", pid, "python3 -X review /opt/agent.py --session-id sess-py-opt"); err != nil {
+			t.Fatal(err)
+		}
+		processArgvFn = func(int) []string { return nil }
+		pyOpt := Pane{ID: "%3", Cmd: "python3", Start: "zsh", Tag: "sess-py-opt", SessionID: "sess-py-opt", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&pyOpt, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&pyOpt, strconv.Itoa(pid)+" 500 500 python3 -X review /opt/agent.py --session-id sess-py-opt\n", names, harnesses, "")
+		if pyOpt.Agent != "" || pyOpt.SessionID != "" || !pyOpt.fgRejected {
+			t.Fatalf("expected BSD flattened python3 -X launch not to authenticate via flattened string match, got pane=%+v", pyOpt)
+		}
+	})
+
+	t.Run("herdr-finalize-keeps-exact-argv-session-and-rejects-prompt-text-fallback", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(pid int) []string {
+			if pid == 555 {
+				return []string{"/home/user/.local/share/claude/versions/2.1.42", "--resume", "sess-b"}
+			}
+			return nil
+		}
+		names := map[string]bool{"claude": true}
+		harnesses := []config.Harness{{Name: "claude", Format: "claude", Launch: "claude"}}
+
+		for _, cmdline := range []string{"2.1.42 --resume sess-b", "claude --resume sess-a"} {
+			raw := herdrPane{
+				ID:           "p1",
+				Agent:        "claude",
+				AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"},
+			}
+			info := herdrProcessInfo{
+				Processes: []struct {
+					PID                int
+					Name, Cmdline, Cwd string
+					Argv               []string
+				}{{PID: 555, Name: "2.1.42", Cmdline: cmdline}},
+			}
+			pane := herdrInventoryPane(raw, info, names, nil, nil)
+			pane.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t1"}
+			inv := Inventory{Windows: map[string]LocationRecord{pane.Location.Key(): {Location: pane.Location}}}
+			inv.Finalize([]Pane{pane}, names, harnesses)
+			gotB, okB := SessionPane(inv.Panes, "sess-b")
+			_, okA := SessionPane(inv.Panes, "sess-a")
+			if inv.Panes[0].SessionID != "sess-b" || !okB || gotB.ID != "p1" || okA {
+				t.Fatalf("cmdline=%q: expected finalized Herdr inventory to resolve sess-b and drop stale sess-a, got pane=%+v okB=%v okA=%v", cmdline, inv.Panes[0], okB, okA)
+			}
+		}
+
+		rawPrompt := herdrPane{ID: "p2", Agent: "claude"}
+		infoPrompt := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{PID: 556, Name: "claude", Argv: []string{"claude", "explain --resume sess-a"}}},
+		}
+		promptPane := herdrInventoryPane(rawPrompt, infoPrompt, names, nil, nil)
+		promptPane.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t2"}
+		invPrompt := Inventory{Windows: map[string]LocationRecord{promptPane.Location.Key(): {Location: promptPane.Location}}}
+		invPrompt.Finalize([]Pane{promptPane}, names, harnesses)
+		if _, okPromptA := SessionPane(invPrompt.Panes, "sess-a"); invPrompt.Panes[0].SessionID != "" || okPromptA {
+			t.Fatalf("expected Herdr prompt text 'explain --resume sess-a' never to become SessionID, got pane=%+v okA=%v", invPrompt.Panes[0], okPromptA)
+		}
+		if owns, _ := herdrPaneOwnsSessionStatus(invPrompt.Panes[0], rawPrompt, "sess-a", names, harnesses, nil, nil); owns {
+			t.Fatal("expected herdrPaneOwnsSessionStatus not to treat prompt text as owning sess-a")
+		}
+	})
+
+	t.Run("failed-ps-on-pi-or-interpreter-pane-sets-unverifiedPi", func(t *testing.T) {
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+		panes := []Pane{{ID: "%9", Cmd: "node", Start: "zsh", Tag: "sess-a", PID: 1}}
+		unv, expiredPi := inspectTmuxForegroundBatchStatusForConfig(panes, []string{""}, names, harnesses, nil)
+		if !expiredPi || !unv["sess-a"] {
+			t.Fatalf("expected missing TTY / failed ps on interpreter pane to set unverifiedPi=true, got expiredPi=%v unv=%v", expiredPi, unv)
+		}
+	})
+}

@@ -515,13 +515,45 @@ func herdrCmdMatchesAgent(pane Pane, reportedAgent string, names map[string]bool
 	return false
 }
 
-func herdrPaneCmdSessionID(pane Pane, names map[string]bool, harnesses []config.Harness) string {
-	if pane.PID > 0 {
-		if argv := processArgvFn(pane.PID); len(argv) > 0 {
-			if sid := sessionIDFromArgvForConfig(argv, names, harnesses); sid != "" {
-				return sid
+func quoteShellArgv(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = shell.QuotePosix(a)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func herdrVerifiedProcessArgv(pane Pane, procArgv []string) []string {
+	if len(procArgv) > 0 {
+		return procArgv
+	}
+	if pane.PID <= 0 {
+		return nil
+	}
+	realArgv := processArgvFn(pane.PID)
+	if len(realArgv) == 0 {
+		return nil
+	}
+	if pane.Cmd != "" {
+		if filepath.Base(realArgv[0]) == filepath.Base(pane.Cmd) {
+			return realArgv
+		}
+		if interpreter(filepath.Base(realArgv[0])) && len(realArgv) > 1 {
+			if script, ok := interpreterScriptArg(filepath.Base(realArgv[0]), realArgv[1:]); ok && filepath.Base(script) == filepath.Base(pane.Cmd) {
+				return realArgv
 			}
 		}
+		return nil
+	}
+	if pane.Start != "" && strings.TrimSpace(strings.Join(realArgv, " ")) == strings.TrimSpace(pane.Start) {
+		return realArgv
+	}
+	return nil
+}
+
+func herdrPaneCmdSessionID(pane Pane, procArgv []string, names map[string]bool, harnesses []config.Harness) string {
+	if exactArgv := herdrVerifiedProcessArgv(pane, procArgv); len(exactArgv) > 0 {
+		return sessionIDFromArgvForConfig(exactArgv, names, harnesses)
 	}
 	if sid := sessionIDFromCmdForConfig(pane.Start, names, harnesses); sid != "" {
 		return sid
@@ -619,6 +651,7 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 		Cwd:         cmp.Or(p.ForegroundCwd, p.Cwd),
 		Endpoint:    strings.TrimSpace(p.Tokens["ax_endpoint"]),
 	}
+	var procArgv []string
 	for _, proc := range info.Processes {
 		name := strings.TrimPrefix(filepath.Base(proc.Name), "-")
 		if len(proc.Argv) > 0 && names[filepath.Base(proc.Argv[0])] {
@@ -629,10 +662,17 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 		}
 		start := proc.Cmdline
 		if start == "" && len(proc.Argv) > 0 {
-			start = strings.Join(proc.Argv, " ")
+			start = quoteShellArgv(proc.Argv)
 		}
 		pane.PID, pane.Cmd, pane.Start = proc.PID, name, start
 		pane.Cwd = cmp.Or(proc.Cwd, pane.Cwd)
+		procArgv = proc.Argv
+	}
+	if exactArgv := herdrVerifiedProcessArgv(pane, procArgv); len(exactArgv) > 0 {
+		if !strings.Contains(pane.Start, "ax-restore-") {
+			pane.Start = quoteShellArgv(exactArgv)
+		}
+		procArgv = exactArgv
 	}
 	if strictProcessInfo && pane.PID <= 0 {
 		pane.Agent, pane.AgentStatus = "", ""
@@ -657,7 +697,10 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 		}
 		return pane
 	}
-	cmdID := herdrPaneCmdSessionID(pane, names, nil)
+	cmdID := herdrPaneCmdSessionID(pane, procArgv, names, nil)
+	if cmdID != "" && !isOpenCodePane(pane, names) && pane.Agent != "grok" {
+		pane.SessionID = cmdID
+	}
 	if entry, ok := running[tag]; ok && live.Running(entry) && (pane.PID == 0 || pane.PID == entry.PID) && (cmdID == "" || cmdID == tag) {
 		pane.Tag = tag
 		if pane.PID == 0 {
@@ -1214,7 +1257,7 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 			return probe[0].SessionID == agent, false
 		}
 	}
-	cmdID := herdrPaneCmdSessionID(pane, names, harnesses)
+	cmdID := herdrPaneCmdSessionID(pane, nil, names, harnesses)
 	if cmdID != "" {
 		return cmdID == agent, false
 	}
