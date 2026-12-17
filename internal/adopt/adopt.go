@@ -395,6 +395,11 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	md := meta.LoadForIDs(paneMetaIDs)
 
 	seenNativePaneID := map[string]bool{}
+	type screenObs struct {
+		pane   mux.Pane
+		oldKey string
+	}
+	screenByPaneID := map[string]screenObs{}
 	for paneIndex, p := range inv.Panes {
 		name := p.Harness(names)
 		isCodex := isCodexPane(p, names)
@@ -427,6 +432,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			}
 		}
 		if sample, sampled := samples[paneIndex]; sampled {
+			origKey := key
 			parser := screenHarness
 			if p.Agent == "ssh" {
 				parser = "ssh"
@@ -481,6 +487,9 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 				p.ScreenWorkingAt = time.Time{}
 			}
 			inv.Panes[paneIndex] = p
+			if p.ID != "" && p.ScreenObserved {
+				screenByPaneID[p.ID] = screenObs{pane: p, oldKey: origKey}
+			}
 		}
 		if !p.ScreenAt.IsZero() && p.ScreenAt.Before(changed) {
 			p.ScreenModel, p.ScreenContext, p.ScreenInput, p.ScreenWorkingAt = "", "", false, time.Time{}
@@ -536,6 +545,37 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			}
 		}
 		inv.LiveSessions[key] = p
+	}
+	if len(screenByPaneID) > 0 {
+		for i := range inv.Panes {
+			p := inv.Panes[i]
+			if p.ID == "" || p.ScreenObserved {
+				continue
+			}
+			obs, ok := screenByPaneID[p.ID]
+			if !ok {
+				continue
+			}
+			oldSID := p.SessionID
+			p.ScreenObserved = obs.pane.ScreenObserved
+			p.ScreenThreadID = obs.pane.ScreenThreadID
+			p.ScreenAt = obs.pane.ScreenAt
+			p.ScreenModel = obs.pane.ScreenModel
+			p.ScreenInput = obs.pane.ScreenInput
+			p.ScreenContext = obs.pane.ScreenContext
+			p.ScreenWorkingAt = obs.pane.ScreenWorkingAt
+			if obs.pane.SessionID != oldSID {
+				if oldSID != "" && inv.Windows != nil {
+					inv.Disassociate(p, oldSID)
+				}
+				p.SessionID = obs.pane.SessionID
+				p.SessionVerified = obs.pane.SessionVerified
+				if p.SessionID != "" && inv.Windows != nil {
+					inv.Associate(p, p.SessionID)
+				}
+			}
+			inv.Panes[i] = p
+		}
 	}
 	return rows
 }

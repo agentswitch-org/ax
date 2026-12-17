@@ -675,6 +675,9 @@ func TestCodexRoundFortyFourPlaceSessionsRejectsInferredAndMismatchedHarness(t *
 			if call.Pane == "%5" {
 				t.Fatalf("expected placeSessions not to move Codex pane %%5 displaying unindexed thread B under A's identity, got %+v", call)
 			}
+			if call.Pane == "" && (call.VerifyScreen == nil || call.VerifyScreen(rm.screens["%5"], repo)) {
+				t.Fatalf("expected cold Codex placement to attach VerifyScreen rejecting thread B screen, got %+v", call)
+			}
 		}
 	})
 }

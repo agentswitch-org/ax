@@ -830,6 +830,12 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			spec.NativePID = pane.PID
 		}
 		if !identified {
+			if s.Host == "" && s.LivePane == "" && (cmp.Or(s.Format, s.Harness) == "codex" || mux.IsCodexHarnessName(s.Harness)) {
+				wantKey, fallbackCwd := key, s.Dir
+				spec.VerifyScreen = func(text, cwd string) bool {
+					return adopt.VerifyCodexScreenText(text, cmp.Or(cwd, fallbackCwd), wantKey)
+				}
+			}
 			if s.Host == "" && s.Dir != "" && !config.DirExists(s.Dir) {
 				err = fmt.Errorf("directory does not exist: %s", s.Dir)
 			} else if s.Host != "" {

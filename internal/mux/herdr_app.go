@@ -203,14 +203,23 @@ func (t desktopTerminal) paneWithHosts(loc Location, names map[string]bool, host
 }
 
 func desktopForegroundSessionID(p Pane, strippedArgv, rawArgv []string, names map[string]bool, harnesses []config.Harness) string {
-	for _, argv := range [][]string{strippedArgv, rawArgv} {
+	candidates := [][]string{strippedArgv, rawArgv}
+	if len(rawArgv) == 0 && p.PID > 0 {
+		if procArgv := processArgvFn(p.PID); len(procArgv) > 0 {
+			candidates = append(candidates, procArgv)
+			if len(procArgv) > 1 && !names[filepath.Base(procArgv[0])] && names[filepath.Base(procArgv[1])] {
+				candidates = append(candidates, procArgv[1:])
+			}
+		}
+	}
+	for _, argv := range candidates {
 		if len(argv) == 0 {
 			continue
 		}
 		if sid := sessionIDFromArgvForConfig(argv, names, harnesses); sid != "" {
 			return sid
 		}
-		if p.PID > 0 && semverBinaryName(normalizeExecBase(argv[0])) {
+		if p.PID > 0 && semverBinaryName(normalizeExecBase(argv[0])) && (isClaudeVersionedPath(argv[0]) || herdrCmdMatchesAgent(p, "claude", names)) {
 			if sid, ok := sessionIDFromFlagArgsForConfig("claude", false, argv[1:], harnesses, false); ok && sid != "" {
 				return sid
 			}
@@ -251,11 +260,26 @@ func (t desktopTerminal) paneWithConfigAndHosts(loc Location, names map[string]b
 		}
 		return p
 	}
-	if !isOpenCodePaneForConfig(p, names, harnesses) && !IsPiPaneForConfig(p, names, harnesses) {
-		if fgID := desktopForegroundSessionID(p, argv, f.Argv, names, harnesses); fgID != "" {
-			p.SessionID = fgID
+	if isOpenCodePaneForConfig(p, names, harnesses) {
+		if p.PID <= 0 {
 			return p
 		}
+		if id, observed := live.OpenCodeRoute(p.PID); observed {
+			p.SessionID = id
+			return p
+		}
+	}
+	if IsPiPaneForConfig(p, names, harnesses) && p.PID > 0 {
+		if launch, active, fresh := live.PiRouteStatus(p.PID); launch != "" {
+			if fresh && active != "" && (p.Tag == "" || p.Tag == launch || p.Tag == active) && (active == launch || !live.LaunchPendingOrRunning(active)) {
+				p.SessionID = active
+			}
+			return p
+		}
+	}
+	if fgID := desktopForegroundSessionID(p, argv, f.Argv, names, harnesses); fgID != "" {
+		p.SessionID = fgID
+		return p
 	}
 	p.SessionID = paneSessionIDForConfig(p, names, harnesses, true)
 	return p
@@ -381,14 +405,24 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 		}
 		if id := registered[p.PID]; id != "" && !p.Shell() && live.Running(running[id]) {
 			allowRegistered := paneCmdMayOwnTagForConfig(p, names, cfg.Harnesses)
-			if allowRegistered && t.Foreground != nil && len(t.Foreground.Argv) > 0 {
-				fgArgv := t.Foreground.Argv
-				stripped := fgArgv
-				if len(stripped) > 1 && !names[filepath.Base(stripped[0])] && names[filepath.Base(stripped[1])] {
-					stripped = stripped[1:]
+			if allowRegistered {
+				var fgArgv []string
+				if t.Foreground != nil {
+					fgArgv = t.Foreground.Argv
 				}
-				if !registeredEntryMatchesArgv(running[id].Cmd, fgArgv) && (len(stripped) == len(fgArgv) || !registeredEntryMatchesArgv(running[id].Cmd, stripped)) {
+				if len(fgArgv) == 0 {
+					fgArgv = processArgvFn(p.PID)
+				}
+				if len(fgArgv) == 0 {
 					allowRegistered = false
+				} else {
+					stripped := fgArgv
+					if len(stripped) > 1 && !names[filepath.Base(stripped[0])] && names[filepath.Base(stripped[1])] {
+						stripped = stripped[1:]
+					}
+					if !registeredEntryMatchesArgv(running[id].Cmd, fgArgv) && (len(stripped) == len(fgArgv) || !registeredEntryMatchesArgv(running[id].Cmd, stripped)) {
+						allowRegistered = false
+					}
 				}
 			}
 			if allowRegistered && isOpenCodePaneForConfig(p, names, cfg.Harnesses) {

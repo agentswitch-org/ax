@@ -622,3 +622,111 @@ func TestCodexRoundFortyFivePartialDaemonReplyFailsClosed(t *testing.T) {
 		t.Fatal("expected VerifyCodexScreenText to fail closed when daemon omits metadata for another loaded thread")
 	}
 }
+
+func TestCodexRoundFortySixLinkedWindowsAndSocketDiscoveryErrors(t *testing.T) {
+	t.Run("linked-tmux-window-propagates-codex-screen-mismatch", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		repo := t.TempDir()
+		const idA = "01a268ed-1e67-7941-a666-6b71533ed6c1"
+		const idUnindexedB = "01a26890-1de5-7dc2-9a42-dc4a40ea31c2"
+		loc1 := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "w"}
+		loc2 := mux.Location{Instance: "100:1", SessionID: "$1", Session: "other", WindowID: "@1", Window: "w"}
+		p1 := mux.Pane{ID: "%5", Cmd: "codex", Agent: "codex", PID: 701, Cwd: repo, Tag: idA, SessionID: idA, Locator: "work:1.0", Location: loc1}
+		p2 := mux.Pane{ID: "%5", Cmd: "codex", Agent: "codex", PID: 701, Cwd: repo, Tag: idA, SessionID: idA, Locator: "other:1.0", Location: loc2}
+		inv := mux.Inventory{
+			Scope: t.TempDir(),
+			Windows: map[string]mux.LocationRecord{
+				loc1.Key(): {Location: loc1},
+				loc2.Key(): {Location: loc2},
+			},
+			Panes: []mux.Pane{p1, p2},
+		}
+		screen := "› prompt\n\n──────────────\n  " + idUnindexedB + " · fixture-model default"
+		m := &modelScreenMux{inventoryMux: inventoryMux{inv: inv}, screen: screen}
+		sessions := []session.Session{{Details: session.Details{ID: idA, Harness: "codex", Dir: repo}}}
+		_, _, gotInv, err := Discover(m, sessions, map[string]bool{"codex": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := mux.SessionPane(gotInv.Panes, idA); ok {
+			t.Fatalf("expected linked-window copy of %%5 displaying unindexed B not to match idA, got %+v", got)
+		}
+	})
+
+	t.Run("socket-discovery-error-fails-closed-for-cached-and-fresh", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix control socket")
+		}
+		const idA = "01a268ed-1e67-7941-a666-6b71533ed6d1"
+		tmpGood, err := os.MkdirTemp("/tmp", "ax46g")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(tmpGood)
+		goodDir := filepath.Join(tmpGood, "app-server-control")
+		if err := os.MkdirAll(goodDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sock := filepath.Join(goodDir, "app-server-control.sock")
+		l, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cwd := t.TempDir()
+		srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			for {
+				var q struct {
+					ID     int
+					Method string
+					Params map[string]any
+				}
+				if ws.ReadJSON(&q) != nil {
+					return
+				}
+				switch q.Method {
+				case "initialized":
+					continue
+				case "initialize":
+					_ = ws.WriteJSON(map[string]any{"id": q.ID, "result": map[string]any{}})
+				case "thread/loaded/list":
+					_ = ws.WriteJSON(map[string]any{"id": q.ID, "result": map[string]any{"data": []string{idA}}})
+				case "thread/read":
+					_ = ws.WriteJSON(map[string]any{"id": q.ID, "result": map[string]any{
+						"thread": map[string]any{"id": idA, "name": "Shared Title", "cwd": cwd},
+					}})
+				}
+			}
+		})}
+		go srv.Serve(l)
+		defer srv.Close()
+
+		tmpBad := t.TempDir()
+		badDir := filepath.Join(tmpBad, "app-server-control")
+		if err := os.MkdirAll(badDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badDir, "app-server-control.sock"), []byte("not-a-socket"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		harnesses := []config.Harness{{
+			Name:   "codex",
+			Format: "codex",
+			Stores: []config.Store{
+				{Glob: filepath.Join(tmpGood, "sessions", "*", "*", "*.jsonl")},
+				{Glob: filepath.Join(tmpBad, "sessions", "*", "*", "*.jsonl")},
+			},
+		}}
+		if got := live.CodexLoadedThreads(harnesses); len(got) != 0 {
+			t.Fatalf("expected cached CodexLoadedThreads to fail closed on second store socket error, got %+v", got)
+		}
+		if got := live.CodexLoadedThreadsFresh(harnesses); len(got) != 0 {
+			t.Fatalf("expected fresh CodexLoadedThreadsFresh to fail closed on second store socket error, got %+v", got)
+		}
+	})
+}

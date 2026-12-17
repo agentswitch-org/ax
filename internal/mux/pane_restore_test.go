@@ -8385,3 +8385,254 @@ func TestCodexRoundFortyFiveHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundFortySixHardeningMux(t *testing.T) {
+	t.Run("desktop-non-claude-semver-and-opencode-argv-and-omitted-argv", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		cfg := config.Default()
+		names := cfg.HarnessNames()
+		loc := Location{Instance: "core", SessionID: "sp1", WindowID: "tb1"}
+
+		nonClaude := desktopTerminal{
+			Address: "t1",
+			State:   "live",
+			Cwd:     "/tmp",
+			Foreground: &struct {
+				PID       int
+				Name, Cwd string
+				Argv      []string
+			}{PID: 999999, Name: "2.1.42", Cwd: "/tmp", Argv: []string{"/opt/tool/2.1.42", "--resume", "sess-a"}},
+		}
+		processArgvFn = func(int) []string { return []string{"/opt/tool/2.1.42", "--resume", "sess-a"} }
+		if p := nonClaude.paneWithConfigAndHosts(loc, names, cfg.Harnesses, nil); p.SessionID != "" {
+			t.Fatalf("expected unrelated /opt/tool/2.1.42 --resume sess-a not to claim sess-a, got %q", p.SessionID)
+		}
+
+		ocNoPlugin := desktopTerminal{
+			Address: "t2",
+			State:   "live",
+			Cwd:     "/tmp",
+			Labels:  map[string]string{desktopAgent: "ses_a", desktopPID: "502"},
+			Foreground: &struct {
+				PID       int
+				Name, Cwd string
+				Argv      []string
+			}{PID: 502, Name: "opencode", Cwd: "/tmp", Argv: []string{"opencode", "-s", "ses_b"}},
+		}
+		if p := ocNoPlugin.paneWithConfigAndHosts(loc, names, cfg.Harnesses, nil); p.SessionID != "ses_b" {
+			t.Fatalf("expected desktop opencode -s ses_b without plugin route to resolve ses_b instead of stale label ses_a, got %q", p.SessionID)
+		}
+
+		pAmbigNode := Pane{ID: "%9", Locator: "w:1.0", Cmd: "node", Start: "sh /tmp/ax-restore-123.sh", Tag: "ses_a", SessionID: "", paneUnverified: true}
+		if got, ok := SessionPane([]Pane{pAmbigNode}, "ses_a"); ok {
+			t.Fatalf("expected SessionPane to reject ambiguous generic node pane with restore spill script, got %+v", got)
+		}
+	})
+
+	t.Run("desktop-omitted-argv-does-not-reassign-registered-pid-and-switched-pi-move-succeeds", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket desktop fixture")
+		}
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		t.Setenv("XDG_STATE_HOME", stateDir)
+		t.Setenv("AX_CONFIG", filepath.Join(root, "config.toml"))
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		if err := live.StartDirect("claude-reg-a", pid, "claude --resume claude-reg-a"); err != nil {
+			t.Fatal(err)
+		}
+		processArgvFn = func(int) []string { return nil }
+
+		sockDir, err := os.MkdirTemp("", "r46d-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "hc.sock")
+		t.Setenv("HC_SOCKET", sock)
+		binDir := filepath.Join(root, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var mu sync.Mutex
+		mode := "omitted-argv"
+		parked := false
+		movedToDst := false
+		piA := "12345678-1234-4321-9876-000000000081"
+		piB := "12345678-1234-4321-9876-000000000082"
+		codexA := "019aa999-1111-7222-8333-444444444481"
+		codexB := "019bb999-1111-7222-8333-444444444482"
+		t1Labels := map[string]string{"herdr.space": "sp1", "herdr.tab": "tb1"}
+		launchedNew := false
+		layoutFile := filepath.Join(root, "layout.json")
+		writeLayout := func(v string) {
+			_ = os.WriteFile(layoutFile, []byte(v), 0o600)
+		}
+		layoutSrc := `{"spaces":[{"id":"sp1","name":"one","tabs":[{"id":"tb1","name":"src","terminals":[{"pane":"p1","terminal":"t1a"}]}]},{"id":"sp2","name":"two","tabs":[{"id":"tb2","name":"dst","terminals":[]}]}]}`
+		layoutParked := `{"spaces":[{"id":"sp1","name":"one","tabs":[{"id":"tb1","name":"src","terminals":[]}]},{"id":"sp2","name":"two","tabs":[{"id":"tb2","name":"dst","terminals":[]}]}]}`
+		layoutDst := `{"spaces":[{"id":"sp1","name":"one","tabs":[{"id":"tb1","name":"src","terminals":[]}]},{"id":"sp2","name":"two","tabs":[{"id":"tb2","name":"dst","terminals":[{"pane":"p1","terminal":"t1a"}]}]}]}`
+		layoutBoth := `{"spaces":[{"id":"sp1","name":"one","tabs":[{"id":"tb1","name":"src","terminals":[{"pane":"p1","terminal":"t1a"}]}]},{"id":"sp2","name":"two","tabs":[{"id":"tb2","name":"dst","terminals":[{"pane":"p2","terminal":"t2a"}]}]}]}`
+		writeLayout(layoutSrc)
+
+		parkFlag := filepath.Join(root, "park.flag")
+		appScript := "#!/bin/sh\nif [ \"$1\" = do ] && [ \"$2\" = terminal.park ]; then\n  touch " + shell.QuotePosix(parkFlag) + "\n  printf '%s' " + shell.QuotePosix(layoutParked) + " > " + shell.QuotePosix(layoutFile) + "\n  printf '{}'\n  exit 0\nfi\nif [ \"$1\" = ls ]; then\n  cat " + shell.QuotePosix(layoutFile) + "\n  exit 0\nfi\nprintf '{}'\n"
+		if err := os.WriteFile(filepath.Join(binDir, "herdr-app"), []byte(appScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var req struct {
+						ID     int            `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if err := json.NewDecoder(c).Decode(&req); err != nil {
+						return
+					}
+					var res any
+					mu.Lock()
+					if _, err := os.Stat(parkFlag); err == nil && !parked {
+						parked = true
+						delete(t1Labels, "herdr.space")
+						delete(t1Labels, "herdr.tab")
+					}
+					switch req.Method {
+					case "hello":
+						res = map[string]any{"generation": 1, "core": map[string]any{"id": "core-r46"}}
+					case "terminal.list":
+						switch mode {
+						case "omitted-argv":
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t1a",
+								"state":      "live",
+								"cwd":        root,
+								"labels":     t1Labels,
+								"foreground": map[string]any{"pid": pid, "name": "claude", "cwd": root},
+							}}}
+						case "switched-pi":
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t1a",
+								"state":      "live",
+								"cwd":        root,
+								"labels":     t1Labels,
+								"foreground": map[string]any{"pid": pid, "name": "pi", "cwd": root, "argv": []string{"pi"}},
+							}}}
+						case "codex-cold-launch":
+							terms := []any{map[string]any{
+								"address":    "t1a",
+								"state":      "live",
+								"cwd":        root,
+								"labels":     map[string]string{"herdr.space": "sp1", "herdr.tab": "tb1", desktopAgent: codexA, desktopPID: strconv.Itoa(pid)},
+								"foreground": map[string]any{"pid": pid, "name": "codex", "cwd": root, "argv": []string{"codex", "resume", codexA}},
+							}}
+							if launchedNew {
+								terms = append(terms, map[string]any{
+									"address":    "t2a",
+									"state":      "live",
+									"cwd":        root,
+									"labels":     map[string]string{"herdr.space": "sp2", "herdr.tab": "tb2", desktopAgent: codexA, desktopPID: strconv.Itoa(pid + 1)},
+									"foreground": map[string]any{"pid": pid + 1, "name": "codex", "cwd": root, "argv": []string{"codex", "resume", codexA}},
+								})
+							}
+							res = map[string]any{"terminals": terms}
+						}
+					case "terminal.label":
+						if lbls, ok := req.Params["labels"].(map[string]any); ok {
+							for k, v := range lbls {
+								if s, okS := v.(string); okS {
+									t1Labels[k] = s
+								}
+							}
+							if t1Labels["herdr.tab"] == "tb2" {
+								movedToDst = true
+								writeLayout(layoutDst)
+							}
+						}
+						res = map[string]any{}
+					case "terminal.run":
+						launchedNew = true
+						writeLayout(layoutBoth)
+						res = map[string]any{"address": "t2a", "state": "live"}
+					case "terminal.read":
+						res = map[string]any{"text": "thread " + codexB}
+					default:
+						res = map[string]any{}
+					}
+					mu.Unlock()
+					_ = json.NewEncoder(c).Encode(map[string]any{"id": req.ID, "result": res})
+				}(conn)
+			}
+		}()
+
+		snap, err := (desktop{}).snapshot()
+		if err != nil {
+			t.Fatalf("desktop.snapshot omitted argv: %v", err)
+		}
+		if len(snap.Panes) != 1 || snap.Panes[0].SessionID != "" {
+			t.Fatalf("expected desktop.snapshot to skip registered PID assignment when live argv is unavailable, got %+v", snap.Panes)
+		}
+
+		live.Remove("claude-reg-a")
+		if err := live.StartDirect(piA, pid, "pi --extension /state/ax/pi-tui/route.ts --session-id "+piA); err != nil {
+			t.Fatal(err)
+		}
+		piDir := filepath.Join(stateDir, "ax", "pi-tui")
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(piDir, strconv.Itoa(pid)), []byte(piA+"\t"+piB), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		mode = "switched-pi"
+		t1Labels = map[string]string{"herdr.space": "sp1", "herdr.tab": "tb1", desktopAgent: piA, desktopPID: strconv.Itoa(pid)}
+		mu.Unlock()
+		dst := Location{Instance: "core-r46", SessionID: "sp2", Session: "two", WindowID: "tb2", Window: "dst"}
+		loc, err := (desktop{}).PlaceAgent(dst, AgentPlacement{Agent: piB, Pane: "t1a", NativePID: pid, Harness: "pi"})
+		if err != nil || loc.WindowID != "tb2" || !movedToDst {
+			t.Fatalf("expected switched Pi session move (launch=%s active=%s) to succeed across relabel+park, loc=%+v err=%v", piA, piB, loc, err)
+		}
+
+		mu.Lock()
+		mode = "codex-cold-launch"
+		writeLayout(layoutSrc)
+		mu.Unlock()
+		locCodex, err := (desktop{}).PlaceAgent(dst, AgentPlacement{
+			Agent:        codexA,
+			Pane:         "",
+			Command:      "codex resume " + codexA,
+			Harness:      "codex",
+			VerifyScreen: func(text, _ string) bool { return strings.Contains(text, codexA) },
+		})
+		if err != nil || locCodex.WindowID != "tb2" {
+			t.Fatalf("expected cold Codex launch not to hijack switched terminal t1a displaying codexB, loc=%+v err=%v", locCodex, err)
+		}
+		mu.Lock()
+		didLaunch := launchedNew
+		mu.Unlock()
+		if !didLaunch {
+			t.Fatal("expected Desktop to launch new terminal t2a instead of relocating switched terminal t1a")
+		}
+	})
+}

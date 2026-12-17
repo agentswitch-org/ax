@@ -4943,5 +4943,72 @@ func TestCodexRoundFortyFiveServiceMoveAndScrollbackFooterCwd(t *testing.T) {
 		if id, _, _ := matchSessionFromScrollback(matchedFooter, repoB, sessions); id != "codex-b" {
 			t.Fatalf("expected matching footer path %s to restore codex-b, got %q", repoB, id)
 		}
+		const uuidB = "019bb999-1111-7222-8333-444444444462"
+		uuidSessions := map[string]session.Session{
+			uuidB: {Details: session.Details{ID: uuidB, Harness: "codex", Dir: repoB, Title: "Review"}},
+		}
+		if id, _, _ := matchSessionFromScrollback("gpt-5.4 high · "+repoA+" · "+uuidB, repoB, uuidSessions); id != "" {
+			t.Fatalf("expected UUID footer naming %s not to restore %s session, got %q", repoA, repoB, id)
+		}
+		if id, _, _ := matchSessionFromScrollback(uuidB+" · gpt-5.4 high\n$ cd "+repoB, repoB, uuidSessions); id != "" {
+			t.Fatalf("expected UUID footer above cd %s not to restore after effectiveCwd invalidation, got %q", repoB, id)
+		}
+		if id, _, _ := matchSessionFromScrollback("gpt-5.4 high · "+repoB+" · "+uuidB, repoB, uuidSessions); id != uuidB {
+			t.Fatalf("expected UUID footer matching %s to restore %s, got %q", repoB, uuidB, id)
+		}
 	})
+
+	t.Run("service-kill-verifies-live-codex-screen-before-closing", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		repo := t.TempDir()
+		const idA = "019aa999-1111-7222-8333-444444444471"
+		const idB = "019bb999-1111-7222-8333-444444444472"
+		loc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "codex"}
+		fm := &fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    "tmux:/tmp/r46-kill-codex.sock",
+				Complete: true,
+				Windows:  map[string]mux.LocationRecord{loc.Key(): {Location: loc, WindowIndex: 1}},
+				Panes:    []mux.Pane{{Location: loc, ID: "%5", Window: "@1", Locator: "work:1.0", Cmd: "codex", Agent: "codex", Cwd: repo, PID: 888, Tag: idA, SessionID: idA}},
+			},
+			screens: map[string]string{
+				"%5": "› prompt\n\n──────────────\n  " + idA + " · fixture-model default",
+			},
+		}
+		readCount := 0
+		sm := &switchingScreenFakeMux{
+			fakeMux: fm,
+			onRead: func(target string) (string, error) {
+				readCount++
+				if readCount >= 2 {
+					return "› prompt\n\n──────────────\n  " + idB + " · fixture-model default", nil
+				}
+				return fm.screens[target], nil
+			},
+		}
+		cfg := config.Default()
+		sessA := session.Session{Details: session.Details{ID: idA, Harness: "codex", Dir: repo, Title: "A"}}
+		svc := New(Options{
+			Mux:           sm,
+			LoadConfig:    func() (config.Config, error) { return cfg, nil },
+			IndexSessions: func(config.Config) []session.Session { return []session.Session{sessA} },
+		})
+		if err := svc.Kill(t.Context(), idA); err == nil {
+			t.Fatalf("expected Service.Kill to abort when live Codex screen switched from A to B before CloseWindow, closed=%+v", fm.closed)
+		}
+		if len(fm.closed) != 0 {
+			t.Fatalf("expected CloseWindow not to be called after Codex screen switched, got %+v", fm.closed)
+		}
+	})
+}
+
+type switchingScreenFakeMux struct {
+	*fakeMux
+	onRead func(string) (string, error)
+}
+
+func (m *switchingScreenFakeMux) ReadScreen(target string) (string, error) {
+	return m.onRead(target)
 }

@@ -1503,6 +1503,12 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 			Endpoint: endpoint,
 			Yolo:     entry.Yolo,
 		}
+		if entry.Host == "" && !strings.Contains(entry.SessionID, "/") && (entry.Harness == "codex" || mux.IsCodexHarnessName(entry.Harness)) {
+			wantID, fallbackCwd := entry.SessionID, dir
+			placement.VerifyScreen = func(text, cwd string) bool {
+				return adopt.VerifyCodexScreenText(text, cmp.Or(cwd, fallbackCwd), wantID)
+			}
+		}
 		if inv != nil {
 			if sock, ok := inv.TmuxSocket(entry.Target.ToMux()); ok {
 				placement.Socket = sock
@@ -2363,7 +2369,7 @@ func isCodexTUIPromptOrStatusLine(line string) bool {
 		strings.HasPrefix(line, "└")
 }
 
-func codexFooterUUIDAt(lines []string, idx int) (string, bool) {
+func codexFooterUUIDAt(lines []string, idx int) (string, string, bool) {
 	line := strings.TrimSpace(lines[idx])
 	if line == "" ||
 		isCodexTUIPromptOrStatusLine(line) ||
@@ -2371,41 +2377,45 @@ func codexFooterUUIDAt(lines []string, idx int) (string, bool) {
 		strings.HasPrefix(line, "% ") ||
 		strings.HasPrefix(line, "# ") ||
 		strings.HasPrefix(line, "> ") {
-		return "", false
+		return "", "", false
 	}
 	body := stripCodexFooterBadge(line)
 	parts := strings.Split(body, " · ")
 	foundID := ""
+	pathSeg := ""
 	hasCodexSeg := false
 	for _, raw := range parts {
 		seg := strings.TrimSpace(raw)
 		if len(seg) == 36 && uuid.Validate(seg) == nil {
 			if foundID != "" {
-				return "", false
+				return "", "", false
 			}
 			foundID = seg
 			continue
+		}
+		if isCodexPathSegment(seg) && pathSeg == "" {
+			pathSeg = seg
 		}
 		if isCodexFooterSegment(seg) {
 			hasCodexSeg = true
 		}
 	}
 	if foundID == "" {
-		return "", false
+		return "", "", false
 	}
 	hasChrome := hasCodexChromeAt(lines, idx)
 	if len(parts) == 1 {
-		return foundID, hasChrome
+		return foundID, pathSeg, hasChrome
 	}
 	if hasChrome {
-		return foundID, true
+		return foundID, pathSeg, true
 	}
 	first := strings.TrimSpace(parts[0])
 	firstOK := first == foundID || isCodexFooterSegment(first)
 	if hasCodexSeg && firstOK {
-		return foundID, true
+		return foundID, pathSeg, true
 	}
-	return "", false
+	return "", "", false
 }
 
 func matchSessionFromScrollback(
@@ -2422,12 +2432,18 @@ func matchSessionFromScrollback(
 		if line == "" || strings.HasPrefix(line, `"`) || strings.HasPrefix(line, "{") {
 			continue
 		}
-		if id, isFooter := codexFooterUUIDAt(lines, i); isFooter {
+		if id, pathSeg, isFooter := codexFooterUUIDAt(lines, i); isFooter {
 			sess, ok := sessionByKey[id]
 			if !ok {
 				return "", "", true
 			}
-			if paneCwd != "" && sess.Dir != "" && !sameCleanPath(sess.Dir, paneCwd) {
+			if paneCwd != "" && effectiveCwd == "" {
+				return "", "", true
+			}
+			if pathSeg != "" && effectiveCwd != "" && !codexFooterPathMatchesCwd(pathSeg, effectiveCwd) {
+				return "", "", true
+			}
+			if effectiveCwd != "" && sess.Dir != "" && !sameCleanPath(sess.Dir, effectiveCwd) {
 				return "", "", true
 			}
 			return id, "matched session id in resurrected scrollback", true

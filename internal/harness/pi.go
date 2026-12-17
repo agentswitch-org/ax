@@ -47,7 +47,7 @@ func identifyPiPanesForConfig(panes []mux.Pane, harnesses []config.Harness) {
 			continue // No AX extension: leave existing explicit resume routes alone.
 		}
 		p.SessionID = ""
-		if active == "" || (p.Tag != "" && p.Tag != launch) {
+		if active == "" || (p.Tag != "" && p.Tag != launch && p.Tag != active) {
 			continue
 		}
 		if active != launch && live.LaunchPendingOrRunning(active) {

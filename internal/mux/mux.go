@@ -439,7 +439,19 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 		}
 		return names, harnesses
 	}
+	var screenRejectedPaneID map[string]bool
 	for _, p := range panes {
+		if p.ID != "" && p.ScreenObserved && !p.SessionVerified && p.ScreenThreadID != "" && p.ScreenThreadID != id {
+			if screenRejectedPaneID == nil {
+				screenRejectedPaneID = map[string]bool{}
+			}
+			screenRejectedPaneID[p.ID] = true
+		}
+	}
+	for _, p := range panes {
+		if p.ID != "" && screenRejectedPaneID[p.ID] {
+			continue
+		}
 		if p.SessionID == id {
 			if p.ScreenObserved && !p.SessionVerified && p.ScreenThreadID != "" && p.ScreenThreadID != id {
 				continue
@@ -459,7 +471,7 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			idFallback = p
 			continue
 		}
-		if !strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) && !(p.ScreenObserved && p.ScreenThreadID != id) {
+		if !strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) && !interpreter(p.Cmd) && !(p.ScreenObserved && p.ScreenThreadID != id) {
 			n, hs := loadCfg()
 			checkPane := p
 			checkPane.fgRejected = false
@@ -1249,7 +1261,7 @@ func paneSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Ha
 	if IsPiPaneForConfig(p, names, harnesses) {
 		if p.PID > 0 {
 			if launch, active, fresh := live.PiRouteStatus(p.PID); launch != "" {
-				if !fresh || active == "" || (p.Tag != "" && p.Tag != launch) {
+				if !fresh || active == "" || (p.Tag != "" && p.Tag != launch && p.Tag != active) {
 					return ""
 				}
 				if active != launch && live.LaunchPendingOrRunning(active) {

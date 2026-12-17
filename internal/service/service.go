@@ -2363,6 +2363,13 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 	if e, ok := live.Snapshot()[id]; ok && live.Running(e) && (p.PID == 0 || p.PID == e.PID) {
 		killErr = live.StopOwner(id, e)
 	} else if p.ID != "" && !p.Shell() && m.HasWindows() && (err == nil || p.Harness(harnessNames) != "" || p.Agent != "") {
+		if !adopt.IsNativeID(id) && mux.IsCodexPane(p, harnessNames) && !p.SessionVerified {
+			if _, canRead := m.(mux.ScreenReader); canRead {
+				if vErr := adopt.VerifyPaneSession(m, p, id, harnessNames); vErr != nil {
+					return fmt.Errorf("%w: %v", ErrNotFound, vErr)
+				}
+			}
+		}
 		killErr = m.CloseWindow(p.ID)
 	} else if err != nil {
 		return err
@@ -2579,6 +2586,12 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 			}
 			if locators[key] != "" || s.wasRecentlyOpened(key) {
 				return mux.Location{}, fmt.Errorf("%w: session %q already has an owner but no movable pane", ErrInvalidInput, key)
+			}
+			if sess.Host == "" && sess.LivePane == "" && (cmp.Or(sess.Format, sess.Harness) == "codex" || mux.IsCodexHarnessName(sess.Harness)) {
+				wantKey, fallbackCwd := key, sess.Dir
+				req.VerifyScreen = func(text, cwd string) bool {
+					return adopt.VerifyCodexScreenText(text, cmp.Or(cwd, fallbackCwd), wantKey)
+				}
 			}
 			h, ok := lookupHarness(cfg.Harnesses, sess.Harness)
 			if !ok {

@@ -77,22 +77,26 @@ func codexLoadedThreads(harnesses []config.Harness, useCache bool) []CodexLoaded
 		}
 		for _, st := range h.EffectiveStores() {
 			socket, err := CodexControlSocket(st)
-			if err != nil || socket == "" || seenSock[socket] {
+			if err != nil {
+				return nil
+			}
+			if socket == "" || seenSock[socket] {
 				continue
 			}
 			seenSock[socket] = true
+			var threads []CodexLoadedThread
 			if useCache {
-				out = append(out, cachedCodexLoadedThreads(socket)...)
+				threads, err = cachedCodexLoadedThreads(socket)
 			} else {
-				threads, err := freshCodexLoadedThreads(socket)
-				if err != nil {
-					if !errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "connection refused") {
-						return nil
-					}
-					continue
-				}
-				out = append(out, threads...)
+				threads, err = freshCodexLoadedThreads(socket)
 			}
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "connection refused") {
+					return nil
+				}
+				continue
+			}
+			out = append(out, threads...)
 		}
 	}
 	return out
@@ -114,17 +118,17 @@ func freshCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 	return threads, nil
 }
 
-func cachedCodexLoadedThreads(socket string) []CodexLoadedThread {
+func cachedCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 	const ttl = 2 * time.Second
 	codexLoadedCache.Lock()
 	entry, ok := codexLoadedCache.bySocket[socket]
 	codexLoadedCache.Unlock()
 	if ok && time.Since(entry.at) < ttl {
-		return entry.threads
+		return entry.threads, nil
 	}
 	threads, err := ReadCodexLoadedThreads(socket)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	codexLoadedCache.Lock()
 	if len(codexLoadedCache.bySocket) >= 32 {
@@ -132,7 +136,7 @@ func cachedCodexLoadedThreads(socket string) []CodexLoadedThread {
 	}
 	codexLoadedCache.bySocket[socket] = codexLoadedCacheEntry{at: time.Now(), threads: threads}
 	codexLoadedCache.Unlock()
-	return threads
+	return threads, nil
 }
 
 type codexRPC struct {
