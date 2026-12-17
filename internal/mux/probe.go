@@ -355,7 +355,19 @@ func (p *probedHerdr) Focus(window string) error     { return p.resolve().Focus(
 func (p *probedHerdr) Send(id, text string, enter bool) error {
 	return p.resolve().Send(id, text, enter)
 }
-func (p *probedHerdr) Interrupt(id string) error            { return p.resolve().Interrupt(id) }
+func (p *probedHerdr) SendVerified(target, expectedSessionID, text string, enter bool) error {
+	return p.resolve().SendVerified(target, expectedSessionID, text, enter)
+}
+func (p *probedHerdr) SendChecked(target, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
+	return p.resolve().SendChecked(target, expectedSessionID, text, enter, verify)
+}
+func (p *probedHerdr) Interrupt(id string) error { return p.resolve().Interrupt(id) }
+func (p *probedHerdr) InterruptVerified(target, expectedSessionID string) error {
+	return p.resolve().InterruptVerified(target, expectedSessionID)
+}
+func (p *probedHerdr) InterruptChecked(target, expectedSessionID string, verify PaneVerifier) error {
+	return p.resolve().InterruptChecked(target, expectedSessionID, verify)
+}
 func (p *probedHerdr) PaneTail(id string, lines int) string { return p.resolve().PaneTail(id, lines) }
 func (p *probedHerdr) MoveWindow(id, target string) error   { return p.resolve().MoveWindow(id, target) }
 func (p *probedHerdr) CloseWindow(id string) error          { return p.resolve().CloseWindow(id) }

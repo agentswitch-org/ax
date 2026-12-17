@@ -166,54 +166,66 @@ func (a App) Send(args []string) {
 		return
 	}
 	m := mux.ProbeForInventory(a.mux, cfg)
+	names := cfg.HarnessNames()
 	target := id
-	if _, inv, snapErr := adopt.Snapshot(m, sessions, cfg.HarnessNames()); snapErr == nil && inv != nil {
-		if p, ok := inv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
-			target = p.ID
-		} else if !strings.HasPrefix(id, "%") {
-			if _, _, dInv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && dInv != nil {
-				if p, ok := dInv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
-					target = p.ID
-				}
-			}
-		} else if strings.HasPrefix(id, "%") {
+	expectedID := ""
+	if _, inspectable := m.(mux.Inspector); inspectable {
+		if strings.HasPrefix(id, "%") {
+			exitf(1, "ax send: refusing raw pane target %q; pass a verified Session ID", id)
+			return
+		}
+		_, _, dInv, dErr := adopt.Discover(m, sessions, names)
+		if dErr != nil || dInv == nil {
+			exitOnError(dErr, 1, "ax send:")
 			exitf(1, "ax send: session %q is not running in a verified agent pane", id)
 			return
+		}
+		var matched mux.Pane
+		if p, ok := dInv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
+			matched = p
+		} else {
+			for _, p := range dInv.Panes {
+				if p.Tag == id && p.SessionID != id {
+					exitf(1, "ax send: pane no longer belongs to Session %q", id)
+					return
+				}
+			}
+			for _, p := range dInv.Panes {
+				if p.SessionID == id && p.ID != "" && !p.Shell() {
+					matched = p
+					break
+				}
+			}
+		}
+		if matched.ID == "" {
+			if state.Terminal(id) {
+				exitf(1, "ax: session %q is not running in a verified agent pane (%s)", id, notRunningHint(id))
+			} else {
+				exitf(1, "ax send: session %q is not running in a verified agent pane", id)
+			}
+			return
+		}
+		target = matched.ID
+		if !adopt.IsNativeID(id) {
+			expectedID = id
 		}
 	} else if strings.HasPrefix(id, "%") {
 		exitf(1, "ax send: refusing raw pane target %q; pass a verified Session ID", id)
 		return
 	}
-	expectedID := ""
-	if target != id && !adopt.IsNativeID(id) {
-		expectedID = id
+	var verify mux.PaneVerifier
+	if expectedID != "" {
+		verify = func(p mux.Pane) error {
+			return adopt.VerifyPaneSession(m, p, expectedID, names)
+		}
 	}
 	if interrupt {
-		var iErr error
-		if expectedID != "" {
-			if vs, ok := m.(mux.VerifiedSender); ok {
-				iErr = vs.InterruptVerified(target, expectedID)
-			} else {
-				iErr = m.Interrupt(target)
-			}
-		} else {
-			iErr = m.Interrupt(target)
-		}
-		exitOnError(iErr, 1, "ax send:")
+		exitOnError(mux.InterruptCheckedOrVerified(m, target, expectedID, verify), 1, "ax send:")
 		if !hasText {
 			return
 		}
 	}
-	var sendErr error
-	if expectedID != "" {
-		if vs, ok := m.(mux.VerifiedSender); ok {
-			sendErr = vs.SendVerified(target, expectedID, text, !noEnter)
-		} else {
-			sendErr = m.Send(target, text, !noEnter)
-		}
-	} else {
-		sendErr = m.Send(target, text, !noEnter)
-	}
+	sendErr := mux.SendCheckedOrVerified(m, target, expectedID, text, !noEnter, verify)
 	if sendErr != nil {
 		if state.Terminal(id) {
 			fmt.Fprintf(os.Stderr, "ax: %v (%s)\n", sendErr, notRunningHint(id))

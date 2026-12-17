@@ -800,4 +800,62 @@ esac
 	if paneRecordsSemanticallyEqual([]PaneRecord{{PaneIndex: 0, SessionID: "podbox/rem-1"}}, []PaneRecord{{PaneIndex: 0, SessionID: "podbox/rem-1", Endpoint: "ep-a"}}) {
 		t.Fatal("expected paneRecordsSemanticallyEqual to detect Endpoint change")
 	}
+
+	updatedAgentRaw := herdrPane{
+		ID:     "p-sw2",
+		Agent:  "codex",
+		Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-claude"))},
+	}
+	gotUpdated := herdrInventoryPane(updatedAgentRaw, bareCodexInfo, map[string]bool{"claude": true, "codex": true}, nil, nil)
+	if gotUpdated.Tag != "" {
+		t.Fatalf("expected bare codex with updated Herdr Agent=codex not to inherit stale Claude token, got %+v", gotUpdated)
+	}
+	finInv := Inventory{Scope: "herdr:test", Complete: true, Windows: map[string]LocationRecord{}}
+	finInv.Finalize([]Pane{gotUpdated}, map[string]bool{"claude": true, "codex": true}, nil)
+	if finInv.Panes[0].SessionID != "" {
+		t.Fatalf("expected finalized bare codex pane not to claim sess-claude, got %+v", finInv.Panes[0])
+	}
+
+	epScope := "tmux:/tmp/endpoint-preserve.sock"
+	epLoc := Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "rem"}
+	epInv1 := Inventory{Scope: epScope, Complete: true, Windows: map[string]LocationRecord{}}
+	epInv1.RecordPaneBinding(Pane{Location: epLoc, WindowIndex: 1, PaneIndex: 0, ID: "%5", Cwd: t.TempDir(), Endpoint: "ep-old"}, "podbox/rem-1", "ssh", false, time.Now().UTC())
+	if _, err := RememberLocations(epInv1); err != nil {
+		t.Fatal(err)
+	}
+	epInv2 := Inventory{Scope: epScope, Complete: true, Windows: map[string]LocationRecord{}}
+	epInv2.RecordPaneBinding(Pane{Location: epLoc, WindowIndex: 1, PaneIndex: 0, ID: "%5", Cwd: t.TempDir(), Endpoint: ""}, "podbox/rem-1", "ssh", false, time.Now().UTC())
+	savedEP, err := RememberLocations(epInv2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := savedEP[epLoc.Key()].Panes; len(got) != 1 || got[0].Endpoint != "ep-old" {
+		t.Fatalf("expected complete inventory with empty endpoint to preserve saved ep-old, got %+v", got)
+	}
+
+	if runtime.GOOS != "windows" {
+		moveCfgPath := filepath.Join(t.TempDir(), "ax.toml")
+		if err := os.WriteFile(moveCfgPath, []byte("[[host]]\nname = \"podbox\"\ntransport = \"ssh host-new\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", moveCfgPath)
+		moveScope := "tmux:/tmp/moved-remote-ep.sock"
+		moveLoc := Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "rem"}
+		fakeDir := t.TempDir()
+		script := "#!/bin/sh\ncase \"$1\" in\n-u) shift ;;\nesac\ncase \"$1\" in\nlist-panes)\n  printf '%%5\\t100:1\\t$0\\twork\\t@1\\trem\\t1\\t0\\t/tmp\\trem\\t/tmp/moved-remote-ep.sock\\t\\n'\n  exit 0\n  ;;\n*)\n  exit 0\n  ;;\nesac\n"
+		if err := os.WriteFile(filepath.Join(fakeDir, "tmux"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		if _, err := rememberPlacedPaneWithPlacement(moveLoc, "%5", AgentPlacement{Agent: "podbox/rem-1", Pane: "%5"}); err != nil {
+			t.Fatal(err)
+		}
+		movedRecs, err := EditLocationHistory(moveScope, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := movedRecs[moveLoc.Key()].Panes; len(got) != 1 || got[0].Endpoint != "" {
+			t.Fatalf("expected moved untagged pre-upgrade pane not to synthesize new endpoint, got %+v", got)
+		}
+	}
 }

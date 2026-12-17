@@ -309,13 +309,37 @@ func (e *externalMux) RestoreWindow(saved Location, req AgentPlacement, focus bo
 	return nil
 }
 
-func (e *externalMux) Send(sessionID, text string, enter bool) error {
-	p, ok := SessionPane(e.Panes(), sessionID)
+func (e *externalMux) resolveChecked(sessionID, expectedSessionID string, verify PaneVerifier) (Pane, error) {
+	inv, err := e.Inventory()
+	if err != nil {
+		return Pane{}, err
+	}
+	p, ok := SessionPane(inv.Panes, sessionID)
 	if !ok {
-		return fmt.Errorf("session %q not open in %s", sessionID, e.adapter.Name)
+		return Pane{}, fmt.Errorf("session %q not open in %s", cmp.Or(expectedSessionID, sessionID), e.adapter.Name)
 	}
 	if isInteractiveShell(p.Cmd) {
-		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it", sessionID, p.Cmd)
+		return Pane{}, fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it", cmp.Or(expectedSessionID, sessionID), p.Cmd)
+	}
+	effectiveExpected := effectiveExpectedSessionID(p, sessionID, expectedSessionID)
+	if err := verifyPaneOwner(p, effectiveExpected, loadHarnessNamesForSend(), verify); err != nil {
+		return Pane{}, err
+	}
+	return p, nil
+}
+
+func (e *externalMux) Send(sessionID, text string, enter bool) error {
+	return e.SendChecked(sessionID, "", text, enter, nil)
+}
+
+func (e *externalMux) SendVerified(target, expectedSessionID, text string, enter bool) error {
+	return e.SendChecked(target, expectedSessionID, text, enter, nil)
+}
+
+func (e *externalMux) SendChecked(sessionID, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
+	p, err := e.resolveChecked(sessionID, expectedSessionID, verify)
+	if err != nil {
+		return err
 	}
 	return e.client.Call(context.Background(), adapter.MethodMuxSend, adapter.MuxSendRequest{
 		Target: p.Target(),
@@ -325,12 +349,17 @@ func (e *externalMux) Send(sessionID, text string, enter bool) error {
 }
 
 func (e *externalMux) Interrupt(sessionID string) error {
-	p, ok := SessionPane(e.Panes(), sessionID)
-	if !ok {
-		return fmt.Errorf("session %q not open in %s", sessionID, e.adapter.Name)
-	}
-	if isInteractiveShell(p.Cmd) {
-		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness", sessionID, p.Cmd)
+	return e.InterruptChecked(sessionID, "", nil)
+}
+
+func (e *externalMux) InterruptVerified(target, expectedSessionID string) error {
+	return e.InterruptChecked(target, expectedSessionID, nil)
+}
+
+func (e *externalMux) InterruptChecked(sessionID, expectedSessionID string, verify PaneVerifier) error {
+	p, err := e.resolveChecked(sessionID, expectedSessionID, verify)
+	if err != nil {
+		return err
 	}
 	return e.client.Call(context.Background(), adapter.MethodMuxSend, adapter.MuxSendRequest{
 		Target: p.Target(),

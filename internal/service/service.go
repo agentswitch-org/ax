@@ -2075,8 +2075,9 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	defer unlock()
 	targetID := id
 	expectedSessionID := ""
+	harnessNames := cfg.HarnessNames()
 	if _, inspectable := m.(mux.Inspector); inspectable {
-		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
+		p, err := discoverSessionPane(m, sessions, harnessNames, id)
 		if err != nil {
 			return err
 		}
@@ -2090,18 +2091,14 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	} else if err != nil {
 		return err
 	}
-	if opts.Interrupt {
-		var iErr error
-		if expectedSessionID != "" {
-			if vs, ok := m.(mux.VerifiedSender); ok {
-				iErr = vs.InterruptVerified(targetID, expectedSessionID)
-			} else {
-				iErr = m.Interrupt(targetID)
-			}
-		} else {
-			iErr = m.Interrupt(targetID)
+	var verify mux.PaneVerifier
+	if expectedSessionID != "" {
+		verify = func(p mux.Pane) error {
+			return adopt.VerifyPaneSession(m, p, expectedSessionID, harnessNames)
 		}
-		if iErr != nil {
+	}
+	if opts.Interrupt {
+		if iErr := mux.InterruptCheckedOrVerified(m, targetID, expectedSessionID, verify); iErr != nil {
 			return iErr
 		}
 		if opts.Text == "" {
@@ -2111,12 +2108,7 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	if opts.Text == "" && !opts.Enter {
 		return fmt.Errorf("%w: text, enter, or interrupt is required", ErrInvalidInput)
 	}
-	if expectedSessionID != "" {
-		if vs, ok := m.(mux.VerifiedSender); ok {
-			return vs.SendVerified(targetID, expectedSessionID, opts.Text, opts.Enter)
-		}
-	}
-	return m.Send(targetID, opts.Text, opts.Enter)
+	return mux.SendCheckedOrVerified(m, targetID, expectedSessionID, opts.Text, opts.Enter, verify)
 }
 
 // SetPermissions toggles YOLO mode ("on" or "off") on a local or remote peer Session.

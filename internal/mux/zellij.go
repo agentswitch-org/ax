@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -472,8 +473,37 @@ func (z zellij) paneAction(id, action string, args ...string) (string, error) {
 	return zellijOutput(owner, append([]string{"action", action, "--pane-id", pane}, args...)...)
 }
 
+func (z zellij) resolvePaneChecked(id, expectedSessionID string, names map[string]bool, verify PaneVerifier) (owner, pane string, got Pane, err error) {
+	inv, err := z.Inventory()
+	if err != nil {
+		return "", "", Pane{}, err
+	}
+	p, ok := SessionPane(inv.Panes, id)
+	if !ok {
+		return "", "", Pane{}, fmt.Errorf("session %q not open in zellij", cmp.Or(expectedSessionID, id))
+	}
+	if isInteractiveShell(p.Cmd) {
+		return "", "", Pane{}, fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness", cmp.Or(expectedSessionID, id), p.Cmd)
+	}
+	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
+	if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
+		return "", "", Pane{}, err
+	}
+	owner, pane, err = splitZellijTarget(p.Target())
+	return owner, pane, p, err
+}
+
 func (z zellij) Send(id, text string, enter bool) error {
-	owner, pane, err := z.resolvePane(id)
+	return z.SendChecked(id, "", text, enter, nil)
+}
+
+func (z zellij) SendVerified(target, expectedSessionID, text string, enter bool) error {
+	return z.SendChecked(target, expectedSessionID, text, enter, nil)
+}
+
+func (z zellij) SendChecked(id, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
+	names := loadHarnessNamesForSend()
+	owner, pane, orig, err := z.resolvePaneChecked(id, expectedSessionID, names, verify)
 	if err != nil {
 		return err
 	}
@@ -489,6 +519,13 @@ func (z zellij) Send(id, text string, enter bool) error {
 	if enter {
 		if text != "" {
 			time.Sleep(submitDelay)
+			curOwner, curPane, cur, err := z.resolvePaneChecked(id, expectedSessionID, names, verify)
+			if err != nil {
+				return err
+			}
+			if curOwner != owner || curPane != pane || cur.Cmd != orig.Cmd || (orig.PID > 0 && cur.PID != orig.PID) {
+				return fmt.Errorf("session %q: zellij pane changed before input delivery", cmp.Or(expectedSessionID, id))
+			}
 		}
 		_, err := zellijOutput(owner, "action", "send-keys", "--pane-id", pane, "Enter")
 		return err
@@ -501,7 +538,20 @@ func (z zellij) Send(id, text string, enter bool) error {
 }
 
 func (z zellij) Interrupt(id string) error {
-	_, err := z.paneAction(id, "send-keys", "Ctrl c")
+	return z.InterruptChecked(id, "", nil)
+}
+
+func (z zellij) InterruptVerified(target, expectedSessionID string) error {
+	return z.InterruptChecked(target, expectedSessionID, nil)
+}
+
+func (z zellij) InterruptChecked(id, expectedSessionID string, verify PaneVerifier) error {
+	names := loadHarnessNamesForSend()
+	owner, pane, _, err := z.resolvePaneChecked(id, expectedSessionID, names, verify)
+	if err != nil {
+		return err
+	}
+	_, err = zellijOutput(owner, "action", "send-keys", "--pane-id", pane, "Ctrl c")
 	return err
 }
 

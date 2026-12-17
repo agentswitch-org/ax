@@ -859,3 +859,73 @@ func TestListSessionsResolvesAntigravityContextWindowAndCost(t *testing.T) {
 		t.Fatalf("agy effort = %q, want xhigh", sv.Effort)
 	}
 }
+
+type checkedSendFakeMux struct {
+	fakeMux
+}
+
+func (m *checkedSendFakeMux) SendChecked(target, expectedSessionID, text string, enter bool, verify mux.PaneVerifier) error {
+	p, ok := mux.SessionPane(m.inv.Panes, target)
+	if !ok {
+		return fmt.Errorf("pane %q not found", target)
+	}
+	if verify != nil {
+		if err := verify(p); err != nil {
+			return err
+		}
+	}
+	return m.fakeMux.Send(target, text, enter)
+}
+
+func (m *checkedSendFakeMux) InterruptChecked(target, expectedSessionID string, verify mux.PaneVerifier) error {
+	p, ok := mux.SessionPane(m.inv.Panes, target)
+	if !ok {
+		return fmt.Errorf("pane %q not found", target)
+	}
+	if verify != nil {
+		if err := verify(p); err != nil {
+			return err
+		}
+	}
+	return m.fakeMux.Interrupt(target)
+}
+
+func TestSendSwitchedCodexThreadSucceedsThroughCheckedSender(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const oldID = "01900000-0000-7000-8000-000000000101"
+	const curID = "01900000-0000-7000-8000-000000000102"
+	loc := mux.Location{Instance: "100:1", SessionID: "$0", WindowID: "@1"}
+	p := mux.Pane{ID: "%7", Cmd: "codex", Agent: "codex", SessionID: oldID, Tag: oldID, Locator: "work:1.0", Location: loc}
+	cm := &checkedSendFakeMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:   t.TempDir(),
+				Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+				Panes:   []mux.Pane{p},
+			},
+			screens: map[string]string{
+				p.ID: "› prompt\n\n──────────────\n  " + curID + " · fixture-model default",
+			},
+		},
+	}
+	svc := New(Options{
+		Mux:        cm,
+		LoadConfig: func() (config.Config, error) { return config.Default(), nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{
+				{Details: session.Details{ID: oldID, Harness: "codex"}},
+				{Details: session.Details{ID: curID, Harness: "codex"}},
+			}
+		},
+	})
+	if err := svc.Send(t.Context(), SendOptions{ID: curID, Text: "status", Enter: true, Interrupt: true}); err != nil {
+		t.Fatalf("expected send to switched Codex thread %s to succeed: %v", curID, err)
+	}
+	if !slices.Equal(cm.interrup, []string{"%7"}) || !slices.Equal(cm.sent, []string{"%7:status"}) {
+		t.Fatalf("unexpected delivery: interrup=%v sent=%v", cm.interrup, cm.sent)
+	}
+	if err := svc.Send(t.Context(), SendOptions{ID: oldID, Text: "stale", Enter: true}); err == nil {
+		t.Fatal("expected send to old thread after Codex thread switch to fail")
+	}
+}

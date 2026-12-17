@@ -591,6 +591,45 @@ func resolveNativePane(mx mux.Multiplexer, inventory *mux.Inventory, key string,
 	return NativePane(&inv, key, names)
 }
 
+func VerifyPaneSession(mx mux.Multiplexer, p mux.Pane, expectedID string, names map[string]bool) error {
+	if expectedID == "" {
+		return nil
+	}
+	if p.Shell() {
+		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness", expectedID, p.Cmd)
+	}
+	if p.Cmd != "" && !mux.PaneCmdMayOwnTag(p, names) {
+		return fmt.Errorf("session %q: pane is running %q, not the expected harness", expectedID, p.Cmd)
+	}
+	if p.Harness(names) == "codex" && !strings.Contains(p.Tag, "/") {
+		if reader, ok := mx.(mux.ScreenReader); ok {
+			if text, err := reader.ReadScreen(p.Target()); err == nil {
+				sample := codexScreen(text)
+				resolvedID := sample.threadID
+				if resolvedID == "" && sample.threadTitle != "" && p.Cwd != "" {
+					resolvedID = matchCodexLoadedThread(codexLoadedThreadsFn(), p.Cwd, sample.threadTitle)
+				}
+				if resolvedID != "" {
+					if resolvedID != expectedID {
+						return fmt.Errorf("session %q: codex pane switched to %q before input delivery", expectedID, resolvedID)
+					}
+					return nil
+				}
+			}
+		}
+	}
+	if p.SessionID == "" {
+		if p.Cmd == "opencode" || p.Agent == "opencode" {
+			return fmt.Errorf("session %q: opencode pane is no longer on that session", expectedID)
+		}
+		return fmt.Errorf("session %q: pane has no verified session identity", expectedID)
+	}
+	if p.SessionID != expectedID {
+		return fmt.Errorf("session %q: pane switched to %q before input delivery", expectedID, p.SessionID)
+	}
+	return nil
+}
+
 func runsHarness(p mux.Pane, names map[string]bool) bool { return p.Harness(names) != "" }
 
 func sameAdoptHarness(paneHarness string, s session.Session) bool {

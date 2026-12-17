@@ -462,9 +462,11 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 			pane.Cmd = cmp.Or(pane.Agent, pane.Cmd)
 		}
 	}
+	tokHarness := strings.TrimSpace(p.Tokens["ax_harness"])
+	harnessMismatch := tokHarness != "" && pane.PID > 0 && !herdrCmdMatchesAgent(pane, tokHarness, names)
 	if pane.Tag == "" && tag != "" && pane.PID > 0 {
 		cmdID := sessionIDFromCmd(pane.Start, names)
-		if cmdID == tag || strings.Contains(pane.Start, restoreWrapperMarker(tag)) || (!agentMismatch && cmdID == "" && pane.Harness(names) != "") {
+		if cmdID == tag || strings.Contains(pane.Start, restoreWrapperMarker(tag)) || (!agentMismatch && !harnessMismatch && strings.TrimSpace(pane.Start) == "" && pane.Harness(names) != "") {
 			pane.Tag = tag
 		}
 	}
@@ -513,10 +515,32 @@ func (h herdr) tag(pane, session string) error {
 			endpoint = remoteEndpointTagForSession(cfg, session)
 		}
 	}
-	return h.tagWithEndpoint(pane, session, endpoint)
+	return h.tagWithMeta(pane, session, endpoint, "")
+}
+
+func (h herdr) tagPreservingEndpoint(pane, session string) error {
+	encoded := base64.RawURLEncoding.EncodeToString([]byte(session))
+	if len(encoded) > 16*80 {
+		return fmt.Errorf("AgentSwitch session identity is too long for Herdr pane metadata")
+	}
+	tokens := herdrParams{}
+	for i := 0; i < 16; i++ {
+		key := "ax_session_" + strconv.Itoa(i)
+		if encoded == "" {
+			tokens[key] = nil
+			continue
+		}
+		size := min(len(encoded), 80)
+		tokens[key], encoded = encoded[:size], encoded[size:]
+	}
+	return h.call("pane.report_metadata", herdrParams{"pane_id": pane, "source": "ax", "tokens": tokens}, nil)
 }
 
 func (h herdr) tagWithEndpoint(pane, session, endpoint string) error {
+	return h.tagWithMeta(pane, session, endpoint, "")
+}
+
+func (h herdr) tagWithMeta(pane, session, endpoint, harnessName string) error {
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(session))
 	if len(encoded) > 16*80 {
 		return fmt.Errorf("AgentSwitch session identity is too long for Herdr pane metadata")
@@ -535,6 +559,11 @@ func (h herdr) tagWithEndpoint(pane, session, endpoint string) error {
 		tokens["ax_endpoint"] = endpoint
 	} else {
 		tokens["ax_endpoint"] = nil
+	}
+	if harnessName != "" {
+		tokens["ax_harness"] = harnessName
+	} else {
+		tokens["ax_harness"] = nil
 	}
 	return h.call("pane.report_metadata", herdrParams{"pane_id": pane, "source": "ax", "tokens": tokens}, nil)
 }
@@ -563,8 +592,33 @@ func (h herdr) agentPane(id string) (Pane, error) {
 	return p, nil
 }
 
+func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]bool, verify PaneVerifier) (Pane, error) {
+	inv, err := h.Inventory()
+	if err != nil {
+		return Pane{}, err
+	}
+	p, ok := SessionPane(inv.Panes, id)
+	if !ok || p.PID == 0 && p.Tag == "" || p.Shell() {
+		return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
+	}
+	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
+	if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
+		return Pane{}, err
+	}
+	return p, nil
+}
+
 func (h herdr) Send(id, text string, enter bool) error {
-	p, err := h.agentPane(id)
+	return h.SendChecked(id, "", text, enter, nil)
+}
+
+func (h herdr) SendVerified(target, expectedSessionID, text string, enter bool) error {
+	return h.SendChecked(target, expectedSessionID, text, enter, nil)
+}
+
+func (h herdr) SendChecked(id, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
+	names := loadHarnessNamesForSend()
+	p, err := h.agentPaneChecked(id, expectedSessionID, names, verify)
 	if err != nil {
 		return err
 	}
@@ -576,6 +630,13 @@ func (h herdr) Send(id, text string, enter bool) error {
 	if enter {
 		if text != "" {
 			time.Sleep(submitDelay)
+			cur, err := h.agentPaneChecked(id, expectedSessionID, names, verify)
+			if err != nil {
+				return err
+			}
+			if cur.ID != p.ID || cur.Cmd != p.Cmd || (p.PID > 0 && cur.PID != p.PID) {
+				return fmt.Errorf("session %q: Herdr pane changed before input delivery", cmp.Or(expectedSessionID, id))
+			}
 		}
 		return h.call("pane.send_keys", herdrParams{"pane_id": p.ID, "keys": []string{"enter"}}, nil)
 	}
@@ -583,7 +644,16 @@ func (h herdr) Send(id, text string, enter bool) error {
 }
 
 func (h herdr) Interrupt(id string) error {
-	p, err := h.agentPane(id)
+	return h.InterruptChecked(id, "", nil)
+}
+
+func (h herdr) InterruptVerified(target, expectedSessionID string) error {
+	return h.InterruptChecked(target, expectedSessionID, nil)
+}
+
+func (h herdr) InterruptChecked(id, expectedSessionID string, verify PaneVerifier) error {
+	names := loadHarnessNamesForSend()
+	p, err := h.agentPaneChecked(id, expectedSessionID, names, verify)
 	if err != nil {
 		return err
 	}
@@ -749,7 +819,7 @@ func (h herdr) launchWithConfig(cfg config.Config, workspace, replaceTab string,
 		return pane, fmt.Errorf("Herdr did not return a pane in the requested workspace")
 	}
 	if a.Agent != "" {
-		if err := h.tagWithEndpoint(pane.ID, a.Agent, remoteEndpointTagForSession(cfg, a.Agent)); err != nil {
+		if err := h.tagWithMeta(pane.ID, a.Agent, remoteEndpointTagForSession(cfg, a.Agent), a.Harness); err != nil {
 			return pane, fmt.Errorf("started Herdr pane %s in workspace %s, tab %s, but tagging failed: %w", pane.ID, pane.Workspace, pane.Tab, err)
 		}
 	}
@@ -897,6 +967,9 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 		return true, false
 	}
 	if raw.Agent != "" && !herdrCmdMatchesAgent(pane, raw.Agent, names) {
+		return false, false
+	}
+	if tokHarness := strings.TrimSpace(raw.Tokens["ax_harness"]); tokHarness != "" && !herdrCmdMatchesAgent(pane, tokHarness, names) {
 		return false, false
 	}
 	return rawTag == agent && strings.TrimSpace(pane.Start) == "", false
@@ -1096,7 +1169,7 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		return record.Location, nil
 	}
 	if a.Pane != "" {
-		if err := h.tag(pane.ID, a.Agent); err != nil {
+		if err := h.tagPreservingEndpoint(pane.ID, a.Agent); err != nil {
 			return record.Location, err
 		}
 	}

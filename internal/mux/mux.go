@@ -433,17 +433,118 @@ func (p Pane) Harness(names map[string]bool) string {
 	return ""
 }
 
+func PaneCmdMayOwnTag(p Pane, names map[string]bool) bool {
+	return paneCmdMayOwnTag(p, names)
+}
+
+func tmuxWindowCommandBody(start string) string {
+	for _, sep := range []struct{ open, close string }{
+		{`&& {\n`, `\n}`},
+		{"&& {\n", "\n}"},
+	} {
+		if idx := strings.LastIndex(start, sep.open); idx >= 0 {
+			body := start[idx+len(sep.open):]
+			if end := strings.LastIndex(body, sep.close); end >= 0 {
+				body = body[:end]
+			}
+			if sep.open == `&& {\n` {
+				body = strings.NewReplacer(`\"`, `"`, `\$`, `$`, `\\`, `\`, `\n`, "\n").Replace(body)
+			}
+			return body
+		}
+	}
+	return start
+}
+
+func isSpillRestoreScriptStart(start, tag string) bool {
+	marker := restoreWrapperMarker(tag)
+	if !strings.Contains(start, marker) {
+		return false
+	}
+	fields := strings.Fields(start)
+	if len(fields) < 2 {
+		return false
+	}
+	sh := strings.TrimSuffix(strings.ToLower(filepath.Base(fields[0])), ".exe")
+	if sh != "sh" {
+		return false
+	}
+	for _, arg := range fields[1:] {
+		if strings.Contains(arg, marker) && strings.HasSuffix(strings.Trim(arg, `'"`), ".sh") {
+			return true
+		}
+	}
+	return false
+}
+
+func paneCmdLaunchedForTag(p Pane) bool {
+	if p.Tag == "" || p.Cmd == "" || p.Start == "" {
+		return false
+	}
+	want := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
+	if want == "" || want == "tmux" || isInteractiveShell(want) {
+		return false
+	}
+	if isSpillRestoreScriptStart(p.Start, p.Tag) {
+		return true
+	}
+	hasTagMarker := strings.Contains(p.Start, restoreWrapperMarker(p.Tag)) ||
+		strings.Contains(p.Start, "@ax_session "+shell.QuotePosix(p.Tag)) ||
+		strings.Contains(p.Start, "@ax_session "+p.Tag)
+	if !hasTagMarker {
+		return false
+	}
+	body := tmuxWindowCommandBody(p.Start)
+	commands, err := shell.Commands(body)
+	if err != nil {
+		return false
+	}
+	for _, argv := range commands {
+		if len(argv) == 0 {
+			continue
+		}
+		got := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(argv[0]))), ".exe")
+		if got == want {
+			return true
+		}
+	}
+	return false
+}
+
+func paneCmdMayOwnTag(p Pane, names map[string]bool) bool {
+	if isInteractiveShell(p.Cmd) {
+		return false
+	}
+	if p.Cmd == "" || p.Agent != "" {
+		return true
+	}
+	if p.Harness(names) != "" {
+		return true
+	}
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
+	if base == "ax" || semverBinaryName(base) || live.IsGrokBinary(base) || base == "muse" || museBinary.MatchString(base) {
+		return true
+	}
+	if strings.Contains(p.Tag, "/") {
+		return true
+	}
+	return paneCmdLaunchedForTag(p)
+}
+
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
 	if names["opencode"] && (p.Cmd == "opencode" || p.Agent == "opencode") && !strings.Contains(p.Tag, "/") {
 		if id, observed := live.OpenCodeRoute(p.PID); observed {
 			return id
 		}
 	}
-	if p.Tag != "" && (!checkStale || !isInteractiveShell(p.Cmd)) {
+	if p.Tag != "" && (!checkStale || paneCmdMayOwnTag(p, names)) {
 		return p.Tag
 	}
 	id := sessionIDFromCmd(p.Start, names)
-	if p.Tag != "" && id == p.Tag || p.Tag == "" && !isInteractiveShell(p.Cmd) {
+	if p.Tag != "" && id == p.Tag && (!checkStale || paneCmdMayOwnTag(p, names) || isInteractiveShell(p.Cmd)) {
+		return id
+	}
+	if p.Tag == "" && !isInteractiveShell(p.Cmd) {
 		return id
 	}
 	return ""
@@ -730,37 +831,145 @@ func currentTmuxClientFromDisplayMessage() string {
 
 var pasteSequence atomic.Uint64
 
+type PaneVerifier func(Pane) error
+
 type VerifiedSender interface {
 	SendVerified(target, expectedSessionID, text string, enter bool) error
 	InterruptVerified(target, expectedSessionID string) error
 }
 
+type CheckedSender interface {
+	SendChecked(target, expectedSessionID, text string, enter bool, verify PaneVerifier) error
+	InterruptChecked(target, expectedSessionID string, verify PaneVerifier) error
+}
+
+func loadHarnessNamesForSend() map[string]bool {
+	if cfg, err := config.Load(); err == nil {
+		return cfg.HarnessNames()
+	}
+	return config.Default().HarnessNames()
+}
+
+func effectiveExpectedSessionID(p Pane, target, expectedSessionID string) string {
+	if expectedSessionID != "" {
+		return expectedSessionID
+	}
+	if target == "" || p.ID == target || p.Target() == target || strings.HasPrefix(target, "%") || strings.HasPrefix(target, "@") || isNativePaneID(target) {
+		return ""
+	}
+	if _, raw, ok := unwrapComposite(target); ok && (p.ID == raw || p.Target() == raw || strings.HasPrefix(raw, "%") || strings.HasPrefix(raw, "@") || isNativePaneID(raw)) {
+		return ""
+	}
+	return target
+}
+
+func verifyPaneOwner(p Pane, expectedSessionID string, names map[string]bool, verify PaneVerifier) error {
+	if p.Shell() || isInteractiveShell(p.Cmd) {
+		return fmt.Errorf("pane foreground is a shell (%s), not the harness", p.Cmd)
+	}
+	if p.Cmd != "" && !paneCmdMayOwnTag(p, names) {
+		return fmt.Errorf("pane is running %q, not the expected harness", p.Cmd)
+	}
+	if verify != nil {
+		return verify(p)
+	}
+	return tmuxPaneMatchesExpected(p, expectedSessionID, names)
+}
+
 func tmuxPaneMatchesExpected(p Pane, expectedSessionID string, names map[string]bool) error {
 	if expectedSessionID == "" {
-		return nil
-	}
-	if p.SessionID != "" {
-		if p.SessionID != expectedSessionID {
-			return fmt.Errorf("session %q: tmux pane switched to %q before input delivery", expectedSessionID, p.SessionID)
+		if p.Cmd != "" && !paneCmdMayOwnTag(p, names) {
+			return fmt.Errorf("tmux pane is running %q, not the expected harness", p.Cmd)
 		}
 		return nil
 	}
-	if p.Cmd == "opencode" || p.Agent == "opencode" {
-		return fmt.Errorf("session %q: opencode pane is no longer on that session", expectedSessionID)
-	}
-	if p.Tag != "" {
-		if p.Tag != expectedSessionID {
-			return fmt.Errorf("session %q: tmux pane tag switched to %q before input delivery", expectedSessionID, p.Tag)
-		}
-		return nil
-	}
-	if p.Harness(names) == "" {
+	if p.Cmd != "" && !paneCmdMayOwnTag(p, names) {
 		return fmt.Errorf("session %q: tmux pane is running %q, not the expected harness", expectedSessionID, p.Cmd)
+	}
+	if p.SessionID == "" {
+		if p.Cmd == "opencode" || p.Agent == "opencode" {
+			return fmt.Errorf("session %q: opencode pane is no longer on that session", expectedSessionID)
+		}
+		return fmt.Errorf("session %q: pane has no verified session identity", expectedSessionID)
+	}
+	if p.SessionID != expectedSessionID {
+		return fmt.Errorf("session %q: pane switched to %q before input delivery", expectedSessionID, p.SessionID)
 	}
 	return nil
 }
 
-func (t tmux) verifySendPane(sessionID, expectedSessionID string, orig Pane, names map[string]bool) error {
+func SendCheckedOrVerified(m Multiplexer, target, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
+	if cs, ok := m.(CheckedSender); ok {
+		return cs.SendChecked(target, expectedSessionID, text, enter, verify)
+	}
+	if vs, ok := m.(VerifiedSender); ok && verify == nil {
+		return vs.SendVerified(target, expectedSessionID, text, enter)
+	}
+	if expectedSessionID != "" || verify != nil {
+		insp, ok := m.(Inspector)
+		if !ok {
+			return fmt.Errorf("session %q: multiplexer cannot verify pane ownership before input delivery", expectedSessionID)
+		}
+		inv, err := insp.Inventory()
+		if err != nil {
+			return err
+		}
+		p, found := SessionPane(inv.Panes, target)
+		if !found {
+			return fmt.Errorf("session %q is no longer open in multiplexer", cmp.Or(expectedSessionID, target))
+		}
+		if err := verifyPaneOwner(p, expectedSessionID, loadHarnessNamesForSend(), verify); err != nil {
+			return err
+		}
+	}
+	return m.Send(target, text, enter)
+}
+
+func InterruptCheckedOrVerified(m Multiplexer, target, expectedSessionID string, verify PaneVerifier) error {
+	if cs, ok := m.(CheckedSender); ok {
+		return cs.InterruptChecked(target, expectedSessionID, verify)
+	}
+	if vs, ok := m.(VerifiedSender); ok && verify == nil {
+		return vs.InterruptVerified(target, expectedSessionID)
+	}
+	if expectedSessionID != "" || verify != nil {
+		insp, ok := m.(Inspector)
+		if !ok {
+			return fmt.Errorf("session %q: multiplexer cannot verify pane ownership before interrupt", expectedSessionID)
+		}
+		inv, err := insp.Inventory()
+		if err != nil {
+			return err
+		}
+		p, found := SessionPane(inv.Panes, target)
+		if !found {
+			return fmt.Errorf("session %q is no longer open in multiplexer", cmp.Or(expectedSessionID, target))
+		}
+		if err := verifyPaneOwner(p, expectedSessionID, loadHarnessNamesForSend(), verify); err != nil {
+			return err
+		}
+	}
+	return m.Interrupt(target)
+}
+
+func directStartMatchesTag(p Pane, expectedSessionID string, names map[string]bool) bool {
+	if expectedSessionID == "" || p.Cmd == "" || p.Start == "" || isInteractiveShell(p.Cmd) {
+		return false
+	}
+	if p.Tag == "" {
+		return sessionIDFromCmd(p.Start, names) == expectedSessionID
+	}
+	if p.Tag != expectedSessionID || p.Cmd == "opencode" || p.Agent == "opencode" {
+		return false
+	}
+	fields := strings.Fields(p.Start)
+	if len(fields) != 1 {
+		return false
+	}
+	return filepath.Base(fields[0]) == filepath.Base(strings.TrimSpace(p.Cmd))
+}
+
+func (t tmux) verifySendPane(sessionID, expectedSessionID string, strict bool, orig Pane, names map[string]bool, verify PaneVerifier) error {
 	inv, err := t.Inventory()
 	if err != nil {
 		return err
@@ -772,16 +981,35 @@ func (t tmux) verifySendPane(sessionID, expectedSessionID string, orig Pane, nam
 	if isInteractiveShell(cur.Cmd) {
 		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it — the text would run as shell commands", sessionID, cur.Cmd)
 	}
-	if cur.Target() != orig.Target() || cur.SessionID != orig.SessionID || (cur.SessionID == "" && cur.Tag != orig.Tag) || cur.Cmd != orig.Cmd || (orig.rootPID > 0 && cur.rootPID != orig.rootPID) || (orig.PID > 0 && cur.PID != orig.PID) {
+	if cur.Target() != orig.Target() || cur.SessionID != orig.SessionID || cur.Tag != orig.Tag || cur.Cmd != orig.Cmd || (orig.rootPID > 0 && cur.rootPID != orig.rootPID) || (orig.PID > 0 && cur.PID != orig.PID) {
 		return fmt.Errorf("session %q: tmux pane changed before input delivery", sessionID)
 	}
-	return tmuxPaneMatchesExpected(cur, expectedSessionID, names)
+	if !strict && verify == nil && directStartMatchesTag(cur, expectedSessionID, names) {
+		return nil
+	}
+	return verifyPaneOwner(cur, expectedSessionID, names, verify)
+}
+
+func tmuxFormatSafeValue(s string) bool {
+	return !strings.ContainsAny(s, ",}#{\r\n\x00")
 }
 
 func buildTmuxSendCond(p Pane) string {
 	cond := fmt.Sprintf("#{&&:#{==:#{pane_dead},0},#{==:#{pane_pid},%d}}", p.rootPID)
 	for _, sh := range interactiveShellNames {
 		cond = fmt.Sprintf("#{&&:%s,#{!=:#{pane_current_command},%s}}", cond, sh)
+	}
+	if p.Cmd != "" && tmuxFormatSafeValue(p.Cmd) {
+		cond = fmt.Sprintf("#{&&:%s,#{==:#{pane_current_command},%s}}", cond, p.Cmd)
+	}
+	if tmuxFormatSafeValue(p.Tag) {
+		cond = fmt.Sprintf("#{&&:%s,#{==:#{@ax_session},%s}}", cond, p.Tag)
+	}
+	if p.Location.SessionID != "" && isValidTmuxID(p.Location.SessionID, '$') {
+		cond = fmt.Sprintf("#{&&:%s,#{==:#{session_id},%s}}", cond, p.Location.SessionID)
+	}
+	if p.Location.WindowID != "" && isValidTmuxID(p.Location.WindowID, '@') {
+		cond = fmt.Sprintf("#{&&:%s,#{==:#{window_id},%s}}", cond, p.Location.WindowID)
 	}
 	return cond
 }
@@ -808,20 +1036,20 @@ func runGuardedTmuxSend(sessionID string, p Pane, tmuxCmd string, directArgs ...
 }
 
 func (t tmux) Send(sessionID, text string, enter bool) error {
-	return t.sendVerified(sessionID, "", text, enter)
+	return t.sendChecked(sessionID, "", text, enter, nil)
 }
 
 func (t tmux) SendVerified(target, expectedSessionID, text string, enter bool) error {
-	return t.sendVerified(target, expectedSessionID, text, enter)
+	return t.sendChecked(target, expectedSessionID, text, enter, nil)
 }
 
-func (t tmux) sendVerified(sessionID, expectedSessionID, text string, enter bool) error {
-	var names map[string]bool
-	if expectedSessionID != "" {
-		if cfg, cErr := config.Load(); cErr == nil {
-			names = cfg.HarnessNames()
-		}
-	}
+func (t tmux) SendChecked(target, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
+	return t.sendChecked(target, expectedSessionID, text, enter, verify)
+}
+
+func (t tmux) sendChecked(sessionID, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
+	names := loadHarnessNamesForSend()
+	strict := expectedSessionID != "" || verify != nil
 	inv, err := t.Inventory()
 	if err != nil {
 		return err
@@ -830,12 +1058,15 @@ func (t tmux) sendVerified(sessionID, expectedSessionID, text string, enter bool
 	if !ok {
 		return fmt.Errorf("session %q not open in tmux", sessionID)
 	}
+	effectiveExpected := effectiveExpectedSessionID(p, sessionID, expectedSessionID)
 
 	if isInteractiveShell(p.Cmd) {
 		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it — the text would run as shell commands", sessionID, p.Cmd)
 	}
-	if err := tmuxPaneMatchesExpected(p, expectedSessionID, names); err != nil {
-		return err
+	if strict || !directStartMatchesTag(p, effectiveExpected, names) {
+		if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
+			return err
+		}
 	}
 
 	if strings.ContainsAny(text, "\r\n") || len(text) > 1 {
@@ -844,7 +1075,7 @@ func (t tmux) sendVerified(sessionID, expectedSessionID, text string, enter bool
 			return err
 		}
 		defer runTmux("delete-buffer", "-b", buffer)
-		if err := t.verifySendPane(sessionID, expectedSessionID, p, names); err != nil {
+		if err := t.verifySendPane(sessionID, effectiveExpected, strict, p, names, verify); err != nil {
 			return err
 		}
 		pasteCmd := fmt.Sprintf("paste-buffer -d -p -b %s -t %s", buffer, p.Target())
@@ -860,7 +1091,7 @@ func (t tmux) sendVerified(sessionID, expectedSessionID, text string, enter bool
 	if enter {
 		if text != "" {
 			time.Sleep(submitDelay)
-			if err := t.verifySendPane(sessionID, expectedSessionID, p, names); err != nil {
+			if err := t.verifySendPane(sessionID, effectiveExpected, strict, p, names, verify); err != nil {
 				return err
 			}
 		}
@@ -871,16 +1102,16 @@ func (t tmux) sendVerified(sessionID, expectedSessionID, text string, enter bool
 }
 
 func (t tmux) Interrupt(sessionID string) error {
-	return t.InterruptVerified(sessionID, "")
+	return t.InterruptChecked(sessionID, "", nil)
 }
 
-func (t tmux) InterruptVerified(sessionID, expectedSessionID string) error {
-	var names map[string]bool
-	if expectedSessionID != "" {
-		if cfg, cErr := config.Load(); cErr == nil {
-			names = cfg.HarnessNames()
-		}
-	}
+func (t tmux) InterruptVerified(target, expectedSessionID string) error {
+	return t.InterruptChecked(target, expectedSessionID, nil)
+}
+
+func (t tmux) InterruptChecked(sessionID, expectedSessionID string, verify PaneVerifier) error {
+	names := loadHarnessNamesForSend()
+	strict := expectedSessionID != "" || verify != nil
 	inv, err := t.Inventory()
 	if err != nil {
 		return err
@@ -889,11 +1120,14 @@ func (t tmux) InterruptVerified(sessionID, expectedSessionID string) error {
 	if !ok {
 		return fmt.Errorf("session %q not open in tmux", sessionID)
 	}
+	effectiveExpected := effectiveExpectedSessionID(p, sessionID, expectedSessionID)
 	if isInteractiveShell(p.Cmd) {
 		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness", sessionID, p.Cmd)
 	}
-	if err := tmuxPaneMatchesExpected(p, expectedSessionID, names); err != nil {
-		return err
+	if strict || !directStartMatchesTag(p, effectiveExpected, names) {
+		if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
+			return err
+		}
 	}
 	cmd := fmt.Sprintf("send-keys -t %s C-c", p.Target())
 	return runGuardedTmuxSend(sessionID, p, cmd, "send-keys", "-t", p.Target(), "C-c")

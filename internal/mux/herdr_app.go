@@ -447,11 +447,31 @@ func (d desktop) agent(id string) (Pane, error) {
 	return p, nil
 }
 
+func (d desktop) agentChecked(id, expectedSessionID string, verify PaneVerifier) (Pane, error) {
+	p, err := d.agent(id)
+	if err != nil {
+		return Pane{}, err
+	}
+	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
+	if err := verifyPaneOwner(p, effectiveExpected, loadHarnessNamesForSend(), verify); err != nil {
+		return Pane{}, err
+	}
+	return p, nil
+}
+
 func (d desktop) Send(id, text string, enter bool) error {
+	return d.SendChecked(id, "", text, enter, nil)
+}
+
+func (d desktop) SendVerified(target, expectedSessionID, text string, enter bool) error {
+	return d.SendChecked(target, expectedSessionID, text, enter, nil)
+}
+
+func (d desktop) SendChecked(id, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
 	if !enter {
 		return errors.New("Herdr Core cannot paste without submitting in an existing Desktop view")
 	}
-	p, err := d.agent(id)
+	p, err := d.agentChecked(id, expectedSessionID, verify)
 	if err != nil {
 		return err
 	}
@@ -460,8 +480,17 @@ func (d desktop) Send(id, text string, enter bool) error {
 	}
 	return desktopCore("terminal.send", desktopArgs{"terminal": p.ID, "text": text}, nil)
 }
+
 func (d desktop) Interrupt(id string) error {
-	p, err := d.agent(id)
+	return d.InterruptChecked(id, "", nil)
+}
+
+func (d desktop) InterruptVerified(target, expectedSessionID string) error {
+	return d.InterruptChecked(target, expectedSessionID, nil)
+}
+
+func (d desktop) InterruptChecked(id, expectedSessionID string, verify PaneVerifier) error {
+	p, err := d.agentChecked(id, expectedSessionID, verify)
 	if err != nil {
 		return err
 	}

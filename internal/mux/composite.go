@@ -75,6 +75,8 @@ var (
 	_ PaneRestorer     = (*compositeMux)(nil)
 	_ ScreenReader     = (*compositeMux)(nil)
 	_ ScrollbackReader = (*compositeMux)(nil)
+	_ VerifiedSender   = (*compositeMux)(nil)
+	_ CheckedSender    = (*compositeMux)(nil)
 	_ locationManager  = (*compositeMux)(nil)
 )
 
@@ -139,6 +141,19 @@ func unwrapComposite(value string) (owner, raw string, ok bool) {
 func wrapCompositeLocation(owner string, loc Location) Location {
 	loc.Instance = owner + compositeSep + loc.Instance
 	return loc
+}
+
+func wrapCompositePane(owner string, p Pane) Pane {
+	wp := p
+	wp.Location = wrapCompositeLocation(owner, p.Location)
+	wp.ID = wrapComposite(owner, p.ID)
+	wp.Window = wrapComposite(owner, p.Window)
+	if p.Locator != "" {
+		wp.Locator = owner + ":" + p.Locator
+	} else if rawTarget := p.Target(); rawTarget != "" {
+		wp.Locator = owner + ":" + rawTarget
+	}
+	return wp
 }
 
 func unwrapCompositeLocation(loc Location) (owner string, raw Location, ok bool) {
@@ -701,25 +716,65 @@ func (c *compositeMux) Send(sessionID, text string, enter bool) error {
 	return m.backend.Send(sessionID, text, enter)
 }
 
+func verifyCompositeMemberPane(m compositeMember, raw, expectedSessionID string, verify PaneVerifier) error {
+	if expectedSessionID == "" && verify == nil {
+		return nil
+	}
+	insp, ok := m.backend.(Inspector)
+	if !ok {
+		return fmt.Errorf("session %q: multiplexer %q cannot verify pane ownership", cmp.Or(expectedSessionID, raw), m.name)
+	}
+	inv, err := insp.Inventory()
+	if err != nil {
+		return err
+	}
+	p, found := SessionPane(inv.Panes, raw)
+	if !found {
+		return fmt.Errorf("session %q is no longer open in %s", cmp.Or(expectedSessionID, raw), m.name)
+	}
+	effectiveExpected := effectiveExpectedSessionID(p, raw, expectedSessionID)
+	return verifyPaneOwner(wrapCompositePane(m.name, p), effectiveExpected, loadHarnessNamesForSend(), verify)
+}
+
 func (c *compositeMux) SendVerified(target, expectedSessionID, text string, enter bool) error {
-	if owner, raw, ok := unwrapComposite(target); ok {
-		m, found := c.memberByName(owner)
+	return c.SendChecked(target, expectedSessionID, text, enter, nil)
+}
+
+func (c *compositeMux) SendChecked(target, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
+	var (
+		m   compositeMember
+		raw string
+	)
+	if owner, unwrapped, ok := unwrapComposite(target); ok {
+		foundM, found := c.memberByName(owner)
 		if !found {
 			return fmt.Errorf("unknown multiplexer %q for session %q", owner, target)
 		}
-		if vs, ok := m.backend.(VerifiedSender); ok {
-			return vs.SendVerified(raw, expectedSessionID, text, enter)
+		m, raw = foundM, unwrapped
+	} else {
+		foundM, ok := c.ownerForSession(target)
+		if !ok {
+			return fmt.Errorf("session %q not open in any active multiplexer", target)
 		}
-		return m.backend.Send(raw, text, enter)
+		m, raw = foundM, target
 	}
-	m, ok := c.ownerForSession(target)
-	if !ok {
-		return fmt.Errorf("session %q not open in any active multiplexer", target)
+	var memberVerify PaneVerifier
+	if verify != nil {
+		owner := m.name
+		memberVerify = func(p Pane) error {
+			return verify(wrapCompositePane(owner, p))
+		}
 	}
-	if vs, ok := m.backend.(VerifiedSender); ok {
-		return vs.SendVerified(target, expectedSessionID, text, enter)
+	if cs, ok := m.backend.(CheckedSender); ok {
+		return cs.SendChecked(raw, expectedSessionID, text, enter, memberVerify)
 	}
-	return m.backend.Send(target, text, enter)
+	if vs, ok := m.backend.(VerifiedSender); ok && verify == nil {
+		return vs.SendVerified(raw, expectedSessionID, text, enter)
+	}
+	if err := verifyCompositeMemberPane(m, raw, expectedSessionID, verify); err != nil {
+		return err
+	}
+	return m.backend.Send(raw, text, enter)
 }
 
 func (c *compositeMux) Interrupt(sessionID string) error {
@@ -738,24 +793,44 @@ func (c *compositeMux) Interrupt(sessionID string) error {
 }
 
 func (c *compositeMux) InterruptVerified(target, expectedSessionID string) error {
-	if owner, raw, ok := unwrapComposite(target); ok {
-		m, found := c.memberByName(owner)
+	return c.InterruptChecked(target, expectedSessionID, nil)
+}
+
+func (c *compositeMux) InterruptChecked(target, expectedSessionID string, verify PaneVerifier) error {
+	var (
+		m   compositeMember
+		raw string
+	)
+	if owner, unwrapped, ok := unwrapComposite(target); ok {
+		foundM, found := c.memberByName(owner)
 		if !found {
 			return fmt.Errorf("unknown multiplexer %q for session %q", owner, target)
 		}
-		if vs, ok := m.backend.(VerifiedSender); ok {
-			return vs.InterruptVerified(raw, expectedSessionID)
+		m, raw = foundM, unwrapped
+	} else {
+		foundM, ok := c.ownerForSession(target)
+		if !ok {
+			return fmt.Errorf("session %q not open in any active multiplexer", target)
 		}
-		return m.backend.Interrupt(raw)
+		m, raw = foundM, target
 	}
-	m, ok := c.ownerForSession(target)
-	if !ok {
-		return fmt.Errorf("session %q not open in any active multiplexer", target)
+	var memberVerify PaneVerifier
+	if verify != nil {
+		owner := m.name
+		memberVerify = func(p Pane) error {
+			return verify(wrapCompositePane(owner, p))
+		}
 	}
-	if vs, ok := m.backend.(VerifiedSender); ok {
-		return vs.InterruptVerified(target, expectedSessionID)
+	if cs, ok := m.backend.(CheckedSender); ok {
+		return cs.InterruptChecked(raw, expectedSessionID, memberVerify)
 	}
-	return m.backend.Interrupt(target)
+	if vs, ok := m.backend.(VerifiedSender); ok && verify == nil {
+		return vs.InterruptVerified(raw, expectedSessionID)
+	}
+	if err := verifyCompositeMemberPane(m, raw, expectedSessionID, verify); err != nil {
+		return err
+	}
+	return m.backend.Interrupt(raw)
 }
 
 func (c *compositeMux) PaneTail(sessionID string, lines int) string {

@@ -514,7 +514,7 @@ func rememberPlacedPaneWithPlacement(dst Location, pane string, a AgentPlacement
 		if detail.Title == "" && a.Title != "" {
 			detail.Title = a.Title
 		}
-		if detail.Endpoint == "" && strings.Contains(a.Agent, "/") {
+		if a.Pane == "" && detail.Endpoint == "" && strings.Contains(a.Agent, "/") {
 			if cfg, cErr := config.Load(); cErr == nil {
 				detail.Endpoint = remoteEndpointTagForSession(cfg, a.Agent)
 			}

@@ -283,7 +283,7 @@ func upsertPaneRecord(panes []PaneRecord, next PaneRecord) []PaneRecord {
 		if next.Title == "" {
 			next.Title = prev.Title
 		}
-		if next.Endpoint == "" {
+		if next.Endpoint == "" && prev.SessionID == next.SessionID {
 			next.Endpoint = prev.Endpoint
 		}
 		if next.UpdatedAt.IsZero() {
@@ -710,6 +710,18 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			}
 			nextPanes := clonePaneRecords(next.Panes)
 			if inv.Complete {
+				for i := range nextPanes {
+					if nextPanes[i].Endpoint == "" && strings.Contains(nextPanes[i].SessionID, "/") {
+						for _, old := range r.Panes {
+							if old.Endpoint != "" && old.SessionID == nextPanes[i].SessionID &&
+								((old.PaneID != "" && nextPanes[i].PaneID != "" && old.PaneID == nextPanes[i].PaneID) ||
+									((old.PaneID == "" || nextPanes[i].PaneID == "") && old.PaneIndex == nextPanes[i].PaneIndex)) {
+								nextPanes[i].Endpoint = old.Endpoint
+								break
+							}
+						}
+					}
+				}
 				sortPaneRecords(nextPanes)
 			} else if len(nextPanes) > 0 {
 				mergedPanes := clonePaneRecords(r.Panes)

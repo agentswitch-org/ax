@@ -597,3 +597,38 @@ func TestCompositeHistoryLocksAllMembersThroughEdit(t *testing.T) {
 		t.Fatal(records, err)
 	}
 }
+
+func TestCompositeSendAndInterruptVerifyNonVerifiedSenderMember(t *testing.T) {
+	loc := Location{Instance: "z1", SessionID: "main", WindowID: "tab1"}
+	paneB := Pane{
+		ID:        "main/terminal_1",
+		Locator:   "main/terminal_1",
+		Location:  loc,
+		Cmd:       "codex",
+		Agent:     "codex",
+		SessionID: "sess-b",
+		Tag:       "sess-b",
+	}
+	zellijStub := &stubCompositeMux{
+		active: true,
+		inv: Inventory{
+			Scope:    "zellij:main",
+			Complete: true,
+			Windows:  map[string]LocationRecord{loc.Key(): {Location: loc}},
+			Panes:    []Pane{paneB},
+		},
+	}
+	cm := newCompositeMembers([]compositeMember{{"zellij", zellijStub}})
+	if err := cm.InterruptVerified("zellij::main/terminal_1", "sess-a"); err == nil {
+		t.Fatal("expected InterruptVerified for sess-a to fail when pane switched to sess-b")
+	}
+	if err := cm.SendVerified("zellij::main/terminal_1", "sess-a", "hello", true); err == nil {
+		t.Fatal("expected SendVerified for sess-a to fail when pane switched to sess-b")
+	}
+	if err := cm.InterruptVerified("zellij::main/terminal_1", "sess-b"); err != nil {
+		t.Fatalf("expected InterruptVerified for active sess-b to succeed: %v", err)
+	}
+	if err := cm.SendVerified("zellij::main/terminal_1", "sess-b", "hello", true); err != nil {
+		t.Fatalf("expected SendVerified for active sess-b to succeed: %v", err)
+	}
+}

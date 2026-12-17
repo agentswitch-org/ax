@@ -865,4 +865,39 @@ esac
 	if err := (tmux{}).InterruptVerified("%96", "sess-a"); err == nil {
 		t.Fatal("expected InterruptVerified rejected when pane switched to sess-b")
 	}
+
+	if got := paneSessionID(Pane{Cmd: "vim", Tag: "sess-a", Start: "claude --resume sess-a"}, config.Default().HarnessNames(), true); got != "" {
+		t.Fatalf("expected stale tag on vim to produce empty SessionID, got %q", got)
+	}
+	if err := tmuxPaneMatchesExpected(Pane{Cmd: "vim", Tag: "sess-a"}, "sess-a", config.Default().HarnessNames()); err == nil {
+		t.Fatal("expected vim carrying stale tag rejected by tmuxPaneMatchesExpected")
+	}
+	if err := tmuxPaneMatchesExpected(Pane{Cmd: "codex"}, "sess-a", config.Default().HarnessNames()); err == nil {
+		t.Fatal("expected bare codex with no Session identity rejected by tmuxPaneMatchesExpected")
+	}
+	boundCond := buildTmuxSendCond(Pane{
+		rootPID:  100,
+		Cmd:      "codex",
+		Tag:      "sess-a",
+		Location: Location{SessionID: "$1", WindowID: "@4"},
+	})
+	for _, want := range []string{
+		"#{==:#{pane_current_command},codex}",
+		"#{==:#{@ax_session},sess-a}",
+		"#{==:#{session_id},$1}",
+		"#{==:#{window_id},@4}",
+	} {
+		if !strings.Contains(boundCond, want) {
+			t.Fatalf("buildTmuxSendCond missing %q: %s", want, boundCond)
+		}
+	}
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tvim\t%96\tRoomba\t2\t1\t@9\tsess-a\tvim\t/project\t100\t0\t/dev/tty-test\tclaude --resume sess-a\n")
+	installFakeTmux(t)
+	if err := (tmux{}).SendVerified("%96", "sess-a", "never paste into vim", true); err == nil {
+		t.Fatal("expected SendVerified into stale-tagged vim to fail")
+	}
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\t\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n")
+	if err := (tmux{}).SendVerified("%96", "sess-a", "never paste into bare codex", true); err == nil {
+		t.Fatal("expected SendVerified into bare codex without session identity to fail")
+	}
 }

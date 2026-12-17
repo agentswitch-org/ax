@@ -8,6 +8,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/mux"
 )
 
 func TestParseSendArgsEdgeCases(t *testing.T) {
@@ -68,5 +69,63 @@ func TestStoreRootAndGrokBinarySharedHelpers(t *testing.T) {
 	}
 	if !live.IsGrokBinary("grok") || !live.IsGrokBinary("grok-1.2.3-macos-arm64") || live.IsGrokBinary("grok-wrapper") {
 		t.Fatal("IsGrokBinary classification mismatch")
+	}
+}
+
+type openCodeHomeStubMux struct {
+	sent        []string
+	interrupted []string
+	inv         mux.Inventory
+}
+
+func (m *openCodeHomeStubMux) Active() bool                      { return true }
+func (m *openCodeHomeStubMux) HasWindows() bool                  { return true }
+func (m *openCodeHomeStubMux) Panes() []mux.Pane                 { return m.inv.Panes }
+func (m *openCodeHomeStubMux) Inventory() (mux.Inventory, error) { return m.inv, nil }
+func (m *openCodeHomeStubMux) Focus(string) error                { return nil }
+func (m *openCodeHomeStubMux) Send(target, text string, _ bool) error {
+	m.sent = append(m.sent, target+":"+text)
+	return nil
+}
+func (m *openCodeHomeStubMux) Interrupt(target string) error {
+	m.interrupted = append(m.interrupted, target)
+	return nil
+}
+func (m *openCodeHomeStubMux) PaneTail(string, int) string                             { return "" }
+func (m *openCodeHomeStubMux) MoveWindow(string, string) error                         { return nil }
+func (m *openCodeHomeStubMux) CloseWindow(string) error                                { return nil }
+func (m *openCodeHomeStubMux) Open(string, string, string, string, string, bool) error { return nil }
+
+func TestAppSendRejectsOpenCodeHomeScreenWithStaleLaunchTag(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "ax.toml")
+	if err := os.WriteFile(cfgPath, []byte("mux = \"tmux\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", cfgPath)
+	t.Setenv("XDG_STATE_HOME", dir)
+
+	loc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "oc"}
+	stub := &openCodeHomeStubMux{
+		inv: mux.Inventory{
+			Scope:    "tmux:/tmp/oc-home.sock",
+			Complete: true,
+			Windows:  map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+			Panes: []mux.Pane{
+				{ID: "%5", Locator: "work:1.0", Location: loc, Cmd: "opencode", Agent: "opencode", Tag: "ses_old123456", SessionID: ""},
+			},
+		},
+	}
+	origExit := exitFn
+	t.Cleanup(func() { exitFn = origExit })
+	exitCode := 0
+	exitFn = func(code int) { exitCode = code }
+
+	App{mux: stub}.Send([]string{"--interrupt", "ses_old123456", "should not paste"})
+	if exitCode == 0 {
+		t.Fatal("expected App.Send to exit non-zero when OpenCode pane is on home screen")
+	}
+	if len(stub.sent) != 0 || len(stub.interrupted) != 0 {
+		t.Fatalf("expected zero deliveries to OpenCode home screen, sent=%v interrupted=%v", stub.sent, stub.interrupted)
 	}
 }

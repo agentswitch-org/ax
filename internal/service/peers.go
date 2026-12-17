@@ -55,6 +55,8 @@ type peerSnapshot struct {
 	ownerConn         any
 	ownerTarget       string
 	ownerGen          uint64
+	fetchSeq          uint64
+	appliedSeq        uint64
 	sessions          []session.Session
 	runtimes          map[string]state.Runtime
 	locations         []LocationView
@@ -1148,11 +1150,14 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 	} else if e.ownerKind == "ssh" && e.ownerTarget == "" {
 		e.ownerTarget = wantTarget
 	}
-	if !e.lastForcedRefresh.IsZero() && now.Sub(e.lastForcedRefresh) < 2*time.Second {
+	expired := e.lastFetched.IsZero() || e.nextRefresh.IsZero() || now.After(e.nextRefresh) || now.Sub(e.lastFetched) > peerRefreshInterval
+	if !expired && !e.lastForcedRefresh.IsZero() && now.Sub(e.lastForcedRefresh) < 2*time.Second {
 		s.peers.mu.Unlock()
 		return false
 	}
 	e.lastForcedRefresh = now
+	e.fetchSeq++
+	reqSeq := e.fetchSeq
 	eStart := e
 	startGen := e.ownerGen
 	s.peers.mu.Unlock()
@@ -1191,19 +1196,29 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 		e.ownerConn = nil
 		e.ownerTarget = wantTarget
 		e.ownerGen++
+		e.fetchSeq = reqSeq
+		e.appliedSeq = 0
 		e.pendingLaunches = nil
 		e.launchAliases = nil
 	} else {
 		e.ownerKind = "ssh"
 		e.ownerTarget = wantTarget
 	}
-	applyPeerReportLocked(e, h.Name, rep, nil, done)
+	applied := false
+	if reqSeq >= e.appliedSeq {
+		e.appliedSeq = reqSeq
+		applyPeerReportLocked(e, h.Name, rep, nil, done)
+		applied = true
+	}
+	okOnline := applied || (e.status == "online" && !e.lastFetched.IsZero() && !e.nextRefresh.IsZero())
 	s.peers.mu.Unlock()
 	if s.relay != nil {
 		s.relay.mu.RUnlock()
 	}
-	s.NotifyRefresh()
-	return true
+	if applied {
+		s.NotifyRefresh()
+	}
+	return okOnline
 }
 
 func (s *Service) searchablePeerHosts(hosts []config.Host) ([]config.Host, []session.Session, int) {
@@ -1482,6 +1497,8 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 		} else if eStart.ownerKind == "ssh" && eStart.ownerTarget == "" {
 			eStart.ownerTarget = wantTarget
 		}
+		eStart.fetchSeq++
+		reqSeq := eStart.fetchSeq
 		startGen := eStart.ownerGen
 		s.peers.mu.Unlock()
 
@@ -1508,13 +1525,18 @@ func (s *Service) refreshPeerAsync(h config.Host) {
 				e.ownerConn = nil
 				e.ownerTarget = wantTarget
 				e.ownerGen++
+				e.fetchSeq = reqSeq
+				e.appliedSeq = 0
 				e.pendingLaunches = nil
 				e.launchAliases = nil
 			} else {
 				e.ownerKind = "ssh"
 				e.ownerTarget = wantTarget
 			}
-			applyPeerReportLocked(e, h.Name, rep, err, now)
+			if reqSeq >= e.appliedSeq {
+				e.appliedSeq = reqSeq
+				applyPeerReportLocked(e, h.Name, rep, err, now)
+			}
 			if e.dirty {
 				e.dirty = false
 				e.refreshing = true
