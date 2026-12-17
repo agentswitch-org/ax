@@ -6,8 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
@@ -90,5 +93,42 @@ func TestPickerArchiveChangesUseMetadataAndLiveGuard(t *testing.T) {
 	}
 	if m := meta.Load(archivedID); m.Archived || !m.ArchivedAt.IsZero() {
 		t.Fatalf("archived session was not restored by picker callback: %+v", m)
+	}
+}
+
+func TestArchiveCLISupportsLiveNativePaneWithForce(t *testing.T) {
+	isolate(t)
+	loc := mux.Location{Instance: "herdr-app", SessionID: "s1", Session: "AgentSwitch", WindowID: "t76", Window: "ax:ax·pi"}
+	rm := &appRestoreTestMux{
+		inv: mux.Inventory{
+			Scope:   "herdr-app:default",
+			Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+			Panes:   []mux.Pane{{Location: loc, ID: "t76", Window: "t76", Locator: "herdr-app:t76", Agent: "pi", Cwd: t.TempDir()}},
+		},
+	}
+	cfg := config.Default()
+	rows, _, _, err := adopt.Discover(rm, nil, cfg.HarnessNames())
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("Discover = %+v, err=%v", rows, err)
+	}
+	nativeID := rows[0].ID
+
+	code := 0
+	origExit := exitFn
+	t.Cleanup(func() { exitFn = origExit })
+	exitFn = func(c int) { code = c }
+
+	App{mux: rm}.Archive([]string{nativeID})
+	if code == 0 || meta.Load(nativeID).Archived {
+		t.Fatalf("expected live native pane archive without --force to fail, code=%d", code)
+	}
+	code = 0
+	App{mux: rm}.Archive([]string{"--force", nativeID})
+	if code != 0 || !meta.Load(nativeID).Archived {
+		t.Fatalf("expected live native pane archive with --force to succeed, code=%d archived=%v", code, meta.Load(nativeID).Archived)
+	}
+	App{mux: rm}.Unarchive([]string{nativeID})
+	if code != 0 || meta.Load(nativeID).Archived {
+		t.Fatalf("expected native pane unarchive to succeed, code=%d archived=%v", code, meta.Load(nativeID).Archived)
 	}
 }

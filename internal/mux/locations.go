@@ -67,6 +67,7 @@ type PaneRecord struct {
 	Harness   string    `json:"harness,omitempty"`
 	Cwd       string    `json:"cwd,omitempty"`
 	Title     string    `json:"title,omitempty"`
+	Endpoint  string    `json:"endpoint,omitempty"`
 	Yolo      bool      `json:"yolo,omitempty"`
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
@@ -99,8 +100,14 @@ type Inventory struct {
 }
 
 func (i Inventory) MemberScopes() map[string]string {
+	if !strings.HasPrefix(i.Scope, "composite:") {
+		if len(i.memberScopes) == 0 {
+			return nil
+		}
+		return maps.Clone(i.memberScopes)
+	}
 	if len(i.memberScopes) == 0 {
-		return nil
+		return map[string]string{}
 	}
 	return maps.Clone(i.memberScopes)
 }
@@ -229,6 +236,7 @@ func (i *Inventory) RecordPaneBinding(p Pane, sessionID, harness string, yolo bo
 		Harness:   harness,
 		Cwd:       cleanPathIfSet(p.Cwd),
 		Title:     p.Title,
+		Endpoint:  p.Endpoint,
 		Yolo:      yolo,
 		UpdatedAt: now,
 	}
@@ -274,6 +282,9 @@ func upsertPaneRecord(panes []PaneRecord, next PaneRecord) []PaneRecord {
 		}
 		if next.Title == "" {
 			next.Title = prev.Title
+		}
+		if next.Endpoint == "" {
+			next.Endpoint = prev.Endpoint
 		}
 		if next.UpdatedAt.IsZero() {
 			next.UpdatedAt = prev.UpdatedAt
@@ -439,7 +450,19 @@ func EditLocationHistory(scope string, edit func(map[string]LocationRecord) bool
 
 func EditLocationHistoryWithScopes(scope string, memberScopes map[string]string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
 	if strings.HasPrefix(scope, "composite:") {
-		if members := compositeMemberScopes(scope, memberScopes); len(members) > 0 {
+		if memberScopes != nil {
+			explicit := make(map[string]string, len(memberScopes))
+			for k, v := range memberScopes {
+				if k != "" && v != "" {
+					explicit[k] = v
+				}
+			}
+			if len(explicit) == 0 {
+				return map[string]LocationRecord{}, nil
+			}
+			return editCompositeLocationHistory(explicit, edit)
+		}
+		if members := compositeMemberScopes(scope, nil); len(members) > 0 {
 			return editCompositeLocationHistory(members, edit)
 		}
 	}

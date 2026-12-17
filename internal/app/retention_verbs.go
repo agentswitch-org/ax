@@ -9,6 +9,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
@@ -37,6 +38,13 @@ func (a App) setArchived(args []string, verb string, archived bool) {
 	}
 	cfg := loadConfig()
 	sessions := session.Index(cfg)
+	var discoveredLocs map[string]string
+	if m := mux.ProbeForInventory(a.mux, cfg); m != nil && m.Active() {
+		if discovered, locs, _, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil {
+			sessions = discovered
+			discoveredLocs = locs
+		}
+	}
 	known := make(map[string]session.Session, len(sessions))
 	wasArchived := make(map[string]bool, len(sessions))
 	for _, s := range sessions {
@@ -46,8 +54,14 @@ func (a App) setArchived(args []string, verb string, archived bool) {
 	var liveIDs map[string]bool
 	if archived {
 		liveIDs = live.LiveIDs()
-		for id := range adopt.Locators(a.mux, sessions, cfg.HarnessNames()) {
-			liveIDs[id] = true
+		if discoveredLocs != nil {
+			for id := range discoveredLocs {
+				liveIDs[id] = true
+			}
+		} else {
+			for id := range adopt.Locators(a.mux, sessions, cfg.HarnessNames()) {
+				liveIDs[id] = true
+			}
 		}
 		var openCode map[string]bool
 		var grokOwners live.GrokOwners

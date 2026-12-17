@@ -144,7 +144,64 @@ func remoteEndpointTagForSession(cfg config.Config, sessionID string) string {
 	return ""
 }
 
+func startHasDifferentEnvTransport(start string, fields, execFields []string, h config.Host, remoteID string) bool {
+	if len(execFields) >= len(fields) {
+		return false
+	}
+	argv := finalRawShellArgv(start)
+	if len(argv) == 0 {
+		return false
+	}
+	argvExec := unwrapEnvFields(argv)
+	if len(argvExec) == len(argv) {
+		return false
+	}
+	if startMatchesFullTransport(start, fields, h, remoteID) {
+		return false
+	}
+	if len(argvExec) <= len(execFields) {
+		return false
+	}
+	wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(execFields[0]))), ".exe")
+	gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(argvExec[0]))), ".exe")
+	if gotBin != wantBin || !slices.Equal(argvExec[1:len(execFields)], execFields[1:]) {
+		return false
+	}
+	return remoteAttachTailMatchesSlice(argvExec[len(execFields):], h, remoteID)
+}
+
+func remoteAttachTailMatchesSlice(rest []string, h config.Host, remoteID string) bool {
+	checkSeq := func(got, want []string, yoloWord string) bool {
+		if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+			return false
+		}
+		extra := got[len(want):]
+		return len(extra) == 0 || (len(extra) == 1 && (extra[0] == "--yolo" || (yoloWord != "" && extra[0] == yoloWord)))
+	}
+	axWords := h.AXWords("attach", remoteID)
+	yoloWords := h.AXWords("--yolo")
+	yoloWord := ""
+	if len(yoloWords) > 0 {
+		yoloWord = yoloWords[len(yoloWords)-1]
+	}
+	plainWords := []string{cmp.Or(h.Ax, "ax"), "attach", remoteID}
+	if checkSeq(rest, axWords, yoloWord) || checkSeq(rest, plainWords, yoloWord) {
+		return true
+	}
+	if len(rest) == 1 {
+		if inner, err := shell.Split(rest[0]); err == nil && checkSeq(inner, plainWords, "") {
+			return true
+		}
+	}
+	return false
+}
+
 func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) (attach string, needPS bool) {
+	attach, needPS, _ = prepareTmuxForegroundEx(p, names, hosts)
+	return attach, needPS
+}
+
+func prepareTmuxForegroundEx(p *Pane, names map[string]bool, hosts []config.Host) (attach string, needPS bool, envUnverified bool) {
 	host, id, qualified := strings.Cut(p.Tag, "/")
 	if qualified && id != "" {
 		for _, h := range hosts {
@@ -156,8 +213,13 @@ func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) 
 				p.SessionID = ""
 				wantEP := RemoteEndpointTag(h)
 				epMismatch := p.Endpoint != "" && wantEP != "" && p.Endpoint != wantEP
-				if !epMismatch && (len(execFields) == len(fields) || (p.Endpoint != "" && p.Endpoint == wantEP) || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id))) {
-					attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
+				if !epMismatch {
+					if len(execFields) == len(fields) || (p.Endpoint != "" && p.Endpoint == wantEP) || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id)) {
+						attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
+					} else if p.Endpoint == "" && !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id) {
+						attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
+						envUnverified = true
+					}
 				}
 			}
 			break
@@ -172,7 +234,7 @@ func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) 
 	checkAgy := p.Cmd == "agy" && names["agy"]
 	checkNative := names[p.Cmd] && (p.Cmd == "codex" || p.Cmd == "claude" || p.Cmd == "opencode" || p.Cmd == "pi")
 	needPS = checkNative || checkAgy || checkGrok || attach != "" || interpreter(p.Cmd) || p.Cmd == "muse" || strings.HasPrefix(p.Cmd, "muse-bin-")
-	return attach, needPS
+	return attach, needPS, envUnverified
 }
 
 func applyTmuxForegroundListing(p *Pane, listing string, names map[string]bool, attach string) {
@@ -208,9 +270,10 @@ func runPSForTTYs(ttys []string, withTTYCol bool) (string, error) {
 	return string(out), err
 }
 
-func hasValidTTYRow(listing string) bool {
+func hasForegroundTTYRow(listing string) bool {
 	for line := range strings.SplitSeq(listing, "\n") {
-		if ttyRow.FindStringSubmatch(line) != nil {
+		f := ttyRow.FindStringSubmatch(line)
+		if f != nil && f[2] == f[3] {
 			return true
 		}
 	}
@@ -219,10 +282,11 @@ func hasValidTTYRow(listing string) bool {
 
 func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bool, hosts []config.Host) map[string]bool {
 	type pending struct {
-		idx    int
-		tty    string
-		norm   string
-		attach string
+		idx           int
+		tty           string
+		norm          string
+		attach        string
+		envUnverified bool
 	}
 	var want []pending
 	seen := map[string]bool{}
@@ -237,8 +301,19 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 		}
 		unverified[tag] = true
 	}
+	applyPending := func(w pending, listing string) {
+		if w.envUnverified {
+			_, name := foregroundClient(listing, panes[w.idx].Cmd, names, w.attach)
+			attachFields := strings.Fields(w.attach)
+			if name != "" && len(attachFields) > 0 && name == filepath.Base(attachFields[0]) {
+				markUnverified(panes[w.idx].Tag)
+			}
+			return
+		}
+		applyTmuxForegroundListing(&panes[w.idx], listing, names, w.attach)
+	}
 	for i := range panes {
-		attach, needPS := prepareTmuxForeground(&panes[i], names, hosts)
+		attach, needPS, envUnverified := prepareTmuxForegroundEx(&panes[i], names, hosts)
 		if !needPS {
 			continue
 		}
@@ -249,7 +324,7 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 			continue
 		}
 		short := strings.TrimPrefix(ttys[i], "/dev/")
-		want = append(want, pending{idx: i, tty: short, norm: normalizeTTYName(short), attach: attach})
+		want = append(want, pending{idx: i, tty: short, norm: normalizeTTYName(short), attach: attach, envUnverified: envUnverified})
 		if !seen[short] {
 			seen[short] = true
 			ttyArgs = append(ttyArgs, short)
@@ -284,8 +359,8 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 			b.WriteByte('\n')
 		}
 		for _, w := range want {
-			if b := grouped[w.norm]; b != nil {
-				applyTmuxForegroundListing(&panes[w.idx], b.String(), names, w.attach)
+			if b := grouped[w.norm]; b != nil && hasForegroundTTYRow(b.String()) {
+				applyPending(w, b.String())
 			} else {
 				retry = append(retry, w)
 			}
@@ -302,7 +377,7 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 		listing, ok := byTTY[w.tty]
 		if !ok && !byErr[w.tty] {
 			out, err := runPSForTTYs([]string{w.tty}, false)
-			if err == nil && hasValidTTYRow(out) {
+			if err == nil && hasForegroundTTYRow(out) {
 				listing = out
 				byTTY[w.tty] = listing
 			} else {
@@ -315,7 +390,7 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 			}
 			continue
 		}
-		applyTmuxForegroundListing(&panes[w.idx], listing, names, w.attach)
+		applyPending(w, listing)
 	}
 	return unverified
 }

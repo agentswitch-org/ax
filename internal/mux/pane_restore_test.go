@@ -704,3 +704,86 @@ func TestHerdrWindowAndSplitRestoreSerializeOnPlacementLock(t *testing.T) {
 		t.Fatalf("expected exactly 1 layout.apply across concurrent window+split restore, got %d", launched.Load())
 	}
 }
+
+func TestUpgradeEnvTransportAndBackgroundPSFailClosedAndHerdrHarnessSwitch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ps")
+	}
+	clusterA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/cluster-a kubectl exec -it pod --", RawArgv: true}
+	hosts := []config.Host{clusterA}
+
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$*" in
+*"tty-bg"*)
+	printf '100 100 101 -zsh\n'
+	exit 0
+	;;
+*"tty-up"*)
+	printf '101 101 101 kubectl exec -it pod -- ax attach rem-1\n'
+	exit 0
+	;;
+*)
+	exit 1
+	;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	bgPanes := []Pane{{Tag: "podbox/rem-bg", Endpoint: RemoteEndpointTag(clusterA), Cmd: "kubectl", PID: 100}}
+	unvBG := inspectTmuxForegroundBatch(bgPanes, []string{"/dev/tty-bg"}, map[string]bool{"claude": true}, hosts)
+	if !unvBG["podbox/rem-bg"] {
+		t.Fatalf("expected background-only ps listing to mark podbox/rem-bg unverified, got %+v", unvBG)
+	}
+
+	upgradePanes := []Pane{{Tag: "podbox/rem-1", Cmd: "kubectl", Start: "/bin/sh /tmp/ax-spill-1234.sh", PID: 101}}
+	unvUp := inspectTmuxForegroundBatch(upgradePanes, []string{"/dev/tty-up"}, map[string]bool{"claude": true}, hosts)
+	if !unvUp["podbox/rem-1"] || upgradePanes[0].SessionID != "" {
+		t.Fatalf("expected pre-upgrade env-wrapped tmux spill pane to fail closed as unverified, unv=%+v pane=%+v", unvUp, upgradePanes[0])
+	}
+
+	herdrPreUpgrade := herdrPane{
+		ID: "p-up",
+		Tokens: map[string]string{
+			"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("podbox/rem-1")),
+		},
+	}
+	var kInfo herdrProcessInfo
+	kInfo.Processes = append(kInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 701, Name: "kubectl", Cmdline: "kubectl exec -it pod -- ax attach rem-1", Argv: []string{"kubectl", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}})
+	upPane := herdrInventoryPane(herdrPreUpgrade, kInfo, map[string]bool{"claude": true}, hosts, nil)
+	owns, unverified := herdrPaneOwnsSessionStatus(upPane, herdrPreUpgrade, "podbox/rem-1", map[string]bool{"claude": true}, nil, hosts, nil)
+	if owns || !unverified {
+		t.Fatalf("expected pre-upgrade Herdr post-exec env transport to fail closed as unverified, owns=%v unverified=%v", owns, unverified)
+	}
+
+	switchedRaw := herdrPane{
+		ID:           "p-sw",
+		Agent:        "claude",
+		AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"},
+		Tokens: map[string]string{
+			"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a")),
+		},
+	}
+	var codexInfo herdrProcessInfo
+	codexInfo.Processes = append(codexInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 801, Name: "codex", Cmdline: "codex resume sess-b", Argv: []string{"codex", "resume", "sess-b"}})
+	gotSw := herdrInventoryPane(switchedRaw, codexInfo, map[string]bool{"claude": true, "codex": true}, nil, nil)
+	if gotSw.Cmd != "codex" || gotSw.Agent != "" || gotSw.Tag != "" {
+		t.Fatalf("expected stale Claude metadata cleared when foreground is codex resume sess-b, got %+v", gotSw)
+	}
+	ownsA, _ := herdrPaneOwnsSessionStatus(gotSw, switchedRaw, "sess-a", map[string]bool{"claude": true, "codex": true}, nil, nil, nil)
+	ownsB, _ := herdrPaneOwnsSessionStatus(gotSw, switchedRaw, "sess-b", map[string]bool{"claude": true, "codex": true}, nil, nil, nil)
+	if ownsA || !ownsB {
+		t.Fatalf("expected switched Herdr pane to own sess-b only, ownsA=%v ownsB=%v", ownsA, ownsB)
+	}
+}

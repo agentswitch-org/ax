@@ -790,3 +790,64 @@ esac
 		})
 	}
 }
+
+func TestTmuxSendVerifiedRejectsSessionSwitchAndGuardsPwsh(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake tmux")
+	}
+	cond := buildTmuxSendCond(Pane{rootPID: 100})
+	for _, sh := range []string{"sh", "bash", "zsh", "fish", "pwsh", "powershell", "powershell.exe", "cmd", "cmd.exe", "nu", "xonsh"} {
+		if !strings.Contains(cond, "#{!=:#{pane_current_command},"+sh+"}") {
+			t.Fatalf("buildTmuxSendCond missing shell guard %q: %s", sh, cond)
+		}
+	}
+	if strings.Count(cond, "{") != strings.Count(cond, "}") {
+		t.Fatalf("unbalanced braces in buildTmuxSendCond: %s", cond)
+	}
+
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "panes.txt")
+	logFile := filepath.Join(dir, "tmux.log")
+	paneA := "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\tsess-a\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n"
+	paneB := "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\tsess-b\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n"
+	if err := os.WriteFile(stateFile, []byte(paneA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$1" in
+-u) shift ;;
+esac
+case "$1" in
+list-panes)
+	cat "$FAKE_STATE"
+	exit 0
+	;;
+set-buffer)
+	printf '%s' "$PANE_B" > "$FAKE_STATE"
+	exit 0
+	;;
+*)
+	exit 0
+	;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_STATE", stateFile)
+	t.Setenv("FAKE_LOG", logFile)
+	t.Setenv("PANE_B", paneB)
+
+	if err := (tmux{}).SendVerified("%96", "sess-a", "do not deliver to sess-b", true); err == nil {
+		t.Fatal("expected SendVerified to abort when pane switched from sess-a to sess-b with same PID")
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "paste-buffer") || strings.Contains(string(raw), "Enter") {
+		t.Fatalf("unexpected delivery after session switch:\n%s", string(raw))
+	}
+}

@@ -2072,6 +2072,7 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	unlock := s.lockSession(id)
 	defer unlock()
 	targetID := id
+	expectedSessionID := ""
 	if _, inspectable := m.(mux.Inspector); inspectable {
 		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 		if err != nil {
@@ -2081,6 +2082,9 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 			return fmt.Errorf("%w: Session %q has no live pane", ErrNotFound, id)
 		}
 		targetID = p.ID
+		if !adopt.IsNativeID(id) {
+			expectedSessionID = id
+		}
 	} else if err != nil {
 		return err
 	}
@@ -2094,6 +2098,11 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	}
 	if opts.Text == "" && !opts.Enter {
 		return fmt.Errorf("%w: text, enter, or interrupt is required", ErrInvalidInput)
+	}
+	if expectedSessionID != "" {
+		if vs, ok := m.(mux.VerifiedSender); ok {
+			return vs.SendVerified(targetID, expectedSessionID, opts.Text, opts.Enter)
+		}
 	}
 	return m.Send(targetID, opts.Text, opts.Enter)
 }
@@ -2165,7 +2174,7 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cfg, _, err := s.configAndMux()
+	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return err
 	}
@@ -2185,14 +2194,31 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 		s.invalidatePeer(cfg, host)
 		return nil
 	}
-	sess, _, err := s.resolveLocalSession(cfg, id)
+	sess, sessions, err := s.resolveLocalSession(cfg, id)
+	targetID := sess.ID
+	if errors.Is(err, ErrNotFound) && adopt.IsNativeID(id) {
+		if m != nil && m.Active() {
+			p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
+			if paneErr != nil {
+				return paneErr
+			}
+			if p.ID != "" {
+				targetID = id
+				err = nil
+			}
+		}
+		if err != nil && patch.Archived != nil && !*patch.Archived && meta.Load(id).Archived {
+			targetID = id
+			err = nil
+		}
+	}
 	if err != nil {
 		return err
 	}
-	if err := axdir.ValidateSessionID(sess.ID); err != nil {
+	if err := axdir.ValidateSessionID(targetID); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	return meta.Update(sess.ID, func(m *meta.Meta) {
+	return meta.Update(targetID, func(m *meta.Meta) {
 		if patch.Name != nil {
 			m.Name = *patch.Name
 		}

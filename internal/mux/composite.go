@@ -701,6 +701,27 @@ func (c *compositeMux) Send(sessionID, text string, enter bool) error {
 	return m.backend.Send(sessionID, text, enter)
 }
 
+func (c *compositeMux) SendVerified(target, expectedSessionID, text string, enter bool) error {
+	if owner, raw, ok := unwrapComposite(target); ok {
+		m, found := c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q for session %q", owner, target)
+		}
+		if vs, ok := m.backend.(VerifiedSender); ok {
+			return vs.SendVerified(raw, expectedSessionID, text, enter)
+		}
+		return m.backend.Send(raw, text, enter)
+	}
+	m, ok := c.ownerForSession(target)
+	if !ok {
+		return fmt.Errorf("session %q not open in any active multiplexer", target)
+	}
+	if vs, ok := m.backend.(VerifiedSender); ok {
+		return vs.SendVerified(target, expectedSessionID, text, enter)
+	}
+	return m.backend.Send(target, text, enter)
+}
+
 func (c *compositeMux) Interrupt(sessionID string) error {
 	if owner, raw, ok := unwrapComposite(sessionID); ok {
 		m, found := c.memberByName(owner)
