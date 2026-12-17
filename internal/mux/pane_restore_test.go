@@ -999,14 +999,16 @@ esac
 								})
 							case 2:
 								cmd := "claude --resume sess-a"
+								argv := []string{"claude", "--resume", "sess-a"}
 								if call >= 2 {
 									cmd = "claude --resume sess-b"
+									argv = []string{"claude", "--resume", "sess-b"}
 								}
 								_ = enc.Encode(map[string]any{
 									"id": req.ID,
 									"result": map[string]any{
 										"process_info": map[string]any{
-											"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd}},
+											"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd, "argv": argv}},
 										},
 									},
 								})
@@ -1015,7 +1017,7 @@ esac
 									"id": req.ID,
 									"result": map[string]any{
 										"process_info": map[string]any{
-											"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "/home/user/.local/share/claude/versions/2.1.42 --resume sess-a"}},
+											"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "/home/user/.local/share/claude/versions/2.1.42 --resume sess-a", "argv": []string{"/home/user/.local/share/claude/versions/2.1.42", "--resume", "sess-a"}}},
 										},
 									},
 								})
@@ -1143,7 +1145,7 @@ func TestCodexRoundElevenHardeningMux(t *testing.T) {
 								"id": req.ID,
 								"result": map[string]any{
 									"process_info": map[string]any{
-										"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "/home/user/.local/share/claude/versions/2.1.42 --resume sess-b"}},
+										"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "/home/user/.local/share/claude/versions/2.1.42 --resume sess-b", "argv": []string{"/home/user/.local/share/claude/versions/2.1.42", "--resume", "sess-b"}}},
 									},
 								},
 							})
@@ -1163,21 +1165,23 @@ func TestCodexRoundElevenHardeningMux(t *testing.T) {
 									"id": req.ID,
 									"result": map[string]any{
 										"process_info": map[string]any{
-											"foreground_processes": []map[string]any{{"pid": 666, "name": "claude", "cmdline": "claude --resume sess-other"}},
+											"foreground_processes": []map[string]any{{"pid": 666, "name": "claude", "cmdline": "claude --resume sess-other", "argv": []string{"claude", "--resume", "sess-other"}}},
 										},
 									},
 								})
 								return
 							}
 							cmd := "claude --resume sess-a"
+							argv := []string{"claude", "--resume", "sess-a"}
 							if p1Switched.Load() {
 								cmd = "claude --resume sess-b"
+								argv = []string{"claude", "--resume", "sess-b"}
 							}
 							_ = enc.Encode(map[string]any{
 								"id": req.ID,
 								"result": map[string]any{
 									"process_info": map[string]any{
-										"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd}},
+										"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd, "argv": argv}},
 									},
 								},
 							})
@@ -1482,14 +1486,16 @@ func TestCodexRoundTwelveHardeningMux(t *testing.T) {
 							return
 						}
 						cmd := "claude --resume sess-a"
+						argv := []string{"claude", "--resume", "sess-a"}
 						if switched.Load() {
 							cmd = "claude --resume sess-b"
+							argv = []string{"claude", "--resume", "sess-b"}
 						}
 						_ = enc.Encode(map[string]any{
 							"id": req.ID,
 							"result": map[string]any{
 								"process_info": map[string]any{
-									"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd}},
+									"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd, "argv": argv}},
 								},
 							},
 						})
@@ -2890,6 +2896,130 @@ func TestCodexRoundTwentyFourHardeningMux(t *testing.T) {
 		}
 		if owns, unv := herdrPaneOwnsSessionStatus(invReal.Panes[0], rawPrompt, "sess-a", names, harnesses, nil, nil); owns || !unv {
 			t.Fatalf("expected Cmdline-only Herdr resume to fail closed as unverified for restore dedup, got owns=%v unv=%v", owns, unv)
+		}
+	})
+}
+
+func TestCodexRoundTwentyFiveHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("herdr-cmdline-disagreement-and-system-prompt-fail-closed", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		names := map[string]bool{"claude": true}
+		harnesses := []config.Harness{{Name: "claude", Format: "claude", Launch: "claude"}}
+		rawA := herdrPane{
+			ID:           "p11",
+			Agent:        "claude",
+			AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"},
+			Tokens:       map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a"))},
+		}
+
+		for _, cmdline := range []string{
+			"claude --resume sess-b",
+			"claude --system-prompt review --resume sess-b",
+		} {
+			info := herdrProcessInfo{
+				Processes: []struct {
+					PID                int
+					Name, Cmdline, Cwd string
+					Argv               []string
+				}{{
+					PID:     560,
+					Name:    "claude",
+					Cmdline: cmdline,
+				}},
+			}
+			pane := herdrInventoryPane(rawA, info, names, nil, nil)
+			pane.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t11"}
+			inv := Inventory{Windows: map[string]LocationRecord{pane.Location.Key(): {Location: pane.Location}}}
+			inv.Finalize([]Pane{pane}, names, harnesses)
+			if inv.Panes[0].SessionID != "" || inv.Panes[0].Tag != "" {
+				t.Fatalf("cmdline=%q: expected Cmdline-only Herdr pane with stale AgentSession=sess-a not to assign SessionID/Tag, got %+v", cmdline, inv.Panes[0])
+			}
+			if ownsB, unvB := herdrPaneOwnsSessionStatus(inv.Panes[0], rawA, "sess-b", names, harnesses, nil, nil); ownsB || !unvB {
+				t.Fatalf("cmdline=%q: expected sess-b check to fail closed as unverified instead of allowing duplicate launch, got owns=%v unv=%v", cmdline, ownsB, unvB)
+			}
+			if ownsA, unvA := herdrPaneOwnsSessionStatus(inv.Panes[0], rawA, "sess-a", names, harnesses, nil, nil); ownsA || !unvA {
+				t.Fatalf("cmdline=%q: expected sess-a check to fail closed as unverified, got owns=%v unv=%v", cmdline, ownsA, unvA)
+			}
+		}
+
+		codexNames := map[string]bool{"codex": true}
+		codexHarnesses := []config.Harness{{Name: "codex", Format: "codex", Launch: "codex"}}
+		rawCodexA := herdrPane{
+			ID:           "p12",
+			Agent:        "codex",
+			AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"},
+		}
+		infoCodexB := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     561,
+				Name:    "codex",
+				Cmdline: "codex -c model=o3 resume sess-b",
+			}},
+		}
+		codexPane := herdrInventoryPane(rawCodexA, infoCodexB, codexNames, nil, nil)
+		if ownsB, unvB := herdrPaneOwnsSessionStatus(codexPane, rawCodexA, "sess-b", codexNames, codexHarnesses, nil, nil); ownsB || !unvB {
+			t.Fatalf("expected Cmdline-only codex -c ... resume sess-b to fail closed as unverified for sess-b, got owns=%v unv=%v", ownsB, unvB)
+		}
+	})
+
+	t.Run("tmux-conflicting-absolute-executable-paths-rejected", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		harnesses := []config.Harness{{Name: "agent", Format: "pi", Launch: "/opt/a/agent"}}
+		names := map[string]bool{"agent": true}
+		if err := live.StartDirect("sess-a", pid, "/opt/a/agent"); err != nil {
+			t.Fatal(err)
+		}
+
+		processArgvFn = func(p int) []string {
+			if p == pid {
+				return []string{"/opt/b/agent"}
+			}
+			return nil
+		}
+		exactPane := Pane{ID: "%1", Cmd: "agent", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&exactPane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&exactPane, strconv.Itoa(pid)+" 500 500 /opt/b/agent\n", names, harnesses, "")
+		if exactPane.SessionID != "" {
+			t.Fatalf("expected conflicting exact path /opt/b/agent not to authenticate /opt/a/agent registration, got %q", exactPane.SessionID)
+		}
+
+		processArgvFn = func(int) []string { return nil }
+		bsdPane := Pane{ID: "%2", Cmd: "agent", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&bsdPane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&bsdPane, strconv.Itoa(pid)+" 500 500 /opt/b/agent\n", names, harnesses, "")
+		if bsdPane.SessionID != "" {
+			t.Fatalf("expected conflicting BSD path /opt/b/agent not to authenticate /opt/a/agent registration, got %q", bsdPane.SessionID)
+		}
+	})
+
+	t.Run("legacy-relative-kubeconfig-after-cd-never-validates-endpoint", func(t *testing.T) {
+		relHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./config kubectl exec -it pod --", RawArgv: true}
+		fieldsRel, _, err := relHost.TransportFields(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := "cd /clusters/b && env KUBECONFIG=./config kubectl exec -it pod -- ax attach rem-1"
+		if startMatchesFullTransport(start, fieldsRel, relHost, "rem-1") {
+			t.Fatal("expected cd before relative KUBECONFIG transport not to satisfy startMatchesFullTransport")
+		}
+		p := Pane{ID: "%1", Cmd: "kubectl", Start: start, Tag: "podbox/rem-1"}
+		_, _, envUnv := prepareTmuxForegroundForConfig(&p, map[string]bool{"claude": true}, nil, []config.Host{relHost})
+		if !envUnv {
+			t.Fatalf("expected legacy pane with cd before relative KUBECONFIG to mark envUnverified, got envUnv=%v", envUnv)
 		}
 	})
 }

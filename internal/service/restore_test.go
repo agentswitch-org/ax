@@ -4027,4 +4027,55 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 	if len(planExecSafe.Restorable) != 1 || planExecSafe.Restorable[0].SessionID != idB {
 		t.Fatalf("expected terminal cd && exec codex resume B to restore B, got %+v", planExecSafe.Restorable)
 	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n$ ax codex resume " + idB + "\n$ "
+	planAxNative, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planAxNative.Restorable) != 1 || planAxNative.Restorable[0].SessionID != idB {
+		t.Fatalf("expected ax codex resume B to select newer B over older A, got %+v", planAxNative.Restorable)
+	}
+
+	for _, cmd := range []string{
+		"$ codex resume " + idA + "\n$ ax codex\n$ ",
+		"$ codex resume " + idA + "\n$ ax custom-harness resume " + idB + "\n$ ",
+		"$ codex resume " + idA + "\n$ ax \"fix the bug\"\n$ ",
+		"$ sh -ec 'false; exec codex resume " + idB + "'\n$ ",
+		"$ sh -c 'set -e; false; exec codex resume " + idB + "'\n$ ",
+		"$ sh -uc 'echo \"$MISSING\"; codex resume " + idB + "'\n$ ",
+		"$ sh -c 'set -e; (false); codex resume " + idB + "'\n$ ",
+	} {
+		rm.scrollbacks["%10"] = cmd
+		planStop, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planStop.Restorable) != 0 {
+			t.Fatalf("cmd=%q: expected ax native launch / errexit / nounset to stop inference, got %+v", cmd, planStop.Restorable)
+		}
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n$ ax list\n$ "
+	planAxList, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planAxList.Restorable) != 1 || planAxList.Restorable[0].SessionID != idA {
+		t.Fatalf("expected read-only ax list after codex resume A to still restore A, got %+v", planAxList.Restorable)
+	}
+
+	for _, cmd := range []string{
+		"$ sh -ec 'cd " + repo + " && exec codex resume " + idB + "'\n$ ",
+		"$ sh -ec 'set +e; false; codex resume " + idB + "'\n$ ",
+	} {
+		rm.scrollbacks["%10"] = cmd
+		planSafe, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planSafe.Restorable) != 1 || planSafe.Restorable[0].SessionID != idB {
+			t.Fatalf("cmd=%q: expected reachable errexit-safe resume to restore B, got %+v", cmd, planSafe.Restorable)
+		}
+	}
 }

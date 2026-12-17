@@ -42,6 +42,8 @@ func TestIsYolo(t *testing.T) {
 		"claude --dangerously-skip-permissions || claude --resume sess-a",
 		"claude --dangerously-skip-permissions; claude --resume sess-a",
 		"if false; then claude --dangerously-skip-permissions; fi; claude --resume sess-a",
+		`sep=--; exec claude "$sep" --dangerously-skip-permissions`,
+		`flag=--system-prompt; exec claude "$flag" --dangerously-skip-permissions`,
 	}
 	for _, c := range yes {
 		if !IsYolo(c) {

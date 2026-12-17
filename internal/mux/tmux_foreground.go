@@ -858,6 +858,24 @@ func isOpenCodeHarnessName(name string, harnesses []config.Harness) bool {
 	return buildFormatHarnessMatcher(harnesses, "opencode").names[name]
 }
 
+func execPathMatches(launchBin, fgBin string) bool {
+	if launchBin == "" || fgBin == "" {
+		return false
+	}
+	launchHasPath := strings.ContainsAny(launchBin, `/\`)
+	fgHasPath := strings.ContainsAny(fgBin, `/\`)
+	if launchHasPath {
+		return fgHasPath && filepath.Clean(launchBin) == filepath.Clean(fgBin)
+	}
+	if fgHasPath {
+		if resolved, err := exec.LookPath(launchBin); err == nil {
+			return filepath.Clean(resolved) == filepath.Clean(fgBin)
+		}
+		return false
+	}
+	return launchBin == fgBin
+}
+
 func registeredEntryMatchesArgv(entryCmd string, fgArgv []string) bool {
 	if len(fgArgv) == 0 {
 		return false
@@ -871,7 +889,7 @@ func registeredEntryMatchesArgv(entryCmd string, fgArgv []string) bool {
 	if len(launchArgs) == 0 || len(launchArgs) != len(fgArgs) {
 		return false
 	}
-	if filepath.Base(fgArgs[0]) != filepath.Base(launchArgs[0]) {
+	if !execPathMatches(launchArgs[0], fgArgs[0]) {
 		return false
 	}
 	return slices.Equal(fgArgs[1:], launchArgs[1:])
@@ -910,10 +928,10 @@ func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
 		if strings.ContainsAny(trimmedRaw, " \t") {
 			return false
 		}
-		return filepath.Base(trimmedRaw) == bin
+		return execPathMatches(launchArgs[0], trimmedRaw)
 	}
 	firstTok, rest, found := strings.Cut(trimmedRaw, " ")
-	if !found || filepath.Base(firstTok) != bin {
+	if !found || !execPathMatches(launchArgs[0], firstTok) {
 		return false
 	}
 	return rest == launchArgs[1]

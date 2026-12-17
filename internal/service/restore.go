@@ -2077,12 +2077,21 @@ func isOpaqueScrollbackAgentCommand(raw []string) bool {
 		}
 		return true
 	case "ax":
-		if len(raw) >= 2 {
-			switch raw[1] {
-			case "attach", "resume", "new", "open":
-				return true
-			}
+		if len(raw) < 2 {
+			return true
 		}
+		if len(raw) >= 3 && (raw[2] == "--help" || raw[2] == "-h") {
+			return false
+		}
+		switch raw[1] {
+		case "list", "preview", "search", "read", "send", "move", "metrics",
+			"host", "config", "hook", "hookstate", "kill", "archive", "unarchive",
+			"tag", "convert", "version", "--version", "-v", "help", "-h", "--help",
+			"log", "skill", "adapter", "bindings", "restore", "serve", "connect",
+			"mcp", "status":
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -2112,11 +2121,21 @@ func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 		if len(raw) == 0 {
 			continue
 		}
-		var quoted []string
-		for _, tok := range raw {
-			quoted = append(quoted, shell.QuotePosix(tok))
+		quoteSlice := func(tokens []string) string {
+			quoted := make([]string, len(tokens))
+			for i, tok := range tokens {
+				quoted[i] = shell.QuotePosix(tok)
+			}
+			return strings.Join(quoted, " ")
 		}
-		if id := mux.SessionIDFromCmd(strings.Join(quoted, " "), names); id != "" && scrollbackSessionIDRe.MatchString(id) {
+		id := mux.SessionIDFromCmd(quoteSlice(raw), names)
+		if id == "" && strings.TrimSuffix(strings.ToLower(filepath.Base(raw[0])), ".exe") == "ax" && len(raw) >= 2 {
+			sub := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[1])), ".exe")
+			if sub != "ax" && names[sub] {
+				id = mux.SessionIDFromCmd(quoteSlice(raw[1:]), names)
+			}
+		}
+		if id != "" && scrollbackSessionIDRe.MatchString(id) {
 			if !slices.Contains(ids, id) {
 				ids = append(ids, id)
 			}
