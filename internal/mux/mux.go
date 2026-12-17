@@ -61,6 +61,7 @@ type Pane struct {
 	Window                        string
 	Locator                       string
 	Tag                           string
+	Endpoint                      string
 	Start                         string
 	Cmd                           string
 	Cwd                           string
@@ -68,6 +69,7 @@ type Pane struct {
 	TTY                           string
 	HistorySize                   int
 	PID                           int
+	rootPID                       int
 	Dead                          bool
 }
 
@@ -228,6 +230,11 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 	}
 	if wid != "" && sessionID != "" {
 		_ = runTmux("set-option", "-p", "-t", wid, "@ax_session", sessionID)
+		if ep := remoteEndpointTagForSession(cfg, sessionID); ep != "" {
+			_ = runTmux("set-option", "-p", "-t", wid, "@ax_endpoint", ep)
+		} else {
+			_ = runTmux("set-option", "-pu", "-t", wid, "@ax_endpoint")
+		}
 	}
 	rememberPane("tmux", "", wid, sessionID)
 	if target != "" && focus {
@@ -241,7 +248,7 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 }
 
 func tmuxPaneDiedHook() string {
-	return `set-hook -pu pane-died; set-option -pu @ax_session; ` +
+	return `set-hook -pu pane-died; set-option -pu @ax_session; set-option -pu @ax_endpoint; ` +
 		`if-shell -F "#{&&:#{pane_dead_status},#{!=:#{pane_dead_status},0}}" "capture-pane -S -20 -b ax-exit; set-option -p @ax_exit_err 1"; ` +
 		`respawn-pane /bin/sh -c 'err=$(tmux show-options -pv -t "$TMUX_PANE" @ax_exit_err 2>/dev/null); tmux set-option -pu -t "$TMUX_PANE" @ax_exit_err 2>/dev/null; if [ "$err" = 1 ]; then tmux show-buffer -b ax-exit 2>/dev/null | grep -v "^Pane is dead" | awk NF | tail -n 12 >&2; tmux delete-buffer -b ax-exit 2>/dev/null; printf "\nax: session exited with an error.\n" >&2; fi; exec "${SHELL:-/bin/sh}" -l'; ` +
 		`set-option -pu remain-on-exit`
@@ -251,6 +258,11 @@ func tmuxWindowCommand(cmd, sessionID string, cfg config.Config) (string, error)
 	var setup []string
 	if sessionID != "" {
 		setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(sessionID))
+		if ep := remoteEndpointTagForSession(cfg, sessionID); ep != "" {
+			setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_endpoint `+shell.QuotePosix(ep))
+		} else {
+			setup = append(setup, `set-option -pu -t "$TMUX_PANE" @ax_endpoint`)
+		}
 	}
 	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
 		hook := tmuxPaneDiedHook()
@@ -520,7 +532,7 @@ func (tmux) inventory(sock string) (Inventory, error) {
 	}
 	inv := Inventory{Scope: scope, Windows: map[string]LocationRecord{}}
 	out, err := tmuxStdout(tmuxWithSocket(sock, "-u", "list-panes", "-a", "-F",
-		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}")...)
+		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}\t#{@ax_endpoint}")...)
 	if err != nil {
 		return inv, err
 	}
@@ -535,7 +547,7 @@ func (tmux) inventory(sock string) (Inventory, error) {
 	var ttys []string
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-		fields := strings.SplitN(line, "\t", 21)
+		fields := strings.SplitN(line, "\t", 22)
 		if len(fields) < 15 {
 			return inv, fmt.Errorf("invalid tmux pane inventory")
 		}
@@ -580,6 +592,10 @@ func (tmux) inventory(sock string) (Inventory, error) {
 		if len(fields) >= 21 {
 			historySize, _ = strconv.Atoi(strings.TrimSpace(fields[20]))
 		}
+		endpoint := ""
+		if len(fields) >= 22 {
+			endpoint = strings.TrimSpace(fields[21])
+		}
 		if f[9] != "0" {
 			deadPane := Pane{
 				Location:    loc,
@@ -589,12 +605,14 @@ func (tmux) inventory(sock string) (Inventory, error) {
 				Window:      f[4],
 				Locator:     f[1] + ":" + f[2] + "." + f[3],
 				Tag:         strings.TrimSpace(f[5]),
+				Endpoint:    endpoint,
 				Cmd:         f[6],
 				Cwd:         f[7],
 				Title:       paneTitle,
 				TTY:         f[10],
 				HistorySize: historySize,
 				PID:         pid,
+				rootPID:     pid,
 				Start:       tmuxStartCommand(f[11]),
 				Dead:        true,
 			}
@@ -612,12 +630,14 @@ func (tmux) inventory(sock string) (Inventory, error) {
 			Window:      f[4],
 			Locator:     f[1] + ":" + f[2] + "." + f[3],
 			Tag:         strings.TrimSpace(f[5]),
+			Endpoint:    endpoint,
 			Cmd:         f[6],
 			Cwd:         f[7],
 			Title:       paneTitle,
 			TTY:         f[10],
 			HistorySize: historySize,
 			PID:         pid,
+			rootPID:     pid,
 			Start:       tmuxStartCommand(f[11]),
 		}
 		if len(fields) >= 19 && fields[18] == "1" {
@@ -709,8 +729,58 @@ func currentTmuxClientFromDisplayMessage() string {
 
 var pasteSequence atomic.Uint64
 
+func (t tmux) verifySendPane(sessionID string, orig Pane) error {
+	inv, err := t.Inventory()
+	if err != nil {
+		return err
+	}
+	cur, ok := SessionPane(inv.Panes, sessionID)
+	if !ok {
+		return fmt.Errorf("session %q is no longer open in tmux", sessionID)
+	}
+	if isInteractiveShell(cur.Cmd) {
+		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it — the text would run as shell commands", sessionID, cur.Cmd)
+	}
+	if cur.Target() != orig.Target() || (orig.rootPID > 0 && cur.rootPID != orig.rootPID) || (orig.PID > 0 && cur.PID != orig.PID) {
+		return fmt.Errorf("session %q: tmux pane changed before input delivery", sessionID)
+	}
+	return nil
+}
+
+func buildTmuxSendCond(p Pane) string {
+	return fmt.Sprintf(
+		"#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},%d},#{&&:#{!=:#{pane_current_command},sh},#{&&:#{!=:#{pane_current_command},bash},#{&&:#{!=:#{pane_current_command},zsh},#{&&:#{!=:#{pane_current_command},fish},#{&&:#{!=:#{pane_current_command},nu},#{!=:#{pane_current_command},xonsh}}}}}}}}",
+		p.rootPID,
+	)
+}
+
+func tmuxSendSingleArg(s string) string {
+	if len(s) == 1 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= '0' && s[0] <= '9')) {
+		return s
+	}
+	return tmuxQuoteArg(s)
+}
+
+func runGuardedTmuxSend(sessionID string, p Pane, tmuxCmd string, directArgs ...string) error {
+	if p.rootPID > 0 && isValidTmuxID(p.Target(), '%') {
+		out, err := tmuxOutput("if-shell", "-F", "-t", p.Target(), buildTmuxSendCond(p), tmuxCmd, "display-message -p AX_SEND_REJECTED")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(out) == "AX_SEND_REJECTED" {
+			return fmt.Errorf("session %q: tmux pane changed or exited to shell before input delivery", sessionID)
+		}
+		return nil
+	}
+	return runTmux(directArgs...)
+}
+
 func (t tmux) Send(sessionID, text string, enter bool) error {
-	p, ok := SessionPane(t.Panes(), sessionID)
+	inv, err := t.Inventory()
+	if err != nil {
+		return err
+	}
+	p, ok := SessionPane(inv.Panes, sessionID)
 	if !ok {
 		return fmt.Errorf("session %q not open in tmux", sessionID)
 	}
@@ -725,19 +795,28 @@ func (t tmux) Send(sessionID, text string, enter bool) error {
 			return err
 		}
 		defer runTmux("delete-buffer", "-b", buffer)
-		if err := runTmux("paste-buffer", "-d", "-p", "-b", buffer, "-t", p.Target()); err != nil {
+		if err := t.verifySendPane(sessionID, p); err != nil {
+			return err
+		}
+		pasteCmd := fmt.Sprintf("paste-buffer -d -p -b %s -t %s", buffer, p.Target())
+		if err := runGuardedTmuxSend(sessionID, p, pasteCmd, "paste-buffer", "-d", "-p", "-b", buffer, "-t", p.Target()); err != nil {
 			return err
 		}
 	} else if text != "" {
-		if err := runTmux("send-keys", "-t", p.Target(), "-l", "--", text); err != nil {
+		sendCmd := fmt.Sprintf("send-keys -t %s -l -- %s", p.Target(), tmuxSendSingleArg(text))
+		if err := runGuardedTmuxSend(sessionID, p, sendCmd, "send-keys", "-t", p.Target(), "-l", "--", text); err != nil {
 			return err
 		}
 	}
 	if enter {
 		if text != "" {
 			time.Sleep(submitDelay)
+			if err := t.verifySendPane(sessionID, p); err != nil {
+				return err
+			}
 		}
-		return runTmux("send-keys", "-t", p.Target(), "Enter")
+		enterCmd := fmt.Sprintf("send-keys -t %s Enter", p.Target())
+		return runGuardedTmuxSend(sessionID, p, enterCmd, "send-keys", "-t", p.Target(), "Enter")
 	}
 	return nil
 }

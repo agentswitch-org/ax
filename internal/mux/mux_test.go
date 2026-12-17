@@ -719,3 +719,74 @@ func TestIsNoTmuxServerErrChecksExitErrorStderr(t *testing.T) {
 		t.Fatal("unrelated ExitError stderr must not match no-server")
 	}
 }
+
+func TestTmuxSendAbortsWhenPaneRespawnsToShellMidSend(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake tmux")
+	}
+	for _, mutateOn := range []string{"set-buffer", "if-shell"} {
+		t.Run(mutateOn, func(t *testing.T) {
+			dir := t.TempDir()
+			stateFile := filepath.Join(dir, "panes.txt")
+			logFile := filepath.Join(dir, "tmux.log")
+			id := "019ff8ea-876e-7941-8aa3-1316b0cd0099"
+			initialPane := "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\t" + id + "\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n"
+			shellPane := "100:1\t$0\tzsh\t%96\tRoomba\t2\t1\t@9\t\tzsh\t/project\t200\t0\t/dev/tty-test\t-zsh\n"
+			if err := os.WriteFile(stateFile, []byte(initialPane), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := `#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$1" in
+-u) shift ;;
+esac
+cmd="$1"
+case "$cmd" in
+list-panes)
+	cat "$FAKE_STATE"
+	exit 0
+	;;
+set-buffer)
+	if [ "$MUTATE_ON" = "set-buffer" ]; then
+		printf '%s' "$SHELL_PANE" > "$FAKE_STATE"
+	fi
+	exit 0
+	;;
+if-shell)
+	if [ "$MUTATE_ON" = "if-shell" ]; then
+		printf '%s' "$SHELL_PANE" > "$FAKE_STATE"
+	fi
+	exit 0
+	;;
+*)
+	exit 0
+	;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("FAKE_STATE", stateFile)
+			t.Setenv("FAKE_LOG", logFile)
+			t.Setenv("MUTATE_ON", mutateOn)
+			t.Setenv("SHELL_PANE", shellPane)
+
+			err := (tmux{}).Send(id, "prompt that must never hit shell", true)
+			if err == nil {
+				t.Fatalf("Send(%s) = nil, want abort error", mutateOn)
+			}
+			raw, readErr := os.ReadFile(logFile)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			logged := string(raw)
+			if mutateOn == "set-buffer" && strings.Contains(logged, "paste-buffer") {
+				t.Fatalf("paste-buffer ran after pane respawned to shell:\n%s", logged)
+			}
+			if strings.Contains(logged, "Enter") {
+				t.Fatalf("Enter ran after pane respawned to shell:\n%s", logged)
+			}
+		})
+	}
+}

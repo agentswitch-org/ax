@@ -98,6 +98,13 @@ type Inventory struct {
 	LiveSessions   map[string]Pane
 }
 
+func (i Inventory) MemberScopes() map[string]string {
+	if len(i.memberScopes) == 0 {
+		return nil
+	}
+	return maps.Clone(i.memberScopes)
+}
+
 func (i Inventory) ScopeSignature() string {
 	if len(i.memberScopes) == 0 {
 		return i.Scope
@@ -427,8 +434,12 @@ func locationHistoryPath(scope string) string {
 }
 
 func EditLocationHistory(scope string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
+	return EditLocationHistoryWithScopes(scope, nil, edit)
+}
+
+func EditLocationHistoryWithScopes(scope string, memberScopes map[string]string, edit func(map[string]LocationRecord) bool) (map[string]LocationRecord, error) {
 	if strings.HasPrefix(scope, "composite:") {
-		if members := compositeMemberScopes(scope, nil); len(members) > 0 {
+		if members := compositeMemberScopes(scope, memberScopes); len(members) > 0 {
 			return editCompositeLocationHistory(members, edit)
 		}
 	}

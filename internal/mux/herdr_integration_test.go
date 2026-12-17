@@ -98,17 +98,17 @@ func TestHerdrPiIdentityWithoutForegroundProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	pane := herdrPane{ID: "w1:p1", Agent: "pi", Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte(id))}}
-	got := herdrInventoryPane(pane, herdrProcessInfo{}, nil, live.Snapshot())
+	got := herdrInventoryPane(pane, herdrProcessInfo{}, nil, nil, live.Snapshot())
 	if got.Tag != id || got.PID != os.Getpid() {
 		t.Fatalf("AX-managed Pi was dropped: %+v", got)
 	}
-	got = herdrInventoryPane(pane, herdrProcessInfo{}, nil, nil)
+	got = herdrInventoryPane(pane, herdrProcessInfo{}, nil, nil, nil)
 	if got.Tag != "" {
 		t.Fatal("stale Pi identity remained bound after exit")
 	}
 	pane.Tokens = nil
 	pane.AgentSession = &struct{ Kind, Value string }{Kind: "path", Value: "/fixture/2026-01-01_" + id + ".jsonl"}
-	got = herdrInventoryPane(pane, herdrProcessInfo{}, nil, nil)
+	got = herdrInventoryPane(pane, herdrProcessInfo{}, nil, nil, nil)
 	if got.Tag != id || got.Cmd != "pi" {
 		t.Fatalf("native Pi transcript did not resolve: %+v", got)
 	}
@@ -129,7 +129,7 @@ func TestHerdrPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	axConfig := filepath.Join(root, "ax.toml")
-	if err := os.WriteFile(axConfig, []byte("mux_close_on_exit = true\n"), 0600); err != nil {
+	if err := os.WriteFile(axConfig, []byte("mux_close_on_exit = true\n\n[[harnesses]]\nname = \"cat\"\ncommand = \"/bin/cat\"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("AX_CONFIG", axConfig)

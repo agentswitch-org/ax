@@ -3,6 +3,8 @@ package mux
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
@@ -118,6 +121,29 @@ func startMatchesFullTransport(start string, fields []string, h config.Host, rem
 	return false
 }
 
+func RemoteEndpointTag(h config.Host) string {
+	fields, _, err := h.TransportFields(true)
+	if err != nil || len(fields) == 0 {
+		return ""
+	}
+	payload := strings.Join(fields, "\x00") + "\x01" + cmp.Or(h.Ax, "ax") + "\x01" + h.Shell
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:8])
+}
+
+func remoteEndpointTagForSession(cfg config.Config, sessionID string) string {
+	host, id, ok := strings.Cut(sessionID, "/")
+	if !ok || host == "" || id == "" {
+		return ""
+	}
+	for _, h := range hostreg.Merge(cfg.Hosts) {
+		if h.Name == host {
+			return RemoteEndpointTag(h)
+		}
+	}
+	return ""
+}
+
 func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) (attach string, needPS bool) {
 	host, id, qualified := strings.Cut(p.Tag, "/")
 	if qualified && id != "" {
@@ -128,7 +154,9 @@ func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) 
 			if fields, _, err := h.TransportFields(true); err == nil && len(fields) > 0 {
 				execFields := unwrapEnvFields(fields)
 				p.SessionID = ""
-				if len(execFields) == len(fields) || startMatchesFullTransport(p.Start, fields, h, id) {
+				wantEP := RemoteEndpointTag(h)
+				epMismatch := p.Endpoint != "" && wantEP != "" && p.Endpoint != wantEP
+				if !epMismatch && (len(execFields) == len(fields) || (p.Endpoint != "" && p.Endpoint == wantEP) || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id))) {
 					attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
 				}
 			}
@@ -180,6 +208,15 @@ func runPSForTTYs(ttys []string, withTTYCol bool) (string, error) {
 	return string(out), err
 }
 
+func hasValidTTYRow(listing string) bool {
+	for line := range strings.SplitSeq(listing, "\n") {
+		if ttyRow.FindStringSubmatch(line) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bool, hosts []config.Host) map[string]bool {
 	type pending struct {
 		idx    int
@@ -221,22 +258,10 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 	if len(want) == 0 {
 		return unverified
 	}
+	var retry []pending
 	if len(ttyArgs) == 1 {
-		out, err := runPSForTTYs(ttyArgs, false)
-		if err != nil {
-			for _, w := range want {
-				if w.attach != "" {
-					markUnverified(panes[w.idx].Tag)
-				}
-			}
-			return unverified
-		}
-		for _, w := range want {
-			applyTmuxForegroundListing(&panes[w.idx], out, names, w.attach)
-		}
-		return unverified
-	}
-	if out, err := runPSForTTYs(ttyArgs, true); err == nil {
+		retry = want
+	} else if out, err := runPSForTTYs(ttyArgs, true); err == nil {
 		grouped := map[string]*strings.Builder{}
 		for line := range strings.SplitSeq(out, "\n") {
 			f := batchTTYRow.FindStringSubmatch(line)
@@ -261,17 +286,23 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 		for _, w := range want {
 			if b := grouped[w.norm]; b != nil {
 				applyTmuxForegroundListing(&panes[w.idx], b.String(), names, w.attach)
+			} else {
+				retry = append(retry, w)
 			}
 		}
+	} else {
+		retry = want
+	}
+	if len(retry) == 0 {
 		return unverified
 	}
 	byTTY := map[string]string{}
 	byErr := map[string]bool{}
-	for _, w := range want {
+	for _, w := range retry {
 		listing, ok := byTTY[w.tty]
 		if !ok && !byErr[w.tty] {
 			out, err := runPSForTTYs([]string{w.tty}, false)
-			if err == nil {
+			if err == nil && hasValidTTYRow(out) {
 				listing = out
 				byTTY[w.tty] = listing
 			} else {
@@ -284,9 +315,7 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 			}
 			continue
 		}
-		if listing != "" {
-			applyTmuxForegroundListing(&panes[w.idx], listing, names, w.attach)
-		}
+		applyTmuxForegroundListing(&panes[w.idx], listing, names, w.attach)
 	}
 	return unverified
 }

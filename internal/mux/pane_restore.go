@@ -17,9 +17,13 @@ import (
 
 var ErrAlreadyLive = errors.New("session already live")
 
+type SplitRestorer interface {
+	RestoreSplit(dst Location, a AgentPlacement) error
+}
+
 type PaneRestorer interface {
 	RestorePane(dst Location, paneID string, expectedPID int, a AgentPlacement) error
-	RestoreSplit(dst Location, a AgentPlacement) error
+	SplitRestorer
 }
 
 type ScrollbackReader interface {
@@ -28,6 +32,7 @@ type ScrollbackReader interface {
 
 var (
 	_ PaneRestorer     = tmux{}
+	_ SplitRestorer    = herdr{}
 	_ ScrollbackReader = tmux{}
 )
 
@@ -51,7 +56,7 @@ func CanRestoreSplit(backend Multiplexer, dst Location) bool {
 	if _, ok := backend.(*externalMux); ok {
 		return false
 	}
-	if _, ok := backend.(PaneRestorer); ok {
+	if _, ok := backend.(SplitRestorer); ok {
 		return true
 	}
 	_, ok := backend.(AgentPlacer)
@@ -168,12 +173,22 @@ func tmuxQuoteArg(s string) string {
 	return b.String()
 }
 
-func appendPaneTagCommands(b *strings.Builder, target string, a AgentPlacement) {
+func appendPaneTagCommands(b *strings.Builder, target string, a AgentPlacement, endpoint string) {
 	if a.Agent != "" && !strings.ContainsAny(a.Agent, "\x00\r\n") {
 		b.WriteString(" ; set-option -p -t ")
 		b.WriteString(target)
 		b.WriteString(" @ax_session ")
 		b.WriteString(tmuxQuoteArg(a.Agent))
+		if endpoint != "" {
+			b.WriteString(" ; set-option -p -t ")
+			b.WriteString(target)
+			b.WriteString(" @ax_endpoint ")
+			b.WriteString(tmuxQuoteArg(endpoint))
+		} else {
+			b.WriteString(" ; set-option -pu -t ")
+			b.WriteString(target)
+			b.WriteString(" @ax_endpoint")
+		}
 	}
 	if a.Title != "" && !strings.ContainsAny(a.Title, "\x00\r\n") {
 		b.WriteString(" ; select-pane -t ")
@@ -259,7 +274,14 @@ func IsRestoreWrapperPane(p Pane, agent string) bool {
 }
 
 func isRestoreWrapperPane(p Pane, agent string) bool {
+	return isRestoreWrapperPaneForEndpoint(p, agent, "")
+}
+
+func isRestoreWrapperPaneForEndpoint(p Pane, agent, wantEndpoint string) bool {
 	if agent == "" || p.Tag != agent {
+		return false
+	}
+	if wantEndpoint != "" && p.Endpoint != "" && p.Endpoint != wantEndpoint {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(p.Cmd)) {
@@ -271,6 +293,10 @@ func isRestoreWrapperPane(p Pane, agent string) bool {
 }
 
 func liveSessionPane(inv Inventory, agent string) (Pane, bool) {
+	return liveSessionPaneForEndpoint(inv, agent, "")
+}
+
+func liveSessionPaneForEndpoint(inv Inventory, agent, wantEndpoint string) (Pane, bool) {
 	if agent == "" {
 		return Pane{}, false
 	}
@@ -278,7 +304,7 @@ func liveSessionPane(inv Inventory, agent string) (Pane, bool) {
 		return p, true
 	}
 	for _, p := range inv.Panes {
-		if p.SessionID == agent || isRestoreWrapperPane(p, agent) {
+		if p.SessionID == agent || isRestoreWrapperPaneForEndpoint(p, agent, wantEndpoint) {
 			return p, true
 		}
 	}
@@ -290,7 +316,7 @@ func inventoryHasLiveSession(inv Inventory, agent string) bool {
 	return ok
 }
 
-func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
+func (t tmux) sessionAlreadyLive(sock, agent, wantEndpoint string) (bool, error) {
 	if agent == "" {
 		return false, nil
 	}
@@ -298,7 +324,7 @@ func (t tmux) sessionAlreadyLive(sock, agent string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if inventoryHasLiveSession(inv, agent) {
+	if _, ok := liveSessionPaneForEndpoint(inv, agent, wantEndpoint); ok {
 		return true, nil
 	}
 	if inv.unverifiedTags[agent] {
@@ -311,8 +337,8 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 	if _, ok := backend.(*externalMux); ok {
 		return errors.New("multiplexer does not support splitting live Targets for restore")
 	}
-	if pr, ok := backend.(PaneRestorer); ok {
-		return pr.RestoreSplit(dst, req)
+	if sr, ok := backend.(SplitRestorer); ok {
+		return sr.RestoreSplit(dst, req)
 	}
 	placer, ok := backend.(AgentPlacer)
 	if !ok {
@@ -392,9 +418,10 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 		respawn.WriteString(" -c ")
 		respawn.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Dir)))
 	}
+	endpoint := remoteEndpointTagForSession(cfg, a.Agent)
 	respawn.WriteString(" /bin/sh ")
 	respawn.WriteString(tmuxQuoteArg(scriptPath))
-	appendPaneTagCommands(&respawn, qualifiedPane, a)
+	appendPaneTagCommands(&respawn, qualifiedPane, a, endpoint)
 
 	sock := a.Socket
 	lockPath := resolvedTmuxRestoreLockPath(sock)
@@ -404,7 +431,7 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	}
 	alreadyLive := false
 	if err := axdir.WithLock(lockPath, func() error {
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent)
+		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, endpoint)
 		if err != nil {
 			return err
 		}
@@ -463,6 +490,7 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	split.WriteString(" -P -F '#{pane_id}' /bin/sh ")
 	split.WriteString(tmuxQuoteArg(scriptPath))
 
+	endpoint := remoteEndpointTagForSession(cfg, a.Agent)
 	sock := a.Socket
 	lockPath := resolvedTmuxRestoreLockPath(sock)
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
@@ -471,7 +499,7 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	}
 	alreadyLive := false
 	if err := axdir.WithLock(lockPath, func() error {
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent)
+		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, endpoint)
 		if err != nil {
 			return err
 		}
@@ -489,7 +517,7 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 		}
 		qualifiedPane := target + "." + pane
 		var tagCmd strings.Builder
-		appendPaneTagCommands(&tagCmd, qualifiedPane, a)
+		appendPaneTagCommands(&tagCmd, qualifiedPane, a, endpoint)
 		if cmds := strings.TrimPrefix(tagCmd.String(), " ; "); cmds != "" {
 			tagOut, tagErr := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", qualifiedPane, cond, cmds, "display-message -p AX_RESTORE_REJECTED")...)
 			if tagErr != nil {

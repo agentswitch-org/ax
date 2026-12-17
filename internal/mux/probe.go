@@ -312,6 +312,7 @@ var (
 	_ Inspector       = (*probedHerdr)(nil)
 	_ WindowActions   = (*probedHerdr)(nil)
 	_ AgentPlacer     = (*probedHerdr)(nil)
+	_ SplitRestorer   = (*probedHerdr)(nil)
 	_ WindowRestorer  = (*probedHerdr)(nil)
 	_ ScreenReader    = (*probedHerdr)(nil)
 	_ locationManager = (*probedHerdr)(nil)
@@ -372,6 +373,9 @@ func (p *probedHerdr) NewPane(dst Location, cmd string) error {
 }
 func (p *probedHerdr) PlaceAgent(dst Location, l AgentPlacement) (Location, error) {
 	return p.resolve().PlaceAgent(dst, l)
+}
+func (p *probedHerdr) RestoreSplit(dst Location, req AgentPlacement) error {
+	return p.resolve().RestoreSplit(dst, req)
 }
 func (p *probedHerdr) RestoreWindow(dst Location, req AgentPlacement, focus bool) error {
 	return p.resolve().RestoreWindow(dst, req, focus)

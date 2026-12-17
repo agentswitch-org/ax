@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -10,27 +11,73 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/view"
+	"github.com/agentswitch-org/ax/internal/wire"
 )
 
 func (a App) restoreSummaryFrom(cfg config.Config, sessions []session.Session, locators map[string]string, inv *mux.Inventory) finder.RestoreSummary {
+	return a.restoreSummaryFromFed(nil, cfg, sessions, locators, inv)
+}
+
+func (a App) restoreSummaryFromFed(fed *federation, cfg config.Config, sessions []session.Session, locators map[string]string, inv *mux.Inventory) finder.RestoreSummary {
 	if a.mux == nil || !a.mux.Active() || inv == nil || inv.Scope == "" {
 		return finder.RestoreSummary{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	var verified map[string]bool
+	if fed != nil {
+		_, _, hosts := fed.snapshot(0)
+		for _, h := range hosts {
+			if h.State == view.HostOnline {
+				if verified == nil {
+					verified = map[string]bool{}
+				}
+				verified[h.Name] = true
+			}
+		}
+	}
 	svc := service.New(service.Options{
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           a.mux,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
 	})
 	plan, err := svc.PlanRestoreFrom(ctx, cfg, a.mux, sessions, locators, inv, service.RestoreOptions{
-		ActiveMuxOnly:    true,
-		IncludeSubagents: service.BoolPtr(true),
+		ActiveMuxOnly:       true,
+		IncludeSubagents:    service.BoolPtr(true),
+		VerifiedRemoteHosts: verified,
+		SkipRemoteRefresh:   true,
 	})
 	if err != nil {
 		return finder.RestoreSummary{}
 	}
 	return toFinderRestoreSummary(plan)
+}
+
+func appPeerReportFetcher() service.PeerReportFetcher {
+	if fetchHostFn == nil {
+		return nil
+	}
+	fetch := fetchHostFn
+	return func(_ context.Context, h config.Host) (wire.Report, error) {
+		ss, rt, st := fetch(h)
+		if st != view.HostOnline {
+			return wire.Report{}, fmt.Errorf("host %s: %s", h.Name, st)
+		}
+		rep := wire.Report{
+			SchemaVersion: wire.SchemaVersion,
+			Hostname:      h.Name,
+			Sessions:      make([]wire.Session, 0, len(ss)),
+		}
+		for _, s := range ss {
+			ws := wire.Session{Details: s.Details}
+			if r, ok := rt[session.Key(s)]; ok {
+				ws.Runtime = r
+			}
+			rep.Sessions = append(rep.Sessions, ws)
+		}
+		return rep, nil
+	}
 }
 
 func (a App) runPickerRestore(items []finder.RestoreItem) (int, int, error) {
@@ -67,7 +114,7 @@ func (a App) runPickerRestore(items []finder.RestoreItem) (int, int, error) {
 			RemoteEndpoint: it.RemoteEndpoint,
 		})
 	}
-	svc := service.New(service.Options{Mux: a.mux})
+	svc := service.New(service.Options{Mux: a.mux, FetchPeer: appPeerReportFetcher()})
 	res, err := svc.Restore(ctx, service.RestoreOptions{
 		ActiveMuxOnly:    true,
 		IncludeSubagents: service.BoolPtr(true),
@@ -79,7 +126,7 @@ func (a App) runPickerRestore(items []finder.RestoreItem) (int, int, error) {
 func (a App) dismissPickerRestore() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	svc := service.New(service.Options{Mux: a.mux})
+	svc := service.New(service.Options{Mux: a.mux, FetchPeer: appPeerReportFetcher()})
 	return svc.DismissRestore(ctx)
 }
 

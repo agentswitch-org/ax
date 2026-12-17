@@ -338,8 +338,10 @@ func (a App) loadPickView() finder.View {
 		v.OnOpenWindows = a.openWindows
 	}
 	if a.mux != nil && a.mux.Active() {
-		v.RestorePlan = a.restoreSummaryFrom(cfg, sessions, loc, inv)
-		v.PlanRestore = a.restoreSummaryFrom
+		v.RestorePlan = a.restoreSummaryFromFed(fed, cfg, sessions, loc, inv)
+		v.PlanRestore = func(cfg config.Config, sessions []session.Session, locators map[string]string, inv *mux.Inventory) finder.RestoreSummary {
+			return a.restoreSummaryFromFed(fed, cfg, sessions, locators, inv)
+		}
 		v.OnRestore = a.runPickerRestore
 		v.OnDismissRestore = a.dismissPickerRestore
 	}

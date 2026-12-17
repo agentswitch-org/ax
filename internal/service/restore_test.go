@@ -12,7 +12,12 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/wire"
 )
+
+func onlineEmptyPeerFetcher(_ context.Context, h config.Host) (wire.Report, error) {
+	return wire.Report{SchemaVersion: wire.SchemaVersion, Hostname: h.Name}, nil
+}
 
 type restoreTestMux struct {
 	fakeMux
@@ -164,6 +169,7 @@ func TestRestoreFullPostResurrectAndIdempotency(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -274,6 +280,7 @@ func TestRestoreScrollbackInferenceAndJSONGuard(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -338,6 +345,7 @@ func TestRestoreLegacyLatestFallbackAndDismiss(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -421,6 +429,7 @@ func TestRestoreConfirmationBindsIDsTargetsAndYolo(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -561,6 +570,7 @@ func TestRestoreConfirmationRejectsRepointedSSHEndpoint(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return curCfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -693,6 +703,7 @@ func TestRestoreScrollbackSkipsCleanExitOnCurrentServer(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -746,6 +757,7 @@ func TestRestoreCodexFooterAmbiguityIncludesSeenCurrent(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -1009,6 +1021,7 @@ func TestHistoricalExitedSiblingDoesNotBypassBusyPaneCheck(t *testing.T) {
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -1072,6 +1085,7 @@ func TestRestorePersistsMarkerBeforeStaggerCancelAndScopesTargetAndSkipsAlreadyL
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -1184,6 +1198,7 @@ func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t 
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           rm,
 		IndexSessions: func(config.Config) []session.Session { return sessions },
+		FetchPeer:     onlineEmptyPeerFetcher,
 	})
 
 	res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1, SessionIDs: []string{"podbox/rem-1"}})
@@ -1494,5 +1509,318 @@ func TestRestoreDefaultExcludesKnownRemoteSubagentAndKeepsAmbiguityWithSubagents
 	}
 	if len(plan.Restorable) != 0 {
 		t.Fatalf("expected remote child excluded and shared-title legacy pane ambiguous, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
+	}
+}
+
+func TestRestoreFreshServiceAndBetweenEntriesRemoteSubagentChecks(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/remote-sub-fresh.sock"
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "rem"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "Child"}, "devbox/child-9", "ssh", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo, Title: "Main"}, "devbox/main-1", "ssh", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "rem"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+				DeadPanes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 5001, Dead: true},
+					{Location: newW, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@11", Locator: "work:1.1", Cmd: "zsh", Cwd: repo, PID: 5002, Dead: true},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+
+	offlineSvc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{}, errors.New("offline")
+		},
+	})
+	offPlan, err := offlineSvc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore offline: %v", err)
+	}
+	if len(offPlan.Restorable) != 0 {
+		t.Fatalf("expected offline remote host to fail closed, got %+v", offPlan.Restorable)
+	}
+
+	freshSvc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(_ context.Context, h config.Host) (wire.Report, error) {
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Hostname:      h.Name,
+				Sessions: []wire.Session{
+					{Details: session.Details{ID: "child-9", Harness: "codex", Subagent: true, Parent: "main-1"}},
+					{Details: session.Details{ID: "main-1", Harness: "codex"}},
+				},
+			}, nil
+		},
+	})
+	planDefault, err := freshSvc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore fresh default: %v", err)
+	}
+	if len(planDefault.Restorable) != 1 || planDefault.Restorable[0].SessionID != "devbox/main-1" {
+		t.Fatalf("expected fresh service default restore to exclude remote child, got %+v", planDefault.Restorable)
+	}
+
+	planWithSub, err := freshSvc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1, IncludeSubagents: BoolPtr(true)})
+	if err != nil {
+		t.Fatalf("PlanRestore fresh with subagents: %v", err)
+	}
+	var childEntry RestoreEntry
+	for _, e := range planWithSub.Restorable {
+		if e.SessionID == "devbox/child-9" {
+			childEntry = e
+		}
+	}
+	if !childEntry.Subagent {
+		t.Fatalf("expected devbox/child-9 to be classified Subagent=true, got %+v", childEntry)
+	}
+	confirmedSvc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(_ context.Context, h config.Host) (wire.Report, error) {
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Hostname:      h.Name,
+				Sessions: []wire.Session{
+					{Details: session.Details{ID: "child-9", Harness: "codex", Subagent: true, Parent: "main-1"}},
+					{Details: session.Details{ID: "main-1", Harness: "codex"}},
+				},
+			}, nil
+		},
+	})
+	resConfirmed, err := confirmedSvc.Restore(context.Background(), RestoreOptions{
+		StaggerMS:        -1,
+		IncludeSubagents: BoolPtr(true),
+		Confirmed: []RestoreConfirmation{{
+			SessionID:      childEntry.SessionID,
+			Action:         childEntry.Action,
+			Target:         childEntry.Target,
+			PaneID:         childEntry.PaneID,
+			PaneIndex:      childEntry.PaneIndex,
+			Yolo:           childEntry.Yolo,
+			Subagent:       true,
+			PriorInstance:  childEntry.PriorInstance,
+			RemoteEndpoint: childEntry.RemoteEndpoint,
+		}},
+	})
+	if err != nil || resConfirmed.Restored != 1 {
+		t.Fatalf("expected fresh service to restore confirmed remote child, res=%+v err=%v", resConfirmed, err)
+	}
+
+	scope2 := "tmux:/tmp/remote-sub-midbatch.sock"
+	oldInv2 := mux.Inventory{Scope: scope2, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv2.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "First"}, "devbox/first-1", "ssh", false, now)
+	oldInv2.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo, Title: "Second"}, "devbox/second-2", "ssh", false, now)
+	if _, err := mux.RememberLocations(oldInv2); err != nil {
+		t.Fatal(err)
+	}
+	var midSvc *Service
+	shellW2 := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@99", Window: "shell"}
+	rm2 := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope2,
+				Complete: true,
+				Origin:   shellW2,
+				Windows:  map[string]mux.LocationRecord{shellW2.Key(): {Location: shellW2, WindowIndex: 9, Dirs: []string{repo}}},
+			},
+		},
+	}
+	rm2.onRestoreWindow = func(_ mux.Location, a mux.AgentPlacement, _ bool) error {
+		if a.Agent == "devbox/first-1" {
+			midSvc.peers.mu.Lock()
+			midSvc.peers.entries["devbox"] = &peerSnapshot{
+				status: "online",
+				sessions: []session.Session{
+					{Host: "devbox", Details: session.Details{ID: "first-1", Harness: "codex"}},
+					{Host: "devbox", Details: session.Details{ID: "second-2", Harness: "codex", Subagent: true, Parent: "first-1"}},
+				},
+			}
+			midSvc.peers.mu.Unlock()
+		}
+		return nil
+	}
+	midSvc = New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm2,
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer:     onlineEmptyPeerFetcher,
+	})
+	midRes, err := midSvc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("mid-batch Restore: %v", err)
+	}
+	if midRes.Restored != 1 || midRes.Failed != 1 || len(rm2.winCalls) != 1 || rm2.winCalls[0].req.Agent != "devbox/first-1" {
+		t.Fatalf("expected peer update between entries to abort second-2, res=%+v calls=%+v", midRes, rm2.winCalls)
+	}
+}
+
+func TestRestoreTier2ExcludedScrollbackSubagentDoesNotFallThroughToLegacyLatest(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/tier2-subagent-scrollback.sock"
+	now := time.Date(2026, 12, 16, 22, 10, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+	oldInv := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows: map[string]mux.LocationRecord{
+			oldW.Key(): {
+				Location:    oldW,
+				WindowIndex: 1,
+				LastSeen:    now,
+				Dirs:        []string{repo},
+				Agents:      []string{"019aa000-0000-7000-8000-000000000001"},
+				Latest:      []string{"019aa000-0000-7000-8000-000000000001"},
+			},
+		},
+	}
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "dev"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+				DeadPanes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 6001, Dead: true},
+				},
+			},
+		},
+		scrollbacks: map[string]string{
+			"%10": "$ claude --resume 019aa000-0000-7000-8000-000000000002\n",
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "019aa000-0000-7000-8000-000000000001", Harness: "claude", Dir: repo, Title: "Older Regular"}},
+		{Details: session.Details{ID: "019aa000-0000-7000-8000-000000000002", Harness: "claude", Dir: repo, Title: "Child Subagent", Subagent: true, Parent: "019aa000-0000-7000-8000-000000000001"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if len(plan.Restorable) != 0 {
+		t.Fatalf("expected excluded subagent scrollback match not to fall through to older legacy session, got %+v", plan.Restorable)
+	}
+}
+
+func TestRestoreCompositeWritesToCapturedSocketNotGloballyReRegisteredSocket(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	now := time.Date(2026, 12, 16, 22, 20, 0, 0, time.UTC)
+
+	sockA := "/tmp/ax-comp-sock-a.sock"
+	sockB := "/tmp/ax-comp-sock-b.sock"
+	oldRaw := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+	oldInv := mux.Inventory{Scope: "tmux:" + sockA, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldRaw, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "A"}, "sess-comp-a", "claude", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	curA := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@9", Window: "shell"}
+	memberA := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    "tmux:" + sockA,
+				Complete: true,
+				Origin:   curA,
+				Windows:  map[string]mux.LocationRecord{curA.Key(): {Location: curA, WindowIndex: 0, Dirs: []string{repo}}},
+				Panes:    []mux.Pane{{Location: curA, WindowIndex: 0, PaneIndex: 0, ID: "%9", Window: "@9", Locator: "work:0.0", Cmd: "zsh", Cwd: repo, PID: 7001}},
+			},
+		},
+	}
+	memberB := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    "tmux:" + sockB,
+				Complete: true,
+				Origin:   curA,
+				Windows:  map[string]mux.LocationRecord{curA.Key(): {Location: curA, WindowIndex: 0, Dirs: []string{repo}}},
+			},
+		},
+	}
+	otherMember := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    "herdr:/tmp/ax-comp-herdr.sock",
+				Complete: true,
+				Windows:  map[string]mux.LocationRecord{},
+			},
+		},
+	}
+	var currentPrimary mux.Multiplexer = memberA
+	mux.RegisterFactory("comp-primary-test", func() mux.Multiplexer { return currentPrimary })
+	mux.RegisterFactory("comp-other-test", func() mux.Multiplexer { return otherMember })
+	compA := mux.NewComposite([]string{"comp-primary-test", "comp-other-test"})
+	currentPrimary = memberB
+	compB := mux.NewComposite([]string{"comp-primary-test", "comp-other-test"})
+	memberA.onRestoreWindow = func(mux.Location, mux.AgentPlacement, bool) error {
+		_, _ = compB.(mux.Inspector).Inventory()
+		return nil
+	}
+
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-comp-a", Harness: "claude", Dir: repo, Title: "Comp A"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           compA,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+	res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil || res.Restored != 1 {
+		t.Fatalf("composite Restore failed: res=%+v err=%v", res, err)
+	}
+
+	recsA, err := mux.EditLocationHistory("tmux:"+sockA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := recsA[oldRaw.Key()]
+	if len(rec.Panes) != 0 || len(rec.RestoredPanes) != 1 || rec.RestoredPanes[0] != "sess-comp-a" {
+		t.Fatalf("expected socket A history updated with cleared Panes and RestoredPanes=[sess-comp-a], got %+v", rec)
 	}
 }

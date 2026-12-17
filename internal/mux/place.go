@@ -422,6 +422,7 @@ func RespawnTmuxShell(sock, paneID, dir string) (bool, error) {
 	}
 	_ = runTmux(tmuxWithSocket(sock, "set-hook", "-pu", "-t", rawPane, "pane-died")...)
 	_ = runTmux(tmuxWithSocket(sock, "set-option", "-pu", "-t", rawPane, "@ax_session")...)
+	_ = runTmux(tmuxWithSocket(sock, "set-option", "-pu", "-t", rawPane, "@ax_endpoint")...)
 	_ = runTmux(tmuxWithSocket(sock, "set-option", "-pu", "-t", rawPane, "remain-on-exit")...)
 	args := []string{"respawn-pane", "-k", "-t", rawPane}
 	if dir != "" {
@@ -443,8 +444,14 @@ func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
 	}
 	if sessionID != "" {
 		_ = runTmux("set-option", "-p", "-t", rawPane, "@ax_session", sessionID)
+		if ep := remoteEndpointTagForSession(cfg, sessionID); ep != "" {
+			_ = runTmux("set-option", "-p", "-t", rawPane, "@ax_endpoint", ep)
+		} else {
+			_ = runTmux("set-option", "-pu", "-t", rawPane, "@ax_endpoint")
+		}
 	} else {
 		_ = runTmux("set-option", "-pu", "-t", rawPane, "@ax_session")
+		_ = runTmux("set-option", "-pu", "-t", rawPane, "@ax_endpoint")
 	}
 	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
 		hook := tmuxPaneDiedHook()
@@ -530,11 +537,16 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 	if err = axdir.Lock(lock, true); err != nil {
 		return err
 	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
 	inv, err := t.inventory(a.Socket)
 	if err != nil {
 		return err
 	}
-	if pane, ok := liveSessionPane(inv, a.Agent); ok {
+	wantEP := remoteEndpointTagForSession(cfg, a.Agent)
+	if pane, ok := liveSessionPaneForEndpoint(inv, a.Agent, wantEP); ok {
 		if focus {
 			return t.Focus(pane.Target())
 		}
@@ -551,10 +563,6 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 		if _, err := tmuxDestination(dst); err != nil {
 			return err
 		}
-	}
-	cfg, err := config.Load()
-	if err != nil {
-		return err
 	}
 	pane, err := launchAtLocation(dst, a, cfg)
 	if err != nil {
@@ -688,6 +696,11 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 	}
 	if pane != "" && a.Agent != "" {
 		_ = runTmux("set-option", "-p", "-t", pane, "@ax_session", a.Agent)
+		if ep := remoteEndpointTagForSession(cfg, a.Agent); ep != "" {
+			_ = runTmux("set-option", "-p", "-t", pane, "@ax_endpoint", ep)
+		} else {
+			_ = runTmux("set-option", "-pu", "-t", pane, "@ax_endpoint")
+		}
 	}
 	if dst.WindowID != "" {
 		if err = runTmux("select-pane", "-t", pane, "-T", tmuxLiteralName(a.Title)); err != nil {

@@ -584,7 +584,7 @@ func (c *compositeMux) RestoreSplit(dst Location, req AgentPlacement) error {
 	if err != nil {
 		return err
 	}
-	if restorer, ok := m.backend.(PaneRestorer); ok {
+	if restorer, ok := m.backend.(SplitRestorer); ok {
 		return restorer.RestoreSplit(rawDst, req)
 	}
 	return RestoreSplitWithAgentPlacer(m.backend, rawDst, req)

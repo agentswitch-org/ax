@@ -205,7 +205,7 @@ func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(
 		Name, Cmdline, Cwd string
 		Argv               []string
 	}{PID: 50, Name: "sh", Cmdline: `/bin/sh -c "claude --resume sess-h1" ` + restoreWrapperMarker("sess-h1")})
-	herdrBoot := herdrInventoryPane(herdrPane{ID: "p1", Tokens: herdrTok}, bootInfo, map[string]bool{"claude": true}, nil)
+	herdrBoot := herdrInventoryPane(herdrPane{ID: "p1", Tokens: herdrTok}, bootInfo, map[string]bool{"claude": true}, nil, nil)
 	if !isRestoreWrapperPane(herdrBoot, "sess-h1") {
 		t.Fatalf("expected starting Herdr shell wrapper to be detected as live: %+v", herdrBoot)
 	}
@@ -217,7 +217,7 @@ func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(
 		Name, Cmdline, Cwd string
 		Argv               []string
 	}{PID: 52, Name: "sh", Cmdline: `/bin/sh -c "exec ssh old-box -- ax attach rem-9" ` + restoreWrapperMarker("devbox/rem-9")})
-	herdrRemoteBoot := herdrInventoryPane(herdrPane{ID: "p3", Tokens: remoteTok}, remoteBootInfo, map[string]bool{"claude": true}, nil)
+	herdrRemoteBoot := herdrInventoryPane(herdrPane{ID: "p3", Tokens: remoteTok}, remoteBootInfo, map[string]bool{"claude": true}, nil, nil)
 	if !isRestoreWrapperPane(herdrRemoteBoot, "devbox/rem-9") {
 		t.Fatalf("expected starting remote Herdr shell wrapper with mismatched SSH target to be detected as live: %+v", herdrRemoteBoot)
 	}
@@ -227,7 +227,7 @@ func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(
 		Name, Cmdline, Cwd string
 		Argv               []string
 	}{PID: 51, Name: "zsh", Cmdline: "-zsh"})
-	herdrFallback := herdrInventoryPane(herdrPane{ID: "p2", Tokens: herdrTok}, fallbackInfo, map[string]bool{"claude": true}, nil)
+	herdrFallback := herdrInventoryPane(herdrPane{ID: "p2", Tokens: herdrTok}, fallbackInfo, map[string]bool{"claude": true}, nil, nil)
 	if isRestoreWrapperPane(herdrFallback, "sess-h1") {
 		t.Fatalf("expected post-exit Herdr shell not to count as booting wrapper: %+v", herdrFallback)
 	}
@@ -237,7 +237,7 @@ func TestInventoryHasLiveSessionIgnoresStaleOpenCodeTagAndDetectsRestoreWrapper(
 		Name, Cmdline, Cwd string
 		Argv               []string
 	}{PID: 53, Name: "sh", Cmdline: `/bin/sh /tmp/inspect-sess-h1.sh`})
-	herdrUnrelated := herdrInventoryPane(herdrPane{ID: "p4", Tokens: herdrTok}, unrelatedScriptInfo, map[string]bool{"claude": true}, nil)
+	herdrUnrelated := herdrInventoryPane(herdrPane{ID: "p4", Tokens: herdrTok}, unrelatedScriptInfo, map[string]bool{"claude": true}, nil, nil)
 	if herdrUnrelated.Tag != "" || isRestoreWrapperPane(herdrUnrelated, "sess-h1") {
 		t.Fatalf("expected unrelated shell referencing session ID on stale-tagged Herdr pane not to count as live: %+v", herdrUnrelated)
 	}
@@ -471,5 +471,236 @@ func TestTmuxForegroundEnvEndpointChangeAndPSFailure(t *testing.T) {
 	unverified := inspectTmuxForegroundBatch(ps, []string{"/dev/nonexistent-ax-tty"}, map[string]bool{"claude": true}, hosts)
 	if !unverified["podbox/rem-1"] {
 		t.Fatalf("expected failed ps lookup on configured transport pane to mark unverifiedTags, got %+v", unverified)
+	}
+}
+
+func TestTmuxPartialPSMarksOmittedTransportUnverified(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ps")
+	}
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$*" in
+*"tty-a,tty-b"*|*"tty-b,tty-a"*)
+	printf 'tty-a 101 101 101 claude\n'
+	exit 0
+	;;
+*"tty-b"*)
+	exit 0
+	;;
+*)
+	printf '101 101 101 claude\n'
+	exit 0
+	;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	hosts := []config.Host{
+		{Name: "podbox", Transport: "kubectl exec -it pod --", RawArgv: true},
+	}
+	panes := []Pane{
+		{Tag: "sess-a", Cmd: "claude", PID: 101},
+		{Tag: "podbox/rem-1", Cmd: "kubectl", PID: 102},
+	}
+	unverified := inspectTmuxForegroundBatch(panes, []string{"/dev/tty-a", "/dev/tty-b"}, map[string]bool{"claude": true}, hosts)
+	if !unverified["podbox/rem-1"] {
+		t.Fatalf("expected omitted tty in partial ps batch to mark podbox/rem-1 unverified, got %+v", unverified)
+	}
+}
+
+func TestEnvWrappedTransportMatchesWithEndpointTagAcrossTmuxAndHerdr(t *testing.T) {
+	clusterA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/cluster-a kubectl exec -it pod --", RawArgv: true}
+	clusterB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/cluster-b kubectl exec -it pod --", RawArgv: true}
+	epA := RemoteEndpointTag(clusterA)
+	epB := RemoteEndpointTag(clusterB)
+	if epA == "" || epB == "" || epA == epB {
+		t.Fatalf("expected distinct endpoint tags, got A=%q B=%q", epA, epB)
+	}
+
+	tmuxPane := Pane{
+		Tag:      "podbox/rem-1",
+		Endpoint: epA,
+		Cmd:      "kubectl",
+		Start:    "/bin/sh /tmp/" + restoreWrapperMarker("podbox/rem-1") + "1234.sh",
+	}
+	attachA, needPSA := prepareTmuxForeground(&tmuxPane, map[string]bool{"claude": true}, []config.Host{clusterA})
+	if attachA == "" || !needPSA {
+		t.Fatalf("expected tmux env-wrapped transport with matching endpoint tag to verify foreground, attach=%q needPS=%v", attachA, needPSA)
+	}
+	tmuxPaneB := tmuxPane
+	attachB, _ := prepareTmuxForeground(&tmuxPaneB, map[string]bool{"claude": true}, []config.Host{clusterB})
+	if attachB != "" || tmuxPaneB.SessionID != "" {
+		t.Fatalf("expected changed KUBECONFIG to reject cluster-A endpoint tag, attach=%q sid=%q", attachB, tmuxPaneB.SessionID)
+	}
+
+	herdrRaw := herdrPane{
+		ID: "p1",
+		Tokens: map[string]string{
+			"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("podbox/rem-1")),
+			"ax_endpoint":  epA,
+		},
+	}
+	var kubectlInfo herdrProcessInfo
+	kubectlInfo.Processes = append(kubectlInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 700, Name: "kubectl", Cmdline: "kubectl exec -it pod -- ax attach rem-1", Argv: []string{"kubectl", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}})
+
+	gotA := herdrInventoryPane(herdrRaw, kubectlInfo, map[string]bool{"claude": true}, []config.Host{clusterA}, nil)
+	if gotA.Tag != "podbox/rem-1" || !herdrPaneOwnsSession(gotA, herdrRaw, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{clusterA}, nil) {
+		t.Fatalf("expected Herdr env-wrapped transport with matching endpoint tag to match cluster A: %+v", gotA)
+	}
+	gotB := herdrInventoryPane(herdrRaw, kubectlInfo, map[string]bool{"claude": true}, []config.Host{clusterB}, nil)
+	if gotB.Tag != "" || herdrPaneOwnsSession(gotB, herdrRaw, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{clusterB}, nil) {
+		t.Fatalf("expected Herdr changed KUBECONFIG to reject cluster-A pane: %+v", gotB)
+	}
+
+	vimRaw := herdrPane{
+		ID:    "p2",
+		Agent: "claude",
+		Tokens: map[string]string{
+			"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-stale")),
+		},
+	}
+	var vimInfo herdrProcessInfo
+	vimInfo.Processes = append(vimInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 800, Name: "vim", Cmdline: "vim README.md", Argv: []string{"vim", "README.md"}})
+	gotVim := herdrInventoryPane(vimRaw, vimInfo, map[string]bool{"claude": true}, nil, nil)
+	if gotVim.Tag != "" || gotVim.Agent != "" {
+		t.Fatalf("expected vim pane with stale Herdr token not to inherit Tag/Agent: %+v", gotVim)
+	}
+	inv := Inventory{Scope: "herdr:/tmp/x.sock", Windows: map[string]LocationRecord{}}
+	inv.Finalize([]Pane{gotVim}, map[string]bool{"claude": true}, nil)
+	if len(Live(inv.Panes)) != 0 {
+		t.Fatalf("expected vim pane not to appear in mux.Live: %+v", Live(inv.Panes))
+	}
+}
+
+func TestHerdrWindowAndSplitRestoreSerializeOnPlacementLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Herdr uses Unix sockets")
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	sockDir, err := os.MkdirTemp("/tmp", "axhs-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "herdr.sock")
+	server, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+
+	var launched atomic.Int32
+	enterLaunch := make(chan struct{})
+	releaseLaunch := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := server.Accept()
+			if err != nil {
+				return
+			}
+			var req struct {
+				Method string
+				Params herdrParams
+			}
+			_ = json.NewDecoder(conn).Decode(&req)
+			res := herdrParams{"id": "ax", "result": herdrParams{}}
+			switch req.Method {
+			case "session.snapshot":
+				panes := []herdrPane{{ID: "p-shell", Workspace: "w1", Tab: "t1"}}
+				if launched.Load() > 0 {
+					panes = append(panes, herdrPane{
+						ID:        "p-new",
+						Workspace: "w1",
+						Tab:       "t1",
+						Agent:     "claude",
+						Tokens: map[string]string{
+							"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-race")),
+						},
+					})
+				}
+				snap := herdrSnapshot{
+					Workspaces: []herdrWorkspace{{ID: "w1", Label: "work"}},
+					Tabs:       []herdrTab{{ID: "t1", Workspace: "w1", Label: "dev", Number: 1}},
+					Panes:      panes,
+				}
+				res["result"] = herdrParams{"snapshot": snap}
+			case "pane.process_info":
+				pid, _ := req.Params["pane_id"].(string)
+				if pid == "p-new" {
+					res["result"] = herdrParams{
+						"process_info": herdrParams{
+							"shell_pid": 90,
+							"foreground_processes": []herdrParams{
+								{"pid": 191, "name": "claude", "cmdline": "claude --resume sess-race", "argv": []string{"claude", "--resume", "sess-race"}},
+							},
+						},
+					}
+				} else {
+					res["result"] = herdrParams{
+						"process_info": herdrParams{
+							"shell_pid": 90,
+							"foreground_processes": []herdrParams{
+								{"pid": 90, "name": "zsh", "cmdline": "-zsh"},
+							},
+						},
+					}
+				}
+			case "layout.apply":
+				n := launched.Add(1)
+				if n == 1 {
+					close(enterLaunch)
+					<-releaseLaunch
+				}
+				res["result"] = herdrParams{"layout": herdrParams{"workspace_id": "w1", "tab_id": "t1", "focused_pane_id": "p-new"}}
+			case "pane.report_metadata":
+			}
+			_ = json.NewEncoder(conn).Encode(res)
+			conn.Close()
+		}
+	}()
+
+	h := herdr{socket: sock}
+	dst := Location{Instance: sock, SessionID: "w1", Session: "work", WindowID: "t1", Window: "dev"}
+	req := AgentPlacement{Agent: "sess-race", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-race"}
+
+	errWin := make(chan error, 1)
+	go func() {
+		errWin <- h.RestoreWindow(dst, req, false)
+	}()
+	<-enterLaunch
+
+	errSplit := make(chan error, 1)
+	go func() {
+		errSplit <- RestoreSplitWithAgentPlacer(h, dst, req)
+	}()
+	time.Sleep(80 * time.Millisecond)
+	close(releaseLaunch)
+
+	e1 := <-errWin
+	e2 := <-errSplit
+	server.Close()
+	<-done
+
+	if e1 != nil {
+		t.Fatalf("RestoreWindow failed: %v", e1)
+	}
+	if !errors.Is(e2, ErrAlreadyLive) {
+		t.Fatalf("concurrent RestoreSplit = %v, want ErrAlreadyLive", e2)
+	}
+	if launched.Load() != 1 {
+		t.Fatalf("expected exactly 1 layout.apply across concurrent window+split restore, got %d", launched.Load())
 	}
 }

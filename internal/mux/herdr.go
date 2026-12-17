@@ -201,6 +201,7 @@ func (h herdr) inventoryFromSnapshot(snap herdrSnapshot) (Inventory, error) {
 		return inv, err
 	}
 	names := cfg.HarnessNames()
+	hosts := hostreg.Merge(cfg.Hosts)
 	running := live.Snapshot()
 	var inspectErr error
 	for _, p := range snap.Panes {
@@ -209,7 +210,7 @@ func (h herdr) inventoryFromSnapshot(snap herdrSnapshot) (Inventory, error) {
 		if !ok {
 			continue
 		}
-		pane, err := h.inspect(p, names, running)
+		pane, err := h.inspect(p, names, hosts, running)
 		if err != nil {
 			inspectErr = errors.Join(inspectErr, fmt.Errorf("inspect Herdr pane %s: %w", p.ID, err))
 			continue
@@ -285,16 +286,120 @@ func (h herdr) currentPane() string {
 	return h.caller(snap).ID
 }
 
-func (h herdr) inspect(p herdrPane, names map[string]bool, running map[string]live.Entry) (Pane, error) {
+func (h herdr) inspect(p herdrPane, names map[string]bool, hosts []config.Host, running map[string]live.Entry) (Pane, error) {
 	info, err := h.processInfo(p.ID)
 	if err != nil && p.Agent == "" {
 		return Pane{}, err
 	}
-	return herdrInventoryPane(p, info, names, running), nil
+	return herdrInventoryPane(p, info, names, hosts, running), nil
 }
 
-func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]bool, running map[string]live.Entry) Pane {
-	pane := Pane{Agent: p.Agent, AgentStatus: p.AgentStatus, ID: p.ID, Window: p.Tab, Locator: p.ID, Cwd: cmp.Or(p.ForegroundCwd, p.Cwd)}
+func semverBinaryName(name string) bool {
+	parts := strings.Split(name, ".")
+	if len(parts) < 2 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if !isDigits(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func herdrCmdMatchesAgent(pane Pane, reportedAgent string, names map[string]bool) bool {
+	base := filepath.Base(pane.Cmd)
+	if base == "" || base == "." {
+		return false
+	}
+	if names[base] {
+		return true
+	}
+	if reportedAgent != "" && strings.EqualFold(base, reportedAgent) {
+		return true
+	}
+	if names["grok"] && live.IsGrokBinary(base) {
+		return true
+	}
+	if base == "muse" || museBinary.MatchString(base) {
+		return true
+	}
+	if strings.EqualFold(reportedAgent, "claude") && semverBinaryName(base) {
+		return true
+	}
+	if interpreter(base) {
+		noAgent := pane
+		noAgent.Agent = ""
+		if noAgent.Harness(names) != "" {
+			return true
+		}
+		if reportedAgent != "" && strings.TrimSpace(pane.Start) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func herdrPaneMatchesRemoteTransport(pane Pane, agent string, hosts []config.Host) bool {
+	hostName, remoteID, isRem := strings.Cut(agent, "/")
+	if !isRem || hostName == "" || remoteID == "" {
+		return false
+	}
+	for _, h := range hosts {
+		if h.Name != hostName {
+			continue
+		}
+		fields, _, err := h.TransportFields(true)
+		if err != nil || len(fields) == 0 {
+			return false
+		}
+		execFields := unwrapEnvFields(fields)
+		if len(execFields) == 0 {
+			return false
+		}
+		wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(execFields[0])), ".exe")
+		gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(pane.Cmd)), ".exe")
+		if gotBin != wantBin {
+			return false
+		}
+		wantEP := RemoteEndpointTag(h)
+		if pane.Endpoint != "" && wantEP != "" && pane.Endpoint != wantEP {
+			return false
+		}
+		if len(execFields) < len(fields) {
+			if pane.Endpoint != "" && pane.Endpoint == wantEP {
+				return startMatchesFullTransport(pane.Start, execFields, h, remoteID) || strings.Contains(pane.Start, restoreWrapperMarker(agent))
+			}
+			return pane.Endpoint == "" && startMatchesFullTransport(pane.Start, fields, h, remoteID)
+		}
+		return startMatchesFullTransport(pane.Start, fields, h, remoteID) || strings.Contains(pane.Start, restoreWrapperMarker(agent))
+	}
+	return false
+}
+
+func herdrEndpointForAgent(agent string, hosts []config.Host) string {
+	hostName, remoteID, isRem := strings.Cut(agent, "/")
+	if !isRem || hostName == "" || remoteID == "" {
+		return ""
+	}
+	for _, h := range hosts {
+		if h.Name == hostName {
+			return RemoteEndpointTag(h)
+		}
+	}
+	return ""
+}
+
+func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]bool, hosts []config.Host, running map[string]live.Entry) Pane {
+	pane := Pane{
+		Agent:       p.Agent,
+		AgentStatus: p.AgentStatus,
+		ID:          p.ID,
+		Window:      p.Tab,
+		Locator:     p.ID,
+		Cwd:         cmp.Or(p.ForegroundCwd, p.Cwd),
+		Endpoint:    strings.TrimSpace(p.Tokens["ax_endpoint"]),
+	}
 	for _, proc := range info.Processes {
 		name := strings.TrimPrefix(filepath.Base(proc.Name), "-")
 		if len(proc.Argv) > 0 && names[filepath.Base(proc.Argv[0])] {
@@ -313,23 +418,35 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 	tag := herdrSession(p.Tokens)
 	if pane.Shell() {
 		pane.Agent, pane.AgentStatus = "", ""
-		if tag != "" && strings.ToLower(strings.TrimSpace(pane.Cmd)) == "sh" && strings.Contains(pane.Start, restoreWrapperMarker(tag)) {
+		wantEP := herdrEndpointForAgent(tag, hosts)
+		if tag != "" && strings.ToLower(strings.TrimSpace(pane.Cmd)) == "sh" && strings.Contains(pane.Start, restoreWrapperMarker(tag)) && (wantEP == "" || pane.Endpoint == "" || pane.Endpoint == wantEP) {
 			pane.Tag = tag
 		}
 		return pane
 	}
-	if pane.PID > 0 {
-		pane.Tag = tag
+	if pane.PID > 0 && pane.Agent != "" && !herdrCmdMatchesAgent(pane, p.Agent, names) {
+		pane.Agent, pane.AgentStatus = "", ""
 	}
-	if entry, ok := running[tag]; ok && live.Running(entry) {
+	if hostName, remoteID, isRem := strings.Cut(tag, "/"); isRem && hostName != "" && remoteID != "" {
+		if pane.PID > 0 && herdrPaneMatchesRemoteTransport(pane, tag, hosts) {
+			pane.Tag = tag
+		}
+		return pane
+	}
+	if entry, ok := running[tag]; ok && live.Running(entry) && (pane.PID == 0 || pane.PID == entry.PID) {
 		pane.Tag = tag
 		if pane.PID == 0 {
 			pane.PID, pane.Cmd = entry.PID, cmp.Or(p.Agent, filepath.Base(entry.Cmd))
 		}
 	}
-	if session := herdrReportedID(p); session != "" && !strings.Contains(tag, "/") {
+	if session := herdrReportedID(p); session != "" && !strings.Contains(tag, "/") && (pane.PID == 0 || pane.Harness(names) != "") {
 		pane.Tag = session
 		pane.Cmd = cmp.Or(p.Agent, pane.Cmd)
+	}
+	if pane.Tag == "" && tag != "" && pane.PID > 0 {
+		if pane.Harness(names) != "" || strings.Contains(pane.Start, restoreWrapperMarker(tag)) || sessionIDFromCmd(pane.Start, names) == tag {
+			pane.Tag = tag
+		}
 	}
 	return pane
 }
@@ -370,6 +487,16 @@ func herdrSession(tokens map[string]string) string {
 }
 
 func (h herdr) tag(pane, session string) error {
+	endpoint := ""
+	if strings.Contains(session, "/") {
+		if cfg, err := config.Load(); err == nil {
+			endpoint = remoteEndpointTagForSession(cfg, session)
+		}
+	}
+	return h.tagWithEndpoint(pane, session, endpoint)
+}
+
+func (h herdr) tagWithEndpoint(pane, session, endpoint string) error {
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(session))
 	if len(encoded) > 16*80 {
 		return fmt.Errorf("AgentSwitch session identity is too long for Herdr pane metadata")
@@ -383,6 +510,11 @@ func (h herdr) tag(pane, session string) error {
 		}
 		size := min(len(encoded), 80)
 		tokens[key], encoded = encoded[:size], encoded[size:]
+	}
+	if endpoint != "" {
+		tokens["ax_endpoint"] = endpoint
+	} else {
+		tokens["ax_endpoint"] = nil
 	}
 	return h.call("pane.report_metadata", herdrParams{"pane_id": pane, "source": "ax", "tokens": tokens}, nil)
 }
@@ -597,7 +729,7 @@ func (h herdr) launchWithConfig(cfg config.Config, workspace, replaceTab string,
 		return pane, fmt.Errorf("Herdr did not return a pane in the requested workspace")
 	}
 	if a.Agent != "" {
-		if err := h.tag(pane.ID, a.Agent); err != nil {
+		if err := h.tagWithEndpoint(pane.ID, a.Agent, remoteEndpointTagForSession(cfg, a.Agent)); err != nil {
 			return pane, fmt.Errorf("started Herdr pane %s in workspace %s, tab %s, but tagging failed: %w", pane.ID, pane.Workspace, pane.Tab, err)
 		}
 	}
@@ -682,7 +814,7 @@ func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent string) (Pane
 		if err != nil {
 			return Pane{}, false, fmt.Errorf("inspect Herdr pane %s: %w", p.ID, err)
 		}
-		pane := herdrInventoryPane(p, info, names, running)
+		pane := herdrInventoryPane(p, info, names, hosts, running)
 		loc := Location{Instance: h.socket, SessionID: p.Workspace, WindowID: p.Tab}
 		if rec, ok := inv.Windows[loc.Key()]; ok {
 			pane.Location = rec.Location
@@ -695,35 +827,17 @@ func (h herdr) liveSessionPaneForRestore(snap herdrSnapshot, agent string) (Pane
 }
 
 func herdrPaneOwnsSession(pane Pane, raw herdrPane, agent string, names map[string]bool, harnesses []config.Harness, hosts []config.Host, running map[string]live.Entry) bool {
+	wantEP := herdrEndpointForAgent(agent, hosts)
 	if pane.Shell() {
-		return isRestoreWrapperPane(pane, agent)
+		return isRestoreWrapperPaneForEndpoint(pane, agent, wantEP)
 	}
-	if isRestoreWrapperPane(pane, agent) {
+	if isRestoreWrapperPaneForEndpoint(pane, agent, wantEP) {
 		return true
 	}
 	rawTag := herdrSession(raw.Tokens)
 	repID := herdrReportedID(raw)
 	if hostName, remoteID, isRem := strings.Cut(agent, "/"); isRem && hostName != "" && remoteID != "" {
-		for _, h := range hosts {
-			if h.Name != hostName {
-				continue
-			}
-			fields, _, err := h.TransportFields(true)
-			if err != nil || len(fields) == 0 {
-				return false
-			}
-			execFields := unwrapEnvFields(fields)
-			if len(execFields) == 0 {
-				return false
-			}
-			wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(execFields[0])), ".exe")
-			gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(pane.Cmd)), ".exe")
-			if gotBin != wantBin {
-				return false
-			}
-			return (len(execFields) == len(fields) && strings.Contains(pane.Start, restoreWrapperMarker(agent))) || startMatchesFullTransport(pane.Start, fields, h, remoteID)
-		}
-		return false
+		return herdrPaneMatchesRemoteTransport(pane, agent, hosts)
 	}
 	if names["opencode"] && (pane.Cmd == "opencode" || pane.Agent == "opencode") {
 		if routeID, observed := live.OpenCodeRoute(pane.PID); observed {
@@ -753,11 +867,52 @@ func herdrPaneOwnsSession(pane Pane, raw herdrPane, agent string, names map[stri
 	return rawTag == agent && strings.TrimSpace(pane.Start) == ""
 }
 
+func (h herdr) RestoreSplit(dst Location, a AgentPlacement) error {
+	if dst.Instance != h.socket {
+		return fmt.Errorf("Herdr location belongs to another instance")
+	}
+	lockPath := locationHistoryPath(h.scope()) + ".placement.lock"
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = axdir.Lock(lock, true); err != nil {
+		return err
+	}
+	snap, err := h.snapshot()
+	if err != nil {
+		return err
+	}
+	if a.Agent != "" {
+		_, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent)
+		if err != nil {
+			return err
+		}
+		if liveNow {
+			return ErrAlreadyLive
+		}
+	}
+	if _, exists := h.locations(snap).Windows[dst.Key()]; !exists {
+		return errors.New("confirmed target no longer exists")
+	}
+	a.NoRelocate = true
+	_, err = h.placeAgent(dst, a, false)
+	return err
+}
+
 func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
 	if dst.Instance != h.socket {
 		return fmt.Errorf("Herdr location belongs to another instance")
 	}
-	lock, err := os.OpenFile(locationHistoryPath(h.scope())+".placement.lock", os.O_CREATE|os.O_RDWR, 0600)
+	lockPath := locationHistoryPath(h.scope()) + ".placement.lock"
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
