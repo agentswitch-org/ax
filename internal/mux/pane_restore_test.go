@@ -4304,15 +4304,25 @@ func TestCodexRoundThirtyOneHardeningMux(t *testing.T) {
 
 	t.Run("env-argv0-override-verifies-tmux-and-herdr", func(t *testing.T) {
 		oldArgv := processArgvFn
-		t.Cleanup(func() { processArgvFn = oldArgv })
+		oldExe := processExePathFn
+		t.Cleanup(func() {
+			processArgvFn = oldArgv
+			processExePathFn = oldExe
+		})
 
-		host := config.Host{Name: "podbox", Transport: "env --argv0=cluster-client kubectl exec -it pod --", RawArgv: true}
+		host := config.Host{Name: "podbox", Transport: "env --argv0=cluster-client /opt/a/kubectl exec -it pod --", RawArgv: true}
 		ep := RemoteEndpointTag(host)
 		processArgvFn = func(pid int) []string {
 			if pid == 902 {
 				return []string{"cluster-client", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}
 			}
 			return nil
+		}
+		processExePathFn = func(pid int) string {
+			if pid == 902 {
+				return "/opt/a/kubectl"
+			}
+			return ""
 		}
 
 		pPinned := Pane{ID: "%1", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: ep}
@@ -4465,6 +4475,541 @@ func TestCodexRoundThirtyOneHardeningMux(t *testing.T) {
 		}
 		if owns, unv := herdrPaneOwnsSessionStatus(hPane, raw, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{relHost}, nil); owns || !unv {
 			t.Fatalf("expected legacy relative-pin starting wrapper to fail closed as unverified, got owns=%v unv=%v", owns, unv)
+		}
+	})
+}
+
+func TestCodexRoundThirtyTwoHardeningMux(t *testing.T) {
+	t.Run("composite-remember-preserves-unverified-member-panes", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+		tmuxScope := "tmux:/tmp/r32-comp.sock"
+		herdrScope := "herdr:/tmp/r32-comp.hsock"
+		tLoc := Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "ssh"}
+		hLoc := Location{Instance: "herdr-1", SessionID: "ws-1", Session: "work", WindowID: "tab-1", Window: "dev"}
+
+		tSeed := Inventory{Scope: tmuxScope, Complete: true, Windows: map[string]LocationRecord{}}
+		tSeed.RecordPaneBinding(Pane{Location: tLoc, ID: "%5", Endpoint: "ep-ssh-1", Cwd: "/tmp"}, "peer/rem-1", "ssh", false, now)
+		if _, err := RememberLocations(tSeed); err != nil {
+			t.Fatal(err)
+		}
+		hSeed := Inventory{Scope: herdrScope, Complete: true, Windows: map[string]LocationRecord{}}
+		hSeed.RecordPaneBinding(Pane{Location: hLoc, ID: "p1", Cwd: "/tmp"}, "local-old", "claude", false, now)
+		if _, err := RememberLocations(hSeed); err != nil {
+			t.Fatal(err)
+		}
+
+		comp := newCompositeMembers([]compositeMember{
+			{
+				name: "tmux",
+				backend: &stubCompositeMux{
+					active: true,
+					inv: Inventory{
+						Scope:          tmuxScope,
+						Complete:       true,
+						Windows:        map[string]LocationRecord{tLoc.Key(): {Location: tLoc, WindowIndex: 1}},
+						Panes:          []Pane{{Location: tLoc, ID: "%5", Cmd: "ssh", Tag: "peer/rem-1", Endpoint: "ep-ssh-1", paneUnverified: true}},
+						unverifiedTags: map[string]bool{"peer/rem-1": true},
+					},
+				},
+			},
+			{
+				name: "herdr",
+				backend: &stubCompositeMux{
+					active: true,
+					inv: Inventory{
+						Scope:    herdrScope,
+						Complete: true,
+						Windows:  map[string]LocationRecord{hLoc.Key(): {Location: hLoc, WindowIndex: 1}},
+						Panes:    []Pane{{Location: hLoc, ID: "p1", Cmd: "zsh"}},
+					},
+				},
+			},
+		})
+		merged, err := comp.Inventory()
+		if err != nil {
+			t.Fatalf("comp.Inventory: %v", err)
+		}
+		got, err := RememberLocations(merged)
+		if err != nil {
+			t.Fatalf("RememberLocations: %v", err)
+		}
+		wrappedT := wrapCompositeLocation("tmux", tLoc)
+		recT := got[wrappedT.Key()]
+		if len(recT.Panes) != 1 || recT.Panes[0].SessionID != "peer/rem-1" || recT.Panes[0].Endpoint != "ep-ssh-1" {
+			t.Fatalf("expected composite RememberLocations to preserve unverified tmux member pane record, got %+v", recT.Panes)
+		}
+		wrappedH := wrapCompositeLocation("herdr", hLoc)
+		recH := got[wrappedH.Key()]
+		if len(recH.Panes) != 0 {
+			t.Fatalf("expected exited herdr member pane to clear its PaneRecord, got %+v", recH.Panes)
+		}
+	})
+
+	t.Run("remember-locations-per-pane-pi-retention-and-no-displacement-duplication", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		now := time.Date(2026, 12, 17, 12, 5, 0, 0, time.UTC)
+		scope := "tmux:/tmp/r32-pi.sock"
+		loc := Location{Instance: "100:2", SessionID: "$0", Session: "work", WindowID: "@1", Window: "pi"}
+
+		seed := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed.RecordPaneBinding(Pane{Location: loc, ID: "%5", PaneIndex: 0, Cwd: "/tmp"}, "pi-active-b", "pi", false, now)
+		if _, err := RememberLocations(seed); err != nil {
+			t.Fatal(err)
+		}
+
+		expiredRefresh := Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows:  map[string]LocationRecord{loc.Key(): {Location: loc, WindowIndex: 1}},
+			Panes: []Pane{{
+				Location:         loc,
+				ID:               "%5",
+				PaneIndex:        0,
+				Cmd:              "node",
+				Tag:              "pi-launch-a",
+				paneUnverifiedPi: true,
+			}},
+			unverifiedPi: true,
+		}
+		gotExpired, err := RememberLocations(expiredRefresh)
+		if err != nil {
+			t.Fatalf("RememberLocations expired Pi: %v", err)
+		}
+		if panes := gotExpired[loc.Key()].Panes; len(panes) != 1 || panes[0].SessionID != "pi-active-b" || panes[0].PaneID != "%5" {
+			t.Fatalf("expected expired switched Pi pane to preserve active B despite launch Tag A, got %+v", panes)
+		}
+
+		displacedRefresh := Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows:  map[string]LocationRecord{loc.Key(): {Location: loc, WindowIndex: 1}},
+			Panes: []Pane{
+				{
+					Location:  loc,
+					ID:        "%5",
+					PaneIndex: 0,
+					Cmd:       "node",
+					Tag:       "pi-launch-a",
+					SessionID: "pi-active-c",
+					Agent:     "pi",
+				},
+				{
+					Location:         loc,
+					ID:               "%9",
+					PaneIndex:        1,
+					Cmd:              "node",
+					Tag:              "pi-other",
+					paneUnverifiedPi: true,
+				},
+			},
+			unverifiedPi: true,
+		}
+		displacedRefresh.RecordPaneBinding(displacedRefresh.Panes[0], "pi-active-c", "pi", false, now.Add(time.Minute))
+		gotDisplaced, err := RememberLocations(displacedRefresh)
+		if err != nil {
+			t.Fatalf("RememberLocations displaced Pi: %v", err)
+		}
+		if panes := gotDisplaced[loc.Key()].Panes; len(panes) != 1 || panes[0].SessionID != "pi-active-c" || panes[0].PaneID != "%5" {
+			t.Fatalf("expected verified pane %%5 not to duplicate displaced B alongside C, got %+v", panes)
+		}
+	})
+
+	t.Run("herdr-exact-argv-relative-empty-proc-cwd-populates-inv-unverified-tags", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.toml")
+		cfgBody := "[[host]]\nname = \"podbox\"\ntransport = \"./kubectl exec -it pod --\"\nraw_argv = true\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+
+		sockDir, err := os.MkdirTemp("", "axr32-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "h.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Skipf("unix socket listen unavailable: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		relHost := config.Host{Name: "podbox", Transport: "./kubectl exec -it pod --", RawArgv: true}
+		ep := RemoteEndpointTag(relHost)
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(pid int) []string {
+			if pid == 950 {
+				return []string{"./kubectl", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}
+			}
+			return nil
+		}
+
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					dec := json.NewDecoder(c)
+					enc := json.NewEncoder(c)
+					var req struct {
+						ID     string `json:"id"`
+						Method string `json:"method"`
+					}
+					if err := dec.Decode(&req); err != nil {
+						return
+					}
+					switch req.Method {
+					case "session.snapshot":
+						_ = enc.Encode(map[string]any{
+							"id": req.ID,
+							"result": map[string]any{
+								"snapshot": map[string]any{
+									"workspaces": []map[string]any{{"workspace_id": "ws1", "label": "work"}},
+									"tabs":       []map[string]any{{"tab_id": "t1", "workspace_id": "ws1", "label": "k8s"}},
+									"panes": []map[string]any{{
+										"pane_id":        "p1",
+										"workspace_id":   "ws1",
+										"tab_id":         "t1",
+										"cwd":            wd,
+										"foreground_cwd": wd,
+										"tokens": map[string]string{
+											"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("podbox/rem-1")),
+											"ax_endpoint":  ep,
+										},
+									}},
+								},
+							},
+						})
+					case "pane.process_info":
+						_ = enc.Encode(map[string]any{
+							"id": req.ID,
+							"result": map[string]any{
+								"process_info": map[string]any{
+									"foreground_processes": []map[string]any{{
+										"pid":  950,
+										"name": "kubectl",
+										"cwd":  "",
+										"argv": []string{"./kubectl", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"},
+									}},
+								},
+							},
+						})
+					}
+				}(conn)
+			}
+		}()
+
+		h := herdr{socket: sock}
+		loc := Location{Instance: sock, SessionID: "ws1", Session: "work", WindowID: "t1", Window: "k8s"}
+		seed := Inventory{Scope: "herdr:" + sock, Complete: true, Windows: map[string]LocationRecord{}}
+		seed.RecordPaneBinding(Pane{Location: loc, ID: "p1", Endpoint: ep, Cwd: wd}, "podbox/rem-1", "ssh", false, time.Now().UTC())
+		if _, err := RememberLocations(seed); err != nil {
+			t.Fatal(err)
+		}
+
+		inv, err := h.Inventory()
+		if err != nil {
+			t.Fatalf("h.Inventory: %v", err)
+		}
+		if !inv.unverifiedTags["podbox/rem-1"] {
+			t.Fatalf("expected exact-argv Herdr relative transport with empty proc.Cwd to populate inv.unverifiedTags, got %+v", inv.unverifiedTags)
+		}
+		got, err := RememberLocations(inv)
+		if err != nil {
+			t.Fatalf("RememberLocations: %v", err)
+		}
+		if panes := got[loc.Key()].Panes; len(panes) != 1 || panes[0].SessionID != "podbox/rem-1" || panes[0].Endpoint != ep {
+			t.Fatalf("expected Herdr RememberLocations to preserve saved PaneRecord for exact-argv empty-proc.Cwd pane, got %+v", panes)
+		}
+	})
+
+	t.Run("herdr-starting-wrapper-dir-a-does-not-suppress-dir-b-restore", func(t *testing.T) {
+		dirA := t.TempDir()
+		dirB := t.TempDir()
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		relHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./config kubectl exec -it pod --", RawArgv: true}
+		epA := RemoteEndpointTagInDir(relHost, dirA)
+		epB := RemoteEndpointTagInDir(relHost, dirB)
+		if epA == epB {
+			t.Fatalf("expected distinct endpoint tags for dirA vs dirB, got %q", epA)
+		}
+		if err := os.Chdir(dirB); err != nil {
+			t.Fatal(err)
+		}
+
+		raw := herdrPane{
+			ID:  "p-wrap-a",
+			Cwd: dirA,
+			Tokens: map[string]string{
+				"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("podbox/rem-1")),
+				"ax_endpoint":  epA,
+			},
+		}
+		info := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{PID: 951, Name: "sh", Cwd: dirA, Argv: []string{"/bin/sh", "-c", "exec env KUBECONFIG=./config kubectl exec -it pod -- ax attach rem-1", restoreWrapperMarker("podbox/rem-1")}}},
+		}
+		hPane := herdrInventoryPane(raw, info, map[string]bool{"claude": true}, []config.Host{relHost}, nil)
+		if hPane.Tag != "" {
+			t.Fatalf("expected dirA starting wrapper not to set Tag under dirB, got %+v", hPane)
+		}
+		if owns, unv := herdrPaneOwnsSessionStatus(hPane, raw, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{relHost}, nil); owns || unv {
+			t.Fatalf("expected dirA starting wrapper not to own or block dirB restore, got owns=%v unv=%v", owns, unv)
+		}
+
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		cfgBody := "[[host]]\nname = \"podbox\"\ntransport = \"env KUBECONFIG=./config kubectl exec -it pod --\"\nraw_argv = true\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+
+		sockDir, err := os.MkdirTemp("", "axr32w-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "h.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Skipf("unix socket listen unavailable: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					dec := json.NewDecoder(c)
+					enc := json.NewEncoder(c)
+					var req struct {
+						ID     string `json:"id"`
+						Method string `json:"method"`
+					}
+					if err := dec.Decode(&req); err != nil {
+						return
+					}
+					if req.Method == "pane.process_info" {
+						_ = enc.Encode(map[string]any{
+							"id": req.ID,
+							"result": map[string]any{
+								"process_info": map[string]any{
+									"foreground_processes": []map[string]any{{
+										"pid":  951,
+										"name": "sh",
+										"cwd":  dirA,
+										"argv": []string{"/bin/sh", "-c", "exec env KUBECONFIG=./config kubectl exec -it pod -- ax attach rem-1", restoreWrapperMarker("podbox/rem-1")},
+									}},
+								},
+							},
+						})
+					}
+				}(conn)
+			}
+		}()
+
+		h := herdr{socket: sock}
+		snap := herdrSnapshot{
+			Workspaces: []herdrWorkspace{{ID: "ws1", Label: "work"}},
+			Tabs:       []herdrTab{{ID: "t1", Workspace: "ws1", Label: "k8s"}},
+			Panes:      []herdrPane{{ID: "p-wrap-a", Workspace: "ws1", Tab: "t1", Cwd: dirA, Tokens: raw.Tokens}},
+		}
+		if _, liveNow, err := h.liveSessionPaneForRestore(snap, "podbox/rem-1", "claude", epB, dirB); err != nil || liveNow {
+			t.Fatalf("expected dirA starting wrapper not to suppress dirB restore, got liveNow=%v err=%v", liveNow, err)
+		}
+	})
+
+	t.Run("gnu-env-split-string-expands-vars-in-endpoint-and-foreground", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+
+		host := config.Host{Name: "podbox", Transport: "env -S 'kubectl --context=${CTX} exec -it pod --'", RawArgv: true}
+		t.Setenv("CTX", "cluster-a")
+		epA := RemoteEndpointTag(host)
+		if !HostTransportUsesDynamicEnv(host) {
+			t.Fatal("expected env -S with ${CTX} to report HostTransportUsesDynamicEnv=true")
+		}
+		fieldsA, _, err := host.TransportFields(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotExec := UnwrapEnvFields(fieldsA); !slices.Equal(gotExec, []string{"kubectl", "--context=cluster-a", "exec", "-it", "pod", "--"}) {
+			t.Fatalf("expected expanded UnwrapEnvFields for cluster-a, got %q", gotExec)
+		}
+
+		processArgvFn = func(pid int) []string {
+			switch pid {
+			case 960:
+				return []string{"kubectl", "--context=cluster-a", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}
+			case 961:
+				return []string{"kubectl", "--context=cluster-b", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}
+			}
+			return nil
+		}
+
+		pA := Pane{ID: "%1", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: epA}
+		specA, _, envUnvA := prepareTmuxForegroundWithSpecForConfig(&pA, map[string]bool{"claude": true}, nil, []config.Host{host})
+		if envUnvA {
+			t.Fatalf("expected pinned dynamic env -S pane to verify cleanly, spec=%+v", specA)
+		}
+		applyTmuxForegroundListingDetailWithSpecForConfig(&pA, "960 500 500 kubectl --context=cluster-a exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, specA)
+		if pA.SessionID != "podbox/rem-1" {
+			t.Fatalf("expected cluster-a foreground process to verify under CTX=cluster-a, got %+v", pA)
+		}
+
+		t.Setenv("CTX", "cluster-b")
+		epB := RemoteEndpointTag(host)
+		if epA == epB {
+			t.Fatalf("expected CTX=cluster-a vs CTX=cluster-b to produce distinct RemoteEndpointTags, got %q", epA)
+		}
+		pWrong := Pane{ID: "%2", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: epB}
+		specB, _, _ := prepareTmuxForegroundWithSpecForConfig(&pWrong, map[string]bool{"claude": true}, nil, []config.Host{host})
+		applyTmuxForegroundListingDetailWithSpecForConfig(&pWrong, "960 500 500 kubectl --context=cluster-a exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, specB)
+		if pWrong.SessionID != "" {
+			t.Fatalf("expected cluster-a process not to verify under CTX=cluster-b, got %+v", pWrong)
+		}
+
+		dynKubeHost := config.Host{Name: "podbox", Transport: "env -S 'KUBECONFIG=${KCFG} kubectl exec -it pod --'", RawArgv: true}
+		t.Setenv("KCFG", "/etc/kube-a.yaml")
+		pUnpinnedDyn := Pane{
+			ID:    "%3",
+			Cmd:   "kubectl",
+			Tag:   "podbox/rem-1",
+			Start: "env -S 'KUBECONFIG=${KCFG} kubectl exec -it pod --' ax attach rem-1",
+		}
+		_, _, unvDyn := prepareTmuxForegroundWithSpecForConfig(&pUnpinnedDyn, map[string]bool{"claude": true}, nil, []config.Host{dynKubeHost})
+		if !unvDyn {
+			t.Fatal("expected unpinned dynamic env -S KUBECONFIG=${KCFG} pane to fail closed as envUnverified")
+		}
+
+		if got := UnwrapEnvFields([]string{"FOO=bar", "env", "-S", "kubectl --context=${FOO} a\\_b '${FOO}'"}); !slices.Equal(got, []string{"kubectl", "--context=bar", "a", "b", "${FOO}"}) {
+			t.Fatalf("unexpected GNU env -S expansion with outer assign, underscore split, and single quotes: %q", got)
+		}
+	})
+
+	t.Run("env-argv0-nested-env-reset-and-real-exe-proof", func(t *testing.T) {
+		if got := envArgv0Override([]string{"env", "--argv0=outer", "env", "kubectl", "exec", "-it", "pod", "--"}); got != "" {
+			t.Fatalf("expected nested env to reset outer --argv0, got %q", got)
+		}
+		if got := envArgv0Override([]string{"env", "--argv0=outer", "env", "--argv0=inner", "kubectl", "exec", "-it", "pod", "--"}); got != "inner" {
+			t.Fatalf("expected inner --argv0=inner to override outer, got %q", got)
+		}
+		if got := envArgv0Override([]string{"env", "FOO=1", "--argv0=fake", "kubectl", "exec", "-it", "pod", "--"}); got != "" {
+			t.Fatalf("expected --argv0 after NAME=VALUE not to parse as env option, got %q", got)
+		}
+
+		oldArgv := processArgvFn
+		oldExe := processExePathFn
+		t.Cleanup(func() {
+			processArgvFn = oldArgv
+			processExePathFn = oldExe
+		})
+		host := config.Host{Name: "podbox", Transport: "env --argv0=cluster-client /opt/a/kubectl exec -it pod --", RawArgv: true}
+		ep := RemoteEndpointTag(host)
+		processArgvFn = func(pid int) []string {
+			return []string{"cluster-client", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}
+		}
+
+		processExePathFn = func(int) string { return "/opt/b/kubectl" }
+		pSpoof := Pane{ID: "%1", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: ep}
+		spec, _, _ := prepareTmuxForegroundWithSpecForConfig(&pSpoof, map[string]bool{"claude": true}, nil, []config.Host{host})
+		_, unvSpoof, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&pSpoof, "970 500 500 cluster-client exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, spec)
+		if pSpoof.SessionID != "" || len(unvSpoof) != 0 {
+			t.Fatalf("expected /opt/b/kubectl spoofing --argv0=cluster-client to be rejected on tmux, pane=%+v unv=%v", pSpoof, unvSpoof)
+		}
+
+		raw := herdrPane{
+			ID: "p-spoof",
+			Tokens: map[string]string{
+				"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("podbox/rem-1")),
+				"ax_endpoint":  ep,
+			},
+		}
+		info := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{PID: 970, Name: "kubectl", Argv: []string{"cluster-client", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}}},
+		}
+		hSpoof := herdrInventoryPane(raw, info, map[string]bool{"claude": true}, []config.Host{host}, nil)
+		if owns, unv := herdrPaneOwnsSessionStatus(hSpoof, raw, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{host}, nil); owns || unv {
+			t.Fatalf("expected /opt/b/kubectl spoofing --argv0=cluster-client to be rejected on Herdr, got owns=%v unv=%v", owns, unv)
+		}
+
+		processExePathFn = func(int) string { return "" }
+		pNoExe := Pane{ID: "%2", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: ep}
+		specNoExe, _, _ := prepareTmuxForegroundWithSpecForConfig(&pNoExe, map[string]bool{"claude": true}, nil, []config.Host{host})
+		_, unvNoExe, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&pNoExe, "970 500 500 cluster-client exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, specNoExe)
+		if pNoExe.SessionID != "" || !slices.Contains(unvNoExe, "podbox/rem-1") {
+			t.Fatalf("expected unavailable exe path on --argv0 to fail closed as unverified on tmux, pane=%+v unv=%v", pNoExe, unvNoExe)
+		}
+		hNoExe := herdrInventoryPane(raw, info, map[string]bool{"claude": true}, []config.Host{host}, nil)
+		if owns, unv := herdrPaneOwnsSessionStatus(hNoExe, raw, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{host}, nil); owns || !unv {
+			t.Fatalf("expected unavailable exe path on --argv0 to fail closed as unverified on Herdr, got owns=%v unv=%v", owns, unv)
+		}
+	})
+
+	t.Run("ssh-attach-rejects-pwsh-splatting-and-posix-globs", func(t *testing.T) {
+		pwshHost := config.Host{Name: "win", Transport: "ssh -t win", Shell: "pwsh"}
+		for _, bad := range []string{
+			`ax attach rem-1 @opts`,
+			`ax attach rem-1 --args a,b`,
+			`ax attach rem-1 --args *.txt`,
+			`ax attach rem-1 --args ?a`,
+			`ax attach rem-1 --args [ab]`,
+			`ax attach rem-1 --args ~`,
+		} {
+			if RemoteAttachTailMatches([]string{bad}, pwshHost, "rem-1") {
+				t.Fatalf("expected pwsh attach validation to reject %q", bad)
+			}
+		}
+		if !RemoteAttachTailMatches([]string{`& 'ax' 'attach' 'rem-1' '--args' '@opts'`}, pwshHost, "rem-1") {
+			t.Fatal("expected single-quoted pwsh '@opts' literal arg to verify")
+		}
+
+		posixHost := config.Host{Name: "lin", Transport: "ssh -t lin", Shell: "posix"}
+		for _, bad := range []string{
+			`ax attach rem-1 --args *.txt`,
+			`ax attach rem-1 --args ?a`,
+			`ax attach rem-1 --args [ab]`,
+			`ax attach rem-1 --args ~/foo`,
+			`ax attach rem-1 --args {a,b}`,
+		} {
+			if _, ok := shell.DirectLiteralCommand(bad); ok {
+				t.Fatalf("expected DirectLiteralCommand to reject unquoted glob/tilde/brace %q", bad)
+			}
+			if RemoteAttachTailMatches([]string{bad}, posixHost, "rem-1") {
+				t.Fatalf("expected posix attach validation to reject %q", bad)
+			}
+		}
+		if !RemoteAttachTailMatches([]string{`'ax' 'attach' 'rem-1' '--args' '*.txt'`}, posixHost, "rem-1") {
+			t.Fatal("expected single-quoted posix '*.txt' literal arg to verify")
 		}
 	})
 }

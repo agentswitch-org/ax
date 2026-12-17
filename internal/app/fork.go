@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -226,8 +227,16 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 			cmd, cErr := remoteInteractiveCommand(h, "attach", res.ID)
 			if cErr == nil {
 				if muxHasWindows(a.mux) {
+					dir := ""
+					if mux.HostTransportUsesRelativePaths(h) {
+						wd, wdErr := os.Getwd()
+						if wdErr != nil || wd == "" {
+							return fmt.Errorf("resolve working directory for remote host %q: %w", destHost, wdErr)
+						}
+						dir = wd
+					}
 					title := destHost + "-" + dstHarness
-					return a.mux.Open("", title, holdRemoteLaunchFailure(cmd), "", "", true)
+					return a.mux.Open(dir, title, holdRemoteLaunchFailure(cmd), "", "", true)
 				}
 				execRemoteAttachFn(cmd)
 			}

@@ -2675,7 +2675,7 @@ func paneOccupiedByRestoredSibling(
 
 func remoteEndpointFingerprint(h config.Host) string {
 	key := sshTargetKey(h)
-	if mux.HostTransportUsesRelativePaths(h) {
+	if mux.HostTransportUsesRelativePaths(h) || mux.HostTransportUsesDynamicEnv(h) {
 		key += "\x00ep=" + mux.RemoteEndpointTag(h)
 	}
 	sum := sha256.Sum256([]byte(key))

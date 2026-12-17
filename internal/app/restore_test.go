@@ -14,8 +14,14 @@ import (
 )
 
 type appRestoreTestMux struct {
-	inv      mux.Inventory
-	winCalls []mux.AgentPlacement
+	inv       mux.Inventory
+	winCalls  []mux.AgentPlacement
+	openCalls []struct {
+		dir      string
+		cmd      string
+		session  string
+		endpoint string
+	}
 }
 
 func (m *appRestoreTestMux) Active() bool                      { return true }
@@ -28,7 +34,22 @@ func (m *appRestoreTestMux) Interrupt(string) error            { return nil }
 func (m *appRestoreTestMux) PaneTail(string, int) string       { return "" }
 func (m *appRestoreTestMux) MoveWindow(string, string) error   { return nil }
 func (m *appRestoreTestMux) CloseWindow(string) error          { return nil }
-func (m *appRestoreTestMux) Open(string, string, string, string, string, bool) error {
+func (m *appRestoreTestMux) Open(dir, _, cmd, sessionID, _ string, _ bool) error {
+	m.openCalls = append(m.openCalls, struct {
+		dir      string
+		cmd      string
+		session  string
+		endpoint string
+	}{dir: dir, cmd: cmd, session: sessionID})
+	return nil
+}
+func (m *appRestoreTestMux) OpenWithEndpoint(dir, _, cmd, sessionID, _, endpoint string, _ bool) error {
+	m.openCalls = append(m.openCalls, struct {
+		dir      string
+		cmd      string
+		session  string
+		endpoint string
+	}{dir: dir, cmd: cmd, session: sessionID, endpoint: endpoint})
 	return nil
 }
 func (m *appRestoreTestMux) RestoreWindow(_ mux.Location, req mux.AgentPlacement, _ bool) error {
@@ -93,5 +114,40 @@ func TestAppRunPickerRestoreRestoresConfirmedRemoteSubagent(t *testing.T) {
 	restored, failed, err := a.runPickerRestore(summary.Items)
 	if err != nil || restored != 1 || failed != 0 || len(rm.winCalls) != 1 || rm.winCalls[0].Agent != "devbox/child-9" {
 		t.Fatalf("expected runPickerRestore to launch confirmed remote subagent, got restored=%d failed=%d err=%v calls=%+v", restored, failed, err, rm.winCalls)
+	}
+}
+
+func TestCodexRoundThirtyTwoPickerEndpointPinning(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"podbox\"\ntransport = \"env KUBECONFIG=./cluster-b.yaml kubectl exec -it pod --\"\nraw_argv = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", cfgPath)
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./cluster-a.yaml kubectl exec -it pod --", RawArgv: true}
+	wantEP := mux.RemoteEndpointTagInDir(hostA, wd)
+	sess := session.Session{Host: "podbox", Details: session.Details{ID: "rem-1", Harness: "claude"}}
+	rm := &appRestoreTestMux{}
+	a := App{mux: rm}
+	cfg := config.Config{Hosts: []config.Host{hostA}}
+
+	loc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "k8s"}
+	if err := a.openSessionWindow(cfg, config.Harness{}, hostA, sess, "podbox/rem-1", nil, true, loc); err != nil {
+		t.Fatalf("openSessionWindow RestoreWindow: %v", err)
+	}
+	if len(rm.winCalls) != 1 || rm.winCalls[0].Dir != wd || rm.winCalls[0].Endpoint != wantEP {
+		t.Fatalf("expected RestoreWindow to pin dir=%q endpoint=%q, got %+v", wd, wantEP, rm.winCalls)
+	}
+
+	if err := a.openSessionWindow(cfg, config.Harness{}, hostA, sess, "podbox/rem-1", nil, true, mux.Location{}); err != nil {
+		t.Fatalf("openSessionWindow OpenWithEndpoint: %v", err)
+	}
+	if len(rm.openCalls) != 1 || rm.openCalls[0].dir != wd || rm.openCalls[0].endpoint != wantEP {
+		t.Fatalf("expected OpenWithEndpoint to pin dir=%q endpoint=%q, got %+v", wd, wantEP, rm.openCalls)
 	}
 }

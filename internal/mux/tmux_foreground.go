@@ -23,6 +23,7 @@ import (
 const psForegroundTimeout = 3 * time.Second
 
 var processArgvFn = live.ProcessArgv
+var processExePathFn = live.ProcessExePath
 
 var museBinary = regexp.MustCompile(`^muse-bin-[0-9]+(\.[0-9]+)+(-R[0-9]+(\.[0-9]+)*)?$`)
 var ttyRow = regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+(-?\d+)\s+(.+)$`)
@@ -41,36 +42,268 @@ func hasEnvWrapper(fields []string) bool {
 	return bin == "env" || (strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "-"))
 }
 
+func parseEnvVarName(s string, start int) (string, int, bool) {
+	if start+2 >= len(s) || s[start] != '$' || s[start+1] != '{' {
+		return "", 0, false
+	}
+	end := strings.IndexByte(s[start+2:], '}')
+	if end <= 0 {
+		return "", 0, false
+	}
+	name := s[start+2 : start+2+end]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return "", 0, false
+			}
+		} else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return "", 0, false
+		}
+	}
+	return name, start + 2 + end + 1, true
+}
+
+func splitGNUEnvString(s string, envMap map[string]string) ([]string, bool, bool) {
+	var parts []string
+	var cur strings.Builder
+	inToken := false
+	usedEnv := false
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if inToken {
+				parts = append(parts, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			i++
+			continue
+		}
+		if c == '#' && !inToken {
+			break
+		}
+		if c == '\'' {
+			inToken = true
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '\'' {
+					i++
+					closed = true
+					break
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			if !closed {
+				return nil, usedEnv, false
+			}
+			continue
+		}
+		if c == '"' {
+			inToken = true
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				if s[i] == '\\' {
+					if i+1 >= len(s) {
+						return nil, usedEnv, false
+					}
+					i++
+					switch s[i] {
+					case 'n':
+						cur.WriteByte('\n')
+					case 'r':
+						cur.WriteByte('\r')
+					case 't':
+						cur.WriteByte('\t')
+					case 'f':
+						cur.WriteByte('\f')
+					case 'v':
+						cur.WriteByte('\v')
+					case '_':
+						cur.WriteByte(' ')
+					case 'c':
+						return nil, usedEnv, false
+					default:
+						cur.WriteByte(s[i])
+					}
+					i++
+					continue
+				}
+				if s[i] == '$' {
+					name, nextIdx, ok := parseEnvVarName(s, i)
+					if !ok {
+						return nil, true, false
+					}
+					usedEnv = true
+					cur.WriteString(envMap[name])
+					i = nextIdx
+					continue
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			if !closed {
+				return nil, usedEnv, false
+			}
+			continue
+		}
+		if c == '\\' {
+			if i+1 >= len(s) {
+				return nil, usedEnv, false
+			}
+			i++
+			switch s[i] {
+			case '_':
+				if inToken {
+					parts = append(parts, cur.String())
+					cur.Reset()
+					inToken = false
+				}
+			case 'c':
+				if inToken {
+					parts = append(parts, cur.String())
+				}
+				return parts, usedEnv, true
+			case 'n':
+				inToken = true
+				cur.WriteByte('\n')
+			case 'r':
+				inToken = true
+				cur.WriteByte('\r')
+			case 't':
+				inToken = true
+				cur.WriteByte('\t')
+			case 'f':
+				inToken = true
+				cur.WriteByte('\f')
+			case 'v':
+				inToken = true
+				cur.WriteByte('\v')
+			case ' ', '\t', '"', '\'', '\\', '$', '#':
+				inToken = true
+				cur.WriteByte(s[i])
+			default:
+				return nil, usedEnv, false
+			}
+			i++
+			continue
+		}
+		if c == '$' {
+			name, nextIdx, ok := parseEnvVarName(s, i)
+			if !ok {
+				return nil, true, false
+			}
+			usedEnv = true
+			if val := envMap[name]; val != "" {
+				inToken = true
+				cur.WriteString(val)
+			}
+			i = nextIdx
+			continue
+		}
+		inToken = true
+		cur.WriteByte(c)
+		i++
+	}
+	if inToken {
+		parts = append(parts, cur.String())
+	}
+	return parts, usedEnv, true
+}
+
+func currentEnvMap() map[string]string {
+	env := os.Environ()
+	m := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
 func expandEnvSplitString(fields []string) ([]string, bool) {
+	expanded, _, ok := expandEnvSplitStringWithMeta(fields)
+	return expanded, ok
+}
+
+func expandEnvSplitStringWithMeta(fields []string) ([]string, bool, bool) {
 	return expandEnvSplitStringDepth(fields, 0)
 }
 
-func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
+func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool) {
 	if depth > 4 || len(fields) == 0 {
-		return fields, depth <= 4
+		return fields, false, depth <= 4
+	}
+	if !hasEnvWrapper(fields) {
+		return fields, false, true
+	}
+	var envMap map[string]string
+	ensureEnv := func() map[string]string {
+		if envMap == nil {
+			envMap = currentEnvMap()
+		}
+		return envMap
 	}
 	var out []string
 	i := 0
 	expandedAny := false
+	usedEnvAny := false
 	for i < len(fields) {
 		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[i]))), ".exe")
 		if bin == "env" {
 			out = append(out, fields[i])
 			i++
+			pendingIgnore := false
+			inAssigns := false
+			var pendingUnset []string
+			var pendingAssigns [][2]string
 			for i < len(fields) {
 				arg := fields[i]
+				if inAssigns {
+					if k, v, ok := strings.Cut(arg, "="); ok && !strings.HasPrefix(arg, "-") {
+						pendingAssigns = append(pendingAssigns, [2]string{k, v})
+						out = append(out, arg)
+						i++
+						continue
+					}
+					break
+				}
 				if arg == "--" {
 					out = append(out, arg)
 					i++
 					break
 				}
 				switch arg {
-				case "-i", "-", "-0", "-v", "--ignore-environment", "--null", "--debug", "--list-signal-handling",
+				case "-i", "-", "--ignore-environment":
+					pendingIgnore = true
+					out = append(out, arg)
+					i++
+					continue
+				case "-0", "-v", "--null", "--debug", "--list-signal-handling",
 					"--block-signal", "--default-signal", "--ignore-signal":
 					out = append(out, arg)
 					i++
 					continue
-				case "-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0":
+				case "-u", "--unset":
+					out = append(out, arg)
+					if i+1 < len(fields) {
+						pendingUnset = append(pendingUnset, fields[i+1])
+						out = append(out, fields[i+1])
+						i += 2
+						continue
+					}
+					i++
+					continue
+				case "-C", "-P", "-a", "--chdir", "--argv0":
 					out = append(out, arg)
 					if i+1 < len(fields) {
 						out = append(out, fields[i+1])
@@ -81,12 +314,13 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 					continue
 				case "-S", "--split-string":
 					if i+1 >= len(fields) {
-						return fields, false
+						return fields, usedEnvAny, false
 					}
-					parts, err := shell.Split(fields[i+1])
-					if err != nil {
-						return fields, false
+					parts, partUsedEnv, ok := splitGNUEnvString(fields[i+1], ensureEnv())
+					if !ok {
+						return fields, usedEnvAny || partUsedEnv, false
 					}
+					usedEnvAny = usedEnvAny || partUsedEnv
 					rest := append(slices.Clone(parts), fields[i+2:]...)
 					out = append(out, rest...)
 					expandedAny = true
@@ -97,18 +331,24 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 					break
 				}
 				if v, ok := strings.CutPrefix(arg, "--split-string="); ok {
-					parts, err := shell.Split(v)
-					if err != nil {
-						return fields, false
+					parts, partUsedEnv, ok := splitGNUEnvString(v, ensureEnv())
+					if !ok {
+						return fields, usedEnvAny || partUsedEnv, false
 					}
+					usedEnvAny = usedEnvAny || partUsedEnv
 					rest := append(slices.Clone(parts), fields[i+1:]...)
 					out = append(out, rest...)
 					expandedAny = true
 					i = len(fields)
 					break
 				}
-				if strings.HasPrefix(arg, "--unset=") ||
-					strings.HasPrefix(arg, "--chdir=") ||
+				if v, ok := strings.CutPrefix(arg, "--unset="); ok {
+					pendingUnset = append(pendingUnset, v)
+					out = append(out, arg)
+					i++
+					continue
+				}
+				if strings.HasPrefix(arg, "--chdir=") ||
 					strings.HasPrefix(arg, "--argv0=") ||
 					strings.HasPrefix(arg, "--block-signal=") ||
 					strings.HasPrefix(arg, "--default-signal=") ||
@@ -123,9 +363,14 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 					splitFound := false
 					var prefixFlags strings.Builder
 					var splitVal string
+					var shortUnset string
+					shortIgnore := false
 					for j := 1; j < len(arg); j++ {
 						switch arg[j] {
-						case 'i', '0', 'v':
+						case 'i':
+							shortIgnore = true
+							prefixFlags.WriteByte(arg[j])
+						case '0', 'v':
 							prefixFlags.WriteByte(arg[j])
 						case 'S':
 							splitFound = true
@@ -135,10 +380,18 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 								takesNext = true
 								splitVal = fields[i+1]
 							} else {
-								return fields, false
+								return fields, usedEnvAny, false
 							}
 							j = len(arg)
-						case 'u', 'C', 'P', 'a':
+						case 'u':
+							if j+1 < len(arg) {
+								shortUnset = arg[j+1:]
+							} else if i+1 < len(fields) {
+								takesNext = true
+								shortUnset = fields[i+1]
+							}
+							j = len(arg)
+						case 'C', 'P', 'a':
 							if j+1 == len(arg) {
 								takesNext = true
 							}
@@ -154,10 +407,11 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 						if prefixFlags.Len() > 0 {
 							out = append(out, "-"+prefixFlags.String())
 						}
-						parts, err := shell.Split(splitVal)
-						if err != nil {
-							return fields, false
+						parts, partUsedEnv, ok := splitGNUEnvString(splitVal, ensureEnv())
+						if !ok {
+							return fields, usedEnvAny || partUsedEnv, false
 						}
+						usedEnvAny = usedEnvAny || partUsedEnv
 						nextIdx := i + 1
 						if takesNext {
 							nextIdx = i + 2
@@ -169,6 +423,12 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 						break
 					}
 					if validShort {
+						if shortIgnore {
+							pendingIgnore = true
+						}
+						if shortUnset != "" {
+							pendingUnset = append(pendingUnset, shortUnset)
+						}
 						out = append(out, arg)
 						if takesNext && i+1 < len(fields) {
 							out = append(out, fields[i+1])
@@ -179,7 +439,9 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 						continue
 					}
 				}
-				if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+				if k, v, ok := strings.Cut(arg, "="); ok && !strings.HasPrefix(arg, "-") {
+					inAssigns = true
+					pendingAssigns = append(pendingAssigns, [2]string{k, v})
 					out = append(out, arg)
 					i++
 					continue
@@ -189,9 +451,22 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 			if expandedAny {
 				break
 			}
+			if pendingIgnore || len(pendingUnset) > 0 || len(pendingAssigns) > 0 {
+				m := ensureEnv()
+				if pendingIgnore {
+					clear(m)
+				}
+				for _, u := range pendingUnset {
+					delete(m, u)
+				}
+				for _, kv := range pendingAssigns {
+					m[kv[0]] = kv[1]
+				}
+			}
 			continue
 		}
-		if strings.Contains(fields[i], "=") && !strings.HasPrefix(fields[i], "-") {
+		if k, v, ok := strings.Cut(fields[i], "="); ok && !strings.HasPrefix(fields[i], "-") {
+			ensureEnv()[k] = v
 			out = append(out, fields[i])
 			i++
 			continue
@@ -199,12 +474,26 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool) {
 		break
 	}
 	if expandedAny {
-		return expandEnvSplitStringDepth(out, depth+1)
+		nextOut, nextUsedEnv, ok := expandEnvSplitStringDepth(out, depth+1)
+		return nextOut, usedEnvAny || nextUsedEnv, ok
 	}
 	if i < len(fields) {
 		out = append(out, fields[i:]...)
 	}
-	return out, true
+	return out, usedEnvAny, true
+}
+
+func transportUsesDynamicEnv(fields []string) bool {
+	_, usedEnv, ok := expandEnvSplitStringWithMeta(fields)
+	return usedEnv || !ok
+}
+
+func HostTransportUsesDynamicEnv(h config.Host) bool {
+	fields, _, err := h.TransportFields(true)
+	if err != nil || len(fields) == 0 {
+		return false
+	}
+	return transportUsesDynamicEnv(fields)
 }
 
 func UnwrapEnvFields(fields []string) []string {
@@ -225,8 +514,16 @@ func unwrapEnvFieldsExpanded(fields []string) []string {
 		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[i]))), ".exe")
 		if bin == "env" {
 			i++
+			inAssigns := false
 			for i < len(fields) {
 				arg := fields[i]
+				if inAssigns {
+					if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+						i++
+						continue
+					}
+					break
+				}
 				if arg == "--" {
 					i++
 					break
@@ -282,6 +579,7 @@ func unwrapEnvFieldsExpanded(fields []string) []string {
 					}
 				}
 				if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+					inAssigns = true
 					i++
 					continue
 				}
@@ -313,41 +611,333 @@ func envArgv0Override(fields []string) string {
 	}
 	envTokens := expanded[:envPrefixLen]
 	override := ""
-	for i := 0; i < len(envTokens); i++ {
-		tok := envTokens[i]
-		if (tok == "-a" || tok == "--argv0") && i+1 < len(envTokens) {
-			override = envTokens[i+1]
+	for i := 0; i < len(envTokens); {
+		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(envTokens[i]))), ".exe")
+		if bin == "env" {
+			override = ""
+			i++
+			inAssigns := false
+			for i < len(envTokens) {
+				tok := envTokens[i]
+				if inAssigns {
+					if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") {
+						i++
+						continue
+					}
+					break
+				}
+				if tok == "--" {
+					i++
+					break
+				}
+				switch tok {
+				case "-i", "-", "-0", "-v", "--ignore-environment", "--null", "--debug", "--list-signal-handling",
+					"--block-signal", "--default-signal", "--ignore-signal":
+					i++
+					continue
+				case "-a", "--argv0":
+					if i+1 < len(envTokens) {
+						override = envTokens[i+1]
+						i += 2
+						continue
+					}
+					i++
+					continue
+				case "-u", "-C", "-S", "-P", "--unset", "--chdir", "--split-string":
+					if i+1 < len(envTokens) {
+						i += 2
+						continue
+					}
+					i++
+					continue
+				}
+				if v, ok := strings.CutPrefix(tok, "--argv0="); ok {
+					override = v
+					i++
+					continue
+				}
+				if strings.HasPrefix(tok, "--unset=") ||
+					strings.HasPrefix(tok, "--chdir=") ||
+					strings.HasPrefix(tok, "--split-string=") ||
+					strings.HasPrefix(tok, "--block-signal=") ||
+					strings.HasPrefix(tok, "--default-signal=") ||
+					strings.HasPrefix(tok, "--ignore-signal=") {
+					i++
+					continue
+				}
+				if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
+					for j := 1; j < len(tok); j++ {
+						switch tok[j] {
+						case 'i', '0', 'v':
+						case 'a':
+							if j+1 < len(tok) {
+								override = tok[j+1:]
+							} else if i+1 < len(envTokens) {
+								i++
+								override = envTokens[i]
+							}
+							j = len(tok)
+						case 'u', 'C', 'S', 'P':
+							if j+1 == len(tok) && i+1 < len(envTokens) {
+								i++
+							}
+							j = len(tok)
+						default:
+							j = len(tok)
+						}
+					}
+					i++
+					continue
+				}
+				if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") {
+					inAssigns = true
+					i++
+					continue
+				}
+				break
+			}
+			continue
+		}
+		if strings.Contains(envTokens[i], "=") && !strings.HasPrefix(envTokens[i], "-") {
 			i++
 			continue
 		}
-		if v, ok := strings.CutPrefix(tok, "--argv0="); ok {
-			override = v
-			continue
-		}
-		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
-			for j := 1; j < len(tok); j++ {
-				switch tok[j] {
-				case 'i', '0', 'v':
-				case 'a':
-					if j+1 < len(tok) {
-						override = tok[j+1:]
-					} else if i+1 < len(envTokens) {
-						i++
-						override = envTokens[i]
-					}
-					j = len(tok)
-				case 'u', 'C', 'S', 'P':
-					if j+1 == len(tok) && i+1 < len(envTokens) {
-						i++
-					}
-					j = len(tok)
-				default:
-					j = len(tok)
-				}
-			}
-		}
+		break
 	}
 	return override
+}
+
+func resolveTransportExePath(wantBin, relWD string, fields []string) (string, bool) {
+	if wantBin == "" {
+		return "", false
+	}
+	if filepath.IsAbs(wantBin) {
+		return filepath.Clean(wantBin), true
+	}
+	if isRelativePathToken(wantBin) {
+		if relWD == "" {
+			return "", false
+		}
+		return filepath.Clean(filepath.Join(relWD, wantBin)), true
+	}
+	expanded, ok := expandEnvSplitString(fields)
+	if !ok {
+		return "", false
+	}
+	execFields := unwrapEnvFieldsExpanded(expanded)
+	envTokens := expanded[:len(expanded)-len(execFields)]
+	pathVal, hasPath := os.LookupEnv("PATH")
+	altPath := ""
+	customPath := false
+	for i := 0; i < len(envTokens); {
+		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(envTokens[i]))), ".exe")
+		if bin == "env" {
+			altPath = ""
+			i++
+			clearEnv := false
+			unsetPath := false
+			setPath := false
+			setPathVal := ""
+			localAltPath := ""
+			inAssigns := false
+			for i < len(envTokens) {
+				tok := envTokens[i]
+				if inAssigns {
+					if k, v, ok := strings.Cut(tok, "="); ok && !strings.HasPrefix(tok, "-") {
+						if k == "PATH" {
+							setPath = true
+							setPathVal = v
+							customPath = true
+						}
+						i++
+						continue
+					}
+					break
+				}
+				if tok == "--" {
+					i++
+					break
+				}
+				switch tok {
+				case "-i", "-", "--ignore-environment":
+					clearEnv = true
+					customPath = true
+					i++
+					continue
+				case "-0", "-v", "--null", "--debug", "--list-signal-handling",
+					"--block-signal", "--default-signal", "--ignore-signal":
+					i++
+					continue
+				case "-u", "--unset":
+					if i+1 < len(envTokens) {
+						if envTokens[i+1] == "PATH" {
+							unsetPath = true
+							customPath = true
+						}
+						i += 2
+						continue
+					}
+					i++
+					continue
+				case "-P":
+					if i+1 < len(envTokens) {
+						localAltPath = envTokens[i+1]
+						customPath = true
+						i += 2
+						continue
+					}
+					i++
+					continue
+				case "-C", "-S", "-a", "--chdir", "--split-string", "--argv0":
+					if i+1 < len(envTokens) {
+						i += 2
+						continue
+					}
+					i++
+					continue
+				}
+				if v, ok := strings.CutPrefix(tok, "--unset="); ok {
+					if v == "PATH" {
+						unsetPath = true
+						customPath = true
+					}
+					i++
+					continue
+				}
+				if strings.HasPrefix(tok, "--chdir=") ||
+					strings.HasPrefix(tok, "--split-string=") ||
+					strings.HasPrefix(tok, "--argv0=") ||
+					strings.HasPrefix(tok, "--block-signal=") ||
+					strings.HasPrefix(tok, "--default-signal=") ||
+					strings.HasPrefix(tok, "--ignore-signal=") {
+					i++
+					continue
+				}
+				if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
+					for j := 1; j < len(tok); j++ {
+						switch tok[j] {
+						case 'i':
+							clearEnv = true
+							customPath = true
+						case '0', 'v':
+						case 'P':
+							customPath = true
+							if j+1 < len(tok) {
+								localAltPath = tok[j+1:]
+							} else if i+1 < len(envTokens) {
+								i++
+								localAltPath = envTokens[i]
+							}
+							j = len(tok)
+						case 'u':
+							uName := ""
+							if j+1 < len(tok) {
+								uName = tok[j+1:]
+							} else if i+1 < len(envTokens) {
+								i++
+								uName = envTokens[i]
+							}
+							if uName == "PATH" {
+								unsetPath = true
+								customPath = true
+							}
+							j = len(tok)
+						case 'C', 'S', 'a':
+							if j+1 == len(tok) && i+1 < len(envTokens) {
+								i++
+							}
+							j = len(tok)
+						default:
+							j = len(tok)
+						}
+					}
+					i++
+					continue
+				}
+				if k, v, ok := strings.Cut(tok, "="); ok && !strings.HasPrefix(tok, "-") {
+					inAssigns = true
+					if k == "PATH" {
+						setPath = true
+						setPathVal = v
+						customPath = true
+					}
+					i++
+					continue
+				}
+				break
+			}
+			if clearEnv || unsetPath {
+				hasPath = false
+				pathVal = ""
+			}
+			if setPath {
+				hasPath = true
+				pathVal = setPathVal
+			}
+			altPath = localAltPath
+			continue
+		}
+		if k, v, ok := strings.Cut(envTokens[i], "="); ok && !strings.HasPrefix(envTokens[i], "-") {
+			if k == "PATH" {
+				hasPath = true
+				pathVal = v
+				customPath = true
+			}
+			i++
+			continue
+		}
+		break
+	}
+	if !customPath {
+		resolved, err := exec.LookPath(wantBin)
+		if err != nil || !filepath.IsAbs(resolved) {
+			return "", false
+		}
+		return filepath.Clean(resolved), true
+	}
+	searchPath := ""
+	if altPath != "" {
+		searchPath = altPath
+	} else if hasPath {
+		searchPath = pathVal
+	} else {
+		return "", false
+	}
+	for _, dir := range filepath.SplitList(searchPath) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			if relWD == "" {
+				return "", false
+			}
+			if dir == "" {
+				dir = relWD
+			} else {
+				dir = filepath.Join(relWD, dir)
+			}
+		}
+		cand := filepath.Join(dir, wantBin)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return filepath.Clean(cand), true
+		}
+	}
+	return "", false
+}
+
+func verifyArgv0ExeMatch(pid int, wantBin, relWD string, fields []string) (bool, bool) {
+	if pid <= 0 {
+		return false, true
+	}
+	exePath := processExePathFn(pid)
+	if exePath == "" || !filepath.IsAbs(exePath) {
+		return false, true
+	}
+	wantPath, known := resolveTransportExePath(wantBin, relWD, fields)
+	if !known {
+		return false, true
+	}
+	if sameCleanDir(wantPath, exePath) {
+		return true, false
+	}
+	return false, false
 }
 
 func finalRawShellArgv(start string) []string {
@@ -817,7 +1407,7 @@ func RemoteEndpointTagMatches(h config.Host, recorded string, dirs ...string) bo
 	if recorded == cur {
 		return true
 	}
-	if !HostTransportUsesRelativePaths(h) && hostHadLegacyNonSSHShortPathFlag(h) {
+	if !HostTransportUsesRelativePaths(h) && !HostTransportUsesDynamicEnv(h) && hostHadLegacyNonSSHShortPathFlag(h) {
 		checkDir := func(d string) bool {
 			if remoteEndpointTagWithWD(h, d) == recorded {
 				return true
@@ -871,8 +1461,15 @@ func RemoteEndpointTagInDir(h config.Host, dir string) string {
 	if err != nil || len(fields) == 0 {
 		return ""
 	}
-	execFields := unwrapEnvFields(fields)
+	expanded, usedEnv, ok := expandEnvSplitStringWithMeta(fields)
+	execFields := fields
+	if ok {
+		execFields = unwrapEnvFieldsExpanded(expanded)
+	}
 	payload := strings.Join(fields, "\x00") + "\x01" + cmp.Or(h.Ax, "ax") + "\x01" + h.Shell
+	if usedEnv && ok {
+		payload += "\x01envS=" + strings.Join(expanded, "\x00")
+	}
 	if transportHasRelativeEnv(fields, execFields) || transportHasRelativeArg(execFields) {
 		wd := strings.TrimSpace(dir)
 		if wd == "" {
@@ -955,9 +1552,6 @@ func sessionEndpointMatchesHosts(hosts []config.Host, sessionID, recorded, dir s
 	}
 	for _, h := range hosts {
 		if h.Name == host {
-			if dir != "" && recorded != "" && recorded == RemoteEndpointTagInDir(h, dir) {
-				return true
-			}
 			return RemoteEndpointTagMatches(h, recorded, dir)
 		}
 	}
@@ -1041,7 +1635,9 @@ func parsePwshSimpleCommand(src string) ([]string, bool) {
 			continue
 		}
 		switch r {
-		case ';', '|', '&', '<', '>', '$', '`', '(', ')', '{', '}', '"', '#', '\n', '\r':
+		case ';', '|', '&', '<', '>', '$', '`', '(', ')', '{', '}', '"', '#', '\n', '\r',
+			'@', ',', '*', '?', '[', ']', '~',
+			'“', '”', '„', '–', '—', '―':
 			return nil, false
 		}
 		inToken = true
@@ -1097,6 +1693,7 @@ func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []
 
 type tmuxAttachSpec struct {
 	line       string
+	envFields  []string
 	execFields []string
 	axCmd      string
 	rawArgv    []string
@@ -1273,6 +1870,7 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 				wantEP := RemoteEndpointTag(h)
 				relEnv := transportHasRelativeEnv(fields, execFields)
 				relArg := transportHasRelativeArg(execFields)
+				dynEnv := transportUsesDynamicEnv(fields)
 				wdMatch := true
 				relWD := ""
 				if relEnv || relArg {
@@ -1300,9 +1898,10 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 						words[0] = argv0
 					}
 					wrappedEnv := hasEnvWrapper(fields)
-					if epMatches || (!relEnv && !relArg && (!wrappedEnv || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id)))) {
+					if epMatches || (!relEnv && !relArg && !dynEnv && (!wrappedEnv || (p.Endpoint == "" && startMatchesFullTransport(p.Start, fields, h, id)))) {
 						spec = tmuxAttachSpec{
 							line:       strings.Join(words, " "),
+							envFields:  slices.Clone(fields),
 							execFields: slices.Clone(execFields),
 							axCmd:      strings.Join(axWords, " "),
 							relWD:      relWD,
@@ -1313,9 +1912,10 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 						if h.RawArgv {
 							spec.rawArgv = words
 						}
-					} else if (p.Endpoint == "" || epLegacyRel || (epTagMatched && !wdMatch)) && (relEnv || relArg || !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id)) {
+					} else if (p.Endpoint == "" || epLegacyRel || (epTagMatched && !wdMatch)) && (relEnv || relArg || dynEnv || !startHasDifferentEnvTransport(p.Start, fields, execFields, h, id)) {
 						spec = tmuxAttachSpec{
 							line:       strings.Join(words, " "),
+							envFields:  slices.Clone(fields),
 							execFields: slices.Clone(execFields),
 							axCmd:      strings.Join(axWords, " "),
 							relWD:      relWD,
@@ -1558,18 +2158,22 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 			wantBase := w.spec.execBase()
 			if interpUnv || (name != "" && wantBase != "" && name == wantBase) {
 				markUnverified(panes[w.idx].Tag)
+				panes[w.idx].paneUnverified = true
 			}
 			return
 		}
 		ambig, unvIDs, rowExpiredPi := applyTmuxForegroundListingDetailWithSpecForConfig(&panes[w.idx], listing, names, harnesses, w.spec)
 		if rowExpiredPi {
 			expiredPi = true
+			panes[w.idx].paneUnverifiedPi = true
 		}
 		for _, id := range unvIDs {
 			markUnverified(id)
+			panes[w.idx].paneUnverified = true
 		}
 		if (w.isOpenCode && panes[w.idx].Agent == "") || (w.isInterp && ambig) {
 			markUnverified(panes[w.idx].Tag)
+			panes[w.idx].paneUnverified = true
 		}
 	}
 	for i := range panes {
@@ -1588,8 +2192,10 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 				}
 			}
 			markUnverified(panes[i].Tag)
+			panes[i].paneUnverified = true
 			if maybePi && spec.line == "" {
 				expiredPi = true
+				panes[i].paneUnverifiedPi = true
 			}
 			if spec.line == "" && !panes[i].Shell() {
 				panes[i].fgRejected = true
@@ -1665,8 +2271,10 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 				}
 			}
 			markUnverified(panes[w.idx].Tag)
+			panes[w.idx].paneUnverified = true
 			if w.maybePi && w.spec.line == "" {
 				expiredPi = true
+				panes[w.idx].paneUnverifiedPi = true
 			}
 			if w.spec.line == "" && !panes[w.idx].Shell() {
 				panes[w.idx].fgRejected = true
@@ -2209,12 +2817,13 @@ func foregroundClientStatusWithAttachSpecForConfig(listing, paneCmd, paneTag str
 				return transportExecMatchesInDir(wantBin, gotBin, spec.relWD, allowRel)
 			}
 			if exactArgv {
+				matchedAttach := false
 				if len(attachArgv) > 0 {
 					if len(argv) >= len(attachArgv) &&
 						binMatches(attachArgv[0], argv[0], spec.allowRel) &&
 						slices.Equal(argv[1:len(attachArgv)], attachArgv[1:]) &&
 						isValidRemoteAttachTailArgv(argv[len(attachArgv):]) {
-						name = attachCmd
+						matchedAttach = true
 					}
 				} else if len(spec.execFields) > 0 && spec.axCmd != "" {
 					if len(argv) > len(spec.execFields) &&
@@ -2222,12 +2831,28 @@ func foregroundClientStatusWithAttachSpecForConfig(listing, paneCmd, paneTag str
 						slices.Equal(argv[1:len(spec.execFields)], spec.execFields[1:]) {
 						remoteCmd := strings.TrimSpace(strings.Join(argv[len(spec.execFields):], " "))
 						if remoteCmd == spec.axCmd || (strings.HasPrefix(remoteCmd, spec.axCmd+" ") && isValidRemoteAttachTailStringMode(remoteCmd[len(spec.axCmd)+1:], spec.isPwsh)) {
-							name = attachCmd
+							matchedAttach = true
 						}
 					}
 				} else if binMatches(attachExecBin, argv[0], spec.allowRel) &&
 					flattenedAttachLineMatches(rawArgs, attach, attachExecBin, false) {
-					name = attachCmd
+					matchedAttach = true
+				}
+				if matchedAttach {
+					if spec.argv0 != "" {
+						realBin := ""
+						if len(spec.execFields) > 0 {
+							realBin = spec.execFields[0]
+						}
+						okExe, unvExe := verifyArgv0ExeMatch(n, realBin, spec.relWD, spec.envFields)
+						if okExe {
+							name = attachCmd
+						} else if unvExe {
+							interpUnverified = true
+						}
+					} else {
+						name = attachCmd
+					}
 				}
 			} else {
 				gotBin := argv[0]

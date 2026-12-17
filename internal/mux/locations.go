@@ -85,19 +85,21 @@ type LocationRecord struct {
 }
 
 type Inventory struct {
-	completeTmux   bool              // authoritative list-panes -a; partial placement updates cannot prove a link disappeared
-	Complete       bool              // authoritative full mux snapshot; allows auto-pruning empty closed Locations
-	memberScopes   map[string]string // composite mode: member name -> native member Scope
-	memberComplete map[string]bool   // composite mode: member name -> native member Complete
-	unverifiedTags map[string]bool
-	unverifiedPi   bool
-	Origin         Location
-	OriginPane     string // exact source terminal, not the temporary picker pane
-	Scope          string
-	Windows        map[string]LocationRecord
-	Panes          []Pane
-	DeadPanes      []Pane
-	LiveSessions   map[string]Pane
+	completeTmux         bool              // authoritative list-panes -a; partial placement updates cannot prove a link disappeared
+	Complete             bool              // authoritative full mux snapshot; allows auto-pruning empty closed Locations
+	memberScopes         map[string]string // composite mode: member name -> native member Scope
+	memberComplete       map[string]bool   // composite mode: member name -> native member Complete
+	memberUnverifiedTags map[string]map[string]bool
+	memberUnverifiedPi   map[string]bool
+	unverifiedTags       map[string]bool
+	unverifiedPi         bool
+	Origin               Location
+	OriginPane           string // exact source terminal, not the temporary picker pane
+	Scope                string
+	Windows              map[string]LocationRecord
+	Panes                []Pane
+	DeadPanes            []Pane
+	LiveSessions         map[string]Pane
 }
 
 func (i Inventory) MemberScopes() map[string]string {
@@ -582,6 +584,7 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 	registerCompositeScopes(inv.Scope, inv.memberScopes)
 	members := compositeMemberScopes(inv.Scope, inv.memberScopes)
 	byOwner := make(map[string]map[string]LocationRecord, len(members))
+	panesByOwner := make(map[string][]Pane, len(members))
 	for _, rec := range inv.Windows {
 		owner, rawLoc, ok := unwrapCompositeLocation(rec.Location)
 		if !ok {
@@ -595,6 +598,21 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 		rawRec.Panes = unwrapCompositePaneRecords(rec.Panes)
 		byOwner[owner][rawRec.Key()] = rawRec
 	}
+	for _, p := range inv.Panes {
+		owner, rawLoc, ok := unwrapCompositeLocation(p.Location)
+		if !ok {
+			continue
+		}
+		rawPane := p
+		rawPane.Location = rawLoc
+		if _, rawID, okID := unwrapComposite(p.ID); okID {
+			rawPane.ID = rawID
+		}
+		if _, rawWin, okWin := unwrapComposite(p.Window); okWin {
+			rawPane.Window = rawWin
+		}
+		panesByOwner[owner] = append(panesByOwner[owner], rawPane)
+	}
 	merged := make(map[string]LocationRecord, len(inv.Windows))
 	var firstErr error
 	for _, owner := range slices.Sorted(maps.Keys(members)) {
@@ -604,11 +622,22 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 			err error
 		)
 		if _, active := inv.memberScopes[owner]; active {
+			subUnvTags := inv.memberUnverifiedTags[owner]
+			if len(inv.memberUnverifiedTags) == 0 && len(inv.unverifiedTags) > 0 {
+				subUnvTags = inv.unverifiedTags
+			}
+			subUnvPi := inv.memberUnverifiedPi[owner]
+			if len(inv.memberUnverifiedPi) == 0 && inv.unverifiedPi {
+				subUnvPi = inv.unverifiedPi
+			}
 			subInv := Inventory{
-				Scope:        subScope,
-				Windows:      byOwner[owner],
-				Complete:     inv.memberComplete[owner],
-				completeTmux: owner == "tmux" && inv.memberComplete[owner],
+				Scope:          subScope,
+				Windows:        byOwner[owner],
+				Panes:          panesByOwner[owner],
+				Complete:       inv.memberComplete[owner],
+				completeTmux:   owner == "tmux" && inv.memberComplete[owner],
+				unverifiedTags: subUnvTags,
+				unverifiedPi:   subUnvPi,
 			}
 			if subInv.Windows == nil {
 				subInv.Windows = map[string]LocationRecord{}
@@ -774,15 +803,41 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			}
 			if inv.Complete {
 				if (len(inv.unverifiedTags) > 0 || inv.unverifiedPi) && len(r.Panes) > 0 {
-					hasLiveNonShellPane := func(winKey, paneID, sessID string) bool {
+					hasExplicitUnv := false
+					hasExplicitUnvPi := false
+					for _, p := range inv.Panes {
+						if p.paneUnverified {
+							hasExplicitUnv = true
+						}
+						if p.paneUnverifiedPi {
+							hasExplicitUnvPi = true
+						}
+					}
+					hasLiveUnverifiedPane := func(winKey string, old PaneRecord, isTagUnv, isPiCand bool) bool {
 						for _, p := range inv.Panes {
-							if p.Location.Key() != winKey || p.Shell() {
+							if p.Location.Key() != winKey || p.SessionID != "" {
 								continue
 							}
-							if p.Tag != "" && p.Tag != sessID {
+							if p.Shell() && !isRestoreWrapperPane(p, old.SessionID) {
 								continue
 							}
-							if paneID == "" || p.ID == paneID {
+							if old.PaneID != "" {
+								if p.ID != old.PaneID {
+									continue
+								}
+							} else if p.PaneIndex != old.PaneIndex {
+								continue
+							}
+							if isPiCand {
+								if hasExplicitUnvPi {
+									if p.paneUnverifiedPi {
+										return true
+									}
+								} else if !strings.Contains(p.Tag, "/") && (p.Agent == "" || isPiHarnessName(p.Agent, nil)) {
+									return true
+								}
+							}
+							if isTagUnv && (p.Tag == "" || p.Tag == old.SessionID) && (!hasExplicitUnv || p.paneUnverified) {
 								return true
 							}
 						}
@@ -792,20 +847,24 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 						if old.SessionID == "" {
 							continue
 						}
-						isUnv := inv.unverifiedTags[old.SessionID] || (inv.unverifiedPi && !strings.Contains(old.SessionID, "/") && (old.Harness == "" || isPiHarnessName(old.Harness, nil)))
-						if !isUnv || !hasLiveNonShellPane(k, old.PaneID, old.SessionID) {
-							continue
-						}
-						present := false
+						occupiedOrPresent := false
 						for _, np := range nextPanes {
-							if np.SessionID == old.SessionID {
-								present = true
+							if np.SessionID == old.SessionID ||
+								(old.PaneID != "" && np.PaneID != "" && np.PaneID == old.PaneID) ||
+								((old.PaneID == "" || np.PaneID == "") && np.PaneIndex == old.PaneIndex) {
+								occupiedOrPresent = true
 								break
 							}
 						}
-						if !present {
-							nextPanes = append(nextPanes, old)
+						if occupiedOrPresent {
+							continue
 						}
+						isTagUnv := inv.unverifiedTags[old.SessionID]
+						isPiCand := inv.unverifiedPi && !strings.Contains(old.SessionID, "/") && (old.Harness == "" || isPiHarnessName(old.Harness, nil))
+						if (!isTagUnv && !isPiCand) || !hasLiveUnverifiedPane(k, old, isTagUnv, isPiCand) {
+							continue
+						}
+						nextPanes = append(nextPanes, old)
 					}
 				}
 				sortPaneRecords(nextPanes)

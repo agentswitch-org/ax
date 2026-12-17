@@ -77,6 +77,7 @@ var (
 	_ ScrollbackReader = (*compositeMux)(nil)
 	_ VerifiedSender   = (*compositeMux)(nil)
 	_ CheckedSender    = (*compositeMux)(nil)
+	_ EndpointOpener   = (*compositeMux)(nil)
 	_ locationManager  = (*compositeMux)(nil)
 )
 
@@ -243,6 +244,18 @@ func (c *compositeMux) HasWindows() bool {
 }
 
 func (c *compositeMux) Open(dir, title, cmd, sessionID, target string, focus bool) error {
+	return c.OpenWithEndpoint(dir, title, cmd, sessionID, target, "", focus)
+}
+
+func (c *compositeMux) OpenWithEndpoint(dir, title, cmd, sessionID, target, endpoint string, focus bool) error {
+	openMember := func(m compositeMember, tgt string) error {
+		if endpoint != "" {
+			if eo, ok := m.backend.(EndpointOpener); ok {
+				return eo.OpenWithEndpoint(dir, title, cmd, sessionID, tgt, endpoint, focus)
+			}
+		}
+		return m.backend.Open(dir, title, cmd, sessionID, tgt, focus)
+	}
 	if owner, rawTarget, ok := unwrapComposite(target); ok {
 		m, found := c.memberByName(owner)
 		if !found {
@@ -251,13 +264,13 @@ func (c *compositeMux) Open(dir, title, cmd, sessionID, target string, focus boo
 		if !m.backend.Active() {
 			return fmt.Errorf("multiplexer %q is not active", owner)
 		}
-		return m.backend.Open(dir, title, cmd, sessionID, rawTarget, focus)
+		return openMember(m, rawTarget)
 	}
 	m, ok := c.primaryActive()
 	if !ok {
 		return errNoMux
 	}
-	return m.backend.Open(dir, title, cmd, sessionID, target, focus)
+	return openMember(m, target)
 }
 
 func (c *compositeMux) Inventory() (Inventory, error) {
@@ -308,6 +321,8 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 	owners := map[string]string{}
 	memberScopes := map[string]string{}
 	memberComplete := map[string]bool{}
+	memberUnverifiedTags := map[string]map[string]bool{}
+	memberUnverifiedPi := map[string]bool{}
 
 	for _, res := range results {
 		allNames = append(allNames, res.member.name)
@@ -372,14 +387,21 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 			}
 			allDeadPanes = append(allDeadPanes, wp)
 		}
-		for tag := range res.inv.unverifiedTags {
-			if merged.unverifiedTags == nil {
-				merged.unverifiedTags = map[string]bool{}
+		if len(res.inv.unverifiedTags) > 0 {
+			if memberUnverifiedTags[res.member.name] == nil {
+				memberUnverifiedTags[res.member.name] = map[string]bool{}
 			}
-			merged.unverifiedTags[tag] = true
+			for tag := range res.inv.unverifiedTags {
+				if merged.unverifiedTags == nil {
+					merged.unverifiedTags = map[string]bool{}
+				}
+				merged.unverifiedTags[tag] = true
+				memberUnverifiedTags[res.member.name][tag] = true
+			}
 		}
 		if res.inv.unverifiedPi {
 			merged.unverifiedPi = true
+			memberUnverifiedPi[res.member.name] = true
 		}
 	}
 
@@ -392,6 +414,8 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 	merged.Complete = activeOK > 0 && allComplete
 	merged.memberScopes = memberScopes
 	merged.memberComplete = memberComplete
+	merged.memberUnverifiedTags = memberUnverifiedTags
+	merged.memberUnverifiedPi = memberUnverifiedPi
 	registerCompositeScopes(merged.Scope, memberScopes)
 
 	c.mu.Lock()

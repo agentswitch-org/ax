@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 func processArgv(pid int) []string {
@@ -12,4 +13,12 @@ func processArgv(pid int) []string {
 		return nil
 	}
 	return nulArgs(b, -1)
+}
+
+func processExePath(pid int) string {
+	p, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(p, " (deleted)")
 }

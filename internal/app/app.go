@@ -568,7 +568,7 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session, 
 
 func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.Host, s session.Session, key string, override *string, focus bool, location mux.Location) error {
 	var client []string
-	var dir, cmd string
+	var dir, cmd, endpoint string
 	var err error
 	if focus {
 		client, err = herdrClientInTmux(cfg, s)
@@ -582,7 +582,7 @@ func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.
 		// Use the same Core endpoint for the viewer as for verification.
 		cmd = shell.InheritEnv(herdrClientEnv(), cmd)
 	} else {
-		dir, cmd, err = sessionWindowCommand(h, host, s, override)
+		dir, cmd, endpoint, err = sessionWindowCommand(h, host, s, override)
 	}
 	if err != nil {
 		return err
@@ -592,10 +592,18 @@ func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.
 		if !ok {
 			return errors.New("this multiplexer cannot restore a location")
 		}
-		err = restorer.RestoreWindow(location, mux.AgentPlacement{Agent: key, Dir: dir, Command: cmd, Title: location.Window, Harness: s.Harness}, focus)
+		err = restorer.RestoreWindow(location, mux.AgentPlacement{Agent: key, Dir: dir, Command: cmd, Title: location.Window, Harness: s.Harness, Endpoint: endpoint}, focus)
 	} else {
 		title := view.WindowTitle(s, mux.EffectiveMuxName(cfg))
-		err = a.mux.Open(dir, title, cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), focus)
+		if endpoint != "" {
+			if eo, ok := a.mux.(mux.EndpointOpener); ok {
+				err = eo.OpenWithEndpoint(dir, title, cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), endpoint, focus)
+			} else {
+				err = a.mux.Open(dir, title, cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), focus)
+			}
+		} else {
+			err = a.mux.Open(dir, title, cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), focus)
+		}
 	}
 	if err == nil && focus && (s.Host != "" || len(client) != 0) {
 		recordOpened(s)
@@ -623,23 +631,31 @@ func herdrClientEnv() []shell.Op {
 	return []shell.Op{shell.Unset("HC_TERMINAL_SOCKET"), op}
 }
 
-func sessionWindowCommand(h config.Harness, host config.Host, s session.Session, override *string) (string, string, error) {
-	var cmd string
+func sessionWindowCommand(h config.Harness, host config.Host, s session.Session, override *string) (string, string, string, error) {
+	var cmd, endpoint string
 	var err error
 	dir := s.Dir
 	if s.Host != "" {
 		dir = ""
+		if mux.HostTransportUsesRelativePaths(host) {
+			wd, wdErr := os.Getwd()
+			if wdErr != nil || wd == "" {
+				return "", "", "", fmt.Errorf("resolve working directory for remote host %q: %w", s.Host, wdErr)
+			}
+			dir = wd
+		}
+		endpoint = mux.RemoteEndpointTagInDir(host, dir)
 		cmd, err = remoteInteractiveCommand(host, attachArgs(s.ID, override)...)
 	} else {
 		if err := localAttachPreflight(h, s, resumeCmd(h, s, override)); err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		cmd, err = nativeWindowCommand(attachArgs(s.ID, override, self()), s.ID)
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return dir, cmd, nil
+	return dir, cmd, endpoint, nil
 }
 
 func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst mux.Location) (mux.Location, map[string]error) {
@@ -706,10 +722,10 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 				if !ok {
 					err = fmt.Errorf("unknown host %q", s.Host)
 				} else {
-					spec.Dir, spec.Command, err = sessionWindowCommand(harnesses[s.Harness], h, s, &empty)
+					spec.Dir, spec.Command, spec.Endpoint, err = sessionWindowCommand(harnesses[s.Harness], h, s, &empty)
 				}
 			} else {
-				spec.Dir, spec.Command, err = sessionWindowCommand(harnesses[s.Harness], config.Host{}, s, &empty)
+				spec.Dir, spec.Command, spec.Endpoint, err = sessionWindowCommand(harnesses[s.Harness], config.Host{}, s, &empty)
 			}
 		}
 		var loc mux.Location
@@ -1287,14 +1303,22 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 	}
 	if muxHasWindows(a.mux) {
 		cmd = holdRemoteLaunchFailure(cmd)
+		dir := ""
+		if mux.HostTransportUsesRelativePaths(h) {
+			wd, wdErr := os.Getwd()
+			if wdErr != nil || wd == "" {
+				return fmt.Errorf("resolve working directory for remote host %q: %w", host, wdErr)
+			}
+			dir = wd
+		}
 		title := host + "·new"
 		if mux.EffectiveName(cfg.Mux) == "tmux" {
 			title = host + "-new"
 		}
 		if dst.specified() {
-			return a.openNewAt(dst, mux.AgentPlacement{Title: title, Command: cmd})
+			return a.openNewAt(dst, mux.AgentPlacement{Dir: dir, Title: title, Command: cmd})
 		}
-		return a.mux.Open("", title, cmd, "", "", true)
+		return a.mux.Open(dir, title, cmd, "", "", true)
 	}
 	if dst.specified() {
 		return errors.New("selected location is no longer available")

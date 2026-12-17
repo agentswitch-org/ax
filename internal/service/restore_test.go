@@ -4424,3 +4424,17 @@ func TestCodexRoundTwentyNineHardeningService(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexRoundThirtyTwoHardeningService(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	dynHost := config.Host{Name: "p", Transport: "env -S 'kubectl --context=${CTX} exec -it pod --'", RawArgv: true}
+	t.Setenv("CTX", "cluster-a")
+	fpA := remoteEndpointFingerprint(dynHost)
+	t.Setenv("CTX", "cluster-b")
+	fpB := remoteEndpointFingerprint(dynHost)
+	if fpA == fpB {
+		t.Fatalf("expected env -S ${CTX} change to alter remoteEndpointFingerprint, got %q", fpA)
+	}
+}

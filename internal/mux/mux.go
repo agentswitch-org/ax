@@ -42,6 +42,10 @@ type ScreenReader interface {
 	ReadScreen(target string) (string, error)
 }
 
+type EndpointOpener interface {
+	OpenWithEndpoint(dir, title, cmd, sessionID, target, endpoint string, focus bool) error
+}
+
 type Pane struct {
 	Agent, AgentName, AgentStatus string
 	ScreenModel                   string // structured live footer, not a Session ID
@@ -76,6 +80,8 @@ type Pane struct {
 	SessionVerified               bool
 	fgRejected                    bool
 	unverifiedStart               bool
+	paneUnverified                bool
+	paneUnverifiedPi              bool
 	fgCwd                         string
 }
 
@@ -198,6 +204,10 @@ func (tmux) Active() bool     { return os.Getenv("TMUX") != "" }
 func (tmux) HasWindows() bool { return true }
 
 func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error {
+	return t.OpenWithEndpoint(dir, title, cmd, sessionID, target, "", focus)
+}
+
+func (t tmux) OpenWithEndpoint(dir, title, cmd, sessionID, target, endpoint string, focus bool) error {
 	if strings.TrimSpace(cmd) == "" {
 		return fmt.Errorf("refusing to open empty tmux command for session %s", sessionID)
 	}
@@ -205,7 +215,15 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 	if err != nil {
 		return err
 	}
-	cmd, err = tmuxWindowCommand(cmd, sessionID, cfg)
+	if dir == "" && endpoint == "" && remoteEndpointUsesRelativePaths(cfg, sessionID) {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil || wd == "" {
+			return fmt.Errorf("resolve working directory for remote tmux launch %q: %w", sessionID, wdErr)
+		}
+		dir = wd
+	}
+	ep := cmp.Or(endpoint, remoteEndpointTagForSessionInDir(cfg, sessionID, dir))
+	cmd, err = tmuxWindowCommandWithEndpoint(cmd, sessionID, ep, cfg)
 	if err != nil {
 		return err
 	}
@@ -236,7 +254,7 @@ func (t tmux) Open(dir, title, cmd, sessionID, target string, focus bool) error 
 	}
 	if wid != "" && sessionID != "" {
 		_ = runTmux("set-option", "-p", "-t", wid, "@ax_session", sessionID)
-		if ep := remoteEndpointTagForSession(cfg, sessionID); ep != "" {
+		if ep != "" {
 			_ = runTmux("set-option", "-p", "-t", wid, "@ax_endpoint", ep)
 		} else {
 			_ = runTmux("set-option", "-pu", "-t", wid, "@ax_endpoint")
@@ -1394,14 +1412,19 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 		ttys = append(ttys, f[10])
 	}
 	inv.unverifiedTags, inv.unverifiedPi = inspectTmuxForegroundBatchStatusForConfig(ps, ttys, names, cfg.Harnesses, hosts)
-	if !inv.unverifiedPi {
-		for _, p := range ps {
-			if p.PID > 0 {
-				if launch, _, fresh := live.PiRouteStatus(p.PID); launch != "" && !fresh {
-					inv.unverifiedPi = true
-					break
-				}
+	for i := range ps {
+		if ps[i].PID > 0 {
+			if launch, _, fresh := live.PiRouteStatus(ps[i].PID); launch != "" && !fresh {
+				inv.unverifiedPi = true
+				ps[i].paneUnverifiedPi = true
 			}
+		}
+		if strings.Contains(ps[i].Tag, "/") && sessionEndpointIsLegacyRelativeHosts(hosts, ps[i].Tag, ps[i].Endpoint) && isRestoreWrapperPaneForEndpoint(ps[i], ps[i].Tag, "") {
+			if inv.unverifiedTags == nil {
+				inv.unverifiedTags = map[string]bool{}
+			}
+			inv.unverifiedTags[ps[i].Tag] = true
+			ps[i].paneUnverified = true
 		}
 	}
 	IdentifyPanes(ps, cfg.Harnesses)

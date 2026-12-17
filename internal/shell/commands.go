@@ -26,7 +26,7 @@ func DirectLiteralCommand(source string) ([]string, bool) {
 	}
 	argv := make([]string, len(call.Args))
 	for i, word := range call.Args {
-		lit, ok := staticWord(word)
+		lit, ok := staticWordNoGlob(word)
 		if !ok {
 			return nil, false
 		}
@@ -1404,6 +1404,32 @@ func argvCommands(argv []string, depth int, result [][]string) ([][]string, erro
 func literalWord(word *syntax.Word) string {
 	value, _ := staticWord(word)
 	return value
+}
+
+func staticWordNoGlob(word *syntax.Word) (string, bool) {
+	for _, part := range word.Parts {
+		if lit, ok := part.(*syntax.Lit); ok && hasUnescapedShellGlob(lit.Value) {
+			return "", false
+		}
+	}
+	return staticWord(word)
+}
+
+func hasUnescapedShellGlob(s string) bool {
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch s[i] {
+		case '\\':
+			escaped = true
+		case '*', '?', '[', ']', '{', '}', '~':
+			return true
+		}
+	}
+	return false
 }
 
 func staticWord(word *syntax.Word) (string, bool) {

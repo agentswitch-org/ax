@@ -315,6 +315,7 @@ var (
 	_ SplitRestorer   = (*probedHerdr)(nil)
 	_ WindowRestorer  = (*probedHerdr)(nil)
 	_ ScreenReader    = (*probedHerdr)(nil)
+	_ EndpointOpener  = (*probedHerdr)(nil)
 	_ locationManager = (*probedHerdr)(nil)
 )
 
@@ -373,6 +374,9 @@ func (p *probedHerdr) MoveWindow(id, target string) error   { return p.resolve()
 func (p *probedHerdr) CloseWindow(id string) error          { return p.resolve().CloseWindow(id) }
 func (p *probedHerdr) Open(d, t, c, s, tgt string, f bool) error {
 	return p.resolve().Open(d, t, c, s, tgt, f)
+}
+func (p *probedHerdr) OpenWithEndpoint(d, t, c, s, tgt, ep string, f bool) error {
+	return p.resolve().OpenWithEndpoint(d, t, c, s, tgt, ep, f)
 }
 func (p *probedHerdr) ReadScreen(target string) (string, error) {
 	return p.resolve().ReadScreen(target)
