@@ -510,22 +510,22 @@ export function openNewSessionModal(withArgs, explicitLocRow = null) {
   const allSessions = (S.snap && S.snap.sessions) || [];
   const allLocs = (S.snap && S.snap.locations) || [];
 
-  // Determine intended host: remote peer Location -> explicit global Host scope -> focused local Location name match -> highlighted remote session -> Location name match -> default host.
   let defHost = hosts[0] || "local";
-  if (selLoc.loc && selLoc.loc.remote && selLoc.loc.host && hosts.includes(selLoc.loc.host)) {
+  if (fromLoc && selLoc.loc && (selLoc.kind === "parent" || selLoc.kind === "target")) {
+    const locOwner = selLoc.loc.remote ? (selLoc.loc.host || "") : "local";
+    if (!locOwner || !hosts.includes(locOwner) || (locOwner === "local" && !hasLocalMux)) {
+      flash(locOwner === "local" ? "local multiplexer is unavailable" : `host ${locOwner || "unknown"} is unavailable`, true);
+      return;
+    }
+    defHost = locOwner;
+  } else if (selLoc.loc && selLoc.loc.remote && selLoc.loc.host && hosts.includes(selLoc.loc.host)) {
     defHost = selLoc.loc.host;
-  } else if (explicitLocRow && explicitLocRow.loc && !explicitLocRow.loc.remote) {
-    if (hosts.includes("local")) defHost = "local";
   } else if (S.hostFilter && hosts.includes(S.hostFilter)) {
     defHost = S.hostFilter;
-  } else if (S.focus === "locations" && (selLoc.kind === "parent" || selLoc.kind === "target")) {
-    const inferred = inferHostFromText(selLoc.path || selLoc.label || "", hosts);
-    if (inferred && hosts.includes(inferred)) defHost = inferred;
   } else if (cur && cur.host && hosts.includes(cur.host)) {
     defHost = cur.host;
-  } else {
-    const inferred = inferHostFromText(selLoc.path || selLoc.label || "", hosts);
-    if (inferred && hosts.includes(inferred)) defHost = inferred;
+  } else if (selLoc.loc && !selLoc.loc.remote && hosts.includes("local")) {
+    defHost = "local";
   }
 
   // Seed local recent directories (strictly excluding remote host paths).
@@ -1238,20 +1238,7 @@ export function commitNewSessionDropdown() {
     } else if (f === "harness") {
       selectNewSessionHarness(m, picked.value);
     } else if (f === "target") {
-      if (m.values.host !== "local") {
-        m.selectedLocation = picked.loc || null;
-      } else {
-        m.selectedLocation = picked.loc;
-        if (!m.hostTouched && m.hosts && m.hosts.length > 1) {
-          const inferred = inferHostFromText(picked.value || picked.label || "", m.hosts);
-          if (inferred && inferred !== m.values.host) {
-            m.mode = "normal";
-            m.ddFilter = "";
-            verifyNewSessionHost(m, inferred, true);
-            return;
-          }
-        }
-      }
+      m.selectedLocation = picked.loc || null;
     }
   }
   m.mode = "normal";
