@@ -284,6 +284,9 @@ func isRestoreWrapperPaneForEndpoint(p Pane, agent, wantEndpoint string) bool {
 	if wantEndpoint != "" && p.Endpoint != "" && p.Endpoint != wantEndpoint {
 		return false
 	}
+	if isSpillRestoreScriptStart(p.Start, agent) && !isInteractiveShell(p.Cmd) {
+		return true
+	}
 	switch strings.ToLower(strings.TrimSpace(p.Cmd)) {
 	case "sh", "rm", "tmux":
 	default:

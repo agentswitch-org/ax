@@ -954,34 +954,39 @@ func (s *Service) PlanRestoreFrom(
 					wantDir := cmp.Or(up.pr.Cwd, up.dir)
 					var matchedPane mux.Pane
 					foundPane := false
-					if conf, hasConf := confirmedBySession[up.pr.SessionID]; hasConf && conf.Action == RestoreInPlace && conf.PaneID != "" &&
-						conf.Target.SessionID == liveTarget.SessionID && conf.Target.WindowID == liveTarget.WindowID {
-						for _, dp := range deadTargetPanes {
-							pKey := dp.Target()
-							if !claimedPanes[pKey] && dp.ID == conf.PaneID {
-								matchedPane = dp
-								foundPane = true
-								break
+					conf, hasConf := confirmedBySession[up.pr.SessionID]
+					wantSplit := hasConf && conf.Action == RestoreSplitTarget &&
+						conf.Target.SessionID == liveTarget.SessionID && conf.Target.WindowID == liveTarget.WindowID
+					if !wantSplit {
+						if hasConf && conf.Action == RestoreInPlace && conf.PaneID != "" &&
+							conf.Target.SessionID == liveTarget.SessionID && conf.Target.WindowID == liveTarget.WindowID {
+							for _, dp := range deadTargetPanes {
+								pKey := dp.Target()
+								if !claimedPanes[pKey] && dp.ID == conf.PaneID {
+									matchedPane = dp
+									foundPane = true
+									break
+								}
 							}
 						}
-					}
-					if !foundPane && wantDir != "" {
-						for _, dp := range deadTargetPanes {
-							pKey := dp.Target()
-							if !claimedPanes[pKey] && sameCleanPath(dp.Cwd, wantDir) {
-								matchedPane = dp
-								foundPane = true
-								break
+						if !foundPane && wantDir != "" {
+							for _, dp := range deadTargetPanes {
+								pKey := dp.Target()
+								if !claimedPanes[pKey] && sameCleanPath(dp.Cwd, wantDir) {
+									matchedPane = dp
+									foundPane = true
+									break
+								}
 							}
 						}
-					}
-					if !foundPane {
-						for _, dp := range deadTargetPanes {
-							pKey := dp.Target()
-							if !claimedPanes[pKey] {
-								matchedPane = dp
-								foundPane = true
-								break
+						if !foundPane {
+							for _, dp := range deadTargetPanes {
+								pKey := dp.Target()
+								if !claimedPanes[pKey] {
+									matchedPane = dp
+									foundPane = true
+									break
+								}
 							}
 						}
 					}
@@ -1865,29 +1870,19 @@ func matchSessionFromScrollback(
 				return id, "matched session id in resurrected scrollback", true
 			}
 		}
-	}
-
-	if paneCwd != "" {
-		for i := len(lines) - 1; i >= 0; i-- {
-			line := strings.TrimSpace(lines[i])
-			if !scrollbackCodexLineRe.MatchString(line) {
-				continue
-			}
+		if paneCwd != "" && scrollbackCodexLineRe.MatchString(line) {
 			left, _, _ := strings.Cut(line, "  ")
 			parts := strings.Split(left, " · ")
-			if len(parts) < 3 {
-				continue
+			if len(parts) >= 3 {
+				title := strings.TrimSpace(strings.Join(parts[2:], " · "))
+				if title != "" {
+					if id, blocked := matchUniqueCodexTitle(title, paneCwd, sessionByKey); id != "" {
+						return id, "matched Codex footer title in resurrected scrollback", true
+					} else if blocked {
+						return "", "", true
+					}
+				}
 			}
-			title := strings.TrimSpace(strings.Join(parts[2:], " · "))
-			if title == "" {
-				continue
-			}
-			if id, blocked := matchUniqueCodexTitle(title, paneCwd, sessionByKey); id != "" {
-				return id, "matched Codex footer title in resurrected scrollback", true
-			} else if blocked {
-				return "", "", true
-			}
-			break
 		}
 	}
 	return "", "", false

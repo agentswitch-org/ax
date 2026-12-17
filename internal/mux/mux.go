@@ -485,9 +485,6 @@ func paneCmdLaunchedForTag(p Pane) bool {
 	if want == "" || want == "tmux" || isInteractiveShell(want) {
 		return false
 	}
-	if isSpillRestoreScriptStart(p.Start, p.Tag) {
-		return true
-	}
 	hasTagMarker := strings.Contains(p.Start, restoreWrapperMarker(p.Tag)) ||
 		strings.Contains(p.Start, "@ax_session "+shell.QuotePosix(p.Tag)) ||
 		strings.Contains(p.Start, "@ax_session "+p.Tag)
@@ -533,6 +530,9 @@ func paneCmdMayOwnTag(p Pane, names map[string]bool) bool {
 
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
 	if names["opencode"] && (p.Cmd == "opencode" || p.Agent == "opencode") && !strings.Contains(p.Tag, "/") {
+		if p.PID <= 0 {
+			return ""
+		}
 		if id, observed := live.OpenCodeRoute(p.PID); observed {
 			return id
 		}

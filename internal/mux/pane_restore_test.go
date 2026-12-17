@@ -858,4 +858,96 @@ esac
 			t.Fatalf("expected moved untagged pre-upgrade pane not to synthesize new endpoint, got %+v", got)
 		}
 	}
+
+	epMoveScope := "tmux:/tmp/endpoint-move-target.sock"
+	epSrc := Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "src"}
+	epDst := Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "dst"}
+	epMove1 := Inventory{Scope: epMoveScope, Complete: true, Windows: map[string]LocationRecord{}}
+	epMove1.RecordPaneBinding(Pane{Location: epSrc, WindowIndex: 1, PaneIndex: 0, ID: "%5", Cwd: t.TempDir(), Endpoint: "ep-old"}, "podbox/rem-1", "ssh", false, time.Now().UTC())
+	if _, err := RememberLocations(epMove1); err != nil {
+		t.Fatal(err)
+	}
+	epMove2 := Inventory{Scope: epMoveScope, Complete: true, Windows: map[string]LocationRecord{
+		epSrc.Key(): {Location: epSrc, WindowIndex: 1},
+	}}
+	epMove2.RecordPaneBinding(Pane{Location: epDst, WindowIndex: 2, PaneIndex: 0, ID: "%5", Cwd: t.TempDir(), Endpoint: ""}, "podbox/rem-1", "ssh", false, time.Now().UTC())
+	savedMove, err := RememberLocations(epMove2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := savedMove[epDst.Key()].Panes; len(got) != 1 || got[0].Endpoint != "ep-old" {
+		t.Fatalf("expected complete inventory after moving pane between Targets to preserve ep-old, got %+v", got)
+	}
+
+	if runtime.GOOS != "windows" {
+		sockDir, err := os.MkdirTemp("/tmp", "axhp-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "h.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err == nil {
+			defer ln.Close()
+			var sentCount atomic.Int32
+			go func() {
+				for {
+					conn, cErr := ln.Accept()
+					if cErr != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						dec := json.NewDecoder(c)
+						enc := json.NewEncoder(c)
+						var req struct {
+							ID     any    `json:"id"`
+							Method string `json:"method"`
+						}
+						if dec.Decode(&req) != nil {
+							return
+						}
+						switch req.Method {
+						case "workspace.snapshot":
+							_ = enc.Encode(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      req.ID,
+								"result": map[string]any{
+									"workspaces": []map[string]any{{"id": "w1", "label": "work"}},
+									"tabs":       []map[string]any{{"id": "t1", "workspace_id": "w1", "label": "dev"}},
+									"panes": []map[string]any{{
+										"id":            "p1",
+										"workspace_id":  "w1",
+										"tab_id":        "t1",
+										"agent":         "claude",
+										"agent_session": map[string]any{"kind": "id", "value": "sess-a"},
+										"tokens":        map[string]any{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a"))},
+									}},
+								},
+							})
+						case "pane.process_info":
+							_ = enc.Encode(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      req.ID,
+								"error":   map[string]any{"code": -32000, "message": "process info unavailable"},
+							})
+						case "pane.send_input", "pane.send_keys":
+							sentCount.Add(1)
+							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+						}
+					}(conn)
+				}
+			}()
+			h := herdr{socket: sockPath}
+			if err := h.SendVerified("p1", "sess-a", "never send when process_info fails", true); err == nil {
+				t.Fatal("expected Herdr SendVerified to fail when process_info fails")
+			}
+			if err := h.InterruptVerified("p1", "sess-a"); err == nil {
+				t.Fatal("expected Herdr InterruptVerified to fail when process_info fails")
+			}
+			if sentCount.Load() != 0 {
+				t.Fatalf("expected zero Herdr send calls after process_info failure, got %d", sentCount.Load())
+			}
+		}
+	}
 }

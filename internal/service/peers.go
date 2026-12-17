@@ -1167,9 +1167,7 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 		fetch = defaultFetchPeer
 	}
 	rep, err := fetch(ctx, h)
-	if err != nil || rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
-		return false
-	}
+	fetchOK := err == nil && rep.SchemaVersion >= wire.MinSchemaVersion && rep.SchemaVersion <= wire.SchemaVersion
 	done := time.Now()
 	cfg, _, cfgErr := s.configAndMux()
 	targetChanged := false
@@ -1204,13 +1202,24 @@ func (s *Service) refreshPeerNow(ctx context.Context, h config.Host) bool {
 		e.ownerKind = "ssh"
 		e.ownerTarget = wantTarget
 	}
+	if !fetchOK {
+		if reqSeq >= e.appliedSeq {
+			e.appliedSeq = reqSeq
+			e.lastFetched = time.Time{}
+		}
+		s.peers.mu.Unlock()
+		if s.relay != nil {
+			s.relay.mu.RUnlock()
+		}
+		return false
+	}
 	applied := false
 	if reqSeq >= e.appliedSeq {
 		e.appliedSeq = reqSeq
 		applyPeerReportLocked(e, h.Name, rep, nil, done)
 		applied = true
 	}
-	okOnline := applied || (e.status == "online" && !e.lastFetched.IsZero() && !e.nextRefresh.IsZero())
+	okOnline := e.status == "online" && !e.lastFetched.IsZero() && !e.nextRefresh.IsZero()
 	s.peers.mu.Unlock()
 	if s.relay != nil {
 		s.relay.mu.RUnlock()

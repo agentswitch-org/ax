@@ -602,21 +602,26 @@ func VerifyPaneSession(mx mux.Multiplexer, p mux.Pane, expectedID string, names 
 		return fmt.Errorf("session %q: pane is running %q, not the expected harness", expectedID, p.Cmd)
 	}
 	if p.Harness(names) == "codex" && !strings.Contains(p.Tag, "/") {
-		if reader, ok := mx.(mux.ScreenReader); ok {
-			if text, err := reader.ReadScreen(p.Target()); err == nil {
-				sample := codexScreen(text)
-				resolvedID := sample.threadID
-				if resolvedID == "" && sample.threadTitle != "" && p.Cwd != "" {
-					resolvedID = matchCodexLoadedThread(codexLoadedThreadsFn(), p.Cwd, sample.threadTitle)
-				}
-				if resolvedID != "" {
-					if resolvedID != expectedID {
-						return fmt.Errorf("session %q: codex pane switched to %q before input delivery", expectedID, resolvedID)
-					}
-					return nil
-				}
-			}
+		reader, ok := mx.(mux.ScreenReader)
+		if !ok {
+			return fmt.Errorf("session %q: multiplexer cannot verify active codex thread from screen", expectedID)
 		}
+		text, err := reader.ReadScreen(p.Target())
+		if err != nil {
+			return fmt.Errorf("session %q: cannot read codex screen to verify active thread: %w", expectedID, err)
+		}
+		sample := codexScreen(text)
+		resolvedID := sample.threadID
+		if resolvedID == "" && sample.threadTitle != "" && p.Cwd != "" {
+			resolvedID = matchCodexLoadedThread(codexLoadedThreadsFn(), p.Cwd, sample.threadTitle)
+		}
+		if resolvedID == "" {
+			return fmt.Errorf("session %q: codex screen does not identify the active thread", expectedID)
+		}
+		if resolvedID != expectedID {
+			return fmt.Errorf("session %q: codex pane switched to %q before input delivery", expectedID, resolvedID)
+		}
+		return nil
 	}
 	if p.SessionID == "" {
 		if p.Cmd == "opencode" || p.Agent == "opencode" {
@@ -626,6 +631,31 @@ func VerifyPaneSession(mx mux.Multiplexer, p mux.Pane, expectedID string, names 
 	}
 	if p.SessionID != expectedID {
 		return fmt.Errorf("session %q: pane switched to %q before input delivery", expectedID, p.SessionID)
+	}
+	return nil
+}
+
+func VerifyNativePane(orig, cur mux.Pane, names map[string]bool) error {
+	if cur.Shell() {
+		return fmt.Errorf("pane foreground is a shell (%s), not the expected harness", cur.Cmd)
+	}
+	if cur.Cmd != "" && !mux.PaneCmdMayOwnTag(cur, names) {
+		return fmt.Errorf("pane is running %q, not the expected harness", cur.Cmd)
+	}
+	if cur.ID != orig.ID || cur.Target() != orig.Target() ||
+		cur.Location.Instance != orig.Location.Instance ||
+		cur.Location.SessionID != orig.Location.SessionID ||
+		cur.Location.WindowID != orig.Location.WindowID {
+		return fmt.Errorf("native pane moved or changed before input delivery")
+	}
+	if cur.SessionID != "" || cur.Tag != orig.Tag {
+		return fmt.Errorf("native pane switched to another session before input delivery")
+	}
+	if origHarness := orig.Harness(names); origHarness != "" && cur.Harness(names) != origHarness {
+		return fmt.Errorf("native pane switched harness from %q to %q before input delivery", origHarness, cur.Harness(names))
+	}
+	if cur.Cmd != orig.Cmd || (orig.PID > 0 && cur.PID != orig.PID) {
+		return fmt.Errorf("native pane process changed before input delivery")
 	}
 	return nil
 }

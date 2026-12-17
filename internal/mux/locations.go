@@ -680,6 +680,19 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				changed = true
 			}
 		}
+		type paneEndpointKey struct {
+			instance  string
+			paneID    string
+			sessionID string
+		}
+		knownEndpoints := map[paneEndpointKey]string{}
+		for _, rec := range records {
+			for _, pr := range rec.Panes {
+				if pr.Endpoint != "" && pr.PaneID != "" && strings.Contains(pr.SessionID, "/") {
+					knownEndpoints[paneEndpointKey{rec.Instance, pr.PaneID, pr.SessionID}] = pr.Endpoint
+				}
+			}
+		}
 		for k, next := range inv.Windows {
 			r, ok := records[k]
 			hasSessions := len(r.Agents) > 0 || len(r.Latest) > 0 || len(r.Panes) > 0 || len(next.Agents) > 0 || len(next.Latest) > 0 || len(next.Panes) > 0
@@ -709,19 +722,25 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				}
 			}
 			nextPanes := clonePaneRecords(next.Panes)
-			if inv.Complete {
-				for i := range nextPanes {
-					if nextPanes[i].Endpoint == "" && strings.Contains(nextPanes[i].SessionID, "/") {
-						for _, old := range r.Panes {
-							if old.Endpoint != "" && old.SessionID == nextPanes[i].SessionID &&
-								((old.PaneID != "" && nextPanes[i].PaneID != "" && old.PaneID == nextPanes[i].PaneID) ||
-									((old.PaneID == "" || nextPanes[i].PaneID == "") && old.PaneIndex == nextPanes[i].PaneIndex)) {
-								nextPanes[i].Endpoint = old.Endpoint
-								break
-							}
+			for i := range nextPanes {
+				if nextPanes[i].Endpoint == "" && strings.Contains(nextPanes[i].SessionID, "/") {
+					if nextPanes[i].PaneID != "" {
+						if ep := knownEndpoints[paneEndpointKey{next.Instance, nextPanes[i].PaneID, nextPanes[i].SessionID}]; ep != "" {
+							nextPanes[i].Endpoint = ep
+							continue
+						}
+					}
+					for _, old := range r.Panes {
+						if old.Endpoint != "" && old.SessionID == nextPanes[i].SessionID &&
+							((old.PaneID != "" && nextPanes[i].PaneID != "" && old.PaneID == nextPanes[i].PaneID) ||
+								((old.PaneID == "" || nextPanes[i].PaneID == "") && old.PaneIndex == nextPanes[i].PaneIndex)) {
+							nextPanes[i].Endpoint = old.Endpoint
+							break
 						}
 					}
 				}
+			}
+			if inv.Complete {
 				sortPaneRecords(nextPanes)
 			} else if len(nextPanes) > 0 {
 				mergedPanes := clonePaneRecords(r.Panes)

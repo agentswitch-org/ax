@@ -900,4 +900,16 @@ esac
 	if err := (tmux{}).SendVerified("%96", "sess-a", "never paste into bare codex", true); err == nil {
 		t.Fatal("expected SendVerified into bare codex without session identity to fail")
 	}
+
+	spillStart := "/bin/sh /tmp/" + restoreWrapperMarker("sess-a") + "123.sh"
+	if got := paneSessionID(Pane{Cmd: "vim", Tag: "sess-a", Start: spillStart}, config.Default().HarnessNames(), true); got != "" {
+		t.Fatalf("expected restored spill pane running vim to produce empty SessionID, got %q", got)
+	}
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tvim\t%96\tRoomba\t2\t1\t@9\tsess-a\tvim\t/project\t100\t0\t/dev/tty-test\t"+spillStart+"\n")
+	if err := (tmux{}).SendVerified("%96", "sess-a", "never paste into restored vim", true); err == nil {
+		t.Fatal("expected SendVerified into restored spill pane running vim to fail")
+	}
+	if got := paneSessionID(Pane{Cmd: "opencode", Tag: "ses_orig", PID: 0}, config.Default().HarnessNames(), true); got != "" {
+		t.Fatalf("expected PID-less opencode launch title to produce empty SessionID, got %q", got)
+	}
 }

@@ -862,9 +862,21 @@ func TestListSessionsResolvesAntigravityContextWindowAndCost(t *testing.T) {
 
 type checkedSendFakeMux struct {
 	fakeMux
+	screenErr error
+	onSend    func()
+}
+
+func (m *checkedSendFakeMux) ReadScreen(target string) (string, error) {
+	if m.screenErr != nil {
+		return "", m.screenErr
+	}
+	return m.fakeMux.ReadScreen(target)
 }
 
 func (m *checkedSendFakeMux) SendChecked(target, expectedSessionID, text string, enter bool, verify mux.PaneVerifier) error {
+	if m.onSend != nil {
+		m.onSend()
+	}
 	p, ok := mux.SessionPane(m.inv.Panes, target)
 	if !ok {
 		return fmt.Errorf("pane %q not found", target)
@@ -878,6 +890,9 @@ func (m *checkedSendFakeMux) SendChecked(target, expectedSessionID, text string,
 }
 
 func (m *checkedSendFakeMux) InterruptChecked(target, expectedSessionID string, verify mux.PaneVerifier) error {
+	if m.onSend != nil {
+		m.onSend()
+	}
 	p, ok := mux.SessionPane(m.inv.Panes, target)
 	if !ok {
 		return fmt.Errorf("pane %q not found", target)
@@ -927,5 +942,53 @@ func TestSendSwitchedCodexThreadSucceedsThroughCheckedSender(t *testing.T) {
 	}
 	if err := svc.Send(t.Context(), SendOptions{ID: oldID, Text: "stale", Enter: true}); err == nil {
 		t.Fatal("expected send to old thread after Codex thread switch to fail")
+	}
+
+	cm.sent = nil
+	cm.screens[p.ID] = "Approve command? [y/n]"
+	if err := svc.Send(t.Context(), SendOptions{ID: oldID, Text: "y", Enter: true}); err == nil || len(cm.sent) != 0 {
+		t.Fatalf("expected Codex approval prompt without footer to reject old thread send, err=%v sent=%v", err, cm.sent)
+	}
+	cm.screens[p.ID] = "Welcome to Codex"
+	if err := svc.Send(t.Context(), SendOptions{ID: oldID, Text: "hi", Enter: true}); err == nil || len(cm.sent) != 0 {
+		t.Fatalf("expected Codex home screen without footer to reject old thread send, err=%v sent=%v", err, cm.sent)
+	}
+	cm.screenErr = errors.New("capture-pane failed")
+	if err := svc.Send(t.Context(), SendOptions{ID: oldID, Text: "hi", Enter: true}); err == nil || len(cm.sent) != 0 {
+		t.Fatalf("expected Codex ReadScreen failure to reject send, err=%v sent=%v", err, cm.sent)
+	}
+
+	nativeLoc := mux.Location{Instance: "100:1", SessionID: "$0", WindowID: "@2"}
+	piPane := mux.Pane{ID: "%9", Cmd: "pi", Agent: "pi", PID: 500, Locator: "work:2.0", Location: nativeLoc}
+	nativeMux := &checkedSendFakeMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:   t.TempDir(),
+				Windows: map[string]mux.LocationRecord{nativeLoc.Key(): {Location: nativeLoc}},
+				Panes:   []mux.Pane{piPane},
+			},
+			screens: map[string]string{"%9": "pi ready"},
+		},
+	}
+	nativeSvc := New(Options{
+		Mux:           nativeMux,
+		LoadConfig:    func() (config.Config, error) { return config.Default(), nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	snap, err := nativeSvc.Snapshot(t.Context(), ListOptions{})
+	if err != nil || len(snap.Sessions) != 1 || !strings.HasPrefix(snap.Sessions[0].ID, "pane-") {
+		t.Fatalf("expected one native Pi session, snap=%+v err=%v", snap.Sessions, err)
+	}
+	nativeID := snap.Sessions[0].ID
+	nativeMux.onSend = func() {
+		nativeMux.inv.Panes[0].Cmd = "claude"
+		nativeMux.inv.Panes[0].Agent = "claude"
+		nativeMux.inv.Panes[0].PID = 600
+		nativeMux.inv.Panes[0].SessionID = "claude-replacement"
+		nativeMux.inv.Panes[0].Tag = "claude-replacement"
+	}
+	if err := nativeSvc.Send(t.Context(), SendOptions{ID: nativeID, Text: "do not hit claude", Enter: true}); err == nil || len(nativeMux.sent) != 0 {
+		t.Fatalf("expected native Pi send to reject replacement Claude process, err=%v sent=%v", err, nativeMux.sent)
 	}
 }

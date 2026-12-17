@@ -2741,4 +2741,162 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 			t.Fatalf("expected first local entry archived during execution inventory to abort, res=%+v wins=%d", res, len(rm.winCalls))
 		}
 	})
+
+	t.Run("confirmed-split-preserved-when-remote-sibling-unchecked", func(t *testing.T) {
+		scope := "tmux:/tmp/r5-split-preserve.sock"
+		splitCfg := testRestoreConfig(t)
+		splitCfg.Hosts = []config.Host{{Name: "hosta", Transport: "ssh host-a", Shell: "posix"}}
+		oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+		curW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "dev"}
+		oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 2, ID: "%1", Cwd: repo}, "hosta/sess-1", "ssh", false, now)
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 3, ID: "%2", Cwd: repo}, "local-split", "claude", false, now)
+		if _, err := mux.RememberLocations(oldInv); err != nil {
+			t.Fatal(err)
+		}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Origin:   curW,
+					Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+					DeadPanes: []mux.Pane{
+						{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 4001, Dead: true},
+					},
+				},
+			},
+		}
+		svc := New(Options{
+			LoadConfig: func() (config.Config, error) { return splitCfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{{Details: session.Details{ID: "local-split", Harness: "claude", Dir: repo}}}
+			},
+			FetchPeer: func(_ context.Context, h config.Host) (wire.Report, error) {
+				return wire.Report{SchemaVersion: wire.SchemaVersion, Hostname: h.Name, Sessions: []wire.Session{{Details: session.Details{ID: "sess-1", Harness: "codex"}}}}, nil
+			},
+		})
+		preview, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var confSplit []RestoreConfirmation
+		for _, e := range preview.Restorable {
+			if e.SessionID == "local-split" {
+				if e.Action != RestoreSplitTarget {
+					t.Fatalf("expected local-split offered as split_target in preview, got %+v", e)
+				}
+				confSplit = append(confSplit, RestoreConfirmation{
+					SessionID:     e.SessionID,
+					Action:        e.Action,
+					Target:        e.Target,
+					PaneID:        e.PaneID,
+					PaneIndex:     e.PaneIndex,
+					Yolo:          e.Yolo,
+					Subagent:      e.Subagent,
+					PriorInstance: e.PriorInstance,
+				})
+			}
+		}
+		if len(confSplit) != 1 {
+			t.Fatalf("expected local-split in preview, got %+v", preview.Restorable)
+		}
+		res, err := svc.Restore(context.Background(), RestoreOptions{
+			StaggerMS:  -1,
+			SessionIDs: []string{"local-split"},
+			Confirmed:  confSplit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Restored != 1 || len(rm.placeCalls) != 1 || len(rm.paneCalls) != 0 {
+			t.Fatalf("expected confirmed local-split restored as split_target, res=%+v splits=%d panes=%d", res, len(rm.placeCalls), len(rm.paneCalls))
+		}
+	})
+
+	t.Run("newer-codex-footer-overrides-older-resume-command", func(t *testing.T) {
+		scope := "tmux:/tmp/r5-scrollback-order.sock"
+		curW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "codex"}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Origin:   curW,
+					Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+					DeadPanes: []mux.Pane{
+						{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 5001, Dead: true},
+					},
+				},
+			},
+			scrollbacks: map[string]string{
+				"%10": "$ codex resume 019ee000-0000-7000-8000-000000000001\nold output\n──────────────────────\ngpt-5.4 high · " + repo + " · Archived Newer Thread\nuser@host % ",
+			},
+		}
+		svc := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: "019ee000-0000-7000-8000-000000000001", Harness: "codex", Dir: repo, Title: "Older Thread"}},
+					{Details: session.Details{ID: "019ee000-0000-7000-8000-000000000002", Harness: "codex", Dir: repo, Title: "Archived Newer Thread", Archived: true}},
+				}
+			},
+		})
+		plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Restorable) != 0 {
+			t.Fatalf("expected newer archived Codex footer to override older codex resume A, got %+v", plan.Restorable)
+		}
+	})
+
+	t.Run("older-ssh-success-cannot-override-newer-failed-refresh", func(t *testing.T) {
+		remCfg := testRestoreConfig(t)
+		remCfg.Hosts = []config.Host{{Name: "devbox", Transport: "ssh devbox", Shell: "posix"}}
+		call1Started := make(chan struct{})
+		releaseCall1 := make(chan struct{})
+		var calls atomic.Int32
+		svc := New(Options{
+			LoadConfig:    func() (config.Config, error) { return remCfg, nil },
+			Mux:           &fakeMux{active: true},
+			IndexSessions: func(config.Config) []session.Session { return nil },
+			FetchPeer: func(_ context.Context, h config.Host) (wire.Report, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					close(call1Started)
+					<-releaseCall1
+					return wire.Report{SchemaVersion: wire.SchemaVersion, Hostname: h.Name, Sessions: []wire.Session{{Details: session.Details{ID: "rem-9", Harness: "codex"}}}}, nil
+				}
+				return wire.Report{}, errors.New("ssh offline")
+			},
+		})
+		svc.peers.entries["devbox"] = &peerSnapshot{
+			status:      "online",
+			ownerKind:   "ssh",
+			ownerTarget: sshTargetKey(remCfg.Hosts[0]),
+			lastFetched: time.Now().Add(-time.Hour),
+			nextRefresh: time.Now().Add(-59 * time.Minute),
+		}
+		hostByName := map[string]config.Host{"devbox": remCfg.Hosts[0]}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			svc.ensureRemotePeerHostForRestore(context.Background(), remCfg, hostByName, "devbox", true)
+		}()
+		<-call1Started
+		if _, ok2 := svc.ensureRemotePeerHostForRestore(context.Background(), remCfg, hostByName, "devbox", true); ok2 {
+			t.Fatal("expected newer failing SSH refresh to return unverified")
+		}
+		close(releaseCall1)
+		wg.Wait()
+		if _, okCached := svc.ensureRemotePeerHostForRestore(context.Background(), remCfg, hostByName, "devbox", false); okCached {
+			t.Fatal("older SSH success overrode newer failed refresh")
+		}
+	})
 }

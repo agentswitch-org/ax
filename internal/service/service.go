@@ -2076,6 +2076,8 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	targetID := id
 	expectedSessionID := ""
 	harnessNames := cfg.HarnessNames()
+	var origNativePane mux.Pane
+	isNativeTarget := false
 	if _, inspectable := m.(mux.Inspector); inspectable {
 		p, err := discoverSessionPane(m, sessions, harnessNames, id)
 		if err != nil {
@@ -2087,6 +2089,9 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 		targetID = p.ID
 		if !adopt.IsNativeID(id) {
 			expectedSessionID = id
+		} else {
+			origNativePane = p
+			isNativeTarget = true
 		}
 	} else if err != nil {
 		return err
@@ -2095,6 +2100,10 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	if expectedSessionID != "" {
 		verify = func(p mux.Pane) error {
 			return adopt.VerifyPaneSession(m, p, expectedSessionID, harnessNames)
+		}
+	} else if isNativeTarget {
+		verify = func(p mux.Pane) error {
+			return adopt.VerifyNativePane(origNativePane, p, harnessNames)
 		}
 	}
 	if opts.Interrupt {
