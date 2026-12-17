@@ -74,6 +74,7 @@ type Pane struct {
 	rootPID                       int
 	Dead                          bool
 	SessionVerified               bool
+	fgRejected                    bool
 }
 
 func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
@@ -418,7 +419,7 @@ func (p Pane) harnessForConfig(names map[string]bool, harnesses []config.Harness
 	if p.Agent != "" {
 		return p.Agent
 	}
-	if p.Shell() {
+	if p.fgRejected || p.Shell() {
 		return ""
 	}
 	if cmd := filepath.Base(p.Cmd); !interpreter(cmd) && names[cmd] {
@@ -533,7 +534,7 @@ func paneCmdMayOwnTag(p Pane, names map[string]bool) bool {
 }
 
 func paneCmdMayOwnTagForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
-	if isInteractiveShell(p.Cmd) {
+	if p.fgRejected || isInteractiveShell(p.Cmd) {
 		return false
 	}
 	if p.Cmd == "" || p.Agent != "" {
@@ -558,10 +559,16 @@ func interpreterScriptArg(bin string, args []string) (string, bool) {
 }
 
 func interpreterScriptArgIndex(bin string, args []string) (string, int) {
-	base := normalizeExecBase(bin)
+	base := interpreterFamily(bin)
+	if base == "" {
+		base = normalizeExecBase(bin)
+	}
 	subcommandSkipped := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "-" {
+			return "", -1
+		}
 		if arg == "--" {
 			if i+1 < len(args) {
 				return args[i+1], i + 1
@@ -571,7 +578,7 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 		flag, _, hasEq := strings.Cut(arg, "=")
 		shortAttached := len(arg) > 2 && arg[0] == '-' && arg[1] != '-'
 		switch base {
-		case "python", "python3":
+		case "python":
 			if flag == "-c" || flag == "-m" || (shortAttached && strings.ContainsAny(arg[1:], "cm")) {
 				return "", -1
 			}
@@ -588,6 +595,17 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 			}
 			switch flag {
 			case "-I", "-r", "-C", "-F", "-K", "--encoding", "--external-encoding", "--internal-encoding":
+				if !hasEq {
+					i++
+				}
+				continue
+			}
+		case "perl":
+			if flag == "-e" || flag == "-E" || (shortAttached && (arg[1] == 'e' || arg[1] == 'E')) {
+				return "", -1
+			}
+			switch flag {
+			case "-I", "-M", "-m":
 				if !hasEq {
 					i++
 				}
@@ -716,7 +734,14 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 			if name := strings.TrimSpace(h.Name); name != "" && !interpreter(name) && !isInteractiveShell(name) {
 				m.names[name] = true
 			}
-		} else if !strings.HasPrefix(strings.ToLower(fmtTrim), "adapter:") {
+		} else if strings.HasPrefix(strings.ToLower(fmtTrim), "adapter:") {
+			if name := strings.TrimSpace(h.Name); name != "" {
+				delete(m.otherNonAdapterNames, name)
+				if name == "agy" {
+					delete(m.otherNonAdapterNames, "antigravity")
+				}
+			}
+		} else {
 			if name := strings.TrimSpace(h.Name); name != "" && !interpreter(name) && !isInteractiveShell(name) {
 				m.otherNonAdapterNames[name] = true
 			}
@@ -1163,12 +1188,44 @@ func (tmux) inventory(sock string) (Inventory, error) {
 	return inv, nil
 }
 
-func interpreter(cmd string) bool {
-	switch filepath.Base(cmd) {
-	case "node", "bun", "deno", "python", "python3", "ruby":
-		return true
+func isVersionSuffix(s string) bool {
+	if s == "" || s[0] < '0' || s[0] > '9' {
+		return false
 	}
-	return false
+	prevDot := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			if prevDot || i == len(s)-1 {
+				return false
+			}
+			prevDot = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+		prevDot = false
+	}
+	return true
+}
+
+func interpreterFamily(cmd string) string {
+	base := normalizeExecBase(cmd)
+	switch base {
+	case "node", "bun", "deno", "python", "ruby", "perl":
+		return base
+	}
+	for _, fam := range []string{"python", "node", "ruby", "perl"} {
+		if rest, ok := strings.CutPrefix(base, fam); ok && isVersionSuffix(rest) {
+			return fam
+		}
+	}
+	return ""
+}
+
+func interpreter(cmd string) bool {
+	return interpreterFamily(cmd) != ""
 }
 
 func (tmux) Focus(window string) error {

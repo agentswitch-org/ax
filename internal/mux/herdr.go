@@ -1153,8 +1153,11 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 			if fresh {
 				return active != "" && active == agent, false
 			}
-			if active != "" {
-				return active == agent, false
+			if active == agent {
+				return true, false
+			}
+			if launch == agent || rawTag == agent {
+				return false, true
 			}
 		}
 	}

@@ -3119,6 +3119,45 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 		if len(planDoubleSpace.Restorable) != 0 {
 			t.Fatalf("expected genuine newer footer with double-spaced path to stop fallback to older thread, got %+v", planDoubleSpace.Restorable)
 		}
+
+		rm.scrollbacks["%10"] = "› Please do not resume " + olderID + "\nuser@host % "
+		planComposerResume, err := svcOtherDir.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planComposerResume.Restorable) != 0 {
+			t.Fatalf("expected composer text with resume UUID not to restore session, got %+v", planComposerResume.Restorable)
+		}
+
+		rm.scrollbacks["%10"] = repo + " $ echo related run · " + olderID + "\nuser@host % "
+		planShellPrompt, err := svcOtherDir.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planShellPrompt.Restorable) != 0 {
+			t.Fatalf("expected shell prompt line with path and UUID not to restore session, got %+v", planShellPrompt.Restorable)
+		}
+
+		revShort := "019cc111-2222-7333-8444-555555555555"
+		revDouble := "019cc222-2222-7333-8444-555555555555"
+		svcTitles := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: revShort, Harness: "codex", Dir: repo, Title: "Review"}},
+					{Details: session.Details{ID: revDouble, Harness: "codex", Dir: repo, Title: "Review  API"}},
+				}
+			},
+		})
+		rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Review  API\nuser@host % "
+		planTitleSpace, err := svcTitles.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planTitleSpace.Restorable) != 1 || planTitleSpace.Restorable[0].SessionID != revDouble {
+			t.Fatalf("expected double-spaced title footer to match Review  API (%s), got %+v", revDouble, planTitleSpace.Restorable)
+		}
 	})
 
 	t.Run("duplicate-saved-panes-for-same-session-do-not-strand-other-session", func(t *testing.T) {

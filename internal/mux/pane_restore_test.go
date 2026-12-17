@@ -1736,3 +1736,100 @@ func TestCodexRoundFourteenHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundFifteenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("tmux-fg-argv-overrides-stale-tag-and-identifies-untagged-and-blocks-viewer-native", func(t *testing.T) {
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+
+		tagged := Pane{ID: "%1", Cmd: "node", Start: "node /opt/pi/pi --session-id sess-a", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&tagged, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&tagged, "901 500 500 node /opt/pi/pi --session-id sess-b\n", names, harnesses, "")
+		if tagged.SessionID != "sess-b" {
+			t.Fatalf("expected foreground argv --session-id sess-b to override stale tag sess-a, got %q", tagged.SessionID)
+		}
+
+		untagged := Pane{ID: "%2", Cmd: "node", Start: "node /opt/pi/pi --session-id sess-b", Tag: "", SessionID: "sess-b", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&untagged, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&untagged, "902 500 500 node /opt/pi/pi --session-id sess-b\n", names, harnesses, "")
+		if untagged.SessionID != "sess-b" {
+			t.Fatalf("expected untagged interpreter pane to recover sess-b from foreground argv, got %q", untagged.SessionID)
+		}
+
+		viewer := Pane{ID: "%3", Cmd: "node", Start: "node /opt/pi/pi --session-id sess-a", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&viewer, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&viewer, "903 500 500 node /opt/viewer/cli.js\n", names, harnesses, "")
+		if viewer.Harness(names) != "" || paneCmdMayOwnTagForConfig(viewer, names, harnesses) {
+			t.Fatalf("expected rejected node viewer not to retain historical Pi harness or tag ownership, harness=%q", viewer.Harness(names))
+		}
+
+		ambig := Pane{ID: "%4", Cmd: "node", Start: "node /opt/pi/pi --session-id sess-a", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&ambig, names, harnesses, nil)
+		isAmbig := applyTmuxForegroundListingStatusForConfig(&ambig, "904 500 500 node /opt/pi/pi\n905 500 500 node /opt/pi/pi\n", names, harnesses, "")
+		if !isAmbig || ambig.SessionID != "" || ambig.Harness(names) != "" {
+			t.Fatalf("expected ambiguous Pi listing to report ambiguous=true and clear identity, ambig=%v SessionID=%q Harness=%q", isAmbig, ambig.SessionID, ambig.Harness(names))
+		}
+	})
+
+	t.Run("stdin-dash-and-versioned-python-and-adapter-claude-codex", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"},
+			{Name: "py-agent", Format: "pi", Launch: "python3.12 /opt/agent.py"},
+			{Name: "codex-js", Format: "codex", Launch: "node /opt/codex/cli.js"},
+			{Name: "claude", Format: "adapter:claude"},
+		}
+		names := map[string]bool{"pi": true, "py-agent": true, "node": true, "python3.12": true, "codex-js": true, "codex": true, "claude": true}
+
+		if got := sessionIDFromCmdForConfig("node - /opt/pi/pi --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected node - stdin mode not to treat /opt/pi/pi as executing script, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("python3.12 - /opt/agent.py --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected python3.12 - stdin mode not to treat /opt/agent.py as executing script, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("python3.12 -I viewer.py /opt/agent.py --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected versioned python3.12 viewer.py not to bypass script matching, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("python3.12 -I /opt/agent.py --session sess-a", names, harnesses); got != "sess-a" {
+			t.Fatalf("expected versioned python3.12 /opt/agent.py to match sess-a, got %q", got)
+		}
+
+		p := Pane{ID: "%5", Cmd: "node", Start: "node /opt/codex/cli.js", Agent: "claude", SessionID: "sess-a"}
+		if !isCodexPaneForConfig(p, names, harnesses) {
+			t.Fatal("expected adapter:claude relabeling node /opt/codex/cli.js still to match isCodexPaneForConfig")
+		}
+	})
+
+	t.Run("expired-pi-heartbeat-other-session-fails-closed-as-unverified", func(t *testing.T) {
+		piPID := os.Getpid()
+		if live.ProcessStartedAt(piPID).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		launchA := "019cc000-1111-7222-8333-444444444444"
+		otherB := "019dd000-1111-7222-8333-444444444444"
+		if err := live.StartDirect(launchA, piPID, "pi --extension /tmp/pi-tui/route.ts --session-id "+launchA); err != nil {
+			t.Fatal(err)
+		}
+		piRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui")
+		if err := os.MkdirAll(piRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		routeFile := filepath.Join(piRouteDir, strconv.Itoa(piPID))
+		if err := os.WriteFile(routeFile, []byte(launchA+"\t"+otherB), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-20 * time.Second)
+		if err := os.Chtimes(routeFile, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		p := Pane{ID: "p-pi-exp", PID: piPID, Cmd: "pi", Agent: "pi", Start: "pi --session-id " + launchA}
+		raw := herdrPane{ID: "p-pi-exp", Agent: "pi", Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte(launchA))}}
+		owns, unverified := herdrPaneOwnsSessionStatus(p, raw, launchA, map[string]bool{"pi": true}, nil, nil, live.Snapshot())
+		if owns || !unverified {
+			t.Fatalf("expected expired Pi heartbeat recording B to return unverified=true for launch A, got owns=%v unverified=%v", owns, unverified)
+		}
+	})
+}

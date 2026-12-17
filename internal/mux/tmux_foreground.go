@@ -250,10 +250,18 @@ func applyTmuxForegroundListing(p *Pane, listing string, names map[string]bool, 
 }
 
 func applyTmuxForegroundListingForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) {
-	pid, name := foregroundClientForConfig(listing, p.Cmd, names, harnesses, attach)
+	_ = applyTmuxForegroundListingStatusForConfig(p, listing, names, harnesses, attach)
+}
+
+func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) bool {
+	pid, name, fgArgs, ambiguous := foregroundClientStatusForConfig(listing, p.Cmd, names, harnesses, attach)
 	if name == "" {
-		return
+		if (interpreter(p.Cmd) || isOpenCodePaneForConfig(*p, names, harnesses)) && attach == "" {
+			p.fgRejected = true
+		}
+		return ambiguous
 	}
+	p.fgRejected = false
 	origOpenCode := isOpenCodePaneForConfig(*p, names, harnesses)
 	origCodex := isCodexPaneForConfig(*p, names, harnesses)
 	origHarness := p.harnessForConfig(names, harnesses)
@@ -262,15 +270,32 @@ func applyTmuxForegroundListingForConfig(p *Pane, listing string, names map[stri
 	nowCodex := isCodexPaneForConfig(*p, names, harnesses)
 	harnessSwitched := (origOpenCode && !nowOpenCode) ||
 		(origHarness != "" && origHarness != name && !(origOpenCode && nowOpenCode) && !(origCodex && nowCodex))
-	if harnessSwitched && attach == "" {
-		p.SessionID = ""
-		if nowOpenCode && p.PID > 0 {
-			if id, observed := live.OpenCodeRoute(p.PID); observed {
+	if attach == "" {
+		fgSessionID := sessionIDFromCmdForConfig(fgArgs, names, harnesses)
+		if nowOpenCode {
+			if harnessSwitched {
+				p.SessionID = ""
+				if p.PID > 0 {
+					if id, observed := live.OpenCodeRoute(p.PID); observed {
+						p.SessionID = id
+					}
+				}
+			} else if id, observed := live.OpenCodeRoute(p.PID); observed {
 				p.SessionID = id
+			} else if fgSessionID != "" {
+				p.SessionID = fgSessionID
+			} else {
+				p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
 			}
+		} else if name == "grok" {
+			p.SessionID = ""
+		} else if fgSessionID != "" {
+			p.SessionID = fgSessionID
+		} else if harnessSwitched {
+			p.SessionID = ""
+		} else if p.SessionID == "" && !strings.Contains(p.Tag, "/") {
+			p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
 		}
-	} else if nowOpenCode || (p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && name != "grok") {
-		p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
 	}
 	if attach != "" {
 		attachFields := strings.Fields(attach)
@@ -283,6 +308,7 @@ func applyTmuxForegroundListingForConfig(p *Pane, listing string, names map[stri
 			p.SessionID, p.AgentName = p.Tag, host+" · "+label
 		}
 	}
+	return false
 }
 
 func runPSForTTYs(ttys []string, withTTYCol bool) (string, error) {
@@ -342,8 +368,8 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 			}
 			return
 		}
-		applyTmuxForegroundListingForConfig(&panes[w.idx], listing, names, harnesses, w.attach)
-		if w.isOpenCode && panes[w.idx].Agent == "" {
+		ambig := applyTmuxForegroundListingStatusForConfig(&panes[w.idx], listing, names, harnesses, w.attach)
+		if (w.isOpenCode && panes[w.idx].Agent == "") || (w.isInterp && ambig) {
 			markUnverified(panes[w.idx].Tag)
 		}
 	}
@@ -357,6 +383,9 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 		if i >= len(ttys) || !strings.HasPrefix(ttys[i], "/dev/") {
 			if attach != "" || isOC || isInterp {
 				markUnverified(panes[i].Tag)
+			}
+			if (isOC || isInterp) && attach == "" {
+				panes[i].fgRejected = true
 			}
 			continue
 		}
@@ -424,6 +453,9 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 		if byErr[w.tty] {
 			if w.attach != "" || w.isOpenCode || w.isInterp {
 				markUnverified(panes[w.idx].Tag)
+			}
+			if (w.isOpenCode || w.isInterp) && w.attach == "" {
+				panes[w.idx].fgRejected = true
 			}
 			continue
 		}
@@ -520,6 +552,11 @@ func foregroundClient(listing, paneCmd string, names map[string]bool, attach str
 }
 
 func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string) {
+	pid, agent, _, _ := foregroundClientStatusForConfig(listing, paneCmd, names, harnesses, attach)
+	return pid, agent
+}
+
+func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, bool) {
 	if harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
 			harnesses = cfg.Harnesses
@@ -527,6 +564,7 @@ func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, h
 	}
 	var pid int
 	var agent string
+	var fgArgs string
 	attachCmd := ""
 	if af := strings.Fields(attach); len(af) > 0 {
 		attachCmd = filepath.Base(af[0])
@@ -580,10 +618,13 @@ func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, h
 			continue
 		}
 		n, err := strconv.Atoi(f[1])
-		if err != nil || n <= 0 || pid != 0 {
-			return 0, ""
+		if err != nil || n <= 0 {
+			return 0, "", "", false
 		}
-		pid, agent = n, name
+		if pid != 0 {
+			return 0, "", "", true
+		}
+		pid, agent, fgArgs = n, name, f[4]
 	}
-	return pid, agent
+	return pid, agent, fgArgs, false
 }
