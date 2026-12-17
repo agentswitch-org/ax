@@ -155,16 +155,8 @@ func DisplayPhase(r Runtime) string {
 func Ephemeral(parent string) bool { return parent != "" }
 
 func IsYolo(cmd string) bool {
-	commands, err := shell.Commands(strings.TrimPrefix(cmd, "& "))
-	if err != nil {
-		return false
-	}
-	for _, argv := range commands {
-		if yoloArgv(argv) {
-			return true
-		}
-	}
-	return false
+	argv, ok := shell.FinalCommand(strings.TrimPrefix(cmd, "& "))
+	return ok && yoloArgv(argv)
 }
 
 func yoloArgv(argv []string) bool {

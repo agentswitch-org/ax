@@ -2062,16 +2062,48 @@ func isPrecededByResumeHint(lines []string, idx int) bool {
 	return false
 }
 
+func isOpaqueScrollbackAgentCommand(raw []string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	bin := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[0])), ".exe")
+	switch bin {
+	case "codex", "claude", "pi", "grok", "opencode", "agy", "antigravity":
+		if len(raw) == 2 {
+			switch raw[1] {
+			case "--version", "-V", "--help", "-h", "version", "help":
+				return false
+			}
+		}
+		return true
+	case "ax":
+		if len(raw) >= 2 {
+			switch raw[1] {
+			case "attach", "resume", "new", "open":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 	cmdText, hasPrompt := stripScrollbackPromptPrefix(line)
 	if cmdText == "" {
 		return nil, hasPrompt, false
 	}
-	commands, safe, err := shell.ScrollbackResumeCommands(cmdText)
-	if err != nil || len(commands) == 0 {
+	commands, safe, opaque, err := shell.ScrollbackResumeCommands(cmdText)
+	if err != nil {
+		return nil, hasPrompt, false
+	}
+	if opaque {
+		return nil, hasPrompt, true
+	}
+	if len(commands) == 0 {
 		return nil, hasPrompt, false
 	}
 	var ids []string
+	sawUnresolvedAgent := false
 	names := map[string]bool{
 		"codex": true, "claude": true, "pi": true, "grok": true,
 		"opencode": true, "agy": true, "antigravity": true, "ax": true,
@@ -2088,7 +2120,14 @@ func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 			if !slices.Contains(ids, id) {
 				ids = append(ids, id)
 			}
+			continue
 		}
+		if isOpaqueScrollbackAgentCommand(raw) {
+			sawUnresolvedAgent = true
+		}
+	}
+	if sawUnresolvedAgent {
+		return nil, hasPrompt, true
 	}
 	if len(ids) == 0 {
 		return nil, hasPrompt, false
@@ -2471,11 +2510,11 @@ func finalShellArgv(start string) []string {
 	if strings.TrimSpace(start) == "" {
 		return nil
 	}
-	commands, err := shell.RawCommands(start)
-	if err != nil || len(commands) == 0 {
+	argv, ok := shell.FinalRawCommand(start)
+	if !ok || len(argv) == 0 {
 		return nil
 	}
-	return commands[len(commands)-1]
+	return argv
 }
 
 func remoteAttachTailMatches(rest []string, hc config.Host, remoteID string) bool {

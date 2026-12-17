@@ -80,11 +80,11 @@ func finalRawShellArgv(start string) []string {
 	if strings.TrimSpace(start) == "" {
 		return nil
 	}
-	commands, err := shell.RawCommands(start)
-	if err != nil || len(commands) == 0 {
+	argv, ok := shell.FinalRawCommand(start)
+	if !ok || len(argv) == 0 {
 		return nil
 	}
-	return commands[len(commands)-1]
+	return argv
 }
 
 func startMatchesFullTransport(start string, fields []string, h config.Host, remoteID string) bool {
@@ -862,26 +862,27 @@ func registeredEntryMatchesArgv(entryCmd string, fgArgv []string) bool {
 	if len(fgArgv) == 0 {
 		return false
 	}
-	cmds, err := shell.Commands(entryCmd)
-	if err != nil || len(cmds) == 0 {
+	cmd, ok := shell.FinalCommand(entryCmd)
+	if !ok || len(cmd) == 0 {
 		return false
 	}
-	launchArgs := unwrapEnvFields(cmds[len(cmds)-1])
-	if len(launchArgs) == 0 {
+	launchArgs := unwrapEnvFields(cmd)
+	fgArgs := unwrapEnvFields(fgArgv)
+	if len(launchArgs) == 0 || len(launchArgs) != len(fgArgs) {
 		return false
 	}
-	if filepath.Base(fgArgv[0]) != filepath.Base(launchArgs[0]) {
+	if filepath.Base(fgArgs[0]) != filepath.Base(launchArgs[0]) {
 		return false
 	}
-	return slices.Equal(fgArgv[1:], launchArgs[1:])
+	return slices.Equal(fgArgs[1:], launchArgs[1:])
 }
 
 func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
-	cmds, err := shell.Commands(entryCmd)
-	if err != nil || len(cmds) == 0 {
+	cmd, ok := shell.FinalCommand(entryCmd)
+	if !ok || len(cmd) == 0 {
 		return false
 	}
-	launchArgs := unwrapEnvFields(cmds[len(cmds)-1])
+	launchArgs := unwrapEnvFields(cmd)
 	if len(launchArgs) == 0 {
 		return false
 	}
@@ -899,30 +900,23 @@ func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
 		post = launchArgs[2:]
 	}
 	if len(post) != 0 {
-		if len(post) != 2 {
-			return false
-		}
-		switch post[0] {
-		case "--session-id", "--session", "--resume", "--conversation", "-r":
-			if post[1] == "" || strings.HasPrefix(post[1], "-") {
-				return false
-			}
-		default:
-			return false
-		}
+		return false
 	}
 	trimmedRaw := strings.TrimSpace(rawArgs)
 	if trimmedRaw == "" {
 		return false
 	}
-	if trimmedRaw == strings.Join(launchArgs, " ") {
-		return true
+	if len(launchArgs) == 1 {
+		if strings.ContainsAny(trimmedRaw, " \t") {
+			return false
+		}
+		return filepath.Base(trimmedRaw) == bin
 	}
-	firstTok, rest, _ := strings.Cut(trimmedRaw, " ")
-	if filepath.Base(firstTok) != bin {
+	firstTok, rest, found := strings.Cut(trimmedRaw, " ")
+	if !found || filepath.Base(firstTok) != bin {
 		return false
 	}
-	return strings.TrimSpace(rest) == strings.Join(launchArgs[1:], " ")
+	return rest == launchArgs[1]
 }
 
 func harnessFromRegisteredPID(paneTag string, pid int, rawArgs string, names map[string]bool, harnesses []config.Harness) string {
@@ -936,11 +930,11 @@ func harnessFromRegisteredPID(paneTag string, pid int, rawArgs string, names map
 	if !registeredEntryMatchesFlattenedArgs(entry.Cmd, rawArgs) {
 		return ""
 	}
-	cmds, err := shell.Commands(entry.Cmd)
-	if err != nil || len(cmds) == 0 {
+	cmd, ok := shell.FinalCommand(entry.Cmd)
+	if !ok || len(cmd) == 0 {
 		return ""
 	}
-	args := unwrapEnvFields(cmds[len(cmds)-1])
+	args := unwrapEnvFields(cmd)
 	if len(args) == 0 {
 		return ""
 	}
@@ -1045,14 +1039,10 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 		var argv []string
 		exactArgv := false
 		if realArgv := processArgvFn(n); len(realArgv) > 0 {
-			joinedReal := strings.TrimSpace(strings.Join(realArgv, " "))
-			if joinedReal == rawArgs || (len(psFields) > 0 && filepath.Base(realArgv[0]) == filepath.Base(psFields[0])) {
-				argv = realArgv
-				rawArgs = joinedReal
-				exactArgv = true
-			}
-		}
-		if !exactArgv {
+			argv = realArgv
+			rawArgs = strings.TrimSpace(strings.Join(realArgv, " "))
+			exactArgv = true
+		} else {
 			argv = psFields
 		}
 		if len(argv) == 0 {

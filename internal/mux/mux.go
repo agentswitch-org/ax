@@ -75,6 +75,7 @@ type Pane struct {
 	Dead                          bool
 	SessionVerified               bool
 	fgRejected                    bool
+	unverifiedStart               bool
 }
 
 func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
@@ -966,6 +967,9 @@ func paneSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Ha
 	}
 	if p.Tag != "" && (!checkStale || paneCmdMayOwnTagForConfig(p, names, harnesses)) {
 		return p.Tag
+	}
+	if p.unverifiedStart {
+		return ""
 	}
 	id := sessionIDFromCmdForConfig(p.Start, names, harnesses)
 	if p.Tag != "" && id == p.Tag && (!checkStale || paneCmdMayOwnTagForConfig(p, names, harnesses) || isInteractiveShell(p.Cmd)) {

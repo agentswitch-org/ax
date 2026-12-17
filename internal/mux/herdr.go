@@ -274,6 +274,14 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 			inv.Origin, inv.OriginPane = pane.Location, pane.ID
 		}
 		rawByID[pane.ID] = pane
+		if pane.unverifiedStart {
+			if cand := sessionIDFromFlattenedPSForConfig(pane.Start, names, cfg.Harnesses); cand != "" {
+				if inv.unverifiedTags == nil {
+					inv.unverifiedTags = map[string]bool{}
+				}
+				inv.unverifiedTags[cand] = true
+			}
+		}
 		panes = append(panes, pane)
 	}
 	inv.Finalize(panes, names, cfg.Harnesses)
@@ -553,7 +561,18 @@ func herdrVerifiedProcessArgv(pane Pane, procArgv []string) []string {
 
 func herdrPaneCmdSessionID(pane Pane, procArgv []string, names map[string]bool, harnesses []config.Harness) string {
 	if exactArgv := herdrVerifiedProcessArgv(pane, procArgv); len(exactArgv) > 0 {
-		return sessionIDFromArgvForConfig(exactArgv, names, harnesses)
+		if sid := sessionIDFromArgvForConfig(exactArgv, names, harnesses); sid != "" {
+			return sid
+		}
+		if pane.PID > 0 && semverBinaryName(normalizeExecBase(exactArgv[0])) && herdrCmdMatchesAgent(pane, "claude", names) {
+			if sid, ok := sessionIDFromFlagArgsForConfig("claude", false, exactArgv[1:], harnesses, false); ok && sid != "" {
+				return sid
+			}
+		}
+		return ""
+	}
+	if pane.unverifiedStart {
+		return ""
 	}
 	if sid := sessionIDFromCmdForConfig(pane.Start, names, harnesses); sid != "" {
 		return sid
@@ -671,6 +690,8 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 	if exactArgv := herdrVerifiedProcessArgv(pane, procArgv); len(exactArgv) > 0 {
 		pane.Start = quoteShellArgv(exactArgv)
 		procArgv = exactArgv
+	} else if strings.TrimSpace(pane.Start) != "" {
+		pane.unverifiedStart = true
 	}
 	if strictProcessInfo && pane.PID <= 0 {
 		pane.Agent, pane.AgentStatus = "", ""
@@ -696,17 +717,21 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 		return pane
 	}
 	cmdID := herdrPaneCmdSessionID(pane, procArgv, names, nil)
+	unverifiedCmdID := ""
+	if pane.unverifiedStart {
+		unverifiedCmdID = sessionIDFromFlattenedPSForConfig(pane.Start, names, nil)
+	}
 	if cmdID != "" && !isOpenCodePane(pane, names) && pane.Agent != "grok" {
 		pane.SessionID = cmdID
 	}
-	if entry, ok := running[tag]; ok && live.Running(entry) && (pane.PID == 0 || pane.PID == entry.PID) && (cmdID == "" || cmdID == tag) {
+	if entry, ok := running[tag]; ok && live.Running(entry) && (pane.PID == 0 || pane.PID == entry.PID) && (cmdID == "" || cmdID == tag) && (unverifiedCmdID == "" || unverifiedCmdID == tag) {
 		pane.Tag = tag
 		if pane.PID == 0 {
 			pane.PID, pane.Cmd = entry.PID, cmp.Or(p.Agent, filepath.Base(entry.Cmd))
 		}
 	}
 	if session := herdrReportedID(p); session != "" && !strings.Contains(tag, "/") && pane.Agent != "" && (pane.PID == 0 || pane.Harness(names) != "") {
-		if cmdID == "" || cmdID == session {
+		if (cmdID == "" || cmdID == session) && (unverifiedCmdID == "" || unverifiedCmdID == session) {
 			pane.Tag = session
 			pane.Cmd = cmp.Or(pane.Agent, pane.Cmd)
 		}
@@ -1258,6 +1283,16 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 	cmdID := herdrPaneCmdSessionID(pane, nil, names, harnesses)
 	if cmdID != "" {
 		return cmdID == agent, false
+	}
+	if pane.unverifiedStart {
+		if cand := sessionIDFromFlattenedPSForConfig(pane.Start, names, harnesses); cand != "" {
+			if cand != agent {
+				return false, false
+			}
+			if repID == "" {
+				return false, true
+			}
+		}
 	}
 	if entry, ok := running[agent]; ok && live.Running(entry) && pane.PID > 0 && pane.PID == entry.PID {
 		return true, false

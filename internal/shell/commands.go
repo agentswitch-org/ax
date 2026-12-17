@@ -77,9 +77,15 @@ func DirectCommand(source string) ([]string, bool) {
 }
 
 func shellDashCScript(argv []string) (string, bool, bool) {
+	script, _, hasDashC, noexec := shellDashCScriptIdx(argv)
+	return script, hasDashC, noexec
+}
+
+func shellDashCScriptIdx(argv []string) (string, int, bool, bool) {
 	noexec := false
 	hasDashC := false
 	script := ""
+	scriptIdx := -1
 	for i := 1; i < len(argv); i++ {
 		arg := argv[i]
 		if arg == "--" || arg == "-" || (!strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "+")) {
@@ -139,15 +145,24 @@ func shellDashCScript(argv []string) (string, bool, bool) {
 			if hasDashC {
 				if i+1 < len(argv) {
 					script = argv[i+1]
+					scriptIdx = i + 1
 				}
 				break
 			}
 		}
 	}
-	return script, hasDashC, noexec
+	return script, scriptIdx, hasDashC, noexec
 }
 
 func unwrapBuiltinOrCommand(argv []string) ([]string, bool) {
+	idx, ok := unwrapBuiltinOrCommandIdx(argv)
+	if !ok {
+		return nil, false
+	}
+	return argv[idx:], true
+}
+
+func unwrapBuiltinOrCommandIdx(argv []string) (int, bool) {
 	i := 0
 	for i < len(argv) {
 		base := filepath.Base(argv[i])
@@ -167,7 +182,7 @@ func unwrapBuiltinOrCommand(argv []string) ([]string, bool) {
 					break
 				}
 				if strings.ContainsAny(arg[1:], "vV") {
-					return nil, false
+					return 0, false
 				}
 				i++
 			}
@@ -176,9 +191,123 @@ func unwrapBuiltinOrCommand(argv []string) ([]string, bool) {
 		break
 	}
 	if i >= len(argv) {
-		return nil, false
+		return 0, false
 	}
-	return argv[i:], true
+	return i, true
+}
+
+func unwrapExecCommandIdx(argv []string) (int, bool) {
+	if len(argv) == 0 || filepath.Base(argv[0]) != "exec" {
+		return 0, false
+	}
+	i := 1
+	for i < len(argv) {
+		if argv[i] == "--" {
+			i++
+			break
+		}
+		if argv[i] == "-a" && i+1 < len(argv) {
+			i += 2
+			continue
+		}
+		if argv[i] == "-c" || argv[i] == "-l" {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(argv) {
+		return 0, false
+	}
+	return i, true
+}
+
+func wordHasCommandSubst(word *syntax.Word) bool {
+	if word == nil {
+		return false
+	}
+	found := false
+	syntax.Walk(word, func(node syntax.Node) bool {
+		switch node.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func isSafeTmuxSetupArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	subcmds := 0
+	expectSubcmd := true
+	for _, arg := range args {
+		if arg == ";" {
+			if expectSubcmd {
+				return false
+			}
+			expectSubcmd = true
+			continue
+		}
+		if expectSubcmd {
+			if arg != "set-option" && arg != "set-hook" {
+				return false
+			}
+			subcmds++
+			expectSubcmd = false
+		}
+	}
+	return subcmds > 0 && !expectSubcmd
+}
+
+func isSafeLaunchSetupCall(call *syntax.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	for _, as := range call.Assigns {
+		if as.Value != nil && wordHasCommandSubst(as.Value) {
+			return false
+		}
+	}
+	for _, w := range call.Args {
+		if wordHasCommandSubst(w) {
+			return false
+		}
+	}
+	if len(call.Args) == 0 {
+		return len(call.Assigns) > 0
+	}
+	first, ok := staticWord(call.Args[0])
+	if !ok {
+		return false
+	}
+	switch filepath.Base(first) {
+	case "cd", "pushd", "export", "unset", "true", ":":
+		return true
+	case "tmux":
+		args := make([]string, len(call.Args)-1)
+		for i, w := range call.Args[1:] {
+			args[i] = literalWord(w)
+		}
+		return isSafeTmuxSetupArgs(args)
+	}
+	return false
+}
+
+func isSafeLaunchSetupStmt(stmt *syntax.Stmt) bool {
+	if stmt == nil || stmt.Cmd == nil || stmt.Background || stmt.Negated {
+		return false
+	}
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.BinaryCmd:
+		return cmd.Op == syntax.AndStmt && isSafeLaunchSetupStmt(cmd.X) && isSafeLaunchSetupStmt(cmd.Y)
+	case *syntax.CallExpr:
+		return isSafeLaunchSetupCall(cmd)
+	}
+	return false
 }
 
 func callEnablesNoexec(argv []string) bool {
@@ -235,92 +364,181 @@ func callEnablesNoexec(argv []string) bool {
 	return noexec
 }
 
-func ScrollbackResumeCommands(source string) ([][]string, bool, error) {
+func ScrollbackResumeCommands(source string) ([][]string, bool, bool, error) {
 	return scrollbackResumeCommands(source, 0)
 }
 
-func scrollbackResumeCommands(source string, depth int) ([][]string, bool, error) {
+func unwrapExecEnvPrefixesIdx(argv []string) int {
+	i := 0
+	for i < len(argv) {
+		switch filepath.Base(argv[i]) {
+		case "env":
+			i++
+			for i < len(argv) {
+				if argv[i] == "--" {
+					i++
+					break
+				}
+				if (argv[i] == "-u" || argv[i] == "-C" || argv[i] == "--unset" || argv[i] == "--chdir") && i+1 < len(argv) {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(argv[i], "-") || strings.Contains(argv[i], "=") {
+					i++
+					continue
+				}
+				break
+			}
+		case "nohup":
+			i++
+			for i < len(argv) && (argv[i] == "--" || strings.Contains(argv[i], "=")) {
+				i++
+			}
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scrollbackResumeCommands(source string, depth int) ([][]string, bool, bool, error) {
 	if depth > 8 {
-		return nil, false, fmt.Errorf("shell command nesting exceeds 8")
+		return nil, false, false, fmt.Errorf("shell command nesting exceeds 8")
 	}
 	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	var result [][]string
 	safe := true
-	var walkStmt func(stmt *syntax.Stmt, stopped *bool)
-	var walkCmd func(cmd syntax.Command, stopped *bool)
-	walkStmt = func(stmt *syntax.Stmt, stopped *bool) {
+	opaque := false
+	var walkStmt func(stmt *syntax.Stmt, stopped *bool, afterExec *bool)
+	var walkCmd func(cmd syntax.Command, stopped *bool, afterExec *bool)
+	walkStmt = func(stmt *syntax.Stmt, stopped *bool, afterExec *bool) {
 		if err != nil || *stopped || stmt == nil || stmt.Cmd == nil {
 			return
 		}
-		walkCmd(stmt.Cmd, stopped)
+		if *afterExec {
+			safe = false
+		}
+		walkCmd(stmt.Cmd, stopped, afterExec)
 	}
-	walkCmd = func(cmd syntax.Command, stopped *bool) {
+	walkCmd = func(cmd syntax.Command, stopped *bool, afterExec *bool) {
 		if err != nil || *stopped || cmd == nil {
 			return
 		}
 		switch node := cmd.(type) {
 		case *syntax.BinaryCmd:
 			switch node.Op {
-			case syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
+			case syntax.Pipe, syntax.PipeAll:
 				safe = false
+				lStop, lExec := false, false
+				rStop, rExec := false, false
+				walkStmt(node.X, &lStop, &lExec)
+				walkStmt(node.Y, &rStop, &rExec)
+			case syntax.OrStmt:
+				safe = false
+				walkStmt(node.X, stopped, afterExec)
+				rStop, rExec := false, false
+				walkStmt(node.Y, &rStop, &rExec)
 			case syntax.AndStmt:
-				if !isSafePreResumeStmt(node.X) {
+				if isSafePreResumeStmt(node.X) {
+					walkStmt(node.X, stopped, afterExec)
+					walkStmt(node.Y, stopped, afterExec)
+				} else {
 					safe = false
+					walkStmt(node.X, stopped, afterExec)
+					rStop, rExec := false, false
+					walkStmt(node.Y, &rStop, &rExec)
 				}
+			default:
+				walkStmt(node.X, stopped, afterExec)
+				walkStmt(node.Y, stopped, afterExec)
 			}
-			walkStmt(node.X, stopped)
-			walkStmt(node.Y, stopped)
 		case *syntax.Block:
 			for _, s := range node.Stmts {
-				walkStmt(s, stopped)
+				walkStmt(s, stopped, afterExec)
 			}
 		case *syntax.Subshell:
-			subStopped := false
+			subStopped, subAfterExec := false, false
 			for _, s := range node.Stmts {
-				walkStmt(s, &subStopped)
+				walkStmt(s, &subStopped, &subAfterExec)
 			}
 		case *syntax.TimeClause:
-			walkStmt(node.Stmt, stopped)
+			walkStmt(node.Stmt, stopped, afterExec)
 		case *syntax.IfClause:
 			safe = false
 			for cur := node; cur != nil; cur = cur.Else {
-				condStopped := false
+				condStopped, condExec := false, false
 				for _, s := range cur.Cond {
-					walkStmt(s, &condStopped)
+					walkStmt(s, &condStopped, &condExec)
 				}
-				thenStopped := false
+				thenStopped, thenExec := false, false
 				for _, s := range cur.Then {
-					walkStmt(s, &thenStopped)
+					walkStmt(s, &thenStopped, &thenExec)
 				}
 			}
 		case *syntax.WhileClause:
 			safe = false
-			condStopped := false
+			condStopped, condExec := false, false
 			for _, s := range node.Cond {
-				walkStmt(s, &condStopped)
+				walkStmt(s, &condStopped, &condExec)
 			}
-			doStopped := false
+			doStopped, doExec := false, false
 			for _, s := range node.Do {
-				walkStmt(s, &doStopped)
+				walkStmt(s, &doStopped, &doExec)
 			}
 		case *syntax.ForClause:
 			safe = false
-			doStopped := false
+			doStopped, doExec := false, false
 			for _, s := range node.Do {
-				walkStmt(s, &doStopped)
+				walkStmt(s, &doStopped, &doExec)
 			}
 		case *syntax.CaseClause:
 			safe = false
 			for _, item := range node.Items {
-				itemStopped := false
+				itemStopped, itemExec := false, false
 				for _, s := range item.Stmts {
-					walkStmt(s, &itemStopped)
+					walkStmt(s, &itemStopped, &itemExec)
 				}
 			}
 		case *syntax.CallExpr:
+			walkWordSubsts := func(word *syntax.Word) {
+				if word == nil {
+					return
+				}
+				syntax.Walk(word, func(n syntax.Node) bool {
+					switch sub := n.(type) {
+					case *syntax.CmdSubst:
+						beforeLen := len(result)
+						subStop, subExec := false, false
+						for _, s := range sub.Stmts {
+							walkStmt(s, &subStop, &subExec)
+						}
+						if len(result) > beforeLen {
+							safe = false
+						}
+						return false
+					case *syntax.ProcSubst:
+						beforeLen := len(result)
+						subStop, subExec := false, false
+						for _, s := range sub.Stmts {
+							walkStmt(s, &subStop, &subExec)
+						}
+						if len(result) > beforeLen {
+							safe = false
+						}
+						return false
+					}
+					return true
+				})
+			}
+			for _, as := range node.Assigns {
+				walkWordSubsts(as.Value)
+			}
+			for _, word := range node.Args {
+				walkWordSubsts(word)
+			}
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {
 				argv[i] = literalWord(word)
@@ -329,107 +547,376 @@ func scrollbackResumeCommands(source string, depth int) ([][]string, bool, error
 				*stopped = true
 				return
 			}
-			if unwrapped, ok := unwrapBuiltinOrCommand(argv); ok {
+			idx, ok := unwrapBuiltinOrCommandIdx(argv)
+			if !ok {
+				return
+			}
+			unwrapped := argv[idx:]
+			unwrappedWords := node.Args[idx:]
+			execRel, isExec := unwrapExecCommandIdx(unwrapped)
+			if isExec {
+				*afterExec = true
+				unwrapped = unwrapped[execRel:]
+				unwrappedWords = unwrappedWords[execRel:]
+				if _, lit := staticWord(unwrappedWords[0]); !lit {
+					safe = false
+					opaque = true
+					return
+				}
+			} else {
 				switch filepath.Base(unwrapped[0]) {
 				case "eval":
 					safe = false
 					evalArgs := unwrapped[1:]
+					evalWords := unwrappedWords[1:]
 					if len(evalArgs) > 0 && evalArgs[0] == "--" {
 						evalArgs = evalArgs[1:]
+						evalWords = evalWords[1:]
 					}
-					if joined := strings.TrimSpace(strings.Join(evalArgs, " ")); joined != "" {
-						if nested, _, nErr := scrollbackResumeCommands(joined, depth+1); nErr == nil {
-							result = append(result, nested...)
+					allLit := true
+					for _, w := range evalWords {
+						if _, lit := staticWord(w); !lit {
+							allLit = false
+							break
 						}
 					}
+					if !allLit {
+						opaque = true
+						return
+					}
+					if joined := strings.TrimSpace(strings.Join(evalArgs, " ")); joined != "" {
+						nested, _, nestedOpaque, nErr := scrollbackResumeCommands(joined, depth+1)
+						if nErr != nil {
+							opaque = true
+							return
+						}
+						if nestedOpaque {
+							opaque = true
+						}
+						result = append(result, nested...)
+					}
 					return
-				case "exit", "return", "source", ".":
+				case "source", ".":
+					safe = false
+					opaque = true
+					return
+				case "exit", "return":
 					safe = false
 					return
 				}
 			}
-			if nested, ok := nestedShellScriptArg(argv); ok {
-				nestedCmds, nestedSafe, nErr := scrollbackResumeCommands(nested, depth+1)
-				if nErr != nil {
-					err = nErr
+			if script, scriptIdx, hasDashC, noexec := nestedShellScriptWordIdx(unwrapped, true); hasDashC && !noexec {
+				if scriptIdx >= 0 {
+					if _, lit := staticWord(unwrappedWords[scriptIdx]); !lit {
+						safe = false
+						opaque = true
+						return
+					}
+					if script != "" {
+						nestedCmds, nestedSafe, nestedOpaque, nErr := scrollbackResumeCommands(script, depth+1)
+						if nErr != nil {
+							err = nErr
+							return
+						}
+						if !nestedSafe {
+							safe = false
+						}
+						if nestedOpaque {
+							opaque = true
+						}
+						result = append(result, nestedCmds...)
+						return
+					}
+				}
+			}
+			if cmdOff := unwrapExecEnvPrefixesIdx(unwrapped); cmdOff < len(unwrappedWords) {
+				if _, lit := staticWord(unwrappedWords[cmdOff]); !lit {
+					safe = false
+					opaque = true
 					return
 				}
-				if !nestedSafe {
-					safe = false
-				}
-				result = append(result, nestedCmds...)
-				return
 			}
-			result, err = argvCommands(argv, depth, result)
+			result, err = argvCommands(unwrapped, depth, result)
 		default:
 			safe = false
+		}
+	}
+	stopped, afterExec := false, false
+	for _, s := range file.Stmts {
+		walkStmt(s, &stopped, &afterExec)
+	}
+	return result, safe, opaque, err
+}
+
+func IsSafeScrollbackResumeSyntax(source string) bool {
+	_, safe, opaque, err := scrollbackResumeCommands(source, 0)
+	return err == nil && safe && !opaque
+}
+
+func nestedShellScriptWordIdx(argv []string, unwrapWrappers bool) (string, int, bool, bool) {
+	i := 0
+	for i < len(argv) {
+		switch filepath.Base(argv[i]) {
+		case "exec":
+			i++
+			for i < len(argv) {
+				if argv[i] == "--" {
+					i++
+					break
+				}
+				if argv[i] == "-a" && i+1 < len(argv) {
+					i += 2
+					continue
+				}
+				if argv[i] == "-c" || argv[i] == "-l" {
+					i++
+					continue
+				}
+				break
+			}
+		case "env":
+			if !unwrapWrappers {
+				return "", -1, false, false
+			}
+			i++
+			for i < len(argv) {
+				if argv[i] == "--" {
+					i++
+					break
+				}
+				if (argv[i] == "-u" || argv[i] == "-C" || argv[i] == "--unset" || argv[i] == "--chdir") && i+1 < len(argv) {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(argv[i], "-") || strings.Contains(argv[i], "=") {
+					i++
+					continue
+				}
+				break
+			}
+		case "command":
+			if !unwrapWrappers {
+				return "", -1, false, false
+			}
+			rel, ok := unwrapBuiltinOrCommandIdx(argv[i:])
+			if !ok {
+				return "", -1, false, false
+			}
+			i += rel
+		case "nohup":
+			if !unwrapWrappers {
+				return "", -1, false, false
+			}
+			i++
+			for i < len(argv) && (argv[i] == "--" || strings.Contains(argv[i], "=")) {
+				i++
+			}
+		case "sh", "bash", "zsh", "dash", "ksh":
+			script, relIdx, hasDashC, noexec := shellDashCScriptIdx(argv[i:])
+			if relIdx >= 0 {
+				return script, i + relIdx, hasDashC, noexec
+			}
+			return script, -1, hasDashC, noexec
+		default:
+			return "", -1, false, false
+		}
+	}
+	return "", -1, false, false
+}
+
+func FinalCommand(source string) ([]string, bool) {
+	argv, ok, err := finalCommand(source, false, 0)
+	if err != nil || !ok {
+		return nil, false
+	}
+	return argv, true
+}
+
+func FinalRawCommand(source string) ([]string, bool) {
+	argv, ok, err := finalCommand(source, true, 0)
+	if err != nil || !ok {
+		return nil, false
+	}
+	return argv, true
+}
+
+func finalCommand(source string, raw bool, depth int) ([]string, bool, error) {
+	if depth > 8 {
+		return nil, false, fmt.Errorf("shell command nesting exceeds 8")
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
+	if err != nil {
+		return nil, false, err
+	}
+	var main []string
+	seenMain := false
+	indeterminate := false
+	var walkStmt func(stmt *syntax.Stmt, stopped *bool)
+	var walkCmd func(cmd syntax.Command, stopped *bool)
+	walkStmt = func(stmt *syntax.Stmt, stopped *bool) {
+		if err != nil || indeterminate || *stopped || stmt == nil || stmt.Cmd == nil {
+			return
+		}
+		if stmt.Background || stmt.Negated {
+			indeterminate = true
+			return
+		}
+		walkCmd(stmt.Cmd, stopped)
+	}
+	walkCmd = func(cmd syntax.Command, stopped *bool) {
+		if err != nil || indeterminate || *stopped || cmd == nil {
+			return
+		}
+		switch node := cmd.(type) {
+		case *syntax.BinaryCmd:
+			if node.Op == syntax.AndStmt && !seenMain && isSafeLaunchSetupStmt(node.X) {
+				walkStmt(node.X, stopped)
+				walkStmt(node.Y, stopped)
+				return
+			}
+			indeterminate = true
+		case *syntax.Block:
+			for _, s := range node.Stmts {
+				walkStmt(s, stopped)
+			}
+		case *syntax.TimeClause:
+			walkStmt(node.Stmt, stopped)
+		case *syntax.CallExpr:
+			plainArgv := make([]string, len(node.Args))
+			for i, word := range node.Args {
+				plainArgv[i] = literalWord(word)
+			}
+			if callEnablesNoexec(plainArgv) {
+				*stopped = true
+				return
+			}
+			if len(node.Args) == 0 {
+				if !seenMain && isSafeLaunchSetupCall(node) {
+					return
+				}
+				indeterminate = true
+				return
+			}
+			if !seenMain && isSafeLaunchSetupCall(node) {
+				return
+			}
+			if seenMain {
+				indeterminate = true
+				return
+			}
+			if idx, ok := unwrapBuiltinOrCommandIdx(plainArgv); ok {
+				switch filepath.Base(plainArgv[idx]) {
+				case "eval", "exit", "return", "source", ".":
+					indeterminate = true
+					return
+				}
+			}
+			if raw {
+				if len(node.Assigns) == 0 {
+					if script, scriptIdx, hasDashC, noexec := nestedShellScriptWordIdx(plainArgv, false); hasDashC || noexec {
+						if noexec {
+							return
+						}
+						if scriptIdx < 0 {
+							indeterminate = true
+							return
+						}
+						if _, lit := staticWord(node.Args[scriptIdx]); !lit {
+							indeterminate = true
+							return
+						}
+						if script == "" {
+							return
+						}
+						subMain, subOK, subErr := finalCommand(script, true, depth+1)
+						if subErr != nil {
+							err = subErr
+							return
+						}
+						if !subOK {
+							indeterminate = true
+							return
+						}
+						main = subMain
+						seenMain = true
+						return
+					}
+				}
+				argv := make([]string, 0, len(node.Assigns)+len(node.Args))
+				for _, as := range node.Assigns {
+					if as.Name != nil {
+						val := ""
+						if as.Value != nil {
+							val = literalWord(as.Value)
+						}
+						argv = append(argv, as.Name.Value+"="+val)
+					}
+				}
+				argv = append(argv, plainArgv...)
+				cmds, cErr := rawArgvCommands(argv, depth, nil)
+				if cErr != nil {
+					err = cErr
+					return
+				}
+				if len(cmds) == 1 {
+					main = cmds[0]
+					seenMain = true
+				} else if len(cmds) > 1 {
+					indeterminate = true
+				}
+				return
+			}
+			if script, scriptIdx, hasDashC, noexec := nestedShellScriptWordIdx(plainArgv, true); hasDashC || noexec {
+				if noexec {
+					return
+				}
+				if scriptIdx < 0 {
+					indeterminate = true
+					return
+				}
+				if _, lit := staticWord(node.Args[scriptIdx]); !lit {
+					indeterminate = true
+					return
+				}
+				if script == "" {
+					return
+				}
+				subMain, subOK, subErr := finalCommand(script, false, depth+1)
+				if subErr != nil {
+					err = subErr
+					return
+				}
+				if !subOK {
+					indeterminate = true
+					return
+				}
+				main = subMain
+				seenMain = true
+				return
+			}
+			cmds, cErr := argvCommands(plainArgv, depth, nil)
+			if cErr != nil {
+				err = cErr
+				return
+			}
+			if len(cmds) == 1 {
+				main = cmds[0]
+				seenMain = true
+			} else if len(cmds) > 1 {
+				indeterminate = true
+			}
+		default:
+			indeterminate = true
 		}
 	}
 	stopped := false
 	for _, s := range file.Stmts {
 		walkStmt(s, &stopped)
 	}
-	return result, safe, err
-}
-
-func IsSafeScrollbackResumeSyntax(source string) bool {
-	_, safe, err := scrollbackResumeCommands(source, 0)
-	return err == nil && safe
-}
-
-func nestedShellScriptArg(argv []string) (string, bool) {
-	for len(argv) > 0 {
-		switch filepath.Base(argv[0]) {
-		case "exec":
-			argv = argv[1:]
-			for len(argv) > 0 {
-				if argv[0] == "--" {
-					argv = argv[1:]
-					break
-				}
-				if argv[0] == "-a" && len(argv) >= 2 {
-					argv = argv[2:]
-					continue
-				}
-				if argv[0] == "-c" || argv[0] == "-l" {
-					argv = argv[1:]
-					continue
-				}
-				break
-			}
-		case "env":
-			argv = argv[1:]
-			for len(argv) > 0 {
-				if argv[0] == "--" {
-					argv = argv[1:]
-					break
-				}
-				if (argv[0] == "-u" || argv[0] == "-C" || argv[0] == "--unset" || argv[0] == "--chdir") && len(argv) >= 2 {
-					argv = argv[2:]
-					continue
-				}
-				if strings.HasPrefix(argv[0], "-") || strings.Contains(argv[0], "=") {
-					argv = argv[1:]
-					continue
-				}
-				break
-			}
-		case "command", "nohup":
-			argv = argv[1:]
-			for len(argv) > 0 && (argv[0] == "--" || strings.Contains(argv[0], "=")) {
-				argv = argv[1:]
-			}
-		case "sh", "bash", "zsh", "dash", "ksh":
-			script, hasDashC, noexec := shellDashCScript(argv)
-			if hasDashC && !noexec && script != "" {
-				return script, true
-			}
-			return "", false
-		default:
-			return "", false
-		}
+	if err != nil || indeterminate || !seenMain || len(main) == 0 {
+		return nil, false, err
 	}
-	return "", false
+	return main, true, nil
 }
 
 func isSafePreResumeStmt(stmt *syntax.Stmt) bool {
@@ -476,8 +963,12 @@ func rawCommands(source string, depth int) ([][]string, error) {
 		}
 		switch node := cmd.(type) {
 		case *syntax.BinaryCmd:
+			if node.Op == syntax.AndStmt && isSafeLaunchSetupStmt(node.X) {
+				walkStmt(node.X, stopped)
+				walkStmt(node.Y, stopped)
+				return
+			}
 			walkStmt(node.X, stopped)
-			walkStmt(node.Y, stopped)
 		case *syntax.Block:
 			for _, s := range node.Stmts {
 				walkStmt(s, stopped)
@@ -579,8 +1070,12 @@ func commands(source string, depth int) ([][]string, error) {
 		}
 		switch node := cmd.(type) {
 		case *syntax.BinaryCmd:
+			if node.Op == syntax.AndStmt && isSafeLaunchSetupStmt(node.X) {
+				walkStmt(node.X, stopped)
+				walkStmt(node.Y, stopped)
+				return
+			}
 			walkStmt(node.X, stopped)
-			walkStmt(node.Y, stopped)
 		case *syntax.Block:
 			for _, s := range node.Stmts {
 				walkStmt(s, stopped)

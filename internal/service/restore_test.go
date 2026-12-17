@@ -3988,6 +3988,17 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 		"$ codex resume " + idA + "\n$ sh -c 'command exit 0; codex resume " + idB + "'\n$ ",
 		"$ codex resume " + idA + "\n$ eval 'codex resume " + idB + "'\n$ ",
 		"$ codex resume " + idA + "\n$ command eval 'codex resume " + idB + "'\n$ ",
+		"$ codex resume " + idA + "\n$ next='codex resume " + idB + "'; eval \"$next\"\n$ ",
+		"$ codex resume " + idA + "\n$ sh -c 'next=\"codex resume " + idB + "\"; eval \"$next\"'\n$ ",
+		"$ codex resume " + idA + "\n$ source ./run-b.sh\n$ ",
+		"$ codex resume " + idA + "\n$ sh -c \"$next\"\n$ ",
+		"$ codex resume " + idA + "\n$ id=" + idB + "; codex resume \"$id\"\n$ ",
+		"$ sh -c 'exec /bin/true; codex resume " + idB + "'\n$ ",
+		"$ codex resume " + idA + "\n$ sh -c 'exec /bin/true; codex resume " + idB + "'\n$ ",
+		"$ codex resume " + idA + "\n$ sh -c 'command exec /bin/true; codex resume " + idB + "'\n$ ",
+		"$ codex resume " + idA + "\n$ sh -c 'false && set -n; codex resume " + idB + "'\n$ ",
+		"$ codex resume " + idA + "\n$ x=$(codex resume " + idB + ")\n$ ",
+		"$ codex resume " + idA + "\n$ env FOO=1 \"$next\"\n$ ",
 	} {
 		rm.scrollbacks["%10"] = cmd
 		planWrap, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -3995,7 +4006,25 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(planWrap.Restorable) != 0 {
-			t.Fatalf("cmd=%q: expected wrapped exit/eval to stop inference and restore neither B nor older A, got %+v", cmd, planWrap.Restorable)
+			t.Fatalf("cmd=%q: expected opaque/exec/wrapped control flow to stop inference and restore neither B nor older A, got %+v", cmd, planWrap.Restorable)
 		}
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n$ ls -la | grep foo\n$ "
+	planPipe, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planPipe.Restorable) != 1 || planPipe.Restorable[0].SessionID != idA {
+		t.Fatalf("expected non-agent pipeline after codex resume A to still restore A, got %+v", planPipe.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "$ sh -c 'cd " + repo + " && exec codex resume " + idB + "'\n$ "
+	planExecSafe, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planExecSafe.Restorable) != 1 || planExecSafe.Restorable[0].SessionID != idB {
+		t.Fatalf("expected terminal cd && exec codex resume B to restore B, got %+v", planExecSafe.Restorable)
 	}
 }

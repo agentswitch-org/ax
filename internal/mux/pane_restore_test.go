@@ -385,7 +385,7 @@ func TestHerdrRestoreWindowIgnoresExitedFallbackShellMetadata(t *testing.T) {
 					case 1:
 						res = map[string]any{"process_info": map[string]any{
 							"shell_pid":            100,
-							"foreground_processes": []map[string]any{{"pid": 200, "name": "claude", "cmdline": "claude --resume sess-exited"}},
+							"foreground_processes": []map[string]any{{"pid": 200, "name": "claude", "cmdline": "claude --resume sess-exited", "argv": []string{"claude", "--resume", "sess-exited"}}},
 						}}
 					case 2:
 						res = map[string]any{"process_info": map[string]any{
@@ -1252,6 +1252,14 @@ func TestCodexRoundElevenHardeningMux(t *testing.T) {
 
 		ocPID := os.Getpid()
 		if !live.ProcessStartedAt(ocPID).IsZero() {
+			oldArgv := processArgvFn
+			t.Cleanup(func() { processArgvFn = oldArgv })
+			processArgvFn = func(pid int) []string {
+				if pid == ocPID {
+					return []string{"/usr/local/bin/oc"}
+				}
+				return nil
+			}
 			ocRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "opencode-tui")
 			if err := os.MkdirAll(ocRouteDir, 0o700); err != nil {
 				t.Fatal(err)
@@ -1689,6 +1697,14 @@ func TestCodexRoundFourteenHardeningMux(t *testing.T) {
 		ocPID := os.Getpid()
 		if live.ProcessStartedAt(ocPID).IsZero() {
 			t.Skip("cannot read process start time")
+		}
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(pid int) []string {
+			if pid == ocPID {
+				return []string{"node", "/fixture/opencode"}
+			}
+			return nil
 		}
 		ocRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "opencode-tui")
 		if err := os.MkdirAll(ocRouteDir, 0o700); err != nil {
@@ -2389,14 +2405,24 @@ func TestCodexRoundTwentyHardeningMux(t *testing.T) {
 			t.Fatalf("expected expired OpenCode route file not to authorize flattened script match, got pane=%+v", staleViewer)
 		}
 
-		if err := live.StartDirect("sess-reg-a", pid, "node /opt/agent.js --session-id sess-reg-a"); err != nil {
+		if err := live.StartDirect("sess-reg-a", pid, "node /opt/agent.js"); err != nil {
 			t.Fatal(err)
 		}
 		regPane := Pane{ID: "%5", Cmd: "node", Start: "zsh", Tag: "sess-reg-a", SessionID: "sess-reg-a", PID: 1}
 		_, _, _ = prepareTmuxForegroundForConfig(&regPane, names, harnesses, nil)
-		applyTmuxForegroundListingForConfig(&regPane, strconv.Itoa(pid)+" 500 500 node /opt/agent.js --session-id sess-reg-a\n", names, harnesses, "")
+		applyTmuxForegroundListingForConfig(&regPane, strconv.Itoa(pid)+" 500 500 node /opt/agent.js\n", names, harnesses, "")
 		if regPane.Agent != "my-agent" || regPane.SessionID != "sess-reg-a" || regPane.fgRejected {
-			t.Fatalf("expected registered AX PID to authenticate tagged interpreter pane on BSD, got pane=%+v", regPane)
+			t.Fatalf("expected bare registered AX PID to authenticate tagged interpreter pane on BSD, got pane=%+v", regPane)
+		}
+
+		if err := live.StartDirect("sess-reg-b", pid, "node /opt/agent.js --session-id sess-reg-b"); err != nil {
+			t.Fatal(err)
+		}
+		multiArgPane := Pane{ID: "%6", Cmd: "node", Start: "zsh", Tag: "sess-reg-b", SessionID: "sess-reg-b", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&multiArgPane, names, harnesses, nil)
+		_, unvMulti := applyTmuxForegroundListingFullForConfig(&multiArgPane, strconv.Itoa(pid)+" 500 500 node /opt/agent.js --session-id sess-reg-b\n", names, harnesses, "")
+		if multiArgPane.Agent != "" || multiArgPane.SessionID != "" || !multiArgPane.fgRejected || !slices.Contains(unvMulti, "sess-reg-b") {
+			t.Fatalf("expected multi-arg registered AX PID on BSD to fail closed and mark sess-reg-b unverified, got pane=%+v unv=%v", multiArgPane, unvMulti)
 		}
 	})
 
@@ -2764,6 +2790,106 @@ func TestCodexRoundTwentyThreeHardeningMux(t *testing.T) {
 		inv.Finalize([]Pane{pane}, names, harnesses)
 		if _, okA := SessionPane(inv.Panes, "sess-a"); inv.Panes[0].SessionID != "" || okA {
 			t.Fatalf("expected prompt containing ax-restore- substring never to become SessionID sess-a, got pane=%+v okA=%v", inv.Panes[0], okA)
+		}
+	})
+}
+
+func TestCodexRoundTwentyFourHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("trailing-conditional-transport-never-validates-earlier-endpoint", func(t *testing.T) {
+		clusterA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/a kubectl exec -it pod --", RawArgv: true}
+		fieldsA, _, err := clusterA.TransportFields(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := "env KUBECONFIG=/tmp/a kubectl exec -it pod -- ax attach rem-1; if true; then env KUBECONFIG=/tmp/b kubectl exec -it pod -- ax attach rem-1; fi"
+		if startMatchesFullTransport(start, fieldsA, clusterA, "rem-1") {
+			t.Fatal("expected trailing conditional transport to invalidate earlier cluster A match")
+		}
+		p := Pane{ID: "%1", Cmd: "kubectl", Start: start, Tag: "podbox/rem-1"}
+		_, _, envUnv := prepareTmuxForegroundForConfig(&p, map[string]bool{"claude": true}, nil, []config.Host{clusterA})
+		if !envUnv {
+			t.Fatalf("expected legacy pane with trailing conditional transport to require envUnverified, got envUnv=%v", envUnv)
+		}
+	})
+
+	t.Run("exec-to-different-binary-never-falls-back-to-stale-ps", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		harnesses := []config.Harness{{Name: "agent", Format: "pi", Launch: "agent"}}
+		names := map[string]bool{"agent": true}
+		if err := live.StartDirect("sess-a", pid, "agent"); err != nil {
+			t.Fatal(err)
+		}
+		processArgvFn = func(p int) []string {
+			if p == pid {
+				return []string{"/bin/zsh"}
+			}
+			return nil
+		}
+		pane := Pane{ID: "%1", Cmd: "agent", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&pane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&pane, strconv.Itoa(pid)+" 500 500 agent\n", names, harnesses, "")
+		if pane.Agent != "" || pane.SessionID != "" || !pane.fgRejected {
+			t.Fatalf("expected exec to different binary (/bin/zsh) to override stale ps row, got pane=%+v", pane)
+		}
+	})
+
+	t.Run("herdr-cmdline-only-never-assigns-session-from-prompt", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		names := map[string]bool{"claude": true}
+		harnesses := []config.Harness{{Name: "claude", Format: "claude", Launch: "claude"}}
+		rawPrompt := herdrPane{ID: "p10", Agent: "claude"}
+		infoPrompt := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     558,
+				Name:    "claude",
+				Cmdline: "claude explain --resume sess-a",
+			}},
+		}
+		panePrompt := herdrInventoryPane(rawPrompt, infoPrompt, names, nil, nil)
+		panePrompt.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t10"}
+		invPrompt := Inventory{Windows: map[string]LocationRecord{panePrompt.Location.Key(): {Location: panePrompt.Location}}}
+		invPrompt.Finalize([]Pane{panePrompt}, names, harnesses)
+		if invPrompt.Panes[0].SessionID != "" {
+			t.Fatalf("expected Cmdline-only Herdr prompt not to assign SessionID, got pane=%+v", invPrompt.Panes[0])
+		}
+		if owns, unv := herdrPaneOwnsSessionStatus(invPrompt.Panes[0], rawPrompt, "sess-a", names, harnesses, nil, nil); owns || unv {
+			t.Fatalf("expected Cmdline-only Herdr prompt not to own or mark sess-a unverified, got owns=%v unv=%v", owns, unv)
+		}
+
+		infoReal := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{
+				PID:     559,
+				Name:    "claude",
+				Cmdline: "claude --resume sess-a",
+			}},
+		}
+		paneReal := herdrInventoryPane(rawPrompt, infoReal, names, nil, nil)
+		paneReal.Location = Location{Instance: "h1", SessionID: "w1", WindowID: "t10"}
+		invReal := Inventory{Windows: map[string]LocationRecord{paneReal.Location.Key(): {Location: paneReal.Location}}}
+		invReal.Finalize([]Pane{paneReal}, names, harnesses)
+		if invReal.Panes[0].SessionID != "" {
+			t.Fatalf("expected Cmdline-only Herdr resume without exact argv not to assign SessionID, got pane=%+v", invReal.Panes[0])
+		}
+		if owns, unv := herdrPaneOwnsSessionStatus(invReal.Panes[0], rawPrompt, "sess-a", names, harnesses, nil, nil); owns || !unv {
+			t.Fatalf("expected Cmdline-only Herdr resume to fail closed as unverified for restore dedup, got owns=%v unv=%v", owns, unv)
 		}
 	})
 }
