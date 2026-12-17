@@ -5440,3 +5440,124 @@ func TestCodexRoundThirtyFourHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundThirtyFiveHardeningMux(t *testing.T) {
+	t.Run("desktop-relocate-rejects-stale-remote-label-running-vim", func(t *testing.T) {
+		snap := desktopSnapshot{
+			Inventory: Inventory{
+				Panes: []Pane{{ID: "t1a", Cmd: "vim", Tag: "podbox/rem-1", Endpoint: "ep-a"}},
+			},
+			terminals: map[string]desktopTerminal{
+				"t1a": {
+					Address: "t1a",
+					State:   "live",
+					Labels:  map[string]string{desktopAgent: "podbox/rem-1", desktopEndpoint: "ep-a", desktopPID: "501"},
+					Foreground: &struct {
+						PID       int
+						Name, Cwd string
+						Argv      []string
+					}{PID: 502, Name: "vim", Argv: []string{"vim", "notes.md"}},
+				},
+			},
+		}
+		src := Location{Instance: "core-1", SessionID: "sp1", WindowID: "tb1"}
+		dst := Location{Instance: "core-1", SessionID: "sp2", WindowID: "tb2"}
+		err := (desktop{}).relocate(snap, "t1a", src, dst, AgentPlacement{Agent: "podbox/rem-1", Pane: "t1a", Endpoint: "ep-a"}, map[string]string{})
+		if err == nil {
+			t.Fatal("expected desktop.relocate to reject stale remote terminal now running vim")
+		}
+	})
+
+	t.Run("stale-tag-vim-not-retained-and-vim-transcript-filename-not-foreign-attach", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		hostA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
+		hostB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/b.yaml kubectl exec -it pod --", RawArgv: true}
+		epA := RemoteEndpointTag(hostA)
+
+		vimTranscript := Pane{ID: "%5", Cmd: "vim", Start: "'vim' '/tmp/rem-1.jsonl'", Tag: "podbox/rem-1", Endpoint: epA}
+		if paneLooksLikeForeignRemoteAttach(vimTranscript, "podbox/rem-1", []config.Host{hostB}) {
+			t.Fatal("expected vim opening a transcript filename containing rem-1 not to match foreign remote attach")
+		}
+
+		scope := "tmux:/tmp/r35-vim.sock"
+		loc := Location{Instance: "100:5", SessionID: "$0", Session: "work", WindowID: "@1", Window: "k8s"}
+		seed := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed.RecordPaneBinding(Pane{Location: loc, ID: "%5", Endpoint: epA, Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, time.Now().UTC())
+		if _, err := RememberLocations(seed); err != nil {
+			t.Fatal(err)
+		}
+
+		refresh := Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows:  map[string]LocationRecord{loc.Key(): {Location: loc, WindowIndex: 1}},
+			Panes:    []Pane{{Location: loc, ID: "%5", Cmd: "vim", Start: "'vim' '/tmp/rem-1.jsonl'", Tag: "podbox/rem-1", Endpoint: epA}},
+		}
+		got, err := RememberLocations(refresh)
+		if err != nil {
+			t.Fatalf("RememberLocations stale vim: %v", err)
+		}
+		if len(got[loc.Key()].Panes) != 0 {
+			t.Fatalf("expected stale vim pane with empty foreignTag not to retain exited remote record, got %+v", got[loc.Key()].Panes)
+		}
+	})
+
+	t.Run("zellij-verifies-matching-remote-transport-and-rejects-stale-vim", func(t *testing.T) {
+		sshHost := config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"}
+		kHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
+		kHostB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/b.yaml kubectl exec -it pod --", RawArgv: true}
+
+		pSSH := Pane{ID: "s/terminal_1", Locator: "s:tab.1", Tag: "devbox/rem-1", Cmd: "ssh", Start: `/bin/sh -c "exec 'ssh' '-t' 'devbox' ''\''ax'\'' '\''attach'\'' '\''rem-1'\'''"`}
+		if matched, unv := zellijPaneMatchesRemoteTransportStatus(pSSH, "devbox/rem-1", []config.Host{sshHost}); !matched || unv {
+			t.Fatalf("expected live Zellij SSH attach pane to match devbox/rem-1, got matched=%v unv=%v", matched, unv)
+		}
+
+		pKube := Pane{ID: "s/terminal_2", Locator: "s:tab.2", Tag: "podbox/rem-1", Cmd: "kubectl", Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=/etc/a.yaml' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`}
+		if matched, unv := zellijPaneMatchesRemoteTransportStatus(pKube, "podbox/rem-1", []config.Host{kHost}); !matched || unv {
+			t.Fatalf("expected live Zellij kubectl attach pane to match podbox/rem-1, got matched=%v unv=%v", matched, unv)
+		}
+		if matched, unv := zellijPaneMatchesRemoteTransportStatus(pKube, "podbox/rem-1", []config.Host{kHostB}); matched || unv {
+			t.Fatalf("expected Zellij cluster-A pane not to match repointed cluster-B host, got matched=%v unv=%v", matched, unv)
+		}
+
+		pVim := Pane{ID: "s/terminal_3", Locator: "s:tab.3", Tag: "devbox/rem-1", Cmd: "vim", Start: `/bin/sh -c "exec 'ssh' '-t' 'devbox' ''\''ax'\'' '\''attach'\'' '\''rem-1'\'''"`}
+		if matched, unv := zellijPaneMatchesRemoteTransportStatus(pVim, "devbox/rem-1", []config.Host{sshHost}); matched || unv {
+			t.Fatalf("expected Zellij pane now running vim not to match devbox/rem-1, got matched=%v unv=%v", matched, unv)
+		}
+	})
+
+	t.Run("bare-env-resolves-gnubin-on-path-for-empty-var-semantics", func(t *testing.T) {
+		gnuDir := filepath.Join(t.TempDir(), "coreutils", "libexec", "gnubin")
+		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gnuDir, "env"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", gnuDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("AX_R35_NS", "")
+		h := config.Host{Name: "podbox", Transport: "env -S 'kubectl --namespace ${AX_R35_NS} exec -it pod --'", RawArgv: true}
+		fields, _, ok := ResolveHostTransport(h, "")
+		if !ok {
+			t.Fatal("expected ResolveHostTransport to succeed with gnubin env on PATH")
+		}
+		want := []string{"env", "kubectl", "--namespace", "", "exec", "-it", "pod", "--"}
+		if !slices.Equal(fields, want) {
+			t.Fatalf("expected bare env resolved via gnubin PATH to preserve defined-empty arg %q, got %q", want, fields)
+		}
+	})
+
+	t.Run("scrollback-rejects-genv-and-env-help-flags", func(t *testing.T) {
+		for _, line := range []string{
+			"genv --help codex resume 019ff8ea-876e-7941-8aa3-1316b0cd0017",
+			"env --help codex resume 019ff8ea-876e-7941-8aa3-1316b0cd0017",
+			"env --version codex resume 019ff8ea-876e-7941-8aa3-1316b0cd0017",
+		} {
+			cmds, _, _, err := shell.ScrollbackResumeCommands(line)
+			if err == nil && len(cmds) > 0 {
+				t.Fatalf("expected %q not to emit scrollback resume commands, got %q", line, cmds)
+			}
+		}
+	})
+}

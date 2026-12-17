@@ -17,6 +17,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
 
@@ -302,6 +303,7 @@ func (zellij) Inventory() (Inventory, error) {
 		return inv, err
 	}
 	harnesses := cfg.HarnessNames()
+	hosts := hostreg.Merge(cfg.Hosts)
 	var panes []Pane
 	var firstErr error
 	for _, name := range names {
@@ -335,14 +337,95 @@ func (zellij) Inventory() (Inventory, error) {
 			if name == os.Getenv("ZELLIJ_SESSION_NAME") && strconv.Itoa(p.ID) == strings.TrimPrefix(os.Getenv("ZELLIJ_PANE_ID"), "terminal_") {
 				inv.Origin, inv.OriginPane = loc, id
 			}
-			panes = append(panes, Pane{Location: loc, ID: id,
+			pane := Pane{Location: loc, ID: id,
 				Window: name + "/" + strconv.Itoa(p.TabID), Locator: fmt.Sprintf("%s:%s.%d", name, p.TabName, p.ID),
-				Tag: tag, Cmd: command, Start: start, Cwd: p.Cwd})
+				Tag: tag, Cmd: command, Start: start, Cwd: p.Cwd}
+			if strings.Contains(tag, "/") {
+				if matched, unv := zellijPaneMatchesRemoteTransportStatus(pane, tag, hosts); matched {
+					pane.SessionID = tag
+				} else if unv {
+					if inv.unverifiedTags == nil {
+						inv.unverifiedTags = map[string]bool{}
+					}
+					inv.unverifiedTags[tag] = true
+					pane.paneUnverified = true
+				}
+			}
+			panes = append(panes, pane)
 		}
 	}
 	inv.Finalize(panes, harnesses, cfg.Harnesses)
 	inv.Complete = firstErr == nil
 	return inv, firstErr
+}
+
+func zellijPaneMatchesRemoteTransportStatus(pane Pane, agent string, hosts []config.Host) (bool, bool) {
+	if pane.Shell() {
+		return false, false
+	}
+	hostName, remoteID, isRem := strings.Cut(agent, "/")
+	if !isRem || hostName == "" || remoteID == "" {
+		return false, false
+	}
+	for _, h := range hosts {
+		if h.Name != hostName {
+			continue
+		}
+		fields, _, err := h.TransportFields(true)
+		if err != nil || len(fields) == 0 {
+			return false, false
+		}
+		expanded, usedEnv, splitOK := expandEnvSplitStringWithMeta(fields)
+		if !splitOK {
+			return false, true
+		}
+		execFields := unwrapEnvFieldsExpanded(expanded)
+		if len(execFields) == 0 {
+			return false, false
+		}
+		argv0 := envArgv0Override(fields)
+		wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(execFields[0])), ".exe")
+		gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(pane.Cmd)), ".exe")
+		cmdOK := gotBin == wantBin ||
+			(argv0 != "" && gotBin == strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")) ||
+			(hasEnvWrapper(fields) && isEnvBinaryName(gotBin))
+		if !cmdOK {
+			return false, false
+		}
+		relEnv := transportHasRelativeEnv(fields, execFields)
+		relArg := transportHasRelativeArg(execFields)
+		relWD := ""
+		if relEnv || relArg {
+			wd, wdErr := os.Getwd()
+			if wdErr != nil || wd == "" {
+				return false, true
+			}
+			relWD = effectiveTransportWD(fields, execFields, wd)
+			if pane.Cwd == "" {
+				return false, true
+			}
+			if relWD == "" || !sameCleanDir(pane.Cwd, relWD) {
+				return false, false
+			}
+		}
+		if usedEnv {
+			if startMatchesFullTransportInDir(pane.Start, expanded, h, remoteID, relWD, relEnv || relArg) {
+				return true, false
+			}
+			if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) {
+				return false, true
+			}
+			return false, false
+		}
+		if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, relEnv || relArg) {
+			return true, false
+		}
+		if !hasEnvWrapper(fields) && startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, relEnv || relArg) {
+			return true, false
+		}
+		return false, false
+	}
+	return false, false
 }
 
 func splitZellijTarget(target string) (string, string, error) {

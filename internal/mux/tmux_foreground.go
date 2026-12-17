@@ -42,7 +42,35 @@ func isEnvBinaryName(tok string) bool {
 	return bin == "env" || bin == "genv"
 }
 
-func envSplitPreservesEmptyVar(envToken string) bool {
+func lookupEnvBinaryPath(envToken string, envMap map[string]string) string {
+	tok := strings.TrimSpace(envToken)
+	if tok == "" {
+		return ""
+	}
+	if strings.ContainsAny(tok, `/\`) {
+		return filepath.Clean(tok)
+	}
+	if envMap != nil {
+		if pathVal, ok := envMap["PATH"]; ok {
+			for _, dir := range filepath.SplitList(pathVal) {
+				if dir == "" {
+					dir = "."
+				}
+				cand := filepath.Join(dir, tok)
+				if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+					return filepath.Clean(cand)
+				}
+			}
+			return ""
+		}
+	}
+	if resolved, err := exec.LookPath(tok); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return ""
+}
+
+func envSplitPreservesEmptyVar(envToken string, envMap map[string]string) bool {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(envToken))), ".exe")
 	if base == "genv" {
 		return true
@@ -50,8 +78,26 @@ func envSplitPreservesEmptyVar(envToken string) bool {
 	if runtime.GOOS == "linux" {
 		return true
 	}
-	cleaned := strings.ToLower(filepath.ToSlash(filepath.Clean(strings.TrimSpace(envToken))))
-	return strings.Contains(cleaned, "/gnubin/") || strings.Contains(cleaned, "/coreutils/")
+	isGNUPath := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		cleaned := strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+		return strings.Contains(cleaned, "/gnubin/") || strings.Contains(cleaned, "/coreutils/") || strings.HasSuffix(cleaned, "/genv")
+	}
+	if isGNUPath(envToken) {
+		return true
+	}
+	resolved := lookupEnvBinaryPath(envToken, envMap)
+	if isGNUPath(resolved) {
+		return true
+	}
+	if resolved != "" {
+		if target, err := filepath.EvalSymlinks(resolved); err == nil && isGNUPath(target) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasEnvWrapper(fields []string) bool {
@@ -283,7 +329,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 	usedEnvAny := false
 	for i < len(fields) {
 		if isEnvBinaryName(fields[i]) {
-			preserveEmpty := envSplitPreservesEmptyVar(fields[i])
+			preserveEmpty := envSplitPreservesEmptyVar(fields[i], envMap)
 			out = append(out, fields[i])
 			i++
 			pendingIgnore := false
@@ -1941,6 +1987,56 @@ func prepareTmuxForegroundWithArgvForConfig(p *Pane, names map[string]bool, harn
 	return spec.line, spec.rawArgv, needPS, envUnverified
 }
 
+func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Host, hostName string) bool {
+	argv := finalRawShellArgv(start)
+	if len(argv) < 2 {
+		return false
+	}
+	execArgv := unwrapEnvFields(argv)
+	if len(execArgv) < 2 {
+		return false
+	}
+	gotHead := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(execArgv[0]))), ".exe")
+	if cmd != "" {
+		cmdBase := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(cmd))), ".exe")
+		if cmdBase != gotHead && !isEnvBinaryName(cmdBase) && cmdBase != "sh" {
+			return false
+		}
+	}
+	for i := 1; i+2 < len(execArgv); i++ {
+		if execArgv[i+1] == "attach" && execArgv[i+2] == remoteID && isValidRemoteAttachTailArgv(execArgv[i+3:]) {
+			return true
+		}
+	}
+	matchesHostBin := gotHead == "ssh"
+	if !matchesHostBin {
+		for _, h := range hosts {
+			if h.Name != hostName {
+				continue
+			}
+			if fields, _, err := h.TransportFields(true); err == nil && len(fields) > 0 {
+				if ef := unwrapEnvFields(fields); len(ef) > 0 {
+					wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(ef[0])), ".exe")
+					if gotHead == wantBin {
+						matchesHostBin = true
+					}
+				}
+			}
+			break
+		}
+	}
+	if matchesHostBin {
+		tail := strings.TrimSpace(execArgv[len(execArgv)-1])
+		if parsed, ok := shell.DirectLiteralCommand(tail); ok && len(parsed) >= 3 && parsed[1] == "attach" && parsed[2] == remoteID && isValidRemoteAttachTailArgv(parsed[3:]) {
+			return true
+		}
+		if parsed, ok := parsePwshSimpleCommand(tail); ok && len(parsed) >= 3 && parsed[1] == "attach" && parsed[2] == remoteID && isValidRemoteAttachTailArgv(parsed[3:]) {
+			return true
+		}
+	}
+	return false
+}
+
 func paneLooksLikeForeignRemoteAttach(p Pane, sessionID string, hosts []config.Host) bool {
 	if p.Endpoint == "" {
 		return false
@@ -1958,10 +2054,10 @@ func paneLooksLikeForeignRemoteAttach(p Pane, sessionID string, hosts []config.H
 	if p.Shell() {
 		return false
 	}
-	if strings.Contains(p.Start, remoteID) || strings.Contains(p.Start, restoreWrapperMarker(sessionID)) {
-		return true
+	if strings.TrimSpace(p.Start) != "" {
+		return startHasForeignRemoteAttach(p.Start, p.Cmd, remoteID, hosts, hostName)
 	}
-	if strings.TrimSpace(p.Start) == "" && p.Cmd != "" {
+	if p.Cmd != "" {
 		gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
 		for _, h := range hosts {
 			if h.Name != hostName {

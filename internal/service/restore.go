@@ -597,6 +597,28 @@ func (s *Service) PlanRestoreFrom(
 		})
 	}
 
+	recordHasOnlyForeignEndpoint := func(rec mux.LocationRecord, id string) bool {
+		hostName, _, isRem := strings.Cut(id, "/")
+		if !isRem || hostName == "" {
+			return false
+		}
+		hc, hasHost := hostByName[hostName]
+		sawForID := false
+		for _, pr := range rec.Panes {
+			if pr.SessionID != id {
+				continue
+			}
+			sawForID = true
+			if pr.Endpoint == "" {
+				return false
+			}
+			if hasHost && mux.RemoteEndpointTagMatches(hc, pr.Endpoint, pr.Cwd) {
+				return false
+			}
+		}
+		return sawForID
+	}
+
 	for _, rec := range inv.Windows {
 		if !rec.IsTarget() {
 			continue
@@ -613,13 +635,19 @@ func (s *Service) PlanRestoreFrom(
 			seenInCurrentByOwner[owner] = map[string]bool{}
 		}
 		for _, id := range rec.Agents {
-			seenInCurrentByOwner[owner][id] = true
+			if !recordHasOnlyForeignEndpoint(rec, id) {
+				seenInCurrentByOwner[owner][id] = true
+			}
 		}
 		for _, id := range rec.Latest {
-			seenInCurrentByOwner[owner][id] = true
+			if !recordHasOnlyForeignEndpoint(rec, id) {
+				seenInCurrentByOwner[owner][id] = true
+			}
 		}
 		for _, pr := range rec.Panes {
-			seenInCurrentByOwner[owner][pr.SessionID] = true
+			if !recordHasOnlyForeignEndpoint(rec, pr.SessionID) {
+				seenInCurrentByOwner[owner][pr.SessionID] = true
+			}
 		}
 	}
 	// Also include persisted records from the current instance in seenInCurrent
@@ -635,10 +663,14 @@ func (s *Service) PlanRestoreFrom(
 				seenInCurrentByOwner[owner] = map[string]bool{}
 			}
 			for _, id := range rec.Agents {
-				seenInCurrentByOwner[owner][id] = true
+				if !recordHasOnlyForeignEndpoint(rec, id) {
+					seenInCurrentByOwner[owner][id] = true
+				}
 			}
 			for _, id := range rec.Latest {
-				seenInCurrentByOwner[owner][id] = true
+				if !recordHasOnlyForeignEndpoint(rec, id) {
+					seenInCurrentByOwner[owner][id] = true
+				}
 			}
 		}
 	}
@@ -1523,7 +1555,8 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 			if savedLoc := entry.SavedLocation.ToMux(); savedLoc.IsTarget() {
 				savedKey = savedLoc.Key()
 			}
-			if clearErr := clearRestoredPriorPane(scope, memberScopes, entry.PriorInstance, savedKey, entry.SessionID); clearErr != nil {
+			hostCfg, hasHost := hostByName[entry.Host]
+			if clearErr := clearRestoredPriorPane(scope, memberScopes, entry.PriorInstance, savedKey, entry.SessionID, placement.Endpoint, hostCfg, hasHost); clearErr != nil {
 				return res, clearErr
 			}
 		}
@@ -1568,7 +1601,7 @@ func (s *Service) DismissRestore(ctx context.Context) error {
 	return nil
 }
 
-func clearRestoredPriorPane(scope string, memberScopes map[string]string, priorInstance, savedKey, sessionID string) error {
+func clearRestoredPriorPane(scope string, memberScopes map[string]string, priorInstance, savedKey, sessionID, restoredEndpoint string, hostCfg config.Host, hasHost bool) error {
 	if scope == "" || priorInstance == "" || sessionID == "" {
 		return nil
 	}
@@ -1580,7 +1613,15 @@ func clearRestoredPriorPane(scope string, memberScopes map[string]string, priorI
 			}
 			before := len(rec.Panes)
 			rec.Panes = slices.DeleteFunc(rec.Panes, func(pr mux.PaneRecord) bool {
-				return pr.SessionID == sessionID
+				if pr.SessionID != sessionID {
+					return false
+				}
+				if restoredEndpoint != "" && pr.Endpoint != "" && pr.Endpoint != restoredEndpoint {
+					if !hasHost || !mux.RemoteEndpointTagMatches(hostCfg, pr.Endpoint, pr.Cwd) {
+						return false
+					}
+				}
+				return true
 			})
 			if len(rec.Panes) != before {
 				if savedKey != "" && k == savedKey && !slices.Contains(rec.RestoredPanes, sessionID) {

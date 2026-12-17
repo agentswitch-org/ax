@@ -72,22 +72,11 @@ func DirectCommand(source string) ([]string, bool) {
 				break
 			}
 		case "env", "genv":
-			argv = argv[1:]
-			for len(argv) > 0 {
-				if argv[0] == "--" {
-					argv = argv[1:]
-					break
-				}
-				if (argv[0] == "-u" || argv[0] == "-C" || argv[0] == "--unset" || argv[0] == "--chdir") && len(argv) >= 2 {
-					argv = argv[2:]
-					continue
-				}
-				if strings.HasPrefix(argv[0], "-") || strings.Contains(argv[0], "=") {
-					argv = argv[1:]
-					continue
-				}
-				break
+			rest, ok := unwrapEnvPrefixArgv(argv)
+			if !ok {
+				return nil, false
 			}
+			argv = rest
 		case "command", "nohup":
 			argv = argv[1:]
 			for len(argv) > 0 && (argv[0] == "--" || strings.Contains(argv[0], "=")) {
@@ -550,22 +539,11 @@ func unwrapExecEnvPrefixesIdx(argv []string) int {
 	for i < len(argv) {
 		switch filepath.Base(argv[i]) {
 		case "env", "genv":
-			i++
-			for i < len(argv) {
-				if argv[i] == "--" {
-					i++
-					break
-				}
-				if (argv[i] == "-u" || argv[i] == "-C" || argv[i] == "--unset" || argv[i] == "--chdir") && i+1 < len(argv) {
-					i += 2
-					continue
-				}
-				if strings.HasPrefix(argv[i], "-") || strings.Contains(argv[i], "=") {
-					i++
-					continue
-				}
-				break
+			rest, ok := unwrapEnvPrefixArgv(argv[i:])
+			if !ok {
+				return len(argv)
 			}
+			i = len(argv) - len(rest)
 		case "nohup":
 			i++
 			for i < len(argv) && (argv[i] == "--" || strings.Contains(argv[i], "=")) {
@@ -906,22 +884,11 @@ func nestedShellScriptWordIdx(argv []string, unwrapWrappers bool) (string, int, 
 			if !unwrapWrappers {
 				return "", -1, false, false, false, false
 			}
-			i++
-			for i < len(argv) {
-				if argv[i] == "--" {
-					i++
-					break
-				}
-				if (argv[i] == "-u" || argv[i] == "-C" || argv[i] == "--unset" || argv[i] == "--chdir") && i+1 < len(argv) {
-					i += 2
-					continue
-				}
-				if strings.HasPrefix(argv[i], "-") || strings.Contains(argv[i], "=") {
-					i++
-					continue
-				}
-				break
+			rest, ok := unwrapEnvPrefixArgv(argv[i:])
+			if !ok {
+				return "", -1, false, false, false, false
 			}
+			i = len(argv) - len(rest)
 		case "command":
 			if !unwrapWrappers {
 				return "", -1, false, false, false, false
@@ -1366,22 +1333,11 @@ func argvCommands(argv []string, depth int, result [][]string) ([][]string, erro
 				break
 			}
 		case "env", "genv":
-			argv = argv[1:]
-			for len(argv) > 0 {
-				if argv[0] == "--" {
-					argv = argv[1:]
-					break
-				}
-				if (argv[0] == "-u" || argv[0] == "-C" || argv[0] == "--unset" || argv[0] == "--chdir") && len(argv) >= 2 {
-					argv = argv[2:]
-					continue
-				}
-				if strings.HasPrefix(argv[0], "-") || strings.Contains(argv[0], "=") {
-					argv = argv[1:]
-					continue
-				}
-				break
+			rest, ok := unwrapEnvPrefixArgv(argv)
+			if !ok {
+				return result, nil
 			}
+			argv = rest
 		case "command", "nohup":
 			argv = argv[1:]
 			for len(argv) > 0 && (argv[0] == "--" || strings.Contains(argv[0], "=")) {
@@ -1399,6 +1355,83 @@ func argvCommands(argv []string, depth int, result [][]string) ([][]string, erro
 		}
 	}
 	return result, nil
+}
+
+func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
+	if len(argv) == 0 {
+		return nil, false
+	}
+	rest := argv[1:]
+	inAssigns := false
+	for len(rest) > 0 {
+		arg := rest[0]
+		if inAssigns {
+			if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+				rest = rest[1:]
+				continue
+			}
+			break
+		}
+		if arg == "--" {
+			rest = rest[1:]
+			break
+		}
+		switch arg {
+		case "-i", "-", "-0", "-v", "--ignore-environment", "--null", "--debug", "--list-signal-handling",
+			"--block-signal", "--default-signal", "--ignore-signal":
+			rest = rest[1:]
+			continue
+		case "-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0":
+			if len(rest) < 2 {
+				return nil, false
+			}
+			rest = rest[2:]
+			continue
+		}
+		if strings.HasPrefix(arg, "--unset=") ||
+			strings.HasPrefix(arg, "--chdir=") ||
+			strings.HasPrefix(arg, "--argv0=") ||
+			strings.HasPrefix(arg, "--block-signal=") ||
+			strings.HasPrefix(arg, "--default-signal=") ||
+			strings.HasPrefix(arg, "--ignore-signal=") {
+			rest = rest[1:]
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+			takesNext := false
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'i', '0', 'v':
+				case 'u', 'C', 'P', 'a':
+					if j+1 == len(arg) {
+						takesNext = true
+					}
+					j = len(arg)
+				default:
+					return nil, false
+				}
+			}
+			if takesNext {
+				if len(rest) < 2 {
+					return nil, false
+				}
+				rest = rest[2:]
+			} else {
+				rest = rest[1:]
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			return nil, false
+		}
+		if strings.Contains(arg, "=") {
+			inAssigns = true
+			rest = rest[1:]
+			continue
+		}
+		break
+	}
+	return rest, len(rest) > 0
 }
 
 func literalWord(word *syntax.Word) string {

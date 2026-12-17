@@ -390,9 +390,7 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 			}
 			id = p.ID
 		} else if id != "" {
-			if t, exists := s.terminals[id]; !exists || (wantEP != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != wantEP) {
-				return Location{}, errors.New("Herdr Desktop agent terminal endpoint changed")
-			}
+			return Location{}, errors.New("cannot verify the Herdr Desktop agent process")
 		} else {
 			if err := desktopCheckUnverified(s.Inventory, a, wantEP, endpointChanged, cfg.Harnesses, hosts); err != nil {
 				return Location{}, err
@@ -607,9 +605,7 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 			return errors.New("Herdr Desktop agent terminal endpoint changed")
 		}
 		if p, identified := SessionPane(s.Panes, agent); !identified || p.ID != id {
-			if t.Labels[desktopAgent] != agent {
-				return errors.New("cannot verify the Herdr Desktop agent process")
-			}
+			return errors.New("cannot verify the Herdr Desktop agent process")
 		}
 	} else if p, identified := SessionPane(s.Panes, agent); !identified || p.ID != id {
 		entry := live.Snapshot()[agent]

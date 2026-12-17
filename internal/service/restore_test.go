@@ -4458,3 +4458,82 @@ func TestCodexRoundThirtyTwoHardeningService(t *testing.T) {
 		t.Fatalf("expected pinned endpoint %q, got %q", wantEP, ep)
 	}
 }
+
+func TestCodexRoundThirtyFiveHardeningService(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	hostA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
+	hostB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/b.yaml kubectl exec -it pod --", RawArgv: true}
+	epA := mux.RemoteEndpointTag(hostA)
+	epB := mux.RemoteEndpointTag(hostB)
+
+	scope := "tmux:/tmp/r35-dual-clear.sock"
+	priorLoc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "k8s"}
+	now := time.Date(2026, 12, 17, 13, 20, 0, 0, time.UTC)
+
+	seed := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	seed.RecordPaneBinding(mux.Pane{Location: priorLoc, WindowIndex: 1, PaneIndex: 0, ID: "%1", Endpoint: epA, Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+	seed.RecordPaneBinding(mux.Pane{Location: priorLoc, WindowIndex: 1, PaneIndex: 1, ID: "%2", Endpoint: epB, Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+	if _, err := mux.RememberLocations(seed); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := clearRestoredPriorPane(scope, nil, "100:1", priorLoc.Key(), "podbox/rem-1", epA, hostA, true); err != nil {
+		t.Fatalf("clearRestoredPriorPane: %v", err)
+	}
+	records, err := mux.EditLocationHistory(scope, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if panes := records[priorLoc.Key()].Panes; len(panes) != 1 || panes[0].PaneID != "%2" || panes[0].Endpoint != epB {
+		t.Fatalf("expected clearing endpoint A to preserve endpoint B prior record, got %+v", panes)
+	}
+
+	curLoc := mux.Location{Instance: "200:2", SessionID: "$0", Session: "work", WindowID: "@9", Window: "k8s"}
+	curSeed := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	curSeed.RecordPaneBinding(mux.Pane{Location: curLoc, WindowIndex: 1, PaneIndex: 0, ID: "%9", Endpoint: epA, Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(time.Minute))
+	if _, err := mux.RememberLocations(curSeed); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testRestoreConfig(t)
+	cfg.Hosts = append(cfg.Hosts, hostB)
+	liveInv := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Origin:   curLoc,
+		Windows:  map[string]mux.LocationRecord{curLoc.Key(): {Location: curLoc, WindowIndex: 1, Dirs: []string{"/tmp"}}},
+		Panes: []mux.Pane{
+			{Location: curLoc, WindowIndex: 1, PaneIndex: 0, ID: "%9", Window: "@9", Locator: "work:1.0", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: epA, Cwd: "/tmp", PID: 5100},
+			{Location: curLoc, WindowIndex: 1, PaneIndex: 1, ID: "%10", Window: "@9", Locator: "work:1.1", Cmd: "zsh", Cwd: "/tmp", PID: 5101},
+		},
+	}
+	liveInv.Finalize(liveInv.Panes, cfg.HarnessNames(), cfg.Harnesses)
+
+	rm := &restoreTestMux{fakeMux: fakeMux{active: true, inv: liveInv}}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        rm,
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Sessions:      []wire.Session{{Details: session.Details{ID: "rem-1", Harness: "claude", Dir: "/tmp", Title: "Remote B"}}},
+			}, nil
+		},
+	})
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore with foreign epA open under epB config: %v", err)
+	}
+	if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != "podbox/rem-1" {
+		t.Fatalf("expected endpoint B prior record to remain restorable while foreign endpoint A pane is open, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
+	}
+
+	uuid := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
+	if id, _, _ := matchSessionFromScrollback("$ genv --help codex resume "+uuid, "/tmp", map[string]session.Session{
+		uuid: {Details: session.Details{ID: uuid, Harness: "codex", Dir: "/tmp"}},
+	}); id != "" {
+		t.Fatalf("expected genv --help scrollback line not to match session, got %q", id)
+	}
+}

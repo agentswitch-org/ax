@@ -841,7 +841,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 							} else if p.PaneIndex != old.PaneIndex {
 								continue
 							}
-							if old.Endpoint != "" && strings.Contains(old.SessionID, "/") && p.Endpoint == old.Endpoint && (p.foreignTag == old.SessionID || p.Tag == old.SessionID) {
+							if old.Endpoint != "" && strings.Contains(old.SessionID, "/") && p.Endpoint == old.Endpoint && p.foreignTag == old.SessionID {
 								return p, true
 							}
 							if isPiCand {
@@ -1287,7 +1287,7 @@ func (i *Inventory) indexPanes(panes []Pane) {
 		if p.SessionID != "" && !isNativePaneID(p.SessionID) {
 			i.RecordPaneBinding(p, p.SessionID, p.Agent, false, time.Time{})
 		}
-		if p.SessionID == "" && p.Tag != "" && p.Location.WindowID != "" {
+		if p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && p.Location.WindowID != "" {
 			key := p.Location.Key()
 			r := i.Windows[key]
 			if !slices.Contains(r.Agents, p.Tag) {
