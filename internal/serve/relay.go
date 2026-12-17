@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -265,8 +266,9 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unregister()
 
-	s.logger.Info("peer_connected", "host", assignedName)
-	defer s.logger.Info("peer_disconnected", "host", assignedName)
+	logHost := strings.ReplaceAll(strings.ReplaceAll(assignedName, "\n", ""), "\r", "")
+	s.logger.Info("peer_connected", "host", logHost)
+	defer s.logger.Info("peer_disconnected", "host", logHost)
 
 	_ = peerConn.Run(r.Context())
 }
@@ -431,15 +433,24 @@ func parseRelayUint16Param(r *http.Request, key string, def, lo, hi uint16) uint
 	if err != nil {
 		return def
 	}
-	return clampRelayUint16(v, int(lo), int(hi))
+	return clampRelayUint16(v, lo, hi)
 }
 
-func clampRelayUint16(v, lo, hi int) uint16 {
-	if v < lo {
-		v = lo
+func clampRelayUint16(v int, lo, hi uint16) uint16 {
+	if lo > hi {
+		lo, hi = hi, lo
 	}
-	if v > hi {
-		v = hi
+	if v <= int(lo) {
+		return lo
+	}
+	if v >= int(hi) {
+		return hi
+	}
+	if v < 0 {
+		return 0
+	}
+	if v > math.MaxUint16 {
+		return math.MaxUint16
 	}
 	return uint16(v)
 }

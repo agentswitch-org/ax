@@ -311,9 +311,7 @@ func tmuxWithSocket(sock string, args ...string) []string {
 	if sock == "" {
 		return args
 	}
-	out := make([]string, 0, len(args)+2)
-	out = append(out, "-S", sock)
-	return append(out, args...)
+	return append([]string{"-S", sock}, args...)
 }
 
 func RawTmuxPaneID(paneID string) (string, bool) {

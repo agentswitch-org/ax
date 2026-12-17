@@ -1506,7 +1506,7 @@ func matchUniqueCodexTitle(
 	if exactN > 1 {
 		return ""
 	}
-	prefix := title
+	var prefix string
 	if cut, ok := strings.CutSuffix(title, "…"); ok {
 		prefix = cut
 	} else if cut, ok := strings.CutSuffix(title, "..."); ok {
