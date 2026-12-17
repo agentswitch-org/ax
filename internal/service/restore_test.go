@@ -21,6 +21,14 @@ type restoreTestMux struct {
 	placeCalls      []restorePlaceCall
 	winCalls        []restoreWinCall
 	onRestoreWindow func(mux.Location, mux.AgentPlacement, bool) error
+	onInventory     func() (mux.Inventory, error)
+}
+
+func (m *restoreTestMux) Inventory() (mux.Inventory, error) {
+	if m.onInventory != nil {
+		return m.onInventory()
+	}
+	return m.fakeMux.Inventory()
 }
 
 type restorePlaceCall struct {
@@ -933,7 +941,22 @@ func TestPartialRestoreMissingTargetOffersSplitForUncheckedSibling(t *testing.T)
 	}
 
 	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].Cmd = "claude"
+	rm.inv.Panes[1].Agent = ""
+	rm.inv.Panes[1].Tag = "sess-b"
+	rm.inv.Panes[1].Start = ""
+	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
+	wrongHarnessPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("wrong-harness PlanRestore: %v", err)
+	}
+	if len(wrongHarnessPlan.Restorable) != 0 || len(wrongHarnessPlan.Skipped) != 1 || wrongHarnessPlan.Skipped[0].SessionID != "sess-a" {
+		t.Fatalf("expected claude foreground with stale codex tag to skip sess-a as busy, got restorable=%+v skipped=%+v", wrongHarnessPlan.Restorable, wrongHarnessPlan.Skipped)
+	}
+
+	rm.inv.Panes[1].SessionID = ""
 	rm.inv.Panes[1].Cmd = "vim"
+	rm.inv.Panes[1].Agent = ""
 	rm.inv.Panes[1].Tag = "sess-b"
 	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
 	vimPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -1103,5 +1126,104 @@ func TestRestorePersistsMarkerBeforeStaggerCancelAndScopesTargetAndSkipsAlreadyL
 	}
 	if got := recs2[oldOther.Key()].RestoredPanes; len(got) != 0 {
 		t.Fatalf("expected already-live no-op not to record RestoredPanes, got %v", got)
+	}
+
+	rm.onRestoreWindow = nil
+	invCalls := 0
+	rm.onInventory = func() (mux.Inventory, error) {
+		invCalls++
+		if invCalls == 2 {
+			return mux.Inventory{}, errors.New("mux inventory temporarily unavailable")
+		}
+		return rm.fakeMux.Inventory()
+	}
+	beforeWins := len(rm.winCalls)
+	res3, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1, SessionIDs: []string{"sess-c"}})
+	if err == nil || !strings.Contains(err.Error(), "temporarily unavailable") || res3.Restored != 0 || len(rm.winCalls) != beforeWins {
+		t.Fatalf("expected execution-time inventory failure to abort before launching, got res=%+v err=%v wins=%d->%d", res3, err, beforeWins, len(rm.winCalls))
+	}
+}
+
+func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/non-ssh-restore.sock"
+	now := time.Date(2026, 12, 16, 20, 30, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "k8s"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "A"}, "sess-a", "claude", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo, Title: "Pod"}, "podbox/rem-1", "ssh", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+
+	shellW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@9", Window: "shell"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   shellW,
+				Windows: map[string]mux.LocationRecord{
+					shellW.Key(): {Location: shellW, WindowIndex: 0, Dirs: []string{repo}},
+				},
+				Panes: []mux.Pane{
+					{Location: shellW, WindowIndex: 0, PaneIndex: 0, ID: "%9", Window: "@9", Locator: "work:0.0", Cmd: "zsh", Cwd: repo, PID: 4000},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	cfg.Hosts = append(cfg.Hosts, config.Host{Name: "podbox", Transport: "kubectl exec -it pod --", RawArgv: true})
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-a", Harness: "claude", Dir: repo, Title: "Session A"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1, SessionIDs: []string{"podbox/rem-1"}})
+	if err != nil || res.Restored != 1 {
+		t.Fatalf("partial Restore podbox/rem-1 failed: res=%+v err=%v", res, err)
+	}
+
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "k8s"}
+	rm.inv.Windows[newW.Key()] = mux.LocationRecord{Location: newW, WindowIndex: 1, Dirs: []string{repo}}
+	rm.inv.Panes = append(rm.inv.Panes, mux.Pane{
+		Location:    newW,
+		WindowIndex: 1,
+		PaneIndex:   0,
+		ID:          "%10",
+		Window:      "@10",
+		Locator:     "work:1.0",
+		Tag:         "podbox/rem-1",
+		Cmd:         "kubectl",
+		Start:       `/bin/sh -c "exec 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
+		Cwd:         repo,
+		PID:         4010,
+	})
+	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
+
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore kubectl sibling: %v", err)
+	}
+	if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != "sess-a" || plan.Restorable[0].Action != RestoreSplitTarget {
+		t.Fatalf("expected sess-a offered as split_target alongside kubectl sibling, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
+	}
+
+	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].Start = "kubectl logs pod"
+	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
+	logsPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore kubectl logs: %v", err)
+	}
+	if len(logsPlan.Restorable) != 0 || len(logsPlan.Skipped) != 1 || logsPlan.Skipped[0].SessionID != "sess-a" {
+		t.Fatalf("expected unrelated kubectl logs pane to skip sess-a as busy, got restorable=%+v skipped=%+v", logsPlan.Restorable, logsPlan.Skipped)
 	}
 }

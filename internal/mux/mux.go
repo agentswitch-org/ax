@@ -436,6 +436,10 @@ func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
 	return ""
 }
 
+func SessionIDFromCmd(cmd string, names map[string]bool) string {
+	return sessionIDFromCmd(cmd, names)
+}
+
 func sessionIDFromCmd(cmd string, names map[string]bool) string {
 	commands, err := shell.Commands(cmd)
 	if err != nil {

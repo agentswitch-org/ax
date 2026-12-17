@@ -2,6 +2,13 @@ package mux
 
 import (
 	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -308,5 +315,96 @@ func TestCanRestoreSplitGatesBackendsDeterministically(t *testing.T) {
 	}
 	if CanRestoreSplit(c, wrapCompositeLocation("wezterm", dst)) {
 		t.Fatal("expected composite externalMux target not to support RestoreSplit")
+	}
+}
+
+func TestHerdrRestoreWindowIgnoresExitedFallbackShellMetadata(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Herdr requires Unix sockets")
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	sockDir, err := os.MkdirTemp("/tmp", "axh-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "h.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var shellMode atomic.Bool
+	shellMode.Store(true)
+	var splitCalls atomic.Int32
+	tok := map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-exited"))}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var req struct {
+					ID     string
+					Method string
+					Params map[string]any
+				}
+				if err := json.NewDecoder(c).Decode(&req); err != nil {
+					return
+				}
+				var res any
+				switch req.Method {
+				case "session.snapshot":
+					res = map[string]any{"snapshot": map[string]any{
+						"workspaces": []map[string]any{{"workspace_id": "ws1", "label": "work"}},
+						"tabs":       []map[string]any{{"tab_id": "tab1", "workspace_id": "ws1", "label": "dev", "number": 1}},
+						"panes":      []map[string]any{{"pane_id": "p1", "workspace_id": "ws1", "tab_id": "tab1", "cwd": "/tmp", "tokens": tok}},
+					}}
+				case "pane.process_info":
+					if shellMode.Load() {
+						res = map[string]any{"process_info": map[string]any{
+							"shell_pid":            100,
+							"foreground_processes": []map[string]any{{"pid": 100, "name": "zsh", "cmdline": "-zsh"}},
+						}}
+					} else {
+						res = map[string]any{"process_info": map[string]any{
+							"shell_pid":            100,
+							"foreground_processes": []map[string]any{{"pid": 200, "name": "claude", "cmdline": "claude --resume sess-exited"}},
+						}}
+					}
+				case "layout.apply":
+					splitCalls.Add(1)
+					res = map[string]any{"layout": map[string]any{"focused_pane_id": "p2", "tab_id": "tab1", "workspace_id": "ws1"}}
+				case "pane.move":
+					res = map[string]any{"move_result": map[string]any{
+						"pane":    map[string]any{"pane_id": "p2", "workspace_id": "ws1", "tab_id": "tab1", "cwd": "/tmp", "tokens": tok},
+						"changed": true,
+					}}
+				default:
+					res = map[string]any{"ok": true}
+				}
+				_ = json.NewEncoder(c).Encode(map[string]any{"id": req.ID, "result": res})
+			}(conn)
+		}
+	}()
+
+	h := herdr{socket: sock}
+	dst := Location{Instance: sock, SessionID: "ws1", Session: "work", WindowID: "tab1", Window: "dev"}
+	err = h.RestoreWindow(dst, AgentPlacement{Agent: "sess-exited", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-exited"}, false)
+	if errors.Is(err, ErrAlreadyLive) {
+		t.Fatalf("expected exited Herdr fallback shell not to return ErrAlreadyLive")
+	}
+	if splitCalls.Load() == 0 {
+		t.Fatalf("expected exited Herdr fallback shell to trigger reopen launch, err=%v", err)
+	}
+
+	shellMode.Store(false)
+	err = h.RestoreWindow(dst, AgentPlacement{Agent: "sess-exited", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-exited"}, false)
+	if !errors.Is(err, ErrAlreadyLive) {
+		t.Fatalf("expected live Herdr claude pane to return ErrAlreadyLive, got %v", err)
 	}
 }

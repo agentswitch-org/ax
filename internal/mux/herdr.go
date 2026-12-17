@@ -186,10 +186,14 @@ func (h herdr) locations(s herdrSnapshot) Inventory {
 
 func (h herdr) Inventory() (Inventory, error) {
 	snap, err := h.snapshot()
-	inv := h.locations(snap)
 	if err != nil {
-		return inv, err
+		return h.locations(snap), err
 	}
+	return h.inventoryFromSnapshot(snap)
+}
+
+func (h herdr) inventoryFromSnapshot(snap herdrSnapshot) (Inventory, error) {
+	inv := h.locations(snap)
 	var panes []Pane
 	cfg, err := config.Load()
 	if err != nil {
@@ -665,13 +669,15 @@ func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
 		return err
 	}
 	if a.Agent != "" {
-		for _, p := range snap.Panes {
-			if herdrSession(p.Tokens) == a.Agent || herdrReportedID(p) == a.Agent {
-				if focus {
-					return h.Focus(p.ID)
-				}
-				return ErrAlreadyLive
+		inv, err := h.inventoryFromSnapshot(snap)
+		if err != nil {
+			return err
+		}
+		if pane, ok := liveSessionPane(inv, a.Agent); ok {
+			if focus {
+				return h.Focus(pane.ID)
 			}
+			return ErrAlreadyLive
 		}
 	}
 	if _, exists := h.locations(snap).Windows[dst.Key()]; exists {

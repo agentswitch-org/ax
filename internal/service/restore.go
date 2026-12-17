@@ -114,6 +114,7 @@ type RestorePlan struct {
 	PriorInstance   string           `json:"prior_instance,omitempty"`
 	Restorable      []RestoreEntry   `json:"restorable"`
 	Skipped         []RestoreSkipped `json:"skipped,omitempty"`
+	scope           string
 }
 
 // RestoreOutcome records the execution result for a single planned entry.
@@ -280,6 +281,7 @@ func (s *Service) PlanRestoreFrom(
 	if inv == nil || inv.Scope == "" {
 		return plan, nil
 	}
+	plan.scope = inv.Scope
 
 	records, err := mux.EditLocationHistory(inv.Scope, nil)
 	if err != nil {
@@ -666,7 +668,7 @@ func (s *Service) PlanRestoreFrom(
 					}
 					if liveIdx >= 0 {
 						lp := targetPanes[liveIdx]
-						if !lp.Shell() && !paneOccupiedByRestoredSibling(lp, pr.SessionID, saved, inv, paneSessionsByLocator, harnessNames) {
+						if !lp.Shell() && !paneOccupiedByRestoredSibling(lp, pr.SessionID, saved, inv, paneSessionsByLocator, harnessNames, harnessByName, sessionByKey, hostByName) {
 							reason := fmt.Sprintf("pane busy (running %s)", cmp.Or(lp.Cmd, "process"))
 							plan.Skipped = append(plan.Skipped, RestoreSkipped{
 								SessionID: pr.SessionID,
@@ -975,9 +977,15 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 	}
 
 	var inv *mux.Inventory
+	scope := plan.scope
 	if insp, ok := m.(mux.Inspector); ok {
-		if got, iErr := insp.Inventory(); iErr == nil {
-			inv = &got
+		got, iErr := insp.Inventory()
+		if iErr != nil {
+			return res, iErr
+		}
+		inv = &got
+		if inv.Scope != "" {
+			scope = inv.Scope
 		}
 	}
 
@@ -1084,12 +1092,12 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 		s.markRecentlyOpened(entry.SessionID)
 		res.Restored++
 		res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "restored"})
-		if entry.PriorInstance != "" && inv != nil && inv.Scope != "" {
+		if entry.PriorInstance != "" && scope != "" {
 			savedKey := ""
 			if savedLoc := entry.SavedLocation.ToMux(); savedLoc.IsTarget() {
 				savedKey = savedLoc.Key()
 			}
-			if clearErr := clearRestoredPriorPane(inv.Scope, entry.PriorInstance, savedKey, entry.SessionID); clearErr != nil {
+			if clearErr := clearRestoredPriorPane(scope, entry.PriorInstance, savedKey, entry.SessionID); clearErr != nil {
 				return res, clearErr
 			}
 		}
@@ -1652,14 +1660,175 @@ func currentLivePaneSessions(lp mux.Pane, inv *mux.Inventory, byLoc map[string][
 	return out
 }
 
-func paneRunningSessionProcess(lp mux.Pane, sessionID string, harnessNames map[string]bool) bool {
-	if strings.Contains(sessionID, "/") {
-		return lp.Agent == "ssh" || strings.EqualFold(filepath.Base(strings.TrimSpace(lp.Cmd)), "ssh")
-	}
-	return lp.Harness(harnessNames) != ""
+func trimExeLower(name string) string {
+	return strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(name))), ".exe")
 }
 
-func paneOccupiedByRestoredSibling(lp mux.Pane, wantSessionID string, saved mux.LocationRecord, inv *mux.Inventory, byLoc map[string][]string, harnessNames map[string]bool) bool {
+func expectedHarnessNames(harnessName string, harnessByName map[string]config.Harness) map[string]bool {
+	out := map[string]bool{}
+	add := func(v string) {
+		if k := trimExeLower(v); k != "" {
+			out[k] = true
+		}
+	}
+	add(harnessName)
+	if h, ok := harnessByName[harnessName]; ok {
+		add(h.Name)
+		if h.Format == "antigravity" {
+			add("antigravity")
+		}
+		for _, command := range []struct {
+			argv []string
+			text string
+		}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
+			commands, err := shell.ArgvCommands(command.argv)
+			if len(command.argv) == 0 {
+				commands, err = shell.Commands(command.text)
+			}
+			if err == nil && len(commands) > 0 {
+				argv := commands[len(commands)-1]
+				if len(argv) > 0 {
+					add(argv[0])
+				}
+			}
+		}
+	}
+	return out
+}
+
+func collectShellArgvs(start string, depth int) [][]string {
+	if strings.TrimSpace(start) == "" || depth > 2 {
+		return nil
+	}
+	commands, err := shell.Commands(start)
+	if err != nil {
+		return nil
+	}
+	var out [][]string
+	for _, argv := range commands {
+		if len(argv) == 0 {
+			continue
+		}
+		if argv[0] == "exec" && len(argv) > 1 {
+			argv = argv[1:]
+		}
+		out = append(out, argv)
+		bin := trimExeLower(argv[0])
+		if (bin == "sh" || bin == "bash" || bin == "zsh") && len(argv) >= 3 && argv[1] == "-c" {
+			out = append(out, collectShellArgvs(argv[2], depth+1)...)
+		}
+	}
+	return out
+}
+
+func remoteAttachTailMatches(rest []string, hc config.Host, remoteID string) bool {
+	checkSeq := func(got, want []string, yoloWord string) bool {
+		if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+			return false
+		}
+		extra := got[len(want):]
+		return len(extra) == 0 || (len(extra) == 1 && (extra[0] == "--yolo" || (yoloWord != "" && extra[0] == yoloWord)))
+	}
+	axWords := hc.AXWords("attach", remoteID)
+	yoloWords := hc.AXWords("--yolo")
+	yoloWord := ""
+	if len(yoloWords) > 0 {
+		yoloWord = yoloWords[len(yoloWords)-1]
+	}
+	plainWords := []string{cmp.Or(hc.Ax, "ax"), "attach", remoteID}
+	if checkSeq(rest, axWords, yoloWord) || checkSeq(rest, plainWords, yoloWord) {
+		return true
+	}
+	if len(rest) == 1 {
+		if inner, err := shell.Split(rest[0]); err == nil && checkSeq(inner, plainWords, "") {
+			return true
+		}
+	}
+	return false
+}
+
+func remoteAttachMatchesStart(start string, fields []string, hc config.Host, remoteID string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	wantBin := trimExeLower(fields[0])
+	for _, argv := range collectShellArgvs(start, 0) {
+		if len(argv) <= len(fields) || trimExeLower(argv[0]) != wantBin {
+			continue
+		}
+		if !slices.Equal(argv[1:len(fields)], fields[1:]) {
+			continue
+		}
+		if remoteAttachTailMatches(argv[len(fields):], hc, remoteID) {
+			return true
+		}
+	}
+	return false
+}
+
+func paneRunningSessionProcess(
+	lp mux.Pane,
+	sessionID string,
+	harnessNames map[string]bool,
+	harnessByName map[string]config.Harness,
+	sessionByKey map[string]session.Session,
+	hostByName map[string]config.Host,
+) bool {
+	if hostName, remoteID, ok := strings.Cut(sessionID, "/"); ok && hostName != "" && remoteID != "" {
+		hc, found := hostByName[hostName]
+		if !found {
+			return false
+		}
+		fields, isSSH, err := hc.TransportFields(true)
+		if err != nil || len(fields) == 0 {
+			return false
+		}
+		wantBin := trimExeLower(fields[0])
+		if trimExeLower(lp.Cmd) != wantBin && trimExeLower(lp.Agent) != wantBin {
+			return false
+		}
+		if isSSH && trimExeLower(lp.Agent) == "ssh" {
+			return true
+		}
+		if strings.Contains(lp.Start, mux.RestoreWrapperMarker(sessionID)) {
+			return true
+		}
+		return remoteAttachMatchesStart(lp.Start, fields, hc, remoteID)
+	}
+	sess, ok := sessionByKey[sessionID]
+	if !ok || strings.TrimSpace(sess.Harness) == "" {
+		return false
+	}
+	gotHarness := trimExeLower(lp.Harness(harnessNames))
+	expected := expectedHarnessNames(sess.Harness, harnessByName)
+	if gotHarness == "" || !expected[gotHarness] {
+		return false
+	}
+	if strings.TrimSpace(lp.Start) != "" {
+		if strings.Contains(lp.Start, mux.RestoreWrapperMarker(sessionID)) {
+			return true
+		}
+		if cmdID := mux.SessionIDFromCmd(lp.Start, harnessNames); cmdID != "" {
+			return cmdID == sessionID
+		}
+		if lp.Tag == sessionID {
+			return false
+		}
+	}
+	return true
+}
+
+func paneOccupiedByRestoredSibling(
+	lp mux.Pane,
+	wantSessionID string,
+	saved mux.LocationRecord,
+	inv *mux.Inventory,
+	byLoc map[string][]string,
+	harnessNames map[string]bool,
+	harnessByName map[string]config.Harness,
+	sessionByKey map[string]session.Session,
+	hostByName map[string]config.Host,
+) bool {
 	if len(saved.RestoredPanes) == 0 {
 		return false
 	}
@@ -1669,7 +1838,7 @@ func paneOccupiedByRestoredSibling(lp mux.Pane, wantSessionID string, saved mux.
 			if id == wantSessionID || !slices.Contains(saved.RestoredPanes, id) {
 				return false
 			}
-			if !paneRunningSessionProcess(lp, id, harnessNames) && !mux.IsRestoreWrapperPane(lp, id) {
+			if !paneRunningSessionProcess(lp, id, harnessNames, harnessByName, sessionByKey, hostByName) && !mux.IsRestoreWrapperPane(lp, id) {
 				return false
 			}
 		}
