@@ -611,6 +611,9 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 		if st.afterExec || st.seenUnderFailFst {
 			safe = false
 		}
+		if len(stmt.Redirs) > 0 {
+			safe = false
+		}
 		for _, r := range stmt.Redirs {
 			if r.Word != nil {
 				walkWordSubsts(r.Word, st)

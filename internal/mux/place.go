@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +22,7 @@ type AgentPlacement struct {
 	NoRelocate                       bool
 	Harness                          string
 	Socket                           string
+	Endpoint                         string
 	Agent, Pane, Title, Dir, Command string
 }
 
@@ -515,8 +517,10 @@ func rememberPlacedPaneWithPlacement(dst Location, pane string, a AgentPlacement
 			detail.Title = a.Title
 		}
 		if a.Pane == "" && detail.Endpoint == "" && strings.Contains(a.Agent, "/") {
-			if cfg, cErr := config.Load(); cErr == nil {
-				detail.Endpoint = remoteEndpointTagForSession(cfg, a.Agent)
+			if a.Endpoint != "" {
+				detail.Endpoint = a.Endpoint
+			} else if cfg, cErr := config.Load(); cErr == nil {
+				detail.Endpoint = remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir)
 			}
 		}
 		inv.RecordPaneBinding(detail, a.Agent, a.Harness, a.Yolo, time.Now().UTC())
@@ -550,7 +554,7 @@ func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error 
 	if err != nil {
 		return err
 	}
-	wantEP := remoteEndpointTagForSession(cfg, a.Agent)
+	wantEP := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
 	if pane, ok := liveSessionPaneForEndpoint(inv, a.Agent, wantEP); ok {
 		if focus {
 			return t.Focus(pane.Target())
@@ -678,14 +682,15 @@ func paneAtDestinationDetail(dst Location, pane, sock string) (Location, Pane, s
 }
 
 func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string, error) {
-	if a.Dir == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
+	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
 		wd, wdErr := os.Getwd()
 		if wdErr != nil || wd == "" {
 			return "", fmt.Errorf("resolve working directory for remote launch %q: %w", a.Agent, wdErr)
 		}
 		a.Dir = wd
 	}
-	command, err := tmuxWindowCommandInDir(a.Command, a.Agent, a.Dir, cfg)
+	endpoint := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
+	command, err := tmuxWindowCommandWithEndpoint(a.Command, a.Agent, endpoint, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -714,8 +719,8 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 	}
 	if pane != "" && a.Agent != "" {
 		_ = runTmux("set-option", "-p", "-t", pane, "@ax_session", a.Agent)
-		if ep := remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir); ep != "" {
-			_ = runTmux("set-option", "-p", "-t", pane, "@ax_endpoint", ep)
+		if endpoint != "" {
+			_ = runTmux("set-option", "-p", "-t", pane, "@ax_endpoint", endpoint)
 		} else {
 			_ = runTmux("set-option", "-pu", "-t", pane, "@ax_endpoint")
 		}

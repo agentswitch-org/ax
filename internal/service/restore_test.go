@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -615,7 +617,7 @@ func TestRestoreConfirmationRejectsRepointedSSHEndpoint(t *testing.T) {
 		t.Fatalf("expected repointed SSH endpoint to be skipped, got res=%+v calls=%+v", res, rm.paneCalls)
 	}
 
-	if _, _, err := buildRestoreEntryCommand(curCfg, nil, map[string]config.Host{"devbox": curCfg.Hosts[0]}, nil, e); !errors.Is(err, ErrNotFound) {
+	if _, _, _, err := buildRestoreEntryCommand(curCfg, nil, map[string]config.Host{"devbox": curCfg.Hosts[0]}, nil, e); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("buildRestoreEntryCommand repointed err = %v, want ErrNotFound", err)
 	}
 }
@@ -4103,7 +4105,7 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 	}
 
 	relHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./config kubectl exec -it pod --", RawArgv: true}
-	_, gotDir, err := buildRestoreEntryCommand(
+	_, gotDir, gotEP, err := buildRestoreEntryCommand(
 		config.Config{Hosts: []config.Host{relHost}},
 		nil,
 		map[string]config.Host{"podbox": relHost},
@@ -4120,4 +4122,235 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 	if gotDir != wantWD {
 		t.Fatalf("expected relative remote restore to pass AX cwd %q as placement dir, got %q", wantWD, gotDir)
 	}
+	if wantEP := mux.RemoteEndpointTagInDir(relHost, gotDir); gotEP != wantEP {
+		t.Fatalf("expected relative remote restore endpoint %q, got %q", wantEP, gotEP)
+	}
+}
+
+func TestCodexRoundTwentyEightHardeningService(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("HOME", t.TempDir())
+
+	t.Run("cb09c5d-kubectl-exec-i-t-record-restores-after-upgrade", func(t *testing.T) {
+		kHost := config.Host{Name: "podbox", Transport: "kubectl exec -i -t pod --", RawArgv: true}
+		oldWD := "/clusters/legacy-wd"
+		fields, _, err := kHost.TransportFields(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacySum := sha256.Sum256([]byte(strings.Join(fields, "\x00") + "\x01ax\x01\x01wd=" + filepath.Clean(oldWD)))
+		legacyEP := hex.EncodeToString(legacySum[:8])
+
+		scope := "tmux:/tmp/r28-upgrade.sock"
+		now := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+		oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+		oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: oldWD, Endpoint: legacyEP}, "podbox/rem-1", "ssh", false, now)
+		if _, err := mux.RememberLocations(oldInv); err != nil {
+			t.Fatal(err)
+		}
+
+		newW := mux.Location{Instance: "200:1700000200", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1}},
+					DeadPanes: []mux.Pane{{
+						Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", PID: 5001, Cmd: "zsh", Cwd: oldWD, Dead: true,
+					}},
+				},
+			},
+		}
+		cfg := config.Default()
+		cfg.Hosts = []config.Host{kHost}
+		svc := New(Options{
+			LoadConfig:    func() (config.Config, error) { return cfg, nil },
+			Mux:           rm,
+			IndexSessions: func(config.Config) []session.Session { return nil },
+			FetchPeer:     onlineEmptyPeerFetcher,
+		})
+		plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatalf("PlanRestore: %v", err)
+		}
+		if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != "podbox/rem-1" {
+			t.Fatalf("expected cb09c5d kubectl exec -i -t record to restore, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
+		}
+
+		cfgChanged := config.Default()
+		cfgChanged.Hosts = []config.Host{{Name: "podbox", Transport: "kubectl exec -i -t other-pod --", RawArgv: true}}
+		svcChanged := New(Options{
+			LoadConfig:    func() (config.Config, error) { return cfgChanged, nil },
+			Mux:           rm,
+			IndexSessions: func(config.Config) []session.Session { return nil },
+			FetchPeer:     onlineEmptyPeerFetcher,
+		})
+		planChanged, err := svcChanged.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatalf("PlanRestore changed: %v", err)
+		}
+		if len(planChanged.Restorable) != 0 || len(planChanged.Skipped) != 1 || planChanged.Skipped[0].Reason != "remote host endpoint changed" {
+			t.Fatalf("expected changed pod transport to skip as endpoint changed, got restorable=%+v skipped=%+v", planChanged.Restorable, planChanged.Skipped)
+		}
+	})
+
+	t.Run("relative-binary-attached-ssh-and-pinned-placement-endpoint", func(t *testing.T) {
+		dirA := t.TempDir()
+		dirB := t.TempDir()
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		hosts := []config.Host{
+			{Name: "relbin", Transport: "./transport exec -it pod --", RawArgv: true},
+			{Name: "sshcfg", Transport: "ssh -Fconfig peer"},
+		}
+		for _, h := range hosts {
+			if err := os.Chdir(dirA); err != nil {
+				t.Fatal(err)
+			}
+			fpA := remoteEndpointFingerprint(h)
+			_, gotDirA, gotEPA, err := buildRestoreEntryCommand(
+				config.Config{Hosts: []config.Host{h}},
+				nil,
+				map[string]config.Host{h.Name: h},
+				nil,
+				RestoreEntry{SessionID: h.Name + "/rem-1", Host: h.Name},
+			)
+			if err != nil {
+				t.Fatalf("%s buildRestoreEntryCommand: %v", h.Name, err)
+			}
+			if !sameCleanPath(gotDirA, dirA) {
+				t.Fatalf("%s expected placement dir %q, got %q", h.Name, dirA, gotDirA)
+			}
+			if wantEPA := mux.RemoteEndpointTagInDir(h, gotDirA); gotEPA != wantEPA {
+				t.Fatalf("%s expected endpoint %q, got %q", h.Name, wantEPA, gotEPA)
+			}
+			if err := os.Chdir(dirB); err != nil {
+				t.Fatal(err)
+			}
+			fpB := remoteEndpointFingerprint(h)
+			if fpA == fpB {
+				t.Fatalf("%s expected confirmation fingerprint to differ across working directories, got %q", h.Name, fpA)
+			}
+		}
+
+		if err := os.Chdir(origWD); err != nil {
+			t.Fatal(err)
+		}
+		hostA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/a kubectl exec -it pod --", RawArgv: true}
+		scope := "tmux:/tmp/r28-pin-ep.sock"
+		now := time.Date(2026, 12, 17, 11, 5, 0, 0, time.UTC)
+		oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+		oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Endpoint: mux.RemoteEndpointTag(hostA)}, "podbox/rem-1", "ssh", false, now)
+		if _, err := mux.RememberLocations(oldInv); err != nil {
+			t.Fatal(err)
+		}
+		newW := mux.Location{Instance: "200:1700000200", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1}},
+					DeadPanes: []mux.Pane{{
+						Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", PID: 5002, Cmd: "zsh", Dead: true,
+					}},
+				},
+			},
+		}
+		cfg := config.Default()
+		cfg.Hosts = []config.Host{hostA}
+		svc := New(Options{
+			LoadConfig:    func() (config.Config, error) { return cfg, nil },
+			Mux:           rm,
+			IndexSessions: func(config.Config) []session.Session { return nil },
+			FetchPeer:     onlineEmptyPeerFetcher,
+		})
+		res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		if res.Restored != 1 || len(rm.paneCalls) != 1 {
+			t.Fatalf("expected 1 restored remote pane, got res=%+v calls=%+v", res, rm.paneCalls)
+		}
+		if wantEP := mux.RemoteEndpointTag(hostA); rm.paneCalls[0].req.Endpoint != wantEP {
+			t.Fatalf("expected Restore to pin placement.Endpoint=%q, got %q", wantEP, rm.paneCalls[0].req.Endpoint)
+		}
+	})
+
+	t.Run("scrollback-rejects-invalid-ax-attach-flags-and-redirections", func(t *testing.T) {
+		repo := t.TempDir()
+		idA := "019dd000-1111-7222-8333-444444444444"
+		idB := "019dd000-1111-7222-8333-555555555555"
+		cfg := config.Default()
+		newW := mux.Location{Instance: "300:1700000300", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    "tmux:/tmp/r28-scrollback.sock",
+					Complete: true,
+					Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+					DeadPanes: []mux.Pane{{
+						Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", PID: 6001, Cmd: "zsh", Cwd: repo, Dead: true,
+					}},
+				},
+			},
+			scrollbacks: map[string]string{},
+		}
+		svc := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: idA, Harness: "codex", Dir: repo, Title: "older valid session"}},
+					{Details: session.Details{ID: idB, Harness: "codex", Dir: repo, Title: "never executed session"}},
+				}
+			},
+		})
+
+		for _, sb := range []string{
+			"$ codex resume " + idA + "\n$ ax attach " + idB + " -d\n$ ",
+			"$ codex resume " + idA + "\n$ ax attach " + idB + " --restore-target\n$ ",
+			"$ codex resume " + idA + "\n$ ax attach " + idB + " --args\n$ ",
+			"$ codex resume " + idA + "\n$ bash -ec 'codex resume " + idB + " < /dev/null/input'\n$ ",
+			"$ codex resume " + idA + "\n$ codex resume " + idB + " < /dev/null/input\n$ ",
+			"$ codex resume " + idA + "\n$ bash -c 'codex resume " + idB + "' < /dev/null/input\n$ ",
+		} {
+			rm.scrollbacks["%10"] = sb
+			plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+			if err != nil {
+				t.Fatalf("sb=%q PlanRestore: %v", sb, err)
+			}
+			for _, e := range plan.Restorable {
+				if e.SessionID == idB {
+					t.Fatalf("sb=%q: expected non-executed command not to restore B, got %+v", sb, plan.Restorable)
+				}
+			}
+		}
+
+		for _, sb := range []string{
+			"$ ax attach " + idB + " --yolo\n$ ",
+			"$ ax attach --args '--model foo' " + idB + "\n$ ",
+		} {
+			rm.scrollbacks["%10"] = sb
+			plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+			if err != nil {
+				t.Fatalf("sb=%q PlanRestore: %v", sb, err)
+			}
+			if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != idB {
+				t.Fatalf("sb=%q: expected valid ax attach to restore B, got %+v", sb, plan.Restorable)
+			}
+		}
+	})
 }

@@ -294,6 +294,11 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 				addUnv(herdrReportedID(p))
 				addUnv(herdrSession(p.Tokens))
 			}
+			if rawTag := herdrSession(p.Tokens); strings.Contains(rawTag, "/") {
+				if matched, unv := herdrPaneMatchesRemoteTransportStatus(pane, rawTag, rawTag, hosts); !matched && unv {
+					addUnv(rawTag)
+				}
+			}
 		}
 		panes = append(panes, pane)
 	}
@@ -673,10 +678,8 @@ func flattenedRemoteTransportMatches(rawStart string, wantFields []string, h con
 	if trimmed == "" || len(wantFields) == 0 {
 		return false
 	}
-	wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(wantFields[0]))), ".exe")
 	firstTok, rest, _ := strings.Cut(trimmed, " ")
-	gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(firstTok))), ".exe")
-	if gotBin != wantBin {
+	if !transportExecMatches(wantFields[0], firstTok, true) {
 		return false
 	}
 	checkWords := func(tailWords []string) bool {
@@ -684,7 +687,13 @@ func flattenedRemoteTransportMatches(rawStart string, wantFields []string, h con
 		if wantRest == "" {
 			return strings.TrimSpace(rest) == ""
 		}
-		return rest == wantRest || strings.HasPrefix(rest, wantRest+" ")
+		if rest == wantRest {
+			return true
+		}
+		if strings.HasPrefix(rest, wantRest+" ") {
+			return isValidRemoteAttachTailString(rest[len(wantRest)+1:])
+		}
+		return false
 	}
 	if checkWords(h.AXWords("attach", remoteID)) {
 		return true
@@ -693,7 +702,7 @@ func flattenedRemoteTransportMatches(rawStart string, wantFields []string, h con
 	return checkWords(plainWords)
 }
 
-func herdrPaneMatchesRemoteTransportStatus(pane Pane, agent string, hosts []config.Host) (matched bool, unverified bool) {
+func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, hosts []config.Host) (matched bool, unverified bool) {
 	hostName, remoteID, isRem := strings.Cut(agent, "/")
 	if !isRem || hostName == "" || remoteID == "" {
 		return false, false
@@ -718,20 +727,33 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, agent string, hosts []conf
 		wantEP := RemoteEndpointTag(h)
 		relEnv := transportHasRelativeEnv(fields, execFields)
 		relArg := transportHasRelativeArg(execFields)
+		wdMatch := true
+		if (relEnv || relArg) && pane.Cwd != "" {
+			if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
+				wdMatch = sameCleanDir(pane.Cwd, wd)
+			}
+		}
+		epMatches := pane.Endpoint != "" && RemoteEndpointTagMatches(h, pane.Endpoint, pane.Cwd) && wdMatch
 		legacyEP := ""
 		if relEnv || relArg {
 			legacyEP = legacyRemoteEndpointTag(h)
 		}
-		epLegacyRel := (relEnv || relArg) && pane.Endpoint != "" && legacyEP != "" && pane.Endpoint == legacyEP && pane.Endpoint != wantEP
-		if pane.Endpoint != "" && wantEP != "" && pane.Endpoint != wantEP && !epLegacyRel {
+		epLegacyRel := (relEnv || relArg) && pane.Endpoint != "" && legacyEP != "" && pane.Endpoint == legacyEP && !epMatches
+		if pane.Endpoint != "" && wantEP != "" && !epMatches && !epLegacyRel {
+			return false, false
+		}
+		if pane.PID > 0 && strings.TrimSpace(pane.Start) == "" {
+			if rawTag == agent {
+				return false, true
+			}
 			return false, false
 		}
 		if pane.unverifiedStart {
 			if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 				return false, true
 			}
-			if startMatchesFullTransport(pane.Start, fields, h, remoteID) ||
-				(len(execFields) < len(fields) && startMatchesFullTransport(pane.Start, execFields, h, remoteID)) ||
+			if startMatchesFullTransportMode(pane.Start, fields, h, remoteID, true) ||
+				(len(execFields) < len(fields) && startMatchesFullTransportMode(pane.Start, execFields, h, remoteID, true)) ||
 				flattenedRemoteTransportMatches(pane.Start, fields, h, remoteID) ||
 				(len(execFields) < len(fields) && flattenedRemoteTransportMatches(pane.Start, execFields, h, remoteID)) {
 				return false, true
@@ -739,29 +761,29 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, agent string, hosts []conf
 			return false, false
 		}
 		if len(execFields) < len(fields) || relEnv || relArg {
-			if pane.Endpoint != "" && pane.Endpoint == wantEP {
-				return startMatchesFullTransport(pane.Start, execFields, h, remoteID) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
+			if epMatches {
+				return startMatchesFullTransportMode(pane.Start, execFields, h, remoteID, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
 			}
 			if pane.Endpoint == "" || epLegacyRel {
-				if !relEnv && !relArg && startMatchesFullTransport(pane.Start, fields, h, remoteID) {
+				if !relEnv && !relArg && startMatchesFullTransportMode(pane.Start, fields, h, remoteID, false) {
 					return true, false
 				}
 				if !relEnv && !relArg && startHasDifferentEnvTransport(pane.Start, fields, execFields, h, remoteID) {
 					return false, false
 				}
-				if startMatchesFullTransport(pane.Start, fields, h, remoteID) || startMatchesFullTransport(pane.Start, execFields, h, remoteID) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
+				if startMatchesFullTransportMode(pane.Start, fields, h, remoteID, true) || startMatchesFullTransportMode(pane.Start, execFields, h, remoteID, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 					return false, true
 				}
 			}
 			return false, false
 		}
-		return startMatchesFullTransport(pane.Start, fields, h, remoteID) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
+		return startMatchesFullTransportMode(pane.Start, fields, h, remoteID, false) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
 	}
 	return false, false
 }
 
 func herdrPaneMatchesRemoteTransport(pane Pane, agent string, hosts []config.Host) bool {
-	matched, _ := herdrPaneMatchesRemoteTransportStatus(pane, agent, hosts)
+	matched, _ := herdrPaneMatchesRemoteTransportStatus(pane, agent, agent, hosts)
 	return matched
 }
 
@@ -1234,7 +1256,7 @@ func (h herdr) launchWithConfig(cfg config.Config, workspace, replaceTab string,
 	if !directExit && !cfg.MuxCloseOnExit {
 		command = []string{"/bin/sh", "-c", `/bin/sh -c "$1" "$0"; exec "${SHELL:-/bin/sh}" -l`, marker, a.Command}
 	}
-	if a.Dir == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
+	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
 		wd, wdErr := os.Getwd()
 		if wdErr != nil || wd == "" {
 			return herdrPane{}, fmt.Errorf("resolve working directory for remote Herdr launch %q: %w", a.Agent, wdErr)
@@ -1269,7 +1291,8 @@ func (h herdr) launchWithConfig(cfg config.Config, workspace, replaceTab string,
 		return pane, fmt.Errorf("Herdr did not return a pane in the requested workspace")
 	}
 	if a.Agent != "" {
-		if err := h.tagWithMeta(pane.ID, a.Agent, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir), a.Harness); err != nil {
+		endpoint := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
+		if err := h.tagWithMeta(pane.ID, a.Agent, endpoint, a.Harness); err != nil {
 			return pane, fmt.Errorf("started Herdr pane %s in workspace %s, tab %s, but tagging failed: %w", pane.ID, pane.Workspace, pane.Tab, err)
 		}
 	}
@@ -1393,7 +1416,7 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 		repID = herdrReportedID(raw)
 	}
 	if hostName, remoteID, isRem := strings.Cut(agent, "/"); isRem && hostName != "" && remoteID != "" {
-		return herdrPaneMatchesRemoteTransportStatus(pane, agent, hosts)
+		return herdrPaneMatchesRemoteTransportStatus(pane, rawTag, agent, hosts)
 	}
 	if isOpenCodePaneForConfig(pane, names, harnesses) {
 		if routeID, observed := live.OpenCodeRoute(pane.PID); observed {
@@ -1448,10 +1471,26 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 		}
 		return false, false
 	}
-	if entry, ok := running[agent]; ok && live.Running(entry) && pane.PID > 0 && pane.PID == entry.PID {
-		return true, false
+	isAgentCandidate := pane.harnessForConfig(names, harnesses) != "" || interpreter(pane.Cmd) || semverBinaryName(normalizeExecBase(pane.Cmd))
+	if !isAgentCandidate {
+		return false, false
 	}
-	if pane.Harness(names) == "" {
+	if entry, ok := running[agent]; ok && live.Running(entry) && pane.PID > 0 && pane.PID == entry.PID {
+		fgArgv := herdrVerifiedProcessArgv(pane, nil)
+		if len(fgArgv) == 0 && strings.TrimSpace(pane.Start) != "" {
+			if parsed, err := shell.Split(pane.Start); err == nil && len(parsed) > 0 {
+				fgArgv = parsed
+			}
+		}
+		if len(fgArgv) > 0 {
+			if registeredEntryMatchesArgv(entry.Cmd, fgArgv) {
+				return true, false
+			}
+		} else {
+			return false, true
+		}
+	}
+	if pane.harnessForConfig(names, harnesses) == "" {
 		return false, false
 	}
 	if repID != "" {

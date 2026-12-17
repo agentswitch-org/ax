@@ -706,7 +706,7 @@ func (s *Service) PlanRestoreFrom(
 		}
 	}
 
-	validateCandidate := func(sessionID, recordedHarness, recordedEndpoint string, recordedYolo bool) (sess session.Session, h config.Harness, isRemote bool, hostCfg config.Host, title, dir string, isSubagent bool, parentID string, skipReason string) {
+	validateCandidate := func(sessionID, recordedHarness, recordedEndpoint, recordedCwd string, recordedYolo bool) (sess session.Session, h config.Harness, isRemote bool, hostCfg config.Host, title, dir string, isSubagent bool, parentID string, skipReason string) {
 		if liveKeys[sessionID] || s.wasRecentlyOpened(sessionID) {
 			return sess, h, false, hostCfg, "", "", false, "", "already live"
 		}
@@ -722,7 +722,7 @@ func (s *Service) PlanRestoreFrom(
 				return sess, h, true, hostCfg, sessionID, "", false, "", fmt.Sprintf("unknown remote host %q", hostName)
 			}
 			if recordedEndpoint != "" {
-				if curTag := mux.RemoteEndpointTag(hc); curTag != "" && recordedEndpoint != curTag {
+				if curTag := mux.RemoteEndpointTag(hc); curTag != "" && !mux.RemoteEndpointTagMatches(hc, recordedEndpoint, recordedCwd) {
 					return sess, h, true, hostCfg, sessionID, "", false, "", "remote host endpoint changed"
 				}
 			}
@@ -867,7 +867,7 @@ func (s *Service) PlanRestoreFrom(
 						}
 						continue
 					}
-					sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Yolo)
+					sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Cwd, pr.Yolo)
 					if skipReason != "" {
 						if skipReason != "already live" && skipReason != "already scheduled" {
 							plan.Skipped = append(plan.Skipped, RestoreSkipped{
@@ -1068,7 +1068,7 @@ func (s *Service) PlanRestoreFrom(
 				if len(selectedFilter) > 0 && !selectedFilter[pr.SessionID] && strings.Contains(pr.SessionID, "/") {
 					continue
 				}
-				sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Yolo)
+				sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Cwd, pr.Yolo)
 				if skipReason != "" {
 					if skipReason != "already live" && skipReason != "already scheduled" {
 						plan.Skipped = append(plan.Skipped, RestoreSkipped{
@@ -1201,7 +1201,7 @@ func (s *Service) PlanRestoreFrom(
 					if !inferMatchesConfirmed(matchedID, lp) {
 						continue
 					}
-					sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", false)
+					sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", lp.Cwd, false)
 					if skipReason == "" {
 						claimedPanes[pKey] = true
 						claimedSessions[matchedID] = true
@@ -1230,7 +1230,7 @@ func (s *Service) PlanRestoreFrom(
 				if !inferMatchesConfirmed(matchedID, lp) {
 					continue
 				}
-				sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", false)
+				sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", lp.Cwd, false)
 				if skipReason == "" {
 					claimedPanes[pKey] = true
 					claimedSessions[matchedID] = true
@@ -1440,7 +1440,7 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 				continue
 			}
 		}
-		cmd, dir, buildErr := buildRestoreEntryCommand(cfg, harnessByName, hostByName, sessionByKey, entry)
+		cmd, dir, endpoint, buildErr := buildRestoreEntryCommand(cfg, harnessByName, hostByName, sessionByKey, entry)
 		if buildErr != nil {
 			res.Failed++
 			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: buildErr.Error()})
@@ -1452,12 +1452,13 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 			title = entry.Target.Window
 		}
 		placement := mux.AgentPlacement{
-			Agent:   entry.SessionID,
-			Dir:     dir,
-			Title:   title,
-			Command: cmd,
-			Harness: entry.Harness,
-			Yolo:    entry.Yolo,
+			Agent:    entry.SessionID,
+			Dir:      dir,
+			Title:    title,
+			Command:  cmd,
+			Harness:  entry.Harness,
+			Endpoint: endpoint,
+			Yolo:     entry.Yolo,
 		}
 		if inv != nil {
 			if sock, ok := inv.TmuxSocket(entry.Target.ToMux()); ok {
@@ -1636,22 +1637,22 @@ func buildRestoreEntryCommand(
 	hostByName map[string]config.Host,
 	sessionByKey map[string]session.Session,
 	entry RestoreEntry,
-) (cmd, dir string, err error) {
+) (cmd, dir, endpoint string, err error) {
 	if entry.Host != "" {
 		hostName, remoteID, ok := strings.Cut(entry.SessionID, "/")
 		if !ok || hostName == "" || remoteID == "" {
-			return "", "", fmt.Errorf("invalid remote session key %q", entry.SessionID)
+			return "", "", "", fmt.Errorf("invalid remote session key %q", entry.SessionID)
 		}
 		hc, found := hostByName[hostName]
 		if !found {
-			return "", "", fmt.Errorf("unknown remote host %q", hostName)
+			return "", "", "", fmt.Errorf("unknown remote host %q", hostName)
 		}
 		if entry.RemoteEndpoint != "" && remoteEndpointFingerprint(hc) != entry.RemoteEndpoint {
-			return "", "", fmt.Errorf("%w: remote host %q endpoint changed before restore", ErrNotFound, hostName)
+			return "", "", "", fmt.Errorf("%w: remote host %q endpoint changed before restore", ErrNotFound, hostName)
 		}
 		fields, _, err := hc.TransportFields(true)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		attachArgs := []string{"attach", remoteID}
 		if entry.Yolo {
@@ -1661,16 +1662,17 @@ func buildRestoreEntryCommand(
 		if mux.HostTransportUsesRelativePaths(hc) {
 			wd, wdErr := os.Getwd()
 			if wdErr != nil || wd == "" {
-				return "", "", fmt.Errorf("resolve working directory for remote host %q: %w", hostName, wdErr)
+				return "", "", "", fmt.Errorf("resolve working directory for remote host %q: %w", hostName, wdErr)
 			}
 			dir = wd
 		}
+		endpoint := mux.RemoteEndpointTagInDir(hc, dir)
 		argv := append(fields, hc.AXWords(attachArgs...)...)
-		return renderExecArgv(argv), dir, nil
+		return renderExecArgv(argv), dir, endpoint, nil
 	}
 	sess, ok := sessionByKey[entry.SessionID]
 	if !ok {
-		return "", "", fmt.Errorf("%w: session %s", ErrNotFound, entry.SessionID)
+		return "", "", "", fmt.Errorf("%w: session %s", ErrNotFound, entry.SessionID)
 	}
 	hName := cmp.Or(sess.Harness, entry.Harness)
 	h, ok := harnessByName[hName]
@@ -1680,9 +1682,10 @@ func buildRestoreEntryCommand(
 		}
 	}
 	if !ok {
-		return "", "", fmt.Errorf("%w: unknown harness %q", ErrInvalidInput, hName)
+		return "", "", "", fmt.Errorf("%w: unknown harness %q", ErrInvalidInput, hName)
 	}
-	return buildResumeCommandWithModel(cfg, h, sess, "", entry.Yolo, "")
+	cmd, dir, err = buildResumeCommandWithModel(cfg, h, sess, "", entry.Yolo, "")
+	return cmd, dir, "", err
 }
 
 func renderExecArgv(argv []string) string {
@@ -2108,6 +2111,100 @@ func isOpaqueScrollbackAgentCommand(raw []string) bool {
 	return false
 }
 
+func parseScrollbackAXAttach(args []string) (id string, detached, remote, valid bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--detach" {
+			return "", true, false, true
+		}
+		switch a {
+		case "--host", "--args", "--model", "--target", "--location-json":
+			i++
+		}
+	}
+	host := ""
+	firstBare := true
+	afterDashDash := false
+	invalidLocalFlag := false
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if afterDashDash {
+			pos = append(pos, a)
+			continue
+		}
+		if a == "--" {
+			afterDashDash = true
+			continue
+		}
+		if a == "--host" {
+			if i+1 >= len(args) || args[i+1] == "" {
+				return "", false, false, false
+			}
+			next := args[i+1]
+			if host != "" && host != next {
+				return "", false, false, false
+			}
+			host = next
+			i++
+			continue
+		}
+		if v, ok := strings.CutPrefix(a, "--host="); ok {
+			if v == "" || (host != "" && host != v) {
+				return "", false, false, false
+			}
+			host = v
+			continue
+		}
+		if a == "--args" {
+			if i+1 >= len(args) {
+				invalidLocalFlag = true
+				continue
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--args=") {
+			continue
+		}
+		if a == "--yolo" {
+			continue
+		}
+		if v, ok := strings.CutPrefix(a, "--yolo="); ok {
+			if _, err := strconv.ParseBool(v); err != nil {
+				invalidLocalFlag = true
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			invalidLocalFlag = true
+			continue
+		}
+		if firstBare {
+			firstBare = false
+			if h, remID, ok := strings.Cut(a, "/"); ok && h != "" {
+				if host != "" && host != h {
+					return "", false, false, false
+				}
+				host = h
+				pos = append(pos, remID)
+				continue
+			}
+		}
+		pos = append(pos, a)
+	}
+	if host != "" {
+		return "", false, true, true
+	}
+	if invalidLocalFlag || len(pos) == 0 {
+		return "", false, false, false
+	}
+	return pos[0], false, false, true
+}
+
 func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 	cmdText, hasPrompt := stripScrollbackPromptPrefix(line)
 	if cmdText == "" {
@@ -2147,32 +2244,15 @@ func scrollbackResumeCommandIDs(line string) ([]string, bool, bool) {
 			}
 			id := ""
 			if len(raw) >= 3 && raw[1] == "attach" {
-				detached := false
-				remoteHost := false
-				for i := 2; i < len(raw); i++ {
-					a := raw[i]
-					if a == "--" {
-						break
-					}
-					if a == "--detach" {
-						detached = true
-					}
-					if a == "--host" || strings.HasPrefix(a, "--host=") {
-						remoteHost = true
-					}
-					switch a {
-					case "--host", "--args", "--model", "--target", "--location-json":
-						i++
-					}
-				}
+				parsedID, detached, remoteHost, valid := parseScrollbackAXAttach(raw[2:])
 				if detached {
 					continue
 				}
-				if remoteHost {
+				if remoteHost || !valid {
 					sawUnresolvedAgent = true
 					continue
 				}
-				id = mux.SessionIDFromCmd(quoteSlice(raw), names)
+				id = parsedID
 			} else if len(raw) >= 2 {
 				sub := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[1])), ".exe")
 				if sub != "ax" && names[sub] {
@@ -2658,7 +2738,8 @@ func paneRunningSessionProcess(
 			return false
 		}
 		wantEP := mux.RemoteEndpointTag(hc)
-		if lp.Endpoint != "" && wantEP != "" && lp.Endpoint != wantEP {
+		epMatches := lp.Endpoint != "" && mux.RemoteEndpointTagMatches(hc, lp.Endpoint, lp.Cwd)
+		if lp.Endpoint != "" && wantEP != "" && !epMatches {
 			return false
 		}
 		if trimExeLower(lp.Agent) == wantBin {
@@ -2667,14 +2748,14 @@ func paneRunningSessionProcess(
 		if final := finalShellArgv(lp.Start); len(final) > 0 {
 			finalExec := unwrapEnvArgv(final)
 			if len(finalExec) > 0 && trimExeLower(finalExec[0]) == wantBin {
-				if len(execFields) < len(fields) && lp.Endpoint != "" && lp.Endpoint == wantEP {
+				if len(execFields) < len(fields) && epMatches {
 					return remoteAttachMatchesArgv(final, execFields, hc, remoteID)
 				}
 				return remoteAttachMatchesArgv(final, fields, hc, remoteID)
 			}
 		}
 		if strings.Contains(lp.Start, mux.RestoreWrapperMarker(sessionID)) {
-			return len(execFields) == len(fields) || (lp.Endpoint != "" && lp.Endpoint == wantEP)
+			return len(execFields) == len(fields) || epMatches
 		}
 		return false
 	}

@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -423,14 +424,16 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	if err != nil {
 		return err
 	}
-	if a.Dir == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
+	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
 		wd, wdErr := os.Getwd()
 		if wdErr != nil || wd == "" {
 			return fmt.Errorf("resolve working directory for remote restore %q: %w", a.Agent, wdErr)
 		}
 		a.Dir = wd
 	}
-	command, err := tmuxWindowCommandInDir(a.Command, a.Agent, a.Dir, cfg)
+	endpoint := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
+	a.Endpoint = endpoint
+	command, err := tmuxWindowCommandWithEndpoint(a.Command, a.Agent, endpoint, cfg)
 	if err != nil {
 		return err
 	}
@@ -446,7 +449,6 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 		respawn.WriteString(" -c ")
 		respawn.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Dir)))
 	}
-	endpoint := remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir)
 	respawn.WriteString(" /bin/sh ")
 	respawn.WriteString(tmuxQuoteArg(scriptPath))
 	appendPaneTagCommands(&respawn, qualifiedPane, a, endpoint)
@@ -499,7 +501,16 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	if err != nil {
 		return err
 	}
-	command, err := tmuxWindowCommand(a.Command, a.Agent, cfg)
+	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil || wd == "" {
+			return fmt.Errorf("resolve working directory for remote split restore %q: %w", a.Agent, wdErr)
+		}
+		a.Dir = wd
+	}
+	endpoint := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
+	a.Endpoint = endpoint
+	command, err := tmuxWindowCommandWithEndpoint(a.Command, a.Agent, endpoint, cfg)
 	if err != nil {
 		return err
 	}
@@ -518,7 +529,6 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	split.WriteString(" -P -F '#{pane_id}' /bin/sh ")
 	split.WriteString(tmuxQuoteArg(scriptPath))
 
-	endpoint := remoteEndpointTagForSession(cfg, a.Agent)
 	sock := a.Socket
 	lockPath := resolvedTmuxRestoreLockPath(sock)
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {

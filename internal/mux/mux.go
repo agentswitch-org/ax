@@ -264,11 +264,15 @@ func tmuxWindowCommand(cmd, sessionID string, cfg config.Config) (string, error)
 }
 
 func tmuxWindowCommandInDir(cmd, sessionID, dir string, cfg config.Config) (string, error) {
+	return tmuxWindowCommandWithEndpoint(cmd, sessionID, remoteEndpointTagForSessionInDir(cfg, sessionID, dir), cfg)
+}
+
+func tmuxWindowCommandWithEndpoint(cmd, sessionID, endpoint string, cfg config.Config) (string, error) {
 	var setup []string
 	if sessionID != "" {
 		setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_session `+shell.QuotePosix(sessionID))
-		if ep := remoteEndpointTagForSessionInDir(cfg, sessionID, dir); ep != "" {
-			setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_endpoint `+shell.QuotePosix(ep))
+		if endpoint != "" {
+			setup = append(setup, `set-option -p -t "$TMUX_PANE" @ax_endpoint `+shell.QuotePosix(endpoint))
 		} else {
 			setup = append(setup, `set-option -pu -t "$TMUX_PANE" @ax_endpoint`)
 		}
