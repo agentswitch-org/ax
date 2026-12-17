@@ -271,7 +271,13 @@ func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names ma
 	harnessSwitched := (origOpenCode && !nowOpenCode) ||
 		(origHarness != "" && origHarness != name && !(origOpenCode && nowOpenCode) && !(origCodex && nowCodex))
 	if attach == "" {
-		fgSessionID := sessionIDFromCmdForConfig(fgArgs, names, harnesses)
+		fgSessionID := ""
+		if realArgv := live.ProcessArgv(p.PID); len(realArgv) > 0 && strings.Join(realArgv, " ") == strings.TrimSpace(fgArgs) {
+			fgSessionID = sessionIDFromArgvForConfig(realArgv, names, harnesses)
+		} else {
+			fgSessionID = sessionIDFromCmdForConfig(fgArgs, names, harnesses)
+		}
+		startSessionID := sessionIDFromCmdForConfig(p.Start, names, harnesses)
 		if nowOpenCode {
 			if harnessSwitched {
 				p.SessionID = ""
@@ -284,6 +290,8 @@ func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names ma
 				p.SessionID = id
 			} else if fgSessionID != "" {
 				p.SessionID = fgSessionID
+			} else if startSessionID != "" || p.Tag == "" {
+				p.SessionID = ""
 			} else {
 				p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
 			}
@@ -291,7 +299,7 @@ func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names ma
 			p.SessionID = ""
 		} else if fgSessionID != "" {
 			p.SessionID = fgSessionID
-		} else if harnessSwitched {
+		} else if harnessSwitched || startSessionID != "" || p.Tag == "" {
 			p.SessionID = ""
 		} else if p.SessionID == "" && !strings.Contains(p.Tag, "/") {
 			p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)

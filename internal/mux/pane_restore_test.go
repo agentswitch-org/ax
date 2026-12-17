@@ -1833,3 +1833,79 @@ func TestCodexRoundFifteenHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundSixteenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("positional-pi-prompt-and-bare-pi-restart-and-rejected-codex-viewer-and-perl-we", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"},
+			{Name: "codex-js", Format: "codex", Launch: "node /opt/codex/cli.js"},
+			{Name: "perl-agent", Format: "pi", Launch: "perl /opt/agent.pl"},
+		}
+		names := map[string]bool{"pi": true, "codex-js": true, "codex": true, "perl-agent": true, "node": true, "perl": true}
+		uuidB := "019bb000-1111-7222-8333-444444444444"
+
+		promptPane := Pane{ID: "%1", Cmd: "node", Start: "node /opt/pi/pi", Tag: "", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&promptPane, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&promptPane, "910 500 500 node /opt/pi/pi Explain how to resume "+uuidB+"\n", names, harnesses, "")
+		if promptPane.SessionID != "" {
+			t.Fatalf("expected positional Pi prompt containing resume UUID not to become SessionID, got %q", promptPane.SessionID)
+		}
+
+		bareTagged := Pane{ID: "%2", Cmd: "node", Start: "node /opt/pi/pi --session-id sess-a", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&bareTagged, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&bareTagged, "911 500 500 node /opt/pi/pi\n", names, harnesses, "")
+		if bareTagged.SessionID != "" {
+			t.Fatalf("expected new bare Pi process not to inherit previous tagged Session sess-a, got %q", bareTagged.SessionID)
+		}
+
+		bareUntagged := Pane{ID: "%3", Cmd: "node", Start: "node /opt/pi/pi --session-id sess-a", Tag: "", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&bareUntagged, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&bareUntagged, "912 500 500 node /opt/pi/pi\n", names, harnesses, "")
+		if bareUntagged.SessionID != "" {
+			t.Fatalf("expected new bare Pi process in untagged pane not to inherit start Session sess-a, got %q", bareUntagged.SessionID)
+		}
+
+		codexViewer := Pane{ID: "%4", Cmd: "node", Start: "node /opt/codex/cli.js", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&codexViewer, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&codexViewer, "913 500 500 node /opt/viewer/cli.js\n", names, harnesses, "")
+		if isCodexPaneForConfig(codexViewer, names, harnesses) {
+			t.Fatal("expected rejected Node viewer not to be classified as Codex via historical Start")
+		}
+
+		if got := sessionIDFromCmdForConfig("perl -we 'print 1' /opt/agent.pl --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected bundled perl -we inline execution not to match /opt/agent.pl, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("perl -I/opt/env /opt/agent.pl --session sess-a", names, harnesses); got != "sess-a" {
+			t.Fatalf("expected perl -I/opt/env /opt/agent.pl to match sess-a, got %q", got)
+		}
+	})
+
+	t.Run("herdr-moved-pi-pane-with-updated-tag-still-owns-fresh-active-session", func(t *testing.T) {
+		piPID := os.Getpid()
+		if live.ProcessStartedAt(piPID).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		launchA := "019ee000-1111-7222-8333-444444444444"
+		activeB := "019ff000-1111-7222-8333-444444444444"
+		if err := live.StartDirect(launchA, piPID, "pi --extension /tmp/pi-tui/route.ts --session-id "+launchA); err != nil {
+			t.Fatal(err)
+		}
+		piRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui")
+		if err := os.MkdirAll(piRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(piRouteDir, strconv.Itoa(piPID)), []byte(launchA+"\t"+activeB), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := Pane{ID: "p-pi-moved", PID: piPID, Cmd: "pi", Agent: "pi", Start: "pi --session-id " + launchA}
+		raw := herdrPane{ID: "p-pi-moved", Agent: "pi", Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte(activeB))}}
+		owns, unverified := herdrPaneOwnsSessionStatus(p, raw, activeB, map[string]bool{"pi": true}, nil, nil, live.Snapshot())
+		if !owns || unverified {
+			t.Fatalf("expected moved Pi pane with rawTag=B and fresh active=B to own B, got owns=%v unverified=%v", owns, unverified)
+		}
+	})
+}

@@ -152,6 +152,10 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 	return e
 }
 
+func ProcessArgv(pid int) []string {
+	return processArgv(pid)
+}
+
 // ForegroundPermissionArgs is for displaying launch evidence only; it does
 // not establish the conversation's identity or authorize a restart.
 func ForegroundPermissionArgs(pid int, format string) []string {

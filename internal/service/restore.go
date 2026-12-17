@@ -1859,10 +1859,11 @@ func readPaneScrollbacks(m mux.Multiplexer, panes []mux.Pane) map[string]string 
 }
 
 var (
-	scrollbackResumeIDRe      = regexp.MustCompile(`(?i)(?:(?:--resume|--session-id|--session|--conversation|-r|-s)\s+|(?:^|[\s;|&])(?:codex|ax|claude|pi|grok|opencode|agy)\s+(?:[^\n]*?\s+)?(?:resume|attach)\s+)['"]?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9_-]{8,})['"]?`)
+	scrollbackSessionIDRe     = regexp.MustCompile(`^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9_-]{8,})$`)
 	scrollbackCodexModelSegRe = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))?$`)
 	scrollbackCodexPathSegRe  = regexp.MustCompile(`^(?:~(?:/|$)|/|[A-Z]:\\).*$`)
 	scrollbackCodexCtxSegRe   = regexp.MustCompile(`(?i)^[0-9]{1,3}% (?:left|used)$`)
+	scrollbackCodexBadgeRe    = regexp.MustCompile(`(?i)^(?:⚠\s*[0-9]+\s+warnings?(?:\s+·\s+.*)?|[0-9]{1,3}%\s+(?:left|used))$`)
 	scrollbackCodexLineRe     = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))? · (?:~|/|[A-Z]:\\)[^\n]*`)
 )
 
@@ -1904,8 +1905,9 @@ func isCodexPathSegment(seg string) bool {
 	if !scrollbackCodexPathSegRe.MatchString(seg) {
 		return false
 	}
-	if strings.ContainsAny(seg, ";|&`") ||
+	if strings.ContainsAny(seg, ";|`") ||
 		strings.Contains(seg, "$(") ||
+		strings.Contains(seg, " && ") ||
 		strings.Contains(seg, " $ ") ||
 		strings.Contains(seg, " % ") ||
 		strings.Contains(seg, " # ") ||
@@ -1927,11 +1929,54 @@ func isCodexFooterSegment(seg string) bool {
 func stripCodexFooterBadge(line string) string {
 	if gapIdx := strings.LastIndex(line, "  "); gapIdx >= 0 {
 		r := strings.TrimSpace(line[gapIdx+2:])
-		if r == "" || strings.Contains(r, "⚠") || strings.Contains(strings.ToLower(r), "warning") || scrollbackCodexCtxSegRe.MatchString(r) {
+		if r == "" || scrollbackCodexBadgeRe.MatchString(r) {
 			return strings.TrimSpace(line[:gapIdx])
 		}
 	}
 	return line
+}
+
+func stripScrollbackPromptPrefix(line string) string {
+	for _, p := range []string{"$ ", "% ", "# ", "> "} {
+		if rest, ok := strings.CutPrefix(line, p); ok {
+			return strings.TrimSpace(rest)
+		}
+	}
+	for _, sep := range []string{" $ ", " % ", " # "} {
+		if idx := strings.Index(line, sep); idx >= 0 {
+			return strings.TrimSpace(line[idx+len(sep):])
+		}
+	}
+	return line
+}
+
+func scrollbackResumeCommandIDs(line string) []string {
+	cmdText := stripScrollbackPromptPrefix(line)
+	if cmdText == "" {
+		return nil
+	}
+	commands, err := shell.Commands(cmdText)
+	if err != nil || len(commands) == 0 {
+		return nil
+	}
+	var ids []string
+	names := map[string]bool{
+		"codex": true, "claude": true, "pi": true, "grok": true,
+		"opencode": true, "agy": true, "antigravity": true, "ax": true,
+	}
+	for _, raw := range commands {
+		if len(raw) == 0 {
+			continue
+		}
+		var quoted []string
+		for _, tok := range raw {
+			quoted = append(quoted, shell.QuotePosix(tok))
+		}
+		if id := mux.SessionIDFromCmd(strings.Join(quoted, " "), names); id != "" && scrollbackSessionIDRe.MatchString(id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func isCodexTUIPromptOrStatusLine(line string) bool {
@@ -2010,9 +2055,9 @@ func matchSessionFromScrollback(
 			return id, "matched session id in resurrected scrollback", true
 		}
 		if !isCodexTUIPromptOrStatusLine(line) {
-			matches := scrollbackResumeIDRe.FindAllStringSubmatch(line, -1)
-			for j := len(matches) - 1; j >= 0; j-- {
-				id := matches[j][1]
+			ids := scrollbackResumeCommandIDs(line)
+			for j := len(ids) - 1; j >= 0; j-- {
+				id := ids[j]
 				sess, ok := sessionByKey[id]
 				if !ok {
 					continue

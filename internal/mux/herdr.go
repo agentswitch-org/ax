@@ -1147,9 +1147,6 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 	}
 	if pane.Agent == "pi" || pane.Harness(names) == "pi" {
 		if launch, active, fresh := live.PiRouteStatus(pane.PID); launch != "" {
-			if rawTag != "" && rawTag != launch {
-				return false, false
-			}
 			if fresh {
 				return active != "" && active == agent, false
 			}

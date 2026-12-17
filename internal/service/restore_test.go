@@ -3158,6 +3158,68 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 		if len(planTitleSpace.Restorable) != 1 || planTitleSpace.Restorable[0].SessionID != revDouble {
 			t.Fatalf("expected double-spaced title footer to match Review  API (%s), got %+v", revDouble, planTitleSpace.Restorable)
 		}
+
+		revWarn := "019cc333-2222-7333-8444-555555555555"
+		svcWarn := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: revShort, Harness: "codex", Dir: repo, Title: "Review"}},
+					{Details: session.Details{ID: revWarn, Harness: "codex", Dir: repo, Title: "Review  warning handling"}},
+				}
+			},
+		})
+		rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Review  warning handling\nuser@host % "
+		planWarnTitle, err := svcWarn.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planWarnTitle.Restorable) != 1 || planWarnTitle.Restorable[0].SessionID != revWarn {
+			t.Fatalf("expected Review  warning handling not to be cut to Review, got %+v", planWarnTitle.Restorable)
+		}
+
+		rm.scrollbacks["%10"] = "$ echo codex resume " + olderID + "\nuser@host % "
+		planEcho, err := svcOtherDir.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planEcho.Restorable) != 0 {
+			t.Fatalf("expected echo codex resume not to restore session, got %+v", planEcho.Restorable)
+		}
+
+		rm.scrollbacks["%10"] = "$ /usr/local/bin/codex resume " + olderID + "\nuser@host % "
+		planAbsCmd, err := svcOtherDir.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planAbsCmd.Restorable) != 1 || planAbsCmd.Restorable[0].SessionID != olderID {
+			t.Fatalf("expected /usr/local/bin/codex resume to restore %s, got %+v", olderID, planAbsCmd.Restorable)
+		}
+
+		rdDir := filepath.Join(t.TempDir(), "R&D")
+		if err := os.MkdirAll(rdDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rm.inv.Windows[curW.Key()] = mux.LocationRecord{Location: curW, WindowIndex: 1, Dirs: []string{rdDir}}
+		rm.inv.DeadPanes[0].Cwd = rdDir
+		svcRD := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: olderID, Harness: "codex", Dir: rdDir, Title: "Older R&D"}},
+				}
+			},
+		})
+		rm.scrollbacks["%10"] = "gpt-5.4 high · " + rdDir + " · Older R&D\nmore text\ngpt-5.4 high · " + rdDir + " · New unindexed thread\nuser@host % "
+		planRD, err := svcRD.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planRD.Restorable) != 0 {
+			t.Fatalf("expected valid directory name R&D on newest unindexed footer to stop restore of older thread, got %+v", planRD.Restorable)
+		}
 	})
 
 	t.Run("duplicate-saved-panes-for-same-session-do-not-strand-other-session", func(t *testing.T) {
