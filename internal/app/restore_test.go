@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +57,10 @@ func (m *appRestoreTestMux) OpenWithEndpoint(dir, _, cmd, sessionID, _, endpoint
 func (m *appRestoreTestMux) RestoreWindow(_ mux.Location, req mux.AgentPlacement, _ bool) error {
 	m.winCalls = append(m.winCalls, req)
 	return nil
+}
+func (m *appRestoreTestMux) PlaceAgent(dst mux.Location, req mux.AgentPlacement) (mux.Location, error) {
+	m.winCalls = append(m.winCalls, req)
+	return dst, nil
 }
 
 func TestAppRunPickerRestoreRestoresConfirmedRemoteSubagent(t *testing.T) {
@@ -189,6 +194,9 @@ func TestCodexRoundThirtyTwoPickerEndpointPinning(t *testing.T) {
 }
 
 func TestCodexRoundThirtySixUnverifiedZellijBlocksDuplicateOpen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell shim test")
+	}
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 	cfgPath := filepath.Join(dir, "config.toml")
@@ -237,6 +245,9 @@ esac
 }
 
 func TestCodexRoundThirtySevenUnverifiedPiBlocksPickerOpen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell shim test")
+	}
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 	t.Setenv("AX_CONFIG", filepath.Join(dir, "config.toml"))
@@ -279,6 +290,9 @@ exit 0
 }
 
 func TestCodexRoundThirtyEightAppGuards(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell shim test")
+	}
 	t.Run("picker-refuses-stale-pi-tag-focus-when-unverified", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Setenv("XDG_STATE_HOME", dir)
@@ -397,6 +411,107 @@ exit 0
 		piB := session.Session{Details: session.Details{ID: "pi-sess-b", Harness: "pi", Dir: dir}}
 		if argv, err := sshTmuxRouteWithInventory("tmux", true, inv, 0, cfg.Harnesses, piHarness, piB, nil); err == nil {
 			t.Fatalf("expected sshTmuxRouteWithInventory to block duplicate Pi launch when unverifiedPi is set, got argv=%q", argv)
+		}
+	})
+}
+
+func TestCodexRoundThirtyNineAppGuards(t *testing.T) {
+	t.Run("removed-host-from-config-fails-closed-on-focus-and-open", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", dir)
+		cfgPath := filepath.Join(dir, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte(""), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+
+		hostA := config.Host{Name: "devbox", Transport: "ssh -t host-a", Shell: "posix"}
+		epA := mux.RemoteEndpointTag(hostA)
+		sess := session.Session{Host: "devbox", Details: session.Details{ID: "rem-1", Harness: "claude", Dir: "/tmp"}}
+		rm := &appRestoreTestMux{
+			inv: mux.Inventory{
+				Panes: []mux.Pane{{ID: "%5", Locator: "work:1.0", Cmd: "ssh", Tag: "devbox/rem-1", Endpoint: epA}},
+			},
+		}
+		a := App{mux: rm}
+		choiceCfg := config.Config{Hosts: []config.Host{hostA}}
+		if opened, err := a.openWindows(choiceCfg, []session.Session{sess}, []session.Session{sess}, nil); err == nil || opened != 0 {
+			t.Fatalf("expected openWindows to fail closed when host removed from config, got opened=%d err=%v", opened, err)
+		}
+		if len(rm.openCalls) != 0 || len(rm.winCalls) != 0 {
+			t.Fatalf("expected no window opens after removed host failure, got open=%+v win=%+v", rm.openCalls, rm.winCalls)
+		}
+	})
+
+	t.Run("place-sessions-fails-closed-when-host-repointed", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", dir)
+		cfgPath := filepath.Join(dir, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t host-b\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+
+		hostA := config.Host{Name: "devbox", Transport: "ssh -t host-a", Shell: "posix"}
+		hostB := config.Host{Name: "devbox", Transport: "ssh -t host-b", Shell: "posix"}
+		epB := mux.RemoteEndpointTag(hostB)
+		sess := session.Session{Host: "devbox", Details: session.Details{ID: "rem-1", Harness: "claude", Dir: "/tmp"}}
+		dst := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "dst"}
+		rm := &appRestoreTestMux{
+			inv: mux.Inventory{
+				Complete: true,
+				Panes:    []mux.Pane{{ID: "%7", Locator: "work:1.0", Cmd: "ssh", Tag: "devbox/rem-1", Endpoint: epB, Cwd: "/tmp"}},
+			},
+		}
+		a := App{mux: rm}
+		choiceCfg := config.Config{Hosts: []config.Host{hostA}}
+		_, failed := a.placeSessions(choiceCfg, []session.Session{sess}, []session.Session{sess}, dst)
+		if failed["devbox/rem-1"] == nil {
+			t.Fatal("expected placeSessions to fail closed when host repointed from A to B")
+		}
+		if len(rm.winCalls) != 0 {
+			t.Fatalf("expected placeSessions not to call PlaceAgent on repointed host, got %+v", rm.winCalls)
+		}
+	})
+
+	t.Run("ssh-tmux-route-blocks-pid-fallback-when-unverified-pi", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix shell shim test")
+		}
+		dir := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", dir)
+		t.Setenv("AX_CONFIG", filepath.Join(dir, "config.toml"))
+		t.Setenv("TMUX", filepath.Join(dir, "tmux.sock")+",1234,0")
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		tmuxScript := `#!/bin/sh
+if [ "$1" = -u ]; then shift; fi
+if [ "$1" = list-panes ]; then
+  printf '100:1\t$0\tpi\t%%1\twork\t1\t0\t@1\t\tnode\t%s\t4242\t0\t/dev/tty-broken\tpi\t0\t%s\tlayout:0:1\t1\tpi\t0\t\n' "$PWD" "$PWD/tmux.sock"
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(tmuxScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		inv, err := mux.New("tmux").(mux.Inspector).Inventory()
+		if err != nil {
+			t.Fatalf("tmux Inventory: %v", err)
+		}
+		cfg := config.Default()
+		var piHarness config.Harness
+		for _, h := range cfg.Harnesses {
+			if h.Name == "pi" {
+				piHarness = h
+				break
+			}
+		}
+		piB := session.Session{Details: session.Details{ID: "pi-sess-b", Harness: "pi", Dir: dir}}
+		if argv, err := sshTmuxRouteWithInventory("tmux", true, inv, 4242, cfg.Harnesses, piHarness, piB, nil); err == nil {
+			t.Fatalf("expected sshTmuxRouteWithInventory to block PID-only match when unverifiedPi is set, got argv=%q", argv)
 		}
 	})
 }

@@ -457,7 +457,7 @@ func checkChoiceRemoteEndpoint(hostByName map[string]config.Host, s session.Sess
 	}
 	choiceHost, ok := hostByName[s.Host]
 	if !ok {
-		return nil
+		return fmt.Errorf("unknown host %q", s.Host)
 	}
 	key := session.Key(s)
 	if p, found := mux.SessionPane(inv.Panes, key); found && p.Endpoint != "" {
@@ -465,12 +465,16 @@ func checkChoiceRemoteEndpoint(hostByName map[string]config.Host, s session.Sess
 			return fmt.Errorf("remote host endpoint for %q changed before focus", key)
 		}
 	}
-	if freshCfg, err := config.Load(); err == nil {
-		if freshHost, ok := hostsByName(hostreg.Merge(freshCfg.Hosts))[s.Host]; ok {
-			if ep := mux.RemoteEndpointTag(choiceHost); ep != "" && !mux.RemoteEndpointTagMatches(freshHost, ep) {
-				return fmt.Errorf("remote host endpoint for %q changed before focus", key)
-			}
-		}
+	freshCfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	freshHost, ok := hostsByName(hostreg.Merge(freshCfg.Hosts))[s.Host]
+	if !ok {
+		return fmt.Errorf("host %q was removed from configuration", s.Host)
+	}
+	if ep := mux.RemoteEndpointTag(choiceHost); ep != "" && !mux.RemoteEndpointTagMatches(freshHost, ep) {
+		return fmt.Errorf("remote host endpoint for %q changed before focus", key)
 	}
 	return nil
 }
@@ -758,6 +762,12 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			failed[key] = errors.New("multiplexer inventory unavailable")
 			continue
 		}
+		if s.Host != "" {
+			if epErr := checkChoiceRemoteEndpoint(hosts, s, *inventory); epErr != nil {
+				failed[key] = epErr
+				continue
+			}
+		}
 		pane, identified := mux.SessionPane(inventory.Panes, key)
 		if s.LivePane != "" {
 			pane, err = adopt.NativePane(inventory, key, cfg.HarnessNames())
@@ -794,6 +804,11 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			title = view.Clip(strings.Join(strings.Fields(cmp.Or(s.Name, s.Title, title)), " "), 48)
 		}
 		spec := mux.AgentPlacement{Agent: key, Pane: pane.ID, Title: title}
+		if identified && s.Host != "" {
+			if h, ok := hosts[s.Host]; ok {
+				spec.Endpoint = cmp.Or(pane.Endpoint, mux.RemoteEndpointTagInDir(h, pane.Cwd))
+			}
+		}
 		if s.LivePane != "" {
 			spec.Agent = pane.SessionID
 			spec.NativePID = pane.PID

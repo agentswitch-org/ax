@@ -359,6 +359,7 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 			rec.Panes = wrapCompositePaneRecords(res.member.name, rec.Panes)
 			rec.RestoredPanes = slices.Clone(rec.RestoredPanes)
 			rec.AgentEndpoints = cloneAgentEndpoints(rec.AgentEndpoints)
+			rec.UnpinnedPanes = wrapCompositeUnpinnedPanes(res.member.name, rec.UnpinnedPanes)
 			merged.Windows[key] = rec
 		}
 		for _, p := range res.inv.Panes {

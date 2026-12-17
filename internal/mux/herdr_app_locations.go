@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -454,25 +453,8 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 			return true
 		}
 		if isRemote {
-			if p, found := liveSessionPaneForEndpointHosts(now.Inventory, a.Agent, wantEP, endpointChanged, hosts); found && p.ID == id {
-				return true
-			}
-			if !launched {
-				return false
-			}
-			t, exists := now.terminals[id]
-			if !exists || t.Labels[desktopAgent] != a.Agent || (wantEP != "" && t.Labels[desktopEndpoint] != wantEP) {
-				return false
-			}
-			if t.Foreground != nil {
-				fgBase := strings.TrimSuffix(strings.ToLower(strings.TrimPrefix(filepath.Base(t.Foreground.Name), "-")), ".exe")
-				isWrapperShell := (fgBase == "sh" && len(t.Foreground.Argv) >= 2 && t.Foreground.Argv[1] == "-c") ||
-					((fgBase == "pwsh" || fgBase == "powershell") && len(t.Foreground.Argv) >= 2 && strings.Contains(strings.Join(t.Foreground.Argv, " "), "ax.session="))
-				if !isWrapperShell && !isEnvBinaryName(fgBase) {
-					return false
-				}
-			}
-			return true
+			p, found := liveSessionPaneForEndpointHosts(now.Inventory, a.Agent, wantEP, endpointChanged, hosts)
+			return found && p.ID == id
 		}
 		p, found := SessionPane(now.Panes, a.Agent)
 		return found && p.ID == id

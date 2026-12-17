@@ -755,13 +755,21 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 }
 
 func movePaneToLocation(dst Location, a AgentPlacement) error {
-	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}")
+	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}")
 	if err != nil {
 		return err
 	}
-	pane, count, ok := strings.Cut(info, "\t")
-	if !ok || pane != a.Pane {
+	parts := strings.SplitN(info, "\t", 4)
+	if len(parts) < 2 || parts[0] != a.Pane {
 		return fmt.Errorf("source pane %s is no longer available", a.Pane)
+	}
+	count := parts[1]
+	if a.Endpoint != "" && strings.Contains(a.Agent, "/") && len(parts) >= 4 {
+		gotSession := strings.TrimSpace(parts[2])
+		gotEndpoint := strings.TrimSpace(parts[3])
+		if gotSession != a.Agent || (gotEndpoint != "" && gotEndpoint != a.Endpoint) {
+			return fmt.Errorf("source pane %s endpoint changed before move", a.Pane)
+		}
 	}
 	if dst.SessionID != "" {
 		_, present, err := paneAtDestination(dst, a.Pane)

@@ -12,9 +12,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/creack/pty"
 	"golang.org/x/term"
@@ -841,4 +843,142 @@ func TestCompositeZellijLaunchInParentAndRejectsForeignInstance(t *testing.T) {
 	if !strings.Contains(calls, "<--name><ax-session:sess-parent>") {
 		t.Fatalf("expected zellij new-pane agent launch in composite parent launch:\n%s", calls)
 	}
+}
+
+func TestCodexZellijHardeningUnix(t *testing.T) {
+	t.Run("zellij-open-blocks-duplicate-when-relative-pane-unverified", func(t *testing.T) {
+		logPath, invPath := fakeZellij(t)
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		cfgBody := "[[host]]\nname = \"relbox\"\ntransport = \"./bin/ssh -t relbox\"\nshell = \"posix\"\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		writeZellijPanes(t, invPath, []zellijPane{{
+			ID:      7,
+			TabID:   3,
+			TabName: "rel",
+			Title:   "ax-session:relbox/rem-1",
+			Command: "",
+			Start:   `/bin/sh -c './bin/ssh' '-t' 'relbox' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`,
+			Cwd:     "",
+		}})
+		inv, err := (zellij{}).Inventory()
+		if err != nil {
+			t.Fatalf("zellij.Inventory: %v", err)
+		}
+		if !inv.HasUnverifiedTag("relbox/rem-1") {
+			t.Fatalf("expected unverified tag for relative Zellij pane without cwd, got inv=%+v", inv)
+		}
+		if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := (zellij{}).Open("", "rel", "echo launch", "relbox/rem-1", "", true); err == nil {
+			t.Fatal("expected zellij.Open to refuse duplicate launch while pane is unverified")
+		}
+		logged, _ := os.ReadFile(logPath)
+		if strings.Contains(string(logged), "new-tab") || strings.Contains(string(logged), "--in-place") {
+			t.Fatalf("expected no Zellij tab/pane created for unverified session, log=%s", logged)
+		}
+	})
+
+	t.Run("zellij-open-with-endpoint-refuses-repointed-host-focus", func(t *testing.T) {
+		logPath, invPath := fakeZellij(t)
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		hostA := config.Host{Name: "devbox", Transport: "ssh -t host-a", Shell: "posix"}
+		epA := RemoteEndpointTag(hostA)
+		cfgBody := "[[host]]\nname = \"devbox\"\ntransport = \"ssh -t host-b\"\nshell = \"posix\"\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		writeZellijPanes(t, invPath, []zellijPane{{
+			ID:      7,
+			TabID:   3,
+			TabName: "b",
+			Title:   "ax-session:devbox/rem-1",
+			Command: "",
+			Start:   `/bin/sh -c 'ssh' '-t' 'host-b' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`,
+		}})
+		if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := (zellij{}).OpenWithEndpoint("", "a", "echo launch", "devbox/rem-1", "", epA, true); err == nil {
+			t.Fatal("expected OpenWithEndpoint to refuse focusing endpoint B when launched for endpoint A")
+		}
+		logged, _ := os.ReadFile(logPath)
+		if strings.Contains(string(logged), "focus-pane-id") || strings.Contains(string(logged), "new-tab") {
+			t.Fatalf("expected neither focus nor new-tab on endpoint change, log=%s", logged)
+		}
+	})
+
+	t.Run("zellij-concurrent-opens-serialize-and-launch-once", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", dir)
+		cfgPath := filepath.Join(dir, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t devbox\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		t.Setenv("ZELLIJ", "1")
+		t.Setenv("ZELLIJ_SESSION_NAME", "fixture")
+		t.Setenv("ZELLIJ_PANE_ID", "1")
+		logPath := filepath.Join(dir, "zellij.log")
+		panesPath := filepath.Join(dir, "panes.json")
+		panesAnchorPath := filepath.Join(dir, "panes_anchor.json")
+		panesAfterPath := filepath.Join(dir, "panes_after.json")
+		writeZellijPanes(t, panesAnchorPath, []zellijPane{{ID: 9, TabID: 3, TabName: "t", Title: "anchor", Command: "zsh", Start: "zsh"}})
+		writeZellijPanes(t, panesAfterPath, []zellijPane{{ID: 9, TabID: 3, TabName: "t", Title: "ax-session:devbox/rem-1", Command: "", Start: `/bin/sh -c 'ssh' '-t' 'devbox' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`}})
+		t.Setenv("AX_ZELLIJ_LOG", logPath)
+		t.Setenv("AX_ZELLIJ_PANES", panesPath)
+		t.Setenv("AX_ZELLIJ_PANES_ANCHOR", panesAnchorPath)
+		t.Setenv("AX_ZELLIJ_PANES_AFTER", panesAfterPath)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		script := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_ZELLIJ_LOG"
+printf '\n' >> "$AX_ZELLIJ_LOG"
+if [ "$1" = --session ]; then shift 2; fi
+case "$1:$2" in
+ list-sessions:*) printf 'fixture [Created 1s ago]\n' ;;
+ action:list-panes) cat "$AX_ZELLIJ_PANES" ;;
+ action:new-tab)
+   sleep 0.1
+   cp "$AX_ZELLIJ_PANES_ANCHOR" "$AX_ZELLIJ_PANES"
+   printf '3\n' ;;
+ action:new-pane)
+   if [ "$3" = --help ]; then
+     printf '%s\n' '--pane-id --no-focus'
+   else
+     cp "$AX_ZELLIJ_PANES_AFTER" "$AX_ZELLIJ_PANES"
+     printf 'terminal_9\n'
+   fi ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(dir, "zellij"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(panesPath, []byte("[]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ep := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"})
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				errs[idx] = (zellij{}).OpenWithEndpoint("", "dev", "'ssh' '-t' 'devbox' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", "devbox/rem-1", "", ep, false)
+			}(i)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent open %d failed: %v", i, err)
+			}
+		}
+		logged, _ := os.ReadFile(logPath)
+		if got := strings.Count(string(logged), "<new-tab>"); got != 1 {
+			t.Fatalf("expected concurrent Zellij opens to create exactly 1 tab, got %d; log=%s", got, logged)
+		}
+	})
 }

@@ -4728,3 +4728,88 @@ func TestCodexRoundThirtySevenHardeningService(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundThirtyNineSuccessiveMoveUpgradeRestoresB(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	hostA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
+	hostB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/b.yaml kubectl exec -it pod --", RawArgv: true}
+	epA := mux.RemoteEndpointTag(hostA)
+	epB := mux.RemoteEndpointTag(hostB)
+	now := time.Date(2026, 12, 17, 14, 30, 0, 0, time.UTC)
+
+	scope := "tmux:/tmp/r39-move-upgrade-b.sock"
+	priorLoc := mux.Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "k8s"}
+	seedPrior := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	seedPrior.RecordPaneBinding(mux.Pane{Location: priorLoc, WindowIndex: 1, PaneIndex: 0, ID: "%1", Endpoint: epB, Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+	if _, err := mux.RememberLocations(seedPrior); err != nil {
+		t.Fatal(err)
+	}
+
+	locX := mux.Location{Instance: "200:2", SessionID: "$0", Session: "other", WindowID: "@7", Window: "x"}
+	locY := mux.Location{Instance: "200:2", SessionID: "$0", Session: "other", WindowID: "@8", Window: "y"}
+	curKeepLoc := mux.Location{Instance: "200:2", SessionID: "$0", Session: "work", WindowID: "@9", Window: "k8s"}
+
+	snap1 := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows:  map[string]mux.LocationRecord{curKeepLoc.Key(): {Location: curKeepLoc, WindowIndex: 1, Dirs: []string{"/tmp"}}},
+	}
+	snap1.RecordPaneBinding(mux.Pane{Location: locX, WindowIndex: 2, PaneIndex: 0, ID: "%8", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(time.Minute))
+	if _, err := mux.RememberLocations(snap1); err != nil {
+		t.Fatal(err)
+	}
+
+	snap2 := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows:  map[string]mux.LocationRecord{curKeepLoc.Key(): {Location: curKeepLoc, WindowIndex: 1, Dirs: []string{"/tmp"}}},
+	}
+	snap2.RecordPaneBinding(mux.Pane{Location: locY, WindowIndex: 3, PaneIndex: 0, ID: "%8", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(2*time.Minute))
+	if _, err := mux.RememberLocations(snap2); err != nil {
+		t.Fatal(err)
+	}
+
+	snap3 := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Windows:  map[string]mux.LocationRecord{curKeepLoc.Key(): {Location: curKeepLoc, WindowIndex: 1, Dirs: []string{"/tmp"}}},
+	}
+	snap3.RecordPaneBinding(mux.Pane{Location: locY, WindowIndex: 3, PaneIndex: 0, ID: "%8", Endpoint: epA, Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(3*time.Minute))
+	if _, err := mux.RememberLocations(snap3); err != nil {
+		t.Fatal(err)
+	}
+
+	afterClose := mux.Inventory{
+		Scope:    scope,
+		Complete: true,
+		Origin:   curKeepLoc,
+		Windows:  map[string]mux.LocationRecord{curKeepLoc.Key(): {Location: curKeepLoc, WindowIndex: 1, Dirs: []string{"/tmp"}}},
+		Panes:    []mux.Pane{{Location: curKeepLoc, WindowIndex: 1, PaneIndex: 0, ID: "%9", Window: "@9", Locator: "work:1.0", Cmd: "zsh", Cwd: "/tmp", PID: 5401}},
+	}
+	if _, err := mux.RememberLocations(afterClose); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testRestoreConfig(t)
+	cfg.Hosts = append(cfg.Hosts, hostB)
+	rm := &restoreTestMux{fakeMux: fakeMux{active: true, inv: afterClose}}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        rm,
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Sessions:      []wire.Session{{Details: session.Details{ID: "rem-1", Harness: "claude", Dir: "/tmp", Title: "Remote B"}}},
+			}, nil
+		},
+	})
+	plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+	if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != "podbox/rem-1" {
+		t.Fatalf("expected endpoint B prior record restorable after successive move+upgrade+close of %%8 on epA, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
+	}
+}

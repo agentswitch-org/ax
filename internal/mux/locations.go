@@ -83,6 +83,7 @@ type LocationRecord struct {
 	Panes          []PaneRecord        `json:"panes,omitempty"`
 	RestoredPanes  []string            `json:"restored_panes,omitempty"`
 	AgentEndpoints map[string][]string `json:"agent_endpoints,omitempty"`
+	UnpinnedPanes  map[string][]string `json:"unpinned_panes,omitempty"`
 }
 
 type Inventory struct {
@@ -236,6 +237,17 @@ func (i *Inventory) Disassociate(p Pane, agent string) {
 			r.AgentEndpoints = nil
 		}
 	}
+	if r.UnpinnedPanes != nil {
+		delete(r.UnpinnedPanes, agent)
+		for _, pr := range r.Panes {
+			if pr.SessionID == agent && pr.Endpoint == "" {
+				recordAgentEndpoint(&r.UnpinnedPanes, pr.SessionID, pr.PaneID)
+			}
+		}
+		if len(r.UnpinnedPanes) == 0 {
+			r.UnpinnedPanes = nil
+		}
+	}
 	i.Windows[key] = r
 }
 
@@ -279,6 +291,19 @@ func (i *Inventory) RecordPaneBinding(p Pane, sessionID, harness string, yolo bo
 	}
 	if !now.IsZero() {
 		r.LastSeen = now
+	}
+	if rec.Endpoint == "" {
+		recordAgentEndpoint(&r.UnpinnedPanes, sessionID, rec.PaneID)
+	} else if r.UnpinnedPanes != nil && rec.PaneID != "" {
+		pids := slices.DeleteFunc(r.UnpinnedPanes[sessionID], func(pid string) bool { return pid == rec.PaneID })
+		if len(pids) == 0 {
+			delete(r.UnpinnedPanes, sessionID)
+		} else {
+			r.UnpinnedPanes[sessionID] = pids
+		}
+		if len(r.UnpinnedPanes) == 0 {
+			r.UnpinnedPanes = nil
+		}
 	}
 	i.Windows[key] = r
 }
@@ -329,13 +354,62 @@ func samePhysicalPaneRecord(a, b PaneRecord) bool {
 	return a.PaneIndex == b.PaneIndex
 }
 
-func reconcileAgentEndpoints(dst *map[string][]string, oldPanes, nextPanes []PaneRecord, nextEndpoints map[string][]string, upgradedElsewhere func(PaneRecord) string) bool {
+func resolveUpgradedUnpinned(dst *map[string][]string, unpinned *map[string][]string, stillUnpinnedIDs map[string]bool, upgradedElsewhere func(string, string) string) bool {
+	if *unpinned == nil || upgradedElsewhere == nil {
+		return false
+	}
+	changed := false
+	for id, pids := range *unpinned {
+		upgradedAny := false
+		kept := pids[:0]
+		for _, pid := range pids {
+			if pid != "" {
+				if ep := upgradedElsewhere(pid, id); ep != "" {
+					if recordAgentEndpoint(dst, id, ep) {
+						changed = true
+					}
+					upgradedAny = true
+					changed = true
+					continue
+				}
+			}
+			kept = append(kept, pid)
+		}
+		if len(kept) == 0 {
+			delete(*unpinned, id)
+		} else if len(kept) != len(pids) {
+			(*unpinned)[id] = slices.Clone(kept)
+		}
+		if upgradedAny && len(kept) == 0 && !stillUnpinnedIDs[id] && *dst != nil {
+			eps := (*dst)[id]
+			before := len(eps)
+			eps = slices.DeleteFunc(eps, func(ep string) bool { return ep == "" })
+			if len(eps) != before {
+				if len(eps) == 0 {
+					delete(*dst, id)
+				} else {
+					(*dst)[id] = eps
+				}
+				changed = true
+			}
+		}
+	}
+	if len(*unpinned) == 0 {
+		*unpinned = nil
+	}
+	return changed
+}
+
+func reconcileAgentEndpoints(dst *map[string][]string, unpinned *map[string][]string, oldPanes, nextPanes []PaneRecord, nextEndpoints map[string][]string, upgradedElsewhere func(string, string) string) bool {
 	changed := false
 	upgradedIDs := map[string]bool{}
 	stillUnpinnedIDs := map[string]bool{}
 	for _, np := range nextPanes {
 		if strings.Contains(np.SessionID, "/") && np.Endpoint == "" {
 			stillUnpinnedIDs[np.SessionID] = true
+			if recordAgentEndpoint(unpinned, np.SessionID, np.PaneID) {
+				changed = true
+			}
 		}
 	}
 	for _, old := range oldPanes {
@@ -350,21 +424,43 @@ func reconcileAgentEndpoints(dst *map[string][]string, oldPanes, nextPanes []Pan
 					break
 				}
 			}
-			if upgradedEP == "" && upgradedElsewhere != nil {
-				upgradedEP = upgradedElsewhere(old)
+			if upgradedEP == "" && upgradedElsewhere != nil && old.PaneID != "" {
+				upgradedEP = upgradedElsewhere(old.PaneID, old.SessionID)
 			}
 			if upgradedEP != "" {
 				upgradedIDs[old.SessionID] = true
 				if recordAgentEndpoint(dst, old.SessionID, upgradedEP) {
 					changed = true
 				}
+				if *unpinned != nil {
+					pids := (*unpinned)[old.SessionID]
+					before := len(pids)
+					pids = slices.DeleteFunc(pids, func(pid string) bool { return pid == old.PaneID })
+					if len(pids) != before {
+						if len(pids) == 0 {
+							delete(*unpinned, old.SessionID)
+						} else {
+							(*unpinned)[old.SessionID] = pids
+						}
+						changed = true
+					}
+					if len(*unpinned) == 0 {
+						*unpinned = nil
+					}
+				}
 				continue
 			}
 			stillUnpinnedIDs[old.SessionID] = true
+			if recordAgentEndpoint(unpinned, old.SessionID, old.PaneID) {
+				changed = true
+			}
 		}
 		if recordAgentEndpoint(dst, old.SessionID, old.Endpoint) {
 			changed = true
 		}
+	}
+	if resolveUpgradedUnpinned(dst, unpinned, stillUnpinnedIDs, upgradedElsewhere) {
+		changed = true
 	}
 	if recordPaneEndpoints(dst, nextPanes) {
 		changed = true
@@ -373,7 +469,7 @@ func reconcileAgentEndpoints(dst *map[string][]string, oldPanes, nextPanes []Pan
 		changed = true
 	}
 	for id := range upgradedIDs {
-		if stillUnpinnedIDs[id] || *dst == nil {
+		if stillUnpinnedIDs[id] || (*unpinned != nil && len((*unpinned)[id]) > 0) || *dst == nil {
 			continue
 		}
 		eps := (*dst)[id]
@@ -398,6 +494,42 @@ func cloneAgentEndpoints(src map[string][]string) map[string][]string {
 	out := make(map[string][]string, len(src))
 	for id, eps := range src {
 		out[id] = slices.Clone(eps)
+	}
+	return out
+}
+
+func wrapCompositeUnpinnedPanes(owner string, src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(src))
+	for id, pids := range src {
+		wrapped := make([]string, len(pids))
+		for i, pid := range pids {
+			if pid != "" {
+				wrapped[i] = wrapComposite(owner, pid)
+			}
+		}
+		out[id] = wrapped
+	}
+	return out
+}
+
+func unwrapCompositeUnpinnedPanes(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(src))
+	for id, pids := range src {
+		unwrapped := make([]string, len(pids))
+		for i, pid := range pids {
+			if _, raw, ok := unwrapComposite(pid); ok {
+				unwrapped[i] = raw
+			} else {
+				unwrapped[i] = pid
+			}
+		}
+		out[id] = unwrapped
 	}
 	return out
 }
@@ -749,6 +881,7 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 		rawRec.Location = rawLoc
 		rawRec.Panes = unwrapCompositePaneRecords(rec.Panes)
 		rawRec.AgentEndpoints = cloneAgentEndpoints(rec.AgentEndpoints)
+		rawRec.UnpinnedPanes = unwrapCompositeUnpinnedPanes(rec.UnpinnedPanes)
 		byOwner[owner][rawRec.Key()] = rawRec
 	}
 	for _, p := range inv.Panes {
@@ -811,6 +944,7 @@ func rememberCompositeLocations(inv Inventory) (map[string]LocationRecord, error
 			wrapped.Location = wrapCompositeLocation(owner, rec.Location)
 			wrapped.Panes = wrapCompositePaneRecords(owner, rec.Panes)
 			wrapped.AgentEndpoints = cloneAgentEndpoints(rec.AgentEndpoints)
+			wrapped.UnpinnedPanes = wrapCompositeUnpinnedPanes(owner, rec.UnpinnedPanes)
 			merged[wrapped.Key()] = wrapped
 		}
 	}
@@ -902,11 +1036,11 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				liveUpgradedEndpoints[paneEndpointKey{p.Location.Instance, p.ID, p.SessionID}] = p.Endpoint
 			}
 		}
-		upgradedEndpointFor := func(instance string, old PaneRecord) string {
-			if instance == "" || old.PaneID == "" || old.Endpoint != "" || !strings.Contains(old.SessionID, "/") {
+		upgradedEndpointFor := func(instance, paneID, sessionID string) string {
+			if instance == "" || paneID == "" || !strings.Contains(sessionID, "/") {
 				return ""
 			}
-			return liveUpgradedEndpoints[paneEndpointKey{instance, old.PaneID, old.SessionID}]
+			return liveUpgradedEndpoints[paneEndpointKey{instance, paneID, sessionID}]
 		}
 		for k, record := range records {
 			before := len(record.Latest)
@@ -922,8 +1056,8 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			// as the crash-time snapshot for `ax restore`.
 			if inv.Complete && record.Instance != "" && liveInstances[record.Instance] {
 				if _, stillLive := inv.Windows[k]; !stillLive && (len(record.Panes) > 0 || len(record.RestoredPanes) > 0) {
-					reconcileAgentEndpoints(&record.AgentEndpoints, record.Panes, nil, nil, func(old PaneRecord) string {
-						return upgradedEndpointFor(record.Instance, old)
+					reconcileAgentEndpoints(&record.AgentEndpoints, &record.UnpinnedPanes, record.Panes, nil, nil, func(paneID, sessionID string) string {
+						return upgradedEndpointFor(record.Instance, paneID, sessionID)
 					})
 					for _, pr := range record.Panes {
 						if pr.Cwd != "" {
@@ -936,6 +1070,19 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					}
 					record.Panes = nil
 					record.RestoredPanes = nil
+					recChanged = true
+				}
+			}
+			if record.Instance != "" && liveInstances[record.Instance] && len(record.UnpinnedPanes) > 0 {
+				stillUnp := map[string]bool{}
+				for _, pr := range record.Panes {
+					if strings.Contains(pr.SessionID, "/") && pr.Endpoint == "" {
+						stillUnp[pr.SessionID] = true
+					}
+				}
+				if resolveUpgradedUnpinned(&record.AgentEndpoints, &record.UnpinnedPanes, stillUnp, func(paneID, sessionID string) string {
+					return upgradedEndpointFor(record.Instance, paneID, sessionID)
+				}) {
 					recChanged = true
 				}
 			}
@@ -1121,8 +1268,8 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					r.Latest = append(r.Latest, id)
 				}
 			}
-			epChanged := reconcileAgentEndpoints(&r.AgentEndpoints, r.Panes, nextPanes, next.AgentEndpoints, func(old PaneRecord) string {
-				return upgradedEndpointFor(next.Instance, old)
+			epChanged := reconcileAgentEndpoints(&r.AgentEndpoints, &r.UnpinnedPanes, r.Panes, nextPanes, next.AgentEndpoints, func(paneID, sessionID string) string {
+				return upgradedEndpointFor(next.Instance, paneID, sessionID)
 			})
 			panesChanged := !paneRecordsSemanticallyEqual(r.Panes, nextPanes)
 			if panesChanged {
@@ -1293,6 +1440,7 @@ func followMovedWindows(records, windows map[string]LocationRecord) bool {
 		next.Latest = unionIDs(next.Latest, r.Latest)
 		next.RestoredPanes = unionIDs(next.RestoredPanes, r.RestoredPanes)
 		mergeAgentEndpoints(&next.AgentEndpoints, r.AgentEndpoints)
+		mergeAgentEndpoints(&next.UnpinnedPanes, r.UnpinnedPanes)
 		recordPaneEndpoints(&next.AgentEndpoints, r.Panes)
 		if len(r.Panes) > 0 {
 			if len(next.Panes) == 0 {

@@ -2,6 +2,7 @@ package shell
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -54,6 +55,7 @@ func DirectCommand(source string) ([]string, bool) {
 	for i, word := range call.Args {
 		argv[i] = literalWord(word)
 	}
+	envSt := envStateFromAssigns(call.Assigns)
 	for len(argv) > 0 {
 		switch filepath.Base(argv[0]) {
 		case "exec":
@@ -74,7 +76,7 @@ func DirectCommand(source string) ([]string, bool) {
 				break
 			}
 		case "env", "genv":
-			rest, ok := unwrapEnvPrefixArgv(argv)
+			rest, ok, _ := unwrapEnvPrefixArgvWithState(argv, &envSt)
 			if !ok {
 				return nil, false
 			}
@@ -533,15 +535,19 @@ func applySetFailFast(argv []string, errexit, nounset *bool) bool {
 }
 
 func ScrollbackResumeCommands(source string) ([][]string, bool, bool, error) {
-	return scrollbackResumeCommands(source, 0, false, false)
+	return scrollbackResumeCommands(source, 0, false, false, shellEnvState{})
 }
 
 func unwrapExecEnvPrefixesIdx(argv []string) (int, bool) {
+	return unwrapExecEnvPrefixesIdxWithState(argv, shellEnvState{})
+}
+
+func unwrapExecEnvPrefixesIdxWithState(argv []string, envSt shellEnvState) (int, bool) {
 	i := 0
 	for i < len(argv) {
 		switch filepath.Base(argv[i]) {
 		case "env", "genv":
-			rest, ok, splitString := unwrapEnvPrefixArgvEx(argv[i:])
+			rest, ok, splitString := unwrapEnvPrefixArgvWithState(argv[i:], &envSt)
 			if !ok {
 				return len(argv), splitString
 			}
@@ -558,7 +564,7 @@ func unwrapExecEnvPrefixesIdx(argv []string) (int, bool) {
 	return i, false
 }
 
-func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset bool) ([][]string, bool, bool, error) {
+func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset bool, initEnv shellEnvState) ([][]string, bool, bool, error) {
 	if depth > 8 {
 		return nil, false, false, fmt.Errorf("shell command nesting exceeds 8")
 	}
@@ -575,6 +581,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 		errexit          bool
 		nounset          bool
 		seenUnderFailFst bool
+		envSt            shellEnvState
 	}
 	var walkStmt func(stmt *syntax.Stmt, st *walkState)
 	var walkCmd func(cmd syntax.Command, st *walkState) bool
@@ -586,7 +593,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 			switch sub := n.(type) {
 			case *syntax.CmdSubst:
 				beforeLen := len(result)
-				subSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+				subSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 				for _, s := range sub.Stmts {
 					walkStmt(s, subSt)
 				}
@@ -596,7 +603,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 				return false
 			case *syntax.ProcSubst:
 				beforeLen := len(result)
-				subSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+				subSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 				for _, s := range sub.Stmts {
 					walkStmt(s, subSt)
 				}
@@ -663,7 +670,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 			case syntax.OrStmt:
 				safe = false
 				walkStmt(node.X, st)
-				rSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+				rSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 				walkStmt(node.Y, rSt)
 			case syntax.AndStmt:
 				if isSafePreResumeStmt(node.X) {
@@ -674,7 +681,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 				} else {
 					safe = false
 					walkStmt(node.X, st)
-					rSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+					rSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 					walkStmt(node.Y, rSt)
 				}
 			default:
@@ -686,7 +693,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 				walkStmt(s, st)
 			}
 		case *syntax.Subshell:
-			subSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+			subSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 			for _, s := range node.Stmts {
 				walkStmt(s, subSt)
 			}
@@ -695,38 +702,46 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 		case *syntax.IfClause:
 			safe = false
 			for cur := node; cur != nil; cur = cur.Else {
-				condSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+				condSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 				for _, s := range cur.Cond {
 					walkStmt(s, condSt)
 				}
-				thenSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+				thenSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 				for _, s := range cur.Then {
 					walkStmt(s, thenSt)
 				}
 			}
 		case *syntax.WhileClause:
 			safe = false
-			condSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+			condSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 			for _, s := range node.Cond {
 				walkStmt(s, condSt)
 			}
-			doSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+			doSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 			for _, s := range node.Do {
 				walkStmt(s, doSt)
 			}
 		case *syntax.ForClause:
 			safe = false
-			doSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+			doSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 			for _, s := range node.Do {
 				walkStmt(s, doSt)
 			}
 		case *syntax.CaseClause:
 			safe = false
 			for _, item := range node.Items {
-				itemSt := &walkState{errexit: st.errexit, nounset: st.nounset}
+				itemSt := &walkState{errexit: st.errexit, nounset: st.nounset, envSt: cloneShellEnvState(st.envSt)}
 				for _, s := range item.Stmts {
 					walkStmt(s, itemSt)
 				}
+			}
+		case *syntax.DeclClause:
+			safe = false
+			for _, as := range node.Args {
+				walkWordSubsts(as.Value, st)
+			}
+			if node.Variant != nil && (node.Variant.Value == "export" || node.Variant.Value == "declare" || node.Variant.Value == "typeset") {
+				st.envSt = mergeEnvAssigns(st.envSt, node.Args)
 			}
 		case *syntax.CallExpr:
 			for _, as := range node.Assigns {
@@ -742,6 +757,10 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 				if _, lit := staticWord(word); !lit {
 					safe = false
 				}
+			}
+			if len(node.Args) == 0 {
+				st.envSt = mergeEnvAssigns(st.envSt, node.Assigns)
+				return false
 			}
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {
@@ -760,6 +779,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 			}
 			unwrapped := argv[idx:]
 			unwrappedWords := node.Args[idx:]
+			callEnvSt := mergeEnvAssigns(st.envSt, node.Assigns)
 			execRel, isExec := unwrapExecCommandIdx(unwrapped)
 			if isExec {
 				st.afterExec = true
@@ -772,6 +792,14 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 				}
 			} else {
 				switch filepath.Base(unwrapped[0]) {
+				case "cd":
+					if len(unwrapped) >= 2 {
+						dirArg := unwrapped[len(unwrapped)-1]
+						if !strings.HasPrefix(dirArg, "-") && dirArg != "" {
+							applyShellChdir(&st.envSt, dirArg)
+						}
+					}
+					return false
 				case "eval":
 					safe = false
 					evalArgs := unwrapped[1:]
@@ -792,7 +820,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 						return false
 					}
 					if joined := strings.TrimSpace(strings.Join(evalArgs, " ")); joined != "" {
-						nested, _, nestedOpaque, nErr := scrollbackResumeCommands(joined, depth+1, st.errexit, st.nounset)
+						nested, _, nestedOpaque, nErr := scrollbackResumeCommands(joined, depth+1, st.errexit, st.nounset, cloneShellEnvState(callEnvSt))
 						if nErr != nil {
 							opaque = true
 							return false
@@ -812,7 +840,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 					return false
 				}
 			}
-			if script, scriptIdx, hasDashC, noexec, subErr, subUnset := nestedShellScriptWordIdx(unwrapped, true); hasDashC && !noexec {
+			if script, scriptIdx, hasDashC, noexec, subErr, subUnset, nestedEnvSt := nestedShellScriptWordIdxWithState(unwrapped, true, cloneShellEnvState(callEnvSt)); hasDashC && !noexec {
 				if scriptIdx >= 0 {
 					if _, lit := staticWord(unwrappedWords[scriptIdx]); !lit {
 						safe = false
@@ -820,7 +848,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 						return false
 					}
 					if script != "" {
-						nestedCmds, nestedSafe, nestedOpaque, nErr := scrollbackResumeCommands(script, depth+1, subErr, subUnset)
+						nestedCmds, nestedSafe, nestedOpaque, nErr := scrollbackResumeCommands(script, depth+1, subErr, subUnset, nestedEnvSt)
 						if nErr != nil {
 							err = nErr
 							return false
@@ -836,7 +864,7 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 					}
 				}
 			}
-			if cmdOff, splitString := unwrapExecEnvPrefixesIdx(unwrapped); splitString {
+			if cmdOff, splitString := unwrapExecEnvPrefixesIdxWithState(unwrapped, cloneShellEnvState(callEnvSt)); splitString {
 				safe = false
 				opaque = true
 				return false
@@ -847,13 +875,13 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 					return false
 				}
 			}
-			result, err = argvCommands(unwrapped, depth, result)
+			result, err = argvCommandsWithState(unwrapped, depth, result, cloneShellEnvState(callEnvSt))
 		default:
 			safe = false
 		}
 		return false
 	}
-	rootSt := &walkState{errexit: initErrexit, nounset: initNounset}
+	rootSt := &walkState{errexit: initErrexit, nounset: initNounset, envSt: cloneShellEnvState(initEnv)}
 	for _, s := range file.Stmts {
 		walkStmt(s, rootSt)
 	}
@@ -861,11 +889,16 @@ func scrollbackResumeCommands(source string, depth int, initErrexit, initNounset
 }
 
 func IsSafeScrollbackResumeSyntax(source string) bool {
-	_, safe, opaque, err := scrollbackResumeCommands(source, 0, false, false)
+	_, safe, opaque, err := scrollbackResumeCommands(source, 0, false, false, shellEnvState{})
 	return err == nil && safe && !opaque
 }
 
 func nestedShellScriptWordIdx(argv []string, unwrapWrappers bool) (string, int, bool, bool, bool, bool) {
+	s, idx, hasC, noexec, errexit, nounset, _ := nestedShellScriptWordIdxWithState(argv, unwrapWrappers, shellEnvState{})
+	return s, idx, hasC, noexec, errexit, nounset
+}
+
+func nestedShellScriptWordIdxWithState(argv []string, unwrapWrappers bool, envSt shellEnvState) (string, int, bool, bool, bool, bool, shellEnvState) {
 	i := 0
 	for i < len(argv) {
 		switch filepath.Base(argv[i]) {
@@ -888,25 +921,25 @@ func nestedShellScriptWordIdx(argv []string, unwrapWrappers bool) (string, int, 
 			}
 		case "env", "genv":
 			if !unwrapWrappers {
-				return "", -1, false, false, false, false
+				return "", -1, false, false, false, false, envSt
 			}
-			rest, ok := unwrapEnvPrefixArgv(argv[i:])
+			rest, ok, _ := unwrapEnvPrefixArgvWithState(argv[i:], &envSt)
 			if !ok {
-				return "", -1, false, false, false, false
+				return "", -1, false, false, false, false, envSt
 			}
 			i = len(argv) - len(rest)
 		case "command":
 			if !unwrapWrappers {
-				return "", -1, false, false, false, false
+				return "", -1, false, false, false, false, envSt
 			}
 			rel, ok := unwrapBuiltinOrCommandIdx(argv[i:])
 			if !ok {
-				return "", -1, false, false, false, false
+				return "", -1, false, false, false, false, envSt
 			}
 			i += rel
 		case "nohup":
 			if !unwrapWrappers {
-				return "", -1, false, false, false, false
+				return "", -1, false, false, false, false, envSt
 			}
 			i++
 			for i < len(argv) && (argv[i] == "--" || strings.Contains(argv[i], "=")) {
@@ -915,14 +948,14 @@ func nestedShellScriptWordIdx(argv []string, unwrapWrappers bool) (string, int, 
 		case "sh", "bash", "zsh", "dash", "ksh":
 			script, relIdx, hasDashC, noexec, errexit, nounset := shellDashCScriptIdx(argv[i:])
 			if relIdx >= 0 {
-				return script, i + relIdx, hasDashC, noexec, errexit, nounset
+				return script, i + relIdx, hasDashC, noexec, errexit, nounset, envSt
 			}
-			return script, -1, hasDashC, noexec, errexit, nounset
+			return script, -1, hasDashC, noexec, errexit, nounset, envSt
 		default:
-			return "", -1, false, false, false, false
+			return "", -1, false, false, false, false, envSt
 		}
 	}
-	return "", -1, false, false, false, false
+	return "", -1, false, false, false, false, envSt
 }
 
 func FinalCommand(source string) ([]string, bool) {
@@ -1308,7 +1341,7 @@ func commands(source string, depth int) ([][]string, error) {
 				*stopped = true
 				return
 			}
-			result, err = argvCommands(argv, depth, result)
+			result, err = argvCommandsWithState(argv, depth, result, envStateFromAssigns(node.Assigns))
 		}
 	}
 	stopped := false
@@ -1319,6 +1352,10 @@ func commands(source string, depth int) ([][]string, error) {
 }
 
 func argvCommands(argv []string, depth int, result [][]string) ([][]string, error) {
+	return argvCommandsWithState(argv, depth, result, shellEnvState{})
+}
+
+func argvCommandsWithState(argv []string, depth int, result [][]string, envSt shellEnvState) ([][]string, error) {
 	for len(argv) > 0 {
 		switch filepath.Base(argv[0]) {
 		case "exec":
@@ -1339,7 +1376,7 @@ func argvCommands(argv []string, depth int, result [][]string) ([][]string, erro
 				break
 			}
 		case "env", "genv":
-			rest, ok := unwrapEnvPrefixArgv(argv)
+			rest, ok, _ := unwrapEnvPrefixArgvWithState(argv, &envSt)
 			if !ok {
 				return result, nil
 			}
@@ -1363,12 +1400,97 @@ func argvCommands(argv []string, depth int, result [][]string) ([][]string, erro
 	return result, nil
 }
 
-func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
-	rest, ok, _ := unwrapEnvPrefixArgvEx(argv)
-	return rest, ok
+type shellEnvState struct {
+	envMap  map[string]string
+	altPath string
+	curWD   string
 }
 
-func envRejectsDashP(envToken string) bool {
+func cloneProcessEnvMap() map[string]string {
+	raw := os.Environ()
+	m := make(map[string]string, len(raw))
+	for _, kv := range raw {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func cloneShellEnvState(st shellEnvState) shellEnvState {
+	out := shellEnvState{altPath: st.altPath, curWD: st.curWD}
+	if st.envMap != nil {
+		out.envMap = make(map[string]string, len(st.envMap))
+		for k, v := range st.envMap {
+			out.envMap[k] = v
+		}
+	}
+	return out
+}
+
+func applyShellChdir(st *shellEnvState, dir string) {
+	d := strings.TrimSpace(dir)
+	if st == nil || d == "" {
+		return
+	}
+	if filepath.IsAbs(d) {
+		st.curWD = filepath.Clean(d)
+		return
+	}
+	base := st.curWD
+	if base == "" {
+		base, _ = os.Getwd()
+	}
+	if base != "" {
+		st.curWD = filepath.Clean(filepath.Join(base, d))
+	} else {
+		st.curWD = filepath.Clean(d)
+	}
+}
+
+func envStateFromAssigns(assigns []*syntax.Assign) shellEnvState {
+	return mergeEnvAssigns(shellEnvState{}, assigns)
+}
+
+func mergeEnvAssigns(base shellEnvState, assigns []*syntax.Assign) shellEnvState {
+	st := cloneShellEnvState(base)
+	for _, as := range assigns {
+		if as == nil || as.Name == nil {
+			continue
+		}
+		val := ""
+		if as.Value != nil {
+			lit, ok := staticWord(as.Value)
+			if !ok {
+				continue
+			}
+			val = lit
+		}
+		if st.envMap == nil {
+			st.envMap = cloneProcessEnvMap()
+		}
+		st.envMap[as.Name.Value] = val
+	}
+	return st
+}
+
+func searchShellEnvPathList(tok, pathList, curWD string) string {
+	for _, dir := range filepath.SplitList(pathList) {
+		if dir == "" {
+			dir = "."
+		}
+		if !filepath.IsAbs(dir) && curWD != "" {
+			dir = filepath.Join(curWD, dir)
+		}
+		cand := filepath.Join(dir, tok)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return filepath.Clean(cand)
+		}
+	}
+	return ""
+}
+
+func envRejectsDashP(envToken string, st *shellEnvState) bool {
 	tok := strings.TrimSpace(envToken)
 	if tok == "" {
 		return false
@@ -1391,8 +1513,30 @@ func envRejectsDashP(envToken string) bool {
 		return true
 	}
 	resolved := ""
+	curWD := ""
+	altPath := ""
+	var envMap map[string]string
+	if st != nil {
+		curWD = st.curWD
+		altPath = st.altPath
+		envMap = st.envMap
+	}
 	if strings.ContainsAny(tok, `/\`) {
-		resolved = filepath.Clean(tok)
+		if !filepath.IsAbs(tok) && curWD != "" {
+			resolved = filepath.Clean(filepath.Join(curWD, tok))
+		} else {
+			resolved = filepath.Clean(tok)
+		}
+	} else if altPath != "" {
+		resolved = searchShellEnvPathList(tok, altPath, curWD)
+	} else if envMap != nil {
+		if pathVal, ok := envMap["PATH"]; ok {
+			resolved = searchShellEnvPathList(tok, pathVal, curWD)
+		} else if runtime.GOOS != "windows" {
+			resolved = searchShellEnvPathList(tok, "/usr/bin:/bin:/usr/sbin:/sbin", curWD)
+		}
+	} else if curWD != "" {
+		resolved = searchShellEnvPathList(tok, os.Getenv("PATH"), curWD)
 	} else if found, err := exec.LookPath(tok); err == nil {
 		resolved = filepath.Clean(found)
 	}
@@ -1407,17 +1551,32 @@ func envRejectsDashP(envToken string) bool {
 	return false
 }
 
-func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
+func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
+	var st shellEnvState
+	rest, ok, _ := unwrapEnvPrefixArgvWithState(argv, &st)
+	return rest, ok
+}
+
+func unwrapEnvPrefixArgvWithState(argv []string, st *shellEnvState) ([]string, bool, bool) {
 	if len(argv) == 0 {
 		return nil, false, false
 	}
-	rejectsDashP := envRejectsDashP(argv[0])
+	rejectsDashP := envRejectsDashP(argv[0], st)
+	if st != nil {
+		st.altPath = ""
+	}
 	rest := argv[1:]
 	inAssigns := false
+	pendingIgnore := false
+	pendingAltPath := ""
+	pendingChdir := ""
+	var pendingUnset []string
+	var pendingAssigns [][2]string
 	for len(rest) > 0 {
 		arg := rest[0]
 		if inAssigns {
-			if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+			if k, v, ok := strings.Cut(arg, "="); ok && !strings.HasPrefix(arg, "-") {
+				pendingAssigns = append(pendingAssigns, [2]string{k, v})
 				rest = rest[1:]
 				continue
 			}
@@ -1428,7 +1587,11 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 			break
 		}
 		switch arg {
-		case "-i", "-", "-v", "--ignore-environment", "--debug", "--list-signal-handling",
+		case "-i", "-", "--ignore-environment":
+			pendingIgnore = true
+			rest = rest[1:]
+			continue
+		case "-v", "--debug", "--list-signal-handling",
 			"--block-signal", "--default-signal", "--ignore-signal":
 			rest = rest[1:]
 			continue
@@ -1441,9 +1604,24 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 			if rejectsDashP || len(rest) < 2 {
 				return nil, false, false
 			}
+			pendingAltPath = rest[1]
 			rest = rest[2:]
 			continue
-		case "-u", "-C", "-a", "--unset", "--chdir", "--argv0":
+		case "-u", "--unset":
+			if len(rest) < 2 {
+				return nil, false, false
+			}
+			pendingUnset = append(pendingUnset, rest[1])
+			rest = rest[2:]
+			continue
+		case "-C", "--chdir":
+			if len(rest) < 2 {
+				return nil, false, false
+			}
+			pendingChdir = rest[1]
+			rest = rest[2:]
+			continue
+		case "-a", "--argv0":
 			if len(rest) < 2 {
 				return nil, false, false
 			}
@@ -1453,9 +1631,17 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 		if strings.HasPrefix(arg, "--split-string=") {
 			return nil, false, true
 		}
-		if strings.HasPrefix(arg, "--unset=") ||
-			strings.HasPrefix(arg, "--chdir=") ||
-			strings.HasPrefix(arg, "--argv0=") ||
+		if v, ok := strings.CutPrefix(arg, "--unset="); ok {
+			pendingUnset = append(pendingUnset, v)
+			rest = rest[1:]
+			continue
+		}
+		if v, ok := strings.CutPrefix(arg, "--chdir="); ok {
+			pendingChdir = v
+			rest = rest[1:]
+			continue
+		}
+		if strings.HasPrefix(arg, "--argv0=") ||
 			strings.HasPrefix(arg, "--block-signal=") ||
 			strings.HasPrefix(arg, "--default-signal=") ||
 			strings.HasPrefix(arg, "--ignore-signal=") {
@@ -1466,7 +1652,9 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 			takesNext := false
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'i', 'v':
+				case 'i':
+					pendingIgnore = true
+				case 'v':
 				case 'S':
 					if j+1 < len(arg) || len(rest) >= 2 {
 						return nil, false, true
@@ -1476,11 +1664,36 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 					if rejectsDashP {
 						return nil, false, false
 					}
-					if j+1 == len(arg) {
+					if j+1 < len(arg) {
+						pendingAltPath = arg[j+1:]
+					} else if len(rest) >= 2 {
 						takesNext = true
+						pendingAltPath = rest[1]
+					} else {
+						return nil, false, false
 					}
 					j = len(arg)
-				case 'u', 'C', 'a':
+				case 'u':
+					if j+1 < len(arg) {
+						pendingUnset = append(pendingUnset, arg[j+1:])
+					} else if len(rest) >= 2 {
+						takesNext = true
+						pendingUnset = append(pendingUnset, rest[1])
+					} else {
+						return nil, false, false
+					}
+					j = len(arg)
+				case 'C':
+					if j+1 < len(arg) {
+						pendingChdir = arg[j+1:]
+					} else if len(rest) >= 2 {
+						takesNext = true
+						pendingChdir = rest[1]
+					} else {
+						return nil, false, false
+					}
+					j = len(arg)
+				case 'a':
 					if j+1 == len(arg) {
 						takesNext = true
 					}
@@ -1502,12 +1715,33 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 		if strings.HasPrefix(arg, "-") {
 			return nil, false, false
 		}
-		if strings.Contains(arg, "=") {
+		if k, v, ok := strings.Cut(arg, "="); ok {
 			inAssigns = true
+			pendingAssigns = append(pendingAssigns, [2]string{k, v})
 			rest = rest[1:]
 			continue
 		}
 		break
+	}
+	if st != nil {
+		if pendingIgnore || len(pendingUnset) > 0 || len(pendingAssigns) > 0 {
+			if st.envMap == nil {
+				st.envMap = cloneProcessEnvMap()
+			}
+			if pendingIgnore {
+				clear(st.envMap)
+			}
+			for _, u := range pendingUnset {
+				delete(st.envMap, u)
+			}
+			for _, kv := range pendingAssigns {
+				st.envMap[kv[0]] = kv[1]
+			}
+		}
+		if pendingChdir != "" {
+			applyShellChdir(st, pendingChdir)
+		}
+		st.altPath = pendingAltPath
 	}
 	return rest, len(rest) > 0, false
 }

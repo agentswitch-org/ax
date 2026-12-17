@@ -1168,47 +1168,104 @@ func effectiveTransportWD(fields, _ []string, launchWD string) string {
 			cur = filepath.Clean(filepath.Join(cur, d))
 		}
 	}
-	pendingDir := ""
-	for i := 0; i < len(envTokens); i++ {
-		tok := envTokens[i]
-		if isEnvBinaryName(tok) {
-			applyDir(pendingDir)
-			pendingDir = ""
-			continue
-		}
-		if (tok == "-C" || tok == "--chdir") && i+1 < len(envTokens) {
-			pendingDir = envTokens[i+1]
-			i++
-			continue
-		}
-		if strings.HasPrefix(tok, "--chdir=") {
-			pendingDir = tok[len("--chdir="):]
-			continue
-		}
-		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
-			for j := 1; j < len(tok); j++ {
-				switch tok[j] {
-				case 'i', '0', 'v':
-				case 'C':
-					if j+1 < len(tok) {
-						pendingDir = tok[j+1:]
-					} else if i+1 < len(envTokens) {
-						i++
-						pendingDir = envTokens[i]
-					}
-					j = len(tok)
-				case 'u', 'S', 'P', 'a':
-					if j+1 == len(tok) && i+1 < len(envTokens) {
-						i++
-					}
-					j = len(tok)
-				default:
-					j = len(tok)
-				}
+	i := 0
+	for i < len(envTokens) {
+		if !isEnvBinaryName(envTokens[i]) {
+			if strings.Contains(envTokens[i], "=") && !strings.HasPrefix(envTokens[i], "-") {
+				i++
+				continue
 			}
+			break
 		}
+		i++
+		pendingDir := ""
+		inAssigns := false
+		for i < len(envTokens) {
+			tok := envTokens[i]
+			if inAssigns {
+				if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") {
+					i++
+					continue
+				}
+				break
+			}
+			if tok == "--" {
+				i++
+				break
+			}
+			switch tok {
+			case "-i", "-", "-0", "-v", "--ignore-environment", "--null", "--debug",
+				"--list-signal-handling", "--block-signal", "--default-signal", "--ignore-signal":
+				i++
+				continue
+			case "-C", "--chdir":
+				if i+1 < len(envTokens) {
+					pendingDir = envTokens[i+1]
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			case "-u", "--unset", "-P", "-a", "--argv0", "-S", "--split-string":
+				if i+1 < len(envTokens) {
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+			if v, ok := strings.CutPrefix(tok, "--chdir="); ok {
+				pendingDir = v
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "--unset=") ||
+				strings.HasPrefix(tok, "--argv0=") ||
+				strings.HasPrefix(tok, "--split-string=") ||
+				strings.HasPrefix(tok, "--block-signal=") ||
+				strings.HasPrefix(tok, "--default-signal=") ||
+				strings.HasPrefix(tok, "--ignore-signal=") {
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
+				takesNext := false
+				for j := 1; j < len(tok); j++ {
+					switch tok[j] {
+					case 'i', '0', 'v':
+					case 'C':
+						if j+1 < len(tok) {
+							pendingDir = tok[j+1:]
+						} else if i+1 < len(envTokens) {
+							takesNext = true
+							pendingDir = envTokens[i+1]
+						}
+						j = len(tok)
+					case 'u', 'S', 'P', 'a':
+						if j+1 == len(tok) && i+1 < len(envTokens) {
+							takesNext = true
+						}
+						j = len(tok)
+					default:
+						j = len(tok)
+					}
+				}
+				if takesNext {
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+			if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") {
+				inAssigns = true
+				i++
+				continue
+			}
+			break
+		}
+		applyDir(pendingDir)
 	}
-	applyDir(pendingDir)
 	return cur
 }
 
@@ -2084,6 +2141,20 @@ func prepareTmuxForegroundWithArgvForConfig(p *Pane, names map[string]bool, harn
 	return spec.line, spec.rawArgv, needPS, envUnverified
 }
 
+func sshOptionDisablesCommand(opt string) bool {
+	trimmed := strings.TrimSpace(opt)
+	if trimmed == "" {
+		return false
+	}
+	idx := strings.IndexAny(trimmed, "= \t")
+	if idx <= 0 {
+		return false
+	}
+	key := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
+	val := strings.ToLower(strings.TrimSpace(strings.TrimLeft(trimmed[idx:], "= \t")))
+	return key == "sessiontype" && (val == "none" || val == "subsystem")
+}
+
 func sshRemoteCommandArgs(argv []string) []string {
 	if len(argv) < 3 {
 		return nil
@@ -2105,7 +2176,21 @@ func sshRemoteCommandArgs(argv []string) []string {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case '4', '6', 'A', 'a', 'C', 'f', 'g', 'K', 'k', 'M', 'n', 'q', 'T', 't', 'v', 'X', 'x', 'Y', 'y':
-				case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'o', 'P', 'p', 'Q', 'R', 'S', 'W', 'w':
+				case 'o':
+					var optVal string
+					if j+1 < len(arg) {
+						optVal = arg[j+1:]
+					} else if i+1 < len(argv) {
+						takesArg = true
+						optVal = argv[i+1]
+					} else {
+						return false
+					}
+					if sshOptionDisablesCommand(optVal) {
+						return false
+					}
+					j = len(arg)
+				case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'P', 'p', 'Q', 'R', 'S', 'W', 'w':
 					if j+1 == len(arg) {
 						takesArg = true
 					}
@@ -2210,7 +2295,7 @@ func kubectlExecCommandArgs(argv []string) []string {
 	return nil
 }
 
-func containerExecCommandArgs(argv []string) []string {
+func containerExecCommandArgs(argv []string, skipPostContainerDashDash bool) []string {
 	i := 1
 	for i < len(argv) {
 		arg := argv[i]
@@ -2263,7 +2348,7 @@ func containerExecCommandArgs(argv []string) []string {
 		return nil
 	}
 	i++
-	if argv[i] == "--" {
+	if skipPostContainerDashDash && argv[i] == "--" {
 		if i+1 >= len(argv) {
 			return nil
 		}
@@ -2366,11 +2451,17 @@ func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Hos
 	}
 	switch gotHead {
 	case "ssh":
-		return matchesRemoteSlice(sshRemoteCommandArgs(execArgv), true)
+		remArgs := sshRemoteCommandArgs(execArgv)
+		if len(remArgs) == 0 {
+			return false
+		}
+		return matchesShellCommand(strings.Join(remArgs, " "))
 	case "kubectl":
 		return matchesRemoteSlice(kubectlExecCommandArgs(execArgv), false)
-	case "docker", "podman", "nerdctl":
-		return matchesRemoteSlice(containerExecCommandArgs(execArgv), false)
+	case "docker":
+		return matchesRemoteSlice(containerExecCommandArgs(execArgv, false), false)
+	case "podman", "nerdctl":
+		return matchesRemoteSlice(containerExecCommandArgs(execArgv, true), false)
 	}
 	if !matchesHostBin {
 		return false

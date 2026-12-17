@@ -5528,6 +5528,9 @@ func TestCodexRoundThirtyFiveHardeningMux(t *testing.T) {
 	})
 
 	t.Run("bare-env-resolves-gnubin-on-path-for-empty-var-semantics", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix env shim test")
+		}
 		gnuDir := filepath.Join(t.TempDir(), "coreutils", "libexec", "gnubin")
 		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -5632,42 +5635,6 @@ func TestCodexRoundThirtySixHardeningMux(t *testing.T) {
 		}
 		if matched, unv, bin := zellijPaneMatchesRemoteTransportStatus(Pane{ID: "s/terminal_4", Tag: "podbox/rem-1", Cmd: "kubectl"}, `'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`, `/bin/sh -c 'env' 'KUBECONFIG=/etc/a.yaml' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`, "podbox/rem-1", []config.Host{kHost}); !matched || unv || bin != "kubectl" {
 			t.Fatalf("expected Zellij pane with matching foreground kubectl and env start to match, got matched=%v unv=%v bin=%q", matched, unv, bin)
-		}
-	})
-
-	t.Run("zellij-open-blocks-duplicate-when-relative-pane-unverified", func(t *testing.T) {
-		logPath, invPath := fakeZellij(t)
-		cfgPath := filepath.Join(t.TempDir(), "config.toml")
-		cfgBody := "[[host]]\nname = \"relbox\"\ntransport = \"./bin/ssh -t relbox\"\nshell = \"posix\"\n"
-		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("AX_CONFIG", cfgPath)
-		writeZellijPanes(t, invPath, []zellijPane{{
-			ID:      7,
-			TabID:   3,
-			TabName: "rel",
-			Title:   "ax-session:relbox/rem-1",
-			Command: "",
-			Start:   `/bin/sh -c './bin/ssh' '-t' 'relbox' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`,
-			Cwd:     "",
-		}})
-		inv, err := (zellij{}).Inventory()
-		if err != nil {
-			t.Fatalf("zellij.Inventory: %v", err)
-		}
-		if !inv.HasUnverifiedTag("relbox/rem-1") {
-			t.Fatalf("expected unverified tag for relative Zellij pane without cwd, got inv=%+v", inv)
-		}
-		if err := os.WriteFile(logPath, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := (zellij{}).Open("", "rel", "echo launch", "relbox/rem-1", "", true); err == nil {
-			t.Fatal("expected zellij.Open to refuse duplicate launch while pane is unverified")
-		}
-		logged, _ := os.ReadFile(logPath)
-		if strings.Contains(string(logged), "new-tab") || strings.Contains(string(logged), "--in-place") {
-			t.Fatalf("expected no Zellij tab/pane created for unverified session, log=%s", logged)
 		}
 	})
 
@@ -5789,7 +5756,7 @@ func TestCodexRoundThirtySixHardeningMux(t *testing.T) {
 	})
 
 	t.Run("nested-env-after-ignore-or-unset-path-uses-default-system-env", func(t *testing.T) {
-		if runtime.GOOS == "linux" {
+		if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
 			t.Skip("BSD vs GNU env -S empty-arg difference applies on macOS/BSD")
 		}
 		gnuDir := filepath.Join(t.TempDir(), "coreutils", "libexec", "gnubin")
@@ -5845,106 +5812,6 @@ func TestCodexRoundThirtySixHardeningMux(t *testing.T) {
 }
 
 func TestCodexRoundThirtySevenHardeningMux(t *testing.T) {
-	t.Run("zellij-open-with-endpoint-refuses-repointed-host-focus", func(t *testing.T) {
-		logPath, invPath := fakeZellij(t)
-		cfgPath := filepath.Join(t.TempDir(), "config.toml")
-		hostA := config.Host{Name: "devbox", Transport: "ssh -t host-a", Shell: "posix"}
-		epA := RemoteEndpointTag(hostA)
-		cfgBody := "[[host]]\nname = \"devbox\"\ntransport = \"ssh -t host-b\"\nshell = \"posix\"\n"
-		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("AX_CONFIG", cfgPath)
-		writeZellijPanes(t, invPath, []zellijPane{{
-			ID:      7,
-			TabID:   3,
-			TabName: "b",
-			Title:   "ax-session:devbox/rem-1",
-			Command: "",
-			Start:   `/bin/sh -c 'ssh' '-t' 'host-b' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`,
-		}})
-		if err := os.WriteFile(logPath, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := (zellij{}).OpenWithEndpoint("", "a", "echo launch", "devbox/rem-1", "", epA, true); err == nil {
-			t.Fatal("expected OpenWithEndpoint to refuse focusing endpoint B when launched for endpoint A")
-		}
-		logged, _ := os.ReadFile(logPath)
-		if strings.Contains(string(logged), "focus-pane-id") || strings.Contains(string(logged), "new-tab") {
-			t.Fatalf("expected neither focus nor new-tab on endpoint change, log=%s", logged)
-		}
-	})
-
-	t.Run("zellij-concurrent-opens-serialize-and-launch-once", func(t *testing.T) {
-		dir := t.TempDir()
-		t.Setenv("XDG_STATE_HOME", dir)
-		cfgPath := filepath.Join(dir, "config.toml")
-		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t devbox\"\nshell = \"posix\"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("AX_CONFIG", cfgPath)
-		t.Setenv("ZELLIJ", "1")
-		t.Setenv("ZELLIJ_SESSION_NAME", "fixture")
-		t.Setenv("ZELLIJ_PANE_ID", "1")
-		logPath := filepath.Join(dir, "zellij.log")
-		panesPath := filepath.Join(dir, "panes.json")
-		panesAnchorPath := filepath.Join(dir, "panes_anchor.json")
-		panesAfterPath := filepath.Join(dir, "panes_after.json")
-		writeZellijPanes(t, panesAnchorPath, []zellijPane{{ID: 9, TabID: 3, TabName: "t", Title: "anchor", Command: "zsh", Start: "zsh"}})
-		writeZellijPanes(t, panesAfterPath, []zellijPane{{ID: 9, TabID: 3, TabName: "t", Title: "ax-session:devbox/rem-1", Command: "", Start: `/bin/sh -c 'ssh' '-t' 'devbox' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`}})
-		t.Setenv("AX_ZELLIJ_LOG", logPath)
-		t.Setenv("AX_ZELLIJ_PANES", panesPath)
-		t.Setenv("AX_ZELLIJ_PANES_ANCHOR", panesAnchorPath)
-		t.Setenv("AX_ZELLIJ_PANES_AFTER", panesAfterPath)
-		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-		script := `#!/bin/sh
-printf '<%s>' "$@" >> "$AX_ZELLIJ_LOG"
-printf '\n' >> "$AX_ZELLIJ_LOG"
-if [ "$1" = --session ]; then shift 2; fi
-case "$1:$2" in
- list-sessions:*) printf 'fixture [Created 1s ago]\n' ;;
- action:list-panes) cat "$AX_ZELLIJ_PANES" ;;
- action:new-tab)
-   sleep 0.1
-   cp "$AX_ZELLIJ_PANES_ANCHOR" "$AX_ZELLIJ_PANES"
-   printf '3\n' ;;
- action:new-pane)
-   if [ "$3" = --help ]; then
-     printf '%s\n' '--pane-id --no-focus'
-   else
-     cp "$AX_ZELLIJ_PANES_AFTER" "$AX_ZELLIJ_PANES"
-     printf 'terminal_9\n'
-   fi ;;
-esac
-`
-		if err := os.WriteFile(filepath.Join(dir, "zellij"), []byte(script), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(panesPath, []byte("[]\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		ep := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"})
-		var wg sync.WaitGroup
-		errs := make([]error, 2)
-		for i := range 2 {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				errs[idx] = (zellij{}).OpenWithEndpoint("", "dev", "'ssh' '-t' 'devbox' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", "devbox/rem-1", "", ep, false)
-			}(i)
-		}
-		wg.Wait()
-		for i, err := range errs {
-			if err != nil {
-				t.Fatalf("concurrent open %d failed: %v", i, err)
-			}
-		}
-		logged, _ := os.ReadFile(logPath)
-		if got := strings.Count(string(logged), "<new-tab>"); got != 1 {
-			t.Fatalf("expected concurrent Zellij opens to create exactly 1 tab, got %d; log=%s", got, logged)
-		}
-	})
-
 	t.Run("zellij-env-wrapped-transport-empty-start-marks-unverified", func(t *testing.T) {
 		kHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
 		matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(
@@ -6127,6 +5994,9 @@ esac
 	})
 
 	t.Run("nested-env-chdir-resolves-relative-path-for-inner-env", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix env shim test")
+		}
 		parent := filepath.Join(t.TempDir(), "coreutils", "libexec")
 		gnuDir := filepath.Join(parent, "gnubin")
 		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
@@ -6160,9 +6030,17 @@ esac
 				t.Fatalf("expected %q to emit no commands and not opaque, got cmds=%q opaque=%v err=%v", line, cmds, opaque, err)
 			}
 		}
-		cmds, _, _, err := shell.ScrollbackResumeCommands("env -P /bin codex resume " + uuid)
-		if err != nil || len(cmds) != 1 || cmds[0][0] != "codex" {
-			t.Fatalf("expected BSD env -P to still unwrap codex resume, got cmds=%q err=%v", cmds, err)
+		switch runtime.GOOS {
+		case "darwin":
+			cmds, _, _, err := shell.ScrollbackResumeCommands("/usr/bin/env -P /bin codex resume " + uuid)
+			if err != nil || len(cmds) != 1 || cmds[0][0] != "codex" {
+				t.Fatalf("expected BSD /usr/bin/env -P to unwrap codex resume, got cmds=%q err=%v", cmds, err)
+			}
+		case "linux":
+			cmds, _, opaque, err := shell.ScrollbackResumeCommands("env -P /bin codex resume " + uuid)
+			if err != nil || len(cmds) != 0 || opaque {
+				t.Fatalf("expected Linux GNU env -P to emit no commands, got cmds=%q opaque=%v err=%v", cmds, opaque, err)
+			}
 		}
 	})
 }
@@ -6229,11 +6107,14 @@ func TestCodexRoundThirtyEightHardeningMux(t *testing.T) {
 		if startHasForeignRemoteAttach(`'ssh' '-N' 'host-a' 'ax' 'attach' 'rem-1'`, "ssh", "rem-1", []config.Host{sHost}, "devbox") {
 			t.Fatal("expected ssh -N host ax attach rem-1 to be rejected")
 		}
-		if !startHasForeignRemoteAttach(`'docker' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "docker", "rem-1", []config.Host{dHost}, "cbox") {
-			t.Fatal("expected docker exec -it c-a -- ax attach rem-1 to match")
+		if startHasForeignRemoteAttach(`'docker' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "docker", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected docker exec -it c-a -- ax attach rem-1 to be rejected")
 		}
 		if !startHasForeignRemoteAttach(`'podman' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "podman", "rem-1", []config.Host{dHost}, "cbox") {
 			t.Fatal("expected podman exec -it c-a -- ax attach rem-1 to match")
+		}
+		if !startHasForeignRemoteAttach(`'nerdctl' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "nerdctl", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected nerdctl exec -it c-a -- ax attach rem-1 to match")
 		}
 		if !startHasForeignRemoteAttach(`'mytool' '--' 'target-a' 'ax' 'attach' 'rem-1'`, "mytool", "rem-1", []config.Host{toolHost}, "tbox") {
 			t.Fatal("expected custom tool -- target-a ax attach rem-1 to match after configured prefix")
@@ -6351,6 +6232,9 @@ func TestCodexRoundThirtyEightHardeningMux(t *testing.T) {
 	})
 
 	t.Run("repeated-env-chdir-uses-last-directory-relative-to-origin", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix env shim test")
+		}
 		origWD, err := os.Getwd()
 		if err != nil {
 			t.Fatal(err)
@@ -6383,6 +6267,9 @@ func TestCodexRoundThirtyEightHardeningMux(t *testing.T) {
 	})
 
 	t.Run("scrollback-rejects-dash-P-on-gnubin-env", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix env shim test")
+		}
 		uuid := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
 		gnuDir := filepath.Join(t.TempDir(), "coreutils", "libexec", "gnubin")
 		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
@@ -6400,6 +6287,259 @@ func TestCodexRoundThirtyEightHardeningMux(t *testing.T) {
 		cmds2, _, opaque2, err2 := shell.ScrollbackResumeCommands("env -P /bin codex resume " + uuid)
 		if err2 != nil || len(cmds2) != 0 || opaque2 {
 			t.Fatalf("expected bare env resolving to gnubin/env with -P to emit no commands, got cmds=%q opaque=%v err=%v", cmds2, opaque2, err2)
+		}
+	})
+}
+
+func TestCodexRoundThirtyNineHardeningMux(t *testing.T) {
+	t.Run("move-pane-refuses-mismatched-endpoint-before-join", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix shell shim test")
+		}
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "tmux.log")
+		t.Setenv("AX_TMUX_LOG", logPath)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		script := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_TMUX_LOG"
+printf '\n' >> "$AX_TMUX_LOG"
+if [ "$1" = -u ]; then shift; fi
+if [ "$1" = display-message ]; then
+  printf '%%7\t2\tdevbox/rem-1\tep-b\n'
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dst := Location{Instance: "100:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "dst"}
+		if err := movePaneToLocation(dst, AgentPlacement{Agent: "devbox/rem-1", Pane: "%7", Endpoint: "ep-a"}); err == nil {
+			t.Fatal("expected movePaneToLocation to fail when pane endpoint changed from ep-a to ep-b")
+		}
+		logged, _ := os.ReadFile(logPath)
+		if strings.Contains(string(logged), "join-pane") || strings.Contains(string(logged), "break-pane") {
+			t.Fatalf("expected no join-pane or break-pane after endpoint mismatch, log=%s", logged)
+		}
+	})
+
+	t.Run("desktop-launch-rejects-sh-c-wrapper-cleanup-after-ssh-exit", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket desktop fixture")
+		}
+		root := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+		cfgPath := filepath.Join(root, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t devbox\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		ep := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"})
+		sockDir, err := os.MkdirTemp("", "r39-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "hc.sock")
+		t.Setenv("HC_SOCKET", sock)
+		renamedFlag := filepath.Join(root, "renamed")
+		launchedTabFile := filepath.Join(root, "tab")
+		binDir := filepath.Join(root, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		appScript := "#!/bin/sh\nif [ \"$1\" = do ] && [ \"$2\" = tab.rename ]; then\n  touch " + shell.QuotePosix(renamedFlag) + "\n  printf '{}'\n  exit 0\nfi\nif [ \"$1\" = ls ]; then\n  if [ -f " + shell.QuotePosix(launchedTabFile) + " ]; then\n    tabid=$(cat " + shell.QuotePosix(launchedTabFile) + ")\n    tname=\"\"\n    if [ -f " + shell.QuotePosix(renamedFlag) + " ]; then tname=\"dev\"; fi\n    printf '{\"spaces\":[{\"id\":\"sp1\",\"name\":\"work\",\"tabs\":[{\"id\":\"%s\",\"name\":\"%s\",\"terminals\":[{\"pane\":\"p1\",\"terminal\":\"t9c\"}]}]}]}' \"$tabid\" \"$tname\"\n  else\n    printf '{\"spaces\":[{\"id\":\"sp1\",\"name\":\"work\",\"tabs\":[]}]}'\n  fi\n  exit 0\nfi\nprintf '{}'\n"
+		if err := os.WriteFile(filepath.Join(binDir, "herdr-app"), []byte(appScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		var mu sync.Mutex
+		var tabID string
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var req struct {
+						ID     int            `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if err := json.NewDecoder(c).Decode(&req); err != nil {
+						return
+					}
+					var res any
+					switch req.Method {
+					case "hello":
+						res = map[string]any{"generation": 1, "core": map[string]any{"id": "core-r39"}}
+					case "terminal.run":
+						if lbls, ok := req.Params["labels"].(map[string]any); ok {
+							if tid, ok := lbls["herdr.tab"].(string); ok {
+								mu.Lock()
+								tabID = tid
+								mu.Unlock()
+								_ = os.WriteFile(launchedTabFile, []byte(tid), 0o600)
+							}
+						}
+						res = map[string]any{"address": "t9c", "state": "live"}
+					case "terminal.list":
+						mu.Lock()
+						tid := tabID
+						mu.Unlock()
+						if tid == "" {
+							res = map[string]any{"terminals": []any{}}
+						} else if _, err := os.Stat(renamedFlag); err == nil {
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t9c",
+								"state":      "live",
+								"cwd":        "/tmp",
+								"labels":     map[string]string{"herdr.space": "sp1", "herdr.tab": tid, desktopAgent: "devbox/rem-1", desktopEndpoint: ep},
+								"foreground": map[string]any{"pid": 604, "name": "sh", "cwd": "/tmp", "argv": []string{"sh", "-c", "hc label t9c ax.session=; exec /bin/zsh"}},
+							}}}
+						} else {
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t9c",
+								"state":      "live",
+								"cwd":        "/tmp",
+								"labels":     map[string]string{"herdr.space": "sp1", "herdr.tab": tid, desktopAgent: "devbox/rem-1", desktopEndpoint: ep, desktopPID: "601"},
+								"foreground": map[string]any{"pid": 601, "name": "ssh", "cwd": "/tmp", "argv": []string{"ssh", "-t", "devbox", "'ax'", "'attach'", "'rem-1'"}},
+							}}}
+						}
+					default:
+						res = map[string]any{}
+					}
+					_ = json.NewEncoder(c).Encode(map[string]any{"id": req.ID, "result": res})
+				}(conn)
+			}
+		}()
+
+		dst := Location{Instance: "core-r39", SessionID: "sp1", Session: "work"}
+		if _, err := (desktop{}).PlaceAgent(dst, AgentPlacement{Agent: "devbox/rem-1", Title: "dev", Command: "'ssh' '-t' 'devbox' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", Endpoint: ep}); err == nil {
+			t.Fatal("expected PlaceAgent launch to reject sh -c cleanup wrapper foreground during rename")
+		}
+		recs, err := EditLocationHistory("herdr-app:core-r39", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rec := range recs {
+			if len(rec.Panes) > 0 {
+				t.Fatalf("expected no pane binding persisted after failed launch, got %+v", rec.Panes)
+			}
+		}
+	})
+
+	t.Run("successive-move-then-upgrade-clears-source-wildcard", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		scope := "tmux:/tmp/r39-move-then-upgrade.sock"
+		locX := Location{Instance: "200:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "x"}
+		locY := Location{Instance: "200:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "y"}
+		now := time.Now().UTC()
+
+		seed1 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed1.RecordPaneBinding(Pane{Location: locX, WindowIndex: 1, PaneIndex: 0, ID: "%9", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+		if _, err := RememberLocations(seed1); err != nil {
+			t.Fatal(err)
+		}
+		seed2 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed2.RecordPaneBinding(Pane{Location: locY, WindowIndex: 2, PaneIndex: 0, ID: "%9", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(time.Second))
+		if _, err := RememberLocations(seed2); err != nil {
+			t.Fatal(err)
+		}
+		seed3 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed3.RecordPaneBinding(Pane{Location: locY, WindowIndex: 2, PaneIndex: 0, ID: "%9", Endpoint: "ep-a", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(2*time.Second))
+		recs, err := RememberLocations(seed3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eps := recs[locX.Key()].AgentEndpoints["podbox/rem-1"]; !slices.Equal(eps, []string{"ep-a"}) {
+			t.Fatalf("expected closed Target X to clear wildcard after successive move+upgrade of %%9, got %q", eps)
+		}
+		if len(recs[locX.Key()].UnpinnedPanes) != 0 {
+			t.Fatalf("expected Target X UnpinnedPanes cleared, got %+v", recs[locX.Key()].UnpinnedPanes)
+		}
+		if eps := recs[locY.Key()].AgentEndpoints["podbox/rem-1"]; !slices.Equal(eps, []string{"ep-a"}) {
+			t.Fatalf("expected Target Y AgentEndpoints=[ep-a], got %q", eps)
+		}
+
+		scopeMulti := "tmux:/tmp/r39-move-multi.sock"
+		m1 := Inventory{Scope: scopeMulti, Complete: true, Windows: map[string]LocationRecord{}}
+		m1.RecordPaneBinding(Pane{Location: locX, WindowIndex: 1, PaneIndex: 0, ID: "%9", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+		m1.RecordPaneBinding(Pane{Location: locX, WindowIndex: 1, PaneIndex: 1, ID: "%10", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+		if _, err := RememberLocations(m1); err != nil {
+			t.Fatal(err)
+		}
+		m2 := Inventory{Scope: scopeMulti, Complete: true, Windows: map[string]LocationRecord{}}
+		m2.RecordPaneBinding(Pane{Location: locY, WindowIndex: 2, PaneIndex: 0, ID: "%9", Endpoint: "ep-a", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(time.Second))
+		recsMulti, err := RememberLocations(m2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eps := recsMulti[locX.Key()].AgentEndpoints["podbox/rem-1"]; !slices.Contains(eps, "") {
+			t.Fatalf("expected Target X with second unpinned pane %%10 to retain empty wildcard, got %q", eps)
+		}
+	})
+
+	t.Run("foreign-attach-rejects-ssh-sessiontype-and-unquoted-joined-args", func(t *testing.T) {
+		sHost := config.Host{Name: "devbox", Transport: "ssh -t host-b", Shell: "posix"}
+		for _, start := range []string{
+			`'ssh' '-o' 'SessionType=none' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' '-oSessionType=none' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' '-o' 'SessionType=subsystem' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' 'host-a' 'ax' 'attach' 'rem-1' '--args' '--host evil'`,
+			`'ssh' 'host-a' 'ax' 'attach' 'rem-1' '--args' '; true'`,
+		} {
+			if startHasForeignRemoteAttach(start, "ssh", "rem-1", []config.Host{sHost}, "devbox") {
+				t.Fatalf("expected %q to be rejected by startHasForeignRemoteAttach", start)
+			}
+		}
+		if !startHasForeignRemoteAttach(`'ssh' '-t' 'host-a' 'ax' 'attach' 'rem-1'`, "ssh", "rem-1", []config.Host{sHost}, "devbox") {
+			t.Fatal("expected normal multi-arg ssh host-a ax attach rem-1 to match")
+		}
+	})
+
+	t.Run("effective-transport-wd-ignores-env-option-operand-named-env", func(t *testing.T) {
+		launchWD := filepath.Join(t.TempDir(), "origin")
+		got := effectiveTransportWD([]string{"genv", "-C", "/", "--unset", "env", "-C", ".", "./kubectl", "exec", "-it", "pod", "--"}, nil, launchWD)
+		if got != filepath.Clean(launchWD) {
+			t.Fatalf("expected genv -C / --unset env -C . to stay in launchWD %q, got %q", filepath.Clean(launchWD), got)
+		}
+		gotNested := effectiveTransportWD([]string{"genv", "-C", "/", "env", "-C", ".", "./kubectl", "exec", "-it", "pod", "--"}, nil, launchWD)
+		if gotNested != string(filepath.Separator) {
+			t.Fatalf("expected nested genv -C / env -C . to resolve to /, got %q", gotNested)
+		}
+	})
+
+	t.Run("scrollback-propagates-env-and-shell-path-to-inner-gnubin-env-dash-P", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix env shim test")
+		}
+		uuid := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
+		gnuDir := filepath.Join(t.TempDir(), "coreutils", "libexec", "gnubin")
+		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gnuDir, "env"), []byte("#!/bin/sh\nexit 125\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		qPath := shell.QuotePosix(gnuDir + ":/usr/bin:/bin")
+		for _, line := range []string{
+			"env PATH=" + qPath + " env -P /bin codex resume " + uuid,
+			"PATH=" + qPath + " env -P /bin codex resume " + uuid,
+			"env PATH=" + qPath + " sh -c 'env -P /bin codex resume " + uuid + "'",
+			"export PATH=" + qPath + "; env -P /bin codex resume " + uuid,
+		} {
+			cmds, _, opaque, err := shell.ScrollbackResumeCommands(line)
+			if err != nil || len(cmds) != 0 || opaque {
+				t.Fatalf("expected %q to reject GNU env -P and emit no commands, got cmds=%q opaque=%v err=%v", line, cmds, opaque, err)
+			}
 		}
 	})
 }

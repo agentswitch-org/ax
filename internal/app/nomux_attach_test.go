@@ -273,6 +273,11 @@ func TestNoMuxSingleLocalExecsIntoHarness(t *testing.T) {
 
 func TestNoMuxSingleRemoteExecsRemoteAttach(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"box\"\ntransport = \"ssh -t box\"\nax = \"ax\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", cfgPath)
 	local, remote := captureExec(t)
 	a := App{mux: inactiveMux{}}
 

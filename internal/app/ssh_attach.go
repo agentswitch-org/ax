@@ -174,11 +174,14 @@ func sameWorkDir(a, b string) bool {
 }
 
 func sshTmuxRouteWithInventory(path string, persist bool, inv mux.Inventory, pid int, harnesses []config.Harness, h config.Harness, s session.Session, override *string) ([]string, error) {
-	target, err := sshPane(inv.Panes, s, pid)
-	if err != nil {
-		return nil, err
+	hasExact := false
+	for _, p := range inv.Panes {
+		if p.SessionID == s.ID {
+			hasExact = true
+			break
+		}
 	}
-	if target == "" {
+	if !hasExact {
 		if uErr := inv.UnverifiedSessionError(session.Key(s), s.Harness, harnesses); uErr != nil {
 			return nil, uErr
 		}
