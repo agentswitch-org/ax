@@ -62,7 +62,7 @@ func CodexOwnedSession(h config.Harness, pid int) string {
 	if h.Format != "codex" || pid <= 0 {
 		return ""
 	}
-	return CodexOwnedSessionFromBatch(h, pid, BatchOpenFiles([]int{pid}))
+	return codexOwnedSessionFromMap(h, pid, BatchOpenFiles([]int{pid}))
 }
 
 // CodexOwnedSessionFromBatch resolves an embedded Codex PID from pre-fetched FDs.
@@ -71,7 +71,14 @@ func CodexOwnedSessionFromBatch(h config.Harness, pid int, batch map[int]ProcOpe
 		return ""
 	}
 	if batch == nil {
-		return CodexOwnedSession(h, pid)
+		batch = BatchOpenFiles([]int{pid})
+	}
+	return codexOwnedSessionFromMap(h, pid, batch)
+}
+
+func codexOwnedSessionFromMap(h config.Harness, pid int, batch map[int]ProcOpenFiles) string {
+	if len(batch) == 0 {
+		return ""
 	}
 	proc, ok := batch[pid]
 	if !ok || !codexCommMatches(h, proc.Comm) {

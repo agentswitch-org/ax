@@ -29,4 +29,10 @@ func TestCodexFileOwnerRequiresBothHandles(t *testing.T) {
 	if got := CodexOwnedSessionFromBatch(alias, 4242, map[int]ProcOpenFiles{4242: {Comm: "vim", Files: []string{l, r}}}); got != "" {
 		t.Fatalf("expected unrelated comm vim to be rejected, got %q", got)
 	}
+	if got := codexOwnedSessionFromMap(alias, 4242, nil); got != "" {
+		t.Fatalf("expected nil batch map to return empty without recursing, got %q", got)
+	}
+	if got := CodexOwnedSessionFromBatch(alias, 99999999, nil); got != "" {
+		t.Fatalf("expected nil batch for nonexistent PID to return empty without recursing, got %q", got)
+	}
 }

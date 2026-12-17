@@ -3070,6 +3070,37 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 		if len(planProse.Restorable) != 0 {
 			t.Fatalf("expected ordinary prose Related session · UUID not to restore session, got %+v", planProse.Restorable)
 		}
+
+		rm.scrollbacks["%10"] = "Related session · " + indexedUUID + " used gpt-5.4\nuser@host % "
+		planProseModel, err := svcProse.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planProseModel.Restorable) != 0 {
+			t.Fatalf("expected prose Related session · UUID used gpt-5.4 not to restore session, got %+v", planProseModel.Restorable)
+		}
+
+		otherDir := t.TempDir()
+		olderID := "019aa111-2222-7333-8444-555555555555"
+		newerOtherDirID := "019bb111-2222-7333-8444-555555555555"
+		svcOtherDir := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: olderID, Harness: "codex", Dir: repo, Title: "Older Repo Thread"}},
+					{Details: session.Details{ID: newerOtherDirID, Harness: "codex", Dir: otherDir, Title: "Newer Other Dir Thread"}},
+				}
+			},
+		})
+		rm.scrollbacks["%10"] = olderID + " · gpt-5.4 high\n────────────────────\n" + newerOtherDirID + "\n? for shortcuts\nuser@host % "
+		planOtherDir, err := svcOtherDir.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planOtherDir.Restorable) != 0 {
+			t.Fatalf("expected recognized newer bare-UUID footer with mismatched dir to stop restore of older thread, got %+v", planOtherDir.Restorable)
+		}
 	})
 }
 

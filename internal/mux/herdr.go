@@ -356,6 +356,28 @@ func (h herdr) reverifyTargetUnchanged(finalized, origRaw Pane, names map[string
 			return fmt.Errorf("Herdr pane %q changed Grok session before input delivery", finalized.ID)
 		}
 	}
+	if isCodexPaneForConfig(freshPane, names, harnesses) {
+		codexID := ""
+		for _, hc := range harnesses {
+			if hc.Format == "codex" {
+				if id := live.CodexOwnedSession(hc, freshPane.PID); id != "" {
+					codexID = id
+					break
+				}
+			}
+		}
+		if finalized.SessionVerified && codexID != finalized.SessionID {
+			return fmt.Errorf("Herdr pane %q changed Codex session before input delivery", finalized.ID)
+		}
+		if codexID != "" && finalized.SessionID != "" && codexID != finalized.SessionID {
+			return fmt.Errorf("Herdr pane %q changed Codex session before input delivery", finalized.ID)
+		}
+	}
+	if (freshPane.Agent == "agy" || freshPane.Cmd == "agy") && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+		if id := live.AntigravitySession(harnesses, freshPane.PID); finalized.SessionID != "" && id != finalized.SessionID {
+			return fmt.Errorf("Herdr pane %q changed Antigravity session before input delivery", finalized.ID)
+		}
+	}
 	return nil
 }
 
@@ -773,14 +795,14 @@ func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]b
 			return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
 		}
 	}
-	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
-	if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
-		return Pane{}, err
-	}
 	if hasPaneIdentifier() || hasEnabledHarnessAdapter(cfg) || anyPaneNeedsOpenFDs(inv.Panes, cfg.Harnesses) {
 		if err := h.reverifyTargetUnchanged(p, rawByID[p.ID], cfg.HarnessNames(), cfg.Harnesses, hostreg.Merge(cfg.Hosts)); err != nil {
 			return Pane{}, err
 		}
+	}
+	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
+	if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
+		return Pane{}, err
 	}
 	return p, nil
 }
@@ -1121,6 +1143,14 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 	if isOpenCodePaneForConfig(pane, names, harnesses) {
 		if routeID, observed := live.OpenCodeRoute(pane.PID); observed {
 			return routeID == agent, false
+		}
+	}
+	if pane.Agent == "pi" || pane.Harness(names) == "pi" {
+		if launch, active := live.PiRoute(pane.PID); launch != "" {
+			if rawTag != "" && rawTag != launch {
+				return false, false
+			}
+			return active != "" && active == agent, false
 		}
 	}
 	if pane.Harness(names) != "" {

@@ -556,39 +556,8 @@ func paneCmdMayOwnTagForConfig(p Pane, names map[string]bool, harnesses []config
 }
 
 func interpreterScriptArg(bin string, args []string) (string, bool) {
-	base := normalizeExecBase(bin)
-	subcommandSkipped := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			if i+1 < len(args) {
-				return args[i+1], true
-			}
-			return "", false
-		}
-		switch arg {
-		case "-e", "--eval", "-p", "--print":
-			return "", false
-		case "-c":
-			if base == "python" || base == "python3" || base == "ruby" {
-				return "", false
-			}
-			i++
-			continue
-		case "-r", "--require", "--import", "--loader", "--preload", "--env-file", "--config", "-I", "--cwd", "-C", "--conditions", "--tsconfig-override":
-			i++
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		if !subcommandSkipped && (base == "bun" || base == "deno") && (arg == "run" || arg == "x" || arg == "exec") {
-			subcommandSkipped = true
-			continue
-		}
-		return arg, true
-	}
-	return "", false
+	arg, idx := interpreterScriptArgIndex(bin, args)
+	return arg, idx >= 0
 }
 
 func interpreterScriptArgIndex(bin string, args []string) (string, int) {
@@ -602,18 +571,53 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 			}
 			return "", -1
 		}
-		switch arg {
-		case "-e", "--eval", "-p", "--print":
-			return "", -1
-		case "-c":
-			if base == "python" || base == "python3" || base == "ruby" {
+		switch base {
+		case "python", "python3":
+			switch arg {
+			case "-c", "-m":
+				return "", -1
+			case "-W", "-X", "--check-hash-based-pycs":
+				i++
+				continue
+			}
+		case "ruby":
+			switch arg {
+			case "-e":
+				return "", -1
+			case "-I", "-r", "-C", "-F", "-K", "--encoding", "--external-encoding", "--internal-encoding":
+				i++
+				continue
+			}
+		case "node":
+			switch arg {
+			case "-e", "--eval", "-p", "--print":
+				return "", -1
+			case "-r", "--require", "--import", "--loader", "--env-file", "--env-file-if-exists", "--conditions", "-C", "--input-type", "--title", "--redirect-warnings", "--diagnostic-dir":
+				i++
+				continue
+			}
+		case "bun":
+			switch arg {
+			case "-e", "--eval", "-p", "--print":
+				return "", -1
+			case "-r", "--preload", "--env-file", "-c", "--config", "--cwd", "--conditions", "--tsconfig-override", "--define", "--loader", "-b":
+				i++
+				continue
+			}
+		case "deno":
+			if !subcommandSkipped && arg == "eval" {
 				return "", -1
 			}
-			i++
-			continue
-		case "-r", "--require", "--import", "--loader", "--preload", "--env-file", "--config", "-I", "--cwd", "-C", "--conditions", "--tsconfig-override":
-			i++
-			continue
+			switch arg {
+			case "-c", "--config", "--import-map", "--lock", "--env-file", "--cert", "--ext":
+				i++
+				continue
+			}
+		default:
+			switch arg {
+			case "-e", "--eval", "-p", "--print":
+				return "", -1
+			}
 		}
 		if strings.HasPrefix(arg, "-") {
 			continue
@@ -672,10 +676,12 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 			bin := normalizeExecBase(argv[0])
 			if interpreter(bin) {
 				if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
+					hasDir := strings.ContainsAny(arg, `/\`)
 					sBase := filepath.Base(arg)
 					if matchFmt {
-						m.scriptPaths[filepath.Clean(arg)] = true
-						if !interpreter(sBase) && !isInteractiveShell(sBase) {
+						if hasDir {
+							m.scriptPaths[filepath.Clean(arg)] = true
+						} else if !interpreter(sBase) && !isInteractiveShell(sBase) {
 							candBases[sBase] = true
 						}
 					} else {
@@ -712,12 +718,14 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool) bool {
 	if h := p.Harness(names); h != "" && m.names[h] {
 		return true
 	}
-	noAgent := p
-	noAgent.Agent = ""
-	if h := noAgent.Harness(names); h != "" && m.names[h] {
-		return true
+	if p.Agent == "" || !interpreter(p.Cmd) {
+		noAgent := p
+		noAgent.Agent = ""
+		if h := noAgent.Harness(names); h != "" && m.names[h] {
+			return true
+		}
 	}
-	if p.Start != "" && (p.Cmd == "" || interpreter(p.Cmd)) {
+	if p.Agent == "" && p.Start != "" && (p.Cmd == "" || interpreter(p.Cmd)) {
 		commands, _ := shell.Commands(p.Start)
 		for _, raw := range commands {
 			argv := unwrapEnvFields(raw)

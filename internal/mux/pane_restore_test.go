@@ -1543,3 +1543,94 @@ func TestCodexRoundTwelveHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundThirteenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("conflicting-script-paths-and-python-I-flag", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "pi-cli", Format: "pi", Launch: "node /opt/pi/cli.js"},
+			{Name: "py-agent", Format: "pi", Launch: "python3 /opt/agent.py"},
+		}
+		names := map[string]bool{"node": true, "python3": true, "pi-cli": true, "py-agent": true}
+
+		if got := sessionIDFromCmdForConfig("node /opt/viewer/cli.js --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected conflicting absolute path /opt/viewer/cli.js not to match /opt/pi/cli.js, got %q", got)
+		}
+		if got := (Pane{Cmd: "node", Start: "node /opt/viewer/cli.js --session sess-a"}).harnessForConfig(names, harnesses); got != "" {
+			t.Fatalf("expected conflicting absolute path /opt/viewer/cli.js Pane.harnessForConfig to be empty, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("node /opt/pi/cli.js --session sess-a", names, harnesses); got != "sess-a" {
+			t.Fatalf("expected exact configured path /opt/pi/cli.js to match sess-a, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("python3 -I viewer.py /opt/agent.py --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected python3 -I viewer.py /opt/agent.py not to skip viewer.py, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("python3 -I /opt/agent.py --session sess-a", names, harnesses); got != "sess-a" {
+			t.Fatalf("expected python3 -I /opt/agent.py to match sess-a, got %q", got)
+		}
+	})
+
+	t.Run("tmux-opencode-tag-not-reapplied-when-foreground-switches-to-pi", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "opencode", Format: "opencode", Launch: "node /fixture/opencode"},
+			{Name: "pi", Format: "pi", Launch: "node /fixture/pi"},
+		}
+		names := map[string]bool{"opencode": true, "pi": true, "node": true}
+		p := Pane{ID: "%8", Cmd: "node", Start: "node /fixture/opencode -s ses_a", Tag: "ses_a", SessionID: "ses_a", PID: 1}
+		_, needPS, _ := prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		if !needPS || p.SessionID != "" {
+			t.Fatalf("expected prepareTmuxForegroundForConfig to clear OpenCode SessionID, got needPS=%v SessionID=%q", needPS, p.SessionID)
+		}
+		applyTmuxForegroundListingForConfig(&p, "999 500 500 node /fixture/pi\n", names, harnesses, "")
+		if p.Agent != "pi" || p.PID != 999 {
+			t.Fatalf("expected foreground Pi detection, got Agent=%q PID=%d", p.Agent, p.PID)
+		}
+		if p.SessionID != "" {
+			t.Fatalf("expected OpenCode tag ses_a not to be reapplied to foreground Pi pane, got %q", p.SessionID)
+		}
+	})
+
+	t.Run("herdr-pi-new-route-allows-restore-of-launch-session", func(t *testing.T) {
+		piPID := os.Getpid()
+		if live.ProcessStartedAt(piPID).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		launchID := "019aa000-1111-7222-8333-444444444444"
+		if err := live.StartDirect(launchID, piPID, "pi --extension /tmp/pi-tui/route.ts --session-id "+launchID); err != nil {
+			t.Fatal(err)
+		}
+		piRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui")
+		if err := os.MkdirAll(piRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(piRouteDir, strconv.Itoa(piPID)), []byte(launchID+"\t"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if gotLaunch, gotActive := live.PiRoute(piPID); gotLaunch != launchID || gotActive != "" {
+			t.Fatalf("expected PiRoute=(%q, \"\"), got (%q, %q)", launchID, gotLaunch, gotActive)
+		}
+		p := Pane{ID: "p-pi", PID: piPID, Cmd: "pi", Agent: "pi", Start: "pi --session-id " + launchID}
+		raw := herdrPane{ID: "p-pi", Agent: "pi", Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte(launchID))}}
+		if owns, _ := herdrPaneOwnsSessionStatus(p, raw, launchID, map[string]bool{"pi": true}, nil, nil, live.Snapshot()); owns {
+			t.Fatal("expected Herdr restore check not to treat Pi pane after /new (empty active route) as owning launch session")
+		}
+	})
+
+	t.Run("upsert-pane-record-preserves-distinct-physical-pane-pin", func(t *testing.T) {
+		t1 := time.Date(2026, 12, 17, 5, 0, 0, 0, time.UTC)
+		t2 := t1.Add(time.Minute)
+		panes := []PaneRecord{
+			{PaneIndex: 0, PaneID: "%1", SessionID: "podbox/rem-1", Endpoint: "ep-old", UpdatedAt: t1},
+		}
+		updated := upsertPaneRecord(panes, PaneRecord{PaneIndex: 1, PaneID: "%2", SessionID: "podbox/rem-1", Endpoint: "", UpdatedAt: t2})
+		if len(updated) != 2 {
+			t.Fatalf("expected distinct physical panes %%1 and %%2 both preserved, got %+v", updated)
+		}
+		if updated[0].PaneID != "%1" || updated[0].Endpoint != "ep-old" || updated[1].PaneID != "%2" || updated[1].Endpoint != "" {
+			t.Fatalf("expected %%1 to retain ep-old and %%2 to stay empty, got %+v", updated)
+		}
+	})
+}

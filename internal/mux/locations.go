@@ -264,10 +264,11 @@ func cleanPathIfSet(dir string) string {
 func upsertPaneRecord(panes []PaneRecord, next PaneRecord) []PaneRecord {
 	idx := -1
 	for i, existing := range panes {
-		if (next.PaneID != "" && existing.PaneID == next.PaneID) ||
-			(next.PaneID == "" && existing.PaneIndex == next.PaneIndex && existing.SessionID == next.SessionID) ||
+		bothHavePaneID := next.PaneID != "" && existing.PaneID != ""
+		if (bothHavePaneID && existing.PaneID == next.PaneID) ||
+			(!bothHavePaneID && existing.PaneIndex == next.PaneIndex && existing.SessionID == next.SessionID) ||
 			(existing.PaneID == "" && next.PaneID == "" && existing.PaneIndex == next.PaneIndex) ||
-			existing.SessionID == next.SessionID {
+			(!bothHavePaneID && existing.SessionID == next.SessionID) {
 			idx = i
 			break
 		}

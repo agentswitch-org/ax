@@ -254,8 +254,17 @@ func applyTmuxForegroundListingForConfig(p *Pane, listing string, names map[stri
 	if name == "" {
 		return
 	}
+	origOpenCode := isOpenCodePaneForConfig(*p, names, harnesses)
+	origCodex := isCodexPaneForConfig(*p, names, harnesses)
+	origHarness := p.harnessForConfig(names, harnesses)
 	p.Agent, p.PID = name, pid
-	if isOpenCodePaneForConfig(*p, names, harnesses) || (p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && name != "grok") {
+	nowOpenCode := isOpenCodePaneForConfig(*p, names, harnesses)
+	nowCodex := isCodexPaneForConfig(*p, names, harnesses)
+	harnessSwitched := (origOpenCode && !nowOpenCode) ||
+		(origHarness != "" && origHarness != name && !(origOpenCode && nowOpenCode) && !(origCodex && nowCodex))
+	if harnessSwitched && attach == "" {
+		p.SessionID = ""
+	} else if nowOpenCode || (p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && name != "grok") {
 		p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
 	}
 	if attach != "" {
@@ -478,7 +487,7 @@ func harnessNameForScript(script string, harnesses []config.Harness) string {
 						return ""
 					}
 					exact = h.Name
-				} else if filepath.Base(arg) == base {
+				} else if !strings.ContainsAny(arg, `/\`) && filepath.Base(arg) == base {
 					if byBase != "" && byBase != h.Name {
 						baseAmbig = true
 					} else {
