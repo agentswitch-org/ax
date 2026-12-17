@@ -28,13 +28,13 @@ func (codexAdapter) MatchBinary(argv0 string) bool {
 }
 
 func (codexAdapter) NeedsOpenFDs(p mux.Pane) bool {
-	return (p.Agent == "codex" || p.Cmd == "codex") && !strings.Contains(p.Tag, "/")
+	return mux.IsCodexPane(p, nil)
 }
 
 func (codexAdapter) IdentifyPanes(panes []mux.Pane, harnesses []config.Harness, batch map[int]live.ProcOpenFiles) {
 	for i := range panes {
 		p := &panes[i]
-		if (p.Agent != "codex" && p.Cmd != "codex") || p.PID <= 0 || strings.Contains(p.Tag, "/") {
+		if !mux.IsCodexPaneForConfig(*p, nil, harnesses) || p.PID <= 0 {
 			continue
 		}
 		for _, h := range harnesses {

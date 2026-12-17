@@ -1058,3 +1058,254 @@ esac
 		}
 	}
 }
+
+func TestCodexRoundElevenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("herdr-versioned-conflict-empty-fg-and-two-pane-switch", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket fixture")
+		}
+		sockDir, err := os.MkdirTemp("/tmp", "axh11-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(sockDir)
+		sockPath := filepath.Join(sockDir, "h.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		var mode atomic.Int32
+		var p1Switched atomic.Bool
+		var sendInputCount atomic.Int32
+		var sendKeysCount atomic.Int32
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					dec := json.NewDecoder(c)
+					enc := json.NewEncoder(c)
+					var req struct {
+						ID     string          `json:"id"`
+						Method string          `json:"method"`
+						Params json.RawMessage `json:"params"`
+					}
+					if dec.Decode(&req) != nil {
+						return
+					}
+					switch req.Method {
+					case "session.snapshot":
+						panes := []map[string]any{{
+							"pane_id":       "p1",
+							"workspace_id":  "w1",
+							"tab_id":        "t1",
+							"agent":         "claude",
+							"agent_session": map[string]any{"kind": "id", "value": "sess-a"},
+							"tokens":        map[string]any{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-a"))},
+						}}
+						if mode.Load() == 2 {
+							panes = append(panes, map[string]any{
+								"pane_id":      "p2",
+								"workspace_id": "w1",
+								"tab_id":       "t1",
+								"agent":        "claude",
+							})
+						}
+						_ = enc.Encode(map[string]any{
+							"id": req.ID,
+							"result": map[string]any{
+								"snapshot": map[string]any{
+									"workspaces": []map[string]any{{"workspace_id": "w1", "label": "work"}},
+									"tabs":       []map[string]any{{"tab_id": "t1", "workspace_id": "w1", "label": "dev"}},
+									"panes":      panes,
+								},
+							},
+						})
+					case "pane.process_info":
+						var p struct {
+							PaneID string `json:"pane_id"`
+						}
+						_ = json.Unmarshal(req.Params, &p)
+						switch mode.Load() {
+						case 0:
+							_ = enc.Encode(map[string]any{
+								"id": req.ID,
+								"result": map[string]any{
+									"process_info": map[string]any{
+										"foreground_processes": []map[string]any{{"pid": 555, "name": "2.1.42", "cmdline": "2.1.42 --resume sess-b"}},
+									},
+								},
+							})
+						case 1:
+							_ = enc.Encode(map[string]any{
+								"id": req.ID,
+								"result": map[string]any{
+									"process_info": map[string]any{
+										"foreground_processes": []map[string]any{},
+									},
+								},
+							})
+						case 2:
+							if p.PaneID == "p2" {
+								p1Switched.Store(true)
+								_ = enc.Encode(map[string]any{
+									"id": req.ID,
+									"result": map[string]any{
+										"process_info": map[string]any{
+											"foreground_processes": []map[string]any{{"pid": 666, "name": "claude", "cmdline": "claude --resume sess-other"}},
+										},
+									},
+								})
+								return
+							}
+							cmd := "claude --resume sess-a"
+							if p1Switched.Load() {
+								cmd = "claude --resume sess-b"
+							}
+							_ = enc.Encode(map[string]any{
+								"id": req.ID,
+								"result": map[string]any{
+									"process_info": map[string]any{
+										"foreground_processes": []map[string]any{{"pid": 555, "name": "claude", "cmdline": cmd}},
+									},
+								},
+							})
+						}
+					case "pane.send_input":
+						sendInputCount.Add(1)
+						_ = enc.Encode(map[string]any{"id": req.ID, "result": map[string]any{}})
+					case "pane.send_keys":
+						sendKeysCount.Add(1)
+						_ = enc.Encode(map[string]any{"id": req.ID, "result": map[string]any{}})
+					}
+				}(conn)
+			}
+		}()
+
+		h := herdr{socket: sockPath}
+		if err := h.SendVerified("p1", "sess-a", "conflict", true); err == nil {
+			t.Fatal("expected Herdr SendVerified to reject 2.1.42 --resume sess-b against metadata sess-a")
+		}
+		if sendInputCount.Load() != 0 || sendKeysCount.Load() != 0 {
+			t.Fatalf("expected zero sends for conflicting versioned Claude, got input=%d keys=%d", sendInputCount.Load(), sendKeysCount.Load())
+		}
+
+		mode.Store(1)
+		if err := live.StartDirect("sess-a", os.Getpid(), "claude"); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.SendVerified("p1", "sess-a", "empty fg", true); err == nil {
+			t.Fatal("expected Herdr SendVerified to reject empty foreground_processes even with live registry entry")
+		}
+		if sendInputCount.Load() != 0 || sendKeysCount.Load() != 0 {
+			t.Fatalf("expected zero sends for empty foreground_processes, got input=%d keys=%d", sendInputCount.Load(), sendKeysCount.Load())
+		}
+
+		mode.Store(2)
+		p1Switched.Store(false)
+		if err := h.SendVerified("p1", "sess-a", "stale target by pane id", true); err == nil {
+			t.Fatal("expected Herdr SendVerified by pane ID to reject target switched while sibling pane was inspected")
+		}
+		p1Switched.Store(false)
+		if err := h.SendVerified("sess-a", "sess-a", "stale target by session id", true); err == nil {
+			t.Fatal("expected Herdr SendVerified by session ID to reject target switched while sibling pane was inspected")
+		}
+		if sendInputCount.Load() != 0 || sendKeysCount.Load() != 0 {
+			t.Fatalf("expected zero sends on stale target switches, got input=%d keys=%d", sendInputCount.Load(), sendKeysCount.Load())
+		}
+	})
+
+	t.Run("opencode-node-launcher-does-not-break-pi-and-oc-alias-tmux-ps", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "oc", Format: "opencode", Launch: "oc"},
+			{Name: "oc-node", Format: "opencode", Launch: "node /fixture/opencode"},
+			{Name: "pi", Format: "pi", Launch: "node /fixture/pi"},
+		}
+		names := map[string]bool{"oc": true, "oc-node": true, "pi": true, "opencode": true}
+
+		piPane := Pane{ID: "z1", Cmd: "node", Start: "node /fixture/pi", Tag: "pi-sess-1", PID: 0}
+		if isOpenCodePaneForConfig(piPane, names, harnesses) {
+			t.Fatal("expected node /fixture/pi not to be classified as OpenCode when another harness uses node /fixture/opencode")
+		}
+		if got := paneSessionIDForConfig(piPane, names, harnesses, true); got != "pi-sess-1" {
+			t.Fatalf("expected pi pane in Zellij to preserve SessionID pi-sess-1, got %q", got)
+		}
+
+		ocNodePane := Pane{ID: "z2", Cmd: "node", Start: "node /fixture/opencode", Tag: "oc-sess-1", PID: 0}
+		if !isOpenCodePaneForConfig(ocNodePane, names, harnesses) {
+			t.Fatal("expected node /fixture/opencode to be classified as OpenCode")
+		}
+		if got := paneSessionIDForConfig(ocNodePane, names, harnesses, true); got != "" {
+			t.Fatalf("expected PID-less node /fixture/opencode to clear SessionID, got %q", got)
+		}
+
+		ocPID := os.Getpid()
+		if !live.ProcessStartedAt(ocPID).IsZero() {
+			ocRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "opencode-tui")
+			if err := os.MkdirAll(ocRouteDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ocRouteDir, strconv.Itoa(ocPID)), []byte("ses_route_b"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ocPane := Pane{ID: "%9", Cmd: "oc", Tag: "ses_tag_a", PID: 1, SessionID: "ses_tag_a"}
+			_, needPS, _ := prepareTmuxForegroundForConfig(&ocPane, names, harnesses, nil)
+			if !needPS {
+				t.Fatal("expected OpenCode alias oc to trigger tmux foreground ps inspection")
+			}
+			listing := strconv.Itoa(ocPID) + " 500 500 /usr/local/bin/oc\n"
+			applyTmuxForegroundListingForConfig(&ocPane, listing, names, harnesses, "")
+			if ocPane.PID != ocPID || ocPane.SessionID != "ses_route_b" {
+				t.Fatalf("expected oc alias foreground ps to resolve PID=%d and route ses_route_b, got PID=%d SessionID=%q", ocPID, ocPane.PID, ocPane.SessionID)
+			}
+			if err := tmuxPaneMatchesExpected(ocPane, "ses_tag_a", names); err == nil {
+				t.Fatal("expected stale ses_tag_a send to fail once oc foreground route is ses_route_b")
+			}
+		}
+	})
+
+	t.Run("grok-startup-wrapper-blocks-duplicate-restore", func(t *testing.T) {
+		grokSpill := "/bin/sh /tmp/" + restoreWrapperMarker("grok-a") + "123.sh"
+		if !isRestoreWrapperPaneForEndpoint(Pane{Tag: "grok-a", SessionID: "", Cmd: "grok", Agent: "grok", Start: grokSpill}, "grok-a", "") {
+			t.Fatal("expected starting Grok spill-script pane before ownership publication to suppress duplicate restore")
+		}
+		if isRestoreWrapperPaneForEndpoint(Pane{Tag: "grok-a", SessionID: "grok-b", Cmd: "grok", Agent: "grok", Start: grokSpill}, "grok-a", "") {
+			t.Fatal("expected Grok pane switched to grok-b not to suppress grok-a")
+		}
+	})
+
+	t.Run("moved-tmux-window-endpoint-pin-deterministic-64-runs", func(t *testing.T) {
+		t1 := time.Date(2026, 12, 17, 5, 0, 0, 0, time.UTC)
+		t2 := t1.Add(10 * time.Minute)
+		srcWin := Location{Instance: "100:1", SessionID: "$1", Session: "s1", WindowID: "@7", Window: "rem"}
+		dstWin := Location{Instance: "100:1", SessionID: "$2", Session: "s2", WindowID: "@7", Window: "rem"}
+		for i := range 64 {
+			scope := "tmux:/tmp/follow-moved-pin-" + strconv.Itoa(i) + ".sock"
+			initInv := Inventory{Scope: scope, Complete: false, Windows: map[string]LocationRecord{}}
+			initInv.RecordPaneBinding(Pane{Location: srcWin, WindowIndex: 1, PaneIndex: 0, ID: "%5", Cwd: "/tmp", Endpoint: "ep-old"}, "podbox/rem-1", "ssh", false, t1)
+			initInv.RecordPaneBinding(Pane{Location: dstWin, WindowIndex: 1, PaneIndex: 0, ID: "%5", Cwd: "/tmp", Endpoint: "ep-new"}, "podbox/rem-1", "ssh", false, t2)
+			if _, err := RememberLocations(initInv); err != nil {
+				t.Fatal(err)
+			}
+			after := Inventory{Scope: scope, Complete: true, completeTmux: true, Windows: map[string]LocationRecord{}}
+			after.RecordPaneBinding(Pane{Location: dstWin, WindowIndex: 1, PaneIndex: 0, ID: "%5", Cwd: "/tmp", Endpoint: ""}, "podbox/rem-1", "ssh", false, t2.Add(time.Minute))
+			saved, err := RememberLocations(after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := saved[dstWin.Key()].Panes
+			if len(got) != 1 || got[0].Endpoint != "ep-new" {
+				t.Fatalf("run %d: expected newer destination pin ep-new to survive deterministically, got %+v", i, got)
+			}
+		}
+	})
+}

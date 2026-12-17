@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -3022,5 +3024,166 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 		if len(planUUID.Restorable) != 0 {
 			t.Fatalf("expected newer unindexed UUID-only Codex footer to stop restore of older thread, got %+v", planUUID.Restorable)
 		}
+
+		rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Older Indexed Thread\nmore text\n019ff999-1111-7222-8333-444444444444 · gpt-5.4\nuser@host % "
+		planNoEffort, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planNoEffort.Restorable) != 0 {
+			t.Fatalf("expected newer unindexed UUID+model footer without effort to stop restore of older thread, got %+v", planNoEffort.Restorable)
+		}
+
+		rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Older Indexed Thread\nmore text\ngpt-5.4 · 019ff999-1111-7222-8333-444444444444\nuser@host % "
+		planTrailing, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planTrailing.Restorable) != 0 {
+			t.Fatalf("expected newer unindexed trailing UUID footer without effort to stop restore of older thread, got %+v", planTrailing.Restorable)
+		}
 	})
+}
+
+type nativeCodexSendMux struct {
+	fakeMux
+	mu     sync.Mutex
+	screen string
+	sent   []string
+}
+
+func (m *nativeCodexSendMux) ReadScreen(string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.screen, nil
+}
+
+func (m *nativeCodexSendMux) InterruptChecked(id, expectedSessionID string, verify mux.PaneVerifier) error {
+	inv, err := m.Inventory()
+	if err != nil {
+		return err
+	}
+	p, ok := mux.SessionPane(inv.Panes, id)
+	if !ok {
+		return fmt.Errorf("pane %q not found", id)
+	}
+	if verify != nil {
+		return verify(p)
+	}
+	return nil
+}
+
+func (m *nativeCodexSendMux) SendChecked(id, expectedSessionID, text string, enter bool, verify mux.PaneVerifier) error {
+	inv, err := m.Inventory()
+	if err != nil {
+		return err
+	}
+	p, ok := mux.SessionPane(inv.Panes, id)
+	if !ok {
+		return fmt.Errorf("pane %q not found", id)
+	}
+	if verify != nil {
+		if err := verify(p); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.sent = append(m.sent, text)
+	m.mu.Unlock()
+	return nil
+}
+
+func TestServiceSendNativeCodexCachedSwitchAndFDVerifiedUnindexed(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	repo := t.TempDir()
+	unindexedA := "019aa000-1111-7222-8333-444444444444"
+	indexedB := "019bb000-1111-7222-8333-444444444444"
+	loc := mux.Location{Instance: "100:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "codex"}
+
+	cfg := config.Default()
+	sessions := []session.Session{
+		{Details: session.Details{ID: indexedB, Harness: "codex", Dir: repo, Title: "Indexed B"}, Format: "codex"},
+	}
+
+	paneA := mux.Pane{Location: loc, ID: "%51", Window: "@1", Locator: "work:1.0", Cmd: "codex", Agent: "codex", Cwd: repo, PID: 1201}
+	m := &nativeCodexSendMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:   "tmux:/tmp/native-codex-cache-switch.sock",
+				Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+				Panes:   []mux.Pane{paneA},
+			},
+		},
+		screen: "› prompt\n\n──────────────\n  " + unindexedA + " · gpt-5.4 high · " + repo,
+	}
+	rows, _, _, err := adopt.Discover(m, sessions, cfg.HarnessNames())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeA := ""
+	for _, r := range rows {
+		if adopt.IsNativeID(r.ID) {
+			nativeA = r.ID
+			break
+		}
+	}
+	if nativeA == "" {
+		t.Fatalf("expected native row for unindexed A, got %+v", rows)
+	}
+	m.mu.Lock()
+	m.screen = "› prompt\n\n──────────────\n  " + indexedB + " · gpt-5.4 high · " + repo
+	m.mu.Unlock()
+
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           m,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+	if err := svc.Send(context.Background(), SendOptions{ID: nativeA, Text: "must not reach B", Enter: true}); err == nil {
+		t.Fatal("expected native-A send to fail after pane switched to indexed B even with cached discovery")
+	}
+	if len(m.sent) != 0 {
+		t.Fatalf("expected zero sends to switched pane, got %v", m.sent)
+	}
+
+	paneFD := mux.Pane{Location: loc, ID: "%52", Window: "@1", Locator: "work:1.1", Cmd: "codex", Agent: "codex", Cwd: repo, PID: 1202, SessionID: unindexedA, SessionVerified: true}
+	mFD := &nativeCodexSendMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:   "tmux:/tmp/native-codex-fd-unchanged.sock",
+				Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+				Panes:   []mux.Pane{paneFD},
+			},
+		},
+		screen: "› prompt\n\n──────────────\n  " + unindexedA + " · gpt-5.4 high · " + repo,
+	}
+	fdRows, _, _, err := adopt.Discover(mFD, sessions, cfg.HarnessNames())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeFD := ""
+	for _, r := range fdRows {
+		if adopt.IsNativeID(r.ID) {
+			nativeFD = r.ID
+			break
+		}
+	}
+	if nativeFD == "" {
+		t.Fatalf("expected native row for FD-verified unindexed A, got %+v", fdRows)
+	}
+	svcFD := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           mFD,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+	if err := svcFD.Send(context.Background(), SendOptions{ID: nativeFD, Text: "deliver to unchanged FD-verified thread", Enter: true}); err != nil {
+		t.Fatalf("expected unchanged FD-verified native Codex send to succeed: %v", err)
+	}
+	if len(mFD.sent) != 1 || mFD.sent[0] != "deliver to unchanged FD-verified thread" {
+		t.Fatalf("expected 1 delivered send, got %v", mFD.sent)
+	}
 }

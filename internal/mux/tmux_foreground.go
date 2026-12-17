@@ -197,11 +197,15 @@ func remoteAttachTailMatchesSlice(rest []string, h config.Host, remoteID string)
 }
 
 func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) (attach string, needPS bool) {
-	attach, needPS, _ = prepareTmuxForegroundEx(p, names, hosts)
+	attach, needPS, _ = prepareTmuxForegroundForConfig(p, names, nil, hosts)
 	return attach, needPS
 }
 
 func prepareTmuxForegroundEx(p *Pane, names map[string]bool, hosts []config.Host) (attach string, needPS bool, envUnverified bool) {
+	return prepareTmuxForegroundForConfig(p, names, nil, hosts)
+}
+
+func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []config.Harness, hosts []config.Host) (attach string, needPS bool, envUnverified bool) {
 	host, id, qualified := strings.Cut(p.Tag, "/")
 	if qualified && id != "" {
 		for _, h := range hosts {
@@ -232,19 +236,23 @@ func prepareTmuxForegroundEx(p *Pane, names map[string]bool, hosts []config.Host
 		p.SessionID = ""
 	} // Grok's launch ID can outlive /resume or /new
 	checkAgy := p.Cmd == "agy" && names["agy"]
-	checkNative := names[p.Cmd] && (p.Cmd == "codex" || p.Cmd == "claude" || p.Cmd == "opencode" || p.Cmd == "pi")
+	checkNative := (names[p.Cmd] && !p.Shell()) || isOpenCodePaneForConfig(*p, names, harnesses) || isCodexPaneForConfig(*p, names, harnesses)
 	needPS = checkNative || checkAgy || checkGrok || attach != "" || interpreter(p.Cmd) || p.Cmd == "muse" || strings.HasPrefix(p.Cmd, "muse-bin-")
 	return attach, needPS, envUnverified
 }
 
 func applyTmuxForegroundListing(p *Pane, listing string, names map[string]bool, attach string) {
-	pid, name := foregroundClient(listing, p.Cmd, names, attach)
+	applyTmuxForegroundListingForConfig(p, listing, names, nil, attach)
+}
+
+func applyTmuxForegroundListingForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) {
+	pid, name := foregroundClientForConfig(listing, p.Cmd, names, harnesses, attach)
 	if name == "" {
 		return
 	}
 	p.Agent, p.PID = name, pid
-	if isOpenCodePane(*p, names) || (p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && name != "grok") {
-		p.SessionID = paneSessionID(*p, names, true)
+	if isOpenCodePaneForConfig(*p, names, harnesses) || (p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && name != "grok") {
+		p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
 	}
 	if attach != "" {
 		attachFields := strings.Fields(attach)
@@ -281,6 +289,10 @@ func hasForegroundTTYRow(listing string) bool {
 }
 
 func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bool, hosts []config.Host) map[string]bool {
+	return inspectTmuxForegroundBatchForConfig(panes, ttys, names, nil, hosts)
+}
+
+func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[string]bool, harnesses []config.Harness, hosts []config.Host) map[string]bool {
 	type pending struct {
 		idx           int
 		tty           string
@@ -303,17 +315,17 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 	}
 	applyPending := func(w pending, listing string) {
 		if w.envUnverified {
-			_, name := foregroundClient(listing, panes[w.idx].Cmd, names, w.attach)
+			_, name := foregroundClientForConfig(listing, panes[w.idx].Cmd, names, harnesses, w.attach)
 			attachFields := strings.Fields(w.attach)
 			if name != "" && len(attachFields) > 0 && name == filepath.Base(attachFields[0]) {
 				markUnverified(panes[w.idx].Tag)
 			}
 			return
 		}
-		applyTmuxForegroundListing(&panes[w.idx], listing, names, w.attach)
+		applyTmuxForegroundListingForConfig(&panes[w.idx], listing, names, harnesses, w.attach)
 	}
 	for i := range panes {
-		attach, needPS, envUnverified := prepareTmuxForegroundEx(&panes[i], names, hosts)
+		attach, needPS, envUnverified := prepareTmuxForegroundForConfig(&panes[i], names, harnesses, hosts)
 		if !needPS {
 			continue
 		}
@@ -395,9 +407,103 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 	return unverified
 }
 
+func harnessNameForExec(cmd string, harnesses []config.Harness) string {
+	want := normalizeExecBase(cmd)
+	if want == "" || interpreter(want) || isInteractiveShell(want) {
+		return ""
+	}
+	matched := ""
+	for _, h := range harnesses {
+		for _, spec := range []struct {
+			argv []string
+			text string
+		}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
+			cmds, err := shell.ArgvCommands(spec.argv)
+			if len(spec.argv) == 0 {
+				cmds, err = shell.Commands(spec.text)
+			}
+			if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
+				continue
+			}
+			argv := unwrapEnvFields(cmds[len(cmds)-1])
+			if len(argv) == 0 {
+				continue
+			}
+			if normalizeExecBase(argv[0]) == want {
+				if matched != "" && matched != h.Name {
+					return ""
+				}
+				matched = h.Name
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func harnessNameForScript(script string, harnesses []config.Harness) string {
+	clean := filepath.Clean(script)
+	base := filepath.Base(script)
+	exact := ""
+	byBase := ""
+	baseAmbig := false
+	for _, h := range harnesses {
+		for _, spec := range []struct {
+			argv []string
+			text string
+		}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
+			cmds, err := shell.ArgvCommands(spec.argv)
+			if len(spec.argv) == 0 {
+				cmds, err = shell.Commands(spec.text)
+			}
+			if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
+				continue
+			}
+			argv := unwrapEnvFields(cmds[len(cmds)-1])
+			if len(argv) < 2 || !interpreter(normalizeExecBase(argv[0])) {
+				continue
+			}
+			for _, arg := range argv[1:] {
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+				if filepath.Clean(arg) == clean {
+					if exact != "" && exact != h.Name {
+						return ""
+					}
+					exact = h.Name
+				} else if filepath.Base(arg) == base {
+					if byBase != "" && byBase != h.Name {
+						baseAmbig = true
+					} else {
+						byBase = h.Name
+					}
+				}
+				break
+			}
+		}
+	}
+	if exact != "" {
+		return exact
+	}
+	if !baseAmbig {
+		return byBase
+	}
+	return ""
+}
+
 // ps renders argv with spaces. The SSH match uses the exact configured
 // endpoint and quoted remote executable, verb and ID generated for launch.
 func foregroundClient(listing, paneCmd string, names map[string]bool, attach string) (int, string) {
+	return foregroundClientForConfig(listing, paneCmd, names, nil, attach)
+}
+
+func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string) {
+	if harnesses == nil {
+		if cfg, err := config.Load(); err == nil {
+			harnesses = cfg.Harnesses
+		}
+	}
 	var pid int
 	var agent string
 	attachCmd := ""
@@ -420,8 +526,28 @@ func foregroundClient(listing, paneCmd string, names map[string]bool, attach str
 			if f[4] == attach || strings.HasPrefix(f[4], attach+" ") {
 				name = attachCmd
 			}
-		case (paneCmd == "codex" || paneCmd == "claude" || paneCmd == "opencode" || paneCmd == "pi") && cmd == paneCmd && names[cmd]:
+		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && names[cmd]:
 			name = cmd
+		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd:
+			if hName := harnessNameForExec(cmd, harnesses); hName != "" {
+				name = hName
+			}
+		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && interpreter(cmd) && len(argv) > 1:
+			for _, a := range argv[1:] {
+				if strings.HasPrefix(a, "-") {
+					continue
+				}
+				if filepath.Base(a) == paneCmd {
+					if names[paneCmd] {
+						name = paneCmd
+					} else if hName := harnessNameForScript(a, harnesses); hName != "" {
+						name = hName
+					} else if hName := harnessNameForExec(paneCmd, harnesses); hName != "" {
+						name = hName
+					}
+				}
+				break
+			}
 		case paneCmd == "agy" && cmd == "agy" && names["agy"]:
 			name = "agy"
 		case names["grok"] && live.IsGrokBinary(cmd):
@@ -430,9 +556,19 @@ func foregroundClient(listing, paneCmd string, names map[string]bool, attach str
 			name = "muse"
 		case interpreter(paneCmd):
 			if interpreter(cmd) && len(argv) > 1 {
-				cmd = filepath.Base(argv[1])
-			}
-			if names[cmd] {
+				for _, a := range argv[1:] {
+					if strings.HasPrefix(a, "-") {
+						continue
+					}
+					base := filepath.Base(a)
+					if names[base] {
+						name = base
+					} else if hName := harnessNameForScript(a, harnesses); hName != "" {
+						name = hName
+					}
+					break
+				}
+			} else if names[cmd] {
 				name = cmd
 			}
 		}

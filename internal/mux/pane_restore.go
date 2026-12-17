@@ -291,7 +291,10 @@ func isRestoreWrapperPaneForEndpoint(p Pane, agent, wantEndpoint string) bool {
 	if isSpillRestoreScriptStart(p.Start, agent) && !isInteractiveShell(p.Cmd) {
 		names := loadHarnessNamesForSend()
 		base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
-		if p.Agent != "" || p.Harness(names) != "" || isOpenCodePane(p, names) || interpreter(base) || live.IsGrokBinary(base) || semverBinaryName(base) {
+		if p.Agent == "grok" || live.IsGrokBinary(base) || strings.HasPrefix(base, "grok-") || p.Agent == "agy" || base == "agy" {
+			return true
+		}
+		if p.Agent != "" || p.Harness(names) != "" || isOpenCodePane(p, names) || interpreter(base) || semverBinaryName(base) {
 			return false
 		}
 		return true

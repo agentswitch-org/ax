@@ -45,7 +45,9 @@ type ScreenReader interface {
 type Pane struct {
 	Agent, AgentName, AgentStatus string
 	ScreenModel                   string // structured live footer, not a Session ID
-	ScreenInput                   bool   // visible confirmation dialog
+	ScreenThreadID                string
+	ScreenObserved                bool
+	ScreenInput                   bool // visible confirmation dialog
 	ScreenAt                      time.Time
 	ScreenWorkingAt               time.Time
 	ScreenContext                 string // Pi's displayed percent/limit, not an exact token count
@@ -529,14 +531,32 @@ func paneCmdMayOwnTag(p Pane, names map[string]bool) bool {
 	return paneCmdLaunchedForTag(p)
 }
 
-func openCodeHarnessNames(harnesses []config.Harness) map[string]bool {
-	out := map[string]bool{"opencode": true}
+type formatHarnessMatcher struct {
+	names       map[string]bool
+	execs       map[string]bool
+	scriptPaths map[string]bool
+	scriptBases map[string]bool
+}
+
+func normalizeExecBase(raw string) string {
+	return strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(raw))), ".exe")
+}
+
+func buildFormatHarnessMatcher(harnesses []config.Harness, format string) formatHarnessMatcher {
+	m := formatHarnessMatcher{
+		names:       map[string]bool{format: true},
+		execs:       map[string]bool{format: true},
+		scriptPaths: map[string]bool{},
+		scriptBases: map[string]bool{},
+	}
+	candBases := map[string]bool{}
+	otherBases := map[string]bool{}
 	for _, h := range harnesses {
-		if !strings.EqualFold(strings.TrimSpace(h.Format), "opencode") {
-			continue
-		}
-		if name := strings.TrimSpace(h.Name); name != "" {
-			out[name] = true
+		matchFmt := strings.EqualFold(strings.TrimSpace(h.Format), format)
+		if matchFmt {
+			if name := strings.TrimSpace(h.Name); name != "" && !interpreter(name) && !isInteractiveShell(name) {
+				m.names[name] = true
+			}
 		}
 		for _, spec := range []struct {
 			argv []string
@@ -546,15 +566,94 @@ func openCodeHarnessNames(harnesses []config.Harness) map[string]bool {
 			if len(spec.argv) == 0 {
 				cmds, err = shell.Commands(spec.text)
 			}
-			if err == nil && len(cmds) > 0 && len(cmds[len(cmds)-1]) > 0 && cmds[len(cmds)-1][0] != "" {
-				out[filepath.Base(cmds[len(cmds)-1][0])] = true
+			if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
+				continue
+			}
+			argv := unwrapEnvFields(cmds[len(cmds)-1])
+			if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+				continue
+			}
+			bin := normalizeExecBase(argv[0])
+			if interpreter(bin) {
+				for _, arg := range argv[1:] {
+					if strings.HasPrefix(arg, "-") {
+						continue
+					}
+					sBase := filepath.Base(arg)
+					if matchFmt {
+						m.scriptPaths[filepath.Clean(arg)] = true
+						if !interpreter(sBase) && !isInteractiveShell(sBase) {
+							candBases[sBase] = true
+						}
+					} else {
+						otherBases[sBase] = true
+					}
+					break
+				}
+				continue
+			}
+			if matchFmt && bin != "" && !isInteractiveShell(bin) && bin != "ax" {
+				m.execs[bin] = true
 			}
 		}
 	}
-	return out
+	for b := range candBases {
+		if !otherBases[b] {
+			m.scriptBases[b] = true
+		}
+	}
+	return m
 }
 
-func isOpenCodePaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
+func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool) bool {
+	if strings.Contains(p.Tag, "/") {
+		return false
+	}
+	if agent := strings.TrimSpace(p.Agent); agent != "" {
+		if m.names[agent] || m.execs[normalizeExecBase(agent)] {
+			return true
+		}
+	}
+	if cmd := normalizeExecBase(p.Cmd); cmd != "" && m.execs[cmd] {
+		return true
+	}
+	if h := p.Harness(names); h != "" && m.names[h] {
+		return true
+	}
+	noAgent := p
+	noAgent.Agent = ""
+	if h := noAgent.Harness(names); h != "" && m.names[h] {
+		return true
+	}
+	if p.Start != "" && (p.Cmd == "" || interpreter(p.Cmd)) {
+		commands, _ := shell.Commands(p.Start)
+		for _, raw := range commands {
+			argv := unwrapEnvFields(raw)
+			if len(argv) == 0 {
+				continue
+			}
+			bin := normalizeExecBase(argv[0])
+			if !interpreter(bin) {
+				if m.execs[bin] {
+					return true
+				}
+				continue
+			}
+			for _, arg := range argv[1:] {
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+				if m.scriptPaths[filepath.Clean(arg)] || m.scriptBases[filepath.Base(arg)] {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+func isFormatPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness, format string) bool {
 	if strings.Contains(p.Tag, "/") {
 		return false
 	}
@@ -563,14 +662,11 @@ func isOpenCodePaneForConfig(p Pane, names map[string]bool, harnesses []config.H
 			harnesses = cfg.Harnesses
 		}
 	}
-	ocNames := openCodeHarnessNames(harnesses)
-	if ocNames[filepath.Base(strings.TrimSpace(p.Cmd))] || ocNames[strings.TrimSpace(p.Agent)] {
-		return true
-	}
-	if h := p.Harness(names); h != "" && ocNames[h] {
-		return true
-	}
-	return false
+	return buildFormatHarnessMatcher(harnesses, format).matchesPane(p, names)
+}
+
+func isOpenCodePaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
+	return isFormatPaneForConfig(p, names, harnesses, "opencode")
 }
 
 func isOpenCodePane(p Pane, names map[string]bool) bool {
@@ -579,6 +675,32 @@ func isOpenCodePane(p Pane, names map[string]bool) bool {
 
 func IsOpenCodePane(p Pane, names map[string]bool) bool {
 	return isOpenCodePaneForConfig(p, names, nil)
+}
+
+func isCodexPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
+	return isFormatPaneForConfig(p, names, harnesses, "codex")
+}
+
+func IsCodexPane(p Pane, names map[string]bool) bool {
+	return isCodexPaneForConfig(p, names, nil)
+}
+
+func IsCodexPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
+	return isCodexPaneForConfig(p, names, harnesses)
+}
+
+func IsCodexHarnessName(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if name == "codex" {
+		return true
+	}
+	if cfg, err := config.Load(); err == nil {
+		return buildFormatHarnessMatcher(cfg.Harnesses, "codex").names[name]
+	}
+	return false
 }
 
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
@@ -597,7 +719,7 @@ func paneSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Ha
 	if p.Tag != "" && (!checkStale || paneCmdMayOwnTag(p, names)) {
 		return p.Tag
 	}
-	id := sessionIDFromCmd(p.Start, names)
+	id := sessionIDFromCmdForConfig(p.Start, names, harnesses)
 	if p.Tag != "" && id == p.Tag && (!checkStale || paneCmdMayOwnTag(p, names) || isInteractiveShell(p.Cmd)) {
 		return id
 	}
@@ -612,18 +734,82 @@ func SessionIDFromCmd(cmd string, names map[string]bool) string {
 }
 
 func sessionIDFromCmd(cmd string, names map[string]bool) string {
+	return sessionIDFromCmdForConfig(cmd, names, nil)
+}
+
+func sessionIDFromCmdForConfig(cmd string, names map[string]bool, harnesses []config.Harness) string {
 	commands, err := shell.Commands(cmd)
 	if err != nil {
 		return ""
 	}
+	var ocMatcher *formatHarnessMatcher
+	var loadedHarnesses []config.Harness
+	harnessesLoaded := harnesses != nil
+	if harnessesLoaded {
+		loadedHarnesses = harnesses
+	}
+	getHarnesses := func() []config.Harness {
+		if !harnessesLoaded {
+			harnessesLoaded = true
+			if cfg, err := config.Load(); err == nil {
+				loadedHarnesses = cfg.Harnesses
+			}
+		}
+		return loadedHarnesses
+	}
+	isOpenCodeShortFlag := func(eff string) bool {
+		if eff == "opencode" {
+			return true
+		}
+		if ocMatcher == nil {
+			m := buildFormatHarnessMatcher(getHarnesses(), "opencode")
+			ocMatcher = &m
+		}
+		base := normalizeExecBase(eff)
+		return ocMatcher.names[eff] || ocMatcher.execs[base] || ocMatcher.scriptBases[filepath.Base(eff)]
+	}
 	id := ""
-	for _, args := range commands {
-		name := filepath.Base(args[0])
-		ax := name == "ax" || name == "ax.exe"
-		if !names[name] && !ax {
+	for _, raw := range commands {
+		args := unwrapEnvFields(raw)
+		if len(args) == 0 {
 			continue
 		}
-		for i := 1; i < len(args); i++ {
+		name := filepath.Base(args[0])
+		baseLower := normalizeExecBase(args[0])
+		ax := baseLower == "ax"
+		argStart := 1
+		effective := name
+		recognized := names[name] || ax ||
+			(names["claude"] && semverBinaryName(baseLower)) ||
+			(names["grok"] && live.IsGrokBinary(name))
+		if !recognized && !interpreter(name) && !isInteractiveShell(name) {
+			if hName := harnessNameForExec(name, getHarnesses()); hName != "" {
+				recognized = true
+				effective = hName
+			}
+		}
+		if !recognized && interpreter(name) && len(args) > 1 {
+			for k := 1; k < len(args); k++ {
+				if strings.HasPrefix(args[k], "-") {
+					continue
+				}
+				scriptBase := filepath.Base(args[k])
+				if names[scriptBase] {
+					recognized = true
+					effective = scriptBase
+					argStart = k + 1
+				} else if hName := harnessNameForScript(args[k], getHarnesses()); hName != "" {
+					recognized = true
+					effective = hName
+					argStart = k + 1
+				}
+				break
+			}
+		}
+		if !recognized {
+			continue
+		}
+		for i := argStart; i < len(args); i++ {
 			if args[i] == "--" {
 				break
 			}
@@ -631,7 +817,7 @@ func sessionIDFromCmd(cmd string, names map[string]bool) string {
 			switch flag {
 			case "--resume", "--conversation", "-r", "--session", "--session-id", "resume":
 			case "-s":
-				if name != "opencode" {
+				if !isOpenCodeShortFlag(effective) {
 					continue
 				}
 			case "attach":
@@ -816,7 +1002,7 @@ func (tmux) inventory(sock string) (Inventory, error) {
 		ps = append(ps, pane)
 		ttys = append(ttys, f[10])
 	}
-	inv.unverifiedTags = inspectTmuxForegroundBatch(ps, ttys, names, hosts)
+	inv.unverifiedTags = inspectTmuxForegroundBatchForConfig(ps, ttys, names, cfg.Harnesses, hosts)
 	IdentifyPanes(ps, cfg.Harnesses)
 	inv.indexPanes(ps)
 	inv.DeadPanes = deadPS

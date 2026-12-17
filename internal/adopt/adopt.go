@@ -272,7 +272,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	inv.LiveSessions = map[string]mux.Pane{}
 	hasLocalCodex := false
 	for _, s := range rows {
-		if s.Host == "" && !s.Subagent && cmp.Or(s.Format, s.Harness) == "codex" {
+		if s.Host == "" && !s.Subagent && (cmp.Or(s.Format, s.Harness) == "codex" || mux.IsCodexHarnessName(s.Harness)) {
 			hasLocalCodex = true
 			break
 		}
@@ -291,6 +291,10 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	seenTaskPaneID := map[string]bool{}
 	for paneIndex, p := range inv.Panes {
 		name := p.Harness(names)
+		isCodex := isCodexPane(p, names)
+		if name == "" && isCodex {
+			name = "codex"
+		}
 		key := claimed[p.Locator]
 		if name == "" && key == "" || p.Target() == "" || p.Locator == "" || p.Location.WindowID == "" {
 			continue
@@ -308,7 +312,9 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			paneMetaIDs = append(paneMetaIDs, nativeID(inv.Scope, p, name))
 		}
 		screenHarness := name
-		if p.Agent == "ssh" && p.Tag == p.SessionID && strings.Contains(p.SessionID, "/") {
+		if isCodex {
+			screenHarness = "codex"
+		} else if p.Agent == "ssh" && p.Tag == p.SessionID && strings.Contains(p.SessionID, "/") {
 			screenHarness = "codex"
 		}
 		changed := p.StatusAt
@@ -378,6 +384,10 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	seenNativePaneID := map[string]bool{}
 	for paneIndex, p := range inv.Panes {
 		name := p.Harness(names)
+		isCodex := isCodexPane(p, names)
+		if name == "" && isCodex {
+			name = "codex"
+		}
 		key := claimed[p.Locator]
 		if name == "" && key == "" || p.Target() == "" || p.Locator == "" || p.Location.WindowID == "" {
 			continue
@@ -389,7 +399,9 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 		// predates model-change events. Keep observations on this inventory
 		// so an asynchronous host report need not read a screen on the UI thread.
 		screenHarness := name
-		if p.Agent == "ssh" && p.Tag == p.SessionID && strings.Contains(p.SessionID, "/") {
+		if isCodex {
+			screenHarness = "codex"
+		} else if p.Agent == "ssh" && p.Tag == p.SessionID && strings.Contains(p.SessionID, "/") {
 			screenHarness = "codex" // the parser requires Codex's own TUI controls
 		}
 		changed := p.StatusAt
@@ -418,6 +430,10 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 				}
 				resolvedID = matchCodexLoadedThread(codexLoaded, p.Cwd, sample.threadTitle)
 			}
+			if parser == "codex" && sample.hasScreen {
+				p.ScreenObserved = true
+				p.ScreenThreadID = resolvedID
+			}
 			if parser == "codex" && resolvedID != "" && resolvedID != key {
 				if old := key; old != "" {
 					if loc[old] == p.Locator {
@@ -428,10 +444,13 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 					}
 					key = ""
 				}
-				p.SessionID = ""
+				if p.SessionID != resolvedID {
+					p.SessionID = ""
+					p.SessionVerified = false
+				}
 				if idx, ok := indexed[resolvedID]; ok {
 					s := rows[idx]
-					if s.Host == "" && cmp.Or(s.Format, s.Harness) == "codex" && !s.Subagent && (loc[s.ID] == "" || loc[s.ID] == p.Locator) {
+					if s.Host == "" && (cmp.Or(s.Format, s.Harness) == "codex" || mux.IsCodexHarnessName(s.Harness)) && !s.Subagent && (loc[s.ID] == "" || loc[s.ID] == p.Locator) {
 						key = s.ID
 						p.SessionID = key
 						loc[key] = p.Locator
@@ -476,7 +495,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 				rowHarness = inferSSHPaneHarness(p, names)
 			}
 			row := session.Session{Details: session.Details{ID: key, Harness: rowHarness, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: lastAt}, LivePane: p.Target()}
-			if name == screenHarness || (name == "ssh" && rowHarness == screenHarness) {
+			if name == screenHarness || isCodex || (name == "ssh" && rowHarness == screenHarness) {
 				row.Model = p.ScreenModel
 			}
 			row.LastOpened = meta.OpenedAt(key)
@@ -496,7 +515,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			}
 		} else {
 			s := &rows[indexed[key]]
-			if s.Harness == screenHarness && p.ScreenModel != "" {
+			if (s.Harness == screenHarness || (screenHarness == "codex" && (s.Format == "codex" || mux.IsCodexHarnessName(s.Harness)))) && p.ScreenModel != "" {
 				if s.Model != p.ScreenModel {
 					s.CtxTok, s.CtxWindow = 0, 0
 				}
@@ -592,19 +611,7 @@ func resolveNativePane(mx mux.Multiplexer, inventory *mux.Inventory, key string,
 }
 
 func isCodexPane(p mux.Pane, names map[string]bool) bool {
-	if strings.Contains(p.Tag, "/") {
-		return false
-	}
-	if p.Harness(names) == "codex" {
-		return true
-	}
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
-	if base == "codex" {
-		return true
-	}
-	noAgent := p
-	noAgent.Agent = ""
-	return noAgent.Harness(names) == "codex"
+	return mux.IsCodexPane(p, names)
 }
 
 func CodexScreenThreadID(mx mux.Multiplexer, p mux.Pane, names map[string]bool) (string, error) {
@@ -680,7 +687,11 @@ func VerifyNativePane(mx mux.Multiplexer, orig mux.Pane, origCodexScreenID strin
 		cur.Location.WindowID != orig.Location.WindowID {
 		return fmt.Errorf("native pane moved or changed before input delivery")
 	}
-	if cur.SessionID != orig.SessionID || cur.SessionVerified != orig.SessionVerified || cur.Tag != orig.Tag {
+	if cur.Tag != orig.Tag {
+		return fmt.Errorf("native pane switched to another session before input delivery")
+	}
+	sessionChanged := cur.SessionID != orig.SessionID || cur.SessionVerified != orig.SessionVerified
+	if sessionChanged && !(isCodexPane(cur, names) && origCodexScreenID != "" && !orig.SessionVerified && !cur.SessionVerified && orig.SessionID == "" && cur.SessionID == orig.Tag) {
 		return fmt.Errorf("native pane switched to another session before input delivery")
 	}
 	if origHarness := orig.Harness(names); origHarness != "" && cur.Harness(names) != origHarness {

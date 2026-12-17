@@ -1855,10 +1855,12 @@ func readPaneScrollbacks(m mux.Multiplexer, panes []mux.Pane) map[string]string 
 }
 
 var (
-	scrollbackResumeIDRe   = regexp.MustCompile(`(?i)(?:--resume|--session-id|--session|--conversation|-r|-s|resume|attach)\s+['"]?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9_-]{8,})['"]?`)
-	scrollbackFooterIDRe   = regexp.MustCompile(`(?:^|\s)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s+·\s+`)
-	scrollbackCodexModelRe = regexp.MustCompile(`(?i)(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*) (?:default|none|minimal|low|medium|high|xhigh)\b`)
-	scrollbackCodexLineRe  = regexp.MustCompile(`(?i)(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*) (?:default|none|minimal|low|medium|high|xhigh) · (?:~|/|[A-Z]:\\)[^\n]*`)
+	scrollbackResumeIDRe         = regexp.MustCompile(`(?i)(?:--resume|--session-id|--session|--conversation|-r|-s|resume|attach)\s+['"]?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9_-]{8,})['"]?`)
+	scrollbackFooterIDRe         = regexp.MustCompile(`(?:^|\s)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s+·\s+`)
+	scrollbackFooterTrailingIDRe = regexp.MustCompile(`\s+·\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\s|$)`)
+	scrollbackCodexModelRe       = regexp.MustCompile(`(?i)(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))?\b`)
+	scrollbackCodexPathRe        = regexp.MustCompile(` · (?:~|/|[A-Z]:\\)`)
+	scrollbackCodexLineRe        = regexp.MustCompile(`(?i)(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))? · (?:~|/|[A-Z]:\\)[^\n]*`)
 )
 
 func matchSessionFromScrollback(
@@ -1874,13 +1876,13 @@ func matchSessionFromScrollback(
 		if line == "" || strings.HasPrefix(line, `"`) || strings.HasPrefix(line, "{") {
 			continue
 		}
-		for _, re := range []*regexp.Regexp{scrollbackFooterIDRe, scrollbackResumeIDRe} {
+		for _, re := range []*regexp.Regexp{scrollbackFooterIDRe, scrollbackFooterTrailingIDRe, scrollbackResumeIDRe} {
 			matches := re.FindAllStringSubmatch(line, -1)
 			for j := len(matches) - 1; j >= 0; j-- {
 				id := matches[j][1]
 				sess, ok := sessionByKey[id]
 				if !ok {
-					if re == scrollbackFooterIDRe && scrollbackCodexModelRe.MatchString(line) {
+					if (re == scrollbackFooterIDRe || re == scrollbackFooterTrailingIDRe) && (strings.HasPrefix(line, id+" · ") || scrollbackCodexModelRe.MatchString(line) || scrollbackCodexPathRe.MatchString(line)) {
 						return "", "", true
 					}
 					continue

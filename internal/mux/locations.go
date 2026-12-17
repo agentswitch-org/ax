@@ -650,11 +650,31 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			paneID    string
 			sessionID string
 		}
-		knownEndpoints := map[paneEndpointKey]string{}
-		for _, rec := range records {
+		type knownEndpoint struct {
+			endpoint string
+			at       time.Time
+			recKey   string
+		}
+		knownEndpoints := map[paneEndpointKey]knownEndpoint{}
+		recKeys := make([]string, 0, len(records))
+		for k := range records {
+			recKeys = append(recKeys, k)
+		}
+		slices.Sort(recKeys)
+		for _, k := range recKeys {
+			rec := records[k]
 			for _, pr := range rec.Panes {
-				if pr.Endpoint != "" && pr.PaneID != "" && strings.Contains(pr.SessionID, "/") {
-					knownEndpoints[paneEndpointKey{rec.Instance, pr.PaneID, pr.SessionID}] = pr.Endpoint
+				if pr.Endpoint == "" || pr.PaneID == "" || !strings.Contains(pr.SessionID, "/") {
+					continue
+				}
+				ek := paneEndpointKey{rec.Instance, pr.PaneID, pr.SessionID}
+				at := pr.UpdatedAt
+				if at.IsZero() {
+					at = rec.LastSeen
+				}
+				prev, ok := knownEndpoints[ek]
+				if !ok || at.After(prev.at) || (at.Equal(prev.at) && k > prev.recKey) {
+					knownEndpoints[ek] = knownEndpoint{endpoint: pr.Endpoint, at: at, recKey: k}
 				}
 			}
 		}
@@ -724,19 +744,29 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			nextPanes := clonePaneRecords(next.Panes)
 			for i := range nextPanes {
 				if nextPanes[i].Endpoint == "" && strings.Contains(nextPanes[i].SessionID, "/") {
-					if nextPanes[i].PaneID != "" {
-						if ep := knownEndpoints[paneEndpointKey{next.Instance, nextPanes[i].PaneID, nextPanes[i].SessionID}]; ep != "" {
-							nextPanes[i].Endpoint = ep
-							continue
-						}
-					}
+					matchedEP := ""
+					var matchedAt time.Time
 					for _, old := range r.Panes {
 						if old.Endpoint != "" && old.SessionID == nextPanes[i].SessionID &&
 							((old.PaneID != "" && nextPanes[i].PaneID != "" && old.PaneID == nextPanes[i].PaneID) ||
 								((old.PaneID == "" || nextPanes[i].PaneID == "") && old.PaneIndex == nextPanes[i].PaneIndex)) {
-							nextPanes[i].Endpoint = old.Endpoint
+							matchedEP = old.Endpoint
+							matchedAt = old.UpdatedAt
+							if matchedAt.IsZero() {
+								matchedAt = r.LastSeen
+							}
 							break
 						}
+					}
+					if nextPanes[i].PaneID != "" {
+						if ke, ok := knownEndpoints[paneEndpointKey{next.Instance, nextPanes[i].PaneID, nextPanes[i].SessionID}]; ok && ke.endpoint != "" {
+							if matchedEP == "" || (!ke.at.IsZero() && !matchedAt.IsZero() && ke.at.After(matchedAt)) {
+								matchedEP = ke.endpoint
+							}
+						}
+					}
+					if matchedEP != "" {
+						nextPanes[i].Endpoint = matchedEP
 					}
 				}
 			}
@@ -819,6 +849,71 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 	return merged, nil
 }
 
+func paneRecordTimestamp(pr PaneRecord, fallback time.Time) time.Time {
+	if !pr.UpdatedAt.IsZero() {
+		return pr.UpdatedAt
+	}
+	return fallback
+}
+
+func mergeMovedPaneRecords(dstPanes []PaneRecord, dstLastSeen time.Time, srcPanes []PaneRecord, srcLastSeen time.Time) []PaneRecord {
+	merged := clonePaneRecords(dstPanes)
+	for _, src := range srcPanes {
+		idx := -1
+		for i, existing := range merged {
+			if (src.PaneID != "" && existing.PaneID == src.PaneID) ||
+				(src.PaneID == "" && existing.PaneIndex == src.PaneIndex && existing.SessionID == src.SessionID) ||
+				(existing.PaneID == "" && src.PaneID == "" && existing.PaneIndex == src.PaneIndex) ||
+				existing.SessionID == src.SessionID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			merged = append(merged, src)
+			continue
+		}
+		dst := merged[idx]
+		srcTime := paneRecordTimestamp(src, srcLastSeen)
+		dstTime := paneRecordTimestamp(dst, dstLastSeen)
+		if srcTime.After(dstTime) {
+			next := src
+			if next.Harness == "" {
+				next.Harness = dst.Harness
+			}
+			if next.Cwd == "" {
+				next.Cwd = dst.Cwd
+			}
+			if next.Title == "" {
+				next.Title = dst.Title
+			}
+			if next.Endpoint == "" && dst.SessionID == next.SessionID {
+				next.Endpoint = dst.Endpoint
+			}
+			merged[idx] = next
+		} else {
+			if dst.Harness == "" {
+				dst.Harness = src.Harness
+			}
+			if dst.Cwd == "" {
+				dst.Cwd = src.Cwd
+			}
+			if dst.Title == "" {
+				dst.Title = src.Title
+			}
+			if dst.Endpoint == "" && src.SessionID == dst.SessionID {
+				dst.Endpoint = src.Endpoint
+			}
+			if dst.UpdatedAt.IsZero() {
+				dst.UpdatedAt = src.UpdatedAt
+			}
+			merged[idx] = dst
+		}
+	}
+	sortPaneRecords(merged)
+	return merged
+}
+
 // tmux keeps @window when moving it to another session. Do not manufacture a
 // closed copy at the old address. Follow only an unambiguous surviving link
 // on the same server; a name match on a different server is not evidence.
@@ -834,7 +929,13 @@ func followMovedWindows(records, windows map[string]LocationRecord) bool {
 		}
 	}
 	changed := false
-	for k, r := range records {
+	recKeys := make([]string, 0, len(records))
+	for k := range records {
+		recKeys = append(recKeys, k)
+	}
+	slices.Sort(recKeys)
+	for _, k := range recKeys {
+		r := records[k]
 		if _, ok := windows[k]; ok || r.Instance == "" || !r.IsTarget() {
 			continue
 		}
@@ -851,14 +952,10 @@ func followMovedWindows(records, windows map[string]LocationRecord) bool {
 			if len(next.Panes) == 0 {
 				next.Panes = clonePaneRecords(r.Panes)
 			} else {
-				merged := clonePaneRecords(next.Panes)
-				for _, pr := range r.Panes {
-					merged = upsertPaneRecord(merged, pr)
-				}
-				next.Panes = merged
+				next.Panes = mergeMovedPaneRecords(next.Panes, next.LastSeen, r.Panes, r.LastSeen)
 			}
 		}
-		if next.LastSeen.IsZero() {
+		if next.LastSeen.IsZero() || r.LastSeen.After(next.LastSeen) {
 			next.LastSeen = r.LastSeen
 		}
 		records[dst] = next

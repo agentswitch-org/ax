@@ -1,6 +1,8 @@
 package adopt
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -225,5 +227,71 @@ func TestCodexSharedDaemonLinksByUniqueFooterTitle(t *testing.T) {
 	m.screen = "Approve command? [y/n]"
 	if err := VerifyNativePane(m, nativeCodex, origScreenID, nativeCodex, map[string]bool{"codex": true}); err == nil {
 		t.Fatal("expected unindexed native Codex approval prompt without FD verification to fail VerifyNativePane")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("AX_CONFIG", cfgPath)
+	if err := os.WriteFile(cfgPath, []byte("[[harness]]\nname = \"cx\"\nformat = \"codex\"\nlaunch = \"cx\"\nresume = \"cx resume {id}\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cxPane := mux.Pane{ID: "%41", Cmd: "cx", Agent: "cx", PID: 910, SessionID: idB, Tag: idB, Locator: "codex:2.0", Location: mux.Location{SessionID: "$1", WindowID: "@2"}}
+	cxMux := &modelScreenMux{
+		inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{cxPane}}},
+		screen:       "› prompt\n\n──────────────\n  " + idA + " · gpt-5.4 high · " + cwd,
+	}
+	cxSessions := []session.Session{
+		{Details: session.Details{ID: idA, Harness: "cx", Dir: cwd}, Format: "codex"},
+		{Details: session.Details{ID: idB, Harness: "cx", Dir: cwd}, Format: "codex"},
+	}
+	_, cxLoc, cxInv, err := Discover(cxMux, cxSessions, map[string]bool{"cx": true, "codex": true})
+	if err != nil || cxLoc[idA] != "codex:2.0" || cxLoc[idB] != "" || cxInv.LiveSessions[idA].ID != "%41" {
+		t.Fatalf("expected cx alias discovery to resolve A and clear stale B: loc=%v inv=%+v err=%v", cxLoc, cxInv.LiveSessions, err)
+	}
+	if err := VerifyPaneSession(cxMux, cxPane, idB, map[string]bool{"cx": true, "codex": true}); err == nil {
+		t.Fatal("expected VerifyPaneSession to reject stale B on cx alias while screen displays A")
+	}
+	if err := VerifyPaneSession(cxMux, cxPane, idA, map[string]bool{"cx": true, "codex": true}); err != nil {
+		t.Fatalf("expected VerifyPaneSession to accept A on cx alias: %v", err)
+	}
+
+	relabelPane := mux.Pane{ID: "%42", Cmd: "codex", Agent: "custom-ext", PID: 911, SessionID: idB, Tag: idB, Locator: "codex:3.0", Location: mux.Location{SessionID: "$1", WindowID: "@3"}}
+	relabelMux := &modelScreenMux{
+		inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{relabelPane}}},
+		screen:       "› prompt\n\n──────────────\n  " + idA + " · gpt-5.4 high · " + cwd,
+	}
+	_, relLoc, relInv, err := Discover(relabelMux, sessions, map[string]bool{"codex": true})
+	if err != nil || relLoc[idA] != "codex:3.0" || relLoc[idB] != "" || relInv.LiveSessions[idA].ID != "%42" {
+		t.Fatalf("expected relabeled Cmd=codex discovery to resolve live pane for A and clear stale B: loc=%v inv=%+v err=%v", relLoc, relInv.LiveSessions, err)
+	}
+	if err := VerifyPaneSession(relabelMux, relabelPane, idA, map[string]bool{"codex": true}); err != nil {
+		t.Fatalf("expected VerifyPaneSession to accept A on relabeled Cmd=codex pane: %v", err)
+	}
+
+	fdUnindexed := "019dd111-2222-7333-8444-555555555555"
+	fdPane := mux.Pane{ID: "%43", Cmd: "codex", Agent: "codex", PID: 912, SessionID: fdUnindexed, SessionVerified: true, Locator: "codex:4.0", Location: mux.Location{SessionID: "$1", WindowID: "@4"}}
+	fdMux := &modelScreenMux{
+		inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{fdPane}}},
+		screen:       "› prompt\n\n──────────────\n  " + fdUnindexed + " · gpt-5.4 high · " + cwd,
+	}
+	fdRows, _, fdInv, err := Discover(fdMux, sessions, map[string]bool{"codex": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeKey := ""
+	for _, r := range fdRows {
+		if IsNativeID(r.ID) {
+			nativeKey = r.ID
+			break
+		}
+	}
+	if nativeKey == "" {
+		t.Fatalf("expected native row for unindexed FD-verified Codex thread, rows=%+v", fdRows)
+	}
+	origFD := fdInv.LiveSessions[nativeKey]
+	if origFD.SessionID != fdUnindexed || !origFD.SessionVerified || !origFD.ScreenObserved || origFD.ScreenThreadID != fdUnindexed {
+		t.Fatalf("expected FD-verified unindexed native pane to retain SessionID/SessionVerified/ScreenThreadID, got %+v", origFD)
+	}
+	if err := VerifyNativePane(fdMux, origFD, origFD.ScreenThreadID, fdPane, map[string]bool{"codex": true}); err != nil {
+		t.Fatalf("expected unchanged FD-verified native Codex thread to pass VerifyNativePane: %v", err)
 	}
 }

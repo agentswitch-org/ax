@@ -202,17 +202,60 @@ func (h herdr) inventoryFromSnapshot(snap herdrSnapshot) (Inventory, error) {
 }
 
 func (h herdr) inventoryFromSnapshotOpts(snap herdrSnapshot, strictProcessInfo bool) (Inventory, error) {
+	inv, _, err := h.inventoryFromSnapshotTargetLast(snap, "", strictProcessInfo)
+	return inv, err
+}
+
+func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID string, strictProcessInfo bool) (Inventory, string, error) {
 	inv := h.locations(snap)
 	var panes []Pane
 	cfg, err := config.Load()
 	if err != nil {
-		return inv, err
+		return inv, "", err
 	}
 	names := cfg.HarnessNames()
 	hosts := hostreg.Merge(cfg.Hosts)
 	running := live.Snapshot()
+	ordered := make([]herdrPane, 0, len(snap.Panes))
+	var targetPane *herdrPane
+	for i := range snap.Panes {
+		if targetPaneID != "" && snap.Panes[i].ID == targetPaneID {
+			cp := snap.Panes[i]
+			targetPane = &cp
+			continue
+		}
+		ordered = append(ordered, snap.Panes[i])
+	}
+	if targetPane != nil {
+		ordered = append(ordered, *targetPane)
+	}
 	var inspectErr error
-	for _, p := range snap.Panes {
+	lastInspected := ""
+	for i, p := range ordered {
+		if strictProcessInfo && targetPaneID != "" && p.ID == targetPaneID && i > 0 {
+			freshSnap, sErr := h.snapshot()
+			if sErr != nil {
+				inspectErr = errors.Join(inspectErr, fmt.Errorf("refresh Herdr snapshot for pane %s: %w", p.ID, sErr))
+				continue
+			}
+			found := false
+			for _, fp := range freshSnap.Panes {
+				if fp.ID == targetPaneID {
+					p = fp
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+			freshInv := h.locations(freshSnap)
+			freshLoc := Location{Instance: h.socket, SessionID: p.Workspace, WindowID: p.Tab}
+			if freshRec, ok := freshInv.Windows[freshLoc.Key()]; ok {
+				inv.Windows[freshLoc.Key()] = freshRec
+			}
+			running = live.Snapshot()
+		}
 		loc := Location{Instance: h.socket, SessionID: p.Workspace, WindowID: p.Tab}
 		record, ok := inv.Windows[loc.Key()]
 		if !ok {
@@ -228,10 +271,11 @@ func (h herdr) inventoryFromSnapshotOpts(snap herdrSnapshot, strictProcessInfo b
 			inv.Origin, inv.OriginPane = pane.Location, pane.ID
 		}
 		panes = append(panes, pane)
+		lastInspected = pane.ID
 	}
 	inv.Finalize(panes, names, cfg.Harnesses)
 	inv.Complete = inspectErr == nil
-	return inv, inspectErr
+	return inv, lastInspected, inspectErr
 }
 
 type herdrProcessInfo struct {
@@ -299,7 +343,7 @@ func (h herdr) inspect(p herdrPane, names map[string]bool, hosts []config.Host, 
 	if err != nil && (strictProcessInfo || p.Agent == "") {
 		return Pane{}, err
 	}
-	return herdrInventoryPane(p, info, names, hosts, running), nil
+	return herdrInventoryPaneOpts(p, info, names, hosts, running, strictProcessInfo), nil
 }
 
 func semverBinaryName(name string) bool {
@@ -415,6 +459,10 @@ func herdrEndpointForAgent(agent string, hosts []config.Host) string {
 }
 
 func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]bool, hosts []config.Host, running map[string]live.Entry) Pane {
+	return herdrInventoryPaneOpts(p, info, names, hosts, running, false)
+}
+
+func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string]bool, hosts []config.Host, running map[string]live.Entry, strictProcessInfo bool) Pane {
 	pane := Pane{
 		Agent:       p.Agent,
 		AgentStatus: p.AgentStatus,
@@ -439,6 +487,10 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 		pane.PID, pane.Cmd, pane.Start = proc.PID, name, start
 		pane.Cwd = cmp.Or(proc.Cwd, pane.Cwd)
 	}
+	if strictProcessInfo && pane.PID <= 0 {
+		pane.Agent, pane.AgentStatus = "", ""
+		return pane
+	}
 	tag := herdrSession(p.Tokens)
 	if pane.Shell() {
 		pane.Agent, pane.AgentStatus = "", ""
@@ -458,14 +510,15 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 		}
 		return pane
 	}
-	if entry, ok := running[tag]; ok && live.Running(entry) && (pane.PID == 0 || pane.PID == entry.PID) {
+	cmdID := sessionIDFromCmd(pane.Start, names)
+	if entry, ok := running[tag]; ok && live.Running(entry) && (pane.PID == 0 || pane.PID == entry.PID) && (cmdID == "" || cmdID == tag) {
 		pane.Tag = tag
 		if pane.PID == 0 {
 			pane.PID, pane.Cmd = entry.PID, cmp.Or(p.Agent, filepath.Base(entry.Cmd))
 		}
 	}
 	if session := herdrReportedID(p); session != "" && !strings.Contains(tag, "/") && pane.Agent != "" && (pane.PID == 0 || pane.Harness(names) != "") {
-		if cmdID := sessionIDFromCmd(pane.Start, names); cmdID == "" || cmdID == session {
+		if cmdID == "" || cmdID == session {
 			pane.Tag = session
 			pane.Cmd = cmp.Or(pane.Agent, pane.Cmd)
 		}
@@ -473,7 +526,6 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 	tokHarness := strings.TrimSpace(p.Tokens["ax_harness"])
 	harnessMismatch := tokHarness != "" && pane.PID > 0 && !herdrCmdMatchesAgent(pane, tokHarness, names)
 	if pane.Tag == "" && tag != "" && pane.PID > 0 {
-		cmdID := sessionIDFromCmd(pane.Start, names)
 		if cmdID == tag || strings.Contains(pane.Start, restoreWrapperMarker(tag)) || (!agentMismatch && !harnessMismatch && strings.TrimSpace(pane.Start) == "" && pane.Harness(names) != "") {
 			pane.Tag = tag
 		}
@@ -601,7 +653,18 @@ func (h herdr) agentPane(id string) (Pane, error) {
 }
 
 func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]bool, verify PaneVerifier) (Pane, error) {
-	inv, err := h.inventory(true)
+	snap, err := h.snapshot()
+	if err != nil {
+		return Pane{}, err
+	}
+	targetPaneID := ""
+	for _, hp := range snap.Panes {
+		if hp.ID == id {
+			targetPaneID = hp.ID
+			break
+		}
+	}
+	inv, lastInspected, err := h.inventoryFromSnapshotTargetLast(snap, targetPaneID, true)
 	if err != nil && len(inv.Panes) == 0 {
 		return Pane{}, err
 	}
@@ -611,6 +674,23 @@ func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]b
 			return Pane{}, fmt.Errorf("session %q: cannot verify Herdr foreground process: %w", cmp.Or(expectedSessionID, id), err)
 		}
 		return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
+	}
+	if lastInspected != p.ID {
+		freshSnap, sErr := h.snapshot()
+		if sErr != nil {
+			return Pane{}, sErr
+		}
+		inv, _, err = h.inventoryFromSnapshotTargetLast(freshSnap, p.ID, true)
+		if err != nil && len(inv.Panes) == 0 {
+			return Pane{}, err
+		}
+		p, ok = SessionPane(inv.Panes, p.ID)
+		if !ok || p.PID <= 0 || p.Shell() {
+			if err != nil {
+				return Pane{}, fmt.Errorf("session %q: cannot verify Herdr foreground process: %w", cmp.Or(expectedSessionID, id), err)
+			}
+			return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
+		}
 	}
 	effectiveExpected := effectiveExpectedSessionID(p, id, expectedSessionID)
 	if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
