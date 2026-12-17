@@ -71,6 +71,7 @@ type Pane struct {
 	PID                           int
 	rootPID                       int
 	Dead                          bool
+	SessionVerified               bool
 }
 
 func (p Pane) Shell() bool { return isInteractiveShell(p.Cmd) }
@@ -981,7 +982,7 @@ func (t tmux) verifySendPane(sessionID, expectedSessionID string, strict bool, o
 	if isInteractiveShell(cur.Cmd) {
 		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it — the text would run as shell commands", sessionID, cur.Cmd)
 	}
-	if cur.Target() != orig.Target() || cur.SessionID != orig.SessionID || cur.Tag != orig.Tag || cur.Cmd != orig.Cmd || (orig.rootPID > 0 && cur.rootPID != orig.rootPID) || (orig.PID > 0 && cur.PID != orig.PID) {
+	if cur.Target() != orig.Target() || cur.SessionID != orig.SessionID || cur.SessionVerified != orig.SessionVerified || cur.Tag != orig.Tag || cur.Cmd != orig.Cmd || (orig.rootPID > 0 && cur.rootPID != orig.rootPID) || (orig.PID > 0 && cur.PID != orig.PID) {
 		return fmt.Errorf("session %q: tmux pane changed before input delivery", sessionID)
 	}
 	if !strict && verify == nil && directStartMatchesTag(cur, expectedSessionID, names) {

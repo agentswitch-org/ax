@@ -957,6 +957,18 @@ func TestSendSwitchedCodexThreadSucceedsThroughCheckedSender(t *testing.T) {
 	if err := svc.Send(t.Context(), SendOptions{ID: oldID, Text: "hi", Enter: true}); err == nil || len(cm.sent) != 0 {
 		t.Fatalf("expected Codex ReadScreen failure to reject send, err=%v sent=%v", err, cm.sent)
 	}
+	cm.screenErr = nil
+	cm.inv.Panes[0].SessionVerified = true
+	cm.inv.Panes[0].SessionID = curID
+	cm.screens[p.ID] = "Approve command? [y/n]"
+	if err := svc.Send(t.Context(), SendOptions{ID: curID, Text: "y", Enter: true}); err != nil || !slices.Equal(cm.sent, []string{"%7:y"}) {
+		t.Fatalf("expected FD-verified standalone Codex approval prompt to succeed for active thread, err=%v sent=%v", err, cm.sent)
+	}
+	cm.sent = nil
+	cm.screenErr = errors.New("capture-pane failed")
+	if err := svc.Send(t.Context(), SendOptions{ID: curID, Text: "y", Enter: true}); err == nil || len(cm.sent) != 0 {
+		t.Fatalf("expected ReadScreen failure to reject even FD-verified Codex pane, err=%v sent=%v", err, cm.sent)
+	}
 
 	nativeLoc := mux.Location{Instance: "100:1", SessionID: "$0", WindowID: "@2"}
 	piPane := mux.Pane{ID: "%9", Cmd: "pi", Agent: "pi", PID: 500, Locator: "work:2.0", Location: nativeLoc}

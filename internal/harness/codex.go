@@ -41,6 +41,7 @@ func (codexAdapter) IdentifyPanes(panes []mux.Pane, harnesses []config.Harness, 
 			if h.Format == "codex" {
 				if id := live.CodexOwnedSessionFromBatch(h, p.PID, batch); id != "" {
 					p.SessionID = id
+					p.SessionVerified = true
 					break
 				}
 			}

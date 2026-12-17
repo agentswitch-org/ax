@@ -602,26 +602,27 @@ func VerifyPaneSession(mx mux.Multiplexer, p mux.Pane, expectedID string, names 
 		return fmt.Errorf("session %q: pane is running %q, not the expected harness", expectedID, p.Cmd)
 	}
 	if p.Harness(names) == "codex" && !strings.Contains(p.Tag, "/") {
-		reader, ok := mx.(mux.ScreenReader)
-		if !ok {
-			return fmt.Errorf("session %q: multiplexer cannot verify active codex thread from screen", expectedID)
+		if reader, ok := mx.(mux.ScreenReader); ok {
+			text, err := reader.ReadScreen(p.Target())
+			if err != nil {
+				return fmt.Errorf("session %q: cannot read codex screen to verify active thread: %w", expectedID, err)
+			}
+			sample := codexScreen(text)
+			resolvedID := sample.threadID
+			if resolvedID == "" && sample.threadTitle != "" && p.Cwd != "" {
+				resolvedID = matchCodexLoadedThread(codexLoadedThreadsFn(), p.Cwd, sample.threadTitle)
+			}
+			if resolvedID != "" {
+				if resolvedID != expectedID {
+					return fmt.Errorf("session %q: codex pane switched to %q before input delivery", expectedID, resolvedID)
+				}
+				return nil
+			}
 		}
-		text, err := reader.ReadScreen(p.Target())
-		if err != nil {
-			return fmt.Errorf("session %q: cannot read codex screen to verify active thread: %w", expectedID, err)
+		if p.SessionVerified && p.SessionID == expectedID {
+			return nil
 		}
-		sample := codexScreen(text)
-		resolvedID := sample.threadID
-		if resolvedID == "" && sample.threadTitle != "" && p.Cwd != "" {
-			resolvedID = matchCodexLoadedThread(codexLoadedThreadsFn(), p.Cwd, sample.threadTitle)
-		}
-		if resolvedID == "" {
-			return fmt.Errorf("session %q: codex screen does not identify the active thread", expectedID)
-		}
-		if resolvedID != expectedID {
-			return fmt.Errorf("session %q: codex pane switched to %q before input delivery", expectedID, resolvedID)
-		}
-		return nil
+		return fmt.Errorf("session %q: codex screen does not identify the active thread", expectedID)
 	}
 	if p.SessionID == "" {
 		if p.Cmd == "opencode" || p.Agent == "opencode" {
