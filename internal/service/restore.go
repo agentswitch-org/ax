@@ -58,23 +58,25 @@ type RestoreConfirmation struct {
 	PaneID         string            `json:"pane_id,omitempty"`
 	PaneIndex      int               `json:"pane_index,omitempty"`
 	Yolo           bool              `json:"yolo"`
+	Subagent       bool              `json:"subagent,omitempty"`
 	PriorInstance  string            `json:"prior_instance,omitempty"`
 	RemoteEndpoint string            `json:"remote_endpoint,omitempty"`
 }
 
 type RestoreOptions struct {
-	Host          string                `json:"host,omitempty"`
-	Scope         string                `json:"scope,omitempty"`
-	SessionName   string                `json:"session_name,omitempty"`
-	Target        string                `json:"target,omitempty"`
-	IncludeInfer  *bool                 `json:"include_infer,omitempty"`
-	CreateMissing *bool                 `json:"create_missing,omitempty"`
-	PreserveYolo  *bool                 `json:"preserve_yolo,omitempty"`
-	IncludeRemote *bool                 `json:"include_remote,omitempty"`
-	ActiveMuxOnly bool                  `json:"active_mux_only,omitempty"`
-	StaggerMS     int                   `json:"stagger_ms,omitempty"`
-	SessionIDs    []string              `json:"session_ids,omitempty"`
-	Confirmed     []RestoreConfirmation `json:"confirmed,omitempty"`
+	Host             string                `json:"host,omitempty"`
+	Scope            string                `json:"scope,omitempty"`
+	SessionName      string                `json:"session_name,omitempty"`
+	Target           string                `json:"target,omitempty"`
+	IncludeInfer     *bool                 `json:"include_infer,omitempty"`
+	CreateMissing    *bool                 `json:"create_missing,omitempty"`
+	PreserveYolo     *bool                 `json:"preserve_yolo,omitempty"`
+	IncludeRemote    *bool                 `json:"include_remote,omitempty"`
+	IncludeSubagents *bool                 `json:"include_subagents,omitempty"`
+	ActiveMuxOnly    bool                  `json:"active_mux_only,omitempty"`
+	StaggerMS        int                   `json:"stagger_ms,omitempty"`
+	SessionIDs       []string              `json:"session_ids,omitempty"`
+	Confirmed        []RestoreConfirmation `json:"confirmed,omitempty"`
 }
 
 // RestoreEntry represents one restorable Session and its target mux pane/window.
@@ -86,6 +88,8 @@ type RestoreEntry struct {
 	Host           string            `json:"host,omitempty"`
 	RemoteEndpoint string            `json:"remote_endpoint,omitempty"`
 	Yolo           bool              `json:"yolo,omitempty"`
+	Subagent       bool              `json:"subagent,omitempty"`
+	Parent         string            `json:"parent,omitempty"`
 	Action         RestoreActionKind `json:"action"`
 	Confidence     RestoreConfidence `json:"confidence"`
 	Reason         string            `json:"reason,omitempty"`
@@ -292,6 +296,7 @@ func (s *Service) PlanRestoreFrom(
 	createMissing := optBool(opts.CreateMissing, true)
 	preserveYolo := optBool(opts.PreserveYolo, true)
 	includeRemote := optBool(opts.IncludeRemote, true)
+	includeSubagents := optBool(opts.IncludeSubagents, false)
 
 	scope := strings.ToLower(strings.TrimSpace(opts.Scope))
 	if scope == "" {
@@ -325,16 +330,28 @@ func (s *Service) PlanRestoreFrom(
 
 	// Build session index and live sets.
 	sessionByKey := make(map[string]session.Session, len(sessions))
+	inferSessionByKey := make(map[string]session.Session, len(sessions))
+	remoteSubagents := map[string]string{}
 	harnessByName := make(map[string]config.Harness, len(cfg.Harnesses))
 	harnessNames := cfg.HarnessNames()
 	for _, h := range cfg.Harnesses {
 		harnessByName[h.Name] = h
 	}
 	for _, sess := range sessions {
-		if sess.Host != "" || sess.LivePane != "" || sess.Subagent {
+		if sess.LivePane != "" {
 			continue
 		}
-		sessionByKey[session.Key(sess)] = sess
+		if sess.Host != "" {
+			if sess.Subagent {
+				remoteSubagents[session.Key(sess)] = sess.Parent
+			}
+			continue
+		}
+		k := session.Key(sess)
+		sessionByKey[k] = sess
+		if includeSubagents || !sess.Subagent {
+			inferSessionByKey[k] = sess
+		}
 	}
 	hostByName := map[string]config.Host{}
 	for _, h := range hostreg.Merge(cfg.Hosts) {
@@ -497,34 +514,43 @@ func (s *Service) PlanRestoreFrom(
 		}
 	}
 
-	validateCandidate := func(sessionID, recordedHarness string, recordedYolo bool) (sess session.Session, h config.Harness, isRemote bool, hostCfg config.Host, title, dir string, skipReason string) {
+	validateCandidate := func(sessionID, recordedHarness string, recordedYolo bool) (sess session.Session, h config.Harness, isRemote bool, hostCfg config.Host, title, dir string, isSubagent bool, parentID string, skipReason string) {
 		if liveKeys[sessionID] || s.wasRecentlyOpened(sessionID) {
-			return sess, h, false, hostCfg, "", "", "already live"
+			return sess, h, false, hostCfg, "", "", false, "", "already live"
 		}
 		if claimedSessions[sessionID] {
-			return sess, h, false, hostCfg, "", "", "already scheduled"
+			return sess, h, false, hostCfg, "", "", false, "", "already scheduled"
 		}
 		if hostName, remoteID, ok := strings.Cut(sessionID, "/"); ok && hostName != "" && remoteID != "" {
+			if parent, sub := remoteSubagents[sessionID]; sub {
+				isSubagent, parentID = true, parent
+				if !includeSubagents {
+					return sess, h, true, hostCfg, sessionID, "", true, parent, "subagent excluded"
+				}
+			}
 			if !includeRemote {
-				return sess, h, true, hostCfg, sessionID, "", "remote session excluded"
+				return sess, h, true, hostCfg, sessionID, "", isSubagent, parentID, "remote session excluded"
 			}
 			hc, found := hostByName[hostName]
 			if !found {
-				return sess, h, true, hostCfg, sessionID, "", fmt.Sprintf("unknown remote host %q", hostName)
+				return sess, h, true, hostCfg, sessionID, "", isSubagent, parentID, fmt.Sprintf("unknown remote host %q", hostName)
 			}
-			return sess, h, true, hc, sessionID, "", ""
+			return sess, h, true, hc, sessionID, "", isSubagent, parentID, ""
 		}
 		found, ok := sessionByKey[sessionID]
 		if !ok {
-			return sess, h, false, hostCfg, sessionID, "", "session transcript not found"
-		}
-		if found.Archived {
-			return found, h, false, hostCfg, cmp.Or(found.Name, found.Title, found.ID), found.Dir, "session is archived"
+			return sess, h, false, hostCfg, sessionID, "", false, "", "session transcript not found"
 		}
 		title = cmp.Or(found.Name, found.Title, found.ID)
 		dir = found.Dir
+		if found.Subagent && !includeSubagents {
+			return found, h, false, hostCfg, title, dir, true, found.Parent, "subagent excluded"
+		}
+		if found.Archived {
+			return found, h, false, hostCfg, title, dir, found.Subagent, found.Parent, "session is archived"
+		}
 		if dir != "" && !config.DirExists(dir) {
-			return found, h, false, hostCfg, title, dir, fmt.Sprintf("directory does not exist: %s", dir)
+			return found, h, false, hostCfg, title, dir, found.Subagent, found.Parent, fmt.Sprintf("directory does not exist: %s", dir)
 		}
 		hName := cmp.Or(found.Harness, recordedHarness)
 		hc, ok := harnessByName[hName]
@@ -534,12 +560,12 @@ func (s *Service) PlanRestoreFrom(
 			}
 		}
 		if !ok {
-			return found, h, false, hostCfg, title, dir, fmt.Sprintf("unknown harness %q", hName)
+			return found, h, false, hostCfg, title, dir, found.Subagent, found.Parent, fmt.Sprintf("unknown harness %q", hName)
 		}
 		if err := harness.ResumeSupported(hc, found); err != nil {
-			return found, hc, false, hostCfg, title, dir, err.Error()
+			return found, hc, false, hostCfg, title, dir, found.Subagent, found.Parent, err.Error()
 		}
-		return found, hc, false, hostCfg, title, dir, ""
+		return found, hc, false, hostCfg, title, dir, found.Subagent, found.Parent, ""
 	}
 
 	for _, owner := range owners {
@@ -592,13 +618,15 @@ func (s *Service) PlanRestoreFrom(
 				deadTargetPanes := deadPanesByTarget[liveTarget.Key()]
 
 				type pendingPane struct {
-					pr      mux.PaneRecord
-					sess    session.Session
-					isRem   bool
-					hostCfg config.Host
-					title   string
-					dir     string
-					yolo    bool
+					pr       mux.PaneRecord
+					sess     session.Session
+					isRem    bool
+					hostCfg  config.Host
+					title    string
+					dir      string
+					yolo     bool
+					subagent bool
+					parent   string
 				}
 				var unmatched []pendingPane
 
@@ -606,7 +634,7 @@ func (s *Service) PlanRestoreFrom(
 					if seenCurrent[pr.SessionID] && !liveKeys[pr.SessionID] {
 						continue
 					}
-					sess, _, isRem, hostCfg, title, dir, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
+					sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
 					if skipReason != "" {
 						if skipReason != "already live" && skipReason != "already scheduled" {
 							plan.Skipped = append(plan.Skipped, RestoreSkipped{
@@ -646,6 +674,8 @@ func (s *Service) PlanRestoreFrom(
 								Host:           hostName,
 								RemoteEndpoint: remoteEndpoint,
 								Yolo:           useYolo,
+								Subagent:       isSub,
+								Parent:         parentID,
 								Action:         RestoreInPlace,
 								Confidence:     RestoreExact,
 								Reason:         "exact pane match",
@@ -681,7 +711,7 @@ func (s *Service) PlanRestoreFrom(
 							continue
 						}
 					}
-					unmatched = append(unmatched, pendingPane{pr: pr, sess: sess, isRem: isRem, hostCfg: hostCfg, title: title, dir: dir, yolo: useYolo})
+					unmatched = append(unmatched, pendingPane{pr: pr, sess: sess, isRem: isRem, hostCfg: hostCfg, title: title, dir: dir, yolo: useYolo, subagent: isSub, parent: parentID})
 				}
 
 				for _, up := range unmatched {
@@ -725,6 +755,8 @@ func (s *Service) PlanRestoreFrom(
 							Host:           hostName,
 							RemoteEndpoint: remoteEndpoint,
 							Yolo:           up.yolo,
+							Subagent:       up.subagent,
+							Parent:         up.parent,
 							Action:         RestoreInPlace,
 							Confidence:     RestoreExact,
 							Reason:         "matched dead pane in target",
@@ -745,6 +777,8 @@ func (s *Service) PlanRestoreFrom(
 							Host:           hostName,
 							RemoteEndpoint: remoteEndpoint,
 							Yolo:           up.yolo,
+							Subagent:       up.subagent,
+							Parent:         up.parent,
 							Action:         RestoreSplitTarget,
 							Confidence:     RestoreExact,
 							Reason:         "split pane in target",
@@ -779,7 +813,7 @@ func (s *Service) PlanRestoreFrom(
 				if seenCurrent[pr.SessionID] && !liveKeys[pr.SessionID] {
 					continue
 				}
-				sess, _, isRem, hostCfg, title, dir, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
+				sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Yolo)
 				if skipReason != "" {
 					if skipReason != "already live" && skipReason != "already scheduled" {
 						plan.Skipped = append(plan.Skipped, RestoreSkipped{
@@ -816,6 +850,8 @@ func (s *Service) PlanRestoreFrom(
 					Host:           hostName,
 					RemoteEndpoint: remoteEndpoint,
 					Yolo:           pr.Yolo && preserveYolo,
+					Subagent:       isSub,
+					Parent:         parentID,
 					Action:         RestoreNewWindow,
 					Confidence:     RestoreExact,
 					Reason:         "recreate missing target",
@@ -858,12 +894,14 @@ func (s *Service) PlanRestoreFrom(
 		scrollbacks := readPaneScrollbacks(m, inferPanes)
 		allPriorRecs := flattenPriorRecords(priorInstances)
 
-		makeInferEntry := func(lp mux.Pane, matchedID, hName, title, dir, reason string) RestoreEntry {
+		makeInferEntry := func(lp mux.Pane, matchedID, hName, title, dir, reason string, isSub bool, parentID string) RestoreEntry {
 			entry := RestoreEntry{
 				SessionID:  matchedID,
 				Harness:    hName,
 				Title:      title,
 				Dir:        dir,
+				Subagent:   isSub,
+				Parent:     parentID,
 				Confidence: RestoreInferred,
 				Reason:     reason,
 				Target:     toTargetLocation(lp.Location),
@@ -886,12 +924,12 @@ func (s *Service) PlanRestoreFrom(
 				continue
 			}
 			if sb := scrollbacks[pKey]; sb != "" {
-				if matchedID, reason := matchSessionFromScrollback(sb, lp.Cwd, sessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
-					sess, _, _, _, title, dir, skipReason := validateCandidate(matchedID, "", false)
+				if matchedID, reason := matchSessionFromScrollback(sb, lp.Cwd, inferSessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
+					sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", false)
 					if skipReason == "" {
 						claimedPanes[pKey] = true
 						claimedSessions[matchedID] = true
-						plan.Restorable = append(plan.Restorable, makeInferEntry(lp, matchedID, sess.Harness, title, dir, reason))
+						plan.Restorable = append(plan.Restorable, makeInferEntry(lp, matchedID, sess.Harness, title, dir, reason, isSub, parentID))
 						continue
 					}
 				}
@@ -900,12 +938,12 @@ func (s *Service) PlanRestoreFrom(
 			if tier1Targets[lp.Location.Key()] || lp.Cwd == "" {
 				continue
 			}
-			if matchedID, skipMsg := matchLegacyLatestForPane(lp, allPriorRecs, sessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
-				sess, _, _, _, title, dir, skipReason := validateCandidate(matchedID, "", false)
+			if matchedID, skipMsg := matchLegacyLatestForPane(lp, allPriorRecs, inferSessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
+				sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", false)
 				if skipReason == "" {
 					claimedPanes[pKey] = true
 					claimedSessions[matchedID] = true
-					plan.Restorable = append(plan.Restorable, makeInferEntry(lp, matchedID, sess.Harness, title, dir, "last session in target matching directory"))
+					plan.Restorable = append(plan.Restorable, makeInferEntry(lp, matchedID, sess.Harness, title, dir, "last session in target matching directory", isSub, parentID))
 				}
 			} else if skipMsg != "" {
 				plan.Skipped = append(plan.Skipped, RestoreSkipped{
@@ -961,9 +999,10 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 		}
 	}
 	sessions := s.indexFn(cfg)
+	includeSubagents := optBool(opts.IncludeSubagents, false)
 	sessionByKey := make(map[string]session.Session, len(sessions))
 	for _, sess := range sessions {
-		if sess.Host == "" && sess.LivePane == "" && !sess.Subagent {
+		if sess.Host == "" && sess.LivePane == "" && (includeSubagents || !sess.Subagent) {
 			sessionByKey[session.Key(sess)] = sess
 		}
 	}
@@ -983,8 +1022,11 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 		if iErr != nil {
 			return res, iErr
 		}
+		if scope != "" && got.Scope != "" && got.Scope != scope {
+			return res, fmt.Errorf("%w: multiplexer scope changed from %q to %q", ErrInvalidInput, scope, got.Scope)
+		}
 		inv = &got
-		if inv.Scope != "" {
+		if scope == "" {
 			scope = inv.Scope
 		}
 	}
@@ -1696,29 +1738,76 @@ func expectedHarnessNames(harnessName string, harnessByName map[string]config.Ha
 	return out
 }
 
-func collectShellArgvs(start string, depth int) [][]string {
+func unwrapEnvArgv(fields []string) []string {
+	i := 0
+	for i < len(fields) {
+		bin := trimExeLower(fields[i])
+		if bin == "env" {
+			i++
+			for i < len(fields) {
+				arg := fields[i]
+				if arg == "--" {
+					i++
+					break
+				}
+				if arg == "-i" || arg == "-" || arg == "-0" || arg == "-v" {
+					i++
+					continue
+				}
+				if (arg == "-u" || arg == "-C" || arg == "-S" || arg == "-P") && i+1 < len(fields) {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(arg, "-u") || strings.HasPrefix(arg, "-C") {
+					i++
+					continue
+				}
+				if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+					i++
+					continue
+				}
+				break
+			}
+			continue
+		}
+		if strings.Contains(fields[i], "=") && !strings.HasPrefix(fields[i], "-") {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(fields) {
+		return fields
+	}
+	return fields[i:]
+}
+
+func finalShellArgv(start string, depth int) []string {
 	if strings.TrimSpace(start) == "" || depth > 2 {
 		return nil
 	}
 	commands, err := shell.Commands(start)
-	if err != nil {
+	if err != nil || len(commands) == 0 {
 		return nil
 	}
-	var out [][]string
-	for _, argv := range commands {
-		if len(argv) == 0 {
-			continue
-		}
-		if argv[0] == "exec" && len(argv) > 1 {
-			argv = argv[1:]
-		}
-		out = append(out, argv)
-		bin := trimExeLower(argv[0])
-		if (bin == "sh" || bin == "bash" || bin == "zsh") && len(argv) >= 3 && argv[1] == "-c" {
-			out = append(out, collectShellArgvs(argv[2], depth+1)...)
+	argv := commands[len(commands)-1]
+	if len(argv) == 0 {
+		return nil
+	}
+	if argv[0] == "exec" && len(argv) > 1 {
+		argv = argv[1:]
+	}
+	argv = unwrapEnvArgv(argv)
+	if len(argv) == 0 {
+		return nil
+	}
+	bin := trimExeLower(argv[0])
+	if (bin == "sh" || bin == "bash" || bin == "zsh") && len(argv) >= 3 && argv[1] == "-c" {
+		if inner := finalShellArgv(argv[2], depth+1); len(inner) > 0 {
+			return inner
 		}
 	}
-	return out
+	return argv
 }
 
 func remoteAttachTailMatches(rest []string, hc config.Host, remoteID string) bool {
@@ -1747,23 +1836,22 @@ func remoteAttachTailMatches(rest []string, hc config.Host, remoteID string) boo
 	return false
 }
 
-func remoteAttachMatchesStart(start string, fields []string, hc config.Host, remoteID string) bool {
-	if len(fields) == 0 {
+func remoteAttachMatchesArgv(argv, execFields []string, hc config.Host, remoteID string) bool {
+	if len(execFields) == 0 || len(argv) <= len(execFields) {
 		return false
 	}
-	wantBin := trimExeLower(fields[0])
-	for _, argv := range collectShellArgvs(start, 0) {
-		if len(argv) <= len(fields) || trimExeLower(argv[0]) != wantBin {
-			continue
-		}
-		if !slices.Equal(argv[1:len(fields)], fields[1:]) {
-			continue
-		}
-		if remoteAttachTailMatches(argv[len(fields):], hc, remoteID) {
-			return true
-		}
+	if trimExeLower(argv[0]) != trimExeLower(execFields[0]) {
+		return false
 	}
-	return false
+	if !slices.Equal(argv[1:len(execFields)], execFields[1:]) {
+		return false
+	}
+	return remoteAttachTailMatches(argv[len(execFields):], hc, remoteID)
+}
+
+func remoteAttachMatchesStart(start string, execFields []string, hc config.Host, remoteID string) bool {
+	argv := finalShellArgv(start, 0)
+	return remoteAttachMatchesArgv(argv, execFields, hc, remoteID)
 }
 
 func paneRunningSessionProcess(
@@ -1779,21 +1867,28 @@ func paneRunningSessionProcess(
 		if !found {
 			return false
 		}
-		fields, isSSH, err := hc.TransportFields(true)
+		fields, _, err := hc.TransportFields(true)
 		if err != nil || len(fields) == 0 {
 			return false
 		}
-		wantBin := trimExeLower(fields[0])
+		execFields := unwrapEnvArgv(fields)
+		if len(execFields) == 0 {
+			return false
+		}
+		wantBin := trimExeLower(execFields[0])
 		if trimExeLower(lp.Cmd) != wantBin && trimExeLower(lp.Agent) != wantBin {
 			return false
 		}
-		if isSSH && trimExeLower(lp.Agent) == "ssh" {
+		if trimExeLower(lp.Agent) == wantBin {
 			return true
+		}
+		if final := finalShellArgv(lp.Start, 0); len(final) > 0 && trimExeLower(final[0]) == wantBin {
+			return remoteAttachMatchesArgv(final, execFields, hc, remoteID)
 		}
 		if strings.Contains(lp.Start, mux.RestoreWrapperMarker(sessionID)) {
 			return true
 		}
-		return remoteAttachMatchesStart(lp.Start, fields, hc, remoteID)
+		return false
 	}
 	sess, ok := sessionByKey[sessionID]
 	if !ok || strings.TrimSpace(sess.Harness) == "" {
@@ -1862,7 +1957,7 @@ func matchesRestoreConfirmation(confirmed []RestoreConfirmation, e RestoreEntry)
 		if strings.TrimSpace(c.SessionID) == "" || c.SessionID != e.SessionID {
 			continue
 		}
-		if c.Yolo != e.Yolo || c.Action != e.Action || c.PriorInstance != e.PriorInstance || c.PaneID != e.PaneID || c.PaneIndex != e.PaneIndex {
+		if c.Yolo != e.Yolo || c.Subagent != e.Subagent || c.Action != e.Action || c.PriorInstance != e.PriorInstance || c.PaneID != e.PaneID || c.PaneIndex != e.PaneIndex {
 			continue
 		}
 		if c.RemoteEndpoint != e.RemoteEndpoint || (e.Host != "" && c.RemoteEndpoint == "") {

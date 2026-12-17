@@ -24,6 +24,50 @@ func normalizeTTYName(tty string) string {
 	return strings.TrimPrefix(t, "tty")
 }
 
+func unwrapEnvFields(fields []string) []string {
+	i := 0
+	for i < len(fields) {
+		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[i]))), ".exe")
+		if bin == "env" {
+			i++
+			for i < len(fields) {
+				arg := fields[i]
+				if arg == "--" {
+					i++
+					break
+				}
+				if arg == "-i" || arg == "-" || arg == "-0" || arg == "-v" {
+					i++
+					continue
+				}
+				if (arg == "-u" || arg == "-C" || arg == "-S" || arg == "-P") && i+1 < len(fields) {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(arg, "-u") || strings.HasPrefix(arg, "-C") {
+					i++
+					continue
+				}
+				if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+					i++
+					continue
+				}
+				break
+			}
+			continue
+		}
+		if strings.Contains(fields[i], "=") && !strings.HasPrefix(fields[i], "-") {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(fields) {
+		return fields
+	}
+	return fields[i:]
+}
+
 func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) (attach string, needPS bool) {
 	host, id, qualified := strings.Cut(p.Tag, "/")
 	if qualified && id != "" {
@@ -31,9 +75,10 @@ func prepareTmuxForeground(p *Pane, names map[string]bool, hosts []config.Host) 
 			if h.Name != host {
 				continue
 			}
-			if fields, ssh, err := h.TransportFields(true); err == nil && ssh {
-				p.SessionID = "" // stale unless the foreground SSH agrees
-				attach = strings.Join(append(fields, h.AXWords("attach", id)...), " ")
+			if fields, _, err := h.TransportFields(true); err == nil && len(fields) > 0 {
+				execFields := unwrapEnvFields(fields)
+				p.SessionID = ""
+				attach = strings.Join(append(execFields, h.AXWords("attach", id)...), " ")
 			}
 			break
 		}
@@ -59,9 +104,16 @@ func applyTmuxForegroundListing(p *Pane, listing string, names map[string]bool, 
 	if name == "opencode" {
 		p.SessionID = paneSessionID(*p, names, true)
 	}
-	if name == "ssh" && attach != "" {
-		host, _, _ := strings.Cut(p.Tag, "/")
-		p.SessionID, p.AgentName = p.Tag, host+" · SSH"
+	if attach != "" {
+		attachFields := strings.Fields(attach)
+		if len(attachFields) > 0 && name == filepath.Base(attachFields[0]) {
+			host, _, _ := strings.Cut(p.Tag, "/")
+			label := strings.ToUpper(name)
+			if name == "ssh" {
+				label = "SSH"
+			}
+			p.SessionID, p.AgentName = p.Tag, host+" · "+label
+		}
 	}
 }
 
@@ -162,6 +214,10 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 func foregroundClient(listing, paneCmd string, names map[string]bool, attach string) (int, string) {
 	var pid int
 	var agent string
+	attachCmd := ""
+	if af := strings.Fields(attach); len(af) > 0 {
+		attachCmd = filepath.Base(af[0])
+	}
 	for line := range strings.SplitSeq(listing, "\n") {
 		f := ttyRow.FindStringSubmatch(line)
 		if f == nil || f[2] != f[3] {
@@ -174,9 +230,9 @@ func foregroundClient(listing, paneCmd string, names map[string]bool, attach str
 		cmd := filepath.Base(argv[0])
 		name := ""
 		switch {
-		case cmd == "ssh":
-			if attach != "" && (f[4] == attach || strings.HasPrefix(f[4], attach+" ")) {
-				name = "ssh"
+		case attachCmd != "" && cmd == attachCmd:
+			if f[4] == attach || strings.HasPrefix(f[4], attach+" ") {
+				name = attachCmd
 			}
 		case (paneCmd == "codex" || paneCmd == "claude" || paneCmd == "opencode" || paneCmd == "pi") && cmd == paneCmd && names[cmd]:
 			name = cmd

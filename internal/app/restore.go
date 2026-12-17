@@ -24,7 +24,8 @@ func (a App) restoreSummaryFrom(cfg config.Config, sessions []session.Session, l
 		IndexSessions: func(config.Config) []session.Session { return sessions },
 	})
 	plan, err := svc.PlanRestoreFrom(ctx, cfg, a.mux, sessions, locators, inv, service.RestoreOptions{
-		ActiveMuxOnly: true,
+		ActiveMuxOnly:    true,
+		IncludeSubagents: service.BoolPtr(true),
 	})
 	if err != nil {
 		return finder.RestoreSummary{}
@@ -61,14 +62,16 @@ func (a App) runPickerRestore(items []finder.RestoreItem) (int, int, error) {
 			PaneID:         it.PaneID,
 			PaneIndex:      it.PaneIndex,
 			Yolo:           it.Yolo,
+			Subagent:       it.Subagent,
 			PriorInstance:  it.PriorInstance,
 			RemoteEndpoint: it.RemoteEndpoint,
 		})
 	}
 	svc := service.New(service.Options{Mux: a.mux})
 	res, err := svc.Restore(ctx, service.RestoreOptions{
-		ActiveMuxOnly: true,
-		Confirmed:     confirmed,
+		ActiveMuxOnly:    true,
+		IncludeSubagents: service.BoolPtr(true),
+		Confirmed:        confirmed,
 	})
 	return res.Restored, res.Failed, err
 }
@@ -99,6 +102,8 @@ func toFinderRestoreSummary(plan service.RestorePlan) finder.RestoreSummary {
 			PaneIndex:      e.PaneIndex,
 			Action:         string(e.Action),
 			Yolo:           e.Yolo,
+			Subagent:       e.Subagent,
+			Parent:         e.Parent,
 			InPlace:        e.Action == service.RestoreInPlace,
 			Inferred:       e.Confidence == service.RestoreInferred,
 			PriorInstance:  e.PriorInstance,

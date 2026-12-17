@@ -46,7 +46,7 @@ func TestPickerRestoreBannerAndKeyDispatch(t *testing.T) {
 	box := strings.Join(p.restoreModalBox(p.RestorePlan.Items, matches, selected, "", "", menu), "\n")
 	p.sc = nil
 	plain := view.StripANSI(box)
-	for _, want := range []string{"Restore 2 dead sessions?", "filter ❯", "[x] work / ax [pane 0]", "Demo (claude, YOLO)", "[x] work / api [new target]", "restore 2", "none (a)", "dismiss", "cancel"} {
+	for _, want := range []string{"Restore dead sessions (2/2 selected)", "filter ❯", "[x] work / ax [pane 0]", "Demo (claude, YOLO)", "[x] work / api [new target]", "restore 2", "none (a)", "dismiss", "cancel"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("restore modal missing %q:\n%s", want, plain)
 		}
@@ -155,6 +155,54 @@ func TestRestoreModalFilterInsertIgnoresCtrlRAndCtrlX(t *testing.T) {
 	}
 	if p.restoreCount() != 2 {
 		t.Fatalf("expected RestorePlan unchanged, got %d", p.restoreCount())
+	}
+}
+
+func TestRestoreModalDefaultsUncheckedWithSessionsVsSubagentsToggle(t *testing.T) {
+	items := []RestoreItem{
+		{SessionID: "s1", Harness: "claude", Title: "Main API", Target: "work / api", PaneIndex: 0, InPlace: true},
+		{SessionID: "s2", Harness: "codex", Title: "Main Web", Target: "work / web", PaneIndex: 1, InPlace: true},
+		{SessionID: "sub1", Harness: "codex", Title: "Worker Sub", Target: "work / sub", PaneIndex: 0, Subagent: true, Parent: "s1"},
+	}
+	p := newTestPicker(nil, nil)
+	p.RestorePlan = RestoreSummary{Items: items}
+	var got []RestoreItem
+	p.OnRestore = func(chosen []RestoreItem) (int, int, error) {
+		got = slices.Clone(chosen)
+		return len(chosen), 0, nil
+	}
+	banner := view.StripANSI(p.restoreBannerText())
+	if !strings.Contains(banner, "2 sessions (+1 sub)") {
+		t.Fatalf("unexpected banner with subagents: %q", banner)
+	}
+	if m := restoreMatches(items, "subagent"); len(m) != 1 || m[0] != 2 {
+		t.Fatalf("restoreMatches(subagent) = %v, want [2]", m)
+	}
+
+	events := make(chan ev, 16)
+	events <- ev{t: evEnter}
+	events <- ev{t: evRune, r: 'a'}
+	events <- ev{t: evEnter}
+	close(events)
+	p.sc = &screen{rows: 20, cols: 90, events: events}
+	p.openRestoreModal()
+	if len(got) != 2 || got[0].SessionID != "s1" || got[1].SessionID != "s2" {
+		t.Fatalf("expected Enter while unchecked to no-op and 'a'+Enter to restore only regular sessions, got %+v", got)
+	}
+	if p.restoreCount() != 1 || !p.RestorePlan.Items[0].Subagent {
+		t.Fatalf("expected unchecked subagent to remain in RestorePlan, got %+v", p.RestorePlan.Items)
+	}
+
+	p.RestorePlan = RestoreSummary{Items: items}
+	got = nil
+	events2 := make(chan ev, 16)
+	events2 <- ev{t: evRune, r: 's'}
+	events2 <- ev{t: evEnter}
+	close(events2)
+	p.sc = &screen{rows: 20, cols: 90, events: events2}
+	p.openRestoreModal()
+	if len(got) != 3 {
+		t.Fatalf("expected 's'+Enter to restore all sessions + subagents, got %+v", got)
 	}
 }
 

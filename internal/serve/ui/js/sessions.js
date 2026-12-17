@@ -338,12 +338,19 @@ export function renderMobileFilterBar() {
   if (clr) clr.hidden = !S.query;
 
   const restBar = $("mobile-restore-bar");
-  const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
+  const restItems = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable : [];
+  const restoreN = restItems.length;
   if (restBar) {
     restBar.hidden = restoreN <= 0;
-    const noun = restoreN === 1 ? "session" : "sessions";
+    const subN = restItems.filter((e) => e.subagent).length;
+    const regN = restoreN - subN;
+    const label = regN > 0 && subN > 0
+      ? `<b>${regN}</b> ${regN === 1 ? "session" : "sessions"} (+${subN} sub)`
+      : regN === 0 && subN > 0
+        ? `<b>${subN}</b> ${subN === 1 ? "subagent" : "subagents"}`
+        : `<b>${regN}</b> dead ${regN === 1 ? "session" : "sessions"}`;
     const rHTML = restoreN > 0
-      ? `<button type="button" class="mob-restore-btn" id="mob-restore-trigger"><span>↺ Restore <b>${restoreN}</b> dead ${noun}</span><span class="c-dim">›</span></button>`
+      ? `<button type="button" class="mob-restore-btn" id="mob-restore-trigger"><span>↺ Restore ${label}</span><span class="c-dim">›</span></button>`
       : "";
     if (restBar._lastHTML !== rHTML) {
       restBar._lastHTML = rHTML;
@@ -493,10 +500,17 @@ export function openMobileListMenu() {
     </button>`);
   }
   if (restoreN > 0) {
-    const noun = restoreN === 1 ? "session" : "sessions";
+    const restItems = S.restorePlan?.restorable || [];
+    const subN = restItems.filter((e) => e.subagent).length;
+    const regN = restoreN - subN;
+    const label = regN > 0 && subN > 0
+      ? `Restore ${regN} ${regN === 1 ? "session" : "sessions"} (+${subN} sub)`
+      : regN === 0 && subN > 0
+        ? `Restore ${subN} ${subN === 1 ? "subagent" : "subagents"}`
+        : `Restore ${regN} dead ${regN === 1 ? "session" : "sessions"}`;
     appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="restore">
       <span class="mob-sheet-ico">↺</span>
-      <span class="mob-sheet-lbl">Restore ${restoreN} dead ${noun}</span>
+      <span class="mob-sheet-lbl">${label}</span>
     </button>`);
   }
   appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="settings">
@@ -745,11 +759,21 @@ export function renderSessionsToolbar() {
   }
   const curLoc = selectedLocRow();
   const right = [];
-  const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
+  const restItems = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable : [];
+  const restoreN = restItems.length;
   if (restoreN > 0) {
-    const noun = restoreN === 1 ? "session" : "sessions";
+    const subN = restItems.filter((e) => e.subagent).length;
+    const regN = restoreN - subN;
     const rKey = (S.actionToKeys?.restore && S.actionToKeys.restore[0]) || "r";
-    right.push(`<span class="nav-pill restore-pill" id="toolbar-restore-btn" title="Restore ${restoreN} dead ${noun} into resurrected mux targets (press ${esc(rKey)})">↺ Restore <b>${restoreN}</b> ${noun}? <span class="c-dim">(${esc(rKey)})</span></span>`);
+    const label = regN > 0 && subN > 0
+      ? `<b>${regN}</b> ${regN === 1 ? "session" : "sessions"} <span class="c-dim">(+${subN} sub)</span>`
+      : regN === 0 && subN > 0
+        ? `<b>${subN}</b> ${subN === 1 ? "subagent" : "subagents"}`
+        : `<b>${regN}</b> ${regN === 1 ? "session" : "sessions"}`;
+    const tip = regN > 0 && subN > 0
+      ? `Restore dead sessions (${regN} regular, ${subN} subagents — press ${rKey})`
+      : `Restore ${restoreN} dead ${regN === 0 ? "subagents" : (restoreN === 1 ? "session" : "sessions")} (press ${rKey})`;
+    right.push(`<span class="nav-pill restore-pill" id="toolbar-restore-btn" title="${esc(tip)}">↺ Restore ${label}? <span class="c-dim">(${esc(rKey)})</span></span>`);
   }
   if (curLoc && !["all", "live", "empty"].includes(curLoc.kind)) {
     right.push(`<span class="nav-pill muted" id="toolbar-loc-clr" title="Filtered by Location ${esc(curLoc.path)} — click to show All Locations"><span class="c-dim">in</span> <b>${esc(curLoc.path)}</b> <span class="c-dim">×</span></span>`);

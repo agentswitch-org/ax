@@ -23,14 +23,15 @@ func parseOptionalQueryBool(q string) *bool {
 func (s *Server) handleRestorePlan(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	opts := service.RestoreOptions{
-		Scope:         strings.TrimSpace(q.Get("scope")),
-		SessionName:   strings.TrimSpace(q.Get("session")),
-		Target:        strings.TrimSpace(q.Get("target")),
-		IncludeInfer:  parseOptionalQueryBool(q.Get("infer")),
-		CreateMissing: parseOptionalQueryBool(q.Get("create_missing")),
-		PreserveYolo:  parseOptionalQueryBool(q.Get("preserve_yolo")),
-		IncludeRemote: parseOptionalQueryBool(q.Get("remote")),
-		ActiveMuxOnly: true,
+		Scope:            strings.TrimSpace(q.Get("scope")),
+		SessionName:      strings.TrimSpace(q.Get("session")),
+		Target:           strings.TrimSpace(q.Get("target")),
+		IncludeInfer:     parseOptionalQueryBool(q.Get("infer")),
+		CreateMissing:    parseOptionalQueryBool(q.Get("create_missing")),
+		PreserveYolo:     parseOptionalQueryBool(q.Get("preserve_yolo")),
+		IncludeRemote:    parseOptionalQueryBool(q.Get("remote")),
+		IncludeSubagents: parseOptionalQueryBool(q.Get("subagents")),
+		ActiveMuxOnly:    true,
 	}
 	plan, err := s.svc.PlanRestore(r.Context(), opts)
 	if err != nil {

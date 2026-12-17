@@ -38,6 +38,8 @@ type RestoreItem struct {
 	PaneIndex      int
 	Action         string
 	Yolo           bool
+	Subagent       bool
+	Parent         string
 	InPlace        bool
 	Inferred       bool
 	PriorInstance  string

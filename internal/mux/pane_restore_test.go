@@ -336,8 +336,8 @@ func TestHerdrRestoreWindowIgnoresExitedFallbackShellMetadata(t *testing.T) {
 	}
 	defer ln.Close()
 
-	var shellMode atomic.Bool
-	shellMode.Store(true)
+	var procMode atomic.Int32
+	procMode.Store(0)
 	var splitCalls atomic.Int32
 	tok := map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("sess-exited"))}
 	go func() {
@@ -356,25 +356,39 @@ func TestHerdrRestoreWindowIgnoresExitedFallbackShellMetadata(t *testing.T) {
 				if err := json.NewDecoder(c).Decode(&req); err != nil {
 					return
 				}
+				mode := procMode.Load()
 				var res any
 				switch req.Method {
 				case "session.snapshot":
+					paneObj := map[string]any{"pane_id": "p1", "workspace_id": "ws1", "tab_id": "tab1", "cwd": "/tmp", "tokens": tok}
+					if mode == 3 {
+						paneObj["agent"] = "ssh"
+					}
 					res = map[string]any{"snapshot": map[string]any{
 						"workspaces": []map[string]any{{"workspace_id": "ws1", "label": "work"}},
 						"tabs":       []map[string]any{{"tab_id": "tab1", "workspace_id": "ws1", "label": "dev", "number": 1}},
-						"panes":      []map[string]any{{"pane_id": "p1", "workspace_id": "ws1", "tab_id": "tab1", "cwd": "/tmp", "tokens": tok}},
+						"panes":      []map[string]any{paneObj},
 					}}
 				case "pane.process_info":
-					if shellMode.Load() {
+					switch mode {
+					case 0:
 						res = map[string]any{"process_info": map[string]any{
 							"shell_pid":            100,
 							"foreground_processes": []map[string]any{{"pid": 100, "name": "zsh", "cmdline": "-zsh"}},
 						}}
-					} else {
+					case 1:
 						res = map[string]any{"process_info": map[string]any{
 							"shell_pid":            100,
 							"foreground_processes": []map[string]any{{"pid": 200, "name": "claude", "cmdline": "claude --resume sess-exited"}},
 						}}
+					case 2:
+						res = map[string]any{"process_info": map[string]any{
+							"shell_pid":            100,
+							"foreground_processes": []map[string]any{{"pid": 201, "name": "vim", "cmdline": "vim notes.txt"}},
+						}}
+					case 3:
+						_ = json.NewEncoder(c).Encode(map[string]any{"id": req.ID, "error": map[string]any{"code": "EIO", "message": "process_info unavailable"}})
+						return
 					}
 				case "layout.apply":
 					splitCalls.Add(1)
@@ -398,11 +412,26 @@ func TestHerdrRestoreWindowIgnoresExitedFallbackShellMetadata(t *testing.T) {
 	if errors.Is(err, ErrAlreadyLive) {
 		t.Fatalf("expected exited Herdr fallback shell not to return ErrAlreadyLive")
 	}
-	if splitCalls.Load() == 0 {
-		t.Fatalf("expected exited Herdr fallback shell to trigger reopen launch, err=%v", err)
+	if splitCalls.Load() != 1 {
+		t.Fatalf("expected exited Herdr fallback shell to trigger reopen launch, calls=%d err=%v", splitCalls.Load(), err)
 	}
 
-	shellMode.Store(false)
+	procMode.Store(2)
+	err = h.RestoreWindow(dst, AgentPlacement{Agent: "sess-exited", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-exited"}, false)
+	if errors.Is(err, ErrAlreadyLive) {
+		t.Fatalf("expected vim in exited Herdr fallback shell not to return ErrAlreadyLive")
+	}
+	if splitCalls.Load() != 2 {
+		t.Fatalf("expected vim in exited Herdr fallback shell to allow reopen launch, calls=%d err=%v", splitCalls.Load(), err)
+	}
+
+	procMode.Store(3)
+	err = h.RestoreWindow(dst, AgentPlacement{Agent: "sess-exited", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-exited"}, false)
+	if err == nil || errors.Is(err, ErrAlreadyLive) || splitCalls.Load() != 2 {
+		t.Fatalf("expected process_info failure on tagged agent pane to abort without launching, calls=%d err=%v", splitCalls.Load(), err)
+	}
+
+	procMode.Store(1)
 	err = h.RestoreWindow(dst, AgentPlacement{Agent: "sess-exited", Dir: t.TempDir(), Title: "dev", Command: "claude --resume sess-exited"}, false)
 	if !errors.Is(err, ErrAlreadyLive) {
 		t.Fatalf("expected live Herdr claude pane to return ErrAlreadyLive, got %v", err)

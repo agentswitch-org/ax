@@ -1226,4 +1226,159 @@ func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t 
 	if len(logsPlan.Restorable) != 0 || len(logsPlan.Skipped) != 1 || logsPlan.Skipped[0].SessionID != "sess-a" {
 		t.Fatalf("expected unrelated kubectl logs pane to skip sess-a as busy, got restorable=%+v skipped=%+v", logsPlan.Restorable, logsPlan.Skipped)
 	}
+
+	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].Start = `kubectl exec -it pod -- ax attach rem-1; exec kubectl logs pod`
+	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
+	chainedPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore chained kubectl logs: %v", err)
+	}
+	if len(chainedPlan.Restorable) != 0 || len(chainedPlan.Skipped) != 1 || chainedPlan.Skipped[0].SessionID != "sess-a" {
+		t.Fatalf("expected chained command ending in kubectl logs to skip sess-a as busy, got restorable=%+v skipped=%+v", chainedPlan.Restorable, chainedPlan.Skipped)
+	}
+
+	cfg.Hosts[len(cfg.Hosts)-1] = config.Host{Name: "podbox", Transport: "env AX_REVIEW=1 kubectl exec -it pod --", RawArgv: true}
+	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].Start = `/bin/sh -c "exec 'env' 'AX_REVIEW=1' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`
+	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
+	envPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("PlanRestore env-wrapped kubectl: %v", err)
+	}
+	if len(envPlan.Restorable) != 1 || envPlan.Restorable[0].SessionID != "sess-a" || envPlan.Restorable[0].Action != RestoreSplitTarget {
+		t.Fatalf("expected env-wrapped kubectl sibling to offer split_target for sess-a, got restorable=%+v skipped=%+v", envPlan.Restorable, envPlan.Skipped)
+	}
+}
+
+func TestRestoreRejectsScopeChangeBetweenPlanAndExecute(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scopeA := "tmux:/tmp/scope-a.sock"
+	scopeB := "tmux:/tmp/scope-b.sock"
+	now := time.Date(2026, 12, 16, 20, 45, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "api"}
+	oldInv := mux.Inventory{Scope: scopeA, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "A"}, "sess-a", "claude", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+	shellW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@9", Window: "shell"}
+	calls := 0
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scopeA,
+				Complete: true,
+				Origin:   shellW,
+				Windows:  map[string]mux.LocationRecord{shellW.Key(): {Location: shellW, WindowIndex: 0, Dirs: []string{repo}}},
+				Panes:    []mux.Pane{{Location: shellW, WindowIndex: 0, PaneIndex: 0, ID: "%9", Window: "@9", Locator: "work:0.0", Cmd: "zsh", Cwd: repo, PID: 4000}},
+			},
+		},
+	}
+	rm.onInventory = func() (mux.Inventory, error) {
+		calls++
+		inv, err := rm.fakeMux.Inventory()
+		if calls >= 2 {
+			inv.Scope = scopeB
+		}
+		return inv, err
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{{Details: session.Details{ID: "sess-a", Harness: "claude", Dir: repo, Title: "Session A"}}}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+	res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err == nil || !strings.Contains(err.Error(), "scope changed") || res.Restored != 0 || len(rm.winCalls) != 0 {
+		t.Fatalf("expected scope change between plan and execute to abort before launch, got res=%+v err=%v wins=%d", res, err, len(rm.winCalls))
+	}
+}
+
+func TestRestoreSubagentsOptInAndSelectiveConfirmation(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	scope := "tmux:/tmp/subagent-restore.sock"
+	now := time.Date(2026, 12, 16, 21, 0, 0, 0, time.UTC)
+
+	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+	oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "Main"}, "sess-main", "claude", false, now)
+	oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo, Title: "Child"}, "sess-sub", "codex", false, now)
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+	newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "dev"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    scope,
+				Complete: true,
+				Origin:   newW,
+				Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+				DeadPanes: []mux.Pane{
+					{Location: newW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 5001, Dead: true},
+					{Location: newW, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@10", Locator: "work:1.1", Cmd: "zsh", Cwd: repo, PID: 5002, Dead: true},
+				},
+			},
+		},
+	}
+	cfg := testRestoreConfig(t)
+	sessions := []session.Session{
+		{Details: session.Details{ID: "sess-main", Harness: "claude", Dir: repo, Title: "Main Session"}},
+		{Details: session.Details{ID: "sess-sub", Harness: "codex", Dir: repo, Title: "Subagent Worker", Subagent: true, Parent: "sess-main"}},
+	}
+	svc := New(Options{
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		Mux:           rm,
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+
+	defaultPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatalf("default PlanRestore: %v", err)
+	}
+	if len(defaultPlan.Restorable) != 1 || defaultPlan.Restorable[0].SessionID != "sess-main" || defaultPlan.Restorable[0].Subagent {
+		t.Fatalf("expected default PlanRestore to exclude subagent, got %+v", defaultPlan.Restorable)
+	}
+	if len(defaultPlan.Skipped) != 1 || defaultPlan.Skipped[0].SessionID != "sess-sub" || defaultPlan.Skipped[0].Reason != "subagent excluded" {
+		t.Fatalf("expected subagent reported in Skipped as excluded, got %+v", defaultPlan.Skipped)
+	}
+
+	fullPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1, IncludeSubagents: BoolPtr(true)})
+	if err != nil {
+		t.Fatalf("IncludeSubagents PlanRestore: %v", err)
+	}
+	if len(fullPlan.Restorable) != 2 || !fullPlan.Restorable[1].Subagent || fullPlan.Restorable[1].Parent != "sess-main" {
+		t.Fatalf("expected IncludeSubagents plan to include tagged subagent, got %+v", fullPlan.Restorable)
+	}
+
+	var confirmSub RestoreConfirmation
+	for _, e := range fullPlan.Restorable {
+		if e.Subagent {
+			confirmSub = RestoreConfirmation{
+				SessionID:     e.SessionID,
+				Action:        e.Action,
+				Target:        e.Target,
+				PaneID:        e.PaneID,
+				PaneIndex:     e.PaneIndex,
+				Yolo:          e.Yolo,
+				Subagent:      e.Subagent,
+				PriorInstance: e.PriorInstance,
+			}
+		}
+	}
+	res, err := svc.Restore(context.Background(), RestoreOptions{
+		StaggerMS:        -1,
+		IncludeSubagents: BoolPtr(true),
+		Confirmed:        []RestoreConfirmation{confirmSub},
+	})
+	if err != nil || res.Restored != 1 || len(rm.paneCalls) != 1 || rm.paneCalls[0].req.Agent != "sess-sub" {
+		t.Fatalf("expected confirmed subagent restore to launch sess-sub only, got res=%+v calls=%+v err=%v", res, rm.paneCalls, err)
+	}
 }

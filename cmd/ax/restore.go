@@ -21,20 +21,21 @@ func runRestoreCommand(cfg config.Config, m mux.Multiplexer, args []string, stdo
 
 func runRestoreCommandWithService(svc *service.Service, cfg config.Config, m mux.Multiplexer, args []string, stdout, stderr io.Writer) int {
 	var (
-		dryRun        bool
-		jsonOut       bool
-		snapshotOnly  bool
-		dismissOnly   bool
-		scope         string
-		sessionName   string
-		targetFilter  string
-		noYolo        bool
-		noCreate      bool
-		noInfer       bool
-		noRemote      bool
-		staggerMS     int
-		staggerSet    bool
-		sessionIDList []string
+		dryRun           bool
+		jsonOut          bool
+		snapshotOnly     bool
+		dismissOnly      bool
+		scope            string
+		sessionName      string
+		targetFilter     string
+		noYolo           bool
+		noCreate         bool
+		noInfer          bool
+		noRemote         bool
+		includeSubagents bool
+		staggerMS        int
+		staggerSet       bool
+		sessionIDList    []string
 	)
 
 	for i := 0; i < len(args); i++ {
@@ -65,6 +66,8 @@ func runRestoreCommandWithService(svc *service.Service, cfg config.Config, m mux
 			noInfer = true
 		case arg == "--no-remote":
 			noRemote = true
+		case arg == "--subagents" || arg == "--include-subagents":
+			includeSubagents = true
 		case arg == "--session" && i+1 < len(args):
 			sessionName = args[i+1]
 			i++
@@ -142,14 +145,15 @@ func runRestoreCommandWithService(svc *service.Service, cfg config.Config, m mux
 	}
 
 	opts := service.RestoreOptions{
-		Scope:         scope,
-		SessionName:   sessionName,
-		Target:        targetFilter,
-		IncludeInfer:  service.BoolPtr(!noInfer),
-		CreateMissing: service.BoolPtr(!noCreate),
-		PreserveYolo:  service.BoolPtr(!noYolo),
-		IncludeRemote: service.BoolPtr(!noRemote),
-		SessionIDs:    sessionIDList,
+		Scope:            scope,
+		SessionName:      sessionName,
+		Target:           targetFilter,
+		IncludeInfer:     service.BoolPtr(!noInfer),
+		CreateMissing:    service.BoolPtr(!noCreate),
+		PreserveYolo:     service.BoolPtr(!noYolo),
+		IncludeRemote:    service.BoolPtr(!noRemote),
+		IncludeSubagents: service.BoolPtr(includeSubagents),
+		SessionIDs:       sessionIDList,
 	}
 	if staggerSet {
 		if staggerMS == 0 {
@@ -257,6 +261,9 @@ func formatRestoreEntryLabel(e service.RestoreEntry) string {
 	if e.Yolo {
 		badges = append(badges, "YOLO")
 	}
+	if e.Subagent {
+		badges = append(badges, "subagent")
+	}
 	if e.Confidence == service.RestoreInferred {
 		badges = append(badges, "inferred")
 	}
@@ -292,6 +299,7 @@ Flags:
   --no-create-missing      only restore into existing resurrected idle shell panes
   --no-infer               only use exact pane occupancy snapshots (no scrollback/history fallback)
   --no-remote              skip remote SSH-attached panes
+  --subagents              also include dead subagent sessions (excluded by default)
   --stagger <ms>           delay between pane launches in milliseconds (default 150)
   --snapshot               persist current live pane -> Session bindings (for tmux-resurrect save hooks)
   --dismiss                clear pending restore bindings from prior server instances
