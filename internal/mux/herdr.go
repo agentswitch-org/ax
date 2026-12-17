@@ -369,12 +369,12 @@ func (h herdr) reverifyTargetUnchanged(finalized, origRaw Pane, names map[string
 		if finalized.SessionVerified && codexID != finalized.SessionID {
 			return fmt.Errorf("Herdr pane %q changed Codex session before input delivery", finalized.ID)
 		}
-		if codexID != "" && finalized.SessionID != "" && codexID != finalized.SessionID {
+		if codexID != "" && codexID != finalized.SessionID {
 			return fmt.Errorf("Herdr pane %q changed Codex session before input delivery", finalized.ID)
 		}
 	}
 	if (freshPane.Agent == "agy" || freshPane.Cmd == "agy") && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
-		if id := live.AntigravitySession(harnesses, freshPane.PID); finalized.SessionID != "" && id != finalized.SessionID {
+		if id := live.AntigravitySession(harnesses, freshPane.PID); id != finalized.SessionID {
 			return fmt.Errorf("Herdr pane %q changed Antigravity session before input delivery", finalized.ID)
 		}
 	}
@@ -1146,11 +1146,16 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 		}
 	}
 	if pane.Agent == "pi" || pane.Harness(names) == "pi" {
-		if launch, active := live.PiRoute(pane.PID); launch != "" {
+		if launch, active, fresh := live.PiRouteStatus(pane.PID); launch != "" {
 			if rawTag != "" && rawTag != launch {
 				return false, false
 			}
-			return active != "" && active == agent, false
+			if fresh {
+				return active != "" && active == agent, false
+			}
+			if active != "" {
+				return active == agent, false
+			}
 		}
 	}
 	if pane.Harness(names) != "" {

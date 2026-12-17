@@ -236,7 +236,7 @@ func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []
 		p.SessionID = ""
 	} // Grok's launch ID can outlive /resume or /new
 	checkOpenCode := isOpenCodePaneForConfig(*p, names, harnesses)
-	if checkOpenCode && !p.Shell() && attach == "" {
+	if (checkOpenCode || interpreter(p.Cmd)) && !p.Shell() && attach == "" {
 		p.SessionID = ""
 	}
 	checkAgy := p.Cmd == "agy" && names["agy"]
@@ -264,6 +264,11 @@ func applyTmuxForegroundListingForConfig(p *Pane, listing string, names map[stri
 		(origHarness != "" && origHarness != name && !(origOpenCode && nowOpenCode) && !(origCodex && nowCodex))
 	if harnessSwitched && attach == "" {
 		p.SessionID = ""
+		if nowOpenCode && p.PID > 0 {
+			if id, observed := live.OpenCodeRoute(p.PID); observed {
+				p.SessionID = id
+			}
+		}
 	} else if nowOpenCode || (p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && name != "grok") {
 		p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
 	}
@@ -313,6 +318,7 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 		attach        string
 		envUnverified bool
 		isOpenCode    bool
+		isInterp      bool
 	}
 	var want []pending
 	seen := map[string]bool{}
@@ -343,18 +349,19 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 	}
 	for i := range panes {
 		isOC := isOpenCodePaneForConfig(panes[i], names, harnesses)
+		isInterp := interpreter(panes[i].Cmd)
 		attach, needPS, envUnverified := prepareTmuxForegroundForConfig(&panes[i], names, harnesses, hosts)
 		if !needPS {
 			continue
 		}
 		if i >= len(ttys) || !strings.HasPrefix(ttys[i], "/dev/") {
-			if attach != "" || isOC {
+			if attach != "" || isOC || isInterp {
 				markUnverified(panes[i].Tag)
 			}
 			continue
 		}
 		short := strings.TrimPrefix(ttys[i], "/dev/")
-		want = append(want, pending{idx: i, tty: short, norm: normalizeTTYName(short), attach: attach, envUnverified: envUnverified, isOpenCode: isOC})
+		want = append(want, pending{idx: i, tty: short, norm: normalizeTTYName(short), attach: attach, envUnverified: envUnverified, isOpenCode: isOC, isInterp: isInterp})
 		if !seen[short] {
 			seen[short] = true
 			ttyArgs = append(ttyArgs, short)
@@ -415,7 +422,7 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 			}
 		}
 		if byErr[w.tty] {
-			if w.attach != "" || w.isOpenCode {
+			if w.attach != "" || w.isOpenCode || w.isInterp {
 				markUnverified(panes[w.idx].Tag)
 			}
 			continue
@@ -552,9 +559,7 @@ func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, h
 			name = harnessNameForExec(cmd, harnesses)
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && interpreter(cmd) && len(argv) > 1:
 			if a, ok := interpreterScriptArg(cmd, argv[1:]); ok && filepath.Base(a) == paneCmd {
-				if names[paneCmd] {
-					name = paneCmd
-				} else if hName := harnessNameForScript(a, harnesses); hName != "" {
+				if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
 					name = hName
 				} else if hName := harnessNameForExec(paneCmd, harnesses); hName != "" {
 					name = hName
@@ -563,10 +568,7 @@ func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, h
 		case interpreter(paneCmd):
 			if interpreter(cmd) && len(argv) > 1 {
 				if a, ok := interpreterScriptArg(cmd, argv[1:]); ok {
-					base := filepath.Base(a)
-					if !interpreter(base) && names[base] {
-						name = base
-					} else if hName := harnessNameForScript(a, harnesses); hName != "" {
+					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
 						name = hName
 					}
 				}

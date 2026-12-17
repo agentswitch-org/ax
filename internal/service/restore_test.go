@@ -3101,6 +3101,80 @@ func TestRestoreRoundFourHardening(t *testing.T) {
 		if len(planOtherDir.Restorable) != 0 {
 			t.Fatalf("expected recognized newer bare-UUID footer with mismatched dir to stop restore of older thread, got %+v", planOtherDir.Restorable)
 		}
+
+		rm.scrollbacks["%10"] = "› Compare runs · " + olderID + " · gpt-5.4\nuser@host % "
+		planComposer, err := svcOtherDir.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planComposer.Restorable) != 0 {
+			t.Fatalf("expected composer line with UUID and model not to restore session, got %+v", planComposer.Restorable)
+		}
+
+		rm.scrollbacks["%10"] = olderID + " · gpt-5.4 high\n────────────────────\n" + newerOtherDirID + " · ~/Client  Files\nuser@host % "
+		planDoubleSpace, err := svcOtherDir.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planDoubleSpace.Restorable) != 0 {
+			t.Fatalf("expected genuine newer footer with double-spaced path to stop fallback to older thread, got %+v", planDoubleSpace.Restorable)
+		}
+	})
+
+	t.Run("duplicate-saved-panes-for-same-session-do-not-strand-other-session", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		repo := t.TempDir()
+		scope := "tmux:/tmp/dup-saved-panes-unmatched.sock"
+		oldW := mux.Location{Instance: "100:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+		curW := mux.Location{Instance: "200:2", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+		t1 := time.Date(2026, 12, 17, 5, 0, 0, 0, time.UTC)
+		oldInv := mux.Inventory{Scope: scope, Complete: false, Windows: map[string]mux.LocationRecord{}}
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 5, ID: "%1", Cwd: repo}, "sess-a", "claude", false, t1)
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 6, ID: "%2", Cwd: repo}, "sess-a", "claude", false, t1.Add(time.Second))
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 7, ID: "%3", Cwd: repo}, "sess-b", "claude", false, t1.Add(2*time.Second))
+		if _, err := mux.RememberLocations(oldInv); err != nil {
+			t.Fatal(err)
+		}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Origin:   curW,
+					Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+					DeadPanes: []mux.Pane{
+						{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 8001, Dead: true},
+						{Location: curW, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@1", Locator: "work:1.1", Cmd: "zsh", Cwd: repo, PID: 8002, Dead: true},
+					},
+				},
+			},
+		}
+		cfg := config.Default()
+		svc := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: "sess-a", Harness: "claude", Dir: repo, Title: "Session A"}},
+					{Details: session.Details{ID: "sess-b", Harness: "claude", Dir: repo, Title: "Session B"}},
+				}
+			},
+		})
+		createMissing := false
+		plan, err := svc.PlanRestore(context.Background(), RestoreOptions{CreateMissing: &createMissing, StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotIDs := map[string]int{}
+		for _, e := range plan.Restorable {
+			gotIDs[e.SessionID]++
+		}
+		if len(plan.Restorable) != 2 || gotIDs["sess-a"] != 1 || gotIDs["sess-b"] != 1 {
+			t.Fatalf("expected 1 restore for sess-a and 1 for sess-b without stranding sess-b, got %+v (skipped=%+v)", plan.Restorable, plan.Skipped)
+		}
 	})
 }
 

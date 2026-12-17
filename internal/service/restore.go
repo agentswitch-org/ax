@@ -947,6 +947,9 @@ func (s *Service) PlanRestoreFrom(
 				}
 
 				for _, up := range unmatched {
+					if claimedSessions[up.pr.SessionID] {
+						continue
+					}
 					var hostName, remoteEndpoint string
 					if up.isRem {
 						hostName, _, _ = strings.Cut(up.pr.SessionID, "/")
@@ -1858,7 +1861,7 @@ func readPaneScrollbacks(m mux.Multiplexer, panes []mux.Pane) map[string]string 
 var (
 	scrollbackResumeIDRe      = regexp.MustCompile(`(?i)(?:--resume|--session-id|--session|--conversation|-r|-s|resume|attach)\s+['"]?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9_-]{8,})['"]?`)
 	scrollbackCodexModelSegRe = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))?$`)
-	scrollbackCodexPathSegRe  = regexp.MustCompile(`^(?:~|/|[A-Z]:\\)\S*$`)
+	scrollbackCodexPathSegRe  = regexp.MustCompile(`^(?:~(?:/|$)|/|[A-Z]:\\).*$`)
 	scrollbackCodexCtxSegRe   = regexp.MustCompile(`(?i)^[0-9]{1,3}% (?:left|used)$`)
 	scrollbackCodexLineRe     = regexp.MustCompile(`(?i)(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))? · (?:~|/|[A-Z]:\\)[^\n]*`)
 )
@@ -1905,14 +1908,25 @@ func isCodexFooterSegment(seg string) bool {
 
 func codexFooterUUIDAt(lines []string, idx int) (string, bool) {
 	line := strings.TrimSpace(lines[idx])
-	left, right, hasGap := strings.Cut(line, "  ")
-	if hasGap {
-		r := strings.TrimSpace(right)
-		if r != "" && !strings.Contains(r, "⚠") && !strings.Contains(strings.ToLower(r), "warning") && !scrollbackCodexCtxSegRe.MatchString(r) {
-			return "", false
+	if line == "" ||
+		strings.HasPrefix(line, "›") ||
+		strings.HasPrefix(line, "•") ||
+		strings.HasPrefix(line, "◦") ||
+		strings.HasPrefix(line, "└") ||
+		strings.HasPrefix(line, "$ ") ||
+		strings.HasPrefix(line, "% ") ||
+		strings.HasPrefix(line, "# ") ||
+		strings.HasPrefix(line, "> ") {
+		return "", false
+	}
+	body := line
+	if gapIdx := strings.LastIndex(body, "  "); gapIdx >= 0 {
+		r := strings.TrimSpace(body[gapIdx+2:])
+		if r == "" || strings.Contains(r, "⚠") || strings.Contains(strings.ToLower(r), "warning") || scrollbackCodexCtxSegRe.MatchString(r) {
+			body = strings.TrimSpace(body[:gapIdx])
 		}
 	}
-	parts := strings.Split(strings.TrimSpace(left), " · ")
+	parts := strings.Split(body, " · ")
 	foundID := ""
 	hasCodexSeg := false
 	for _, raw := range parts {
@@ -1931,10 +1945,16 @@ func codexFooterUUIDAt(lines []string, idx int) (string, bool) {
 	if foundID == "" {
 		return "", false
 	}
+	hasChrome := hasCodexChromeAt(lines, idx)
 	if len(parts) == 1 {
-		return foundID, hasCodexChromeAt(lines, idx)
+		return foundID, hasChrome
 	}
-	if hasCodexSeg || hasCodexChromeAt(lines, idx) {
+	if hasChrome {
+		return foundID, true
+	}
+	first := strings.TrimSpace(parts[0])
+	firstOK := first == foundID || isCodexFooterSegment(first)
+	if hasCodexSeg && firstOK {
 		return foundID, true
 	}
 	return "", false

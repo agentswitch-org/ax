@@ -1634,3 +1634,105 @@ func TestCodexRoundThirteenHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundFourteenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("tmux-interpreter-unrelated-node-clears-session-id", func(t *testing.T) {
+		harnesses := []config.Harness{{Name: "pi-cli", Format: "pi", Launch: "node /opt/pi/cli.js"}}
+		names := map[string]bool{"pi-cli": true, "node": true}
+		p := Pane{ID: "%1", Cmd: "node", Start: "node /opt/pi/cli.js --session sess-a", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, needPS, _ := prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		if !needPS || p.SessionID != "" {
+			t.Fatalf("expected interpreter pane to clear SessionID before ps, got needPS=%v SessionID=%q", needPS, p.SessionID)
+		}
+		applyTmuxForegroundListingForConfig(&p, "999 500 500 node /opt/viewer/cli.js\n", names, harnesses, "")
+		if p.SessionID != "" || p.Agent != "" {
+			t.Fatalf("expected unrelated node viewer not to retain sess-a, got Agent=%q SessionID=%q", p.Agent, p.SessionID)
+		}
+		if err := tmuxPaneMatchesExpected(p, "sess-a", names); err == nil {
+			t.Fatal("expected verified send for sess-a to fail against unrelated node viewer")
+		}
+	})
+
+	t.Run("path-pinned-pi-and-node-eval-equals-rejected", func(t *testing.T) {
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+		if got := sessionIDFromCmdForConfig("node /opt/viewer/pi --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected /opt/viewer/pi not to bypass path-pinned /opt/pi/pi, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("node --eval=console.log(1) /opt/pi/pi --session sess-a", names, harnesses); got != "" {
+			t.Fatalf("expected node --eval=... not to treat data arg /opt/pi/pi as executing script, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("node /opt/pi/pi --session sess-a", names, harnesses); got != "sess-a" {
+			t.Fatalf("expected exact /opt/pi/pi to resolve sess-a, got %q", got)
+		}
+	})
+
+	t.Run("relabeled-interpreter-codex-still-classified-as-codex", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "codex-js", Format: "codex", Launch: "node /opt/codex/cli.js"},
+			{Name: "custom-ext", Format: "adapter:custom-ext"},
+		}
+		names := map[string]bool{"codex-js": true, "custom-ext": true, "codex": true}
+		p := Pane{ID: "%2", Cmd: "node", Start: "node /opt/codex/cli.js", Agent: "custom-ext", SessionID: "sess-a"}
+		if !isCodexPaneForConfig(p, names, harnesses) {
+			t.Fatal("expected external-adapter relabeled node /opt/codex/cli.js pane to still match isCodexPaneForConfig")
+		}
+	})
+
+	t.Run("pi-to-opencode-switch-keeps-verified-opencode-route", func(t *testing.T) {
+		ocPID := os.Getpid()
+		if live.ProcessStartedAt(ocPID).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		ocRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "opencode-tui")
+		if err := os.MkdirAll(ocRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ocRouteDir, strconv.Itoa(ocPID)), []byte("ses_live_b"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		harnesses := []config.Harness{
+			{Name: "pi", Format: "pi", Launch: "node /fixture/pi"},
+			{Name: "opencode", Format: "opencode", Launch: "node /fixture/opencode"},
+		}
+		names := map[string]bool{"pi": true, "opencode": true, "node": true}
+		p := Pane{ID: "%3", Cmd: "node", Start: "node /fixture/pi --session-id pi-a", Tag: "pi-a", SessionID: "pi-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&p, strconv.Itoa(ocPID)+" 500 500 node /fixture/opencode\n", names, harnesses, "")
+		if p.Agent != "opencode" || p.PID != ocPID || p.SessionID != "ses_live_b" {
+			t.Fatalf("expected Pi->OpenCode switch to preserve verified OpenCodeRoute ses_live_b, got Agent=%q PID=%d SessionID=%q", p.Agent, p.PID, p.SessionID)
+		}
+	})
+
+	t.Run("expired-pi-heartbeat-prevents-duplicate-herdr-restore", func(t *testing.T) {
+		piPID := os.Getpid()
+		if live.ProcessStartedAt(piPID).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		launchID := "019bb000-1111-7222-8333-444444444444"
+		if err := live.StartDirect(launchID, piPID, "pi --extension /tmp/pi-tui/route.ts --session-id "+launchID); err != nil {
+			t.Fatal(err)
+		}
+		piRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui")
+		if err := os.MkdirAll(piRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		routeFile := filepath.Join(piRouteDir, strconv.Itoa(piPID))
+		if err := os.WriteFile(routeFile, []byte(launchID+"\t"+launchID), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-20 * time.Second)
+		if err := os.Chtimes(routeFile, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		p := Pane{ID: "p-pi-stale", PID: piPID, Cmd: "pi", Agent: "pi", Start: "pi --session-id " + launchID}
+		raw := herdrPane{ID: "p-pi-stale", Agent: "pi", Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte(launchID))}}
+		if owns, _ := herdrPaneOwnsSessionStatus(p, raw, launchID, map[string]bool{"pi": true}, nil, nil, live.Snapshot()); !owns {
+			t.Fatal("expected expired Pi heartbeat while owning launch session to still count as live for restore dedup")
+		}
+	})
+}

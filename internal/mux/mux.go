@@ -437,16 +437,13 @@ func (p Pane) harnessForConfig(names map[string]bool, harnesses []config.Harness
 			}
 			if interpreter(base) {
 				if script, ok := interpreterScriptArg(base, argv[1:]); ok {
-					if name := filepath.Base(script); !interpreter(name) && names[name] {
-						return name
-					}
 					hs := harnesses
 					if hs == nil {
 						if cfg, err := config.Load(); err == nil {
 							hs = cfg.Harnesses
 						}
 					}
-					if hName := harnessNameForScript(script, hs); hName != "" && (len(names) == 0 || names[hName]) {
+					if hName := matchInterpreterScriptHarness(script, names, hs); hName != "" {
 						return hName
 					}
 				}
@@ -571,51 +568,66 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 			}
 			return "", -1
 		}
+		flag, _, hasEq := strings.Cut(arg, "=")
+		shortAttached := len(arg) > 2 && arg[0] == '-' && arg[1] != '-'
 		switch base {
 		case "python", "python3":
-			switch arg {
-			case "-c", "-m":
+			if flag == "-c" || flag == "-m" || (shortAttached && strings.ContainsAny(arg[1:], "cm")) {
 				return "", -1
+			}
+			switch flag {
 			case "-W", "-X", "--check-hash-based-pycs":
-				i++
+				if !hasEq {
+					i++
+				}
 				continue
 			}
 		case "ruby":
-			switch arg {
-			case "-e":
+			if flag == "-e" || (shortAttached && arg[1] == 'e') {
 				return "", -1
+			}
+			switch flag {
 			case "-I", "-r", "-C", "-F", "-K", "--encoding", "--external-encoding", "--internal-encoding":
-				i++
+				if !hasEq {
+					i++
+				}
 				continue
 			}
 		case "node":
-			switch arg {
-			case "-e", "--eval", "-p", "--print":
+			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || (shortAttached && (arg[1] == 'e' || arg[1] == 'p')) {
 				return "", -1
+			}
+			switch flag {
 			case "-r", "--require", "--import", "--loader", "--env-file", "--env-file-if-exists", "--conditions", "-C", "--input-type", "--title", "--redirect-warnings", "--diagnostic-dir":
-				i++
+				if !hasEq {
+					i++
+				}
 				continue
 			}
 		case "bun":
-			switch arg {
-			case "-e", "--eval", "-p", "--print":
+			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || (shortAttached && (arg[1] == 'e' || arg[1] == 'p')) {
 				return "", -1
+			}
+			switch flag {
 			case "-r", "--preload", "--env-file", "-c", "--config", "--cwd", "--conditions", "--tsconfig-override", "--define", "--loader", "-b":
-				i++
+				if !hasEq {
+					i++
+				}
 				continue
 			}
 		case "deno":
 			if !subcommandSkipped && arg == "eval" {
 				return "", -1
 			}
-			switch arg {
+			switch flag {
 			case "-c", "--config", "--import-map", "--lock", "--env-file", "--cert", "--ext":
-				i++
+				if !hasEq {
+					i++
+				}
 				continue
 			}
 		default:
-			switch arg {
-			case "-e", "--eval", "-p", "--print":
+			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" {
 				return "", -1
 			}
 		}
@@ -631,11 +643,51 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 	return "", -1
 }
 
+func harnessPinsInterpreterDir(h config.Harness) bool {
+	for _, spec := range []struct {
+		argv []string
+		text string
+	}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
+		cmds, err := shell.ArgvCommands(spec.argv)
+		if len(spec.argv) == 0 {
+			cmds, err = shell.Commands(spec.text)
+		}
+		if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
+			continue
+		}
+		argv := unwrapEnvFields(cmds[len(cmds)-1])
+		if len(argv) < 2 || !interpreter(normalizeExecBase(argv[0])) {
+			continue
+		}
+		if arg, ok := interpreterScriptArg(argv[0], argv[1:]); ok && strings.ContainsAny(arg, `/\`) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchInterpreterScriptHarness(script string, names map[string]bool, harnesses []config.Harness) string {
+	if hName := harnessNameForScript(script, harnesses); hName != "" && (len(names) == 0 || names[hName]) {
+		return hName
+	}
+	base := filepath.Base(script)
+	if interpreter(base) || isInteractiveShell(base) || !names[base] {
+		return ""
+	}
+	for _, h := range harnesses {
+		if h.Name == base && harnessPinsInterpreterDir(h) {
+			return ""
+		}
+	}
+	return base
+}
+
 type formatHarnessMatcher struct {
-	names       map[string]bool
-	execs       map[string]bool
-	scriptPaths map[string]bool
-	scriptBases map[string]bool
+	names                map[string]bool
+	execs                map[string]bool
+	scriptPaths          map[string]bool
+	scriptBases          map[string]bool
+	otherNonAdapterNames map[string]bool
 }
 
 func normalizeExecBase(raw string) string {
@@ -644,18 +696,29 @@ func normalizeExecBase(raw string) string {
 
 func buildFormatHarnessMatcher(harnesses []config.Harness, format string) formatHarnessMatcher {
 	m := formatHarnessMatcher{
-		names:       map[string]bool{format: true},
-		execs:       map[string]bool{format: true},
-		scriptPaths: map[string]bool{},
-		scriptBases: map[string]bool{},
+		names:                map[string]bool{format: true},
+		execs:                map[string]bool{format: true},
+		scriptPaths:          map[string]bool{},
+		scriptBases:          map[string]bool{},
+		otherNonAdapterNames: map[string]bool{},
+	}
+	for _, builtin := range []string{"claude", "codex", "pi", "opencode", "grok", "agy", "antigravity", "muse"} {
+		if !strings.EqualFold(builtin, format) {
+			m.otherNonAdapterNames[builtin] = true
+		}
 	}
 	candBases := map[string]bool{}
 	otherBases := map[string]bool{}
 	for _, h := range harnesses {
-		matchFmt := strings.EqualFold(strings.TrimSpace(h.Format), format)
+		fmtTrim := strings.TrimSpace(h.Format)
+		matchFmt := strings.EqualFold(fmtTrim, format)
 		if matchFmt {
 			if name := strings.TrimSpace(h.Name); name != "" && !interpreter(name) && !isInteractiveShell(name) {
 				m.names[name] = true
+			}
+		} else if !strings.HasPrefix(strings.ToLower(fmtTrim), "adapter:") {
+			if name := strings.TrimSpace(h.Name); name != "" && !interpreter(name) && !isInteractiveShell(name) {
+				m.otherNonAdapterNames[name] = true
 			}
 		}
 		for _, spec := range []struct {
@@ -707,7 +770,8 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool) bool {
 	if strings.Contains(p.Tag, "/") {
 		return false
 	}
-	if agent := strings.TrimSpace(p.Agent); agent != "" {
+	agent := strings.TrimSpace(p.Agent)
+	if agent != "" {
 		if m.names[agent] || m.execs[normalizeExecBase(agent)] {
 			return true
 		}
@@ -718,30 +782,31 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool) bool {
 	if h := p.Harness(names); h != "" && m.names[h] {
 		return true
 	}
-	if p.Agent == "" || !interpreter(p.Cmd) {
+	conflictingHarness := agent != "" && m.otherNonAdapterNames[agent]
+	if !conflictingHarness {
 		noAgent := p
 		noAgent.Agent = ""
 		if h := noAgent.Harness(names); h != "" && m.names[h] {
 			return true
 		}
-	}
-	if p.Agent == "" && p.Start != "" && (p.Cmd == "" || interpreter(p.Cmd)) {
-		commands, _ := shell.Commands(p.Start)
-		for _, raw := range commands {
-			argv := unwrapEnvFields(raw)
-			if len(argv) == 0 {
-				continue
-			}
-			bin := normalizeExecBase(argv[0])
-			if !interpreter(bin) {
-				if m.execs[bin] {
-					return true
+		if p.Start != "" && (p.Cmd == "" || interpreter(p.Cmd)) {
+			commands, _ := shell.Commands(p.Start)
+			for _, raw := range commands {
+				argv := unwrapEnvFields(raw)
+				if len(argv) == 0 {
+					continue
 				}
-				continue
-			}
-			if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
-				if m.scriptPaths[filepath.Clean(arg)] || m.scriptBases[filepath.Base(arg)] {
-					return true
+				bin := normalizeExecBase(argv[0])
+				if !interpreter(bin) {
+					if m.execs[bin] {
+						return true
+					}
+					continue
+				}
+				if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
+					if m.scriptPaths[filepath.Clean(arg)] || m.scriptBases[filepath.Base(arg)] {
+						return true
+					}
 				}
 			}
 		}
@@ -886,12 +951,7 @@ func sessionIDFromCmdForConfig(cmd string, names map[string]bool, harnesses []co
 		}
 		if !recognized && interpreter(name) && len(args) > 1 {
 			if script, idx := interpreterScriptArgIndex(name, args[1:]); idx >= 0 {
-				scriptBase := filepath.Base(script)
-				if !interpreter(scriptBase) && names[scriptBase] {
-					recognized = true
-					effective = scriptBase
-					argStart = idx + 2
-				} else if hName := harnessNameForScript(script, getHarnesses()); hName != "" {
+				if hName := matchInterpreterScriptHarness(script, names, getHarnesses()); hName != "" {
 					recognized = true
 					effective = hName
 					argStart = idx + 2

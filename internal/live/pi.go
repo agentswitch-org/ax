@@ -17,31 +17,41 @@ const piRouteMarker = "pi-tui/route.ts"
 // A launch record alone can't tell whether Pi has switched conversations.
 // The caller must independently identify the foreground Pi process.
 func PiRoute(pid int) (launch, active string) {
+	launch, active, fresh := PiRouteStatus(pid)
+	if !fresh {
+		return launch, ""
+	}
+	return launch, active
+}
+
+func PiRouteStatus(pid int) (launch, active string, fresh bool) {
 	if pid <= 0 {
-		return "", ""
+		return "", "", false
 	}
 	f, err := os.Open(axdir.StatePath("pi-tui", strconv.Itoa(pid)))
 	if err != nil {
-		return "", ""
+		return "", "", false
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		return "", ""
+		return "", "", false
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 74)) // two canonical UUIDs, a tab and one overflow byte
 	launch, active, ok := strings.Cut(string(data), "\t")
 	if err != nil || !ok || len(launch) != 36 || uuid.Validate(launch) != nil {
-		return "", ""
+		return "", "", false
 	}
 	owner := launchRecord(launch)
 	if owner.PID != pid || !strings.Contains(owner.Cmd, piRouteMarker) || !Running(owner) {
-		return "", ""
+		return "", "", false
 	}
-	if age := time.Since(st.ModTime()); age < 0 || age > 6*time.Second || len(active) != 36 || uuid.Validate(active) != nil {
-		return launch, ""
+	age := time.Since(st.ModTime())
+	fresh = age >= 0 && age <= 6*time.Second
+	if len(active) != 36 || uuid.Validate(active) != nil {
+		active = ""
 	}
-	return launch, active
+	return launch, active, fresh
 }
 
 func stalePiLaunch(id string, e Entry) bool {
