@@ -156,16 +156,24 @@ func (a App) act(choice finder.Choice) error {
 				break
 			}
 		}
+		if s.Host != "" {
+			if epErr := checkChoiceRemoteEndpoint(hostByName, s, windowInv); epErr != nil {
+				fail(key, "open window", epErr)
+				continue
+			}
+		}
+		if !hasExactLivePane(windowInv, key, "") {
+			if uErr := windowInv.UnverifiedSessionError(key, s.Harness, cfg.Harnesses); uErr != nil {
+				fail(key, "open window", uErr)
+				continue
+			}
+		}
 		if win := windowFor(s, ""); win != "" {
 			if single {
 				if err := a.focusSession(s, win); err != nil {
 					fail(key, "focus pane", err)
 				}
 			}
-			continue
-		}
-		if uErr := windowInv.UnverifiedSessionError(key, s.Harness, cfg.Harnesses); uErr != nil {
-			fail(key, "open window", uErr)
 			continue
 		}
 		if s.Host == "" {
@@ -431,6 +439,42 @@ func (a App) applyArchiveChanges(hostByName map[string]config.Host, fed *federat
 	return errs
 }
 
+func hasExactLivePane(inv mux.Inventory, id, exclude string) bool {
+	if id == "" {
+		return false
+	}
+	for _, p := range inv.Panes {
+		if p.SessionID == id && p.Target() != exclude {
+			return true
+		}
+	}
+	return false
+}
+
+func checkChoiceRemoteEndpoint(hostByName map[string]config.Host, s session.Session, inv mux.Inventory) error {
+	if s.Host == "" {
+		return nil
+	}
+	choiceHost, ok := hostByName[s.Host]
+	if !ok {
+		return nil
+	}
+	key := session.Key(s)
+	if p, found := mux.SessionPane(inv.Panes, key); found && p.Endpoint != "" {
+		if !mux.RemoteEndpointTagMatches(choiceHost, p.Endpoint, p.Cwd) {
+			return fmt.Errorf("remote host endpoint for %q changed before focus", key)
+		}
+	}
+	if freshCfg, err := config.Load(); err == nil {
+		if freshHost, ok := hostsByName(hostreg.Merge(freshCfg.Hosts))[s.Host]; ok {
+			if ep := mux.RemoteEndpointTag(choiceHost); ep != "" && !mux.RemoteEndpointTagMatches(freshHost, ep) {
+				return fmt.Errorf("remote host endpoint for %q changed before focus", key)
+			}
+		}
+	}
+	return nil
+}
+
 func (a App) sessionWindows(cfg config.Config, sessions []session.Session) (func(session.Session, string) string, error) {
 	fn, _, err := a.sessionWindowsWithInventory(cfg, sessions)
 	return fn, err
@@ -552,12 +596,24 @@ func (a App) openWindows(cfg config.Config, picked, sessions []session.Session, 
 			s.ID = resolveIDFromSessions(s.ID, sessions)
 		}
 		key := session.Key(s)
-		if slices.Contains(openedKeys, key) || windowFor(s, "") != "" {
+		if slices.Contains(openedKeys, key) {
 			continue
 		}
-		if uErr := windowInv.UnverifiedSessionError(key, s.Harness, cfg.Harnesses); uErr != nil {
-			axlog.Printf("open window %s: %v", key, uErr)
-			errs = append(errs, fmt.Errorf("%s: %w", key, uErr))
+		if s.Host != "" {
+			if epErr := checkChoiceRemoteEndpoint(hostByName, s, windowInv); epErr != nil {
+				axlog.Printf("open window %s: %v", key, epErr)
+				errs = append(errs, fmt.Errorf("%s: %w", key, epErr))
+				continue
+			}
+		}
+		if !hasExactLivePane(windowInv, key, "") {
+			if uErr := windowInv.UnverifiedSessionError(key, s.Harness, cfg.Harnesses); uErr != nil {
+				axlog.Printf("open window %s: %v", key, uErr)
+				errs = append(errs, fmt.Errorf("%s: %w", key, uErr))
+				continue
+			}
+		}
+		if windowFor(s, "") != "" {
 			continue
 		}
 		var err error
@@ -885,7 +941,7 @@ func (a App) Attach(args []string) {
 		return
 	}
 	if !yolo {
-		argv, err := a.sshTmuxCommand(cfg.Mux, h, s, override)
+		argv, err := a.sshTmuxCommand(cfg.Mux, cfg.Harnesses, h, s, override)
 		if err == nil && len(argv) != 0 {
 			err = execReplaceFn(argv[0], argv, os.Environ())
 		}
@@ -904,16 +960,19 @@ func (a App) Attach(args []string) {
 			exitf(1, "ax: read mux inventory: %v", err)
 			return
 		}
-		if win := windowFor(s, mux.CurrentPane(cfg.Mux)); win != "" {
+		exclude := mux.CurrentPane(cfg.Mux)
+		if !hasExactLivePane(windowInv, session.Key(s), exclude) {
+			if uErr := windowInv.UnverifiedSessionError(session.Key(s), s.Harness, cfg.Harnesses); uErr != nil {
+				reportAttachError(s.ID, "attach", uErr)
+				exitFn(1)
+				return
+			}
+		}
+		if win := windowFor(s, exclude); win != "" {
 			if err := a.focusSession(s, win); err != nil {
 				reportAttachError(s.ID, "focus pane", err)
 				exitFn(1)
 			}
-			return
-		}
-		if uErr := windowInv.UnverifiedSessionError(session.Key(s), s.Harness, cfg.Harnesses); uErr != nil {
-			reportAttachError(s.ID, "attach", uErr)
-			exitFn(1)
 			return
 		}
 	}

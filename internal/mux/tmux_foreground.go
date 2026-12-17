@@ -358,7 +358,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 			pendingIgnore := false
 			inAssigns := false
 			pendingAltPath := ""
-			var pendingChdir []string
+			pendingChdir := ""
 			var pendingUnset []string
 			var pendingAssigns [][2]string
 			for i < len(fields) {
@@ -411,7 +411,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 				case "-C", "--chdir":
 					out = append(out, arg)
 					if i+1 < len(fields) {
-						pendingChdir = append(pendingChdir, fields[i+1])
+						pendingChdir = fields[i+1]
 						out = append(out, fields[i+1])
 						i += 2
 						continue
@@ -464,7 +464,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 					continue
 				}
 				if v, ok := strings.CutPrefix(arg, "--chdir="); ok {
-					pendingChdir = append(pendingChdir, v)
+					pendingChdir = v
 					out = append(out, arg)
 					i++
 					continue
@@ -571,7 +571,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 							pendingAltPath = shortAltPath
 						}
 						if shortChdir != "" {
-							pendingChdir = append(pendingChdir, shortChdir)
+							pendingChdir = shortChdir
 						}
 						out = append(out, arg)
 						if takesNext && i+1 < len(fields) {
@@ -607,11 +607,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 					m[kv[0]] = kv[1]
 				}
 			}
-			for _, d := range pendingChdir {
-				d = strings.TrimSpace(d)
-				if d == "" {
-					continue
-				}
+			if d := strings.TrimSpace(pendingChdir); d != "" {
 				if filepath.IsAbs(d) {
 					curWD = filepath.Clean(d)
 				} else {
@@ -1172,15 +1168,21 @@ func effectiveTransportWD(fields, _ []string, launchWD string) string {
 			cur = filepath.Clean(filepath.Join(cur, d))
 		}
 	}
+	pendingDir := ""
 	for i := 0; i < len(envTokens); i++ {
 		tok := envTokens[i]
+		if isEnvBinaryName(tok) {
+			applyDir(pendingDir)
+			pendingDir = ""
+			continue
+		}
 		if (tok == "-C" || tok == "--chdir") && i+1 < len(envTokens) {
-			applyDir(envTokens[i+1])
+			pendingDir = envTokens[i+1]
 			i++
 			continue
 		}
 		if strings.HasPrefix(tok, "--chdir=") {
-			applyDir(tok[len("--chdir="):])
+			pendingDir = tok[len("--chdir="):]
 			continue
 		}
 		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
@@ -1189,10 +1191,10 @@ func effectiveTransportWD(fields, _ []string, launchWD string) string {
 				case 'i', '0', 'v':
 				case 'C':
 					if j+1 < len(tok) {
-						applyDir(tok[j+1:])
+						pendingDir = tok[j+1:]
 					} else if i+1 < len(envTokens) {
 						i++
-						applyDir(envTokens[i])
+						pendingDir = envTokens[i]
 					}
 					j = len(tok)
 				case 'u', 'S', 'P', 'a':
@@ -1206,6 +1208,7 @@ func effectiveTransportWD(fields, _ []string, launchWD string) string {
 			}
 		}
 	}
+	applyDir(pendingDir)
 	return cur
 }
 
@@ -2101,8 +2104,8 @@ func sshRemoteCommandArgs(argv []string) []string {
 			takesArg := false
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case '4', '6', 'A', 'a', 'C', 'f', 'G', 'g', 'K', 'k', 'M', 'N', 'n', 'q', 's', 'T', 't', 'V', 'v', 'X', 'x', 'Y', 'y':
-				case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'P', 'p', 'Q', 'R', 'S', 'W', 'w':
+				case '4', '6', 'A', 'a', 'C', 'f', 'g', 'K', 'k', 'M', 'n', 'q', 'T', 't', 'v', 'X', 'x', 'Y', 'y':
+				case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'o', 'P', 'p', 'Q', 'R', 'S', 'W', 'w':
 					if j+1 == len(arg) {
 						takesArg = true
 					}
@@ -2259,7 +2262,14 @@ func containerExecCommandArgs(argv []string) []string {
 	if i+1 >= len(argv) {
 		return nil
 	}
-	return argv[i+1:]
+	i++
+	if argv[i] == "--" {
+		if i+1 >= len(argv) {
+			return nil
+		}
+		i++
+	}
+	return argv[i:]
 }
 
 func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Host, hostName string) bool {
@@ -2286,17 +2296,21 @@ func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Hos
 	configuredAx := ""
 	matchesHostBin := gotHead == "ssh"
 	hostExecLen := 0
+	hostEndsDashDash := false
+	hostRawArgv := false
 	for _, h := range hosts {
 		if h.Name != hostName {
 			continue
 		}
 		configuredAx = strings.TrimSpace(h.Ax)
+		hostRawArgv = h.RawArgv
 		if fields, _, err := h.TransportFields(true); err == nil && len(fields) > 0 {
 			if ef := unwrapEnvFields(fields); len(ef) > 0 {
 				wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(ef[0])), ".exe")
 				if gotHead == wantBin {
 					matchesHostBin = true
 					hostExecLen = len(ef)
+					hostEndsDashDash = ef[len(ef)-1] == "--"
 				}
 			}
 		}
@@ -2338,33 +2352,39 @@ func startHasForeignRemoteAttach(start, cmd, remoteID string, hosts []config.Hos
 		}
 		return false
 	}
-	matchesRemoteSlice := func(remArgs []string) bool {
+	matchesRemoteSlice := func(remArgs []string, allowShellJoin bool) bool {
 		if len(remArgs) == 0 {
 			return false
 		}
 		if matchesAttachArgv(remArgs) {
 			return true
 		}
+		if !allowShellJoin {
+			return false
+		}
 		return matchesShellCommand(strings.Join(remArgs, " "))
 	}
 	switch gotHead {
 	case "ssh":
-		return matchesRemoteSlice(sshRemoteCommandArgs(execArgv))
+		return matchesRemoteSlice(sshRemoteCommandArgs(execArgv), true)
 	case "kubectl":
-		return matchesRemoteSlice(kubectlExecCommandArgs(execArgv))
+		return matchesRemoteSlice(kubectlExecCommandArgs(execArgv), false)
 	case "docker", "podman", "nerdctl":
-		return matchesRemoteSlice(containerExecCommandArgs(execArgv))
+		return matchesRemoteSlice(containerExecCommandArgs(execArgv), false)
 	}
 	if !matchesHostBin {
 		return false
 	}
-	if sep := slices.Index(execArgv[1:], "--"); sep >= 0 {
-		return matchesRemoteSlice(execArgv[sep+2:])
+	if hostEndsDashDash {
+		if sep := slices.Index(execArgv[1:], "--"); sep >= 0 {
+			return matchesRemoteSlice(execArgv[sep+2:], !hostRawArgv)
+		}
+		return false
 	}
 	if hostExecLen > 0 {
-		return hostExecLen < len(execArgv) && matchesRemoteSlice(execArgv[hostExecLen:])
+		return hostExecLen < len(execArgv) && matchesRemoteSlice(execArgv[hostExecLen:], !hostRawArgv)
 	}
-	return matchesShellCommand(execArgv[len(execArgv)-1])
+	return !hostRawArgv && matchesShellCommand(execArgv[len(execArgv)-1])
 }
 
 func paneLooksLikeForeignRemoteAttach(p Pane, sessionID string, hosts []config.Host) bool {

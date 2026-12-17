@@ -411,7 +411,7 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			}
 			continue
 		}
-		if (p.ID == id || (!strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !isInteractiveShell(p.Cmd))) && idFallback.Locator == "" {
+		if (p.ID == id || (!strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd))) && idFallback.Locator == "" {
 			idFallback = p
 		}
 	}

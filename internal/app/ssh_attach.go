@@ -23,7 +23,7 @@ import (
 // A new SSH pty is outside the host mux. Selecting a pane alone would
 // change the server's focus and immediately close the SSH connection.
 // A nil command leaves the SSH terminal to the normal direct resume path.
-func (a App) sshTmuxCommand(name string, h config.Harness, s session.Session, override *string) ([]string, error) {
+func (a App) sshTmuxCommand(name string, harnesses []config.Harness, h config.Harness, s session.Session, override *string) ([]string, error) {
 	if runtime.GOOS == "windows" || os.Getenv("SSH_TTY") == "" || os.Getenv("TMUX") != "" || mux.EffectiveName(name) != "tmux" {
 		return nil, nil
 	}
@@ -49,6 +49,21 @@ func (a App) sshTmuxCommand(name string, h config.Harness, s session.Session, ov
 	pid := 0
 	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
 		pid = e.PID
+	}
+	if err == nil {
+		argv, err := sshTmuxRouteWithInventory(path, persist, inv, pid, harnesses, h, s, override)
+		if err != nil || len(argv) < 4 || argv[1] != "attach-session" {
+			return argv, err
+		}
+		if pids := findSessionSignalPIDs(s.ID, pid); len(pids) > 0 {
+			var parts []string
+			for _, p := range pids {
+				parts = append(parts, strconv.Itoa(p))
+			}
+			winch := "kill -WINCH " + strings.Join(parts, " ") + " 2>/dev/null || true"
+			_ = exec.Command(path, "run-shell", "-b", "sleep 0.15; "+winch).Run()
+		}
+		return argv, nil
 	}
 	argv, err := sshTmuxRoute(path, persist, inv.Panes, pid, h, s, override)
 	if err != nil || len(argv) < 4 || argv[1] != "attach-session" {
@@ -156,6 +171,19 @@ func sameWorkDir(a, b string) bool {
 		return false
 	}
 	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func sshTmuxRouteWithInventory(path string, persist bool, inv mux.Inventory, pid int, harnesses []config.Harness, h config.Harness, s session.Session, override *string) ([]string, error) {
+	target, err := sshPane(inv.Panes, s, pid)
+	if err != nil {
+		return nil, err
+	}
+	if target == "" {
+		if uErr := inv.UnverifiedSessionError(session.Key(s), s.Harness, harnesses); uErr != nil {
+			return nil, uErr
+		}
+	}
+	return sshTmuxRoute(path, persist, inv.Panes, pid, h, s, override)
 }
 
 func sshTmuxRoute(path string, persist bool, panes []mux.Pane, pid int, h config.Harness, s session.Session, override *string) ([]string, error) {

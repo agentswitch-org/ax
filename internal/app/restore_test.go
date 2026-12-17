@@ -277,3 +277,126 @@ exit 0
 		t.Fatalf("expected openWindows not to create a duplicate tmux window for unverified Pi session, log=%s", logged)
 	}
 }
+
+func TestCodexRoundThirtyEightAppGuards(t *testing.T) {
+	t.Run("picker-refuses-stale-pi-tag-focus-when-unverified", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", dir)
+		t.Setenv("AX_CONFIG", filepath.Join(dir, "config.toml"))
+		t.Setenv("TMUX", filepath.Join(dir, "tmux.sock")+",1234,0")
+		t.Setenv("TMUX_PANE", "%9")
+		logPath := filepath.Join(dir, "tmux.log")
+		t.Setenv("AX_TMUX_LOG", logPath)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		tmuxScript := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_TMUX_LOG"
+printf '\n' >> "$AX_TMUX_LOG"
+if [ "$1" = -u ]; then shift; fi
+if [ "$1" = list-panes ]; then
+  printf '100:1\t$0\tpi\t%%1\twork\t1\t0\t@1\tpi-sess-a\tnode\t%s\t1234\t0\t/dev/tty-broken\tpi --session-id pi-sess-a\t0\t%s\tlayout:0:1\t1\tpi\t0\t\n' "$PWD" "$PWD/tmux.sock"
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(tmuxScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		piA := session.Session{Details: session.Details{ID: "pi-sess-a", Harness: "pi", Dir: dir}}
+		cfg := config.Default()
+		a := App{mux: mux.New("tmux")}
+		opened, err := a.openWindows(cfg, []session.Session{piA}, []session.Session{piA}, nil)
+		if err == nil || opened != 0 {
+			t.Fatalf("expected openWindows to fail for stale unverified pi-sess-a instead of matching stale tag, got opened=%d err=%v", opened, err)
+		}
+		logged, _ := os.ReadFile(logPath)
+		if strings.Contains(string(logged), "switch-client") || strings.Contains(string(logged), "new-window") {
+			t.Fatalf("expected neither focus nor new-window for unverified pi-sess-a, log=%s", logged)
+		}
+	})
+
+	t.Run("picker-refuses-zellij-focus-after-host-repointed", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", dir)
+		cfgPath := filepath.Join(dir, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t host-b\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		t.Setenv("ZELLIJ", "1")
+		t.Setenv("ZELLIJ_SESSION_NAME", "fixture")
+		t.Setenv("ZELLIJ_PANE_ID", "1")
+		logPath := filepath.Join(dir, "zellij.log")
+		panesPath := filepath.Join(dir, "panes.json")
+		t.Setenv("AX_ZELLIJ_LOG", logPath)
+		t.Setenv("AX_ZELLIJ_PANES", panesPath)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		script := `#!/bin/sh
+printf '<%s>' "$@" >> "$AX_ZELLIJ_LOG"
+printf '\n' >> "$AX_ZELLIJ_LOG"
+if [ "$1" = --session ]; then shift 2; fi
+case "$1:$2" in
+ list-sessions:*) printf 'fixture [Created 1s ago]\n' ;;
+ action:list-panes) cat "$AX_ZELLIJ_PANES" ;;
+ action:focus-pane-id) exit 0 ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(dir, "zellij"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		panesJSON := `[{"id":7,"tab_id":3,"tab_name":"b","title":"ax-session:devbox/rem-1","pane_command":"","terminal_command":"/bin/sh -c 'ssh' '-t' 'host-b' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''","pane_cwd":""}]`
+		if err := os.WriteFile(panesPath, []byte(panesJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		choiceCfg := config.Config{Hosts: []config.Host{{Name: "devbox", Transport: "ssh -t host-a", Shell: "posix"}}}
+		sess := session.Session{Host: "devbox", Details: session.Details{ID: "rem-1", Harness: "claude", Dir: "/tmp"}}
+		a := App{mux: mux.New("zellij")}
+		if _, err := a.openWindows(choiceCfg, []session.Session{sess}, []session.Session{sess}, nil); err == nil {
+			t.Fatal("expected openWindows to fail closed when host repointed from A to B")
+		}
+		logged, _ := os.ReadFile(logPath)
+		if strings.Contains(string(logged), "focus-pane-id") || strings.Contains(string(logged), "new-tab") {
+			t.Fatalf("expected neither focus nor new-tab when host repointed, log=%s", logged)
+		}
+	})
+
+	t.Run("ssh-tmux-route-blocks-unverified-pi-session", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", dir)
+		t.Setenv("AX_CONFIG", filepath.Join(dir, "config.toml"))
+		t.Setenv("TMUX", filepath.Join(dir, "tmux.sock")+",1234,0")
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		tmuxScript := `#!/bin/sh
+if [ "$1" = -u ]; then shift; fi
+if [ "$1" = list-panes ]; then
+  printf '100:1\t$0\tpi\t%%1\twork\t1\t0\t@1\tpi-sess-a\tnode\t%s\t1234\t0\t/dev/tty-broken\tpi --session-id pi-sess-a\t0\t%s\tlayout:0:1\t1\tpi\t0\t\n' "$PWD" "$PWD/tmux.sock"
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(tmuxScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		inv, err := mux.New("tmux").(mux.Inspector).Inventory()
+		if err != nil {
+			t.Fatalf("tmux Inventory: %v", err)
+		}
+		cfg := config.Default()
+		var piHarness config.Harness
+		for _, h := range cfg.Harnesses {
+			if h.Name == "pi" {
+				piHarness = h
+				break
+			}
+		}
+		piB := session.Session{Details: session.Details{ID: "pi-sess-b", Harness: "pi", Dir: dir}}
+		if argv, err := sshTmuxRouteWithInventory("tmux", true, inv, 0, cfg.Harnesses, piHarness, piB, nil); err == nil {
+			t.Fatalf("expected sshTmuxRouteWithInventory to block duplicate Pi launch when unverifiedPi is set, got argv=%q", argv)
+		}
+	})
+}

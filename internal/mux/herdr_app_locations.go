@@ -465,8 +465,10 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 				return false
 			}
 			if t.Foreground != nil {
-				fgBase := strings.TrimPrefix(filepath.Base(t.Foreground.Name), "-")
-				if isInteractiveShell(fgBase) && !(len(t.Foreground.Argv) >= 2 && t.Foreground.Argv[1] == "-c") {
+				fgBase := strings.TrimSuffix(strings.ToLower(strings.TrimPrefix(filepath.Base(t.Foreground.Name), "-")), ".exe")
+				isWrapperShell := (fgBase == "sh" && len(t.Foreground.Argv) >= 2 && t.Foreground.Argv[1] == "-c") ||
+					((fgBase == "pwsh" || fgBase == "powershell") && len(t.Foreground.Argv) >= 2 && strings.Contains(strings.Join(t.Foreground.Argv, " "), "ax.session="))
+				if !isWrapperShell && !isEnvBinaryName(fgBase) {
 					return false
 				}
 			}

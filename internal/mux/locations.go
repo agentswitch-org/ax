@@ -329,7 +329,7 @@ func samePhysicalPaneRecord(a, b PaneRecord) bool {
 	return a.PaneIndex == b.PaneIndex
 }
 
-func reconcileAgentEndpoints(dst *map[string][]string, oldPanes, nextPanes []PaneRecord, nextEndpoints map[string][]string) bool {
+func reconcileAgentEndpoints(dst *map[string][]string, oldPanes, nextPanes []PaneRecord, nextEndpoints map[string][]string, upgradedElsewhere func(PaneRecord) string) bool {
 	changed := false
 	upgradedIDs := map[string]bool{}
 	stillUnpinnedIDs := map[string]bool{}
@@ -343,15 +343,21 @@ func reconcileAgentEndpoints(dst *map[string][]string, oldPanes, nextPanes []Pan
 			continue
 		}
 		if old.Endpoint == "" {
-			upgraded := false
+			upgradedEP := ""
 			for _, np := range nextPanes {
 				if np.SessionID == old.SessionID && np.Endpoint != "" && samePhysicalPaneRecord(old, np) {
-					upgraded = true
+					upgradedEP = np.Endpoint
 					break
 				}
 			}
-			if upgraded {
+			if upgradedEP == "" && upgradedElsewhere != nil {
+				upgradedEP = upgradedElsewhere(old)
+			}
+			if upgradedEP != "" {
 				upgradedIDs[old.SessionID] = true
+				if recordAgentEndpoint(dst, old.SessionID, upgradedEP) {
+					changed = true
+				}
 				continue
 			}
 			stillUnpinnedIDs[old.SessionID] = true
@@ -877,6 +883,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 		changed := inv.completeTmux && followMovedWindows(records, inv.Windows)
 		observed := map[string]bool{}
 		liveInstances := map[string]bool{}
+		liveUpgradedEndpoints := map[paneEndpointKey]string{}
 		for _, row := range inv.Windows {
 			if row.Instance != "" {
 				liveInstances[row.Instance] = true
@@ -884,6 +891,22 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			for _, agent := range row.Latest {
 				observed[agent] = true
 			}
+			for _, pr := range row.Panes {
+				if row.Instance != "" && pr.PaneID != "" && pr.Endpoint != "" && strings.Contains(pr.SessionID, "/") {
+					liveUpgradedEndpoints[paneEndpointKey{row.Instance, pr.PaneID, pr.SessionID}] = pr.Endpoint
+				}
+			}
+		}
+		for _, p := range inv.Panes {
+			if p.Location.Instance != "" && p.ID != "" && p.Endpoint != "" && strings.Contains(p.SessionID, "/") {
+				liveUpgradedEndpoints[paneEndpointKey{p.Location.Instance, p.ID, p.SessionID}] = p.Endpoint
+			}
+		}
+		upgradedEndpointFor := func(instance string, old PaneRecord) string {
+			if instance == "" || old.PaneID == "" || old.Endpoint != "" || !strings.Contains(old.SessionID, "/") {
+				return ""
+			}
+			return liveUpgradedEndpoints[paneEndpointKey{instance, old.PaneID, old.SessionID}]
 		}
 		for k, record := range records {
 			before := len(record.Latest)
@@ -899,7 +922,9 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			// as the crash-time snapshot for `ax restore`.
 			if inv.Complete && record.Instance != "" && liveInstances[record.Instance] {
 				if _, stillLive := inv.Windows[k]; !stillLive && (len(record.Panes) > 0 || len(record.RestoredPanes) > 0) {
-					recordPaneEndpoints(&record.AgentEndpoints, record.Panes)
+					reconcileAgentEndpoints(&record.AgentEndpoints, record.Panes, nil, nil, func(old PaneRecord) string {
+						return upgradedEndpointFor(record.Instance, old)
+					})
 					for _, pr := range record.Panes {
 						if pr.Cwd != "" {
 							dir := filepath.Clean(pr.Cwd)
@@ -1096,7 +1121,9 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					r.Latest = append(r.Latest, id)
 				}
 			}
-			epChanged := reconcileAgentEndpoints(&r.AgentEndpoints, r.Panes, nextPanes, next.AgentEndpoints)
+			epChanged := reconcileAgentEndpoints(&r.AgentEndpoints, r.Panes, nextPanes, next.AgentEndpoints, func(old PaneRecord) string {
+				return upgradedEndpointFor(next.Instance, old)
+			})
 			panesChanged := !paneRecordsSemanticallyEqual(r.Panes, nextPanes)
 			if panesChanged {
 				for i := range nextPanes {

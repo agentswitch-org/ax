@@ -6166,3 +6166,240 @@ esac
 		}
 	})
 }
+
+func TestCodexRoundThirtyEightHardeningMux(t *testing.T) {
+	t.Run("zellij-name-only-matching-foreground-with-empty-start-marks-unverified", func(t *testing.T) {
+		kHost := config.Host{Name: "podbox", Transport: "kubectl exec -it pod --", RawArgv: true}
+		matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(
+			Pane{ID: "s/terminal_1", Tag: "podbox/rem-1", Cmd: "kubectl"},
+			"kubectl",
+			"",
+			"podbox/rem-1",
+			[]config.Host{kHost},
+		)
+		if matched || !unv {
+			t.Fatalf("expected name-only matching foreground with empty start to mark unverified, got matched=%v unv=%v", matched, unv)
+		}
+	})
+
+	t.Run("session-pane-rejects-stale-tag-when-pane-unverified", func(t *testing.T) {
+		panes := []Pane{{ID: "%1", Locator: "w:1.0", Cmd: "node", Tag: "pi-a", paneUnverifiedPi: true}}
+		if p, ok := SessionPane(panes, "pi-a"); ok {
+			t.Fatalf("expected SessionPane not to match stale tag on paneUnverifiedPi pane, got %+v", p)
+		}
+		inv := Inventory{unverifiedTags: map[string]bool{"pi-a": true}}
+		if err := inv.UnverifiedSessionError("pi-a", "pi", nil); err == nil {
+			t.Fatal("expected UnverifiedSessionError to reject unverified tag")
+		}
+	})
+
+	t.Run("cross-target-pane-move-during-endpoint-upgrade-clears-source-wildcard", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		scope := "tmux:/tmp/r38-move-upgrade.sock"
+		locX := Location{Instance: "200:1", SessionID: "$0", Session: "work", WindowID: "@1", Window: "x"}
+		locY := Location{Instance: "200:1", SessionID: "$0", Session: "work", WindowID: "@2", Window: "y"}
+		now := time.Now().UTC()
+
+		seed1 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed1.RecordPaneBinding(Pane{Location: locX, WindowIndex: 1, PaneIndex: 0, ID: "%9", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+		if _, err := RememberLocations(seed1); err != nil {
+			t.Fatal(err)
+		}
+		seed2 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed2.RecordPaneBinding(Pane{Location: locY, WindowIndex: 2, PaneIndex: 0, ID: "%9", Endpoint: "ep-a", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(time.Second))
+		recs, err := RememberLocations(seed2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eps := recs[locX.Key()].AgentEndpoints["podbox/rem-1"]; !slices.Equal(eps, []string{"ep-a"}) {
+			t.Fatalf("expected closed source Target X to clear empty wildcard after pane %%9 upgraded in Target Y, got %q", eps)
+		}
+	})
+
+	t.Run("foreign-attach-rejects-rawargv-split-and-ssh-dash-N-and-handles-docker-dashdash-and-tool-prefix", func(t *testing.T) {
+		kHost := config.Host{Name: "podbox", Transport: "kubectl exec -it pod-b --", RawArgv: true}
+		sHost := config.Host{Name: "devbox", Transport: "ssh -t host-b", Shell: "posix"}
+		dHost := config.Host{Name: "cbox", Transport: "docker exec -it c-b", RawArgv: true}
+		toolHost := config.Host{Name: "tbox", Transport: "mytool -- target-b", RawArgv: true}
+		toolDashHost := config.Host{Name: "tbox2", Transport: "mytool --target b --", RawArgv: true}
+
+		if startHasForeignRemoteAttach(`'kubectl' 'exec' 'pod-a' '--' 'ax' 'attach rem-1'`, "kubectl", "rem-1", []config.Host{kHost}, "podbox") {
+			t.Fatal("expected kubectl exec pod -- ax 'attach rem-1' to be rejected")
+		}
+		if startHasForeignRemoteAttach(`'ssh' '-N' 'host-a' 'ax' 'attach' 'rem-1'`, "ssh", "rem-1", []config.Host{sHost}, "devbox") {
+			t.Fatal("expected ssh -N host ax attach rem-1 to be rejected")
+		}
+		if !startHasForeignRemoteAttach(`'docker' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "docker", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected docker exec -it c-a -- ax attach rem-1 to match")
+		}
+		if !startHasForeignRemoteAttach(`'podman' 'exec' '-it' 'c-a' '--' 'ax' 'attach' 'rem-1'`, "podman", "rem-1", []config.Host{dHost}, "cbox") {
+			t.Fatal("expected podman exec -it c-a -- ax attach rem-1 to match")
+		}
+		if !startHasForeignRemoteAttach(`'mytool' '--' 'target-a' 'ax' 'attach' 'rem-1'`, "mytool", "rem-1", []config.Host{toolHost}, "tbox") {
+			t.Fatal("expected custom tool -- target-a ax attach rem-1 to match after configured prefix")
+		}
+		if startHasForeignRemoteAttach(`'mytool' '--' 'target-a' 'vim' 'ax' 'attach' 'rem-1'`, "mytool", "rem-1", []config.Host{toolHost}, "tbox") {
+			t.Fatal("expected custom tool -- target-a vim ax attach rem-1 to be rejected")
+		}
+		if !startHasForeignRemoteAttach(`'mytool' '--target' 'a' '--' 'ax' 'attach' 'rem-1'`, "mytool", "rem-1", []config.Host{toolDashHost}, "tbox2") {
+			t.Fatal("expected custom tool ending with -- to match after --")
+		}
+	})
+
+	t.Run("desktop-launch-rejects-hc-label-cleanup-foreground-during-rename", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket desktop fixture")
+		}
+		root := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+		cfgPath := filepath.Join(root, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t devbox\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		ep := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"})
+		sockDir, err := os.MkdirTemp("", "r38-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "hc.sock")
+		t.Setenv("HC_SOCKET", sock)
+		renamedFlag := filepath.Join(root, "renamed")
+		launchedTabFile := filepath.Join(root, "tab")
+		binDir := filepath.Join(root, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		appScript := "#!/bin/sh\nif [ \"$1\" = do ] && [ \"$2\" = tab.rename ]; then\n  touch " + shell.QuotePosix(renamedFlag) + "\n  printf '{}'\n  exit 0\nfi\nif [ \"$1\" = ls ]; then\n  if [ -f " + shell.QuotePosix(launchedTabFile) + " ]; then\n    tabid=$(cat " + shell.QuotePosix(launchedTabFile) + ")\n    tname=\"\"\n    if [ -f " + shell.QuotePosix(renamedFlag) + " ]; then tname=\"dev\"; fi\n    printf '{\"spaces\":[{\"id\":\"sp1\",\"name\":\"work\",\"tabs\":[{\"id\":\"%s\",\"name\":\"%s\",\"terminals\":[{\"pane\":\"p1\",\"terminal\":\"t9b\"}]}]}]}' \"$tabid\" \"$tname\"\n  else\n    printf '{\"spaces\":[{\"id\":\"sp1\",\"name\":\"work\",\"tabs\":[]}]}'\n  fi\n  exit 0\nfi\nprintf '{}'\n"
+		if err := os.WriteFile(filepath.Join(binDir, "herdr-app"), []byte(appScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		var mu sync.Mutex
+		var tabID string
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var req struct {
+						ID     int            `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if err := json.NewDecoder(c).Decode(&req); err != nil {
+						return
+					}
+					var res any
+					switch req.Method {
+					case "hello":
+						res = map[string]any{"generation": 1, "core": map[string]any{"id": "core-r38"}}
+					case "terminal.run":
+						if lbls, ok := req.Params["labels"].(map[string]any); ok {
+							if tid, ok := lbls["herdr.tab"].(string); ok {
+								mu.Lock()
+								tabID = tid
+								mu.Unlock()
+								_ = os.WriteFile(launchedTabFile, []byte(tid), 0o600)
+							}
+						}
+						res = map[string]any{"address": "t9b", "state": "live"}
+					case "terminal.list":
+						mu.Lock()
+						tid := tabID
+						mu.Unlock()
+						if tid == "" {
+							res = map[string]any{"terminals": []any{}}
+						} else if _, err := os.Stat(renamedFlag); err == nil {
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t9b",
+								"state":      "live",
+								"cwd":        "/tmp",
+								"labels":     map[string]string{"herdr.space": "sp1", "herdr.tab": tid, desktopAgent: "devbox/rem-1", desktopEndpoint: ep},
+								"foreground": map[string]any{"pid": 603, "name": "hc", "cwd": "/tmp", "argv": []string{"hc", "label", "t9b", "ax.session="}},
+							}}}
+						} else {
+							res = map[string]any{"terminals": []any{map[string]any{
+								"address":    "t9b",
+								"state":      "live",
+								"cwd":        "/tmp",
+								"labels":     map[string]string{"herdr.space": "sp1", "herdr.tab": tid, desktopAgent: "devbox/rem-1", desktopEndpoint: ep, desktopPID: "601"},
+								"foreground": map[string]any{"pid": 601, "name": "ssh", "cwd": "/tmp", "argv": []string{"ssh", "-t", "devbox", "'ax'", "'attach'", "'rem-1'"}},
+							}}}
+						}
+					default:
+						res = map[string]any{}
+					}
+					_ = json.NewEncoder(c).Encode(map[string]any{"id": req.ID, "result": res})
+				}(conn)
+			}
+		}()
+
+		dst := Location{Instance: "core-r38", SessionID: "sp1", Session: "work"}
+		if _, err := (desktop{}).PlaceAgent(dst, AgentPlacement{Agent: "devbox/rem-1", Title: "dev", Command: "'ssh' '-t' 'devbox' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", Endpoint: ep}); err == nil {
+			t.Fatal("expected PlaceAgent launch to reject hc label cleanup foreground during rename")
+		}
+	})
+
+	t.Run("repeated-env-chdir-uses-last-directory-relative-to-origin", func(t *testing.T) {
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent := filepath.Join(t.TempDir(), "coreutils", "libexec")
+		gnuDir := filepath.Join(parent, "gnubin")
+		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gnuDir, "env"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(parent); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		h := config.Host{
+			Name:      "podbox",
+			Transport: "genv -C / -C . PATH=gnubin OPT= env -S 'kubectl ${OPT} exec -it pod --'",
+			RawArgv:   true,
+		}
+		fields, _, ok := ResolveHostTransport(h, "")
+		if !ok {
+			t.Fatal("expected ResolveHostTransport with genv -C / -C . to succeed")
+		}
+		if !slices.Contains(fields, "") {
+			t.Fatalf("expected repeated -C / -C . to stay in origin parent and find gnubin/env preserving empty arg, got %q", fields)
+		}
+	})
+
+	t.Run("scrollback-rejects-dash-P-on-gnubin-env", func(t *testing.T) {
+		uuid := "019ff8ea-876e-7941-8aa3-1316b0cd0017"
+		gnuDir := filepath.Join(t.TempDir(), "coreutils", "libexec", "gnubin")
+		if err := os.MkdirAll(gnuDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gnuEnv := filepath.Join(gnuDir, "env")
+		if err := os.WriteFile(gnuEnv, []byte("#!/bin/sh\nexit 125\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmds, _, opaque, err := shell.ScrollbackResumeCommands(shell.QuotePosix(gnuEnv) + " -P /bin codex resume " + uuid)
+		if err != nil || len(cmds) != 0 || opaque {
+			t.Fatalf("expected explicit gnubin/env -P to emit no commands, got cmds=%q opaque=%v err=%v", cmds, opaque, err)
+		}
+		t.Setenv("PATH", gnuDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cmds2, _, opaque2, err2 := shell.ScrollbackResumeCommands("env -P /bin codex resume " + uuid)
+		if err2 != nil || len(cmds2) != 0 || opaque2 {
+			t.Fatalf("expected bare env resolving to gnubin/env with -P to emit no commands, got cmds=%q opaque=%v err=%v", cmds2, opaque2, err2)
+		}
+	})
+}

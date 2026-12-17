@@ -221,13 +221,13 @@ func (z zellij) checkRemoteOpenAllowed(cfg config.Config, dir, sessionID, endpoi
 	if sessionID == "" || !strings.Contains(sessionID, "/") {
 		return nil
 	}
+	hosts := hostreg.Merge(cfg.Hosts)
 	if endpoint != "" {
-		hosts := hostreg.Merge(cfg.Hosts)
 		if !sessionEndpointMatchesHosts(hosts, sessionID, endpoint, dir) {
 			return fmt.Errorf("remote host endpoint for %q changed before launch", sessionID)
 		}
 	}
-	inv, err := z.inventoryWithConfig(cfg)
+	inv, err := z.inventoryWithConfigAndHosts(cfg, hosts)
 	if err != nil {
 		return err
 	}
@@ -371,10 +371,10 @@ func (z zellij) Inventory() (Inventory, error) {
 	if err != nil {
 		return Inventory{Scope: locationScope("zellij"), Windows: map[string]LocationRecord{}}, err
 	}
-	return z.inventoryWithConfig(cfg)
+	return z.inventoryWithConfigAndHosts(cfg, hostreg.Merge(cfg.Hosts))
 }
 
-func (zellij) inventoryWithConfig(cfg config.Config) (Inventory, error) {
+func (zellij) inventoryWithConfigAndHosts(cfg config.Config, hosts []config.Host) (Inventory, error) {
 	inv := Inventory{Scope: locationScope("zellij"), Windows: map[string]LocationRecord{}}
 	names, err := zellijSessions()
 	if err != nil {
@@ -382,7 +382,6 @@ func (zellij) inventoryWithConfig(cfg config.Config) (Inventory, error) {
 		return inv, err
 	}
 	harnesses := cfg.HarnessNames()
-	hosts := hostreg.Merge(cfg.Hosts)
 	var panes []Pane
 	var firstErr error
 	for _, name := range names {
@@ -616,7 +615,7 @@ func zellijPaneMatchesRemoteTransportStatus(pane Pane, rawCmd, rawStart, agent s
 					return false, false, ""
 				}
 				if rawStart == "" {
-					return false, false, ""
+					return false, true, ""
 				}
 				verifyRaw = rawStart
 			}

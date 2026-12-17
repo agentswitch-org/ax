@@ -2,7 +2,9 @@ package shell
 
 import (
 	"fmt"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"mvdan.cc/sh/v3/expand"
@@ -1366,11 +1368,50 @@ func unwrapEnvPrefixArgv(argv []string) ([]string, bool) {
 	return rest, ok
 }
 
+func envRejectsDashP(envToken string) bool {
+	tok := strings.TrimSpace(envToken)
+	if tok == "" {
+		return false
+	}
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(tok)), ".exe")
+	if base == "genv" {
+		return true
+	}
+	if runtime.GOOS == "linux" {
+		return true
+	}
+	isGNUPath := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		cleaned := strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+		return strings.Contains(cleaned, "/gnubin/") || strings.Contains(cleaned, "/coreutils/") || strings.HasSuffix(cleaned, "/genv")
+	}
+	if isGNUPath(tok) {
+		return true
+	}
+	resolved := ""
+	if strings.ContainsAny(tok, `/\`) {
+		resolved = filepath.Clean(tok)
+	} else if found, err := exec.LookPath(tok); err == nil {
+		resolved = filepath.Clean(found)
+	}
+	if isGNUPath(resolved) {
+		return true
+	}
+	if resolved != "" {
+		if target, err := filepath.EvalSymlinks(resolved); err == nil && isGNUPath(target) {
+			return true
+		}
+	}
+	return false
+}
+
 func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 	if len(argv) == 0 {
 		return nil, false, false
 	}
-	isGenv := strings.TrimSuffix(strings.ToLower(filepath.Base(argv[0])), ".exe") == "genv"
+	rejectsDashP := envRejectsDashP(argv[0])
 	rest := argv[1:]
 	inAssigns := false
 	for len(rest) > 0 {
@@ -1397,7 +1438,7 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 			}
 			return nil, false, true
 		case "-P":
-			if isGenv || len(rest) < 2 {
+			if rejectsDashP || len(rest) < 2 {
 				return nil, false, false
 			}
 			rest = rest[2:]
@@ -1432,7 +1473,7 @@ func unwrapEnvPrefixArgvEx(argv []string) ([]string, bool, bool) {
 					}
 					return nil, false, false
 				case 'P':
-					if isGenv {
+					if rejectsDashP {
 						return nil, false, false
 					}
 					if j+1 == len(arg) {
