@@ -515,9 +515,7 @@ export function openNewSessionModal(withArgs, explicitLocRow = null) {
   if (selLoc.loc && selLoc.loc.remote && selLoc.loc.host && hosts.includes(selLoc.loc.host)) {
     defHost = selLoc.loc.host;
   } else if (explicitLocRow && explicitLocRow.loc && !explicitLocRow.loc.remote) {
-    const inferred = inferHostFromText(selLoc.path || selLoc.label || "", hosts);
-    if (inferred && hosts.includes(inferred)) defHost = inferred;
-    else if (hosts.includes("local")) defHost = "local";
+    if (hosts.includes("local")) defHost = "local";
   } else if (S.hostFilter && hosts.includes(S.hostFilter)) {
     defHost = S.hostFilter;
   } else if (S.focus === "locations" && (selLoc.kind === "parent" || selLoc.kind === "target")) {
