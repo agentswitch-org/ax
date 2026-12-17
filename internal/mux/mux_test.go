@@ -850,4 +850,19 @@ esac
 	if strings.Contains(string(raw), "paste-buffer") || strings.Contains(string(raw), "Enter") {
 		t.Fatalf("unexpected delivery after session switch:\n%s", string(raw))
 	}
+
+	for _, sh := range []string{"ksh", "dash"} {
+		if !strings.Contains(cond, "#{!=:#{pane_current_command},"+sh+"}") {
+			t.Fatalf("buildTmuxSendCond missing %q: %s", sh, cond)
+		}
+	}
+	if err := tmuxPaneMatchesExpected(Pane{Cmd: "vim"}, "sess-a", map[string]bool{"codex": true}); err == nil {
+		t.Fatal("expected untagged vim pane rejected by tmuxPaneMatchesExpected")
+	}
+	if err := tmuxPaneMatchesExpected(Pane{Cmd: "opencode", SessionID: "ses_next", Tag: "ses_orig"}, "ses_next", map[string]bool{"opencode": true}); err != nil {
+		t.Fatalf("expected switched OpenCode route accepted when SessionID matches: %v", err)
+	}
+	if err := (tmux{}).InterruptVerified("%96", "sess-a"); err == nil {
+		t.Fatal("expected InterruptVerified rejected when pane switched to sess-b")
+	}
 }

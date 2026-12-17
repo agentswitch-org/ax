@@ -440,7 +440,8 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 		}
 		return pane
 	}
-	if pane.PID > 0 && pane.Agent != "" && !herdrCmdMatchesAgent(pane, p.Agent, names) {
+	agentMismatch := pane.PID > 0 && pane.Agent != "" && !herdrCmdMatchesAgent(pane, p.Agent, names)
+	if agentMismatch {
 		pane.Agent, pane.AgentStatus = "", ""
 	}
 	if hostName, remoteID, isRem := strings.Cut(tag, "/"); isRem && hostName != "" && remoteID != "" {
@@ -463,7 +464,7 @@ func herdrInventoryPane(p herdrPane, info herdrProcessInfo, names map[string]boo
 	}
 	if pane.Tag == "" && tag != "" && pane.PID > 0 {
 		cmdID := sessionIDFromCmd(pane.Start, names)
-		if cmdID == tag || (cmdID == "" && (pane.Harness(names) != "" || strings.Contains(pane.Start, restoreWrapperMarker(tag)))) {
+		if cmdID == tag || strings.Contains(pane.Start, restoreWrapperMarker(tag)) || (!agentMismatch && cmdID == "" && pane.Harness(names) != "") {
 			pane.Tag = tag
 		}
 	}
@@ -894,6 +895,9 @@ func herdrPaneOwnsSessionStatus(pane Pane, raw herdrPane, agent string, names ma
 	}
 	if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 		return true, false
+	}
+	if raw.Agent != "" && !herdrCmdMatchesAgent(pane, raw.Agent, names) {
+		return false, false
 	}
 	return rawTag == agent && strings.TrimSpace(pane.Start) == "", false
 }

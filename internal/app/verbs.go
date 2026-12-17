@@ -184,17 +184,41 @@ func (a App) Send(args []string) {
 		exitf(1, "ax send: refusing raw pane target %q; pass a verified Session ID", id)
 		return
 	}
+	expectedID := ""
+	if target != id && !adopt.IsNativeID(id) {
+		expectedID = id
+	}
 	if interrupt {
-		exitOnError(m.Interrupt(target), 1, "ax send:")
+		var iErr error
+		if expectedID != "" {
+			if vs, ok := m.(mux.VerifiedSender); ok {
+				iErr = vs.InterruptVerified(target, expectedID)
+			} else {
+				iErr = m.Interrupt(target)
+			}
+		} else {
+			iErr = m.Interrupt(target)
+		}
+		exitOnError(iErr, 1, "ax send:")
 		if !hasText {
 			return
 		}
 	}
-	if err := m.Send(target, text, !noEnter); err != nil {
-		if state.Terminal(id) {
-			fmt.Fprintf(os.Stderr, "ax: %v (%s)\n", err, notRunningHint(id))
+	var sendErr error
+	if expectedID != "" {
+		if vs, ok := m.(mux.VerifiedSender); ok {
+			sendErr = vs.SendVerified(target, expectedID, text, !noEnter)
 		} else {
-			fmt.Fprintln(os.Stderr, "ax:", err)
+			sendErr = m.Send(target, text, !noEnter)
+		}
+	} else {
+		sendErr = m.Send(target, text, !noEnter)
+	}
+	if sendErr != nil {
+		if state.Terminal(id) {
+			fmt.Fprintf(os.Stderr, "ax: %v (%s)\n", sendErr, notRunningHint(id))
+		} else {
+			fmt.Fprintln(os.Stderr, "ax:", sendErr)
 		}
 		exitFn(1)
 	}

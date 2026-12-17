@@ -50,6 +50,7 @@ type Capability struct {
 type Session struct {
 	session.Details
 	state.Runtime
+	Format     string    `json:"format,omitempty"`
 	Lifecycle  string    `json:"lifecycle,omitempty"`
 	Ephemeral  bool      `json:"ephemeral,omitempty"`
 	IdleSince  time.Time `json:"idle_since,omitzero"`

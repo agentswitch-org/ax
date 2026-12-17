@@ -514,6 +514,11 @@ func rememberPlacedPaneWithPlacement(dst Location, pane string, a AgentPlacement
 		if detail.Title == "" && a.Title != "" {
 			detail.Title = a.Title
 		}
+		if detail.Endpoint == "" && strings.Contains(a.Agent, "/") {
+			if cfg, cErr := config.Load(); cErr == nil {
+				detail.Endpoint = remoteEndpointTagForSession(cfg, a.Agent)
+			}
+		}
 		inv.RecordPaneBinding(detail, a.Agent, a.Harness, a.Yolo, time.Now().UTC())
 	}
 	_, err = RememberLocations(inv)
@@ -633,7 +638,7 @@ func paneAtDestinationDetail(dst Location, pane, sock string) (Location, Pane, s
 		if id != pane {
 			continue
 		}
-		f := strings.SplitN(data, "\t", 10)
+		f := strings.SplitN(data, "\t", 11)
 		if len(f) < 5 {
 			return Location{}, Pane{}, "", false, fmt.Errorf("tmux location no longer exists")
 		}
@@ -660,6 +665,9 @@ func paneAtDestinationDetail(dst Location, pane, sock string) (Location, Pane, s
 		}
 		if len(f) >= 10 {
 			gotSock = strings.TrimSpace(f[9])
+		}
+		if len(f) >= 11 {
+			detail.Endpoint = strings.TrimSpace(f[10])
 		}
 		return found, detail, gotSock, dst.WindowID == "" || dst.WindowID == found.WindowID, nil
 	}

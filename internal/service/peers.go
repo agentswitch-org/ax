@@ -1547,11 +1547,13 @@ func PeerSession(ws wire.Session, host string) session.Session {
 	if ws.Last.IsZero() {
 		ws.Last = ws.IdleSince
 	}
-	format := ""
+	format := strings.TrimSpace(ws.Format)
 	if ws.Harness == "antigravity" {
 		ws.Harness = "agy"
-		format = "antigravity"
-	} else if ws.Harness == "agy" {
+		if format == "" {
+			format = "antigravity"
+		}
+	} else if ws.Harness == "agy" && format == "" {
 		format = "antigravity"
 	}
 	return session.Session{Details: ws.Details, Host: host, Format: format, LastOpened: opened}

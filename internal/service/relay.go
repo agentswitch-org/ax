@@ -1259,6 +1259,7 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		sessions = append(sessions, wire.Session{
 			Details:    sv.Details,
 			Runtime:    rt,
+			Format:     sv.Format,
 			Lifecycle:  state.Lifecycle(rt),
 			Ephemeral:  state.Ephemeral(sv.Parent),
 			IdleSince:  sv.Last,

@@ -2165,3 +2165,213 @@ func TestUpdateMetaSupportsLiveNativePaneArchiveAndUnarchive(t *testing.T) {
 		t.Fatalf("UpdateMeta unarchive closed native pane: %v", err)
 	}
 }
+
+func TestRestoreRound3EdgeCases(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	now := time.Date(2026, 12, 16, 23, 0, 0, 0, time.UTC)
+
+	t.Run("confirming-second-remote-preserves-fallback-pane", func(t *testing.T) {
+		scope := "tmux:/tmp/r3-confirm-pane.sock"
+		oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "rem"}
+		oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo}, "devbox/first-1", "ssh", false, now)
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo}, "devbox/second-2", "ssh", false, now)
+		if _, err := mux.RememberLocations(oldInv); err != nil {
+			t.Fatal(err)
+		}
+		newW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "rem"}
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Origin:   newW,
+					Windows:  map[string]mux.LocationRecord{newW.Key(): {Location: newW, WindowIndex: 1, Dirs: []string{repo}}},
+					DeadPanes: []mux.Pane{
+						{Location: newW, WindowIndex: 1, PaneIndex: 2, ID: "%10", Window: "@10", Locator: "work:1.2", Cmd: "zsh", Cwd: repo, PID: 100, Dead: true},
+						{Location: newW, WindowIndex: 1, PaneIndex: 3, ID: "%11", Window: "@10", Locator: "work:1.3", Cmd: "zsh", Cwd: repo, PID: 101, Dead: true},
+					},
+				},
+			},
+		}
+		cfg := testRestoreConfig(t)
+		svc := New(Options{
+			LoadConfig:    func() (config.Config, error) { return cfg, nil },
+			Mux:           rm,
+			IndexSessions: func(config.Config) []session.Session { return nil },
+			FetchPeer:     onlineEmptyPeerFetcher,
+		})
+		plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil || len(plan.Restorable) != 2 {
+			t.Fatalf("PlanRestore = %+v, err=%v", plan, err)
+		}
+		var second RestoreEntry
+		for _, e := range plan.Restorable {
+			if e.SessionID == "devbox/second-2" {
+				second = e
+			}
+		}
+		if second.PaneID != "%11" {
+			t.Fatalf("expected second-2 planned at %%11, got %+v", second)
+		}
+		res, err := svc.Restore(context.Background(), RestoreOptions{
+			StaggerMS: -1,
+			Confirmed: []RestoreConfirmation{{
+				SessionID:      second.SessionID,
+				Action:         second.Action,
+				Target:         second.Target,
+				PaneID:         second.PaneID,
+				PaneIndex:      second.PaneIndex,
+				Yolo:           second.Yolo,
+				Subagent:       second.Subagent,
+				PriorInstance:  second.PriorInstance,
+				RemoteEndpoint: second.RemoteEndpoint,
+			}},
+		})
+		if err != nil || res.Restored != 1 || len(rm.paneCalls) != 1 || rm.paneCalls[0].paneID != "%11" {
+			t.Fatalf("expected confirmed second-2 restored into %%11, res=%+v calls=%+v err=%v", res, rm.paneCalls, err)
+		}
+	})
+
+	t.Run("expired-ssh-cache-and-remote-alias-subagent", func(t *testing.T) {
+		scope := "tmux:/tmp/r3-expired-alias.sock"
+		oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "rem"}
+		oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo}, "devbox/rem-9", "ssh", false, now)
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo}, "devbox/alias-sub-1", "ssh", false, now)
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 2, ID: "%3", Cwd: repo}, "devbox/alias-sub-2", "ssh", false, now)
+		if _, err := mux.RememberLocations(oldInv); err != nil {
+			t.Fatal(err)
+		}
+		curW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@9", Window: "shell"}
+		rm := &restoreTestMux{fakeMux: fakeMux{active: true, inv: mux.Inventory{Scope: scope, Complete: true, Origin: curW, Windows: map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 0, Dirs: []string{repo}}}}}}
+		cfg := testRestoreConfig(t)
+		refreshed := false
+		svc := New(Options{
+			LoadConfig:    func() (config.Config, error) { return cfg, nil },
+			Mux:           rm,
+			IndexSessions: func(config.Config) []session.Session { return nil },
+			FetchPeer: func(_ context.Context, h config.Host) (wire.Report, error) {
+				refreshed = true
+				return wire.Report{
+					SchemaVersion: wire.SchemaVersion,
+					Hostname:      h.Name,
+					Sessions: []wire.Session{
+						{Details: session.Details{ID: "rem-9", Harness: "codex", Archived: true}},
+						{Details: session.Details{ID: "alias-sub-1", Harness: "work-claude", Subagent: true, Parent: "root"}, Format: "claude"},
+						{Details: session.Details{ID: "alias-sub-2", Harness: "unknown-peer-alias", Subagent: true, Parent: "root"}},
+					},
+				}, nil
+			},
+		})
+		svc.peers.entries["devbox"] = &peerSnapshot{
+			status:      "online",
+			ownerKind:   "ssh",
+			ownerTarget: sshTargetKey(cfg.Hosts[0]),
+			lastFetched: time.Now().Add(-time.Hour),
+			nextRefresh: time.Now().Add(-59 * time.Minute),
+			sessions:    []session.Session{{Host: "devbox", Details: session.Details{ID: "rem-9", Harness: "codex"}}},
+		}
+		plan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1, IncludeSubagents: BoolPtr(true)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !refreshed || len(plan.Restorable) != 0 {
+			t.Fatalf("expected expired cache refreshed and archived/alias subagents rejected, refreshed=%v restorable=%+v", refreshed, plan.Restorable)
+		}
+	})
+
+	t.Run("midbatch-local-archive-and-seencurrent-scrollback", func(t *testing.T) {
+		scope := "tmux:/tmp/r3-local-midarch.sock"
+		oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
+		oldInv := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo}, "local-1", "claude", false, now)
+		oldInv.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, PaneIndex: 1, ID: "%2", Cwd: repo}, "local-2", "claude", false, now)
+		if _, err := mux.RememberLocations(oldInv); err != nil {
+			t.Fatal(err)
+		}
+		curW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@9", Window: "shell"}
+		rm := &restoreTestMux{fakeMux: fakeMux{active: true, inv: mux.Inventory{Scope: scope, Complete: true, Origin: curW, Windows: map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 0, Dirs: []string{repo}}}}}}
+		archivedSecond := false
+		rm.onRestoreWindow = func(_ mux.Location, req mux.AgentPlacement, _ bool) error {
+			if req.Agent == "local-1" {
+				archivedSecond = true
+			}
+			return nil
+		}
+		cfg := testRestoreConfig(t)
+		svc := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: "local-1", Harness: "claude", Dir: repo}},
+					{Details: session.Details{ID: "local-2", Harness: "claude", Dir: repo, Archived: archivedSecond}},
+				}
+			},
+		})
+		res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Restored != 1 || res.Failed != 1 {
+			t.Fatalf("expected mid-batch archived local-2 to abort, got %+v", res)
+		}
+
+		scope2 := "tmux:/tmp/r3-seen-scrollback.sock"
+		oldLegacy := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@2", Window: "code"}
+		curCode := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@10", Window: "code"}
+		if _, err := mux.RememberLocations(mux.Inventory{
+			Scope:    scope2,
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				oldLegacy.Key(): {Location: oldLegacy, WindowIndex: 1, LastSeen: now, Dirs: []string{repo}, Agents: []string{"019cc000-0000-7000-8000-000000000001"}, Latest: []string{"019cc000-0000-7000-8000-000000000001"}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mux.RememberLocations(mux.Inventory{
+			Scope:    scope2,
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				curCode.Key(): {Location: curCode, WindowIndex: 1, LastSeen: now.Add(time.Minute), Dirs: []string{repo}, Agents: []string{"019cc000-0000-7000-8000-000000000002"}, Latest: []string{"019cc000-0000-7000-8000-000000000002"}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rm2 := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope2,
+					Complete: true,
+					Origin:   curCode,
+					Windows:  map[string]mux.LocationRecord{curCode.Key(): {Location: curCode, WindowIndex: 1, Dirs: []string{repo}}},
+					DeadPanes: []mux.Pane{
+						{Location: curCode, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@10", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 9001, Dead: true},
+					},
+				},
+			},
+			scrollbacks: map[string]string{"%10": "$ claude --resume 019cc000-0000-7000-8000-000000000002\n"},
+		}
+		svc2 := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm2,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{
+					{Details: session.Details{ID: "019cc000-0000-7000-8000-000000000001", Harness: "claude", Dir: repo}},
+					{Details: session.Details{ID: "019cc000-0000-7000-8000-000000000002", Harness: "claude", Dir: repo, Archived: true}},
+				}
+			},
+		})
+		plan2, err := svc2.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan2.Restorable) != 0 {
+			t.Fatalf("expected archived+seenCurrent exact scrollback ID not to fall through to legacy Latest, got %+v", plan2.Restorable)
+		}
+	})
+}

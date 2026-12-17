@@ -786,4 +786,18 @@ esac
 	if ownsA || !ownsB {
 		t.Fatalf("expected switched Herdr pane to own sess-b only, ownsA=%v ownsB=%v", ownsA, ownsB)
 	}
+
+	var bareCodexInfo herdrProcessInfo
+	bareCodexInfo.Processes = append(bareCodexInfo.Processes, struct {
+		PID                int
+		Name, Cmdline, Cwd string
+		Argv               []string
+	}{PID: 802, Name: "codex", Cmdline: "codex", Argv: []string{"codex"}})
+	gotBare := herdrInventoryPane(switchedRaw, bareCodexInfo, map[string]bool{"claude": true, "codex": true}, nil, nil)
+	if gotBare.Tag != "" || gotBare.Agent != "" {
+		t.Fatalf("expected bare codex not to inherit stale Claude token, got %+v", gotBare)
+	}
+	if paneRecordsSemanticallyEqual([]PaneRecord{{PaneIndex: 0, SessionID: "podbox/rem-1"}}, []PaneRecord{{PaneIndex: 0, SessionID: "podbox/rem-1", Endpoint: "ep-a"}}) {
+		t.Fatal("expected paneRecordsSemanticallyEqual to detect Endpoint change")
+	}
 }

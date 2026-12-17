@@ -280,6 +280,10 @@ func (s *Service) onlinePeerSnapshotLocked(h config.Host) ([]session.Session, bo
 	if e == nil || e.status != "online" || e.suppressed == "self" || e.suppressed == "duplicate" {
 		return nil, false
 	}
+	now := time.Now()
+	if (!e.nextRefresh.IsZero() && now.After(e.nextRefresh)) || (!e.lastFetched.IsZero() && now.Sub(e.lastFetched) > peerRefreshInterval) {
+		return nil, false
+	}
 	if h.Transport != relayTransportMarker {
 		if e.ownerKind != "" && e.ownerKind != "ssh" {
 			return nil, false
@@ -337,6 +341,11 @@ func (s *Service) ensureRemotePeerHostForRestore(ctx context.Context, cfg config
 				ownerTarget: sshTargetKey(target),
 				ownerGen:    e.ownerGen + 1,
 			}
+		} else if allowRefresh && e != nil && e.status == "online" {
+			now := time.Now()
+			if (!e.nextRefresh.IsZero() && now.After(e.nextRefresh)) || (!e.lastFetched.IsZero() && now.Sub(e.lastFetched) > peerRefreshInterval) {
+				e.lastForcedRefresh = time.Time{}
+			}
 		}
 	}
 	s.peers.mu.Unlock()
@@ -370,9 +379,23 @@ func (s *Service) ensureRemotePeerHostForRestore(ctx context.Context, cfg config
 	return ss, ok
 }
 
+func isKnownBuiltinHarnessFormat(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "claude", "codex", "opencode", "pi", "grok", "agy", "antigravity":
+		return true
+	}
+	return false
+}
+
 func remoteSessionResumeSupported(cfg config.Config, harnessByName map[string]config.Harness, sess session.Session) error {
-	hName := cmp.Or(sess.Harness, sess.Format)
+	if format := strings.TrimSpace(sess.Format); format != "" {
+		return harness.ResumeSupported(config.Harness{Name: cmp.Or(sess.Harness, format), Format: format}, sess)
+	}
+	hName := strings.TrimSpace(sess.Harness)
 	if hName == "" {
+		if sess.Subagent {
+			return fmt.Errorf("cannot verify standalone subagent resume for remote session %s with unknown harness", sess.ID)
+		}
 		return nil
 	}
 	hc, ok := harnessByName[hName]
@@ -382,7 +405,13 @@ func remoteSessionResumeSupported(cfg config.Config, harnessByName map[string]co
 		}
 	}
 	if !ok {
-		hc = config.Harness{Name: hName, Format: cmp.Or(sess.Format, hName)}
+		if isKnownBuiltinHarnessFormat(hName) {
+			hc = config.Harness{Name: hName, Format: strings.ToLower(hName)}
+		} else if sess.Subagent {
+			return fmt.Errorf("cannot verify standalone subagent resume for unknown remote harness %q", hName)
+		} else {
+			return nil
+		}
 	}
 	return harness.ResumeSupported(hc, sess)
 }
@@ -668,9 +697,6 @@ func (s *Service) PlanRestoreFrom(
 			return sess, h, false, hostCfg, "", "", false, "", "already scheduled"
 		}
 		if hostName, remoteID, ok := strings.Cut(sessionID, "/"); ok && hostName != "" && remoteID != "" {
-			if len(selectedFilter) > 0 && !selectedFilter[sessionID] {
-				return sess, h, true, hostCfg, sessionID, "", false, "", "already scheduled"
-			}
 			if !includeRemote {
 				return sess, h, true, hostCfg, sessionID, "", false, "", "remote session excluded"
 			}
@@ -795,6 +821,29 @@ func (s *Service) PlanRestoreFrom(
 				tier1Targets[liveTarget.Key()] = true
 				targetPanes := panesByTarget[liveTarget.Key()]
 				deadTargetPanes := deadPanesByTarget[liveTarget.Key()]
+				targetHasSelected := len(selectedFilter) == 0
+				selectedNeedsFallback := false
+				if len(selectedFilter) > 0 {
+					for _, pr := range saved.Panes {
+						if !selectedFilter[pr.SessionID] {
+							continue
+						}
+						targetHasSelected = true
+						exactDead := false
+						for _, dp := range deadTargetPanes {
+							if dp.PaneIndex == pr.PaneIndex {
+								exactDead = true
+								break
+							}
+						}
+						if !exactDead {
+							selectedNeedsFallback = true
+						}
+					}
+					if !targetHasSelected {
+						continue
+					}
+				}
 
 				type pendingPane struct {
 					pr       mux.PaneRecord
@@ -811,6 +860,9 @@ func (s *Service) PlanRestoreFrom(
 
 				for _, pr := range saved.Panes {
 					if seenCurrent[pr.SessionID] && !liveKeys[pr.SessionID] {
+						continue
+					}
+					if len(selectedFilter) > 0 && !selectedFilter[pr.SessionID] && !selectedNeedsFallback && strings.Contains(pr.SessionID, "/") {
 						continue
 					}
 					sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Yolo)
@@ -992,6 +1044,9 @@ func (s *Service) PlanRestoreFrom(
 				if seenCurrent[pr.SessionID] && !liveKeys[pr.SessionID] {
 					continue
 				}
+				if len(selectedFilter) > 0 && !selectedFilter[pr.SessionID] && strings.Contains(pr.SessionID, "/") {
+					continue
+				}
 				sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Yolo)
 				if skipReason != "" {
 					if skipReason != "already live" && skipReason != "already scheduled" {
@@ -1104,6 +1159,9 @@ func (s *Service) PlanRestoreFrom(
 			}
 			if sb := scrollbacks[pKey]; sb != "" {
 				if matchedID, reason := matchSessionFromScrollback(sb, lp.Cwd, sessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
+					if seenCurrent[matchedID] && !liveKeys[matchedID] {
+						continue
+					}
 					sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", false)
 					if skipReason == "" {
 						claimedPanes[pKey] = true
@@ -1329,6 +1387,21 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 			if !ok || curSess.Subagent != entry.Subagent || (curSess.Subagent && !includeSubagents) {
 				res.Failed++
 				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "session classification changed before restore"})
+				continue
+			}
+			if curSess.Archived {
+				res.Failed++
+				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "session is archived"})
+				continue
+			}
+			if curSess.Dir != "" && !config.DirExists(curSess.Dir) {
+				res.Failed++
+				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: fmt.Sprintf("directory does not exist: %s", curSess.Dir)})
+				continue
+			}
+			if rErr := remoteSessionResumeSupported(cfg, harnessByName, curSess); rErr != nil {
+				res.Failed++
+				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: rErr.Error()})
 				continue
 			}
 		}
@@ -1778,7 +1851,7 @@ func matchSessionFromScrollback(
 			for j := len(matches) - 1; j >= 0; j-- {
 				id := matches[j][1]
 				sess, ok := sessionByKey[id]
-				if !ok || liveKeys[id] || claimed[id] || seenCurrent[id] {
+				if !ok {
 					continue
 				}
 				if paneCwd != "" && sess.Dir != "" && !sameCleanPath(sess.Dir, paneCwd) {

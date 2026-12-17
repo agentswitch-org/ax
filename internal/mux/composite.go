@@ -737,6 +737,27 @@ func (c *compositeMux) Interrupt(sessionID string) error {
 	return m.backend.Interrupt(sessionID)
 }
 
+func (c *compositeMux) InterruptVerified(target, expectedSessionID string) error {
+	if owner, raw, ok := unwrapComposite(target); ok {
+		m, found := c.memberByName(owner)
+		if !found {
+			return fmt.Errorf("unknown multiplexer %q for session %q", owner, target)
+		}
+		if vs, ok := m.backend.(VerifiedSender); ok {
+			return vs.InterruptVerified(raw, expectedSessionID)
+		}
+		return m.backend.Interrupt(raw)
+	}
+	m, ok := c.ownerForSession(target)
+	if !ok {
+		return fmt.Errorf("session %q not open in any active multiplexer", target)
+	}
+	if vs, ok := m.backend.(VerifiedSender); ok {
+		return vs.InterruptVerified(target, expectedSessionID)
+	}
+	return m.backend.Interrupt(target)
+}
+
 func (c *compositeMux) PaneTail(sessionID string, lines int) string {
 	m, ok := c.ownerForSession(sessionID)
 	if !ok {

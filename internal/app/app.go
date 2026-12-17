@@ -1888,7 +1888,7 @@ func encodeReport(rep any) {
 }
 
 func toWire(s session.Session, r state.Runtime) wire.Session {
-	return wire.Session{Details: s.Details, Runtime: r, Lifecycle: state.Lifecycle(r), Ephemeral: state.Ephemeral(s.Parent), IdleSince: s.Last, LastOpened: s.LastOpened}
+	return wire.Session{Details: s.Details, Runtime: r, Format: s.Format, Lifecycle: state.Lifecycle(r), Ephemeral: state.Ephemeral(s.Parent), IdleSince: s.Last, LastOpened: s.LastOpened}
 }
 
 const (

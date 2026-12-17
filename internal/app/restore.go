@@ -70,7 +70,7 @@ func appPeerReportFetcher() service.PeerReportFetcher {
 			Sessions:      make([]wire.Session, 0, len(ss)),
 		}
 		for _, s := range ss {
-			ws := wire.Session{Details: s.Details}
+			ws := wire.Session{Details: s.Details, Format: s.Format}
 			if r, ok := rt[session.Key(s)]; ok {
 				ws.Runtime = r
 			}

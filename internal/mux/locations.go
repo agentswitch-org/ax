@@ -351,6 +351,7 @@ func paneRecordsSemanticallyEqual(a, b []PaneRecord) bool {
 			a[i].Harness != b[i].Harness ||
 			a[i].Cwd != b[i].Cwd ||
 			a[i].Title != b[i].Title ||
+			a[i].Endpoint != b[i].Endpoint ||
 			a[i].Yolo != b[i].Yolo {
 			return false
 		}
@@ -1004,7 +1005,7 @@ func (i *Inventory) indexPanes(panes []Pane) {
 }
 
 const tmuxLocationFormat = "#{pid}:#{start_time}\t#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}"
-const tmuxPaneDetailFormat = tmuxLocationFormat + "\t#{window_index}\t#{pane_index}\t#{pane_current_path}\t#{pane_title}\t#{socket_path}"
+const tmuxPaneDetailFormat = tmuxLocationFormat + "\t#{window_index}\t#{pane_index}\t#{pane_current_path}\t#{pane_title}\t#{socket_path}\t#{@ax_endpoint}"
 
 func rememberPane(backend, owner, pane, agent string) {
 	if agent == "" || pane == "" {
@@ -1043,7 +1044,7 @@ func tmuxPaneDetails(pane string) (Location, Pane, string, error) {
 	if err != nil {
 		return Location{}, Pane{}, "", err
 	}
-	f := strings.SplitN(data, "\t", 10)
+	f := strings.SplitN(data, "\t", 11)
 	if len(f) < 5 {
 		return Location{}, Pane{}, "", fmt.Errorf("tmux location no longer exists")
 	}
@@ -1067,6 +1068,9 @@ func tmuxPaneDetails(pane string) (Location, Pane, string, error) {
 	}
 	if len(f) >= 10 {
 		sock = strings.TrimSpace(f[9])
+	}
+	if len(f) >= 11 {
+		p.Endpoint = strings.TrimSpace(f[10])
 	}
 	return loc, p, sock, nil
 }

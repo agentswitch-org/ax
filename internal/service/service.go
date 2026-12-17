@@ -244,6 +244,7 @@ type ListOptions struct {
 type SessionView struct {
 	session.Details
 	Key          string    `json:"key"`
+	Format       string    `json:"format,omitempty"`
 	Unread       bool      `json:"unread"`
 	Host         string    `json:"host,omitempty"`
 	LivePane     string    `json:"live_pane,omitempty"`
@@ -496,6 +497,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		sv := SessionView{
 			Details:      sess.Details,
 			Key:          key,
+			Format:       sess.Format,
 			Unread:       sessionUnread(sess, rt),
 			Host:         sess.Host,
 			LivePane:     sess.LivePane,
@@ -2089,8 +2091,18 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 		return err
 	}
 	if opts.Interrupt {
-		if err := m.Interrupt(targetID); err != nil {
-			return err
+		var iErr error
+		if expectedSessionID != "" {
+			if vs, ok := m.(mux.VerifiedSender); ok {
+				iErr = vs.InterruptVerified(targetID, expectedSessionID)
+			} else {
+				iErr = m.Interrupt(targetID)
+			}
+		} else {
+			iErr = m.Interrupt(targetID)
+		}
+		if iErr != nil {
+			return iErr
 		}
 		if opts.Text == "" {
 			return nil
