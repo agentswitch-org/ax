@@ -592,7 +592,7 @@ func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.
 		if !ok {
 			return errors.New("this multiplexer cannot restore a location")
 		}
-		err = restorer.RestoreWindow(location, mux.AgentPlacement{Agent: key, Dir: dir, Command: cmd, Title: location.Window}, focus)
+		err = restorer.RestoreWindow(location, mux.AgentPlacement{Agent: key, Dir: dir, Command: cmd, Title: location.Window, Harness: s.Harness}, focus)
 	} else {
 		title := view.WindowTitle(s, mux.EffectiveMuxName(cfg))
 		err = a.mux.Open(dir, title, cmd, key, muxTargetFor(s.Labels, cfg.MuxGroup), focus)

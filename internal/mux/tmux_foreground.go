@@ -234,16 +234,15 @@ func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []
 	// tmux may truncate the versioned executable name. Use that only as
 	// a reason to inspect the tty, never to infer the conversation ID.
 	checkGrok := names["grok"] && (p.Cmd == "grok" || strings.HasPrefix(p.Cmd, "grok-") || p.Shell() && strings.Contains(p.Start, "grok"))
-	if checkGrok && !p.Shell() && attach == "" {
-		p.SessionID = ""
-	} // Grok's launch ID can outlive /resume or /new
 	checkOpenCode := isOpenCodePaneForConfig(*p, names, harnesses)
-	if (checkOpenCode || interpreter(p.Cmd)) && !p.Shell() && attach == "" {
+	checkAgy := p.Cmd == "agy" && names["agy"]
+	cmdBase := normalizeExecBase(p.Cmd)
+	checkNative := (!interpreter(p.Cmd) && !p.Shell() && (names[p.Cmd] || (names["claude"] && semverBinaryName(cmdBase)) || harnessNameForExec(p.Cmd, harnesses) != "")) ||
+		checkOpenCode || isCodexPaneForConfig(*p, names, harnesses)
+	needPS = checkNative || checkAgy || checkGrok || attach != "" || interpreter(p.Cmd) || p.Cmd == "muse" || strings.HasPrefix(p.Cmd, "muse-bin-")
+	if needPS && attach == "" && !p.Shell() {
 		p.SessionID = ""
 	}
-	checkAgy := p.Cmd == "agy" && names["agy"]
-	checkNative := (!interpreter(p.Cmd) && names[p.Cmd] && !p.Shell()) || checkOpenCode || isCodexPaneForConfig(*p, names, harnesses)
-	needPS = checkNative || checkAgy || checkGrok || attach != "" || interpreter(p.Cmd) || p.Cmd == "muse" || strings.HasPrefix(p.Cmd, "muse-bin-")
 	return attach, needPS, envUnverified
 }
 
@@ -263,7 +262,7 @@ func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names ma
 func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) (bool, []string) {
 	pid, name, fgArgs, fgArgv, ambiguous, interpUnverified, unvCandidates := foregroundClientStatusForConfig(listing, p.Cmd, names, harnesses, attach)
 	if name == "" {
-		if (interpreter(p.Cmd) || isOpenCodePaneForConfig(*p, names, harnesses)) && attach == "" {
+		if attach == "" && !p.Shell() {
 			p.fgRejected = true
 		}
 		var unverified []string
@@ -290,7 +289,6 @@ func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[
 		if len(fgArgv) > 0 {
 			fgSessionID = sessionIDFromArgvForConfig(fgArgv, names, harnesses)
 		}
-		startSessionID := sessionIDFromCmdForConfig(p.Start, names, harnesses)
 		pidOwnsTag := func() bool {
 			if p.Tag == "" || strings.Contains(p.Tag, "/") || p.PID <= 0 {
 				return false
@@ -317,15 +315,11 @@ func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[
 		} else if fgSessionID != "" {
 			p.SessionID = fgSessionID
 			verified = true
-		} else if harnessSwitched || startSessionID != "" || p.Tag == "" || name == "pi" || interpreter(p.Cmd) || nowCodex || name == "claude" || name == "agy" {
-			if !harnessSwitched && p.Tag != "" && !strings.Contains(p.Tag, "/") && pidOwnsTag() {
-				p.SessionID = p.Tag
-				verified = true
-			} else {
-				p.SessionID = ""
-			}
-		} else if p.SessionID == "" && !strings.Contains(p.Tag, "/") {
-			p.SessionID = paneSessionIDForConfig(*p, names, harnesses, true)
+		} else if !harnessSwitched && p.Tag != "" && !strings.Contains(p.Tag, "/") && pidOwnsTag() {
+			p.SessionID = p.Tag
+			verified = true
+		} else {
+			p.SessionID = ""
 		}
 		if len(fgArgv) == 0 && !verified {
 			if p.Tag != "" {
@@ -369,6 +363,28 @@ func hasForegroundTTYRow(listing string) bool {
 		}
 	}
 	return false
+}
+
+func directStartSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Harness) string {
+	if p.Start == "" || p.Cmd == "" || p.Shell() || interpreter(p.Cmd) ||
+		isOpenCodePaneForConfig(p, names, harnesses) ||
+		isCodexPaneForConfig(p, names, harnesses) ||
+		p.Cmd == "grok" || strings.HasPrefix(p.Cmd, "grok-") {
+		return ""
+	}
+	commands, err := shell.Commands(p.Start)
+	if err != nil || len(commands) != 1 || len(commands[0]) < 2 {
+		return ""
+	}
+	args := unwrapEnvFields(commands[0])
+	if len(args) < 2 || filepath.Base(args[0]) != filepath.Base(strings.TrimSpace(p.Cmd)) {
+		return ""
+	}
+	sid := sessionIDFromArgvForConfig(args, names, harnesses)
+	if sid == "" || (p.Tag != "" && p.Tag != sid) {
+		return ""
+	}
+	return sid
 }
 
 func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bool, hosts []config.Host) map[string]bool {
@@ -423,10 +439,14 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 			continue
 		}
 		if i >= len(ttys) || !strings.HasPrefix(ttys[i], "/dev/") {
-			if attach != "" || isOC || isInterp {
-				markUnverified(panes[i].Tag)
+			if attach == "" {
+				if sid := directStartSessionIDForConfig(panes[i], names, harnesses); sid != "" {
+					panes[i].SessionID = sid
+					continue
+				}
 			}
-			if (isOC || isInterp) && attach == "" {
+			markUnverified(panes[i].Tag)
+			if attach == "" && !panes[i].Shell() {
 				panes[i].fgRejected = true
 			}
 			continue
@@ -493,10 +513,14 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 			}
 		}
 		if byErr[w.tty] {
-			if w.attach != "" || w.isOpenCode || w.isInterp {
-				markUnverified(panes[w.idx].Tag)
+			if w.attach == "" {
+				if sid := directStartSessionIDForConfig(panes[w.idx], names, harnesses); sid != "" {
+					panes[w.idx].SessionID = sid
+					continue
+				}
 			}
-			if (w.isOpenCode || w.isInterp) && w.attach == "" {
+			markUnverified(panes[w.idx].Tag)
+			if w.attach == "" && !panes[w.idx].Shell() {
 				panes[w.idx].fgRejected = true
 			}
 			continue
@@ -684,6 +708,20 @@ func scanUnmatchedSpacedCandidateIDs(rawLine string) []string {
 				i++
 				val = fields[i]
 			}
+			if val != "" && !strings.HasSuffix(val, ".jsonl") && looksLikeSessionPath(val) {
+				for k := i + 1; k < len(fields); k++ {
+					if fields[k] == "--" || strings.HasPrefix(fields[k], "-") {
+						break
+					}
+					if strings.HasSuffix(fields[k], ".jsonl") {
+						if cand := sessionArgumentID(fields[k]); cand != fields[k] {
+							val = cand
+							i = k
+						}
+						break
+					}
+				}
+			}
 			val = sessionArgumentID(val)
 			if val != "" && !strings.HasPrefix(val, "-") && !slices.Contains(out, val) {
 				out = append(out, val)
@@ -825,6 +863,8 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 			name = "muse"
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && names[cmd]:
 			name = cmd
+		case names["claude"] && !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && semverBinaryName(normalizeExecBase(cmd)):
+			name = "claude"
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && harnessNameForExec(cmd, harnesses) != "":
 			name = harnessNameForExec(cmd, harnesses)
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && interpreter(cmd) && len(argv) > 1:
@@ -835,13 +875,18 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 					name = hName
 				}
 			}
-			if name == "" && !exactArgv {
+			if name == "" && !exactArgv && spacedConfigured {
 				hName, script, _, ambig := matchFlattenedInterpreterScript(rawArgs, cmd, argv, harnesses)
-				if ambig {
-					return 0, "", "", nil, true, false, nil
-				}
-				if hName != "" && filepath.Base(script) == paneCmd && (len(names) == 0 || names[hName]) {
-					name = hName
+				if ambig || (hName != "" && filepath.Base(script) == paneCmd) {
+					interpUnverified = true
+					if cand := sessionIDFromFlattenedPSForConfig(rawArgs, names, harnesses); cand != "" && !slices.Contains(unvCandidates, cand) {
+						unvCandidates = append(unvCandidates, cand)
+					}
+					for _, id := range scanUnmatchedSpacedCandidateIDs(rawArgs) {
+						if !slices.Contains(unvCandidates, id) {
+							unvCandidates = append(unvCandidates, id)
+						}
+					}
 				}
 			}
 		case interpreter(paneCmd):
@@ -851,17 +896,11 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 						name = hName
 					}
 				}
-				if name == "" && !exactArgv {
-					hName, _, _, ambig := matchFlattenedInterpreterScript(rawArgs, cmd, argv, harnesses)
-					if ambig {
-						return 0, "", "", nil, true, false, nil
-					}
-					if hName != "" && (len(names) == 0 || names[hName]) {
-						name = hName
-					}
-				}
 				if name == "" && !exactArgv && spacedConfigured {
 					interpUnverified = true
+					if cand := sessionIDFromFlattenedPSForConfig(rawArgs, names, harnesses); cand != "" && !slices.Contains(unvCandidates, cand) {
+						unvCandidates = append(unvCandidates, cand)
+					}
 					for _, id := range scanUnmatchedSpacedCandidateIDs(rawArgs) {
 						if !slices.Contains(unvCandidates, id) {
 							unvCandidates = append(unvCandidates, id)

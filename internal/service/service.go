@@ -1677,7 +1677,7 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		if !ok {
 			return fmt.Errorf("%w: multiplexer cannot restore a Target", ErrInvalidInput)
 		}
-		if err := restorer.RestoreWindow(dst, mux.AgentPlacement{Agent: sess.ID, Dir: dir, Title: dst.Window, Command: cmd}, !opts.NoFocus); err != nil && !errors.Is(err, mux.ErrAlreadyLive) {
+		if err := restorer.RestoreWindow(dst, mux.AgentPlacement{Agent: sess.ID, Dir: dir, Title: dst.Window, Command: cmd, Harness: sess.Harness}, !opts.NoFocus); err != nil && !errors.Is(err, mux.ErrAlreadyLive) {
 			return err
 		}
 	} else if opts.Location != nil {

@@ -15,18 +15,35 @@ var codexWorkingLine = regexp.MustCompile(`^[•◦] .+ \((?:[0-9]+h )?(?:[0-9]+
 
 var codexFooterBadgeRe = regexp.MustCompile(`(?i)^(?:⚠\s*[0-9]+\s+warnings?(?:\s+·\s+.*)?|[0-9]{1,3}%\s+(?:left|used))$`)
 
-func stripCodexFooterBadge(line string) string {
-	for {
-		gapIdx := strings.LastIndex(line, "  ")
-		if gapIdx < 0 {
-			return line
-		}
-		r := strings.TrimSpace(line[gapIdx+2:])
-		if r != "" && !codexFooterBadgeRe.MatchString(r) {
-			return line
-		}
-		line = strings.TrimSpace(line[:gapIdx])
+func stripCodexFooterBadgeCandidates(line string) []string {
+	cur := strings.TrimSpace(line)
+	if cur == "" {
+		return nil
 	}
+	out := []string{cur}
+	for {
+		gapIdx := strings.LastIndex(cur, "  ")
+		if gapIdx < 0 {
+			return out
+		}
+		r := strings.TrimSpace(cur[gapIdx+2:])
+		if r != "" && !codexFooterBadgeRe.MatchString(r) {
+			return out
+		}
+		cur = strings.TrimSpace(cur[:gapIdx])
+		if cur == "" {
+			return out
+		}
+		out = append(out, cur)
+	}
+}
+
+func stripCodexFooterBadge(line string) string {
+	cands := stripCodexFooterBadgeCandidates(line)
+	if len(cands) == 0 {
+		return line
+	}
+	return cands[len(cands)-1]
 }
 
 func codexScreen(screen string) modelSample {
@@ -94,6 +111,7 @@ func codexScreen(screen string) modelSample {
 	if composer < len(lines)-2 && (controls == "? for shortcuts" || controls == "← for agents · ? for shortcuts") {
 		footer = strings.TrimSpace(lines[len(lines)-2])
 	}
+	footerCandidates := stripCodexFooterBadgeCandidates(footer)
 	footerLeft := stripCodexFooterBadge(footer)
 	for _, part := range strings.Split(footerLeft, " · ") {
 		id := strings.TrimSpace(part)
@@ -114,6 +132,22 @@ func codexScreen(screen string) modelSample {
 		if len(parts) >= 3 {
 			if title := strings.TrimSpace(strings.Join(parts[2:], " · ")); title != "" {
 				sample.threadTitle = title
+			}
+		}
+	}
+	seenTitles := map[string]bool{}
+	for _, cand := range footerCandidates {
+		c := cand
+		if sample.threadID != "" {
+			c = strings.TrimPrefix(c, sample.threadID+" · ")
+		}
+		if codexFooter.MatchString(c) {
+			parts := strings.Split(c, " · ")
+			if len(parts) >= 3 {
+				if title := strings.TrimSpace(strings.Join(parts[2:], " · ")); title != "" && !seenTitles[title] {
+					seenTitles[title] = true
+					sample.threadTitles = append(sample.threadTitles, title)
+				}
 			}
 		}
 	}

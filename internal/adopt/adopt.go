@@ -48,41 +48,52 @@ func sameCleanPath(a, b string) bool {
 // footer thread title + working directory against the daemon's currently loaded
 // thread list. Returns a thread ID only when strictly unique.
 func matchCodexLoadedThread(threads []live.CodexLoadedThread, cwd, title string) string {
-	if cwd == "" || title == "" || len(threads) == 0 {
+	return matchCodexLoadedThreadCandidates(threads, cwd, []string{title})
+}
+
+func matchCodexLoadedThreadCandidates(threads []live.CodexLoadedThread, cwd string, titles []string) string {
+	if cwd == "" || len(titles) == 0 || len(threads) == 0 {
 		return ""
 	}
+	exactIDs := map[string]bool{}
 	var exact string
-	exactCount := 0
-	for _, t := range threads {
-		if t.Name != "" && t.Name == title && sameCleanPath(t.Cwd, cwd) {
-			exact = t.ID
-			exactCount++
+	for _, title := range titles {
+		if title == "" {
+			continue
+		}
+		for _, t := range threads {
+			if t.Name != "" && t.Name == title && sameCleanPath(t.Cwd, cwd) {
+				exactIDs[t.ID] = true
+				exact = t.ID
+			}
 		}
 	}
-	if exactCount == 1 {
+	if len(exactIDs) == 1 {
 		return exact
 	}
-	if exactCount > 1 {
+	if len(exactIDs) > 1 {
 		return ""
 	}
-	var prefix string
-	if cut, ok := strings.CutSuffix(title, "…"); ok {
-		prefix = cut
-	} else if cut, ok := strings.CutSuffix(title, "..."); ok {
-		prefix = cut
-	}
-	if utf8.RuneCountInString(prefix) < 6 {
-		return ""
-	}
+	prefIDs := map[string]bool{}
 	var matched string
-	matchedCount := 0
-	for _, t := range threads {
-		if t.Name != "" && strings.HasPrefix(t.Name, prefix) && sameCleanPath(t.Cwd, cwd) {
-			matched = t.ID
-			matchedCount++
+	for _, title := range titles {
+		var prefix string
+		if cut, ok := strings.CutSuffix(title, "…"); ok {
+			prefix = cut
+		} else if cut, ok := strings.CutSuffix(title, "..."); ok {
+			prefix = cut
+		}
+		if utf8.RuneCountInString(prefix) < 6 {
+			continue
+		}
+		for _, t := range threads {
+			if t.Name != "" && strings.HasPrefix(t.Name, prefix) && sameCleanPath(t.Cwd, cwd) {
+				prefIDs[t.ID] = true
+				matched = t.ID
+			}
 		}
 	}
-	if matchedCount == 1 {
+	if len(prefIDs) == 1 {
 		return matched
 	}
 	return ""
@@ -423,12 +434,12 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			// footer thread title + cwd against a strictly unique loaded daemon
 			// thread. Never choose a thread by recency, cwd or model alone.
 			resolvedID := sample.threadID
-			if parser == "codex" && !p.SessionVerified && resolvedID == "" && sample.threadTitle != "" && p.Cwd != "" && hasLocalCodex {
+			if parser == "codex" && !p.SessionVerified && resolvedID == "" && len(sample.threadTitles) > 0 && p.Cwd != "" && hasLocalCodex {
 				if !codexLoadedFetched {
 					codexLoaded = codexLoadedThreadsFn()
 					codexLoadedFetched = true
 				}
-				resolvedID = matchCodexLoadedThread(codexLoaded, p.Cwd, sample.threadTitle)
+				resolvedID = matchCodexLoadedThreadCandidates(codexLoaded, p.Cwd, sample.threadTitles)
 			}
 			if parser == "codex" && sample.hasScreen {
 				p.ScreenObserved = true
@@ -628,8 +639,8 @@ func CodexScreenThreadID(mx mux.Multiplexer, p mux.Pane, names map[string]bool) 
 	}
 	sample := codexScreen(text)
 	resolvedID := sample.threadID
-	if !p.SessionVerified && resolvedID == "" && sample.threadTitle != "" && p.Cwd != "" {
-		resolvedID = matchCodexLoadedThread(codexLoadedThreadsFn(), p.Cwd, sample.threadTitle)
+	if !p.SessionVerified && resolvedID == "" && len(sample.threadTitles) > 0 && p.Cwd != "" {
+		resolvedID = matchCodexLoadedThreadCandidates(codexLoadedThreadsFn(), p.Cwd, sample.threadTitles)
 	}
 	return resolvedID, nil
 }

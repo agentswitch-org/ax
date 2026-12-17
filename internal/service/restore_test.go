@@ -3561,3 +3561,100 @@ func TestCodexRoundSeventeenHardeningService(t *testing.T) {
 		t.Fatalf("expected progress output 100%% not to be stripped as a zsh prompt, got %+v", planPct.Restorable)
 	}
 }
+
+func TestCodexRoundEighteenHardeningService(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	repo := t.TempDir()
+	cfg := config.Default()
+	idA := "019aa222-1111-7222-8333-444444444441"
+	idB := "019bb222-1111-7222-8333-444444444442"
+	curW := mux.Location{Instance: "200:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    "tmux:/tmp/round18-scrollback.sock",
+				Complete: true,
+				Origin:   curW,
+				Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+				DeadPanes: []mux.Pane{
+					{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 9101, Dead: true},
+				},
+			},
+		},
+		scrollbacks: map[string]string{},
+	}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        rm,
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{
+				{Details: session.Details{ID: idA, Harness: "codex", Dir: repo, Title: "Migration"}},
+				{Details: session.Details{ID: idB, Harness: "codex", Dir: repo, Title: "Migration  50% left"}},
+			}
+		},
+	})
+
+	rm.scrollbacks["%10"] = "$ sh -c 'false && codex resume " + idB + "'\n$ "
+	planNestedUnsafe, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planNestedUnsafe.Restorable) != 0 {
+		t.Fatalf("expected nested sh -c false && codex resume B not to select B, got %+v", planNestedUnsafe.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "$ sh -c 'cd " + repo + " && codex resume " + idB + "'\n$ "
+	planNestedSafe, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planNestedSafe.Restorable) != 1 || planNestedSafe.Restorable[0].SessionID != idB {
+		t.Fatalf("expected nested sh -c cd && codex resume B to select B, got %+v", planNestedSafe.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\nExample: $ codex resume " + idB + "\nRun $ codex resume " + idB + "\n$ "
+	planExample, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planExample.Restorable) != 1 || planExample.Restorable[0].SessionID != idA {
+		t.Fatalf("expected printed examples not to override real resume A, got %+v", planExample.Restorable)
+	}
+
+	rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Migration  50% left\nuser@host % "
+	planBadgeTitle, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planBadgeTitle.Restorable) != 0 {
+		t.Fatalf("expected ambiguous badge-shaped title footer in scrollback not to restore Migration, got %+v", planBadgeTitle.Restorable)
+	}
+
+	savedW := mux.Location{Instance: "100:1", SessionID: "$1", Session: "work", WindowID: "@5", Window: "claude-win"}
+	oldInv := mux.Inventory{Scope: rm.inv.Scope, Complete: false, Windows: map[string]mux.LocationRecord{}}
+	oldInv.RecordPaneBinding(mux.Pane{Location: savedW, WindowIndex: 5, PaneIndex: 0, ID: "%5", Cwd: repo}, "claude-open-1", "claude", false, time.Now())
+	if _, err := mux.RememberLocations(oldInv); err != nil {
+		t.Fatal(err)
+	}
+	var gotPlacement mux.AgentPlacement
+	rm.onRestoreWindow = func(_ mux.Location, a mux.AgentPlacement, _ bool) error {
+		gotPlacement = a
+		return nil
+	}
+	svcOpen := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        rm,
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{Details: session.Details{ID: "claude-open-1", Harness: "claude", Dir: repo}}}
+		},
+	})
+	if err := svcOpen.Resume(context.Background(), ResumeOptions{ID: "claude-open-1", RestoreTarget: true}); err != nil {
+		t.Fatalf("Service.Resume RestoreTarget: %v", err)
+	}
+	if gotPlacement.Harness != "claude" {
+		t.Fatalf("expected Service.Resume RestoreWindow placement to include Harness=claude, got %+v", gotPlacement)
+	}
+}

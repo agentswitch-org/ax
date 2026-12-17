@@ -2020,8 +2020,8 @@ func TestCodexRoundSeventeenHardeningMux(t *testing.T) {
 		bsdPane := Pane{ID: "%2", Cmd: "node", Start: `node "/opt/Agent Tools/pi.js"`, PID: 1}
 		_, _, _ = prepareTmuxForegroundForConfig(&bsdPane, names, harnesses, nil)
 		_, unvBSD := applyTmuxForegroundListingFullForConfig(&bsdPane, "931 500 500 node /opt/Agent Tools/pi.js --session-id "+uuidB+"\n", names, harnesses, "")
-		if bsdPane.Agent != "pi" || bsdPane.SessionID != "" || !slices.Contains(unvBSD, uuidB) {
-			t.Fatalf("expected nil-argv spaced script to match Agent=pi, clear SessionID, and mark %s unverified, got Agent=%q SessionID=%q unv=%v", uuidB, bsdPane.Agent, bsdPane.SessionID, unvBSD)
+		if bsdPane.Agent != "" || bsdPane.SessionID != "" || !bsdPane.fgRejected || !slices.Contains(unvBSD, uuidB) {
+			t.Fatalf("expected nil-argv spaced script to reject native Agent, clear SessionID, and mark %s unverified, got Agent=%q SessionID=%q fgRejected=%v unv=%v", uuidB, bsdPane.Agent, bsdPane.SessionID, bsdPane.fgRejected, unvBSD)
 		}
 
 		nonCanon := Pane{ID: "%3", Cmd: "node", Start: "zsh", PID: 1}
@@ -2097,6 +2097,107 @@ func TestCodexRoundSeventeenHardeningMux(t *testing.T) {
 		ownsB, unvB := herdrPaneOwnsSessionStatusForHarness(p, raw, activeB, "pi", names, nil, nil, live.Snapshot())
 		if !ownsB || unvB {
 			t.Fatalf("expected expired Pi heartbeat last reporting B to still treat B as owned, got owns=%v unverified=%v", ownsB, unvB)
+		}
+	})
+}
+
+func TestCodexRoundEighteenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("native-claude-failed-or-ambiguous-ps-and-custom-alias-clear-stale-tag", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(pid int) []string {
+			if pid == 941 {
+				return []string{"cl-work"}
+			}
+			return nil
+		}
+		harnesses := []config.Harness{
+			{Name: "claude", Format: "claude", Launch: "claude"},
+			{Name: "work-claude", Format: "claude", Launch: "cl-work"},
+		}
+		names := map[string]bool{"claude": true, "work-claude": true}
+
+		noTTY := []Pane{{ID: "%1", Cmd: "claude", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}}
+		unv := inspectTmuxForegroundBatchForConfig(noTTY, []string{""}, names, harnesses, nil)
+		if noTTY[0].SessionID != "" || !noTTY[0].fgRejected || !unv["sess-a"] {
+			t.Fatalf("expected missing TTY on native claude to clear SessionID, set fgRejected, and mark sess-a unverified, got pane=%+v unv=%v", noTTY[0], unv)
+		}
+		if err := tmuxPaneMatchesExpected(noTTY[0], "sess-a", names); err == nil {
+			t.Fatal("expected send check for sess-a to fail after missing TTY ps failure")
+		}
+
+		ambig := Pane{ID: "%2", Cmd: "claude", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&ambig, names, harnesses, nil)
+		isAmbig, unvAmbig := applyTmuxForegroundListingFullForConfig(&ambig, "939 500 500 claude\n940 500 500 claude\n", names, harnesses, "")
+		if !isAmbig || ambig.SessionID != "" || !ambig.fgRejected || !slices.Contains(unvAmbig, "sess-a") {
+			t.Fatalf("expected ambiguous claude ps to clear SessionID and mark sess-a unverified, ambig=%v pane=%+v unv=%v", isAmbig, ambig, unvAmbig)
+		}
+
+		aliasPane := Pane{ID: "%3", Cmd: "cl-work", Start: "zsh", Tag: "sess-a", SessionID: "sess-a", PID: 1}
+		_, needPS, _ := prepareTmuxForegroundForConfig(&aliasPane, names, harnesses, nil)
+		if !needPS || aliasPane.SessionID != "" {
+			t.Fatalf("expected custom native alias cl-work to require ps and clear stale SessionID, needPS=%v pane=%+v", needPS, aliasPane)
+		}
+		applyTmuxForegroundListingForConfig(&aliasPane, "941 500 500 cl-work\n", names, harnesses, "")
+		if aliasPane.Agent != "work-claude" || aliasPane.SessionID != "" {
+			t.Fatalf("expected bare custom alias cl-work without PID proof not to inherit stale Tag sess-a, got Agent=%q SessionID=%q", aliasPane.Agent, aliasPane.SessionID)
+		}
+		if err := tmuxPaneMatchesExpected(aliasPane, "sess-a", names); err == nil {
+			t.Fatal("expected send check for sess-a to reject bare custom alias cl-work")
+		}
+	})
+
+	t.Run("bsd-flattened-session-path-with-spaces-marks-uuid-unverified", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		uuidB := "019ee111-1111-7222-8333-444444444444"
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+
+		for _, line := range []string{
+			"950 500 500 node /opt/pi/pi --session /work/Client Files/2026-12-17_" + uuidB + ".jsonl\n",
+			"951 500 500 node /opt/pi/pi --session=/work/Client Files/2026-12-17_" + uuidB + ".jsonl\n",
+		} {
+			p := Pane{ID: "%1", Cmd: "node", Start: "zsh", Tag: "", PID: 1}
+			_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+			_, unv := applyTmuxForegroundListingFullForConfig(&p, line, names, harnesses, "")
+			if p.SessionID != "" {
+				t.Fatalf("expected nil-argv spaced transcript path not to populate SessionID, got %q", p.SessionID)
+			}
+			if !slices.Contains(unv, uuidB) {
+				t.Fatalf("expected nil-argv spaced transcript path to mark UUID %s unverified for restore dedup, got %v", uuidB, unv)
+			}
+		}
+	})
+
+	t.Run("perl-le-de-and-ruby-We-bundled-inline-flags-rejected", func(t *testing.T) {
+		harnesses := []config.Harness{
+			{Name: "pl-agent", Format: "pi", Launch: "perl /opt/agent.pl"},
+			{Name: "rb-agent", Format: "pi", Launch: "ruby /opt/agent.rb"},
+		}
+		names := map[string]bool{"pl-agent": true, "rb-agent": true, "perl": true, "ruby": true}
+
+		for _, bad := range []string{
+			"perl -le0 /opt/agent.pl --session sess-b",
+			"perl -l012e0 /opt/agent.pl --session sess-b",
+			"perl -de0 /opt/agent.pl --session sess-b",
+			"ruby -We0 /opt/agent.rb --session sess-b",
+			"ruby -W2e0 /opt/agent.rb --session sess-b",
+		} {
+			if got := sessionIDFromCmdForConfig(bad, names, harnesses); got != "" {
+				t.Fatalf("expected %q not to identify harness script, got %q", bad, got)
+			}
+		}
+		if got := sessionIDFromCmdForConfig("perl -d:Trace /opt/agent.pl --session sess-b", names, harnesses); got != "sess-b" {
+			t.Fatalf("expected perl -d:Trace /opt/agent.pl to resolve sess-b, got %q", got)
+		}
+		if got := sessionIDFromCmdForConfig("ruby -W:deprecated /opt/agent.rb --session sess-b", names, harnesses); got != "sess-b" {
+			t.Fatalf("expected ruby -W:deprecated /opt/agent.rb to resolve sess-b, got %q", got)
 		}
 	})
 }

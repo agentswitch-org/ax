@@ -339,3 +339,53 @@ func TestCodexScreenPreservesDoubleSpacedTitle(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexScreenBadgeShapedTitleFailsClosed(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	const idShort = "01a268ed-1e67-7941-a666-6b71533ed6e1"
+	const idLong = "01a26890-1de5-7dc2-9a42-dc4a40ea315a"
+	cwd := t.TempDir()
+	oldFn := codexLoadedThreadsFn
+	t.Cleanup(func() { codexLoadedThreadsFn = oldFn })
+	screen := "› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/src/ax · Migration  50% left\n  ← for agents · ? for shortcuts"
+	sessions := []session.Session{
+		{Details: session.Details{ID: idShort, Harness: "codex", Dir: cwd, Title: "Migration"}},
+		{Details: session.Details{ID: idLong, Harness: "codex", Dir: cwd, Title: "Migration  50% left"}},
+	}
+	p := mux.Pane{Agent: "codex", ID: "%36", Cwd: cwd, Locator: "codex:1.2", Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{
+			{ID: idShort, Name: "Migration", Cwd: cwd},
+			{ID: idLong, Name: "Migration  50% left", Cwd: cwd},
+		}
+	}
+	mBoth := &modelScreenMux{inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{p}}}, screen: screen}
+	_, locBoth, _, err := Discover(mBoth, sessions, map[string]bool{"codex": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if locBoth[idShort] != "" || locBoth[idLong] != "" {
+		t.Fatalf("expected ambiguous badge-shaped title not to bind Migration or Migration  50%% left, got loc=%v", locBoth)
+	}
+	if err := VerifyPaneSession(mBoth, p, idShort, map[string]bool{"codex": true}); err == nil {
+		t.Fatal("expected VerifyPaneSession to reject Migration when Migration  50% left is also loaded")
+	}
+
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{{ID: idShort, Name: "Migration", Cwd: cwd}}
+	}
+	mShort := &modelScreenMux{inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{p}}}, screen: screen}
+	if err := VerifyPaneSession(mShort, p, idShort, map[string]bool{"codex": true}); err != nil {
+		t.Fatalf("expected unambiguous Migration with real 50%% left badge to pass: %v", err)
+	}
+
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{{ID: idLong, Name: "Migration  50% left", Cwd: cwd}}
+	}
+	mLong := &modelScreenMux{inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{p}}}, screen: screen}
+	if err := VerifyPaneSession(mLong, p, idLong, map[string]bool{"codex": true}); err != nil {
+		t.Fatalf("expected unambiguous Migration  50%% left to pass: %v", err)
+	}
+}

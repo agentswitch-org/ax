@@ -345,7 +345,7 @@ func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint string) (boo
 	if inv.unverifiedTags[agent] {
 		return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
 	}
-	if inv.unverifiedPi && (harness == "" || isPiHarnessName(harness, nil)) {
+	if inv.unverifiedPi && !strings.Contains(agent, "/") && (harness == "" || isPiHarnessName(harness, nil)) {
 		return false, fmt.Errorf("could not verify live Pi session for %q", agent)
 	}
 	return false, nil
@@ -396,7 +396,7 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 				if inv.unverifiedTags[req.Agent] {
 					return fmt.Errorf("could not verify live foreground transport for %q", req.Agent)
 				}
-				if inv.unverifiedPi && (req.Harness == "" || isPiHarnessName(req.Harness, nil)) {
+				if inv.unverifiedPi && !strings.Contains(req.Agent, "/") && (req.Harness == "" || isPiHarnessName(req.Harness, nil)) {
 					return fmt.Errorf("could not verify live Pi session for %q", req.Agent)
 				}
 			}

@@ -97,15 +97,16 @@ func piRule(s string) bool {
 }
 
 type modelSample struct {
-	threadID    string // Codex's native thread-id status item; never parsed from conversation text
-	threadTitle string // Codex's native footer thread title; matched only against unique loaded daemon thread
-	working     bool
-	context     string
-	model       string
-	input       bool
-	screenHash  string
-	hasScreen   bool
-	at          time.Time
+	threadID     string // Codex's native thread-id status item; never parsed from conversation text
+	threadTitle  string // Codex's native footer thread title; matched only against unique loaded daemon thread
+	threadTitles []string
+	working      bool
+	context      string
+	model        string
+	input        bool
+	screenHash   string
+	hasScreen    bool
+	at           time.Time
 }
 
 var screenSamples = struct {

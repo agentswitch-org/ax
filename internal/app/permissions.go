@@ -322,7 +322,7 @@ func (a App) changePermissions(c finder.Choice, allowExec ...bool) error {
 		if !ok {
 			return errors.New("cannot restore the selected Target")
 		}
-		return r.RestoreWindow(dst, mux.AgentPlacement{Dir: s.Dir, Title: dst.Window, Agent: s.ID, Command: cmd}, true)
+		return r.RestoreWindow(dst, mux.AgentPlacement{Dir: s.Dir, Title: dst.Window, Agent: s.ID, Command: cmd, Harness: s.Harness}, true)
 	}
 	return a.mux.Open(s.Dir, view.WindowTitle(s, mux.EffectiveMuxName(cfg)), cmd, s.ID, muxTargetFor(s.Labels, cfg.MuxGroup), true)
 }

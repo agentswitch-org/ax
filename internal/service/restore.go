@@ -1926,18 +1926,35 @@ func isCodexFooterSegment(seg string) bool {
 		scrollbackCodexCtxSegRe.MatchString(seg)
 }
 
-func stripCodexFooterBadge(line string) string {
-	for {
-		gapIdx := strings.LastIndex(line, "  ")
-		if gapIdx < 0 {
-			return line
-		}
-		r := strings.TrimSpace(line[gapIdx+2:])
-		if r != "" && !scrollbackCodexBadgeRe.MatchString(r) {
-			return line
-		}
-		line = strings.TrimSpace(line[:gapIdx])
+func stripCodexFooterBadgeCandidates(line string) []string {
+	cur := strings.TrimSpace(line)
+	if cur == "" {
+		return nil
 	}
+	out := []string{cur}
+	for {
+		gapIdx := strings.LastIndex(cur, "  ")
+		if gapIdx < 0 {
+			return out
+		}
+		r := strings.TrimSpace(cur[gapIdx+2:])
+		if r != "" && !scrollbackCodexBadgeRe.MatchString(r) {
+			return out
+		}
+		cur = strings.TrimSpace(cur[:gapIdx])
+		if cur == "" {
+			return out
+		}
+		out = append(out, cur)
+	}
+}
+
+func stripCodexFooterBadge(line string) string {
+	cands := stripCodexFooterBadgeCandidates(line)
+	if len(cands) == 0 {
+		return line
+	}
+	return cands[len(cands)-1]
 }
 
 func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
@@ -1951,6 +1968,9 @@ func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
 	if trimmed == "" {
 		return true
 	}
+	if strings.HasSuffix(trimmed, ":") {
+		return false
+	}
 	fields := strings.Fields(trimmed)
 	if len(fields) > 3 {
 		return false
@@ -1962,16 +1982,22 @@ func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
 			return false
 		}
 	}
-	if sigil == '#' && strings.HasSuffix(prefix, " ") && !strings.ContainsAny(trimmed, "@~/]") {
-		return false
-	}
 	if sigil == '%' && !strings.HasSuffix(prefix, " ") {
 		last := strings.TrimLeft(fields[len(fields)-1], "([+-")
 		if last != "" && strings.Trim(last, "0123456789.") == "" {
 			return false
 		}
 	}
-	return true
+	if strings.HasSuffix(prefix, " ") {
+		return strings.ContainsAny(trimmed, "@~/]")
+	}
+	if strings.ContainsAny(trimmed, "@~/]") {
+		return true
+	}
+	if idx := strings.IndexByte(trimmed, ':'); idx > 0 && idx < len(trimmed)-1 {
+		return true
+	}
+	return false
 }
 
 func stripScrollbackPromptPrefix(line string) (string, bool) {
@@ -2136,16 +2162,21 @@ func matchSessionFromScrollback(
 				}
 			}
 			if paneCwd != "" && scrollbackCodexLineRe.MatchString(line) {
-				body := stripCodexFooterBadge(line)
-				parts := strings.Split(body, " · ")
-				if len(parts) >= 3 && isCodexPathSegment(strings.TrimSpace(parts[1])) {
-					title := strings.TrimSpace(strings.Join(parts[2:], " · "))
-					if title != "" {
-						if id, _ := matchUniqueCodexTitle(title, paneCwd, sessionByKey); id != "" {
-							return id, "matched Codex footer title in resurrected scrollback", true
+				var titles []string
+				for _, body := range stripCodexFooterBadgeCandidates(line) {
+					parts := strings.Split(body, " · ")
+					if len(parts) >= 3 && isCodexPathSegment(strings.TrimSpace(parts[1])) {
+						title := strings.TrimSpace(strings.Join(parts[2:], " · "))
+						if title != "" && !slices.Contains(titles, title) {
+							titles = append(titles, title)
 						}
-						return "", "", true
 					}
+				}
+				if len(titles) > 0 {
+					if id, _ := matchUniqueCodexTitleCandidates(titles, paneCwd, sessionByKey); id != "" {
+						return id, "matched Codex footer title in resurrected scrollback", true
+					}
+					return "", "", true
 				}
 			}
 		}
@@ -2157,57 +2188,72 @@ func matchUniqueCodexTitle(
 	title, cwd string,
 	sessionByKey map[string]session.Session,
 ) (string, bool) {
+	return matchUniqueCodexTitleCandidates([]string{title}, cwd, sessionByKey)
+}
+
+func matchUniqueCodexTitleCandidates(
+	titles []string,
+	cwd string,
+	sessionByKey map[string]session.Session,
+) (string, bool) {
+	exactIDs := map[string]bool{}
 	var exact string
-	exactN := 0
-	for id, s := range sessionByKey {
-		if cmp.Or(s.Format, s.Harness) != "codex" {
+	for _, title := range titles {
+		if title == "" {
 			continue
 		}
-		if !sameCleanPath(s.Dir, cwd) {
-			continue
-		}
-		label := cmp.Or(s.Name, s.Title)
-		if label == title {
-			exact = id
-			exactN++
+		for id, s := range sessionByKey {
+			if cmp.Or(s.Format, s.Harness) != "codex" {
+				continue
+			}
+			if !sameCleanPath(s.Dir, cwd) {
+				continue
+			}
+			label := cmp.Or(s.Name, s.Title)
+			if label == title {
+				exactIDs[id] = true
+				exact = id
+			}
 		}
 	}
-	if exactN == 1 {
+	if len(exactIDs) == 1 {
 		return exact, true
 	}
-	if exactN > 1 {
+	if len(exactIDs) > 1 {
 		return "", true
 	}
-	var prefix string
-	if cut, ok := strings.CutSuffix(title, "…"); ok {
-		prefix = cut
-	} else if cut, ok := strings.CutSuffix(title, "..."); ok {
-		prefix = cut
-	} else {
-		return "", false
-	}
-	if utf8.RuneCountInString(prefix) < 6 {
-		return "", false
-	}
+	prefIDs := map[string]bool{}
 	var prefMatch string
-	prefN := 0
-	for id, s := range sessionByKey {
-		if cmp.Or(s.Format, s.Harness) != "codex" {
+	for _, title := range titles {
+		var prefix string
+		if cut, ok := strings.CutSuffix(title, "…"); ok {
+			prefix = cut
+		} else if cut, ok := strings.CutSuffix(title, "..."); ok {
+			prefix = cut
+		} else {
 			continue
 		}
-		if !sameCleanPath(s.Dir, cwd) {
+		if utf8.RuneCountInString(prefix) < 6 {
 			continue
 		}
-		label := cmp.Or(s.Name, s.Title)
-		if strings.HasPrefix(label, prefix) {
-			prefMatch = id
-			prefN++
+		for id, s := range sessionByKey {
+			if cmp.Or(s.Format, s.Harness) != "codex" {
+				continue
+			}
+			if !sameCleanPath(s.Dir, cwd) {
+				continue
+			}
+			label := cmp.Or(s.Name, s.Title)
+			if strings.HasPrefix(label, prefix) {
+				prefIDs[id] = true
+				prefMatch = id
+			}
 		}
 	}
-	if prefN == 1 {
+	if len(prefIDs) == 1 {
 		return prefMatch, true
 	}
-	if prefN > 1 {
+	if len(prefIDs) > 1 {
 		return "", true
 	}
 	return "", false

@@ -12,6 +12,13 @@ import (
 func Commands(source string) ([][]string, error) { return commands(source, 0) }
 
 func IsSafeScrollbackResumeSyntax(source string) bool {
+	return isSafeScrollbackResumeSyntax(source, 0)
+}
+
+func isSafeScrollbackResumeSyntax(source string, depth int) bool {
+	if depth > 8 {
+		return false
+	}
 	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
 	if err != nil {
 		return false
@@ -21,23 +28,94 @@ func IsSafeScrollbackResumeSyntax(source string) bool {
 		if !safe {
 			return false
 		}
-		bin, ok := node.(*syntax.BinaryCmd)
-		if !ok {
-			return true
-		}
-		switch bin.Op {
-		case syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
-			safe = false
-			return false
-		case syntax.AndStmt:
-			if !isSafePreResumeStmt(bin.X) {
+		switch node := node.(type) {
+		case *syntax.BinaryCmd:
+			switch node.Op {
+			case syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
 				safe = false
 				return false
+			case syntax.AndStmt:
+				if !isSafePreResumeStmt(node.X) {
+					safe = false
+					return false
+				}
 			}
+			return true
+		case *syntax.CallExpr:
+			argv := make([]string, len(node.Args))
+			for i, word := range node.Args {
+				argv[i] = literalWord(word)
+			}
+			if nested, ok := nestedShellScriptArg(argv); ok {
+				if !isSafeScrollbackResumeSyntax(nested, depth+1) {
+					safe = false
+					return false
+				}
+			}
+			return false
 		}
 		return true
 	})
 	return safe
+}
+
+func nestedShellScriptArg(argv []string) (string, bool) {
+	for len(argv) > 0 {
+		switch filepath.Base(argv[0]) {
+		case "exec":
+			argv = argv[1:]
+			for len(argv) > 0 {
+				if argv[0] == "--" {
+					argv = argv[1:]
+					break
+				}
+				if argv[0] == "-a" && len(argv) >= 2 {
+					argv = argv[2:]
+					continue
+				}
+				if argv[0] == "-c" || argv[0] == "-l" {
+					argv = argv[1:]
+					continue
+				}
+				break
+			}
+		case "env":
+			argv = argv[1:]
+			for len(argv) > 0 {
+				if argv[0] == "--" {
+					argv = argv[1:]
+					break
+				}
+				if (argv[0] == "-u" || argv[0] == "-C" || argv[0] == "--unset" || argv[0] == "--chdir") && len(argv) >= 2 {
+					argv = argv[2:]
+					continue
+				}
+				if strings.HasPrefix(argv[0], "-") || strings.Contains(argv[0], "=") {
+					argv = argv[1:]
+					continue
+				}
+				break
+			}
+		case "command", "nohup":
+			argv = argv[1:]
+			for len(argv) > 0 && (argv[0] == "--" || strings.Contains(argv[0], "=")) {
+				argv = argv[1:]
+			}
+		case "sh", "bash", "zsh", "dash", "ksh":
+			for i := 1; i+1 < len(argv); i++ {
+				if !strings.HasPrefix(argv[i], "-") || argv[i] == "--" {
+					break
+				}
+				if !strings.HasPrefix(argv[i], "--") && strings.Contains(argv[i], "c") {
+					return argv[i+1], true
+				}
+			}
+			return "", false
+		default:
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func isSafePreResumeStmt(stmt *syntax.Stmt) bool {

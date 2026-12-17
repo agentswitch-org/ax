@@ -558,7 +558,7 @@ func interpreterScriptArg(bin string, args []string) (string, bool) {
 	return arg, idx >= 0
 }
 
-func bundledShortFlagEffect(arg, inlineChars, reqValueChars, optInlineChars string) (inlineEval, takesNextArg bool) {
+func bundledShortFlagEffect(arg, inlineChars, reqValueChars, optInlineChars, colonInlineChars string) (inlineEval, takesNextArg bool) {
 	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
 		return false, false
 	}
@@ -571,6 +571,9 @@ func bundledShortFlagEffect(arg, inlineChars, reqValueChars, optInlineChars stri
 			return false, i == len(arg)-1
 		}
 		if strings.IndexByte(optInlineChars, c) >= 0 {
+			return false, false
+		}
+		if strings.IndexByte(colonInlineChars, c) >= 0 && i+1 < len(arg) && arg[i+1] == ':' {
 			return false, false
 		}
 	}
@@ -597,7 +600,7 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 		flag, _, hasEq := strings.Cut(arg, "=")
 		switch base {
 		case "python":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "cm", "WX", "")
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "cm", "WX", "", "")
 			if flag == "-c" || flag == "-m" || inlineEval {
 				return "", -1
 			}
@@ -613,7 +616,7 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 				continue
 			}
 		case "ruby":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "e", "IrCFE", "ixTWK")
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "e", "IrCFE", "ixK", "W")
 			if flag == "-e" || inlineEval {
 				return "", -1
 			}
@@ -629,7 +632,7 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 				continue
 			}
 		case "perl":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "eE", "I", "MmFiDCxldV")
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "eE", "I", "MmFiDCxV", "d")
 			if flag == "-e" || flag == "-E" || inlineEval {
 				return "", -1
 			}
@@ -645,7 +648,7 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 				continue
 			}
 		case "node":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "ep", "rC", "")
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "ep", "rC", "", "")
 			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || inlineEval {
 				return "", -1
 			}
@@ -661,7 +664,7 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 				continue
 			}
 		case "bun":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "ep", "rcb", "")
+			inlineEval, takesNext := bundledShortFlagEffect(arg, "ep", "rcb", "", "")
 			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || inlineEval {
 				return "", -1
 			}
@@ -1082,6 +1085,20 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 			i++
 			value = args[i]
 		}
+		if fromFlattenedPS && value != "" && !strings.HasSuffix(value, ".jsonl") && looksLikeSessionPath(value) {
+			for k := i + 1; k < len(args); k++ {
+				if args[k] == "--" || strings.HasPrefix(args[k], "-") {
+					break
+				}
+				if strings.HasSuffix(args[k], ".jsonl") {
+					if cand := sessionArgumentID(args[k]); cand != args[k] {
+						value = cand
+						i = k
+					}
+					break
+				}
+			}
+		}
 		value = sessionArgumentID(value)
 		if value == "" || strings.HasPrefix(value, "-") || id != "" && value != id {
 			return "", false
@@ -1089,6 +1106,13 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 		id = value
 	}
 	return id, true
+}
+
+func looksLikeSessionPath(s string) bool {
+	return strings.HasPrefix(s, "/") ||
+		strings.HasPrefix(s, "~") ||
+		strings.HasPrefix(s, ".") ||
+		strings.ContainsAny(s, `/\`)
 }
 
 func sessionIDFromCommandsModeForConfig(commands [][]string, names map[string]bool, harnesses []config.Harness, fromFlattenedPS bool) string {
