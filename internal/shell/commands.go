@@ -1554,6 +1554,9 @@ func envRejectsDashP(envToken string, st *shellEnvState) (bool, bool) {
 	} else if found, err := exec.LookPath(tok); err == nil {
 		resolved = filepath.Clean(found)
 	}
+	if resolved == "" && runtime.GOOS != "windows" {
+		return true, false
+	}
 	if isGNUPath(resolved) {
 		return true, false
 	}

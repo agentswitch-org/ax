@@ -811,6 +811,7 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			}
 		} else if identified && s.Host == "" {
 			spec.NativePID = pane.PID
+			spec.ScreenVerified = pane.ScreenObserved && pane.ScreenThreadID == key
 		}
 		if s.LivePane != "" {
 			spec.Agent = pane.SessionID

@@ -22,6 +22,8 @@ type AgentPlacement struct {
 	Yolo                             bool
 	NoRelocate                       bool
 	RequireEndpoint                  bool
+	ScreenVerified                   bool
+	AllowMismatchedTag               bool
 	Harness                          string
 	Socket                           string
 	Endpoint                         string
@@ -231,6 +233,53 @@ func (t tmux) PlaceAgentPane(dst Location, a AgentPlacement) (Location, string, 
 	if pane == "" {
 		pane, err = launchAtLocation(dst, a, cfg)
 	} else {
+		hosts := hostreg.Merge(cfg.Hosts)
+		inv, invErr := t.inventoryWithConfigAndHosts(a.Socket, cfg, hosts)
+		if invErr != nil {
+			return Location{}, "", invErr
+		}
+		var livePane Pane
+		foundLive := false
+		for _, p := range inv.Panes {
+			if p.ID == a.Pane {
+				livePane = p
+				foundLive = true
+				break
+			}
+		}
+		if !foundLive || livePane.Dead {
+			return Location{}, "", fmt.Errorf("source pane %s is no longer available", a.Pane)
+		}
+		if a.NativePID != 0 && livePane.PID != a.NativePID {
+			return Location{}, "", fmt.Errorf("source pane %s process changed before move", a.Pane)
+		}
+		if a.Agent != "" {
+			if strings.Contains(a.Agent, "/") {
+				if livePane.SessionID != a.Agent {
+					return Location{}, "", fmt.Errorf("source pane %s Session identity changed before move", a.Pane)
+				}
+				if a.Endpoint != "" && ((a.RequireEndpoint && livePane.Endpoint != a.Endpoint) || (!a.RequireEndpoint && livePane.Endpoint != "" && livePane.Endpoint != a.Endpoint)) {
+					return Location{}, "", fmt.Errorf("source pane %s endpoint changed before move", a.Pane)
+				}
+			} else {
+				if livePane.SessionID == a.Agent {
+					a.AllowMismatchedTag = true
+				} else if livePane.SessionID != "" {
+					if a.ScreenVerified && !livePane.SessionVerified && isCodexPaneForConfig(livePane, nil, cfg.Harnesses) && a.NativePID > 0 && livePane.PID == a.NativePID {
+						a.AllowMismatchedTag = true
+					} else {
+						return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
+					}
+				} else {
+					if isOpenCodePaneForConfig(livePane, nil, cfg.Harnesses) || isFormatPaneForConfig(livePane, nil, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
+						return Location{}, "", fmt.Errorf("source pane %s has no active Session", a.Pane)
+					}
+					if livePane.Tag != "" && livePane.Tag != a.Agent {
+						return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
+					}
+				}
+			}
+		}
 		err = movePaneToLocation(dst, a)
 	}
 	if err != nil {
@@ -820,13 +869,43 @@ func runGuardedTmuxMove(a AgentPlacement, gotSession, paneCmd string, panePID in
 	return nil
 }
 
+func tmuxPaneForegroundPIDMatches(paneTTY string, panePID, wantPID int) bool {
+	if wantPID <= 0 || panePID <= 0 {
+		return false
+	}
+	if panePID == wantPID {
+		return true
+	}
+	if !live.IsAncestorPID(panePID, wantPID) {
+		return false
+	}
+	normTTY := normalizeTTYName(paneTTY)
+	if normTTY == "" {
+		return false
+	}
+	listing, err := runPSForTTYs([]string{normTTY}, false)
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(listing, "\n") {
+		f := ttyRow.FindStringSubmatch(line)
+		if f == nil || f[2] != f[3] {
+			continue
+		}
+		if pid, err := strconv.Atoi(f[1]); err == nil && pid == wantPID {
+			return true
+		}
+	}
+	return false
+}
+
 func movePaneToLocation(dst Location, a AgentPlacement) error {
-	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\tok")
+	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\t#{pane_tty}\tok")
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(info, "\t", 8)
-	if len(parts) < 8 || parts[0] != a.Pane || parts[7] != "ok" {
+	parts := strings.SplitN(info, "\t", 9)
+	if len(parts) < 9 || parts[0] != a.Pane || parts[8] != "ok" {
 		return fmt.Errorf("source pane %s is no longer available", a.Pane)
 	}
 	count := parts[1]
@@ -835,9 +914,10 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 	panePID, _ := strconv.Atoi(strings.TrimSpace(parts[4]))
 	paneDead := strings.TrimSpace(parts[5])
 	paneCmd := strings.TrimSpace(parts[6])
+	paneTTY := strings.TrimSpace(parts[7])
 	strictEP := a.RequireEndpoint
 	if a.NativePID != 0 {
-		if paneDead != "0" || panePID <= 0 || (panePID != a.NativePID && !live.IsAncestorPID(panePID, a.NativePID)) {
+		if paneDead != "0" || !tmuxPaneForegroundPIDMatches(paneTTY, panePID, a.NativePID) {
 			return fmt.Errorf("source pane %s process changed before move", a.Pane)
 		}
 	}
@@ -854,7 +934,7 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 					strictEP = true
 				}
 			}
-		} else if gotSession != "" && gotSession != a.Agent && a.NativePID == 0 {
+		} else if gotSession != "" && gotSession != a.Agent && !a.AllowMismatchedTag {
 			return fmt.Errorf("source pane %s belongs to another Session", a.Pane)
 		}
 	}

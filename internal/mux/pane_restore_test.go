@@ -6314,7 +6314,7 @@ printf '<%s>' "$@" >> "$AX_TMUX_LOG"
 printf '\n' >> "$AX_TMUX_LOG"
 if [ "$1" = -u ]; then shift; fi
 if [ "$1" = display-message ]; then
-  printf '%%7\t2\tdevbox/rem-1\tep-b\t5001\t0\tssh\tok\n'
+  printf '%%7\t2\tdevbox/rem-1\tep-b\t5001\t0\tssh\t/dev/ttys001\tok\n'
   exit 0
 fi
 exit 0
@@ -6568,7 +6568,7 @@ printf '<%s>' "$@" >> "$AX_TMUX_LOG"
 printf '\n' >> "$AX_TMUX_LOG"
 if [ "$1" = -u ]; then shift; fi
 if [ "$1" = display-message ]; then
-  printf '%%7\t2\tdevbox/other\t\t5001\t0\tssh\tok\n'
+  printf '%%7\t2\tdevbox/other\t\t5001\t0\tssh\t/dev/ttys001\tok\n'
   exit 0
 fi
 exit 0
@@ -6593,7 +6593,7 @@ printf '<%s>' "$@" >> "$AX_TMUX_LOG"
 printf '\n' >> "$AX_TMUX_LOG"
 if [ "$1" = -u ]; then shift; fi
 if [ "$1" = display-message ]; then
-  printf '%%7\t2\tdevbox/rem-1\tep-a\t5001\t0\tssh\tok\n'
+  printf '%%7\t2\tdevbox/rem-1\tep-a\t5001\t0\tssh\t/dev/ttys001\tok\n'
   exit 0
 fi
 if [ "$1" = list-panes ]; then
@@ -6631,13 +6631,13 @@ exit 0
 		inv := Inventory{
 			Panes: []Pane{{ID: "p1", SessionID: "devbox/rem-1", Endpoint: "ep-b"}},
 		}
-		if _, _, err := verifyHerdrMovePane(snap, inv, "p1", AgentPlacement{Pane: "p1", Agent: "devbox/rem-1", Endpoint: "ep-a"}, false, 0); err == nil {
+		if _, _, err := verifyHerdrMovePane(snap, inv, "p1", AgentPlacement{Pane: "p1", Agent: "devbox/rem-1", Endpoint: "ep-a"}, false, 0, nil, nil); err == nil {
 			t.Fatal("expected verifyHerdrMovePane to reject endpoint mismatch ep-a vs ep-b")
 		}
-		if _, _, err := verifyHerdrMovePane(snap, inv, "p1", AgentPlacement{Pane: "p1", Agent: "devbox/other", Endpoint: "ep-b"}, false, 0); err == nil {
+		if _, _, err := verifyHerdrMovePane(snap, inv, "p1", AgentPlacement{Pane: "p1", Agent: "devbox/other", Endpoint: "ep-b"}, false, 0, nil, nil); err == nil {
 			t.Fatal("expected verifyHerdrMovePane to reject session owner mismatch")
 		}
-		if _, _, err := verifyHerdrMovePane(snap, inv, "p1", AgentPlacement{Pane: "p1", Agent: "devbox/rem-1", Endpoint: "ep-b"}, false, 0); err != nil {
+		if _, _, err := verifyHerdrMovePane(snap, inv, "p1", AgentPlacement{Pane: "p1", Agent: "devbox/rem-1", Endpoint: "ep-b"}, false, 0, nil, nil); err != nil {
 			t.Fatalf("expected matching pane/endpoint to pass verifyHerdrMovePane, got %v", err)
 		}
 	})
@@ -7018,16 +7018,19 @@ func TestCodexRoundFortyOneHardeningMux(t *testing.T) {
 			}
 		}
 
-		writeTmux("%%7\\t2\\tpi-a\\t\\t4242\\t0\\tnode\\tok")
-		if err := movePaneToLocation(dst, AgentPlacement{Agent: "pi-b", Pane: "%7", NativePID: 4242}); err != nil {
-			t.Fatalf("expected switched-thread local move with matching NativePID to succeed, got %v", err)
+		writeTmux("%%7\\t2\\tpi-a\\t\\t4242\\t0\\tnode\\t/dev/ttys001\\tok")
+		if err := movePaneToLocation(dst, AgentPlacement{Agent: "pi-b", Pane: "%7", NativePID: 4242}); err == nil {
+			t.Fatal("expected mismatched @ax_session to be rejected unless AllowMismatchedTag is explicitly verified")
+		}
+		if err := movePaneToLocation(dst, AgentPlacement{Agent: "pi-b", Pane: "%7", NativePID: 4242, AllowMismatchedTag: true}); err != nil {
+			t.Fatalf("expected verified switched-thread local move with matching NativePID to succeed, got %v", err)
 		}
 		logged, _ := os.ReadFile(logPath)
 		if !strings.Contains(string(logged), "#{==:#{@ax_session},pi-a}") || !strings.Contains(string(logged), "#{==:#{pane_pid},4242}") {
 			t.Fatalf("expected atomic if-shell to lock observed @ax_session and pane_pid, log=%s", logged)
 		}
 
-		writeTmux("%%7\\t2\\t\\t\\t4242\\t0\\tclaude\\tok")
+		writeTmux("%%7\\t2\\t\\t\\t4242\\t0\\tclaude\\t/dev/ttys001\\tok")
 		if err := movePaneToLocation(dst, AgentPlacement{Agent: "", Pane: "%7", NativePID: 9999}); err == nil {
 			t.Fatal("expected unlinked native move to fail when pane PID changed from 9999 to 4242")
 		}
@@ -7039,7 +7042,7 @@ func TestCodexRoundFortyOneHardeningMux(t *testing.T) {
 			t.Fatalf("expected unlinked native move to use atomic if-shell on pane_pid, log=%s", logged)
 		}
 
-		writeTmux("%%7\\t2\\tdevbox/rem-1\\tep-a\\t5001\\t0\\tssh\\tok")
+		writeTmux("%%7\\t2\\tdevbox/rem-1\\tep-a\\t5001\\t0\\tssh\\t/dev/ttys001\\tok")
 		if err := movePaneToLocation(dst, AgentPlacement{Agent: "devbox/rem-1", Pane: "%7", Endpoint: "ep-a", RequireEndpoint: true}); err != nil {
 			t.Fatalf("expected observed pinned remote move to succeed, got %v", err)
 		}
@@ -7048,7 +7051,7 @@ func TestCodexRoundFortyOneHardeningMux(t *testing.T) {
 			t.Fatalf("expected strict endpoint guard without empty fallback when pin observed, log=%s", logged)
 		}
 
-		writeTmux("%%7\\t2\\tdevbox/rem-1\\t\\t5001\\t0\\tssh\\tok")
+		writeTmux("%%7\\t2\\tdevbox/rem-1\\t\\t5001\\t0\\tssh\\t/dev/ttys001\\tok")
 		if err := movePaneToLocation(dst, AgentPlacement{Agent: "devbox/rem-1", Pane: "%7", Endpoint: "ep-a", RequireEndpoint: true}); err == nil {
 			t.Fatal("expected RequireEndpoint move to fail when @ax_endpoint vanished to empty")
 		}
@@ -7102,6 +7105,272 @@ func TestCodexRoundFortyOneHardeningMux(t *testing.T) {
 			`'ssh' '-o' "SessionType='none'" 'host-a' 'ax' 'attach' 'rem-1'`,
 			`'ssh' '-o' "SessionType='subsystem'" 'host-a' 'ax' 'attach' 'rem-1'`,
 			`'ssh' "-oSessionType='none'" 'host-a' 'ax' 'attach' 'rem-1'`,
+		} {
+			if startHasForeignRemoteAttach(start, "ssh", "rem-1", []config.Host{sHost}, "devbox") {
+				t.Fatalf("expected %q to be rejected by startHasForeignRemoteAttach", start)
+			}
+		}
+	})
+}
+
+func TestCodexRoundFortyTwoHardeningMux(t *testing.T) {
+	t.Run("herdr-verify-rejects-reallocated-endpoint-mismatch-cleared-pi-and-accepts-screen-verified-codex", func(t *testing.T) {
+		hosts := []config.Host{{Name: "devbox", Transport: "ssh -t host-a", Shell: "posix"}}
+		epA := RemoteEndpointTag(hosts[0])
+		snapWrongEP := herdrSnapshot{
+			Panes: []herdrPane{{ID: "p2", Workspace: "w2", Tab: "t2", Tokens: map[string]string{"ax_endpoint": "ep-b"}}},
+		}
+		invRemote := Inventory{
+			Panes: []Pane{{ID: "p2", PID: 601, Cmd: "ssh", Start: "'ssh' '-t' 'host-a' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", Endpoint: "ep-b"}},
+		}
+		if _, _, err := verifyHerdrMovePane(snapWrongEP, invRemote, "p2", AgentPlacement{Pane: "p1", Agent: "devbox/rem-1", Endpoint: epA, RequireEndpoint: true}, true, 601, nil, hosts); err == nil {
+			t.Fatal("expected reallocated Herdr pane with mismatched ax_endpoint=ep-b to fail even when rawTag is empty")
+		}
+
+		snapCleared := herdrSnapshot{
+			Panes: []herdrPane{{ID: "p2", Workspace: "w2", Tab: "t2", Tokens: map[string]string{}}},
+		}
+		invRemoteClean := Inventory{
+			Panes: []Pane{{ID: "p2", PID: 601, Cmd: "ssh", Start: "'ssh' '-t' 'host-a' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''"}},
+		}
+		if _, _, err := verifyHerdrMovePane(snapCleared, invRemoteClean, "p2", AgentPlacement{Pane: "p1", Agent: "devbox/rem-1", Endpoint: epA, RequireEndpoint: true}, true, 601, nil, hosts); err != nil {
+			t.Fatalf("expected reallocated Herdr pane with cleared tokens and matching SSH transport to succeed, got %v", err)
+		}
+
+		snapPi := herdrSnapshot{
+			Panes: []herdrPane{{ID: "p3", Workspace: "w1", Tab: "t1", Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("pi-a"))}}},
+		}
+		invClearedPi := Inventory{
+			Panes: []Pane{{ID: "p3", PID: 701, Cmd: "node", Agent: "pi", SessionID: ""}},
+		}
+		if _, _, err := verifyHerdrMovePane(snapPi, invClearedPi, "p3", AgentPlacement{Pane: "p3", Agent: "pi-a", NativePID: 701}, false, 0, nil, nil); err == nil {
+			t.Fatal("expected cleared Pi /new pane with empty SessionID to fail verifyHerdrMovePane")
+		}
+
+		snapCodex := herdrSnapshot{
+			Panes: []herdrPane{{ID: "p4", Workspace: "w1", Tab: "t1", Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("codex-a"))}}},
+		}
+		invCodex := Inventory{
+			Panes: []Pane{{ID: "p4", PID: 801, Cmd: "codex", Agent: "codex", SessionID: "codex-a", SessionVerified: false}},
+		}
+		if _, _, err := verifyHerdrMovePane(snapCodex, invCodex, "p4", AgentPlacement{Pane: "p4", Agent: "codex-b", NativePID: 801, ScreenVerified: true}, false, 0, nil, nil); err != nil {
+			t.Fatalf("expected screen-verified Codex thread switch to pass verifyHerdrMovePane, got %v", err)
+		}
+	})
+
+	t.Run("herdr-reallocated-pane-persists-restore-binding-and-rejects-concurrent-second-move", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket herdr fixture")
+		}
+		root := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+		cfgPath := filepath.Join(root, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"devbox\"\ntransport = \"ssh -t devbox\"\nshell = \"posix\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		ep := RemoteEndpointTag(config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"})
+		sockDir, err := os.MkdirTemp("", "r42-herdr-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "herdr.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		var mu sync.Mutex
+		secondMove := false
+		stateSnap := herdrSnapshot{
+			Workspaces: []herdrWorkspace{{ID: "w1", Label: "one"}, {ID: "w2", Label: "two"}},
+			Tabs: []herdrTab{
+				{ID: "t1", Workspace: "w1", Label: "src", Number: 1},
+				{ID: "t2", Workspace: "w2", Label: "dst", Number: 1},
+				{ID: "t3", Workspace: "w2", Label: "other", Number: 2},
+			},
+			Panes: []herdrPane{{
+				ID: "p1", Workspace: "w1", Tab: "t1", Cwd: "/tmp",
+				Tokens: map[string]string{
+					"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("devbox/rem-1")),
+					"ax_endpoint":  ep,
+				},
+			}},
+		}
+		sshProc := herdrProcessInfo{
+			Shell: 500,
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{PID: 601, Name: "ssh", Cmdline: "'ssh' '-t' 'devbox' ''\\''ax'\\''' ''\\''attach'\\''' ''\\''rem-1'\\'''", Cwd: "/tmp", Argv: []string{"ssh", "-t", "devbox", "'ax'", "'attach'", "'rem-1'"}}},
+		}
+		procByPane := map[string]herdrProcessInfo{"p1": sshProc}
+
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var req struct {
+						ID     string         `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if err := json.NewDecoder(c).Decode(&req); err != nil {
+						return
+					}
+					mu.Lock()
+					var res any
+					switch req.Method {
+					case "session.snapshot":
+						res = map[string]any{"snapshot": stateSnap}
+					case "pane.process_info":
+						pid, _ := req.Params["pane_id"].(string)
+						res = map[string]any{"process_info": procByPane[pid]}
+					case "pane.move":
+						pid, _ := req.Params["pane_id"].(string)
+						dest, _ := req.Params["destination"].(map[string]any)
+						tid, _ := dest["tab_id"].(string)
+						var moved herdrPane
+						for i, p := range stateSnap.Panes {
+							if p.ID != pid {
+								continue
+							}
+							newID := p.ID + "-re"
+							p.ID = newID
+							p.Workspace = "w2"
+							p.Tab = tid
+							p.Tokens = map[string]string{}
+							moved = p
+							if secondMove {
+								p.Tab = "t3"
+							}
+							procByPane[newID] = sshProc
+							stateSnap.Panes[i] = p
+							break
+						}
+						res = map[string]any{"move_result": map[string]any{"pane": moved, "changed": true}}
+					case "pane.report_metadata":
+						res = map[string]any{"ok": true}
+					default:
+						res = map[string]any{}
+					}
+					mu.Unlock()
+					_ = json.NewEncoder(c).Encode(map[string]any{"id": req.ID, "result": res})
+				}(conn)
+			}
+		}()
+
+		h := herdr{socket: sock}
+		dst := Location{Instance: sock, SessionID: "w2", Session: "two", WindowID: "t2", Window: "dst"}
+		loc, err := h.PlaceAgent(dst, AgentPlacement{Agent: "devbox/rem-1", Pane: "p1", Title: "dev", Endpoint: ep, RequireEndpoint: true})
+		if err != nil || loc.WindowID != "t2" {
+			t.Fatalf("expected reallocated Herdr move with dropped tokens to succeed, got loc=%+v err=%v", loc, err)
+		}
+		recs, err := EditLocationHistory("herdr:"+sock, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		panes := recs[loc.Key()].Panes
+		if len(panes) != 1 || panes[0].PaneID != "p1-re" || panes[0].SessionID != "devbox/rem-1" || panes[0].Endpoint != ep {
+			t.Fatalf("expected destination Panes to persist reallocated pane p1-re with endpoint %q, got %+v", ep, panes)
+		}
+
+		mu.Lock()
+		secondMove = true
+		stateSnap.Panes[0] = herdrPane{
+			ID: "p1b", Workspace: "w1", Tab: "t1", Cwd: "/tmp",
+			Tokens: map[string]string{
+				"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("devbox/rem-1")),
+				"ax_endpoint":  ep,
+			},
+		}
+		procByPane["p1b"] = sshProc
+		mu.Unlock()
+		if _, err := h.PlaceAgent(dst, AgentPlacement{Agent: "devbox/rem-1", Pane: "p1b", Title: "dev", Endpoint: ep, RequireEndpoint: true}); err == nil {
+			t.Fatal("expected PlaceAgent to fail when post-move snapshot shows pane moved away to t3")
+		}
+	})
+
+	t.Run("desktop-relocate-enforces-session-check-even-when-native-pid-set", func(t *testing.T) {
+		s := desktopSnapshot{
+			Inventory: Inventory{
+				Panes: []Pane{{ID: "t1", PID: 601, Cmd: "node", Agent: "pi", SessionID: "pi-c"}},
+			},
+			terminals: map[string]desktopTerminal{
+				"t1": {Address: "t1", State: "live", Foreground: &struct {
+					PID       int
+					Name, Cwd string
+					Argv      []string
+				}{PID: 601, Name: "node"}, Labels: map[string]string{desktopAgent: "pi-b"}},
+			},
+		}
+		src := Location{Instance: "core", SessionID: "sp1", WindowID: "tb1"}
+		dst := Location{Instance: "core", SessionID: "sp1", WindowID: "tb2"}
+		err := (desktop{}).relocate(s, "t1", src, dst, AgentPlacement{Agent: "pi-b", Pane: "t1", NativePID: 601}, map[string]string{}, nil, "", false)
+		if err == nil {
+			t.Fatal("expected desktop relocate to reject same-PID Pi thread switch from pi-b to pi-c even when NativePID is set")
+		}
+	})
+
+	t.Run("unverified-empty-tag-herdr-pane-keeps-source-unpinned-until-upgrade", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		scope := "herdr:/tmp/r42-empty-tag-unv.sock"
+		locX := Location{Instance: "herdr-1", SessionID: "w1", Session: "one", WindowID: "t1", Window: "x"}
+		locY := Location{Instance: "herdr-1", SessionID: "w1", Session: "one", WindowID: "t2", Window: "y"}
+		now := time.Now().UTC()
+
+		snap1 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		snap1.RecordPaneBinding(Pane{Location: locX, WindowIndex: 1, PaneIndex: 0, ID: "p9", Endpoint: "", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now)
+		if _, err := RememberLocations(snap1); err != nil {
+			t.Fatal(err)
+		}
+
+		snap2 := Inventory{
+			Scope:          scope,
+			Complete:       true,
+			unverifiedTags: map[string]bool{"podbox/rem-1": true},
+			Windows: map[string]LocationRecord{
+				locY.Key(): {Location: locY, WindowIndex: 2, Dirs: []string{"/tmp"}},
+			},
+			Panes: []Pane{
+				{Location: locY, WindowIndex: 2, PaneIndex: 0, ID: "p9", Cmd: "ssh", Tag: "", paneUnverified: true, Cwd: "/tmp"},
+			},
+		}
+		if _, err := RememberLocations(snap2); err != nil {
+			t.Fatal(err)
+		}
+
+		snap3 := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		snap3.RecordPaneBinding(Pane{Location: locY, WindowIndex: 2, PaneIndex: 0, ID: "p9", Endpoint: "ep-a", Cwd: "/tmp"}, "podbox/rem-1", "ssh", false, now.Add(2*time.Second))
+		recs, err := RememberLocations(snap3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eps := recs[locX.Key()].AgentEndpoints["podbox/rem-1"]; !slices.Equal(eps, []string{"ep-a"}) {
+			t.Fatalf("expected empty-tag unverified moved pane p9 to keep tracking and clear wildcard on upgrade, got %q", eps)
+		}
+	})
+
+	t.Run("scrollback-missing-env-on-path-rejected-and-ssh-inline-comment-rejected", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			uuid := "019ff8ea-876e-7941-8aa3-1316b0cd0042"
+			cmds, _, opaque, err := shell.ScrollbackResumeCommands("PATH=/does-not-exist-ax-r42 env -P /opt/bin codex resume " + uuid)
+			if err != nil || len(cmds) != 0 || opaque {
+				t.Fatalf("expected missing env on PATH to emit no commands with opaque=false, got cmds=%q opaque=%v err=%v", cmds, opaque, err)
+			}
+		}
+		sHost := config.Host{Name: "devbox", Transport: "ssh -t host-b", Shell: "posix"}
+		for _, start := range []string{
+			`'ssh' '-o' 'SessionType=none # local option' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' '-o' 'SessionType="none" # comment' 'host-a' 'ax' 'attach' 'rem-1'`,
+			`'ssh' '-o' "SessionType='subsystem' # comment" 'host-a' 'ax' 'attach' 'rem-1'`,
 		} {
 			if startHasForeignRemoteAttach(start, "ssh", "rem-1", []config.Host{sHost}, "devbox") {
 				t.Fatalf("expected %q to be rejected by startHasForeignRemoteAttach", start)

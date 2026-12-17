@@ -471,7 +471,19 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 			return false
 		}
 		p, found := SessionPane(now.Panes, a.Agent)
-		return found && p.ID == id
+		if found && p.ID == id {
+			return true
+		}
+		if !launched && a.ScreenVerified && a.NativePID > 0 {
+			if t, exists := now.terminals[id]; exists && t.Foreground != nil && t.Foreground.PID == a.NativePID {
+				for _, pane := range now.Panes {
+					if pane.ID == id && !pane.SessionVerified && isCodexPaneForConfig(pane, nil, cfg.Harnesses) {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	}
 	s, err = d.waitLocation(id, func(now desktopSnapshot) bool {
 		if now.shown[id].Key() != dst.Key() {
@@ -618,20 +630,39 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 	if !ok || t.Foreground == nil {
 		return errors.New("Herdr Desktop agent process disappeared")
 	}
-	if a.NativePID != 0 {
-		if t.Foreground.PID != a.NativePID {
-			return errors.New("Herdr Desktop agent process changed")
+	verifyDesktopLocal := func(snap desktopSnapshot, fgPID int) bool {
+		if p, identified := SessionPane(snap.Panes, agent); identified && p.ID == id {
+			return true
 		}
-	} else if strings.Contains(agent, "/") {
-		if a.Endpoint != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != a.Endpoint {
-			return errors.New("Herdr Desktop agent terminal endpoint changed")
+		for _, p := range snap.Panes {
+			if p.ID != id {
+				continue
+			}
+			if a.ScreenVerified && !p.SessionVerified && isCodexPaneForConfig(p, nil, nil) && a.NativePID > 0 && fgPID == a.NativePID {
+				return true
+			}
+			if p.SessionID != "" && p.SessionID != agent {
+				return false
+			}
+			if p.Agent == "pi" || p.Agent == "opencode" {
+				return false
+			}
 		}
-		if p, identified := liveSessionPaneForEndpointHosts(s.Inventory, agent, wantEP, endpointChanged, hosts); !identified || p.ID != id {
-			return errors.New("cannot verify the Herdr Desktop agent process")
-		}
-	} else if p, identified := SessionPane(s.Panes, agent); !identified || p.ID != id {
 		entry := live.Snapshot()[agent]
-		if t.Foreground.PID != entry.PID || !live.Running(entry) {
+		return fgPID == entry.PID && live.Running(entry)
+	}
+	if a.NativePID != 0 && t.Foreground.PID != a.NativePID {
+		return errors.New("Herdr Desktop agent process changed")
+	}
+	if agent != "" {
+		if strings.Contains(agent, "/") {
+			if a.Endpoint != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != a.Endpoint {
+				return errors.New("Herdr Desktop agent terminal endpoint changed")
+			}
+			if p, identified := liveSessionPaneForEndpointHosts(s.Inventory, agent, wantEP, endpointChanged, hosts); !identified || p.ID != id {
+				return errors.New("cannot verify the Herdr Desktop agent process")
+			}
+		} else if !verifyDesktopLocal(s, t.Foreground.PID) {
 			return errors.New("cannot verify the Herdr Desktop agent process")
 		}
 	}
@@ -659,16 +690,13 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 		if !stillExists || pt.Foreground == nil || pt.Foreground.PID != t.Foreground.PID {
 			return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
 		}
-		if a.NativePID == 0 && agent != "" {
+		if agent != "" {
 			if strings.Contains(agent, "/") {
 				if p, identified := liveSessionPaneForEndpointHosts(parked.Inventory, agent, wantEP, endpointChanged, hosts); !identified || p.ID != id {
 					return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
 				}
-			} else if p, identified := SessionPane(parked.Panes, agent); !identified || p.ID != id {
-				entry := live.Snapshot()[agent]
-				if pt.Foreground.PID != entry.PID || !live.Running(entry) {
-					return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
-				}
+			} else if !verifyDesktopLocal(parked, pt.Foreground.PID) {
+				return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
 			}
 		}
 	}

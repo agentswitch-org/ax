@@ -1747,7 +1747,7 @@ func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location,
 	return h.placeAgentOpts(dst, a, focus, false)
 }
 
-func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a AgentPlacement, postMove bool, expectedPID int) (herdrPane, Pane, error) {
+func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a AgentPlacement, postMove bool, expectedPID int, harnesses []config.Harness, hosts []config.Host) (herdrPane, Pane, error) {
 	var src herdrPane
 	foundRaw := false
 	for _, p := range snap.Panes {
@@ -1782,8 +1782,14 @@ func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a Age
 	rawTag := herdrSession(src.Tokens)
 	rawEP := strings.TrimSpace(src.Tokens["ax_endpoint"])
 	if strings.Contains(a.Agent, "/") {
+		if a.Endpoint != "" && rawEP != "" && rawEP != a.Endpoint {
+			return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
+		}
+		if a.Endpoint != "" && livePane.Endpoint != "" && livePane.Endpoint != a.Endpoint {
+			return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
+		}
 		if postMove && paneID != a.Pane && rawTag == "" {
-			if expectedPID <= 0 || !foundLive || livePane.PID != expectedPID || livePane.Shell() {
+			if expectedPID <= 0 || !foundLive || livePane.PID != expectedPID || livePane.Shell() || !herdrPaneMatchesRemoteTransport(livePane, a.Agent, hosts) {
 				return herdrPane{}, Pane{}, errors.New("cannot verify moved Herdr remote pane")
 			}
 			return src, livePane, nil
@@ -1791,33 +1797,28 @@ func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a Age
 		if rawTag != a.Agent {
 			return herdrPane{}, Pane{}, errors.New("Herdr pane Session identity changed before move")
 		}
-		if a.Endpoint != "" {
-			if a.RequireEndpoint {
-				if rawEP != a.Endpoint {
-					return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
-				}
-			} else if rawEP != "" && rawEP != a.Endpoint {
-				return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
-			}
+		if a.Endpoint != "" && a.RequireEndpoint && (rawEP != a.Endpoint || livePane.Endpoint != a.Endpoint) {
+			return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
 		}
 		if !foundLive || livePane.SessionID != a.Agent {
 			return herdrPane{}, Pane{}, errors.New("cannot verify Herdr remote pane before move")
 		}
-		if a.Endpoint != "" {
-			if a.RequireEndpoint && livePane.Endpoint != a.Endpoint {
-				return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
-			}
-			if !a.RequireEndpoint && livePane.Endpoint != "" && livePane.Endpoint != a.Endpoint {
-				return herdrPane{}, Pane{}, errors.New("Herdr pane endpoint changed before move")
-			}
+		return src, livePane, nil
+	}
+	if !foundLive || livePane.Shell() {
+		return herdrPane{}, Pane{}, errors.New("cannot verify Herdr pane process before move")
+	}
+	if livePane.SessionID == a.Agent {
+		return src, livePane, nil
+	}
+	if livePane.SessionID != "" {
+		if a.ScreenVerified && !livePane.SessionVerified && isCodexPaneForConfig(livePane, nil, harnesses) && a.NativePID > 0 && livePane.PID == a.NativePID {
+			return src, livePane, nil
 		}
-		return src, livePane, nil
-	}
-	if foundLive && livePane.SessionID == a.Agent {
-		return src, livePane, nil
-	}
-	if foundLive && livePane.SessionID != "" && livePane.SessionID != a.Agent {
 		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
+	}
+	if isOpenCodePaneForConfig(livePane, nil, harnesses) || isFormatPaneForConfig(livePane, nil, harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
+		return herdrPane{}, Pane{}, errors.New("Herdr pane has no active Session")
 	}
 	if rawTag != "" && rawTag != a.Agent {
 		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
@@ -1834,8 +1835,9 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		return Location{}, err
 	}
 	var inv Inventory
+	var preCfg config.Config
 	if a.Pane != "" {
-		inv, err = h.inventoryFromSnapshot(snap)
+		inv, _, _, preCfg, err = h.inventoryFromSnapshotTargetLast(snap, "", true)
 		if err != nil {
 			return Location{}, err
 		}
@@ -1868,7 +1870,7 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 			return Location{}, err
 		}
 	} else {
-		preSrc, preLive, vErr := verifyHerdrMovePane(snap, inv, a.Pane, a, false, 0)
+		preSrc, preLive, vErr := verifyHerdrMovePane(snap, inv, a.Pane, a, false, 0, preCfg.Harnesses, hostreg.Merge(preCfg.Hosts))
 		if vErr != nil {
 			return Location{}, vErr
 		}
@@ -1917,8 +1919,9 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	if err != nil {
 		return Location{}, err
 	}
+	var postCfg config.Config
 	if a.Pane != "" {
-		inv, err = h.inventoryFromSnapshot(snap)
+		inv, _, _, postCfg, err = h.inventoryFromSnapshotTargetLast(snap, "", true)
 		if err != nil {
 			return Location{}, err
 		}
@@ -1931,10 +1934,14 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		return Location{}, fmt.Errorf("Herdr destination disappeared after placement")
 	}
 	var postSrc herdrPane
+	var postLive Pane
 	if a.Pane != "" {
-		postSrc, _, err = verifyHerdrMovePane(snap, inv, pane.ID, a, true, preMovePID)
+		postSrc, postLive, err = verifyHerdrMovePane(snap, inv, pane.ID, a, true, preMovePID, postCfg.Harnesses, hostreg.Merge(postCfg.Hosts))
 		if err != nil {
 			return Location{}, err
+		}
+		if postSrc.Workspace != pane.Workspace || postSrc.Tab != pane.Tab {
+			return Location{}, fmt.Errorf("Herdr pane %s moved away from destination before confirmation", pane.ID)
 		}
 	}
 	if a.Agent == "" {
@@ -1948,8 +1955,17 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		} else if err := h.tagPreservingEndpoint(pane.ID, a.Agent); err != nil {
 			return record.Location, err
 		}
+		ep := cmp.Or(strings.TrimSpace(postSrc.Tokens["ax_endpoint"]), preMoveEP)
+		inv.RecordPaneBinding(Pane{
+			Location: record.Location,
+			ID:       pane.ID,
+			Cwd:      cmp.Or(postLive.Cwd, postSrc.Cwd, a.Dir),
+			Title:    cmp.Or(postLive.Title, a.Title),
+			Endpoint: ep,
+		}, a.Agent, cmp.Or(a.Harness, postLive.Agent), a.Yolo, time.Now().UTC())
+	} else {
+		inv.add(record.Location, a.Agent)
 	}
-	inv.add(record.Location, a.Agent)
 	_, err = RememberLocations(inv)
 	return record.Location, err
 }

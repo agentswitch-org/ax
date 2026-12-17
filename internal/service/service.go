@@ -2539,11 +2539,14 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 	}
 	if placer, ok := m.(mux.AgentPlacer); ok {
 		req := mux.AgentPlacement{
-			Agent:     key,
-			Pane:      livePane.ID,
-			NativePID: livePane.PID,
-			Title:     view.WindowTitle(sess, mux.BackendName(m, cfg)),
-			Dir:       sess.Dir,
+			Agent:           key,
+			Pane:            livePane.ID,
+			NativePID:       livePane.PID,
+			Endpoint:        livePane.Endpoint,
+			RequireEndpoint: livePane.Endpoint != "",
+			ScreenVerified:  livePane.ScreenObserved && livePane.ScreenThreadID == key,
+			Title:           view.WindowTitle(sess, mux.BackendName(m, cfg)),
+			Dir:             sess.Dir,
 		}
 		if livePane.ID == "" {
 			if locators[key] != "" || s.wasRecentlyOpened(key) {

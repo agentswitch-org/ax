@@ -2158,8 +2158,38 @@ func sshOptionDisablesCommand(opt string) bool {
 		return s
 	}
 	key := strings.ToLower(unquote(trimmed[:idx]))
-	val := strings.ToLower(unquote(strings.TrimLeft(trimmed[idx:], "= \t")))
-	return key == "sessiontype" && (val == "none" || val == "subsystem")
+	if key != "sessiontype" {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimLeft(trimmed[idx:], "= \t"))
+	if rest == "" {
+		return false
+	}
+	var val, tail string
+	if rest[0] == '"' || rest[0] == '\'' {
+		q := rest[0]
+		end := strings.IndexByte(rest[1:], q)
+		if end < 0 {
+			return false
+		}
+		val = rest[1 : 1+end]
+		tail = rest[2+end:]
+	} else {
+		if sp := strings.IndexAny(rest, " \t"); sp >= 0 {
+			val = rest[:sp]
+			tail = rest[sp:]
+		} else {
+			val = rest
+		}
+	}
+	if tail != "" {
+		trimmedTail := strings.TrimSpace(tail)
+		if trimmedTail != "" && (!strings.HasPrefix(trimmedTail, "#") || (tail[0] != ' ' && tail[0] != '\t')) {
+			return false
+		}
+	}
+	val = strings.ToLower(strings.TrimSpace(val))
+	return val == "none" || val == "subsystem"
 }
 
 func sshRemoteCommandArgs(argv []string) []string {
