@@ -515,6 +515,30 @@ func herdrCmdMatchesAgent(pane Pane, reportedAgent string, names map[string]bool
 	return false
 }
 
+func herdrPaneCmdSessionID(pane Pane, names map[string]bool, harnesses []config.Harness) string {
+	if pane.PID > 0 {
+		if argv := processArgvFn(pane.PID); len(argv) > 0 {
+			if sid := sessionIDFromArgvForConfig(argv, names, harnesses); sid != "" {
+				return sid
+			}
+		}
+	}
+	if sid := sessionIDFromCmdForConfig(pane.Start, names, harnesses); sid != "" {
+		return sid
+	}
+	if pane.PID > 0 && semverBinaryName(normalizeExecBase(pane.Cmd)) && herdrCmdMatchesAgent(pane, "claude", names) {
+		if cmds, err := shell.Commands(pane.Start); err == nil && len(cmds) > 0 {
+			args := unwrapEnvFields(cmds[len(cmds)-1])
+			if len(args) > 1 && semverBinaryName(normalizeExecBase(args[0])) {
+				if sid, ok := sessionIDFromFlagArgsForConfig("claude", false, args[1:], harnesses, false); ok && sid != "" {
+					return sid
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func herdrPaneMatchesRemoteTransportStatus(pane Pane, agent string, hosts []config.Host) (matched bool, unverified bool) {
 	hostName, remoteID, isRem := strings.Cut(agent, "/")
 	if !isRem || hostName == "" || remoteID == "" {
@@ -633,7 +657,7 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 		}
 		return pane
 	}
-	cmdID := sessionIDFromCmd(pane.Start, names)
+	cmdID := herdrPaneCmdSessionID(pane, names, nil)
 	if entry, ok := running[tag]; ok && live.Running(entry) && (pane.PID == 0 || pane.PID == entry.PID) && (cmdID == "" || cmdID == tag) {
 		pane.Tag = tag
 		if pane.PID == 0 {
@@ -1190,7 +1214,7 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 			return probe[0].SessionID == agent, false
 		}
 	}
-	cmdID := sessionIDFromCmdForConfig(pane.Start, names, harnesses)
+	cmdID := herdrPaneCmdSessionID(pane, names, harnesses)
 	if cmdID != "" {
 		return cmdID == agent, false
 	}

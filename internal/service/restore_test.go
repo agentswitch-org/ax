@@ -3816,3 +3816,92 @@ func TestCodexRoundTwentyHardeningService(t *testing.T) {
 		t.Fatalf("expected bash -n +n -c to clear noexec and select newer B over older A, got %+v", planPlusN.Restorable)
 	}
 }
+
+func TestCodexRoundTwentyOneHardeningService(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	repo := t.TempDir()
+	cfg := config.Default()
+	idA := "019aa555-1111-7222-8333-444444444441"
+	idB := "019bb555-1111-7222-8333-444444444442"
+	curW := mux.Location{Instance: "200:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    "tmux:/tmp/round21-scrollback.sock",
+				Complete: true,
+				Origin:   curW,
+				Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+				DeadPanes: []mux.Pane{
+					{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 9401, Dead: true},
+				},
+			},
+		},
+		scrollbacks: map[string]string{},
+	}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        rm,
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{
+				{Details: session.Details{ID: idA, Harness: "codex", Dir: repo, Title: "Migration", Name: "Work"}},
+				{Details: session.Details{ID: idB, Harness: "codex", Dir: repo, Title: "Migration"}},
+			}
+		},
+	})
+
+	rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Migration\nuser@host % "
+	planRenamed, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planRenamed.Restorable) != 0 {
+		t.Fatalf("expected AX rename of A not to hide A's native title Migration from ambiguity check, got %+v", planRenamed.Restorable)
+	}
+
+	for _, prompt := range []string{"[/work]$ ", "[~/repo]$ "} {
+		rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n" + prompt + "codex resume " + idB + "\n"
+		planBracketDir, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planBracketDir.Restorable) != 1 || planBracketDir.Restorable[0].SessionID != idB {
+			t.Fatalf("prompt=%q: expected bracketed working-directory prompt to select newer B, got %+v", prompt, planBracketDir.Restorable)
+		}
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n[INFO] /tmp $ codex resume " + idB + "\n"
+	planInfoPath, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planInfoPath.Restorable) != 1 || planInfoPath.Restorable[0].SessionID != idA {
+		t.Fatalf("expected [INFO] /tmp $ log line not to override real resume A, got %+v", planInfoPath.Restorable)
+	}
+
+	for _, cmd := range []string{
+		"$ sh -c 'command set -n; codex resume " + idB + "'\n$ ",
+		"$ sh -c 'command -p set -n; codex resume " + idB + "'\n$ ",
+		"$ sh -c '{ set -n; }; codex resume " + idB + "'\n$ ",
+	} {
+		rm.scrollbacks["%10"] = cmd
+		planNoexec, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planNoexec.Restorable) != 0 {
+			t.Fatalf("cmd=%q: expected command/block set -n not to select B, got %+v", cmd, planNoexec.Restorable)
+		}
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n$ sh -c '(set -n); codex resume " + idB + "'\n$ "
+	planSubshell, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planSubshell.Restorable) != 1 || planSubshell.Restorable[0].SessionID != idB {
+		t.Fatalf("expected subshell (set -n) not to hide parent codex resume B, got %+v", planSubshell.Restorable)
+	}
+}

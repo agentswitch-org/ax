@@ -1983,8 +1983,16 @@ func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
 			return false
 		}
 	}
-	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.Contains(trimmed, "@") {
-		return false
+	for idx, f := range fields {
+		if strings.HasPrefix(f, "[") && strings.HasSuffix(f, "]") && !strings.Contains(f, "@") {
+			if strings.HasSuffix(prefix, " ") || idx != len(fields)-1 {
+				return false
+			}
+			inner := f[1 : len(f)-1]
+			if !(strings.HasPrefix(inner, "/") || strings.HasPrefix(inner, "~")) {
+				return false
+			}
+		}
 	}
 	if strings.HasSuffix(prefix, " ") {
 		return strings.ContainsAny(trimmed, "@~/")
@@ -2219,11 +2227,12 @@ func matchUniqueCodexTitleCandidates(
 			if !sameCleanPath(s.Dir, cwd) {
 				continue
 			}
-			label := cmp.Or(s.Name, s.Title)
-			if label == title {
-				positiveIDs[id] = true
-				conflictIDs[id] = true
-				matched = id
+			for _, label := range []string{s.Title, s.Name} {
+				if label != "" && label == title {
+					positiveIDs[id] = true
+					conflictIDs[id] = true
+					matched = id
+				}
 			}
 		}
 		var prefix string
@@ -2245,12 +2254,13 @@ func matchUniqueCodexTitleCandidates(
 			if !sameCleanPath(s.Dir, cwd) {
 				continue
 			}
-			label := cmp.Or(s.Name, s.Title)
-			if strings.HasPrefix(label, prefix) {
-				conflictIDs[id] = true
-				if nRunes >= 6 {
-					positiveIDs[id] = true
-					matched = id
+			for _, label := range []string{s.Title, s.Name} {
+				if label != "" && strings.HasPrefix(label, prefix) {
+					conflictIDs[id] = true
+					if nRunes >= 6 {
+						positiveIDs[id] = true
+						matched = id
+					}
 				}
 			}
 		}

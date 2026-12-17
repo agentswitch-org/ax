@@ -149,8 +149,31 @@ func shellDashCScript(argv []string) (string, bool, bool) {
 
 func callEnablesNoexec(argv []string) bool {
 	i := 0
-	for i < len(argv) && filepath.Base(argv[i]) == "builtin" {
-		i++
+	for i < len(argv) {
+		base := filepath.Base(argv[i])
+		if base == "builtin" {
+			i++
+			continue
+		}
+		if base == "command" {
+			i++
+			for i < len(argv) {
+				arg := argv[i]
+				if arg == "--" {
+					i++
+					break
+				}
+				if !strings.HasPrefix(arg, "-") || arg == "-" {
+					break
+				}
+				if strings.ContainsAny(arg[1:], "vV") {
+					return false
+				}
+				i++
+			}
+			continue
+		}
+		break
 	}
 	if i >= len(argv) || filepath.Base(argv[i]) != "set" {
 		return false
@@ -217,43 +240,61 @@ func isSafeScrollbackResumeSyntax(source string, depth int) bool {
 		return false
 	}
 	safe := true
-	stopped := false
-	syntax.Walk(file, func(node syntax.Node) bool {
-		if !safe || stopped {
-			return false
+	var walkStmt func(stmt *syntax.Stmt, stopped *bool)
+	var walkCmd func(cmd syntax.Command, stopped *bool)
+	walkStmt = func(stmt *syntax.Stmt, stopped *bool) {
+		if !safe || *stopped || stmt == nil || stmt.Cmd == nil {
+			return
 		}
-		switch node := node.(type) {
+		walkCmd(stmt.Cmd, stopped)
+	}
+	walkCmd = func(cmd syntax.Command, stopped *bool) {
+		if !safe || *stopped || cmd == nil {
+			return
+		}
+		switch node := cmd.(type) {
 		case *syntax.BinaryCmd:
 			switch node.Op {
 			case syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
 				safe = false
-				return false
+				return
 			case syntax.AndStmt:
 				if !isSafePreResumeStmt(node.X) {
 					safe = false
-					return false
+					return
 				}
 			}
-			return true
+			walkStmt(node.X, stopped)
+			walkStmt(node.Y, stopped)
+		case *syntax.Block:
+			for _, s := range node.Stmts {
+				walkStmt(s, stopped)
+			}
+		case *syntax.Subshell:
+			subStopped := false
+			for _, s := range node.Stmts {
+				walkStmt(s, &subStopped)
+			}
 		case *syntax.CallExpr:
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {
 				argv[i] = literalWord(word)
 			}
 			if callEnablesNoexec(argv) {
-				stopped = true
-				return false
+				*stopped = true
+				return
 			}
 			if nested, ok := nestedShellScriptArg(argv); ok {
 				if !isSafeScrollbackResumeSyntax(nested, depth+1) {
 					safe = false
-					return false
 				}
 			}
-			return false
 		}
-		return true
-	})
+	}
+	stopped := false
+	for _, s := range file.Stmts {
+		walkStmt(s, &stopped)
+	}
 	return safe
 }
 
@@ -342,14 +383,31 @@ func rawCommands(source string, depth int) ([][]string, error) {
 		return nil, err
 	}
 	var result [][]string
-	stopped := false
-	syntax.Walk(file, func(node syntax.Node) bool {
-		if err != nil || stopped {
-			return false
+	var walkStmt func(stmt *syntax.Stmt, stopped *bool)
+	var walkCmd func(cmd syntax.Command, stopped *bool)
+	walkStmt = func(stmt *syntax.Stmt, stopped *bool) {
+		if err != nil || *stopped || stmt == nil || stmt.Cmd == nil {
+			return
 		}
-		switch node := node.(type) {
-		case *syntax.File, *syntax.Stmt, *syntax.BinaryCmd, *syntax.Block, *syntax.Subshell:
-			return true
+		walkCmd(stmt.Cmd, stopped)
+	}
+	walkCmd = func(cmd syntax.Command, stopped *bool) {
+		if err != nil || *stopped || cmd == nil {
+			return
+		}
+		switch node := cmd.(type) {
+		case *syntax.BinaryCmd:
+			walkStmt(node.X, stopped)
+			walkStmt(node.Y, stopped)
+		case *syntax.Block:
+			for _, s := range node.Stmts {
+				walkStmt(s, stopped)
+			}
+		case *syntax.Subshell:
+			subStopped := false
+			for _, s := range node.Stmts {
+				walkStmt(s, &subStopped)
+			}
 		case *syntax.CallExpr:
 			argv := make([]string, 0, len(node.Assigns)+len(node.Args))
 			for _, as := range node.Assigns {
@@ -365,13 +423,16 @@ func rawCommands(source string, depth int) ([][]string, error) {
 				argv = append(argv, literalWord(word))
 			}
 			if callEnablesNoexec(argv) {
-				stopped = true
-				return false
+				*stopped = true
+				return
 			}
 			result, err = rawArgvCommands(argv, depth, result)
 		}
-		return false
-	})
+	}
+	stopped := false
+	for _, s := range file.Stmts {
+		walkStmt(s, &stopped)
+	}
 	return result, err
 }
 
@@ -423,27 +484,47 @@ func commands(source string, depth int) ([][]string, error) {
 		return nil, err
 	}
 	var result [][]string
-	stopped := false
-	syntax.Walk(file, func(node syntax.Node) bool {
-		if err != nil || stopped {
-			return false
+	var walkStmt func(stmt *syntax.Stmt, stopped *bool)
+	var walkCmd func(cmd syntax.Command, stopped *bool)
+	walkStmt = func(stmt *syntax.Stmt, stopped *bool) {
+		if err != nil || *stopped || stmt == nil || stmt.Cmd == nil {
+			return
 		}
-		switch node := node.(type) {
-		case *syntax.File, *syntax.Stmt, *syntax.BinaryCmd, *syntax.Block, *syntax.Subshell:
-			return true
+		walkCmd(stmt.Cmd, stopped)
+	}
+	walkCmd = func(cmd syntax.Command, stopped *bool) {
+		if err != nil || *stopped || cmd == nil {
+			return
+		}
+		switch node := cmd.(type) {
+		case *syntax.BinaryCmd:
+			walkStmt(node.X, stopped)
+			walkStmt(node.Y, stopped)
+		case *syntax.Block:
+			for _, s := range node.Stmts {
+				walkStmt(s, stopped)
+			}
+		case *syntax.Subshell:
+			subStopped := false
+			for _, s := range node.Stmts {
+				walkStmt(s, &subStopped)
+			}
 		case *syntax.CallExpr:
 			argv := make([]string, len(node.Args))
 			for i, word := range node.Args {
 				argv[i] = literalWord(word)
 			}
 			if callEnablesNoexec(argv) {
-				stopped = true
-				return false
+				*stopped = true
+				return
 			}
 			result, err = argvCommands(argv, depth, result)
 		}
-		return false
-	})
+	}
+	stopped := false
+	for _, s := range file.Stmts {
+		walkStmt(s, &stopped)
+	}
 	return result, err
 }
 

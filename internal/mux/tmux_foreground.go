@@ -255,12 +255,17 @@ func applyTmuxForegroundListingForConfig(p *Pane, listing string, names map[stri
 }
 
 func applyTmuxForegroundListingStatusForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) bool {
-	ambig, _ := applyTmuxForegroundListingFullForConfig(p, listing, names, harnesses, attach)
+	ambig, _, _ := applyTmuxForegroundListingDetailForConfig(p, listing, names, harnesses, attach)
 	return ambig
 }
 
 func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) (bool, []string) {
-	pid, name, fgArgs, fgArgv, ambiguous, interpUnverified, unvCandidates := foregroundClientStatusForConfig(listing, p.Cmd, p.Tag, names, harnesses, attach)
+	ambig, unv, _ := applyTmuxForegroundListingDetailForConfig(p, listing, names, harnesses, attach)
+	return ambig, unv
+}
+
+func applyTmuxForegroundListingDetailForConfig(p *Pane, listing string, names map[string]bool, harnesses []config.Harness, attach string) (bool, []string, bool) {
+	pid, name, fgArgs, fgArgv, ambiguous, interpUnverified, expiredPi, unvCandidates := foregroundClientStatusForConfig(listing, p.Cmd, p.Tag, names, harnesses, attach)
 	if name == "" {
 		if attach == "" && !p.Shell() {
 			p.fgRejected = true
@@ -272,7 +277,7 @@ func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[
 			}
 			unverified = append(unverified, unvCandidates...)
 		}
-		return ambiguous, unverified
+		return ambiguous, unverified, expiredPi
 	}
 	p.fgRejected = false
 	origOpenCode := isOpenCodePaneForConfig(*p, names, harnesses)
@@ -299,7 +304,16 @@ func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[
 				return false
 			}
 			entry, ok := live.Lookup(p.Tag)
-			return ok && live.Running(entry) && entry.PID == p.PID
+			if !ok || !live.Running(entry) || entry.PID != p.PID {
+				return false
+			}
+			if launchID := sessionIDFromCmdForConfig(entry.Cmd, names, harnesses); launchID != "" && len(fgArgv) > 0 && fgSessionID == "" {
+				return false
+			}
+			if len(fgArgv) == 0 && !registeredEntryMatchesFlattenedArgs(entry.Cmd, fgArgs) {
+				return false
+			}
+			return true
 		}
 		verified := false
 		if nowOpenCode {
@@ -346,7 +360,7 @@ func applyTmuxForegroundListingFullForConfig(p *Pane, listing string, names map[
 			p.SessionID, p.AgentName = p.Tag, host+" · "+label
 		}
 	}
-	return false, unverified
+	return false, unverified, expiredPi
 }
 
 func runPSForTTYs(ttys []string, withTTYCol bool) (string, error) {
@@ -401,6 +415,11 @@ func inspectTmuxForegroundBatch(panes []Pane, ttys []string, names map[string]bo
 }
 
 func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[string]bool, harnesses []config.Harness, hosts []config.Host) map[string]bool {
+	unv, _ := inspectTmuxForegroundBatchStatusForConfig(panes, ttys, names, harnesses, hosts)
+	return unv
+}
+
+func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, names map[string]bool, harnesses []config.Harness, hosts []config.Host) (map[string]bool, bool) {
 	type pending struct {
 		idx           int
 		tty           string
@@ -414,6 +433,7 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 	seen := map[string]bool{}
 	var ttyArgs []string
 	var unverified map[string]bool
+	expiredPi := false
 	markUnverified := func(tag string) {
 		if tag == "" {
 			return
@@ -432,7 +452,10 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 			}
 			return
 		}
-		ambig, unvIDs := applyTmuxForegroundListingFullForConfig(&panes[w.idx], listing, names, harnesses, w.attach)
+		ambig, unvIDs, rowExpiredPi := applyTmuxForegroundListingDetailForConfig(&panes[w.idx], listing, names, harnesses, w.attach)
+		if rowExpiredPi {
+			expiredPi = true
+		}
 		for _, id := range unvIDs {
 			markUnverified(id)
 		}
@@ -468,7 +491,7 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 		}
 	}
 	if len(want) == 0 {
-		return unverified
+		return unverified, expiredPi
 	}
 	var retry []pending
 	if len(ttyArgs) == 1 {
@@ -506,7 +529,7 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 		retry = want
 	}
 	if len(retry) == 0 {
-		return unverified
+		return unverified, expiredPi
 	}
 	byTTY := map[string]string{}
 	byErr := map[string]bool{}
@@ -536,7 +559,7 @@ func inspectTmuxForegroundBatchForConfig(panes []Pane, ttys []string, names map[
 		}
 		applyPending(w, listing)
 	}
-	return unverified
+	return unverified, expiredPi
 }
 
 func harnessNameForExec(cmd string, harnesses []config.Harness) string {
@@ -815,7 +838,7 @@ func foregroundClient(listing, paneCmd string, names map[string]bool, attach str
 }
 
 func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string) {
-	pid, agent, _, _, _, _, _ := foregroundClientStatusForConfig(listing, paneCmd, "", names, harnesses, attach)
+	pid, agent, _, _, _, _, _, _ := foregroundClientStatusForConfig(listing, paneCmd, "", names, harnesses, attach)
 	return pid, agent
 }
 
@@ -830,12 +853,38 @@ func isOpenCodeHarnessName(name string, harnesses []config.Harness) bool {
 	return buildFormatHarnessMatcher(harnesses, "opencode").names[name]
 }
 
-func harnessFromRegisteredPID(paneTag string, pid int, names map[string]bool, harnesses []config.Harness) string {
+func registeredEntryMatchesFlattenedArgs(entryCmd, rawArgs string) bool {
+	cmds, err := shell.Commands(entryCmd)
+	if err != nil || len(cmds) == 0 {
+		return false
+	}
+	launchArgs := unwrapEnvFields(cmds[len(cmds)-1])
+	if len(launchArgs) == 0 {
+		return false
+	}
+	trimmedRaw := strings.TrimSpace(rawArgs)
+	if trimmedRaw == "" {
+		return false
+	}
+	if trimmedRaw == strings.Join(launchArgs, " ") {
+		return true
+	}
+	firstTok, rest, _ := strings.Cut(trimmedRaw, " ")
+	if filepath.Base(firstTok) != filepath.Base(launchArgs[0]) {
+		return false
+	}
+	return strings.TrimSpace(rest) == strings.Join(launchArgs[1:], " ")
+}
+
+func harnessFromRegisteredPID(paneTag string, pid int, rawArgs string, names map[string]bool, harnesses []config.Harness) string {
 	if paneTag == "" || strings.Contains(paneTag, "/") || pid <= 0 {
 		return ""
 	}
 	entry, ok := live.Lookup(paneTag)
 	if !ok || entry.PID != pid || !live.Running(entry) {
+		return ""
+	}
+	if !registeredEntryMatchesFlattenedArgs(entry.Cmd, rawArgs) {
 		return ""
 	}
 	cmds, err := shell.Commands(entry.Cmd)
@@ -876,7 +925,7 @@ func isClaudeVersionedForeground(argv0 string, pid int, harnesses []config.Harne
 	return isClaudeVersionedPath(argv0)
 }
 
-func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, []string, bool, bool, []string) {
+func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, []string, bool, bool, bool, []string) {
 	if harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
 			harnesses = cfg.Harnesses
@@ -888,6 +937,7 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 	var fgArgv []string
 	ambiguous := false
 	interpUnverified := false
+	expiredPi := false
 	var matchedCandidates []string
 	var unvCandidates []string
 	addUnique := func(dst *[]string, id string) {
@@ -896,7 +946,20 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 		}
 	}
 	spacedConfigured := hasSpacedInterpreterScript(harnesses)
-	collectRowCandidates := func(dst *[]string, rawArgs string, argv []string, exactArgv bool) {
+	collectRowCandidates := func(dst *[]string, rowPID int, rawArgs string, argv []string, exactArgv bool) {
+		if rowPID > 0 {
+			if ocID, _ := live.OpenCodeRoute(rowPID); ocID != "" {
+				addUnique(dst, ocID)
+			}
+			if launch, active, fresh := live.PiRouteStatus(rowPID); launch != "" {
+				if active != "" {
+					addUnique(dst, active)
+				}
+				if !fresh {
+					expiredPi = true
+				}
+			}
+		}
 		if exactArgv {
 			addUnique(dst, sessionIDFromArgvForConfig(argv, names, harnesses))
 			return
@@ -924,6 +987,9 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 		n, err := strconv.Atoi(f[1])
 		if err != nil || n <= 0 {
 			continue
+		}
+		if launch, _, fresh := live.PiRouteStatus(n); launch != "" && !fresh {
+			expiredPi = true
 		}
 		rawArgs := strings.TrimSpace(f[4])
 		var argv []string
@@ -974,7 +1040,7 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 					} else if hName := harnessNameForExec(paneCmd, harnesses); hName != "" {
 						name = hName
 					}
-				} else if reg := harnessFromRegisteredPID(paneTag, n, names, harnesses); reg != "" {
+				} else if reg := harnessFromRegisteredPID(paneTag, n, rawArgs, names, harnesses); reg != "" {
 					name = reg
 				} else if ocID, _ := live.OpenCodeRoute(n); ocID != "" && idx >= 0 && filepath.Base(a) == paneCmd {
 					if hName := matchInterpreterScriptHarness(a, names, harnesses); isOpenCodeHarnessName(hName, harnesses) {
@@ -1000,7 +1066,7 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 					}
 					if maybeMatch {
 						interpUnverified = true
-						collectRowCandidates(&unvCandidates, rawArgs, argv, false)
+						collectRowCandidates(&unvCandidates, n, rawArgs, argv, false)
 					}
 				}
 			}
@@ -1019,7 +1085,7 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 						if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
 							name = hName
 						}
-					} else if reg := harnessFromRegisteredPID(paneTag, n, names, harnesses); reg != "" {
+					} else if reg := harnessFromRegisteredPID(paneTag, n, rawArgs, names, harnesses); reg != "" {
 						name = reg
 					} else if ocID, _ := live.OpenCodeRoute(n); ocID != "" && idx >= 0 {
 						if hName := matchInterpreterScriptHarness(a, names, harnesses); isOpenCodeHarnessName(hName, harnesses) {
@@ -1037,7 +1103,7 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 						}
 						if maybeMatch {
 							interpUnverified = true
-							collectRowCandidates(&unvCandidates, rawArgs, argv, false)
+							collectRowCandidates(&unvCandidates, n, rawArgs, argv, false)
 						}
 					}
 				}
@@ -1048,7 +1114,7 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 		if name == "" {
 			continue
 		}
-		collectRowCandidates(&matchedCandidates, rawArgs, argv, exactArgv)
+		collectRowCandidates(&matchedCandidates, n, rawArgs, argv, exactArgv)
 		if pid != 0 {
 			ambiguous = true
 			continue
@@ -1064,10 +1130,10 @@ func foregroundClientStatusForConfig(listing, paneCmd, paneTag string, names map
 		for _, id := range unvCandidates {
 			addUnique(&matchedCandidates, id)
 		}
-		return 0, "", "", nil, true, interpUnverified, matchedCandidates
+		return 0, "", "", nil, true, interpUnverified, expiredPi, matchedCandidates
 	}
 	if pid != 0 {
-		return pid, agent, fgArgs, fgArgv, false, false, unvCandidates
+		return pid, agent, fgArgs, fgArgv, false, false, expiredPi, unvCandidates
 	}
-	return 0, "", "", nil, false, interpUnverified, unvCandidates
+	return 0, "", "", nil, false, interpUnverified, expiredPi, unvCandidates
 }

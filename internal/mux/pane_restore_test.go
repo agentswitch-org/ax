@@ -2422,3 +2422,127 @@ func TestCodexRoundTwentyHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundTwentyOneHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("replacement-python-repl-keeping-registered-pid-is-rejected", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		harnesses := []config.Harness{{Name: "py-agent", Format: "pi", Launch: "python3 /opt/agent.py"}}
+		names := map[string]bool{"py-agent": true, "python3": true}
+		if err := live.StartDirect("sess-py-a", pid, "python3 /opt/agent.py --session-id sess-py-a"); err != nil {
+			t.Fatal(err)
+		}
+		p := Pane{ID: "%1", Cmd: "python3", Start: "zsh", Tag: "sess-py-a", SessionID: "sess-py-a", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&p, strconv.Itoa(pid)+" 500 500 python3 -i\n", names, harnesses, "")
+		if p.Agent != "" || p.SessionID != "" || !p.fgRejected {
+			t.Fatalf("expected replacement python3 -i keeping PID not to inherit sess-py-a, got pane=%+v", p)
+		}
+	})
+
+	t.Run("herdr-bare-version-cmdline-uses-exact-argv-to-reject-stale-agent-session", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(pid int) []string {
+			if pid == 555 {
+				return []string{"/home/user/.local/share/claude/versions/2.1.42", "--resume", "sess-b"}
+			}
+			return nil
+		}
+		names := map[string]bool{"claude": true}
+		raw := herdrPane{
+			ID:           "p1",
+			Agent:        "claude",
+			AgentSession: &struct{ Kind, Value string }{Kind: "id", Value: "sess-a"},
+		}
+		info := herdrProcessInfo{
+			Processes: []struct {
+				PID                int
+				Name, Cmdline, Cwd string
+				Argv               []string
+			}{{PID: 555, Name: "2.1.42", Cmdline: "2.1.42 --resume sess-b"}},
+		}
+		pane := herdrInventoryPane(raw, info, names, nil, nil)
+		if pane.Tag == "sess-a" {
+			t.Fatalf("expected herdrInventoryPane not to bind stale sess-a while exact argv runs sess-b, got pane=%+v", pane)
+		}
+		ownsA, _ := herdrPaneOwnsSessionStatus(pane, raw, "sess-a", names, nil, nil, nil)
+		ownsB, _ := herdrPaneOwnsSessionStatus(pane, raw, "sess-b", names, nil, nil, nil)
+		if ownsA || !ownsB {
+			t.Fatalf("expected Herdr to report ownsA=false ownsB=true, got ownsA=%v ownsB=%v", ownsA, ownsB)
+		}
+	})
+
+	t.Run("bsd-expired-pi-heartbeat-sets-expiredPi-even-when-row-rejected", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		launchA := "019aa555-1111-7222-8333-444444444441"
+		activeB := "019bb555-1111-7222-8333-444444444442"
+		if err := live.StartDirect(launchA, pid, "node /opt/pi/pi --extension /tmp/pi-tui/route.ts --session-id "+launchA); err != nil {
+			t.Fatal(err)
+		}
+		piRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui")
+		if err := os.MkdirAll(piRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		routeFile := filepath.Join(piRouteDir, strconv.Itoa(pid))
+		if err := os.WriteFile(routeFile, []byte(launchA+"\t"+activeB), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-20 * time.Second)
+		if err := os.Chtimes(routeFile, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+		p := Pane{ID: "%2", Cmd: "node", Start: "zsh", Tag: launchA, PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		_, unv, expiredPi := applyTmuxForegroundListingDetailForConfig(&p, strconv.Itoa(pid)+" 500 500 node /opt/pi/pi --session-id "+launchA+"\n", names, harnesses, "")
+		if !expiredPi || !slices.Contains(unv, activeB) {
+			t.Fatalf("expected BSD expired Pi heartbeat to report expiredPi=true and preserve %s in unverified, got expiredPi=%v unv=%v pane=%+v", activeB, expiredPi, unv, p)
+		}
+	})
+
+	t.Run("mixed-foreground-rows-preserve-fresh-opencode-route-in-unverified", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		pid := os.Getpid()
+		if live.ProcessStartedAt(pid).IsZero() {
+			t.Skip("cannot read process start time")
+		}
+		ocRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "opencode-tui")
+		if err := os.MkdirAll(ocRouteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ocRouteDir, strconv.Itoa(pid)), []byte("ses_live_route_b"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		harnesses := []config.Harness{
+			{Name: "opencode", Format: "opencode", Launch: "node /opt/opencode/oc"},
+			{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"},
+		}
+		names := map[string]bool{"opencode": true, "pi": true, "node": true}
+		p := Pane{ID: "%3", Cmd: "node", Start: "zsh", Tag: "", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		listing := strconv.Itoa(pid) + " 500 500 node /opt/opencode/oc --session ses_launch_a\n980 500 500 node /opt/pi/pi --session-id 019cc555-1111-7222-8333-444444444443\n"
+		isAmbig, unv := applyTmuxForegroundListingFullForConfig(&p, listing, names, harnesses, "")
+		if !isAmbig || p.SessionID != "" || !p.fgRejected || !slices.Contains(unv, "ses_live_route_b") {
+			t.Fatalf("expected mixed foreground rows to refuse send and preserve fresh OpenCode route ses_live_route_b in unverified, ambig=%v pane=%+v unv=%v", isAmbig, p, unv)
+		}
+	})
+}

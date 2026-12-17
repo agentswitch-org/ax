@@ -1366,12 +1366,14 @@ func (tmux) inventory(sock string) (Inventory, error) {
 		ps = append(ps, pane)
 		ttys = append(ttys, f[10])
 	}
-	inv.unverifiedTags = inspectTmuxForegroundBatchForConfig(ps, ttys, names, cfg.Harnesses, hosts)
-	for _, p := range ps {
-		if p.PID > 0 && (p.Agent == "pi" || isFormatPaneForConfig(p, names, cfg.Harnesses, "pi")) {
-			if launch, _, fresh := live.PiRouteStatus(p.PID); launch != "" && !fresh {
-				inv.unverifiedPi = true
-				break
+	inv.unverifiedTags, inv.unverifiedPi = inspectTmuxForegroundBatchStatusForConfig(ps, ttys, names, cfg.Harnesses, hosts)
+	if !inv.unverifiedPi {
+		for _, p := range ps {
+			if p.PID > 0 {
+				if launch, _, fresh := live.PiRouteStatus(p.PID); launch != "" && !fresh {
+					inv.unverifiedPi = true
+					break
+				}
 			}
 		}
 	}
