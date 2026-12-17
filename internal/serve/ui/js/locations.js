@@ -44,6 +44,12 @@ export function locationOwner(loc) {
   return loc?.instance?.includes("::") ? loc.instance.split("::")[0] : S.snap?.mux || "";
 }
 
+function locationMuxName(loc) {
+  if (loc?.instance?.includes("::")) return loc.instance.split("::")[0];
+  if (!loc?.remote) return S.snap?.mux && S.snap.mux !== "none" ? S.snap.mux : "";
+  return "";
+}
+
 export function locationControls(loc) {
   const owner = loc ? locationOwner(loc) : S.muxFilter || S.snap?.mux;
   const ctrl = S.snap?.mux_controls?.[owner] || (owner === S.snap?.mux && S.snap?.controls) || {};
@@ -67,29 +73,29 @@ export function availableLocGroups() {
   const suppressed = (name) => peerStatus[name] === "self" || peerStatus[name] === "duplicate";
   const hosts = new Set();
   const muxes = new Set();
-  if (!S.hostFilter) {
-    for (const h of (S.snap?.hosts || [])) {
-      const name = typeof h === "string" ? h : h?.name;
-      if (name && !suppressed(name)) hosts.add(name);
-    }
+  for (const h of (S.snap?.hosts || [])) {
+    const name = typeof h === "string" ? h : h?.name;
+    if (name && !suppressed(name)) hosts.add(name);
   }
   let hasRemoteLoc = false;
   for (const l of locs) {
     if (!l.session_id) continue;
     const h = l.remote ? (l.host || "remote") : "local";
-    if (S.hostFilter && h !== S.hostFilter) continue;
     if (l.remote) hasRemoteLoc = true;
     hosts.add(h);
-    if (!l.remote && (!S.locHideClosed || l.live)) {
-      const m = locationOwner(l);
+    if (S.hostFilter && h !== S.hostFilter) continue;
+    if (!S.locHideClosed || l.live) {
+      const m = locationMuxName(l);
       if (m) muxes.add(m);
     }
   }
-  for (const m of (S.snap?.active_muxes || [])) {
-    if (m) muxes.add(m);
+  if (!S.hostFilter || S.hostFilter === "local") {
+    for (const m of (S.snap?.active_muxes || [])) {
+      if (m) muxes.add(m);
+    }
   }
   const dims = ["none"];
-  if (!S.hostFilter && (hosts.size > 1 || hasRemoteLoc)) dims.push("host");
+  if (hosts.size > 1 || hasRemoteLoc) dims.push("host");
   if (!S.muxFilter && muxes.size > 1) dims.push("mux");
   return dims;
 }
@@ -235,7 +241,7 @@ export function buildLocationRows() {
 
   const groupHeaderFor = (loc) => {
     if (activeLocGroup === "host") return loc.remote ? (loc.host || "remote") : "local";
-    if (activeLocGroup === "mux") return loc.remote ? (loc.host || "remote") : (locationOwner(loc) || "mux");
+    if (activeLocGroup === "mux") return locationMuxName(loc) || (loc.remote ? (loc.host || "remote") : "mux");
     return "";
   };
 
@@ -498,6 +504,19 @@ export function renderLocations() {
   const filterClr = $("loc-filter-clear");
   const addBtn = $("loc-add-btn");
   if (addBtn) addBtn.hidden = !!S.readOnly;
+  const histBtn = $("loc-history-btn");
+  if (histBtn) {
+    const showingClosed = !S.locHideClosed;
+    histBtn.classList.toggle("is-active", showingClosed);
+    histBtn.setAttribute("aria-pressed", showingClosed ? "true" : "false");
+    histBtn.title = showingClosed ? "Hide closed Locations history (o)" : "Show closed Locations history (o)";
+  }
+  const sortBtn = $("loc-sort-btn");
+  if (sortBtn) {
+    sortBtn.textContent = S.locDesc ? "↓" : "↑";
+    sortBtn.classList.toggle("active-filter", !!S.locDesc);
+    sortBtn.title = S.locDesc ? "Locations sorted Z→A (click or press s for A→Z)" : "Locations sorted A→Z (click or press s for Z→A)";
+  }
   const grpBtn = $("loc-group-btn");
   const grpDims = availableLocGroups();
   const activeLocGroup = grpDims.includes(S.locGroupBy) ? S.locGroupBy : "none";
@@ -510,6 +529,23 @@ export function renderLocations() {
       grpBtn.innerHTML = grpHTML;
     }
     grpBtn.title = `Group Locations by ${locGroupLabel(activeLocGroup)} (click or press b to cycle)`;
+  }
+  const hostBar = $("loc-host-bar");
+  if (hostBar) {
+    hostBar.hidden = !S.hostFilter;
+    const hHTML = S.hostFilter
+      ? `<button type="button" class="loc-host-clear-btn" id="loc-host-clear" title="Filtered to host ${esc(S.hostFilter)} — click to show all hosts"><span>Host: <b>${esc(S.hostFilter)}</b></span><span class="c-dim">×</span></button>`
+      : "";
+    if (hostBar._lastHTML !== hHTML) {
+      hostBar._lastHTML = hHTML;
+      hostBar.innerHTML = hHTML;
+      $("loc-host-clear")?.addEventListener("click", () => {
+        S.hostFilter = "";
+        S.marks.clear();
+        S.visual = null;
+        recomputeAndRender();
+      });
+    }
   }
   filterRow.classList.toggle("active", !!(S.locTyping || S.locQuery));
   if (filterClr) filterClr.hidden = !S.locQuery;
@@ -616,6 +652,10 @@ export function renderLocations() {
       rowTip = `${hostPrefix}${r.path} · ${r.live ? (r.shellOnly && !isRemote ? "Live shell Target (Enter or double-click to open)" : "Live Target (click to filter Sessions)") : "Closed Target (history)"}`;
     }
 
+    const showMore = !S.readOnly && (r.kind === "parent" || r.kind === "target") && !!r.loc;
+    const moreBtn = showMore
+      ? `<button type="button" class="loc-more-btn" data-loc-act="" aria-label="Location actions" title="Location actions">⋯</button>`
+      : "";
     const rowIdx = i;
     const html = `<div class="${cls}" title="${esc(rowTip)}">
       ${foldBtn}
@@ -626,6 +666,7 @@ export function renderLocations() {
       ${muxOwner}
       ${closedTag}
       ${suffix ? `<span class="loc-suffix">${suffix}</span>` : ""}
+      ${moreBtn}
     </div>`;
     entries.push({
       key: r.key,
@@ -636,6 +677,10 @@ export function renderLocations() {
         const folds = el.querySelectorAll("[data-fold-i]");
         for (let k = 0; k < folds.length; k++) {
           if (folds[k].dataset.foldI !== si) folds[k].dataset.foldI = si;
+        }
+        const acts = el.querySelectorAll("[data-loc-act]");
+        for (let k = 0; k < acts.length; k++) {
+          if (acts[k].dataset.locAct !== si) acts[k].dataset.locAct = si;
         }
       },
     });

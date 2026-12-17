@@ -1,7 +1,8 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, canMutateSession, colWidth, displayName, esc, flash, harnessClass, isMobile, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, systemAppearance, tildeTail } from "./state.js";
-import { locSelection, locationControls, locationOwner, selectedLocRow, unusedClosedLocations } from "./locations.js";
-import { availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderSessionsToolbar, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, canMutateSession, colWidth, displayName, esc, flash, harnessClass, isMobile, isSafeAuthURL, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, setMobileDrawer, systemAppearance, tildeTail } from "./state.js";
+import { locSelection, locationControls, locationOwner, selectLocByIndex, selectedLocRow, unusedClosedLocations } from "./locations.js";
+import { activateLocationEnter, availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderMobileFilterBar, renderNavbar, renderSessionsToolbar, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
+import { showAuthGate } from "./events.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
 export function closeModal() {
@@ -305,21 +306,68 @@ export function renderColumnsModal() {
   const rowsHTML = items.map((c, i) => {
     const on = S.columns.includes(c.key);
     const sel = i === m.cursor;
-    return `<div class="pop-row ${sel ? "selected" : ""}" data-pi="${i}">
+    const ordIdx = S.colOrder.indexOf(c.key);
+    const canUp = !q && ordIdx > 0;
+    const canDown = !q && ordIdx >= 0 && ordIdx < S.colOrder.length - 1;
+    const w = colWidth(c.key);
+    return `<div class="pop-row col-modal-row ${sel ? "selected" : ""}" data-pi="${i}">
       <span class="${on ? "c-green-b" : "c-dim"}">[${on ? "x" : " "}]</span>
       <span style="width:12ch;flex:0 0 12ch">${esc(c.label || c.key.toUpperCase())}</span>
-      <span class="c-dim" style="width:4ch;flex:0 0 4ch">${colWidth(c.key)}ch</span>
-      <span class="c-dim">${esc(c.help || "")}</span>
+      <span class="col-w-ctrl">
+        <button type="button" class="col-mini-btn" data-col-w="-2" data-col-key="${esc(c.key)}" title="Narrow column" aria-label="Narrow ${esc(c.label || c.key)}">−</button>
+        <span class="c-dim mono" style="width:4ch;text-align:center">${w}ch</span>
+        <button type="button" class="col-mini-btn" data-col-w="2" data-col-key="${esc(c.key)}" title="Widen column" aria-label="Widen ${esc(c.label || c.key)}">+</button>
+      </span>
+      <span class="c-dim col-help-txt">${esc(c.help || "")}</span>
+      <span class="col-ord-ctrl">
+        <button type="button" class="col-mini-btn" data-col-ord="-1" data-col-pi="${i}" title="Move up (K)" aria-label="Move up"${canUp ? "" : " disabled"}>↑</button>
+        <button type="button" class="col-mini-btn" data-col-ord="1" data-col-pi="${i}" title="Move down (J)" aria-label="Move down"${canDown ? "" : " disabled"}>↓</button>
+      </span>
     </div>`;
   }).join("") || `<div class="c-dim">No matching columns</div>`;
 
+  const colActions = `<button type="button" class="term-btn sm ghost" id="col-reset-btn" title="Restore default columns and widths">Reset defaults</button><button type="button" class="term-btn sm" id="col-done-btn">Done</button>`;
   showModal("Columns", `${S.columns.length} visible`, filterHTML + rowsHTML,
     `<span><b class="c-bold">space/enter</b> toggle  <b class="c-bold">J/K</b> reorder  <b class="c-bold">i</b> filter  <b class="c-bold">esc</b> close</span>`,
-    680, "", { onBack: m.onBack, backLabel: m.backLabel });
+    720, colActions, { onBack: m.onBack, backLabel: m.backLabel });
 
   const bd = $("modal-backdrop");
+  bd.querySelectorAll(".col-mini-btn[data-col-w]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const key = btn.dataset.colKey;
+      const delta = Number(btn.dataset.colW);
+      if (!key || !delta) return;
+      delete S.colSnapPrev[key];
+      S.colWidths[key] = Math.max(key === "spin" ? 1 : 3, Math.min(90, colWidth(key) + delta));
+      saveColumnsPrefs();
+      render();
+      renderColumnsModal();
+    });
+  });
+  bd.querySelectorAll(".col-mini-btn[data-col-ord]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      m.cursor = Number(btn.dataset.colPi);
+      reorderColumnInModal(Number(btn.dataset.colOrd));
+    });
+  });
+  $("col-reset-btn")?.addEventListener("click", () => {
+    const defaults = COL_REGISTRY.filter((c) => c.default).map((c) => c.key);
+    S.columns = defaults.length ? defaults : COL_REGISTRY.slice(0, 7).map((c) => c.key);
+    S.colOrder = COL_REGISTRY.map((c) => c.key);
+    S.colWidths = {};
+    S.colSnapPrev = {};
+    S.selCol = 0;
+    saveColumnsPrefs();
+    render();
+    renderColumnsModal();
+    flash("reset columns to defaults");
+  });
+  $("col-done-btn")?.addEventListener("click", closeModal);
   bd.querySelectorAll(".pop-row[data-pi]").forEach((el) => {
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
       if (String(window.getSelection?.() || "")) return;
       m.cursor = Number(el.dataset.pi);
       toggleColumnInModal();
@@ -1383,10 +1431,13 @@ export async function submitNewSessionModal() {
   }
 }
 
-export function openMoveSessionModal() {
+export function openMoveSessionModal(explicitSessions = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const selected = localMutableSelection();
-  if (!selected) return;
+  const explicit = Array.isArray(explicitSessions);
+  const selected = explicit
+    ? explicitSessions.filter((s) => s && !sessionHost(s) && canMutateSession(s))
+    : localMutableSelection();
+  if (!selected || !selected.length) return;
   const owners = new Set();
   for (const s of selected) {
     if (s.state !== "live") continue;
@@ -1406,7 +1457,7 @@ export function openMoveSessionModal() {
         body: JSON.stringify({ destination: serializeLocation(dest.loc) }),
       });
     }
-    clearSelection();
+    if (!explicit) clearSelection();
     flash(`moved ${selected.length} session${selected.length === 1 ? "" : "s"} → ${dest.path}`);
   });
 }
@@ -1524,31 +1575,92 @@ export function openRenameSessionModal(explicitSess = null) {
   });
 }
 
-export function openTagSessionModal() {
+export function openTagSessionModal(explicitSessions = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const selected = mutableSelection();
-  if (!selected) return;
-  openSimpleInputModal(`Tag ${selected.length} session${selected.length === 1 ? "" : "s"}`, "tag", "", "add tag, or -tag to remove", async (val) => {
-    const words = val.trim().split(/\s+/).filter(Boolean);
-    if (!words.length) return;
-    const add = [], rem = [];
+  const explicit = Array.isArray(explicitSessions);
+  const selected = explicit
+    ? explicitSessions.filter((s) => canMutateSession(s))
+    : mutableSelection();
+  if (!selected || !selected.length) return;
+
+  const counts = new Map();
+  for (const s of selected) {
+    for (const lbl of (s.labels || [])) {
+      counts.set(lbl, (counts.get(lbl) || 0) + 1);
+    }
+  }
+  const existing = Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  const pendingRem = new Set();
+
+  const renderTags = () => {
+    const host = $("tag-existing-host");
+    if (!host) return;
+    const vis = existing.filter(([tag]) => !pendingRem.has(tag));
+    if (!vis.length) {
+      host.innerHTML = `<span class="c-dimmer" style="font-size:12px">No tags yet</span>`;
+      return;
+    }
+    host.innerHTML = vis.map(([tag, n]) => {
+      const ratio = selected.length > 1 ? ` <span class="c-dimmer">${n}/${selected.length}</span>` : "";
+      return `<span class="tag-edit-chip"><span>${esc(tag)}${ratio}</span><button type="button" class="tag-chip-rm" data-rm-tag="${esc(tag)}" aria-label="Remove tag ${esc(tag)}" title="Remove ${esc(tag)}">×</button></span>`;
+    }).join("");
+    host.querySelectorAll("[data-rm-tag]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        pendingRem.add(btn.dataset.rmTag);
+        renderTags();
+      });
+    });
+  };
+
+  const title = `Tag ${selected.length} session${selected.length === 1 ? "" : "s"}`;
+  S.modal = { type: "plain" };
+  showModal(
+    title,
+    "",
+    `<div class="tag-existing-wrap">
+      <div class="tag-existing-lbl">Existing tags</div>
+      <div id="tag-existing-host" class="tag-existing-list"></div>
+    </div>
+    <form id="simple-in-form">
+      <div class="term-input-row">
+        <span class="c-cyan-b">tag ❯</span>
+        <input id="simple-in" class="term-input" type="text" value="" placeholder="add tag, key=val, or -tag to remove" autocomplete="off">
+      </div>
+    </form>`,
+    `<span><b class="c-bold">enter</b> apply  <b class="c-bold">esc</b> cancel</span>`,
+    520,
+    `<button type="button" class="term-btn" id="si-cancel">cancel</button><button type="button" class="term-btn primary" id="si-ok">apply</button>`
+  );
+  if (isMobile()) $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
+  renderTags();
+  const inp = $("simple-in");
+  inp.focus();
+  const submit = async () => {
+    const words = inp.value.trim().split(/\s+/).filter(Boolean);
+    const add = [];
+    const rem = Array.from(pendingRem);
     for (const w of words) {
       if (w.startsWith("-") && w.length > 1) rem.push(w.slice(1));
       else add.push(w);
     }
+    closeModal();
+    if (!add.length && !rem.length) return;
     try {
       await Promise.all(selected.map((s) =>
         api(sessionPath(s), { method: "PATCH", body: JSON.stringify({ add_labels: add, remove_labels: rem }) })
       ));
-      clearSelection();
+      if (!explicit) clearSelection();
       flash("updated tags");
     } catch (err) { flash(err.message, true); }
-  });
+  };
+  $("simple-in-form").addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+  $("si-ok").addEventListener("click", submit);
+  $("si-cancel").addEventListener("click", closeModal);
 }
 
-export function openResumeArgsModal() {
+export function openResumeArgsModal(explicitSess = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const s = currentSession();
+  const s = explicitSess || currentSession();
   if (!canMutateSession(s)) return;
   openSimpleInputModal("Resume with args", "args", "", "extra CLI flags", async (val) => {
     const options = { yolo: false, args: val.trim() };
@@ -1574,9 +1686,9 @@ export function confirmKillSelected(explicitSessions = null) {
   });
 }
 
-export function openCreateLocationModal() {
+export function openCreateLocationModal(explicitRow = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const r = selectedLocRow();
+  const r = explicitRow || selectedLocRow();
   if (r.loc && r.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
   const ctrl = locationControls(r.loc);
   const creatingParent = r.kind === "all" || r.kind === "live";
@@ -1597,9 +1709,9 @@ export function openCreateLocationModal() {
   });
 }
 
-export function openRenameLocationModal() {
+export function openRenameLocationModal(explicitRow = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const r = selectedLocRow();
+  const r = explicitRow || selectedLocRow();
   if (r.loc && r.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
   if (!r.loc || r.closed) return;
   openSimpleInputModal("Rename Location", "name", r.label, "new name", async (val) => {
@@ -1614,48 +1726,50 @@ export function openRenameLocationModal() {
   });
 }
 
-export function confirmLocationCloseOrForget() {
+export function confirmLocationCloseOrForget(explicitRow = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const selected = locSelection();
-  if (selected.length > 0) {
-    if (selected.some((x) => !x.closed)) {
-      flash("cannot batch-forget: selection includes live Locations", true);
+  if (!explicitRow) {
+    const selected = locSelection();
+    if (selected.length > 0) {
+      if (selected.some((x) => !x.closed)) {
+        flash("cannot batch-forget: selection includes live Locations", true);
+        return;
+      }
+      if (selected.some((x) => x.loc && x.loc.remote)) {
+        flash("remote peer Locations are read-only from this node", true);
+        return;
+      }
+      openConfirmModal("Forget closed Locations", `Forget history for ${selected.length} selected closed Location${selected.length === 1 ? "" : "s"}?`, "forget", async () => {
+        try {
+          for (const item of selected) {
+            await api("/api/v1/locations/action", {
+              method: "POST",
+              body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
+            });
+          }
+          clearSelection();
+          flash(`forgot ${selected.length} Location${selected.length === 1 ? "" : "s"}`);
+        } catch (err) { flash(err.message, true); }
+      });
       return;
     }
-    if (selected.some((x) => x.loc && x.loc.remote)) {
-      flash("remote peer Locations are read-only from this node", true);
+    const unused = unusedClosedLocations();
+    if (unused.length > 0) {
+      openConfirmModal("Forget unused Locations", `Forget ${unused.length} unused closed Location${unused.length === 1 ? "" : "s"} with no recorded Sessions?`, "forget", async () => {
+        try {
+          for (const item of unused) {
+            await api("/api/v1/locations/action", {
+              method: "POST",
+              body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
+            });
+          }
+          flash(`forgot ${unused.length} unused Location${unused.length === 1 ? "" : "s"}`);
+        } catch (err) { flash(err.message, true); }
+      });
       return;
     }
-    openConfirmModal("Forget closed Locations", `Forget history for ${selected.length} selected closed Location${selected.length === 1 ? "" : "s"}?`, "forget", async () => {
-      try {
-        for (const item of selected) {
-          await api("/api/v1/locations/action", {
-            method: "POST",
-            body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
-          });
-        }
-        clearSelection();
-        flash(`forgot ${selected.length} Location${selected.length === 1 ? "" : "s"}`);
-      } catch (err) { flash(err.message, true); }
-    });
-    return;
   }
-  const unused = unusedClosedLocations();
-  if (unused.length > 0) {
-    openConfirmModal("Forget unused Locations", `Forget ${unused.length} unused closed Location${unused.length === 1 ? "" : "s"} with no recorded Sessions?`, "forget", async () => {
-      try {
-        for (const item of unused) {
-          await api("/api/v1/locations/action", {
-            method: "POST",
-            body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
-          });
-        }
-        flash(`forgot ${unused.length} unused Location${unused.length === 1 ? "" : "s"}`);
-      } catch (err) { flash(err.message, true); }
-    });
-    return;
-  }
-  const r = selectedLocRow();
+  const r = explicitRow || selectedLocRow();
   if (!r.loc) return;
   if (r.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
   const verb = r.closed ? "forget" : "close";
@@ -1671,9 +1785,9 @@ export function confirmLocationCloseOrForget() {
     });
 }
 
-export function openMoveOrSwapLocationModal(verb) {
+export function openMoveOrSwapLocationModal(verb, explicitRow = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const src = selectedLocRow();
+  const src = explicitRow || selectedLocRow();
   if (src.loc && src.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
   if (src.kind !== "target" || src.closed || !src.loc) return;
   const owner = locationOwner(src.loc);
@@ -1711,6 +1825,65 @@ export function openMoveOrSwapLocationModal(verb) {
       body: JSON.stringify({ scope, location, verb, destination: serializeLocation(dest.loc) }),
     });
     flash(`${verb === "swap" ? "swapped" : "moved"} ${src.path} ↔︎ ${dest.path}`);
+  });
+}
+
+export function openLocationActionsModal(rowIdx) {
+  const r = S.locRows[rowIdx];
+  if (!r || !r.loc) return;
+  selectLocByIndex(rowIdx);
+  const isRemote = !!r.loc.remote;
+  const ctrl = locationControls(r.loc);
+  const unused = unusedClosedLocations();
+  const acts = [];
+  if (r.kind === "target" && r.live) {
+    acts.push({
+      label: r.loc.shell_only && !isRemote ? "Open shell Target" : "Open Target",
+      fn: () => { setMobileDrawer(false); activateLocationEnter(); },
+    });
+  } else {
+    acts.push({
+      label: "Filter Sessions to Location",
+      fn: () => { setMobileDrawer(false); activateLocationEnter(); },
+    });
+  }
+  if (!S.readOnly) {
+    acts.push({
+      label: "New Session here…",
+      fn: () => { setMobileDrawer(false); openNewSessionModal(false); },
+    });
+  }
+  if (!S.readOnly && !isRemote) {
+    if (r.live) {
+      if (r.kind === "parent") {
+        acts.push({ label: `New ${ctrl.child} in ${r.label}…`, fn: () => openCreateLocationModal(r) });
+      }
+      acts.push({ label: "Rename Location…", fn: () => openRenameLocationModal(r) });
+      if (r.kind === "target") {
+        acts.push({ label: ctrl.reorder ? "Reorder Target…" : "Move Target…", fn: () => openMoveOrSwapLocationModal("move", r) });
+        if (ctrl.swap) acts.push({ label: "Swap Target…", fn: () => openMoveOrSwapLocationModal("swap", r) });
+      }
+      acts.push({ label: "Close live Location", danger: true, fn: () => confirmLocationCloseOrForget(r) });
+    } else if (r.closed) {
+      acts.push({ label: "Forget closed Location", danger: true, fn: () => confirmLocationCloseOrForget(r) });
+    }
+    if (unused.length > 0) {
+      acts.push({ label: `Forget ${unused.length} unused closed`, danger: true, fn: () => confirmLocationCloseOrForget(null) });
+    }
+  }
+  S.modal = { type: "plain" };
+  const sub = [isRemote ? r.loc.host : "local", r.closed ? "closed" : "live"].filter(Boolean).join(" · ");
+  const btns = acts.map((a, idx) =>
+    `<button type="button" class="mob-sheet-row${a.danger ? " is-danger" : ""}" data-lact="${idx}"><span class="mob-sheet-lbl">${esc(a.label)}</span></button>`
+  ).join("");
+  showModal(r.path || r.label, sub, `<div class="mob-target-sheet"><div class="mob-sheet-group">${btns}</div></div>`, "", 440);
+  if (isMobile()) $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
+  $("modal-backdrop")?.querySelectorAll("[data-lact]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = acts[Number(btn.dataset.lact)];
+      closeModal();
+      if (act) act.fn();
+    });
   });
 }
 
@@ -2029,13 +2202,8 @@ export function renderSettingsModal() {
       : (S.themeAuto ? `System (${sysMode} · ${activeProf?.name || activeId})` : (activeProf?.name || activeId || "Default"));
     const dotCls = remotes.length === 0 ? "online" : (onlineRemotes === remotes.length ? "online" : (onlineRemotes > 0 ? "warn" : "offline"));
 
-    paneHTML = `<div class="set-pane-head">
-      <div>
-        <div class="set-pane-title">General</div>
-        <div class="set-pane-sub">Workspace layout, table views, and quick navigation</div>
-      </div>
-    </div>
-    <div class="set-section">
+    const mob = isMobile();
+    const layoutSec = mob ? "" : `<div class="set-section">
       <div class="set-row-card">
         <div class="set-toggle-text">
           <span class="set-toggle-title">Picker layout</span>
@@ -2046,7 +2214,31 @@ export function renderSettingsModal() {
           <button type="button" class="seg-btn${S.layout === "side-by-side" ? " active" : ""}" id="set-layout-side"${disAttr}>Side-by-side</button>
         </div>
       </div>
+    </div>`;
+    const colsRow = mob ? "" : `<button type="button" class="set-link-row" id="set-open-cols">
+          <span class="set-toggle-text">
+            <span class="set-toggle-title">Table columns</span>
+            <span class="set-toggle-sub">Choose visible columns and order in Sessions</span>
+          </span>
+          <span class="set-link-right"><kbd class="kbd">\\</kbd>${icons.chev}</span>
+        </button>`;
+    const authSec = S.authRequired ? `<div class="set-section">
+      <div class="set-sec-head"><span class="set-sec-title">Account</span></div>
+      <div class="set-row-card">
+        <div class="set-toggle-text">
+          <span class="set-toggle-title">${esc(S.authIdentity?.subject || "Signed in")}</span>
+          <span class="set-toggle-sub">${esc(S.authIdentity?.provider ? `Authenticated via ${S.authIdentity.provider}` : "Active session")}</span>
+        </div>
+        <button type="button" class="term-btn sm ghost ghost-danger" id="set-logout-btn">Sign out</button>
+      </div>
+    </div>` : "";
+    paneHTML = `<div class="set-pane-head">
+      <div>
+        <div class="set-pane-title">General</div>
+        <div class="set-pane-sub">${mob ? "Connections, appearance, and account" : "Workspace layout, table views, and quick navigation"}</div>
+      </div>
     </div>
+    ${layoutSec}
     <div class="set-section">
       <div class="set-sec-head"><span class="set-sec-title">Workspace</span></div>
       <div class="set-link-list">
@@ -2064,13 +2256,7 @@ export function renderSettingsModal() {
           </span>
           <span class="set-link-right">${icons.chev}</span>
         </button>
-        <button type="button" class="set-link-row" id="set-open-cols">
-          <span class="set-toggle-text">
-            <span class="set-toggle-title">Table columns</span>
-            <span class="set-toggle-sub">Choose visible columns and order in Sessions</span>
-          </span>
-          <span class="set-link-right"><kbd class="kbd">\\</kbd>${icons.chev}</span>
-        </button>
+        ${colsRow}
         <button type="button" class="set-link-row" id="set-open-help">
           <span class="set-toggle-text">
             <span class="set-toggle-title">Keyboard shortcuts</span>
@@ -2079,7 +2265,8 @@ export function renderSettingsModal() {
           <span class="set-link-right"><kbd class="kbd">?</kbd>${icons.chev}</span>
         </button>
       </div>
-    </div>`;
+    </div>
+    ${authSec}`;
   } else if (m.tab === "connections") {
     paneHTML = renderSettingsConnectionsTab(m);
   } else if (m.tab === "appearance") {
@@ -2285,6 +2472,20 @@ export function renderSettingsModal() {
   });
   $("set-open-cols")?.addEventListener("click", () => openColumnsModal({ onBack: () => openSettingsModal("general"), backLabel: "Settings" }));
   $("set-open-help")?.addEventListener("click", () => openHelpModal({ onBack: () => openSettingsModal("general"), backLabel: "Settings" }));
+  $("set-logout-btn")?.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/v1/auth/logout", { method: "POST" });
+      closeModal();
+      if (S.es) { try { S.es.close(); } catch {} S.es = null; }
+      if (res && res.logout_url && isSafeAuthURL(res.logout_url)) {
+        location.assign(res.logout_url);
+        return;
+      }
+      showAuthGate(S.authMethods);
+    } catch (err) {
+      flash(err.message, true);
+    }
+  });
   $("set-close")?.addEventListener("click", closeModal);
 }
 
@@ -2369,6 +2570,8 @@ export async function refreshRestorePlan(force = false) {
     S.restorePlan = plan && Array.isArray(plan.restorable) ? plan : { restorable: [], skipped: [] };
     S.restorePlanAt = Date.now();
     renderSessionsToolbar();
+    renderMobileFilterBar();
+    renderNavbar();
     return S.restorePlan;
   } catch {
     return S.restorePlan;

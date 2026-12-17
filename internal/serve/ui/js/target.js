@@ -1,7 +1,7 @@
-import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
-import { acknowledgeSession, refreshSnapshot, toggleYoloBySession } from "./sessions.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { acknowledgeSession, focusHostSession, refreshSnapshot, restoreTarget, toggleArchiveSelected, toggleYoloBySession, yankSessionID } from "./sessions.js";
 import { startDrag } from "./events.js";
-import { closeModal, openForkSessionModal, openSettingsModal, showModal } from "./modals.js";
+import { closeModal, confirmKillSelected, openForkSessionModal, openMoveSessionModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 export function xtermTheme() {
   const prof = activeThemeProfile();
@@ -1748,8 +1748,17 @@ export function renderTargetBar() {
   const forkBtn = canFork
     ? `<button type="button" class="tb-action-btn" id="tb-fork" title="Fork Session to any host, harness, or model (F)" aria-label="Fork Session">${forkSvg}<span>Fork</span></button>`
     : "";
-  const zoomBadge = layout.zoomed
-    ? `<button type="button" class="tb-action-btn is-accent" id="tb-unzoom" title="Unzoom active pane to restore split layout (Ctrl-s z)">Zoomed</button>`
+  const activeModeDesk = ap ? effectivePaneMode(ap) : "surface";
+  const deskSt = ap ? T.paneTurns?.[ap.pane_id] : null;
+  const traceBtn = activeModeDesk === "surface" && !!ap
+    ? `<button type="button" class="tb-action-btn${deskSt?.traceExpandAll ? " is-accent" : ""}" id="tb-traces" title="${deskSt?.traceExpandAll ? "Collapse execution traces (e)" : "Expand execution traces (e)"}">${deskSt?.traceExpandAll ? "Hide traces" : "Traces"}</button>`
+    : "";
+  const canZoomDesk = layout.zoomed || (panes.length > 1 && layout.controllable && !S.readOnly);
+  const zoomBadge = canZoomDesk
+    ? `<button type="button" class="tb-action-btn${layout.zoomed ? " is-accent" : ""}" id="tb-unzoom" title="${layout.zoomed ? "Unzoom active pane (Ctrl-s z)" : "Zoom active pane (Ctrl-s z)"}">${layout.zoomed ? "Zoomed" : "Zoom"}</button>`
+    : "";
+  const layoutBtn = panes.length > 1 && layout.controllable && !S.readOnly
+    ? `<button type="button" class="tb-action-btn" id="tb-layout" title="Cycle pane layout (Ctrl-s Space l)">Layout</button>`
     : "";
   const splitBtns = (layout.controllable || !layout.live) && !S.readOnly
     ? `<div class="tb-btn-group" role="group" aria-label="Split pane">` +
@@ -1757,15 +1766,21 @@ export function renderTargetBar() {
       `<button type="button" class="target-icon-btn" id="tb-split-v" title="Split active pane top/bottom (Ctrl-s - or &quot;)" aria-label="Split top and bottom">${splitHSvg}</button>` +
       `</div>`
     : "";
+  const moreDeskBtn = !!activeSess
+    ? `<button type="button" class="target-icon-btn" id="tb-sess-more" title="Session & Target actions" aria-label="Session and Target actions">⋯</button>`
+    : "";
   const settingsBtn = `<button type="button" class="target-icon-btn tb-settings-btn" id="tb-settings" title="Settings & themes" aria-label="Settings">${settingsIconSVG()}</button>`;
 
-  const hasTools = !!(forkBtn || splitBtns || zoomBadge);
+  const hasTools = !!(forkBtn || traceBtn || splitBtns || zoomBadge || layoutBtn || moreDeskBtn);
   const rightEl = $("term-bar-right");
   const rightHTML = [
     prefBadge,
     forkBtn,
+    traceBtn,
     zoomBadge,
+    layoutBtn,
     splitBtns,
+    moreDeskBtn,
     hasTools ? `<span class="tb-sep" aria-hidden="true"></span>` : "",
     settingsBtn,
     reloadBtn,
@@ -1774,6 +1789,9 @@ export function renderTargetBar() {
     rightEl._lastHTML = rightHTML;
     rightEl.innerHTML = rightHTML;
     $("tb-fork")?.addEventListener("click", () => openForkSessionModal(paneSession(activeTargetPane()) || S.target?.dormantSession));
+    $("tb-traces")?.addEventListener("click", () => toggleAllPaneTraces());
+    $("tb-layout")?.addEventListener("click", () => runTargetAction("next_layout"));
+    $("tb-sess-more")?.addEventListener("click", openMobileTargetMenu);
     $("tb-reload")?.addEventListener("click", () => location.reload());
     $("tb-settings")?.addEventListener("click", openSettingsModal);
     $("tb-unzoom")?.addEventListener("click", () => runTargetAction("zoom_pane"));
@@ -1825,14 +1843,24 @@ export function openMobileTargetMenu() {
 
   const sections = [];
 
+  const canMoveSess = !S.readOnly && !!sess && !host && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
+  const canMultiPaneOps = panes.length > 1 && layout.controllable && !S.readOnly && !!ap;
   const metaBits = [];
   if (model) metaBits.push(`<span class="mob-meta-item">${esc(model)}</span>`);
   if (hasCtx) {
     metaBits.push(`<span class="mob-meta-item"><span class="chat-ctx-bar"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span></span>`);
   }
+  if (sess && (sess.in_tok || sess.out_tok)) {
+    metaBits.push(`<span class="mob-meta-item">${humanTok(sess.in_tok)} in / ${humanTok(sess.out_tok)} out</span>`);
+  }
+  if (sess && sess.has_cost) metaBits.push(`<span class="mob-meta-item">${esc(costStr(sess))}</span>`);
   if (cwd) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(cwd, 0))}</span>`);
-  if (metaBits.length) {
-    sections.push(`<div class="mob-sheet-meta">${metaBits.join("")}</div>`);
+  if (sess && sess.id) metaBits.push(`<span class="mob-meta-dir mono">${esc(sess.id)}</span>`);
+  const tagsHTML = (sess?.labels || []).length
+    ? `<div class="mob-sheet-tags">${sess.labels.map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join("")}</div>`
+    : "";
+  if (metaBits.length || tagsHTML) {
+    sections.push(`<div class="mob-sheet-meta">${metaBits.join("")}${tagsHTML}</div>`);
   }
 
   if (canSwitchMode) {
@@ -1877,7 +1905,45 @@ export function openMobileTargetMenu() {
   if (canFork) {
     actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="fork">
       <span class="mob-sheet-ico">${forkSvg}</span>
-      <span class="mob-sheet-lbl">Fork Session</span>
+      <span class="mob-sheet-lbl">Fork Session…</span>
+    </button>`);
+  }
+  if (!S.readOnly && sess && !sess.live_pane) {
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="rename-sess">
+      <span class="mob-sheet-lbl">Rename Session…</span>
+    </button>`);
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="tag-sess">
+      <span class="mob-sheet-lbl">Edit Tags…</span>
+    </button>`);
+    if (canMoveSess) {
+      actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="move-sess">
+        <span class="mob-sheet-lbl">Move to Target…</span>
+      </button>`);
+    }
+  }
+  if (sess && sess.id) {
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="copy-id">
+      <span class="mob-sheet-lbl">Copy Session ID</span>
+    </button>`);
+  }
+  if (!S.readOnly && sess && sess.state === "live" && !host) {
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="focus-host">
+      <span class="mob-sheet-lbl">Focus on host</span>
+    </button>`);
+  }
+  if (!S.readOnly && sess && sess.state !== "live" && !host && sess.location_key) {
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="restore-target">
+      <span class="mob-sheet-lbl">Restore Target</span>
+    </button>`);
+  }
+  if (!S.readOnly && sess && !sess.live_pane) {
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="archive-sess">
+      <span class="mob-sheet-lbl">${sess.archived ? "Unarchive Session" : "Archive Session"}</span>
+    </button>`);
+  }
+  if (!S.readOnly && sess && sess.state === "live") {
+    actionRows.push(`<button type="button" class="mob-sheet-row is-danger" data-mt-act="kill-sess">
+      <span class="mob-sheet-lbl">Stop Session</span>
     </button>`);
   }
   if (actionRows.length) {
@@ -1889,6 +1955,16 @@ export function openMobileTargetMenu() {
     layoutRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="zoom">
       <span class="mob-sheet-ico">${zoomSvg}</span>
       <span class="mob-sheet-lbl">${layout.zoomed ? "Unzoom pane" : "Zoom pane"}</span>
+    </button>`);
+  }
+  if (canMultiPaneOps) {
+    layoutRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="swap-next">
+      <span class="mob-sheet-ico">⇄</span>
+      <span class="mob-sheet-lbl">Swap with next pane</span>
+    </button>`);
+    layoutRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="next-layout">
+      <span class="mob-sheet-ico">▦</span>
+      <span class="mob-sheet-lbl">Cycle pane layout</span>
     </button>`);
   }
   if (canSplit) {
@@ -2004,8 +2080,28 @@ export function openMobileTargetMenu() {
         flash(curSt.traceExpandAll ? "Expanded execution traces" : "Collapsed execution traces");
       } else if (act === "fork" && curSess) {
         openForkSessionModal(curSess);
+      } else if (act === "rename-sess" && curSess) {
+        openRenameSessionModal(curSess);
+      } else if (act === "tag-sess" && curSess) {
+        openTagSessionModal([curSess]);
+      } else if (act === "move-sess" && curSess) {
+        openMoveSessionModal([curSess]);
+      } else if (act === "copy-id" && curSess) {
+        yankSessionID(curSess);
+      } else if (act === "focus-host" && curSess) {
+        focusHostSession(curSess);
+      } else if (act === "restore-target" && curSess) {
+        restoreTarget(curSess);
+      } else if (act === "archive-sess" && curSess) {
+        toggleArchiveSelected([curSess]);
+      } else if (act === "kill-sess" && curSess) {
+        confirmKillSelected([curSess]);
       } else if (act === "zoom" && cur) {
         runTargetAction("zoom_pane", { pane_id: cur.pane_id });
+      } else if (act === "swap-next" && cur) {
+        runTargetAction("swap_pane", { pane_id: cur.pane_id, direction: "next" });
+      } else if (act === "next-layout") {
+        runTargetAction("next_layout");
       } else if (act === "split-h") {
         runTargetAction("split_h", cur ? { pane_id: cur.pane_id, dir: cur.cwd || "" } : {});
       } else if (act === "split-v") {
@@ -2040,7 +2136,16 @@ export function renderMobilePaneStrip() {
     const sess = paneSession(p);
     const lbl = sess ? displayName(sess) : (p.title || p.cmd || `Pane ${idx + 1}`);
     const h = (sess && sess.harness) || p.harness || (p.kind === "shell" ? "shell" : "");
-    return `<button type="button" class="mob-pane-tab${act}" data-mpid="${esc(p.pane_id)}">${h ? `<span class="mob-pane-h ${harnessClass(h)}">${esc(h)}</span>` : ""}<span class="mob-pane-lbl">${esc(lbl)}</span></button>`;
+    const pSt = T.paneTurns?.[p.pane_id];
+    const pWork = isSessionActiveWorking(sess, pSt?.liveStatus);
+    let dotCls = "";
+    if (sess) {
+      if (sess.waiting === "auth" || sess.waiting === "input") dotCls = "is-warn";
+      else if (pWork) dotCls = "is-working";
+      else if (sess.state === "live") dotCls = "is-live";
+    }
+    const dot = dotCls ? `<span class="mob-pane-dot ${dotCls}" aria-hidden="true"></span>` : "";
+    return `<button type="button" class="mob-pane-tab${act}" data-mpid="${esc(p.pane_id)}">${dot}${h ? `<span class="mob-pane-h ${harnessClass(h)}">${esc(h)}</span>` : ""}<span class="mob-pane-lbl">${esc(lbl)}</span></button>`;
   }).join("");
   if (strip._lastHTML === html) return;
   strip._lastHTML = html;
@@ -2166,7 +2271,7 @@ export function renderTargetCanvas() {
       const curPTY = T.ptyMap[pid];
       if (prevMode !== "pty") {
         body.dataset.mode = "pty";
-        body.innerHTML = `<div class="pane-pty-shell"><div class="pane-pty-wrap"></div><div class="pty-touch-bar" data-pty-pid="${esc(pid)}">
+        body.innerHTML = `<div class="pane-pty-shell"><div class="pane-pty-wrap"></div><div class="pty-reconnect-bar" hidden><span class="c-dim">Terminal disconnected</span><button type="button" class="term-btn sm primary" data-pty-reconnect>Reconnect</button></div><div class="pty-touch-bar" data-pty-pid="${esc(pid)}">
           <button type="button" class="pty-key" data-seq="esc">Esc</button>
           <button type="button" class="pty-key" data-seq="tab">Tab</button>
           <button type="button" class="pty-key" data-seq="ctrl-c">^C</button>
@@ -2177,6 +2282,9 @@ export function renderTargetCanvas() {
           <button type="button" class="pty-key" data-seq="right">→</button>
           <button type="button" class="pty-key primary" data-seq="enter">↵</button>
         </div></div>`;
+        body.querySelector("[data-pty-reconnect]")?.addEventListener("click", () => {
+          S.target?.ptyMap?.[pid]?.reconnect?.();
+        });
         const touchBar = body.querySelector(".pty-touch-bar");
         const TOUCH_SEQS = {
           esc: "\x1b",
@@ -2768,6 +2876,8 @@ export function buildPaneSurfaceDOM(body, pane) {
       <span class="c-cyan-b">/</span>
       <input class="surf-search-in" type="text" title="Search output in this pane (Enter next match, Esc close)" placeholder="search output (Enter jump, Esc close)" autocomplete="off" spellcheck="false">
       <span class="surf-search-cnt c-dim mono" style="font-size:11px"></span>
+      <button type="button" class="surf-search-nav" data-search-step="-1" aria-label="Previous match" title="Previous match (N)">↑</button>
+      <button type="button" class="surf-search-nav" data-search-step="1" aria-label="Next match" title="Next match (n)">↓</button>
       <button type="button" class="surf-search-close" aria-label="Close search" title="Close search (Esc)">×</button>
     </div>
     <div class="surf-alert" hidden></div>
@@ -2861,6 +2971,22 @@ export function buildPaneSurfaceDOM(body, pane) {
     st.searchQuery = searchIn.value;
     st.searchIdx = 0;
     renderPaneSurface(p);
+  });
+  body.querySelectorAll(".surf-search-nav[data-search-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = targetPaneById(pid);
+      if (!p) return;
+      const st = ensurePaneTurnState(p);
+      const hits = sc.querySelectorAll("mark.pv-hit");
+      if (!hits.length) return;
+      hits.forEach((h) => h.classList.remove("cur"));
+      const delta = Number(btn.dataset.searchStep) || 1;
+      st.searchIdx = ((st.searchIdx + delta) % hits.length + hits.length) % hits.length;
+      hits[st.searchIdx].classList.add("cur");
+      hits[st.searchIdx].scrollIntoView({ block: "center" });
+      const cntEl = body.querySelector(".surf-search-cnt");
+      if (cntEl) cntEl.textContent = `${st.searchIdx + 1}/${hits.length}`;
+    });
   });
   body.querySelector(".surf-search-close")?.addEventListener("click", () => {
     const p = targetPaneById(pid);
@@ -4020,7 +4146,11 @@ export function mountPanePTY(pane, mount) {
   const updateFoot = () => {
     const tile = S.target && S.target.tileEls[pid];
     const curPane = targetPaneById(pid) || pane;
-    if (tile && curPane) renderPaneFoot(tile, curPane, effectivePaneMode(curPane), (S.target.layout.panes || []).length);
+    if (tile && curPane) {
+      renderPaneFoot(tile, curPane, effectivePaneMode(curPane), (S.target.layout.panes || []).length);
+      const rbar = tile.querySelector(".pty-reconnect-bar");
+      if (rbar) rbar.hidden = !(pState.exited || pState.status === "closed" || pState.status === "exited");
+    }
     if (S.target && S.target.activePaneId === pid) renderTargetBar();
   };
 

@@ -1,7 +1,7 @@
 import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
-import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
+import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
 export function recomputeRows(enterLocation = false) {
@@ -321,10 +321,75 @@ export function renderMobileFilterBar() {
   const wrap = $("mobile-search-wrap");
   const showSearch = !!(S.mobSearchOpen || S.query);
   if (wrap) wrap.hidden = !showSearch;
+  const modeBtn = $("mobile-search-mode");
+  if (modeBtn) {
+    const isFull = S.mobSearchMode === "search";
+    modeBtn.textContent = isFull ? "Full text" : "Filter";
+    modeBtn.classList.toggle("is-active", isFull);
+    modeBtn.setAttribute("aria-pressed", isFull ? "true" : "false");
+  }
   const inp = $("mobile-search-input");
   const clr = $("mobile-search-clear");
-  if (inp && document.activeElement !== inp) inp.value = S.query;
+  if (inp) {
+    const ph = S.mobSearchMode === "search" ? "Search transcripts…" : "Filter Sessions";
+    if (inp.placeholder !== ph) inp.placeholder = ph;
+    if (document.activeElement !== inp) inp.value = S.query;
+  }
   if (clr) clr.hidden = !S.query;
+
+  const restBar = $("mobile-restore-bar");
+  const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
+  if (restBar) {
+    restBar.hidden = restoreN <= 0;
+    const noun = restoreN === 1 ? "session" : "sessions";
+    const rHTML = restoreN > 0
+      ? `<button type="button" class="mob-restore-btn" id="mob-restore-trigger"><span>↺ Restore <b>${restoreN}</b> dead ${noun}</span><span class="c-dim">›</span></button>`
+      : "";
+    if (restBar._lastHTML !== rHTML) {
+      restBar._lastHTML = rHTML;
+      restBar.innerHTML = rHTML;
+      $("mob-restore-trigger")?.addEventListener("click", () => openRestoreModal());
+    }
+  }
+
+  const selBar = $("mobile-select-bar");
+  if (selBar) {
+    const showSel = !S.readOnly && S.mobSelectMode;
+    selBar.hidden = !showSel;
+    if (showSel) {
+      const cnt = S.marks.size;
+      const dis = cnt === 0 ? " disabled" : "";
+      const sHTML = `<span class="mob-sel-cnt">${cnt} selected</span>
+        <div class="mob-sel-acts">
+          <button type="button" class="mob-sel-btn" data-msel="tag"${dis}>Tag</button>
+          <button type="button" class="mob-sel-btn" data-msel="move"${dis}>Move</button>
+          <button type="button" class="mob-sel-btn" data-msel="archive"${dis}>Archive</button>
+          <button type="button" class="mob-sel-btn is-danger" data-msel="stop"${dis}>Stop</button>
+          <button type="button" class="mob-sel-btn is-done" data-msel="done">Done</button>
+        </div>`;
+      if (selBar._lastHTML !== sHTML) {
+        selBar._lastHTML = sHTML;
+        selBar.innerHTML = sHTML;
+        selBar.querySelectorAll("[data-msel]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const act = btn.dataset.msel;
+            if (act === "done") {
+              S.mobSelectMode = false;
+              S.marks.clear();
+              S.visual = null;
+              recomputeAndRender();
+              return;
+            }
+            if (!S.marks.size) return;
+            if (act === "tag") openTagSessionModal();
+            else if (act === "move") openMoveSessionModal();
+            else if (act === "archive") toggleArchiveSelected();
+            else if (act === "stop") confirmKillSelected();
+          });
+        });
+      }
+    }
+  }
 }
 
 export function openMobileListMenu() {
@@ -333,8 +398,23 @@ export function openMobileListMenu() {
   const dims = availableGroupDims();
   const activeMuxes = (snap.active_muxes || []).filter(Boolean);
   const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
+  const hasFilters = !!(S.query || S.committedMode || S.stateFilter !== "All" || S.muxFilter || S.hostFilter || S.locSelectedKey !== "__all__");
 
   const sections = [];
+
+  const states = [
+    { key: "All", label: "All" },
+    { key: "Live", label: "Live" },
+    { key: "Needs you", label: "Needs you" },
+    { key: "Working", label: "Working" },
+    { key: "Idle", label: "Idle" },
+    { key: "All + subagents", label: "All + subagents" },
+    { key: "Archived", label: "Archived" },
+  ];
+  sections.push(`<div class="mob-sheet-sec">
+    <div class="mob-sheet-sec-lbl">State</div>
+    <div class="mob-sheet-chips">${states.map((st) => `<button type="button" class="mob-chip${S.stateFilter === st.key ? " active" : ""}" data-ml-state="${esc(st.key)}">${esc(st.label)}</button>`).join("")}</div>
+  </div>`);
 
   if (hostList.length > 1) {
     const hRows = ["", ...hostList].map((h) => {
@@ -351,6 +431,22 @@ export function openMobileListMenu() {
     </div>`);
   }
 
+  const sortCols = [
+    { key: "age", label: "Recent" },
+    { key: "name", label: "Name" },
+    { key: "harness", label: "Harness" },
+    { key: "ctx", label: "Context %" },
+    { key: "cost", label: "Cost" },
+    { key: "host", label: "Host" },
+  ];
+  sections.push(`<div class="mob-sheet-sec">
+    <div class="mob-sheet-sec-lbl">Sort · ${S.sortDesc ? "Descending" : "Ascending"}</div>
+    <div class="mob-sheet-chips">${sortCols.map((sc) => {
+      const active = S.sortColKey === sc.key;
+      return `<button type="button" class="mob-chip${active ? " active" : ""}" data-ml-sort="${esc(sc.key)}">${esc(sc.label)}${active ? (S.sortDesc ? " ↓" : " ↑") : ""}</button>`;
+    }).join("")}</div>
+  </div>`);
+
   if (dims.length > 1) {
     const gRows = dims.map((d) => {
       const active = S.groupBy === d;
@@ -359,6 +455,10 @@ export function openMobileListMenu() {
         ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
       </button>`;
     });
+    if (S.groupBy !== "none") {
+      gRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="collapse-groups"><span class="mob-sheet-lbl">Collapse all groups</span></button>`);
+      gRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="expand-groups"><span class="mob-sheet-lbl">Expand all groups</span></button>`);
+    }
     sections.push(`<div class="mob-sheet-sec">
       <div class="mob-sheet-sec-lbl">Group Sessions</div>
       <div class="mob-sheet-group">${gRows.join("")}</div>
@@ -380,6 +480,18 @@ export function openMobileListMenu() {
   }
 
   const appRows = [];
+  if (!S.readOnly) {
+    appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="toggle-select">
+      <span class="mob-sheet-ico">☑</span>
+      <span class="mob-sheet-lbl">${S.mobSelectMode ? "Exit multi-select" : "Select Sessions…"}</span>
+    </button>`);
+  }
+  if (hasFilters) {
+    appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="reset-view">
+      <span class="mob-sheet-ico">↺</span>
+      <span class="mob-sheet-lbl">Reset all filters</span>
+    </button>`);
+  }
   if (restoreN > 0) {
     const noun = restoreN === 1 ? "session" : "sessions";
     appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="restore">
@@ -399,6 +511,29 @@ export function openMobileListMenu() {
   $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
 
   const bd = $("modal-backdrop");
+  bd?.querySelectorAll("[data-ml-state]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      S.stateFilter = btn.dataset.mlState || "All";
+      S.marks.clear();
+      S.visual = null;
+      closeModal();
+      recomputeAndRender();
+    });
+  });
+  bd?.querySelectorAll("[data-ml-sort]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.mlSort;
+      if (!key) return;
+      if (S.sortColKey === key) S.sortDesc = !S.sortDesc;
+      else {
+        S.sortColKey = key;
+        S.sortDesc = !!(COL_BY_KEY[key] && COL_BY_KEY[key].desc);
+      }
+      saveSortPref();
+      closeModal();
+      recomputeAndRender();
+    });
+  });
   bd?.querySelectorAll("[data-ml-host]").forEach((btn) => {
     btn.addEventListener("click", () => {
       S.hostFilter = btn.dataset.mlHost || "";
@@ -431,6 +566,14 @@ export function openMobileListMenu() {
       closeModal();
       if (act === "restore") openRestoreModal();
       else if (act === "settings") openSettingsModal();
+      else if (act === "collapse-groups") { S.focus = "sessions"; collapseAllGroups(true); }
+      else if (act === "expand-groups") { S.focus = "sessions"; collapseAllGroups(false); }
+      else if (act === "reset-view") resetView();
+      else if (act === "toggle-select") {
+        S.mobSelectMode = !S.mobSelectMode;
+        if (!S.mobSelectMode) { S.marks.clear(); S.visual = null; }
+        recomputeAndRender();
+      }
     });
   });
 }
@@ -470,12 +613,14 @@ export function renderNavbar() {
     const connBadge = S.conn !== "live"
       ? `<span class="mob-conn-dot" title="${esc(S.conn)}"></span>`
       : "";
+    const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
+    const menuDot = restoreN > 0 || S.muxFilter ? `<span class="mob-btn-dot" aria-hidden="true"></span>` : "";
     const searchActive = !!(S.mobSearchOpen || S.query);
     $("nav-right").innerHTML = [
       connBadge,
       `<button type="button" class="mob-icon-btn${searchActive ? " is-active" : ""}" id="nav-mob-search" aria-label="Filter Sessions" title="Filter Sessions">${searchSvg}</button>`,
       !S.readOnly ? `<button type="button" class="mob-new-fab" id="nav-new" title="New Session" aria-label="New Session">${plusSvg}</button>` : "",
-      `<button type="button" class="mob-icon-btn" id="nav-mob-menu" title="View & Settings" aria-label="View and Settings">${moreSvg}</button>`,
+      `<button type="button" class="mob-icon-btn" id="nav-mob-menu" title="View & Settings" aria-label="View and Settings">${moreSvg}${menuDot}</button>`,
     ].filter(Boolean).join("");
 
     $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
@@ -731,7 +876,9 @@ export function renderSessions() {
       const yoloMark = yoloPend
         ? `<span class="c-yolo-inline is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>`
         : (s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : "");
-      const actBtn = !S.readOnly ? `<button type="button" class="mob-card-more" data-mob-act="" title="Session actions" aria-label="Session actions">⋯</button>` : "";
+      const actBtn = S.mobSelectMode
+        ? `<span class="mob-sel-check${marked ? " is-on" : ""}" aria-hidden="true">${marked ? "✓" : ""}</span>`
+        : `<button type="button" class="mob-card-more" data-mob-act="" title="Session actions" aria-label="Session actions">⋯</button>`;
       let stateTag = "";
       if (s.state === "live") {
         if (s.waiting === "input") stateTag = `<span class="mob-state-pill is-warn">Needs input</span>`;
@@ -1039,10 +1186,16 @@ export function renderPreview() {
     { txt: (s.id || "").slice(0, 12), tip: `Full session ID: ${s.id || ""} (press y to copy)` },
   ].filter(Boolean).map((m) => `<span title="${esc(m.tip)}">${esc(m.txt)}</span>`).join("");
 
-  const quickBtns = S.readOnly ? "" : `<div class="pv-head-actions">
+  const quickBtns = S.readOnly ? `<div class="pv-head-actions">
+    <button type="button" class="term-btn sm ghost" id="pv-copy-id-btn" title="Copy Session ID (y)">Copy ID</button>
+  </div>` : `<div class="pv-head-actions">
     <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target for this Session (Enter)">Open Session</button>
+    ${!s.live_pane ? `<button type="button" class="term-btn sm ghost" id="pv-fork-btn" title="Fork Session to any host, harness, or model (F)">Fork</button>` : ""}
     <button type="button" class="term-btn sm ghost yolo-icon-btn${yoloPend ? " is-pending" : (s.yolo ? " active-yolo" : "")}" id="pv-yolo-btn" title="${yoloPend ? (yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…") : (s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable")}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>
     <button type="button" class="term-btn sm ghost" id="pv-rename-btn" title="Rename this Session (R)">Rename</button>
+    <button type="button" class="term-btn sm ghost" id="pv-tag-btn" title="Edit tags (T)">Tags</button>
+    <button type="button" class="term-btn sm ghost" id="pv-copy-id-btn" title="Copy Session ID (y)">Copy ID</button>
+    ${s.state !== "live" && !s.live_pane ? `<button type="button" class="term-btn sm ghost" id="pv-args-btn" title="Resume with extra CLI flags (E)">Args</button>` : ""}
     ${s.state === "live" ? `<button type="button" class="term-btn sm ghost ghost-danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
   </div>`;
 
@@ -1672,11 +1825,30 @@ export function toggleVisual() {
     render();
     return;
   }
+  const curRow = currentRow();
+  if (!S.visual && curRow && curRow.kind === "group") {
+    const gk = curRow.groupKey ?? curRow.label;
+    const members = [];
+    for (let i = S.cursor + 1; i < S.rows.length; i++) {
+      if (S.rows[i].kind === "group") break;
+      if (S.rows[i].s) members.push(sessionKey(S.rows[i].s));
+    }
+    if (members.length) {
+      const allMarked = members.every((k) => S.marks.has(k));
+      for (const k of members) {
+        if (allMarked) S.marks.delete(k);
+        else S.marks.add(k);
+      }
+      render();
+      flash(`${allMarked ? "unmarked" : "marked"} ${members.length} session${members.length === 1 ? "" : "s"} in ${curRow.label || gk}`);
+      return;
+    }
+  }
   if (S.visual) {
     S.visual.keys.forEach((key) => S.marks.add(key));
     S.visual = null;
-  } else if (currentRow()) {
-    S.visual = { anchorKey: rowKey(currentRow()), keys: new Set() };
+  } else if (curRow) {
+    S.visual = { anchorKey: rowKey(curRow), keys: new Set() };
     updateVisualRange();
   }
   render();
@@ -2042,9 +2214,12 @@ export function toggleYoloCurrent() {
   return toggleYoloBySession(currentSession());
 }
 
-export async function toggleArchiveSelected() {
-  const selected = mutableSelection();
-  if (!selected) return;
+export async function toggleArchiveSelected(explicitSessions = null) {
+  const explicit = Array.isArray(explicitSessions);
+  const selected = explicit
+    ? explicitSessions.filter((s) => canMutateSession(s))
+    : mutableSelection();
+  if (!selected || !selected.length) return;
   const changes = selected.map((s) => ({ s, nextArchived: !s.archived }));
   const archN = changes.filter((c) => c.nextArchived).length;
   const unarchN = changes.length - archN;
@@ -2066,7 +2241,7 @@ export async function toggleArchiveSelected() {
       await Promise.all(changes.map((c) =>
         api(sessionPath(c.s), { method: "PATCH", body: JSON.stringify({ archived: c.nextArchived }) })
       ));
-      clearSelection();
+      if (!explicit) clearSelection();
       if (archN > 0 && unarchN === 0) flash(`archived ${archN} session${archN === 1 ? "" : "s"}`);
       else if (unarchN > 0 && archN === 0) flash(`unarchived ${unarchN} session${unarchN === 1 ? "" : "s"}`);
       else flash(`archived ${archN} · unarchived ${unarchN}`);
@@ -2076,9 +2251,9 @@ export async function toggleArchiveSelected() {
   });
 }
 
-export async function yankSessionID() {
-  const s = currentSession();
-  if (!s) return;
+export async function yankSessionID(explicitSess = null) {
+  const s = explicitSess || currentSession();
+  if (!s || !s.id) return;
   try {
     await navigator.clipboard.writeText(s.id);
     flash(`copied ${s.id.slice(0, 12)}`);
@@ -2106,23 +2281,51 @@ export function openMobileSessionActions(ri) {
   moveSessionCursor(ri);
   const s = r.s;
   const sKey = sessionKey(s);
+  const isRemote = !!sessionHost(s);
   const wantYoloMode = s.yolo ? "off" : "on";
+  const canMove = !S.readOnly && !isRemote && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
   const acts = [
     { id: "open", label: "Open Session", cls: "primary", fn: (cur) => openSessionWorkspace(cur) },
-    ...(!S.readOnly && !s.live_pane ? [{ id: "fork", label: "Fork Session", cls: "", fn: (cur) => openForkSessionModal(cur) }] : []),
-    { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: (cur) => toggleYoloBySession(cur, wantYoloMode) },
-    { id: "rename", label: "Rename Session", cls: "", fn: (cur) => openRenameSessionModal(cur) },
-    ...(s.state === "live" ? [
-      ...(!sessionHost(s) ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
+    ...(!S.readOnly && s.state !== "live" && !s.live_pane ? [
+      { id: "args", label: "Resume with args…", cls: "", fn: (cur) => openResumeArgsModal(cur) },
+      ...(curHasRestoreTarget(s) ? [{ id: "restore-target", label: "Restore Target", cls: "", fn: (cur) => restoreTarget(cur) }] : []),
+    ] : []),
+    ...(!S.readOnly && !s.live_pane ? [{ id: "fork", label: "Fork Session…", cls: "", fn: (cur) => openForkSessionModal(cur) }] : []),
+    ...(!S.readOnly ? [
+      { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: (cur) => toggleYoloBySession(cur, wantYoloMode) },
+      { id: "rename", label: "Rename Session…", cls: "", fn: (cur) => openRenameSessionModal(cur) },
+      { id: "tag", label: "Edit Tags…", cls: "", fn: (cur) => openTagSessionModal([cur]) },
+      ...(canMove ? [{ id: "move", label: "Move to Target…", cls: "", fn: (cur) => openMoveSessionModal([cur]) }] : []),
+    ] : []),
+    ...(s.id ? [{ id: "copy-id", label: "Copy Session ID", cls: "", fn: (cur) => yankSessionID(cur) }] : []),
+    ...(!S.readOnly && s.state === "live" && !isRemote ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
+    ...(!S.readOnly ? [
+      { id: "archive", label: s.archived ? "Unarchive Session" : "Archive Session", cls: "", fn: (cur) => toggleArchiveSelected([cur]) },
+    ] : []),
+    ...(!S.readOnly && s.state === "live" ? [
       { id: "stop", label: "Stop Session", cls: "danger", fn: (cur) => confirmKillSelected([cur]) },
     ] : []),
   ];
+  const metaBits = [];
+  if (s.model) metaBits.push(`<span class="mob-meta-item">${esc(s.model)}</span>`);
+  if (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) {
+    metaBits.push(`<span class="mob-meta-item">ctx ${s.ctx_pct || 0}%</span>`);
+  }
+  if (s.in_tok || s.out_tok) metaBits.push(`<span class="mob-meta-item">${humanTok(s.in_tok)} in / ${humanTok(s.out_tok)} out</span>`);
+  if (s.has_cost) metaBits.push(`<span class="mob-meta-item">${esc(costStr(s))}</span>`);
+  if (s.dir) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(s.dir, 0))}</span>`);
+  const tagHTML = (s.labels || []).length
+    ? `<div class="mob-sheet-tags">${s.labels.map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join("")}</div>`
+    : "";
+  const metaHTML = (metaBits.length || tagHTML)
+    ? `<div class="mob-sheet-meta">${metaBits.join("")}${tagHTML}</div>`
+    : "";
   S.modal = { type: "plain" };
   const btns = acts.map((a, idx) =>
     `<button type="button" class="mob-sheet-row${a.cls === "danger" ? " is-danger" : ""}" data-mact="${idx}"><span class="mob-sheet-lbl">${esc(a.label)}</span></button>`
   ).join("");
   const sub = [s.harness || "", sessionHost(s)].filter(Boolean).join(" · ");
-  showModal(displayName(s), sub, `<div class="mob-target-sheet"><div class="mob-sheet-group">${btns}</div></div>`, "", 440);
+  showModal(displayName(s), sub, `<div class="mob-target-sheet">${metaHTML}<div class="mob-sheet-group">${btns}</div></div>`, "", 440);
   $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
   $("modal-backdrop").querySelectorAll("[data-mact]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2133,4 +2336,8 @@ export function openMobileSessionActions(ri) {
       if (act) act.fn(cur);
     });
   });
+}
+
+function curHasRestoreTarget(s) {
+  return !!(s && !sessionHost(s) && s.location_key);
 }

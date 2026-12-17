@@ -148,6 +148,10 @@ export const S = {
   // Filter / Content Search
   mode: "normal", // "normal" | "filter" | "filter_col" | "search"
   committedMode: "", // "" | "filter" | "filter_col" | "search"
+  mobSearchMode: "filter",
+  mobSelectMode: false,
+  authRequired: false,
+  authIdentity: null,
   filterColKey: "",
   query: "",
   searchHits: null,
@@ -468,13 +472,16 @@ export function setMobileDrawer(open) {
 
 let vvBaseHeight = 0;
 let vvBaseWidth = 0;
+let vvWasShrunk = false;
+let vvSuppressedEl = null;
 let vvSyncTimer1 = 0;
 let vvSyncTimer2 = 0;
 
 function hasMobileEditableFocus() {
   if (!isMobile()) return false;
   const el = document.activeElement;
-  if (!el) return false;
+  if (!el || el === vvSuppressedEl) return false;
+  if (el.classList?.contains("xterm-helper-textarea")) return false;
   if (el.isContentEditable) return true;
   const tag = el.tagName;
   if (tag === "TEXTAREA") return !el.readOnly && !el.disabled;
@@ -491,6 +498,8 @@ export function syncVisualViewport() {
   if (!isMobile()) {
     vvBaseHeight = 0;
     vvBaseWidth = 0;
+    vvWasShrunk = false;
+    vvSuppressedEl = null;
     style.removeProperty("--vvh");
     style.removeProperty("--vv-top");
     document.body?.classList.remove("kb-open");
@@ -505,6 +514,7 @@ export function syncVisualViewport() {
   if (w > 0 && Math.abs(w - vvBaseWidth) > 20) {
     vvBaseWidth = w;
     vvBaseHeight = focused ? 0 : Math.max(h, layoutH);
+    vvWasShrunk = false;
   } else if (!focused && Math.max(h, layoutH) > vvBaseHeight) {
     vvBaseHeight = Math.max(h, layoutH);
   } else if (vvBaseHeight === 0 && !focused) {
@@ -515,7 +525,16 @@ export function syncVisualViewport() {
   style.setProperty("--vv-top", top + "px");
   const prevKb = !!document.body?.classList.contains("kb-open");
   const shrunk = (layoutH - h) > 90 || (vvBaseHeight > 0 && (vvBaseHeight - h) > 90);
-  const kbOpen = shrunk || focused;
+  if (shrunk) {
+    vvWasShrunk = true;
+    vvSuppressedEl = null;
+  } else if (vvWasShrunk) {
+    vvWasShrunk = false;
+    if (document.activeElement && document.activeElement !== document.body) {
+      vvSuppressedEl = document.activeElement;
+    }
+  }
+  const kbOpen = shrunk || (focused && document.activeElement !== vvSuppressedEl);
   document.body?.classList.toggle("kb-open", kbOpen);
   if (prevKb !== kbOpen) {
     document.querySelectorAll(".surf-cmd-in").forEach((ta) => {
@@ -1508,9 +1527,12 @@ export function initThemeAndViewport(onMobileChange, onThemeChange) {
   window.addEventListener("resize", syncVisualViewport);
   window.addEventListener("orientationchange", () => scheduleVisualViewportSync(true));
   document.addEventListener("focusin", () => {
+    vvSuppressedEl = null;
+    vvWasShrunk = false;
     if (hasMobileEditableFocus()) scheduleVisualViewportSync(true);
   });
   document.addEventListener("focusout", () => {
+    vvSuppressedEl = null;
     if (isMobile()) scheduleVisualViewportSync(false);
   });
   MOBILE_MQ.addEventListener("change", () => {

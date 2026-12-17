@@ -38,10 +38,13 @@
 
   <div id="mobile-filter-bar" hidden>
     <div id="mobile-filter-pills"></div>
+    <div id="mobile-restore-bar" hidden></div>
     <div id="mobile-search-wrap">
+      <button type="button" id="mobile-search-mode" title="Toggle filter vs full-text transcript search" aria-label="Toggle search mode">Filter</button>
       <input id="mobile-search-input" type="search" placeholder="Filter Sessions" autocomplete="off" spellcheck="false" aria-label="Filter Sessions">
       <button type="button" id="mobile-search-clear" aria-label="Clear filter" hidden>×</button>
     </div>
+    <div id="mobile-select-bar" hidden></div>
   </div>
 
   <div id="body">
@@ -50,6 +53,9 @@
       <div id="loc-header">
         <span class="loc-header-title" title="Mux Locations and Targets">Locations</span>
         <div class="loc-header-actions">
+          <button type="button" class="rail-icon-btn" id="loc-history-btn" title="Show/hide closed Locations history (o)" aria-label="Toggle closed Locations history" aria-pressed="false">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.3"/></svg>
+          </button>
           <button type="button" class="rail-icon-btn" id="loc-collapse-all" title="Collapse all Locations (-)" aria-label="Collapse all Locations">
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.5L8 9.5l5-4"/><path d="M3 10.5h10"/></svg>
           </button>
@@ -69,7 +75,9 @@
           <button type="button" id="loc-filter-clear" title="Clear Location filter (Esc)" hidden>×</button>
         </div>
         <button type="button" class="loc-group-pill" id="loc-group-btn" title="Group Locations (b)" hidden></button>
+        <button type="button" class="loc-sort-btn" id="loc-sort-btn" title="Sort Locations (s)" aria-label="Sort Locations">↑</button>
       </div>
+      <div id="loc-host-bar" hidden></div>
       <div id="locations-list"></div>
     </aside>
     <div id="loc-divider" class="v-divider" title="Drag to resize Locations sidebar · double-click to auto-fit ([ / ])"></div>

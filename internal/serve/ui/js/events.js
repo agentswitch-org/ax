@@ -2,7 +2,7 @@ import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMut
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
-import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
+import { browseNewSessionDirs, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleColumnInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -231,6 +231,8 @@ export function connectSSE() {
       }
       try {
         const h = await api("/api/v1/health");
+        S.authRequired = !!h.auth_required;
+        S.authIdentity = h.identity || null;
         if (!h.authenticated) {
           showAuthGate(h.auth_methods);
           return;
@@ -393,6 +395,8 @@ export async function boot() {
     S.readOnly = !!health.read_only;
     S.terminalEnabled = !!health.terminal_enabled;
     S.authMethods = health.auth_methods || [];
+    S.authRequired = !!health.auth_required;
+    S.authIdentity = health.identity || null;
     if (!health.authenticated) {
       showAuthGate(health.auth_methods);
       return;
@@ -1432,6 +1436,16 @@ export function initEvents() {
     $("loc-filter-input").value = "";
     recomputeAndRender();
   });
+  $("loc-history-btn")?.addEventListener("click", () => {
+    S.focus = "locations";
+    toggleClosedHistory();
+  });
+  $("loc-sort-btn")?.addEventListener("click", () => {
+    S.focus = "locations";
+    S.locDesc = !S.locDesc;
+    saveSidebarPrefs();
+    recomputeAndRender();
+  });
   $("loc-group-btn")?.addEventListener("click", () => {
     S.focus = "locations";
     cycleLocGroup();
@@ -1513,10 +1527,18 @@ export function initEvents() {
   $("preview-scroll").addEventListener("click", (e) => {
     const enterBtn = e.target.closest("#pv-enter-btn");
     if (enterBtn) { activateSessionEnter(); return; }
+    const forkBtn = e.target.closest("#pv-fork-btn");
+    if (forkBtn) { openForkSessionModal(); return; }
     const yoloBtn = e.target.closest("#pv-yolo-btn");
     if (yoloBtn) { toggleYoloCurrent(); return; }
     const renameBtn = e.target.closest("#pv-rename-btn");
     if (renameBtn) { openRenameSessionModal(); return; }
+    const tagBtn = e.target.closest("#pv-tag-btn");
+    if (tagBtn) { openTagSessionModal(); return; }
+    const copyIdBtn = e.target.closest("#pv-copy-id-btn");
+    if (copyIdBtn) { yankSessionID(); return; }
+    const argsBtn = e.target.closest("#pv-args-btn");
+    if (argsBtn) { openResumeArgsModal(); return; }
     const stopBtn = e.target.closest("#pv-stop-btn");
     if (stopBtn) { confirmKillSelected(); return; }
     if (e.target.closest("button, a")) return;
@@ -1694,18 +1716,40 @@ export function initEvents() {
     e.stopPropagation();
     e.target.blur();
   });
+  $("mobile-search-mode")?.addEventListener("click", () => {
+    S.mobSearchMode = S.mobSearchMode === "search" ? "filter" : "search";
+    if (S.query.trim()) {
+      S.committedMode = S.mobSearchMode;
+      S.mode = "normal";
+      if (S.mobSearchMode === "search") runTranscriptSearch(S.query);
+      else {
+        S.searchHits = null;
+        recomputeAndRender();
+      }
+    } else {
+      recomputeAndRender();
+    }
+    $("mobile-search-input")?.focus();
+  });
   $("mobile-search-input")?.addEventListener("input", (e) => {
     S.query = e.target.value;
-    S.committedMode = S.query.trim() ? "filter" : "";
+    const trimmed = S.query.trim();
+    S.committedMode = trimmed ? S.mobSearchMode : "";
     S.mode = "normal";
     const clr = $("mobile-search-clear");
     if (clr) clr.hidden = !S.query;
-    recomputeAndRender();
+    if (trimmed && S.mobSearchMode === "search") {
+      runTranscriptSearch(S.query);
+    } else {
+      S.searchHits = null;
+      recomputeAndRender();
+    }
   });
   $("mobile-search-clear")?.addEventListener("click", () => {
     const inp = $("mobile-search-input");
     if (inp) inp.value = "";
     S.mobSearchOpen = false;
+    S.mobSearchMode = "filter";
     clearFilter();
   });
 
@@ -1727,6 +1771,32 @@ export function initEvents() {
     const alreadySelected = ri === S.cursor && (!row || row.kind !== "session" || sessionKey(row.s) === S.selectedSessionKey);
     const isDouble = S.lastSessClick.key === rowKey && (now - S.lastSessClick.at) < 550;
     S.focus = "sessions";
+    if (isMobile() && S.mobSelectMode && row && row.kind === "session") {
+      const k = sessionKey(row.s);
+      if (S.marks.has(k)) S.marks.delete(k);
+      else S.marks.add(k);
+      moveSessionCursor(ri, false, true);
+      render();
+      return;
+    }
+    if (!isMobile() && (e.metaKey || e.ctrlKey) && row && row.kind === "session") {
+      const k = sessionKey(row.s);
+      if (S.marks.has(k)) S.marks.delete(k);
+      else S.marks.add(k);
+      moveSessionCursor(ri, false, true);
+      render();
+      return;
+    }
+    if (!isMobile() && e.shiftKey && row && row.kind === "session") {
+      const lo = Math.min(S.cursor, ri);
+      const hi = Math.max(S.cursor, ri);
+      for (let i = lo; i <= hi; i++) {
+        if (S.rows[i]?.kind === "session" && S.rows[i].s) S.marks.add(sessionKey(S.rows[i].s));
+      }
+      moveSessionCursor(ri, false, true);
+      render();
+      return;
+    }
     if (isMobile() || alreadySelected || isDouble) {
       S.lastSessClick = { key: "", at: 0 };
       S.pointerHoldUntil = 0;
@@ -1741,6 +1811,12 @@ export function initEvents() {
   });
 
   $("locations-list").addEventListener("click", (e) => {
+    const locActBtn = e.target.closest(".loc-more-btn[data-loc-act]");
+    if (locActBtn) {
+      e.stopPropagation();
+      openLocationActionsModal(Number(locActBtn.dataset.locAct));
+      return;
+    }
     const foldBtn = e.target.closest("[data-fold-i]");
     if (foldBtn) {
       e.stopPropagation();
@@ -1778,6 +1854,12 @@ export function initEvents() {
       setMobileDrawer(false);
       if (row && row.kind === "target" && row.live && row.loc.shell_only) {
         activateLocationEnter();
+      } else if (row && (row.kind === "parent" || row.kind === "target")) {
+        const hadHidden = S.rows.filter((x) => x.kind === "session").length === 0 && (S.stateFilter !== "All" || S.query);
+        if (hadHidden) {
+          S.stateFilter = "All";
+          clearFilter({ enterLocation: true });
+        }
       }
       return;
     }
