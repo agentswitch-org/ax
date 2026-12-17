@@ -3658,3 +3658,84 @@ func TestCodexRoundEighteenHardeningService(t *testing.T) {
 		t.Fatalf("expected Service.Resume RestoreWindow placement to include Harness=claude, got %+v", gotPlacement)
 	}
 }
+
+func TestCodexRoundNineteenHardeningService(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	repo := t.TempDir()
+	cfg := config.Default()
+	idA := "019aa333-1111-7222-8333-444444444441"
+	idB := "019bb333-1111-7222-8333-444444444442"
+	curW := mux.Location{Instance: "200:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+	rm := &restoreTestMux{
+		fakeMux: fakeMux{
+			active: true,
+			inv: mux.Inventory{
+				Scope:    "tmux:/tmp/round19-scrollback.sock",
+				Complete: true,
+				Origin:   curW,
+				Windows:  map[string]mux.LocationRecord{curW.Key(): {Location: curW, WindowIndex: 1, Dirs: []string{repo}}},
+				DeadPanes: []mux.Pane{
+					{Location: curW, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 9201, Dead: true},
+				},
+			},
+		},
+		scrollbacks: map[string]string{},
+	}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        rm,
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{
+				{Details: session.Details{ID: idA, Harness: "codex", Dir: repo, Title: "Migration…  50% left"}},
+				{Details: session.Details{ID: idB, Harness: "codex", Dir: repo, Title: "Migration of the database"}},
+			}
+		},
+	})
+
+	rm.scrollbacks["%10"] = "gpt-5.4 high · " + repo + " · Migration…  50% left\nuser@host % "
+	planCompete, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planCompete.Restorable) != 0 {
+		t.Fatalf("expected competing exact vs truncated scrollback title footer to fail closed, got %+v", planCompete.Restorable)
+	}
+
+	for _, prompt := range []string{"bash-5.2$ ", "workstation% "} {
+		rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n" + prompt + "codex resume " + idB + "\n"
+		planStock, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planStock.Restorable) != 1 || planStock.Restorable[0].SessionID != idB {
+			t.Fatalf("prompt=%q: expected stock shell prompt to select newer B over older A, got %+v", prompt, planStock.Restorable)
+		}
+	}
+
+	rm.scrollbacks["%10"] = "$ codex resume " + idA + "\n[INFO] $ codex resume " + idB + "\n[INFO]$ codex resume " + idB + "\n"
+	planLog, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planLog.Restorable) != 1 || planLog.Restorable[0].SessionID != idA {
+		t.Fatalf("expected [INFO] log output not to override real resume A, got %+v", planLog.Restorable)
+	}
+
+	for _, cmd := range []string{
+		"$ sh -n -c 'codex resume " + idB + "'\n$ ",
+		"$ sh -nc 'codex resume " + idB + "'\n$ ",
+		"$ sh -o noexec -c 'codex resume " + idB + "'\n$ ",
+		"$ bash --noexec -c 'codex resume " + idB + "'\n$ ",
+	} {
+		rm.scrollbacks["%10"] = cmd
+		planNoexec, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(planNoexec.Restorable) != 0 {
+			t.Fatalf("cmd=%q: expected shell noexec syntax check not to select B, got %+v", cmd, planNoexec.Restorable)
+		}
+	}
+}

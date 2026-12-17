@@ -11,6 +11,134 @@ import (
 
 func Commands(source string) ([][]string, error) { return commands(source, 0) }
 
+func DirectCommand(source string) ([]string, bool) {
+	file, err := syntax.NewParser().Parse(strings.NewReader(strings.TrimSpace(source)), "")
+	if err != nil || len(file.Stmts) != 1 {
+		return nil, false
+	}
+	stmt := file.Stmts[0]
+	if stmt == nil || stmt.Background || stmt.Negated || len(stmt.Redirs) > 0 {
+		return nil, false
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return nil, false
+	}
+	argv := make([]string, len(call.Args))
+	for i, word := range call.Args {
+		argv[i] = literalWord(word)
+	}
+	for len(argv) > 0 {
+		switch filepath.Base(argv[0]) {
+		case "exec":
+			argv = argv[1:]
+			for len(argv) > 0 {
+				if argv[0] == "--" {
+					argv = argv[1:]
+					break
+				}
+				if argv[0] == "-a" && len(argv) >= 2 {
+					argv = argv[2:]
+					continue
+				}
+				if argv[0] == "-c" || argv[0] == "-l" {
+					argv = argv[1:]
+					continue
+				}
+				break
+			}
+		case "env":
+			argv = argv[1:]
+			for len(argv) > 0 {
+				if argv[0] == "--" {
+					argv = argv[1:]
+					break
+				}
+				if (argv[0] == "-u" || argv[0] == "-C" || argv[0] == "--unset" || argv[0] == "--chdir") && len(argv) >= 2 {
+					argv = argv[2:]
+					continue
+				}
+				if strings.HasPrefix(argv[0], "-") || strings.Contains(argv[0], "=") {
+					argv = argv[1:]
+					continue
+				}
+				break
+			}
+		case "command", "nohup":
+			argv = argv[1:]
+			for len(argv) > 0 && (argv[0] == "--" || strings.Contains(argv[0], "=")) {
+				argv = argv[1:]
+			}
+		default:
+			return argv, len(argv) > 0
+		}
+	}
+	return nil, false
+}
+
+func shellDashCScript(argv []string) (string, bool, bool) {
+	noexec := false
+	hasDashC := false
+	script := ""
+	for i := 1; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--" || arg == "-" || (!strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "+")) {
+			break
+		}
+		if arg == "--noexec" {
+			noexec = true
+			continue
+		}
+		if arg == "-o" {
+			if i+1 < len(argv) {
+				if argv[i+1] == "noexec" {
+					noexec = true
+				}
+				i++
+			}
+			continue
+		}
+		if arg == "+o" {
+			if i+1 < len(argv) {
+				if argv[i+1] == "noexec" {
+					noexec = false
+				}
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-o") {
+			if arg[2:] == "noexec" {
+				noexec = true
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "+o") {
+			if arg[2:] == "noexec" {
+				noexec = false
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") {
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'n':
+					noexec = true
+				case 'c':
+					hasDashC = true
+				}
+			}
+			if hasDashC {
+				if i+1 < len(argv) {
+					script = argv[i+1]
+				}
+				break
+			}
+		}
+	}
+	return script, hasDashC, noexec
+}
+
 func IsSafeScrollbackResumeSyntax(source string) bool {
 	return isSafeScrollbackResumeSyntax(source, 0)
 }
@@ -102,13 +230,9 @@ func nestedShellScriptArg(argv []string) (string, bool) {
 				argv = argv[1:]
 			}
 		case "sh", "bash", "zsh", "dash", "ksh":
-			for i := 1; i+1 < len(argv); i++ {
-				if !strings.HasPrefix(argv[i], "-") || argv[i] == "--" {
-					break
-				}
-				if !strings.HasPrefix(argv[i], "--") && strings.Contains(argv[i], "c") {
-					return argv[i+1], true
-				}
+			script, hasDashC, noexec := shellDashCScript(argv)
+			if hasDashC && !noexec && script != "" {
+				return script, true
 			}
 			return "", false
 		default:
@@ -197,14 +321,13 @@ func rawArgvCommands(argv []string, depth int, result [][]string) ([][]string, e
 				break
 			}
 		case "sh", "bash", "zsh", "dash", "ksh":
-			for i := 1; i+1 < len(argv); i++ {
-				if !strings.HasPrefix(argv[i], "-") || argv[i] == "--" {
-					break
-				}
-				if !strings.HasPrefix(argv[i], "--") && strings.Contains(argv[i], "c") {
-					nested, err := rawCommands(argv[i+1], depth+1)
-					return append(result, nested...), err
-				}
+			script, hasDashC, noexec := shellDashCScript(argv)
+			if hasDashC && !noexec && script != "" {
+				nested, err := rawCommands(script, depth+1)
+				return append(result, nested...), err
+			}
+			if noexec {
+				return result, nil
 			}
 			return append(result, argv), nil
 		default:
@@ -287,14 +410,10 @@ func argvCommands(argv []string, depth int, result [][]string) ([][]string, erro
 				argv = argv[1:]
 			}
 		case "sh", "bash", "zsh", "dash", "ksh":
-			for i := 1; i+1 < len(argv); i++ {
-				if !strings.HasPrefix(argv[i], "-") || argv[i] == "--" {
-					break
-				}
-				if !strings.HasPrefix(argv[i], "--") && strings.Contains(argv[i], "c") {
-					nested, err := commands(argv[i+1], depth+1)
-					return append(result, nested...), err
-				}
+			script, hasDashC, noexec := shellDashCScript(argv)
+			if hasDashC && !noexec && script != "" {
+				nested, err := commands(script, depth+1)
+				return append(result, nested...), err
 			}
 			return result, nil
 		default:

@@ -1085,7 +1085,7 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 			i++
 			value = args[i]
 		}
-		if fromFlattenedPS && value != "" && !strings.HasSuffix(value, ".jsonl") && looksLikeSessionPath(value) {
+		if fromFlattenedPS && value != "" && !strings.HasSuffix(value, ".jsonl") && !isCanonicalSessionIDToken(value) {
 			for k := i + 1; k < len(args); k++ {
 				if args[k] == "--" || strings.HasPrefix(args[k], "-") {
 					break
@@ -1108,11 +1108,23 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 	return id, true
 }
 
-func looksLikeSessionPath(s string) bool {
-	return strings.HasPrefix(s, "/") ||
-		strings.HasPrefix(s, "~") ||
-		strings.HasPrefix(s, ".") ||
-		strings.ContainsAny(s, `/\`)
+func isCanonicalSessionIDToken(s string) bool {
+	if len(s) == 36 {
+		_, err := uuid.Parse(s)
+		return err == nil
+	}
+	return strings.HasPrefix(s, "ses_") && len(s) >= 12
+}
+
+func isClaudeVersionedPath(argv0 string) bool {
+	if !semverBinaryName(normalizeExecBase(argv0)) {
+		return false
+	}
+	if !strings.ContainsAny(argv0, `/\`) {
+		return true
+	}
+	slash := filepath.ToSlash(strings.ToLower(argv0))
+	return strings.Contains(slash, "/claude/versions/") || strings.Contains(slash, "/.claude/")
 }
 
 func sessionIDFromCommandsModeForConfig(commands [][]string, names map[string]bool, harnesses []config.Harness, fromFlattenedPS bool) string {
@@ -1142,7 +1154,7 @@ func sessionIDFromCommandsModeForConfig(commands [][]string, names map[string]bo
 		argStart := 1
 		effective := name
 		recognized := (!interpreter(name) && names[name]) || ax ||
-			(names["claude"] && semverBinaryName(baseLower)) ||
+			(names["claude"] && isClaudeVersionedPath(args[0])) ||
 			(names["grok"] && live.IsGrokBinary(name))
 		if !recognized && !interpreter(name) && !isInteractiveShell(name) {
 			if hName := harnessNameForExec(name, getHarnesses()); hName != "" {

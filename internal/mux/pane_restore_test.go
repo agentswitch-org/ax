@@ -2201,3 +2201,111 @@ func TestCodexRoundEighteenHardeningMux(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRoundNineteenHardeningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	t.Run("fallback-shell-wrapper-never-uses-direct-start-fallback", func(t *testing.T) {
+		harnesses := []config.Harness{{Name: "claude", Format: "claude", Launch: "claude"}}
+		names := map[string]bool{"claude": true}
+		panes := []Pane{{
+			ID:        "%1",
+			Cmd:       "claude",
+			Start:     "sh -c 'claude --resume sess-a; exec zsh -l'",
+			Tag:       "sess-a",
+			SessionID: "sess-a",
+			PID:       1,
+		}}
+		unv := inspectTmuxForegroundBatchForConfig(panes, []string{""}, names, harnesses, nil)
+		if panes[0].SessionID != "" || !panes[0].fgRejected || !unv["sess-a"] {
+			t.Fatalf("expected sh -c fallback shell wrapper not to recover sess-a on failed ps, got pane=%+v unv=%v", panes[0], unv)
+		}
+	})
+
+	t.Run("flattened-interpreter-with-trailing-args-cannot-become-native-session", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		harnesses := []config.Harness{{Name: "review", Format: "pi", Launch: "node /opt/tools/review"}}
+		names := map[string]bool{"review": true, "node": true}
+		p := Pane{ID: "%2", Cmd: "node", Start: "zsh", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&p, "960 500 500 node /opt/tools/review tools/viewer.js\n", names, harnesses, "")
+		if p.Agent != "" || !p.fgRejected || p.Harness(names) != "" {
+			t.Fatalf("expected flattened node '/opt/tools/review tools/viewer.js' not to receive Agent=review, got pane=%+v", p)
+		}
+	})
+
+	t.Run("unrelated-semver-binary-not-classified-as-claude", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		uuidB := "019ff111-1111-7222-8333-444444444444"
+		processArgvFn = func(pid int) []string {
+			switch pid {
+			case 961:
+				return []string{"/opt/other-tool/1.2.3", "--session-id", uuidB}
+			case 962:
+				return []string{"/home/user/.local/share/claude/versions/2.1.42", "--resume", uuidB}
+			default:
+				return nil
+			}
+		}
+		harnesses := []config.Harness{{Name: "claude", Format: "claude", Launch: "claude"}}
+		names := map[string]bool{"claude": true}
+
+		other := Pane{ID: "%3", Cmd: "1.2.3", Start: "zsh", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&other, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&other, "961 500 500 /opt/other-tool/1.2.3 --session-id "+uuidB+"\n", names, harnesses, "")
+		if other.Agent != "" || other.SessionID != "" || !other.fgRejected {
+			t.Fatalf("expected /opt/other-tool/1.2.3 not to be classified as claude, got pane=%+v", other)
+		}
+
+		realClaude := Pane{ID: "%4", Cmd: "2.1.42", Start: "zsh", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&realClaude, names, harnesses, nil)
+		applyTmuxForegroundListingForConfig(&realClaude, "962 500 500 /home/user/.local/share/claude/versions/2.1.42 --resume "+uuidB+"\n", names, harnesses, "")
+		if realClaude.Agent != "claude" || realClaude.SessionID != uuidB {
+			t.Fatalf("expected /claude/versions/2.1.42 to match claude and %s, got pane=%+v", uuidB, realClaude)
+		}
+	})
+
+	t.Run("bsd-relative-spaced-transcript-path-marks-uuid-unverified", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		processArgvFn = func(int) []string { return nil }
+		uuidB := "019ff222-1111-7222-8333-444444444444"
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+		p := Pane{ID: "%5", Cmd: "node", Start: "zsh", Tag: "", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		_, unv := applyTmuxForegroundListingFullForConfig(&p, "963 500 500 node /opt/pi/pi --session Client Files/"+uuidB+".jsonl\n", names, harnesses, "")
+		if p.SessionID != "" || !slices.Contains(unv, uuidB) {
+			t.Fatalf("expected relative spaced transcript path to leave SessionID empty and mark %s unverified, got SessionID=%q unv=%v", uuidB, p.SessionID, unv)
+		}
+	})
+
+	t.Run("ambiguous-untagged-foreground-listing-preserves-session-ids-in-unverified", func(t *testing.T) {
+		oldArgv := processArgvFn
+		t.Cleanup(func() { processArgvFn = oldArgv })
+		uuidB := "019ff333-1111-7222-8333-444444444444"
+		processArgvFn = func(pid int) []string {
+			switch pid {
+			case 964:
+				return []string{"node", "/opt/pi/pi", "--session-id", uuidB}
+			case 965:
+				return []string{"node", "/opt/pi/pi"}
+			default:
+				return nil
+			}
+		}
+		harnesses := []config.Harness{{Name: "pi", Format: "pi", Launch: "node /opt/pi/pi"}}
+		names := map[string]bool{"pi": true, "node": true}
+		p := Pane{ID: "%6", Cmd: "node", Start: "zsh", Tag: "", PID: 1}
+		_, _, _ = prepareTmuxForegroundForConfig(&p, names, harnesses, nil)
+		isAmbig, unv := applyTmuxForegroundListingFullForConfig(&p, "964 500 500 node /opt/pi/pi --session-id "+uuidB+"\n965 500 500 node /opt/pi/pi\n", names, harnesses, "")
+		if !isAmbig || p.SessionID != "" || !p.fgRejected || !slices.Contains(unv, uuidB) {
+			t.Fatalf("expected ambiguous untagged foreground listing to refuse send and mark %s unverified, ambig=%v pane=%+v unv=%v", uuidB, isAmbig, p, unv)
+		}
+	})
+}

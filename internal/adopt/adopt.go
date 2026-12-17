@@ -55,28 +55,18 @@ func matchCodexLoadedThreadCandidates(threads []live.CodexLoadedThread, cwd stri
 	if cwd == "" || len(titles) == 0 || len(threads) == 0 {
 		return ""
 	}
-	exactIDs := map[string]bool{}
-	var exact string
+	matchedIDs := map[string]bool{}
+	var matched string
 	for _, title := range titles {
 		if title == "" {
 			continue
 		}
 		for _, t := range threads {
 			if t.Name != "" && t.Name == title && sameCleanPath(t.Cwd, cwd) {
-				exactIDs[t.ID] = true
-				exact = t.ID
+				matchedIDs[t.ID] = true
+				matched = t.ID
 			}
 		}
-	}
-	if len(exactIDs) == 1 {
-		return exact
-	}
-	if len(exactIDs) > 1 {
-		return ""
-	}
-	prefIDs := map[string]bool{}
-	var matched string
-	for _, title := range titles {
 		var prefix string
 		if cut, ok := strings.CutSuffix(title, "…"); ok {
 			prefix = cut
@@ -88,12 +78,12 @@ func matchCodexLoadedThreadCandidates(threads []live.CodexLoadedThread, cwd stri
 		}
 		for _, t := range threads {
 			if t.Name != "" && strings.HasPrefix(t.Name, prefix) && sameCleanPath(t.Cwd, cwd) {
-				prefIDs[t.ID] = true
+				matchedIDs[t.ID] = true
 				matched = t.ID
 			}
 		}
 	}
-	if len(prefIDs) == 1 {
+	if len(matchedIDs) == 1 {
 		return matched
 	}
 	return ""

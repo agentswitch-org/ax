@@ -372,12 +372,11 @@ func directStartSessionIDForConfig(p Pane, names map[string]bool, harnesses []co
 		p.Cmd == "grok" || strings.HasPrefix(p.Cmd, "grok-") {
 		return ""
 	}
-	commands, err := shell.Commands(p.Start)
-	if err != nil || len(commands) != 1 || len(commands[0]) < 2 {
+	args, ok := shell.DirectCommand(p.Start)
+	if !ok || len(args) < 2 {
 		return ""
 	}
-	args := unwrapEnvFields(commands[0])
-	if len(args) < 2 || filepath.Base(args[0]) != filepath.Base(strings.TrimSpace(p.Cmd)) {
+	if filepath.Base(args[0]) != filepath.Base(strings.TrimSpace(p.Cmd)) {
 		return ""
 	}
 	sid := sessionIDFromArgvForConfig(args, names, harnesses)
@@ -708,7 +707,7 @@ func scanUnmatchedSpacedCandidateIDs(rawLine string) []string {
 				i++
 				val = fields[i]
 			}
-			if val != "" && !strings.HasSuffix(val, ".jsonl") && looksLikeSessionPath(val) {
+			if val != "" && !strings.HasSuffix(val, ".jsonl") && !isCanonicalSessionIDToken(val) {
 				for k := i + 1; k < len(fields); k++ {
 					if fields[k] == "--" || strings.HasPrefix(fields[k], "-") {
 						break
@@ -761,7 +760,7 @@ func sessionIDFromFlattenedPSForConfig(fgArgs string, names map[string]bool, har
 	effective := name
 	var restArgs []string
 	recognized := (!interpreter(name) && names[name]) || ax ||
-		(names["claude"] && semverBinaryName(baseLower)) ||
+		(names["claude"] && isClaudeVersionedPath(args[0])) ||
 		(names["grok"] && live.IsGrokBinary(name))
 	if recognized {
 		restArgs = args[1:]
@@ -810,6 +809,24 @@ func foregroundClientForConfig(listing, paneCmd string, names map[string]bool, h
 	return pid, agent
 }
 
+func isClaudeVersionedForeground(argv0 string, pid int, harnesses []config.Harness) bool {
+	if !semverBinaryName(normalizeExecBase(argv0)) {
+		return false
+	}
+	if pid > 0 {
+		birth := live.ProcessStartedAt(pid)
+		for _, h := range harnesses {
+			if h.Format == "claude" {
+				if live.ClaudeSession(h, pid, birth) != "" {
+					return true
+				}
+			}
+		}
+	}
+	slash := filepath.ToSlash(strings.ToLower(argv0))
+	return strings.Contains(slash, "/claude/versions/") || strings.Contains(slash, "/.claude/")
+}
+
 func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]bool, harnesses []config.Harness, attach string) (int, string, string, []string, bool, bool, []string) {
 	if harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
@@ -820,9 +837,32 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 	var agent string
 	var fgArgs string
 	var fgArgv []string
+	ambiguous := false
 	interpUnverified := false
+	var matchedCandidates []string
 	var unvCandidates []string
+	addUnique := func(dst *[]string, id string) {
+		if id != "" && !slices.Contains(*dst, id) {
+			*dst = append(*dst, id)
+		}
+	}
 	spacedConfigured := hasSpacedInterpreterScript(harnesses)
+	collectRowCandidates := func(dst *[]string, rawArgs string, argv []string, exactArgv bool) {
+		if exactArgv {
+			addUnique(dst, sessionIDFromArgvForConfig(argv, names, harnesses))
+			return
+		}
+		cand := sessionIDFromFlattenedPSForConfig(rawArgs, names, harnesses)
+		if cand != "" {
+			addUnique(dst, cand)
+			return
+		}
+		if spacedConfigured {
+			for _, id := range scanUnmatchedSpacedCandidateIDs(rawArgs) {
+				addUnique(dst, id)
+			}
+		}
+	}
 	attachCmd := ""
 	if af := strings.Fields(attach); len(af) > 0 {
 		attachCmd = filepath.Base(af[0])
@@ -863,47 +903,88 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 			name = "muse"
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && names[cmd]:
 			name = cmd
-		case names["claude"] && !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && semverBinaryName(normalizeExecBase(cmd)):
+		case names["claude"] && !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && isClaudeVersionedForeground(argv[0], n, harnesses):
 			name = "claude"
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && harnessNameForExec(cmd, harnesses) != "":
 			name = harnessNameForExec(cmd, harnesses)
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && interpreter(cmd) && len(argv) > 1:
-			if a, ok := interpreterScriptArg(cmd, argv[1:]); ok && filepath.Base(a) == paneCmd {
-				if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
-					name = hName
-				} else if hName := harnessNameForExec(paneCmd, harnesses); hName != "" {
-					name = hName
-				}
-			}
-			if name == "" && !exactArgv && spacedConfigured {
-				hName, script, _, ambig := matchFlattenedInterpreterScript(rawArgs, cmd, argv, harnesses)
-				if ambig || (hName != "" && filepath.Base(script) == paneCmd) {
-					interpUnverified = true
-					if cand := sessionIDFromFlattenedPSForConfig(rawArgs, names, harnesses); cand != "" && !slices.Contains(unvCandidates, cand) {
-						unvCandidates = append(unvCandidates, cand)
+			if exactArgv {
+				if a, ok := interpreterScriptArg(cmd, argv[1:]); ok && filepath.Base(a) == paneCmd {
+					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+						name = hName
+					} else if hName := harnessNameForExec(paneCmd, harnesses); hName != "" {
+						name = hName
 					}
-					for _, id := range scanUnmatchedSpacedCandidateIDs(rawArgs) {
-						if !slices.Contains(unvCandidates, id) {
-							unvCandidates = append(unvCandidates, id)
+				}
+			} else {
+				a, idx := interpreterScriptArgIndex(cmd, argv[1:])
+				soleScript := idx >= 0 && idx == len(argv[1:])-1
+				if soleScript && filepath.Base(a) == paneCmd {
+					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+						name = hName
+					} else if hName := harnessNameForExec(paneCmd, harnesses); hName != "" {
+						name = hName
+					}
+				} else if _, obs := live.OpenCodeRoute(n); obs && idx >= 0 && filepath.Base(a) == paneCmd {
+					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+						name = hName
+					}
+				} else if launch, _ := live.PiRoute(n); launch != "" && idx >= 0 && filepath.Base(a) == paneCmd {
+					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+						name = hName
+					}
+				}
+				if name == "" {
+					maybeMatch := false
+					if idx >= 0 && filepath.Base(a) == paneCmd {
+						if matchInterpreterScriptHarness(a, names, harnesses) != "" || harnessNameForExec(paneCmd, harnesses) != "" {
+							maybeMatch = true
 						}
+					}
+					if !maybeMatch && spacedConfigured {
+						hName, script, _, ambig := matchFlattenedInterpreterScript(rawArgs, cmd, argv, harnesses)
+						if ambig || (hName != "" && filepath.Base(script) == paneCmd) {
+							maybeMatch = true
+						}
+					}
+					if maybeMatch {
+						interpUnverified = true
+						collectRowCandidates(&unvCandidates, rawArgs, argv, false)
 					}
 				}
 			}
 		case interpreter(paneCmd):
 			if interpreter(cmd) && len(argv) > 1 {
-				if a, ok := interpreterScriptArg(cmd, argv[1:]); ok {
-					if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
-						name = hName
+				if exactArgv {
+					if a, ok := interpreterScriptArg(cmd, argv[1:]); ok {
+						if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+							name = hName
+						}
 					}
-				}
-				if name == "" && !exactArgv && spacedConfigured {
-					interpUnverified = true
-					if cand := sessionIDFromFlattenedPSForConfig(rawArgs, names, harnesses); cand != "" && !slices.Contains(unvCandidates, cand) {
-						unvCandidates = append(unvCandidates, cand)
+				} else {
+					a, idx := interpreterScriptArgIndex(cmd, argv[1:])
+					soleScript := idx >= 0 && idx == len(argv[1:])-1
+					if soleScript {
+						if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+							name = hName
+						}
+					} else if _, obs := live.OpenCodeRoute(n); obs && idx >= 0 {
+						if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+							name = hName
+						}
+					} else if launch, _ := live.PiRoute(n); launch != "" && idx >= 0 {
+						if hName := matchInterpreterScriptHarness(a, names, harnesses); hName != "" {
+							name = hName
+						}
 					}
-					for _, id := range scanUnmatchedSpacedCandidateIDs(rawArgs) {
-						if !slices.Contains(unvCandidates, id) {
-							unvCandidates = append(unvCandidates, id)
+					if name == "" {
+						maybeMatch := spacedConfigured
+						if !maybeMatch && idx >= 0 && matchInterpreterScriptHarness(a, names, harnesses) != "" {
+							maybeMatch = true
+						}
+						if maybeMatch {
+							interpUnverified = true
+							collectRowCandidates(&unvCandidates, rawArgs, argv, false)
 						}
 					}
 				}
@@ -914,8 +995,10 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 		if name == "" {
 			continue
 		}
+		collectRowCandidates(&matchedCandidates, rawArgs, argv, exactArgv)
 		if pid != 0 {
-			return 0, "", "", nil, true, false, nil
+			ambiguous = true
+			continue
 		}
 		pid, agent, fgArgs = n, name, f[4]
 		if exactArgv {
@@ -923,6 +1006,12 @@ func foregroundClientStatusForConfig(listing, paneCmd string, names map[string]b
 		} else {
 			fgArgv = nil
 		}
+	}
+	if ambiguous {
+		for _, id := range unvCandidates {
+			addUnique(&matchedCandidates, id)
+		}
+		return 0, "", "", nil, true, false, matchedCandidates
 	}
 	if pid != 0 {
 		return pid, agent, fgArgs, fgArgv, false, false, nil

@@ -1859,12 +1859,13 @@ func readPaneScrollbacks(m mux.Multiplexer, panes []mux.Pane) map[string]string 
 }
 
 var (
-	scrollbackSessionIDRe     = regexp.MustCompile(`^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9_-]{8,})$`)
-	scrollbackCodexModelSegRe = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))?$`)
-	scrollbackCodexPathSegRe  = regexp.MustCompile(`^(?:~(?:/|$)|/|[A-Z]:\\).*$`)
-	scrollbackCodexCtxSegRe   = regexp.MustCompile(`(?i)^[0-9]{1,3}% (?:left|used)$`)
-	scrollbackCodexBadgeRe    = regexp.MustCompile(`(?i)^(?:⚠\s*[0-9]+\s+warnings?(?:\s+·\s+.*)?|[0-9]{1,3}%\s+(?:left|used))$`)
-	scrollbackCodexLineRe     = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))? · (?:~|/|[A-Z]:\\)[^\n]*`)
+	scrollbackSessionIDRe          = regexp.MustCompile(`^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9_-]{8,})$`)
+	scrollbackCodexModelSegRe      = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))?$`)
+	scrollbackCodexPathSegRe       = regexp.MustCompile(`^(?:~(?:/|$)|/|[A-Z]:\\).*$`)
+	scrollbackCodexCtxSegRe        = regexp.MustCompile(`(?i)^[0-9]{1,3}% (?:left|used)$`)
+	scrollbackCodexBadgeRe         = regexp.MustCompile(`(?i)^(?:⚠\s*[0-9]+\s+warnings?(?:\s+·\s+.*)?|[0-9]{1,3}%\s+(?:left|used))$`)
+	scrollbackAttachedHostPromptRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{0,63}$`)
+	scrollbackCodexLineRe          = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))? · (?:~|/|[A-Z]:\\)[^\n]*`)
 )
 
 func isCodexRuleLine(s string) bool {
@@ -1982,20 +1983,28 @@ func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
 			return false
 		}
 	}
-	if sigil == '%' && !strings.HasSuffix(prefix, " ") {
+	if strings.HasSuffix(prefix, " ") {
+		return strings.ContainsAny(trimmed, "@~/")
+	}
+	if sigil == '%' {
 		last := strings.TrimLeft(fields[len(fields)-1], "([+-")
 		if last != "" && strings.Trim(last, "0123456789.") == "" {
 			return false
 		}
 	}
-	if strings.HasSuffix(prefix, " ") {
-		return strings.ContainsAny(trimmed, "@~/]")
-	}
-	if strings.ContainsAny(trimmed, "@~/]") {
+	if strings.ContainsAny(trimmed, "@~/") {
 		return true
 	}
-	if idx := strings.IndexByte(trimmed, ':'); idx > 0 && idx < len(trimmed)-1 {
-		return true
+	if len(fields) == 1 {
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			return false
+		}
+		if idx := strings.IndexByte(trimmed, ':'); idx > 0 && idx < len(trimmed)-1 {
+			return true
+		}
+		if scrollbackAttachedHostPromptRe.MatchString(trimmed) {
+			return true
+		}
 	}
 	return false
 }
@@ -2196,8 +2205,8 @@ func matchUniqueCodexTitleCandidates(
 	cwd string,
 	sessionByKey map[string]session.Session,
 ) (string, bool) {
-	exactIDs := map[string]bool{}
-	var exact string
+	matchedIDs := map[string]bool{}
+	var matched string
 	for _, title := range titles {
 		if title == "" {
 			continue
@@ -2211,20 +2220,10 @@ func matchUniqueCodexTitleCandidates(
 			}
 			label := cmp.Or(s.Name, s.Title)
 			if label == title {
-				exactIDs[id] = true
-				exact = id
+				matchedIDs[id] = true
+				matched = id
 			}
 		}
-	}
-	if len(exactIDs) == 1 {
-		return exact, true
-	}
-	if len(exactIDs) > 1 {
-		return "", true
-	}
-	prefIDs := map[string]bool{}
-	var prefMatch string
-	for _, title := range titles {
 		var prefix string
 		if cut, ok := strings.CutSuffix(title, "…"); ok {
 			prefix = cut
@@ -2245,15 +2244,15 @@ func matchUniqueCodexTitleCandidates(
 			}
 			label := cmp.Or(s.Name, s.Title)
 			if strings.HasPrefix(label, prefix) {
-				prefIDs[id] = true
-				prefMatch = id
+				matchedIDs[id] = true
+				matched = id
 			}
 		}
 	}
-	if len(prefIDs) == 1 {
-		return prefMatch, true
+	if len(matchedIDs) == 1 {
+		return matched, true
 	}
-	if len(prefIDs) > 1 {
+	if len(matchedIDs) > 1 {
 		return "", true
 	}
 	return "", false

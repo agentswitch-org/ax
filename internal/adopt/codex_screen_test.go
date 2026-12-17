@@ -388,4 +388,29 @@ func TestCodexScreenBadgeShapedTitleFailsClosed(t *testing.T) {
 	if err := VerifyPaneSession(mLong, p, idLong, map[string]bool{"codex": true}); err != nil {
 		t.Fatalf("expected unambiguous Migration  50%% left to pass: %v", err)
 	}
+
+	const idLit = "01a268ed-1e67-7941-a666-6b71533ed6e2"
+	const idTrunc = "01a26890-1de5-7dc2-9a42-dc4a40ea315b"
+	truncScreen := "› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · ~/src/ax · Migration…  50% left\n  ← for agents · ? for shortcuts"
+	truncSessions := []session.Session{
+		{Details: session.Details{ID: idLit, Harness: "codex", Dir: cwd, Title: "Migration…  50% left"}},
+		{Details: session.Details{ID: idTrunc, Harness: "codex", Dir: cwd, Title: "Migration of the database"}},
+	}
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{
+			{ID: idLit, Name: "Migration…  50% left", Cwd: cwd},
+			{ID: idTrunc, Name: "Migration of the database", Cwd: cwd},
+		}
+	}
+	mCompete := &modelScreenMux{inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: []mux.Pane{p}}}, screen: truncScreen}
+	_, locCompete, _, err := Discover(mCompete, truncSessions, map[string]bool{"codex": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if locCompete[idLit] != "" || locCompete[idTrunc] != "" {
+		t.Fatalf("expected competing exact vs truncated badge-shaped titles to fail closed, got loc=%v", locCompete)
+	}
+	if err := VerifyPaneSession(mCompete, p, idLit, map[string]bool{"codex": true}); err == nil {
+		t.Fatal("expected VerifyPaneSession to reject literal Migration…  50% left when Migration of the database is also loaded")
+	}
 }
