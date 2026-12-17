@@ -462,6 +462,8 @@ type probedDesktop struct {
 	cache probeCache
 }
 
+var _ EndpointOpener = (*probedDesktop)(nil)
+
 func (p *probedDesktop) Active() bool {
 	if desktopCaller() {
 		return true

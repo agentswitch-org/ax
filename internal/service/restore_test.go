@@ -4437,4 +4437,23 @@ func TestCodexRoundThirtyTwoHardeningService(t *testing.T) {
 	if fpA == fpB {
 		t.Fatalf("expected env -S ${CTX} change to alter remoteEndpointFingerprint, got %q", fpA)
 	}
+
+	kubeDynHost := config.Host{Name: "p", Transport: "env -S 'KUBECONFIG=${KCFG} kubectl exec -it pod --'", RawArgv: true}
+	t.Setenv("KCFG", "/etc/kube-a.yaml")
+	cmd, _, ep, err := buildRestoreEntryCommand(
+		config.Config{Hosts: []config.Host{kubeDynHost}},
+		nil,
+		map[string]config.Host{"p": kubeDynHost},
+		nil,
+		RestoreEntry{SessionID: "p/rem-1", Host: "p", RemoteEndpoint: remoteEndpointFingerprint(kubeDynHost)},
+	)
+	if err != nil {
+		t.Fatalf("buildRestoreEntryCommand dynamic env -S: %v", err)
+	}
+	if strings.Contains(cmd, "-S") || strings.Contains(cmd, "${KCFG}") || !strings.Contains(cmd, "KUBECONFIG=/etc/kube-a.yaml") {
+		t.Fatalf("expected buildRestoreEntryCommand to bake resolved env -S into launch command, got %q", cmd)
+	}
+	if wantEP := mux.RemoteEndpointTag(kubeDynHost); ep != wantEP {
+		t.Fatalf("expected pinned endpoint %q, got %q", wantEP, ep)
+	}
 }

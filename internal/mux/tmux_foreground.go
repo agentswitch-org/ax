@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
@@ -88,6 +90,11 @@ func splitGNUEnvString(s string, envMap map[string]string) ([]string, bool, bool
 			i++
 			closed := false
 			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '\'' || s[i+1] == '\\') {
+					cur.WriteByte(s[i+1])
+					i += 2
+					continue
+				}
 				if s[i] == '\'' {
 					i++
 					closed = true
@@ -202,7 +209,7 @@ func splitGNUEnvString(s string, envMap map[string]string) ([]string, bool, bool
 				return nil, true, false
 			}
 			usedEnv = true
-			if val := envMap[name]; val != "" {
+			if val, exists := envMap[name]; exists {
 				inToken = true
 				cur.WriteString(val)
 			}
@@ -1069,9 +1076,11 @@ func startMatchesFullTransportWithArgv0(start string, fields []string, h config.
 	if len(fields) == 0 || len(argv) <= len(fields) {
 		return false
 	}
-	binMatch := transportExecMatchesInDir(fields[0], argv[0], relWD, allowRelativeMatch)
-	if !binMatch && argv0Override != "" {
+	var binMatch bool
+	if argv0Override != "" {
 		binMatch = argv[0] == argv0Override
+	} else {
+		binMatch = transportExecMatchesInDir(fields[0], argv[0], relWD, allowRelativeMatch)
 	}
 	if !binMatch || !slices.Equal(argv[1:len(fields)], fields[1:]) {
 		return false
@@ -1452,6 +1461,51 @@ func legacyRemoteEndpointTag(h config.Host) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+func ResolveTransportFields(fields []string) ([]string, bool) {
+	if len(fields) == 0 {
+		return nil, false
+	}
+	expanded, usedEnv, ok := expandEnvSplitStringWithMeta(fields)
+	if !ok {
+		return nil, false
+	}
+	if usedEnv {
+		return expanded, true
+	}
+	return fields, true
+}
+
+func ResolveHostTransport(h config.Host, dir string) ([]string, string, bool) {
+	fields, _, err := h.TransportFields(true)
+	if err != nil || len(fields) == 0 {
+		return nil, "", false
+	}
+	expanded, usedEnv, ok := expandEnvSplitStringWithMeta(fields)
+	if !ok {
+		return nil, "", false
+	}
+	execFields := unwrapEnvFieldsExpanded(expanded)
+	payload := strings.Join(fields, "\x00") + "\x01" + cmp.Or(h.Ax, "ax") + "\x01" + h.Shell
+	if usedEnv {
+		payload += "\x01envS=" + strings.Join(expanded, "\x00")
+	}
+	if transportHasRelativeEnv(fields, execFields) || transportHasRelativeArg(execFields) {
+		wd := strings.TrimSpace(dir)
+		if wd == "" {
+			wd, _ = os.Getwd()
+		}
+		if wd != "" {
+			payload += "\x01wd=" + filepath.Clean(wd)
+		}
+	}
+	sum := sha256.Sum256([]byte(payload))
+	endpoint := hex.EncodeToString(sum[:8])
+	if usedEnv {
+		return expanded, endpoint, true
+	}
+	return fields, endpoint, true
+}
+
 func RemoteEndpointTag(h config.Host) string {
 	return RemoteEndpointTagInDir(h, "")
 }
@@ -1583,8 +1637,17 @@ func parsePwshSimpleCommand(src string) ([]string, bool) {
 	if s == "" {
 		return nil, false
 	}
-	if after, ok := strings.CutPrefix(s, "&"); ok && (after == "" || after[0] == ' ' || after[0] == '\t') {
-		s = strings.TrimSpace(after)
+	if after, ok := strings.CutPrefix(s, "&"); ok {
+		if after == "" {
+			return nil, false
+		}
+		r, _ := utf8.DecodeRuneInString(after)
+		if r == '\n' || r == '\r' || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return nil, false
+		}
+		if unicode.IsSpace(r) {
+			s = strings.TrimSpace(after)
+		}
 	}
 	if s == "" {
 		return nil, false
@@ -1602,7 +1665,10 @@ func parsePwshSimpleCommand(src string) ([]string, bool) {
 	runes := []rune(s)
 	for i := 0; i < len(runes); {
 		r := runes[i]
-		if r == ' ' || r == '\t' {
+		if r == '\n' || r == '\r' || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return nil, false
+		}
+		if unicode.IsSpace(r) {
 			if inToken {
 				args = append(args, cur.String())
 				cur.Reset()
@@ -1634,8 +1700,11 @@ func parsePwshSimpleCommand(src string) ([]string, bool) {
 			}
 			continue
 		}
+		if unicode.IsControl(r) || r == '\uFEFF' {
+			return nil, false
+		}
 		switch r {
-		case ';', '|', '&', '<', '>', '$', '`', '(', ')', '{', '}', '"', '#', '\n', '\r',
+		case ';', '|', '&', '<', '>', '$', '`', '(', ')', '{', '}', '"', '#',
 			'@', ',', '*', '?', '[', ']', '~',
 			'“', '”', '„', '–', '—', '―':
 			return nil, false
@@ -1692,15 +1761,16 @@ func prepareTmuxForegroundForConfig(p *Pane, names map[string]bool, harnesses []
 }
 
 type tmuxAttachSpec struct {
-	line       string
-	envFields  []string
-	execFields []string
-	axCmd      string
-	rawArgv    []string
-	relWD      string
-	argv0      string
-	isPwsh     bool
-	allowRel   bool
+	line        string
+	envFields   []string
+	execFields  []string
+	axCmd       string
+	rawArgv     []string
+	relWD       string
+	argv0       string
+	isPwsh      bool
+	allowRel    bool
+	splitFailed bool
 }
 
 func (s tmuxAttachSpec) execBin() string {
@@ -1860,17 +1930,23 @@ func prepareTmuxForegroundWithArgvForConfig(p *Pane, names map[string]bool, harn
 func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harnesses []config.Harness, hosts []config.Host) (spec tmuxAttachSpec, needPS bool, envUnverified bool) {
 	host, id, qualified := strings.Cut(p.Tag, "/")
 	if qualified && id != "" {
+		foundHost := false
 		for _, h := range hosts {
 			if h.Name != host {
 				continue
 			}
+			foundHost = true
 			if fields, _, err := h.TransportFields(true); err == nil && len(fields) > 0 {
-				execFields := unwrapEnvFields(fields)
+				expanded, usedEnv, splitOK := expandEnvSplitStringWithMeta(fields)
+				execFields := fields
+				if splitOK {
+					execFields = unwrapEnvFieldsExpanded(expanded)
+				}
 				p.SessionID = ""
 				wantEP := RemoteEndpointTag(h)
 				relEnv := transportHasRelativeEnv(fields, execFields)
 				relArg := transportHasRelativeArg(execFields)
-				dynEnv := transportUsesDynamicEnv(fields)
+				dynEnv := usedEnv || !splitOK
 				wdMatch := true
 				relWD := ""
 				if relEnv || relArg {
@@ -1890,7 +1966,16 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 				}
 				epLegacyRel := (relEnv || relArg) && p.Endpoint != "" && legacyEP != "" && p.Endpoint == legacyEP && !epTagMatched
 				epMismatch := p.Endpoint != "" && wantEP != "" && !epTagMatched && !epLegacyRel
-				if !epMismatch {
+				if epMismatch {
+					if !p.Shell() || isStartingRestoreWrapper(*p, p.Tag) {
+						p.foreignTag = p.Tag
+					}
+				} else if !splitOK {
+					if !p.Shell() || isStartingRestoreWrapper(*p, p.Tag) {
+						spec.splitFailed = true
+						envUnverified = true
+					}
+				} else {
 					axWords := h.AXWords("attach", id)
 					argv0 := envArgv0Override(fields)
 					words := append(slices.Clone(execFields), axWords...)
@@ -1931,6 +2016,9 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 				}
 			}
 			break
+		}
+		if !foundHost && p.Endpoint != "" && (!p.Shell() || isStartingRestoreWrapper(*p, p.Tag)) {
+			p.foreignTag = p.Tag
 		}
 	}
 	// tmux may truncate the versioned executable name. Use that only as
@@ -2181,6 +2269,11 @@ func inspectTmuxForegroundBatchStatusForConfig(panes []Pane, ttys []string, name
 		isInterp := interpreter(panes[i].Cmd)
 		maybePi := isInterp || panes[i].Cmd == "pi" || isFormatPaneForConfig(panes[i], names, harnesses, "pi")
 		spec, needPS, envUnverified := prepareTmuxForegroundWithSpecForConfig(&panes[i], names, harnesses, hosts)
+		if spec.splitFailed {
+			markUnverified(panes[i].Tag)
+			panes[i].paneUnverified = true
+			continue
+		}
 		if !needPS {
 			continue
 		}

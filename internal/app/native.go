@@ -93,6 +93,16 @@ func remoteInteractiveCommand(h config.Host, args ...string) (string, error) {
 	return nativeShellCommand(argv), err
 }
 
+func remoteInteractiveCommandWithFields(h config.Host, fields []string, args ...string) (string, error) {
+	if len(fields) == 0 {
+		return "", fmt.Errorf("empty transport for host %q", h.Name)
+	}
+	if strings.TrimSuffix(strings.ToLower(filepath.Base(fields[0])), ".exe") == "ssh" && !h.RawArgv {
+		warnMissingShell(h)
+	}
+	return nativeShellCommand(append(slices.Clone(fields), h.AXWords(args...)...)), nil
+}
+
 // A mux may remove a pane as soon as SSH exits. Keep the remote diagnostic
 // in that pane until acknowledged; never wait when there is no terminal.
 func holdRemoteLaunchFailure(command string) string {

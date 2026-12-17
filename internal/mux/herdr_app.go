@@ -19,6 +19,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
@@ -143,6 +144,7 @@ type desktopTerminal struct {
 
 const desktopAgent = "ax.session"
 const desktopPID = "ax.foreground"
+const desktopEndpoint = "ax.endpoint"
 
 func desktopCaller() bool {
 	id := os.Getenv("HC_TERMINAL_ID")
@@ -193,12 +195,16 @@ type desktopSnapshot struct {
 }
 
 func (t desktopTerminal) pane(loc Location, names map[string]bool) Pane {
-	p := Pane{ID: t.Address, Locator: t.Address, Window: loc.WindowID, Location: loc, Cwd: t.Cwd}
+	return t.paneWithHosts(loc, names, nil)
+}
+
+func (t desktopTerminal) paneWithHosts(loc Location, names map[string]bool, hosts []config.Host) Pane {
+	p := Pane{ID: t.Address, Locator: t.Address, Window: loc.WindowID, Location: loc, Cwd: t.Cwd, Endpoint: strings.TrimSpace(t.Labels[desktopEndpoint])}
 	f := t.Foreground
 	if f == nil || f.PID <= 0 {
 		return p
 	}
-	p.Cmd, p.PID, p.Cwd = strings.TrimPrefix(filepath.Base(f.Name), "-"), f.PID, cmp.Or(f.Cwd, t.Cwd)
+	p.Cmd, p.PID, p.fgCwd, p.Cwd = strings.TrimPrefix(filepath.Base(f.Name), "-"), f.PID, strings.TrimSpace(f.Cwd), cmp.Or(f.Cwd, t.Cwd)
 	if p.Shell() {
 		return p
 	}
@@ -213,6 +219,16 @@ func (t desktopTerminal) pane(loc Location, names map[string]bool) Pane {
 	p.Start = strings.Join(words, " ")
 	if pid := t.Labels[desktopPID]; pid == "" || pid == strconv.Itoa(f.PID) {
 		p.Tag = t.Labels[desktopAgent]
+	}
+	if strings.Contains(p.Tag, "/") {
+		if matched, unv := herdrPaneMatchesRemoteTransportStatus(p, p.Tag, p.Tag, hosts); matched {
+			p.SessionID = p.Tag
+		} else if unv {
+			p.paneUnverified = true
+		} else if p.Endpoint != "" {
+			p.foreignTag = p.Tag
+		}
+		return p
 	}
 	p.SessionID = paneSessionID(p, names, true)
 	return p
@@ -285,6 +301,7 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 		return s, err
 	}
 	names := cfg.HarnessNames()
+	hosts := hostreg.Merge(cfg.Hosts)
 	registered := map[int]string{}
 	running := live.Snapshot()
 	for id, entry := range running {
@@ -305,7 +322,19 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 		if menus[t.Address] || (!shown && t.Labels[desktopAgent] == "" && t.Labels["herdr.space"] == "") {
 			continue
 		}
-		p := t.pane(loc, names)
+		p := t.paneWithHosts(loc, names, hosts)
+		if p.paneUnverified && p.Tag != "" {
+			if s.unverifiedTags == nil {
+				s.unverifiedTags = map[string]bool{}
+			}
+			s.unverifiedTags[p.Tag] = true
+		}
+		if p.PID > 0 {
+			if launch, _, fresh := live.PiRouteStatus(p.PID); launch != "" && !fresh {
+				s.unverifiedPi = true
+				p.paneUnverifiedPi = true
+			}
+		}
 		if v, ok := s.views[t.Address]; ok && !p.Shell() && (t.Status.State != "" || v.Status != "") {
 			p.Agent, p.AgentName = cmp.Or(t.Status.App, v.App, p.Cmd, "agent"), v.Name
 			// Core timestamps and turn counts belong to its reported status;

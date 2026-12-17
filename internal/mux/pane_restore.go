@@ -309,6 +309,23 @@ func isRestoreWrapperPaneForEndpoint(p Pane, agent, wantEndpoint string) bool {
 	return strings.Contains(p.Start, restoreWrapperMarker(agent))
 }
 
+func isStartingRestoreWrapper(p Pane, agent string) bool {
+	if agent == "" {
+		return false
+	}
+	if isRestoreWrapperPane(p, agent) {
+		return true
+	}
+	if p.Tag != "" && p.Tag != agent {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Cmd)) {
+	case "sh", "rm", "tmux":
+		return strings.Contains(p.Start, restoreWrapperMarker(agent))
+	}
+	return false
+}
+
 func liveSessionPane(inv Inventory, agent string) (Pane, bool) {
 	return liveSessionPaneForEndpoint(inv, agent, "")
 }

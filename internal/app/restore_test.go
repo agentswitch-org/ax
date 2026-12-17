@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -149,5 +150,30 @@ func TestCodexRoundThirtyTwoPickerEndpointPinning(t *testing.T) {
 	}
 	if len(rm.openCalls) != 1 || rm.openCalls[0].dir != wd || rm.openCalls[0].endpoint != wantEP {
 		t.Fatalf("expected OpenWithEndpoint to pin dir=%q endpoint=%q, got %+v", wd, wantEP, rm.openCalls)
+	}
+
+	t.Setenv("KCFG", "/etc/kube-a.yaml")
+	dynHost := config.Host{Name: "podbox", Transport: "env -S 'KUBECONFIG=${KCFG} kubectl exec -it pod --'", RawArgv: true}
+	wantDynEP := mux.RemoteEndpointTag(dynHost)
+	rmDyn := &appRestoreTestMux{}
+	aDyn := App{mux: rmDyn}
+	if err := aDyn.openSessionWindow(config.Config{Hosts: []config.Host{dynHost}}, config.Harness{}, dynHost, sess, "podbox/rem-1", nil, true, loc); err != nil {
+		t.Fatalf("openSessionWindow dynamic env -S: %v", err)
+	}
+	if len(rmDyn.winCalls) != 1 || rmDyn.winCalls[0].Endpoint != wantDynEP || strings.Contains(rmDyn.winCalls[0].Command, "-S") || strings.Contains(rmDyn.winCalls[0].Command, "${KCFG}") || !strings.Contains(rmDyn.winCalls[0].Command, "KUBECONFIG=/etc/kube-a.yaml") {
+		t.Fatalf("expected openSessionWindow to bake resolved env -S command and pin endpoint=%q, got %+v", wantDynEP, rmDyn.winCalls)
+	}
+
+	staleMux := &appRestoreTestMux{
+		inv: mux.Inventory{
+			Panes: []mux.Pane{{ID: "%5", Locator: "work:1.0", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: wantEP}},
+		},
+	}
+	winFor, err := (App{mux: staleMux}).sessionWindows(config.Config{Hosts: []config.Host{dynHost}}, []session.Session{sess})
+	if err != nil {
+		t.Fatalf("sessionWindows: %v", err)
+	}
+	if gotWin := winFor(sess, ""); gotWin != "" {
+		t.Fatalf("expected repointed remote tag pane not to match sessionWindows, got %q", gotWin)
 	}
 }

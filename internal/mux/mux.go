@@ -82,6 +82,7 @@ type Pane struct {
 	unverifiedStart               bool
 	paneUnverified                bool
 	paneUnverifiedPi              bool
+	foreignTag                    string
 	fgCwd                         string
 }
 
@@ -410,7 +411,7 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			}
 			continue
 		}
-		if (p.ID == id || (p.SessionID == "" && p.Tag == id && !isInteractiveShell(p.Cmd))) && idFallback.Locator == "" {
+		if (p.ID == id || (!strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !isInteractiveShell(p.Cmd))) && idFallback.Locator == "" {
 			idFallback = p
 		}
 	}

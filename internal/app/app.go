@@ -644,8 +644,15 @@ func sessionWindowCommand(h config.Harness, host config.Host, s session.Session,
 			}
 			dir = wd
 		}
-		endpoint = mux.RemoteEndpointTagInDir(host, dir)
-		cmd, err = remoteInteractiveCommand(host, attachArgs(s.ID, override)...)
+		fields, ep, ok := mux.ResolveHostTransport(host, dir)
+		if !ok {
+			if _, _, tErr := host.TransportFields(true); tErr != nil {
+				return "", "", "", tErr
+			}
+			return "", "", "", fmt.Errorf("invalid transport for remote host %q", s.Host)
+		}
+		endpoint = ep
+		cmd, err = remoteInteractiveCommandWithFields(host, fields, attachArgs(s.ID, override)...)
 	} else {
 		if err := localAttachPreflight(h, s, resumeCmd(h, s, override)); err != nil {
 			return "", "", "", err

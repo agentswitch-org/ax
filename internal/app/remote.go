@@ -15,6 +15,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
+	"github.com/agentswitch-org/ax/internal/mux"
 )
 
 var shellWarned sync.Map
@@ -193,6 +194,13 @@ func transportArgv(h config.Host, mode transportMode, axArgs ...string) ([]strin
 	if err != nil {
 		return nil, err
 	}
+	if mode == transportInteractive {
+		resolved, ok := mux.ResolveTransportFields(fields)
+		if !ok {
+			return nil, fmt.Errorf("invalid transport for host %q", h.Name)
+		}
+		fields = resolved
+	}
 	if ssh {
 		if mode == transportRead {
 			fields = config.SSHReadOptions(fields, 8)
@@ -201,7 +209,7 @@ func transportArgv(h config.Host, mode transportMode, axArgs ...string) ([]strin
 		}
 		warnMissingShell(h)
 	}
-	return append(fields, h.AXWords(axArgs...)...), nil
+	return append(slices.Clone(fields), h.AXWords(axArgs...)...), nil
 }
 
 func remoteArgv(h config.Host, verb string, args []string, streaming bool) ([]string, error) {

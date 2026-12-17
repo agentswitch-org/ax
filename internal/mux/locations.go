@@ -686,7 +686,17 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 			at       time.Time
 			recKey   string
 		}
+		type paneIDKey struct {
+			instance string
+			paneID   string
+		}
+		type knownPane struct {
+			record PaneRecord
+			at     time.Time
+			recKey string
+		}
 		knownEndpoints := map[paneEndpointKey]knownEndpoint{}
+		knownPanes := map[paneIDKey]knownPane{}
 		recKeys := make([]string, 0, len(records))
 		for k := range records {
 			recKeys = append(recKeys, k)
@@ -695,14 +705,21 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 		for _, k := range recKeys {
 			rec := records[k]
 			for _, pr := range rec.Panes {
-				if pr.Endpoint == "" || pr.PaneID == "" || !strings.Contains(pr.SessionID, "/") {
-					continue
-				}
-				ek := paneEndpointKey{rec.Instance, pr.PaneID, pr.SessionID}
 				at := pr.UpdatedAt
 				if at.IsZero() {
 					at = rec.LastSeen
 				}
+				if rec.Instance != "" && pr.PaneID != "" && pr.SessionID != "" {
+					pk := paneIDKey{rec.Instance, pr.PaneID}
+					prevP, okP := knownPanes[pk]
+					if !okP || at.After(prevP.at) || (at.Equal(prevP.at) && k > prevP.recKey) {
+						knownPanes[pk] = knownPane{record: pr, at: at, recKey: k}
+					}
+				}
+				if pr.Endpoint == "" || pr.PaneID == "" || !strings.Contains(pr.SessionID, "/") {
+					continue
+				}
+				ek := paneEndpointKey{rec.Instance, pr.PaneID, pr.SessionID}
 				prev, ok := knownEndpoints[ek]
 				if !ok || at.After(prev.at) || (at.Equal(prev.at) && k > prev.recKey) {
 					knownEndpoints[ek] = knownEndpoint{endpoint: pr.Endpoint, at: at, recKey: k}
@@ -744,34 +761,18 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				changed = true
 			}
 		}
+		hasExplicitUnv := false
+		hasExplicitUnvPi := false
+		for _, p := range inv.Panes {
+			if p.paneUnverified {
+				hasExplicitUnv = true
+			}
+			if p.paneUnverifiedPi {
+				hasExplicitUnvPi = true
+			}
+		}
 		for k, next := range inv.Windows {
 			r, ok := records[k]
-			hasSessions := len(r.Agents) > 0 || len(r.Latest) > 0 || len(r.Panes) > 0 || len(next.Agents) > 0 || len(next.Latest) > 0 || len(next.Panes) > 0
-			if inv.Complete && !hasSessions {
-				// Live empty containers come directly from the mux; do not
-				// pollute persisted closed-Location history with plain shells.
-				if ok {
-					delete(records, k)
-					changed = true
-				}
-				continue
-			}
-			before := len(r.Agents)
-			for _, id := range next.Agents {
-				if !slices.Contains(r.Agents, id) {
-					r.Agents = append(r.Agents, id)
-				}
-			}
-			dirsChanged := len(next.Dirs) > 0 && !slices.Equal(r.Dirs, next.Dirs)
-			if dirsChanged {
-				r.Dirs = next.Dirs
-			}
-			oldLatest := len(r.Latest)
-			for _, id := range next.Latest {
-				if !slices.Contains(r.Latest, id) {
-					r.Latest = append(r.Latest, id)
-				}
-			}
 			nextPanes := clonePaneRecords(next.Panes)
 			for i := range nextPanes {
 				if nextPanes[i].Endpoint == "" && strings.Contains(nextPanes[i].SessionID, "/") {
@@ -801,24 +802,36 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					}
 				}
 			}
+			var movedAgents []string
 			if inv.Complete {
-				if (len(inv.unverifiedTags) > 0 || inv.unverifiedPi) && len(r.Panes) > 0 {
-					hasExplicitUnv := false
-					hasExplicitUnvPi := false
+				candidates := make([]PaneRecord, 0, len(r.Panes))
+				seenCandPane := map[string]bool{}
+				for _, old := range r.Panes {
+					candidates = append(candidates, old)
+					if old.PaneID != "" {
+						seenCandPane[old.PaneID] = true
+					}
+				}
+				if next.Instance != "" && len(knownPanes) > 0 {
 					for _, p := range inv.Panes {
-						if p.paneUnverified {
-							hasExplicitUnv = true
+						if p.Location.Key() != k || p.ID == "" || p.SessionID != "" || seenCandPane[p.ID] {
+							continue
 						}
-						if p.paneUnverifiedPi {
-							hasExplicitUnvPi = true
+						if kp, okP := knownPanes[paneIDKey{next.Instance, p.ID}]; okP {
+							moved := kp.record
+							moved.PaneIndex = p.PaneIndex
+							candidates = append(candidates, moved)
+							seenCandPane[p.ID] = true
 						}
 					}
-					hasLiveUnverifiedPane := func(winKey string, old PaneRecord, isTagUnv, isPiCand bool) bool {
+				}
+				if len(candidates) > 0 {
+					hasLiveRetainablePane := func(winKey string, old PaneRecord, isTagUnv, isPiCand bool) bool {
 						for _, p := range inv.Panes {
 							if p.Location.Key() != winKey || p.SessionID != "" {
 								continue
 							}
-							if p.Shell() && !isRestoreWrapperPane(p, old.SessionID) {
+							if p.Shell() && !isStartingRestoreWrapper(p, old.SessionID) {
 								continue
 							}
 							if old.PaneID != "" {
@@ -827,6 +840,9 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 								}
 							} else if p.PaneIndex != old.PaneIndex {
 								continue
+							}
+							if old.Endpoint != "" && strings.Contains(old.SessionID, "/") && p.Endpoint == old.Endpoint && (p.foreignTag == old.SessionID || p.Tag == old.SessionID) {
+								return true
 							}
 							if isPiCand {
 								if hasExplicitUnvPi {
@@ -843,7 +859,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 						}
 						return false
 					}
-					for _, old := range r.Panes {
+					for idx, old := range candidates {
 						if old.SessionID == "" {
 							continue
 						}
@@ -861,10 +877,14 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 						}
 						isTagUnv := inv.unverifiedTags[old.SessionID]
 						isPiCand := inv.unverifiedPi && !strings.Contains(old.SessionID, "/") && (old.Harness == "" || isPiHarnessName(old.Harness, nil))
-						if (!isTagUnv && !isPiCand) || !hasLiveUnverifiedPane(k, old, isTagUnv, isPiCand) {
+						isForeign := old.Endpoint != "" && strings.Contains(old.SessionID, "/")
+						if (!isTagUnv && !isPiCand && !isForeign) || !hasLiveRetainablePane(k, old, isTagUnv, isPiCand) {
 							continue
 						}
 						nextPanes = append(nextPanes, old)
+						if idx >= len(r.Panes) {
+							movedAgents = append(movedAgents, old.SessionID)
+						}
 					}
 				}
 				sortPaneRecords(nextPanes)
@@ -876,6 +896,37 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 				nextPanes = mergedPanes
 			} else {
 				nextPanes = r.Panes
+			}
+			hasSessions := len(r.Agents) > 0 || len(r.Latest) > 0 || len(r.Panes) > 0 || len(next.Agents) > 0 || len(next.Latest) > 0 || len(nextPanes) > 0
+			if inv.Complete && !hasSessions {
+				// Live empty containers come directly from the mux; do not
+				// pollute persisted closed-Location history with plain shells.
+				if ok {
+					delete(records, k)
+					changed = true
+				}
+				continue
+			}
+			before := len(r.Agents)
+			for _, id := range next.Agents {
+				if !slices.Contains(r.Agents, id) {
+					r.Agents = append(r.Agents, id)
+				}
+			}
+			for _, id := range movedAgents {
+				if !slices.Contains(r.Agents, id) {
+					r.Agents = append(r.Agents, id)
+				}
+			}
+			dirsChanged := len(next.Dirs) > 0 && !slices.Equal(r.Dirs, next.Dirs)
+			if dirsChanged {
+				r.Dirs = next.Dirs
+			}
+			oldLatest := len(r.Latest)
+			for _, id := range next.Latest {
+				if !slices.Contains(r.Latest, id) {
+					r.Latest = append(r.Latest, id)
+				}
 			}
 			panesChanged := !paneRecordsSemanticallyEqual(r.Panes, nextPanes)
 			if panesChanged {

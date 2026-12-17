@@ -1650,14 +1650,6 @@ func buildRestoreEntryCommand(
 		if entry.RemoteEndpoint != "" && remoteEndpointFingerprint(hc) != entry.RemoteEndpoint {
 			return "", "", "", fmt.Errorf("%w: remote host %q endpoint changed before restore", ErrNotFound, hostName)
 		}
-		fields, _, err := hc.TransportFields(true)
-		if err != nil {
-			return "", "", "", err
-		}
-		attachArgs := []string{"attach", remoteID}
-		if entry.Yolo {
-			attachArgs = append(attachArgs, "--yolo")
-		}
 		dir := ""
 		if mux.HostTransportUsesRelativePaths(hc) {
 			wd, wdErr := os.Getwd()
@@ -1666,8 +1658,18 @@ func buildRestoreEntryCommand(
 			}
 			dir = wd
 		}
-		endpoint := mux.RemoteEndpointTagInDir(hc, dir)
-		argv := append(fields, hc.AXWords(attachArgs...)...)
+		fields, endpoint, ok := mux.ResolveHostTransport(hc, dir)
+		if !ok {
+			if _, _, tErr := hc.TransportFields(true); tErr != nil {
+				return "", "", "", tErr
+			}
+			return "", "", "", fmt.Errorf("invalid transport for remote host %q", hostName)
+		}
+		attachArgs := []string{"attach", remoteID}
+		if entry.Yolo {
+			attachArgs = append(attachArgs, "--yolo")
+		}
+		argv := append(slices.Clone(fields), hc.AXWords(attachArgs...)...)
 		return renderExecArgv(argv), dir, endpoint, nil
 	}
 	sess, ok := sessionByKey[entry.SessionID]

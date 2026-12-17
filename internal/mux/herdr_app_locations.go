@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -11,10 +12,13 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/google/uuid"
 )
+
+var _ EndpointOpener = desktop{}
 
 func (d desktop) selectLocation(dst Location) (desktopSnapshot, error) {
 	s, err := d.snapshot()
@@ -188,6 +192,10 @@ func (s desktopSnapshot) namedSpace(name string) (Location, error) {
 }
 
 func (d desktop) Open(dir, title, cmd, id, target string, focus bool) error {
+	return d.OpenWithEndpoint(dir, title, cmd, id, target, "", focus)
+}
+
+func (d desktop) OpenWithEndpoint(dir, title, cmd, id, target, endpoint string, focus bool) error {
 	s, err := d.snapshot()
 	if err != nil {
 		return err
@@ -196,7 +204,7 @@ func (d desktop) Open(dir, title, cmd, id, target string, focus bool) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.place(dst, AgentPlacement{Dir: dir, Title: prefixName(title), Command: cmd, Agent: id}, focus, openDesktop)
+	_, err = d.place(dst, AgentPlacement{Dir: dir, Title: prefixName(title), Command: cmd, Agent: id, Endpoint: endpoint}, focus, openDesktop)
 	return err
 }
 
@@ -345,13 +353,39 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 		dst.Instance = s.instance
 		dst.SessionID = "sp" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
+	cfg, err := config.Load()
+	if err != nil {
+		return Location{}, err
+	}
+	hosts := hostreg.Merge(cfg.Hosts)
+	isRemote := strings.Contains(a.Agent, "/")
+	wantEP := cmp.Or(a.Endpoint, remoteEndpointTagForSessionHostsInDir(hosts, a.Agent, a.Dir))
+	endpointChanged := wantEP != "" && isRemote && !sessionEndpointMatchesHosts(hosts, a.Agent, wantEP, a.Dir)
 	id := a.Pane
 	if a.NoRelocate {
-		if p, ok := liveSessionPane(s.Inventory, a.Agent); ok {
+		if p, ok := liveSessionPaneForEndpointHosts(s.Inventory, a.Agent, wantEP, endpointChanged, hosts); ok {
 			if !p.Location.IsTarget() {
 				return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
 			}
 			return p.Location, ErrAlreadyLive
+		}
+		if err := desktopCheckUnverified(s.Inventory, a, wantEP, endpointChanged, cfg.Harnesses, hosts); err != nil {
+			return Location{}, err
+		}
+	} else if mode != moveDesktop && isRemote {
+		if p, ok := liveSessionPaneForEndpointHosts(s.Inventory, a.Agent, wantEP, endpointChanged, hosts); ok {
+			if !p.Location.IsTarget() {
+				return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
+			}
+			if focus {
+				err = d.Focus(p.ID)
+			} else if mode == restoreDesktop {
+				err = ErrAlreadyLive
+			}
+			return p.Location, err
+		}
+		if err := desktopCheckUnverified(s.Inventory, a, wantEP, endpointChanged, cfg.Harnesses, hosts); err != nil {
+			return Location{}, err
 		}
 	} else if p, ok := SessionPane(s.Panes, a.Agent); ok {
 		if mode != moveDesktop {
@@ -393,6 +427,9 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	newSpace, newTab := !spaceExists, !tabExists
 	src := s.shown[id]
 	labels := map[string]string{"herdr.space": dst.SessionID, "herdr.tab": dst.WindowID, desktopAgent: a.Agent}
+	if wantEP != "" && isRemote {
+		labels[desktopEndpoint] = wantEP
+	}
 	if id == "" {
 		id, err = s.launch(a, labels)
 	} else {
@@ -407,6 +444,13 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 		}
 		if a.Agent == "" {
 			return true
+		}
+		if isRemote {
+			if p, found := liveSessionPaneForEndpointHosts(now.Inventory, a.Agent, wantEP, endpointChanged, hosts); found && p.ID == id {
+				return true
+			}
+			t, exists := now.terminals[id]
+			return exists && t.Labels[desktopAgent] == a.Agent && (wantEP == "" || t.Labels[desktopEndpoint] == wantEP)
 		}
 		p, found := SessionPane(now.Panes, a.Agent)
 		return found && p.ID == id
@@ -444,9 +488,41 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	return loc, err
 }
 
+func desktopCheckUnverified(inv Inventory, a AgentPlacement, wantEP string, endpointChanged bool, harnesses []config.Harness, hosts []config.Host) error {
+	if a.Agent == "" {
+		return nil
+	}
+	if endpointChanged {
+		for _, p := range inv.Panes {
+			if p.Tag == a.Agent && p.Endpoint == wantEP && !p.Shell() {
+				return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
+			}
+		}
+	} else {
+		if inv.unverifiedTags[a.Agent] {
+			return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
+		}
+		if strings.Contains(a.Agent, "/") {
+			for _, p := range inv.Panes {
+				if p.Tag == a.Agent && sessionEndpointIsLegacyRelativeHosts(hosts, a.Agent, p.Endpoint) && isStartingRestoreWrapper(p, a.Agent) {
+					return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
+				}
+			}
+		}
+	}
+	if inv.unverifiedPi && !strings.Contains(a.Agent, "/") && (a.Harness == "" || isPiHarnessName(a.Harness, harnesses)) {
+		return fmt.Errorf("could not verify live Pi session for %q", a.Agent)
+	}
+	return nil
+}
+
 func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (string, error) {
+	wantEP := labels[desktopEndpoint]
 	for _, t := range s.terminals {
 		if a.Agent != "" && t.Labels[desktopAgent] == a.Agent && (t.Foreground == nil || t.Labels[desktopPID] == "") {
+			if wantEP != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != wantEP {
+				continue
+			}
 			return "", fmt.Errorf("terminal %s is already starting or recovering this conversation", t.Address)
 		}
 	}
@@ -457,12 +533,19 @@ func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (str
 	if err != nil {
 		return "", err
 	}
+	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil || wd == "" {
+			return "", fmt.Errorf("resolve working directory for remote Herdr Desktop launch %q: %w", a.Agent, wdErr)
+		}
+		a.Dir = wd
+	}
 	argv := shell.CommandArgv(a.Command)
 	if !cfg.MuxCloseOnExit {
 		if runtime.GOOS == "windows" {
-			argv = shell.CommandArgv(a.Command + "\nhc label $env:HC_TERMINAL_ID ax.session= ax.foreground=\n& " + shell.QuotePwsh(argv[0]) + " -NoLogo -NoExit")
+			argv = shell.CommandArgv(a.Command + "\nhc label $env:HC_TERMINAL_ID ax.session= ax.foreground= ax.endpoint=\n& " + shell.QuotePwsh(argv[0]) + " -NoLogo -NoExit")
 		} else {
-			argv = append([]string{"/bin/sh", "-c", `"$@"; hc label "$HC_TERMINAL_ID" ax.session= ax.foreground= >/dev/null 2>&1; exec "${SHELL:-/bin/sh}" -l`, "ax"}, argv...)
+			argv = append([]string{"/bin/sh", "-c", `"$@"; hc label "$HC_TERMINAL_ID" ax.session= ax.foreground= ax.endpoint= >/dev/null 2>&1; exec "${SHELL:-/bin/sh}" -l`, "ax"}, argv...)
 		}
 	}
 	args := desktopArgs{"argv": argv, "labels": labels, "no_parent": true, "keep": true}
@@ -521,8 +604,12 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 	}
 	if agent != "" {
 		labels[desktopPID] = pid
+		if ep := strings.TrimSpace(t.Labels[desktopEndpoint]); ep != "" {
+			labels[desktopEndpoint] = ep
+		}
 	} else {
 		delete(labels, desktopAgent)
+		delete(labels, desktopEndpoint)
 	}
 	if err := desktopCore("terminal.label", desktopArgs{"terminal": id, "labels": labels}, nil); err != nil {
 		return d.recoverMove(id, src, err)

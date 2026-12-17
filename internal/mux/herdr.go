@@ -298,8 +298,10 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 		if rawTag := herdrSession(p.Tokens); strings.Contains(rawTag, "/") {
 			if matched, unv := herdrPaneMatchesRemoteTransportStatus(pane, rawTag, rawTag, hosts); !matched && unv {
 				addUnv(rawTag)
-			} else if pane.Shell() && strings.ToLower(strings.TrimSpace(pane.Cmd)) == "sh" && strings.Contains(pane.Start, restoreWrapperMarker(rawTag)) && sessionEndpointIsLegacyRelativeHosts(hosts, rawTag, pane.Endpoint) {
+			} else if pane.Shell() && isStartingRestoreWrapper(pane, rawTag) && sessionEndpointIsLegacyRelativeHosts(hosts, rawTag, pane.Endpoint) {
 				addUnv(rawTag)
+			} else if !matched && pane.Endpoint != "" && (!pane.Shell() || isStartingRestoreWrapper(pane, rawTag)) {
+				pane.foreignTag = rawTag
 			}
 		}
 		if pane.PID > 0 {
@@ -705,7 +707,7 @@ func flattenedRemoteTransportMatchesWithArgv0(rawStart string, wantFields []stri
 	} else {
 		firstTok, rest, _ = strings.Cut(trimmed, " ")
 		if argv0Override != "" {
-			if firstTok != argv0Override && !transportExecMatches(wantFields[0], firstTok, true) {
+			if firstTok != argv0Override {
 				return false
 			}
 		} else if !transportExecMatches(wantFields[0], firstTok, true) {
@@ -745,7 +747,16 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, host
 		if err != nil || len(fields) == 0 {
 			return false, false
 		}
-		execFields := unwrapEnvFields(fields)
+		expanded, usedEnv, splitOK := expandEnvSplitStringWithMeta(fields)
+		if !splitOK {
+			wantEP := RemoteEndpointTag(h)
+			epTagMatched := pane.Endpoint != "" && RemoteEndpointTagMatches(h, pane.Endpoint, cmp.Or(pane.fgCwd, pane.Cwd))
+			if !pane.Shell() && pane.PID > 0 && rawTag == agent && (pane.Endpoint == "" || epTagMatched || wantEP == "") {
+				return false, true
+			}
+			return false, false
+		}
+		execFields := unwrapEnvFieldsExpanded(expanded)
 		if len(execFields) == 0 {
 			return false, false
 		}
@@ -758,7 +769,7 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, host
 		wantEP := RemoteEndpointTag(h)
 		relEnv := transportHasRelativeEnv(fields, execFields)
 		relArg := transportHasRelativeArg(execFields)
-		dynEnv := transportUsesDynamicEnv(fields)
+		dynEnv := usedEnv
 		wdMatch := true
 		relWD := ""
 		if relEnv || relArg {
@@ -819,15 +830,21 @@ func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, host
 				if !relEnv && !relArg && !dynEnv && startHasDifferentEnvTransport(pane.Start, fields, execFields, h, remoteID) {
 					return false, false
 				}
-				if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) || startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
-					return false, true
-				}
-				if argv0 != "" && startMatchesFullTransportWithArgv0(pane.Start, execFields, h, remoteID, relWD, argv0, true) {
-					okExe, unvExe := verifyArgv0ExeMatch(pane.PID, execFields[0], relWD, fields)
-					if okExe || unvExe {
+				if argv0 != "" {
+					if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 						return false, true
 					}
+					if startMatchesFullTransportWithArgv0(pane.Start, execFields, h, remoteID, relWD, argv0, true) {
+						okExe, unvExe := verifyArgv0ExeMatch(pane.PID, execFields[0], relWD, fields)
+						if okExe || unvExe {
+							return false, true
+						}
+						return false, false
+					}
 					return false, false
+				}
+				if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) || startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
+					return false, true
 				}
 			}
 			return false, false
