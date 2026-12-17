@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,12 +37,28 @@ func normalizeTTYName(tty string) string {
 	return strings.TrimPrefix(t, "tty")
 }
 
+func isEnvBinaryName(tok string) bool {
+	bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(tok))), ".exe")
+	return bin == "env" || bin == "genv"
+}
+
+func envSplitPreservesEmptyVar(envToken string) bool {
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(envToken))), ".exe")
+	if base == "genv" {
+		return true
+	}
+	if runtime.GOOS == "linux" {
+		return true
+	}
+	cleaned := strings.ToLower(filepath.ToSlash(filepath.Clean(strings.TrimSpace(envToken))))
+	return strings.Contains(cleaned, "/gnubin/") || strings.Contains(cleaned, "/coreutils/")
+}
+
 func hasEnvWrapper(fields []string) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[0]))), ".exe")
-	return bin == "env" || (strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "-"))
+	return isEnvBinaryName(fields[0]) || (strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "-"))
 }
 
 func parseEnvVarName(s string, start int) (string, int, bool) {
@@ -66,7 +83,7 @@ func parseEnvVarName(s string, start int) (string, int, bool) {
 	return name, start + 2 + end + 1, true
 }
 
-func splitGNUEnvString(s string, envMap map[string]string) ([]string, bool, bool) {
+func splitGNUEnvString(s string, envMap map[string]string, preserveEmpty bool) ([]string, bool, bool) {
 	var parts []string
 	var cur strings.Builder
 	inToken := false
@@ -209,7 +226,7 @@ func splitGNUEnvString(s string, envMap map[string]string) ([]string, bool, bool
 				return nil, true, false
 			}
 			usedEnv = true
-			if val, exists := envMap[name]; exists {
+			if val, exists := envMap[name]; exists && (val != "" || preserveEmpty) {
 				inToken = true
 				cur.WriteString(val)
 			}
@@ -265,8 +282,8 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 	expandedAny := false
 	usedEnvAny := false
 	for i < len(fields) {
-		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[i]))), ".exe")
-		if bin == "env" {
+		if isEnvBinaryName(fields[i]) {
+			preserveEmpty := envSplitPreservesEmptyVar(fields[i])
 			out = append(out, fields[i])
 			i++
 			pendingIgnore := false
@@ -323,7 +340,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 					if i+1 >= len(fields) {
 						return fields, usedEnvAny, false
 					}
-					parts, partUsedEnv, ok := splitGNUEnvString(fields[i+1], ensureEnv())
+					parts, partUsedEnv, ok := splitGNUEnvString(fields[i+1], ensureEnv(), preserveEmpty)
 					if !ok {
 						return fields, usedEnvAny || partUsedEnv, false
 					}
@@ -338,7 +355,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 					break
 				}
 				if v, ok := strings.CutPrefix(arg, "--split-string="); ok {
-					parts, partUsedEnv, ok := splitGNUEnvString(v, ensureEnv())
+					parts, partUsedEnv, ok := splitGNUEnvString(v, ensureEnv(), preserveEmpty)
 					if !ok {
 						return fields, usedEnvAny || partUsedEnv, false
 					}
@@ -414,7 +431,7 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 						if prefixFlags.Len() > 0 {
 							out = append(out, "-"+prefixFlags.String())
 						}
-						parts, partUsedEnv, ok := splitGNUEnvString(splitVal, ensureEnv())
+						parts, partUsedEnv, ok := splitGNUEnvString(splitVal, ensureEnv(), preserveEmpty)
 						if !ok {
 							return fields, usedEnvAny || partUsedEnv, false
 						}
@@ -518,8 +535,7 @@ func unwrapEnvFields(fields []string) []string {
 func unwrapEnvFieldsExpanded(fields []string) []string {
 	i := 0
 	for i < len(fields) {
-		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(fields[i]))), ".exe")
-		if bin == "env" {
+		if isEnvBinaryName(fields[i]) {
 			i++
 			inAssigns := false
 			for i < len(fields) {
@@ -619,8 +635,7 @@ func envArgv0Override(fields []string) string {
 	envTokens := expanded[:envPrefixLen]
 	override := ""
 	for i := 0; i < len(envTokens); {
-		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(envTokens[i]))), ".exe")
-		if bin == "env" {
+		if isEnvBinaryName(envTokens[i]) {
 			override = ""
 			i++
 			inAssigns := false
@@ -737,8 +752,7 @@ func resolveTransportExePath(wantBin, relWD string, fields []string) (string, bo
 	altPath := ""
 	customPath := false
 	for i := 0; i < len(envTokens); {
-		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(envTokens[i]))), ".exe")
-		if bin == "env" {
+		if isEnvBinaryName(envTokens[i]) {
 			altPath = ""
 			i++
 			clearEnv := false
@@ -1927,9 +1941,55 @@ func prepareTmuxForegroundWithArgvForConfig(p *Pane, names map[string]bool, harn
 	return spec.line, spec.rawArgv, needPS, envUnverified
 }
 
+func paneLooksLikeForeignRemoteAttach(p Pane, sessionID string, hosts []config.Host) bool {
+	if p.Endpoint == "" {
+		return false
+	}
+	hostName, remoteID, ok := strings.Cut(sessionID, "/")
+	if !ok || hostName == "" || remoteID == "" {
+		return false
+	}
+	if sessionEndpointMatchesHosts(hosts, sessionID, p.Endpoint, cmp.Or(p.fgCwd, p.Cwd)) {
+		return false
+	}
+	if isStartingRestoreWrapper(p, sessionID) {
+		return true
+	}
+	if p.Shell() {
+		return false
+	}
+	if strings.Contains(p.Start, remoteID) || strings.Contains(p.Start, restoreWrapperMarker(sessionID)) {
+		return true
+	}
+	if strings.TrimSpace(p.Start) == "" && p.Cmd != "" {
+		gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
+		for _, h := range hosts {
+			if h.Name != hostName {
+				continue
+			}
+			fields, _, err := h.TransportFields(true)
+			if err != nil || len(fields) == 0 {
+				break
+			}
+			execFields := unwrapEnvFields(fields)
+			if len(execFields) == 0 {
+				break
+			}
+			wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(execFields[0])), ".exe")
+			argv0 := envArgv0Override(fields)
+			if gotBin == wantBin || (argv0 != "" && gotBin == strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")) {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
 func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harnesses []config.Harness, hosts []config.Host) (spec tmuxAttachSpec, needPS bool, envUnverified bool) {
 	host, id, qualified := strings.Cut(p.Tag, "/")
 	if qualified && id != "" {
+		p.SessionID = ""
 		foundHost := false
 		for _, h := range hosts {
 			if h.Name != host {
@@ -1942,7 +2002,6 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 				if splitOK {
 					execFields = unwrapEnvFieldsExpanded(expanded)
 				}
-				p.SessionID = ""
 				wantEP := RemoteEndpointTag(h)
 				relEnv := transportHasRelativeEnv(fields, execFields)
 				relArg := transportHasRelativeArg(execFields)
@@ -1967,7 +2026,7 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 				epLegacyRel := (relEnv || relArg) && p.Endpoint != "" && legacyEP != "" && p.Endpoint == legacyEP && !epTagMatched
 				epMismatch := p.Endpoint != "" && wantEP != "" && !epTagMatched && !epLegacyRel
 				if epMismatch {
-					if !p.Shell() || isStartingRestoreWrapper(*p, p.Tag) {
+					if paneLooksLikeForeignRemoteAttach(*p, p.Tag, hosts) {
 						p.foreignTag = p.Tag
 					}
 				} else if !splitOK {
@@ -2017,7 +2076,7 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 			}
 			break
 		}
-		if !foundHost && p.Endpoint != "" && (!p.Shell() || isStartingRestoreWrapper(*p, p.Tag)) {
+		if !foundHost && paneLooksLikeForeignRemoteAttach(*p, p.Tag, hosts) {
 			p.foreignTag = p.Tag
 		}
 	}

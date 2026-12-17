@@ -176,4 +176,14 @@ func TestCodexRoundThirtyTwoPickerEndpointPinning(t *testing.T) {
 	if gotWin := winFor(sess, ""); gotWin != "" {
 		t.Fatalf("expected repointed remote tag pane not to match sessionWindows, got %q", gotWin)
 	}
+
+	t.Setenv("AX_R34_SECRET", "super-secret-token-value")
+	secretHost := config.Host{Name: "sec", Transport: "env -S 'API_TOKEN=${AX_R34_SECRET} transport'", RawArgv: true}
+	printedCmd, err := remoteInteractiveCommand(secretHost, "attach", "rem-1")
+	if err != nil {
+		t.Fatalf("remoteInteractiveCommand: %v", err)
+	}
+	if strings.Contains(printedCmd, "super-secret-token-value") || !strings.Contains(printedCmd, "${AX_R34_SECRET}") {
+		t.Fatalf("expected outside-mux remoteInteractiveCommand not to leak expanded secret to stdout, got %q", printedCmd)
+	}
 }

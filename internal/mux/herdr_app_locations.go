@@ -372,20 +372,31 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 		if err := desktopCheckUnverified(s.Inventory, a, wantEP, endpointChanged, cfg.Harnesses, hosts); err != nil {
 			return Location{}, err
 		}
-	} else if mode != moveDesktop && isRemote {
+	} else if isRemote {
 		if p, ok := liveSessionPaneForEndpointHosts(s.Inventory, a.Agent, wantEP, endpointChanged, hosts); ok {
-			if !p.Location.IsTarget() {
-				return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
+			if mode != moveDesktop {
+				if !p.Location.IsTarget() {
+					return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
+				}
+				if focus {
+					err = d.Focus(p.ID)
+				} else if mode == restoreDesktop {
+					err = ErrAlreadyLive
+				}
+				return p.Location, err
 			}
-			if focus {
-				err = d.Focus(p.ID)
-			} else if mode == restoreDesktop {
-				err = ErrAlreadyLive
+			if id != "" && id != p.ID {
+				return Location{}, errors.New("Herdr Desktop agent terminal changed")
 			}
-			return p.Location, err
-		}
-		if err := desktopCheckUnverified(s.Inventory, a, wantEP, endpointChanged, cfg.Harnesses, hosts); err != nil {
-			return Location{}, err
+			id = p.ID
+		} else if id != "" {
+			if t, exists := s.terminals[id]; !exists || (wantEP != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != wantEP) {
+				return Location{}, errors.New("Herdr Desktop agent terminal endpoint changed")
+			}
+		} else {
+			if err := desktopCheckUnverified(s.Inventory, a, wantEP, endpointChanged, cfg.Harnesses, hosts); err != nil {
+				return Location{}, err
+			}
 		}
 	} else if p, ok := SessionPane(s.Panes, a.Agent); ok {
 		if mode != moveDesktop {
@@ -479,6 +490,22 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	}
 	loc := s.shown[id]
 	s.add(loc, a.Agent)
+	if a.Agent != "" {
+		hasBinding := false
+		for _, pr := range s.Windows[loc.Key()].Panes {
+			if pr.PaneID == id && pr.SessionID == a.Agent {
+				hasBinding = true
+				break
+			}
+		}
+		if !hasBinding {
+			ep := wantEP
+			if ep == "" {
+				ep = strings.TrimSpace(s.terminals[id].Labels[desktopEndpoint])
+			}
+			s.RecordPaneBinding(Pane{Location: loc, ID: id, Cwd: cmp.Or(s.terminals[id].Cwd, a.Dir), Title: a.Title, Endpoint: ep}, a.Agent, a.Harness, a.Yolo, time.Now().UTC())
+		}
+	}
 	if _, err = RememberLocations(s.Inventory); err != nil {
 		return loc, err
 	}
@@ -574,6 +601,15 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 	if a.NativePID != 0 {
 		if t.Foreground.PID != a.NativePID {
 			return errors.New("Herdr Desktop agent process changed")
+		}
+	} else if strings.Contains(agent, "/") {
+		if a.Endpoint != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != a.Endpoint {
+			return errors.New("Herdr Desktop agent terminal endpoint changed")
+		}
+		if p, identified := SessionPane(s.Panes, agent); !identified || p.ID != id {
+			if t.Labels[desktopAgent] != agent {
+				return errors.New("cannot verify the Herdr Desktop agent process")
+			}
 		}
 	} else if p, identified := SessionPane(s.Panes, agent); !identified || p.ID != id {
 		entry := live.Snapshot()[agent]

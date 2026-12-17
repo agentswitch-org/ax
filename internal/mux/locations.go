@@ -826,7 +826,7 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 					}
 				}
 				if len(candidates) > 0 {
-					hasLiveRetainablePane := func(winKey string, old PaneRecord, isTagUnv, isPiCand bool) bool {
+					findLiveRetainablePane := func(winKey string, old PaneRecord, isTagUnv, isPiCand bool) (Pane, bool) {
 						for _, p := range inv.Panes {
 							if p.Location.Key() != winKey || p.SessionID != "" {
 								continue
@@ -842,22 +842,22 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 								continue
 							}
 							if old.Endpoint != "" && strings.Contains(old.SessionID, "/") && p.Endpoint == old.Endpoint && (p.foreignTag == old.SessionID || p.Tag == old.SessionID) {
-								return true
+								return p, true
 							}
 							if isPiCand {
 								if hasExplicitUnvPi {
 									if p.paneUnverifiedPi {
-										return true
+										return p, true
 									}
 								} else if !strings.Contains(p.Tag, "/") && (p.Agent == "" || isPiHarnessName(p.Agent, nil)) {
-									return true
+									return p, true
 								}
 							}
 							if isTagUnv && (p.Tag == "" || p.Tag == old.SessionID) && (!hasExplicitUnv || p.paneUnverified) {
-								return true
+								return p, true
 							}
 						}
-						return false
+						return Pane{}, false
 					}
 					for idx, old := range candidates {
 						if old.SessionID == "" {
@@ -865,9 +865,11 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 						}
 						occupiedOrPresent := false
 						for _, np := range nextPanes {
-							if np.SessionID == old.SessionID ||
-								(old.PaneID != "" && np.PaneID != "" && np.PaneID == old.PaneID) ||
-								((old.PaneID == "" || np.PaneID == "") && np.PaneIndex == old.PaneIndex) {
+							samePane := (old.PaneID != "" && np.PaneID != "" && np.PaneID == old.PaneID) ||
+								((old.PaneID == "" || np.PaneID == "") && np.PaneIndex == old.PaneIndex)
+							sameSessionSameEndpoint := np.SessionID == old.SessionID &&
+								(old.Endpoint == "" || np.Endpoint == "" || np.Endpoint == old.Endpoint)
+							if samePane || sameSessionSameEndpoint {
 								occupiedOrPresent = true
 								break
 							}
@@ -878,10 +880,18 @@ func rememberSingleLocations(inv Inventory) (map[string]LocationRecord, error) {
 						isTagUnv := inv.unverifiedTags[old.SessionID]
 						isPiCand := inv.unverifiedPi && !strings.Contains(old.SessionID, "/") && (old.Harness == "" || isPiHarnessName(old.Harness, nil))
 						isForeign := old.Endpoint != "" && strings.Contains(old.SessionID, "/")
-						if (!isTagUnv && !isPiCand && !isForeign) || !hasLiveRetainablePane(k, old, isTagUnv, isPiCand) {
+						if !isTagUnv && !isPiCand && !isForeign {
 							continue
 						}
-						nextPanes = append(nextPanes, old)
+						matchedPane, okMatch := findLiveRetainablePane(k, old, isTagUnv, isPiCand)
+						if !okMatch {
+							continue
+						}
+						retained := old
+						if retained.PaneID != "" && matchedPane.ID == retained.PaneID {
+							retained.PaneIndex = matchedPane.PaneIndex
+						}
+						nextPanes = append(nextPanes, retained)
 						if idx >= len(r.Panes) {
 							movedAgents = append(movedAgents, old.SessionID)
 						}

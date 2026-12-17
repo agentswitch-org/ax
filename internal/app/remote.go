@@ -15,7 +15,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
-	"github.com/agentswitch-org/ax/internal/mux"
 )
 
 var shellWarned sync.Map
@@ -193,13 +192,6 @@ func transportArgv(h config.Host, mode transportMode, axArgs ...string) ([]strin
 	fields, ssh, err := h.TransportFields(mode == transportInteractive)
 	if err != nil {
 		return nil, err
-	}
-	if mode == transportInteractive {
-		resolved, ok := mux.ResolveTransportFields(fields)
-		if !ok {
-			return nil, fmt.Errorf("invalid transport for host %q", h.Name)
-		}
-		fields = resolved
 	}
 	if ssh {
 		if mode == transportRead {

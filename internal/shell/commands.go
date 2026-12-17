@@ -71,7 +71,7 @@ func DirectCommand(source string) ([]string, bool) {
 				}
 				break
 			}
-		case "env":
+		case "env", "genv":
 			argv = argv[1:]
 			for len(argv) > 0 {
 				if argv[0] == "--" {
@@ -549,7 +549,7 @@ func unwrapExecEnvPrefixesIdx(argv []string) int {
 	i := 0
 	for i < len(argv) {
 		switch filepath.Base(argv[i]) {
-		case "env":
+		case "env", "genv":
 			i++
 			for i < len(argv) {
 				if argv[i] == "--" {
@@ -902,7 +902,7 @@ func nestedShellScriptWordIdx(argv []string, unwrapWrappers bool) (string, int, 
 				}
 				break
 			}
-		case "env":
+		case "env", "genv":
 			if !unwrapWrappers {
 				return "", -1, false, false, false, false
 			}
@@ -1365,7 +1365,7 @@ func argvCommands(argv []string, depth int, result [][]string) ([][]string, erro
 				}
 				break
 			}
-		case "env":
+		case "env", "genv":
 			argv = argv[1:]
 			for len(argv) > 0 {
 				if argv[0] == "--" {

@@ -224,9 +224,9 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 	}
 	if destHost != "local" {
 		if h, ok := hostsByName(cfg.Hosts)[destHost]; ok {
-			cmd, cErr := remoteInteractiveCommand(h, "attach", res.ID)
-			if cErr == nil {
-				if muxHasWindows(a.mux) {
+			if muxHasWindows(a.mux) {
+				cmd, cErr := remoteInteractiveCommandResolved(h, "attach", res.ID)
+				if cErr == nil {
 					dir := ""
 					if mux.HostTransportUsesRelativePaths(h) {
 						wd, wdErr := os.Getwd()
@@ -238,6 +238,7 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 					title := destHost + "-" + dstHarness
 					return a.mux.Open(dir, title, holdRemoteLaunchFailure(cmd), "", "", true)
 				}
+			} else if cmd, cErr := remoteInteractiveCommand(h, "attach", res.ID); cErr == nil {
 				execRemoteAttachFn(cmd)
 			}
 		}

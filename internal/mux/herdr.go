@@ -300,7 +300,7 @@ func (h herdr) inventoryFromSnapshotTargetLast(snap herdrSnapshot, targetPaneID 
 				addUnv(rawTag)
 			} else if pane.Shell() && isStartingRestoreWrapper(pane, rawTag) && sessionEndpointIsLegacyRelativeHosts(hosts, rawTag, pane.Endpoint) {
 				addUnv(rawTag)
-			} else if !matched && pane.Endpoint != "" && (!pane.Shell() || isStartingRestoreWrapper(pane, rawTag)) {
+			} else if !matched && paneLooksLikeForeignRemoteAttach(pane, rawTag, hosts) {
 				pane.foreignTag = rawTag
 			}
 		}
@@ -930,6 +930,7 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 	if hostName, remoteID, isRem := strings.Cut(tag, "/"); isRem && hostName != "" && remoteID != "" {
 		if pane.PID > 0 && herdrPaneMatchesRemoteTransport(pane, tag, hosts) {
 			pane.Tag = tag
+			pane.SessionID = tag
 		}
 		return pane
 	}

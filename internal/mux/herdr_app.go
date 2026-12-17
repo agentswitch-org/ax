@@ -225,7 +225,7 @@ func (t desktopTerminal) paneWithHosts(loc Location, names map[string]bool, host
 			p.SessionID = p.Tag
 		} else if unv {
 			p.paneUnverified = true
-		} else if p.Endpoint != "" {
+		} else if paneLooksLikeForeignRemoteAttach(p, p.Tag, hosts) {
 			p.foreignTag = p.Tag
 		}
 		return p
@@ -356,9 +356,7 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 		s.Panes = append(s.Panes, p)
 	}
 	IdentifyPanes(s.Panes, cfg.Harnesses)
-	for _, p := range s.Panes {
-		s.Associate(p, p.SessionID)
-	}
+	s.indexPanes(s.Panes)
 	if layoutErr != nil {
 		return s, fmt.Errorf("open the Herdr Desktop window to use Locations: %w", layoutErr)
 	}

@@ -5232,7 +5232,7 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 	})
 
 	t.Run("gnu-env-s-distinguishes-defined-empty-from-unset", func(t *testing.T) {
-		host := config.Host{Name: "podbox", Transport: "env -S 'kubectl --namespace ${AX_R33_NS} exec -it pod --'", RawArgv: true}
+		host := config.Host{Name: "podbox", Transport: "/opt/homebrew/bin/genv -S 'kubectl --namespace ${AX_R33_NS} exec -it pod --'", RawArgv: true}
 		fields, _, err := host.TransportFields(true)
 		if err != nil {
 			t.Fatal(err)
@@ -5241,7 +5241,7 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 		gotEmpty := UnwrapEnvFields(fields)
 		wantEmpty := []string{"kubectl", "--namespace", "", "exec", "-it", "pod", "--"}
 		if !slices.Equal(gotEmpty, wantEmpty) {
-			t.Fatalf("expected defined-empty ${AX_R33_NS} to keep empty arg %q, got %q", wantEmpty, gotEmpty)
+			t.Fatalf("expected GNU genv defined-empty ${AX_R33_NS} to keep empty arg %q, got %q", wantEmpty, gotEmpty)
 		}
 		epEmpty := RemoteEndpointTag(host)
 
@@ -5295,6 +5295,148 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 		hPane := Pane{ID: "p1", PID: 990, Cmd: "kubectl", Endpoint: epBad, Start: "kubectl exec -it pod -- ax attach rem-1"}
 		if matched, unv := herdrPaneMatchesRemoteTransportStatus(hPane, "podbox/rem-1", "podbox/rem-1", []config.Host{hBad}); matched || !unv {
 			t.Fatalf("expected failed env -S split with matching pin to fail closed as unverified on Herdr, got matched=%v unv=%v", matched, unv)
+		}
+	})
+}
+
+func TestCodexRoundThirtyFourHardeningMux(t *testing.T) {
+	t.Run("platform-env-s-empty-var-and-genv-endpoint-pinning", func(t *testing.T) {
+		t.Setenv("AX_R34_OPT", "")
+		sshEnv := config.Host{Name: "box", Transport: "/usr/bin/env -S 'ssh -t ${AX_R34_OPT} box'"}
+		fields, _, ok := ResolveHostTransport(sshEnv, "")
+		if !ok {
+			t.Fatal("expected ResolveHostTransport to succeed for /usr/bin/env -S")
+		}
+		if runtime.GOOS == "linux" {
+			want := []string{"/usr/bin/env", "ssh", "-t", "", "box"}
+			if !slices.Equal(fields, want) {
+				t.Fatalf("expected Linux env -S to keep defined-empty arg %q, got %q", want, fields)
+			}
+		} else {
+			want := []string{"/usr/bin/env", "ssh", "-t", "box"}
+			if !slices.Equal(fields, want) {
+				t.Fatalf("expected BSD/macOS env -S to drop defined-empty arg %q, got %q", want, fields)
+			}
+		}
+
+		genvHost := config.Host{Name: "podbox", Transport: "/opt/homebrew/bin/genv -S 'kubectl --context=${AX_R34_CTX} exec -it pod --'", RawArgv: true}
+		if !HostTransportUsesDynamicEnv(genvHost) {
+			t.Fatal("expected /opt/homebrew/bin/genv -S to report HostTransportUsesDynamicEnv=true")
+		}
+		t.Setenv("AX_R34_CTX", "cluster-a")
+		fieldsA, epA, okA := ResolveHostTransport(genvHost, "")
+		t.Setenv("AX_R34_CTX", "cluster-b")
+		fieldsB, epB, okB := ResolveHostTransport(genvHost, "")
+		if !okA || !okB || epA == epB {
+			t.Fatalf("expected genv -S to produce distinct resolved endpoints across CTX changes, okA=%v okB=%v epA=%q epB=%q", okA, okB, epA, epB)
+		}
+		if !slices.Equal(fieldsA, []string{"/opt/homebrew/bin/genv", "kubectl", "--context=cluster-a", "exec", "-it", "pod", "--"}) ||
+			!slices.Equal(fieldsB, []string{"/opt/homebrew/bin/genv", "kubectl", "--context=cluster-b", "exec", "-it", "pod", "--"}) {
+			t.Fatalf("unexpected genv resolved fields: A=%q B=%q", fieldsA, fieldsB)
+		}
+	})
+
+	t.Run("absent-host-vim-and-zellij-remote-tag-do-not-become-session-id", func(t *testing.T) {
+		pTmux := Pane{ID: "%9", Locator: "work:1.0", Cmd: "vim", Start: "vim README.md", Tag: "removed/rem-1", Endpoint: "ep-old", SessionID: "removed/rem-1"}
+		prepareTmuxForegroundWithSpecForConfig(&pTmux, map[string]bool{"claude": true}, nil, nil)
+		if pTmux.SessionID != "" || pTmux.foreignTag != "" {
+			t.Fatalf("expected absent-host vim pane to clear SessionID and leave foreignTag empty, got %+v", pTmux)
+		}
+		if _, ok := SessionPane([]Pane{pTmux}, "removed/rem-1"); ok {
+			t.Fatal("expected absent-host vim pane not to match SessionPane")
+		}
+
+		zInv := Inventory{Windows: map[string]LocationRecord{}}
+		zLoc := Location{SessionID: "dev", Session: "dev", WindowID: "1", Window: "main"}
+		zInv.add(zLoc, "")
+		zInv.Finalize([]Pane{{Location: zLoc, ID: "dev/terminal_7", Locator: "dev:main.7", Tag: "podbox/rem-1", Cmd: "vim", Start: "vim README.md"}}, map[string]bool{"claude": true}, nil)
+		if zInv.Panes[0].SessionID != "" {
+			t.Fatalf("expected Zellij remote tag on vim not to promote SessionID, got %+v", zInv.Panes[0])
+		}
+		if _, ok := SessionPane(zInv.Panes, "podbox/rem-1"); ok {
+			t.Fatal("expected Zellij stale remote tag pane not to match SessionPane")
+		}
+	})
+
+	t.Run("herdr-exited-remote-vim-under-same-host-not-retained", func(t *testing.T) {
+		host := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
+		ep := RemoteEndpointTag(host)
+		vimPane := Pane{ID: "p1", PID: 991, Cmd: "vim", Start: "'vim' 'notes.md'", Endpoint: ep}
+		if paneLooksLikeForeignRemoteAttach(vimPane, "podbox/rem-1", []config.Host{host}) {
+			t.Fatal("expected vim running under matching host endpoint not to look like a foreign remote attach")
+		}
+		otherHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/b.yaml kubectl exec -it pod --", RawArgv: true}
+		if paneLooksLikeForeignRemoteAttach(vimPane, "podbox/rem-1", []config.Host{otherHost}) {
+			t.Fatal("expected vim running without attach args/binary not to look like a foreign remote attach even under repointed host")
+		}
+		realForeign := Pane{ID: "p2", PID: 992, Cmd: "kubectl", Start: "'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'", Endpoint: ep}
+		if !paneLooksLikeForeignRemoteAttach(realForeign, "podbox/rem-1", []config.Host{otherHost}) {
+			t.Fatal("expected live cluster-A attach running under cluster-B config to be recognized as foreign remote attach")
+		}
+	})
+
+	t.Run("two-endpoints-same-session-key-and-same-window-renumbering", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		scope := "tmux:/tmp/r34-dual.sock"
+		loc := Location{Instance: "100:4", SessionID: "$0", Session: "work", WindowID: "@1", Window: "k8s"}
+		now := time.Date(2026, 12, 17, 13, 0, 0, 0, time.UTC)
+
+		seed := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		seed.RecordPaneBinding(Pane{Location: loc, ID: "%5", PaneIndex: 1, Endpoint: "ep-a", Cwd: "/tmp/a"}, "podbox/rem-1", "ssh", false, now)
+		seed.RecordPaneBinding(Pane{Location: loc, ID: "%6", PaneIndex: 2, Endpoint: "ep-b", Cwd: "/tmp/b"}, "podbox/rem-1", "ssh", false, now)
+		if _, err := RememberLocations(seed); err != nil {
+			t.Fatal(err)
+		}
+
+		refresh := Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows:  map[string]LocationRecord{loc.Key(): {Location: loc, WindowIndex: 1}},
+			Panes: []Pane{
+				{Location: loc, ID: "%5", PaneIndex: 0, Cmd: "kubectl", Tag: "podbox/rem-1", foreignTag: "podbox/rem-1", Endpoint: "ep-a", Cwd: "/tmp/a"},
+				{Location: loc, ID: "%6", PaneIndex: 1, Cmd: "kubectl", Tag: "podbox/rem-1", SessionID: "podbox/rem-1", Endpoint: "ep-b", Cwd: "/tmp/b"},
+			},
+		}
+		refresh.RecordPaneBinding(refresh.Panes[1], "podbox/rem-1", "ssh", false, now.Add(time.Minute))
+		got, err := RememberLocations(refresh)
+		if err != nil {
+			t.Fatalf("RememberLocations dual endpoints: %v", err)
+		}
+		panes := got[loc.Key()].Panes
+		if len(panes) != 2 {
+			t.Fatalf("expected both distinct-endpoint pane records to survive refresh, got %+v", panes)
+		}
+		foundA, foundB := false, false
+		for _, pr := range panes {
+			if pr.PaneID == "%5" && pr.Endpoint == "ep-a" && pr.PaneIndex == 0 {
+				foundA = true
+			}
+			if pr.PaneID == "%6" && pr.Endpoint == "ep-b" && pr.PaneIndex == 1 {
+				foundB = true
+			}
+		}
+		if !foundA || !foundB {
+			t.Fatalf("expected renumbered %%5(idx=0,ep-a) and %%6(idx=1,ep-b), got %+v", panes)
+		}
+	})
+
+	t.Run("desktop-index-panes-preserves-verified-bindings-and-endpoints", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		scope := "herdr-app:core-r34"
+		loc1 := Location{Instance: "core-r34", SessionID: "sp1", Session: "Agents", WindowID: "tb1", Window: "one"}
+		inv := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
+		inv.add(loc1, "")
+		inv.indexPanes([]Pane{
+			{Location: loc1, ID: "t1a", PaneIndex: 0, SessionID: "podbox/rem-1", Endpoint: "ep-a", Agent: "ssh", Cwd: "/tmp"},
+		})
+		got, err := RememberLocations(inv)
+		if err != nil {
+			t.Fatalf("RememberLocations Desktop indexPanes: %v", err)
+		}
+		if panes := got[loc1.Key()].Panes; len(panes) != 1 || panes[0].PaneID != "t1a" || panes[0].SessionID != "podbox/rem-1" || panes[0].Endpoint != "ep-a" {
+			t.Fatalf("expected Desktop indexPanes to persist verified pane binding and endpoint pin, got %+v", panes)
 		}
 	})
 }

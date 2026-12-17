@@ -576,9 +576,6 @@ func paneCmdMayOwnTagForConfig(p Pane, names map[string]bool, harnesses []config
 	if base == "ax" || semverBinaryName(base) || live.IsGrokBinary(base) || base == "muse" || museBinary.MatchString(base) {
 		return true
 	}
-	if strings.Contains(p.Tag, "/") {
-		return true
-	}
 	return paneCmdLaunchedForTag(p)
 }
 
@@ -993,7 +990,7 @@ func paneSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Ha
 			return id
 		}
 	}
-	if p.Tag != "" && (!checkStale || paneCmdMayOwnTagForConfig(p, names, harnesses)) {
+	if p.Tag != "" && !strings.Contains(p.Tag, "/") && (!checkStale || paneCmdMayOwnTagForConfig(p, names, harnesses)) {
 		return p.Tag
 	}
 	if p.unverifiedStart {

@@ -1304,11 +1304,11 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 	if choice.NewArgs {
 		args = append(args, "--with-args")
 	}
-	cmd, err := remoteInteractiveCommand(h, args...)
-	if err != nil {
-		return err
-	}
 	if muxHasWindows(a.mux) {
+		cmd, err := remoteInteractiveCommandResolved(h, args...)
+		if err != nil {
+			return err
+		}
 		cmd = holdRemoteLaunchFailure(cmd)
 		dir := ""
 		if mux.HostTransportUsesRelativePaths(h) {
@@ -1326,6 +1326,10 @@ func (a App) newSession(cfg config.Config, choice finder.Choice) error {
 			return a.openNewAt(dst, mux.AgentPlacement{Dir: dir, Title: title, Command: cmd})
 		}
 		return a.mux.Open(dir, title, cmd, "", "", true)
+	}
+	cmd, err := remoteInteractiveCommand(h, args...)
+	if err != nil {
+		return err
 	}
 	if dst.specified() {
 		return errors.New("selected location is no longer available")

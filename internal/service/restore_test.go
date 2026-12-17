@@ -1232,6 +1232,7 @@ func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t 
 		Window:      "@10",
 		Locator:     "work:1.0",
 		Tag:         "podbox/rem-1",
+		SessionID:   "podbox/rem-1",
 		Cmd:         "kubectl",
 		Start:       `/bin/sh -c "exec 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
 		Cwd:         repo,
@@ -1247,7 +1248,7 @@ func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t 
 		t.Fatalf("expected sess-a offered as split_target alongside kubectl sibling, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
 	}
 
-	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].SessionID = "podbox/rem-1"
 	rm.inv.Panes[1].Start = "kubectl logs pod"
 	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
 	logsPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -1258,7 +1259,7 @@ func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t 
 		t.Fatalf("expected unrelated kubectl logs pane to skip sess-a as busy, got restorable=%+v skipped=%+v", logsPlan.Restorable, logsPlan.Skipped)
 	}
 
-	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].SessionID = "podbox/rem-1"
 	rm.inv.Panes[1].Start = `kubectl exec -it pod -- ax attach rem-1; exec kubectl logs pod`
 	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
 	chainedPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -1270,7 +1271,7 @@ func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t 
 	}
 
 	cfg.Hosts[len(cfg.Hosts)-1] = config.Host{Name: "podbox", Transport: "env AX_REVIEW=1 kubectl exec -it pod --", RawArgv: true}
-	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].SessionID = "podbox/rem-1"
 	rm.inv.Panes[1].Start = `/bin/sh -c "exec 'env' 'AX_REVIEW=1' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`
 	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
 	envPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
@@ -1282,7 +1283,7 @@ func TestPartialRestoreNonSSHTransportOffersSplitAndRejectsUnrelatedTransport(t 
 	}
 
 	cfg.Hosts[len(cfg.Hosts)-1] = config.Host{Name: "podbox", Transport: "env KUBECONFIG=/cluster-b kubectl exec -it pod --", RawArgv: true}
-	rm.inv.Panes[1].SessionID = ""
+	rm.inv.Panes[1].SessionID = "podbox/rem-1"
 	rm.inv.Panes[1].Start = `/bin/sh -c "exec 'env' 'KUBECONFIG=/cluster-a' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`
 	rm.inv.Finalize(rm.inv.Panes, cfg.HarnessNames(), cfg.Harnesses)
 	kubeChangedPlan, err := svc.PlanRestore(context.Background(), RestoreOptions{StaggerMS: -1})
