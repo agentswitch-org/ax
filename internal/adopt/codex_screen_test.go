@@ -200,7 +200,7 @@ func TestCodexSharedDaemonLinksByUniqueFooterTitle(t *testing.T) {
 	m.inventoryMux.inv.Panes[0].PID++
 	m.inventoryMux.inv.Panes[0].SessionID = idB
 	m.inventoryMux.inv.Panes[0].SessionVerified = true
-	rows, loc, inv, err = Discover(m, sessions, map[string]bool{"codex": true})
+	_, loc, inv, err = Discover(m, sessions, map[string]bool{"codex": true})
 	if err != nil || loc[idB] != "codex:1.1" || loc[idA] != "" || inv.LiveSessions[idB].ID != "%35" {
 		t.Fatalf("expected FD-verified standalone Codex thread B not hijacked by daemon title A: loc=%v inv=%+v err=%v", loc, inv.LiveSessions, err)
 	}

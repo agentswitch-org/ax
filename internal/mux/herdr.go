@@ -714,17 +714,17 @@ func flattenedRemoteTransportMatchesWithArgv0(rawStart string, wantFields []stri
 		return false
 	}
 	wantHead := cmp.Or(argv0Override, wantFields[0])
-	var firstTok, rest string
+	var rest string
 	if strings.ContainsAny(wantHead, " \t") {
-		if trimmed == wantHead {
-			firstTok = wantHead
-		} else if strings.HasPrefix(trimmed, wantHead+" ") {
-			firstTok = wantHead
-			rest = strings.TrimSpace(trimmed[len(wantHead)+1:])
-		} else {
-			return false
+		if trimmed != wantHead {
+			tail, ok := strings.CutPrefix(trimmed, wantHead+" ")
+			if !ok {
+				return false
+			}
+			rest = strings.TrimSpace(tail)
 		}
 	} else {
+		var firstTok string
 		firstTok, rest, _ = strings.Cut(trimmed, " ")
 		if argv0Override != "" {
 			if firstTok != argv0Override {

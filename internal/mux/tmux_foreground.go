@@ -352,7 +352,6 @@ func expandEnvSplitStringDepth(fields []string, depth int) ([]string, bool, bool
 	for i < len(fields) {
 		if isEnvBinaryName(fields[i]) {
 			preserveEmpty := envSplitPreservesEmptyVar(fields[i], envMap, nextAltPath, curWD)
-			nextAltPath = ""
 			out = append(out, fields[i])
 			i++
 			pendingIgnore := false
@@ -889,7 +888,6 @@ func resolveTransportExePath(wantBin, relWD string, fields []string) (string, bo
 	customPath := false
 	for i := 0; i < len(envTokens); {
 		if isEnvBinaryName(envTokens[i]) {
-			altPath = ""
 			i++
 			clearEnv := false
 			unsetPath := false

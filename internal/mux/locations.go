@@ -367,9 +367,7 @@ func resolveUpgradedUnpinned(dst *map[string][]string, unpinned *map[string][]st
 			if pid != "" {
 				if upgradedElsewhere != nil {
 					if ep := upgradedElsewhere(pid, id); ep != "" {
-						if recordAgentEndpoint(dst, id, ep) {
-							changed = true
-						}
+						recordAgentEndpoint(dst, id, ep)
 						upgradedAny = true
 						changed = true
 						continue
