@@ -121,4 +121,90 @@ export default pi => pi.on('session_start', (_, ctx) => {
 	if strings.Contains(screen(), "wrong-route") || run(tmuxCmd("display-message", "-p", "#{pane_id}")) != first {
 		t.Fatal("stale input arrived or focus moved")
 	}
+	dormant := uuid.NewString()
+	store := filepath.Join(home, ".pi", "agent", "sessions", "fixture")
+	template, err := os.ReadFile(filepath.Join(store, "test_"+active+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, "test_"+dormant+".jsonl"), []byte(strings.ReplaceAll(string(template), active, dormant)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmds := []*exec.Cmd{command(ax, "attach", "--detach", "--args", "--no-mcp --no-tools --tui-mode regular", dormant), command(ax, "attach", "--detach", "--args", "--no-mcp --no-tools --tui-mode regular", dormant)}
+	for _, cmd := range cmds {
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var resumed string
+	wait(func() bool {
+		for _, row := range strings.Split(run(tmuxCmd("list-panes", "-a", "-F", "#{pane_id} #{@ax_session}")), "\n") {
+			fields := strings.Fields(row)
+			if len(fields) != 2 || fields[1] != dormant {
+				continue
+			}
+			if resumed != "" && resumed != fields[0] {
+				t.Fatal("two panes own the same resumed Pi session")
+			}
+			resumed = fields[0]
+		}
+		return resumed != "" && command(ax, "send", dormant, "--no-enter", "resumed-route").Run() == nil
+	})
+	deadline := time.Now().Add(6 * time.Second)
+	for !strings.Contains(run(tmuxCmd("capture-pane", "-p", "-t", resumed)), "resumed-route") {
+		if time.Now().After(deadline) {
+			t.Fatalf("input missing from resumed pane: %s", run(tmuxCmd("capture-pane", "-p", "-t", resumed)))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if run(tmuxCmd("display-message", "-p", "#{pane_id}")) != first {
+		t.Fatal("detached resume moved focus")
+	}
+	cold := uuid.NewString()
+	if err := os.WriteFile(filepath.Join(store, "test_"+cold+".jsonl"), []byte(strings.ReplaceAll(string(template), active, cold)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	extensions := filepath.Join(home, ".pi", "agent", "extensions")
+	if err := os.MkdirAll(extensions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extensions, "observe.ts"), []byte(`import {appendFileSync} from 'node:fs'
+export default pi => pi.on('input', (event,ctx) => {
+  if(event.text === "fixture message") {
+    appendFileSync("received",ctx.sessionManager.getSessionId()+"\n")
+    return {action:"handled"}
+  }
+})`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output, sendErr := command(ax, "send", cold, "fixture message").CombinedOutput()
+	var coldPane string
+	for _, row := range strings.Split(run(tmuxCmd("list-panes", "-a", "-F", "#{pane_id} #{@ax_session}")), "\n") {
+		fields := strings.Fields(row)
+		if len(fields) == 2 && fields[1] == cold {
+			coldPane = fields[0]
+		}
+	}
+	if coldPane == "" {
+		t.Fatal("sending to a dormant session did not open its pane")
+	}
+	if sendErr != nil {
+		t.Fatalf("cold send failed: %v: %s", sendErr, output)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		data, _ := os.ReadFile(filepath.Join(home, "received"))
+		if string(data) == cold+"\n" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Pi input event missing: %s", run(tmuxCmd("capture-pane", "-p", "-t", coldPane)))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

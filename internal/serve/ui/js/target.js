@@ -3132,6 +3132,9 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   const sess = paneSession(pane);
   if (!canInteractSession(sess)) return;
   const st = ensurePaneTurnState(pane);
+  st.sendingTexts ??= new Set();
+  if (st.sendingTexts.has(text)) return;
+  st.sendingTexts.add(text);
   const queuedSend = isSessionActiveWorking(sess, st.liveStatus);
   const priorUsers = countUserTurns(st.turns, normQueueText(text));
   const prevAttachments = Array.isArray(st.attachments) ? st.attachments : [];
@@ -3146,29 +3149,7 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   const gen = S.navGen;
   let keptOnFailure = false;
   try {
-    let resumedFromDormant = false;
-    const send = () => sendSessionText(sess, text);
-    try {
-      await send();
-    } catch (err) {
-      if (err.httpStatus !== 404 || sess.state === "live" || (!pane.session && sess.state === undefined)) throw err;
-      await api(sessionPath(sess, "/resume"), {
-        method: "POST",
-        body: JSON.stringify({ no_focus: true }),
-      });
-      resumedFromDormant = true;
-      for (const delay of [0, 200, 500, 900]) {
-        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-        if (S.target !== T || T.paneTurns[pane.pane_id] !== st) throw new Error("Send cancelled after leaving the session");
-        try {
-          await send();
-          break;
-        } catch (retryError) {
-          const notReady = retryError.httpStatus === 404 || retryError.code === "thread_unverified";
-          if (!notReady || delay === 900) throw retryError;
-        }
-      }
-    }
+    await sendSessionText(sess, text);
     if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
     if (queuedSend) {
       if (!Array.isArray(st.localQueued)) st.localQueued = [];
@@ -3195,11 +3176,11 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
     setTimeout(() => {
       if (S.target === T && T.paneTurns[pane.pane_id] === st) {
         loadPaneTurns(pane, false);
-        if (resumedFromDormant && S.navGen === gen) refreshTargetLayout(false);
+        if (sess.state !== "live" && S.navGen === gen) refreshTargetLayout(false);
       }
     }, 700);
   } catch (err) {
-    if (err.code !== "text_staged" && S.target === T && T.paneTurns[pane.pane_id] === st) {
+    if (err.code !== "delivery_unknown" && err.code !== "text_staged" && S.target === T && T.paneTurns[pane.pane_id] === st) {
       keptOnFailure = true;
       st.attachments = prevAttachments.concat(st.attachments || []);
       const liveTa = T.tileEls[pane.pane_id]?.querySelector(".surf-cmd-in") || (ta && ta.isConnected ? ta : null);
@@ -3216,6 +3197,7 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
     }
     flash(err.message, true);
   } finally {
+    st.sendingTexts.delete(text);
     if (!keptOnFailure) revokeBlobList(prevAttachments);
   }
 }

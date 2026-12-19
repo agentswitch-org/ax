@@ -914,7 +914,10 @@ export function renderSessions() {
       if (s.harness) metaBits.push(`<span class="mob-card-h ${harnessClass(s.harness)}">${esc(s.harness)}</span>`);
       if (hostName && !S.hostFilter) metaBits.push(`<span>${esc(hostName)}</span>`);
       if (path) metaBits.push(`<span class="mob-card-path">${esc(path)}</span>`);
+      const archiveButton = S.readOnly || S.mobSelectMode ? "" :
+        `<button type="button" class="sess-swipe-archive" data-archive-key="${esc(key)}">${s.archived ? "Unarchive" : "Archive"}</button>`;
       const html = `<div class="sess-card ${selCls}${extraCls}" data-row-key="${esc(rk)}">
+        <div class="sess-card-face">
         <div class="sess-card-body">
           <div class="sess-card-top">
             ${mark}
@@ -925,6 +928,8 @@ export function renderSessions() {
           <div class="sess-card-sub">${metaBits.join(`<span class="mob-sub-sep" aria-hidden="true">·</span>`)}${age ? `<span class="mob-card-age">${esc(age)}</span>` : ""}</div>
         </div>
         ${actBtn}
+        </div>
+        ${archiveButton}
       </div>`;
       return {
         key: uniqueEntryKey(`m:${rk}`, i),

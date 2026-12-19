@@ -589,6 +589,51 @@ func TestMoveSessionRequiresUnownedWriter(t *testing.T) {
 	}
 }
 
+func TestConcurrentWebMessagesResumeOnce(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "10000000-0000-4000-8000-000000000001"
+	p := mux.Pane{ID: "%1", Locator: "work:1.0", Agent: "pi", Cmd: "pi", Tag: id, SessionID: id, SessionVerified: true, Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+	fm := &fakeMux{active: true, inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}}}
+	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { return config.Default(), nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: id, Harness: "pi"}, File: "/tmp/fixture.jsonl"}}
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	want := []SendOptions{
+		{ID: id, RequestID: "10000000-0000-4000-8000-000000000002", Text: "first", Enter: true, ResumeIfStopped: true},
+		{ID: id, RequestID: "10000000-0000-4000-8000-000000000003", Text: "second", Enter: true, ResumeIfStopped: true},
+	}
+	done := make(chan error, 3)
+	for _, opt := range []SendOptions{want[0], want[1], want[0]} {
+		go func() { done <- svc.Send(ctx, opt) }()
+	}
+	for {
+		fm.mu.Lock()
+		if len(fm.opened) > 0 {
+			fm.inv.Panes = []mux.Pane{p}
+			fm.mu.Unlock()
+			break
+		}
+		fm.mu.Unlock()
+		select {
+		case err := <-done:
+			t.Fatalf("send finished before opening a pane: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	for range 3 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	slices.Sort(fm.sent)
+	if len(fm.opened) != 1 || !slices.Equal(fm.sent, []string{"%1:first", "%1:second"}) || len(fm.focused) != 0 {
+		t.Fatal(fm.opened, fm.sent, fm.focused)
+	}
+}
+
 func TestSendUsesCodexFooterPane(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	const id = "01a26931-327c-79f2-8e36-31915f0a477d"

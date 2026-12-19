@@ -47,6 +47,7 @@ func identifyPiPanesForConfig(panes []mux.Pane, harnesses []config.Harness) {
 			continue // No AX extension: leave existing explicit resume routes alone.
 		}
 		p.SessionID = ""
+		p.SessionVerified = false
 		if active == "" || (p.Tag != "" && p.Tag != launch && p.Tag != active) {
 			continue
 		}
@@ -54,6 +55,7 @@ func identifyPiPanesForConfig(panes []mux.Pane, harnesses []config.Harness) {
 			continue // Another AX process already owns the selected Session.
 		}
 		p.SessionID = active
+		p.SessionVerified = true
 		routes[active] = p.ID
 	}
 	if len(routes) == 0 {
@@ -69,6 +71,7 @@ func identifyPiPanesForConfig(panes []mux.Pane, harnesses []config.Harness) {
 	for i, p := range panes {
 		if pane, ok := routes[p.SessionID]; ok && pane == "" {
 			panes[i].SessionID = ""
+			panes[i].SessionVerified = false
 		}
 	}
 }

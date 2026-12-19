@@ -124,3 +124,19 @@ func BenchmarkRecentCodexHistory(b *testing.B) {
 		}
 	})
 }
+
+func TestPiTextPreviewKeepsConversationMarkdown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pi.jsonl")
+	data := `{"type":"message","message":{"role":"system","content":"fixture system"}}
+{"type":"message","message":{"role":"user","content":"example"}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"## Result\n\n- **Done**"}]}}
+{"type":"message","message":{"role":"toolResult","content":[{"type":"text","text":"fixture log"}]}}
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	turns := RecentTextForSession("pi", "fixture", path, 2, false)
+	if len(turns) != 2 || turns[0].Role != "user" || turns[1].Role != "assistant" || turns[1].Text != "## Result\n\n- **Done**" {
+		t.Fatal(turns)
+	}
+}

@@ -22,11 +22,14 @@ func TestPreparePiRoute(t *testing.T) {
 	h := config.Harness{Format: "pi"}
 	prepare := func(args ...string) []string {
 		p := nativeCommand{Argv: slices.Clone(args)}
-		preparePiRoute(h, "new", &p)
+		preparePiRoute(h, "new", "session with spaces.jsonl", &p)
 		return p.Argv
 	}
 	path := filepath.Join(root, "ax", "pi-tui", "route.ts")
 	if got := prepare("pi", "--session-id", "new", "-e", "mine.ts", "hello"); !slices.Equal(got, []string{"pi", "--session-id", "new", "--extension", path, "-e", "mine.ts", "hello"}) {
+		t.Fatal(got)
+	}
+	if got := prepare("pi", "--session", "session with spaces.jsonl"); !slices.Equal(got, []string{"pi", "--session", "session with spaces.jsonl", "--extension", path}) {
 		t.Fatal(got)
 	}
 	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, piRouteExtension) {
@@ -41,6 +44,7 @@ func TestPreparePiRoute(t *testing.T) {
 	for _, arg := range []string{"--no-extensions", "-ne", "--print", "--no-session", "--mode", "--session", "--session-id", "-r"} {
 		unchanged("pi", "--session-id", "new", arg)
 	}
+	unchanged("pi", "--session", "different.jsonl")
 	unchanged("wrapper", "--session-id", "new")
 	unchanged("pi", "--session-id", "other")
 	t.Setenv("TMUX", "")

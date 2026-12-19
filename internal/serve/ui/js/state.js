@@ -1016,28 +1016,30 @@ export function sessionPath(s, suffix = "") {
 
 const uncertainSends = new Map();
 
-export async function sendSessionText(s, text) {
+export function sendSessionText(s, text) {
   const path = sessionPath(s, "/send");
   const now = Date.now();
   for (const [key, prior] of uncertainSends) {
-    if (prior.expires <= now) uncertainSends.delete(key);
+    if (!prior.pending && prior.expires <= now) uncertainSends.delete(key);
   }
   const key = JSON.stringify([path, text]);
   const request = uncertainSends.get(key) || {
     id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
-    expires: now + 240000,
   };
-  try {
-    await api(path, {
-      method: "POST",
-      body: JSON.stringify({ text, enter: true, request_id: request.id }),
-    });
-    if (uncertainSends.get(key) === request) uncertainSends.delete(key);
-  } catch (err) {
-    if (!err.httpStatus || err.httpStatus >= 500) uncertainSends.set(key, request);
-    else if (uncertainSends.get(key) === request) uncertainSends.delete(key);
+  if (request.pending) return request.pending;
+  uncertainSends.set(key, request);
+  request.pending = api(path, {
+    method: "POST",
+    body: JSON.stringify({ text, enter: true, request_id: request.id, resume_if_stopped: true }),
+  }).then(() => uncertainSends.delete(key), (err) => {
+    if (!err.httpStatus || err.httpStatus >= 500) {
+      request.expires = Date.now() + 240000;
+    } else {
+      uncertainSends.delete(key);
+    }
     throw err;
-  }
+  }).finally(() => { request.pending = null; });
+  return request.pending;
 }
 
 export function sessionMediaURL(s, filePath) {
@@ -1515,7 +1517,9 @@ export function patchKeyedList(container, entries) {
       const fresh = tpl.content.firstElementChild;
       if (fresh) {
         fresh._keyedHTML = html;
+        const offset = node.scrollLeft;
         node.replaceWith(fresh);
+        if (offset) fresh.scrollLeft = offset;
         node = fresh;
         map.set(key, node);
         mutated = true;

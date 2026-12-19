@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -1541,6 +1542,7 @@ type ResumeOptions struct {
 	NoFocus       bool            `json:"no_focus,omitempty"`
 	RestoreTarget bool            `json:"restore_target,omitempty"`
 	tmuxViewer    bool
+	forMessage    bool
 }
 
 // Resume focuses a running Session or opens its native resume command in the mux
@@ -1581,8 +1583,10 @@ func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
 	}
 	unlock := s.lockSession(sess.ID)
 	defer unlock()
-	// Cross-process advisory lock prevents concurrent CLI invocations (such as
-	// overlapping SSH `ax attach --detach` requests) from resuming duplicates.
+	return s.resumeWithFileLock(ctx, cfg, m, sess, sessions, opts)
+}
+
+func (s *Service) resumeWithFileLock(ctx context.Context, cfg config.Config, m mux.Multiplexer, sess session.Session, sessions []session.Session, opts ResumeOptions) error {
 	sum := sha256.Sum256([]byte(sess.ID))
 	lockPath := filepath.Join(axdir.State("locks"), "resume-"+hex.EncodeToString(sum[:12])+".lock")
 	return axdir.WithLock(lockPath, func() error {
@@ -1680,8 +1684,21 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 			return fmt.Errorf("%w: invalid resume arguments: %v", ErrInvalidInput, err)
 		}
 	}
-	if live.CodexWriterBusy(h, sess.File, sess.ID) {
-		return mux.ErrSessionInUse
+	if inv != nil {
+		if err := inv.UnverifiedSessionError(sess.ID, sess.Harness, cfg.Harnesses); err != nil {
+			return err
+		}
+	}
+	if opts.forMessage && stockPiResume(h) {
+		probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+		probe := exec.CommandContext(probeCtx, "pi", "--no-extensions", "--help")
+		probe.Dir = sess.Dir
+		probe.Env = shell.MergeEnv(os.Environ(), []string{"PI_OFFLINE=1"})
+		help, err := probe.Output()
+		cancel()
+		if err == nil && strings.Contains(string(help), "--tui-mode ") {
+			opts.Args = "--tui-mode regular"
+		}
 	}
 	cmd, dir, err := buildResumeCommandWithModel(cfg, h, sess, opts.Model, opts.Yolo, opts.Args)
 	if err != nil {
@@ -2048,11 +2065,13 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 
 // SendOptions delivers text or an interrupt signal to a live Session.
 type SendOptions struct {
-	RequestID string `json:"request_id,omitempty"`
-	ID        string `json:"id"`
-	Text      string `json:"text,omitempty"`
-	Enter     bool   `json:"enter"`
-	Interrupt bool   `json:"interrupt,omitempty"`
+	waitForPi       bool
+	ResumeIfStopped bool   `json:"resume_if_stopped,omitempty"`
+	RequestID       string `json:"request_id,omitempty"`
+	ID              string `json:"id"`
+	Text            string `json:"text,omitempty"`
+	Enter           bool   `json:"enter"`
+	Interrupt       bool   `json:"interrupt,omitempty"`
 }
 
 type sendReceipt struct {
@@ -2060,7 +2079,7 @@ type sendReceipt struct {
 	enter     bool
 	interrupt bool
 	textHash  [32]byte
-	staged    bool
+	outcome   error
 	expires   time.Time
 }
 
@@ -2068,7 +2087,7 @@ type sendReceipt struct {
 // (or forwards over SSH for a configured remote peer Session).
 func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 	if opts.RequestID == "" {
-		return s.deliverInput(ctx, opts)
+		return s.sendWithResume(ctx, opts)
 	}
 	token, err := uuid.Parse(opts.RequestID)
 	if err != nil || token == uuid.Nil {
@@ -2093,20 +2112,44 @@ func (s *Service) Send(ctx context.Context, opts SendOptions) error {
 		if got.id != want.id || got.enter != want.enter || got.interrupt != want.interrupt || got.textHash != want.textHash {
 			return fmt.Errorf("%w: send request ID already used for different input", ErrInvalidInput)
 		}
-		if got.staged {
-			return mux.ErrTextStaged
-		}
-		return nil
+		return got.outcome
 	}
-	err = s.deliverInput(ctx, opts)
-	if err == nil || errors.Is(err, mux.ErrTextStaged) {
-		want.staged = err != nil
+	err = s.sendWithResume(ctx, opts)
+	if err == nil || errors.Is(err, mux.ErrTextStaged) || errors.Is(err, live.ErrCodexDeliveryUnknown) {
+		want.outcome = err
 		want.expires = time.Now().Add(5 * time.Minute)
 		s.sessLockMu.Lock()
 		s.sendReceipts[token] = want
 		s.sessLockMu.Unlock()
 	}
 	return err
+}
+
+func (s *Service) sendWithResume(ctx context.Context, opts SendOptions) error {
+	err := s.deliverInput(ctx, opts)
+	if errors.Is(err, mux.ErrTextStaged) || !opts.ResumeIfStopped || opts.Interrupt || !opts.Enter || opts.Text == "" || !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err := s.Resume(ctx, ResumeOptions{ID: opts.ID, NoFocus: true, forMessage: true}); err != nil && !errors.Is(err, mux.ErrSessionInUse) {
+		return err
+	}
+	opts.waitForPi = true
+	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for {
+		err = s.deliverInput(wait, opts)
+		if errors.Is(err, mux.ErrTextStaged) || (!errors.Is(err, ErrNotFound) && !errors.Is(err, mux.ErrThreadUnverified) && !errors.Is(err, mux.ErrSessionInUse)) {
+			return err
+		}
+		select {
+		case <-wait.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("resumed session has not reported a ready input target: %v", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 func (s *Service) deliverInput(ctx context.Context, opts SendOptions) error {
@@ -2137,9 +2180,6 @@ func (s *Service) deliverInput(ctx context.Context, opts SendOptions) error {
 	if err := localKey(id); err != nil {
 		return err
 	}
-	if m == nil || !m.Active() {
-		return ErrNoMux
-	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if err == nil {
 		id = sess.ID
@@ -2148,6 +2188,32 @@ func (s *Service) deliverInput(ctx context.Context, opts SendOptions) error {
 	}
 	unlock := s.lockSession(id)
 	defer unlock()
+	if err == nil && (opts.waitForPi || s.wasRecentlyOpened(id)) {
+		h, _ := lookupHarness(cfg.Harnesses, sess.Harness)
+		opts.waitForPi = stockPiResume(h)
+	} else {
+		opts.waitForPi = false
+	}
+	paneErr := deliverPaneInput(cfg, m, sessions, id, opts, err)
+	if paneErr == nil || errors.Is(paneErr, mux.ErrTextStaged) || err != nil || !opts.Enter || opts.Interrupt || opts.Text == "" || strings.HasPrefix(strings.TrimSpace(opts.Text), "/") {
+		return paneErr
+	}
+	if !errors.Is(paneErr, ErrNotFound) && !errors.Is(paneErr, mux.ErrThreadUnverified) && !errors.Is(paneErr, mux.ErrSessionInUse) && !errors.Is(paneErr, ErrNoMux) {
+		return paneErr
+	}
+	h, ok := lookupHarness(cfg.Harnesses, sess.Harness)
+	if ok && h.Format == "codex" {
+		if delivered, nativeErr := live.SendLoadedCodexText(ctx, h, sess.File, sess.ID, opts.RequestID, opts.Text); delivered || nativeErr != nil {
+			return nativeErr
+		}
+	}
+	return paneErr
+}
+
+func deliverPaneInput(cfg config.Config, m mux.Multiplexer, sessions []session.Session, id string, opts SendOptions, resolveErr error) error {
+	if m == nil || !m.Active() {
+		return ErrNoMux
+	}
 	targetID := id
 	expectedSessionID := ""
 	harnessNames := cfg.HarnessNames()
@@ -2161,6 +2227,12 @@ func (s *Service) deliverInput(ctx context.Context, opts SendOptions) error {
 		if p.ID == "" || p.Shell() {
 			return fmt.Errorf("%w: Session %q has no live pane", ErrNotFound, id)
 		}
+		if opts.waitForPi && !p.SessionVerified && (strings.HasPrefix(p.ID, "%") || strings.HasPrefix(p.ID, "tmux::%")) {
+			launch, active := live.PiRoute(p.PID)
+			if launch == "" || active != id {
+				return fmt.Errorf("%w: waiting for Pi to identify its session", ErrNotFound)
+			}
+		}
 		targetID = p.ID
 		if !adopt.IsNativeID(id) {
 			expectedSessionID = id
@@ -2168,8 +2240,8 @@ func (s *Service) deliverInput(ctx context.Context, opts SendOptions) error {
 			origNativePane = p
 			isNativeTarget = true
 		}
-	} else if err != nil {
-		return err
+	} else if resolveErr != nil {
+		return resolveErr
 	}
 	var verify mux.PaneVerifier
 	if expectedSessionID != "" {
@@ -2845,6 +2917,10 @@ func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, 
 	return buildResumeCommandWithModel(cfg, h, s, "", yolo, extraStr)
 }
 
+func stockPiResume(h config.Harness) bool {
+	return h.Format == "pi" && slices.Equal(h.ResumeArgv, []string{"pi", "--session", "{transcript}"})
+}
+
 func buildResumeCommandWithModel(cfg config.Config, h config.Harness, s session.Session, model string, yolo bool, extraStr string) (string, string, error) {
 	if err := harness.ResumeSupported(h, s); err != nil {
 		return "", "", err
@@ -2862,6 +2938,23 @@ func buildResumeCommandWithModel(cfg config.Config, h config.Harness, s session.
 	})
 	if err != nil {
 		return "", "", err
+	}
+	stockCodex := h.Format == "codex" && slices.Equal(h.ResumeArgv, []string{"codex", "resume", "{id}"})
+	if (stockPiResume(h) || stockCodex) && len(plan.Argv) >= 3 {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", "", err
+		}
+		path, err := filepath.Abs(config.Path())
+		if err != nil {
+			return "", "", err
+		}
+		plan.Env = append(plan.Env, "AX_CONFIG="+path)
+		var flags []string
+		for _, arg := range plan.Argv[3:] {
+			flags = append(flags, shell.QuotePosix(arg))
+		}
+		plan.Argv = []string{exe, "attach", s.ID, "--args", strings.Join(flags, " ")}
 	}
 	return harness.RenderShellCommand(plan, s.ID), plan.Dir, nil
 }

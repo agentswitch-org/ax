@@ -5171,15 +5171,35 @@ strong > .md-code { font-weight: 600; }
 }
 .sess-card {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 12px 6px 12px 16px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
   min-height: 64px;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
   background: var(--bg);
   cursor: pointer;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+}
+.sess-card::-webkit-scrollbar { display: none; }
+.sess-card-face {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 6px 12px 16px;
+  box-sizing: border-box;
+  flex: 0 0 100%;
+  min-width: 0;
+  scroll-snap-align: start;
+}
+.sess-swipe-archive {
+  flex: 0 0 6.5rem;
+  border: 0;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font: inherit;
+  scroll-snap-align: end;
 }
 .sess-card.selected-focus, .sess-card.selected-blur {
   background: color-mix(in srgb, var(--surface-1) 70%, var(--bg));

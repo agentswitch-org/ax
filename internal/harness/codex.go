@@ -49,6 +49,15 @@ func (codexAdapter) IdentifyPanes(panes []mux.Pane, harnesses []config.Harness, 
 	}
 }
 
+func (codexAdapter) ResumeSupported(session.Session) error { return nil }
+
+func (codexAdapter) CheckAttachBusy(h config.Harness, s session.Session) error {
+	if live.CodexWriterBusy(h, s.File, s.ID) {
+		return mux.ErrSessionInUse
+	}
+	return nil
+}
+
 func (codexAdapter) ObserveState(s session.Session, pid int, start time.Time) (StateOverlay, bool) {
 	if s.BypassAt.IsZero() {
 		return StateOverlay{}, false

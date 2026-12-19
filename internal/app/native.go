@@ -71,6 +71,7 @@ func execSession(h config.Harness, s session.Session, override *string) error {
 	}
 	prepareOpenCode(h, &plan)
 	prepareCodexIdentity(h, &plan)
+	preparePiRoute(h, s.ID, s.File, &plan)
 	return execNativeFn(s.ID, plan)
 }
 
@@ -289,7 +290,7 @@ func (a App) LaunchNative(name string, args []string) {
 	exitOnError(err, 1, "ax:")
 	prepareOpenCode(h, &plan)
 	prepareCodexIdentity(h, &plan)
-	preparePiRoute(h, id, &plan)
+	preparePiRoute(h, id, "", &plan)
 	if err := execNativeFn(id, plan); err != nil {
 		exitf(1, "ax: %v", err)
 	}

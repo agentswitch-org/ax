@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.2 - 2026-12-19
+
+- Send a message to a stopped Session from the web or CLI to resume it. Concurrent
+  retries share delivery receipts and reuse the same Target.
+- Reconnect to the original Codex terminal in the picker. If the terminal is
+  unavailable, send or queue chat through the verified local Codex thread.
+- Track resumed Pi Sessions through their native active conversation and wait
+  for the Pi editor before delivering the first message.
+- Show Pi conversation text on the initial read. Load tool results in the
+  expandable trace view.
+- Swipe left on a mobile Session to archive or unarchive it.
+
 ## 0.8.1 - 2026-12-19
 
 - Show runtime-confirmed local sessions in Live and select the opening tmux

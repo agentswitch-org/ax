@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/agentswitch-org/ax/internal/live"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -781,10 +782,11 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		RequestID string `json:"request_id,omitempty"`
-		Text      string `json:"text"`
-		Enter     *bool  `json:"enter"`
-		Interrupt bool   `json:"interrupt"`
+		ResumeIfStopped bool   `json:"resume_if_stopped,omitempty"`
+		RequestID       string `json:"request_id,omitempty"`
+		Text            string `json:"text"`
+		Enter           *bool  `json:"enter"`
+		Interrupt       bool   `json:"interrupt"`
 	}
 	if err := s.decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -795,11 +797,12 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		enter = *body.Enter
 	}
 	err := s.svc.Send(r.Context(), service.SendOptions{
-		RequestID: body.RequestID,
-		ID:        requestSessionKey(r),
-		Text:      body.Text,
-		Enter:     enter,
-		Interrupt: body.Interrupt,
+		RequestID:       body.RequestID,
+		ResumeIfStopped: body.ResumeIfStopped,
+		ID:              requestSessionKey(r),
+		Text:            body.Text,
+		Enter:           enter,
+		Interrupt:       body.Interrupt,
 	})
 	if err != nil {
 		writeServiceErr(w, err)
@@ -1021,7 +1024,7 @@ func writeServiceErr(w http.ResponseWriter, err error) {
 		rec.errorCode = code
 	}
 	switch {
-	case errors.Is(err, mux.ErrTextStaged), errors.Is(err, mux.ErrThreadUnverified), errors.Is(err, mux.ErrSessionInUse):
+	case errors.Is(err, live.ErrCodexDeliveryUnknown), errors.Is(err, mux.ErrTextStaged), errors.Is(err, mux.ErrThreadUnverified), errors.Is(err, mux.ErrSessionInUse):
 		writeJSON(w, http.StatusConflict, map[string]string{"code": code, "error": err.Error()})
 	case errors.Is(err, service.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())

@@ -17,12 +17,15 @@ import (
 //go:embed pi/route.ts
 var piRouteExtension []byte
 
-// Direct launches don't go through the picker's tagged pane setup. Ask the
-// stock Pi TUI which Session it is showing, without changing user settings.
-func preparePiRoute(h config.Harness, id string, plan *nativeCommand) {
+func preparePiRoute(h config.Harness, id, transcript string, plan *nativeCommand) {
 	args := plan.Argv
 	if h.Format != "pi" || id == "" || len(args) < 3 || filepath.Base(args[0]) != "pi" ||
-		args[1] != "--session-id" || args[2] != id || mux.DetectedName() != "tmux" {
+		mux.DetectedName() != "tmux" {
+		return
+	}
+	launch := args[1] == "--session-id" && args[2] == id
+	resume := transcript != "" && args[1] == "--session" && args[2] == transcript
+	if !launch && !resume {
 		return
 	}
 	for _, arg := range args[3:] {

@@ -116,6 +116,9 @@ func readNormJSONL(f io.Reader, format string, since, startCursor int, offset in
 		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r messageRecord) NormTurn {
 			claude := format == "claude"
 			if role := r.role(claude); role != "" {
+				if !claude && textOnly && role != "user" && role != "assistant" && !(tools && role == "toolResult") {
+					return NormTurn{}
+				}
 				if tools && claude && role == "user" {
 					var blocks []struct {
 						Type    string          `json:"type"`

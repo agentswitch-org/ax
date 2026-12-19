@@ -23,6 +23,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/metrics"
 	"github.com/agentswitch-org/ax/internal/models"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -161,78 +162,29 @@ func (a App) Send(args []string) {
 	sessions := session.Index(cfg)
 	id = resolveIDFromSessions(id, sessions)
 
-	if e, ok := live.Snapshot()[id]; ok && !live.Running(e) {
-		exitf(1, "ax: %s", notRunningHint(id))
-		return
-	}
-	m := mux.ProbeForInventory(a.mux, cfg)
-	names := cfg.HarnessNames()
-	target := id
-	expectedID := ""
-	if _, inspectable := m.(mux.Inspector); inspectable {
-		if strings.HasPrefix(id, "%") {
-			exitf(1, "ax send: refusing raw pane target %q; pass a verified Session ID", id)
-			return
-		}
-		_, _, dInv, dErr := adopt.Discover(m, sessions, names)
-		if dErr != nil || dInv == nil {
-			exitOnError(dErr, 1, "ax send:")
-			exitf(1, "ax send: session %q is not running in a verified agent pane", id)
-			return
-		}
-		var matched mux.Pane
-		if p, ok := dInv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
-			matched = p
-		} else {
-			for _, p := range dInv.Panes {
-				if p.Tag == id && p.SessionID != id {
-					exitf(1, "ax send: pane no longer belongs to Session %q", id)
-					return
-				}
-			}
-			for _, p := range dInv.Panes {
-				if p.SessionID == id && p.ID != "" && !p.Shell() {
-					matched = p
-					break
-				}
-			}
-		}
-		if matched.ID == "" {
-			if state.Terminal(id) {
-				exitf(1, "ax: session %q is not running in a verified agent pane (%s)", id, notRunningHint(id))
-			} else {
-				exitf(1, "ax send: session %q is not running in a verified agent pane", id)
-			}
-			return
-		}
-		target = matched.ID
-		if !adopt.IsNativeID(id) {
-			expectedID = id
-		}
-	} else if strings.HasPrefix(id, "%") {
+	if strings.HasPrefix(id, "%") {
 		exitf(1, "ax send: refusing raw pane target %q; pass a verified Session ID", id)
 		return
 	}
-	var verify mux.PaneVerifier
-	if expectedID != "" {
-		verify = func(p mux.Pane) error {
-			return adopt.VerifyPaneSession(m, p, expectedID, names)
-		}
-	}
-	if interrupt {
-		exitOnError(mux.InterruptCheckedOrVerified(m, target, expectedID, verify), 1, "ax send:")
-		if !hasText {
+	submit := hasText && !noEnter && !interrupt && text != "" && !strings.HasPrefix(text, "/")
+	if !submit {
+		if e, ok := live.Snapshot()[id]; ok && !live.Running(e) {
+			exitf(1, "ax: %s", notRunningHint(id))
 			return
 		}
 	}
-	sendErr := mux.SendCheckedOrVerified(m, target, expectedID, text, !noEnter, verify)
-	if sendErr != nil {
+	svc := service.New(service.Options{
+		Mux:           mux.ProbeForInventory(a.mux, cfg),
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return sessions },
+	})
+	err = svc.Send(context.Background(), service.SendOptions{ID: id, Text: text, Enter: !noEnter && (!interrupt || hasText), Interrupt: interrupt, ResumeIfStopped: submit})
+	if err != nil {
 		if state.Terminal(id) {
-			fmt.Fprintf(os.Stderr, "ax: %v (%s)\n", sendErr, notRunningHint(id))
+			exitf(1, "ax: %v (%s)", err, notRunningHint(id))
 		} else {
-			fmt.Fprintln(os.Stderr, "ax:", sendErr)
+			exitf(1, "ax send: %v", err)
 		}
-		exitFn(1)
 	}
 }
 

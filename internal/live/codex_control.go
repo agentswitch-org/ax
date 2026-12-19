@@ -165,7 +165,7 @@ func (c *codexRPC) call(method string, params, result any) error {
 			continue
 		}
 		if r.Error != nil {
-			return fmt.Errorf("Codex rejected %s (%d): %.240s", method, r.Error.Code, r.Error.Message)
+			return &codexRejection{fmt.Errorf("Codex rejected %s (%d): %.240s", method, r.Error.Code, r.Error.Message)}
 		}
 		if len(r.Result) == 0 {
 			return errors.New("invalid Codex response")
@@ -183,31 +183,11 @@ func (c *codexRPC) call(method string, params, result any) error {
 func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	d := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}
-	ws, resp, err := d.DialContext(ctx, "ws://localhost/", nil)
-	if resp != nil && resp.Body != nil {
-		resp.Body.Close()
-	}
+	c, err := connectCodexControl(ctx, socket)
 	if err != nil {
 		return nil, err
 	}
-	defer ws.Close()
-	deadline, _ := ctx.Deadline()
-	ws.SetWriteDeadline(deadline)
-	ws.SetReadDeadline(deadline)
-	ws.SetReadLimit(4 << 20)
-	c := codexRPC{Conn: ws}
-	if err := c.call("initialize", map[string]any{
-		"clientInfo":   map[string]string{"name": "ax", "title": "AgentSwitch", "version": build.Display()},
-		"capabilities": map[string]bool{"experimentalApi": true},
-	}, nil); err != nil {
-		return nil, err
-	}
-	if err := ws.WriteJSON(map[string]string{"method": "initialized"}); err != nil {
-		return nil, err
-	}
+	defer c.Close()
 	loaded := map[string]bool{}
 	var order []string
 	cursor := ""
@@ -301,4 +281,110 @@ func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 		}
 	}
 	return out, nil
+}
+
+func connectCodexControl(ctx context.Context, socket string) (*codexRPC, error) {
+	d := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	ws, resp, err := d.DialContext(ctx, "ws://localhost/", nil)
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	deadline, _ := ctx.Deadline()
+	ws.SetWriteDeadline(deadline)
+	ws.SetReadDeadline(deadline)
+	ws.SetReadLimit(4 << 20)
+	c := &codexRPC{Conn: ws}
+	if err := c.call("initialize", map[string]any{
+		"clientInfo":   map[string]string{"name": "ax", "title": "AgentSwitch", "version": build.Display()},
+		"capabilities": map[string]bool{"experimentalApi": true},
+	}, nil); err != nil {
+		ws.Close()
+		return nil, err
+	}
+	if err := ws.WriteJSON(map[string]string{"method": "initialized"}); err != nil {
+		ws.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+type codexRejection struct{ error }
+
+var ErrCodexDeliveryUnknown = errors.New("Codex did not confirm delivery. Check the conversation before sending again")
+
+func SendLoadedCodexText(ctx context.Context, h config.Harness, file, id, requestID, text string) (bool, error) {
+	if h.Format != "codex" || uuid.Validate(id) != nil || !CodexWriterBusy(h, file, id) {
+		return false, nil
+	}
+	st, ok := h.TranscriptStore(file)
+	if !ok {
+		return false, nil
+	}
+	socket, err := CodexControlSocket(st)
+	if err != nil || socket == "" {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	c, err := connectCodexControl(ctx, socket)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+	var read struct {
+		Thread struct {
+			ID, Path string
+			Status   struct{ Type string }
+		}
+	}
+	if err := c.call("thread/read", map[string]any{"threadId": id, "includeTurns": false}, &read); err != nil {
+		return false, err
+	}
+	if read.Thread.ID != id || read.Thread.Path == "" {
+		return false, nil
+	}
+	expected, err := os.Stat(file)
+	if err != nil {
+		return false, err
+	}
+	actual, err := os.Stat(read.Thread.Path)
+	if err != nil || !os.SameFile(expected, actual) {
+		return false, err
+	}
+	var method string
+	switch read.Thread.Status.Type {
+	case "active":
+		method = "thread/queue/add"
+	case "idle":
+		method = "turn/start"
+	default:
+		return false, nil
+	}
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	params := map[string]any{"threadId": id, "clientUserMessageId": requestID, "input": []map[string]string{{"type": "text", "text": text}}}
+	var ack struct {
+		Turn             struct{ ID string }
+		QueuedSubmission struct{ ID, ClientUserMessageID string }
+	}
+	if err := c.call(method, params, &ack); err != nil {
+		var rejected *codexRejection
+		if errors.As(err, &rejected) {
+			return false, err
+		}
+		return false, fmt.Errorf("%w: %v", ErrCodexDeliveryUnknown, err)
+	}
+	if method == "turn/start" && ack.Turn.ID != "" || method == "thread/queue/add" && ack.QueuedSubmission.ID != "" && ack.QueuedSubmission.ClientUserMessageID == requestID {
+		return true, nil
+	}
+	return false, ErrCodexDeliveryUnknown
 }

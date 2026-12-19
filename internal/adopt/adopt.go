@@ -137,7 +137,7 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 	for _, p := range panes {
 		hasIndexedTag := (p.SessionID != "" && (indexed[p.SessionID] || strings.Contains(p.SessionID, "/"))) ||
 			(p.Tag != "" && (indexed[p.Tag] || strings.Contains(p.Tag, "/")))
-		if p.Agent != "" || hasIndexedTag || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
+		if p.CodexOpenElsewhere || p.Agent != "" || hasIndexedTag || p.Cwd == "" || resolvedLoc[p.Locator] || !runsHarness(p, harnesses) {
 			continue
 		}
 		paneHarness := p.Harness(harnesses)

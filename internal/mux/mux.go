@@ -456,7 +456,7 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 		}
 	}
 	for _, p := range panes {
-		if p.ID != "" && screenRejectedPaneID[p.ID] {
+		if p.CodexOpenElsewhere || (p.ID != "" && screenRejectedPaneID[p.ID]) {
 			continue
 		}
 		if p.SessionID == id {

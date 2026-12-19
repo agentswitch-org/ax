@@ -1527,7 +1527,7 @@ export function initEvents() {
       flash("sent");
     } catch (err) {
       const input = $("send-input");
-      if (err.code !== "text_staged" && S.sendOpen === sessionKey(s) && !input.value) input.value = text;
+      if (err.code !== "delivery_unknown" && err.code !== "text_staged" && S.sendOpen === sessionKey(s) && !input.value) input.value = text;
       flash(err.message, true);
     }
   });
@@ -1809,6 +1809,12 @@ export function initEvents() {
   });
 
   $("sessions-list").addEventListener("click", (e) => {
+    const archive = e.target.closest(".sess-swipe-archive");
+    if (archive) {
+      const session = S.snap?.sessions?.find((item) => sessionKey(item) === archive.dataset.archiveKey);
+      if (session && !S.readOnly && !S.mobSelectMode) toggleArchiveSelected([session]);
+      return;
+    }
     const mobActBtn = e.target.closest(".mob-card-more[data-mob-act]");
     if (mobActBtn) {
       e.stopPropagation();

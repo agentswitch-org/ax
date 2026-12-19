@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/agentswitch-org/ax/internal/live"
 	"io"
 	"os"
 	"path"
@@ -435,6 +436,8 @@ func mapRelayErr(action, host string, err error) error {
 			return fmt.Errorf("%w: %s", ErrAmbiguousID, re.Message)
 		case peerlink.ErrCodeThreadUnverified:
 			return mux.ErrThreadUnverified
+		case peerlink.ErrCodeDeliveryUnknown:
+			return live.ErrCodexDeliveryUnknown
 		case peerlink.ErrCodeTextStaged:
 			return mux.ErrTextStaged
 		case peerlink.ErrCodeSessionInUse:
@@ -459,6 +462,8 @@ func ClassifyServiceErr(err error) (string, string) {
 		return "", ""
 	}
 	switch {
+	case errors.Is(err, live.ErrCodexDeliveryUnknown):
+		return peerlink.ErrCodeDeliveryUnknown, err.Error()
 	case errors.Is(err, mux.ErrTextStaged):
 		return peerlink.ErrCodeTextStaged, err.Error()
 	case errors.Is(err, mux.ErrThreadUnverified):
@@ -586,11 +591,12 @@ func (s *Service) relaySend(ctx context.Context, host, id string, opts SendOptio
 	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
 	err = rp.conn.Call(rctx, peerlink.MethodSend, peerlink.SendReq{
-		RequestID: opts.RequestID,
-		SessionID: id,
-		Text:      opts.Text,
-		Enter:     opts.Enter,
-		Interrupt: opts.Interrupt,
+		ResumeIfStopped: opts.ResumeIfStopped,
+		RequestID:       opts.RequestID,
+		SessionID:       id,
+		Text:            opts.Text,
+		Enter:           opts.Enter,
+		Interrupt:       opts.Interrupt,
 	}, nil)
 	return mapRelayErr("send to peer Session", host, err)
 }

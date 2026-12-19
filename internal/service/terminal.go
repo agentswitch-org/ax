@@ -276,7 +276,7 @@ func (s *Service) FinalizeSessionTerminal(ctx context.Context, plan TerminalPlan
 	unlock := s.lockSession(sess.ID)
 	defer unlock()
 
-	if err := s.resumeUnlocked(ctx, cfg, m, sess, sessions, ResumeOptions{
+	if err := s.resumeWithFileLock(ctx, cfg, m, sess, sessions, ResumeOptions{
 		ID:         sess.ID,
 		Yolo:       plan.Options.Yolo,
 		Args:       plan.Options.Args,
@@ -340,6 +340,37 @@ func discoverSessionPane(m mux.Multiplexer, sessions []session.Session, names ma
 	_, _, inv, err := adopt.Discover(m, sessions, names)
 	if err != nil || inv == nil {
 		return mux.Pane{}, err
+	}
+	for _, sess := range sessions {
+		if sess.ID != id || cmp.Or(sess.Format, sess.Harness) != "pi" {
+			continue
+		}
+		var candidate, owner string
+		ambiguous := false
+		for _, p := range inv.Panes {
+			if p.Dead || (p.Tag != id && p.SessionID != id) {
+				continue
+			}
+			if candidate != "" && candidate != p.Target() {
+				ambiguous = true
+			}
+			candidate = p.Target()
+			if _, active := live.PiRoute(p.PID); active == id {
+				if owner != "" && owner != p.Target() {
+					return mux.Pane{}, fmt.Errorf("%w: multiple Pi terminals report this session", ErrAmbiguousID)
+				}
+				owner = p.Target()
+			}
+		}
+		if ambiguous {
+			for _, p := range inv.Panes {
+				if owner != "" && p.Target() == owner && p.SessionID == id {
+					return p, nil
+				}
+			}
+			return mux.Pane{}, fmt.Errorf("%w: multiple Pi terminals claim this session and none reports it as active", ErrAmbiguousID)
+		}
+		break
 	}
 	if p, ok := inv.LiveSessions[id]; ok {
 		return p, nil

@@ -1,5 +1,3 @@
-// Only loaded by a direct `ax pi` launch. Pi can replace the conversation
-// without changing the foreground process, its argv or its environment.
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'

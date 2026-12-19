@@ -73,6 +73,7 @@ const (
 	ErrCodeThreadUnverified = "thread_unverified"
 	ErrCodeTextStaged       = "text_staged"
 	ErrCodeSessionInUse     = "session_in_use"
+	ErrCodeDeliveryUnknown  = "delivery_unknown"
 )
 
 type Frame struct {
@@ -122,11 +123,12 @@ type TurnsRes struct {
 }
 
 type SendReq struct {
-	RequestID string `json:"request_id,omitempty"`
-	SessionID string `json:"session_id"`
-	Text      string `json:"text,omitempty"`
-	Enter     bool   `json:"enter"`
-	Interrupt bool   `json:"interrupt,omitempty"`
+	ResumeIfStopped bool   `json:"resume_if_stopped,omitempty"`
+	RequestID       string `json:"request_id,omitempty"`
+	SessionID       string `json:"session_id"`
+	Text            string `json:"text,omitempty"`
+	Enter           bool   `json:"enter"`
+	Interrupt       bool   `json:"interrupt,omitempty"`
 }
 
 type TargetLocation struct {

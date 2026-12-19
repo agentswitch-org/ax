@@ -117,6 +117,13 @@ func (i Inventory) UnverifiedSessionError(agent, harness string, harnesses []con
 	if i.HasUnverifiedTag(agent) {
 		return fmt.Errorf("could not verify live foreground transport for %q", agent)
 	}
+	if agent != "" && isPiHarnessName(harness, harnesses) {
+		for _, p := range i.Panes {
+			if p.Tag == agent && p.SessionID == "" && !p.Dead && !p.Shell() && IsPiPaneForConfig(p, nil, harnesses) {
+				return fmt.Errorf("Pi is already open in pane %s, but has not reported its active session", p.Target())
+			}
+		}
+	}
 	if i.unverifiedPi && agent != "" && !strings.Contains(agent, "/") && (harness == "" || isPiHarnessName(harness, harnesses)) {
 		return fmt.Errorf("could not verify live Pi session for %q", agent)
 	}

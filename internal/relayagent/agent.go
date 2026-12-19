@@ -534,11 +534,12 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 			return nil, err
 		}
 		sendErr := svc.Send(ctx, service.SendOptions{
-			RequestID: req.RequestID,
-			ID:        req.SessionID,
-			Text:      req.Text,
-			Enter:     req.Enter,
-			Interrupt: req.Interrupt,
+			ResumeIfStopped: req.ResumeIfStopped,
+			RequestID:       req.RequestID,
+			ID:              req.SessionID,
+			Text:            req.Text,
+			Enter:           req.Enter,
+			Interrupt:       req.Interrupt,
 		})
 		if sendErr != nil {
 			code, _ := service.ClassifyServiceErr(sendErr)

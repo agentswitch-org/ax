@@ -494,6 +494,13 @@ func (a App) sessionWindowsWithInventory(cfg config.Config, sessions []session.S
 			if err != nil {
 				return nil, inv, err
 			}
+			_, _, reconciled, err := adopt.DiscoverWithInventory(a.mux, sessions, cfg.HarnessNames(), &inv, nil)
+			if err != nil {
+				return nil, inv, err
+			}
+			if reconciled != nil {
+				inv = *reconciled
+			}
 			panes = inv.Panes
 		} else {
 			panes = a.mux.Panes()
@@ -501,6 +508,9 @@ func (a App) sessionWindowsWithInventory(cfg config.Config, sessions []session.S
 	}
 	var matched map[string]mux.Pane
 	return func(s session.Session, exclude string) string {
+		if p, ok := inv.LiveSessions[session.Key(s)]; ok && p.Target() != exclude && (exclude == "" || p.Locator != exclude) {
+			return p.Target()
+		}
 		if p, ok := mux.SessionPane(panes, session.Key(s)); ok && p.Target() != exclude {
 			return p.Target()
 		}
