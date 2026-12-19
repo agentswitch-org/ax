@@ -1327,6 +1327,13 @@ func TestCodexRoundElevenHardeningMux(t *testing.T) {
 	})
 }
 
+func useForegroundListingOnly(t *testing.T) {
+	t.Helper()
+	original := processArgvFn
+	processArgvFn = func(int) []string { return nil }
+	t.Cleanup(func() { processArgvFn = original })
+}
+
 func TestCodexRoundTwelveHardeningMux(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -1358,6 +1365,7 @@ func TestCodexRoundTwelveHardeningMux(t *testing.T) {
 	})
 
 	t.Run("versioned-grok-and-muse-match-foreground-client", func(t *testing.T) {
+		useForegroundListingOnly(t)
 		names := map[string]bool{"grok": true, "claude": true}
 		pidG, nameG := foregroundClientForConfig("777 777 777 /usr/local/bin/grok-1.2.3-macos-arm64\n", "grok-1.2.3-macos-arm64", names, nil, "")
 		if pidG != 777 || nameG != "grok" {
@@ -1593,6 +1601,7 @@ func TestCodexRoundThirteenHardeningMux(t *testing.T) {
 	})
 
 	t.Run("tmux-opencode-tag-not-reapplied-when-foreground-switches-to-pi", func(t *testing.T) {
+		useForegroundListingOnly(t)
 		harnesses := []config.Harness{
 			{Name: "opencode", Format: "opencode", Launch: "node /fixture/opencode"},
 			{Name: "pi", Format: "pi", Launch: "node /fixture/pi"},

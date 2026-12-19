@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.5 - 2026-12-19
+
+- Package the 0.8.4 mobile and Pi improvements for all release targets. Isolate
+  the Linux process tests from unrelated runner processes and clock rounding.
+
 ## 0.8.4 - 2026-12-19
 
 - Open linked conversations before the session list loads. Fetch archived sessions
