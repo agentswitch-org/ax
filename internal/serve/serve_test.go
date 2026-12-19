@@ -846,3 +846,15 @@ func TestCompressedHistoryAndAssetRevalidation(t *testing.T) {
 		t.Fatal("asset was sent twice")
 	}
 }
+
+func TestTranscriptEncoding(t *testing.T) {
+	for header, want := range map[string]string{
+		"": "identity", "gzip": "gzip", "br, gzip;q=0": "identity",
+		"*;q=1, identity;q=0": "gzip", "gzip;q=0, *;q=1": "identity",
+		"*;q=0": "", "br, identity;q=0": "", "gzip;q=0.2, identity;q=0.8": "identity",
+	} {
+		if got := transcriptEncoding([]string{header}); got != want {
+			t.Errorf("%q selected %q, want %q", header, got, want)
+		}
+	}
+}

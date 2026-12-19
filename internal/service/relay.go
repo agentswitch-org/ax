@@ -438,7 +438,7 @@ func mapRelayErr(action, host string, err error) error {
 		case peerlink.ErrCodeTextStaged:
 			return mux.ErrTextStaged
 		case peerlink.ErrCodeSessionInUse:
-			return ErrSessionInUse
+			return mux.ErrSessionInUse
 		case peerlink.ErrCodeNoMux:
 			return fmt.Errorf("%w: %s", ErrNoMux, re.Message)
 		default:
@@ -463,7 +463,7 @@ func ClassifyServiceErr(err error) (string, string) {
 		return peerlink.ErrCodeTextStaged, err.Error()
 	case errors.Is(err, mux.ErrThreadUnverified):
 		return peerlink.ErrCodeThreadUnverified, err.Error()
-	case errors.Is(err, ErrSessionInUse):
+	case errors.Is(err, mux.ErrSessionInUse):
 		return peerlink.ErrCodeSessionInUse, err.Error()
 	case errors.Is(err, ErrNotFound):
 		return peerlink.ErrCodeNotFound, err.Error()

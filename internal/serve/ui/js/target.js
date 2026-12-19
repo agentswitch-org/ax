@@ -3151,7 +3151,7 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
     try {
       await send();
     } catch (err) {
-      if (err.httpStatus !== 404 || sess.state === "live" || !pane.session) throw err;
+      if (err.httpStatus !== 404 || sess.state === "live" || (!pane.session && sess.state === undefined)) throw err;
       await api(sessionPath(sess, "/resume"), {
         method: "POST",
         body: JSON.stringify({ no_focus: true }),
@@ -3164,7 +3164,8 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
           await send();
           break;
         } catch (retryError) {
-          if (retryError.httpStatus !== 404 || delay === 900) throw retryError;
+          const notReady = retryError.httpStatus === 404 || retryError.code === "thread_unverified";
+          if (!notReady || delay === 900) throw retryError;
         }
       }
     }

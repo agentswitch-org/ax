@@ -518,7 +518,12 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 		resp["live_status"] = liveStatus
 	}
 	w.Header().Add("Vary", "Accept-Encoding")
-	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
+	encoding := transcriptEncoding(r.Header.Values("Accept-Encoding"))
+	if encoding == "" {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return
+	}
+	if encoding == "gzip" {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Encoding", "gzip")
 		writer, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
@@ -533,22 +538,42 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func acceptsGzip(headers []string) bool {
+func transcriptEncoding(headers []string) string {
+	weights := map[string]float64{}
 	for _, value := range headers {
 		for _, token := range strings.Split(value, ",") {
-			encoding, parameters, _ := strings.Cut(token, ";")
-			if !strings.EqualFold(strings.TrimSpace(encoding), "gzip") {
+			name, parameter, _ := strings.Cut(token, ";")
+			name = strings.ToLower(strings.TrimSpace(name))
+			if name != "*" && name != "gzip" && name != "identity" {
 				continue
 			}
-			if parameters == "" {
-				return true
+			weight := 1.0
+			if parameter != "" {
+				key, val, _ := strings.Cut(strings.TrimSpace(parameter), "=")
+				q, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+				weight = 0
+				if strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && q >= 0 && q <= 1 {
+					weight = q
+				}
 			}
-			key, weight, ok := strings.Cut(strings.TrimSpace(parameters), "=")
-			q, err := strconv.ParseFloat(strings.TrimSpace(weight), 64)
-			return ok && strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && q > 0 && q <= 1
+			weights[name] = weight
 		}
 	}
-	return false
+	gzipWeight, explicit := weights["gzip"]
+	if !explicit {
+		gzipWeight = weights["*"]
+	}
+	identity, named := weights["identity"]
+	if gzipWeight > 0 && gzipWeight >= identity {
+		return "gzip"
+	}
+	if named && identity == 0 {
+		return ""
+	}
+	if wildcard, ok := weights["*"]; !named && ok && wildcard == 0 {
+		return ""
+	}
+	return "identity"
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -996,7 +1021,7 @@ func writeServiceErr(w http.ResponseWriter, err error) {
 		rec.errorCode = code
 	}
 	switch {
-	case errors.Is(err, mux.ErrTextStaged), errors.Is(err, mux.ErrThreadUnverified), errors.Is(err, service.ErrSessionInUse):
+	case errors.Is(err, mux.ErrTextStaged), errors.Is(err, mux.ErrThreadUnverified), errors.Is(err, mux.ErrSessionInUse):
 		writeJSON(w, http.StatusConflict, map[string]string{"code": code, "error": err.Error()})
 	case errors.Is(err, service.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())

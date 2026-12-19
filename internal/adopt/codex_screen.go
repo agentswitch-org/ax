@@ -49,12 +49,12 @@ func stripCodexFooterBadge(line string) string {
 func codexScreen(screen string) modelSample {
 	lines := strings.Split(strings.TrimSpace(screen), "\n")
 	last := strings.TrimSpace(lines[len(lines)-1])
-	if strings.HasPrefix(last, "r retry") && strings.Contains(last, "f fork") && strings.Contains(last, "command center") {
-		for i := max(1, len(lines)-7); i < len(lines)-1; i++ {
-			if strings.TrimSpace(lines[i]) == "Close it there and press R to continue here." && strings.Contains(lines[i-1], "This conversation is open in another app") {
-				return modelSample{lockedElsewhere: true}
-			}
-		}
+	bottom := strings.Join(strings.Fields(strings.Join(lines[max(0, len(lines)-14):], " ")), " ")
+	if _, controls, found := strings.Cut(bottom, "Close it there and press R to continue here. r retry f fork "); found &&
+		strings.Contains(bottom, "This conversation is open in another app") &&
+		strings.HasPrefix(controls, "←/esc command center") &&
+		(controls == "←/esc command center" || strings.HasSuffix(controls, "⌃c/q exit") || strings.HasSuffix(controls, "⌃t transcript")) {
+		return modelSample{lockedElsewhere: true}
 	}
 	if strings.EqualFold(last, "Press enter to confirm or esc to cancel") {
 		yes, no := false, false

@@ -1,6 +1,8 @@
 package adopt
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -508,9 +510,8 @@ func TestCodexRoundFortyFourVerifyCodexScreenTextBypassesLoadedThreadCache(t *te
 	defer srv.Close()
 
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("CODEX_HOME", tmpRoot)
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(cfgPath, []byte("[[harness]]\nname = \"codex\"\nformat = \"codex\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("[[harness]]\nname = \"codex\"\nformat = \"codex\"\nglob = %q\n", filepath.Join(tmpRoot, "sessions", "*", "*", "*", "rollout-*.jsonl"))), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("AX_CONFIG", cfgPath)
@@ -607,9 +608,8 @@ func TestCodexRoundFortyFivePartialDaemonReplyFailsClosed(t *testing.T) {
 		t.Fatalf("expected ReadCodexLoadedThreads to fail closed on partial metadata reply, got %+v", threads)
 	}
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("CODEX_HOME", tmpRoot)
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(cfgPath, []byte("[[harness]]\nname = \"codex\"\nformat = \"codex\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("[[harness]]\nname = \"codex\"\nformat = \"codex\"\nglob = %q\n", filepath.Join(tmpRoot, "sessions", "*", "*", "*", "rollout-*.jsonl"))), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("AX_CONFIG", cfgPath)
@@ -760,5 +760,17 @@ func TestLockedResumeLeavesOriginalCodexSessionReachable(t *testing.T) {
 		if err != nil || len(rows) != 1 || loc[id] != original.Locator || inv.LiveSessions[id].ID != original.ID {
 			t.Fatalf("session locations %v, rows %d, error %v", loc, len(rows), err)
 		}
+	}
+}
+
+func TestReadOnlyCodexFooterWraps(t *testing.T) {
+	screen := "This conversation is open in another\napp\nClose it there and press R to continue\nhere.\n\nr retry  f fork  ←/esc command\ncenter  ⌃c/q exit  ⌃t transcript"
+	m := &codexTwoTerminals{screens: map[string]string{"%2": screen}}
+	p := mux.Pane{Agent: "codex", ID: "%2"}
+	if _, err := CodexScreenThreadID(m, p, map[string]bool{"codex": true}); !errors.Is(err, mux.ErrSessionInUse) {
+		t.Fatalf("wrapped lock result = %v", err)
+	}
+	if codexScreen(screen + "\n" + codexReady).lockedElsewhere {
+		t.Fatal("earlier lock message hid active composer")
 	}
 }

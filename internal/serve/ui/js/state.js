@@ -1022,9 +1022,8 @@ export async function sendSessionText(s, text) {
   for (const [key, prior] of uncertainSends) {
     if (prior.expires <= now) uncertainSends.delete(key);
   }
-  const prior = uncertainSends.get(path);
-  const request = prior?.text === text ? prior : {
-    text,
+  const key = JSON.stringify([path, text]);
+  const request = uncertainSends.get(key) || {
     id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
     expires: now + 240000,
   };
@@ -1033,9 +1032,10 @@ export async function sendSessionText(s, text) {
       method: "POST",
       body: JSON.stringify({ text, enter: true, request_id: request.id }),
     });
-    if (uncertainSends.get(path) === prior) uncertainSends.delete(path);
+    if (uncertainSends.get(key) === request) uncertainSends.delete(key);
   } catch (err) {
-    if (!err.httpStatus || err.httpStatus >= 500) uncertainSends.set(path, request);
+    if (!err.httpStatus || err.httpStatus >= 500) uncertainSends.set(key, request);
+    else if (uncertainSends.get(key) === request) uncertainSends.delete(key);
     throw err;
   }
 }

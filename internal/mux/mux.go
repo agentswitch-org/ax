@@ -25,6 +25,8 @@ import (
 
 const submitDelay = 200 * time.Millisecond
 
+var ErrSessionInUse = errors.New("Codex already has this thread open in another terminal")
+
 var ErrThreadUnverified = errors.New("codex screen does not identify the active thread")
 
 var ErrTextStaged = errors.New("text reached the terminal. Check the conversation and draft before retrying")

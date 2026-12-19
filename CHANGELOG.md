@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.1 - 2026-12-19
+
+- Route web input to the terminal that owns a Codex thread. A locked copy
+  opened by resume no longer appears as a second live Session.
+- Preserve send request IDs across uncertain responses. Report when a message
+  reached the terminal but submission could not be confirmed.
+- Show recent conversation text before loading tool details. Compress
+  transcript responses and refresh again when new output arrives during a read.
+- Show the configured Codex provider alongside the model in AX. Record
+  classified send failures in the Mac relay and gateway logs.
+- Verify live pane, process and endpoint identity when sending, moving or
+  restoring Sessions across tmux, Herdr and Zellij. Preserve restored Target
+  bindings and let the operator select which Sessions to restore.
+
 ## 0.8.0 - 2026-12-17
 
 - Add `ax restore` for post-resurrect Session recovery across CLI, TUI, and

@@ -50,7 +50,6 @@ var (
 	ErrAmbiguousID  = errors.New("session id prefix is ambiguous")
 	ErrInvalidInput = errors.New("invalid request")
 	ErrNoMux        = errors.New("no active multiplexer")
-	ErrSessionInUse = errors.New("Codex already has this thread open in another terminal")
 )
 
 // PermissionToggleFunc applies a YOLO permission mode change ("on" or "off")
@@ -936,7 +935,10 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 		if resolvedID != "" && resolvedID != targetID {
 			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner, ownerConn, ownerTarget)
 		}
-		if includeStatus && ls.Empty() {
+		if !includeStatus {
+			return turns, session.LiveStatus{}, nil
+		}
+		if ls.Empty() {
 			rtKey := host + "/" + cmp.Or(resolvedID, targetID)
 			if rt, ok := s.peerSessionRuntimeForOwner(host, rtKey, wantOwner, ownerConn, ownerTarget); ok {
 				ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
@@ -1015,7 +1017,10 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 		if p.ID != "" {
 			if reader, ok := m.(mux.ScreenReader); ok {
 				if screen, rErr := reader.ReadScreen(p.Target()); rErr == nil {
-					ls := harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", "")
+					var ls session.LiveStatus
+					if includeStatus {
+						ls = harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", "")
+					}
 					text := cleanScreenForChat(screen)
 					if text != "" {
 						return []session.Turn{{Role: "screen", Text: text}}, ls, nil
@@ -1676,7 +1681,7 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		}
 	}
 	if live.CodexWriterBusy(h, sess.File, sess.ID) {
-		return ErrSessionInUse
+		return mux.ErrSessionInUse
 	}
 	cmd, dir, err := buildResumeCommandWithModel(cfg, h, sess, opts.Model, opts.Yolo, opts.Args)
 	if err != nil {

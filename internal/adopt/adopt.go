@@ -706,7 +706,7 @@ func CodexScreenThreadID(mx mux.Multiplexer, p mux.Pane, names map[string]bool) 
 	}
 	sample := codexScreen(text)
 	if sample.lockedElsewhere {
-		return "", fmt.Errorf("Codex is displaying a read-only copy of this thread")
+		return "", mux.ErrSessionInUse
 	}
 	resolvedID := sample.threadID
 	if !p.SessionVerified && resolvedID == "" && len(sample.threadTitles) > 0 && p.Cwd != "" {
