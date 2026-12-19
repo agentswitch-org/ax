@@ -227,6 +227,83 @@ func TestPeerTurnsRouteOnlyToNamedOwner(t *testing.T) {
 	}
 }
 
+func TestLegacyPiHistoryDoesNotRedirectThePane(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	host := config.Host{Name: "worker", Transport: "ssh worker"}
+	const pane = "pane-100000000000000000000001"
+	const saved = "10000000-0000-4000-8000-000000000003"
+	const first = "The report contains the updated chart for the most recent weekly totals across every department."
+	const second = "The three labels now stay aligned when the reader changes the text size."
+	screen := first + "\n" + second
+	cfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{SchemaVersion: wire.SchemaVersion, Sessions: []wire.Session{
+				{Details: session.Details{ID: pane, Harness: "pi", Dir: "/demo"}, Runtime: state.Runtime{State: state.Live}},
+				{Details: session.Details{ID: saved, Harness: "pi", Dir: "/demo"}},
+			}}, nil
+		},
+	})
+	svc.refreshPeerAsync(host)
+	t.Cleanup(setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
+		cmd := strings.Join(argv, " ")
+		switch {
+		case strings.Contains(cmd, pane):
+			return json.Marshal(map[string]any{"id": pane, "turns": []session.NormTurn{{Role: "screen", Text: screen}}})
+		case strings.Contains(cmd, saved):
+			return json.Marshal(map[string]any{"id": saved, "turns": []session.NormTurn{
+				{Role: "user", Text: "Improve the chart"},
+				{Role: "trace", Trace: []session.TraceItem{{Kind: "tool", Output: first}}},
+				{Role: "assistant", Text: "**Updated**\n\n" + second},
+			}})
+		}
+		t.Fatalf("unexpected read %v", argv)
+		return nil, nil
+	}))
+	key := host.Name + "/" + pane
+	for _, tools := range []bool{false, true} {
+		turns, _, err := svc.ReadTurns(t.Context(), key, 24, tools, false)
+		want := 2
+		if tools {
+			want++
+		}
+		if err != nil || len(turns) != want || turns[0].Role != "user" || turns[len(turns)-1].Text != "**Updated**\n\n"+second {
+			t.Fatalf("tools=%v turns=%v error=%v", tools, turns, err)
+		}
+		if svc.CanonicalSessionKey(key) != key {
+			t.Fatal("a read must never alias the send target")
+		}
+	}
+	screen = first + "\n" + first
+	turns, _, err := svc.ReadTurns(t.Context(), key, 24, true, false)
+	if err != nil || len(turns) != 1 || turns[0].Role != "screen" {
+		t.Fatalf("repeated or stale output selected a transcript: %v, %v", turns, err)
+	}
+}
+
+func TestPiHistoryRequiresOneCandidateOnTheSameHost(t *testing.T) {
+	p := session.Session{Host: "worker", Details: session.Details{Dir: "/demo", Harness: "pi", Model: "test"}}
+	a, b := p, p
+	a.ID, b.ID = "a", "b"
+	if _, ok := piHistoryCandidate(p, []session.Session{a, b}, ""); ok {
+		t.Fatal("two Pi transcripts in one directory are ambiguous")
+	}
+	if _, ok := piHistoryCandidate(p, []session.Session{a}, b.ID); ok {
+		t.Fatal("verified identity fell back to a directory match")
+	}
+	if got, ok := piHistoryCandidate(p, []session.Session{a, b}, b.ID); !ok || got.ID != b.ID {
+		t.Fatal("verified Pi ID must take precedence")
+	}
+	b.Host = "other"
+	if got, ok := piHistoryCandidate(p, []session.Session{a, b}, ""); !ok || got.ID != a.ID {
+		t.Fatal("wrong peer selected")
+	}
+	if _, ok := piHistoryCandidate(p, []session.Session{b}, b.ID); ok {
+		t.Fatal("verified ID from an unrelated peer was accepted")
+	}
+}
+
 func TestSharedPeerTargetSelectsExactSession(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	host := config.Host{Name: "peer"}

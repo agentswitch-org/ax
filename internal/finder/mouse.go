@@ -575,22 +575,7 @@ func (p *picker) navControlAt(x int) string {
 	if len(controls) == 0 {
 		return ""
 	}
-	var anchor string
-	switch {
-	case strings.HasPrefix(status, "Host: "):
-		anchor = "Host: "
-	case strings.HasPrefix(status, "Mux: "):
-		anchor = "Mux: "
-	case strings.HasPrefix(status, "⚑ "):
-		anchor = "⚑ "
-	default:
-		return ""
-	}
-	prefix, _, found := strings.Cut(line, anchor)
-	if !found {
-		return ""
-	}
-	x -= view.Width(prefix)
+	x -= view.Width(view.NavbarPrefix(p.modeName()))
 	if x < 0 {
 		return ""
 	}

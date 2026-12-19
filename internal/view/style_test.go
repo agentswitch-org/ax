@@ -91,3 +91,26 @@ func TestNavbarKeepsReleaseVersionAndControlsAtEightyColumns(t *testing.T) {
 		t.Fatalf("header overflowed: %q", line)
 	}
 }
+
+func TestNavbarReservesVersionBeforeOptionalContent(t *testing.T) {
+	old := build.Version
+	defer func() { build.Version = old }()
+	build.Version = "v1.2.3-rc.1"
+	for _, mode := range []string{"LOADING", "NORMAL", "VISUAL", "INSERT"} {
+		for _, width := range []int{Width(NavbarBrand()), 24, 40, 72} {
+			line := StripANSI(Navbar(mode, Metrics{Sessions: 123, Total: 456, Live: 12}, strings.Repeat("Active ", 12), width))
+			if !strings.HasPrefix(line, " ax "+build.Display()) || Width(line) > width {
+				t.Fatalf("%s at %d columns: %q", mode, width, line)
+			}
+		}
+	}
+}
+
+func TestSessionModelLabelPreservesIdentifier(t *testing.T) {
+	var s session.Session
+	s.ModelProvider = "example"
+	s.Model = "claude-example-long-model-20261219"
+	if got := SessionModelLabel(s); got != "example / "+s.Model {
+		t.Fatalf("model was shortened: %q", got)
+	}
+}

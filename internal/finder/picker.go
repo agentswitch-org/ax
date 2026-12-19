@@ -1324,8 +1324,6 @@ func (p *picker) listHeight() int {
 	return max(p.geometry().list.h, 1)
 }
 
-func (p *picker) previewHeight() int { return p.geometry().preview.h }
-
 func (p *picker) emptyStateLines() []string {
 	if p.loading || len(p.matches) > 0 {
 		return nil

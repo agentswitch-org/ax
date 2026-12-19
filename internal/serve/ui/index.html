@@ -7,22 +7,26 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="AX">
-<title>ax</title>
+<title>AX {{AX_VERSION}}</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
 <link rel="apple-touch-icon" href="/assets/icon.svg">
-<link rel="stylesheet" href="/assets/xterm.css">
-<script src="/assets/xterm.js"></script>
-<script src="/assets/addon-fit.js"></script>
-<script src="/assets/markdown.js"></script>
-<link rel="stylesheet" href="/assets/app.css">
+<link id="ax-ui-css" rel="stylesheet" href="/assets/app.css">
+<link rel="modulepreload" href="/assets/js/main.js">
+<link rel="modulepreload" href="/assets/js/state.js">
+<link rel="modulepreload" href="/assets/js/events.js">
+<link rel="modulepreload" href="/assets/js/sessions.js">
+<link rel="modulepreload" href="/assets/js/locations.js">
+<link rel="modulepreload" href="/assets/js/modals.js">
+<link rel="modulepreload" href="/assets/js/target.js">
+<script defer src="/assets/markdown.js"></script>
 </head>
 <body>
 
 <section id="auth-gate" hidden>
   <div class="term-box">
     <div class="term-box-title">
-      <span class="brand-mark"><span class="ax-tile">ax</span><span class="brand-sub">AgentSwitch</span></span>
+      <span class="brand-mark"><span class="ax-tile">ax</span><span class="brand-ver" id="ax-version">{{AX_VERSION}}</span></span>
       <span class="c-dim" style="font-size:12px">Sign in</span>
     </div>
     <div id="auth-methods-host"></div>
@@ -37,11 +41,12 @@
   </header>
 
   <div id="mobile-filter-bar" hidden>
+    <button type="button" id="list-connection" hidden></button>
     <div id="mobile-filter-pills"></div>
     <div id="mobile-restore-bar" hidden></div>
     <div id="mobile-search-wrap">
-      <button type="button" id="mobile-search-mode" title="Toggle filter vs full-text transcript search" aria-label="Toggle search mode">Filter</button>
-      <input id="mobile-search-input" type="search" placeholder="Filter Sessions" autocomplete="off" spellcheck="false" aria-label="Filter Sessions">
+      <button type="button" id="mobile-search-mode" title="Toggle filter vs full-text transcript search" aria-label="Toggle search mode">Sessions</button>
+      <input id="mobile-search-input" type="search" placeholder="Search sessions" autocomplete="off" spellcheck="false" aria-label="Search sessions">
       <button type="button" id="mobile-search-clear" aria-label="Clear filter" hidden>×</button>
     </div>
     <div id="mobile-select-bar" hidden></div>
@@ -124,6 +129,10 @@
     <div id="term-bar-right"></div>
   </div>
   <div id="mobile-pane-strip" hidden></div>
+  <div id="workspace-connection" role="status" hidden>
+    <span id="workspace-error"></span>
+    <button type="button" id="workspace-retry">Retry</button>
+  </div>
   <div id="target-canvas">
     <div id="target-drag-guide" hidden></div>
     <div id="target-drag-badge" hidden></div>

@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -398,6 +400,71 @@ func TestServeModularJSAssets(t *testing.T) {
 	}
 }
 
+func TestChatEntryPointAndVersionedAssets(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, false)
+	get := func(path, encoding, match string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Accept-Encoding", encoding)
+		req.Header.Set("If-None-Match", match)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	page := get("/s/s1", "", "")
+	markup := page.Body.String()
+	prefix := "/assets/" + embeddedUI().prefix
+	if page.Code != 200 || !strings.Contains(markup, "<title>AX "+build.Display()+"</title>") ||
+		!strings.Contains(markup, prefix+"js/main.js") || !strings.Contains(markup, prefix+"app.css") ||
+		strings.Contains(markup, "xterm") || strings.Contains(markup, "addon-fit") {
+		t.Fatal("chat entry point missing build, versioned modules, or eagerly loading Terminal")
+	}
+	for _, file := range []string{"js/target.js", "js/events.js", "app.css", "xterm.js", "addon-fit.js", "xterm.css"} {
+		plain := get("/assets/"+file, "identity", "")
+		res := get(prefix+file, "br, gzip", plain.Header().Get("ETag"))
+		if res.Code != 200 || res.Header().Get("Content-Encoding") != "gzip" ||
+			!strings.Contains(res.Header().Get("Cache-Control"), "immutable") ||
+			strings.Contains(plain.Header().Get("Cache-Control"), "immutable") ||
+			!slices.Contains(res.Header().Values("Vary"), "Accept-Encoding") {
+			t.Fatalf("%s: %d %v", file, res.Code, res.Header())
+		}
+		reader, err := gzip.NewReader(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(reader)
+		reader.Close()
+		if err != nil || !bytes.Equal(got, plain.Body.Bytes()) {
+			t.Fatalf("%s compressed bytes: %v", file, err)
+		}
+		if cached := get(prefix+file, "gzip", res.Header().Get("ETag")); cached.Code != 304 || cached.Body.Len() != 0 {
+			t.Fatalf("%s was sent again", file)
+		}
+	}
+	if res := get("/assets/stale/js/main.js", "gzip", ""); res.Code != 404 {
+		t.Fatal("served different content under a stale immutable path")
+	}
+}
+
+func TestActiveSessionSubscriberDoesNotChangeSharedArchive(t *testing.T) {
+	var archived service.SessionView
+	archived.Key, archived.Archived = "studio/old", true
+	full := service.Event{Type: service.EventSnapshot, Snapshot: &service.Snapshot{
+		Sessions: []service.SessionView{{Key: "studio/active"}, archived},
+	}}
+	active := activeSessionEvent(full)
+	if len(full.Snapshot.Sessions) != 2 || len(active.Snapshot.Sessions) != 1 || active.Snapshot.Sessions[0].Key != "studio/active" {
+		t.Fatal("unexpected filtered snapshot")
+	}
+	delta := service.Event{Type: service.EventSessionUpdated, SessionID: archived.Key, Session: &archived}
+	if got := activeSessionEvent(delta); got.Type != service.EventSessionRemoved || got.SessionID != archived.Key || got.Session != nil || delta.Session == nil {
+		t.Fatal("archive did not remove the active row")
+	}
+	archived.Archived = false
+	if got := activeSessionEvent(delta); got.Type != service.EventSessionUpdated || got.Session == nil {
+		t.Fatal("unarchive did not restore the active row")
+	}
+}
+
 type restoringMux struct {
 	*stubMux
 	saved mux.Location
@@ -648,6 +715,7 @@ func TestServeTurnsLiveStatus(t *testing.T) {
 
 	req2 := httptest.NewRequest("GET", "/api/v1/sessions/s1/turns?limit=20&tools=1", nil)
 	req2.Header.Set("Authorization", "Bearer "+tok)
+	req2.Header.Set("If-None-Match", rec.Header().Get("ETag"))
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
@@ -800,7 +868,7 @@ func TestMobileSendRetryAndStagedDelivery(t *testing.T) {
 }
 
 func TestCompressedHistoryAndAssetRevalidation(t *testing.T) {
-	srv, _, _, _ := newTestServer(t, false)
+	srv, _, _, sessions := newTestServer(t, false)
 	req := httptest.NewRequest("GET", "/api/v1/sessions/s1/turns?tools=0&status=0", nil)
 	req.Header.Set("Accept-Encoding", "br, gzip")
 	res := httptest.NewRecorder()
@@ -826,11 +894,28 @@ func TestCompressedHistoryAndAssetRevalidation(t *testing.T) {
 	if err := json.NewDecoder(r).Decode(&history); err != nil || len(history.Turns) == 0 || history.Status != nil {
 		t.Fatalf("history %+v: %v", history, err)
 	}
+	historyTag := res.Header().Get("ETag")
+	if historyTag == "" {
+		t.Fatal("missing history validator")
+	}
+	req.Header.Set("If-None-Match", historyTag)
+	res = httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	if res.Code != http.StatusNotModified || res.Body.Len() != 0 || !strings.Contains(res.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("unchanged history: %d %v", res.Code, res.Header())
+	}
+	replacement := `{"type":"user","message":{"role":"user","content":"hello web"},"timestamp":"2026-12-13T10:00:00Z"}`
+	if err := os.WriteFile((*sessions)[0].File, []byte(replacement+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Accept-Encoding", "gzip;q=0, br")
 	res = httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
 	if res.Code != 200 || res.Header().Get("Content-Encoding") != "" {
 		t.Fatal("unexpected encoding")
+	}
+	if res.Header().Get("ETag") == historyTag || !strings.Contains(res.Body.String(), "hello web") {
+		t.Fatal("replacement with the same length must invalidate the history")
 	}
 	req = httptest.NewRequest("GET", "/assets/js/target.js", nil)
 	res = httptest.NewRecorder()

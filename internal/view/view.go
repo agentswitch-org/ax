@@ -231,7 +231,7 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 	case "tags":
 		return tagsCell(s.Labels, w)
 	case "model":
-		m := sessionModelLabel(s)
+		m := SessionModelLabel(s)
 		if m == "?" || strings.HasPrefix(m, "<") {
 			return ANSI("2", m)
 		}
@@ -302,7 +302,7 @@ func (c column) text(s session.Session, m RowMeta) string {
 	case "tags":
 		return strings.Join(s.Labels, " ")
 	case "model":
-		return sessionModelLabel(s)
+		return SessionModelLabel(s)
 	case "effort":
 		return s.Effort
 	case "dir":
@@ -1023,12 +1023,20 @@ func CostShort(c float64) string {
 	}
 }
 
-func Navbar(mode string, m Metrics, state string, width int) string {
-	brand := ANSI("1", " ax")
+func NavbarBrand() string {
+	return ANSI("1", " ax") + ANSI("2", " "+build.Display())
+}
+
+func NavbarPrefix(mode string) string {
 	modeText := ""
 	if mode != "NORMAL" && mode != "LOADING" {
 		modeText = modeBadge(mode, " "+mode+" ")
 	}
+	return NavbarBrand() + modeText + "  "
+}
+
+func Navbar(mode string, m Metrics, state string, width int) string {
+	prefix := NavbarPrefix(mode)
 	count, detail := "", ""
 	if mode != "LOADING" {
 		count = fmt.Sprintf("%d sessions", m.Total)
@@ -1042,17 +1050,11 @@ func Navbar(mode string, m Metrics, state string, width int) string {
 			detail += " · " + CostShort(m.Cost)
 		}
 	}
-	// Keep view controls together and before their result count. The build
-	// version and secondary metrics can yield space; never wrap the navbar.
-	room := width - Width(brand+modeText+state) - 4
+	room := width - Width(prefix+state) - 2
 	if Width(count+detail) > room {
 		detail = ""
 	}
-	version := " " + build.Display()
-	if Width(version+count+detail) <= room {
-		brand += ANSI("2", version)
-	}
-	body := brand + modeText + "  " + state
+	body := prefix + state
 	if count != "" && Width(count) <= room {
 		body = Pad(body, width-Width(count+detail)-1) + " " + ANSI("2", count+detail)
 	}
@@ -1384,15 +1386,12 @@ func title(s session.Session) string {
 	return "(no title)"
 }
 
-func sessionModelLabel(s session.Session) string {
+func SessionModelLabel(s session.Session) string {
+	model := cmp.Or(s.Model, "?")
 	if s.ModelProvider != "" {
-		return s.ModelProvider + " / " + shortModel(s.Model)
+		return s.ModelProvider + " / " + model
 	}
-	return shortModel(s.Model)
-}
-
-func shortModel(m string) string {
-	return strings.TrimPrefix(cmp.Or(m, "?"), "claude-")
+	return model
 }
 
 func HostLabel(h string) string {

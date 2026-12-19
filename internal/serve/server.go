@@ -13,22 +13,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/agentswitch-org/ax/internal/live"
+	"html"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/build"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/uistate"
@@ -242,13 +242,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /s/{id...}", s.handleUI)
 		s.mux.HandleFunc("GET /target", s.handleUI)
 		s.mux.HandleFunc("GET /manifest.webmanifest", serveAppAsset("application/manifest+json; charset=utf-8", manifestJSON))
-		s.mux.HandleFunc("GET /assets/icon.svg", serveAppAsset("image/svg+xml", iconSVG))
-		s.mux.HandleFunc("GET /assets/app.css", serveAppAsset("text/css; charset=utf-8", appCSS))
-		s.mux.HandleFunc("GET /assets/js/{file}", serveJSModule)
-		s.mux.HandleFunc("GET /assets/markdown.js", serveAppAsset("application/javascript; charset=utf-8", markdownJS))
-		s.mux.HandleFunc("GET /assets/xterm.js", serveAsset("application/javascript; charset=utf-8", xtermJS))
-		s.mux.HandleFunc("GET /assets/xterm.css", serveAsset("text/css; charset=utf-8", xtermCSS))
-		s.mux.HandleFunc("GET /assets/addon-fit.js", serveAsset("application/javascript; charset=utf-8", xtermFitJS))
+		s.mux.HandleFunc("GET /assets/{file...}", serveUIAsset)
 	}
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/peers/connect", s.handlePeerConnect)
@@ -349,36 +343,85 @@ func (s *Server) requireWrite(next http.HandlerFunc) http.HandlerFunc {
 	}))
 }
 
-func serveAsset(contentType string, data []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		_, _ = w.Write(data)
-	}
-}
-
 func serveAppAsset(contentType string, data []byte) http.HandlerFunc {
 	tag := fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+	compress := sync.OnceValue(func() []byte {
+		var buf bytes.Buffer
+		writer := gzip.NewWriter(&buf)
+		_, _ = writer.Write(data)
+		_ = writer.Close()
+		return buf.Bytes()
+	})
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, no-cache")
-		w.Header().Set("ETag", tag)
-		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+		if w.Header().Get("Cache-Control") == "" {
+			w.Header().Set("Cache-Control", "public, no-cache")
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+		body, etag := data, tag
+		switch transcriptEncoding(r.Header.Values("Accept-Encoding")) {
+		case "":
+			w.WriteHeader(http.StatusNotAcceptable)
+			return
+		case "gzip":
+			body = compress()
+			etag = strings.TrimSuffix(tag, `"`) + `-gzip"`
+			w.Header().Set("Content-Encoding", "gzip")
+		}
+		w.Header().Set("ETag", etag)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 	}
 }
 
-func serveJSModule(w http.ResponseWriter, r *http.Request) {
-	name := path.Clean(strings.TrimSpace(r.PathValue("file")))
-	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "..") || !strings.HasSuffix(name, ".js") {
-		http.NotFound(w, r)
-		return
+type webBundle struct {
+	prefix string
+	index  []byte
+	files  map[string]http.HandlerFunc
+}
+
+var embeddedUI = sync.OnceValue(func() webBundle {
+	files := make(map[string]http.HandlerFunc)
+	hash := sha256.New()
+	add := func(name, contentType string, data []byte) {
+		fmt.Fprintf(hash, "%s:%x\n", name, sha256.Sum256(data))
+		files[name] = serveAppAsset(contentType+"; charset=utf-8", data)
 	}
-	data, err := fs.ReadFile(uiJSFS, "ui/js/"+name)
+	add("icon.svg", "image/svg+xml", iconSVG)
+	add("app.css", "text/css", appCSS)
+	add("markdown.js", "application/javascript", markdownJS)
+	add("xterm.css", "text/css", xtermCSS)
+	add("xterm.js", "application/javascript", xtermJS)
+	add("addon-fit.js", "application/javascript", xtermFitJS)
+	entries, err := uiJSFS.ReadDir("ui/js")
 	if err != nil {
+		panic(err)
+	}
+	for _, entry := range entries {
+		name := "js/" + entry.Name()
+		data, err := uiJSFS.ReadFile("ui/" + name)
+		if err != nil {
+			panic(err)
+		}
+		add(name, "application/javascript", data)
+	}
+	prefix := hex.EncodeToString(hash.Sum(nil)[:12]) + "/"
+	index := bytes.ReplaceAll(uiHTML, []byte("/assets/"), []byte("/assets/"+prefix))
+	index = bytes.ReplaceAll(index, []byte("{{AX_VERSION}}"), []byte(html.EscapeString(build.Display())))
+	return webBundle{prefix: prefix, index: index, files: files}
+})
+
+func serveUIAsset(w http.ResponseWriter, r *http.Request) {
+	bundle := embeddedUI()
+	name, versioned := strings.CutPrefix(r.PathValue("file"), bundle.prefix)
+	handler, ok := bundle.files[name]
+	if !ok || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
 		http.NotFound(w, r)
 		return
 	}
-	serveAppAsset("application/javascript; charset=utf-8", data)(w, r)
+	if versioned {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	handler(w, r)
 }
 
 const uiCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -390,7 +433,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", uiCSP)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(uiHTML)
+	_, _ = w.Write(embeddedUI().index)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -477,7 +520,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeServiceErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, snap)
+	s.writeCompressedJSON(w, r, snap, false)
 }
 
 func requestSessionKey(r *http.Request) string {
@@ -518,25 +561,49 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 	if !liveStatus.Empty() {
 		resp["live_status"] = liveStatus
 	}
+	s.writeCompressedJSON(w, r, resp, true)
+}
+
+func (s *Server) writeCompressedJSON(w http.ResponseWriter, r *http.Request, resp any, revalidate bool) {
 	w.Header().Add("Vary", "Accept-Encoding")
 	encoding := transcriptEncoding(r.Header.Values("Accept-Encoding"))
 	if encoding == "" {
 		w.WriteHeader(http.StatusNotAcceptable)
 		return
 	}
+	data, err := json.Marshal(resp)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not encode response")
+		return
+	}
+	if revalidate {
+		tag := fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+		w.Header().Set("ETag", "W/"+tag)
+		for _, value := range r.Header.Values("If-None-Match") {
+			for v := range strings.SplitSeq(value, ",") {
+				if match := strings.TrimPrefix(strings.TrimSpace(v), "W/"); match == tag || match == "*" {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	data = append(data, '\n')
 	if encoding == "gzip" {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Encoding", "gzip")
 		writer, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
-		if err := json.NewEncoder(writer).Encode(resp); err != nil {
-			s.logger.Warn("turns_response_write", "reason", "encode")
+		if _, err := writer.Write(data); err != nil {
+			s.logger.Warn("json_response_write", "reason", "compress")
 		}
 		if err := writer.Close(); err != nil {
-			s.logger.Warn("turns_response_write", "reason", "close")
+			s.logger.Warn("json_response_write", "reason", "close")
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+	if _, err := w.Write(data); err != nil {
+		s.logger.Warn("json_response_write", "reason", "write")
+	}
 }
 
 func transcriptEncoding(headers []string) string {
@@ -711,6 +778,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ping := time.NewTicker(s.pingEvery)
 	defer ping.Stop()
+	includeArchived := r.URL.Query().Get("archived") != "0"
 
 	for {
 		select {
@@ -725,6 +793,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			flusher.Flush()
 		case ev := <-ch:
+			if !includeArchived {
+				ev = activeSessionEvent(ev)
+			}
 			data, err := json.Marshal(ev)
 			if ctx.Err() != nil {
 				return
@@ -738,6 +809,24 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+func activeSessionEvent(ev service.Event) service.Event {
+	if ev.Session != nil && ev.Session.Archived {
+		ev.Type = service.EventSessionRemoved
+		ev.Session = nil
+	}
+	if ev.Snapshot != nil {
+		snap := *ev.Snapshot
+		snap.Sessions = make([]service.SessionView, 0, len(ev.Snapshot.Sessions))
+		for _, session := range ev.Snapshot.Sessions {
+			if !session.Archived {
+				snap.Sessions = append(snap.Sessions, session)
+			}
+		}
+		ev.Snapshot = &snap
+	}
+	return ev
 }
 
 func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {

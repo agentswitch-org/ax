@@ -60,6 +60,10 @@ function writeStore(key, val) {
 export const S = {
   snap: null,
   snapGen: 0,
+  archiveRequested: false,
+  archiveLoaded: false,
+  snapshotError: "",
+  pickerPosition: null,
   readOnly: false,
   terminalEnabled: false,
   bootId: "",
@@ -158,6 +162,8 @@ export const S = {
   searchHits: null,
   searchTimer: null,
   searchSeq: 0,
+  searchPending: false,
+  searchError: "",
   keysFromServer: false,
 
   // Preview & matches
@@ -183,7 +189,7 @@ export const S = {
 };
 
 export const MOBILE_MQ = (typeof window !== "undefined" && typeof window.matchMedia === "function")
-  ? window.matchMedia("(max-width: 768px)")
+  ? window.matchMedia("(max-width: 768px), (max-height: 520px) and (pointer: coarse) and (max-width: 1024px)")
   : { matches: false, addEventListener() {} };
 export const isMobile = () => MOBILE_MQ.matches;
 
@@ -898,26 +904,52 @@ export function reconcileYoloPending(sessions = S.snap?.sessions || []) {
 
 export function isTransientFetchErr(err) {
   const msg = String((err && err.message) || err || "").toLowerCase();
-  return msg.includes("failed to fetch") || msg.includes("networkerror") || msg.includes("load failed") || msg.includes("network request failed");
+  return err?.name === "TimeoutError" || err?.httpStatus >= 500 || msg.includes("failed to fetch") || msg.includes("networkerror") || msg.includes("load failed") || msg.includes("network request failed");
 }
 
 export async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== "/api/v1/auth" && path !== "/api/v1/health") {
-    showAuthGate(S.authMethods);
+  const { timeoutMs, revalidate, ...request } = opts;
+  const tag = revalidate?.path === path && revalidate.tag;
+  const controller = timeoutMs ? new AbortController() : null;
+  const abort = () => controller.abort();
+  let timer;
+  if (controller) {
+    if (opts.signal?.aborted) abort();
+    else opts.signal?.addEventListener("abort", abort, { once: true });
+    request.signal = controller.signal;
+    timer = setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), timeoutMs);
   }
-  if (!res.ok) {
-    const error = new Error(data.error || ("HTTP " + res.status));
-    error.code = data.code;
-    error.httpStatus = res.status;
-    throw error;
+  try {
+    const res = await fetch(path, {
+      credentials: "same-origin",
+      ...request,
+      headers: { "Content-Type": "application/json", ...request.headers, ...(tag ? { "If-None-Match": tag } : {}) },
+    });
+    if (res.status === 304 && tag) return revalidate.data;
+    if (res.status === 401 && path !== "/api/v1/auth" && path !== "/api/v1/health") {
+      showAuthGate(S.authMethods);
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      const error = new Error(data?.error || ("HTTP " + res.status));
+      error.code = data?.code;
+      error.httpStatus = res.status;
+      throw error;
+    }
+    const data = res.status === 204 ? null : await res.json();
+    if (revalidate && !request.signal?.aborted) {
+      revalidate.tag = res.headers?.get("ETag");
+      revalidate.path = path;
+      revalidate.data = data;
+    }
+    return data;
+  } catch (err) {
+    if (controller?.signal.aborted && controller.signal.reason) throw controller.signal.reason;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", abort);
   }
-  return data;
 }
 
 export function colWidth(key) {
@@ -978,14 +1010,13 @@ export function ageClass(iso) {
   return "c-dimmer";
 }
 
-export function sessionModelLabel(s) {
-  const model = shortModel(s?.model);
-  return s?.model_provider ? `${s.model_provider} / ${model}` : model;
+export function axVersion() {
+  return $("ax-version")?.textContent || S.snap?.version || "";
 }
 
-export function shortModel(m) {
-  if (!m) return "?";
-  return m.replace(/^claude-/, "").replace(/-\d{8}$/, "");
+export function sessionModelLabel(s) {
+  const model = s?.model?.trim() || "Model unknown";
+  return s?.model_provider ? `${s.model_provider} / ${model}` : model;
 }
 
 export function tildeTail(dir, maxLen) {
@@ -1016,6 +1047,10 @@ export function sessionPath(s, suffix = "") {
 
 const uncertainSends = new Map();
 
+export function clearSendReceipts() {
+  uncertainSends.clear();
+}
+
 export function sendSessionText(s, text) {
   const path = sessionPath(s, "/send");
   const now = Date.now();
@@ -1030,8 +1065,12 @@ export function sendSessionText(s, text) {
   uncertainSends.set(key, request);
   request.pending = api(path, {
     method: "POST",
+    timeoutMs: 90000,
     body: JSON.stringify({ text, enter: true, request_id: request.id, resume_if_stopped: true }),
-  }).then(() => uncertainSends.delete(key), (err) => {
+  }).then(() => {
+    if (uncertainSends.get(key) === request) uncertainSends.delete(key);
+  }, (err) => {
+    if (uncertainSends.get(key) !== request) throw err;
     if (!err.httpStatus || err.httpStatus >= 500) {
       request.expires = Date.now() + 240000;
     } else {
@@ -1463,22 +1502,7 @@ export function applyHighlight(text, q) {
 
 export function turnsSignature(turns) {
   if (!turns || !turns.length) return "0";
-  const last = turns[turns.length - 1];
-  const txt = String(last.Text || last.text || "");
-  const tr = Array.isArray(last.trace || last.Trace) ? (last.trace || last.Trace) : null;
-  let trSig = "";
-  if (tr && tr.length) {
-    trSig = tr.map((it) => `${it.kind || ""}:${it.status || ""}:${(it.text || "").length}:${(it.input || "").length}:${(it.output || "").length}:${(it.steps || []).length}`).join(",");
-  }
-  let totalTrace = 0;
-  for (let i = Math.max(0, turns.length - 6); i < turns.length; i++) {
-    const arr = turns[i].trace || turns[i].Trace;
-    if (Array.isArray(arr)) {
-      totalTrace += arr.length;
-      for (const it of arr) totalTrace += (it.output || "").length + (it.status === "running" ? 1 : 0);
-    }
-  }
-  return `${turns.length}|${last.Role || last.role || ""}|${txt.length}|${txt.slice(-48)}|${last.Time || last.time || ""}|${totalTrace}|${trSig}`;
+  return JSON.stringify(turns);
 }
 
 

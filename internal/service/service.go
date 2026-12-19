@@ -907,7 +907,8 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 			wantOwner = "relay"
 		}
 		targetID := remoteID
-		if sess, _, rErr := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner, relayConn); rErr == nil && sess.Host == host && sess.ID != "" {
+		sess, peers, rErr := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner, relayConn)
+		if rErr == nil && sess.Host == host && sess.ID != "" {
 			targetID = sess.ID
 		} else if rErr != nil && !errors.Is(rErr, ErrNotFound) {
 			return nil, session.LiveStatus{}, rErr
@@ -935,6 +936,36 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 		}
 		if resolvedID != "" && resolvedID != targetID {
 			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner, ownerConn, ownerTarget)
+		}
+		if cmp.Or(sess.Format, sess.Harness) == "pi" {
+			if (resolvedID == "" || resolvedID == targetID) && adopt.IsNativeID(targetID) && len(turns) == 1 && turns[0].Role == "screen" {
+				candidate, ok := piHistoryCandidate(sess, peers, "")
+				if ok {
+					var history []session.Turn
+					var alias string
+					n := max(limit, 6)
+					if !includeTools {
+						n = 6
+					}
+					if useRelay {
+						history, _, alias, _, tErr = s.relayTurns(ctx, host, candidate.ID, n, true, false, relayConn)
+					} else if ownerTarget != "" {
+						history, _, alias, tErr = peerTurnsResolved(ctx, cfg, host, candidate.ID, n, true)
+					}
+					if tErr != nil {
+						return nil, session.LiveStatus{}, tErr
+					}
+					if (alias == "" || alias == candidate.ID) && piHistoryMatches(turns[0].Text, history) {
+						turns = history
+						if includeTools && len(turns) > limit {
+							turns = turns[len(turns)-limit:]
+						}
+					}
+				}
+			}
+			if !includeTools && (len(turns) != 1 || turns[0].Role != "screen") {
+				turns = piTextOnly(turns, limit)
+			}
 		}
 		if !includeStatus {
 			return turns, session.LiveStatus{}, nil
@@ -1016,20 +1047,25 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 			return nil, session.LiveStatus{}, err
 		}
 		if p.ID != "" {
+			var ls session.LiveStatus
+			var screen string
 			if reader, ok := m.(mux.ScreenReader); ok {
-				if screen, rErr := reader.ReadScreen(p.Target()); rErr == nil {
-					var ls session.LiveStatus
+				if raw, rErr := reader.ReadScreen(p.Target()); rErr == nil {
+					screen = raw
 					if includeStatus {
 						ls = harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", "")
 					}
-					text := cleanScreenForChat(screen)
-					if text != "" {
-						return []session.Turn{{Role: "screen", Text: text}}, ls, nil
-					}
-					return []session.Turn{}, ls, nil
 				}
 			}
-			return []session.Turn{}, session.LiveStatus{}, nil
+			if adopt.IsNativeID(id) && mux.IsPiPaneForConfig(p, cfg.HarnessNames(), cfg.Harnesses) {
+				if history, ok := s.piPaneHistory(cfg, p, screen, limit, includeTools); ok {
+					return history, ls, nil
+				}
+			}
+			if text := cleanScreenForChat(screen); text != "" {
+				return []session.Turn{{Role: "screen", Text: text}}, ls, nil
+			}
+			return []session.Turn{}, ls, nil
 		}
 	}
 	return nil, session.LiveStatus{}, fmt.Errorf("%w: session %q", ErrNotFound, id)

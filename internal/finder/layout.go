@@ -146,6 +146,9 @@ func (p *picker) navbarParts() (string, string) {
 	if suffix != "" {
 		suffix = "  " + suffix
 	}
+	if width-view.Width(suffix) < view.Width(view.NavbarBrand()) {
+		suffix = ""
+	}
 	bodyWidth := width - view.Width(suffix)
 	body := view.Navbar(p.modeName(), p.summary, p.statusSegment(), bodyWidth)
 	return view.Pad(body, bodyWidth), suffix
@@ -156,18 +159,45 @@ func (p *picker) navbar() string {
 	return body + context
 }
 
+func (p *picker) previewFooter(rect paneRect) []string {
+	status := p.footerLine()
+	s, ok := p.cur()
+	if !ok || s.Model == "" || rect.w <= 2 || rect.h <= 1 {
+		return []string{status}
+	}
+	label := strings.Join(strings.Fields(view.StripANSI(view.SessionModelLabel(s))), " ")
+	if view.Width(status)+view.Width(label)+3 <= rect.w {
+		return []string{status + view.ANSI("2", " · "+label)}
+	}
+	lines := []string{}
+	if view.Width(label) > (rect.w-2)*(rect.h-2) {
+		label = strings.Join(strings.Fields(view.StripANSI(s.Model)), " ")
+	}
+	for label != "" && len(lines) < rect.h-2 {
+		line := view.Fit(label, rect.w-2)
+		if line == "" {
+			break
+		}
+		lines = append(lines, view.ANSI("2", "  "+line))
+		label = label[len(line):]
+	}
+	return append(lines, status)
+}
+
 func (p *picker) frameLines() []string {
 	help := p.helpLines()
 	g := p.geometry()
 	w, h := p.sc.cols, p.sc.rows
 	p.fixScrollFor(max(g.list.h, 1))
-	p.placePreviewFor(max(g.preview.h-1, 0))
+	footer := p.previewFooter(g.preview)
+	contentHeight := max(g.preview.h-len(footer), 0)
+	p.placePreviewFor(contentHeight)
 	p.listLeft, p.previewLeft = max(p.listLeft, 0), max(p.previewLeft, 0)
 	if p.listLeft > 0 {
 		p.listLeft = min(p.listLeft, p.listMaxLeftFor(g.list.w))
 	}
 	if p.previewLeft > 0 {
-		p.previewLeft = min(p.previewLeft, p.previewMaxLeftFor(g.preview.w, max(g.preview.h-1, 0)))
+		p.previewLeft = min(p.previewLeft, p.previewMaxLeftFor(g.preview.w, contentHeight))
 	}
 	lines := make([]string, max(h, 0))
 	put := func(y int, s string) {
@@ -220,8 +250,8 @@ func (p *picker) frameLines() []string {
 	separator := view.ANSI(color, "│")
 	for r := range g.preview.h {
 		line, y, idx := "", g.preview.y+r, p.previewTop+r
-		if r == g.preview.h-1 {
-			line = view.Fit(p.footerLine(), g.preview.w)
+		if r >= contentHeight {
+			line = view.Fit(footer[r-contentHeight], g.preview.w)
 		} else if idx >= 0 && idx < len(p.preview) {
 			text := p.preview[idx]
 			if idx == 1 && p.isPreviewLoading() && strings.HasPrefix(text, "  ") {
@@ -264,7 +294,7 @@ func (p *picker) listMaxLeftFor(listW int) int {
 
 func (p *picker) previewMaxLeft() int {
 	g := p.geometry()
-	return p.previewMaxLeftFor(g.preview.w, max(g.preview.h-1, 0))
+	return p.previewMaxLeftFor(g.preview.w, max(g.preview.h-len(p.previewFooter(g.preview)), 0))
 }
 
 func (p *picker) previewMaxLeftFor(previewW, viewH int) int {

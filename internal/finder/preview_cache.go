@@ -364,7 +364,8 @@ func (p *picker) previewViewH() int {
 	if p.sc == nil {
 		return 24
 	}
-	return max(p.previewHeight()-1, 0)
+	rect := p.geometry().preview
+	return max(rect.h-len(p.previewFooter(rect)), 0)
 }
 
 func (p *picker) previewMaxTop() int {

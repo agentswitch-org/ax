@@ -309,6 +309,56 @@ func TestServiceTurnsAndSendUnlinkedNativePane(t *testing.T) {
 	}
 }
 
+func TestNativePiReadsSavedMarkdownAndKeepsOriginalTarget(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	loc := mux.Location{SessionID: "$1", WindowID: "@9", Window: "pi"}
+	pane := mux.Pane{ID: "%9", Locator: "work:9.0", Cmd: "pi", Agent: "pi", Cwd: dir, Location: loc}
+	fm := &fakeMux{active: true, inv: mux.Inventory{
+		Scope: "tmux:test", Complete: true, Panes: []mux.Pane{pane},
+		Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+	}}
+	saved := session.Session{Details: session.Details{ID: "10000000-0000-4000-8000-000000000004", Harness: "pi", Dir: dir}, File: filepath.Join(dir, "pi.jsonl")}
+	const first = "The first full paragraph explains how the new layout keeps the original reading position."
+	const second = "The second paragraph shows the latest estimates with the original measurements intact."
+	markdown := strings.Replace(first, "full paragraph", "**full paragraph**", 1) + "\n\n" + strings.Replace(second, "latest estimates", "**latest estimates**", 1)
+	data := fmt.Sprintf(`{"type":"message","message":{"role":"user","content":"Explain this report"}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`, markdown)
+	if err := os.WriteFile(saved.File, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{Harnesses: []config.Harness{{Name: "pi", Format: "pi"}}}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        fm, IndexSessions: func(config.Config) []session.Session { return []session.Session{saved} },
+	})
+	fm.screens = map[string]string{"%9": first + "\n" + second}
+	snap, err := svc.Snapshot(t.Context(), ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nativeID string
+	for _, row := range snap.Sessions {
+		if strings.HasPrefix(row.ID, "pane-") {
+			nativeID = row.ID
+		}
+	}
+	if nativeID == "" {
+		t.Fatal("missing native Pi pane")
+	}
+	turns, err := svc.Turns(t.Context(), nativeID, 20, true)
+	if err != nil || len(turns) != 2 || turns[1].Role != "assistant" || turns[1].Text != markdown || svc.CanonicalSessionKey(nativeID) != nativeID {
+		t.Fatalf("expected saved Pi messages without routing changes, got %v, %v", turns, err)
+	}
+	fm.inv.Panes[0].SessionVerified = true
+	fm.inv.Panes[0].SessionID = saved.ID
+	fm.screens = nil
+	turns, err = svc.Turns(t.Context(), nativeID, 1, false)
+	if err != nil || len(turns) != 1 || turns[0].Text != markdown {
+		t.Fatalf("verified identity should work without a screen, got %v, %v", turns, err)
+	}
+}
+
 func TestResolveColumnLayoutHonorsColumnDefaultsAndUIPrefs(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateDir)

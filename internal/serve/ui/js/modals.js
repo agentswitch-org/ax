@@ -1,28 +1,77 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, canMutateSession, colWidth, displayName, esc, flash, harnessClass, isMobile, isSafeAuthURL, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, setMobileDrawer, systemAppearance, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, axVersion, canMutateSession, colWidth, displayName, esc, flash, harnessClass, isMobile, isSafeAuthURL, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, setMobileDrawer, systemAppearance, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectLocByIndex, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { activateLocationEnter, availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderMobileFilterBar, renderNavbar, renderSessionsToolbar, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 import { showAuthGate } from "./events.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
+let modalInvoker;
+
+function containSheetKeys(event) {
+  if (event.key !== "Tab") {
+    if ((event.key === "Enter" || event.key === " ") && event.target.closest("button,summary,[role=button]") && !event.ctrlKey && !event.metaKey) {
+      event.stopPropagation();
+      if (event.target.matches("[role=button]")) {
+        event.preventDefault();
+        event.target.click();
+      }
+    }
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  const controls = Array.from($("modal-backdrop").querySelectorAll("button,input,textarea,select,summary,a[href],[tabindex]"))
+    .filter(el => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length);
+  if (!controls.length) return;
+  const i = controls.indexOf(document.activeElement);
+  const start = Math.max(i, event.shiftKey ? 0 : -1);
+  controls[(start + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus();
+}
+
 export function closeModal() {
   const prev = S.modal;
   S.modal = null;
   $("modal-backdrop").hidden = true;
+  $("modal-backdrop")._sheet = null;
   $("modal-backdrop").innerHTML = "";
+  if (!prev && !modalInvoker) return;
+  $("shell").inert = !!S.target;
+  $("term-overlay").inert = false;
+  const origin = modalInvoker;
+  modalInvoker = null;
   if (prev && typeof prev.onClose === "function") prev.onClose();
+  if (S.modal || !origin) return;
+  const row = origin.key && Array.from(document.querySelectorAll(".sess-card")).find(el => el.dataset.rowKey === origin.key);
+  const restore = origin.el?.isConnected ? origin.el : (origin.id && $(origin.id)) || row?.querySelector("[data-mob-act]") || $(S.target ? "tb-mob-title" : "nav-mob-menu");
+  restore?.focus?.({ preventScroll: true });
 }
 
 export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640, actions = "", opts = {}) {
   const bd = $("modal-backdrop");
+  const el = document.activeElement;
+  const same = bd._sheet === S.modal && !bd.hidden;
+  const top = same ? bd.querySelector(".modal-body")?.scrollTop : 0;
+  const focusedId = same && el && bd.contains(el) ? el.id : "";
+  if (bd.hidden) {
+    const source = S.sheetTrigger?.isConnected ? S.sheetTrigger : el;
+    modalInvoker = { el: source, id: source?.id, key: source?.closest?.(".sess-card")?.dataset.rowKey };
+    S.sheetTrigger = null;
+    $("shell").inert = true;
+    $("term-overlay").inert = true;
+    bd.addEventListener("keydown", containSheetKeys);
+  }
+  bd._sheet = S.modal;
   const onBack = typeof opts.onBack === "function" ? opts.onBack : null;
   const backLabel = opts.backLabel || "Back";
   const backIcon = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`;
-  bd.innerHTML = `<div class="modal-box" role="dialog" aria-label="${esc(title)}" style="width:min(${widthPx}px, calc(100vw - 24px))">
+  bd.innerHTML = `<div class="modal-box" role="dialog" aria-modal="true" tabindex="-1" aria-label="${esc(title)}" style="width:min(${widthPx}px, calc(100vw - 24px))">
     <div class="modal-head">
       <div class="modal-head-left">
         ${onBack ? `<button type="button" class="modal-back" title="Back to ${esc(backLabel)}" aria-label="Back to ${esc(backLabel)}">${backIcon}<span>${esc(backLabel)}</span></button><span class="modal-head-sep" aria-hidden="true">/</span>` : ""}
-        <span class="modal-head-title c-cyan-b">${esc(title)}</span>
+        <div class="modal-heading">
+          <span class="modal-head-title c-cyan-b">${esc(title)}</span>
+          <span class="brand-ver">AX ${esc(axVersion())}</span>
+        </div>
       </div>
       <div class="modal-head-right">
         ${subtitle ? `<span class="modal-head-sub c-dim">${esc(subtitle)}</span>` : ""}
@@ -36,6 +85,9 @@ export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640, ac
   bd.querySelector(".modal-back")?.addEventListener("click", () => onBack());
   bd.querySelector(".modal-close")?.addEventListener("click", closeModal);
   bd.hidden = false;
+  if (top) bd.querySelector(".modal-body").scrollTop = top;
+  const restore = focusedId && $(focusedId);
+  (restore && !restore.disabled ? restore : bd.querySelector(".modal-box")).focus({ preventScroll: true });
 }
 
 export function openHelpModal(opts = {}) {
@@ -242,7 +294,7 @@ export function renderHelpModal() {
     <span id="help-match-count" class="c-dim mono" style="font-size:11px;margin-left:auto">${m.filter.trim() ? `${total} match${total === 1 ? "" : "es"}` : ""}</span>
   </div>`;
 
-  showModal(`ax ${(S.snap && S.snap.version) || ""}`, "Keybindings",
+  showModal("Keyboard shortcuts", "",
     `${filterHTML}<div id="help-grid-host">${html}</div>`,
     `<span id="help-modal-foot"><kbd class="kbd">/</kbd> search  <kbd class="kbd">esc</kbd> ${m.typing ? "done" : "close"}  <kbd class="kbd">?</kbd> <kbd class="kbd">q</kbd> close</span><span class="c-dim">Mirrors ~/.config/ax/config.toml</span>`,
     860, "", { onBack: m.onBack, backLabel: m.backLabel });
@@ -1063,11 +1115,11 @@ export function renderNewSessionModal() {
         const sel = di === m.ddCursor;
         const lbl = it.isHarness
           ? `<span class="h-badge ${harnessClass(it.value)}">${esc(it.label)}</span>`
-          : `<span class="mono" style="font-size:12.5px">${esc(it.label)}</span>`;
-        return `<div class="pop-row ${sel ? "selected" : ""}" data-nsdd="${di}">
+          : `<span class="mono ns-choice">${esc(it.label)}</span>`;
+        return `<button type="button" class="pop-row ${sel ? "selected" : ""}" data-nsdd="${di}">
           ${lbl}
           ${it.meta && !(isMobile() && it.isHarness) ? `<span class="c-dim mono" style="margin-left:auto;font-size:11px;overflow:hidden;text-overflow:ellipsis">${esc(it.meta)}</span>` : ""}
-        </div>`;
+        </button>`;
       }).join("") || `<div class="pop-row c-dim">${emptyText}</div>`;
       const filterPH = isMobile() ? (key === "dir" ? "Directory path" : "Filter") : key === "dir"
         ? `type / or ~/ to browse ${m.values.host} directories`
@@ -1075,12 +1127,12 @@ export function renderNewSessionModal() {
       ddHTML = `<div class="ns-dd">
         <div class="ns-dd-filter">
           <span class="c-cyan mono">${m.mode === "dropdown_filter" ? "INSERT /" : "/"}</span>
-          <input id="ns-dd-in" type="text" value="${esc(m.ddFilter)}" placeholder="${esc(filterPH)}" ${m.mode === "dropdown_filter" ? "" : "readonly"}>
+          <input id="ns-dd-in" aria-label="Filter ${esc(label)}" type="text" value="${esc(m.ddFilter)}" placeholder="${esc(filterPH)}" ${m.mode === "dropdown_filter" ? "" : "readonly"}>
         </div>
         <div class="ns-dd-list">${listHTML}</div>
       </div>`;
     }
-    return `<div class="${cls}" data-nsf="${idx}">
+    return `<div class="${cls}" data-nsf="${idx}"${editing ? "" : ' role="button" tabindex="0"'}>
       <span class="ns-lbl">${esc(label)}</span>
       <div class="ns-ctrl">${valueHTML}${opts.caret ? `<span class="ns-caret">▾</span>` : ""}</div>
     </div>${ddHTML}`;
@@ -1098,7 +1150,7 @@ export function renderNewSessionModal() {
   const makeTextCtrl = (fieldKey, placeholder, mono = true) => {
     const active = activeField === fieldKey;
     if (active && m.mode === "insert") {
-      return `<input id="ns-edit-in" class="ns-input" style="${mono ? "" : "font-family:var(--sans)"}" type="text" value="${esc(m.values[fieldKey])}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false">`;
+      return `<input id="ns-edit-in" aria-label="${esc(fieldKey)}" class="ns-input" style="${mono ? "" : "font-family:var(--sans)"}" type="text" value="${esc(m.values[fieldKey])}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false">`;
     }
     const v = m.values[fieldKey];
     const disp = fieldKey === "dir" && m.values.host === "local" ? tildeTail(v, 0) : v;
@@ -1110,7 +1162,7 @@ export function renderNewSessionModal() {
   const dirPlaceholder = m.values.host === "local"
     ? "/path/to/repo"
     : (hs.status === "checking" ? `Checking ${m.values.host}…` : hs.status === "offline" ? `${m.values.host} unavailable` : `Remote directory on ${m.values.host}`);
-  const launchDisabled = m.values.host !== "local" && hs.status !== "online";
+  const launchDisabled = m.submitting || (m.values.host !== "local" && hs.status !== "online");
   const launchIdx = fieldIdx("launch");
 
   const targetLabel = m.values.host !== "local"
@@ -1130,7 +1182,7 @@ export function renderNewSessionModal() {
     ${rowHTML("args", "Arguments", makeTextCtrl("args", "Optional CLI flags"))}
     ${rowHTML("yolo", "Permissions", yoloCtrl)}
   </div>`;
-  const primaryLbl = hs.status === "checking" ? "Checking…" : (m.forkSource ? "Fork & Open" : "Launch");
+  const primaryLbl = m.submitting ? "Launching…" : hs.status === "checking" ? "Checking…" : (m.forkSource ? "Fork & Open" : "Launch");
   const actions = `
       <button type="button" class="term-btn" id="ns-cancel" title="Cancel (Esc)">Cancel</button>
       <button type="button" class="term-btn primary ${m.cursor === launchIdx ? "selected" : ""}" id="ns-launch" title="${m.forkSource ? "Fork Session (Ctrl+Enter)" : "Launch Session (Ctrl+Enter)"}" ${launchDisabled ? "disabled" : ""} style="${m.cursor === launchIdx ? "outline:2px solid var(--border-focus);outline-offset:2px" : ""}">${primaryLbl}</button>`;
@@ -1142,7 +1194,10 @@ export function renderNewSessionModal() {
       : `<span><kbd class="kbd">j/k</kbd> move · <kbd class="kbd">enter</kbd> edit · <kbd class="kbd">space</kbd> toggle · <kbd class="kbd">ctrl+enter</kbd> ${m.forkSource ? "fork" : "launch"}</span>`;
 
   const modalTitle = m.forkSource ? "Fork Session" : (m.withArgs ? "New Session (with args)" : "New Session");
-  showModal(modalTitle, "", bodyHTML, footHTML, 560, actions);
+  const failure = m.launchError ? `<div class="launch-failure" role="alert">${esc(m.launchError)}</div>` : "";
+  showModal(modalTitle, "", bodyHTML + failure, footHTML, 560, actions);
+  $("modal-backdrop").querySelector(".modal-body").inert = !!m.submitting;
+  if (m.launchError) $("modal-backdrop").querySelector(".launch-failure").scrollIntoView({ block: "nearest" });
 
   const bd = $("modal-backdrop");
   bd.querySelectorAll(".ns-row[data-nsf]").forEach((el) => {
@@ -1275,9 +1330,32 @@ export function splitArgs(raw) {
   return args;
 }
 
+async function launchSession(m, path, body) {
+  m.submitting = true;
+  m.launchError = "";
+  renderNewSessionModal();
+  try {
+    const res = await api(path, { method: "POST", body: JSON.stringify(body) });
+    if (S.modal !== m) {
+      refreshSnapshot();
+      return null;
+    }
+    closeModal();
+    return res;
+  } catch (err) {
+    if (S.modal !== m) flash(err.message, true);
+    else {
+      m.submitting = false;
+      m.launchError = err.message;
+      renderNewSessionModal();
+    }
+    return null;
+  }
+}
+
 export async function submitNewSessionModal() {
   const m = S.modal;
-  if (!m || m.type !== "new_session" || m.mode === "target_name") return;
+  if (!m || m.type !== "new_session" || m.mode === "target_name" || m.submitting) return;
   const hostName = (m.values.host || "local").trim();
   if (hostName !== "local" && m.hostState && m.hostState.status !== "online") {
     flash(m.hostState.status === "checking" ? `still verifying ${hostName}…` : `host ${hostName} is offline: ${m.hostState.error || "unreachable"}`, true);
@@ -1334,10 +1412,8 @@ export async function submitNewSessionModal() {
       const remTarget = (m.values.target || "").trim();
       if (remTarget) body.target = remTarget;
     }
-    closeModal();
-    flash(`forking to ${isRemoteHost ? hostName + " · " : ""}${body.harness}…`);
-    try {
-      const res = await api(sessionPath(src, "/fork"), { method: "POST", body: JSON.stringify(body) });
+    const res = await launchSession(m, sessionPath(src, "/fork"), body);
+    if (res) {
       const destLabel = `${res.host ? `${res.host} · ` : ""}${res.harness}${res.model ? ` (${res.model})` : ""}`;
       if (res.launch_error) {
         flash(`forked to ${destLabel}, launch failed: ${res.launch_error}`, true);
@@ -1360,8 +1436,6 @@ export async function submitNewSessionModal() {
         }, {});
       }
       refreshSnapshot();
-    } catch (err) {
-      flash(err.message, true);
     }
     return;
   }
@@ -1395,9 +1469,8 @@ export async function submitNewSessionModal() {
   } else {
     body.location = serializeLocation(loc);
   }
-  closeModal();
-  try {
-    const res = await api("/api/v1/sessions", { method: "POST", body: JSON.stringify(body) });
+  const res = await launchSession(m, "/api/v1/sessions", body);
+  if (res) {
     flash(`launched ${res.host ? `${res.host} ` : ""}${res.harness} (${(res.id || "").slice(0, 8)})`);
     if (res.harness === "shell" && !res.host && S.terminalEnabled) {
       if (res.location && res.location.session_id && res.location.window_id) {
@@ -1415,6 +1488,8 @@ export async function submitNewSessionModal() {
         key: res.key || (res.host ? `${res.host}/${res.id}` : res.id),
         host: res.host || "",
         harness: res.harness,
+        model: res.model || body.model,
+        model_provider: res.model_provider,
         title: tildeTail(res.dir, 0),
         dir: res.dir,
         state: "live",
@@ -1423,8 +1498,6 @@ export async function submitNewSessionModal() {
       }, {});
     }
     refreshSnapshot();
-  } catch (err) {
-    flash(err.message, true);
   }
 }
 
@@ -2048,7 +2121,8 @@ function renderSettingsConnectionsTab(m) {
       case "gateway": return { cls: "gateway", label: "Gateway" };
       case "checking": return { cls: "checking", label: "Checking" };
       case "stale": return { cls: "warn", label: "Stale" };
-      default: return { cls: "offline", label: "Offline" };
+      case "offline": return { cls: "offline", label: "Offline" };
+      default: return { cls: "warn", label: st || "Unknown" };
     }
   };
 
@@ -2143,7 +2217,7 @@ function renderSettingsConnectionsTab(m) {
   </div>
   ${m.connError ? `<div class="conn-probe err">${esc(m.connError)}</div>` : ""}
   <div class="conn-list">${cardsHTML || '<div class="c-dim">No connections reported.</div>'}</div>
-  ${configNote}`;
+  ${isMobile() ? `<details class="conn-setup"><summary>Host setup</summary>${configNote}</details>` : configNote}`;
 }
 
 export function renderSettingsModal() {
@@ -2161,8 +2235,6 @@ export function renderSettingsModal() {
   const conns = Array.isArray(m.connections) ? m.connections : [];
   const remotes = conns.filter((c) => c.kind !== "local");
   const onlineRemotes = remotes.filter((c) => c.status === "online").length;
-  const relayCount = remotes.filter((c) => c.kind === "relay").length;
-  const sshCount = remotes.filter((c) => c.kind === "ssh").length;
   const connBadge = remotes.length ? `${onlineRemotes}/${remotes.length}` : "";
 
   const icons = {
@@ -2173,6 +2245,7 @@ export function renderSettingsModal() {
     chev: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5"/></svg>`,
   };
 
+  const mob = isMobile();
   const navItems = [
     { id: "general", label: "General", icon: icons.general },
     { id: "connections", label: "Connections", icon: icons.connections, badge: connBadge },
@@ -2192,8 +2265,9 @@ export function renderSettingsModal() {
     const connSummaryParts = [];
     if (remotes.length) {
       connSummaryParts.push(`${onlineRemotes} of ${remotes.length} online`);
-      if (sshCount) connSummaryParts.push(`${sshCount} SSH`);
-      if (relayCount) connSummaryParts.push(`${relayCount} relay`);
+      for (const c of remotes) {
+        if (c.status !== "online") connSummaryParts.push(`${c.name} ${c.status || "unknown"}`);
+      }
     } else {
       connSummaryParts.push("Local host only");
     }
@@ -2202,7 +2276,6 @@ export function renderSettingsModal() {
       : (S.themeAuto ? `System (${sysMode} · ${activeProf?.name || activeId})` : (activeProf?.name || activeId || "Default"));
     const dotCls = remotes.length === 0 ? "online" : (onlineRemotes === remotes.length ? "online" : (onlineRemotes > 0 ? "warn" : "offline"));
 
-    const mob = isMobile();
     const layoutSec = mob ? "" : `<div class="set-section">
       <div class="set-row-card">
         <div class="set-toggle-text">
@@ -2235,15 +2308,15 @@ export function renderSettingsModal() {
         ${authAction}
       </div>
     </div>` : "";
-    paneHTML = `<div class="set-pane-head">
+    paneHTML = `${mob ? "" : `<div class="set-pane-head">
       <div>
         <div class="set-pane-title">General</div>
-        <div class="set-pane-sub">${mob ? "Connections, appearance, and account" : "Workspace layout, table views, and quick navigation"}</div>
+        <div class="set-pane-sub">Workspace layout, table views, and quick navigation</div>
       </div>
-    </div>
+    </div>`}
     ${layoutSec}
     <div class="set-section">
-      <div class="set-sec-head"><span class="set-sec-title">Workspace</span></div>
+      ${mob ? "" : `<div class="set-sec-head"><span class="set-sec-title">Workspace</span></div>`}
       <div class="set-link-list">
         <button type="button" class="set-link-row" id="set-jump-conns">
           <span class="set-toggle-text">
@@ -2263,10 +2336,14 @@ export function renderSettingsModal() {
         <button type="button" class="set-link-row" id="set-open-help">
           <span class="set-toggle-text">
             <span class="set-toggle-title">Keyboard shortcuts</span>
-            <span class="set-toggle-sub">Browse navigation, pane, and session bindings</span>
+            ${mob ? "" : `<span class="set-toggle-sub">Browse navigation, pane, and session bindings</span>`}
           </span>
-          <span class="set-link-right"><kbd class="kbd">?</kbd>${icons.chev}</span>
+          <span class="set-link-right">${mob ? "" : '<kbd class="kbd">?</kbd>'}${icons.chev}</span>
         </button>
+        ${mob ? `<button type="button" class="set-link-row" data-set-tab="about">
+          <span class="set-toggle-title">About AX</span>
+          <span class="set-link-right">${icons.chev}</span>
+        </button>` : ""}
       </div>
     </div>
     ${authSec}`;
@@ -2375,7 +2452,7 @@ export function renderSettingsModal() {
         <span class="set-about-mark">ax</span>
         <div>
           <div class="set-toggle-title">AgentSwitch</div>
-          <div class="set-toggle-sub mono">${esc(S.snap?.version || "dev")}</div>
+          <div class="set-toggle-sub mono">${esc(axVersion())}</div>
         </div>
       </div>
       <div class="set-about-caps">${caps.map((c) => `<span class="conn-chip">${esc(c)}</span>`).join("")}</div>
@@ -2391,9 +2468,18 @@ export function renderSettingsModal() {
     </div>`;
   }
 
-  const body = `<div class="set-shell">${navHTML}<div class="set-pane">${paneHTML}</div></div>`;
-  const actions = `<button type="button" class="term-btn sm" id="set-close">Done</button>`;
-  showModal("Settings", "", body, "", 680, actions);
+  const body = `<div class="set-shell">${mob ? "" : navHTML}<div class="set-pane">${paneHTML}</div></div>`;
+  const actions = mob ? "" : `<button type="button" class="term-btn sm" id="set-close">Done</button>`;
+  const nested = mob && m.tab !== "general";
+  const title = nested ? navItems.find(it => it.id === m.tab).label : "Settings";
+  const onBack = nested ? () => {
+    const tab = m.tab;
+    m.tab = "general";
+    renderSettingsModal();
+    const origin = tab === "about" ? document.querySelector('[data-set-tab="about"]') : $(tab === "connections" ? "set-jump-conns" : "set-jump-appearance");
+    origin?.focus();
+  } : null;
+  showModal(title, "", body, "", 680, actions, { onBack, backLabel: "Settings" });
 
   const bd = $("modal-backdrop");
   bd.querySelectorAll("[data-set-tab]").forEach((btn) => {

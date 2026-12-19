@@ -113,10 +113,11 @@ func TestClippedMuxControlClicks(t *testing.T) {
 	p.locations = locationSidebar{scope: "composite:fixture", muxNames: []string{"herdr", "tmux"}}
 	p.locations.rebuild()
 	// Single-host mode: Mux is leftmost in statusSegment; verify partial clipping of Mux on very narrow screens.
-	for _, prefix := range []string{"Mux: ↻", "Mux: ↻ t", "Mux: ↻ tmux", "Mux: ↻ tmux +"} {
-		p.sc.cols = view.Width(" ax  ") + view.Width(prefix)
+	brand := view.StripANSI(view.NavbarBrand()) + "  "
+	for _, prefix := range []string{"M", "Mu", "Mux:", "Mux: ↻", "Mux: ↻ ", "Mux: ↻ t", "Mux: ↻ tm", "Mux: ↻ tmux", "Mux: ↻ tmux +"} {
+		p.sc.cols = view.Width(brand) + view.Width(prefix)
 		line := view.StripANSI(p.frameLines()[0])
-		if !strings.HasSuffix(line, prefix) {
+		if !strings.HasSuffix(line, prefix) || line != brand+prefix {
 			t.Fatalf("expected clipped prefix %q: %q", prefix, line)
 		}
 		left := p.sc.cols - view.Width(prefix)
@@ -138,11 +139,11 @@ func TestClippedMuxControlClicks(t *testing.T) {
 	p.locations.muxFilter = ""
 	p.hostFilter = "界"
 	muxPrefix := "Host: ↻ 界  Mux: ↻ t"
-	p.sc.cols = view.Width(" ax  ") + view.Width(muxPrefix)
+	p.sc.cols = view.Width(brand) + view.Width(muxPrefix)
 	if got := p.navControlAt(p.sc.cols - 1); got != "mux" {
 		t.Fatalf("clipped mux after CJK host: got %q, want mux (%q)", got, view.StripANSI(p.frameLines()[0]))
 	}
-	if got := p.navControlAt(view.Width(" ax  ")); got != "host" {
+	if got := p.navControlAt(view.Width(brand)); got != "host" {
 		t.Fatalf("CJK host control miss: got %q, want host", got)
 	}
 	// Verify Target origin suffix is never treated as a clickable control.
@@ -411,6 +412,25 @@ func TestMouseColumnSortAndHorizontalScroll(t *testing.T) {
 	p.handleMouse(mouseEvent{x: g.list.x + 2, y: g.list.y, button: 0, mods: 4, action: mouseWheel})
 	if p.listLeft < 0 {
 		t.Fatal("negative horizontal position")
+	}
+}
+
+func TestSelectedModelWrapsWithoutHidingLatestMessage(t *testing.T) {
+	for _, layout := range []string{"stacked", "side-by-side"} {
+		p := mousePicker(t, layout)
+		p.sc.cols = 90
+		p.Sessions[0].ModelProvider = "example"
+		p.Sessions[0].Model = "family/claude-example-long-identifier-20261219-instruct-extended"
+		rect := p.geometry().preview
+		frame := p.frameLines()
+		var content strings.Builder
+		for _, row := range frame[rect.y : rect.y+rect.h] {
+			line := view.CellWindow(view.StripANSI(row), rect.x, rect.w)
+			content.WriteString(strings.TrimSpace(line))
+		}
+		if got := content.String(); !strings.Contains(got, p.Sessions[0].Model) || !strings.Contains(got, "transcript 099") {
+			t.Fatalf("%s: missing model or newest turn: %q", layout, got)
+		}
 	}
 }
 

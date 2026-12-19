@@ -1,7 +1,7 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, sendSessionText, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, clearSendReceipts, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, sendSessionText, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
-import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setSessionArchived, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setSessionArchived, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
@@ -101,12 +101,12 @@ export function startColResize(e, ci) {
 }
 
 
-export function flushDeferredRecompute() {
+export function flushDeferredRecompute(immediate = false) {
   clearTimeout(S.pendingRecomputeTimer);
   S.pendingRecomputeTimer = null;
-  if (!S.pendingRecompute) return;
+  if (!S.pendingRecompute || document.hidden || (S.target && isMobile())) return;
   const waitMs = S.pointerDown ? 120 : Math.max(0, S.pointerHoldUntil - Date.now());
-  if (waitMs > 0) {
+  if (!immediate && waitMs > 0) {
     S.pendingRecomputeTimer = setTimeout(flushDeferredRecompute, waitMs + 16);
     return;
   }
@@ -115,6 +115,7 @@ export function flushDeferredRecompute() {
 }
 
 export function scheduleLiveRecompute() {
+  if (document.hidden || (S.target && isMobile())) { S.pendingRecompute = true; return; }
   if (S.pointerDown || Date.now() < S.pointerHoldUntil) {
     S.pendingRecompute = true;
     if (!S.pendingRecomputeTimer) {
@@ -123,7 +124,8 @@ export function scheduleLiveRecompute() {
     }
     return;
   }
-  recomputeAndRender();
+  S.pendingRecompute = true;
+  if (!S.pendingRecomputeTimer) S.pendingRecomputeTimer = setTimeout(flushDeferredRecompute, 16);
 }
 
 
@@ -144,7 +146,26 @@ export function wasDragSelect(e) {
 // --- Auth Splash (extensible across token, password, trusted header, and oauth2) ---
 export function showAuthGate(methods) {
   if (S.es) { S.es.close(); S.es = null; }
+  clearTimeout(snapshotTimer);
+  if (S.modal) closeModal();
   closeWorkspace(false);
+  clearConversationCache();
+  clearSendReceipts();
+  S.snap = null;
+  S.rows = [];
+  S.previewKey = "";
+  S.previewTurns = [];
+  S.archiveRequested = false;
+  S.archiveLoaded = false;
+  S.snapshotError = "";
+  S.wasConnected = false;
+  S.marks.clear();
+  resetSearch();
+  S.query = "";
+  S.locQuery = "";
+  S.stateFilter = "All";
+  S.committedMode = "";
+  S.mode = "normal";
   const list = (Array.isArray(methods) && methods.length)
     ? methods
     : [{ type: "token", label: "Access token" }];
@@ -214,74 +235,95 @@ export function showAuthGate(methods) {
 }
 
 // --- SSE Live Stream ---
+let snapshotTimer;
+let bootTimer;
+
+export function acceptSnapshot(snap, includesArchive) {
+  if (!snap || !Array.isArray(snap.sessions)) throw new Error("Invalid session list");
+  const first = !S.snap;
+  if (!first && !includesArchive && S.archiveRequested) return;
+  if (!first && S.archiveLoaded === includesArchive && Date.parse(snap.generated_at) < Date.parse(S.snap.generated_at)) return;
+  clearTimeout(snapshotTimer);
+  S.snap = snap;
+  S.snapGen++;
+  S.snapshotError = "";
+  S.archiveLoaded = includesArchive;
+  const prevThemeSig = S.webThemeSig;
+  if (first) buildKeymap(snap.keys);
+  syncUIPrefsFromSnapshot(snap, first);
+  if (first) {
+    S.selCol = Math.min(1, Math.max(0, S.columns.length - 1));
+    S.locSelectedKey = snap.default_location === "all" || !snap.locations?.length ? "__all__" : "__live__";
+  }
+  if (S.webThemeSig !== prevThemeSig) {
+    applyTermTheme();
+    if (S.modal?.type === "settings") renderSettingsModal();
+  }
+  reconcileYoloPending(snap.sessions);
+  scheduleLiveRecompute();
+  if (!S.target) refreshRestorePlan(first);
+  if (S.target?.layout) {
+    reconcileTargetPanesFromSnapshot();
+    if (!document.hidden && S.target?.layout.controllable) refreshTargetLayout(true);
+  }
+}
+
 export function connectSSE() {
-  if (S.es) S.es.close();
-  const es = new EventSource("/api/v1/events");
+  S.es?.close();
+  clearTimeout(snapshotTimer);
+  const includesArchive = S.archiveRequested;
+  const es = new EventSource(`/api/v1/events?archived=${includesArchive ? 1 : 0}`);
   S.es = es;
+  if (!S.snap || (includesArchive && !S.archiveLoaded)) {
+    snapshotTimer = setTimeout(() => {
+      if (S.es === es && !document.hidden) refreshSnapshot();
+    }, 1500);
+  }
   es.onopen = async () => {
+    if (S.es !== es) return;
     const reconnected = S.wasConnected;
     S.wasConnected = true;
     S.conn = "live";
     renderNavbar();
-    if (reconnected) {
-      if (S.target && S.target.layout) {
-        (S.target.layout.panes || []).forEach((p) => {
-          if (effectivePaneMode(p) === "surface" && p.session_id) loadPaneTurns(p, false, true);
-        });
+    if (S.target) renderTargetBar();
+    if (!reconnected) return;
+    if (S.target && !document.hidden) resumeWorkspace(false);
+    try {
+      const h = await api("/api/v1/health", { timeoutMs: 8000 });
+      if (S.es !== es) return;
+      S.authRequired = !!h.auth_required;
+      S.authIdentity = h.identity || null;
+      S.canLogout = !!h.can_logout;
+      if (!h.authenticated) {
+        showAuthGate(h.auth_methods);
+        return;
       }
-      try {
-        const h = await api("/api/v1/health");
-        S.authRequired = !!h.auth_required;
-        S.authIdentity = h.identity || null;
-        S.canLogout = !!h.can_logout;
-        if (!h.authenticated) {
-          showAuthGate(h.auth_methods);
-          return;
-        }
-        if (h.boot_id && S.bootId && h.boot_id !== S.bootId) {
-          if (!S.target) {
-            location.reload();
-            return;
-          }
-          S.bootId = h.boot_id;
-          S.needsReload = true;
-          renderTargetBar();
-          flash("ax serve rebuilt — reload UI or return to Sessions to update");
-        }
-      } catch {}
+      if (h.boot_id && S.bootId && h.boot_id !== S.bootId) {
+        S.bootId = h.boot_id;
+        S.needsReload = true;
+        if (S.target) renderTargetBar();
+        else renderNavbar();
+      }
+    } catch (err) {
+      if (S.es === es && !document.hidden) flash("Couldn’t check the gateway connection", true);
     }
   };
-  es.onerror = () => { S.conn = "reconnecting"; renderNavbar(); };
-  es.addEventListener("snapshot", (e) => {
+  es.onerror = () => {
+    if (S.es !== es) return;
+    S.conn = navigator.onLine === false ? "offline" : "reconnecting";
+    renderNavbar();
+    if (S.target) renderTargetBar();
+  };
+  const onSnapshot = (e) => {
+    if (S.es !== es) return;
     const ev = JSON.parse(e.data);
-    if (ev.snapshot) {
-      S.snap = ev.snapshot;
-      S.snapGen++;
-      reconcileYoloPending(ev.snapshot.sessions || []);
-      const prevThemeSig = S.webThemeSig;
-      syncUIPrefsFromSnapshot(ev.snapshot, false);
-      if (S.webThemeSig !== prevThemeSig) {
-        applyTermTheme();
-        if (S.modal?.type === "settings") renderSettingsModal();
-      }
-      scheduleLiveRecompute();
-      refreshRestorePlan(false);
-      if (S.target && S.target.layout) {
-        reconcileTargetPanesFromSnapshot();
-        if (S.target.layout.controllable) refreshTargetLayout(true);
-        const panes = S.target.layout.panes || [];
-        panes.forEach((p) => {
-          const tile = S.target.tileEls[p.pane_id];
-          if (tile) renderPaneFoot(tile, p, effectivePaneMode(p), panes.length);
-          if (effectivePaneMode(p) === "surface") renderPaneSurface(p);
-        });
-        renderTargetBar();
-      }
-    }
-  });
+    if (ev.snapshot) acceptSnapshot(ev.snapshot, includesArchive);
+  };
+  es.addEventListener("snapshot", onSnapshot);
+  es.addEventListener("location.updated", onSnapshot);
   const onSessionEv = (e) => {
     const ev = JSON.parse(e.data);
-    if (!S.snap || !ev.session) return;
+    if (S.es !== es || !S.snap || !ev.session) return;
     const list = S.snap.sessions ||= [];
     const key = sessionKey(ev.session);
     const idx = list.findIndex((x) => sessionKey(x) === key);
@@ -292,7 +334,7 @@ export function connectSSE() {
     if (ev.type === "session.needs_input") {
       flash(`⚑ needs you: ${displayName(ev.session)}`, true);
     }
-    if (key === S.selectedSessionKey && !S.pointerDown) loadPreview(ev.session, true, true);
+    if (!isMobile() && !document.hidden && !S.target && key === S.selectedSessionKey && !S.pointerDown) loadPreview(ev.session, true, true);
     if (S.target && S.target.layout) {
       renderMobilePaneStrip();
       const panes = S.target.layout.panes || [];
@@ -314,33 +356,13 @@ export function connectSSE() {
   es.addEventListener("session.completed", onSessionEv);
   es.addEventListener("session.removed", (e) => {
     const ev = JSON.parse(e.data);
-    if (!S.snap) return;
+    if (S.es !== es || !S.snap) return;
     const key = ev.session_key || ev.key || sessionKey(ev.session) || sessionKey({ id: ev.session_id, host: ev.session_id?.includes("/") ? "" : ev.host });
     S.snap.sessions = (S.snap.sessions || []).filter((x) => sessionKey(x) !== key);
     S.snapGen++;
     scheduleLiveRecompute();
   });
-  es.addEventListener("location.updated", (e) => {
-    const ev = JSON.parse(e.data);
-    if (ev.snapshot) {
-      S.snap = ev.snapshot;
-      S.snapGen++;
-      reconcileYoloPending(ev.snapshot.sessions || []);
-      const prevThemeSig = S.webThemeSig;
-      syncUIPrefsFromSnapshot(ev.snapshot, false);
-      if (S.webThemeSig !== prevThemeSig) {
-        applyTermTheme();
-        if (S.modal?.type === "settings") renderSettingsModal();
-      }
-      scheduleLiveRecompute();
-      refreshRestorePlan(false);
-      if (S.target) refreshTargetLayout(true);
-    }
-  });
 }
-
-// Smooth 12.5fps spinner ticker: mutates only .spin-glyph text nodes in-place
-// so it never tears down row/footer DOM or interrupts mouse clicks/text selection.
 
 export function findSessionForRoute(route, sessions = S.snap?.sessions || []) {
   if (!route || route.kind !== "session") return { session: null, ambiguous: false };
@@ -390,8 +412,9 @@ export function restoreRouteFromURL(fromPopstate = false) {
 
 // --- Boot ---
 export async function boot() {
+  clearTimeout(bootTimer);
   try {
-    const health = await api("/api/v1/health");
+    const health = await api("/api/v1/health", { timeoutMs: 8000 });
     S.bootId = health.boot_id || "";
     S.readOnly = !!health.read_only;
     S.terminalEnabled = !!health.terminal_enabled;
@@ -405,36 +428,64 @@ export async function boot() {
     }
     $("auth-gate").hidden = true;
     $("shell").hidden = false;
-
-    const snap = await api("/api/v1/sessions?archived=1");
-    S.snap = snap;
-    S.snapGen++;
-    buildKeymap(snap.keys);
-    syncUIPrefsFromSnapshot(snap, true);
-    S.selCol = Math.min(1, Math.max(0, S.columns.length - 1));
-    S.locSelectedKey = snap.default_location === "all" ? "__all__" : "__live__";
-    if (!snap.locations || !snap.locations.length) {
-      S.locSelectedKey = "__all__";
-    }
-
-    recomputeAndRender();
-    refreshRestorePlan(true);
-    connectSSE();
-    restoreRouteFromURL(false);
-  } catch (err) {
-    S.conn = "reconnecting";
+    S.conn = "connecting";
+    const route = parseRouteURL();
+    if (route.kind !== "picker" && !S.target) restoreRouteFromURL(false);
     renderNavbar();
-    if (isTransientFetchErr(err)) {
-      setTimeout(() => boot(), 1200);
-    } else {
-      S.conn = "offline";
-      renderNavbar();
-      flash("offline: " + err.message, true);
-    }
+    renderSessions();
+    connectSSE();
+  } catch (err) {
+    S.conn = isTransientFetchErr(err) ? "reconnecting" : "offline";
+    S.snapshotError = "Couldn’t connect to AX";
+    $("shell").hidden = false;
+    renderNavbar();
+    renderSessions();
+    if (S.conn === "reconnecting" && !document.hidden) bootTimer = setTimeout(boot, 2000);
   }
 }
 
 export function initEvents() {
+  document.addEventListener("click", (event) => {
+    if (S.modal || !isMobile()) return;
+    const button = event.target.closest("button");
+    if (!button) return;
+    S.sheetTrigger = button;
+    setTimeout(() => { if (S.sheetTrigger === button) S.sheetTrigger = null; }, 0);
+  }, true);
+  let suspended = false;
+  const suspend = () => {
+    if (suspended) return;
+    suspended = true;
+    suspendWorkspace();
+  };
+  const resume = () => {
+    if (document.hidden || !$("auth-gate").hidden) return;
+    const wasSuspended = suspended;
+    suspended = false;
+    if (S.pendingRecompute) flushDeferredRecompute();
+    if (!S.bootId) {
+      boot();
+      return;
+    }
+    if (S.target) resumeWorkspace(wasSuspended);
+    if (wasSuspended || !S.es || S.conn !== "live") connectSSE();
+    else if (!S.target) refreshSnapshot();
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) suspend();
+    else resume();
+  });
+  window.addEventListener("pagehide", suspend);
+  window.addEventListener("pageshow", (e) => { if (e.persisted && suspended) resume(); });
+  window.addEventListener("offline", () => {
+    S.conn = "offline";
+    suspend();
+    if ($("auth-gate").hidden) {
+      renderNavbar();
+      if (S.target) renderTargetBar();
+    }
+  });
+  window.addEventListener("online", resume);
   setOnDeferredPrefsReplay((themeChanged) => {
     if (themeChanged) {
       applyTermTheme();
@@ -699,6 +750,10 @@ export function initEvents() {
         return;
       }
       if (m.type === "new_session") {
+        if (m.submitting) {
+          if (e.key === "Escape") closeModal();
+          return;
+        }
         if (m.mode === "target_name") {
           if (e.key === "Escape") { e.preventDefault(); closeModal(); }
           return;
@@ -1740,6 +1795,7 @@ export function initEvents() {
 
   $("loc-drawer-backdrop")?.addEventListener("click", () => setMobileDrawer(false));
   $("loc-drawer-close")?.addEventListener("click", () => setMobileDrawer(false));
+  $("list-connection")?.addEventListener("click", () => connectSSE());
   $("mobile-filter-pills")?.addEventListener("click", (e) => {
     const stateBtn = e.target.closest(".mob-chip[data-mstate]");
     if (stateBtn) {
@@ -1778,7 +1834,7 @@ export function initEvents() {
       S.mode = "normal";
       if (S.mobSearchMode === "search") runTranscriptSearch(S.query);
       else {
-        S.searchHits = null;
+        resetSearch();
         recomputeAndRender();
       }
     } else {
@@ -1796,7 +1852,7 @@ export function initEvents() {
     if (trimmed && S.mobSearchMode === "search") {
       runTranscriptSearch(S.query);
     } else {
-      S.searchHits = null;
+      resetSearch();
       recomputeAndRender();
     }
   });
@@ -1837,12 +1893,14 @@ export function initEvents() {
       openMobileSessionActions(Number(mobActBtn.dataset.mobAct));
       return;
     }
-    if (e.target.closest("button")) return;
-    if (wasDragSelect(e)) return;
+    const open = e.target.closest("[data-session-open]");
+    if (e.target.closest("button") && !open) return;
+    if (e.detail && wasDragSelect(e)) return;
     const rowEl = e.target.closest("[data-ri]");
     if (!rowEl) return;
     const ri = Number(rowEl.dataset.ri);
     const row = S.rows[ri];
+    if (open && sessionKey(row?.s) !== open.dataset.sessionOpen) return;
     const rowKey = rowEl.dataset.rowKey || String(ri);
     const now = Date.now();
     const alreadySelected = ri === S.cursor && (!row || row.kind !== "session" || sessionKey(row.s) === S.selectedSessionKey);
@@ -1872,6 +1930,13 @@ export function initEvents() {
       }
       moveSessionCursor(ri, false, true);
       render();
+      return;
+    }
+    if (isMobile() && open && row?.kind === "session") {
+      S.selectedSessionKey = sessionKey(row.s);
+      S.cursor = ri;
+      S.pointerHoldUntil = 0;
+      openSessionWorkspace(row.s);
       return;
     }
     if (isMobile() || alreadySelected || isDouble) {
@@ -1984,7 +2049,7 @@ export function initEvents() {
 
   // Keep preview transcript fresh when viewing a working live session.
   setInterval(() => {
-    if (!S.snap || !$("auth-gate").hidden || S.target) return;
+    if (document.hidden || isMobile() || !S.snap || !$("auth-gate").hidden || S.target) return;
     const cur = currentSession();
     if (cur && cur.state === "live" && cur.activity === "working") {
       loadPreview(cur, true, true);

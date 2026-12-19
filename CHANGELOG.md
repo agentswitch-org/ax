@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.4 - 2026-12-19
+
+- Open linked conversations before the session list loads. Fetch archived sessions
+  and Terminal on demand, and compress and cache versioned web assets.
+- Keep recent messages, reading position and drafts on mobile. Recover stalled
+  reads on return, reuse uncertain send receipts and reattach dropped terminals.
+- Show saved Pi messages as Markdown with expandable tool activity. Keep terminal
+  output in Terminal when a live Pi pane cannot be linked to a conversation.
+- Use a consistent reading size, larger touch controls and simpler mobile sheets.
+  Keep search scope, connection errors and failed launch selections visible.
+- Keep the AX version in the web and TUI headers. Show full model identifiers
+  in mobile sessions and in the selected TUI preview.
+
 ## 0.8.3 - 2026-12-19
 
 - Swipe a mobile Session and tap Archive or Unarchive to apply the action immediately.
