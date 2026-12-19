@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.3 - 2026-12-19
+
+- Swipe a mobile Session and tap Archive or Unarchive to apply the action immediately.
+
 ## 0.8.2 - 2026-12-19
 
 - Send a message to a stopped Session from the web or CLI to resume it. Concurrent

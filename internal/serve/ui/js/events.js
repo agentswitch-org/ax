@@ -1,6 +1,6 @@
 import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, sendSessionText, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
-import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setSessionArchived, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
 
@@ -1808,11 +1808,27 @@ export function initEvents() {
     clearFilter();
   });
 
-  $("sessions-list").addEventListener("click", (e) => {
+  $("sessions-list").addEventListener("click", async (e) => {
     const archive = e.target.closest(".sess-swipe-archive");
     if (archive) {
       const session = S.snap?.sessions?.find((item) => sessionKey(item) === archive.dataset.archiveKey);
-      if (session && !S.readOnly && !S.mobSelectMode) toggleArchiveSelected([session]);
+      if (archive.disabled || S.mobSelectMode || !canMutateSession(session)) return;
+      const archived = archive.dataset.archiveValue === "true";
+      archive.disabled = true;
+      try {
+        await setSessionArchived(session, archived);
+        const current = S.snap?.sessions?.find((item) => sessionKey(item) === archive.dataset.archiveKey);
+        if (current && Boolean(current.archived) !== archived) {
+          current.archived = archived;
+          S.snapGen++;
+          recomputeAndRender();
+        }
+        flash(archived ? "Session archived" : "Session unarchived");
+      } catch (err) {
+        flash(err.message, true);
+      } finally {
+        archive.disabled = false;
+      }
       return;
     }
     const mobActBtn = e.target.closest(".mob-card-more[data-mob-act]");

@@ -915,7 +915,7 @@ export function renderSessions() {
       if (hostName && !S.hostFilter) metaBits.push(`<span>${esc(hostName)}</span>`);
       if (path) metaBits.push(`<span class="mob-card-path">${esc(path)}</span>`);
       const archiveButton = S.readOnly || S.mobSelectMode ? "" :
-        `<button type="button" class="sess-swipe-archive" data-archive-key="${esc(key)}">${s.archived ? "Unarchive" : "Archive"}</button>`;
+        `<button type="button" class="sess-swipe-archive" data-archive-key="${esc(key)}" data-archive-value="${!s.archived}">${s.archived ? "Unarchive" : "Archive"}</button>`;
       const html = `<div class="sess-card ${selCls}${extraCls}" data-row-key="${esc(rk)}">
         <div class="sess-card-face">
         <div class="sess-card-body">
@@ -2261,6 +2261,10 @@ export function toggleYoloCurrent() {
   return toggleYoloBySession(currentSession());
 }
 
+export function setSessionArchived(s, archived) {
+  return api(sessionPath(s), { method: "PATCH", body: JSON.stringify({ archived }) });
+}
+
 export async function toggleArchiveSelected(explicitSessions = null) {
   const explicit = Array.isArray(explicitSessions);
   const selected = explicit
@@ -2285,9 +2289,7 @@ export async function toggleArchiveSelected(explicitSessions = null) {
   }
   openConfirmModal(title, msg, verb, async () => {
     try {
-      await Promise.all(changes.map((c) =>
-        api(sessionPath(c.s), { method: "PATCH", body: JSON.stringify({ archived: c.nextArchived }) })
-      ));
+      await Promise.all(changes.map((c) => setSessionArchived(c.s, c.nextArchived)));
       if (!explicit) clearSelection();
       if (archN > 0 && unarchN === 0) flash(`archived ${archN} session${archN === 1 ? "" : "s"}`);
       else if (unarchN > 0 && archN === 0) flash(`unarchived ${unarchN} session${unarchN === 1 ? "" : "s"}`);
