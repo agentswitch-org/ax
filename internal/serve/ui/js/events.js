@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, sendSessionText, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
@@ -226,7 +226,7 @@ export function connectSSE() {
     if (reconnected) {
       if (S.target && S.target.layout) {
         (S.target.layout.panes || []).forEach((p) => {
-          if (effectivePaneMode(p) === "surface" && p.session_id) loadPaneTurns(p, false);
+          if (effectivePaneMode(p) === "surface" && p.session_id) loadPaneTurns(p, false, true);
         });
       }
       try {
@@ -303,7 +303,7 @@ export function connectSSE() {
           if (p.pane_id === S.target.activePaneId) activeMatched = true;
           const tile = S.target.tileEls[p.pane_id];
           if (tile) renderPaneFoot(tile, p, effectivePaneMode(p), panes.length);
-          if (effectivePaneMode(p) === "surface") loadPaneTurns(p, false);
+          if (effectivePaneMode(p) === "surface") loadPaneTurns(p, false, true);
         }
       });
       if (activeMatched) renderTargetBar();
@@ -1523,12 +1523,13 @@ export function initEvents() {
     if (!text.trim() || !canInteractSession(s) || S.sendOpen !== sessionKey(s)) return;
     $("send-input").value = "";
     try {
-      await api(sessionPath(s, "/send"), {
-        method: "POST",
-        body: JSON.stringify({ text, enter: true }),
-      });
+      await sendSessionText(s, text);
       flash("sent");
-    } catch (err) { flash(err.message, true); }
+    } catch (err) {
+      const input = $("send-input");
+      if (err.code !== "text_staged" && S.sendOpen === sessionKey(s) && !input.value) input.value = text;
+      flash(err.message, true);
+    }
   });
 
   $("send-int-btn").addEventListener("click", async () => {

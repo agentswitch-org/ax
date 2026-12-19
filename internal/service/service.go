@@ -50,6 +50,7 @@ var (
 	ErrAmbiguousID  = errors.New("session id prefix is ambiguous")
 	ErrInvalidInput = errors.New("invalid request")
 	ErrNoMux        = errors.New("no active multiplexer")
+	ErrSessionInUse = errors.New("Codex already has this thread open in another terminal")
 )
 
 // PermissionToggleFunc applies a YOLO permission mode change ("on" or "off")
@@ -99,6 +100,7 @@ type Service struct {
 	sessLocks    map[string]*sessionLockEntry
 	recentOpens  map[string]time.Time
 	localAliases map[string]launchAlias
+	sendReceipts map[uuid.UUID]sendReceipt
 
 	muxCacheMu   sync.Mutex
 	cachedMux    mux.Multiplexer
@@ -801,7 +803,7 @@ func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string
 	} else {
 		id = s.CanonicalSessionKey(id)
 	}
-	sessions := s.indexFn(cfg)
+	var sessions []session.Session
 	if host, _, remote := strings.Cut(id, "/"); remote {
 		if s.hasPeerHost(cfg, host) {
 			now := time.Now()
@@ -810,7 +812,7 @@ func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string
 				(wantOwner == "" || peer.ownerKind == "" || peer.ownerKind == wantOwner) &&
 				(wantOwner != "relay" || wantConn == nil || peer.ownerConn == wantConn) &&
 				(wantOwner != "ssh" || sshOwnerTargetMatches(cfg, host, peer)) {
-				sessions = append(slices.Clip(sessions), peer.sessions...)
+				sessions = slices.Clone(peer.sessions)
 				for _, pending := range peer.pendingLaunches {
 					if now.After(pending.expiresAt) {
 						continue
@@ -822,6 +824,8 @@ func (s *Service) resolveSessionForOwner(cfg config.Config, id, wantOwner string
 			}
 			s.peers.mu.Unlock()
 		}
+	} else {
+		sessions = s.indexFn(cfg)
 	}
 	sess, err := matchSession(sessions, id, session.Key)
 	if err != nil {
@@ -877,6 +881,10 @@ func (s *Service) Turns(ctx context.Context, id string, limit int, includeTools 
 }
 
 func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, includeTools bool) ([]session.Turn, session.LiveStatus, error) {
+	return s.ReadTurns(ctx, id, limit, includeTools, true)
+}
+
+func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTools, includeStatus bool) ([]session.Turn, session.LiveStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, session.LiveStatus{}, err
 	}
@@ -914,7 +922,7 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 		)
 		if useRelay {
 			var rConn any
-			turns, ls, resolvedID, rConn, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools, relayConn)
+			turns, ls, resolvedID, rConn, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools, includeStatus, relayConn)
 			ownerConn = rConn
 		} else {
 			if h, ok := findConfiguredHost(cfg, host); ok {
@@ -928,7 +936,7 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 		if resolvedID != "" && resolvedID != targetID {
 			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner, ownerConn, ownerTarget)
 		}
-		if ls.Empty() {
+		if includeStatus && ls.Empty() {
 			rtKey := host + "/" + cmp.Or(resolvedID, targetID)
 			if rt, ok := s.peerSessionRuntimeForOwner(host, rtKey, wantOwner, ownerConn, ownerTarget); ok {
 				ls = harness.MergeLiveStatus(ls, session.LiveStatus{}, rt.State, rt.Activity, rt.Waiting)
@@ -948,6 +956,9 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 				turns = session.RecentTurnsWithTrace(format, sess.ID, sess.File, sess.Database, sess.Isolated, limit)
 			} else {
 				turns = session.RecentTextForSession(format, sess.ID, sess.File, limit, false)
+			}
+			if !includeStatus {
+				return turns, session.LiveStatus{}, nil
 			}
 			ls := s.localLiveStatus(cfg, m, sess, sessions)
 			return turns, ls, nil
@@ -986,6 +997,9 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 								turns = session.RecentTurnsWithTrace(format, realSess.ID, realSess.File, realSess.Database, realSess.Isolated, limit)
 							} else {
 								turns = session.RecentTextForSession(format, realSess.ID, realSess.File, limit, false)
+							}
+							if !includeStatus {
+								return turns, session.LiveStatus{}, nil
 							}
 							ls := s.localLiveStatus(cfg, m, realSess, sessions)
 							return turns, ls, nil
@@ -1661,6 +1675,9 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 			return fmt.Errorf("%w: invalid resume arguments: %v", ErrInvalidInput, err)
 		}
 	}
+	if live.CodexWriterBusy(h, sess.File, sess.ID) {
+		return ErrSessionInUse
+	}
 	cmd, dir, err := buildResumeCommandWithModel(cfg, h, sess, opts.Model, opts.Yolo, opts.Args)
 	if err != nil {
 		return err
@@ -2026,15 +2043,68 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 
 // SendOptions delivers text or an interrupt signal to a live Session.
 type SendOptions struct {
+	RequestID string `json:"request_id,omitempty"`
 	ID        string `json:"id"`
 	Text      string `json:"text,omitempty"`
 	Enter     bool   `json:"enter"`
 	Interrupt bool   `json:"interrupt,omitempty"`
 }
 
+type sendReceipt struct {
+	id        string
+	enter     bool
+	interrupt bool
+	textHash  [32]byte
+	staged    bool
+	expires   time.Time
+}
+
 // Send delivers text or Ctrl-C to a running Session through its multiplexer
 // (or forwards over SSH for a configured remote peer Session).
 func (s *Service) Send(ctx context.Context, opts SendOptions) error {
+	if opts.RequestID == "" {
+		return s.deliverInput(ctx, opts)
+	}
+	token, err := uuid.Parse(opts.RequestID)
+	if err != nil || token == uuid.Nil {
+		return fmt.Errorf("%w: invalid send request ID", ErrInvalidInput)
+	}
+	unlock := s.lockSession("send/" + token.String())
+	defer unlock()
+	want := sendReceipt{id: opts.ID, enter: opts.Enter, interrupt: opts.Interrupt, textHash: sha256.Sum256([]byte(opts.Text))}
+	now := time.Now()
+	s.sessLockMu.Lock()
+	if s.sendReceipts == nil {
+		s.sendReceipts = make(map[uuid.UUID]sendReceipt)
+	}
+	for key, rec := range s.sendReceipts {
+		if !rec.expires.After(now) {
+			delete(s.sendReceipts, key)
+		}
+	}
+	got, found := s.sendReceipts[token]
+	s.sessLockMu.Unlock()
+	if found {
+		if got.id != want.id || got.enter != want.enter || got.interrupt != want.interrupt || got.textHash != want.textHash {
+			return fmt.Errorf("%w: send request ID already used for different input", ErrInvalidInput)
+		}
+		if got.staged {
+			return mux.ErrTextStaged
+		}
+		return nil
+	}
+	err = s.deliverInput(ctx, opts)
+	if err == nil || errors.Is(err, mux.ErrTextStaged) {
+		want.staged = err != nil
+		want.expires = time.Now().Add(5 * time.Minute)
+		s.sessLockMu.Lock()
+		s.sendReceipts[token] = want
+		s.sessLockMu.Unlock()
+	}
+	return err
+}
+
+func (s *Service) deliverInput(ctx context.Context, opts SendOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -231,7 +231,7 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 	case "tags":
 		return tagsCell(s.Labels, w)
 	case "model":
-		m := shortModel(s.Model)
+		m := sessionModelLabel(s)
 		if m == "?" || strings.HasPrefix(m, "<") {
 			return ANSI("2", m)
 		}
@@ -302,7 +302,7 @@ func (c column) text(s session.Session, m RowMeta) string {
 	case "tags":
 		return strings.Join(s.Labels, " ")
 	case "model":
-		return shortModel(s.Model)
+		return sessionModelLabel(s)
 	case "effort":
 		return s.Effort
 	case "dir":
@@ -1382,6 +1382,13 @@ func title(s session.Session) string {
 		return Clip(s.Title, 80)
 	}
 	return "(no title)"
+}
+
+func sessionModelLabel(s session.Session) string {
+	if s.ModelProvider != "" {
+		return s.ModelProvider + " / " + shortModel(s.Model)
+	}
+	return shortModel(s.Model)
 }
 
 func shortModel(m string) string {

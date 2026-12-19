@@ -204,7 +204,8 @@ func TestPeerTurnsRouteOnlyToNamedOwner(t *testing.T) {
 	host := config.Host{Name: "fixture", Transport: "ssh -tt fixture"}
 	cfg := config.Config{Mux: "none", Hosts: []config.Host{host}}
 	svc := New(Options{LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
-		return []session.Session{{Details: session.Details{ID: "shared"}}}
+		t.Error("a remote transcript lookup indexed local sessions")
+		return nil
 	}, FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
 		return wire.Report{SchemaVersion: wire.SchemaVersion, Sessions: []wire.Session{{Details: session.Details{ID: "shared"}}}}, nil
 	}})
@@ -1134,7 +1135,7 @@ func TestRelayDispatchPinsResolvedAliasConn(t *testing.T) {
 	if err := svc.relayUpdateMeta(t.Context(), host, remoteID, MetaPatch{}, gotConn); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("relayUpdateMeta stale conn err = %v, want ErrNotFound", err)
 	}
-	if _, _, _, _, err := svc.relayTurns(t.Context(), host, remoteID, 10, false, gotConn); !errors.Is(err, ErrNotFound) {
+	if _, _, _, _, err := svc.relayTurns(t.Context(), host, remoteID, 10, false, true, gotConn); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("relayTurns stale conn err = %v, want ErrNotFound", err)
 	}
 	if _, _, err := svc.relayExportIR(t.Context(), host, remoteID, gotConn); !errors.Is(err, ErrNotFound) {

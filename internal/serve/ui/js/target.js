@@ -1,4 +1,4 @@
-import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionPath, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acknowledgeSession, focusHostSession, refreshSnapshot, restoreTarget, toggleArchiveSelected, toggleYoloBySession, yankSessionID } from "./sessions.js";
 import { startDrag } from "./events.js";
 import { closeModal, confirmKillSelected, openForkSessionModal, openMoveSessionModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
@@ -414,6 +414,9 @@ export async function openSessionWorkspace(s, opts = {}) {
     args: opts.args,
   });
   S.target = T;
+  if (S.previewKey === key && S.previewTurns.length) {
+    ensurePaneTurnState(synthLayout.panes[0]).turns = S.previewTurns.slice();
+  }
   ensureTargetControlWS(T);
   if (!opts.fromURL) {
     syncBrowserURL(sessionRouteURL(s, opts.forceTerminal ? "pty" : ""), !!opts.replaceURL);
@@ -1532,11 +1535,14 @@ function upgradePaneSessionIdentity(pane, resolvedKey) {
 
 export function reconcileTargetPanesFromSnapshot() {}
 
-export async function loadPaneTurns(pane, showSpinner = false) {
+export async function loadPaneTurns(pane, showSpinner = false, updated = false) {
   const T = S.target;
   if (!T || !pane || !pane.session_id) return;
   const st = ensurePaneTurnState(pane);
-  if (!showSpinner && st.inFlight) return;
+  if (st.inFlight) {
+    if (updated) st.refreshPending = true;
+    return;
+  }
   const seq = ++st.reqSeq;
   st.inFlight = true;
   if (showSpinner && !st.turns.length) {
@@ -1545,6 +1551,13 @@ export async function loadPaneTurns(pane, showSpinner = false) {
     renderPaneSurface(pane);
   }
   try {
+    if (!st.loaded && !st.turns.length) {
+      const first = await api(sessionPath(paneSession(pane), "/turns?limit=24&tools=0&status=0"));
+      if (S.target !== T || T.paneTurns[pane.pane_id] !== st || st.reqSeq !== seq) return;
+      st.turns = first.turns || [];
+      st.loading = false;
+      renderPaneSurface(pane);
+    }
     const data = await api(sessionPath(paneSession(pane), "/turns?limit=80&tools=1"));
     if (S.target !== T || T.paneTurns[pane.pane_id] !== st || st.reqSeq !== seq) return;
     if (data.resolved_id && data.resolved_id !== sessionKey(paneSession(pane))) {
@@ -1588,7 +1601,13 @@ export async function loadPaneTurns(pane, showSpinner = false) {
     st.error = err.message;
     renderPaneSurface(pane);
   } finally {
-    if (st.reqSeq === seq) st.inFlight = false;
+    if (st.reqSeq === seq) {
+      st.inFlight = false;
+      if (st.refreshPending && S.target === T && T.paneTurns[pane.pane_id] === st) {
+        st.refreshPending = false;
+        loadPaneTurns(pane);
+      }
+    }
   }
 }
 
@@ -1815,7 +1834,7 @@ export function openMobileTargetMenu() {
   const harness = (sess && sess.harness) || (ap && ap.harness) || (ap && ap.kind === "shell" ? "shell" : "");
   const title = (sess ? displayName(sess) : "") || (ap && (ap.title || ap.cmd)) || layout.label || "Session";
   const cwd = (sess && sess.dir) || (ap && ap.cwd) || "";
-  const model = (sess && sess.model) || "";
+  const model = sess?.model || sess?.model_provider ? sessionModelLabel(sess) : "";
   const hasCtx = Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
   const ctxPct = (sess && sess.ctx_pct) || 0;
   const ctxCls = ctxPct >= 85 ? "crit" : ctxPct >= 60 ? "warn" : "";
@@ -2455,7 +2474,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
   const ctxWidget = hasCtx
     ? `<span class="chat-ctx-bar" title="Context window usage: ${ctxPct}%${esc(ctxDetail)}"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span>`
     : "";
-  const modelChip = sess && sess.model ? `<span class="pv-model-chip" title="Active model: ${esc(sess.model)}">${esc(sess.model)}</span>` : "";
+  const modelChip = sess?.model || sess?.model_provider ? `<span class="pv-model-chip" title="Configured model">${esc(sessionModelLabel(sess))}</span>` : "";
   const sessYoloPending = sess ? yoloPendingMode(sess) : "";
   const yoloBtn = sess && pane.kind === "agent" && !S.readOnly
     ? `<button type="button" class="pane-chip yolo-icon-btn${sessYoloPending ? " is-pending" : (sess.yolo ? " active-yolo" : "")}" data-act="yolo" title="${sessYoloPending ? (sessYoloPending === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…") : (sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable")}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>`
@@ -3040,9 +3059,9 @@ export function buildPaneSurfaceDOM(body, pane) {
     if (e.key === "Escape") {
       e.preventDefault();
       ta.blur();
-    } else if (e.key === "Enter" && !e.shiftKey) {
+    } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      body.querySelector(".surf-cmd").requestSubmit();
+      if (!e.repeat) body.querySelector(".surf-cmd").requestSubmit();
     }
   });
 
@@ -3114,6 +3133,7 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   if (!canInteractSession(sess)) return;
   const st = ensurePaneTurnState(pane);
   const queuedSend = isSessionActiveWorking(sess, st.liveStatus);
+  const priorUsers = countUserTurns(st.turns, normQueueText(text));
   const prevAttachments = Array.isArray(st.attachments) ? st.attachments : [];
   st.attachments = [];
   st.draft = "";
@@ -3127,28 +3147,39 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
   let keptOnFailure = false;
   try {
     let resumedFromDormant = false;
-    if (sess.state !== "live" && (pane.session || sess.state !== undefined)) {
+    const send = () => sendSessionText(sess, text);
+    try {
+      await send();
+    } catch (err) {
+      if (err.httpStatus !== 404 || sess.state === "live" || !pane.session) throw err;
       await api(sessionPath(sess, "/resume"), {
         method: "POST",
         body: JSON.stringify({ no_focus: true }),
       });
       resumedFromDormant = true;
-      await new Promise((r) => setTimeout(r, 900));
+      for (const delay of [0, 200, 500, 900]) {
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (S.target !== T || T.paneTurns[pane.pane_id] !== st) throw new Error("Send cancelled after leaving the session");
+        try {
+          await send();
+          break;
+        } catch (retryError) {
+          if (retryError.httpStatus !== 404 || delay === 900) throw retryError;
+        }
+      }
     }
-    await api(sessionPath(sess, "/send"), {
-      method: "POST",
-      body: JSON.stringify({ text, enter: true }),
-    });
     if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
     if (queuedSend) {
       if (!Array.isArray(st.localQueued)) st.localQueued = [];
       const nt = normQueueText(text);
       const priorQueued = st.localQueued.filter((q) => normQueueText(q?.text) === nt).length;
-      st.localQueued.push({ text: text.trim(), sentAt: Date.now(), priorUsers: countUserTurns(st.turns, nt) + priorQueued });
+      st.localQueued.push({ text: text.trim(), sentAt: Date.now(), priorUsers: priorUsers + priorQueued });
       flash("Queued follow-up message");
     } else {
       st.stickToBottom = true;
-      st.turns.push({ role: "user", text, time: new Date().toISOString() });
+      if (countUserTurns(st.turns, normQueueText(text)) === priorUsers) {
+        st.turns.push({ role: "user", text, time: new Date().toISOString() });
+      }
       st.workingSince = Date.now();
       if (!st.liveStatus) {
         st.liveStatus = {
@@ -3167,7 +3198,7 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
       }
     }, 700);
   } catch (err) {
-    if (S.target === T && T.paneTurns[pane.pane_id] === st) {
+    if (err.code !== "text_staged" && S.target === T && T.paneTurns[pane.pane_id] === st) {
       keptOnFailure = true;
       st.attachments = prevAttachments.concat(st.attachments || []);
       const liveTa = T.tileEls[pane.pane_id]?.querySelector(".surf-cmd-in") || (ta && ta.isConnected ? ta : null);
@@ -3548,7 +3579,7 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   wrap.dataset.canStop = canStop ? "1" : "0";
   const mobMeta = wrap.querySelector(".surf-mob-meta");
   if (mobMeta) {
-    const metaLabel = (sess && sess.model) || (sess && sess.harness) || pane.harness || "";
+    const metaLabel = sess?.model || sess?.model_provider ? sessionModelLabel(sess) : (sess?.harness || pane.harness || "");
     const hasCtx = Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
     const metaText = hasCtx && metaLabel ? `${metaLabel} · ${sess.ctx_pct || 0}%` : metaLabel;
     if (mobMeta.textContent !== metaText) mobMeta.textContent = metaText;

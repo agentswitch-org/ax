@@ -3,6 +3,7 @@ package serve
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io/fs"
@@ -30,6 +31,7 @@ type stubMux struct {
 	focused     []string
 	focusedLocs []mux.Location
 	opened      []string
+	sendErr     error
 	sent        []string
 	closed      []string
 	moved       []string
@@ -64,7 +66,7 @@ func (f *stubMux) Send(id, text string, _ bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sent = append(f.sent, id+":"+text)
-	return nil
+	return f.sendErr
 }
 func (f *stubMux) Interrupt(string) error      { return nil }
 func (f *stubMux) PaneTail(string, int) string { return "" }
@@ -748,4 +750,99 @@ func TestServeTurnsIncludesStructuredTraceAndLiveGuts(t *testing.T) {
 func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestMobileSendRetryAndStagedDelivery(t *testing.T) {
+	srv, fm, _, _ := newTestServer(t, false)
+	var logs bytes.Buffer
+	srv.logger = newServerLogger(LogLevelInfo, &logs)
+	send := func(token, msg string) (int, string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"text": msg, "request_id": token})
+		req := httptest.NewRequest("POST", "/api/v1/sessions/s1/send", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, req)
+		return res.Code, res.Body.String()
+	}
+	const token = "00000000-0000-4000-8000-000000000048"
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if code, body := send(token, "hello"); code != 200 {
+				t.Errorf("send = %d %s", code, body)
+			}
+		})
+	}
+	wg.Wait()
+	if code, _ := send(token, "changed"); code != 400 {
+		t.Fatalf("conflicting retry = %d", code)
+	}
+	if code, _ := send("00000000-0000-4000-8000-000000000049", "hello"); code != 200 {
+		t.Fatalf("new submission = %d", code)
+	}
+	if len(fm.sent) != 2 {
+		t.Fatalf("delivered %d times", len(fm.sent))
+	}
+	fm.sendErr = mux.ErrTextStaged
+	for range 2 {
+		code, body := send("00000000-0000-4000-8000-000000000050", "staged")
+		if code != 409 || !strings.Contains(body, `"code":"text_staged"`) {
+			t.Fatalf("staged = %d %s", code, body)
+		}
+	}
+	if !strings.Contains(logs.String(), "text_staged") || strings.Contains(logs.String(), token) || strings.Contains(logs.String(), "hello") {
+		t.Fatalf("unexpected diagnostics: %s", logs.String())
+	}
+	if len(fm.sent) != 3 {
+		t.Fatalf("partial send was replayed: %d", len(fm.sent))
+	}
+}
+
+func TestCompressedHistoryAndAssetRevalidation(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, false)
+	req := httptest.NewRequest("GET", "/api/v1/sessions/s1/turns?tools=0&status=0", nil)
+	req.Header.Set("Accept-Encoding", "br, gzip")
+	res := httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	if res.Code != 401 {
+		t.Fatalf("unauthenticated history = %d", res.Code)
+	}
+	req.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+	res = httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	if res.Code != 200 || res.Header().Get("Content-Encoding") != "gzip" || !strings.Contains(res.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("compressed history: %d %v", res.Code, res.Header())
+	}
+	r, err := gzip.NewReader(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var history struct {
+		Turns  []session.Turn
+		Status *session.LiveStatus `json:"live_status"`
+	}
+	if err := json.NewDecoder(r).Decode(&history); err != nil || len(history.Turns) == 0 || history.Status != nil {
+		t.Fatalf("history %+v: %v", history, err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip;q=0, br")
+	res = httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	if res.Code != 200 || res.Header().Get("Content-Encoding") != "" {
+		t.Fatal("unexpected encoding")
+	}
+	req = httptest.NewRequest("GET", "/assets/js/target.js", nil)
+	res = httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	tag := res.Header().Get("ETag")
+	if tag == "" || res.Code != 200 {
+		t.Fatalf("asset = %d %q", res.Code, tag)
+	}
+	req.Header.Set("If-None-Match", tag)
+	res = httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	if res.Code != 304 || res.Body.Len() != 0 {
+		t.Fatal("asset was sent twice")
+	}
 }

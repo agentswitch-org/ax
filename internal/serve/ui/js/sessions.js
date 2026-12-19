@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, shortModel, statusHTML, statusRank, stripCompositeJS, syncUIPrefsFromSnapshot, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
@@ -1191,7 +1191,7 @@ export function renderPreview() {
   const q = ((S.mode === "search" || S.committedMode === "search") ? S.query.trim() : "");
   const title = esc(displayName(s));
   const hPill = `<span class="h-badge ${harnessClass(s.harness)}" title="Harness: ${esc(s.harness || "")}">${esc(s.harness)}</span>`;
-  const modelChip = s.model ? `<span class="pv-model-chip" title="Model: ${esc(s.model)}">${esc(s.model)}</span>` : "";
+  const modelChip = s.model || s.model_provider ? `<span class="pv-model-chip" title="Configured model">${esc(sessionModelLabel(s))}</span>` : "";
   const yoloPend = yoloPendingMode(s);
   const yoloChip = yoloPend
     ? `<span class="pv-yolo-chip is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO…</span>`
@@ -1408,6 +1408,7 @@ export function recomputeAndRender(enterLocation = false) {
 let previewDebounceTimer = null;
 let previewAbortCtrl = null;
 let previewInFlightKey = "";
+let previewRefreshKey = "";
 
 export function scheduleLoadPreview(s, delayMs = 75) {
   const key = sessionKey(s);
@@ -1440,7 +1441,11 @@ export async function loadPreview(s, force = false, silent = false) {
   clearTimeout(previewDebounceTimer);
   previewDebounceTimer = null;
   const switched = S.previewKey !== key;
-  if (!switched && previewInFlightKey === key) return;
+  if (!switched && previewInFlightKey === key) {
+    if (force && silent) previewRefreshKey = key;
+    return;
+  }
+  previewRefreshKey = "";
   if (switched && previewAbortCtrl) {
     try { previewAbortCtrl.abort(); } catch {}
     previewAbortCtrl = null;
@@ -1461,7 +1466,15 @@ export async function loadPreview(s, force = false, silent = false) {
     renderPreview();
   }
   try {
-    const data = await api(sessionPath(s, "/turns?limit=24&tools=1"), ctrl ? { signal: ctrl.signal } : {});
+    const opts = ctrl ? { signal: ctrl.signal } : {};
+    if (switched || !S.previewTurns.length) {
+      const first = await api(sessionPath(s, "/turns?limit=24&tools=0&status=0"), opts);
+      if (S.previewKey !== key || previewAbortCtrl !== ctrl) return;
+      S.previewTurns = first.turns || [];
+      S.previewLoading = false;
+      renderPreview();
+    }
+    const data = await api(sessionPath(s, "/turns?limit=24&tools=1&status=0"), opts);
     if (previewAbortCtrl === ctrl) {
       previewAbortCtrl = null;
       previewInFlightKey = "";
@@ -1491,6 +1504,11 @@ export async function loadPreview(s, force = false, silent = false) {
     if (!silent || switched) {
       S.previewError = err.message;
       renderPreview();
+    }
+  } finally {
+    if (previewRefreshKey === key && S.previewKey === key && !previewInFlightKey) {
+      previewRefreshKey = "";
+      loadPreview(s, true, true);
     }
   }
 }
@@ -2331,7 +2349,7 @@ export function openMobileSessionActions(ri) {
     ] : []),
   ];
   const metaBits = [];
-  if (s.model) metaBits.push(`<span class="mob-meta-item">${esc(s.model)}</span>`);
+  if (s.model || s.model_provider) metaBits.push(`<span class="mob-meta-item">${esc(sessionModelLabel(s))}</span>`);
   if (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) {
     metaBits.push(`<span class="mob-meta-item">ctx ${s.ctx_pct || 0}%</span>`);
   }

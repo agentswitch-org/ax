@@ -67,13 +67,18 @@ func prepareCodexIdentity(h config.Harness, p *nativeCommand) {
 		return
 	}
 	items := settings.TUI.Line
-	if slices.Contains(items, "thread-id") {
+	if slices.Contains(items, "thread-id") && slices.Contains(items, "provider") {
 		return
 	}
 	if items == nil {
 		items = []string{"model-with-reasoning", "current-dir"}
 	}
-	items = append([]string{"thread-id"}, items...)
+	if !slices.Contains(items, "thread-id") {
+		items = append([]string{"thread-id"}, items...)
+	}
+	if !slices.Contains(items, "provider") {
+		items = append(items, "provider")
+	}
 	b, _ := json.Marshal(items)
 	p.Argv = append(p.Argv, "-c", "tui.status_line="+string(b))
 }

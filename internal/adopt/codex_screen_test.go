@@ -730,3 +730,35 @@ func TestCodexRoundFortySixLinkedWindowsAndSocketDiscoveryErrors(t *testing.T) {
 		}
 	})
 }
+
+type codexTwoTerminals struct {
+	inventoryMux
+	screens map[string]string
+}
+
+func (m *codexTwoTerminals) ReadScreen(target string) (string, error) {
+	return m.screens[target], nil
+}
+
+func TestLockedResumeLeavesOriginalCodexSessionReachable(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000011"
+	cwd := t.TempDir()
+	previous := codexLoadedThreadsFn
+	t.Cleanup(func() { codexLoadedThreadsFn = previous })
+	codexLoadedThreadsFn = func() []live.CodexLoadedThread {
+		return []live.CodexLoadedThread{{ID: id, Name: "Example thread", Cwd: cwd}}
+	}
+	original := mux.Pane{Agent: "codex", Cwd: cwd, ID: "%1", Locator: "original", Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+	resumed := mux.Pane{Agent: "codex", ID: "%2", Locator: "resumed", Tag: id, SessionID: id, Location: mux.Location{SessionID: "$2", WindowID: "@2"}}
+	for _, panes := range [][]mux.Pane{{original, resumed}, {resumed, original}} {
+		m := &codexTwoTerminals{inventoryMux: inventoryMux{inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}, Panes: panes}}, screens: map[string]string{
+			original.ID: "› Ask a question\n\n──────────────\n  GPT-6.2-Astra xhigh · ~/example · Example thread",
+			resumed.ID:  "This conversation is open in another app\nClose it there and press R to continue here.\n\nr retry   f fork   ←/esc command center   ⌃c/q exit",
+		}}
+		s := session.Session{Details: session.Details{ID: id, Harness: "codex"}}
+		rows, loc, inv, err := Discover(m, []session.Session{s}, map[string]bool{"codex": true})
+		if err != nil || len(rows) != 1 || loc[id] != original.Locator || inv.LiveSessions[id].ID != original.ID {
+			t.Fatalf("session locations %v, rows %d, error %v", loc, len(rows), err)
+		}
+	}
+}

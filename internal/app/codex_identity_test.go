@@ -28,7 +28,7 @@ func TestCodexIdentityKeepsConfiguredItems(t *testing.T) {
 		}
 		p := nativeCommand{Argv: tc.argv, Dir: filepath.Join(home, "project")}
 		prepareCodexIdentity(config.Harness{Format: "codex"}, &p)
-		if got := strings.Contains(strings.Join(p.Argv, " "), `["thread-id","model","context-used"]`); got != tc.want {
+		if got := strings.Contains(strings.Join(p.Argv, " "), `["thread-id","model","context-used","provider"]`); got != tc.want {
 			t.Fatal(p.Argv)
 		}
 	}

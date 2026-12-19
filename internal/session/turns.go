@@ -1,9 +1,11 @@
 package session
 
 import (
+	"bufio"
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 )
 
 type NormTurn struct {
@@ -49,7 +51,6 @@ func walkNormTurns(format, path string, since int, textOnly bool, emit func(Norm
 }
 
 func walkNormTurnsOffset(format, path string, since int, offset int64, textOnly bool, emit func(NormTurn), includeTools ...bool) (int, int64) {
-	tools := len(includeTools) > 0 && includeTools[0]
 	f, err := os.Open(path)
 	if err != nil {
 		return since, offset
@@ -66,6 +67,48 @@ func walkNormTurnsOffset(format, path string, since int, offset int64, textOnly 
 			startCursor = since
 		}
 	}
+	return readNormJSONL(f, format, since, startCursor, offset, textOnly, emit, includeTools...)
+}
+
+func recentJSONLText(format, path string, limit int, includeTools ...bool) []Turn {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	end := info.Size()
+	var turns []Turn
+	for window := int64(128 << 10); end > 0 && len(turns) < limit; window = min(window*4, info.Size()) {
+		start := max(0, end-window)
+		offset := max(0, start-1)
+		reader := bufio.NewReaderSize(io.NewSectionReader(f, offset, end-offset), 64<<10)
+		if start > 0 {
+			for {
+				fragment, err := reader.ReadSlice('\n')
+				offset += int64(len(fragment))
+				if err != bufio.ErrBufferFull {
+					break
+				}
+			}
+			if offset == end {
+				continue
+			}
+		}
+		chunk := recentTextTurns(limit-len(turns), func(emit func(NormTurn)) {
+			readNormJSONL(reader, format, 0, 0, 0, true, emit, includeTools...)
+		})
+		turns = slices.Concat(chunk, turns)
+		end = offset
+	}
+	return turns
+}
+
+func readNormJSONL(f io.Reader, format string, since, startCursor int, offset int64, textOnly bool, emit func(NormTurn), includeTools ...bool) (int, int64) {
+	tools := len(includeTools) > 0 && includeTools[0]
 	switch format {
 	case "antigravity":
 		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r antigravityRecord) NormTurn { return r.turn() })

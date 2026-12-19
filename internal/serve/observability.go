@@ -462,6 +462,7 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+	errorCode   string
 	hijacked    bool
 }
 

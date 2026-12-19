@@ -65,11 +65,14 @@ const (
 )
 
 const (
-	ErrCodeNotFound     = "not_found"
-	ErrCodeInvalidInput = "invalid_input"
-	ErrCodeAmbiguous    = "ambiguous"
-	ErrCodeNoMux        = "no_mux"
-	ErrCodeInternal     = "internal"
+	ErrCodeNotFound         = "not_found"
+	ErrCodeInvalidInput     = "invalid_input"
+	ErrCodeAmbiguous        = "ambiguous"
+	ErrCodeNoMux            = "no_mux"
+	ErrCodeInternal         = "internal"
+	ErrCodeThreadUnverified = "thread_unverified"
+	ErrCodeTextStaged       = "text_staged"
+	ErrCodeSessionInUse     = "session_in_use"
 )
 
 type Frame struct {
@@ -109,6 +112,7 @@ type TurnsReq struct {
 	SessionID    string `json:"session_id"`
 	Limit        int    `json:"limit"`
 	IncludeTools bool   `json:"include_tools"`
+	HistoryOnly  bool   `json:"history_only,omitempty"`
 }
 
 type TurnsRes struct {
@@ -118,6 +122,7 @@ type TurnsRes struct {
 }
 
 type SendReq struct {
+	RequestID string `json:"request_id,omitempty"`
 	SessionID string `json:"session_id"`
 	Text      string `json:"text,omitempty"`
 	Enter     bool   `json:"enter"`

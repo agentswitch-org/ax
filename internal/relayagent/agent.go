@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/peerlink"
@@ -514,7 +515,7 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		if err := validateLocalSessionID(req.SessionID, false); err != nil {
 			return nil, err
 		}
-		turns, ls, err := svc.TurnsWithStatus(ctx, req.SessionID, req.Limit, req.IncludeTools)
+		turns, ls, err := svc.ReadTurns(ctx, req.SessionID, req.Limit, req.IncludeTools, !req.HistoryOnly)
 		if err != nil {
 			return nil, rpcErr(err)
 		}
@@ -532,12 +533,18 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		if err := validateLocalSessionID(req.SessionID, false); err != nil {
 			return nil, err
 		}
-		return nil, rpcErr(svc.Send(ctx, service.SendOptions{
+		sendErr := svc.Send(ctx, service.SendOptions{
+			RequestID: req.RequestID,
 			ID:        req.SessionID,
 			Text:      req.Text,
 			Enter:     req.Enter,
 			Interrupt: req.Interrupt,
-		}))
+		})
+		if sendErr != nil {
+			code, _ := service.ClassifyServiceErr(sendErr)
+			axlog.Printf("relay send failed: reason=%s", code)
+		}
+		return nil, rpcErr(sendErr)
 
 	case peerlink.MethodLaunch:
 		var req peerlink.LaunchReq

@@ -911,7 +911,12 @@ export async function api(path, opts = {}) {
   if (res.status === 401 && path !== "/api/v1/auth" && path !== "/api/v1/health") {
     showAuthGate(S.authMethods);
   }
-  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  if (!res.ok) {
+    const error = new Error(data.error || ("HTTP " + res.status));
+    error.code = data.code;
+    error.httpStatus = res.status;
+    throw error;
+  }
   return data;
 }
 
@@ -973,6 +978,11 @@ export function ageClass(iso) {
   return "c-dimmer";
 }
 
+export function sessionModelLabel(s) {
+  const model = shortModel(s?.model);
+  return s?.model_provider ? `${s.model_provider} / ${model}` : model;
+}
+
 export function shortModel(m) {
   if (!m) return "?";
   return m.replace(/^claude-/, "").replace(/-\d{8}$/, "");
@@ -1002,6 +1012,32 @@ export function sessionPath(s, suffix = "") {
   const rawId = peer && key.startsWith(peer + "/") ? key.slice(peer.length + 1) : (s?.id || key);
   const host = peer ? `${suffix.includes("?") ? "&" : "?"}host=${encodeURIComponent(peer)}` : "";
   return `/api/v1/sessions/${encodeURIComponent(rawId)}${suffix}${host}`;
+}
+
+const uncertainSends = new Map();
+
+export async function sendSessionText(s, text) {
+  const path = sessionPath(s, "/send");
+  const now = Date.now();
+  for (const [key, prior] of uncertainSends) {
+    if (prior.expires <= now) uncertainSends.delete(key);
+  }
+  const prior = uncertainSends.get(path);
+  const request = prior?.text === text ? prior : {
+    text,
+    id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+    expires: now + 240000,
+  };
+  try {
+    await api(path, {
+      method: "POST",
+      body: JSON.stringify({ text, enter: true, request_id: request.id }),
+    });
+    if (uncertainSends.get(path) === prior) uncertainSends.delete(path);
+  } catch (err) {
+    if (!err.httpStatus || err.httpStatus >= 500) uncertainSends.set(path, request);
+    throw err;
+  }
 }
 
 export function sessionMediaURL(s, filePath) {
@@ -1168,7 +1204,7 @@ export function cellPlainText(colKey, s) {
     case "name": return displayName(s);
     case "run": return s.group || "";
     case "tags": return (s.labels || []).join(" ");
-    case "model": return shortModel(s.model);
+    case "model": return sessionModelLabel(s);
     case "effort": return s.effort || "";
     case "opened": return s.last_opened ? ageOf(s.last_opened) : "?";
     case "age": return ageOf(s.last || s.created);
@@ -1226,7 +1262,7 @@ export function cellHTML(colKey, s, w) {
     case "run": return esc(s.group || "");
     case "tags": return (s.labels || []).map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join(" ");
     case "model": {
-      const m = shortModel(s.model);
+      const m = sessionModelLabel(s);
       return m === "?" ? `<span class="c-dimmer">?</span>` : `<span class="c-dim">${esc(m)}</span>`;
     }
     case "effort": return esc(s.effort || "");
@@ -1311,7 +1347,7 @@ export function cellTooltip(colKey, s) {
     case "name": return displayName(s) + (s.title && s.name && s.title !== s.name ? `\nTitle: ${s.title}` : "");
     case "run": return s.group ? `Run group: ${s.group}` : "";
     case "tags": return (s.labels && s.labels.length) ? `Tags: ${s.labels.join(", ")}` : "";
-    case "model": return s.model ? `Model: ${s.model}` : "Model unknown";
+    case "model": return s.model_provider || s.model ? sessionModelLabel(s) : "Model unknown";
     case "effort": return s.effort ? `Reasoning effort: ${s.effort}` : "";
     case "opened": return s.last_opened ? `Last opened: ${new Date(s.last_opened).toLocaleString()}` : "Never opened via ax";
     case "age": {

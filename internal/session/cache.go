@@ -8,7 +8,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
-const cacheVersion = 22
+const cacheVersion = 23
 
 type cacheEntry struct {
 	UsageMTime   int64      `json:"u,omitempty"`

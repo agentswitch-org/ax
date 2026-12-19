@@ -78,3 +78,49 @@ func TestPreviewToolOutputKeepsTranscriptAPIsUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestRecentTextAcrossLongRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "thread.jsonl")
+	record := func(text string) string {
+		return `{"type":"response_item","payload":{"type":"message","role":"assistant","content":"` + text + `"}}` + "\n"
+	}
+	large := strings.Repeat("x", 600000)
+	if err := os.WriteFile(path, []byte(record("first")+record(large)+record("last")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for limit := 1; limit <= 4; limit++ {
+		want := []string{"first", large, "last"}[max(0, 3-limit):]
+		got := RecentText("codex", path, limit)
+		if len(got) != len(want) {
+			t.Fatalf("limit %d: got %d", limit, len(got))
+		}
+		for i := range want {
+			if got[i].Text != want[i] {
+				t.Fatalf("limit %d: incomplete turn %d", limit, i)
+			}
+		}
+	}
+}
+
+func BenchmarkRecentCodexHistory(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "history.jsonl")
+	msg := `{"type":"response_item","payload":{"type":"message","role":"assistant","content":"` + strings.Repeat("A", 1024) + `"}}` + "\n"
+	if err := os.WriteFile(path, []byte(strings.Repeat(msg, 16384)), 0600); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("full_scan", func(b *testing.B) {
+		for b.Loop() {
+			got := recentTextTurns(24, func(emit func(NormTurn)) { walkNormTurns("codex", path, 0, true, emit) })
+			if len(got) != 24 {
+				b.Fatal(len(got))
+			}
+		}
+	})
+	b.Run("recent_window", func(b *testing.B) {
+		for b.Loop() {
+			if got := RecentText("codex", path, 24); len(got) != 24 {
+				b.Fatal(len(got))
+			}
+		}
+	})
+}

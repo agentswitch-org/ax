@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -775,6 +776,9 @@ esac
 			err := (tmux{}).Send(id, "prompt that must never hit shell", true)
 			if err == nil {
 				t.Fatalf("Send(%s) = nil, want abort error", mutateOn)
+			}
+			if errors.Is(err, ErrTextStaged) != (mutateOn == "if-shell") {
+				t.Fatalf("staged outcome at %s: %v", mutateOn, err)
 			}
 			raw, readErr := os.ReadFile(logFile)
 			if readErr != nil {

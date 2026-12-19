@@ -27,6 +27,7 @@ type Details struct {
 	ID              string    `json:"id"`
 	Dir             string    `json:"dir"`
 	Model           string    `json:"model"`
+	ModelProvider   string    `json:"model_provider,omitempty"`
 	Title           string    `json:"title"`
 	Last            time.Time `json:"last"`
 	InTok           int       `json:"in_tok"`
@@ -690,10 +691,12 @@ type codexRec struct {
 	Timestamp string `json:"timestamp"`
 	Payload   struct {
 		ID, Cwd, Model, Type, Role, Name string
+		ModelProvider                    string `json:"model_provider"`
 		ThreadID                         string `json:"thread_id"`
 		codexPermissionsRecord
 		Settings struct {
-			Model string
+			Model    string
+			Provider string `json:"model_provider_id"`
 			codexPermissionsRecord
 		} `json:"thread_settings"`
 		CallID         string          `json:"call_id"`
@@ -749,6 +752,7 @@ func parseCodexWithState(path string, prev *cacheEntry) parseResult {
 		case "session_meta", "turn_context":
 			if r.Type == "session_meta" && p.ID != "" {
 				s.ID = p.ID
+				s.ModelProvider = p.ModelProvider
 				var source struct {
 					Subagent json.RawMessage `json:"subagent"`
 				}
@@ -774,6 +778,9 @@ func parseCodexWithState(path string, prev *cacheEntry) parseResult {
 			}
 			switch p.Type {
 			case "thread_settings_applied":
+				if p.Settings.Provider != "" {
+					s.ModelProvider = p.Settings.Provider
+				}
 				p.Settings.codexPermissionsRecord.apply(s, stamp)
 				// /model can change settings before another turn_context exists.
 				s.setModel(p.Settings.Model)
@@ -883,9 +890,16 @@ func RecentText(format, path string, n int, includeTools ...bool) []Turn {
 	if n <= 0 {
 		return nil
 	}
+	if format == "grok" {
+		return recentTextTurns(n, func(emit func(NormTurn)) { walkNormTurns(format, path, 0, true, emit, includeTools...) })
+	}
+	return recentJSONLText(format, path, n, includeTools...)
+}
+
+func recentTextTurns(n int, walk func(func(NormTurn))) []Turn {
 	var turns []Turn
 	next := 0
-	walkNormTurns(format, path, 0, true, func(record NormTurn) {
+	walk(func(record NormTurn) {
 		t := Turn{Role: record.Role, Text: record.Text, Time: parseTime(record.Ts)}
 		if len(turns) < n {
 			turns = append(turns, t)
@@ -893,7 +907,7 @@ func RecentText(format, path string, n int, includeTools ...bool) []Turn {
 		}
 		turns[next] = t
 		next = (next + 1) % n
-	}, includeTools...)
+	})
 	if next == 0 {
 		return turns
 	}

@@ -3,8 +3,11 @@
 package serve
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -219,8 +222,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	method := boundedMethod(r.Method)
 	ms := dur.Milliseconds()
 	switch {
+	case rec.errorCode != "" && rec.status < 500:
+		s.logger.Info("http_request", "method", method, "route", route, "status", rec.status, "duration_ms", ms, "reason", rec.errorCode)
 	case rec.status >= 500:
-		s.logger.Error("http_request", "method", method, "route", route, "status", rec.status, "duration_ms", ms)
+		s.logger.Error("http_request", "method", method, "route", route, "status", rec.status, "duration_ms", ms, "reason", rec.errorCode)
 	case rec.status == http.StatusUnauthorized || rec.status == http.StatusForbidden || rec.status == http.StatusTooManyRequests:
 		s.logger.Info("http_auth_rejected", "method", method, "route", route, "status", rec.status, "duration_ms", ms)
 	case route == "/assets" || route == "/manifest.webmanifest" || route == "/api/v1/health":
@@ -352,10 +357,12 @@ func serveAsset(contentType string, data []byte) http.HandlerFunc {
 }
 
 func serveAppAsset(contentType string, data []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	tag := fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(data)
+		w.Header().Set("Cache-Control", "public, no-cache")
+		w.Header().Set("ETag", tag)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 	}
 }
 
@@ -370,9 +377,7 @@ func serveJSModule(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(data)
+	serveAppAsset("application/javascript; charset=utf-8", data)(w, r)
 }
 
 const uiCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -500,7 +505,7 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 		limit = 30
 	}
 	includeTools := q.Get("tools") != "0" && q.Get("tools") != "false"
-	turns, liveStatus, err := s.svc.TurnsWithStatus(r.Context(), id, limit, includeTools)
+	turns, liveStatus, err := s.svc.ReadTurns(r.Context(), id, limit, includeTools, q.Get("status") != "0")
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -512,7 +517,38 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 	if !liveStatus.Empty() {
 		resp["live_status"] = liveStatus
 	}
+	w.Header().Add("Vary", "Accept-Encoding")
+	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		writer, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		if err := json.NewEncoder(writer).Encode(resp); err != nil {
+			s.logger.Warn("turns_response_write", "reason", "encode")
+		}
+		if err := writer.Close(); err != nil {
+			s.logger.Warn("turns_response_write", "reason", "close")
+		}
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func acceptsGzip(headers []string) bool {
+	for _, value := range headers {
+		for _, token := range strings.Split(value, ",") {
+			encoding, parameters, _ := strings.Cut(token, ";")
+			if !strings.EqualFold(strings.TrimSpace(encoding), "gzip") {
+				continue
+			}
+			if parameters == "" {
+				return true
+			}
+			key, weight, ok := strings.Cut(strings.TrimSpace(parameters), "=")
+			q, err := strconv.ParseFloat(strings.TrimSpace(weight), 64)
+			return ok && strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && q > 0 && q <= 1
+		}
+	}
+	return false
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -720,6 +756,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		RequestID string `json:"request_id,omitempty"`
 		Text      string `json:"text"`
 		Enter     *bool  `json:"enter"`
 		Interrupt bool   `json:"interrupt"`
@@ -733,6 +770,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		enter = *body.Enter
 	}
 	err := s.svc.Send(r.Context(), service.SendOptions{
+		RequestID: body.RequestID,
 		ID:        requestSessionKey(r),
 		Text:      body.Text,
 		Enter:     enter,
@@ -953,7 +991,13 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 }
 
 func writeServiceErr(w http.ResponseWriter, err error) {
+	code, _ := service.ClassifyServiceErr(err)
+	if rec, ok := w.(*statusRecorder); ok {
+		rec.errorCode = code
+	}
 	switch {
+	case errors.Is(err, mux.ErrTextStaged), errors.Is(err, mux.ErrThreadUnverified), errors.Is(err, service.ErrSessionInUse):
+		writeJSON(w, http.StatusConflict, map[string]string{"code": code, "error": err.Error()})
 	case errors.Is(err, service.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, service.ErrInvalidInput), errors.Is(err, service.ErrAmbiguousID):

@@ -433,6 +433,12 @@ func mapRelayErr(action, host string, err error) error {
 			return fmt.Errorf("%w: %s", ErrInvalidInput, re.Message)
 		case peerlink.ErrCodeAmbiguous:
 			return fmt.Errorf("%w: %s", ErrAmbiguousID, re.Message)
+		case peerlink.ErrCodeThreadUnverified:
+			return mux.ErrThreadUnverified
+		case peerlink.ErrCodeTextStaged:
+			return mux.ErrTextStaged
+		case peerlink.ErrCodeSessionInUse:
+			return ErrSessionInUse
 		case peerlink.ErrCodeNoMux:
 			return fmt.Errorf("%w: %s", ErrNoMux, re.Message)
 		default:
@@ -453,6 +459,12 @@ func ClassifyServiceErr(err error) (string, string) {
 		return "", ""
 	}
 	switch {
+	case errors.Is(err, mux.ErrTextStaged):
+		return peerlink.ErrCodeTextStaged, err.Error()
+	case errors.Is(err, mux.ErrThreadUnverified):
+		return peerlink.ErrCodeThreadUnverified, err.Error()
+	case errors.Is(err, ErrSessionInUse):
+		return peerlink.ErrCodeSessionInUse, err.Error()
 	case errors.Is(err, ErrNotFound):
 		return peerlink.ErrCodeNotFound, err.Error()
 	case errors.Is(err, ErrInvalidInput):
@@ -542,7 +554,7 @@ func (s *Service) relayRefreshNow(ctx context.Context, host string, expectedConn
 	return true
 }
 
-func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, includeTools bool, expectedConn *peerlink.Conn) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
+func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, includeTools, includeStatus bool, expectedConn *peerlink.Conn) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
 	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return nil, session.LiveStatus{}, "", nil, err
@@ -554,6 +566,7 @@ func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, in
 		SessionID:    id,
 		Limit:        limit,
 		IncludeTools: includeTools,
+		HistoryOnly:  !includeStatus,
 	}, &res)
 	if err != nil {
 		return nil, session.LiveStatus{}, "", nil, mapRelayErr("read peer Session", host, err)
@@ -573,6 +586,7 @@ func (s *Service) relaySend(ctx context.Context, host, id string, opts SendOptio
 	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
 	err = rp.conn.Call(rctx, peerlink.MethodSend, peerlink.SendReq{
+		RequestID: opts.RequestID,
 		SessionID: id,
 		Text:      opts.Text,
 		Enter:     opts.Enter,

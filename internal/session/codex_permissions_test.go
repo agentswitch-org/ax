@@ -26,3 +26,19 @@ func TestCodexRecordedPermissionMode(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexConfiguredProviderIsIndependentOfModel(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "rollout.jsonl")
+	log := `{"type":"session_meta","payload":{"id":"selected","model_provider":"initial"}}
+{"type":"turn_context","payload":{"model":"example-model"}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"selected","thread_settings":{"model":"example-model","model_provider_id":"on-prem"}}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"other","thread_settings":{"model":"other","model_provider_id":"other"}}}
+`
+	if err := os.WriteFile(file, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := parseCodex(file)
+	if got.ModelProvider != "on-prem" || got.Model != "example-model" {
+		t.Fatalf("provider %q, model %q", got.ModelProvider, got.Model)
+	}
+}

@@ -25,6 +25,10 @@ import (
 
 const submitDelay = 200 * time.Millisecond
 
+var ErrThreadUnverified = errors.New("codex screen does not identify the active thread")
+
+var ErrTextStaged = errors.New("text reached the terminal. Check the conversation and draft before retrying")
+
 type Multiplexer interface {
 	Active() bool
 	HasWindows() bool
@@ -48,6 +52,7 @@ type EndpointOpener interface {
 
 type Pane struct {
 	Agent, AgentName, AgentStatus string
+	CodexOpenElsewhere            bool
 	ScreenModel                   string // structured live footer, not a Session ID
 	ScreenThreadID                string
 	ScreenObserved                bool
@@ -2071,11 +2076,15 @@ func (t tmux) sendChecked(sessionID, expectedSessionID, text string, enter bool,
 		if text != "" {
 			time.Sleep(submitDelay)
 			if err := t.verifySendPane(sessionID, effectiveExpected, strict, p, names, verify); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", ErrTextStaged, err)
 			}
 		}
 		enterCmd := fmt.Sprintf("send-keys -t %s Enter", p.Target())
-		return runGuardedTmuxSend(sessionID, p, enterCmd, "send-keys", "-t", p.Target(), "Enter")
+		err := runGuardedTmuxSend(sessionID, p, enterCmd, "send-keys", "-t", p.Target(), "Enter")
+		if text != "" && err != nil {
+			return fmt.Errorf("%w: %w", ErrTextStaged, err)
+		}
+		return err
 	}
 	return nil
 }

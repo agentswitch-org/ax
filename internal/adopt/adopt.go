@@ -392,6 +392,28 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			samples[t.paneIndex] = results[ti]
 		}
 	}
+	locked := make(map[string]bool)
+	for i, sample := range samples {
+		if sample.lockedElsewhere {
+			locked[nativeID(inv.Scope, inv.Panes[i], "codex")] = true
+		}
+	}
+	for i := range inv.Panes {
+		p := &inv.Panes[i]
+		if !p.CodexOpenElsewhere && (len(locked) == 0 || !locked[nativeID(inv.Scope, *p, "codex")]) {
+			continue
+		}
+		p.CodexOpenElsewhere = true
+		p.SessionVerified = false
+		id := cmp.Or(claimed[p.Locator], p.SessionID, p.Tag)
+		if loc[id] == p.Locator {
+			delete(loc, id)
+		}
+		delete(claimed, p.Locator)
+		delete(claimedPaneID, p.ID)
+		inv.Disassociate(*p, id)
+		p.SessionID, p.Tag = "", ""
+	}
 	md := meta.LoadForIDs(paneMetaIDs)
 
 	seenNativePaneID := map[string]bool{}
@@ -401,6 +423,9 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	}
 	screenByPaneID := map[string]screenObs{}
 	for paneIndex, p := range inv.Panes {
+		if p.CodexOpenElsewhere {
+			continue
+		}
 		name := p.Harness(names)
 		isCodex := isCodexPane(p, names)
 		if name == "" && isCodex {
@@ -619,7 +644,7 @@ func NativePane(inv *mux.Inventory, key string, names map[string]bool) (mux.Pane
 	if inv != nil {
 		for _, p := range inv.Panes {
 			name := p.Harness(names)
-			if name != "" && p.Location.WindowID != "" && nativeID(inv.Scope, p, name) == key {
+			if !p.CodexOpenElsewhere && name != "" && p.Location.WindowID != "" && nativeID(inv.Scope, p, name) == key {
 				return p, nil
 			}
 		}
@@ -680,6 +705,9 @@ func CodexScreenThreadID(mx mux.Multiplexer, p mux.Pane, names map[string]bool) 
 		return "", err
 	}
 	sample := codexScreen(text)
+	if sample.lockedElsewhere {
+		return "", fmt.Errorf("Codex is displaying a read-only copy of this thread")
+	}
 	resolvedID := sample.threadID
 	if !p.SessionVerified && resolvedID == "" && len(sample.threadTitles) > 0 && p.Cwd != "" {
 		resolvedID = matchCodexLoadedThreadCandidates(fetchCodexLoadedThreads(true), p.Cwd, sample.threadTitles)
@@ -725,7 +753,7 @@ func VerifyPaneSession(mx mux.Multiplexer, p mux.Pane, expectedID string, names 
 		if p.SessionVerified && p.SessionID == expectedID {
 			return nil
 		}
-		return fmt.Errorf("session %q: codex screen does not identify the active thread", expectedID)
+		return fmt.Errorf("session %q: %w", expectedID, mux.ErrThreadUnverified)
 	}
 	if p.SessionID == "" {
 		if mux.IsOpenCodePane(p, names) {
