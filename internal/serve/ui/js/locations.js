@@ -100,22 +100,18 @@ export function availableLocGroups() {
   return dims;
 }
 
-export function cycleLocGroup() {
-  const dims = availableLocGroups();
-  if (dims.length <= 1) {
-    if (S.locGroupBy !== "none") {
-      S.locGroupBy = "none";
-      saveLocGroupBy();
-      recomputeAndRender();
-    }
-    return;
-  }
-  const active = dims.includes(S.locGroupBy) ? S.locGroupBy : "none";
-  const i = dims.indexOf(active);
-  S.locGroupBy = dims[(i + 1) % dims.length];
+export function setLocGroup(group) {
+  if (group === S.locGroupBy || !availableLocGroups().includes(group)) return;
+  S.locGroupBy = group;
   saveLocGroupBy();
   recomputeAndRender();
-  flash(`Locations group: ${locGroupLabel(S.locGroupBy)}`);
+}
+
+export function cycleLocGroup() {
+  const dims = availableLocGroups();
+  const i = Math.max(0, dims.indexOf(S.locGroupBy));
+  setLocGroup(dims[(i + 1) % dims.length]);
+  if (dims.length > 1) flash(`Locations group: ${locGroupLabel(S.locGroupBy)}`);
 }
 
 export function buildLocationRows() {
@@ -517,18 +513,19 @@ export function renderLocations() {
     sortBtn.classList.toggle("active-filter", !!S.locDesc);
     sortBtn.title = S.locDesc ? "Locations sorted Z→A (click or press s for A→Z)" : "Locations sorted A→Z (click or press s for Z→A)";
   }
-  const grpBtn = $("loc-group-btn");
+  const group = $("loc-group");
   const grpDims = availableLocGroups();
   const activeLocGroup = grpDims.includes(S.locGroupBy) ? S.locGroupBy : "none";
-  if (grpBtn) {
-    grpBtn.hidden = grpDims.length <= 1;
-    grpBtn.classList.toggle("active-filter", activeLocGroup !== "none");
-    const grpHTML = `<span class="c-dim">Group</span> <b>${esc(locGroupLabel(activeLocGroup))}</b> <span class="c-dim">▾</span>`;
-    if (grpBtn._lastHTML !== grpHTML) {
-      grpBtn._lastHTML = grpHTML;
-      grpBtn.innerHTML = grpHTML;
+  if (group) {
+    const control = $("loc-group-control");
+    control.hidden = grpDims.length <= 1;
+    control.classList.toggle("active-filter", activeLocGroup !== "none");
+    const options = grpDims.join("|");
+    if (group.dataset.options !== options) {
+      group.replaceChildren(...grpDims.map(dim => new Option(locGroupLabel(dim), dim)));
+      group.dataset.options = options;
     }
-    grpBtn.title = `Group Locations by ${locGroupLabel(activeLocGroup)} (click or press b to cycle)`;
+    if (group.value !== activeLocGroup) group.value = activeLocGroup;
   }
   const hostBar = $("loc-host-bar");
   if (hostBar) {
@@ -578,8 +575,8 @@ export function renderLocations() {
         r.firstGroup ? "is-first-group" : "",
         sel ? (S.focus === "locations" ? "selected-focus" : "selected-blur") : "",
       ].filter(Boolean).join(" ");
-      const hostDot = r.groupDim === "host" && r.hostState
-        ? `<span class="loc-host-dot is-${esc(r.hostState)}" aria-hidden="true"></span>`
+      const hostWarning = r.hostState === "offline" || r.hostState === "checking"
+        ? `<span class="loc-mux-tag">${esc(r.hostState)}</span>`
         : "";
       let gAttn = "";
       if (r.collapsed && r.attn === 2) gAttn = `<span class="attn-dot red" title="Session needs your attention"></span>`;
@@ -588,8 +585,8 @@ export function renderLocations() {
       const rowIdx = i;
       const html = `<div class="${gCls}" role="button" aria-expanded="${!r.collapsed}" title="${esc(tip)}">
         <span class="loc-group-chev" aria-hidden="true">${GROUP_CHEV_SVG}</span>
-        ${hostDot}
         <span class="loc-group-name">${esc(r.label)}</span>
+        ${hostWarning}
         <span class="loc-group-right">
           ${gAttn}
           <span class="loc-group-cnt">${r.count}</span>
@@ -659,7 +656,7 @@ export function renderLocations() {
     const rowIdx = i;
     const html = `<div class="${cls}" title="${esc(rowTip)}">
       ${foldBtn}
-      <span class="loc-icon" style="${r.kind === "live" ? "color:var(--green)" : ""}">${marked ? `<span class="c-mag-b">+</span>` : icon}</span>
+      <span class="loc-icon">${marked ? `<span class="c-mag-b">+</span>` : icon}</span>
       <span class="loc-label ${lblCls}">${esc(r.label)}</span>
       ${countTag}
       ${peerHostTag}

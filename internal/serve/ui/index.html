@@ -14,6 +14,7 @@
 <link id="ax-ui-css" rel="stylesheet" href="/assets/app.css">
 <link rel="modulepreload" href="/assets/js/main.js">
 <link rel="modulepreload" href="/assets/js/state.js">
+<link rel="modulepreload" href="/assets/js/outbox.js">
 <link rel="modulepreload" href="/assets/js/events.js">
 <link rel="modulepreload" href="/assets/js/sessions.js">
 <link rel="modulepreload" href="/assets/js/locations.js">
@@ -79,7 +80,10 @@
           <input id="loc-filter-input" type="text" placeholder="Filter" aria-label="Filter Locations" title="Filter Locations (/ or i)" autocomplete="off" spellcheck="false">
           <button type="button" id="loc-filter-clear" title="Clear Location filter (Esc)" hidden>×</button>
         </div>
-        <button type="button" class="loc-group-pill" id="loc-group-btn" title="Group Locations (b)" hidden></button>
+        <label class="ax-choice" id="loc-group-control" title="Group Locations (b)" hidden>
+          <span class="c-dim">Group</span>
+          <select id="loc-group" aria-label="Group Locations by"></select>
+        </label>
         <button type="button" class="loc-sort-btn" id="loc-sort-btn" title="Sort Locations (s)" aria-label="Sort Locations">↑</button>
       </div>
       <div id="loc-host-bar" hidden></div>

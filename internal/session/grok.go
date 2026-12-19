@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 )
@@ -219,6 +220,33 @@ func readGrokJSON(path string, v any) bool {
 	return json.NewDecoder(f).Decode(v) == nil
 }
 
+// A failed Grok request can end without any agent_message_chunk. Use the
+// final turn_completed event, not retry_state (which can recover or repeat).
+// Only expose the public error message, never the RPC data or agent_result.
+type grokCompletion struct {
+	StopReason string          `json:"stop_reason"`
+	Error      json.RawMessage `json:"error"`
+}
+
+func (c grokCompletion) failure() string {
+	if c.StopReason != "error" {
+		return ""
+	}
+	var rpc struct {
+		Message string
+		Data    struct{ Message string }
+	}
+	if len(c.Error) > 0 && c.Error[0] == '"' {
+		_ = json.Unmarshal(c.Error, &rpc.Message)
+	} else {
+		_ = json.Unmarshal(c.Error, &rpc)
+	}
+	// The outer RPC message is often just "Internal error".
+	msg := cmp.Or(strings.TrimSpace(rpc.Data.Message), strings.TrimSpace(rpc.Message))
+	msg = strings.TrimSpace(strings.Join(strings.FieldsFunc(msg, unicode.IsControl), " "))
+	return cmp.Or(clipTraceBody(msg, 2048), "Grok ended the turn with an unspecified error.")
+}
+
 type grokUpdate struct {
 	Method    string
 	Timestamp int64
@@ -226,10 +254,18 @@ type grokUpdate struct {
 	Params    struct {
 		SessionID string
 		Update    struct {
+			grokCompletion
 			SessionUpdate string
 			Content       struct{ Type, Text string }
 		}
 	}
+}
+
+func (r *grokUpdate) stamp() string {
+	if at := grokStamp(r.Micros, r.Timestamp); !at.IsZero() {
+		return at.Format(time.RFC3339Nano)
+	}
+	return ""
 }
 
 // Join streamed text deltas. Seq stays a physical record cursor so --since
@@ -256,6 +292,9 @@ func grokTurns(r io.Reader, path string, since int, emit func(NormTurn)) int {
 		u := rec.Params.Update
 		if rec.Method == "_x.ai/session/update" && u.SessionUpdate == "turn_completed" {
 			flush()
+			if msg := u.failure(); msg != "" {
+				emit(NormTurn{Seq: dec.Cursor, Role: "error", Text: msg, Ts: rec.stamp()})
+			}
 			continue
 		}
 		if rec.Method != "session/update" {
@@ -277,11 +316,7 @@ func grokTurns(r io.Reader, path string, since int, emit func(NormTurn)) int {
 		if current.Role != role {
 			flush()
 			current.Role = role
-			if rec.Micros > 0 {
-				current.Ts = time.UnixMicro(rec.Micros).UTC().Format(time.RFC3339Nano)
-			} else if rec.Timestamp > 0 {
-				current.Ts = time.Unix(rec.Timestamp, 0).UTC().Format(time.RFC3339)
-			}
+			current.Ts = rec.stamp()
 		}
 		current.Seq = dec.Cursor
 		text.WriteString(u.Content.Text)

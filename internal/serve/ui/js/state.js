@@ -49,12 +49,28 @@ export function groupLabel(g) {
 }
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+function storageKey(key) {
+  return installedApp && key.startsWith("ax_ui_") ? `standalone:${key}` : key;
+}
+
 function readStore(key, fallback = "") {
-  try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+  try { return localStorage.getItem(storageKey(key)) ?? fallback; } catch { return fallback; }
 }
 
 function writeStore(key, val) {
-  try { localStorage.setItem(key, val); } catch {}
+  try { localStorage.setItem(storageKey(key), val); } catch {}
+}
+
+// Home-screen apps can share origin storage with a browser tab. Keep an explicit
+// choice separate from the last server defaults cached by that tab.
+const installedApp = typeof window !== "undefined" &&
+  (window.navigator?.standalone || window.matchMedia?.("(display-mode: standalone)").matches);
+let deviceTheme = null;
+if (installedApp) {
+  try {
+    const saved = JSON.parse(readStore("ax_app_theme", "null"));
+    if (typeof saved?.themeId === "string" && saved.themeId) deviceTheme = saved;
+  } catch { /* Ignore incomplete or invalid storage. */ }
 }
 
 export const S = {
@@ -71,13 +87,13 @@ export const S = {
   conn: "connecting",
   es: null,
   frame: 0,
-  theme: readStore("ax_ui_theme", "dark") || "dark",
-  themeId: readStore("ax_ui_theme_id") || readStore("ax_ui_theme", "dark") || "dark",
-  themeAuto: readStore("ax_ui_theme_auto") === "1",
-  themeRandom: readStore("ax_ui_theme_random") === "1",
+  theme: deviceTheme?.theme || readStore("ax_ui_theme", "dark") || "dark",
+  themeId: deviceTheme?.themeId || readStore("ax_ui_theme_id") || readStore("ax_ui_theme", "dark") || "dark",
+  themeAuto: deviceTheme ? !!deviceTheme.themeAuto : readStore("ax_ui_theme_auto") === "1",
+  themeRandom: deviceTheme ? !!deviceTheme.themeRandom : readStore("ax_ui_theme_random") === "1",
   randomThemeId: "",
-  themeDark: readStore("ax_ui_theme_dark") || readStore("ax_ui_last_dark") || "dark",
-  themeLight: readStore("ax_ui_theme_light") || readStore("ax_ui_last_light") || "light",
+  themeDark: deviceTheme?.themeDark || readStore("ax_ui_theme_dark") || readStore("ax_ui_last_dark") || "dark",
+  themeLight: deviceTheme?.themeLight || readStore("ax_ui_theme_light") || readStore("ax_ui_last_light") || "light",
   muxFilter: "", // "" = all active muxes, or specific mux name
 
   // Multi-pane Mux Target state (Pretty / PTY panes)
@@ -169,6 +185,7 @@ export const S = {
   // Preview & matches
   previewKey: "",
   previewTurns: [],
+  previewOutbox: [],
   previewLoading: false,
   previewError: "",
   matchIdx: -1,
@@ -254,10 +271,9 @@ export function activeThemeProfile() {
     || profiles[0];
 }
 
-export function syncThemeMeta() {
+export function syncThemeMeta(prof = activeThemeProfile()) {
   const meta = $("meta-theme-color");
   if (!meta) return;
-  const prof = activeThemeProfile();
   const fallback = S.theme === "light" ? "#f3f5f8" : "#161920";
   const c = prof?.colors?.surface_1;
   meta.setAttribute("content", isValidCSSColor(c) ? c : fallback);
@@ -383,7 +399,7 @@ export function applyThemeProfile(profile, tokens = null) {
     document.head.appendChild(styleEl);
   }
   if (styleEl.textContent !== css) styleEl.textContent = css;
-  syncThemeMeta();
+  syncThemeMeta(profile);
 }
 
 export function applyResolvedTheme(tokens = null) {
@@ -404,6 +420,16 @@ export function applyResolvedTheme(tokens = null) {
 }
 
 export function saveWebThemePref(persist = true) {
+  if (installedApp) {
+    const { theme, themeId, themeAuto, themeRandom, themeDark, themeLight } = S;
+    // Save synchronously: iOS can suspend the app before the PATCH finishes.
+    // Cache only the chosen palette for startup, never the entire snapshot.
+    const profile = activeThemeProfile();
+    deviceTheme = { theme, themeId, themeAuto, themeRandom, themeDark, themeLight,
+      palette: profile && { id: profile.id, appearance: profile.appearance, colors: profile.colors },
+      tokens: S.webTheme?.tokens };
+    writeStore("ax_app_theme", JSON.stringify(deviceTheme));
+  }
   writeStore("ax_ui_theme_auto", S.themeAuto ? "1" : "0");
   writeStore("ax_ui_theme_random", S.themeRandom ? "1" : "0");
   writeStore("ax_ui_theme_dark", S.themeDark || "dark");
@@ -436,9 +462,9 @@ export function syncWebThemeFromSnapshot(snap, force = false) {
     webThemeDark: prefs.webThemeDark || "",
     webThemeLight: prefs.webThemeLight || "",
   });
-  const roLocal = S.readOnly && readStore("ax_ui_theme_ro_override") === "1";
-  const canApplyPrefs = !roLocal && S.prefsPending === 0 && !S.prefsInFlight;
-  if (!force && sig === S.webThemeSig && (roLocal || canApplyPrefs)) return false;
+  const local = deviceTheme || (S.readOnly && readStore("ax_ui_theme_ro_override") === "1");
+  const canApplyPrefs = !local && S.prefsPending === 0 && !S.prefsInFlight;
+  if (!force && sig === S.webThemeSig && (local || canApplyPrefs)) return false;
   S.webTheme = snap.web_theme;
   if (canApplyPrefs) {
     const profiles = snap.web_theme.profiles;
@@ -459,7 +485,9 @@ export function syncWebThemeFromSnapshot(snap, force = false) {
     writeStore("ax_ui_theme_light", S.themeLight);
     writeStore("ax_ui_theme_id", S.themeId);
     S.webThemeSig = sig;
-  } else if (roLocal) {
+  } else if (local) {
+    // Keep the device choice, but always use up-to-date server profiles.
+    if (deviceTheme) S.themeId = deviceTheme.themeId;
     S.webThemeSig = sig;
   } else {
     deferredPrefsSnap = snap;
@@ -1051,7 +1079,22 @@ export function clearSendReceipts() {
   uncertainSends.clear();
 }
 
-export function sendSessionText(s, text) {
+// A disconnect can precede the echo. The failed row is no longer displayed,
+// but its retry ID must expire as soon as that Session confirms delivery.
+export function reconcileSendReceipts(s, echoed) {
+  if (!s || !uncertainSends.size) return;
+  const path = sessionPath(s, "/send");
+  for (const [key, request] of uncertainSends) {
+    if (request.path === path && request.failedItem && echoed(request.failedItem)) uncertainSends.delete(key);
+  }
+}
+
+export function isSendPending(s, text) {
+  const key = JSON.stringify([sessionPath(s, "/send"), text]);
+  return !!uncertainSends.get(key)?.pending;
+}
+
+export function sendSessionText(s, text, item) {
   const path = sessionPath(s, "/send");
   const now = Date.now();
   for (const [key, prior] of uncertainSends) {
@@ -1059,19 +1102,26 @@ export function sendSessionText(s, text) {
   }
   const key = JSON.stringify([path, text]);
   const request = uncertainSends.get(key) || {
+    path,
     id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
   };
   if (request.pending) return request.pending;
+  request.failedItem = null;
   uncertainSends.set(key, request);
+  // A transcript echo can beat the POST response. Retire only its receipt,
+  // never a later identical message's request or a genuinely uncertain retry.
+  const release = () => {
+    if (uncertainSends.get(key) === request) uncertainSends.delete(key);
+  };
+  if (item) item.onEcho = release;
   request.pending = api(path, {
     method: "POST",
     timeoutMs: 90000,
     body: JSON.stringify({ text, enter: true, request_id: request.id, resume_if_stopped: true }),
-  }).then(() => {
-    if (uncertainSends.get(key) === request) uncertainSends.delete(key);
-  }, (err) => {
+  }).then(release, (err) => {
     if (uncertainSends.get(key) !== request) throw err;
     if (!err.httpStatus || err.httpStatus >= 500) {
+      request.failedItem = item;
       request.expires = Date.now() + 240000;
     } else {
       uncertainSends.delete(key);
@@ -1291,7 +1341,9 @@ export function cellHTML(colKey, s, w) {
     case "spin": {
       const level = attentionLevel(s);
       if (level) return `<span class="attn-dot ${level === 2 ? "red" : "yellow"}"></span>`;
-      return s.activity === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[S.frame % SPINNER.length]}</span>` : "";
+      // The shared animation clock updates mounted glyphs. Keep the keyed
+      // markup stable so an animation frame alone never replaces a row.
+      return s.activity === "working" ? `<span class="c-green-b spin-glyph">${SPINNER[0]}</span>` : "";
     }
     case "activity": return statusHTML(s);
     case "yolo": {
@@ -1351,7 +1403,7 @@ export function cellHTML(colKey, s, w) {
 export const TABULAR_COLS = new Set(["age", "opened", "ctx", "ctx_ratio", "cost", "tokens", "id"]);
 export const LOC_ICONS = {
   all: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2a9 9 0 0 1 0 12M8 2a9 9 0 0 0 0 12"/></svg>`,
-  live: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="3" fill="currentColor"/><circle cx="8" cy="8" r="6" opacity="0.45"/></svg>`,
+  live: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M1 8h3l2-5 4 10 2-5h3"/></svg>`,
   parent: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M2 6h12M7 6v7.5"/></svg>`,
   target: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="3" width="11" height="10" rx="2"/><path d="M5 7l2 1.8L5 10.6M8.5 10.6h2.5"/></svg>`,
   none: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5" stroke-dasharray="2.5 2.5"/></svg>`,
@@ -1583,13 +1635,22 @@ export function stripCompositeJS(v) {
 }
 
 export function initThemeAndViewport(onMobileChange, onThemeChange) {
-  applyResolvedTheme();
-  syncVisualViewport();
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", syncVisualViewport);
-    window.visualViewport.addEventListener("scroll", syncVisualViewport);
+  const palette = deviceTheme?.palette;
+  if (palette?.colors && !S.themeRandom && (!S.themeAuto || palette.appearance === systemAppearance())) {
+    applyThemeProfile(palette, deviceTheme.tokens);
+  } else {
+    applyResolvedTheme();
   }
-  window.addEventListener("resize", syncVisualViewport);
+  syncVisualViewport();
+  // Keyboard animations can fire both viewport and window events per frame.
+  let frame = 0;
+  const updateViewport = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => { frame = 0; syncVisualViewport(); });
+  };
+  window.visualViewport?.addEventListener("resize", updateViewport);
+  window.visualViewport?.addEventListener("scroll", updateViewport, { passive: true });
+  window.addEventListener("resize", updateViewport);
   window.addEventListener("orientationchange", () => scheduleVisualViewportSync(true));
   document.addEventListener("focusin", () => {
     vvSuppressedEl = null;

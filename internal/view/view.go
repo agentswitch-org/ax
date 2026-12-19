@@ -1116,6 +1116,8 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 			who, style = "you", "1;36"
 		case "assistant":
 			who, style = "agent", "1"
+		case "error":
+			who, style = "error", "1;31"
 		case "tool", "toolResult":
 			who, style = "tool", "2"
 		}

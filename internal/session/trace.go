@@ -1139,6 +1139,7 @@ type grokTraceUpdate struct {
 	Params    struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
+			grokCompletion
 			SessionUpdate string          `json:"sessionUpdate"`
 			ToolCallID    string          `json:"toolCallId"`
 			Title         string          `json:"title"`
@@ -1258,6 +1259,9 @@ func readGrokTrace(r io.Reader, path, id string) []Turn {
 		if rec.Method == "_x.ai/session/update" && u.SessionUpdate == "turn_completed" {
 			flushBuf()
 			ts.settleRunning()
+			if msg := u.failure(); rec.Params.SessionID == id && msg != "" {
+				ts.addMessage("error", msg, at, "", nil)
+			}
 			continue
 		}
 		if rec.Method != "session/update" {

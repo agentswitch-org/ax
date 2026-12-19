@@ -11,6 +11,57 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
+func TestGrokFailedTurnInChatAndRead(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "example")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "updates.jsonl")
+	const message = "API error (status 402 Payment Required): Grok Build usage balance exhausted"
+	data := strings.Join([]string{
+		`{"method":"session/update","params":{"sessionId":"example","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"review"}}}}`,
+		`{"method":"_x.ai/session/update","params":{"sessionId":"example","update":{"sessionUpdate":"retry_state","type":"failed","message":"` + message + `"}}}`,
+		`{"method":"_x.ai/session/update","timestamp_us":1500000,"params":{"sessionId":"example","update":{"sessionUpdate":"turn_completed","stop_reason":"error","error":{"code":-32603,"message":"Internal error","data":{"message":"` + message + `","http_status":402,"body":"private"}},"agent_result":"private"}}}`,
+		`{"method":"_x.ai/session/update","params":{"sessionId":"other","update":{"sessionUpdate":"turn_completed","stop_reason":"error","error":{"message":"private"}}}}`,
+		`{"method":"_x.ai/session/update","params":{"sessionId":"example","update":{"sessionUpdate":"memory_dream_completed","result":"private"}}}`,
+	}, "\n")
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, turns := range [][]Turn{
+		RecentTextForSession("grok", "example", path, 20, false),
+		RecentTurnsWithTrace("grok", "example", path, "", false, 20),
+	} {
+		if len(turns) != 2 || turns[0].Role != "user" || turns[1].Role != "error" || turns[1].Text != message || turns[1].Time.UnixMicro() != 1500000 {
+			t.Fatalf("want prompt and one visible failure: %+v", turns)
+		}
+	}
+	turns, cursor := Turns("grok", path, 2)
+	if cursor != 5 || len(turns) != 1 || turns[0].Seq != 3 || turns[0].Role != "error" || turns[0].Text != message || turns[0].Ts != "1970-01-01T00:00:01.5Z" {
+		t.Fatal(turns, cursor)
+	}
+	if after, _ := Turns("grok", path, 3); len(after) != 0 {
+		t.Fatal("replayed failure", after)
+	}
+}
+
+func TestGrokCompletionOnlyReportsTerminalFailures(t *testing.T) {
+	for _, tc := range []struct{ fields, want string }{
+		{`"stop_reason":"end_turn","error":null,"agent_result":"private"`, ""},
+		{`"stop_reason":"cancelled","error":{"message":"cancelled"}`, ""},
+		{`"stop_reason":"error","error":{"message":"Timed out","data":{"body":"private"}}`, "Timed out"},
+		{`"stop_reason":"error","error":"Sign in again"`, "Sign in again"},
+		{`"stop_reason":"error","agent_result":"private"`, "Grok ended the turn with an unspecified error."},
+	} {
+		data := `{"method":"session/update","params":{"sessionId":"example","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}` + "\n" +
+			`{"method":"_x.ai/session/update","params":{"sessionId":"example","update":{"sessionUpdate":"turn_completed",` + tc.fields + `}}}`
+		turns := readGrokTrace(strings.NewReader(data), "", "example")
+		if len(turns) == 0 || turns[0].Text != "partial" || (tc.want == "" && len(turns) != 1) || (tc.want != "" && (len(turns) != 2 || turns[1].Text != tc.want)) {
+			t.Errorf("%s: %+v", tc.fields, turns)
+		}
+	}
+}
+
 func TestGrokIndexTranscriptAndUsage(t *testing.T) {
 	const id = "11111111-2222-4333-8444-555555555555"
 	root := t.TempDir()

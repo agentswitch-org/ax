@@ -1,6 +1,7 @@
-import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, axVersion, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
-import { acknowledgeSession, focusHostSession, refreshSnapshot, restoreTarget, toggleArchiveSelected, toggleYoloBySession, yankSessionID } from "./sessions.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, axVersion, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isSendPending, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { acknowledgeSession, focusHostSession, refreshSnapshot, restoreTarget, sessionIndicatorHTML, syncSpinGlyphs, toggleArchiveSelected, toggleYoloBySession, turnErrorHTML, yankSessionID } from "./sessions.js";
 import { connectSSE, flushDeferredRecompute, startDrag } from "./events.js";
+import { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { closeModal, confirmKillSelected, openForkSessionModal, openMoveSessionModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 export function xtermTheme() {
@@ -1452,8 +1453,8 @@ export function startTargetPoll() {
       if (!visiblePane(pane) || effectivePaneMode(pane) !== "surface" || !pane.session_id) continue;
       const session = paneSession(pane);
       const st = ensurePaneTurnState(pane);
-      const idle = !isSessionActiveWorking(session, st.liveStatus) && S.conn === "live";
-      if (session?.state && session.state !== "live" && st.loaded && !st.error) continue;
+      const idle = !st.outbox.length && !isSessionActiveWorking(session, st.liveStatus) && S.conn === "live";
+      if (session?.state && session.state !== "live" && st.loaded && !st.error && !st.outbox.length) continue;
       const interval = st.error ? 6000 : idle ? 15000 : 2000;
       if (!st.inFlight && now - (st.lastRead || 0) >= interval) loadPaneTurns(pane, false);
     }
@@ -1488,105 +1489,11 @@ function tickPaneElapsedTimers() {
   });
 }
 
-function normQueueText(text) {
-  return String(text || "").replace(/\s+/g, " ").trim();
-}
-
 export function isSessionActiveWorking(sess, liveStatus) {
   if (sess && sess.state && sess.state !== "live") return false;
   if (sess && sess.state === "live" && sess.activity === "working") return true;
   const ph = liveStatus?.phase || "";
   return ph === "working" || ph === "thinking";
-}
-
-function countUserTurns(turns, normText) {
-  if (!Array.isArray(turns) || !normText) return 0;
-  let n = 0;
-  for (const t of turns) {
-    const role = t.Role || t.role || "";
-    if (role === "user" && normQueueText(t.Text || t.text || "") === normText) n++;
-  }
-  return n;
-}
-
-export function reconcileLocalQueue(localQueued, turns, liveStatus, sess, nowMs = Date.now()) {
-  if (!Array.isArray(localQueued) || !localQueued.length) return [];
-  const serverCounts = new Map();
-  for (const q of (liveStatus?.queued || [])) {
-    const nt = normQueueText(q);
-    if (nt) serverCounts.set(nt, (serverCounts.get(nt) || 0) + 1);
-  }
-  const allTurns = Array.isArray(turns) ? turns : [];
-  const turnCounts = new Map();
-  const timedUserTurns = new Map();
-  for (const t of allTurns) {
-    const role = t.Role || t.role || "";
-    if (role !== "user") continue;
-    const nt = normQueueText(t.Text || t.text || "");
-    if (!nt) continue;
-    turnCounts.set(nt, (turnCounts.get(nt) || 0) + 1);
-    const rawTs = t.Time || t.time || t.ts || "";
-    const ms = rawTs ? Date.parse(rawTs) : NaN;
-    if (Number.isFinite(ms)) {
-      let arr = timedUserTurns.get(nt);
-      if (!arr) {
-        arr = [];
-        timedUserTurns.set(nt, arr);
-      }
-      arr.push(ms);
-    }
-  }
-  const active = isSessionActiveWorking(sess, liveStatus);
-  const consumedTimed = new Map();
-  return localQueued.filter((item) => {
-    const nt = normQueueText(item?.text);
-    if (!nt) return false;
-    const age = nowMs - (item.sentAt || 0);
-    if (age > 300000) return false;
-    if (!active && age > 2500) return false;
-    const sc = serverCounts.get(nt) || 0;
-    if (sc > 0) {
-      serverCounts.set(nt, sc - 1);
-      return false;
-    }
-    if (typeof item.priorUsers === "number") {
-      if ((turnCounts.get(nt) || 0) > item.priorUsers) return false;
-    } else if (item.sentAt) {
-      const times = timedUserTurns.get(nt) || [];
-      let idx = consumedTimed.get(nt) || 0;
-      while (idx < times.length && times[idx] < item.sentAt - 1000) idx++;
-      if (idx < times.length) {
-        consumedTimed.set(nt, idx + 1);
-        return false;
-      }
-    }
-    return true;
-  });
-}
-
-export function mergeQueuedMessages(liveStatus, localQueued) {
-  const out = [];
-  const serverCounts = new Map();
-  for (const q of (liveStatus?.queued || [])) {
-    const trimmed = String(q || "").trim();
-    const nt = normQueueText(trimmed);
-    if (nt) {
-      serverCounts.set(nt, (serverCounts.get(nt) || 0) + 1);
-      out.push(trimmed);
-    }
-  }
-  for (const item of (localQueued || [])) {
-    const trimmed = String(item?.text || "").trim();
-    const nt = normQueueText(trimmed);
-    if (!nt) continue;
-    const sc = serverCounts.get(nt) || 0;
-    if (sc > 0) {
-      serverCounts.set(nt, sc - 1);
-      continue;
-    }
-    out.push(trimmed);
-  }
-  return out.slice(0, 8);
 }
 
 export function ensurePaneTurnState(pane) {
@@ -1617,7 +1524,7 @@ export function ensurePaneTurnState(pane) {
       openTraces: new Set(),
       closedTraces: new Set(),
       traceExpandAll: false,
-      localQueued: [],
+      outbox: [],
       workingSince: 0,
       loaded: false,
       inFlight: false,
@@ -1745,6 +1652,7 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
       upgradePaneSessionIdentity(pane, data.resolved_id);
     }
     setPaneHistory(st, data.turns || []);
+    reconcileOutgoing(st.outbox, st.turns, data.live_status, paneSession(pane));
     st.traceSummary = data.trace_summary === true;
     st.loading = false;
     st.error = "";
@@ -1768,7 +1676,6 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
     if (!data) return;
     const sess = paneSession(pane);
     st.liveStatus = data.live_status || null;
-    st.localQueued = reconcileLocalQueue(st.localQueued, st.turns, st.liveStatus, sess);
     if (isSessionActiveWorking(sess, st.liveStatus)) {
       const parsedStart = st.liveStatus?.started_at ? Date.parse(st.liveStatus.started_at) : NaN;
       if (Number.isFinite(parsedStart) && parsedStart > 0) {
@@ -1847,21 +1754,16 @@ export function renderTargetBar() {
     const isWorking = isSessionActiveWorking(activeSess, st?.liveStatus);
     const yoloPend = activeSess ? yoloPendingMode(activeSess) : "";
 
-    let dotCls = "is-idle";
     let stateWord = "";
-    if (activeMode === "pty" && ap && T.ptyMap?.[ap.pane_id]) {
-      const ps = T.ptyMap[ap.pane_id];
-      if (ps.status === "connecting") { dotCls = "is-warn"; stateWord = "connecting"; }
-      else if (ps.exited || ps.status === "closed") { dotCls = "is-err"; stateWord = "closed"; }
-      else { dotCls = "is-live"; stateWord = "PTY"; }
-    } else if (activeMode === "pty") {
-      dotCls = "is-live";
-      stateWord = "PTY";
+    if (activeMode === "pty") {
+      const ps = T.ptyMap?.[ap?.pane_id];
+      if (ps?.status === "connecting") stateWord = "connecting";
+      else if (ps?.exited || ps?.status === "closed") stateWord = "closed";
+      else stateWord = "PTY";
     } else if (activeSess) {
-      if (activeSess.waiting === "auth") { dotCls = "is-warn"; stateWord = "auth needed"; }
-      else if (activeSess.waiting === "input") { dotCls = "is-warn"; stateWord = "needs input"; }
-      else if (isWorking) { dotCls = "is-working"; stateWord = "working"; }
-      else if (activeSess.state === "live") { dotCls = "is-live"; }
+      if (activeSess.waiting === "auth") stateWord = "auth needed";
+      else if (activeSess.waiting === "input") stateWord = "needs input";
+      else if (isWorking) stateWord = "working";
     }
 
     const subTokens = [];
@@ -1872,7 +1774,7 @@ export function renderTargetBar() {
     const yoloMark = activeSess && (activeSess.yolo || yoloPend)
       ? `<span class="mob-head-yolo${yoloPend ? " is-pending" : ""}" aria-label="YOLO mode">${yoloIconSVG("yolo-svg")}</span>`
       : "";
-    const subHTML = `<span class="mob-head-dot ${dotCls}" aria-hidden="true"></span><span class="mob-head-sub-txt">${subTokens.join(`<span class="mob-head-sep" aria-hidden="true">·</span>`)}</span>${yoloMark}`;
+    const subHTML = `<span class="mob-head-sub-txt">${subTokens.join(`<span class="mob-head-sep" aria-hidden="true">·</span>`)}</span>${yoloMark}`;
 
     const left = $("term-bar-left");
     const leftHTML = [
@@ -2346,20 +2248,14 @@ export function renderMobilePaneStrip() {
     const sess = paneSession(p);
     const lbl = sess ? displayName(sess) : (p.title || p.cmd || `Pane ${idx + 1}`);
     const h = (sess && sess.harness) || p.harness || (p.kind === "shell" ? "shell" : "");
-    const pSt = T.paneTurns?.[p.pane_id];
-    const pWork = isSessionActiveWorking(sess, pSt?.liveStatus);
-    let dotCls = "";
-    if (sess) {
-      if (sess.waiting === "auth" || sess.waiting === "input") dotCls = "is-warn";
-      else if (pWork) dotCls = "is-working";
-      else if (sess.state === "live") dotCls = "is-live";
-    }
-    const dot = dotCls ? `<span class="mob-pane-dot ${dotCls}" aria-hidden="true"></span>` : "";
-    return `<button type="button" class="mob-pane-tab${act}" data-mpid="${esc(p.pane_id)}">${dot}${h ? `<span class="mob-pane-h ${harnessClass(h)}">${esc(h)}</span>` : ""}<span class="mob-pane-lbl">${esc(lbl)}</span></button>`;
+    // Hidden panes may retain a stale working phase after the Session stops.
+    const indicator = sess ? sessionIndicatorHTML(sess) : "";
+    return `<button type="button" class="mob-pane-tab${act}" data-mpid="${esc(p.pane_id)}">${indicator}${h ? `<span class="mob-pane-h ${harnessClass(h)}">${esc(h)}</span>` : ""}<span class="mob-pane-lbl">${esc(lbl)}</span></button>`;
   }).join("");
   if (strip._lastHTML === html) return;
   strip._lastHTML = html;
   strip.innerHTML = html;
+  syncSpinGlyphs(strip);
   strip.querySelector(".mob-pane-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   strip.querySelectorAll(".mob-pane-tab[data-mpid]").forEach((btn) => {
     btn.addEventListener("click", () => selectTargetPane(btn.dataset.mpid, true));
@@ -2487,6 +2383,7 @@ export function renderTargetCanvas() {
       const wantTransport = panePTYTransportKey(pane, T);
       const curPTY = T.ptyMap[pid];
       if (prevMode !== "pty") {
+        body.querySelector(".surf-scroll")?._ro?.disconnect();
         body.dataset.mode = "pty";
         body.innerHTML = `<div class="pane-pty-shell"><div class="pane-pty-wrap"></div><div class="pty-reconnect-bar" hidden><span class="c-dim">Terminal disconnected</span><button type="button" class="term-btn sm primary" data-pty-reconnect>Reconnect</button></div><div class="pty-touch-bar" data-pty-pid="${esc(pid)}">
           <button type="button" class="pty-key" data-pty-fit hidden aria-pressed="false">Fit</button>
@@ -2662,14 +2559,13 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
   const cwd = (sess && sess.dir) || pane.cwd || "";
   const hBadge = harness ? `<span class="h-badge ${harnessClass(harness)}" title="Harness: ${esc(harness)}">${esc(harness)}</span>` : "";
 
-  let statusDot = "";
+  let statusLabel = "";
   if (mode === "pty" && S.target && S.target.ptyMap[pane.pane_id]) {
     const ps = S.target.ptyMap[pane.pane_id];
-    if (ps.status === "connecting") statusDot = `<span class="sse-dot warn" title="Connecting live PTY stream…"></span>`;
-    else if (ps.exited || ps.status === "closed") statusDot = `<span class="c-red" style="font-size:11px" title="PTY disconnected — press r to reconnect">closed</span>`;
-    else statusDot = `<span class="sse-dot live" title="Live PTY terminal stream"></span>`;
+    if (ps.status === "connecting") statusLabel = `<span class="c-yellow">connecting</span>`;
+    else if (ps.exited || ps.status === "closed") statusLabel = `<span class="c-red" style="font-size:11px" title="PTY disconnected — press r to reconnect">closed</span>`;
   } else if (sess) {
-    statusDot = `<span title="Session status: ${esc(cellPlainText("status", sess) || "inactive")}">${statusHTML(sess, "pane")}</span>`;
+    statusLabel = `<span title="Session status: ${esc(cellPlainText("status", sess) || "inactive")}">${statusHTML(sess, "pane")}</span>`;
   }
 
   const hasCtx = Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
@@ -2700,7 +2596,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
   foot.innerHTML = `<div class="pane-foot-left">
       ${hBadge}
       <span class="pane-title" title="${esc(title)}">${esc(title)}</span>
-      ${statusDot}
+      ${statusLabel}
       ${cwd ? `<span class="pane-cwd" title="Working directory: ${esc(cwd)}">${esc(tildeTail(cwd, 0))}</span>` : ""}
     </div>
     <div class="pane-foot-right">
@@ -3094,6 +2990,7 @@ function bindPaneDropAndPaste(tile) {
 }
 
 export function buildPaneSurfaceDOM(body, pane) {
+  body.querySelector(".surf-scroll")?._ro?.disconnect();
   body.innerHTML = `<div class="surf-wrap">
     <div class="surf-search" hidden>
       <span class="c-cyan-b">/</span>
@@ -3109,6 +3006,7 @@ export function buildPaneSurfaceDOM(body, pane) {
       <div class="surf-scroll">
         <div class="surf-turns"></div>
         <div class="surf-status-dock" hidden></div>
+        <div class="surf-stream surf-outbox" role="status" hidden></div>
       </div>
       <button type="button" class="surf-jump-btn" title="Jump to latest output" inert>↓ Latest</button>
     </div>
@@ -3280,13 +3178,18 @@ export function buildPaneSurfaceDOM(body, pane) {
     }
   });
 
-  body.querySelector(".surf-cmd").addEventListener("submit", async (e) => {
+  // Keep the keyboard and caret in place when tapping Send. Submission still
+  // goes through the form for touch, keyboard and assistive technology alike.
+  body.querySelector(".surf-send-btn").addEventListener("pointerdown", (e) => {
+    if (e.button === 0 && document.activeElement === ta) e.preventDefault();
+  });
+  body.querySelector(".surf-cmd").addEventListener("submit", (e) => {
     e.preventDefault();
     const text = ta.value;
     if (composing || !text.trim() || S.readOnly) return;
     const p = targetPaneById(pane.pane_id);
     if (!p || !p.session_id) return;
-    await sendPaneCommand(p, text, ta, autoSize);
+    void sendPaneCommand(p, text, ta, autoSize);
   });
 
   const fileIn = body.querySelector(".surf-file-in");
@@ -3364,17 +3267,23 @@ function renderSendRecovery(st, wrap) {
   if (failed.draft) box.querySelector("span").textContent = "Saved draft";
 }
 
+function renderPaneOutbox(wrap, st) {
+  if (!renderOutgoing(wrap?.querySelector(".surf-outbox"), st.outbox)) return;
+  const sc = wrap.querySelector(".surf-scroll");
+  if (st.stickToBottom && !st.searchQuery.trim()) pinSurfaceBottom(sc, st);
+}
+
 export async function sendPaneCommand(pane, text, ta, autoSize) {
   const T = S.target;
   if (!T || !pane || !pane.session_id) return;
   const sess = paneSession(pane);
   if (!canInteractSession(sess)) return;
   const st = ensurePaneTurnState(pane);
-  st.sendingTexts ??= new Set();
-  if (st.sendingTexts.has(text)) return;
-  st.sendingTexts.add(text);
+  if (isSendPending(sess, text)) return flash("This message is still sending");
   const queuedSend = isSessionActiveWorking(sess, st.liveStatus);
-  const priorUsers = countUserTurns(st.turns, normQueueText(text));
+  const history = st.loaded ? st.turns : null;
+  const item = beginOutgoing(st.outbox, text, history, st.liveStatus, queuedSend);
+  st.stickToBottom = true;
   const prevAttachments = Array.isArray(st.attachments) ? st.attachments : [];
   st.attachments = [];
   st.draft = "";
@@ -3385,45 +3294,28 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
     syncComposerButtons(T.tileEls[pane.pane_id]?.querySelector(".surf-wrap"));
   }
   renderPaneAttachments(pane);
+  renderPaneOutbox(T.tileEls[pane.pane_id]?.querySelector(".surf-wrap"), st);
   const gen = S.navGen;
+  const currentPane = () => S.target?.layout?.panes?.find(p => S.target.paneTurns[p.pane_id] === st);
   let keptOnFailure = false;
   try {
-    await sendSessionText(sess, text);
-    if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
-    if (queuedSend) {
-      if (!Array.isArray(st.localQueued)) st.localQueued = [];
-      const nt = normQueueText(text);
-      const priorQueued = st.localQueued.filter((q) => normQueueText(q?.text) === nt).length;
-      st.localQueued.push({ text: text.trim(), sentAt: Date.now(), priorUsers: priorUsers + priorQueued });
-      flash("Queued follow-up message");
-    } else {
-      st.stickToBottom = true;
-      if (countUserTurns(st.turns, normQueueText(text)) === priorUsers) {
-        setPaneHistory(st, [...st.turns, { role: "user", text, time: new Date().toISOString() }]);
-      }
-      st.workingSince = Date.now();
-      if (!st.liveStatus) {
-        st.liveStatus = {
-          phase: "thinking",
-          summary: "Working…",
-          started_at: new Date(st.workingSince).toISOString(),
-          source: "optimistic",
-        };
-      }
-    }
-    renderPaneSurface(pane);
-    setTimeout(() => {
-      if (S.target === T && T.paneTurns[pane.pane_id] === st) {
-        loadPaneTurns(pane, false);
-        if (sess.state !== "live" && S.navGen === gen) refreshTargetLayout(false);
-      }
-    }, 700);
+    await sendSessionText(sess, text, item);
+    finishOutgoing(st.outbox, item);
+    const livePane = currentPane();
+    if (!livePane) return;
+    renderPaneOutbox(S.target.tileEls[livePane.pane_id]?.querySelector(".surf-wrap"), st);
+    if (st.outbox.includes(item)) loadPaneTurns(livePane, false, true);
+    if (sess.state !== "live" && S.navGen === gen) refreshTargetLayout(false);
   } catch (err) {
-    const livePane = S.target?.layout?.panes?.find(p => S.target.paneTurns[p.pane_id] === st);
+    const livePane = currentPane();
     const retained = livePane || recentChats.get(st.key) === st;
-    if (err.code !== "delivery_unknown" && err.code !== "text_staged" && retained) {
+    if (!retained) return;
+    if (item.confirmed && (!err.httpStatus || err.httpStatus >= 500)) return;
+    finishOutgoing(st.outbox, item, true);
+    const liveWrap = livePane && S.target.tileEls[livePane.pane_id]?.querySelector(".surf-wrap");
+    renderPaneOutbox(liveWrap, st);
+    if (err.code !== "delivery_unknown" && err.code !== "text_staged") {
       keptOnFailure = true;
-      const liveWrap = livePane && S.target.tileEls[livePane.pane_id]?.querySelector(".surf-wrap");
       const liveTa = liveWrap?.querySelector(".surf-cmd-in");
       const currentDraft = liveTa?.value ?? st.draft;
       if ((currentDraft && currentDraft !== text) || st.attachments.length) {
@@ -3443,7 +3335,6 @@ export async function sendPaneCommand(pane, text, ta, autoSize) {
     }
     flash(!err.httpStatus && !err.code ? "Delivery unconfirmed. Check the chat before retrying." : err.message, true);
   } finally {
-    st.sendingTexts.delete(text);
     if (!keptOnFailure) revokeBlobList(prevAttachments);
   }
 }
@@ -3802,7 +3693,7 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   const isLive = !sess || !sess.state || sess.state === "live";
   const ls = isLive ? (st.liveStatus || null) : null;
   const working = isSessionActiveWorking(sess, ls);
-  const queued = isLive ? mergeQueuedMessages(ls, st.localQueued) : [];
+  const queued = (ls?.queued || []).map(q => String(q || "").trim()).filter(Boolean).slice(0, 8);
   const steps = Array.isArray(ls?.steps) ? ls.steps : [];
   const activeItems = Array.isArray(ls?.active) ? ls.active : [];
   const liveThinking = String(ls?.thinking || "").trim();
@@ -4004,10 +3895,13 @@ export function renderPaneSurface(pane) {
 
   // Live status, steps, queued follow-ups, and Send/Queue composer state
   renderPaneStatusDock(wrap, pane, sess, st);
+  renderPaneOutbox(wrap, st);
 
   const sc = wrap.querySelector(".surf-scroll");
   const q = (st.searchQuery || "").trim();
-  const activeWorking = isSessionActiveWorking(sess, st.liveStatus);
+  // Only a trailing trace renders differently when the live phase changes.
+  const tail = st.turns[st.turns.length - 1];
+  const activeWorking = (tail?.Role || tail?.role) === "trace" && isSessionActiveWorking(sess, st.liveStatus);
   const sig = [
     sessionKey(sess),
     st.loading ? "L" : "",
@@ -4109,8 +4003,11 @@ export function renderPaneSurface(pane) {
           prevDay = day;
         }
       }
-      const key = esc(`${role}:${ts || st.turns.length - ti}`);
-      if (role === "user") {
+      const turnKey = `${role}:${ts || st.turns.length - ti}`;
+      const key = esc(turnKey);
+      if (role === "error") {
+        blocks.push(turnErrorHTML(text, q, stamp, turnKey));
+      } else if (role === "user") {
         blocks.push(`<div class="surf-prompt" data-turn-key="${key}">
           <span class="surf-prompt-glyph">›</span>
           <div class="surf-prompt-body">${renderMarkdown(text, q, sess)}</div>

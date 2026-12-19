@@ -1,5 +1,6 @@
-import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, clearSendReceipts, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, sendSessionText, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
-import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
+import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, clearSendReceipts, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isSendPending, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, sendSessionText, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
+import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, setLocGroup, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
+import { beginOutgoing, finishOutgoing, renderOutgoing } from "./outbox.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setSessionArchived, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
@@ -104,7 +105,7 @@ export function startColResize(e, ci) {
 export function flushDeferredRecompute(immediate = false) {
   clearTimeout(S.pendingRecomputeTimer);
   S.pendingRecomputeTimer = null;
-  if (!S.pendingRecompute || document.hidden || (S.target && isMobile())) return;
+  if (!S.pendingRecompute || document.hidden || S.target) return;
   const waitMs = S.pointerDown ? 120 : Math.max(0, S.pointerHoldUntil - Date.now());
   if (!immediate && waitMs > 0) {
     S.pendingRecomputeTimer = setTimeout(flushDeferredRecompute, waitMs + 16);
@@ -115,7 +116,9 @@ export function flushDeferredRecompute(immediate = false) {
 }
 
 export function scheduleLiveRecompute() {
-  if (document.hidden || (S.target && isMobile())) { S.pendingRecompute = true; return; }
+  // The picker is inert behind a Target on desktop too. Flush once on return
+  // instead of rebuilding a hidden preview for every live chat update.
+  if (document.hidden || S.target) { S.pendingRecompute = true; return; }
   if (S.pointerDown || Date.now() < S.pointerHoldUntil) {
     S.pendingRecompute = true;
     if (!S.pendingRecomputeTimer) {
@@ -155,6 +158,9 @@ export function showAuthGate(methods) {
   S.rows = [];
   S.previewKey = "";
   S.previewTurns = [];
+  S.previewOutbox = [];
+  S.sendOpen = false;
+  $("send-input").value = "";
   S.archiveRequested = false;
   S.archiveLoaded = false;
   S.snapshotError = "";
@@ -738,8 +744,9 @@ export function initEvents() {
 
   // --- Global Keyboard Engine (Exact AX Keybindings) ---
   document.addEventListener("keydown", (e) => {
-    // Allow auth gate native typing
-    if (!$("auth-gate").hidden) return;
+    // Leave native pickers, IME and keys handled by the composer alone.
+    if (!$("auth-gate").hidden || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (!S.modal && e.target.tagName === "SELECT") return;
 
     // 1. Active modal handling (follows AGENTS.md Vim popup rules)
     if (S.modal) {
@@ -1554,9 +1561,9 @@ export function initEvents() {
     saveSidebarPrefs();
     recomputeAndRender();
   });
-  $("loc-group-btn")?.addEventListener("click", () => {
+  $("loc-group")?.addEventListener("change", (e) => {
     S.focus = "locations";
-    cycleLocGroup();
+    setLocGroup(e.target.value);
   });
   $("loc-collapse-all")?.addEventListener("click", () => {
     S.focus = "locations";
@@ -1574,16 +1581,33 @@ export function initEvents() {
   $("send-bar").addEventListener("submit", async (e) => {
     e.preventDefault();
     const s = currentSession();
-    const text = $("send-input").value;
-    if (!text.trim() || !canInteractSession(s) || S.sendOpen !== sessionKey(s)) return;
-    $("send-input").value = "";
+    const input = $("send-input");
+    const text = input.value;
+    const key = sessionKey(s);
+    if (!text.trim() || !canInteractSession(s) || S.sendOpen !== key || S.previewKey !== key) return;
+    const outbox = S.previewOutbox;
+    if (isSendPending(s, text)) return flash("This message is still sending");
+    const history = S.previewTurns.length || (!S.previewLoading && !S.previewError) ? S.previewTurns : null;
+    const item = beginOutgoing(outbox, text, history);
+    input.value = "";
+    renderOutgoing($("pv-outbox"), outbox, true);
+    const sc = $("preview-scroll");
+    sc.scrollTop = sc.scrollHeight;
+    const current = () => S.previewOutbox === outbox && sessionKey(currentSession()) === key;
     try {
-      await sendSessionText(s, text);
-      flash("sent");
+      await sendSessionText(s, text, item);
+      finishOutgoing(outbox, item);
+      if (!current()) return;
+      renderOutgoing($("pv-outbox"), outbox, true);
+      if (outbox.includes(item)) loadPreview(s, true, true);
     } catch (err) {
-      const input = $("send-input");
-      if (err.code !== "delivery_unknown" && err.code !== "text_staged" && S.sendOpen === sessionKey(s) && !input.value) input.value = text;
-      flash(err.message, true);
+      if (item.confirmed && (!err.httpStatus || err.httpStatus >= 500)) return;
+      finishOutgoing(outbox, item, true);
+      if (current()) {
+        renderOutgoing($("pv-outbox"), outbox, true);
+        if (err.code !== "delivery_unknown" && err.code !== "text_staged" && S.sendOpen === key && !input.value) input.value = text;
+      }
+      if (S.snap) flash(err.message, true);
     }
   });
 
@@ -2047,11 +2071,11 @@ export function initEvents() {
     for (let i = 0; i < nodes.length; i++) nodes[i].textContent = glyph;
   }, 80);
 
-  // Keep preview transcript fresh when viewing a working live session.
+  // A send can reach the transcript before a working-state event arrives.
   setInterval(() => {
     if (document.hidden || isMobile() || !S.snap || !$("auth-gate").hidden || S.target) return;
     const cur = currentSession();
-    if (cur && cur.state === "live" && cur.activity === "working") {
+    if (cur && cur.state === "live" && (cur.activity === "working" || S.previewOutbox.length)) {
       loadPreview(cur, true, true);
     }
   }, 1500);

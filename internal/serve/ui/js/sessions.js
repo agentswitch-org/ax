@@ -1,7 +1,8 @@
 import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acceptSnapshot, boot, connectSSE } from "./events.js";
+import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
-import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
+import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
@@ -554,28 +555,20 @@ export function openMobileListMenu() {
   });
   bd?.querySelectorAll("[data-ml-host]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      S.hostFilter = btn.dataset.mlHost || "";
-      S.marks.clear();
-      S.visual = null;
       closeModal();
-      recomputeAndRender();
+      setHostFilter(btn.dataset.mlHost || "");
     });
   });
   bd?.querySelectorAll("[data-ml-group]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      S.groupBy = btn.dataset.mlGroup || "none";
-      saveGroupPrefs();
       closeModal();
-      recomputeAndRender();
+      setGroup(btn.dataset.mlGroup || "none");
     });
   });
   bd?.querySelectorAll("[data-ml-mux]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      S.muxFilter = btn.dataset.mlMux || "";
-      S.marks.clear();
-      S.visual = null;
       closeModal();
-      recomputeAndRender();
+      setMuxFilter(btn.dataset.mlMux || "");
     });
   });
   bd?.querySelectorAll("[data-ml-act]").forEach((btn) => {
@@ -597,6 +590,21 @@ export function openMobileListMenu() {
   });
 }
 
+function pickerChoice(id, label, values, selected, defaultValue, title, display = value => value || "All") {
+  const options = values.map(value => `<option value="${esc(value)}"${value === selected ? " selected" : ""}>${esc(display(value))}</option>`);
+  return `<label class="nav-pill ax-choice${selected !== defaultValue ? " active-filter" : ""}" title="${esc(title)}">
+    <span class="c-dim">${label}</span><select id="${id}" aria-label="${label}">${options.join("")}</select>
+  </label>`;
+}
+
+function updatePickerControls(bar, html) {
+  // A native select can emit change on each arrow press. Keep keyboard focus
+  // on that field when updating the surrounding counts and actions.
+  const focused = bar.querySelector("select:focus")?.id;
+  bar.innerHTML = bar._lastHTML = html;
+  if (focused) $(focused)?.focus({ preventScroll: true });
+}
+
 export function renderNavbar() {
   const snap = S.snap || {};
   const all = (snap.sessions || []).filter((s) => !s.archived && (S.stateFilter === "All + subagents" || !s.subagent));
@@ -612,7 +620,6 @@ export function renderNavbar() {
 	const primaryMux = (snap.host_mux && activeMuxes.includes(snap.host_mux))
     ? snap.host_mux
     : (activeMuxes[0] || (snap.mux && snap.mux !== "composite" ? snap.mux : ""));
-  const otherMuxes = activeMuxes.filter((m) => m !== primaryMux);
 
   if (isMobile()) {
     const curLoc = selectedLocRow();
@@ -647,6 +654,9 @@ export function renderNavbar() {
       renderMobileFilterBar();
       return;
     }
+    // The desktop controls share these nodes. Invalidate their render cache
+    // so rotating back to desktop also reinstalls the right listeners.
+    $("nav-left")._lastHTML = $("nav-right")._lastHTML = null;
     $("nav-left").innerHTML = $("nav-left")._phone = left;
     $("nav-right").innerHTML = $("nav-right")._phone = right;
     $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
@@ -677,18 +687,13 @@ export function renderNavbar() {
   const hostList = availableHosts();
   if (S.hostFilter && !hostList.includes(S.hostFilter)) S.hostFilter = "";
   const hostFilterPill = (hostList.length > 1 || S.hostFilter)
-    ? `<span class="nav-pill${S.hostFilter ? " active-filter" : ""}" id="nav-host-flt" title="Filter sessions by machine: ${esc(S.hostFilter || "All")} (click or press ${esc(keyFor("machines", "m") || "m")} to cycle)"><span class="c-dim">Host</span> <b>${esc(S.hostFilter || "All")}</b> <span class="c-dim">▾</span></span>`
+    ? pickerChoice("nav-host-flt", "Host", ["", ...hostList], S.hostFilter, "", `Filter by host (${keyFor("machines", "m")})`)
     : "";
 
   let muxControlPill = "";
   if (activeMuxes.length > 1 || S.muxFilter) {
-    const muxTip = S.muxFilter
-      ? `Filtered to ${S.muxFilter} · active: ${activeMuxes.join(", ")} (click or press ${keyFor("mux_filter", "X") || "X"} to cycle)`
-      : `Active mux: ${primaryMux}${otherMuxes.length ? ` (+${otherMuxes.length} more: ${otherMuxes.join(", ")})` : ""} (click or press ${keyFor("mux_filter", "X") || "X"} to cycle)`;
-    const muxInner = S.muxFilter
-      ? `<span class="c-dim">Mux</span> <b>${esc(S.muxFilter)}</b> <span class="c-dim">▾</span>`
-      : `<span class="c-dim">Mux</span> <b>${esc(primaryMux)}</b> <span class="c-dim">+${activeMuxes.length - 1} ▾</span>`;
-    muxControlPill = `<span class="nav-pill mono${S.muxFilter ? " active-filter" : ""}" id="nav-mux-flt" title="${esc(muxTip)}">${muxInner}</span>`;
+    muxControlPill = pickerChoice("nav-mux-flt", "Mux", ["", ...activeMuxes], S.muxFilter, "",
+      `Filter by multiplexer (${keyFor("mux_filter", "X")}) · Active: ${activeMuxes.join(", ")}`);
   } else if (primaryMux) {
     muxControlPill = `<span class="nav-pill muted mono" title="Active multiplexer: ${esc(primaryMux)}"><span class="c-dim">Mux</span> <b>${esc(primaryMux)}</b></span>`;
   }
@@ -713,10 +718,9 @@ export function renderNavbar() {
   const navLeft = $("nav-left");
   const navLeftHTML = parts.filter(Boolean).join("");
   if (navLeft && navLeft._lastHTML !== navLeftHTML) {
-    navLeft._lastHTML = navLeftHTML;
-    navLeft.innerHTML = navLeftHTML;
-    $("nav-host-flt")?.addEventListener("click", () => cycleHostFilter());
-    $("nav-mux-flt")?.addEventListener("click", () => cycleMuxFilter());
+    updatePickerControls(navLeft, navLeftHTML);
+    $("nav-host-flt")?.addEventListener("change", (e) => setHostFilter(e.target.value));
+    $("nav-mux-flt")?.addEventListener("change", (e) => setMuxFilter(e.target.value));
     $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
   }
 
@@ -759,8 +763,8 @@ export function renderSessionsToolbar() {
   if (S.groupBy !== "none" && !dims.includes(S.groupBy)) S.groupBy = "none";
 
   const left = [
-    `<span class="nav-pill${S.stateFilter !== "All" ? " active-filter" : ""}" id="nav-state" title="Filter Sessions by state: ${esc(S.stateFilter)} (click or press t to cycle)"><span class="c-dim">State</span> <b>${esc(S.stateFilter)}</b> <span class="c-dim">▾</span></span>`,
-    `<span class="nav-pill${S.groupBy !== "none" ? " active-filter" : ""}" id="nav-group" title="Group Sessions by: ${esc(groupLabel(S.groupBy))} (click or press b to cycle)"><span class="c-dim">Group</span> <b>${esc(groupLabel(S.groupBy))}</b> <span class="c-dim">▾</span></span>`,
+    pickerChoice("nav-state", "State", STATE_CYCLE, S.stateFilter, "All", "Filter Sessions by state (t)"),
+    pickerChoice("nav-group", "Group", dims, S.groupBy, "none", "Group Sessions by (b)", groupLabel),
   ];
   if (S.committedMode === "filter" && S.query) {
     left.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active Session filter — click or press Esc to clear">filter: ${esc(S.query)} ×</span>`);
@@ -792,10 +796,9 @@ export function renderSessionsToolbar() {
   }
   const barHTML = `<div class="toolbar-left">${left.join("")}</div><div class="toolbar-right">${right.join("")}</div>`;
   if (bar._lastHTML !== barHTML) {
-    bar._lastHTML = barHTML;
-    bar.innerHTML = barHTML;
-    $("nav-state")?.addEventListener("click", () => cycleState());
-    $("nav-group")?.addEventListener("click", () => cycleGroup());
+    updatePickerControls(bar, barHTML);
+    $("nav-state")?.addEventListener("change", (e) => { S.stateFilter = e.target.value; recomputeAndRender(); });
+    $("nav-group")?.addEventListener("change", (e) => setGroup(e.target.value));
     $("nav-clear-flt")?.addEventListener("click", () => clearFilter());
     $("toolbar-restore-btn")?.addEventListener("click", () => openRestoreModal());
     $("toolbar-loc-clr")?.addEventListener("click", () => {
@@ -835,6 +838,24 @@ export function renderColumnsHeader() {
     hdr._lastHTML = html;
     hdr.innerHTML = html;
   }
+}
+
+// Render harness failures as plain text, not assistant Markdown or a
+// transient send error. They belong to the saved history in both views.
+export function turnErrorHTML(text, q, stamp, key = "") {
+  return `<div class="pv-turn turn-error"${key ? ` data-turn-key="${esc(key)}"` : ""}>
+    <div class="pv-turn-head"><span class="pv-role c-red">Request failed</span>${stamp ? `<span class="pv-stamp">${esc(stamp)}</span>` : ""}</div>
+    <div class="pv-turn-body">${applyHighlight(text, q)}</div>
+  </div>`;
+}
+
+// Cards and tabs have no columns. Use the same unread / working signal as
+// the desktop indicator column, never a separate dot for a live Session.
+export function sessionIndicatorHTML(s) {
+  const signal = cellHTML("spin", s);
+  if (!signal) return "";
+  const label = esc(cellTooltip("spin", s));
+  return `<span class="session-indicator" role="img" aria-label="${label}" title="${label}">${signal}</span>`;
 }
 
 export function renderSessions() {
@@ -919,8 +940,7 @@ export function renderSessions() {
     const extraCls = (s.archived ? " archived" : "") + (r.historyDim ? " history-dim" : "");
 
     const mark = marked ? `<span class="c-mag-b" title="Marked for batch action">+</span>` : "";
-    const signal = mob || !S.columns.includes("spin") ? cellHTML("spin", s) : "";
-    const indicator = signal ? `<span title="${esc(cellTooltip("spin", s))}">${signal}</span>` : "";
+    const indicator = mob || !S.columns.includes("spin") ? sessionIndicatorHTML(s) : "";
 
     if (mob) {
       const ts = s.last || s.created;
@@ -939,8 +959,7 @@ export function renderSessions() {
         if (s.waiting === "input") stateTag = `<span class="mob-state-pill is-warn">Needs input</span>`;
         else if (s.waiting === "auth") stateTag = `<span class="mob-state-pill is-warn">Sign in</span>`;
         else if (s.waiting === "done") stateTag = `<span class="mob-state-pill">Review</span>`;
-        else if (s.activity === "working" || s.waiting === "children") stateTag = `<span class="mob-state-dot is-working" title="Working"></span>`;
-        else stateTag = `<span class="mob-state-dot is-live" title="Live"></span>`;
+        else if (s.waiting === "children") stateTag = `<span class="mob-state-pill">Waiting</span>`;
       }
       const metaBits = [];
       if (s.harness) metaBits.push(`<span class="mob-card-h ${harnessClass(s.harness)}">${esc(s.harness)}</span>`);
@@ -955,6 +974,7 @@ export function renderSessions() {
             <span class="sess-card-title">${esc(displayName(s))}</span>
             ${yoloMark}
             ${stateTag}
+            ${indicator}
           </span>
           <span class="sess-card-sub">${metaBits.join(`<span class="mob-sub-sep" aria-hidden="true">·</span>`)}${age ? `<span class="mob-card-age">${esc(age)}</span>` : ""}</span>
           ${model ? `<span class="mob-card-model">${esc(model)}</span>` : ""}
@@ -1220,7 +1240,7 @@ export function renderPreview() {
   let headHost = sc.querySelector("#pv-head-host");
   let bodyHost = sc.querySelector("#pv-body-host");
   if (!headHost || !bodyHost) {
-    sc.innerHTML = `<div id="pv-head-host"></div><div id="pv-body-host" class="pv-body"></div>`;
+    sc.innerHTML = `<div id="pv-head-host"></div><div id="pv-body-host" class="pv-body"></div><div id="pv-outbox" class="pv-body" role="status" hidden></div>`;
     headHost = sc.querySelector("#pv-head-host");
     bodyHost = sc.querySelector("#pv-body-host");
   }
@@ -1301,6 +1321,7 @@ export function renderPreview() {
           prevDay = day;
         }
       }
+      if (role === "error") return turnErrorHTML(text, q, stamp);
       const formatted = (turnCls === "pv-tool" || turnCls === "pv-screen") ? applyHighlight(text, q) : renderMarkdown(text, q, s);
       return `<div class="pv-turn ${turnCls}">
         <div class="pv-turn-head"><span class="pv-role ${whoCls}">${esc(whoLbl)}</span>${stamp ? `<span class="pv-stamp">${esc(stamp)}</span>` : ""}</div>
@@ -1320,6 +1341,7 @@ export function renderPreview() {
     headHost._lastHTML = headHTML;
     headHost.innerHTML = headHTML;
   }
+  renderOutgoing($("pv-outbox"), S.previewKey === sessionKey(s) ? S.previewOutbox : [], true);
   const bodyChanged = bodyHost._lastHTML !== turnsHTML;
   if (bodyChanged) {
     bodyHost._lastHTML = turnsHTML;
@@ -1467,6 +1489,7 @@ export function scheduleLoadPreview(s, delayMs = 75) {
     previewAbortCtrl = null;
     previewInFlightKey = "";
   }
+  if (S.previewKey !== key) S.previewOutbox = [];
   S.previewKey = key;
   S.previewTurns = [];
   S.sendOpen = false;
@@ -1503,6 +1526,7 @@ export async function loadPreview(s, force = false, silent = false) {
   previewInFlightKey = key;
   S.previewKey = key;
   if (switched) {
+    S.previewOutbox = [];
     S.previewTurns = [];
     S.sendOpen = false;
   }
@@ -1518,26 +1542,26 @@ export async function loadPreview(s, force = false, silent = false) {
       const first = await api(sessionPath(s, "/turns?limit=24&tools=0&status=0"), opts);
       if (S.previewKey !== key || previewAbortCtrl !== ctrl) return;
       S.previewTurns = first.turns || [];
+      reconcileOutgoing(S.previewOutbox, S.previewTurns, null, s);
       S.previewLoading = false;
       renderPreview();
     }
     const data = await api(sessionPath(s, "/turns?limit=24&tools=1&status=0"), opts);
-    if (previewAbortCtrl === ctrl) {
-      previewAbortCtrl = null;
-      previewInFlightKey = "";
-    }
+    if (previewAbortCtrl !== ctrl) return;
+    previewAbortCtrl = null;
+    previewInFlightKey = "";
     if (S.previewKey !== key) return;
     const nextTurns = data.turns || [];
-    const changed = switched || S.previewLoading || S.previewError || turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
+    const outboxChanged = reconcileOutgoing(S.previewOutbox, nextTurns, null, s);
+    const changed = outboxChanged || switched || S.previewLoading || S.previewError || turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
     S.previewTurns = nextTurns;
     S.previewLoading = false;
     S.previewError = "";
     if (changed) renderPreview();
   } catch (err) {
-    if (previewAbortCtrl === ctrl) {
-      previewAbortCtrl = null;
-      previewInFlightKey = "";
-    }
+    if (previewAbortCtrl !== ctrl) return;
+    previewAbortCtrl = null;
+    previewInFlightKey = "";
     if (err && err.name === "AbortError") return;
     if (S.previewKey !== key) return;
     S.previewLoading = false;
@@ -1789,7 +1813,11 @@ export function cycleState() {
 export function cycleGroup() {
   const dims = availableGroupDims();
   const i = dims.indexOf(S.groupBy);
-  S.groupBy = dims[(i + 1) % dims.length];
+  setGroup(dims[(i + 1) % dims.length]);
+}
+
+function setGroup(group) {
+  S.groupBy = group;
   S.collapsedGroups.clear();
   saveGroupPrefs();
   recomputeAndRender();
@@ -1828,11 +1856,15 @@ export function cycleHostFilter() {
     return;
   }
   const order = ["", ...hosts];
-  S.hostFilter = order[(order.indexOf(S.hostFilter) + 1) % order.length];
+  setHostFilter(order[(order.indexOf(S.hostFilter) + 1) % order.length]);
+  flash(S.hostFilter ? `Host: ${S.hostFilter}` : "Host: All");
+}
+
+function setHostFilter(host) {
+  S.hostFilter = host;
   S.marks.clear();
   S.visual = null;
   recomputeAndRender();
-  flash(S.hostFilter ? `Host: ${S.hostFilter}` : "Host: All");
 }
 
 export function cycleMuxFilter() {
@@ -1846,7 +1878,12 @@ export function cycleMuxFilter() {
     return;
   }
   const order = ["", ...activeMuxes];
-  S.muxFilter = order[(order.indexOf(S.muxFilter) + 1) % order.length];
+  setMuxFilter(order[(order.indexOf(S.muxFilter) + 1) % order.length]);
+  flash(S.muxFilter ? `Mux: ${S.muxFilter}` : `Mux: All (${activeMuxes.join(" + ")})`);
+}
+
+function setMuxFilter(mux) {
+  S.muxFilter = mux;
   S.marks.clear();
   S.visual = null;
   const curLoc = selectedLocRow();
@@ -1854,7 +1891,6 @@ export function cycleMuxFilter() {
     if (locationOwner(curLoc.loc) !== S.muxFilter) S.locSelectedKey = "__live__";
   }
   recomputeAndRender();
-  flash(S.muxFilter ? `Mux: ${S.muxFilter}` : `Mux: All (${activeMuxes.join(" + ")})`);
 }
 
 
@@ -2220,6 +2256,7 @@ export async function acknowledgeSession(s) {
     }
   }
   S.ackedAt[key] = Math.max(S.ackedAt[key] || 0, eventTime);
+  if (S.target && isMobile()) renderMobilePaneStrip();
   buildLocationRows();
   renderLocations();
   renderSessions();
@@ -2387,6 +2424,7 @@ export function openSendBar() {
     flash("select a live session to send input", true);
     return;
   }
+  if (S.previewKey !== sessionKey(s)) loadPreview(s);
   S.sendOpen = sessionKey(s);
   renderPreview();
   $("send-input").focus();
