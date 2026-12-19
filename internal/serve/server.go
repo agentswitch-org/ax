@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -551,10 +552,32 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 	includeTools := q.Get("tools") != "0" && q.Get("tools") != "false"
 	turns, liveStatus, err := s.svc.ReadTurns(r.Context(), id, limit, includeTools, q.Get("status") != "0")
 	if err != nil {
+		if errors.Is(err, context.Canceled) && r.Context().Err() == context.Canceled {
+			if rec, ok := w.(*statusRecorder); ok {
+				rec.errorCode = "client_closed"
+			}
+			writeError(w, 499, "Request canceled")
+			return
+		}
 		writeServiceErr(w, err)
 		return
 	}
-	resp := map[string]any{"id": id, "turns": turns}
+	resp := map[string]any{"id": id}
+	if q.Get("tools") == "summary" {
+		turns = slices.Clone(turns)
+		for i, turn := range turns {
+			if len(turn.Trace) == 0 {
+				continue
+			}
+			resp["trace_summary"] = true
+			turns[i].Trace = slices.Clone(turn.Trace)
+			for j := range turns[i].Trace {
+				item := &turns[i].Trace[j]
+				item.Input, item.Output, item.Text = "", "", ""
+			}
+		}
+	}
+	resp["turns"] = turns
 	if canonical := s.svc.CanonicalSessionKey(id); canonical != "" && canonical != id {
 		resp["resolved_id"] = canonical
 	}

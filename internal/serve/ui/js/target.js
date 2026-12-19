@@ -1606,6 +1606,7 @@ export function ensurePaneTurnState(pane) {
       key,
       turns: [],
       historyResponse: {},
+      traceSummary: false,
       sig: "",
       liveStatus: null,
       statusSig: "",
@@ -1744,6 +1745,7 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
       upgradePaneSessionIdentity(pane, data.resolved_id);
     }
     setPaneHistory(st, data.turns || []);
+    st.traceSummary = data.trace_summary === true;
     st.loading = false;
     st.error = "";
     return data;
@@ -1760,7 +1762,9 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
       if (!await readHistory("limit=24&tools=0&status=0", 8000)) return;
       renderPaneSurface(pane);
     }
-    const data = await readHistory("limit=80&tools=1", 20000, st.historyResponse);
+    const wantsDetails = () => st.traceExpandAll || st.searchQuery.trim() || T.tileEls?.[pane.pane_id]?.querySelector(".surf-trace[open]");
+    const summary = !wantsDetails();
+    const data = await readHistory(summary ? "limit=80&tools=summary" : "limit=80&tools=1", 20000, st.historyResponse);
     if (!data) return;
     const sess = paneSession(pane);
     st.liveStatus = data.live_status || null;
@@ -1780,6 +1784,7 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
     st.error = "";
     st.failCount = 0;
     renderPaneSurface(pane);
+    if (summary && st.traceSummary && wantsDetails()) st.refreshPending = true;
     const pending = st.pendingVisit;
     st.pendingVisit = null;
     if (pending && T.activePaneId === pane.pane_id) return acknowledgeSession(paneSession(pane) || pending);
@@ -2282,14 +2287,7 @@ export function openMobileTargetMenu() {
         const sin = openedTarget.tileEls?.[cur.pane_id]?.querySelector(".surf-search-in");
         sin?.focus();
       } else if (act === "traces" && cur) {
-        if (effectivePaneMode(cur) !== "surface") return;
-        const curSt = ensurePaneTurnState(cur);
-        if (!curSt) return;
-        curSt.traceExpandAll = !curSt.traceExpandAll;
-        curSt.openTraces.clear();
-        curSt.closedTraces.clear();
-        renderPaneSurface(cur);
-        flash(curSt.traceExpandAll ? "Expanded execution traces" : "Collapsed execution traces");
+        toggleAllPaneTraces(cur);
       } else if (act === "fork" && curSess) {
         openForkSessionModal(curSess);
       } else if (act === "rename-sess" && curSess) {
@@ -3148,24 +3146,31 @@ export function buildPaneSurfaceDOM(body, pane) {
   };
   sc.addEventListener("scroll", syncStickyFromScroll, { passive: true });
   sc.addEventListener("toggle", (ev) => {
-    if (!sc._rendering) {
-      const det = ev.target;
-      const tk = det && det.dataset ? det.dataset.traceKey : "";
-      if (tk) {
-        const p = targetPaneById(pane.pane_id);
-        if (p) {
-          const st = ensurePaneTurnState(p);
-          if (det.open) {
-            st.openTraces.add(tk);
-            st.closedTraces.delete(tk);
-          } else {
-            st.openTraces.delete(tk);
-            st.closedTraces.add(tk);
-          }
-        }
-      }
+    const det = ev.target;
+    const tk = det?.dataset?.traceKey;
+    const p = tk && !sc._rendering && targetPaneById(pane.pane_id);
+    if (!p) return syncStickyFromScroll();
+    const st = ensurePaneTurnState(p);
+    const rows = det.open && sc._traceRows?.get(tk);
+    if (rows) {
+      det.querySelector(".surf-trace-list").innerHTML = rows();
+      sc._traceRows.delete(tk);
     }
-    syncStickyFromScroll();
+    if (st.searchQuery.trim()) return syncStickyFromScroll();
+    const opened = det.open && !st.openTraces.has(tk);
+    if (det.open) {
+      st.openTraces.add(tk);
+      st.closedTraces.delete(tk);
+    } else {
+      st.openTraces.delete(tk);
+      st.closedTraces.add(tk);
+    }
+    if (opened && det.dataset.turnKey && st.traceSummary) {
+      st.stickToBottom = false;
+      if (!st.inFlight) loadPaneTurns(p);
+    } else {
+      syncStickyFromScroll();
+    }
   }, true);
   jumpBtn.addEventListener("click", () => {
     const p = targetPaneById(pane.pane_id);
@@ -3196,6 +3201,7 @@ export function buildPaneSurfaceDOM(body, pane) {
     st.searchQuery = searchIn.value;
     st.searchIdx = 0;
     renderPaneSurface(p);
+    if (st.traceSummary && st.searchQuery.trim() && !st.inFlight) loadPaneTurns(p);
   });
   body.querySelectorAll(".surf-search-nav[data-search-step]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -3729,16 +3735,24 @@ export function renderTraceClusterHTML(items, clusterKey, opts = {}) {
     ? `<span class="spin-glyph surf-trace-spin" aria-hidden="true">${SPINNER[S.frame % SPINNER.length]}</span>`
     : `<span class="surf-trace-chev" aria-hidden="true">▸</span>`;
 
-  const rowsHTML = items.map((it, idx) => {
+  const renderRows = () => items.map((it, idx) => {
     const ik = it.id ? `${clusterKey}:id:${it.id}` : `${clusterKey}:i:${idx}`;
     const match = q ? traceItemMatches(it, q) : false;
     let itemOpen = false;
     if (q) itemOpen = match;
     else if (openSet && openSet.has(ik)) itemOpen = true;
     else if (closedSet && closedSet.has(ik)) itemOpen = false;
-    else itemOpen = expandAll || (items.length === 1 && clusterOpen);
+    else itemOpen = expandAll || (items.length === 1 && (clusterOpen || !!opts.deferred));
     return renderTraceItemHTML(it, ik, { q, sess, open: itemOpen, allowRunning });
   }).join("");
+  let rowsHTML = "";
+  if (opts.summaryOnly) {
+    rowsHTML = `<div class="surf-tr-empty" role="status">${opts.failed ? "Couldn’t load details" : "Loading details…"}</div>`;
+  } else if (!clusterOpen && opts.deferred) {
+    opts.deferred.set(clusterKey, renderRows);
+  } else {
+    rowsHTML = renderRows();
+  }
 
   return `<details class="surf-trace${info.running ? " is-live" : ""}${info.errors ? " is-err" : ""}" data-turn-key="${esc(clusterKey)}" data-trace-key="${esc(clusterKey)}"${clusterOpen ? " open" : ""}>
     <summary class="surf-trace-head" title="Click to inspect thoughts, tool inputs, outputs, and plans (press e to toggle all)">
@@ -3750,8 +3764,7 @@ export function renderTraceClusterHTML(items, clusterKey, opts = {}) {
   </details>`;
 }
 
-export function toggleAllPaneTraces() {
-  const ap = activeTargetPane();
+export function toggleAllPaneTraces(ap = activeTargetPane()) {
   if (!ap || effectivePaneMode(ap) !== "surface") return;
   const st = ensurePaneTurnState(ap);
   if (!st) return;
@@ -3759,6 +3772,7 @@ export function toggleAllPaneTraces() {
   st.openTraces.clear();
   st.closedTraces.clear();
   renderPaneSurface(ap);
+  if (st.traceExpandAll && st.traceSummary && !st.inFlight) loadPaneTurns(ap);
   flash(st.traceExpandAll ? "Expanded execution traces" : "Collapsed execution traces");
 }
 
@@ -4001,6 +4015,7 @@ export function renderPaneSurface(pane) {
     activeWorking ? "W1" : "W0",
     sess?.harness,
     st.loaded ? "ready" : "",
+    st.traceSummary ? "summary" : "full",
     st.historyRevision,
     st.traceExpandAll ? "E1" : "E0",
     q,
@@ -4015,6 +4030,7 @@ export function renderPaneSurface(pane) {
   delete st.scrollTop;
   const anchor = !shouldStick && !q ? readingAnchor(sc) : null;
 
+  sc._traceRows = new Map();
   let streamHTML = "";
   if (st.loading && !st.turns.length) {
     streamHTML = `<div class="c-dim" style="padding:12px 4px">Loading output…</div>`;
@@ -4025,21 +4041,28 @@ export function renderPaneSurface(pane) {
   } else {
     const blocks = [];
     let toolBatch = [];
-    let traceClusterNum = 0;
+    const occurrences = new Map();
+    const traceKey = (ts, firstID = "") => {
+      const base = JSON.stringify([ts, firstID]);
+      const n = occurrences.get(base) || 0;
+      occurrences.set(base, n + 1);
+      return `c:${n}:${base}`;
+    };
     const flushTools = () => {
       if (!toolBatch.length) return;
       const legacyItems = toolBatch.map((it, idx) => ({
         kind: "tool",
-        id: `legacy_${traceClusterNum}_${idx}`,
+        id: `legacy_${idx}`,
         category: "tool",
         summary: (it.text || "").split("\n")[0].slice(0, 76) || "Tool output",
         output: it.text || "",
         status: "done",
       }));
-      const ck = `c:${toolBatch[0].ts || traceClusterNum++}`;
+      const ck = traceKey(toolBatch[0].ts);
       blocks.push(renderTraceClusterHTML(legacyItems, ck, {
         q,
         sess,
+        deferred: sc._traceRows,
         openSet: st.openTraces,
         closedSet: st.closedTraces,
         expandAll: st.traceExpandAll,
@@ -4056,11 +4079,14 @@ export function renderPaneSurface(pane) {
       const traceItems = Array.isArray(t.trace || t.Trace) ? (t.trace || t.Trace) : null;
       if (role === "trace" && traceItems && traceItems.length) {
         flushTools();
-        const ck = `c:${ts || traceItems[0].id || traceClusterNum++}`;
+        const ck = traceKey(ts, traceItems[0].id);
         const isLiveTrailing = activeWorking && ti === st.turns.length - 1;
         blocks.push(renderTraceClusterHTML(traceItems, ck, {
           q,
           sess,
+          summaryOnly: st.traceSummary,
+          failed: !!st.error,
+          deferred: sc._traceRows,
           openSet: st.openTraces,
           closedSet: st.closedTraces,
           expandAll: st.traceExpandAll,
@@ -4105,15 +4131,21 @@ export function renderPaneSurface(pane) {
   }
 
   const turnsEl = sc.querySelector(".surf-turns") || sc;
+  const focusedTrace = document.activeElement?.tagName === "SUMMARY" && turnsEl.contains(document.activeElement)
+    ? document.activeElement.parentElement?.dataset.traceKey : "";
   sc._rendering = true;
   turnsEl.innerHTML = streamHTML;
+  if (focusedTrace) {
+    const trace = Array.from(turnsEl.querySelectorAll("[data-trace-key]")).find(el => el.dataset.traceKey === focusedTrace);
+    trace?.querySelector("summary")?.focus({ preventScroll: true });
+  }
   turnsEl.querySelector("[data-show-terminal]")?.addEventListener("click", () => togglePaneMode(pane.pane_id));
   sc._rendering = false;
 
   const cntEl = wrap.querySelector(".surf-search-cnt");
   if (q) {
     const hits = sc.querySelectorAll("mark.pv-hit");
-    if (cntEl) cntEl.textContent = hits.length ? `${Math.max(1, st.searchIdx + 1)}/${hits.length}` : "0/0";
+    if (cntEl) cntEl.textContent = st.traceSummary ? (st.error ? "Incomplete" : "Searching…") : hits.length ? `${Math.max(1, st.searchIdx + 1)}/${hits.length}` : "0/0";
     if (hits.length) {
       st.searchIdx = ((st.searchIdx % hits.length) + hits.length) % hits.length;
       hits[st.searchIdx].classList.add("cur");

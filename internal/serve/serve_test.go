@@ -813,6 +813,55 @@ func TestServeTurnsIncludesStructuredTraceAndLiveGuts(t *testing.T) {
 	if payload.LiveStatus == nil || !strings.Contains(payload.LiveStatus.Thinking, "Checking edge cases.") || len(payload.LiveStatus.Active) != 3 {
 		t.Fatalf("unexpected live_status guts: %+v", payload.LiveStatus)
 	}
+
+	summaryReq := httptest.NewRequest("GET", "/api/v1/sessions/s1/turns?limit=20&tools=summary&status=0", nil)
+	summaryReq.Header.Set("Authorization", "Bearer "+tok)
+	summaryReq.Header.Set("If-None-Match", rec.Header().Get("ETag"))
+	brief := httptest.NewRecorder()
+	srv.ServeHTTP(brief, summaryReq)
+	var summary struct {
+		TraceSummary bool           `json:"trace_summary"`
+		Turns        []session.Turn `json:"turns"`
+	}
+	if err := json.Unmarshal(brief.Body.Bytes(), &summary); err != nil || brief.Code != 200 || !summary.TraceSummary {
+		t.Fatalf("summary = %d %s, %v", brief.Code, brief.Body.String(), err)
+	}
+	if len(summary.Turns) != len(payload.Turns) || summary.Turns[0].Text != "trace test" || len(summary.Turns[1].Trace) != 3 {
+		t.Fatalf("missing messages or trace in summary: %+v", summary)
+	}
+	for i, item := range summary.Turns[1].Trace {
+		full := payload.Turns[1].Trace[i]
+		if item.Input != "" || item.Output != "" || item.Text != "" || item.Kind != full.Kind || item.ID != full.ID || item.Summary != full.Summary || item.Status != full.Status || item.Duration != full.Duration {
+			t.Fatalf("unexpected summary item %d: %+v", i, item)
+		}
+	}
+	summaryReq.Header.Set("If-None-Match", brief.Header().Get("ETag"))
+	recheck := httptest.NewRecorder()
+	srv.ServeHTTP(recheck, summaryReq)
+	if recheck.Code != http.StatusNotModified || recheck.Body.Len() != 0 {
+		t.Fatalf("summary revalidation: %d %s", recheck.Code, recheck.Body.String())
+	}
+	req.Header.Set("If-None-Match", brief.Header().Get("ETag"))
+	expanded := httptest.NewRecorder()
+	srv.ServeHTTP(expanded, req)
+	if expanded.Code != 200 || !strings.Contains(expanded.Body.String(), `"output":"PASS"`) {
+		t.Fatalf("expanding trace: %d %s", expanded.Code, expanded.Body.String())
+	}
+}
+
+func TestCanceledHistoryRead(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, false)
+	var logs bytes.Buffer
+	srv.logger = newServerLogger(LogLevelInfo, &logs)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, "GET", "/api/v1/sessions/s1/turns?tools=summary", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 499 || !strings.Contains(logs.String(), "reason=client_closed") || strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatalf("canceled read = %d, logs = %s", rec.Code, logs.String())
+	}
 }
 
 func strconvQuote(s string) string {

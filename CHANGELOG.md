@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.6 - 2026-12-19
+
+- Load tool details on expansion or search. Keep conversation text visible
+  during retries and distinguish tool groups that share a timestamp.
+- Log canceled history reads separately from server errors.
+
 ## 0.8.5 - 2026-12-19
 
 - Package the 0.8.4 mobile and Pi improvements for all release targets. Isolate
