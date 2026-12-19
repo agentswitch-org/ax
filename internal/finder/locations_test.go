@@ -1337,3 +1337,17 @@ func TestLocationsGroupByHostAccordionCollapse(t *testing.T) {
 		t.Fatalf("expand all should restore all Locations: got %d, want %d", len(p.locations.visible), beforeVis)
 	}
 }
+
+func TestLiveIncludesRuntimeConfirmedLocalSessionWithoutTarget(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	p.Meta = map[string]view.RowMeta{"2": {Runtime: state.Runtime{State: state.Live}}}
+	p.locations.hideClosed = true
+	p.applyLocations(&mux.Inventory{Scope: "tmux:example", Windows: map[string]mux.LocationRecord{}}, nil)
+	p.chooseLocation(locationRow{liveOnly: true})
+	if len(p.matches) != 1 || p.Sessions[p.matches[0]].ID != "2" {
+		t.Fatalf("live matches %v", p.matches)
+	}
+	if _, claimed := p.locations.native["2"]; claimed {
+		t.Fatal("live filter created a pane association")
+	}
+}

@@ -122,3 +122,28 @@ func TestReopenLastShownWithoutOrigin(t *testing.T) {
 		t.Fatal("did not fall back to most recently opened")
 	}
 }
+
+func TestLinkedOriginTakesPriorityOverRememberedTarget(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	here := mux.Location{Instance: "tmux-server", SessionID: "$1", WindowID: "@1"}
+	link := here
+	link.SessionID = "$2"
+	old := here
+	old.WindowID = "@2"
+	inv := &mux.Inventory{Scope: "tmux:example", Origin: here, OriginPane: "%3",
+		Windows:      map[string]mux.LocationRecord{here.Key(): {Location: here}, link.Key(): {Location: link}, old.Key(): {Location: old}},
+		LiveSessions: map[string]mux.Pane{"2": {ID: "%3", Location: link}, "1": {ID: "%4", Location: old}},
+	}
+	p.lastTargets = map[string]string{inv.Scope: old.Key()}
+	p.lastSession = "1"
+	v := p.View
+	v.Inventory = inv
+	p.applyInitialLoad(v, false)
+	if s, ok := p.cur(); !ok || s.ID != "2" || !p.locations.selected.liveOnly {
+		t.Fatalf("opened with session %q and target %+v", s.ID, p.locations.selected)
+	}
+	inv.LiveSessions["1"] = mux.Pane{ID: "%3", Location: here}
+	if s := originSession(inv, "1"); s != "" {
+		t.Fatalf("ambiguous origin selected %q", s)
+	}
+}

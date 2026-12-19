@@ -3465,6 +3465,15 @@ func TestCodexRoundTwentyEightHardeningMux(t *testing.T) {
 	})
 
 	t.Run("placement-endpoint-pin-prevents-toctou-tag-mismatch", func(t *testing.T) {
+		bin := t.TempDir()
+		name := "tmux"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
 		clusterA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/a kubectl exec -it pod --", RawArgv: true}
 		clusterB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/b kubectl exec -it pod --", RawArgv: true}
 		epA := RemoteEndpointTag(clusterA)

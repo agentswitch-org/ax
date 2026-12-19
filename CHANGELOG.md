@@ -2,6 +2,8 @@
 
 ## 0.8.1 - 2026-12-19
 
+- Show runtime-confirmed local sessions in Live and select the opening tmux
+  pane in legacy popups and linked windows.
 - Route web input to the terminal that owns a Codex thread. A locked copy
   opened by resume no longer appears as a second live Session.
 - Preserve send request IDs across uncertain responses. Report when a message

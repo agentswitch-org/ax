@@ -95,8 +95,14 @@ func TestTmuxSplitPaneIntegration(t *testing.T) {
 	if got := tmuxCmd("display-message", "-p", "-t", "fixture", "#{pane_id}"); got != second {
 		t.Fatalf("focus = %q, want %q", got, second)
 	}
-	t.Setenv("TMUX_PANE", second)
 	t.Setenv("TMUX", tmuxCmd("display-message", "-p", "#{socket_path},#{pid},0"))
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("AX_ORIGIN_TMUX_PANE", "")
+	inv, err := m.Inventory()
+	if err != nil || inv.OriginPane != second || inv.Origin.Session != "fixture" {
+		t.Fatalf("legacy popup origin %+v pane %q, error %v", inv.Origin, inv.OriginPane, err)
+	}
+	t.Setenv("TMUX_PANE", second)
 	tmuxCmd("set-option", "-p", "-t", second, "@ax_session", "renamed")
 	if got := tmuxCmd("show-options", "-pv", "-t", first, "@ax_session"); got != "first" {
 		t.Fatalf("retag changed sibling: %q", got)

@@ -14,19 +14,24 @@ func originSession(inv *mux.Inventory, envID string) string {
 	if inv == nil || !inv.Origin.IsTarget() {
 		return envID
 	}
+	if inv.OriginPane == "" {
+		if pane, ok := inv.LiveSessions[envID]; ok && pane.Location.Key() == inv.Origin.Key() {
+			return envID
+		}
+		return ""
+	}
+	var match string
 	for key, pane := range inv.LiveSessions {
-		if pane.Location.Key() != inv.Origin.Key() {
+		linked := inv.Origin.Instance != "" && pane.Location.Instance == inv.Origin.Instance && pane.Location.WindowID == inv.Origin.WindowID
+		if pane.Target() != inv.OriginPane || (pane.Location.Key() != inv.Origin.Key() && !linked) {
 			continue
 		}
-		if inv.OriginPane != "" {
-			if pane.Target() == inv.OriginPane {
-				return key
-			}
-		} else if key == envID {
-			return key
+		if match != "" {
+			return ""
 		}
+		match = key
 	}
-	return ""
+	return match
 }
 
 // Run only on initial load. Background sorting and refresh must not drag the
@@ -48,7 +53,13 @@ func (p *picker) selectOpeningSession() {
 			continue
 		}
 		s, ok := sessionByKey(key, p.Sessions)
-		if !ok || !p.locations.matches(key) {
+		if !ok {
+			continue
+		}
+		if key == p.selfID && p.Inventory != nil && p.Inventory.OriginPane != "" && !p.includeLocationRow(key, p.Meta[key]) && p.locations.selected.IsTarget() {
+			p.locations.selectRow(locationRow{liveOnly: true})
+		}
+		if !p.includeLocationRow(key, p.Meta[key]) {
 			continue
 		}
 		if key == p.selfID && s.Subagent && p.scope == scopeMain {

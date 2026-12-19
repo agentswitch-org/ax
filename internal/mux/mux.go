@@ -1586,6 +1586,7 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 	var deadPS []Pane
 	var ttys []string
 	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
+	caller := strings.Split(os.Getenv("TMUX"), ",")
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
 		fields := strings.SplitN(line, "\t", 22)
 		if len(fields) < 15 {
@@ -1601,6 +1602,12 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 		}
 		f := fields[3:]
 		loc := Location{Instance: fields[0], SessionID: fields[1], Session: f[1], WindowID: f[4], Window: fields[2]}
+		serverPID, _, _ := strings.Cut(loc.Instance, ":")
+		callerSession := len(caller) >= 3 && caller[len(caller)-2] == serverPID && loc.SessionID == "$"+caller[len(caller)-1]
+		if origin != "" && f[0] == origin && (inv.OriginPane == "" || callerSession) ||
+			origin == "" && callerSession && len(fields) >= 19 && strings.HasSuffix(fields[17], ":1") && fields[18] == "1" {
+			inv.Origin, inv.OriginPane = loc, f[0]
+		}
 		inv.add(loc, "")
 		winIdx, _ := strconv.Atoi(f[2])
 		paneIdx, _ := strconv.Atoi(f[3])
@@ -1656,9 +1663,6 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 				Start:       tmuxStartCommand(f[11]),
 				Dead:        true,
 			}
-			if deadPane.ID == origin {
-				inv.Origin, inv.OriginPane = loc, deadPane.ID
-			}
 			deadPS = append(deadPS, deadPane)
 			continue
 		}
@@ -1691,9 +1695,6 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 			if info, err := os.Stat(tty); err == nil && info.Mode()&os.ModeCharDevice != 0 {
 				pane.OutputAt = info.ModTime()
 			}
-		}
-		if pane.ID == origin {
-			inv.Origin, inv.OriginPane = loc, pane.ID
 		}
 		ps = append(ps, pane)
 		ttys = append(ttys, f[10])
