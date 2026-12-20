@@ -44,10 +44,23 @@ export function locationOwner(loc) {
   return loc?.instance?.includes("::") ? loc.instance.split("::")[0] : S.snap?.mux || "";
 }
 
-function locationMuxName(loc) {
-  if (loc?.instance?.includes("::")) return loc.instance.split("::")[0];
-  if (!loc?.remote) return S.snap?.mux && S.snap.mux !== "none" ? S.snap.mux : "";
-  return "";
+// Grouping spans hosts. Keep it separate from locationOwner, which gates
+// local controls. Older snapshots wrap a composite as host::mux::instance.
+export function locationMuxName(loc) {
+  if (loc.mux) return loc.mux;
+  if (!loc.remote) {
+    const owner = locationOwner(loc);
+    if (owner && owner !== "none" && owner !== "composite") return owner;
+  } else if (loc.host && loc.instance?.startsWith(loc.host + "::")) {
+    const native = loc.instance.slice(loc.host.length + 2);
+    const sep = native.indexOf("::");
+    if (sep > 0) return native.slice(0, sep);
+  }
+  return "Unknown mux";
+}
+
+function muxLabel(name) {
+  return name === "herdr-app" ? "Herdr Desktop" : name === "herdr" ? "Herdr" : name;
 }
 
 export function locationControls(loc) {
@@ -72,7 +85,7 @@ export function availableLocGroups() {
   const peerStatus = S.snap?.peer_status || {};
   const suppressed = (name) => peerStatus[name] === "self" || peerStatus[name] === "duplicate";
   const hosts = new Set();
-  const muxes = new Set();
+  let hasMux = (!S.hostFilter || S.hostFilter === "local") && !!S.snap?.active_muxes?.length;
   for (const h of (S.snap?.hosts || [])) {
     const name = typeof h === "string" ? h : h?.name;
     if (name && !suppressed(name)) hosts.add(name);
@@ -84,19 +97,12 @@ export function availableLocGroups() {
     if (l.remote) hasRemoteLoc = true;
     hosts.add(h);
     if (S.hostFilter && h !== S.hostFilter) continue;
-    if (!S.locHideClosed || l.live) {
-      const m = locationMuxName(l);
-      if (m) muxes.add(m);
-    }
-  }
-  if (!S.hostFilter || S.hostFilter === "local") {
-    for (const m of (S.snap?.active_muxes || [])) {
-      if (m) muxes.add(m);
-    }
+    if (!S.locHideClosed || l.live) hasMux = true;
   }
   const dims = ["none"];
   if (hosts.size > 1 || hasRemoteLoc) dims.push("host");
-  if (!S.muxFilter && muxes.size > 1) dims.push("mux");
+  // Keep the grouping available when a filter or live update leaves one backend.
+  if (hasMux || S.locGroupBy === "mux") dims.push("mux");
   return dims;
 }
 
@@ -230,14 +236,14 @@ export function buildLocationRows() {
         session_id: l.session_id, session: l.session || l.session_id,
         window_id: "", window: "", display_name: l.session || l.session_id,
         display_path: l.session || l.session_id, live: l.live, isParent: true,
-        host: l.host || "", remote: !!l.remote,
+        host: l.host || "", remote: !!l.remote, mux: l.mux,
       });
     }
   }
 
   const groupHeaderFor = (loc) => {
     if (activeLocGroup === "host") return loc.remote ? (loc.host || "remote") : "local";
-    if (activeLocGroup === "mux") return locationMuxName(loc) || (loc.remote ? (loc.host || "remote") : "mux");
+    if (activeLocGroup === "mux") return locationMuxName(loc);
     return "";
   };
 
@@ -306,7 +312,7 @@ export function buildLocationRows() {
         groupKey: gk,
         groupDim: activeLocGroup,
         groupName: bucket.name,
-        label: bucket.name,
+        label: activeLocGroup === "mux" ? muxLabel(bucket.name) : bucket.name,
         path: bucket.name,
         live: true,
         collapsed: grpCollapsed,
@@ -364,7 +370,11 @@ export function buildLocationRows() {
   S.allLocRows = rows;
   const q = S.locQuery.trim().toLowerCase();
   S.locRows = q
-    ? rows.filter((r) => r.kind !== "group" && [r.path, r.label, r.loc?.host].some(v => v?.toLowerCase().includes(q)))
+    ? rows.filter((r) => {
+        if (r.kind === "group") return false;
+        const mux = r.loc && locationMuxName(r.loc);
+        return [r.path, r.label, r.loc?.host, mux, muxLabel(mux)].some(v => v?.toLowerCase().includes(q));
+      })
     : rows.filter((r) => !r.hiddenByFold);
   if (S.locRows.length && !S.locRows.some((r) => r.key === S.locSelectedKey)) {
     const prevKey = S.locSelectedKey;
@@ -625,8 +635,12 @@ export function renderLocations() {
     const peerHostTag = isRemote && activeLocGroup !== "host" && r.kind === "parent" && r.loc.host
       ? `<span class="loc-mux-tag" title="Peer host: ${esc(r.loc.host)}">${esc(r.loc.host)}</span>`
       : "";
-    const muxOwner = !isRemote && multiMux && !S.muxFilter && activeLocGroup !== "mux" && r.kind === "parent" && r.loc && (r.loc.instance || "").includes("::")
-      ? `<span class="loc-mux-tag" title="Multiplexer: ${esc(r.loc.instance.split("::")[0])}">${esc(r.loc.instance.split("::")[0])}</span>`
+    // Text filtering flattens the tree, including folded groups. Keep the
+    // backend visible on matches even when their heading is hidden.
+    const showMux = activeLocGroup === "mux" ? filtering : !isRemote && multiMux && r.kind === "parent";
+    const mux = showMux && !S.muxFilter && r.loc && locationMuxName(r.loc);
+    const muxOwner = mux
+      ? `<span class="loc-mux-tag" title="Multiplexer: ${esc(muxLabel(mux))}">${esc(mux)}</span>`
       : "";
     const lblCls = r.closed ? "c-dim" : "";
 

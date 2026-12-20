@@ -134,6 +134,9 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 	if len(snap2.Locations) != 1 || !snap2.Locations[0].Remote || snap2.Locations[0].Host != "worker-a" {
 		t.Fatalf("unexpected peer locations: %+v", snap2.Locations)
 	}
+	if snap2.Locations[0].Mux != "tmux" {
+		t.Fatalf("peer Location mux = %q, want tmux from active inventory", snap2.Locations[0].Mux)
+	}
 	if remLocKey != snap2.Locations[0].Key {
 		t.Fatalf("remote session LocationKey = %q, want %q", remLocKey, snap2.Locations[0].Key)
 	}
@@ -151,6 +154,29 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 	}
 	if _, err := svc.MoveSession(context.Background(), "local-1", remMuxLoc); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("MoveSession into remote peer = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestPeerLocationMuxBeforeHostQualification(t *testing.T) {
+	for _, tc := range []struct {
+		backend, instance, want string
+	}{
+		{"composite", "tmux::123:456", "tmux"},
+		{"composite", "herdr::socket", "herdr"},
+		{"composite", "herdr-app::desktop", "herdr-app"},
+		{"tmux", "123:456", "tmux"},
+		{"herdr", "socket::name", "herdr"},
+		{"herdr-app", "desktop", "herdr-app"},
+		{"", "opaque", ""},
+	} {
+		rep := wire.Report{
+			Capability: &wire.Capability{Mux: tc.backend},
+			Locations:  []wire.Location{{Instance: tc.instance, SessionID: "parent", WindowID: "child"}},
+		}
+		_, _, locs := unpackPeerReport("worker", rep)
+		if len(locs) != 1 || locs[0].Mux != tc.want || locs[0].Key != "worker::"+tc.instance+"\x00parent\x00child" {
+			t.Errorf("backend %q instance %q: got %+v, want mux %q and unchanged address", tc.backend, tc.instance, locs, tc.want)
+		}
 	}
 }
 
@@ -192,6 +218,7 @@ func TestPeerFailureExpiresInventoryAndEmitsDeltas(t *testing.T) {
 	base := Snapshot{Locations: []LocationView{{}}}
 	for _, next := range []Snapshot{
 		{Locations: base.Locations, PeerStatus: map[string]string{"peer": "offline"}},
+		{Locations: []LocationView{{Mux: "herdr-app"}}},
 		{Locations: []LocationView{{ShellOnly: true}}}, {Locations: []LocationView{{Latest: []string{"dup"}}}}, {Locations: []LocationView{{DisplayPath: "work"}}},
 	} {
 		if got := diffSnapshots(&base, &next); len(got) != 1 || got[0].Type != EventLocationUpdated || got[0].Snapshot == nil {

@@ -277,6 +277,7 @@ type SessionView struct {
 type LocationView struct {
 	Key          string   `json:"key"`
 	ParentKey    string   `json:"parent_key"`
+	Mux          string   `json:"mux,omitempty"`
 	Instance     string   `json:"instance,omitempty"`
 	SessionID    string   `json:"session_id,omitempty"`
 	Session      string   `json:"session,omitempty"`
@@ -295,6 +296,25 @@ type LocationView struct {
 	Agents       []string `json:"agents,omitempty"`
 	Latest       []string `json:"latest,omitempty"`
 	Dirs         []string `json:"dirs,omitempty"`
+}
+
+// locationViewMux names the backend for display without changing the native
+// address. Resolve composite members before adding a peer's host prefix.
+func locationViewMux(backend, instance string, active []string) string {
+	// A native instance (e.g. a socket path) can itself contain ::.
+	if owner, _, ok := mux.UnwrapValue(instance); ok {
+		if backend == "composite" || slices.Contains(active, owner) || (backend == "" && len(active) == 0) {
+			return owner
+		}
+	}
+	// A peer's probed inventory can differ from its configured default.
+	if len(active) == 1 {
+		return active[0]
+	}
+	if backend == "composite" || backend == "none" || len(active) > 1 {
+		return ""
+	}
+	return backend
 }
 
 type WebThemeSnapshot struct {
@@ -396,6 +416,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	}
 
 	// Remember and merge live + retained closed Locations.
+	muxName := mux.BackendName(m, cfg)
 	var locViews []LocationView
 	var scope, originPath string
 	if inv != nil && inv.Scope != "" {
@@ -438,6 +459,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			locViews = append(locViews, LocationView{
 				Key:          k,
 				ParentKey:    rec.ParentKey(),
+				Mux:          locationViewMux(muxName, rec.Instance, nil),
 				Instance:     rec.Instance,
 				SessionID:    rec.SessionID,
 				Session:      rec.Session,
@@ -578,7 +600,6 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		return views[i].Key < views[j].Key
 	})
 
-	muxName := mux.BackendName(m, cfg)
 	prefs := uistate.Load()
 	hasRemote := len(peerHosts) > 0
 	resolvedCols, resolvedWidths := view.ResolveColumns(cfg, prefs.Columns, hasRemote)

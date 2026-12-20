@@ -1612,6 +1612,10 @@ func unpackPeerReport(host string, rep wire.Report) ([]session.Session, map[stri
 		rt[session.Key(sess)] = ws.Runtime
 	}
 
+	var backend string
+	if rep.Capability != nil {
+		backend = rep.Capability.Mux
+	}
 	locs := make([]LocationView, 0, len(rep.Locations))
 	for _, wl := range rep.Locations {
 		if wl.SessionID == "" && wl.Session == "" {
@@ -1636,6 +1640,7 @@ func unpackPeerReport(host string, rep wire.Report) ([]session.Session, map[stri
 		locs = append(locs, LocationView{
 			Key:         ml.Key(),
 			ParentKey:   ml.ParentKey(),
+			Mux:         locationViewMux(backend, wl.Instance, rep.ActiveMuxes),
 			Instance:    ml.Instance,
 			SessionID:   ml.SessionID,
 			Session:     ml.Session,

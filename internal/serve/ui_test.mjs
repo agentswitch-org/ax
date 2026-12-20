@@ -143,6 +143,61 @@ test("New Session cancels old host requests and ignores late paths across a swit
   assert.deepEqual(m.browsedDirs, []);
 });
 
+test("Location Mux groups follow the backend across hosts, folds and inventory changes", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { recomputeRows } = await import("./ui/js/sessions.js");
+  const { availableLocGroups, locationOwner } = await import("./ui/js/locations.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  const target = (host, instance, mux) => {
+    const parent_key = `${instance}\0parent`, key = `${parent_key}\0child`;
+    return { host, remote: !!host, instance, mux, parent_key, key, session_id: "parent", window_id: "child",
+      session: "work", window: "editor", display_path: "work / editor", live: true };
+  };
+  const locations = [target("workstation", "workstation::tmux::1:2"), target("workstation", "workstation::herdr::socket"),
+    target("workstation", "workstation::herdr-app::desktop"), target("server", "server::3:4", "tmux"),
+    target("", "tmux::5:6"), target("", "herdr-app::local")];
+  const sessions = locations.map((l, i) => ({ id: String(i), host: l.host, state: "live", location_key: l.key }));
+  Object.assign(S, { snap: { sessions, locations, mux: "composite", active_muxes: ["tmux", "herdr-app"] },
+    groupBy: "none", locGroupBy: "mux", locSelectedKey: "grp:group:mux:tmux", locCollapsed: new Set(["group:mux:tmux"]),
+    locHideClosed: true, hostFilter: "", muxFilter: "", stateFilter: "All", query: "", locQuery: "" });
+  const groups = () => S.locRows.filter(r => r.kind === "group").map(r => [r.groupName, r.count]);
+  const ids = () => S.rows.map(r => r.s.id).sort();
+  recomputeRows();
+  assert.deepEqual(groups(), [["herdr", 1], ["herdr-app", 2], ["tmux", 3]]);
+  assert.deepEqual(ids(), ["0", "3", "4"]);
+  assert.equal(locationOwner(locations[3]), "", "remote grouping must not enable local controls");
+  assert.equal(S.locRows.filter(r => r.kind === "target").length, 3);
+  S.hostFilter = "workstation";
+  recomputeRows();
+  assert.ok(availableLocGroups().includes("mux"));
+  assert.deepEqual(groups(), [["herdr", 1], ["herdr-app", 1], ["tmux", 1]]);
+  assert.deepEqual(ids(), ["0"]);
+  S.locSelectedKey = "grp:group:mux:herdr-app";
+  S.snap.locations = [locations[2]];
+  recomputeRows();
+  assert.deepEqual(groups(), [["herdr-app", 1]]);
+  assert.deepEqual(ids(), ["2"]);
+  S.snap.locations = locations.toReversed();
+  S.hostFilter = "";
+  recomputeRows();
+  assert.deepEqual(ids(), ["2", "5"]);
+  S.locQuery = "herdr-app";
+  recomputeRows();
+  assert.deepEqual(S.locRows.filter(r => r.kind === "target").map(r => r.locKey).sort(), [locations[2].key, locations[5].key].sort());
+  S.locQuery = "";
+  S.muxFilter = "herdr-app";
+  recomputeRows();
+  assert.deepEqual(groups(), [["herdr-app", 1]]);
+  assert.deepEqual(ids(), ["5"], "the local mux filter must not include remote Targets");
+  S.muxFilter = "";
+  S.locGroupBy = "host";
+  S.locSelectedKey = "grp:group:host:workstation";
+  recomputeRows();
+  assert.deepEqual(groups(), [["local", 2], ["server", 1], ["workstation", 3]]);
+  assert.deepEqual(ids(), ["0", "1", "2"]);
+});
+
 test("mobile global Location choices and State counts share the filtered inventory", async t => {
   const { S, MOBILE_MQ } = await import("./ui/js/state.js");
   const { recomputeRows } = await import("./ui/js/sessions.js");
