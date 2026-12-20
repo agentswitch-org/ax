@@ -85,8 +85,8 @@ export function renderOutgoing(el, outbox, preview = false) {
   if (!el || (!outbox.length && el.hidden)) return false;
   const html = outbox.map(m => {
     const label = m.queued ? (m.sending ? "Queuing…" : "Queued") : (m.sending ? "Sending…" : "Sent");
-    if (preview) return `<div class="pv-turn user"><div class="pv-turn-head"><span class="pv-role c-bold">You</span><span class="pv-stamp">${label}</span></div><div class="pv-turn-body outgoing-text">${esc(m.text)}</div></div>`;
-    return `<div class="surf-prompt"><span class="surf-prompt-glyph">›</span><div class="surf-prompt-body outgoing-text">${esc(m.text)}</div><span class="surf-stamp">${label}</span></div>`;
+    if (preview) return `<div class="pv-turn user"><div class="pv-turn-head"><span class="pv-role c-bold">You</span><span class="pv-stamp${m.sending ? " ax-busy" : ""}">${label}</span></div><div class="pv-turn-body outgoing-text">${esc(m.text)}</div></div>`;
+    return `<div class="surf-prompt"><span class="surf-prompt-glyph">›</span><div class="surf-prompt-body outgoing-text">${esc(m.text)}</div><span class="surf-stamp${m.sending ? " ax-busy" : ""}">${label}</span></div>`;
   }).join("");
   if (el._lastHTML === html) return false;
   el._lastHTML = html;

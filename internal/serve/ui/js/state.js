@@ -75,6 +75,7 @@ if (installedApp) {
 }
 
 export const S = {
+  authEpoch: 0,
   snap: null,
   snapGen: 0,
   archiveRequested: false,
@@ -620,8 +621,11 @@ function flushUIPrefs() {
     return;
   }
   S.prefsInFlight = true;
-  api("/api/v1/ui-prefs", { method: "PATCH", body: JSON.stringify(body) })
-    .catch(() => {})
+  const auth = S.authEpoch;
+  api("/api/v1/ui-prefs", { method: "PATCH", timeoutMs: 10000, body: JSON.stringify(body) })
+    .catch(() => {
+      if (auth === S.authEpoch) flash("Couldn’t save view preferences. Check the connection and try again.", true);
+    })
     .finally(() => {
       S.prefsInFlight = false;
       S.prefsPending = Object.keys(prefsPatchQueue).length;
@@ -941,7 +945,7 @@ export function isTransientFetchErr(err) {
 export function api(path, opts = {}) {
   // Opt in only for discrete actions. Never fold independent text sends,
   // repeated resize steps, navigation, polling or preference writes together.
-  if (!opts.progress) return fetchJSON(path, opts);
+  if (!opts.progress) return fetchJSON(path, { timeoutMs: 15000, ...opts });
   const { progress, ...request } = opts;
   const key = JSON.stringify([request.method, path, request.body]);
   return runAction(key, progress, () => fetchJSON(path, { timeoutMs: 60000, ...request }));

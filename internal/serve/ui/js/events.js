@@ -149,6 +149,8 @@ export function wasDragSelect(e) {
 
 // --- Auth Splash (extensible across token, password, trusted header, and oauth2) ---
 export function showAuthGate(methods) {
+  S.authEpoch++;
+  S.yoloPending = Object.create(null);
   if (S.es) { S.es.close(); S.es = null; }
   clearTimeout(snapshotTimer);
   if (S.modal) closeModal();
@@ -217,7 +219,7 @@ export function showAuthGate(methods) {
         <button class="term-btn primary" type="submit">Sign in</button>
       </form>`);
     } else if (m.type === "header") {
-      blocks.push(`<p>Sign in through your configured reverse proxy (${esc(m.label || "trusted header")}) to access AX.</p>`);
+      blocks.push(`<p>Sign in through your configured reverse proxy (${esc(m.label || "trusted header")}) to access AgentSwitch.</p>`);
     }
   }
   host.innerHTML = `<div class="auth-stack">${blocks.join('<div class="auth-divider">or</div>')}</div>`;
@@ -230,6 +232,7 @@ export function showAuthGate(methods) {
       if (submit.disabled) return;
       submit.disabled = true;
       submit.textContent = "Signing in…";
+      submit.classList.add("ax-busy");
       $("auth-err").textContent = "";
       const method = form.dataset.authMethod;
       const payload = method === "password"
@@ -243,6 +246,7 @@ export function showAuthGate(methods) {
       } finally {
         submit.disabled = false;
         submit.textContent = "Sign in";
+        submit.classList.remove("ax-busy");
       }
     });
   });
@@ -273,6 +277,7 @@ export function acceptSnapshot(snap, includesArchive) {
   if (first) {
     S.selCol = Math.min(1, Math.max(0, S.columns.length - 1));
     S.locSelectedKey = snap.default_location === "all" || !snap.locations?.length ? "__all__" : "__live__";
+    if (isMobile() && S.locSelectedKey === "__live__" && S.stateFilter === "All") S.stateFilter = "Live";
   }
   if (S.webThemeSig !== prevThemeSig) {
     applyTermTheme();
@@ -290,6 +295,11 @@ export function acceptSnapshot(snap, includesArchive) {
 
 export function connectSSE() {
   S.es?.close();
+  if (S.wasConnected && S.conn !== "live") {
+    S.conn = "reconnecting";
+    renderNavbar();
+    if (S.target) renderTargetBar();
+  }
   clearTimeout(snapshotTimer);
   const includesArchive = S.archiveRequested;
   const es = new EventSource(`/api/v1/events?archived=${includesArchive ? 1 : 0}`);
@@ -341,9 +351,17 @@ export function connectSSE() {
   };
   es.addEventListener("snapshot", onSnapshot);
   es.addEventListener("location.updated", onSnapshot);
+  // Delta events carry the inventory generation too. Advance the watermark
+  // so a slower HTTP refresh cannot undo a newer rename, removal or status.
+  const acceptDelta = ev => {
+    if (S.es !== es || !S.snap || S.archiveLoaded !== includesArchive) return false;
+    if (Date.parse(ev.time) < Date.parse(S.snap.generated_at)) return false;
+    if (Number.isFinite(Date.parse(ev.time))) S.snap.generated_at = ev.time;
+    return true;
+  };
   const onSessionEv = (e) => {
     const ev = JSON.parse(e.data);
-    if (S.es !== es || !S.snap || !ev.session) return;
+    if (!ev.session || !acceptDelta(ev)) return;
     const list = S.snap.sessions ||= [];
     const key = sessionKey(ev.session);
     const idx = list.findIndex((x) => sessionKey(x) === key);
@@ -382,7 +400,7 @@ export function connectSSE() {
   es.addEventListener("session.completed", onSessionEv);
   es.addEventListener("session.removed", (e) => {
     const ev = JSON.parse(e.data);
-    if (S.es !== es || !S.snap) return;
+    if (!acceptDelta(ev)) return;
     const key = ev.session_key || ev.key || sessionKey(ev.session) || sessionKey({ id: ev.session_id, host: ev.session_id?.includes("/") ? "" : ev.host });
     S.snap.sessions = (S.snap.sessions || []).filter((x) => sessionKey(x) !== key);
     const edit = S.archiveEdits.get(key);
@@ -467,7 +485,7 @@ export async function boot() {
     connectSSE();
   } catch (err) {
     S.conn = isTransientFetchErr(err) ? "reconnecting" : "offline";
-    S.snapshotError = "Couldn’t connect to AX";
+    S.snapshotError = "Couldn’t connect to AgentSwitch";
     $("shell").hidden = false;
     renderNavbar();
     renderSessions();
@@ -767,7 +785,7 @@ export function initEvents() {
     restoreRouteFromURL(true);
   });
 
-  // --- Global Keyboard Engine (Exact AX Keybindings) ---
+  // --- Global Keyboard Engine (AgentSwitch keybindings) ---
   document.addEventListener("keydown", (e) => {
     // Leave native pickers, IME and keys handled by the composer alone.
     if (!$("auth-gate").hidden || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
@@ -1443,6 +1461,7 @@ export function initEvents() {
           S.locVisualAnchor = "";
         }
         S.locSelectedKey = "__all__";
+        if (isMobile()) S.stateFilter = "All";
         S.forceScrollLoc = true;
         S.forceScrollCursor = true;
         recomputeAndRender();
@@ -1857,15 +1876,31 @@ export function initEvents() {
   $("loc-drawer-backdrop")?.addEventListener("click", () => setMobileDrawer(false));
   $("loc-drawer-close")?.addEventListener("click", () => setMobileDrawer(false));
   $("list-connection")?.addEventListener("click", () => connectSSE());
+  const chooseMobileState = state => {
+    // A drawer search isn't a named scope. It must not keep an empty or
+    // conflicting global selection active after the drawer closes.
+    if (["all", "live", "empty"].includes(selectedLocRow().kind)) {
+      S.locQuery = "";
+      S.locSelectedKey = state === "Live" ? "__live__" : "__all__";
+    }
+    S.stateFilter = state;
+    S.marks.clear();
+    S.visual = null;
+    recomputeAndRender();
+  };
+  $("mobile-filter-pills")?.addEventListener("change", (e) => {
+    if (e.target.id === "mobile-state") chooseMobileState(e.target.value);
+  });
   $("mobile-filter-pills")?.addEventListener("click", (e) => {
-    const stateBtn = e.target.closest(".mob-chip[data-mstate]");
-    if (stateBtn) {
-      S.stateFilter = stateBtn.dataset.mstate;
+    if (e.target.closest("[data-clear-mux]")) {
+      S.muxFilter = "";
       S.marks.clear();
       S.visual = null;
       recomputeAndRender();
       return;
     }
+    const stateBtn = e.target.closest(".mob-chip[data-mstate]");
+    if (stateBtn) return chooseMobileState(stateBtn.dataset.mstate);
     const hostBtn = e.target.closest(".mob-chip[data-mhost]");
     if (hostBtn) {
       const h = hostBtn.dataset.mhost || "";
@@ -1929,14 +1964,20 @@ export function initEvents() {
   $("sessions-list").addEventListener("click", (e) => {
     // When a swiped card disappears, a second tap at the same spot would
     // land on a different Session. Leave other rows and keyboard input alone.
-    const archive = e.target.closest(".sess-swipe-archive");
-    if (e.detail && lastSwipeTap && lastSwipeTap.key !== archive?.dataset.archiveKey &&
-        e.timeStamp - lastSwipeTap.at < 350 && Math.hypot(e.clientX - lastSwipeTap.x, e.clientY - lastSwipeTap.y) < 24) return;
-    if (archive) {
-      const session = S.snap?.sessions?.find((item) => sessionKey(item) === archive.dataset.archiveKey);
-      if (archive.disabled || S.mobSelectMode || !canMutateSession(session)) return;
-      if (e.detail) lastSwipeTap = { key: archive.dataset.archiveKey, at: e.timeStamp, x: e.clientX, y: e.clientY };
-      archiveSessions([{ s: session, nextArchived: archive.dataset.archiveValue === "true" }]);
+    const swipe = e.target.closest("[data-swipe]");
+    if (e.detail && lastSwipeTap && e.timeStamp - lastSwipeTap.at < 350 &&
+        Math.hypot(e.clientX - lastSwipeTap.x, e.clientY - lastSwipeTap.y) < 24) return;
+    if (swipe) {
+      const key = swipe.closest("[data-swipe-key]").dataset.swipeKey;
+      const session = S.snap?.sessions?.find(item => sessionKey(item) === key);
+      if (swipe.disabled || S.mobSelectMode || !canMutateSession(session)) return;
+      if (e.detail) lastSwipeTap = { at: e.timeStamp, x: e.clientX, y: e.clientY };
+      const action = swipe.dataset.swipe;
+      if (action !== "archive") swipe.closest(".sess-card").scrollLeft = 0;
+      if (action === "rename") openRenameSessionModal(session);
+      if (action === "copy-id") yankSessionID(session);
+      if (action === "yolo") toggleYoloBySession(session, swipe.dataset.mode);
+      if (action === "archive") archiveSessions([{ s: session, nextArchived: swipe.dataset.archiveValue === "true" }]);
       return;
     }
     const mobActBtn = e.target.closest(".mob-card-more[data-mob-act]");

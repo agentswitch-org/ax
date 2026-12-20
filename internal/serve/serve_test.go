@@ -413,7 +413,7 @@ func TestChatEntryPointAndVersionedAssets(t *testing.T) {
 	page := get("/s/s1", "", "")
 	markup := page.Body.String()
 	prefix := "/assets/" + embeddedUI().prefix
-	if page.Code != 200 || !strings.Contains(markup, "<title>AX "+build.Display()+"</title>") ||
+	if page.Code != 200 || !strings.Contains(markup, "<title>AgentSwitch "+build.Display()+"</title>") ||
 		!strings.Contains(markup, prefix+"js/main.js") || !strings.Contains(markup, prefix+"app.css") ||
 		strings.Contains(markup, "xterm") || strings.Contains(markup, "addon-fit") {
 		t.Fatal("chat entry point missing build, versioned modules, or eagerly loading Terminal")

@@ -1,6 +1,6 @@
 {
-  "name": "AgentSwitch (AX)",
-  "short_name": "AX",
+  "name": "AgentSwitch",
+  "short_name": "AgentSwitch",
   "description": "Unified coding agent session switcher and browser viewport backed by your host multiplexer.",
   "start_url": "/",
   "scope": "/",

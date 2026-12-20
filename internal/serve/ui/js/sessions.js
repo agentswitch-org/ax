@@ -6,11 +6,19 @@ import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobil
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
+// On phones the two global drawer rows and the State bar are two entry
+// points to one choice. A named Location remains an explicit, removable scope.
 export function recomputeRows(enterLocation = false) {
+  const mobile = isMobile();
+  if (mobile && !S.locQuery && ["__all__", "__live__"].includes(S.locSelectedKey)) {
+    S.locSelectedKey = S.stateFilter === "Live" ? "__live__" : "__all__";
+  }
+  const counts = S.scopeCounts = { all: 0, live: 0, needs: 0 };
   const membership = buildLocationRows();
   const all = S.snap?.sessions || [];
   reconcileYoloPending(all);
-  const selLoc = selectedLocRow();
+  const selected = selectedLocRow();
+  const selLoc = mobile && selected.kind === "live" ? { kind: "all" } : selected;
 
   if (selLoc.kind === "empty") {
     S.rows = [];
@@ -57,6 +65,27 @@ export function recomputeRows(enterLocation = false) {
     const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
     const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
     const isArchived = sessionArchived(s);
+    // Count from the same Location, host, mux and search as the results.
+    // Search / Filter query
+    if (q) {
+      if (activeFilterMode === "search") {
+        if (S.searchHits && !S.searchHits.has(key)) continue;
+      } else if (activeFilterMode === "filter_col" && S.filterColKey) {
+        if (!cellPlainText(S.filterColKey, s).toLowerCase().includes(q)) continue;
+      } else if (activeFilterMode === "filter") {
+        const hay = [
+          s.harness, s.name, s.title, s.dir, s.model, s.model_provider, key,
+          s.locator, s.location_path, s.group, (s.labels || []).join(" "), s.host
+        ].join(" ").toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+    }
+
+    if (!isArchived) {
+      if (!s.subagent) counts.all++;
+      if (!stopped) counts.live++;
+      if (isNeedsYou) counts.needs++;
+    }
     if (S.stateFilter === "Archived") {
       if (!isArchived) continue;
     } else {
@@ -73,22 +102,6 @@ export function recomputeRows(enterLocation = false) {
       if (S.stateFilter === "Working" && !isWorking) continue;
       if (S.stateFilter === "Idle" && (stopped || isWorking || isNeedsYou)) continue;
     }
-
-    // Search / Filter query
-    if (q) {
-      if (activeFilterMode === "search") {
-        if (S.searchHits && !S.searchHits.has(key)) continue;
-      } else if (activeFilterMode === "filter_col" && S.filterColKey) {
-        if (!cellPlainText(S.filterColKey, s).toLowerCase().includes(q)) continue;
-      } else if (activeFilterMode === "filter") {
-        const hay = [
-          s.harness, s.name, s.title, s.dir, s.model, s.model_provider, key,
-          s.locator, s.location_path, s.group, (s.labels || []).join(" "), s.host
-        ].join(" ").toLowerCase();
-        if (!hay.includes(q)) continue;
-      }
-    }
-
     list.push({ s, historyDim });
   }
   if (!list.length && subagents.length) {
@@ -289,18 +302,14 @@ export function renderMobileFilterBar() {
   bar.hidden = !mob;
   if (!mob) return;
 
-  const active = (S.snap?.sessions || []).filter(s => !sessionArchived(s));
-  const all = active.filter(s => !s.subagent);
-  const needN = active.filter(s => s.waiting === "input" || s.waiting === "auth" || s.waiting === "done").length;
-
-  const statePills = [
-    { key: "All", label: "All", count: all.length },
-    { key: "Live", label: "Live" },
-    ...(needN > 0 || S.stateFilter === "Needs you" ? [{ key: "Needs you", label: "Needs you", count: needN, alert: needN > 0 }] : []),
-    ...(["Working", "Idle"].includes(S.stateFilter) ? [{ key: S.stateFilter, label: S.stateFilter }] : []),
-    ...(S.stateFilter === "All + subagents" ? [{ key: "All + subagents", label: "Subagents" }] : []),
-    ...(S.stateFilter === "Archived" ? [{ key: "Archived", label: "Archived" }] : []),
-  ];
+  const counts = S.scopeCounts || {};
+  const statePills = [{ key: "All", count: counts.all }, { key: "Live", count: counts.live }];
+  const extra = !statePills.some(p => p.key === S.stateFilter);
+  const stateMenu = `<label class="mob-chip mob-state-menu${extra ? " active" : ""}">
+    <span>${esc(extra ? S.stateFilter : "Filter")}</span>${counts.needs ? `<span class="mob-chip-cnt c-yellow" title="Needs you">${counts.needs}</span>` : ""}
+    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16"><path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+    <select aria-label="Filter Sessions by state" id="mobile-state">${STATE_CYCLE.map(k => `<option value="${k}"${k === S.stateFilter ? " selected" : ""}>${k}${k === "Needs you" ? ` (${counts.needs || 0})` : ""}</option>`).join("")}</select>
+  </label>`;
   const hostHTML = S.hostFilter
     ? `<button type="button" class="mob-chip mob-host-chip active" data-mhost="${esc(S.hostFilter)}" aria-label="Clear host filter ${esc(S.hostFilter)}">${esc(S.hostFilter)} ×</button>`
     : "";
@@ -308,13 +317,12 @@ export function renderMobileFilterBar() {
   const host = $("mobile-filter-pills");
   const html = statePills.map((p) => {
     const act = S.stateFilter === p.key ? " active" : "";
-    const al = p.alert ? " alert" : "";
-    return `<button type="button" class="mob-chip${act}${al}" data-mstate="${esc(p.key)}" aria-pressed="${!!act}">${esc(p.label)}${p.count > 0 ? `<span class="mob-chip-cnt">${p.count}</span>` : ""}</button>`;
-  }).join("") + hostHTML;
+    return `<button type="button" class="mob-chip${act}" data-mstate="${p.key}" aria-pressed="${!!act}">${p.key}<span class="mob-chip-cnt">${p.count ?? ""}</span></button>`;
+  }).join("") + stateMenu + hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear mux filter">${esc(S.muxFilter)} ×</button>` : "");
   if (host._lastHTML !== html) {
     host._lastHTML = html;
     host.innerHTML = html;
-    const selected = host.querySelector("[aria-pressed=true]");
+    const selected = host.querySelector("[aria-pressed=true], .mob-state-menu.active");
     if (selected && selected.offsetLeft + selected.offsetWidth > host.scrollLeft + host.clientWidth) {
       host.scrollLeft = selected.offsetLeft + selected.offsetWidth - host.clientWidth;
     } else if (selected && selected.offsetLeft < host.scrollLeft) {
@@ -524,7 +532,7 @@ export function openMobileListMenu() {
     <span class="mob-sheet-lbl">Settings &amp; Connections</span>
     <span class="mob-sheet-dim">›</span>
   </button>`);
-  if (S.needsReload) appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="reload">Reload AX to update</button>`);
+  if (S.needsReload) appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="reload">Reload AgentSwitch to update</button>`);
   sections.splice(1, 0, `<div class="mob-sheet-group">${appRows.join("")}</div>`);
 
   S.modal = { type: "plain" };
@@ -618,22 +626,24 @@ export function renderNavbar() {
 
   if (isMobile()) {
     const curLoc = selectedLocRow();
-    const locFiltered = curLoc && !["all", "live", "empty"].includes(curLoc.kind);
+    const locFiltered = curLoc && !["all", "live"].includes(curLoc.kind);
+    const scope = curLoc?.kind === "empty" ? S.locQuery : curLoc?.label;
     const drawerSvg = `<svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.5 5h11M2.5 11h7.5"/></svg>`;
     const searchSvg = `<svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></svg>`;
     const plusSvg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>`;
     const moreSvg = `<svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.2" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.8" cy="8" r="1.25"/></svg>`;
     const titleBtn = locFiltered
-      ? `<button type="button" class="mob-nav-title" id="nav-mob-loc" title="Filtered by Location: ${esc(curLoc.path)}">${esc(curLoc.label)}</button>`
+      ? `<button type="button" class="mob-nav-title" id="nav-mob-loc" aria-label="Clear Location filter: ${esc(curLoc.path || scope)}">${esc(scope)} ×</button>`
       : `<span class="mob-nav-title">Sessions</span>`;
     const left = [
       `<button type="button" class="mob-icon-btn" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
-      `<div class="mob-nav-heading">${titleBtn}<span class="brand-ver">AX ${esc(axVersion())}</span></div>`,
+      `<div class="mob-nav-heading">${titleBtn}<span class="brand-ver">${esc(axVersion())}</span></div>`,
     ].filter(Boolean).join("");
 
     const connection = $("list-connection");
     if (connection) {
       connection.hidden = !S.snap || S.conn === "live" || S.conn === "connecting";
+      connection.classList.toggle("ax-busy", S.conn === "reconnecting");
       connection.textContent = S.conn === "offline" ? "Offline · Retry" : "Reconnecting…";
     }
     const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
@@ -655,7 +665,13 @@ export function renderNavbar() {
     $("nav-left").innerHTML = $("nav-left")._phone = left;
     $("nav-right").innerHTML = $("nav-right")._phone = right;
     $("nav-drawer-btn")?.addEventListener("click", () => setMobileDrawer(!S.mobileDrawerOpen));
-    $("nav-mob-loc")?.addEventListener("click", () => setMobileDrawer(true));
+    $("nav-mob-loc")?.addEventListener("click", () => {
+      S.locQuery = "";
+      S.locSelectedKey = "__all__";
+      S.marks.clear();
+      S.visual = null;
+      recomputeAndRender();
+    });
     $("nav-mob-search")?.addEventListener("click", () => {
       if (S.mobSearchOpen && !S.query) {
         S.mobSearchOpen = false;
@@ -702,7 +718,7 @@ export function renderNavbar() {
 
   // Global Scope Bar (narrows both Locations & Sessions): Host, Mux, attention, and selection state.
   const parts = [
-    `<span class="brand-mark" title="AgentSwitch (AX) — Agent Session and Target switcher"><span class="ax-tile">ax</span><span class="brand-ver">${esc(axVersion())}</span></span>`,
+    `<span class="brand-mark" title="AgentSwitch — Agent Session and Target switcher"><span class="ax-tile">AgentSwitch</span><span class="brand-ver">${esc(axVersion())}</span></span>`,
     `<span class="bar-sep"></span>`,
     modeBadge,
     hostFilterPill,
@@ -730,7 +746,7 @@ export function renderNavbar() {
   const liveStr = liveN > 0 ? ` · ${liveN} live` : "";
   const costPart = totalCost > 0 && S.columns.includes("cost") ? ` · ${costShort(totalCost)}` : "";
   const connWarn = S.conn !== "live"
-    ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Live event stream status: ${esc(S.conn)}">${esc(S.conn)}…</span>`
+    ? `<button type="button" id="nav-reconnect" class="nav-pill${S.conn === "offline" ? "" : " ax-busy"}" title="Retry live updates">${S.conn === "offline" ? "Offline · Retry" : esc(S.conn) + "…"}</button>`
     : "";
   const right = [
     `<span class="nav-pill muted mono" title="${visSessions} visible of ${all.length} non-archived sessions (${liveN} live)">${esc(countStr + liveStr + costPart)}</span>`,
@@ -747,6 +763,7 @@ export function renderNavbar() {
     navRight.innerHTML = navRightHTML;
     $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
     $("nav-settings")?.addEventListener("click", openSettingsModal);
+    $("nav-reconnect")?.addEventListener("click", connectSSE);
   }
   renderSessionsToolbar();
 }
@@ -860,6 +877,38 @@ export function sessionIndicatorHTML(s) {
   return `<span class="session-indicator" role="img" aria-label="${label}" title="${label}">${signal}</span>`;
 }
 
+// Capture the current visual position (including an interrupted glide), not
+// an old row index. Skip geometry reads entirely on ordinary status updates.
+function prepareRowGlide(list, entries) {
+  const map = list._keyedMap;
+  if (!map?.size || S.target || S.pointerDown || document.hidden ||
+      !entries.some((e, i) => map.has(e.key) && map.get(e.key) !== list.children[i]) ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  // The list itself spans the entire inventory, not just the visible rows.
+  const bounds = $("table-scroll").getBoundingClientRect();
+  if (!bounds.height) return;
+  const positions = new Map();
+  for (const [key, el] of map) {
+    if (el.scrollLeft > 0 && el.classList.contains("sess-card")) return;
+    positions.set(key, el.getBoundingClientRect().top);
+  }
+  for (const el of map.values()) el._glide?.cancel();
+  return () => {
+    const moves = [];
+    for (const [key, el] of map) {
+      const before = positions.get(key);
+      if (before == null || !el.animate) continue;
+      const { top, bottom } = el.getBoundingClientRect();
+      if (bottom <= bounds.top || top >= bounds.bottom || Math.abs(before - top) < 1) continue;
+      moves.push([el, Math.max(-bounds.height, Math.min(bounds.height, before - top))]);
+    }
+    for (const [el, dy] of moves) {
+      el._glide = el.animate([{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
+        { duration: 230, easing: "cubic-bezier(.2,.76,.26,1)" });
+    }
+  };
+}
+
 export function renderSessions() {
   const mob = isMobile();
   if (!mob) renderColumnsHeader();
@@ -869,7 +918,7 @@ export function renderSessions() {
   if (waitingForList || (searching && (S.searchPending || S.searchError))) {
     const error = waitingForList ? S.snapshotError : S.searchError;
     const pending = waitingForList ? "Loading sessions…" : "Searching messages…";
-    const markup = `<div class="empty-state" role="status"><div>${esc(error || pending)}</div>${error ? '<button type="button" id="list-retry" class="term-btn">Retry</button>' : ""}</div>`;
+    const markup = `<div class="empty-state" role="status"><div${error ? "" : ' class="ax-busy"'}>${esc(error || pending)}</div>${error ? '<button type="button" id="list-retry" class="term-btn">Retry</button>' : ""}</div>`;
     if (list._lastHTML !== markup) {
       list._keyedMap = null;
       list._lastHTML = markup;
@@ -968,8 +1017,12 @@ export function renderSessions() {
       if (s.harness) metaBits.push(`<span class="mob-card-h ${harnessClass(s.harness)}">${esc(s.harness)}</span>`);
       if (hostName) metaBits.push(`<span>${esc(hostName)}</span>`);
       const saving = S.archiveEdits.get(key)?.saving;
-      const archiveButton = S.readOnly || S.mobSelectMode ? "" :
-        `<button type="button" class="sess-swipe-archive" data-archive-key="${esc(key)}" data-archive-value="${!archived}"${saving ? ' disabled aria-busy="true"' : ""}>${saving ? "Saving…" : archived ? "Unarchive" : "Archive"}</button>`;
+      const swipe = S.readOnly || S.mobSelectMode ? "" : `<div class="sess-swipe" data-swipe-key="${esc(key)}">
+        <button type="button" data-swipe="rename" aria-label="Rename Session">${actionIcon("rename")}Rename</button>
+        <button type="button" data-swipe="copy-id" aria-label="Copy Session ID">${actionIcon("copy-id")}Copy ID</button>
+        <button type="button" data-swipe="yolo" data-mode="${s.yolo ? "off" : "on"}" aria-label="${s.yolo ? "Disable" : "Enable"} YOLO"${yoloPend ? ' disabled aria-busy="true"' : ""}>${actionIcon("yolo")}${yoloPend ? "Saving…" : s.yolo ? "YOLO off" : "YOLO on"}</button>
+        <button type="button" class="sess-swipe-archive" data-swipe="archive" data-archive-key="${esc(key)}" data-archive-value="${!archived}"${saving ? ' disabled aria-busy="true"' : ""}>${actionIcon("archive")}${saving ? "Saving…" : archived ? "Unarchive" : "Archive"}</button>
+      </div>`;
       const html = `<div class="sess-card ${selCls}${extraCls}" data-row-key="${esc(rk)}">
         <div class="sess-card-face">
         <button type="button" class="sess-card-body" data-session-open="${esc(key)}"${S.mobSelectMode ? ` aria-pressed="${marked}"` : ""}>
@@ -985,7 +1038,7 @@ export function renderSessions() {
         </button>
         ${actBtn}
         </div>
-        ${archiveButton}
+        ${swipe}
       </div>`;
       return {
         key: uniqueEntryKey(`m:${rk}`, i),
@@ -1023,13 +1076,13 @@ export function renderSessions() {
     };
   });
 
-  if (patchKeyedList(list, entries)) {
-    syncSpinGlyphs(list);
-  }
+  const glide = prepareRowGlide(list, entries);
+  if (patchKeyedList(list, entries)) syncSpinGlyphs(list);
+  glide?.();
 
   const curRow = S.rows[S.cursor];
   const curRowKey = curRow ? rowKey(curRow) : "";
-  if (!S.target && (S.forceScrollCursor || (!mob && (S.cursor !== S.lastScrolledCursor || curRowKey !== S.lastScrolledRowKey)))) {
+  if (!S.target && (S.forceScrollCursor || (!mob && curRowKey !== S.lastScrolledRowKey))) {
     S.forceScrollCursor = false;
     S.lastScrolledCursor = S.cursor;
     S.lastScrolledRowKey = curRowKey;
@@ -1252,7 +1305,7 @@ export function renderPreview() {
   const q = ((S.mode === "search" || S.committedMode === "search") ? S.query.trim() : "");
   const title = esc(displayName(s));
   const hPill = `<span class="h-badge ${harnessClass(s.harness)}" title="Harness: ${esc(s.harness || "")}">${esc(s.harness)}</span>`;
-  const modelChip = s.model || s.model_provider ? `<span class="pv-model-chip" title="Configured model">${esc(sessionModelLabel(s))}</span>` : "";
+  const model = s.model || s.model_provider ? sessionModelLabel(s) : "";
   const yoloPend = yoloPendingMode(s);
   const yoloChip = yoloPend
     ? `<span class="pv-yolo-chip is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO…</span>`
@@ -1262,6 +1315,8 @@ export function renderPreview() {
   const lastAge = ageOf(s.last || s.created);
   const lastStr = !lastAge ? "no output yet" : (lastAge === "now" ? "active now" : `last ${lastAge} ago`);
   const metaItems = [
+    model && { txt: model, tip: `Configured model: ${model}` },
+    { txt: sessionHost(s) || "local", tip: "Session host" },
     { txt: lastStr, tip: (s.last || s.created) ? `Last activity: ${new Date(s.last || s.created).toLocaleString()}` : "No output yet" },
     { txt: `in ${humanTok(s.in_tok)} / out ${humanTok(s.out_tok)}`, tip: `Tokens: ${(s.in_tok || 0).toLocaleString()} input / ${(s.out_tok || 0).toLocaleString()} output` },
     (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) ? { txt: `ctx ${s.ctx_pct || 0}%`, tip: `Context window usage: ${s.ctx_pct || 0}%${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)}/${humanTok(s.ctx_window)})` : ""}` } : null,
@@ -1286,8 +1341,8 @@ export function renderPreview() {
 
   const headHTML = `<div class="pv-head-bar">
     <div class="pv-head-main">
-      <div class="pv-title-row">${hPill}<span class="pv-title">${title}</span>${modelChip}${yoloChip}${tagChips}</div>
-      <div class="pv-meta-line">${metaItems}</div>
+      <div class="pv-title-row"><span class="pv-title" title="${title}">${title}</span>${yoloChip}${tagChips}</div>
+      <div class="pv-meta-line">${hPill}${metaItems}</div>
     </div>
     ${quickBtns}
   </div>`;
@@ -1302,9 +1357,9 @@ export function renderPreview() {
       cached.q === q && cached.active === pvActive && cached.harness === s.harness) {
     turnsHTML = bodyHost._lastHTML;
   } else if (S.previewLoading && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
-    turnsHTML = `<div class="c-dim">Loading conversation…</div>`;
+    turnsHTML = `<div class="c-dim ax-busy" role="status">Loading conversation…</div>`;
   } else if (S.previewError && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
-    turnsHTML = `<div class="c-red">${esc(S.previewError)}</div>`;
+    turnsHTML = `<div class="c-red" role="alert">${esc(S.previewError)} <button type="button" class="term-btn" data-preview-retry>Retry</button></div>`;
   } else if (previewing) {
     let prevDay = "";
     let pvTraceIdx = 0;
@@ -1358,6 +1413,7 @@ export function renderPreview() {
   if (bodyChanged) {
     bodyHost._lastHTML = turnsHTML;
     bodyHost.innerHTML = turnsHTML;
+    bodyHost.querySelector("[data-preview-retry]")?.addEventListener("click", () => loadPreview(currentSession(), true));
   }
 
   if (q) {
@@ -1515,7 +1571,7 @@ export function scheduleLoadPreview(s, delayMs = 75) {
   }, delayMs);
 }
 
-export async function loadPreview(s, force = false, silent = false) {
+export async function loadPreview(s, force = false, silent = false, attempt = 0) {
   if (isMobile() || S.target || document.hidden) return;
   const key = sessionKey(s);
   if (!key) return;
@@ -1581,14 +1637,17 @@ export async function loadPreview(s, force = false, silent = false) {
     if (S.previewTurns.length > 0) {
       return;
     }
-    if (isTransientFetchErr(err)) {
-      setTimeout(() => { if (S.previewKey === key && !S.previewTurns.length) loadPreview(s, true, true); }, 900);
+    if (isTransientFetchErr(err) && attempt === 0 && navigator.onLine !== false) {
+      const auth = S.authEpoch;
+      S.previewLoading = true;
+      renderPreview();
+      setTimeout(() => {
+        if (auth === S.authEpoch && S.previewKey === key && S.previewLoading && !S.previewTurns.length) loadPreview(s, true, true, 1);
+      }, 900);
       return;
     }
-    if (!silent || switched) {
-      S.previewError = err.message;
-      renderPreview();
-    }
+    S.previewError = err.message;
+    renderPreview();
   } finally {
     if (previewRefreshKey === key && S.previewKey === key && !previewInFlightKey) {
       previewRefreshKey = "";
@@ -2321,11 +2380,11 @@ export async function focusHostSession(s) {
 
 export async function toggleYoloBySession(s, explicitMode = "") {
   if (!canMutateSession(s)) return;
-  if (yoloPendingMode(s)) return;
+  if (yoloPendingMode(s)) return flash("Permission change already pending");
   const key = sessionKey(s);
   const mode = (explicitMode === "on" || explicitMode === "off") ? explicitMode : (s.yolo ? "off" : "on");
   if ((explicitMode === "on" || explicitMode === "off") && (mode === "on") === !!s.yolo) return;
-  S.yoloPending[key] = { mode, startedAt: Date.now(), until: Date.now() + 15000 };
+  const pending = S.yoloPending[key] = { mode, startedAt: Date.now(), until: Date.now() + 65000 };
   const renderPermission = () => {
     if (S.target) {
       S.pendingRecompute = true;
@@ -2341,9 +2400,20 @@ export async function toggleYoloBySession(s, explicitMode = "") {
       method: "POST", progress: "Updating permissions…",
       body: JSON.stringify({ mode }),
     });
+    if (S.yoloPending[key] !== pending) return;
+    pending.until = Date.now() + 15000;
+    setTimeout(() => {
+      if (S.yoloPending[key] !== pending) return;
+      const latest = S.snap?.sessions?.find(x => sessionKey(x) === key);
+      if (latest?.yolo_pending) return flash("Permission change queued until the active turn finishes");
+      delete S.yoloPending[key];
+      renderPermission();
+      flash("Permission change unconfirmed. Check the Session before retrying.", true);
+    }, 15000);
     await refreshSnapshot();
     if (S.target) renderTargetCanvas();
   } catch (err) {
+    if (S.yoloPending[key] !== pending) return;
     delete S.yoloPending[key];
     renderPermission();
     flash(err.message, true);
@@ -2553,6 +2623,24 @@ export function openSendBar() {
 }
 
 
+const actionPaths = {
+  open: "M4 4h16v13H9l-5 4z M8 9h8m-8 4h5",
+  rename: "M4 16l12-12 4 4-12 12H4z M13 7l4 4",
+  archive: "M3 4h18v5H3z M5 9v11h14V9m-9 4h4",
+  fork: "M6 4v4q0 4 6 4t6-4V4m-6 8v8M3 7l3-3 3 3m6 0 3-3 3 3",
+  tag: "M3 3h9l9 9-9 9-9-9z M8 8h.1",
+  "copy-id": "M8 8h12v13H8z M4 16V3h12",
+  stop: "M5 5h14v14H5z",
+  args: "M4 6l6 6-6 6m9 0h7",
+  "restore-target": "M3 5v6h6M3 11a9 9 0 1 1 3 8",
+  focus: "M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5 M10 10h4v4h-4z",
+  move: "M4 12h16m-6-6 6 6-6 6",
+};
+function actionIcon(id) {
+  if (id === "yolo") return yoloIconSVG();
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${actionPaths[id]}"/></svg>`;
+}
+
 export function openMobileSessionActions(ri) {
   const r = S.rows[ri];
   if (!r || r.kind !== "session") return;
@@ -2585,7 +2673,8 @@ export function openMobileSessionActions(ri) {
     ] : []),
   ];
   const metaBits = [];
-  const model = s.harness !== "shell" ? `<div class="mob-sheet-model">${esc(sessionModelLabel(s))}</div>` : "";
+  const model = s.harness !== "shell" ? sessionModelLabel(s) : "";
+  if (s.id) metaBits.push(`<span class="mob-meta-dir mono">${esc(s.id)}</span>`);
   if (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) {
     metaBits.push(`<span class="mob-meta-item">ctx ${s.ctx_pct || 0}%</span>`);
   }
@@ -2599,14 +2688,16 @@ export function openMobileSessionActions(ri) {
     ? `<details class="mob-details"><summary>Session details</summary><div class="mob-sheet-meta">${metaBits.join("")}${tagHTML}</div></details>`
     : "";
   S.modal = { type: "plain" };
-  const order = ["open", "archive", "rename", "fork", "focus"];
+  const order = ["open", "rename", "fork", "copy-id", "tag", "yolo", "focus", "move", "args", "restore-target", "archive", "stop"];
   const rank = (a) => order.includes(a.id) ? order.indexOf(a.id) : order.length;
   acts.sort((a, b) => rank(a) - rank(b));
-  const btns = acts.map((a, idx) =>
-    `<button type="button" class="mob-sheet-row${a.cls === "danger" ? " is-danger" : ""}" data-mact="${idx}"><span class="mob-sheet-lbl">${esc(a.label)}</span></button>`
-  ).join("");
-  const sub = [s.harness || "", sessionHost(s)].filter(Boolean).join(" · ");
-  showModal(displayName(s), sub, `<div class="mob-target-sheet">${model}${metaHTML}<div class="mob-sheet-group">${btns}</div></div>`, "", 440);
+  const btns = acts.map((a, idx) => {
+    const busy = a.id === "yolo" ? yoloPendingMode(s) : a.id === "archive" && S.archiveEdits.get(sKey)?.saving;
+    const label = a.label.replace(" Session", "").replace("…", "");
+    return `<button type="button" class="mob-action-card ${a.cls}" data-mact="${idx}" aria-label="${esc(a.label)}"${busy ? ' disabled aria-busy="true"' : ""}>${actionIcon(a.id)}<span>${busy ? "Saving…" : esc(label)}</span></button>`;
+  }).join("");
+  const sub = [s.harness, model, sessionHost(s)].filter(Boolean).join(" · ");
+  showModal(displayName(s), sub, `<div class="mob-target-sheet"><div class="mob-action-grid">${btns}</div>${metaHTML}</div>`, "", 440, "", { sessionHeader: true });
   $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
   $("modal-backdrop").querySelectorAll("[data-mact]").forEach((btn) => {
     btn.addEventListener("click", () => {

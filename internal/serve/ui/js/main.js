@@ -1,4 +1,4 @@
-// AgentSwitch (AX) Web Companion entrypoint (strict offline ES modules).
+// AgentSwitch Web Companion entrypoint (strict offline ES modules).
 import { S, initThemeAndViewport } from "./state.js";
 import { recomputeAndRender } from "./sessions.js";
 import { applyTermTheme, renderTargetCanvas } from "./target.js";

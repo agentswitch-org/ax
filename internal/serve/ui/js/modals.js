@@ -3,7 +3,7 @@ import { locSelection, locationControls, locationOwner, selectLocByIndex, select
 import { activateLocationEnter, availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderMobileFilterBar, renderNavbar, renderSessionsToolbar, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 import { showAuthGate } from "./events.js";
-import { runAction } from "./actions.js";
+import { actionPending, renderProgress, runAction } from "./actions.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
 let modalInvoker;
@@ -39,6 +39,7 @@ export function closeModal() {
   $("modal-backdrop").hidden = true;
   $("modal-backdrop")._sheet = null;
   $("modal-backdrop").innerHTML = "";
+  if (prev?.submitting || prev?.busy) renderProgress();
   if (!prev && !modalInvoker) return;
   $("shell").inert = !!S.target;
   $("term-overlay").inert = false;
@@ -75,11 +76,11 @@ export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640, ac
         ${onBack ? `<button type="button" class="modal-back" title="Back to ${esc(backLabel)}" aria-label="Back to ${esc(backLabel)}">${backIcon}<span>${esc(backLabel)}</span></button><span class="modal-head-sep" aria-hidden="true">/</span>` : ""}
         <div class="modal-heading">
           <span class="modal-head-title c-cyan-b">${esc(title)}</span>
-          <span class="brand-ver">AX ${esc(axVersion())}</span>
+          ${opts.sessionHeader ? `<span class="modal-session-sub">${esc(subtitle)}</span>` : `<span class="brand-ver">${esc(axVersion())}</span>`}
         </div>
       </div>
       <div class="modal-head-right">
-        ${subtitle ? `<span class="modal-head-sub c-dim">${esc(subtitle)}</span>` : ""}
+        ${subtitle && !opts.sessionHeader ? `<span class="modal-head-sub c-dim">${esc(subtitle)}</span>` : ""}
         <button type="button" class="rail-icon-btn modal-close" title="Close (Esc)" aria-label="Close">×</button>
       </div>
     </div>
@@ -90,6 +91,7 @@ export function showModal(title, subtitle, bodyHTML, footHTML, widthPx = 640, ac
   bd.querySelector(".modal-back")?.addEventListener("click", () => onBack());
   bd.querySelector(".modal-close")?.addEventListener("click", closeModal);
   bd.hidden = false;
+  if (!same) bd.querySelector(".modal-box").classList?.add("sheet-arriving");
   if (top) bd.querySelector(".modal-body").scrollTop = top;
   const restore = focusedId && $(focusedId);
   (restore && !restore.disabled ? restore : bd.querySelector(".modal-box")).focus({ preventScroll: true });
@@ -1128,7 +1130,7 @@ export function renderNewSessionModal() {
   const rowHTML = (key, label, valueHTML, opts = {}) => {
     const idx = fieldIdx(key);
     if (idx < 0) return "";
-    const active = m.cursor === idx;
+    const active = !m.submitting && m.cursor === idx;
     const editing = active && m.mode === "insert";
     const cls = `ns-row ${active ? "active" : ""} ${editing ? "editing" : ""}`;
     let ddHTML = "";
@@ -1153,7 +1155,7 @@ export function renderNewSessionModal() {
         : key === "model" ? "i to filter or type custom value" : "i to filter";
       ddHTML = `<div class="ns-dd">
         <div class="ns-dd-filter">
-          <span class="c-cyan mono">${m.mode === "dropdown_filter" ? "INSERT /" : "/"}</span>
+          <span class="c-cyan mono${key === "dir" && m.dirBrowsing ? " ax-busy" : ""}">${m.mode === "dropdown_filter" ? "INSERT /" : "/"}</span>
           <input id="ns-dd-in" aria-label="Filter ${esc(label)}" type="text" value="${esc(m.ddFilter)}" placeholder="${esc(filterPH)}" ${m.mode === "dropdown_filter" ? "" : "readonly"}>
         </div>
         ${key === "dir" && m.dirError ? `<div class="c-yellow" role="status">${esc(m.dirError)}</div>` : ""}
@@ -1210,11 +1212,13 @@ export function renderNewSessionModal() {
     ${rowHTML("args", "Arguments", makeTextCtrl("args", "Optional CLI flags"))}
     ${rowHTML("yolo", "Permissions", yoloCtrl)}
   </div>`;
-  const primaryLbl = m.submitting ? "Launching…" : hs.status === "checking" ? "Checking…" : (m.forkSource ? "Fork & Open" : "Launch");
-  const actions = `
+  const primaryLbl = hs.status === "checking" ? "Checking…" : (m.forkSource ? "Fork & Open" : "Launch");
+  const actions = m.submitting ? `
+      <div id="ns-progress" class="ax-busy" role="status">${esc(m.progress)}</div>
+      <button type="button" class="term-btn" id="ns-cancel" title="Continue in the background">Hide</button>` : `
       <button type="button" class="term-btn" id="ns-cancel" title="Cancel (Esc)">Cancel</button>
       ${hs.status === "offline" && !m.submitting ? '<button type="button" class="term-btn" id="ns-retry">Retry check</button>' : ""}
-      <button type="button" class="term-btn primary ${m.cursor === launchIdx ? "selected" : ""}" id="ns-launch" title="${m.forkSource ? "Fork Session (Ctrl+Enter)" : "Launch Session (Ctrl+Enter)"}" ${launchDisabled ? "disabled" : ""} style="${m.cursor === launchIdx ? "outline:2px solid var(--border-focus);outline-offset:2px" : ""}">${primaryLbl}</button>`;
+      <button type="button" class="term-btn primary ${hs.status === "checking" ? "ax-busy" : ""} ${m.cursor === launchIdx ? "selected" : ""}" id="ns-launch" title="${m.forkSource ? "Fork Session (Ctrl+Enter)" : "Launch Session (Ctrl+Enter)"}" ${launchDisabled ? "disabled" : ""} style="${m.cursor === launchIdx ? "outline:2px solid var(--border-focus);outline-offset:2px" : ""}">${primaryLbl}</button>`;
 
   const footHTML = ddOpen
     ? `<span><kbd class="kbd">j/k</kbd> select · <kbd class="kbd">i</kbd> filter · <kbd class="kbd">enter</kbd> choose · <kbd class="kbd">esc</kbd> back</span>`
@@ -1224,8 +1228,12 @@ export function renderNewSessionModal() {
 
   const modalTitle = m.forkSource ? "Fork Session" : (m.withArgs ? "New Session (with args)" : "New Session");
   const failure = m.launchError ? `<div class="launch-failure" role="alert">${esc(m.launchError)}</div>` : "";
-  showModal(modalTitle, "", bodyHTML + failure, footHTML, 560, actions);
+  showModal(modalTitle, "", bodyHTML + failure, m.submitting ? "You can hide this window while AgentSwitch continues." : footHTML, 560, actions);
   $("modal-backdrop").querySelector(".modal-body").inert = !!m.submitting;
+  if (m.submitting) {
+    $("ns-cancel")?.addEventListener("click", closeModal);
+    return;
+  }
   if (m.launchError) $("modal-backdrop").querySelector(".launch-failure").scrollIntoView({ block: "nearest" });
 
   const bd = $("modal-backdrop");
@@ -1362,23 +1370,43 @@ export function splitArgs(raw) {
 }
 
 async function launchSession(m, path, body) {
+  const key = JSON.stringify([path, body]);
+  if (actionPending(key)) {
+    flash("This request is already in progress");
+    return null;
+  }
+  const auth = S.authEpoch;
+  const dest = `${body.harness} on ${body.dest_host || body.host || "local"}`;
   cancelDirectoryBrowse(m);
   m.submitting = true;
+  m.mode = "normal";
   m.launchError = "";
+  m.progress = `${m.forkSource ? "Forking to" : "Launching"} ${dest}…`;
   renderNewSessionModal();
   try {
-    const res = await api(path, { method: "POST", body: JSON.stringify(body) });
+    // A cross-host fork can require two 45s transfers. Neither write can
+    // safely be retried just because its response was lost.
+    const res = await runAction(key, m.progress, () => api(path, {
+      method: "POST", timeoutMs: m.forkSource ? 100000 : 30000, body: JSON.stringify(body),
+    }), () => S.modal === m && $("ns-progress"));
+    if (S.authEpoch !== auth) return null;
+    if (!res || (!res.id && res.harness !== "shell")) throw new Error("Missing Session confirmation");
     if (S.modal !== m) {
+      flash(res.launch_error ? `Fork saved, launch failed: ${res.launch_error}` : `${m.forkSource ? "Forked to" : "Launched"} ${dest}`, !!res.launch_error);
       refreshSnapshot();
       return null;
     }
     closeModal();
     return res;
   } catch (err) {
-    if (S.modal !== m) flash(err.message, true);
+    if (S.authEpoch !== auth) return null;
+    const uncertain = !err.httpStatus || err.httpStatus >= 500 || err.httpStatus === 408;
+    const message = uncertain ? `${err.message}. Check Sessions before trying again; ${dest} may have started.` : err.message;
+    if (uncertain) refreshSnapshot();
+    if (S.modal !== m) flash(message, true);
     else {
       m.submitting = false;
-      m.launchError = err.message;
+      m.launchError = message;
       renderNewSessionModal();
     }
     return null;
@@ -2057,7 +2085,7 @@ function fallbackConnectionsFromSnapshot() {
 }
 
 async function fetchSettingsConnections(modalRef) {
-  if (!modalRef || modalRef.type !== "settings") return;
+  if (!modalRef || modalRef.type !== "settings" || modalRef.connLoading) return;
   modalRef.connLoading = true;
   modalRef.connError = "";
   if (S.modal === modalRef) renderSettingsModal();
@@ -2083,7 +2111,7 @@ async function probeSettingsConnection(modalRef, hostName) {
   modalRef.connChecks[hostName] = { loading: true };
   if (S.modal === modalRef) renderSettingsModal();
   try {
-    const res = await api(`/api/v1/hosts/${encodeURIComponent(hostName)}/check`);
+    const res = await api(`/api/v1/hosts/${encodeURIComponent(hostName)}/check`, { timeoutMs: 6500 });
     if (S.modal !== modalRef) return;
     modalRef.connChecks[hostName] = { loading: false, res };
     renderSettingsModal();
@@ -2181,7 +2209,7 @@ function renderSettingsConnectionsTab(m) {
 
     let checkResultHTML = "";
     if (chk?.loading) {
-      checkResultHTML = `<div class="conn-probe c-dim">Checking connectivity…</div>`;
+      checkResultHTML = `<div class="conn-probe c-dim ax-busy">Checking connectivity…</div>`;
     } else if (chk?.error) {
       checkResultHTML = `<div class="conn-probe err">${esc(chk.error)}</div>`;
     } else if (chk?.res) {
@@ -2245,7 +2273,7 @@ function renderSettingsConnectionsTab(m) {
       <div class="set-pane-title">Connections</div>
       <div class="set-pane-sub">${esc(subtitle)}</div>
     </div>
-    <button type="button" class="term-btn sm ghost" id="set-conn-refresh"${m.connLoading ? " disabled" : ""}>${refreshIcon}${m.connLoading ? "Refreshing" : "Refresh"}</button>
+    <button type="button" class="term-btn sm ghost" id="set-conn-refresh"${m.connLoading ? ' disabled aria-busy="true"' : ""}>${m.connLoading ? "Refreshing" : refreshIcon + "Refresh"}</button>
   </div>
   ${m.connError ? `<div class="conn-probe err">${esc(m.connError)}</div>` : ""}
   <div class="conn-list">${cardsHTML || '<div class="c-dim">No connections reported.</div>'}</div>
@@ -2373,7 +2401,7 @@ export function renderSettingsModal() {
           <span class="set-link-right">${mob ? "" : '<kbd class="kbd">?</kbd>'}${icons.chev}</span>
         </button>
         ${mob ? `<button type="button" class="set-link-row" data-set-tab="about">
-          <span class="set-toggle-title">About AX</span>
+          <span class="set-toggle-title">About AgentSwitch</span>
           <span class="set-link-right">${icons.chev}</span>
         </button>` : ""}
       </div>
@@ -2475,7 +2503,7 @@ export function renderSettingsModal() {
     ];
     paneHTML = `<div class="set-pane-head">
       <div>
-        <div class="set-pane-title">About AX</div>
+        <div class="set-pane-title">About AgentSwitch</div>
         <div class="set-pane-sub">Layer-3 coding-agent orchestrator and web companion</div>
       </div>
     </div>
@@ -2595,14 +2623,14 @@ export function renderSettingsModal() {
   $("set-open-help")?.addEventListener("click", () => openHelpModal({ onBack: () => openSettingsModal("general"), backLabel: "Settings" }));
   $("set-logout-btn")?.addEventListener("click", async () => {
     try {
-      const res = await api("/api/v1/auth/logout", { method: "POST" });
+      const res = await api("/api/v1/auth/logout", { method: "POST", progress: "Signing out…", timeoutMs: 12000 });
       if (res && res.logout_url && isSafeAuthURL(res.logout_url)) {
         closeModal();
         if (S.es) { try { S.es.close(); } catch {} S.es = null; }
         location.assign(res.logout_url);
         return;
       }
-      const h = await api("/api/v1/health");
+      const h = await api("/api/v1/health", { progress: "Checking sign-out…", timeoutMs: 8000 });
       S.authMethods = h.auth_methods || S.authMethods;
       S.authRequired = !!h.auth_required;
       S.authIdentity = h.identity || null;
@@ -2659,7 +2687,7 @@ export function renderMediaLightbox() {
   const photo = item.kind === "image";
   const preview = photo && item.thumbnail ? `<img class="lb-preview" src="${esc(item.thumbnail)}" alt="">` : "";
   const body = `<div class="lb-stage">${preview}${stageHTML}</div>
-    <div id="lb-status" role="status"${photo ? "" : " hidden"}>Loading original…</div>
+    <div id="lb-status" class="ax-busy" role="status"${photo ? "" : " hidden"}>Loading original…</div>
     ${item.path ? `<div class="lb-path-row"><code class="set-file-path">${esc(item.path)}</code></div>` : ""}`;
 
   const navBtns = multi
@@ -2729,7 +2757,7 @@ export function renderMediaLightbox() {
 }
 
 // --- Post-Resurrect Session Restore ---
-export async function refreshRestorePlan(force = false) {
+export async function refreshRestorePlan(force = false, explicit = false) {
   if (S.readOnly) {
     S.restorePlan = null;
     return null;
@@ -2738,19 +2766,22 @@ export async function refreshRestorePlan(force = false) {
   if (!force && (S.restorePlanInFlight || now - S.restorePlanAt < 5000)) {
     return S.restorePlan;
   }
-  S.restorePlanInFlight = true;
+  const request = {};
+  S.restorePlanInFlight = request;
   try {
     const plan = await api("/api/v1/restore/plan?subagents=1", { timeoutMs: 30000 });
+    if (S.restorePlanInFlight !== request) return null;
     S.restorePlan = plan && Array.isArray(plan.restorable) ? plan : { restorable: [], skipped: [] };
     S.restorePlanAt = Date.now();
     renderSessionsToolbar();
     renderMobileFilterBar();
     renderNavbar();
     return S.restorePlan;
-  } catch {
+  } catch (err) {
+    if (explicit) throw err;
     return S.restorePlan;
   } finally {
-    S.restorePlanInFlight = false;
+    if (S.restorePlanInFlight === request) S.restorePlanInFlight = false;
   }
 }
 
@@ -2764,7 +2795,10 @@ export async function openRestoreModal() {
   const seq = ++restoreModalOpenSeq;
   let plan = null;
   try {
-    plan = await runAction("restore-plan", "Checking Sessions…", () => refreshRestorePlan(true));
+    plan = await runAction("restore-plan", "Checking Sessions…", () => refreshRestorePlan(true, true));
+  } catch (err) {
+    flash(`Couldn’t check Sessions: ${err.message}`, true);
+    return;
   } finally {
     if (restoreModalOpenSeq === seq) restoreModalOpening = false;
   }
@@ -3017,6 +3051,7 @@ export function renderRestoreList(scrollCursor = false) {
   const confirmBtn = $("rs-confirm");
   if (confirmBtn) {
     confirmBtn.disabled = !!m.busy || selTotal === 0;
+    confirmBtn.classList.toggle("ax-busy", !!m.busy);
     const selNoun = selTotal === 1 ? "session" : "sessions";
     confirmBtn.textContent = m.busy ? "Restoring…" : (selTotal === 0 ? "Select sessions" : `Restore ${selTotal} ${selNoun}`);
   }
@@ -3161,9 +3196,11 @@ export async function executeRestoreFromModal() {
     remote_endpoint: e.remote_endpoint || "",
   }));
   try {
-    const res = await api("/api/v1/restore", { method: "POST", body: JSON.stringify({ include_subagents: true, confirmed }) });
-    closeModal();
-    await refreshSnapshot();
+    const res = await runAction(JSON.stringify(["restore", confirmed]), "Restoring Sessions…", () =>
+      api("/api/v1/restore", { method: "POST", timeoutMs: 90000, body: JSON.stringify({ include_subagents: true, confirmed }) }),
+      () => S.modal === m && $("rs-confirm"));
+    if (S.modal === m) closeModal();
+    refreshSnapshot();
     const n = res?.restored || 0;
     const failed = res?.failed || 0;
     if (failed > 0) {

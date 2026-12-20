@@ -364,7 +364,7 @@ export function buildLocationRows() {
   S.allLocRows = rows;
   const q = S.locQuery.trim().toLowerCase();
   S.locRows = q
-    ? rows.filter((r) => r.kind !== "group" && (r.path.toLowerCase().includes(q) || r.label.toLowerCase().includes(q) || (r.loc?.host || "").toLowerCase().includes(q)))
+    ? rows.filter((r) => r.kind !== "group" && [r.path, r.label, r.loc?.host].some(v => v?.toLowerCase().includes(q)))
     : rows.filter((r) => !r.hiddenByFold);
   if (S.locRows.length && !S.locRows.some((r) => r.key === S.locSelectedKey)) {
     const prevKey = S.locSelectedKey;
@@ -464,6 +464,12 @@ export function selectLocByIndex(idx) {
   if (!S.locRows.length) return;
   idx = Math.max(0, Math.min(S.locRows.length - 1, idx));
   const nextKey = S.locRows[idx].key;
+  if (isMobile() && (nextKey === "__all__" || nextKey === "__live__")) {
+    S.locQuery = "";
+    S.stateFilter = nextKey === "__live__" ? "Live" : "All";
+    S.marks.clear();
+    S.visual = null;
+  }
   if (nextKey !== S.locSelectedKey) {
     S.marks.clear();
     S.visual = null;
@@ -657,7 +663,7 @@ export function renderLocations() {
     const html = `<div class="${cls}" title="${esc(rowTip)}">
       ${foldBtn}
       <span class="loc-icon">${marked ? `<span class="c-mag-b">+</span>` : icon}</span>
-      <span class="loc-label ${lblCls}">${esc(r.label)}</span>
+      <span class="loc-label ${lblCls}">${esc(mob && r.kind === "live" ? "Live Sessions" : mob && r.kind === "all" ? "All Sessions" : r.label)}</span>
       ${countTag}
       ${peerHostTag}
       ${muxOwner}

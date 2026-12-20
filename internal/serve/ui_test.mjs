@@ -51,7 +51,7 @@ test("external media requires a click, retains signed URLs and never enters the 
   }
 });
 
-test("mobile media stays inside AX with retry, zoom and a way back", async t => {
+test("mobile media stays inside AgentSwitch with retry, zoom and a way back", async t => {
   const { S, MOBILE_MQ } = await import("./ui/js/state.js");
   const { openMediaLightbox } = await import("./ui/js/modals.js");
   const old = S.modal, matches = MOBILE_MQ.matches;
@@ -141,6 +141,99 @@ test("New Session cancels old host requests and ignores late paths across a swit
   assert.equal(m.hostState.status, "online");
   assert.equal(m.values.dir, "/second");
   assert.deepEqual(m.browsedDirs, []);
+});
+
+test("mobile global Location choices and State counts share the filtered inventory", async t => {
+  const { S, MOBILE_MQ } = await import("./ui/js/state.js");
+  const { recomputeRows } = await import("./ui/js/sessions.js");
+  const prior = { ...S }, mobile = MOBILE_MQ.matches;
+  t.after(() => { Object.assign(S, prior); MOBILE_MQ.matches = mobile; });
+  MOBILE_MQ.matches = true;
+  const sessions = Array.from({ length: 106 }, (_, i) => ({
+    host: i === 105 ? "other" : "mac", id: String(i), state: i < 5 ? "live" : "stopped",
+  }));
+  Object.assign(S, { snap: { sessions, locations: [] }, groupBy: "none", locHideClosed: true,
+    locSelectedKey: "__live__", stateFilter: "All", hostFilter: "", query: "", locQuery: "" });
+  recomputeRows();
+  assert.equal(S.locSelectedKey, "__all__");
+  assert.equal(S.rows.length, 106);
+  assert.deepEqual(S.scopeCounts, { all: 106, live: 5, needs: 0 });
+  S.stateFilter = "Live";
+  recomputeRows();
+  assert.equal(S.locSelectedKey, "__live__");
+  assert.equal(S.rows.length, 5);
+  S.stateFilter = "All";
+  S.hostFilter = "other";
+  recomputeRows();
+  assert.equal(S.rows.length, 1);
+  assert.deepEqual(S.scopeCounts, { all: 1, live: 0, needs: 0 });
+});
+
+test("a dismissed launch keeps its elapsed status and never replays the write", async t => {
+  const { runAction, renderProgress } = await import("./ui/js/actions.js");
+  const global = { textContent: "", dataset: {} }, local = { isConnected: true, dataset: {} };
+  t.mock.method(document, "getElementById", id => id === "action-status" ? global : null);
+  const now = Date.now();
+  let resolve;
+  const request = runAction("launch", "Launching…", () => new Promise(r => { resolve = r; }), () => local);
+  try {
+    t.mock.method(Date, "now", () => now + 2300);
+    renderProgress();
+    assert.equal(local.dataset.elapsed, "2s");
+    assert.equal(global.textContent, "");
+    local.isConnected = false;
+    renderProgress();
+    assert.equal(global.dataset.elapsed, "2s");
+    assert.equal(global.textContent, "Launching…");
+    assert.equal(request, runAction("launch", "Launching…", () => assert.fail("duplicate launch")));
+  } finally { resolve(); await request; }
+  assert.equal(global.textContent, "");
+  assert.equal(global.dataset.elapsed, undefined);
+});
+
+test("one press binds pending uploads to the prompt and Session, in order, or restores unsent input", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { ensurePaneTurnState, sendPaneCommand } = await import("./ui/js/target.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const session = { id: "test", host: "a", state: "live" };
+  const pane = { pane_id: "p", session_id: "a/test", session };
+  S.snap = { sessions: [session] };
+  S.target = { layout: { panes: [pane] }, tileEls: {}, paneTurns: {}, paneModes: {} };
+  const st = ensurePaneTurnState(pane);
+  st.inFlight = true;
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (path, opts) => {
+    sent.push([path, JSON.parse(opts.body).text]);
+    return new Response(null, { status: 204 });
+  });
+  const attach = promise => st.uploads.push({ owner: st.key, mode: "surface", promise });
+  let first;
+  attach(new Promise(r => { first = r; }));
+  const prompt = sendPaneCommand(pane, "look");
+  const repeated = sendPaneCommand(pane, "");
+  attach(Promise.resolve([{ quoted: "b.jpg" }]));
+  const image = sendPaneCommand(pane, "");
+  st.draft = "next";
+  assert.equal(st.uploadSends.length, 2);
+  assert.deepEqual(sent, []);
+  first([{ quoted: "'a image.png'" }]);
+  await Promise.all([prompt, repeated, image]);
+  assert.deepEqual(sent, [["/api/v1/sessions/test/send?host=a", "look 'a image.png'"], ["/api/v1/sessions/test/send?host=a", "b.jpg"]]);
+  assert.equal(st.draft, "next");
+  attach(Promise.reject(new Error("offline")));
+  await sendPaneCommand(pane, "must not send text alone");
+  assert.equal(st.draft, "must not send text alone");
+  assert.match(st.uploadError, /offline/);
+  assert.equal(sent.length, 2);
+  st.uploadError = "";
+  attach(Promise.resolve([{ quoted: "private.jpg" }]));
+  const stale = sendPaneCommand(pane, "prior login");
+  S.authEpoch++;
+  await stale;
+  assert.equal(sent.length, 2);
+  assert.equal(st.uploadSends.length, 0);
 });
 
 test("pending UI actions coalesce identical requests, not other hosts or values", async t => {
