@@ -522,6 +522,13 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		}
 		var screenCtx string
 		if p, ok := paneBySession[sess.ID]; ok && sess.Host == "" {
+			// Pi reports the active UUID before writing its first transcript.
+			// Keep the Web/relay key stable across that first save without
+			// changing the picker's native pane handle or inventing a file.
+			if sess.LivePane != "" && verifiedPiSession(p, p.SessionID) {
+				sv.ID, sv.Key, sv.Format = p.SessionID, p.SessionID, "pi"
+				sv.LastOpened = meta.OpenedAt(sv.ID)
+			}
 			sv.PaneID = p.ID
 			screenCtx = p.ScreenContext
 			if p.Location.IsTarget() {
@@ -859,12 +866,12 @@ func (s *Service) Touch(ctx context.Context, id string) error {
 		return meta.SaveOpened(host+"/"+remoteID, time.Now())
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
-	if errors.Is(err, ErrNotFound) && adopt.IsNativeID(id) {
+	if errors.Is(err, ErrNotFound) && (adopt.IsNativeID(id) || uuid.Validate(id) == nil) {
 		p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 		if paneErr != nil {
 			return paneErr
 		}
-		if p.ID != "" {
+		if p.ID != "" && (adopt.IsNativeID(id) || verifiedPiSession(p, id)) {
 			return meta.SaveOpened(id, time.Now())
 		}
 	}
@@ -1007,6 +1014,11 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 				var paneID, paneLoc string
 				for _, p := range inv.Panes {
 					if p.Tag == id || p.SessionID == id {
+						// Pi's launch ID is not an alias. After /new the same
+						// Target may show a different, unrelated conversation.
+						if mux.IsPiPaneForConfig(p, cfg.HarnessNames(), cfg.Harnesses) {
+							break
+						}
 						paneID, paneLoc = p.ID, p.Locator
 						break
 					}
@@ -1056,6 +1068,11 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 						ls = harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", "")
 					}
 				}
+			}
+			if verifiedPiSession(p, id) {
+				// Linked, but Pi hasn't persisted a turn yet. A startup screen
+				// is neither a conversation nor evidence of a failed link.
+				return []session.Turn{}, ls, nil
 			}
 			if adopt.IsNativeID(id) && mux.IsPiPaneForConfig(p, cfg.HarnessNames(), cfg.Harnesses) {
 				if history, ok := s.piPaneHistory(cfg, p, screen, limit, includeTools); ok {
@@ -1544,6 +1561,15 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 		return adopt.FocusNative(m, id, cfg.HarnessNames())
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
+	if errors.Is(err, ErrNotFound) && uuid.Validate(id) == nil {
+		p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
+		if paneErr != nil {
+			return paneErr
+		}
+		if verifiedPiSession(p, id) {
+			return m.Focus(p.Target())
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1899,6 +1925,7 @@ type LaunchResult struct {
 	ID       string          `json:"id"`
 	Host     string          `json:"host,omitempty"`
 	Harness  string          `json:"harness"`
+	Format   string          `json:"format,omitempty"`
 	Dir      string          `json:"dir"`
 	PaneID   string          `json:"pane_id,omitempty"`
 	Location *TargetLocation `json:"location,omitempty"`
@@ -1963,6 +1990,8 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		cmd      string
 		title    string
 		placeDir = dir
+		format   string
+		waitPi   bool
 	)
 	if strings.EqualFold(hName, "shell") {
 		hName = "shell"
@@ -1974,11 +2003,18 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		if !ok {
 			return LaunchResult{}, fmt.Errorf("%w: unknown harness %q", ErrInvalidInput, hName)
 		}
-		hName = h.Name
-		cmd, placeDir, err = buildLaunchCommand(cfg, h, dir, newID, opts.Model, opts.Yolo, opts.Args)
+		hName, format = h.Name, h.Format
+		destination := cmp.Or(opts.Target, cfg.MuxGroup)
+		if opts.Location != nil {
+			destination = opts.Location.Instance
+		}
+		launch, err := buildLaunchCommand(cfg, h, harness.LaunchPlanOptions{
+			Dir: dir, NewID: newID, Model: opts.Model, Yolo: opts.Yolo, Args: opts.Args,
+		}, h.Format == "pi" && mux.LaunchBackendName(m, cfg, destination) == "tmux")
 		if err != nil {
 			return LaunchResult{}, err
 		}
+		cmd, placeDir, waitPi = launch.command, launch.dir, launch.trackPi
 		dir = placeDir
 		title = h.Name + ":" + filepath.Base(dir)
 	}
@@ -2062,12 +2098,24 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		}
 	}
 
-	res := LaunchResult{ID: newID, Harness: hName, Dir: dir, PaneID: placedPaneID}
+	res := LaunchResult{ID: newID, Harness: hName, Format: format, Dir: dir, PaneID: placedPaneID}
 	if placedLoc.IsTarget() {
 		locCopy := toTargetLocation(placedLoc)
 		res.Location = &locCopy
 	}
-	if (res.PaneID == "" || res.Location == nil) && m != nil {
+	if waitPi {
+		p, err := waitForPiLaunch(ctx, m, newID, placedPaneID)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		res.PaneID = p.ID
+		if res.Location == nil {
+			loc := toTargetLocation(p.Location)
+			res.Location = &loc
+		}
+		return res, nil
+	}
+	if res.PaneID == "" || res.Location == nil {
 		if inspector, ok := m.(mux.Inspector); ok {
 			deadline := time.Now().Add(1200 * time.Millisecond)
 			for time.Now().Before(deadline) {
@@ -2406,18 +2454,18 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	targetID := sess.ID
-	if errors.Is(err, ErrNotFound) && adopt.IsNativeID(id) {
+	if errors.Is(err, ErrNotFound) && (adopt.IsNativeID(id) || uuid.Validate(id) == nil) {
 		if m != nil && m.Active() {
 			p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 			if paneErr != nil {
 				return paneErr
 			}
-			if p.ID != "" {
+			if p.ID != "" && (adopt.IsNativeID(id) || verifiedPiSession(p, id)) {
 				targetID = id
 				err = nil
 			}
 		}
-		if err != nil && patch.Archived != nil && !*patch.Archived && meta.Load(id).Archived {
+		if err != nil && adopt.IsNativeID(id) && patch.Archived != nil && !*patch.Archived && meta.Load(id).Archived {
 			targetID = id
 			err = nil
 		}
@@ -2532,7 +2580,7 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 		id = sess.ID
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
-	} else if !adopt.IsNativeID(id) && !wasAliased {
+	} else if !adopt.IsNativeID(id) && !wasAliased && uuid.Validate(id) != nil {
 		return err
 	}
 	unlock := s.lockSession(id)
@@ -2541,6 +2589,9 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 	p, paneErr := discoverSessionPane(m, sessions, harnessNames, id)
 	if paneErr != nil {
 		return paneErr
+	}
+	if err != nil && !adopt.IsNativeID(id) && !wasAliased && !verifiedPiSession(p, id) {
+		return err
 	}
 	var killErr error
 	if e, ok := live.Snapshot()[id]; ok && live.Running(e) && (p.PID == 0 || p.PID == e.PID) {
@@ -2935,18 +2986,34 @@ func lookupHarness(harnesses []config.Harness, name string) (config.Harness, boo
 	return harness.LookupConfig(harnesses, name)
 }
 
-func buildLaunchCommand(cfg config.Config, h config.Harness, dir, newID, model string, yolo bool, extra []string) (string, string, error) {
-	plan, err := harness.PlanLaunch(cfg, h, harness.LaunchPlanOptions{
-		Dir:   dir,
-		NewID: newID,
-		Model: model,
-		Yolo:  yolo,
-		Args:  extra,
-	})
+type launchCommand struct {
+	command string
+	dir     string
+	trackPi bool
+}
+
+func buildLaunchCommand(cfg config.Config, h config.Harness, opts harness.LaunchPlanOptions, onTmux bool) (launchCommand, error) {
+	plan, err := harness.PlanLaunch(cfg, h, opts)
 	if err != nil {
-		return "", "", err
+		return launchCommand{}, err
 	}
-	return harness.RenderShellCommand(plan, newID), plan.Dir, nil
+	trackPi := onTmux && h.Format == "pi" && slices.Equal(h.LaunchArgv, []string{"pi", "--session-id", "{newid}"}) &&
+		len(plan.Argv) >= 3 && plan.Argv[2] == opts.NewID && harness.PiRouteAllowed(plan.Argv[3:])
+	if trackPi {
+		// The child inside the Target must register its own PID, not the
+		// connector's. Keep the service's ID, state directory and argv.
+		exe, err := os.Executable()
+		if err != nil {
+			return launchCommand{}, err
+		}
+		path, err := filepath.Abs(config.Path())
+		if err != nil {
+			return launchCommand{}, err
+		}
+		plan.Env = append(plan.Env, "AX_CONFIG="+path, "XDG_STATE_HOME="+filepath.Dir(axdir.StatePath()))
+		plan.Argv = append([]string{exe, "__ax_pi_launch"}, plan.Argv[2:]...)
+	}
+	return launchCommand{command: harness.RenderShellCommand(plan, opts.NewID), dir: plan.Dir, trackPi: trackPi}, nil
 }
 
 func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, yolo bool, extraStr string) (string, string, error) {

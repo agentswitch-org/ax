@@ -13,6 +13,142 @@ const { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } = awa
 
 const user = (text, second) => ({ Role: "user", Text: text, Time: new Date(second * 1000).toISOString() });
 
+test("pending UI actions coalesce identical requests, not other hosts or values", async t => {
+  const { api } = await import("./ui/js/state.js");
+  const status = { textContent: "" };
+  t.mock.method(document, "getElementById", id => id === "action-status" ? status : null);
+  const requests = [];
+  t.mock.method(globalThis, "fetch", (path, opts) => new Promise((resolve, reject) => {
+    requests.push({ path, opts, resolve, reject });
+  }));
+  const rename = (host, name) => api(`/api/v1/sessions/id?host=${host}`, {
+    method: "PATCH", progress: "Renaming Session…", body: JSON.stringify({ name }),
+  });
+  const first = rename("mac", "one");
+  assert.equal(status.textContent, "Renaming Session…");
+  assert.equal(rename("mac", "one"), first);
+  const other = rename("other", "one");
+  const different = rename("mac", "two");
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].opts.progress, undefined);
+  requests[0].reject(new Error("offline"));
+  await assert.rejects(first, /offline/);
+  assert.match(status.textContent, /2 actions/);
+  const retry = rename("mac", "one");
+  assert.equal(requests.length, 4);
+  for (const req of requests.slice(1)) req.resolve(new Response(null, { status: 204 }));
+  await Promise.all([other, different, retry]);
+  assert.equal(status.textContent, "");
+});
+
+test("archive is immediate across snapshots, rolls back only failures, and preserves later selections", async t => {
+  const { S, sessionArchived } = await import("./ui/js/state.js");
+  const { archiveSessions, reconcileArchives } = await import("./ui/js/sessions.js");
+  const requests = [];
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", (path, opts) => new Promise(resolve => {
+    requests.push({ path, body: JSON.parse(opts.body), resolve });
+  }));
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  const a = { id: "one", host: "a" }, b = { id: "one", host: "b" };
+  Object.assign(S, { target: {}, snap: { sessions: [a, b] }, marks: new Set(["a/one", "b/one"]), archiveEdits: new Map() });
+  const batch = archiveSessions([a, b].map(s => ({ s, nextArchived: true })), true);
+  assert.deepEqual(S.snap.sessions.map(sessionArchived), [true, true]);
+  assert.equal(S.marks.size, 0);
+  S.marks.add("other");
+  const latest = [{ ...a, title: "new title" }, { ...b, activity: "working" }];
+  S.snap = { sessions: latest };
+  reconcileArchives(latest);
+  await archiveSessions([{ s: latest[0], nextArchived: true }, { s: latest[1], nextArchived: false }]);
+  assert.deepEqual(requests.map(r => r.path), ["/api/v1/sessions/one?host=a", "/api/v1/sessions/one?host=b"]);
+  requests[0].resolve(new Response(null, { status: 204 }));
+  requests[1].resolve(new Response('{"error":"unreachable"}', { status: 503 }));
+  await batch;
+  assert.match(S.flashText, /1 of 2.*unreachable/);
+  assert.deepEqual([...S.marks], ["other"]);
+  assert.deepEqual(latest.map(sessionArchived), [true, false]);
+  assert.equal(latest[1].activity, "working");
+  const stale = { ...latest[0], archived: false };
+  reconcileArchives([stale]);
+  assert.equal(sessionArchived(stale), true);
+  reconcileArchives(latest);
+  assert.equal(S.archiveEdits.size, 0);
+  const undo = archiveSessions([{ s: latest[0], nextArchived: false }]);
+  assert.equal(sessionArchived(latest[0]), false);
+  assert.deepEqual(requests[2].body, { archived: false });
+  requests[2].resolve(new Response(null, { status: 204 }));
+  await undo;
+  t.mock.timers.tick(11000);
+  assert.equal(S.archiveEdits.size, 0);
+  assert.equal(sessionArchived(latest[0]), false);
+});
+
+test("preview drafts follow the host-qualified Session, not the next row after archive", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { selectPreviewDraft } = await import("./ui/js/sessions.js");
+  t.after(() => S.previewDrafts.clear());
+  const input = { dataset: {}, value: "" };
+  selectPreviewDraft(input, "mac/one");
+  input.value = "only for the Mac";
+  selectPreviewDraft(input, "other/one");
+  assert.equal(input.value, "");
+  input.value = "unrelated";
+  selectPreviewDraft(input, "mac/one");
+  assert.equal(input.value, "only for the Mac");
+  input.value = "";
+  selectPreviewDraft(input, "other/one");
+  assert.equal(input.value, "unrelated");
+  selectPreviewDraft(input, "mac/one");
+  assert.equal(input.value, "");
+});
+
+test("archive updates Target fallbacks when active-only inventory drops a Session", async t => {
+  const { S, sessionArchived } = await import("./ui/js/state.js");
+  const { archiveSessions } = await import("./ui/js/sessions.js");
+  const { paneSession } = await import("./ui/js/target.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  const row = { id: "one", host: "mac" };
+  const pane = { session_id: "mac/one", session: { ...row } };
+  const other = { session_id: "other/one", session: { ...row, host: "other" } };
+  const target = { dormantSession: { ...row }, layout: { panes: [pane, other] } };
+  Object.assign(S, { target, snap: { sessions: [row] }, archiveEdits: new Map() });
+  await archiveSessions([{ s: paneSession(pane), nextArchived: true }]);
+  S.snap.sessions = [];
+  t.mock.timers.tick(11000);
+  assert.equal(sessionArchived(paneSession(pane)), true);
+  assert.equal(sessionArchived(target.dormantSession), true);
+  assert.equal(sessionArchived(paneSession(other)), false);
+  await archiveSessions([{ s: paneSession(pane), nextArchived: true }]);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("failed archive reversal respects the prior write until its original deadline", async t => {
+  const { S, sessionArchived } = await import("./ui/js/state.js");
+  const { archiveSessions, reconcileArchives } = await import("./ui/js/sessions.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const row = { id: "one", host: "mac" };
+  Object.assign(S, { target: {}, snap: { sessions: [row] }, archiveEdits: new Map() });
+  const responses = [new Response(null, { status: 204 }), new Response(null, { status: 503 })];
+  t.mock.method(globalThis, "fetch", async () => responses.shift());
+  await archiveSessions([{ s: row, nextArchived: true }]);
+  t.mock.timers.tick(7000);
+  const stale = { ...row, archived: false, title: "new title" };
+  S.snap.sessions = [stale];
+  reconcileArchives([stale]);
+  await archiveSessions([{ s: stale, nextArchived: false }]);
+  assert.equal(sessionArchived(stale), true);
+  assert.match(S.flashText, /Couldn’t unarchive/);
+  t.mock.timers.tick(3100);
+  assert.equal(S.archiveEdits.size, 0);
+  assert.equal(sessionArchived(stale), false);
+});
+
 test("saved request failures are searchable plain text, not assistant Markdown", async () => {
   const { turnErrorHTML } = await import("./ui/js/sessions.js");
   const html = turnErrorHTML('Grok usage exhausted <b>retry</b> [link](https://example.org)', 'usage', '14:15', 'error:"');

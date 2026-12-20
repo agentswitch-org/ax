@@ -590,6 +590,7 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		return peerlink.LaunchRes{
 			ID:       res.ID,
 			Harness:  res.Harness,
+			Format:   res.Format,
 			Dir:      res.Dir,
 			PaneID:   res.PaneID,
 			Location: outLoc,

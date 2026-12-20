@@ -12,6 +12,38 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
+func TestExecPiLaunchPreservesServiceIdentity(t *testing.T) {
+	const id = "12345678-1234-4321-9876-000000000001"
+	t.Setenv("AX_SESSION_ID", id)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("TMUX", "fixture")
+	for _, key := range []string{"ZELLIJ", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "HC_TERMINAL_ID"} {
+		t.Setenv(key, "")
+	}
+	old := execNativeFn
+	t.Cleanup(func() { execNativeFn = old })
+	calls := 0
+	execNativeFn = func(got string, plan nativeCommand) error {
+		calls++
+		want := []string{"pi", "--session-id", id, "--extension", filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui", "route.ts"), "--model", "test model", "-e", "user.ts"}
+		if got != id || !slices.Equal(plan.Argv, want) {
+			t.Fatalf("Pi launch = %q %q, want %q %q", got, plan.Argv, id, want)
+		}
+		return nil
+	}
+	if err := ExecPiLaunch([]string{id, "--model", "test model", "-e", "user.ts"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{nil, {"12345678-1234-4321-9876-000000000002"}, {id, "--session=other"}, {id, "--no-extensions"}} {
+		if err := ExecPiLaunch(args); err == nil {
+			t.Fatalf("accepted invalid launch: %v", args)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("executed Pi %d times, want once", calls)
+	}
+}
+
 func TestPreparePiRoute(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state with spaces")
 	t.Setenv("XDG_STATE_HOME", root)

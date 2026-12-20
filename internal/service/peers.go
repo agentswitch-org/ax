@@ -808,6 +808,7 @@ func (s *Service) recordLaunchedPeerSession(host string, res LaunchResult, owner
 			Last:    now,
 		},
 		Host:       host,
+		Format:     res.Format,
 		LastOpened: now,
 	}
 	if s.relay != nil {
@@ -1085,7 +1086,9 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 		}
 	}
 	for launchID, pending := range e.pendingLaunches {
-		if pending.locationKey == "" || pendingByLoc[pending.locationKey] != 1 {
+		// Pi receives the final ID at launch. A transient pane row, another
+		// Pi in a split, or a later /new is never a replacement for that ID.
+		if cmp.Or(pending.sess.Format, pending.sess.Harness) == "pi" || pending.locationKey == "" || pendingByLoc[pending.locationKey] != 1 {
 			continue
 		}
 		lv, ok := locByKey[pending.locationKey]
@@ -1101,10 +1104,14 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 			if !hasHost || prefix != host || !validPeerSessionID(realID) || realID == launchID || exactMatched[realID] {
 				continue
 			}
-			if pending.sess.Harness != "" {
-				if cur, found := sessByID[realID]; found && cur.Harness != "" && !strings.EqualFold(cur.Harness, pending.sess.Harness) {
-					continue
-				}
+			// Older connectors don't include the format in launch replies. Check
+			// the reported Session too, never just an ID in a Target's agent list.
+			cur, found := sessByID[realID]
+			if !found || cmp.Or(cur.Format, cur.Harness) == "pi" {
+				continue
+			}
+			if pending.sess.Harness != "" && !strings.EqualFold(cur.Harness, pending.sess.Harness) {
+				continue
 			}
 			newMatches = append(newMatches, realID)
 		}

@@ -641,6 +641,7 @@ func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host strin
 		ID:       res.ID,
 		Host:     host,
 		Harness:  cmp.Or(res.Harness, hName),
+		Format:   res.Format,
 		Dir:      cmp.Or(res.Dir, strings.TrimSpace(opts.Dir)),
 		PaneID:   "remote:" + host + "/" + res.ID,
 		Location: fromPeerLinkLocation(res.Location, host),

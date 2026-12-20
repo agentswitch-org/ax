@@ -178,7 +178,9 @@ func IdentifyPanes(panes []mux.Pane, harnesses []config.Harness) {
 				prevIDs[i] = panes[i].SessionID
 			}
 			pm.IdentifyPanes(panes, harnesses, batch)
-			if a.Format() != "codex" {
+			// These matchers verify the newly reported identity themselves.
+			// Other ID changes invalidate any earlier verification.
+			if a.Format() != "codex" && a.Format() != "pi" {
 				for i := range panes {
 					if panes[i].SessionID != prevIDs[i] {
 						panes[i].SessionVerified = false

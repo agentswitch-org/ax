@@ -154,6 +154,7 @@ type LaunchReq struct {
 type LaunchRes struct {
 	ID       string          `json:"id"`
 	Harness  string          `json:"harness"`
+	Format   string          `json:"format,omitempty"`
 	Dir      string          `json:"dir"`
 	PaneID   string          `json:"pane_id,omitempty"`
 	Location *TargetLocation `json:"location,omitempty"`

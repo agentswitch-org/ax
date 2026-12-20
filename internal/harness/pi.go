@@ -10,6 +10,19 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 )
 
+// PiRouteAllowed excludes non-interactive invocations and arguments that
+// override the conversation AX asked Pi to open.
+func PiRouteAllowed(extra []string) bool {
+	for _, arg := range extra {
+		flag, _, _ := strings.Cut(arg, "=")
+		switch flag {
+		case "--no-extensions", "-ne", "--no-session", "--print", "-p", "--mode", "--session-id", "--session", "--continue", "-c", "--resume", "-r":
+			return false
+		}
+	}
+	return true
+}
+
 type piAdapter struct{}
 
 func (piAdapter) Name() string   { return "pi" }

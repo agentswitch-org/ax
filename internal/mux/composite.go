@@ -185,6 +185,20 @@ func (c *compositeMux) memberByName(name string) (compositeMember, bool) {
 	return compositeMember{}, false
 }
 
+// LaunchBackendName reports which backend will execute a launch command.
+// Pass the selected Location instance, or the target string used by Open.
+func LaunchBackendName(m Multiplexer, cfg config.Config, destination string) string {
+	c, ok := m.(*compositeMux)
+	if !ok {
+		return BackendName(m, cfg)
+	}
+	if owner, _, explicit := unwrapComposite(destination); explicit {
+		return owner
+	}
+	primary, _ := c.primaryActive()
+	return primary.name
+}
+
 func (c *compositeMux) primaryActive() (compositeMember, bool) {
 	for _, m := range c.members {
 		if m.backend.Active() && m.backend.HasWindows() {

@@ -124,6 +124,16 @@ func main() {
 		}
 		return
 	}
+	if len(rawArgs) > 0 && rawArgs[0] == "__ax_pi_launch" {
+		if err == nil {
+			err = app.ExecPiLaunch(rawArgs[1:])
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ax: Pi launch:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(rawArgs) > 0 && rawArgs[0] == "__ax_permissions_exec" {
 		if err == nil {
 			err = (app.App{}).ExecPermissions(cfg, rawArgs[1:])

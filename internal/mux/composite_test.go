@@ -179,6 +179,11 @@ func TestCompositeMuxAggregatesAndRoutes(t *testing.T) {
 	if !comp.Active() || !comp.HasWindows() {
 		t.Fatalf("expected active composite mux with windows")
 	}
+	for dst, want := range map[string]string{"dev": "tmux", "tmux::srv1": "tmux", "desktop::gui0": "desktop"} {
+		if got := LaunchBackendName(comp, config.Config{}, dst); got != want {
+			t.Fatalf("launch backend for %q = %q, want %q", dst, got, want)
+		}
+	}
 
 	inv, err := comp.Inventory()
 	if err != nil {

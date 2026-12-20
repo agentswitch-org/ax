@@ -45,6 +45,14 @@ func TestDirectPiRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(pi, launch)
+	// The full adapter chain must keep the verification even when Pi's
+	// process title no longer contains the original --session-id argument.
+	tagged := []mux.Pane{pi}
+	tagged[0].Tag = launch
+	mux.IdentifyPanes(tagged, config.Default().Harnesses)
+	if p := tagged[0]; !p.SessionVerified || p.SessionID != launch {
+		t.Fatalf("lost verified Pi route: %+v", p)
+	}
 	notPi := pi
 	notPi.Agent = ""
 	check(notPi, "")

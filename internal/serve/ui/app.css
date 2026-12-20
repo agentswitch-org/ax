@@ -1659,6 +1659,25 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
 }
 
 /* Top Notification Toast & Bottom Status Footer */
+/* Keep progress independent of dismissible notices: a slow request should
+   neither block the next tap nor make an unrelated failure disappear. */
+#action-status:not(:empty) {
+  position: fixed;
+  z-index: 69;
+  bottom: calc(env(safe-area-inset-bottom) + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 92vw;
+  padding: 7px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-1);
+  color: var(--bright);
+  font-size: 0.9rem;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
 #flash-error:not(:empty) {
   position: fixed;
   z-index: 70;
@@ -5627,13 +5646,17 @@ button.pop-row:not(.selected):not(:hover) { background: transparent; }
   .pty-key[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
   .pan-terminal .xterm { width: max-content; height: auto; min-height: 100%; }
   .pan-terminal .xterm-screen { touch-action: pan-x pan-y pinch-zoom; }
-  button, .loc-row, .pop-row, .ns-row, .group-row, summary {
+  button, .loc-row, .pop-row, .ns-row, .group-row, summary, [role="button"], select {
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
     min-height: 44px;
   }
   button { min-width: 44px; }
-  button:active { opacity: .75; }
+  :is(button:enabled, summary, [role="button"], .loc-row, .group-row, .pop-row, .ns-row):active {
+    transition-duration: 0s;
+    opacity: .72;
+  }
+  .sess-swipe-archive:disabled { opacity: .65; }
   :is(button, input, select, textarea, summary, [tabindex="0"]):focus-visible {
     outline: 2px solid var(--border-focus);
     outline-offset: -2px;

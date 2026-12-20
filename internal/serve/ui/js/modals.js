@@ -3,6 +3,7 @@ import { locSelection, locationControls, locationOwner, selectLocByIndex, select
 import { activateLocationEnter, availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderMobileFilterBar, renderNavbar, renderSessionsToolbar, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 import { showAuthGate } from "./events.js";
+import { runAction } from "./actions.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
 let modalInvoker;
@@ -1523,7 +1524,7 @@ export function openMoveSessionModal(explicitSessions = null) {
   openDestinationModal(`Move to Target (${selected.length})`, "move", liveLocs, async (dest) => {
     for (const s of selected) {
       await api(sessionPath(s, "/move"), {
-        method: "POST",
+        method: "POST", progress: "Moving Session…",
         body: JSON.stringify({ destination: serializeLocation(dest.loc) }),
       });
     }
@@ -1639,7 +1640,7 @@ export function openRenameSessionModal(explicitSess = null) {
   if (!canMutateSession(s)) return;
   openSimpleInputModal("Rename Session", "name", s.name || "", s.title || s.id, async (val) => {
     try {
-      await api(sessionPath(s), { method: "PATCH", body: JSON.stringify({ name: val.trim() }) });
+      await api(sessionPath(s), { method: "PATCH", progress: "Renaming Session…", body: JSON.stringify({ name: val.trim() }) });
       flash("renamed session");
     } catch (err) { flash(err.message, true); }
   });
@@ -1717,7 +1718,7 @@ export function openTagSessionModal(explicitSessions = null) {
     if (!add.length && !rem.length) return;
     try {
       await Promise.all(selected.map((s) =>
-        api(sessionPath(s), { method: "PATCH", body: JSON.stringify({ add_labels: add, remove_labels: rem }) })
+        api(sessionPath(s), { method: "PATCH", progress: "Updating tags…", body: JSON.stringify({ add_labels: add, remove_labels: rem }) })
       ));
       if (!explicit) clearSelection();
       flash("updated tags");
@@ -1752,7 +1753,7 @@ export function confirmKillSelected(explicitSessions = null) {
     : `Stop ${live.length} running Sessions and close panes?`;
   openConfirmModal("Stop Session", msg, "Stop", async () => {
     try {
-      await Promise.all(live.map((s) => api(sessionPath(s), { method: "DELETE" })));
+      await Promise.all(live.map((s) => api(sessionPath(s), { method: "DELETE", progress: "Stopping Session…" })));
       if (!explicit) clearSelection();
       flash(`stopped ${live.length} session${live.length === 1 ? "" : "s"}`);
     } catch (err) { flash(err.message, true); }
@@ -1776,7 +1777,7 @@ export function openCreateLocationModal(explicitRow = null) {
   openSimpleInputModal(title, label, "", "enter name", async (val) => {
     if (!val.trim()) return;
     try {
-      await api("/api/v1/locations", { method: "POST", body: JSON.stringify({ parent, name: val.trim(), mux }) });
+      await api("/api/v1/locations", { method: "POST", progress: "Creating Location…", body: JSON.stringify({ parent, name: val.trim(), mux }) });
       flash(`created ${val.trim()}`);
     } catch (err) { flash(err.message, true); }
   });
@@ -1791,7 +1792,7 @@ export function openRenameLocationModal(explicitRow = null) {
     if (!val.trim()) return;
     try {
       await api("/api/v1/locations/action", {
-        method: "POST",
+        method: "POST", progress: "Renaming Location…",
         body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(r.loc), verb: "rename", value: val.trim() }),
       });
       flash(`renamed → ${val.trim()}`);
@@ -1816,7 +1817,7 @@ export function confirmLocationCloseOrForget(explicitRow = null) {
         try {
           for (const item of selected) {
             await api("/api/v1/locations/action", {
-              method: "POST",
+              method: "POST", progress: "Forgetting Locations…",
               body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
             });
           }
@@ -1832,7 +1833,7 @@ export function confirmLocationCloseOrForget(explicitRow = null) {
         try {
           for (const item of unused) {
             await api("/api/v1/locations/action", {
-              method: "POST",
+              method: "POST", progress: "Forgetting Locations…",
               body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
             });
           }
@@ -1850,7 +1851,7 @@ export function confirmLocationCloseOrForget(explicitRow = null) {
     `${r.closed ? "Forget history for" : "Close"} ${r.path}?`, verb, async () => {
       try {
         await api("/api/v1/locations/action", {
-          method: "POST",
+          method: "POST", progress: r.closed ? "Forgetting Location…" : "Closing Location…",
           body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(r.loc), verb }),
         });
         flash(`${verb}d ${r.label}`);
@@ -1875,7 +1876,7 @@ export function openMoveOrSwapLocationModal(verb, explicitRow = null) {
     const directions = [{ path: "Left", verb: "left" }, { path: "Right", verb: "right" }];
     openDestinationModal(`Move ${src.path}`, "move", directions, async (dest) => {
       await api("/api/v1/locations/action", {
-        method: "POST",
+        method: "POST", progress: "Moving Target…",
         body: JSON.stringify({ scope, location, verb: dest.verb }),
       });
       flash(`moved ${src.path} ${dest.verb}`);
@@ -1894,7 +1895,7 @@ export function openMoveOrSwapLocationModal(verb, explicitRow = null) {
   const title = verb === "swap" ? `Swap ${src.path} with` : `Move ${src.path} to`;
   openDestinationModal(title, verb, candidates, async (dest) => {
     await api("/api/v1/locations/action", {
-      method: "POST",
+      method: "POST", progress: verb === "swap" ? "Swapping Targets…" : "Moving Target…",
       body: JSON.stringify({ scope, location, verb, destination: serializeLocation(dest.loc) }),
     });
     flash(`${verb === "swap" ? "swapped" : "moved"} ${src.path} ↔︎ ${dest.path}`);
@@ -2667,7 +2668,7 @@ export async function refreshRestorePlan(force = false) {
   }
   S.restorePlanInFlight = true;
   try {
-    const plan = await api("/api/v1/restore/plan?subagents=1");
+    const plan = await api("/api/v1/restore/plan?subagents=1", { timeoutMs: 30000 });
     S.restorePlan = plan && Array.isArray(plan.restorable) ? plan : { restorable: [], skipped: [] };
     S.restorePlanAt = Date.now();
     renderSessionsToolbar();
@@ -2691,7 +2692,7 @@ export async function openRestoreModal() {
   const seq = ++restoreModalOpenSeq;
   let plan = null;
   try {
-    plan = await refreshRestorePlan(true);
+    plan = await runAction("restore-plan", "Checking Sessions…", () => refreshRestorePlan(true));
   } finally {
     if (restoreModalOpenSeq === seq) restoreModalOpening = false;
   }
@@ -3113,7 +3114,7 @@ export async function executeRestoreFromModal() {
 export async function dismissRestorePrompt() {
   if (S.readOnly) return;
   try {
-    await api("/api/v1/restore/dismiss", { method: "POST" });
+    await api("/api/v1/restore/dismiss", { method: "POST", progress: "Dismissing restore prompt…" });
     S.restorePlan = { restorable: [], skipped: [] };
     S.restorePlanAt = Date.now();
     if (S.modal?.type === "restore") closeModal();

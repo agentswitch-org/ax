@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -688,6 +689,36 @@ func TestPeerTurnsFallbackOnExitErrorStderr(t *testing.T) {
 	}
 	if calls != 2 || len(turns) != 1 || turns[0].Text != "hello" {
 		t.Fatalf("unexpected fallback result: calls=%d turns=%+v", calls, turns)
+	}
+}
+
+func TestPeerPiLaunchKeepsItsUUIDUntilExactReport(t *testing.T) {
+	const launch = "10000000-0000-4000-8000-000000000001"
+	const other = "10000000-0000-4000-8000-000000000002"
+	loc := wire.Location{Instance: "tmux::worker", SessionID: "$1", WindowID: "@2"}
+	key := mux.Location{Instance: "mac::" + loc.Instance, SessionID: loc.SessionID, WindowID: loc.WindowID}.Key()
+	for _, tc := range []struct{ name, harness, launchFormat, reportFormat string }{
+		{"stock", "pi", "", ""},
+		{"custom launch", "my-pi", "pi", ""},
+		{"older connector", "my-pi", "", "pi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := session.Session{Details: session.Details{ID: launch, Harness: tc.harness}, Format: tc.launchFormat}
+			e := &peerSnapshot{pendingLaunches: map[string]pendingPeerLaunch{
+				launch: {sess: sess, locationKey: key, expiresAt: time.Now().Add(time.Minute)},
+			}}
+			for _, id := range []string{"", "pane-123456789012345678901234", other, launch} {
+				loc.Agents = []string{cmp.Or(id, other)}
+				applyPeerReportLocked(e, "mac", wire.Report{
+					SchemaVersion: wire.SchemaVersion,
+					Sessions:      []wire.Session{{Details: session.Details{ID: id, Harness: tc.harness}, Format: tc.reportFormat, Runtime: state.Runtime{State: state.Live}}},
+					Locations:     []wire.Location{loc},
+				}, nil, time.Now())
+				if _, pending := e.pendingLaunches[launch]; pending != (id != launch) || len(e.launchAliases) > 0 {
+					t.Fatalf("report %q: pending %t, aliases %v", id, pending, e.launchAliases)
+				}
+			}
+		})
 	}
 }
 

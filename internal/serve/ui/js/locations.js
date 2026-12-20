@@ -1,4 +1,4 @@
-import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, patchKeyedList, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSplits, sessionKey } from "./state.js";
+import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, patchKeyedList, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSplits, sessionArchived, sessionKey } from "./state.js";
 import { recomputeAndRender, renderNavbar, renderPromptAndHints } from "./sessions.js";
 
 const GROUP_CHEV_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25L8 9.75l3.5-3.5"/></svg>`;
@@ -198,7 +198,7 @@ export function buildLocationRows() {
       places = expanded;
     }
     membership.set(key, places);
-    const level = s.archived ? 0 : attentionLevel(s);
+    const level = sessionArchived(s) ? 0 : attentionLevel(s);
     for (const l of places) {
       if (s.state === "live" || !S.locHideClosed) occupied.add(l.key);
       if (!level) continue;

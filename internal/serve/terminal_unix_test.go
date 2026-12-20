@@ -39,7 +39,7 @@ func TestServeTerminalWebSocketInteractivePTY(t *testing.T) {
 	defer ts.Close()
 
 	// Embedded offline UI assets must be served cleanly.
-	for _, asset := range []string{"/manifest.webmanifest", "/assets/icon.svg", "/assets/app.css", "/assets/js/main.js", "/assets/js/state.js", "/assets/js/locations.js", "/assets/js/sessions.js", "/assets/js/target.js", "/assets/js/modals.js", "/assets/js/events.js", "/assets/markdown.js", "/assets/xterm.js", "/assets/xterm.css", "/assets/addon-fit.js"} {
+	for _, asset := range []string{"/manifest.webmanifest", "/assets/icon.svg", "/assets/app.css", "/assets/js/main.js", "/assets/js/state.js", "/assets/js/actions.js", "/assets/js/outbox.js", "/assets/js/locations.js", "/assets/js/sessions.js", "/assets/js/target.js", "/assets/js/modals.js", "/assets/js/events.js", "/assets/markdown.js", "/assets/xterm.js", "/assets/xterm.css", "/assets/addon-fit.js"} {
 		resp, err := http.Get(ts.URL + asset)
 		if err != nil {
 			t.Fatalf("GET %s: %v", asset, err)

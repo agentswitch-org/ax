@@ -1,8 +1,8 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
-import { acceptSnapshot, boot, connectSSE } from "./events.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionArchived, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { acceptSnapshot, boot, connectSSE, scheduleLiveRecompute } from "./events.js";
 import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
-import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML } from "./target.js";
+import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML, syncTargetArchive } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
@@ -56,10 +56,11 @@ export function recomputeRows(enterLocation = false) {
     }
     const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
     const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
+    const isArchived = sessionArchived(s);
     if (S.stateFilter === "Archived") {
-      if (!s.archived) continue;
+      if (!isArchived) continue;
     } else {
-      if (s.archived) {
+      if (isArchived) {
         if (enterLocation) archived.push({ s, historyDim });
         continue;
       }
@@ -108,7 +109,7 @@ export function recomputeRows(enterLocation = false) {
       case "state": return s.state === "live" ? 0 : s.state === "crash" ? 1 : 2;
       case "activity": case "spin": return s.activity === "working" ? 0 : s.state === "live" ? 1 : 2;
       case "yolo": return s.yolo ? 0 : 1;
-      case "archived": return s.archived ? 0 : 1;
+      case "archived": return sessionArchived(s) ? 0 : 1;
       case "opened": return s.last_opened ? new Date(s.last_opened).getTime() : 0;
       case "age": return new Date(s.last || s.created || 0).getTime();
       case "ctx": return s.ctx_pct || 0;
@@ -288,8 +289,9 @@ export function renderMobileFilterBar() {
   bar.hidden = !mob;
   if (!mob) return;
 
-  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived && !s.subagent);
-  const needN = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done")).length;
+  const active = (S.snap?.sessions || []).filter(s => !sessionArchived(s));
+  const all = active.filter(s => !s.subagent);
+  const needN = active.filter(s => s.waiting === "input" || s.waiting === "auth" || s.waiting === "done").length;
 
   const statePills = [
     { key: "All", label: "All", count: all.length },
@@ -607,13 +609,6 @@ function updatePickerControls(bar, html) {
 
 export function renderNavbar() {
   const snap = S.snap || {};
-  const all = (snap.sessions || []).filter((s) => !s.archived && (S.stateFilter === "All + subagents" || !s.subagent));
-  const visSessions = S.rows.filter((r) => r.kind === "session").length;
-  const liveN = all.filter((s) => s.state === "live").length;
-  const needN = (snap.sessions || []).filter((s) => !s.archived && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done")).length;
-  const totalCost = all.reduce((acc, s) => acc + (s.has_cost ? s.cost : 0), 0);
-  const settingsIcon = settingsIconSVG();
-
   const activeMuxes = (snap.active_muxes || []).filter(Boolean);
   if (S.muxFilter && !activeMuxes.includes(S.muxFilter)) S.muxFilter = "";
 
@@ -680,6 +675,13 @@ export function renderNavbar() {
 
   renderMobileFilterBar();
 
+  const active = (snap.sessions || []).filter(s => !sessionArchived(s));
+  const all = active.filter(s => S.stateFilter === "All + subagents" || !s.subagent);
+  const visSessions = S.rows.filter((r) => r.kind === "session").length;
+  const liveN = all.filter((s) => s.state === "live").length;
+  const needN = active.filter(s => s.waiting === "input" || s.waiting === "auth" || s.waiting === "done").length;
+  const totalCost = all.reduce((acc, s) => acc + (s.has_cost ? s.cost : 0), 0);
+  const settingsIcon = settingsIconSVG();
   let modeBadge = "";
   if (S.mode !== "normal" || S.locTyping) modeBadge = `<span class="mode-badge mode-insert" title="Typing in filter or search input (Enter to commit, Esc to exit)">INSERT</span>`;
   else if (S.visual || S.locVisualAnchor) modeBadge = `<span class="mode-badge mode-visual" title="Visual range selection active (v to mark range, Esc to clear)">VISUAL</span>`;
@@ -937,7 +939,8 @@ export function renderSessions() {
     const key = sessionKey(s);
     const marked = S.marks.has(key) || S.visual?.keys.has(key);
     const selCls = isCur ? (S.focus === "sessions" ? "selected-focus" : "selected-blur") : (marked ? "marked" : "");
-    const extraCls = (s.archived ? " archived" : "") + (r.historyDim ? " history-dim" : "");
+    const archived = sessionArchived(s);
+    const extraCls = (archived ? " archived" : "") + (r.historyDim ? " history-dim" : "");
 
     const mark = marked ? `<span class="c-mag-b" title="Marked for batch action">+</span>` : "";
     const indicator = mob || !S.columns.includes("spin") ? sessionIndicatorHTML(s) : "";
@@ -964,8 +967,9 @@ export function renderSessions() {
       const metaBits = [];
       if (s.harness) metaBits.push(`<span class="mob-card-h ${harnessClass(s.harness)}">${esc(s.harness)}</span>`);
       if (hostName) metaBits.push(`<span>${esc(hostName)}</span>`);
+      const saving = S.archiveEdits.get(key)?.saving;
       const archiveButton = S.readOnly || S.mobSelectMode ? "" :
-        `<button type="button" class="sess-swipe-archive" data-archive-key="${esc(key)}" data-archive-value="${!s.archived}">${s.archived ? "Unarchive" : "Archive"}</button>`;
+        `<button type="button" class="sess-swipe-archive" data-archive-key="${esc(key)}" data-archive-value="${!archived}"${saving ? ' disabled aria-busy="true"' : ""}>${saving ? "Saving…" : archived ? "Unarchive" : "Archive"}</button>`;
       const html = `<div class="sess-card ${selCls}${extraCls}" data-row-key="${esc(rk)}">
         <div class="sess-card-face">
         <button type="button" class="sess-card-body" data-session-open="${esc(key)}"${S.mobSelectMode ? ` aria-pressed="${marked}"` : ""}>
@@ -1288,15 +1292,22 @@ export function renderPreview() {
     ${quickBtns}
   </div>`;
 
+  // An unrelated Session update or tap can refresh the picker. Don't parse
+  // the whole preview's Markdown and tool traces again on that path.
+  const pvActive = s.state === "live" && s.activity === "working";
+  const previewing = S.previewKey === sessionKey(s) && S.previewTurns.length > 0;
+  const cached = bodyHost._preview;
   let turnsHTML = "";
-  if (S.previewLoading && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
+  if (previewing && cached?.turns === S.previewTurns && cached.key === S.previewKey &&
+      cached.q === q && cached.active === pvActive && cached.harness === s.harness) {
+    turnsHTML = bodyHost._lastHTML;
+  } else if (S.previewLoading && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
     turnsHTML = `<div class="c-dim">Loading conversation…</div>`;
   } else if (S.previewError && S.previewKey === sessionKey(s) && !S.previewTurns.length) {
     turnsHTML = `<div class="c-red">${esc(S.previewError)}</div>`;
-  } else if (S.previewKey === sessionKey(s) && S.previewTurns.length) {
+  } else if (previewing) {
     let prevDay = "";
     let pvTraceIdx = 0;
-    const pvActive = s.state === "live" && s.activity === "working";
     turnsHTML = S.previewTurns.map((t, ti) => {
       const role = t.Role || t.role || "?";
       const text = t.Text || t.text || "";
@@ -1332,8 +1343,10 @@ export function renderPreview() {
     turnsHTML = `<div class="c-dim">No transcript turns recorded yet.</div>`;
   }
 
-  const wasAtBottom = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 24;
-  const prevTop = sc.scrollTop;
+  bodyHost._preview = previewing ? { turns: S.previewTurns, key: S.previewKey, q, active: pvActive, harness: s.harness } : null;
+  const bodyChanged = bodyHost._lastHTML !== turnsHTML;
+  const prevTop = bodyChanged ? sc.scrollTop : 0;
+  const wasAtBottom = bodyChanged && prevTop + sc.clientHeight >= sc.scrollHeight - 24;
   const sessionSwitched = bodyHost._sessionKey !== sessionKey(s);
   bodyHost._sessionKey = sessionKey(s);
 
@@ -1342,7 +1355,6 @@ export function renderPreview() {
     headHost.innerHTML = headHTML;
   }
   renderOutgoing($("pv-outbox"), S.previewKey === sessionKey(s) ? S.previewOutbox : [], true);
-  const bodyChanged = bodyHost._lastHTML !== turnsHTML;
   if (bodyChanged) {
     bodyHost._lastHTML = turnsHTML;
     bodyHost.innerHTML = turnsHTML;
@@ -1553,8 +1565,9 @@ export async function loadPreview(s, force = false, silent = false) {
     if (S.previewKey !== key) return;
     const nextTurns = data.turns || [];
     const outboxChanged = reconcileOutgoing(S.previewOutbox, nextTurns, null, s);
-    const changed = outboxChanged || switched || S.previewLoading || S.previewError || turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
-    S.previewTurns = nextTurns;
+    const historyChanged = turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
+    const changed = outboxChanged || switched || S.previewLoading || S.previewError || historyChanged;
+    if (historyChanged) S.previewTurns = nextTurns;
     S.previewLoading = false;
     S.previewError = "";
     if (changed) renderPreview();
@@ -1650,6 +1663,23 @@ export function moveSessionCursor(idx, marksChanged = false, immediatePreview = 
   const cur = currentSession();
   S.selectedSessionKey = sessionKey(cur);
   if (S.visual && S.cursor !== prev) updateVisualRange();
+  if (isMobile()) {
+    // Touch selection changes a single checkmark. Keep the card mounted,
+    // and don't start a hidden desktop preview or rebuild the whole picker.
+    if (!syncRowSelectionInPlace(prev, true)) renderSessions();
+    else if (marksChanged) {
+      const card = $("sessions-list").children[S.cursor];
+      const check = card.querySelector(".mob-sel-check");
+      if (check && cur && S.mobSelectMode) {
+        const marked = S.marks.has(sessionKey(cur));
+        check.classList.toggle("is-on", marked);
+        check.textContent = marked ? "✓" : "";
+        card.querySelector("[data-session-open]").setAttribute("aria-pressed", String(marked));
+      } else renderSessions();
+    }
+    if (marksChanged) renderMobileFilterBar();
+    return;
+  }
   if (!marksChanged && syncRowSelectionInPlace(prev, true)) {
     renderPromptAndHints();
     if (cur && S.selectedSessionKey !== S.previewKey) {
@@ -2236,7 +2266,7 @@ export async function activateLocationEnter() {
     return openLocationTerminal(r.loc, r.path);
   }
   try {
-    await api("/api/v1/locations/focus", { method: "POST", body: JSON.stringify({ location: serializeLocation(r.loc) }) });
+    await api("/api/v1/locations/focus", { method: "POST", progress: "Focusing Target…", body: JSON.stringify({ location: serializeLocation(r.loc) }) });
     flash(`focused ${r.path}`);
   } catch (err) {
     flash(err.message, true);
@@ -2256,7 +2286,11 @@ export async function acknowledgeSession(s) {
     }
   }
   S.ackedAt[key] = Math.max(S.ackedAt[key] || 0, eventTime);
-  if (S.target && isMobile()) renderMobilePaneStrip();
+  if (S.target) {
+    if (isMobile()) renderMobilePaneStrip();
+    S.pendingRecompute = true;
+    return;
+  }
   buildLocationRows();
   renderLocations();
   renderSessions();
@@ -2276,7 +2310,7 @@ export async function activateSessionEnter() {
 export async function focusHostSession(s) {
   if (!canMutateLocalSession(s)) return;
   try {
-    await api(sessionPath(s, "/focus"), { method: "POST" });
+    await api(sessionPath(s, "/focus"), { method: "POST", progress: "Focusing Session…" });
     flash(`focused ${displayName(s)} on host`);
     await acknowledgeSession(s);
   } catch (err) {
@@ -2292,28 +2326,33 @@ export async function toggleYoloBySession(s, explicitMode = "") {
   const mode = (explicitMode === "on" || explicitMode === "off") ? explicitMode : (s.yolo ? "off" : "on");
   if ((explicitMode === "on" || explicitMode === "off") && (mode === "on") === !!s.yolo) return;
   S.yoloPending[key] = { mode, startedAt: Date.now(), until: Date.now() + 15000 };
-  renderSessions();
-  renderPreview();
-  if (S.target) renderTargetCanvas();
+  const renderPermission = () => {
+    if (S.target) {
+      S.pendingRecompute = true;
+      renderTargetCanvas();
+    } else {
+      renderSessions();
+      if (!isMobile()) renderPreview();
+    }
+  };
+  renderPermission();
   try {
     await api(sessionPath(s, "/permissions"), {
-      method: "POST",
+      method: "POST", progress: "Updating permissions…",
       body: JSON.stringify({ mode }),
     });
     await refreshSnapshot();
     if (S.target) renderTargetCanvas();
   } catch (err) {
     delete S.yoloPending[key];
-    renderSessions();
-    renderPreview();
-    if (S.target) renderTargetCanvas();
+    renderPermission();
     flash(err.message, true);
   }
 }
 
 export function returnToLastOrLatestSession() {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !s.archived);
+  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !sessionArchived(s));
   if (S.lastEntered && S.lastEntered.kind === "location" && S.lastEntered.loc) {
     openLocationTerminal(S.lastEntered.loc, S.lastEntered.label, {
       paneId: S.lastEntered.paneId || "",
@@ -2348,7 +2387,7 @@ export async function resumeSession(s, options) {
   if (!canMutateSession(s)) return false;
   const gen = S.navGen;
   try {
-    await api(sessionPath(s, "/resume"), { method: "POST", body: JSON.stringify(options) });
+    await api(sessionPath(s, "/resume"), { method: "POST", progress: "Resuming Session…", body: JSON.stringify(options) });
     return S.navGen === gen;
   } catch (err) {
     flash(err.message, true);
@@ -2367,8 +2406,86 @@ export function toggleYoloCurrent() {
   return toggleYoloBySession(currentSession());
 }
 
-export function setSessionArchived(s, archived) {
-  return api(sessionPath(s), { method: "PATCH", body: JSON.stringify({ archived }) });
+// A successful PATCH can beat the peer's next inventory. Protect it from
+// stale snapshots until the stream agrees, with a bounded fallback for a
+// missing event. In-flight edits always win over list re-renders.
+export function reconcileArchives(sessions) {
+  if (!S.archiveEdits.size) return;
+  for (const s of sessions) {
+    const key = sessionKey(s);
+    const edit = S.archiveEdits.get(key);
+    if (edit && !edit.saving && !!s.archived === edit.archived) S.archiveEdits.delete(key);
+  }
+}
+
+export async function archiveSessions(changes, clearMarks = false) {
+  const edits = S.archiveEdits;
+  const pending = [];
+  // A confirmation sheet can stay open across an inventory refresh. Check
+  // the current owner-qualified row rather than toggling a captured value.
+  const rows = new Map((S.snap?.sessions || []).map(s => [sessionKey(s), s]));
+  for (const { s, nextArchived } of changes) {
+    const key = sessionKey(s);
+    const row = rows.get(key) || (S.target ? s : null);
+    const prior = edits.get(key);
+    if (!canMutateSession(row) || prior?.saving || sessionArchived(row) === nextArchived) continue;
+    const edit = { archived: nextArchived, saving: true };
+    edits.set(key, edit);
+    pending.push({ s: row, key, edit, prior });
+    if (clearMarks) S.marks.delete(key);
+  }
+  if (!pending.length) return;
+  if (clearMarks) S.visual = null;
+  const results = pending.map(async ({ s, key, edit, prior }) => {
+    try {
+      await api(sessionPath(s), {
+        method: "PATCH", progress: edit.archived ? "Archiving Session…" : "Unarchiving Session…",
+        body: JSON.stringify({ archived: edit.archived }),
+      });
+    } catch (err) {
+      if (edits.get(key) === edit) {
+        // A reversal may fail while the stream still predates the first
+        // successful PATCH. Restore its protection, not a fresh timeout.
+        if (prior && !prior.expired) edits.set(key, prior);
+        else edits.delete(key);
+        scheduleLiveRecompute();
+      }
+      throw err;
+    }
+    if (edits.get(key) !== edit) return;
+    edit.saving = false;
+    const current = S.snap?.sessions?.find(row => sessionKey(row) === key);
+    if (current && !!current.archived === edit.archived) edits.delete(key);
+    else {
+      if (current) current.archived = edit.archived;
+      setTimeout(() => {
+        edit.expired = true;
+        if (edits.get(key) !== edit) return;
+        edits.delete(key);
+        scheduleLiveRecompute();
+      }, 10000);
+    }
+    s.archived = edit.archived;
+    syncTargetArchive(key, edit.archived);
+    const showingArchived = S.stateFilter === "Archived";
+    if (showingArchived === edit.archived) scheduleLiveRecompute();
+  });
+  if (S.target || document.hidden) S.pendingRecompute = true;
+  else recomputeAndRender();
+  const settled = await Promise.allSettled(results);
+  if (S.archiveEdits !== edits) return;
+  const failures = settled.filter(result => result.status === "rejected");
+  if (failures.length) {
+    const err = failures[0].reason;
+    const detail = err.name === "TimeoutError" ? "Timed out. Check the Session before retrying." : err.message;
+    const action = pending[0].edit.archived ? "archive" : "unarchive";
+    const message = pending.length === 1 ? `Couldn’t ${action} Session` : `${failures.length} of ${pending.length} archive changes failed`;
+    flash(`${message}: ${detail}`, true);
+    return;
+  }
+  const archived = pending.filter(({ edit }) => edit.archived).length;
+  const verb = archived === pending.length ? "archived" : !archived ? "unarchived" : "updated";
+  flash(pending.length === 1 ? `Session ${verb}` : `${pending.length} Sessions ${verb}`);
 }
 
 export async function toggleArchiveSelected(explicitSessions = null) {
@@ -2377,7 +2494,8 @@ export async function toggleArchiveSelected(explicitSessions = null) {
     ? explicitSessions.filter((s) => canMutateSession(s))
     : mutableSelection();
   if (!selected || !selected.length) return;
-  const changes = selected.map((s) => ({ s, nextArchived: !s.archived }));
+  if (selected.some(s => S.archiveEdits.get(sessionKey(s))?.saving)) return flash("Archive change already in progress");
+  const changes = selected.map((s) => ({ s, nextArchived: !sessionArchived(s) }));
   const archN = changes.filter((c) => c.nextArchived).length;
   const unarchN = changes.length - archN;
   const liveN = changes.filter((c) => c.nextArchived && c.s.state === "live").length;
@@ -2393,17 +2511,7 @@ export async function toggleArchiveSelected(explicitSessions = null) {
     verb = "apply";
     msg = `Toggle archive state for ${changes.length} sessions (${archN} archive, ${unarchN} unarchive)?`;
   }
-  openConfirmModal(title, msg, verb, async () => {
-    try {
-      await Promise.all(changes.map((c) => setSessionArchived(c.s, c.nextArchived)));
-      if (!explicit) clearSelection();
-      if (archN > 0 && unarchN === 0) flash(`archived ${archN} session${archN === 1 ? "" : "s"}`);
-      else if (unarchN > 0 && archN === 0) flash(`unarchived ${unarchN} session${unarchN === 1 ? "" : "s"}`);
-      else flash(`archived ${archN} · unarchived ${unarchN}`);
-    } catch (err) {
-      flash(err.message, true);
-    }
-  });
+  openConfirmModal(title, msg, verb, () => archiveSessions(changes, !explicit));
 }
 
 export async function yankSessionID(explicitSess = null) {
@@ -2417,6 +2525,17 @@ export async function yankSessionID(explicitSess = null) {
   }
 }
 
+// The picker shares one input across previews. Esc hides it without
+// discarding the draft; archiving the row can change the selection.
+export function selectPreviewDraft(input, key) {
+  const previous = input.dataset.sessionKey;
+  if (previous === key) return;
+  if (previous && input.value) S.previewDrafts.set(previous, input.value);
+  input.value = S.previewDrafts.get(key) || "";
+  S.previewDrafts.delete(key);
+  input.dataset.sessionKey = key;
+}
+
 export function openSendBar() {
   const s = currentSession();
   if (s && !canInteractSession(s)) return;
@@ -2424,10 +2543,13 @@ export function openSendBar() {
     flash("select a live session to send input", true);
     return;
   }
-  if (S.previewKey !== sessionKey(s)) loadPreview(s);
-  S.sendOpen = sessionKey(s);
+  const key = sessionKey(s);
+  if (S.previewKey !== key) loadPreview(s);
+  const input = $("send-input");
+  selectPreviewDraft(input, key);
+  S.sendOpen = key;
   renderPreview();
-  $("send-input").focus();
+  input.focus();
 }
 
 
@@ -2456,7 +2578,7 @@ export function openMobileSessionActions(ri) {
     ...(s.id ? [{ id: "copy-id", label: "Copy Session ID", cls: "", fn: (cur) => yankSessionID(cur) }] : []),
     ...(!S.readOnly && s.state === "live" && !isRemote ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
     ...(!S.readOnly ? [
-      { id: "archive", label: s.archived ? "Unarchive Session" : "Archive Session", cls: "", fn: (cur) => toggleArchiveSelected([cur]) },
+      { id: "archive", label: sessionArchived(s) ? "Unarchive Session" : "Archive Session", cls: "", fn: (cur) => toggleArchiveSelected([cur]) },
     ] : []),
     ...(!S.readOnly && s.state === "live" ? [
       { id: "stop", label: "Stop Session", cls: "danger", fn: (cur) => confirmKillSelected([cur]) },

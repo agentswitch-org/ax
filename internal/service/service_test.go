@@ -17,6 +17,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/adapter"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
@@ -461,10 +462,13 @@ func TestServiceLaunchPlacesExactChildTargetAndQuotesArgs(t *testing.T) {
 
 	// Verify buildLaunchCommand passes --model and quotes extra args safely.
 	cfg := config.Default()
-	cmd, _, err := buildLaunchCommand(cfg, config.Harness{Name: "custom", Launch: "tool --dir {dir} {args}"}, dir, "nid", "gpt-5", false, []string{"$(whoami)", "a b"})
+	launch, err := buildLaunchCommand(cfg, config.Harness{Name: "custom", Launch: "tool --dir {dir} {args}"}, harness.LaunchPlanOptions{
+		Dir: dir, NewID: "nid", Model: "gpt-5", Args: []string{"$(whoami)", "a b"},
+	}, false)
 	if err != nil {
 		t.Fatalf("buildLaunchCommand: %v", err)
 	}
+	cmd := launch.command
 	if !strings.Contains(cmd, "--model") || !strings.Contains(cmd, "'$(whoami)'") || !strings.Contains(cmd, "'a b'") {
 		t.Fatalf("unsafe or missing model/quoting in launch command: %s", cmd)
 	}

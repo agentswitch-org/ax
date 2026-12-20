@@ -1,7 +1,8 @@
-import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, axVersion, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isSendPending, isTransientFetchErr, renderMarkdown, serializeLocation, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, axVersion, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isSendPending, isTransientFetchErr, renderMarkdown, serializeLocation, sessionArchived, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acknowledgeSession, focusHostSession, refreshSnapshot, restoreTarget, sessionIndicatorHTML, syncSpinGlyphs, toggleArchiveSelected, toggleYoloBySession, turnErrorHTML, yankSessionID } from "./sessions.js";
 import { connectSSE, flushDeferredRecompute, startDrag } from "./events.js";
 import { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } from "./outbox.js";
+import { runAction } from "./actions.js";
 import { closeModal, confirmKillSelected, openForkSessionModal, openMoveSessionModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 export function xtermTheme() {
@@ -156,6 +157,16 @@ const targetLayoutCache = new Map();
 const recentChats = new Map();
 const drafts = new Map();
 let layoutRequest;
+
+// An active-only stream drops archived rows. The Target may hold its own
+// Session objects, so update those before paneSession falls back to them.
+export function syncTargetArchive(key, archived) {
+  const update = s => { if (s && sessionKey(s) === key) s.archived = archived; };
+  update(S.target?.dormantSession);
+  for (const layout of [S.target?.layout, ...targetLayoutCache.values()]) {
+    for (const pane of layout?.panes || []) update(pane.session);
+  }
+}
 
 export function clearConversationCache() {
   for (const st of recentChats.values()) revokeAttachmentBlobs(st);
@@ -388,18 +399,18 @@ async function callTargetActionAPI(T, body) {
     } catch (err) {
       if (S.target !== T) throw err;
       if (err && err.controlChannel && err.transmitted === false) {
-        return api("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) });
+        return api("/api/v1/targets/action", { method: "POST", timeoutMs: 60000, body: JSON.stringify(body) });
       }
       if (err && (err.controlChannel || String(err?.message || "").includes("control channel"))) {
         if (body && body.location) {
-          return api(locationPath(body.location));
+          return api(locationPath(body.location), { timeoutMs: 8000 });
         }
         return null;
       }
       throw err;
     }
   }
-  return api("/api/v1/targets/action", { method: "POST", body: JSON.stringify(body) });
+  return api("/api/v1/targets/action", { method: "POST", timeoutMs: 60000, body: JSON.stringify(body) });
 }
 
 async function callTargetLayoutAPI(T, loc) {
@@ -1148,7 +1159,22 @@ export function findAdjacentPane(layout, paneId, direction) {
   return atMin.length === 1 ? atMin[0] : null;
 }
 
-export async function runTargetAction(action, extra = {}) {
+const targetProgress = {
+  new_target: "Creating Target…", split_h: "Splitting pane…", split_v: "Splitting pane…",
+  close_pane: "Closing pane…", swap_pane: "Swapping panes…", next_layout: "Changing layout…",
+  zoom_pane: "Updating zoom…",
+};
+
+export function runTargetAction(action, extra = {}) {
+  const T = S.target;
+  const label = targetProgress[action];
+  if (!T || S.readOnly || !label) return performTargetAction(action, extra);
+  const paneId = extra.pane_id || activeTargetPane()?.pane_id || "";
+  const key = JSON.stringify([action, locCacheKey(T.layout?.location), sessionKey(paneSession(activeTargetPane())), paneId, extra.direction]);
+  return runAction(key, label, () => performTargetAction(action, extra));
+}
+
+async function performTargetAction(action, extra) {
   const T = S.target;
   if (!T || S.readOnly) return;
   if (action === "resize_pane") {
@@ -1452,6 +1478,14 @@ export function startTargetPoll() {
     for (const pane of T.layout.panes || []) {
       if (!visiblePane(pane) || effectivePaneMode(pane) !== "surface" || !pane.session_id) continue;
       const session = paneSession(pane);
+      // A peer launch can return before the first inventory includes its
+      // Target. Resolve the same Session once the Location arrives, without
+      // polling every remote layout or replacing an active PTY.
+      if (!T.layout.location?.window_id && sessionHost(session) && session?.state === "live" &&
+          session.location_key && T.resolvingLocation !== session.location_key && T.layoutRefreshing == null) {
+        T.resolvingLocation = session.location_key;
+        refreshTargetLayout(true);
+      }
       const st = ensurePaneTurnState(pane);
       const idle = !st.outbox.length && !isSessionActiveWorking(session, st.liveStatus) && S.conn === "live";
       if (session?.state && session.state !== "live" && st.loaded && !st.error && !st.outbox.length) continue;
@@ -2057,7 +2091,7 @@ export function openMobileTargetMenu() {
   }
   if (!S.readOnly && sess && !sess.live_pane) {
     actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="archive-sess">
-      <span class="mob-sheet-lbl">${sess.archived ? "Unarchive Session" : "Archive Session"}</span>
+      <span class="mob-sheet-lbl">${sessionArchived(sess) ? "Unarchive Session" : "Archive Session"}</span>
     </button>`);
   }
   if (!S.readOnly && sess && sess.state === "live") {
@@ -3344,7 +3378,7 @@ export async function interruptPane(pane) {
   if (!canInteractSession(sess)) return;
   try {
     await api(sessionPath(sess, "/send"), {
-      method: "POST",
+      method: "POST", progress: "Interrupting Session…",
       body: JSON.stringify({ interrupt: true }),
     });
     flash("Stop requested (Ctrl-C)");

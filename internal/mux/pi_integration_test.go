@@ -207,4 +207,22 @@ export default pi => pi.on('input', (event,ctx) => {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+
+	// Detached new uses the same Service.Launch path as ax serve and ax
+	// connect. The returned UUID must accept input before the first save.
+	raw := run(command(ax, "new", "--detach", "--json", "--dir", home, "--target", "fixture", "pi", "--", "--no-approve", "--no-mcp", "--no-tools", "--tui-mode", "regular", "-e", observer))
+	var launched struct {
+		ID     string `json:"id"`
+		PaneID string `json:"pane_id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &launched); err != nil || launched.ID == "" || launched.PaneID == "" {
+		t.Fatalf("bad detached launch: %s (%v)", raw, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(home, "identity")); err != nil || string(data) != launched.ID {
+		t.Fatalf("service returned %q but Pi reported %q: %v", launched.ID, data, err)
+	}
+	run(command(ax, "send", launched.ID, "--no-enter", "first-draft"))
+	wait(func() bool {
+		return strings.Contains(run(tmuxCmd("capture-pane", "-p", "-t", strings.TrimPrefix(launched.PaneID, "tmux::"))), "first-draft")
+	})
 }

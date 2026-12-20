@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/google/uuid"
@@ -892,6 +893,7 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		return nil
 	}
 
+	var trackPi bool
 	switch opts.Action {
 	case "split_h", "split_v":
 		flag := "-h"
@@ -912,14 +914,17 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 			}
 			newSessionTag = uuid.NewString()
 			launchDir := cmp.Or(dir, ".")
-			cmdStr, planDir, cmdErr := buildLaunchCommand(cfg, h, launchDir, newSessionTag, opts.Model, opts.Yolo, nil)
+			launch, cmdErr := buildLaunchCommand(cfg, h, harness.LaunchPlanOptions{
+				Dir: launchDir, NewID: newSessionTag, Model: opts.Model, Yolo: opts.Yolo,
+			}, true)
 			if cmdErr != nil {
 				return TargetLayout{}, cmdErr
 			}
-			if planDir != launchDir {
-				cwd = planDir
+			trackPi = launch.trackPi
+			if launch.dir != launchDir {
+				cwd = launch.dir
 			}
-			args = append(args, "-c", cwd, cmdStr)
+			args = append(args, "-c", cwd, launch.command)
 		} else {
 			args = append(args, "-c", cwd)
 		}
@@ -934,6 +939,11 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 			preferPane = createdPane
 			if newSessionTag != "" {
 				_, _ = tmuxQueryRunner(ctx, tmuxBin, sock, "set-option", "-p", "-t", createdPane, "@ax_session", newSessionTag)
+			}
+		}
+		if trackPi {
+			if _, err := waitForPiLaunch(ctx, m, newSessionTag, createdPane); err != nil {
+				return TargetLayout{}, err
 			}
 		}
 
@@ -1111,7 +1121,13 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 	if !geometryOnly {
 		s.NotifyRefresh()
 	}
-	snap, err := s.cachedSnapshot(ctx)
+	var snap Snapshot
+	if trackPi {
+		// The cached layout can still contain the transient native pane.
+		snap, err = s.Snapshot(ctx, ListOptions{IncludeArchived: true})
+	} else {
+		snap, err = s.cachedSnapshot(ctx)
+	}
 	if err != nil {
 		return TargetLayout{}, err
 	}

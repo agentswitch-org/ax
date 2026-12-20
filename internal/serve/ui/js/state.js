@@ -1,5 +1,6 @@
 import { renderFooter } from "./sessions.js";
 import { showAuthGate } from "./events.js";
+import { runAction } from "./actions.js";
 
 export const $ = (id) => document.getElementById(id);
 
@@ -78,6 +79,7 @@ export const S = {
   snapGen: 0,
   archiveRequested: false,
   archiveLoaded: false,
+  archiveEdits: new Map(),
   snapshotError: "",
   pickerPosition: null,
   readOnly: false,
@@ -186,6 +188,7 @@ export const S = {
   previewKey: "",
   previewTurns: [],
   previewOutbox: [],
+  previewDrafts: new Map(),
   previewLoading: false,
   previewError: "",
   matchIdx: -1,
@@ -935,7 +938,16 @@ export function isTransientFetchErr(err) {
   return err?.name === "TimeoutError" || err?.httpStatus >= 500 || msg.includes("failed to fetch") || msg.includes("networkerror") || msg.includes("load failed") || msg.includes("network request failed");
 }
 
-export async function api(path, opts = {}) {
+export function api(path, opts = {}) {
+  // Opt in only for discrete actions. Never fold independent text sends,
+  // repeated resize steps, navigation, polling or preference writes together.
+  if (!opts.progress) return fetchJSON(path, opts);
+  const { progress, ...request } = opts;
+  const key = JSON.stringify([request.method, path, request.body]);
+  return runAction(key, progress, () => fetchJSON(path, { timeoutMs: 60000, ...request }));
+}
+
+async function fetchJSON(path, opts) {
   const { timeoutMs, revalidate, ...request } = opts;
   const tag = revalidate?.path === path && revalidate.tag;
   const controller = timeoutMs ? new AbortController() : null;
@@ -1058,6 +1070,14 @@ export function tildeTail(dir, maxLen) {
 
 export function sessionKey(s) {
   return s ? (s.key || (s.host ? `${s.host}/${s.id}` : s.id)) : "";
+}
+
+// Keep the snapshot authoritative while a reversible edit is in flight.
+// On failure, removing the overlay reveals the latest live data, not a
+// stale copy of the Session taken at tap time.
+export function sessionArchived(s) {
+  if (!S.archiveEdits.size) return !!s.archived;
+  return S.archiveEdits.get(sessionKey(s))?.archived ?? !!s.archived;
 }
 
 export function sessionHost(s) {
@@ -1286,7 +1306,7 @@ export function cellPlainText(colKey, s) {
     case "host": return s.host || "";
     case "status": return s.waiting || (s.failed ? "failed" : s.done ? "done" : s.activity === "working" ? "working" : s.state === "live" ? "idle" : s.state || "");
     case "lifecycle": return s.display_phase || "";
-    case "archived": return s.archived ? "yes" : "";
+    case "archived": return sessionArchived(s) ? "yes" : "";
     case "harness": return s.store ? s.harness + "·" + s.store : (s.harness || "");
     case "state": return s.state || "";
     case "spin": return cellTooltip("spin", s);
@@ -1328,7 +1348,7 @@ export function cellHTML(colKey, s, w) {
       const cls = p.includes("working") ? "c-green" : p.includes("waiting") ? "c-yellow" : p === "crashed" ? "c-yellow-b" : "c-dim";
       return `<span class="${cls}">${esc(p)}</span>`;
     }
-    case "archived": return s.archived ? `<span class="c-dim">yes</span>` : "";
+    case "archived": return sessionArchived(s) ? `<span class="c-dim">yes</span>` : "";
     case "harness": {
       const st = s.store ? `<span class="h-store">·${esc(s.store)}</span>` : "";
       return `<span class="h-badge ${harnessClass(s.harness)}"><span class="h-name">${esc(s.harness || "")}</span>${st}</span>`;
@@ -1421,7 +1441,7 @@ export function cellTooltip(colKey, s) {
       return `Status: ${st || "inactive"}`;
     }
     case "lifecycle": return s.display_phase ? `Lifecycle phase: ${s.display_phase}` : "";
-    case "archived": return s.archived ? "Archived session (D to restore)" : "Active session";
+    case "archived": return sessionArchived(s) ? "Archived session (D to restore)" : "Active session";
     case "harness": return `Agent harness: ${s.harness || "unknown"}${s.store ? ` (store: ${s.store})` : ""}`;
     case "state": return `Session state: ${s.state || "stopped"}`;
     case "spin": {

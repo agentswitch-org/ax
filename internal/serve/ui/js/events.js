@@ -1,8 +1,9 @@
 import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, clearSendReceipts, canMutateSession, colWidth, displayName, esc, flash, isMobile, isSafeAuthURL, isSendPending, isTransientFetchErr, normKeyEvent, parseRouteURL, reconcileYoloPending, saveColumnsPrefs, saveSidebarPrefs, saveSplits, sessionHost, sessionKey, sessionPath, sendSessionText, setMobileDrawer, setOnDeferredPrefsReplay, syncBrowserURL, syncUIPrefsFromSnapshot } from "./state.js";
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, setLocGroup, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { beginOutgoing, finishOutgoing, renderOutgoing } from "./outbox.js";
-import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setSessionArchived, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
+import { clearActions } from "./actions.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
@@ -154,13 +155,18 @@ export function showAuthGate(methods) {
   closeWorkspace(false);
   clearConversationCache();
   clearSendReceipts();
+  clearActions();
+  S.archiveEdits.clear();
+  S.archiveEdits = new Map();
   S.snap = null;
   S.rows = [];
   S.previewKey = "";
   S.previewTurns = [];
   S.previewOutbox = [];
+  S.previewDrafts.clear();
   S.sendOpen = false;
   $("send-input").value = "";
+  delete $("send-input").dataset.sessionKey;
   S.archiveRequested = false;
   S.archiveLoaded = false;
   S.snapshotError = "";
@@ -220,16 +226,23 @@ export function showAuthGate(methods) {
   host.querySelectorAll("form[data-auth-method]").forEach((form) => {
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const submit = form.querySelector("button[type=submit]");
+      if (submit.disabled) return;
+      submit.disabled = true;
+      submit.textContent = "Signing in…";
       $("auth-err").textContent = "";
       const method = form.dataset.authMethod;
       const payload = method === "password"
         ? { method: "password", username: form.querySelector("#auth-user").value, password: form.querySelector("#auth-pass").value }
         : { method: "token", token: form.querySelector("#token-input").value };
       try {
-        await api("/api/v1/auth", { method: "POST", body: JSON.stringify(payload) });
-        boot();
+        await api("/api/v1/auth", { method: "POST", timeoutMs: 30000, body: JSON.stringify(payload) });
+        await boot();
       } catch (err) {
         $("auth-err").textContent = err.message;
+      } finally {
+        submit.disabled = false;
+        submit.textContent = "Sign in";
       }
     });
   });
@@ -266,6 +279,7 @@ export function acceptSnapshot(snap, includesArchive) {
     if (S.modal?.type === "settings") renderSettingsModal();
   }
   reconcileYoloPending(snap.sessions);
+  reconcileArchives(snap.sessions);
   scheduleLiveRecompute();
   if (!S.target) refreshRestorePlan(first);
   if (S.target?.layout) {
@@ -336,6 +350,7 @@ export function connectSSE() {
     if (idx >= 0) list[idx] = ev.session; else list.unshift(ev.session);
     S.snapGen++;
     reconcileYoloPending(list);
+    reconcileArchives([ev.session]);
     scheduleLiveRecompute();
     if (ev.type === "session.needs_input") {
       flash(`⚑ needs you: ${displayName(ev.session)}`, true);
@@ -365,6 +380,11 @@ export function connectSSE() {
     if (S.es !== es || !S.snap) return;
     const key = ev.session_key || ev.key || sessionKey(ev.session) || sessionKey({ id: ev.session_id, host: ev.session_id?.includes("/") ? "" : ev.host });
     S.snap.sessions = (S.snap.sessions || []).filter((x) => sessionKey(x) !== key);
+    const edit = S.archiveEdits.get(key);
+    if (edit?.archived && !edit.saving) {
+      syncTargetArchive(key, true);
+      S.archiveEdits.delete(key);
+    }
     S.snapGen++;
     scheduleLiveRecompute();
   });
@@ -1584,7 +1604,7 @@ export function initEvents() {
     const input = $("send-input");
     const text = input.value;
     const key = sessionKey(s);
-    if (!text.trim() || !canInteractSession(s) || S.sendOpen !== key || S.previewKey !== key) return;
+    if (!text.trim() || !canInteractSession(s) || S.sendOpen !== key || S.previewKey !== key || input.dataset.sessionKey !== key) return;
     const outbox = S.previewOutbox;
     if (isSendPending(s, text)) return flash("This message is still sending");
     const history = S.previewTurns.length || (!S.previewLoading && !S.previewError) ? S.previewTurns : null;
@@ -1616,7 +1636,7 @@ export function initEvents() {
     if (!canInteractSession(s) || S.sendOpen !== sessionKey(s)) return;
     try {
       await api(sessionPath(s, "/send"), {
-        method: "POST",
+        method: "POST", progress: "Interrupting Session…",
         body: JSON.stringify({ interrupt: true }),
       });
       flash("sent ^C");
@@ -1802,12 +1822,13 @@ export function initEvents() {
       listDownPt = { x: e.clientX, y: e.clientY };
     }
   }, true);
-  const releasePointer = () => {
+  const releasePointer = (e) => {
     if (!S.pointerDown) return;
     S.pointerDown = false;
-    if (S.pendingRecompute) {
-      setTimeout(flushDeferredRecompute, 0);
-    }
+    // Don't let a queued SSE render replace a touched control between
+    // pointerup and the browser's synthesized click. Never delay the click.
+    if (e.pointerType === "touch" && e.type === "pointerup") S.pointerHoldUntil = Date.now() + 64;
+    if (S.pendingRecompute) scheduleLiveRecompute();
   };
   window.addEventListener("pointerup", releasePointer, true);
   window.addEventListener("pointercancel", releasePointer, true);
@@ -1888,27 +1909,18 @@ export function initEvents() {
     clearFilter();
   });
 
-  $("sessions-list").addEventListener("click", async (e) => {
+  let lastSwipeTap;
+  $("sessions-list").addEventListener("click", (e) => {
+    // When a swiped card disappears, a second tap at the same spot would
+    // land on a different Session. Leave other rows and keyboard input alone.
     const archive = e.target.closest(".sess-swipe-archive");
+    if (e.detail && lastSwipeTap && lastSwipeTap.key !== archive?.dataset.archiveKey &&
+        e.timeStamp - lastSwipeTap.at < 350 && Math.hypot(e.clientX - lastSwipeTap.x, e.clientY - lastSwipeTap.y) < 24) return;
     if (archive) {
       const session = S.snap?.sessions?.find((item) => sessionKey(item) === archive.dataset.archiveKey);
       if (archive.disabled || S.mobSelectMode || !canMutateSession(session)) return;
-      const archived = archive.dataset.archiveValue === "true";
-      archive.disabled = true;
-      try {
-        await setSessionArchived(session, archived);
-        const current = S.snap?.sessions?.find((item) => sessionKey(item) === archive.dataset.archiveKey);
-        if (current && Boolean(current.archived) !== archived) {
-          current.archived = archived;
-          S.snapGen++;
-          recomputeAndRender();
-        }
-        flash(archived ? "Session archived" : "Session unarchived");
-      } catch (err) {
-        flash(err.message, true);
-      } finally {
-        archive.disabled = false;
-      }
+      if (e.detail) lastSwipeTap = { key: archive.dataset.archiveKey, at: e.timeStamp, x: e.clientX, y: e.clientY };
+      archiveSessions([{ s: session, nextArchived: archive.dataset.archiveValue === "true" }]);
       return;
     }
     const mobActBtn = e.target.closest(".mob-card-more[data-mob-act]");
@@ -1934,8 +1946,7 @@ export function initEvents() {
       const k = sessionKey(row.s);
       if (S.marks.has(k)) S.marks.delete(k);
       else S.marks.add(k);
-      moveSessionCursor(ri, false, true);
-      render();
+      moveSessionCursor(ri, true);
       return;
     }
     if (!isMobile() && (e.metaKey || e.ctrlKey) && row && row.kind === "session") {

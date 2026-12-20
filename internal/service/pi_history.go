@@ -2,8 +2,11 @@ package service
 
 import (
 	"cmp"
+	"context"
+	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
@@ -12,6 +15,50 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 )
+
+// A newly tagged Target is not ready for input until Pi reports its UUID.
+// Check the cheap process record before scanning the entire mux inventory.
+func waitForPiLaunch(ctx context.Context, m mux.Multiplexer, id, paneID string) (mux.Pane, error) {
+	inspector, ok := m.(mux.Inspector)
+	if !ok {
+		return mux.Pane{}, fmt.Errorf("cannot verify Pi Session %s without a Target inventory", id)
+	}
+	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for {
+		entry, _ := live.Lookup(id)
+		if launch, active := live.PiRoute(entry.PID); launch == id && active == id {
+			if inv, err := inspector.Inventory(); err == nil {
+				for _, p := range inv.Panes {
+					if p.PID != entry.PID || !p.Location.IsTarget() || (paneID != "" && stripCompositePrefix(p.ID) != stripCompositePrefix(paneID)) {
+						continue
+					}
+					if verifiedPiSession(p, id) {
+						return p, nil
+					}
+				}
+			}
+		}
+		select {
+		case <-wait.Done():
+			if ctx.Err() != nil {
+				return mux.Pane{}, ctx.Err()
+			}
+			return mux.Pane{}, fmt.Errorf("Pi did not confirm Session %s; check the opened Target before starting another Session", id)
+		case <-time.After(60 * time.Millisecond):
+		}
+	}
+}
+
+// Only the foreground process with a fresh Pi route can identify a Session
+// before its transcript exists. A tmux tag or launch command alone cannot.
+func verifiedPiSession(p mux.Pane, id string) bool {
+	if id == "" || p.ID == "" || p.Dead || p.Shell() || !p.SessionVerified || p.SessionID != id {
+		return false
+	}
+	_, active := live.PiRoute(p.PID)
+	return active == id
+}
 
 func piHistoryCandidate(pane session.Session, sessions []session.Session, verifiedID string) (session.Session, bool) {
 	var only session.Session
