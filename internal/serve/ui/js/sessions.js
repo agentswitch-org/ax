@@ -637,7 +637,7 @@ export function renderNavbar() {
       : `<span class="mob-nav-title">Sessions</span>`;
     const left = [
       `<button type="button" class="mob-icon-btn" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
-      `<div class="mob-nav-heading">${titleBtn}<span class="brand-ver">${esc(axVersion())}</span></div>`,
+      `<div class="mob-nav-heading">${titleBtn}<span class="brand-ver">ax ${esc(axVersion())}</span></div>`,
     ].filter(Boolean).join("");
 
     const connection = $("list-connection");
