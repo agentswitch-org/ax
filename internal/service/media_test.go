@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -240,30 +241,30 @@ func TestSharedMediaIsBoundToSessionPathAndRevision(t *testing.T) {
 }
 
 func TestMediaOpenCancellationClosesLateFile(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	file, err := os.CreateTemp(t.TempDir(), "late")
 	if err != nil {
 		t.Fatal(err)
 	}
-	resume := make(chan struct{})
-	_, err = boundedMediaOpen(ctx, func() (*os.File, error) {
-		cancel()
-		<-resume
-		return file, nil
-	})
-	close(resume)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("open: %v", err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := file.Stat(); errors.Is(err, os.ErrClosed) {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		resume := make(chan struct{})
+		_, err := boundedMediaOpen(ctx, func() (*os.File, error) {
+			cancel()
+			<-resume
+			return file, nil
+		})
+		close(resume)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("open: %v", err)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("abandoned file was not closed")
+		synctest.Wait()
+		// Read checks Go's closed state. Stat on Windows queries the OS
+		// handle directly and may return ERROR_INVALID_HANDLE instead.
+		if _, err := file.Read(make([]byte, 1)); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("read after canceled open: got %v, want os.ErrClosed", err)
+		}
+	})
 }
 
 func TestSaveSessionAttachmentRemotePeer(t *testing.T) {
