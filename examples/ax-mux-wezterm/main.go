@@ -168,7 +168,7 @@ func (s *server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 			"version":          "0.1.0",
 			"kinds":            []string{"mux"},
 			"capabilities":     []string{"inventory", "focus", "open", "place", "locations", "readScreen", "send", "close"},
-			"description":      "WezTerm CLI IPC multiplexer adapter for AX",
+			"description":      "WezTerm CLI IPC multiplexer adapter for AgentSwitch",
 		}
 	case "adapter/probe":
 		res = s.probe(ctx)

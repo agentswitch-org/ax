@@ -232,7 +232,7 @@ func (s *server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 			"version":          "0.1.0",
 			"kinds":            []string{"mux"},
 			"capabilities":     s.capabilities(backend),
-			"description":      "Desktop window manager / GUI terminal Layer-2 multiplexer adapter for AX (Hyprland, Sway/i3, AeroSpace, Windows Terminal)",
+			"description":      "Desktop window manager / GUI terminal Layer-2 multiplexer adapter for AgentSwitch (Hyprland, Sway/i3, AeroSpace, Windows Terminal)",
 		}
 	case "adapter/probe":
 		res = s.probe(ctx, backend)

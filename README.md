@@ -74,7 +74,7 @@ ax attach <host>/<id>             # Attach to a Session on a configured SSH host
 ax permissions <id> on            # Toggle YOLO mode locally or on a remote host
 ax convert <id> --to pi           # Convert conversation history to another harness
 ax serve                          # Start the optional Web/Mobile companion & HTTP API
-ax mcp                            # Expose AX tools over Model Context Protocol (stdio)
+ax mcp                            # Expose AgentSwitch tools over Model Context Protocol (stdio)
 ```
 
 ---
@@ -167,7 +167,7 @@ Supports Claude Code, Codex, pi, and Antigravity CLI. Unsupported artifacts (suc
 
 ### MCP Server (`ax mcp`)
 
-Expose AX directly to MCP-compatible clients over stdio JSON-RPC 2.0 (`2024-11-05`):
+Expose AgentSwitch directly to MCP-compatible clients over stdio JSON-RPC 2.0 (`2024-11-05`):
 
 ```sh
 ax mcp                # Read + focus, send, and metadata tools
@@ -196,7 +196,7 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 | `default_harness = "codex"` | Enables `ax "prompt"` shorthand |
 | `mux = "all"` | Auto-discover and aggregate all active local multiplexers (`"auto"`, `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-app"`, `"none"`) |
 | `muxes = ["tmux", "herdr-app"]` | Explicit list of local multiplexers to aggregate |
-| `mux_close_on_exit = true` | Close AX-created panes when a harness exits (default returns to a shell) |
+| `mux_close_on_exit = true` | Close panes created by `ax` when a harness exits (default returns to a shell) |
 | `yolo_icon = "nerd"` | Monochrome YOLO badge preset (`"nerd"`, `"skull"`, `"plain"`, or literal glyph) |
 | `popup_vim = false` | Disable Vim modes in filterable popups |
 | `node_id = "my-workstation"` | Optional explicit node UUID/ID for SSH mesh self-loop and alias deduplication |
@@ -294,7 +294,7 @@ Use URL-encoded `host%2Fid` (or `?host=<name>`) to address direct peer Sessions.
 
 ### External Adapters
 
-AX supports opt-in external harness and multiplexer plugins over stdio JSON-RPC 2.0. See [ADAPTERS.md](ADAPTERS.md) for the v1 specification and validate plugins with `ax adapter check`, `ax adapter list`, and `ax adapter probe`. Reference plugins live under [`examples/`](examples/).
+AgentSwitch supports opt-in external harness and multiplexer plugins over stdio JSON-RPC 2.0. See [ADAPTERS.md](ADAPTERS.md) for the v1 specification and validate plugins with `ax adapter check`, `ax adapter list`, and `ax adapter probe`. Reference plugins live under [`examples/`](examples/).
 
 ---
 

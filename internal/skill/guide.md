@@ -1,6 +1,6 @@
-# Using AX from an agent
+# Using ax from an agent
 
-AX finds coding-agent Sessions across harnesses. Use the CLI directly, from any
+AgentSwitch finds coding-agent Sessions across harnesses. Use the CLI directly, from any
 working directory. Use `ax help` for syntax. Bare `ax`, `ax pick`, and `ax new`
 open interactive interfaces; they aren't discovery calls.
 
@@ -10,7 +10,7 @@ Before starting, resuming, or delegating work, check for `ax` and inspect the
 live mux inventory. Environment variables can be stale. If sandbox restrictions
 block the socket, retry with the required access. Delegate only when asked.
 
-When AX and a supported mux are available, use AX in a visible Target unless
+When `ax` and a supported mux are available, use `ax` in a visible Target unless
 the user explicitly requests another method. This includes work in isolated
 directories and jobs that return a final report. Direct harness launches,
 print mode, and background processes can leave a transcript without a Target.
@@ -27,7 +27,7 @@ print mode, and background processes can leave a transcript without a Target.
    `tmux new-window -d -P -F '#{window_id} #{pane_id}' -t "${parent_id}:" -c "$workdir" -- ax grok`.
    This preserves focus. Use native placement for other supported muxes.
 4. Check the new pane and match its Session ID, harness, directory and live
-   state in AX before sending the task. If indexing requires an initial prompt,
+   state in AgentSwitch before sending the task. If indexing requires an initial prompt,
    pass a short non-sensitive prompt to the interactive launch. Report the ID
    and Target. Use `ax read` to monitor through completion. If placement or
    identity can't be verified, report the blocker. Don't guess or start a duplicate.
@@ -83,7 +83,7 @@ appears, recheck after the first turn. If still unlinked or mismatched, stop
 and report the blocker. Don't guess by directory or title, manually tag the
 pane, or send a probe. A conversation switch can change the link.
 
-For Antigravity CLI (`agy`), the AX harness name is `antigravity`. To start an
+For Antigravity CLI (`agy`), the AgentSwitch harness name is `antigravity`. To start an
 approved interactive Session with an initial prompt, use
 `ax antigravity --prompt-interactive "short non-sensitive prompt"` in the
 intended Target. `-p` means **print and exit**, not interactive. If a saved
@@ -125,4 +125,4 @@ Session is missing, check its database with `ax config stores`.
    Don't resend automatically.
 
 Outside a mux, `ax <harness>` launches in the current terminal. It takes over
-that terminal. AX doesn't schedule jobs or retries.
+that terminal. AgentSwitch doesn't schedule jobs or retries.

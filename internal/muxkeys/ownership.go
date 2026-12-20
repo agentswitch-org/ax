@@ -64,7 +64,7 @@ func reconcile(current keyValues, previous ownership, launcher bool, apply func(
 	}
 	for _, k := range changedKeys(base, next) {
 		if last, ok := previous[k]; ok && !sameValue(current[k], last.After) {
-			return nil, nil, fmt.Errorf("%s was edited after AX applied it; resolve the conflict in the destination keymap", k)
+			return nil, nil, fmt.Errorf("%s was edited after ax applied it; resolve the conflict in the destination keymap", k)
 		}
 		owned[k] = ownedValue{base[k], next[k]}
 	}
@@ -137,7 +137,7 @@ func updateKeymap(path string, allowMissing bool, render keymapEdit, validate fu
 				record.Owned = record.Pending
 			case record.Before:
 			default:
-				return errors.New("destination changed during an interrupted AX keymap update; inspect the config and its AX backup")
+				return errors.New("destination changed during an interrupted AgentSwitch keymap update; inspect the config and its AgentSwitch backup")
 			}
 		}
 		next, owned, err := render(raw, record.Owned)

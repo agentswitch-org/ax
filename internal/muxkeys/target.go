@@ -109,7 +109,7 @@ func validNavigator(action string) bool {
 func Apply(target string, h History) error {
 	b, ok := LookupBackend(target)
 	if !ok || b.Apply == nil {
-		return fmt.Errorf("open AX inside a supported destination multiplexer (%s) to apply bindings", strings.Join(SupportedBackends(), ", "))
+		return fmt.Errorf("open ax inside a supported destination multiplexer (%s) to apply bindings", strings.Join(SupportedBackends(), ", "))
 	}
 	if len(h.bindings()) == 0 {
 		src := cmp.Or(h.Source, "tmux")

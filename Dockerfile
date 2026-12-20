@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Stateless AX Web / Mobile Gateway container image.
+# Stateless AgentSwitch Web / Mobile Gateway container image.
 #
 # Runs `ax serve` as a thin browser and mobile PWA viewport onto remote
 # [[host]] machines over 1-hop SSH. No coding-agent Sessions or multiplexers
@@ -42,7 +42,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM alpine:3.21
 
 LABEL org.opencontainers.image.title="ax" \
-      org.opencontainers.image.description="Stateless AX Web and Mobile gateway for remote coding-agent sessions over 1-hop SSH" \
+      org.opencontainers.image.description="Stateless AgentSwitch Web and Mobile gateway for remote coding-agent sessions over 1-hop SSH" \
       org.opencontainers.image.source="https://github.com/agentswitch-org/ax" \
       org.opencontainers.image.url="https://agentswitch.org" \
       org.opencontainers.image.licenses="MIT"

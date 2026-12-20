@@ -1,4 +1,4 @@
-name: "AX CodeQL Config"
+name: "AgentSwitch CodeQL Config"
 
 paths-ignore:
   - internal/serve/ui/vendor

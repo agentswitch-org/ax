@@ -69,7 +69,7 @@ func (a App) Hook(args []string) {
 	switch args[1] {
 	case "opencode":
 		exitOnError(installOpenCodeHook(), 1, "ax:")
-		fmt.Println("installed AX OpenCode v2 TUI plugin at", openCodeHookPath())
+		fmt.Println("installed AgentSwitch OpenCode v2 TUI plugin at", openCodeHookPath())
 	case "claude":
 		exitOnError(installClaudeHook(), 1, "ax:")
 		fmt.Println("installed ax state hooks into", claudeSettingsPath())

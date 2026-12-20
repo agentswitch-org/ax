@@ -53,7 +53,7 @@ func (h History) gestures() []Gesture {
 		launcher = launcher || b.Table == "prefix" && b.Key == "a" && b.Action == "ax pick"
 	}
 	if !launcher {
-		cases = append(cases, Gesture{Binding: Binding{Table: "prefix", Key: "a", Action: "ax pick"}, Behavior: "Open AX", launcher: true})
+		cases = append(cases, Gesture{Binding: Binding{Table: "prefix", Key: "a", Action: "ax pick"}, Behavior: "Open AgentSwitch", launcher: true})
 	}
 	return cases
 }

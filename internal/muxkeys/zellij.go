@@ -209,7 +209,7 @@ func replaceManagedBlock(raw []byte, startMarker, endMarker, block string) ([]by
 	start := strings.Index(text, startMarker)
 	end := strings.Index(text, endMarker)
 	if (start >= 0) != (end >= 0) || (start >= 0 && end < start) {
-		return nil, errors.New("incomplete AX managed bindings block; fix or remove the markers before reapplying")
+		return nil, errors.New("incomplete AgentSwitch managed bindings block; fix or remove the markers before reapplying")
 	}
 	if start >= 0 {
 		afterEnd := end + len(endMarker)

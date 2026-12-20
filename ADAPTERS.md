@@ -1,15 +1,15 @@
-# AX External Adapter Protocol (v1)
+# AgentSwitch External Adapter Protocol (v1)
 
-AX separates built-in and out-of-tree integrations into two independent layers:
+AgentSwitch separates built-in and out-of-tree integrations into two independent layers:
 
 - **Harness adapters** (`kind = "harness"`): discover Sessions, read preview turns, identify live mux panes, observe turn/permission state, plan launch/resume argv, and optionally apply permission changes natively.
 - **Mux adapters** (`kind = "mux"`): expose Layer-2 Targets and Locations (`inventory`, `focus`, `open`, `place`, `locations`, `readScreen`, `send`, `close`) without knowing anything about individual coding agents.
 
-Built-in harnesses (`claude`, `codex`, `pi`, `opencode`, `grok`, `agy`) and muxes (`tmux`, `zellij`, `herdr`, `herdr-app`, `none`) live inside AX as reference implementations. Open-source contributors can build and ship external adapters in any language as standalone executables speaking JSON-RPC 2.0 over stdio.
+Built-in harnesses (`claude`, `codex`, `pi`, `opencode`, `grok`, `agy`) and muxes (`tmux`, `zellij`, `herdr`, `herdr-app`, `none`) live inside AgentSwitch as reference implementations. Open-source contributors can build and ship external adapters in any language as standalone executables speaking JSON-RPC 2.0 over stdio.
 
 ## Security Model
 
-External adapters are **explicitly opt-in only**. AX never auto-discovers or executes adapter binaries from `PATH`, repositories, or transcripts. An executable is only launched when listed in an enabled `[[adapter]]` entry in `~/.config/ax/config.toml` (or explicitly passed to `ax adapter check`).
+External adapters are **explicitly opt-in only**. AgentSwitch never auto-discovers or executes adapter binaries from `PATH`, repositories, or transcripts. An executable is only launched when listed in an enabled `[[adapter]]` entry in `~/.config/ax/config.toml` (or explicitly passed to `ax adapter check`).
 
 ## Configuration
 
@@ -42,14 +42,14 @@ kind = "mux"
 exec = ["~/.local/bin/ax-mux-desktop", "--backend", "auto"]
 ```
 
-AX queries all active configured backends in parallel, namespaces every Location instance and Target by its owning backend, and routes `focus`, `send`, `readScreen`, `close`, and location actions back to the owning backend. Inactive backends (for example, a desktop WM when connected over headless SSH) are skipped cleanly. Moving a window between two different multiplexers is rejected explicitly rather than faked.
+AgentSwitch queries all active configured backends in parallel, namespaces every Location instance and Target by its owning backend, and routes `focus`, `send`, `readScreen`, `close`, and location actions back to the owning backend. Inactive backends (for example, a desktop WM when connected over headless SSH) are skipped cleanly. Moving a window between two different multiplexers is rejected explicitly rather than faked.
 
 ## Transport & Lifecycle
 
 - **Framing**: Newline-delimited JSON-RPC 2.0 (NDJSON) over `stdin` / `stdout`. One JSON object per line.
-- **Logging**: Write diagnostics only to `stderr` (AX forwards adapter stderr to `ax log`). Never print non-JSON bytes to `stdout`.
-- **Process reuse**: AX keeps a long-lived subprocess per configured adapter and reuses it across RPC calls until `ax` exits. Adapters should loop reading lines from `stdin` until EOF and exit cleanly with status 0.
-- **Timeouts**: If a call exceeds `timeout_ms`, AX terminates the subprocess and returns an error so the picker never hangs.
+- **Logging**: Write diagnostics only to `stderr` (AgentSwitch forwards adapter stderr to `ax log`). Never print non-JSON bytes to `stdout`.
+- **Process reuse**: AgentSwitch keeps a long-lived subprocess per configured adapter and reuses it across RPC calls until `ax` exits. Adapters should loop reading lines from `stdin` until EOF and exit cleanly with status 0.
+- **Timeouts**: If a call exceeds `timeout_ms`, AgentSwitch terminates the subprocess and returns an error so the picker never hangs.
 - **Unsupported methods**: Return JSON-RPC error code `-32601` (`method not found`).
 
 ## Required Handshake Methods
@@ -72,7 +72,7 @@ Response:
 }
 ```
 
-AX rejects adapters whose `protocol_version != 1`.
+AgentSwitch rejects adapters whose `protocol_version != 1`.
 
 ### `adapter/probe`
 
@@ -91,7 +91,7 @@ Response:
 
 ## Harness Capabilities & Methods (`kind = "harness"`)
 
-AX only invokes methods whose capability is declared in `adapter/describe`:
+AgentSwitch only invokes methods whose capability is declared in `adapter/describe`:
 
 | Capability | Method | Purpose |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ Conversation fields supported by `harness/list`:
 | `send` | `mux/send` | Params `{ "target", "text", "enter" }` -> `{}`. |
 | `close` | `mux/close` | Params `{ "target" }` -> `{}`. |
 
-Set `"complete": true` in `mux/inventory` when returning an authoritative full mux snapshot so AX can auto-prune empty closed Locations cleanly while retaining closed Locations that have Session history.
+Set `"complete": true` in `mux/inventory` when returning an authoritative full mux snapshot so AgentSwitch can auto-prune empty closed Locations cleanly while retaining closed Locations that have Session history.
 
 ## CLI & Conformance Validation
 

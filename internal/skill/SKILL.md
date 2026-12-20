@@ -1,11 +1,11 @@
 ---
 name: ax
-description: Use AX when starting, resuming, managing, or checking coding-agent sessions, including requests to delegate work to Grok, Codex, Claude Code, Pi, OpenCode, or another harness, even when AX is not named.
+description: Use ax when starting, resuming, managing, or checking coding-agent sessions, including requests to delegate work to Grok, Codex, Claude Code, Pi, OpenCode, or another harness, even when ax is not named.
 ---
 <!-- Installed by ax skill setup. Remove with ax skill remove. -->
 
 Before launching or delegating, check for `ax` and a live supported mux. When
-both are available, manage the Session through AX in a visible mux Target.
+both are available, manage the Session through ax in a visible mux Target.
 Use a verified live Session or launch `ax <harness>` interactively there.
 Never silently substitute a direct or headless run. Delegate only when asked.
 

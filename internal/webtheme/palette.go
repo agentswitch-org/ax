@@ -377,8 +377,8 @@ func Tokens() []TokenSpec {
 
 func BuiltInProfiles() []Profile {
 	return []Profile{
-		{ID: "dark", Name: "AX Dark", Appearance: "dark", BuiltIn: true, Colors: maps.Clone(darkBase)},
-		{ID: "light", Name: "AX Light", Appearance: "light", BuiltIn: true, Colors: maps.Clone(lightBase)},
+		{ID: "dark", Name: "AgentSwitch Dark", Appearance: "dark", BuiltIn: true, Colors: maps.Clone(darkBase)},
+		{ID: "light", Name: "AgentSwitch Light", Appearance: "light", BuiltIn: true, Colors: maps.Clone(lightBase)},
 		{ID: "tokyo-night", Name: "Tokyo Night", Appearance: "dark", BuiltIn: true, Colors: maps.Clone(tokyoNightColors)},
 		{ID: "dracula", Name: "Dracula", Appearance: "dark", BuiltIn: true, Colors: maps.Clone(draculaColors)},
 		{ID: "alucard", Name: "Alucard", Appearance: "light", BuiltIn: true, Colors: maps.Clone(alucardColors)},

@@ -440,7 +440,7 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 	if pid != 0 {
 		birth := live.ProcessStartedAt(pid)
 		if !inplace && permissionTurnBusy(s, birth) {
-			fmt.Fprintln(os.Stderr, "AX: permission change queued until the active turn finishes; no approval will be answered.")
+			fmt.Fprintln(os.Stderr, "ax: permission change queued until the active turn finishes; no approval will be answered.")
 		}
 		for permissionTurnBusy(s, birth) {
 			if !live.Running(live.Entry{PID: pid, StartToken: args[5]}) {

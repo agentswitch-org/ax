@@ -1,4 +1,4 @@
-# Stateless AX Web / Mobile Gateway configuration for Kubernetes or Docker.
+# Stateless AgentSwitch Web / Mobile Gateway configuration for Kubernetes or Docker.
 #
 # No coding-agent Sessions or multiplexers run inside this container (`mux = "none"`).
 # Every action forwards over strict 1-hop SSH to the configured [[host]] workers.
@@ -19,7 +19,7 @@ public_url = "https://ax.example.com"
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
 token_auth = false
 
-# Default (safe out of the box): AX-managed PBKDF2-SHA256 user account.
+# Default (safe out of the box): AgentSwitch-managed PBKDF2-SHA256 user account.
 # Generate password_hash with: ax serve hash-password
 [[server.user]]
 username = "you"

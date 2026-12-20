@@ -90,7 +90,7 @@ func Latest() (History, error) {
 	dir := historyDir()
 	id, err := os.ReadFile(filepath.Join(dir, "tmux-current"))
 	if os.IsNotExist(err) {
-		return History{}, errors.New("open AX in tmux, then use your mux bindings")
+		return History{}, errors.New("open ax in tmux, then use your mux bindings")
 	}
 	if err != nil {
 		return History{}, err

@@ -709,7 +709,7 @@ func desktopMenuPane(exe, menu string) (string, error) {
 		return "", err
 	}
 	if terminal.Address != id || menu == "" || desktopMenuVerb(terminal.Argv, exe) != menu {
-		return "", errors.New("this command requires a dedicated AX menu pane")
+		return "", errors.New("this command requires a dedicated AgentSwitch menu pane")
 	}
 	var layout desktopLayout
 	if err := desktopApp(&layout, "ls"); err != nil {
@@ -730,7 +730,7 @@ func desktopMenuPane(exe, menu string) (string, error) {
 			}
 		}
 	}
-	return "", errors.New("AX binding menu is no longer in its Desktop pane")
+	return "", errors.New("AgentSwitch binding menu is no longer in its Desktop pane")
 }
 
 type desktopFocus struct {

@@ -1,4 +1,4 @@
-# Stateless AX Web / Mobile Gateway (Kubernetes & Docker)
+# Stateless AgentSwitch Web / Mobile Gateway (Kubernetes & Docker)
 
 This example runs `ax serve` inside a minimal, non-root, read-only container as a **stateless Layer 3 gateway** to remote `[[host]]` machines over 1-hop SSH.
 

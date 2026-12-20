@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build local AX Badge faces from installed fonts. Never installs a face or edits a profile.
+"""Build local AgentSwitch Badge faces from installed fonts. Never installs a face or edits a profile.
 
 python3 -m pip install fonttools skia-pathops   # in a disposable venv
-python3 tools/macos-badge-font.py --output dist/AX-Badge
+python3 tools/macos-badge-font.py --output dist/AgentSwitch-Badge
 """
 import argparse
 from pathlib import Path
@@ -12,7 +12,7 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTCollection, TTFont
 
 
-FAMILY = 'AX Badge Mono'
+FAMILY = 'AgentSwitch Badge Mono'
 FIRST = 0x10ED20
 DEFAULT_SCALE = 1.56
 
@@ -47,7 +47,7 @@ def badge(font, source, upem, scale_factor=DEFAULT_SCALE):
             for table in font['cmap'].tables:
                 if table.isUnicode() and table.format == 12:
                     if code in table.cmap and table.cmap[code] != name:
-                        raise ValueError('AX badge codepoint already in use')
+                        raise ValueError('AgentSwitch badge codepoint already in use')
                     table.cmap[code] = name
             code += 1
 

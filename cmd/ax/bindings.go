@@ -17,7 +17,7 @@ func bindingCommand(args []string) error {
 			return err
 		}
 		if args[1] != "pick" && args[1] != "new" {
-			return errors.New("unknown AX launcher")
+			return errors.New("unknown ax launcher")
 		}
 		return mux.RunDesktopPicker(exe, args[1])
 	}

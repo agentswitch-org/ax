@@ -21,7 +21,7 @@
   output in Terminal when a live Pi pane cannot be linked to a conversation.
 - Use a consistent reading size, larger touch controls and simpler mobile sheets.
   Keep search scope, connection errors and failed launch selections visible.
-- Keep the AX version in the web and TUI headers. Show full model identifiers
+- Keep the AgentSwitch version in the web and TUI headers. Show full model identifiers
   in mobile sessions and in the selected TUI preview.
 
 ## 0.8.3 - 2026-12-19
@@ -50,7 +50,7 @@
   reached the terminal but submission could not be confirmed.
 - Show recent conversation text before loading tool details. Compress
   transcript responses and refresh again when new output arrives during a read.
-- Show the configured Codex provider alongside the model in AX. Record
+- Show the configured Codex provider alongside the model in AgentSwitch. Record
   classified send failures in the Mac relay and gateway logs.
 - Verify live pane, process and endpoint identity when sending, moving or
   restoring Sessions across tmux, Herdr and Zellij. Preserve restored Target
@@ -87,7 +87,7 @@
 - Add unified multi-harness execution traces, live status/queue dock,
   cross-host/harness/model Session forking (`F`), session URL slugs,
   drag-and-drop file attachments, and inline media previews with lightbox in
-  AX Web.
+  AgentSwitch Web.
 - Add external file-based Web theme profiles (`~/.config/ax/themes/*.toml`)
   with Settings theme selector, system-appearance auto-switching, random theme
   on reload, and built-in Dark, Light, Tokyo Night, Dracula, Alucard, Gruvbox
@@ -106,7 +106,7 @@
   resume (`ax attach --detach`), YOLO toggle (`ax permissions`), rename/tag/
   archive, stop, and peer transcript search, while preserving persistent remote
   tmux ownership even when launching or attaching with `--yolo` / `--args`.
-- Add persistent AX node identity (`~/.local/state/ax/node-id` or `node_id` in
+- Add persistent AgentSwitch node identity (`~/.local/state/ax/node-id` or `node_id` in
   `config.toml`) to automatically detect self-loops and deduplicate multi-path
   SSH aliases across arbitrary topologies with no central controller daemon.
 - Add production `Dockerfile`, `.dockerignore`, multi-arch GHCR release
@@ -134,7 +134,7 @@
   `models.json` catalog, and overlay user state snapshots on top of embedded
   defaults so newly bundled models are always available.
 - Share `view.ContextUsage` between TUI and `ax serve`, exposing resolved
-  `ctx_window` and zero-percent context readings cleanly in AX Web.
+  `ctx_window` and zero-percent context readings cleanly in AgentSwitch Web.
 - Fix Windows PowerShell quoted `-EncodedCommand` test decoding and GoReleaser
   Homebrew cask `token` syntax.
 
@@ -184,7 +184,7 @@
 - Track active OpenCode TUI conversations via a client-scoped v2 plugin and
   opt-in hook, reading ordered v1/v2 SQLite turns and following WAL updates
   live without reindexing.
-- Link active `agy` conversations to verified AX Targets via presence locks,
+- Link active `agy` conversations to verified AgentSwitch Targets via presence locks,
   show `agy` consistently in the picker and menus, and route direct `ax pi`
   launches to their active tmux Session across `/new`.
 - Translate mux keybindings bidirectionally across tmux, Zellij, Herdr TUI,
@@ -202,7 +202,7 @@
 ## 0.3.0 - 2026-12-12
 
 - Browse live and saved Sessions by Location in tmux, Zellij, Herdr TUI, and
-  Herdr Desktop. The header marks where AX opened while you browse elsewhere.
+  Herdr Desktop. The header marks where AgentSwitch opened while you browse elsewhere.
 - Create a Session in an exact Target, including an empty one, or name a new
   Target before launching. Move Sessions to a Target in tmux or Herdr.
 - From tmux, open a verified live Herdr Session with `hc attach` without
@@ -262,8 +262,8 @@
 
 ### Changed
 
-- Enter, `ax attach`, and `ax new` hand off to the native harness without an AX
-  terminal proxy. Use the original AX version to reconnect to legacy holders.
+- Enter, `ax attach`, and `ax new` hand off to the native harness without an AgentSwitch
+  terminal proxy. Use the original `ax` version to reconnect to legacy holders.
 - Bundled harness commands are TOML data with literal argv templates. Native
   interactive defaults preserve model, approval, sandbox, and trust settings.
 - New-session keys launch plain sessions. The default grouping is directory;
@@ -328,7 +328,7 @@
 - Unicode search highlighting preserves character boundaries.
 
 - Default-store resume preserves the harness's normal configuration lookup;
-  Claude no longer enters onboarding because AX injected its default store path.
+  Claude no longer enters onboarding because `ax` injected its default store path.
 - Editing a filter selects its best match and resets the viewport. Queued input
   is ranked in batches; long-title fuzzy scoring visits matching positions only.
 

@@ -484,7 +484,7 @@ Picker keys
   Enter opens a Target, focuses a live Session, or resumes a stopped Session
   c starts a Session, | changes layout, \ selects columns, ? shows keys
 Set layout = "stacked" or "side-by-side" in config for the default layout.
-Use terminal shortcuts or native tmux bindings to open AX.
+Use terminal shortcuts or native tmux bindings to open AgentSwitch.
 Manual: https://agentswitch.org
 `)
 }

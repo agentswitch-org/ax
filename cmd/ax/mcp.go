@@ -21,7 +21,7 @@ func runMCPCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 
   ax mcp [--read-only]
 
-Exposes AX sessions, transcript search, turns, Locations, metrics, adapters,
+Exposes AgentSwitch Sessions, transcript search, turns, Locations, metrics, adapters,
 and (unless --read-only) focus/send/metadata tools over JSON-RPC 2.0 stdio.
 `)
 			return 0

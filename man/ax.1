@@ -1,4 +1,4 @@
-.TH AX 1 "2026-12-15" "AgentSwitch" "User Commands"
+.TH ax 1 "2026-12-15" "AgentSwitch" "User Commands"
 .SH NAME
 ax \- Layer 3 session control plane for command-line coding agents
 .SH SYNOPSIS
@@ -63,7 +63,7 @@ Toggle YOLO permission bypass mode on a verified Session.
 .TP
 .BI "ax tag" " [HOST/]ID [--name NAME] [--group GROUP] [--add-label K=V]"
 .BI "" " [--rm-label K]"
-Update AX metadata (display name, group, and labels) without touching
+Update AgentSwitch metadata (display name, group, and labels) without touching
 transcripts.
 .TP
 .BI "ax archive" " [--force] [HOST/]ID... / " "ax unarchive" " [HOST/]ID..."
@@ -88,7 +88,7 @@ to generate a PBKDF2-SHA256 hash for
 entries.
 .TP
 .BI "ax mcp" " [--read-only]"
-Serve AX tools over Model Context Protocol stdio JSON-RPC.
+Serve AgentSwitch tools over Model Context Protocol stdio JSON-RPC.
 .TP
 .BI "ax host" " register|deregister ..."
 Manage local host registry overrides for 1-hop SSH peers.
@@ -101,7 +101,7 @@ and Herdr Desktop.
 Inspect built-in and configured external JSON-RPC adapters.
 .TP
 .BI "ax skill" " show|setup|status|remove"
-Display or install the embedded AX operating guide for coding agents.
+Display or install the embedded AgentSwitch operating guide for coding agents.
 .SH ENVIRONMENT
 .TP
 .B AX_CONFIG
@@ -113,7 +113,7 @@ Base directory for configuration files (default:
 .IR ~/.config ).
 .TP
 .B XDG_STATE_HOME
-Base directory for AX runtime state, node identity, metadata, and serve tokens
+Base directory for AgentSwitch runtime state, node identity, metadata, and serve tokens
 (default:
 .IR ~/.local/state ).
 .TP
@@ -139,7 +139,7 @@ and
 settings).
 .TP
 .I ~/.local/state/ax/node-id
-Persistent unique AX node UUID used for loop-free multi-host topologies.
+Persistent unique AgentSwitch node UUID used for loop-free multi-host topologies.
 .TP
 .I ~/.local/state/ax/serve-token
 Auto-generated bearer token for

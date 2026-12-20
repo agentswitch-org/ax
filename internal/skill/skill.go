@@ -1,4 +1,4 @@
-// Package skill makes the guide shipped in the AX executable discoverable to agents.
+// Package skill makes the guide shipped in the ax executable discoverable to agents.
 package skill
 
 import (
@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
@@ -38,7 +39,7 @@ const usage = `Usage:
   ax skill show                         Print the embedded operating guide
   ax skill setup [--dry-run] [--json]   Install discovery stubs for this user
   ax skill status [--json]              Inspect discovery paths without writing
-  ax skill remove [--dry-run] [--json]  Remove only unmodified AX stubs
+  ax skill remove [--dry-run] [--json]  Remove only unmodified ax stubs
 `
 
 type result struct {
@@ -48,7 +49,7 @@ type result struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-// Run is independent of AX runtime state so even a broken config, missing
+// Run is independent of AgentSwitch runtime state so even a broken config, missing
 // harness, or unavailable remote host cannot hide the embedded guide.
 func Run(args []string, out, stderr io.Writer) int {
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help")) {
@@ -97,7 +98,7 @@ func Run(args []string, out, stderr io.Writer) int {
 		if err != nil {
 			r.Status, r.Detail, code = "error", err.Error(), 1
 		} else if r.Status == "conflict" {
-			r.Detail = "not an unmodified AX stub; left untouched"
+			r.Detail = "not an unmodified ax stub; left untouched"
 			if cmd != "status" {
 				code = 1
 			}
@@ -211,7 +212,7 @@ func manage(t target, cmd string, dry bool) (string, error) {
 	}
 	switch string(b) {
 	case stub:
-	case previousStub:
+	case previousStub, strings.NewReplacer("Use ax when", "Use AX when", "even when ax", "even when AX", "through ax in", "through AX in").Replace(stub):
 		if cmd == "status" {
 			return "outdated", nil
 		}
