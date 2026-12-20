@@ -216,7 +216,8 @@ function rememberPickerPosition(key) {
   if (!isMobile() || !sc || S.target) return;
   const row = $("sessions-list")?._keyedMap?.get("m:s:" + key);
   const offset = row?.getBoundingClientRect?.().top;
-  S.pickerPosition = { key, offset, top: sc.scrollTop };
+  const restoreFocus = row?.querySelector("[data-session-open]:focus-visible") != null;
+  S.pickerPosition = { key, offset, top: sc.scrollTop, restoreFocus };
 }
 
 function restorePickerPosition() {
@@ -231,7 +232,7 @@ function restorePickerPosition() {
   } else {
     sc.scrollTop = saved.top;
   }
-  row?.querySelector("[data-session-open]")?.focus?.({ preventScroll: true });
+  if (saved.restoreFocus) row?.querySelector("[data-session-open]")?.focus?.({ preventScroll: true });
 }
 
 function visiblePane(pane) {

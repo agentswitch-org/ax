@@ -5674,6 +5674,13 @@ button.pop-row:not(.selected):not(:hover) { background: transparent; }
     outline: 2px solid var(--border-focus);
     outline-offset: -2px;
   }
+  /* Restoring focus after a chat must not draw a box through the text.
+     Keep a keyboard cue on the title, not the whole swipe surface. */
+  button.sess-card-body:focus-visible { outline: none; }
+  .sess-card-body:focus-visible .sess-card-title {
+    text-decoration: underline;
+    text-underline-offset: .2em;
+  }
   .sess-card:active, .loc-row:active, .pop-row:active, .ns-row:active,
   .group-row:active { background: var(--hl-focus-bg); }
   #table-scroll, #locations-list, .surf-scroll, .modal-body, .ns-dd-list, .term-box,
