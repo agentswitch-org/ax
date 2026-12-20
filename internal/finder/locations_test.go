@@ -861,6 +861,77 @@ func TestLocationChoiceMarksCurrentWaitingWindow(t *testing.T) {
 	}
 }
 
+func TestGroupedLocationTreeAlignment(t *testing.T) {
+	for _, dim := range []string{"host", "mux"} {
+		t.Run(dim, func(t *testing.T) {
+			p := mousePicker(t, "stacked")
+			a, b := historyLocation("work", "build"), historyLocation("work", "review")
+			a.Instance, b.Instance = "tmux::server", "tmux::server"
+			live := map[string]mux.LocationRecord{a.Key(): {Location: a}, b.Key(): {Location: b}}
+			l := &p.locations
+			*l = locationSidebar{scope: "composite:test", groupBy: dim, hosts: []string{"local", "remote"},
+				muxNames: []string{"tmux", "herdr"}, records: live, live: live, origin: b, focused: true}
+			if dim == "host" {
+				l.muxNames = []string{"tmux"}
+			}
+			l.rebuild()
+			l.markLocation(a, locationNeedsInput)
+			l.selectRow(l.visible[3])
+			draw := func(w int) []string {
+				t.Helper()
+				lines := make([]string, l.firstRowY()+len(l.visible))
+				p.drawLocations(lines, w)
+				rows := lines[l.firstRowY():]
+				for i, line := range rows {
+					rows[i] = view.StripANSI(line)
+					if view.Width(line) != w || !strings.HasSuffix(rows[i], "│") {
+						t.Fatalf("misaligned divider at width %d: %q", w, line)
+					}
+				}
+				return rows
+			}
+			header := l.visible[2].sectionHeader
+			for _, w := range []int{27, 38} {
+				rows := draw(w)
+				for i, want := range []string{"  All Locations", "  Live Locations", "  ▾ " + header, "›   ▾ work", "     ├─ build", "     └─ review", "  No Location"} {
+					if !strings.HasPrefix(rows[i], want) {
+						t.Fatalf("want prefix %q:\n%s", want, strings.Join(rows, "\n"))
+					}
+				}
+				for i, want := range []string{" 2 │", " • │", " • │", " ← │"} {
+					if !strings.HasSuffix(rows[i+2], want) {
+						t.Fatalf("want aligned suffix %q on %q", want, rows[i+2])
+					}
+				}
+			}
+			if got := draw(12)[5]; got != "     └r… ← │" {
+				t.Fatalf("narrow origin: %q", got)
+			}
+			l.markLocation(b, locationUnread)
+			if got := draw(27)[5]; !strings.HasSuffix(got, " ← • │") {
+				t.Fatalf("origin and unread: %q", got)
+			}
+			if got := draw(12)[5]; got != "     └r…←• │" {
+				t.Fatalf("narrow origin and unread: %q", got)
+			}
+			p.toggleLocationsFit()
+			if got := draw(p.sidebarWidth())[5]; got != "     └─ review ← • │" {
+				t.Fatalf("auto-fit missed a marker or tree level: %q", got)
+			}
+			l.collapsed = map[string]bool{l.visible[2].groupKey: true}
+			l.filterRows()
+			if got := draw(27)[2]; !strings.HasPrefix(got, "› ▸ "+header) || !strings.HasSuffix(got, " 2 • │") {
+				t.Fatalf("collapsed group: %q", got)
+			}
+			l.query = "build"
+			l.filterRows()
+			if got := draw(27)[0]; !strings.HasPrefix(got, "› ▫ work / build") || !strings.HasSuffix(got, " • │") {
+				t.Fatalf("flat search result: %q", got)
+			}
+		})
+	}
+}
+
 func TestLocationActivityDots(t *testing.T) {
 	p := mousePicker(t, "stacked")
 	parent := mux.Location{Instance: "desktop", SessionID: "space"}

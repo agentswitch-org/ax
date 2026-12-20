@@ -1409,7 +1409,8 @@ func (p *picker) rowLine(mi, w int) string {
 	if marked {
 		mark = view.ANSI("1;35", "+")
 	} else if mi == p.cursor {
-		mark = view.ANSI("1;36", "›")
+		// Match the origin arrow's baseline when both markers face each other.
+		mark = view.ANSI("1;36", "→")
 	}
 	if key == p.selfID && key != "" {
 		sep = view.ANSI("1;36", "←")

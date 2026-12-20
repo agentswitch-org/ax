@@ -162,7 +162,13 @@ func TestUnreadIconAndSelectionGutter(t *testing.T) {
 		}
 	}
 	red := view.ANSI("1;31", "●")
-	check("›←● needs auth", red)
+	check("→←● needs auth", red)
+	p.cursor = -1
+	check(" ←● needs auth", red)
+	p.cursor = 0
+	p.selfID = "other"
+	check("→ ● needs auth", red)
+	p.selfID = "a"
 	p.marks["a"] = true
 	check("+←● needs auth", red)
 	delete(p.marks, "a")
@@ -170,13 +176,13 @@ func TestUnreadIconAndSelectionGutter(t *testing.T) {
 	check("+←● needs auth", red)
 	p.visual = -1
 	p.Sessions[0].LastOpened = now
-	check("›←⠋ needs auth", view.ANSI("1;32", "⠋"))
+	check("→←⠋ needs auth", view.ANSI("1;32", "⠋"))
 	p.Sessions[0].LastOpened = time.Time{}
 	p.Meta["a"] = view.RowMeta{Runtime: state.Runtime{Failed: true}}
 	p.locations.selected = locationRow{liveOnly: true}
 	p.locations.agents = map[string]bool{"a": true}
 	yellow := view.ANSI("1;33", "●")
-	check("›←● ✗ failed", yellow)
+	check("→←● ✗ failed", yellow)
 	p.Config.Columns = []string{"status"}
 	p.marks["a"] = true
 	check("+●✗ failed", yellow)

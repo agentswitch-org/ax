@@ -176,14 +176,14 @@ func TestVisitClearsDotWithoutAnsweringApproval(t *testing.T) {
 		p.applyReindex(HostUpdate{Config: p.Config, Sessions: rows, Meta: meta, Inventory: inv})
 		p.chooseLocation(locationRow{Location: loc})
 		line := p.rowLine(p.cursor, 80)
-		if !strings.HasPrefix(view.StripANSI(line), "› ● needs you") || !strings.Contains(line, view.ANSI("1;31", "●")) || p.locations.activity[loc.Key()] != locationNeedsInput {
+		if !strings.HasPrefix(view.StripANSI(line), "→ ● needs you") || !strings.Contains(line, view.ANSI("1;31", "●")) || p.locations.activity[loc.Key()] != locationNeedsInput {
 			t.Fatalf("new approval not marked: %q", line)
 		}
 		rows[0].LastOpened = time.Now().Add(time.Second)
 		p.screenWait = loadPrefs().ScreenWait
 		p.applyReindex(HostUpdate{Config: p.Config, Sessions: rows, Meta: meta, Inventory: inv})
 		line = view.StripANSI(p.rowLine(p.cursor, 80))
-		if !p.unread[key].IsZero() || strings.Contains(line, "●") || !strings.HasPrefix(line, "›   needs you") || p.locations.activity[loc.Key()] != 0 || meta[key].Waiting != "input" {
+		if !p.unread[key].IsZero() || strings.Contains(line, "●") || !strings.HasPrefix(line, "→   needs you") || p.locations.activity[loc.Key()] != 0 || meta[key].Waiting != "input" {
 			t.Fatalf("visit should acknowledge the circle but not answer the prompt: %q, %+v", line, meta)
 		}
 		delete(inv.LiveSessions, key)

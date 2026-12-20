@@ -190,13 +190,17 @@ func (l *locationSidebar) markLocation(loc mux.Location, activity locationActivi
 }
 
 func (l *locationSidebar) activityDot(row locationRow) string {
-	if (!l.unavailable || row.remote()) && row.SessionID != "" {
-		switch l.activity[row.Key()] {
-		case locationNeedsInput:
-			return " " + view.ANSI("31", "•") + " "
-		case locationUnread:
-			return " " + view.ANSI("33", "•") + " "
-		}
+	var activity locationActivity
+	if row.sectionHeader != "" && l.collapsed[row.groupKey] {
+		activity = l.groupActivity(row.groupKey)
+	} else if (!l.unavailable || row.remote()) && row.SessionID != "" {
+		activity = l.activity[row.Key()]
+	}
+	switch activity {
+	case locationNeedsInput:
+		return " " + view.ANSI("31", "•") + " "
+	case locationUnread:
+		return " " + view.ANSI("33", "•") + " "
 	}
 	return ""
 }
@@ -713,10 +717,10 @@ func (p *picker) boundedSidebarWidth(width int) int {
 }
 
 func locationText(rows []locationRow, i, width int, qualified, showClosed bool) string {
-	return locationTextFold(rows, i, width, qualified, showClosed, nil, nil)
+	return locationTextFold(rows, i, width, 0, qualified, showClosed, nil, nil)
 }
 
-func locationTextFold(rows []locationRow, i, width int, qualified, showClosed bool, collapsed map[string]bool, childCounts map[string]int) string {
+func locationTextFold(rows []locationRow, i, width, gutter int, qualified, showClosed bool, collapsed map[string]bool, childCounts map[string]int) string {
 	r := rows[i]
 	name := r.label()
 	var prefix, style, suffix string
@@ -739,12 +743,16 @@ func locationTextFold(rows []locationRow, i, width int, qualified, showClosed bo
 	case qualified:
 		prefix = "▫ "
 	default:
-		prefix = " └─ "
+		prefix = " └"
 		if i+1 < len(rows) && rows[i+1].WindowID != "" && r.ParentKey() == rows[i+1].ParentKey() {
-			prefix = " ├─ "
+			prefix = " ├"
+		}
+		// Choose one branch width for the whole tree, not per-row activity.
+		if width >= 11 { // four branch cells, two name cells and up to five status cells
+			prefix += "─ "
 		}
 	}
-	room := max(0, width-view.Width(prefix))
+	room := max(0, width-gutter-view.Width(prefix))
 	if r.closed && showClosed {
 		style, suffix = "2", " · closed"
 		if room < view.Width(suffix)+4 {
@@ -798,6 +806,59 @@ func (l *locationSidebar) toolbarGroupLayout(contentW int) (filterPart, gChip st
 	return filterPart, gChip, contentW - cw, contentW
 }
 
+// rowParts shares the tree depth and right gutter between drawing and auto-fit.
+// Width excludes the cursor, mark and divider. Search hides the group headings.
+func (l *locationSidebar) rowParts(i, width int, multiMux bool) (string, string) {
+	row := l.visible[i]
+	indent := ""
+	if row.groupKey != "" && row.sectionHeader == "" && l.query == "" {
+		indent = "  "
+	}
+	width -= len(indent)
+	suffix := l.activityDot(row)
+	var tag string
+	switch {
+	case row.sectionHeader != "":
+		if n := l.groupCounts[row.groupKey]; n > 0 {
+			tag = view.ANSI("2", fmt.Sprint(n))
+		}
+	case l.origin.WindowID != "" && !row.remote() && row.Key() == l.origin.Key():
+		tag = view.ANSI("36", "←")
+	case row.SessionID != "" && row.WindowID == "":
+		var badge string
+		if row.remote() && row.groupDim != "host" {
+			badge = row.host
+		} else if !row.remote() && multiMux && l.muxFilter == "" && row.groupDim != "mux" {
+			badge = locationOwner(row.Location)
+		}
+		if badge != "" {
+			withBadge := view.ANSI("2", " "+badge) + cmp.Or(suffix, " ")
+			if width-view.Width(withBadge) >= 8 {
+				suffix = withBadge
+			}
+		}
+	}
+	// A lone count, arrow or dot ends one cell before the divider. When
+	// both are present, keep the dot in that same column even on folds.
+	if tag != "" {
+		if row.IsTarget() && suffix != "" && width < 9 {
+			suffix = tag + strings.TrimPrefix(suffix, " ")
+		} else {
+			suffix = " " + tag + cmp.Or(suffix, " ")
+		}
+	}
+	gutter := view.Width(suffix)
+	if row.sectionHeader != "" {
+		chev := "▾ "
+		if l.collapsed[row.groupKey] {
+			chev = "▸ "
+		}
+		title := view.Truncate(row.sectionHeader, width-gutter-view.Width(chev), "…")
+		return view.ANSI("36", chev) + view.ANSI("1;36", title), suffix
+	}
+	return indent + locationTextFold(l.visible, i, width, gutter, l.query != "", !l.unavailable, l.collapsed, l.childCounts), suffix
+}
+
 func (p *picker) drawLocations(lines []string, w int) {
 	l := &p.locations
 	selected := l.index()
@@ -811,7 +872,6 @@ func (p *picker) drawLocations(lines []string, w int) {
 		color = "36"
 	}
 	multiMux := len(l.browsableMuxes()) > 1
-	activeGroup := l.activeGroupBy()
 	for y := 1; y < len(lines); y++ {
 		label := ""
 		i := top + y - first
@@ -830,49 +890,8 @@ func (p *picker) drawLocations(lines []string, w int) {
 			label = view.ANSI("2", " No matches")
 		case i >= 0 && i < len(l.visible):
 			row := l.visible[i]
-			if row.sectionHeader != "" {
-				isCollapsed := l.collapsed[row.groupKey]
-				chev := "▾ "
-				if isCollapsed {
-					chev = "▸ "
-				}
-				suffix := ""
-				if isCollapsed {
-					switch l.groupActivity(row.groupKey) {
-					case locationNeedsInput:
-						suffix += " " + view.ANSI("31", "•")
-					case locationUnread:
-						suffix += " " + view.ANSI("33", "•")
-					}
-				}
-				if cnt := l.groupCounts[row.groupKey]; cnt > 0 {
-					suffix += view.ANSI("2", fmt.Sprintf(" %d", cnt))
-				}
-				room := max(0, w-3-view.Width(suffix)-view.Width(chev))
-				head := view.ANSI("36", chev) + view.ANSI("1;36", view.Truncate(row.sectionHeader, room, "…"))
-				head = rowWithSuffix(head, suffix, w-3)
-				label = "  " + head
-				if i == selected {
-					label = view.HighlightRow(view.ANSI("1;36", "›")+" "+head, w-1, l.focused)
-				}
-				break
-			}
-			dot := l.activityDot(row)
-			if l.origin.WindowID != "" && !row.remote() && row.Key() == l.origin.Key() {
-				dot = view.ANSI("36", " ←") + dot
-			}
-			if row.remote() && activeGroup != "host" && row.SessionID != "" && row.WindowID == "" {
-				if w-3-view.Width(dot)-view.Width(row.host)-1 >= 8 {
-					dot = view.ANSI("2", " "+row.host) + dot
-				}
-			}
-			if multiMux && l.muxFilter == "" && activeGroup != "mux" && !row.remote() && row.SessionID != "" && row.WindowID == "" {
-				if owner := locationOwner(row.Location); owner != "" && w-3-view.Width(dot)-view.Width(owner)-1 >= 8 {
-					dot = view.ANSI("2", " "+owner) + dot
-				}
-			}
-			name := locationTextFold(l.visible, i, max(0, w-3-view.Width(dot)), l.query != "", !l.unavailable, l.collapsed, l.childCounts)
-			name = rowWithSuffix(name, dot, w-3)
+			name, suffix := l.rowParts(i, w-3, multiMux)
+			name = rowWithSuffix(name, suffix, w-3)
 			mark := " "
 			if marked[row.Key()] {
 				mark = view.ANSI("1;35", "+")
@@ -1595,13 +1614,10 @@ func (p *picker) toggleLocationsFit() {
 		return
 	}
 	width := view.Width(l.query) + 4
+	multiMux := len(l.browsableMuxes()) > 1
 	for i := range l.visible {
-		if l.visible[i].sectionHeader != "" {
-			width = max(width, view.Width(l.visible[i].sectionHeader)+4)
-			continue
-		}
-		name := locationTextFold(l.visible, i, math.MaxInt, l.query != "", !l.unavailable, l.collapsed, l.childCounts)
-		width = max(width, view.Width(name)+view.Width(l.activityDot(l.visible[i]))+3)
+		name, suffix := l.rowParts(i, math.MaxInt, multiMux)
+		width = max(width, view.Width(name)+view.Width(suffix)+3)
 	}
 	l.fitWidth = p.boundedSidebarWidth(width)
 }
