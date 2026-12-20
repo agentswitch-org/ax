@@ -13,7 +13,7 @@ export function recomputeRows(enterLocation = false) {
   if (mobile && !S.locQuery && ["__all__", "__live__"].includes(S.locSelectedKey)) {
     S.locSelectedKey = S.stateFilter === "Live" ? "__live__" : "__all__";
   }
-  const counts = S.scopeCounts = { all: 0, live: 0, needs: 0 };
+  const counts = S.scopeCounts = Object.fromEntries(STATE_CYCLE.map(state => [state, 0]));
   const membership = buildLocationRows();
   const all = S.snap?.sessions || [];
   reconcileYoloPending(all);
@@ -81,26 +81,20 @@ export function recomputeRows(enterLocation = false) {
       }
     }
 
-    if (!isArchived) {
-      if (!s.subagent) counts.all++;
-      if (!stopped) counts.live++;
-      if (isNeedsYou) counts.needs++;
-    }
-    if (S.stateFilter === "Archived") {
-      if (!isArchived) continue;
-    } else {
-      if (isArchived) {
-        if (enterLocation) archived.push({ s, historyDim });
-        continue;
-      }
-      if (S.stateFilter === "All" && s.subagent) {
-        if (enterLocation) subagents.push({ s, historyDim });
-        continue;
-      }
-      if (S.stateFilter === "Live" && stopped) continue;
-      if (S.stateFilter === "Needs you" && !isNeedsYou) continue;
-      if (S.stateFilter === "Working" && !isWorking) continue;
-      if (S.stateFilter === "Idle" && (stopped || isWorking || isNeedsYou)) continue;
+    const matches = {
+      All: !isArchived && !s.subagent,
+      Live: !isArchived && !stopped,
+      "Needs you": !isArchived && isNeedsYou,
+      Working: !isArchived && isWorking,
+      Idle: !isArchived && !stopped && !isWorking && !isNeedsYou,
+      "All + subagents": !isArchived,
+      Archived: isArchived,
+    };
+    for (const state of STATE_CYCLE) if (matches[state]) counts[state]++;
+    if (!matches[S.stateFilter]) {
+      if (enterLocation && isArchived) archived.push({ s, historyDim });
+      else if (enterLocation && S.stateFilter === "All" && s.subagent) subagents.push({ s, historyDim });
+      continue;
     }
     list.push({ s, historyDim });
   }
@@ -295,6 +289,58 @@ function updateVisualRange() {
   }
 }
 
+// Keep the native picker and its current option mounted during live updates.
+function syncMobileChoice(id, options, value, caption) {
+  const select = $(id);
+  for (let i = 0; i < options.length; i++) {
+    const [key, text] = options[i];
+    const opt = select.options[i];
+    if (!opt) select.add(new Option(text, key));
+    else {
+      if (opt.value !== key) opt.value = key;
+      if (opt.text !== text) opt.text = text;
+    }
+  }
+  if (select.length > options.length) select.length = options.length;
+  if (select.value !== value) select.value = value;
+  const label = $(id + "-value");
+  if (label.textContent !== caption) label.textContent = caption;
+}
+
+// Both directions are explicit: choosing the current option again doesn't
+// fire a native change event. Keep a desktop-only sort available on rotation.
+const mobileSorts = [
+  ["age", "Recent"], ["name", "Name"], ["harness", "Harness"],
+  ["ctx", "Context %"], ["cost", "Cost"], ["host", "Host"],
+];
+
+function renderMobileChoices() {
+  const counts = S.scopeCounts || {};
+  const count = state => state === "Archived" && !S.archiveLoaded ? undefined : counts[state];
+  const states = STATE_CYCLE.map(state => [state, count(state) == null ? state : `${state} (${count(state)})`]);
+  syncMobileChoice("mobile-state", states, S.stateFilter, S.stateFilter);
+  const badge = $("mobile-state-count");
+  const number = String(count(S.stateFilter) ?? "");
+  if (badge.textContent !== number) badge.textContent = number;
+
+  const dims = availableGroupDims();
+  if (!dims.includes(S.groupBy)) dims.push(S.groupBy);
+  syncMobileChoice("mobile-group", dims.map(key => [key, groupLabel(key)]), S.groupBy, groupLabel(S.groupBy));
+
+  const sorts = [...mobileSorts];
+  const key = S.sortColKey;
+  if (!sorts.some(([k]) => k === key)) sorts.push([key, COL_BY_KEY[key]?.label || colLabel(key) || key]);
+  const choices = sorts.flatMap(([k, label]) => {
+    if (k === "age") return [["-age", "Newest first", "Newest"], ["age", "Oldest first", "Oldest"]];
+    const numeric = k === "cost" || k === "ctx";
+    const asc = [k, `${label} · ${numeric ? "Low to high" : "Ascending"}`, `${label} ↑`];
+    const desc = ["-" + k, `${label} · ${numeric ? "High to low" : "Descending"}`, `${label} ↓`];
+    return numeric ? [desc, asc] : [asc, desc];
+  });
+  const sort = (S.sortDesc ? "-" : "") + key;
+  syncMobileChoice("mobile-sort", choices, sort, choices.find(([k]) => k === sort)[2]);
+}
+
 export function renderMobileFilterBar() {
   const bar = $("mobile-filter-bar");
   if (!bar) return;
@@ -302,32 +348,16 @@ export function renderMobileFilterBar() {
   bar.hidden = !mob;
   if (!mob) return;
 
-  const counts = S.scopeCounts || {};
-  const statePills = [{ key: "All", count: counts.all }, { key: "Live", count: counts.live }];
-  const extra = !statePills.some(p => p.key === S.stateFilter);
-  const stateMenu = `<label class="mob-chip mob-state-menu${extra ? " active" : ""}">
-    <span>${esc(extra ? S.stateFilter : "Filter")}</span>${counts.needs ? `<span class="mob-chip-cnt c-yellow" title="Needs you">${counts.needs}</span>` : ""}
-    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16"><path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
-    <select aria-label="Filter Sessions by state" id="mobile-state">${STATE_CYCLE.map(k => `<option value="${k}"${k === S.stateFilter ? " selected" : ""}>${k}${k === "Needs you" ? ` (${counts.needs || 0})` : ""}</option>`).join("")}</select>
-  </label>`;
+  renderMobileChoices();
   const hostHTML = S.hostFilter
     ? `<button type="button" class="mob-chip mob-host-chip active" data-mhost="${esc(S.hostFilter)}" aria-label="Clear host filter ${esc(S.hostFilter)}">${esc(S.hostFilter)} ×</button>`
     : "";
 
   const host = $("mobile-filter-pills");
-  const html = statePills.map((p) => {
-    const act = S.stateFilter === p.key ? " active" : "";
-    return `<button type="button" class="mob-chip${act}" data-mstate="${p.key}" aria-pressed="${!!act}">${p.key}<span class="mob-chip-cnt">${p.count ?? ""}</span></button>`;
-  }).join("") + stateMenu + hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear mux filter">${esc(S.muxFilter)} ×</button>` : "");
+  const html = hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear mux filter">${esc(S.muxFilter)} ×</button>` : "");
   if (host._lastHTML !== html) {
-    host._lastHTML = html;
-    host.innerHTML = html;
-    const selected = host.querySelector("[aria-pressed=true], .mob-state-menu.active");
-    if (selected && selected.offsetLeft + selected.offsetWidth > host.scrollLeft + host.clientWidth) {
-      host.scrollLeft = selected.offsetLeft + selected.offsetWidth - host.clientWidth;
-    } else if (selected && selected.offsetLeft < host.scrollLeft) {
-      host.scrollLeft = selected.offsetLeft;
-    }
+    host.hidden = !html;
+    host.innerHTML = host._lastHTML = html;
   }
 
   const wrap = $("mobile-search-wrap");
@@ -416,26 +446,11 @@ export function renderMobileFilterBar() {
 export function openMobileListMenu() {
   const snap = S.snap || {};
   const hostList = availableHosts();
-  const dims = availableGroupDims();
   const activeMuxes = (snap.active_muxes || []).filter(Boolean);
   const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
   const hasFilters = !!(S.query || S.committedMode || S.stateFilter !== "All" || S.muxFilter || S.hostFilter || S.locSelectedKey !== "__all__");
 
   const sections = [];
-
-  const states = [
-    { key: "All", label: "All" },
-    { key: "Live", label: "Live" },
-    { key: "Needs you", label: "Needs you" },
-    { key: "Working", label: "Working" },
-    { key: "Idle", label: "Idle" },
-    { key: "All + subagents", label: "All + subagents" },
-    { key: "Archived", label: "Archived" },
-  ];
-  sections.push(`<div class="mob-sheet-sec">
-    <div class="mob-sheet-sec-lbl">State</div>
-    <div class="mob-sheet-chips">${states.map((st) => `<button type="button" class="mob-chip${S.stateFilter === st.key ? " active" : ""}" data-ml-state="${esc(st.key)}">${esc(st.label)}</button>`).join("")}</div>
-  </div>`);
 
   if (hostList.length > 1) {
     const hRows = ["", ...hostList].map((h) => {
@@ -449,40 +464,6 @@ export function openMobileListMenu() {
     sections.push(`<details class="mob-details">
       <summary>Host · ${esc(S.hostFilter || "All")}</summary>
       <div class="mob-sheet-group">${hRows.join("")}</div>
-    </details>`);
-  }
-
-  const sortCols = [
-    { key: "age", label: "Recent" },
-    { key: "name", label: "Name" },
-    { key: "harness", label: "Harness" },
-    { key: "ctx", label: "Context %" },
-    { key: "cost", label: "Cost" },
-    { key: "host", label: "Host" },
-  ];
-  sections.push(`<details class="mob-details">
-    <summary>Sort · ${esc(sortCols.find(c => c.key === S.sortColKey)?.label || S.sortColKey)} ${S.sortDesc ? "↓" : "↑"}</summary>
-    <div class="mob-sheet-chips">${sortCols.map((sc) => {
-      const active = S.sortColKey === sc.key;
-      return `<button type="button" class="mob-chip${active ? " active" : ""}" data-ml-sort="${esc(sc.key)}">${esc(sc.label)}${active ? (S.sortDesc ? " ↓" : " ↑") : ""}</button>`;
-    }).join("")}</div>
-  </details>`);
-
-  if (dims.length > 1) {
-    const gRows = dims.map((d) => {
-      const active = S.groupBy === d;
-      return `<button type="button" class="mob-sheet-row${active ? " is-active" : ""}" data-ml-group="${esc(d)}">
-        <span class="mob-sheet-lbl">${esc(groupLabel(d))}</span>
-        ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
-      </button>`;
-    });
-    if (S.groupBy !== "none") {
-      gRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="collapse-groups"><span class="mob-sheet-lbl">Collapse all groups</span></button>`);
-      gRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="expand-groups"><span class="mob-sheet-lbl">Expand all groups</span></button>`);
-    }
-    sections.push(`<details class="mob-details">
-      <summary>Group · ${esc(groupLabel(S.groupBy))}</summary>
-      <div class="mob-sheet-group">${gRows.join("")}</div>
     </details>`);
   }
 
@@ -501,6 +482,10 @@ export function openMobileListMenu() {
   }
 
   const appRows = [];
+  if (S.groupBy !== "none") {
+    appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="collapse-groups"><span class="mob-sheet-lbl">Collapse all groups</span></button>`);
+    appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="expand-groups"><span class="mob-sheet-lbl">Expand all groups</span></button>`);
+  }
   if (!S.readOnly) {
     appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="toggle-select">
       <span class="mob-sheet-ico">☑</span>
@@ -533,46 +518,17 @@ export function openMobileListMenu() {
     <span class="mob-sheet-dim">›</span>
   </button>`);
   if (S.needsReload) appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="reload">Reload AgentSwitch to update</button>`);
-  sections.splice(1, 0, `<div class="mob-sheet-group">${appRows.join("")}</div>`);
+  sections.unshift(`<div class="mob-sheet-group">${appRows.join("")}</div>`);
 
   S.modal = { type: "plain" };
   showModal("View and settings", "", `<div class="mob-target-sheet">${sections.join("")}</div>`, "", 460);
   $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
 
   const bd = $("modal-backdrop");
-  bd?.querySelectorAll("[data-ml-state]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      S.stateFilter = btn.dataset.mlState || "All";
-      S.marks.clear();
-      S.visual = null;
-      closeModal();
-      recomputeAndRender();
-    });
-  });
-  bd?.querySelectorAll("[data-ml-sort]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const key = btn.dataset.mlSort;
-      if (!key) return;
-      if (S.sortColKey === key) S.sortDesc = !S.sortDesc;
-      else {
-        S.sortColKey = key;
-        S.sortDesc = !!(COL_BY_KEY[key] && COL_BY_KEY[key].desc);
-      }
-      saveSortPref();
-      closeModal();
-      recomputeAndRender();
-    });
-  });
   bd?.querySelectorAll("[data-ml-host]").forEach((btn) => {
     btn.addEventListener("click", () => {
       closeModal();
       setHostFilter(btn.dataset.mlHost || "");
-    });
-  });
-  bd?.querySelectorAll("[data-ml-group]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      closeModal();
-      setGroup(btn.dataset.mlGroup || "none");
     });
   });
   bd?.querySelectorAll("[data-ml-mux]").forEach((btn) => {
@@ -1819,12 +1775,12 @@ export function selectColDelta(delta) {
 
 export function sortBySelectedCol() {
   const key = S.columns[S.selCol];
-  if (!key) return;
-  if (S.sortColKey === key) S.sortDesc = !S.sortDesc;
-  else {
-    S.sortColKey = key;
-    S.sortDesc = !!(COL_BY_KEY[key] && COL_BY_KEY[key].desc);
-  }
+  if (key) setSort(key, S.sortColKey === key ? !S.sortDesc : !!COL_BY_KEY[key]?.desc);
+}
+
+export function setSort(key, desc) {
+  S.sortColKey = key;
+  S.sortDesc = desc;
   saveSortPref();
   recomputeAndRender();
 }
@@ -1905,7 +1861,7 @@ export function cycleGroup() {
   setGroup(dims[(i + 1) % dims.length]);
 }
 
-function setGroup(group) {
+export function setGroup(group) {
   S.groupBy = group;
   S.collapsedGroups.clear();
   saveGroupPrefs();

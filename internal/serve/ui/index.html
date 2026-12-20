@@ -44,7 +44,24 @@
 
   <div id="mobile-filter-bar" hidden>
     <button type="button" id="list-connection" hidden></button>
-    <div id="mobile-filter-pills"></div>
+    <div id="mobile-picker-controls">
+      <label class="mob-picker-choice is-state">
+        <span>Filter <span id="mobile-state-count"></span></span>
+        <strong id="mobile-state-value"></strong>
+        <select id="mobile-state" aria-label="Filter Sessions by state"></select>
+      </label>
+      <label class="mob-picker-choice">
+        <span>Group</span>
+        <strong id="mobile-group-value"></strong>
+        <select id="mobile-group" aria-label="Group Sessions by"></select>
+      </label>
+      <label class="mob-picker-choice">
+        <span>Sort</span>
+        <strong id="mobile-sort-value"></strong>
+        <select id="mobile-sort" aria-label="Sort Sessions by"></select>
+      </label>
+    </div>
+    <div id="mobile-filter-pills" hidden></div>
     <div id="mobile-restore-bar" hidden></div>
     <div id="mobile-search-wrap">
       <button type="button" id="mobile-search-mode" title="Toggle filter vs full-text transcript search" aria-label="Toggle search mode">Sessions</button>

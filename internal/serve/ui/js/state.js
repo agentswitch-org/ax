@@ -74,6 +74,11 @@ if (installedApp) {
   } catch { /* Ignore incomplete or invalid storage. */ }
 }
 
+export const MOBILE_MQ = (typeof window !== "undefined" && typeof window.matchMedia === "function")
+  ? window.matchMedia("(max-width: 768px), (max-height: 520px) and (pointer: coarse) and (max-width: 1024px)")
+  : { matches: false, addEventListener() {} };
+export const isMobile = () => MOBILE_MQ.matches;
+
 export const S = {
   authEpoch: 0,
   snap: null,
@@ -161,7 +166,7 @@ export const S = {
   pointerHoldUntil: 0,
   pendingRecompute: false,
   pendingRecomputeTimer: null,
-  stateFilter: "All",
+  stateFilter: isMobile() ? "Live" : "All",
   hostFilter: "",
   groupBy: "none",
   collapsedGroups: new Set(),
@@ -208,11 +213,6 @@ export const S = {
   keyToAction: {},
   actionToKeys: {},
 };
-
-export const MOBILE_MQ = (typeof window !== "undefined" && typeof window.matchMedia === "function")
-  ? window.matchMedia("(max-width: 768px), (max-height: 520px) and (pointer: coarse) and (max-width: 1024px)")
-  : { matches: false, addEventListener() {} };
-export const isMobile = () => MOBILE_MQ.matches;
 
 export const COLOR_SCHEME_MQ = (typeof window !== "undefined" && typeof window.matchMedia === "function")
   ? window.matchMedia("(prefers-color-scheme: light)")

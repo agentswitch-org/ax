@@ -2,7 +2,7 @@ import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, clearS
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, setLocGroup, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { beginOutgoing, finishOutgoing, renderOutgoing } from "./outbox.js";
 import { clearActions } from "./actions.js";
-import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setGroup, setSort, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, schedulePaneUpdate, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
 
@@ -177,7 +177,7 @@ export function showAuthGate(methods) {
   resetSearch();
   S.query = "";
   S.locQuery = "";
-  S.stateFilter = "All";
+  S.stateFilter = isMobile() ? "Live" : "All";
   S.committedMode = "";
   S.mode = "normal";
   const list = (Array.isArray(methods) && methods.length)
@@ -276,8 +276,8 @@ export function acceptSnapshot(snap, includesArchive) {
   syncUIPrefsFromSnapshot(snap, first);
   if (first) {
     S.selCol = Math.min(1, Math.max(0, S.columns.length - 1));
-    S.locSelectedKey = snap.default_location === "all" || !snap.locations?.length ? "__all__" : "__live__";
-    if (isMobile() && S.locSelectedKey === "__live__" && S.stateFilter === "All") S.stateFilter = "Live";
+    const live = isMobile() ? S.stateFilter === "Live" : snap.default_location !== "all" && snap.locations?.length;
+    S.locSelectedKey = live ? "__live__" : "__all__";
   }
   if (S.webThemeSig !== prevThemeSig) {
     applyTermTheme();
@@ -1876,7 +1876,8 @@ export function initEvents() {
   $("loc-drawer-backdrop")?.addEventListener("click", () => setMobileDrawer(false));
   $("loc-drawer-close")?.addEventListener("click", () => setMobileDrawer(false));
   $("list-connection")?.addEventListener("click", () => connectSSE());
-  const chooseMobileState = state => {
+  $("mobile-state").addEventListener("change", e => {
+    const state = e.target.value;
     // A drawer search isn't a named scope. It must not keep an empty or
     // conflicting global selection active after the drawer closes.
     if (["all", "live", "empty"].includes(selectedLocRow().kind)) {
@@ -1887,9 +1888,11 @@ export function initEvents() {
     S.marks.clear();
     S.visual = null;
     recomputeAndRender();
-  };
-  $("mobile-filter-pills")?.addEventListener("change", (e) => {
-    if (e.target.id === "mobile-state") chooseMobileState(e.target.value);
+  });
+  $("mobile-group").addEventListener("change", e => setGroup(e.target.value));
+  $("mobile-sort").addEventListener("change", e => {
+    const value = e.target.value;
+    setSort(value.replace(/^-/, ""), value.startsWith("-"));
   });
   $("mobile-filter-pills")?.addEventListener("click", (e) => {
     if (e.target.closest("[data-clear-mux]")) {
@@ -1899,8 +1902,6 @@ export function initEvents() {
       recomputeAndRender();
       return;
     }
-    const stateBtn = e.target.closest(".mob-chip[data-mstate]");
-    if (stateBtn) return chooseMobileState(stateBtn.dataset.mstate);
     const hostBtn = e.target.closest(".mob-chip[data-mhost]");
     if (hostBtn) {
       const h = hostBtn.dataset.mhost || "";

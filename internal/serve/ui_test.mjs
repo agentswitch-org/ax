@@ -198,6 +198,14 @@ test("Location Mux groups follow the backend across hosts, folds and inventory c
   assert.deepEqual(ids(), ["0", "1", "2"]);
 });
 
+test("the phone picker starts on Live without changing the desktop default", async t => {
+  t.mock.method(window, "matchMedia", query => ({ matches: query.includes("max-width") }));
+  const mobile = await import("./ui/js/state.js?mobile-picker");
+  const desktop = await import("./ui/js/state.js");
+  assert.equal(mobile.S.stateFilter, "Live");
+  assert.equal(desktop.S.stateFilter, "All");
+});
+
 test("mobile global Location choices and State counts share the filtered inventory", async t => {
   const { S, MOBILE_MQ } = await import("./ui/js/state.js");
   const { recomputeRows } = await import("./ui/js/sessions.js");
@@ -212,7 +220,7 @@ test("mobile global Location choices and State counts share the filtered invento
   recomputeRows();
   assert.equal(S.locSelectedKey, "__all__");
   assert.equal(S.rows.length, 106);
-  assert.deepEqual(S.scopeCounts, { all: 106, live: 5, needs: 0 });
+  assert.deepEqual(S.scopeCounts, { All: 106, Live: 5, "Needs you": 0, Working: 0, Idle: 5, "All + subagents": 106, Archived: 0 });
   S.stateFilter = "Live";
   recomputeRows();
   assert.equal(S.locSelectedKey, "__live__");
@@ -221,7 +229,47 @@ test("mobile global Location choices and State counts share the filtered invento
   S.hostFilter = "other";
   recomputeRows();
   assert.equal(S.rows.length, 1);
-  assert.deepEqual(S.scopeCounts, { all: 1, live: 0, needs: 0 });
+  assert.deepEqual(S.scopeCounts, { All: 1, Live: 0, "Needs you": 0, Working: 0, Idle: 0, "All + subagents": 1, Archived: 0 });
+});
+
+test("mobile picker shows current choices and scoped counts without replacing focused options", async t => {
+  const { S, MOBILE_MQ, STATE_CYCLE } = await import("./ui/js/state.js");
+  const { recomputeRows, renderMobileFilterBar } = await import("./ui/js/sessions.js");
+  const prior = { ...S }, mobile = MOBILE_MQ.matches;
+  t.after(() => { Object.assign(S, prior); MOBILE_MQ.matches = mobile; });
+  MOBILE_MQ.matches = true;
+  const elements = { "mobile-filter-bar": {}, "mobile-filter-pills": {}, "mobile-state-count": {} };
+  for (const key of ["state", "group", "sort"]) {
+    elements["mobile-" + key] = { options: [], add(opt) { this.options.push(opt); } };
+    elements["mobile-" + key + "-value"] = {};
+  }
+  t.mock.method(document, "getElementById", id => elements[id]);
+  globalThis.Option = class { constructor(text, value) { this.text = text; this.value = value; } };
+  t.after(() => { delete globalThis.Option; });
+  const sessions = [{ id: "a", state: "live", waiting: "input", labels: ["team=one"] },
+    { id: "b", state: "live", subagent: true, activity: "working" }, { id: "c", state: "stopped", archived: true }];
+  Object.assign(S, { snap: { sessions }, groupBy: "tag:team", stateFilter: "Live", sortColKey: "age", sortDesc: true,
+    archiveLoaded: false, locSelectedKey: "__all__", hostFilter: "", muxFilter: "", query: "", locQuery: "" });
+  recomputeRows();
+  renderMobileFilterBar();
+  const opts = elements["mobile-state"].options;
+  assert.deepEqual(opts.map(o => o.value), STATE_CYCLE);
+  assert.deepEqual(opts.map(o => o.text), ["All (1)", "Live (2)", "Needs you (1)", "Working (1)", "Idle (0)", "All + subagents (2)", "Archived"]);
+  assert.equal(elements["mobile-group-value"].textContent, "Tag: team");
+  assert.equal(elements["mobile-sort-value"].textContent, "Newest");
+  const live = opts[1];
+  S.archiveLoaded = true;
+  S.sortDesc = false;
+  S.stateFilter = "Needs you";
+  sessions[1].state = "stopped";
+  recomputeRows();
+  renderMobileFilterBar();
+  assert.equal(opts[1], live);
+  assert.equal(live.text, "Live (1)");
+  assert.equal(opts.at(-1).text, "Archived (1)");
+  assert.equal(elements["mobile-state-value"].textContent, "Needs you");
+  assert.equal(elements["mobile-state-count"].textContent, "1");
+  assert.equal(elements["mobile-sort-value"].textContent, "Oldest");
 });
 
 test("a dismissed launch keeps its elapsed status and never replays the write", async t => {
