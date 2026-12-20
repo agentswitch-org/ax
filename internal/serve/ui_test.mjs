@@ -51,6 +51,28 @@ test("external media requires a click, retains signed URLs and never enters the 
   }
 });
 
+test("mobile media stays inside AX with retry, zoom and a way back", async t => {
+  const { S, MOBILE_MQ } = await import("./ui/js/state.js");
+  const { openMediaLightbox } = await import("./ui/js/modals.js");
+  const old = S.modal, matches = MOBILE_MQ.matches;
+  t.after(() => { S.modal = old; MOBILE_MQ.matches = matches; });
+  MOBILE_MQ.matches = true;
+  const controls = {};
+  function element(key) {
+    return controls[key] ??= { isConnected: true, focus() {}, addEventListener(k, f) { this[k] = f; }, querySelector: element };
+  }
+  t.mock.method(document, "getElementById", element);
+  openMediaLightbox([{ kind: "image", src: "/original", thumbnail: "/thumb", name: "Photo" }]);
+  const html = element("modal-backdrop").innerHTML;
+  assert.doesNotMatch(html, /target="_blank"|Open raw/);
+  assert.match(html, /class="lb-preview" src="\/thumb"/);
+  for (const id of ["lb-close", "lb-zoom", "lb-retry"]) assert.match(html, new RegExp(`id="${id}"`));
+  element(".lb-img").error();
+  assert.equal(element("lb-retry").hidden, false);
+  assert.equal(element("lb-zoom").disabled, true);
+  assert.match(element("lb-status").textContent, /unavailable/);
+});
+
 test("New Session retries a timed-out check without using directory suggestions as a launch gate", async t => {
   const { S } = await import("./ui/js/state.js");
   const { verifyNewSessionHost, browseNewSessionDirs } = await import("./ui/js/modals.js");

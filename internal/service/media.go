@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -850,6 +852,79 @@ func mediaRootsForPath(sess session.Session, target string) []string {
 	return sessionMediaRoots(sess.Dir, sess.File)
 }
 
+// A file explicitly shared from the user's desktop can be read by a
+// background connector without granting it access to the whole project.
+// Only look up copies after the original path has passed root confinement.
+// The opaque filename has no media extension and cannot itself be requested.
+func sharedMediaKey(id, absolute string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(id+"\x00"+absolute)))
+}
+
+func sharedMediaFile(id, absolute string) *os.File {
+	root, err := os.OpenRoot(axdir.StatePath("session-media"))
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	f, err := openConfinedFile(root, sharedMediaKey(id, absolute))
+	if err != nil {
+		return nil
+	}
+	// Published copies preserve the original modification time. Never mask
+	// an edit, deletion or symlink substitution with an older preview.
+	orig, err := os.Lstat(absolute)
+	copyInfo, statErr := f.Stat()
+	if err != nil || statErr != nil || !orig.Mode().IsRegular() || !copyInfo.Mode().IsRegular() ||
+		orig.Size() != copyInfo.Size() || !orig.ModTime().Equal(copyInfo.ModTime()) {
+		_ = f.Close()
+		return nil
+	}
+	return f
+}
+
+func openMediaPath(dir, rel string) (*os.File, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return openConfinedFile(root, rel)
+}
+
+// macOS can suspend open(2) indefinitely behind a Documents permission
+// prompt. Bound both the wait and the number of outstanding kernel calls.
+var pendingMediaOpens = make(chan struct{}, 4)
+
+func boundedMediaOpen(ctx context.Context, open func() (*os.File, error)) (*os.File, error) {
+	type result struct {
+		file *os.File
+		err  error
+	}
+	done := make(chan result)
+	select {
+	case pendingMediaOpens <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	go func() {
+		defer func() { <-pendingMediaOpens }()
+		f, err := open()
+		select {
+		case done <- result{f, err}:
+		case <-ctx.Done():
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-done:
+		return r.file, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (s *Service) OpenSessionMedia(ctx context.Context, id, rawPath string) (*MediaFile, error) {
 	return s.OpenSessionMediaWithOptions(ctx, id, rawPath, MediaOpenOptions{})
 }
@@ -927,14 +1002,24 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		if rErr != nil || rel == "" || rel == "." || !filepath.IsLocal(rel) {
 			continue
 		}
-		root, oErr := os.OpenRoot(rootDir)
-		if oErr != nil {
-			continue
-		}
-		f, fErr := openConfinedFile(root, rel)
-		_ = root.Close()
-		if fErr != nil {
-			continue
+		f := sharedMediaFile(sess.ID, expanded)
+		if f == nil {
+			if runtime.GOOS == "darwin" && rootDir != axdir.StatePath("uploads") {
+				openCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				f, err = boundedMediaOpen(openCtx, func() (*os.File, error) { return openMediaPath(rootDir, rel) })
+				cancel()
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrPermission) {
+					return nil, fmt.Errorf("%w: the Mac connector could not access this file; check folder permissions", ErrInvalidInput)
+				}
+			} else {
+				f, err = openMediaPath(rootDir, rel)
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
 		}
 		info, sErr := f.Stat()
 		if sErr != nil || !info.Mode().IsRegular() {
@@ -963,11 +1048,11 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		if opts.Thumbnail && kind == "image" {
 			if data := mediaThumbnail(ctx, f, info.Size(), mediaMIME); data != nil {
 				_ = f.Close()
-				return &MediaFile{Name: info.Name(), ContentType: mediaMIME, Kind: kind, ModTime: info.ModTime(), Data: data, Size: int64(len(data))}, nil
+				return &MediaFile{Name: filepath.Base(expanded), ContentType: http.DetectContentType(data), Kind: kind, ModTime: info.ModTime(), Data: data, Size: int64(len(data))}, nil
 			}
 		}
 		return &MediaFile{
-			Name:        info.Name(),
+			Name:        filepath.Base(expanded),
 			ContentType: mediaMIME,
 			Kind:        kind,
 			ModTime:     info.ModTime(),

@@ -1730,10 +1730,18 @@ export function initEvents() {
       const items = [];
       for (const el of all) {
         const key = `${el.dataset.mediaSrc}|${el.dataset.mediaPath || ""}`;
-        if (indexByKey.has(key)) continue;
+        // Only reuse a decoded local thumbnail of this exact file. A
+        // linked poster may intentionally open a different destination.
+        const img = el.querySelector("img");
+        const thumbnail = img?.naturalWidth && img.getAttribute("src") === el.dataset.mediaSrc + "&thumbnail=1" ? img.src : "";
+        if (indexByKey.has(key)) {
+          if (thumbnail) items[indexByKey.get(key)].thumbnail = thumbnail;
+          continue;
+        }
         indexByKey.set(key, items.length);
         items.push({
           src: el.dataset.mediaSrc || "",
+          thumbnail,
           path: el.dataset.mediaPath || "",
           kind: el.dataset.mediaKind || "image",
           name: el.dataset.mediaName || "Preview",
@@ -1775,11 +1783,7 @@ export function initEvents() {
     const tag = el.tagName.toUpperCase();
     if (tag !== "IMG" && tag !== "VIDEO" && tag !== "AUDIO") return;
     if (el.closest?.(".lb-stage")) {
-      const message = document.createElement("span");
-      message.className = "c-dim lb-error";
-      message.setAttribute("role", "status");
-      message.textContent = "Preview unavailable. Check the file or try Open raw.";
-      el.replaceWith(message);
+      if (el.matches(".lb-preview")) el.remove();
       return;
     }
     const thumb = el.closest?.(".md-inline-media, .media-thumb-btn");

@@ -184,8 +184,8 @@ func TestGeneratedMediaOwnershipAndThumbnail(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = thumb.Close() }()
-	cfg, err := png.DecodeConfig(bytes.NewReader(thumb.Data))
-	if err != nil || cfg.Width != 640 || cfg.Height != 320 || len(thumb.Data) >= buf.Len()/2 {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(thumb.Data))
+	if err != nil || format != "jpeg" || thumb.ContentType != "image/jpeg" || cfg.Width != 640 || cfg.Height != 320 || len(thumb.Data) >= buf.Len()/2 {
 		t.Fatalf("thumbnail %dx%d, %d of %d bytes: %v", cfg.Width, cfg.Height, len(thumb.Data), buf.Len(), err)
 	}
 	full, err := svc.OpenSessionMedia(ctx, id, name)
@@ -205,6 +205,65 @@ func TestGeneratedMediaOwnershipAndThumbnail(t *testing.T) {
 	if mediaHeaderMIME(".png", []byte("<svg></svg>")) != "" {
 		t.Fatal("accepted markup as raster")
 	}
+}
+
+func TestSharedMediaIsBoundToSessionPathAndRevision(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	work := t.TempDir()
+	original := filepath.Join(work, "test.png")
+	target := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "session-media", sharedMediaKey("s1", original))
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{original, target} {
+		if err := os.WriteFile(name, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, time.Unix(100, 0), time.Unix(100, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f := sharedMediaFile("s1", original); f == nil {
+		t.Fatal("expected Session copy")
+	} else {
+		_ = f.Close()
+	}
+	if sharedMediaFile("s2", original) != nil || sharedMediaFile("s1", filepath.Join(work, "other.png")) != nil {
+		t.Fatal("shared media crossed ownership or path")
+	}
+	if err := os.Chtimes(original, time.Unix(200, 0), time.Unix(200, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if sharedMediaFile("s1", original) != nil {
+		t.Fatal("stale shared media")
+	}
+}
+
+func TestMediaOpenCancellationClosesLateFile(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	file, err := os.CreateTemp(t.TempDir(), "late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume := make(chan struct{})
+	_, err = boundedMediaOpen(ctx, func() (*os.File, error) {
+		cancel()
+		<-resume
+		return file, nil
+	})
+	close(resume)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("open: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := file.Stat(); errors.Is(err, os.ErrClosed) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("abandoned file was not closed")
 }
 
 func TestSaveSessionAttachmentRemotePeer(t *testing.T) {

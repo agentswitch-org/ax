@@ -46,7 +46,9 @@ func mediaThumbnail(ctx context.Context, file io.ReaderAt, size int64, mime stri
 		}
 	}
 	var out bytes.Buffer
-	if mime == "image/jpeg" {
+	// Generated photographs are often PNGs. Keep transparency when needed,
+	// but don't transfer hundreds of KiB of lossless pixels for a preview.
+	if mime == "image/jpeg" || dst.Opaque() {
 		err = jpeg.Encode(&out, dst, &jpeg.Options{Quality: 84})
 	} else {
 		encoder := png.Encoder{CompressionLevel: png.BestSpeed}

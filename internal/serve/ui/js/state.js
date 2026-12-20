@@ -64,7 +64,7 @@ function writeStore(key, val) {
 
 // Home-screen apps can share origin storage with a browser tab. Keep an explicit
 // choice separate from the last server defaults cached by that tab.
-const installedApp = typeof window !== "undefined" &&
+export const installedApp = typeof window !== "undefined" &&
   (window.navigator?.standalone || window.matchMedia?.("(display-mode: standalone)").matches);
 let deviceTheme = null;
 if (installedApp) {

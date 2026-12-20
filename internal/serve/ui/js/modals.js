@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, axVersion, canMutateSession, colWidth, displayName, esc, flash, harnessClass, isMobile, isSafeAuthURL, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, setMobileDrawer, systemAppearance, tildeTail } from "./state.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, activeThemeProfile, api, axVersion, canMutateSession, colWidth, displayName, esc, flash, harnessClass, installedApp, isMobile, isSafeAuthURL, keyFor, profileForAppearance, saveColumnsPrefs, saveLayoutPref, serializeLocation, sessionHost, sessionPath, setMobileDrawer, systemAppearance, tildeTail } from "./state.js";
 import { locSelection, locationControls, locationOwner, selectLocByIndex, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { activateLocationEnter, availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderMobileFilterBar, renderNavbar, renderSessionsToolbar, resumeSession, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
@@ -2656,7 +2656,10 @@ export function renderMediaLightbox() {
     stageHTML = `<img class="lb-img" src="${esc(item.src)}" alt="${esc(item.name || "Preview")}">`;
   }
 
-  const body = `<div class="lb-stage">${stageHTML}</div>
+  const photo = item.kind === "image";
+  const preview = photo && item.thumbnail ? `<img class="lb-preview" src="${esc(item.thumbnail)}" alt="">` : "";
+  const body = `<div class="lb-stage">${preview}${stageHTML}</div>
+    <div id="lb-status" role="status"${photo ? "" : " hidden"}>Loading original…</div>
     ${item.path ? `<div class="lb-path-row"><code class="set-file-path">${esc(item.path)}</code></div>` : ""}`;
 
   const navBtns = multi
@@ -2665,8 +2668,12 @@ export function renderMediaLightbox() {
   const copyBtn = item.path
     ? `<button type="button" class="term-btn sm ghost" id="lb-copy" title="Copy file path">Copy path</button>`
     : "";
-  const openBtn = `<a class="term-btn sm ghost" href="${esc(item.src)}" target="_blank" rel="noopener noreferrer">Open raw</a>`;
-  const actions = `${navBtns}${copyBtn}${openBtn}<button type="button" class="term-btn sm" id="lb-close">Done</button>`;
+  // A standalone iOS window has no browser Back control. Never navigate it
+  // to a raw file, including when a transfer fails or is still pending.
+  const openBtn = !installedApp && !isMobile()
+    ? `<a class="term-btn sm ghost" href="${esc(item.src)}" target="_blank" rel="noopener noreferrer">Open raw</a>` : "";
+  const zoom = photo ? `<button type="button" class="term-btn sm ghost" id="lb-zoom" aria-pressed="false" disabled>Actual size</button>` : "";
+  const actions = `${navBtns}${copyBtn}${openBtn}${zoom}<button type="button" class="term-btn sm ghost" id="lb-retry" hidden>Retry</button><button type="button" class="term-btn sm" id="lb-close">Done</button>`;
 
   const foot = multi
     ? `<span><kbd class="kbd">←</kbd> <kbd class="kbd">→</kbd> browse  <kbd class="kbd">esc</kbd> close</span>`
@@ -2674,6 +2681,40 @@ export function renderMediaLightbox() {
 
   showModal(item.name || "Preview", sub, body, foot, 920, actions);
 
+  const stage = $("modal-backdrop").querySelector(".lb-stage");
+  const original = stage.querySelector(".lb-img");
+  const status = $("lb-status");
+  const retry = $("lb-retry");
+  const zoomBtn = $("lb-zoom");
+  const unavailable = () => {
+    if (!stage.isConnected) return;
+    status.hidden = false;
+    status.className = "lb-error";
+    status.textContent = "Original unavailable. Check the file and its folder permissions, or retry.";
+    retry.hidden = false;
+    if (original) original.hidden = true;
+    if (zoomBtn) zoomBtn.disabled = true;
+  };
+  if (original) {
+    const loaded = () => {
+      if (!stage.isConnected) return;
+      stage.querySelector(".lb-preview")?.remove();
+      status.hidden = true;
+      retry.hidden = true;
+      zoomBtn.disabled = false;
+    };
+    original.addEventListener("load", loaded);
+    original.addEventListener("error", unavailable);
+    if (original.complete) (original.naturalWidth ? loaded : unavailable)();
+    zoomBtn.addEventListener("click", () => {
+      const full = stage.classList.toggle("lb-actual");
+      zoomBtn.textContent = full ? "Fit" : "Actual size";
+      zoomBtn.setAttribute("aria-pressed", String(full));
+    });
+  } else {
+    stage.querySelector("video,audio")?.addEventListener("error", unavailable);
+  }
+  retry.addEventListener("click", renderMediaLightbox);
   $("lb-prev")?.addEventListener("click", () => stepMediaLightbox(-1));
   $("lb-next")?.addEventListener("click", () => stepMediaLightbox(1));
   $("lb-copy")?.addEventListener("click", async () => {
