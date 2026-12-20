@@ -563,7 +563,10 @@ func peerKill(ctx context.Context, cfg config.Config, host, id string) error {
 	return nil
 }
 
-func peerUpdateMeta(ctx context.Context, cfg config.Config, host, id string, patch MetaPatch) error {
+// UpdatePeerMeta sends a metadata edit directly to a configured transport.
+// The picker already has a host-qualified row; gateway callers must first
+// resolve the owner (including any connected peer) via Service.UpdateMeta.
+func UpdatePeerMeta(ctx context.Context, cfg config.Config, host, id string, patch MetaPatch) error {
 	h, ok := findConfiguredHost(cfg, host)
 	if !ok || !validPeerSessionID(id) {
 		return fmt.Errorf("%w: invalid peer Session key", ErrInvalidInput)

@@ -104,7 +104,8 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive in
 | `t`, `b`, `m`, `X` | Cycle State, Group-by, Machine/Host, or Active Mux filter |
 | `h` / `l`, `s`, `\`, `\|` | Select column, sort, configure columns, toggle stacked/side-by-side |
 | `o`, `O` | Toggle closed history; restore a Session's latest Target |
-| `v`, `V`, `T`, `D`, `x` | Visual range, mark row, tag/rename, archive, stop |
+| `R` | Rename the focused Session on its own host, including a configured remote host |
+| `v`, `V`, `T`, `D`, `x` | Visual range, mark row, tag local Sessions, archive, stop |
 | `?`, `q` | Searchable help menu; quit |
 
 ### YOLO Permissions & Context Usage

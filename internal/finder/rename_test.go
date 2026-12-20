@@ -1,11 +1,14 @@
 package finder
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -36,14 +39,113 @@ func TestApplyRenamePersistsAndUpdatesInMemory(t *testing.T) {
 	}
 }
 
-func TestRenameRowSkipsRemoteRow(t *testing.T) {
+func TestRenameRowWithoutRemoteWriter(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
 
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "r", Name: "remote-name"}, Host: "otherhost"}}, map[string]view.RowMeta{})
 	p.renameRow()
-	if p.Sessions[0].Name != "remote-name" {
-		t.Fatalf("remote row should not be renamed, got %q", p.Sessions[0].Name)
+	if p.Sessions[0].Name != "remote-name" || !strings.Contains(p.notice, "otherhost") {
+		t.Fatalf("missing writer: name=%q notice=%q", p.Sessions[0].Name, p.notice)
+	}
+}
+
+func TestRemoteRenameFollowsOwnerAcrossPickerUpdates(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	h := config.Host{Name: "peer", Transport: "ssh peer"}
+	s := session.Session{Details: session.Details{ID: "same", Name: "old"}, Host: h.Name}
+	local, other := s, s
+	local.Host, other.Host = "", "other"
+	stale := []session.Session{s, local, other}
+	p := newTestPicker(append([]session.Session(nil), stale...), nil)
+	p.Config.Hosts = []config.Host{h}
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc = &screen{out: out, cols: 120, rows: 24, events: make(chan ev, 8)}
+	writes := make(chan string, 2)
+	release := make(chan error, 1)
+	defer close(release)
+	p.RemoteRename = func(host config.Host, id, name string) error {
+		writes <- host.Transport + "/" + id + ":" + name
+		return <-release
+	}
+	p.sc.events <- ev{t: evEsc}
+	p.renameRow()
+	if len(p.renames) != 0 {
+		t.Fatal("cancel started a write")
+	}
+	p.sc.events <- ev{t: evRune, r: '!'}
+	p.sc.events <- ev{t: evEnter}
+	p.renameRow()
+	if !strings.Contains(p.toolbarAlert(), "Renaming") || p.Sessions[0].Name != "old" {
+		t.Fatal("missing pending feedback or premature rename")
+	}
+	p.sc.events <- ev{t: evEsc}
+	p.renameRow()
+	if len(p.sc.events) != 1 {
+		t.Fatal("pending rename allowed another prompt")
+	}
+	<-p.sc.events
+	p.cursor = 1
+	finish := func(err error) {
+		t.Helper()
+		release <- err
+		select {
+		case r := <-p.renameReady:
+			p.finishRemoteRename(r)
+		case <-time.After(2 * time.Second):
+			t.Fatal("remote rename did not complete")
+		}
+	}
+	finish(nil)
+	if len(writes) != 1 || <-writes != "ssh peer/same:old!" || p.cursorRef().sessionKey != "same" {
+		t.Fatal("wrong write or focus moved to the renamed Session")
+	}
+	check := func(name string) {
+		t.Helper()
+		for _, row := range p.Sessions {
+			if row.Host == h.Name && row.Name != name || row.Host != h.Name && row.Name != "old" {
+				t.Fatalf("wrong owner or name: %+v", row)
+			}
+		}
+	}
+	check("old!")
+	p.applyReindex(HostUpdate{Sessions: stale, Config: p.Config})
+	check("old!")
+	if stale[0].Name != "old" || meta.Load("same").Name != "" {
+		t.Fatal("remote rename mutated the input snapshot or local metadata")
+	}
+	// A second edit can finish before the first peer poll. Neither the
+	// original report nor one showing the intermediate name may undo it.
+	p.restoreCursorRef(rowRef{sessionKey: session.Key(s)})
+	cur, ok := p.cur()
+	if !ok || cur.Host != h.Name {
+		t.Fatal("lost remote row")
+	}
+	p.startRemoteRename(cur, "twice")
+	p.applyReindex(HostUpdate{Sessions: stale, Config: p.Config})
+	check("old!")
+	finish(nil)
+	check("twice")
+	for _, name := range []string{"old", "old!", "twice"} {
+		stale[0].Name = name
+		p.applyReindex(HostUpdate{Sessions: stale, Config: p.Config})
+		check("twice")
+	}
+	stale[0].Name = "old"
+	p.applyReindex(HostUpdate{Sessions: stale, Config: p.Config})
+	check("old")
+	p.restoreCursorRef(rowRef{sessionKey: session.Key(s)})
+	p.sc.events <- ev{t: evRune, r: '?'}
+	p.sc.events <- ev{t: evEnter}
+	p.renameRow()
+	finish(errors.New("offline"))
+	check("old")
+	if !strings.Contains(p.notice, "offline") || len(p.renames) != 0 {
+		t.Fatalf("failure hidden or retry blocked: %q", p.notice)
 	}
 }
 

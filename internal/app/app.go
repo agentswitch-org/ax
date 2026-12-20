@@ -340,6 +340,7 @@ func (a App) loadPickView() finder.View {
 		OnArchive: func(changes []finder.ArchiveChange) map[string]error {
 			return a.applyArchiveChanges(fed.hostMap(), fed, changes)
 		},
+		RemoteRename:  renameRemoteSession,
 		RemotePreview: func(s session.Session) []string { return a.remotePreview(fed.hostMap(), s) },
 		RemoteSearch:  remoteSearch,
 		Reindex:       func() finder.HostUpdate { return a.fedSnapshot(fed) },
@@ -359,6 +360,25 @@ func (a App) loadPickView() finder.View {
 		v.OnDismissRestore = a.dismissPickerRestore
 	}
 	return v
+}
+
+func renameRemoteSession(host config.Host, id, name string) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	cfg.Hosts = hostreg.Merge(cfg.Hosts)
+	// A name prompt can outlive the host configuration that supplied the row.
+	if host.Name == "" || hostsByName(cfg.Hosts)[host.Name] != host {
+		return errors.New("host changed; refresh Sessions and try again")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	err = service.UpdatePeerMeta(ctx, cfg, host.Name, id, service.MetaPatch{Name: &name})
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func (a App) applyArchiveChanges(hostByName map[string]config.Host, fed *federation, changes []finder.ArchiveChange) map[string]error {
@@ -2078,6 +2098,7 @@ type federation struct {
 }
 
 type hostResult struct {
+	source      config.Host
 	sessions    []session.Session
 	rt          map[string]state.Runtime
 	locations   []finder.RemoteLocation
@@ -2095,12 +2116,9 @@ func (f *federation) updateHosts(hosts []config.Host) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hosts = slices.Clone(hosts)
-	keep := make(map[string]struct{}, len(hosts))
-	for _, h := range hosts {
-		keep[h.Name] = struct{}{}
-	}
-	for name := range f.got {
-		if _, ok := keep[name]; !ok {
+	keep := hostsByName(hosts)
+	for name, r := range f.got {
+		if h, ok := keep[name]; !ok || (r.source.Name != "" && r.source != h) {
 			delete(f.got, name)
 		}
 	}
@@ -2115,6 +2133,10 @@ func (f *federation) hostMap() map[string]config.Host {
 func (f *federation) record(name string, r hostResult) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// A slow reply from the previous endpoint must not populate the new one.
+	if r.source.Name != "" && !slices.Contains(f.hosts, r.source) {
+		return
+	}
 	if r.state == view.HostOnline {
 		r.failCount = 0
 	} else {
@@ -2157,6 +2179,7 @@ func (f *federation) refresh(now time.Time, updated func(config.Host, hostResult
 			continue
 		}
 		r.refreshing = true
+		r.source = h
 		f.got[h.Name] = r
 		wg.Go(func() {
 			var r hostResult
@@ -2166,6 +2189,7 @@ func (f *federation) refresh(now time.Time, updated func(config.Host, hostResult
 			} else {
 				r = fetchHostResult(h)
 			}
+			r.source = h
 			f.record(h.Name, r)
 			if updated != nil {
 				updated(h, r)

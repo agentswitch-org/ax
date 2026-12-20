@@ -72,6 +72,7 @@ type View struct {
 	OnRestore        func([]RestoreItem) (restored int, failed int, err error)
 	OnDismissRestore func() error
 	PlanRestore      func(config.Config, []session.Session, map[string]string, *mux.Inventory) RestoreSummary
+	RemoteRename     func(host config.Host, id, name string) error
 	RemotePreview    func(session.Session) []string
 	RemoteSearch     func(query string) map[string]bool
 	Reindex          func() HostUpdate

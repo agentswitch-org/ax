@@ -41,6 +41,23 @@ func TestFederationRosterPendingThenResolved(t *testing.T) {
 	}
 }
 
+func TestFederationDoesNotReassignRowsAfterHostChange(t *testing.T) {
+	old := config.Host{Name: "peer", Transport: "ssh old"}
+	next := config.Host{Name: "peer", Transport: "ssh new"}
+	fed := newFederation([]config.Host{old})
+	report := hostResult{source: old, state: view.HostOnline, sessions: []session.Session{{Details: session.Details{ID: "old"}, Host: old.Name}}}
+	fed.record(old.Name, report)
+	fed.updateHosts([]config.Host{next})
+	if rows, _, _ := fed.snapshot(0); len(rows) != 0 {
+		t.Fatal("rows survived a change of endpoint")
+	}
+	fed.record(next.Name, hostResult{source: next, state: view.HostOnline, sessions: []session.Session{{Details: session.Details{ID: "new"}, Host: next.Name}}})
+	fed.record(old.Name, report)
+	if rows, _, _ := fed.snapshot(0); len(rows) != 1 || rows[0].ID != "new" {
+		t.Fatalf("late report replaced new endpoint rows: %+v", rows)
+	}
+}
+
 func TestFederationMergedSkipsPendingAndOffline(t *testing.T) {
 	fed := newFederation([]config.Host{{Name: "one"}, {Name: "two"}, {Name: "dead"}})
 

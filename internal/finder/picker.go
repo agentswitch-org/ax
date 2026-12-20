@@ -108,6 +108,8 @@ type picker struct {
 	flashUntil        time.Time
 	modeChanges       map[string]modeChange
 	archiveEdits      map[string]archiveEdit
+	renames           map[string]remoteRename
+	renameReady       chan renameResult
 	mode              int
 	query             string
 	batchInput        bool
@@ -290,6 +292,8 @@ func (p *picker) run(act func(Choice) error) error {
 			p.buildPreview()
 		case pr := <-p.previewReady:
 			p.applyPreview(pr)
+		case r := <-p.renameReady:
+			p.finishRemoteRename(r)
 		case <-p.searches[remoteSearch].timer.C:
 			p.kickSearch(remoteSearch)
 		case <-p.searches[localSearch].timer.C:
@@ -974,6 +978,7 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	for i := range p.Sessions {
 		s := &p.Sessions[i]
 		key := session.Key(*s)
+		p.reconcileRename(key, s)
 		if edit, ok := p.archiveEdits[key]; ok {
 			s.Archived, s.ArchivedAt = edit.archived, edit.archivedAt
 		}
@@ -1347,8 +1352,8 @@ func (p *picker) footerLine() string {
 		}
 		return "  " + p.notice
 	}
-	if p.flashText != "" && !p.toolbarFitsAlert() {
-		return "  " + p.flashText
+	if alert := p.actionAlert(); alert != "" && !p.toolbarFitsAlert() {
+		return "  " + alert
 	}
 	s, ok := p.cur()
 	if !ok {
@@ -1373,8 +1378,8 @@ func (p *picker) toolbarAlert() string {
 		}
 		return view.ANSI("1;33", p.notice)
 	}
-	if p.flashText != "" {
-		return p.flashText
+	if alert := p.actionAlert(); alert != "" {
+		return alert
 	}
 	return p.restoreBannerText()
 }
@@ -2408,8 +2413,11 @@ func (p *picker) renameRow() {
 	if !ok {
 		return
 	}
-	if s.Host != "" {
-		p.notice = "Remote Sessions cannot be renamed locally"
+	if s.Host != "" && p.RemoteRename == nil {
+		p.notice = "Cannot rename Sessions on " + s.Host
+		return
+	}
+	if p.renames[session.Key(s)].pending != "" {
 		return
 	}
 	raw, accepted := p.sc.editText(s.Name, func(text string) []string {
@@ -2420,6 +2428,10 @@ func (p *picker) renameRow() {
 	}
 	name := strings.TrimSpace(raw)
 	if name == "" || name == s.Name {
+		return
+	}
+	if s.Host != "" {
+		p.startRemoteRename(s, name)
 		return
 	}
 	p.applyRename(s.ID, name)

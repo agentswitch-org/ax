@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +18,51 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/testcmd"
 )
+
+func TestPickerRemoteRenameUsesOnlyTheConfiguredOwner(t *testing.T) {
+	if log := os.Getenv("AX_TEST_RENAME_LOG"); log != "" {
+		args := os.Args[slices.Index(os.Args, "--")+1:]
+		if err := os.WriteFile(log, []byte(strings.Join(args, "\n")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	isolatedStatusCfg(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "rename")
+	t.Setenv("AX_TEST_RENAME_LOG", log)
+	transport := testcmd.Arg(exe) + " -test.run=^TestPickerRemoteRenameUsesOnlyTheConfiguredOwner$ --"
+	cfg := fmt.Sprintf("[[host]]\nname = 'peer'\ntransport = %q\nraw_argv = true\nax = 'peer-ax'\n", transport)
+	if err := os.WriteFile(os.Getenv("AX_CONFIG"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := config.Host{Name: "peer", Transport: transport, RawArgv: true, Ax: "peer-ax"}
+	changed := h
+	changed.Ax = "other-ax"
+	for _, tc := range []struct {
+		host     config.Host
+		id, name string
+	}{{changed, "same", "test"}, {h, "-flag", "test"}, {h, "peer/same", "test"}, {h, "same", "bad\nname"}} {
+		if err := renameRemoteSession(tc.host, tc.id, tc.name); err == nil {
+			t.Fatalf("accepted invalid rename: %+v", tc)
+		}
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatal("invalid rename invoked transport")
+	}
+	const name = "--host=other O'Brien / review"
+	if err := renameRemoteSession(h, "same", name); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(log); err != nil || string(b) != "peer-ax\ntag\nsame\n--name="+name {
+		t.Fatalf("wrong rename command: %q, %v", b, err)
+	}
+}
 
 func TestRemoteOutputBoundsCommandsAndPreservesFailures(t *testing.T) {
 	if runtime.GOOS == "windows" {

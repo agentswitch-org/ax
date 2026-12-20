@@ -2506,7 +2506,7 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 		if useRelay {
 			err = s.relayUpdateMeta(ctx, host, remoteID, patch, relayConn)
 		} else {
-			err = peerUpdateMeta(ctx, cfg, host, remoteID, patch)
+			err = UpdatePeerMeta(ctx, cfg, host, remoteID, patch)
 		}
 		if err != nil {
 			return err
