@@ -3,7 +3,7 @@ import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByI
 import { beginOutgoing, finishOutgoing, renderOutgoing } from "./outbox.js";
 import { clearActions } from "./actions.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
+import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, schedulePaneUpdate, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
@@ -347,6 +347,10 @@ export function connectSSE() {
     const list = S.snap.sessions ||= [];
     const key = sessionKey(ev.session);
     const idx = list.findIndex((x) => sessionKey(x) === key);
+    const prev = list[idx];
+    // A visit, rename, archive or label edit need not refetch chat history.
+    const historyChanged = !prev || ev.type !== "session.updated" ||
+      ["last", "state", "activity", "waiting", "done", "failed", "model", "ctx_tok", "cost", "terminal_at", "stopped_at"].some(k => prev[k] !== ev.session[k]);
     if (idx >= 0) list[idx] = ev.session; else list.unshift(ev.session);
     S.snapGen++;
     reconcileYoloPending(list);
@@ -355,21 +359,22 @@ export function connectSSE() {
     if (ev.type === "session.needs_input") {
       flash(`⚑ needs you: ${displayName(ev.session)}`, true);
     }
-    if (!isMobile() && !document.hidden && !S.target && key === S.selectedSessionKey && !S.pointerDown) loadPreview(ev.session, true, true);
+    if (historyChanged && !isMobile() && !document.hidden && !S.target && key === S.selectedSessionKey && !S.pointerDown) loadPreview(ev.session, true, true);
     if (S.target && S.target.layout) {
-      renderMobilePaneStrip();
       const panes = S.target.layout.panes || [];
-      let activeMatched = false;
+      let activeMatched = false, matched = false;
       panes.forEach((p) => {
         if (sessionKey(paneSession(p)) === key) {
           p.session = ev.session;
+          matched = true;
           if (p.pane_id === S.target.activePaneId) activeMatched = true;
           const tile = S.target.tileEls[p.pane_id];
           if (tile) renderPaneFoot(tile, p, effectivePaneMode(p), panes.length);
-          if (effectivePaneMode(p) === "surface") loadPaneTurns(p, false, true);
+          if (historyChanged && effectivePaneMode(p) === "surface") schedulePaneUpdate(p);
         }
       });
       if (activeMatched) renderTargetBar();
+      else if (matched) renderMobilePaneStrip();
     }
   };
   es.addEventListener("session.updated", onSessionEv);

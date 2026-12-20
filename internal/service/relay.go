@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/agentswitch-org/ax/internal/live"
 	"io"
 	"os"
 	"path"
@@ -16,12 +15,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -42,6 +43,7 @@ type relayPeer struct {
 	connectedAt time.Time
 	conn        *peerlink.Conn
 	cap         wire.Capability
+	history     atomic.Pointer[peerlink.TurnsBasis]
 }
 
 type ConnectionInfo struct {
@@ -567,15 +569,24 @@ func (s *Service) relayTurns(ctx context.Context, host, id string, opts TurnOpti
 	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
 	var res peerlink.TurnsRes
-	err = rp.conn.Call(rctx, peerlink.MethodTurns, peerlink.TurnsReq{
+	req := peerlink.TurnsReq{
 		SessionID:    id,
 		Limit:        opts.Limit,
 		IncludeTools: opts.IncludeTools,
 		TraceSummary: opts.TraceSummary,
 		HistoryOnly:  !opts.IncludeStatus,
-	}, &res)
-	if err != nil {
+	}
+	basis := rp.history.Load()
+	req.KnownTurns = basis.Match(req)
+	if err = rp.conn.Call(rctx, peerlink.MethodTurns, req, &res); err != nil {
 		return nil, session.LiveStatus{}, "", nil, mapRelayErr("read peer Session", host, err)
+	}
+	unchanged := res.Unchanged(req)
+	if err := basis.Restore(req, &res); err != nil {
+		return nil, session.LiveStatus{}, "", nil, err
+	}
+	if !unchanged && opts.IncludeTools {
+		rp.history.CompareAndSwap(basis, peerlink.NewTurnsBasis(req, res))
 	}
 	resolved := ""
 	if validPeerSessionID(res.ResolvedID) && res.ResolvedID != id {

@@ -232,11 +232,6 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pinned := !isShared
-	if err := s.svc.PrepareRelayPeer(assignedName, hello.NodeID, pinned); err != nil {
-		_ = ws.Close()
-		return
-	}
-
 	var peerConn *peerlink.Conn
 	peerConn = peerlink.NewConn(ws, peerlink.Handlers{
 		PingEvery: s.pingEvery,
@@ -245,22 +240,14 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 
-	welcomePayload, err := json.Marshal(peerlink.WelcomeMsg{
+	unregister, err := peerConn.Welcome(peerlink.WelcomeMsg{
 		Proto:         peerlink.ProtoVersion,
 		Name:          assignedName,
 		ServerNodeID:  s.svc.LocalNodeID(),
 		ServerVersion: build.Version,
+	}, func() (func(), error) {
+		return s.svc.ActivateRelayPeer(assignedName, hello.NodeID, pinned, peerConn, hello.Capability)
 	})
-	if err != nil {
-		_ = peerConn.Close()
-		return
-	}
-	if err := peerConn.SendFrame(peerlink.Frame{Type: peerlink.FrameWelcome, Payload: welcomePayload}); err != nil {
-		_ = peerConn.Close()
-		return
-	}
-
-	unregister, err := s.svc.ActivateRelayPeer(assignedName, hello.NodeID, pinned, peerConn, hello.Capability)
 	if err != nil {
 		_ = peerConn.Close()
 		return

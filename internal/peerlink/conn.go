@@ -246,6 +246,34 @@ func (c *Conn) SendFrameCtx(ctx context.Context, f Frame) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.writeFrameLocked(ctx, f.Type, data)
+}
+
+// Welcome registers the connection before acknowledging it, while keeping
+// any RPCs from the newly published peer behind the welcome frame.
+func (c *Conn) Welcome(msg WelcomeMsg, activate func() (func(), error)) (func(), error) {
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(Frame{Type: FrameWelcome, Payload: payload})
+	if err != nil {
+		return nil, err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	unregister, err := activate()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.writeFrameLocked(context.Background(), FrameWelcome, data); err != nil {
+		unregister()
+		return nil, err
+	}
+	return unregister, nil
+}
+
+func (c *Conn) writeFrameLocked(ctx context.Context, typ string, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -256,7 +284,7 @@ func (c *Conn) SendFrameCtx(ctx context.Context, f Frame) error {
 		deadline = d
 	}
 	// Only bulk peer traffic benefits from negotiated per-message deflate.
-	c.ws.EnableWriteCompression(len(data) >= 1024 && (f.Type == FrameReport || f.Type == FrameRPCRes))
+	c.ws.EnableWriteCompression(len(data) >= 1024 && (typ == FrameReport || typ == FrameRPCRes))
 	if err := c.ws.SetWriteDeadline(deadline); err != nil {
 		return err
 	}

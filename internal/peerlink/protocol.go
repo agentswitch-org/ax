@@ -115,10 +115,13 @@ type TurnsReq struct {
 	IncludeTools bool   `json:"include_tools"`
 	TraceSummary bool   `json:"trace_summary,omitempty"`
 	HistoryOnly  bool   `json:"history_only,omitempty"`
+	KnownTurns   []byte `json:"known_turns,omitempty"`
 }
 
 type TurnsRes struct {
 	Turns      []session.Turn     `json:"turns"`
+	ReuseFrom  int                `json:"reuse_from,omitempty"`
+	ReuseCount int                `json:"reuse_count,omitempty"`
 	LiveStatus session.LiveStatus `json:"live_status"`
 	ResolvedID string             `json:"resolved_id,omitempty"`
 }

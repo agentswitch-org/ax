@@ -3814,6 +3814,19 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
 }
+@keyframes ax-reveal {
+  from { opacity: .25; }
+  to { opacity: 1; }
+}
+@keyframes ax-refresh {
+  from { opacity: .72; }
+  to { opacity: 1; }
+}
+.turn-arriving, .surf-outbox:not([hidden]), .surf-status-dock:not([hidden]),
+.lb-img, .lb-video, .media-thumb-img, .md-inline-media img {
+  animation: ax-reveal 165ms ease-out;
+}
+.turn-updated, .surf-live-thought { animation: ax-refresh 155ms ease-out; }
 .surf-stream {
   width: 100%;
   max-width: 920px;

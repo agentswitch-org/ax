@@ -1,4 +1,4 @@
-import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, axVersion, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isSendPending, isTransientFetchErr, renderMarkdown, serializeLocation, sessionArchived, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, axVersion, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isSendPending, isTransientFetchErr, patchKeyedList, renderMarkdown, serializeLocation, sessionArchived, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acknowledgeSession, focusHostSession, refreshSnapshot, restoreTarget, sessionIndicatorHTML, syncSpinGlyphs, toggleArchiveSelected, toggleYoloBySession, turnErrorHTML, yankSessionID } from "./sessions.js";
 import { connectSSE, flushDeferredRecompute, startDrag } from "./events.js";
 import { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } from "./outbox.js";
@@ -179,6 +179,8 @@ export function clearConversationCache() {
 function cancelTurnRead(st) {
   if (!st) return;
   clearTimeout(st.retryTimer);
+  clearTimeout(st.eventTimer);
+  st.eventTimer = null;
   st.refreshPending = false;
   st.readController?.abort();
   st.readController = null;
@@ -1662,8 +1664,26 @@ function renderWorkspaceConnection() {
 
 function setPaneHistory(st, turns) {
   if (st.turns === turns) return;
-  if (turnsSignature(turns) !== turnsSignature(st.turns)) st.historyRevision = (st.historyRevision || 0) + 1;
+  const signature = turnsSignature(turns);
+  if (signature !== st.historySignature) st.historyRevision = (st.historyRevision || 0) + 1;
+  st.historySignature = signature;
   st.turns = turns;
+}
+
+// Several SSE events can describe one write. Collapse the burst, but retain
+// a trailing read if it happened during an earlier request. Explicit reads
+// (send, search, retry) take priority over this timer.
+export function schedulePaneUpdate(pane) {
+  const T = S.target;
+  if (!T || document.hidden || !visiblePane(pane) || !pane.session_id) return;
+  const st = ensurePaneTurnState(pane);
+  if (st.eventTimer) return;
+  st.eventTimer = setTimeout(() => {
+    st.eventTimer = null;
+    if (S.target === T && T.paneTurns[pane.pane_id] === st && !document.hidden) {
+      loadPaneTurns(targetPaneById(pane.pane_id), false, true);
+    }
+  }, 80);
 }
 
 export async function loadPaneTurns(pane, showSpinner = false, updated = false) {
@@ -1675,6 +1695,8 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
     return;
   }
   clearTimeout(st.retryTimer);
+  clearTimeout(st.eventTimer);
+  st.eventTimer = null;
   const seq = ++st.reqSeq;
   const controller = new AbortController();
   const current = () => S.target === T && T.paneTurns[pane.pane_id] === st && st.reqSeq === seq;
@@ -1747,6 +1769,7 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
     if (current()) {
       st.inFlight = false;
       st.readController = null;
+      st.lastRead = Date.now();
       if (st.refreshPending) {
         st.refreshPending = false;
         loadPaneTurns(targetPaneById(pane.pane_id));
@@ -2668,10 +2691,32 @@ function syncSurfacePosition(sc, st) {
   sc.parentElement.querySelector(".surf-jump-btn").inert = st.stickToBottom;
 }
 
-function pinSurfaceBottom(sc, st) {
+function stopFollowing(sc) {
+  if (sc._followFrame) cancelAnimationFrame(sc._followFrame);
+  sc._followFrame = 0;
+}
+
+function pinSurfaceBottom(sc, st, smooth = false) {
   st.stickToBottom = true;
   sc.parentElement.querySelector(".surf-jump-btn").inert = true;
-  sc.scrollTop = sc.scrollHeight;
+  if (sc._followFrame) return;
+  const from = sc.scrollTop;
+  const gap = sc.scrollHeight - sc.clientHeight - from;
+  // Never scroll through a whole newly opened history or animate when the
+  // reader opted out. Only follow short additions at the live edge.
+  if (!smooth || gap < 4 || gap > sc.clientHeight * 0.75 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    sc.scrollTop = sc.scrollHeight;
+    return;
+  }
+  const start = performance.now();
+  const step = now => {
+    sc._followFrame = 0;
+    if (!sc.isConnected || !st.stickToBottom || st.searchQuery.trim()) return;
+    const t = Math.max(0, Math.min(1, (now - start) / 150));
+    sc.scrollTop = from + (sc.scrollHeight - sc.clientHeight - from) * (1 - (1 - t) ** 3);
+    if (t < 1) sc._followFrame = requestAnimationFrame(step);
+  };
+  sc._followFrame = requestAnimationFrame(step);
 }
 
 const ATTACH_CLIP_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`;
@@ -3071,8 +3116,11 @@ export function buildPaneSurfaceDOM(body, pane) {
   const jumpBtn = body.querySelector(".surf-jump-btn");
 
   let observedHeight = sc.clientHeight;
+  for (const event of ["touchstart", "wheel", "pointerdown", "keydown"]) {
+    sc.addEventListener(event, () => stopFollowing(sc), { passive: true });
+  }
   const syncStickyFromScroll = () => {
-    if (sc._ro && sc.clientHeight !== observedHeight) return;
+    if (sc._followFrame || (sc._ro && sc.clientHeight !== observedHeight)) return;
     const p = targetPaneById(pane.pane_id);
     if (p) syncSurfacePosition(sc, ensurePaneTurnState(p));
   };
@@ -3122,6 +3170,8 @@ export function buildPaneSurfaceDOM(body, pane) {
       }
     });
     ro.observe(sc);
+    // Images and video metadata can settle after the turn was inserted.
+    ro.observe(sc.querySelector(".surf-turns"));
     sc._ro = ro;
   }
 
@@ -3763,7 +3813,7 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
     statusEl.hidden = true;
     if (statusEl.innerHTML) statusEl.innerHTML = "";
     st.statusSig = "";
-    if (wasVisible && sc) syncSurfacePosition(sc, st);
+    if (wasVisible && sc && !sc._followFrame) syncSurfacePosition(sc, st);
     return;
   }
 
@@ -3959,6 +4009,10 @@ export function renderPaneSurface(pane) {
   const anchor = !shouldStick && !q ? readingAnchor(sc) : null;
 
   sc._traceRows = new Map();
+  const turnsEl = sc.querySelector(".surf-turns") || sc;
+  const stream = turnsEl.querySelector(".surf-stream") || document.createElement("div");
+  const hadHistory = stream.isConnected;
+  const entries = [];
   let streamHTML = "";
   if (st.loading && !st.turns.length) {
     streamHTML = `<div class="c-dim" style="padding:12px 4px">Loading output…</div>`;
@@ -3967,7 +4021,17 @@ export function renderPaneSurface(pane) {
   } else if (!st.turns.length) {
     streamHTML = st.loaded ? `<div class="empty-state">No messages yet</div>` : "";
   } else {
-    const blocks = [];
+    // Reconcile individual turns, not the entire transcript. Stable DOM
+    // preserves loaded media, text selection, and expanded trace details.
+    const cached = stream._keyedMap;
+    const addBlock = (key, html, source) => {
+      const prev = cached?.get(key);
+      const arriving = hadHistory && !q && (!prev || (source && prev._source?.text !== source.text));
+      entries.push({ key, html, sync(node) {
+        node._source = source;
+        if (arriving && node !== prev) node.classList.add(prev ? "turn-updated" : "turn-arriving");
+      } });
+    };
     let toolBatch = [];
     const occurrences = new Map();
     const traceKey = (ts, firstID = "") => {
@@ -3987,7 +4051,7 @@ export function renderPaneSurface(pane) {
         status: "done",
       }));
       const ck = traceKey(toolBatch[0].ts);
-      blocks.push(renderTraceClusterHTML(legacyItems, ck, {
+      addBlock(ck, renderTraceClusterHTML(legacyItems, ck, {
         q,
         sess,
         deferred: sc._traceRows,
@@ -4009,7 +4073,7 @@ export function renderPaneSurface(pane) {
         flushTools();
         const ck = traceKey(ts, traceItems[0].id);
         const isLiveTrailing = activeWorking && ti === st.turns.length - 1;
-        blocks.push(renderTraceClusterHTML(traceItems, ck, {
+        addBlock(ck, renderTraceClusterHTML(traceItems, ck, {
           q,
           sess,
           summaryOnly: st.traceSummary,
@@ -4037,40 +4101,53 @@ export function renderPaneSurface(pane) {
           prevDay = day;
         }
       }
-      const turnKey = `${role}:${ts || st.turns.length - ti}`;
+      const base = `${role}:${ts}`;
+      const n = occurrences.get(base) || 0;
+      occurrences.set(base, n + 1);
+      const turnKey = n ? `${base}:${n}` : base;
       const key = esc(turnKey);
       if (role === "error") {
-        blocks.push(turnErrorHTML(text, q, stamp, turnKey));
-      } else if (role === "user") {
-        blocks.push(`<div class="surf-prompt" data-turn-key="${key}">
-          <span class="surf-prompt-glyph">›</span>
-          <div class="surf-prompt-body">${renderMarkdown(text, q, sess)}</div>
-          ${stamp ? `<span class="surf-stamp">${esc(stamp)}</span>` : ""}
-        </div>`);
+        addBlock(turnKey, turnErrorHTML(text, q, stamp, turnKey));
       } else if (role === "screen" && (!sess?.harness || sess.harness === "pi")) {
-        blocks.push(`<div class="empty-state">${sess?.harness ? "Pi hasn’t linked a saved conversation." : "Finding conversation…"}${S.terminalEnabled && sess?.harness ? '<button type="button" class="term-btn" data-show-terminal>Open terminal</button>' : ""}</div>`);
+        addBlock(turnKey, `<div class="empty-state">${sess?.harness ? "Pi hasn’t linked a saved conversation." : "Finding conversation…"}${S.terminalEnabled && sess?.harness ? '<button type="button" class="term-btn" data-show-terminal>Open terminal</button>' : ""}</div>`);
       } else if (role === "screen") {
-        blocks.push(`<div class="surf-screen" data-turn-key="${key}"><div class="surf-screen-head">Terminal snapshot</div><pre>${applyHighlight(text, q)}</pre></div>`);
+        addBlock(turnKey, `<div class="surf-screen" data-turn-key="${key}"><div class="surf-screen-head">Terminal snapshot</div><pre>${applyHighlight(text, q)}</pre></div>`);
       } else {
-        const metaHTML = renderAssistantMetaHTML(t);
-        blocks.push(`<div class="surf-output" data-turn-key="${key}">${renderMarkdown(text, q, sess)}${metaHTML}</div>`);
+        const old = cached?.get(turnKey)?._source;
+        const source = old && old.text === text && old.q === q && old.owner === st.key
+          ? old : { text, q, owner: st.key, html: renderMarkdown(text, q, sess) };
+        if (role === "user") {
+          addBlock(turnKey, `<div class="surf-prompt" data-turn-key="${key}">
+            <span class="surf-prompt-glyph">›</span>
+            <div class="surf-prompt-body">${source.html}</div>
+            ${stamp ? `<span class="surf-stamp">${esc(stamp)}</span>` : ""}
+          </div>`, source);
+        } else {
+          addBlock(turnKey, `<div class="surf-output" data-turn-key="${key}">${source.html}${renderAssistantMetaHTML(t)}</div>`, source);
+        }
       }
     }
     flushTools();
-
-    streamHTML = `<div class="surf-stream">${blocks.join("")}</div>`;
   }
 
-  const turnsEl = sc.querySelector(".surf-turns") || sc;
   const focusedTrace = document.activeElement?.tagName === "SUMMARY" && turnsEl.contains(document.activeElement)
     ? document.activeElement.parentElement?.dataset.traceKey : "";
   sc._rendering = true;
-  turnsEl.innerHTML = streamHTML;
+  if (entries.length) {
+    if (!hadHistory) {
+      stream.className = "surf-stream turn-arriving";
+      turnsEl.replaceChildren(stream);
+    }
+    patchKeyedList(stream, entries);
+  } else {
+    turnsEl.innerHTML = streamHTML;
+  }
   if (focusedTrace) {
     const trace = Array.from(turnsEl.querySelectorAll("[data-trace-key]")).find(el => el.dataset.traceKey === focusedTrace);
     trace?.querySelector("summary")?.focus({ preventScroll: true });
   }
-  turnsEl.querySelector("[data-show-terminal]")?.addEventListener("click", () => togglePaneMode(pane.pane_id));
+  const showTerminal = turnsEl.querySelector("[data-show-terminal]");
+  if (showTerminal) showTerminal.onclick = () => togglePaneMode(pane.pane_id);
   sc._rendering = false;
 
   const cntEl = wrap.querySelector(".surf-search-cnt");
@@ -4085,7 +4162,7 @@ export function renderPaneSurface(pane) {
   } else {
     if (cntEl) cntEl.textContent = "";
     if (shouldStick) {
-      pinSurfaceBottom(sc, st);
+      pinSurfaceBottom(sc, st, hadHistory);
     } else {
       const same = anchor && Array.from(sc.querySelectorAll("[data-turn-key]")).find(el => el.dataset.turnKey === anchor.key);
       if (same) sc.scrollTop += same.getBoundingClientRect().top - sc.getBoundingClientRect().top - anchor.offset;

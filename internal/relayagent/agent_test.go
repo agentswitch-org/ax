@@ -381,6 +381,14 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 		t.Fatal("expected trace projection before relay and compression of the expanded response")
 	}
 
+	before = written.Load()
+	resp, repeated := apiDo(http.MethodGet, turnsPath+"&tools=1", nil)
+	repeatedBytes := written.Load() - before
+	if resp.StatusCode != 200 || !bytes.Equal(repeated, body) || repeatedBytes >= fullBytes/2 {
+		t.Fatalf("unchanged history: status=%d, relay bytes=%d, want identical body and smaller transfer", resp.StatusCode, repeatedBytes)
+	}
+	t.Logf("unchanged expanded history: %d relay bytes", repeatedBytes)
+
 	chk, err := serverSvc.CheckHost(context.Background(), "laptop-a")
 	if err != nil {
 		t.Fatalf("CheckHost(laptop-a): %v", err)

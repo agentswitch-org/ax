@@ -524,7 +524,9 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		if resolved == req.SessionID || strings.Contains(resolved, "/") {
 			resolved = ""
 		}
-		return peerlink.TurnsRes{Turns: turns, LiveStatus: ls, ResolvedID: resolved}, nil
+		res := peerlink.TurnsRes{Turns: turns, LiveStatus: ls, ResolvedID: resolved}
+		res.OmitKnownPrefix(req.KnownTurns)
+		return res, nil
 
 	case peerlink.MethodSend:
 		var req peerlink.SendReq
