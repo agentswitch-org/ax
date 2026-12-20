@@ -17,6 +17,9 @@ func TestAddPersistsAndRepointsChains(t *testing.T) {
 		}
 	}
 
+	if err := Add("/new", ""); err == nil {
+		t.Fatal("accepted an empty destination")
+	}
 	got, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +67,7 @@ func TestAddRejectsInvalidMapAndReleasesLock(t *testing.T) {
 	if err := Add("/old", "/initial"); err != nil {
 		t.Fatal(err)
 	}
-	for _, data := range []string{`null`, `{"old":`, `[]`, `{"old":7}`} {
+	for _, data := range []string{`null`, `{"old":`, `[]`, `{"old":7}`, `{"old":null}`, `{"old":""}`} {
 		if err := os.WriteFile(path(), []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}

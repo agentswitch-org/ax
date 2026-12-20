@@ -7,6 +7,8 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
+var errEmptyDestination = errors.New("directory map destination must not be empty")
+
 func path() string {
 	return axdir.StatePath("dirmap.json")
 }
@@ -19,12 +21,20 @@ func Load() (map[string]string, error) {
 	if m == nil {
 		return nil, errors.New("directory map must be a JSON object")
 	}
+	for _, dst := range m {
+		if dst == "" {
+			return nil, errEmptyDestination
+		}
+	}
 	return m, nil
 }
 
 func Add(old, new string) error {
 	if old == "" || old == new {
 		return nil
+	}
+	if new == "" {
+		return errEmptyDestination
 	}
 	axdir.State()
 	return axdir.WithLock(path()+".lock", func() error {
