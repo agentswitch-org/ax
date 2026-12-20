@@ -1323,7 +1323,9 @@ func isPathEnvVarName(name string) bool {
 }
 
 func pathListHasRelativeEntry(val string, emptyMeansCwd bool) bool {
-	for part := range strings.SplitSeq(val, ":") {
+	// Drive letters contain a colon on Windows. Split native path lists
+	// without discarding empty elements, which depend on the launch cwd.
+	for part := range strings.SplitSeq(val, string(os.PathListSeparator)) {
 		if emptyMeansCwd && part == "" {
 			return true
 		}
@@ -1408,7 +1410,7 @@ func transportHasRelativeEnv(fields, _ []string) bool {
 		}
 		isPathVar := isPathEnvVarName(key)
 		isPATH := strings.EqualFold(strings.TrimSpace(key), "PATH")
-		for part := range strings.SplitSeq(val, ":") {
+		for part := range strings.SplitSeq(val, string(os.PathListSeparator)) {
 			if isPATH && part == "" {
 				return true
 			}

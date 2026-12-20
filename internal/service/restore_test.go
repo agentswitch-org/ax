@@ -22,6 +22,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/testcmd"
 	"github.com/agentswitch-org/ax/internal/wire"
 )
 
@@ -4412,7 +4413,7 @@ func TestCodexRoundTwentyNineHardeningService(t *testing.T) {
 	}
 
 	for _, h := range []config.Host{
-		{Name: "p", Transport: "env -S 'kubectl --kubeconfig' config exec -it pod --", RawArgv: true},
+		{Name: "p", Transport: "env -S " + testcmd.Arg("kubectl --kubeconfig") + " config exec -it pod --", RawArgv: true},
 		{Name: "p", Transport: "env --default-signal ./transport exec -it pod --", RawArgv: true},
 	} {
 		if err := os.Chdir(dirA); err != nil {
@@ -4433,7 +4434,7 @@ func TestCodexRoundThirtyTwoHardeningService(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 
-	dynHost := config.Host{Name: "p", Transport: "env -S 'kubectl --context=${CTX} exec -it pod --'", RawArgv: true}
+	dynHost := config.Host{Name: "p", Transport: "env -S " + testcmd.Arg("kubectl --context=${CTX} exec -it pod --"), RawArgv: true}
 	t.Setenv("CTX", "cluster-a")
 	fpA := remoteEndpointFingerprint(dynHost)
 	t.Setenv("CTX", "cluster-b")
@@ -4442,7 +4443,7 @@ func TestCodexRoundThirtyTwoHardeningService(t *testing.T) {
 		t.Fatalf("expected env -S ${CTX} change to alter remoteEndpointFingerprint, got %q", fpA)
 	}
 
-	kubeDynHost := config.Host{Name: "p", Transport: "env -S 'KUBECONFIG=${KCFG} kubectl exec -it pod --'", RawArgv: true}
+	kubeDynHost := config.Host{Name: "p", Transport: "env -S " + testcmd.Arg("KUBECONFIG=${KCFG} kubectl exec -it pod --"), RawArgv: true}
 	t.Setenv("KCFG", "/etc/kube-a.yaml")
 	cmd, _, ep, err := buildRestoreEntryCommand(
 		config.Config{Hosts: []config.Host{kubeDynHost}},

@@ -13,6 +13,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/testcmd"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -163,7 +164,7 @@ func TestCodexRoundThirtyTwoPickerEndpointPinning(t *testing.T) {
 	}
 
 	t.Setenv("KCFG", "/etc/kube-a.yaml")
-	dynHost := config.Host{Name: "podbox", Transport: "env -S 'KUBECONFIG=${KCFG} kubectl exec -it pod --'", RawArgv: true}
+	dynHost := config.Host{Name: "podbox", Transport: "env -S " + testcmd.Arg("KUBECONFIG=${KCFG} kubectl exec -it pod --"), RawArgv: true}
 	wantDynEP := mux.RemoteEndpointTag(dynHost)
 	rmDyn := &appRestoreTestMux{}
 	aDyn := App{mux: rmDyn}
@@ -188,7 +189,7 @@ func TestCodexRoundThirtyTwoPickerEndpointPinning(t *testing.T) {
 	}
 
 	t.Setenv("AX_R34_SECRET", "super-secret-token-value")
-	secretHost := config.Host{Name: "sec", Transport: "env -S 'API_TOKEN=${AX_R34_SECRET} transport'", RawArgv: true}
+	secretHost := config.Host{Name: "sec", Transport: "env -S " + testcmd.Arg("API_TOKEN=${AX_R34_SECRET} transport"), RawArgv: true}
 	printedCmd, err := remoteInteractiveCommand(secretHost, "attach", "rem-1")
 	if err != nil {
 		t.Fatalf("remoteInteractiveCommand: %v", err)

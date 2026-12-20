@@ -20,7 +20,21 @@ import (
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/shell"
+	"github.com/agentswitch-org/ax/internal/testcmd"
 )
+
+// Mocked process paths must be fully qualified on the runner. Forward
+// slashes work both in the native path APIs and in captured sh commands.
+func fixtureAbs(path string) string {
+	if runtime.GOOS == "windows" {
+		return "C:" + path
+	}
+	return path
+}
+
+func fixtureKubeHost(path string) config.Host {
+	return config.Host{Name: "podbox", Transport: "env KUBECONFIG=" + fixtureAbs(path) + " kubectl exec -it pod --", RawArgv: true}
+}
 
 func TestRememberLocationsCrashSafePaneOccupancy(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -456,13 +470,11 @@ func TestHerdrRestoreWindowIgnoresExitedFallbackShellMetadata(t *testing.T) {
 }
 
 func TestTmuxForegroundEnvEndpointChangeAndPSFailure(t *testing.T) {
-	hosts := []config.Host{
-		{Name: "podbox", Transport: "env KUBECONFIG=/tmp/cluster-b kubectl exec -it pod --", RawArgv: true},
-	}
+	hosts := []config.Host{fixtureKubeHost("/tmp/cluster-b")}
 	staleClusterA := Pane{
 		Tag:   "podbox/rem-1",
 		Cmd:   "kubectl",
-		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=/tmp/cluster-a' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
+		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=` + fixtureAbs("/tmp/cluster-a") + `' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
 	}
 	attach, _ := prepareTmuxForeground(&staleClusterA, map[string]bool{"claude": true}, hosts)
 	if attach != "" || staleClusterA.SessionID != "" {
@@ -472,7 +484,7 @@ func TestTmuxForegroundEnvEndpointChangeAndPSFailure(t *testing.T) {
 	sameClusterB := Pane{
 		Tag:   "podbox/rem-1",
 		Cmd:   "kubectl",
-		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=/tmp/cluster-b' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
+		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=` + fixtureAbs("/tmp/cluster-b") + `' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
 	}
 	ps := []Pane{sameClusterB}
 	unverified := inspectTmuxForegroundBatch(ps, []string{"/dev/nonexistent-ax-tty"}, map[string]bool{"claude": true}, hosts)
@@ -519,8 +531,8 @@ esac
 }
 
 func TestEnvWrappedTransportMatchesWithEndpointTagAcrossTmuxAndHerdr(t *testing.T) {
-	clusterA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/cluster-a kubectl exec -it pod --", RawArgv: true}
-	clusterB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/cluster-b kubectl exec -it pod --", RawArgv: true}
+	clusterA := fixtureKubeHost("/tmp/cluster-a")
+	clusterB := fixtureKubeHost("/tmp/cluster-b")
 	epA := RemoteEndpointTag(clusterA)
 	epB := RemoteEndpointTag(clusterB)
 	if epA == "" || epB == "" || epA == epB {
@@ -2399,9 +2411,10 @@ func TestCodexRoundTwentyHardeningMux(t *testing.T) {
 			t.Skip("cannot read process start time")
 		}
 		harnesses := []config.Harness{
-			{Name: "opencode", Format: "opencode", Launch: "node /opt/opencode/oc"},
-			{Name: "my-agent", Format: "pi", Launch: "node /opt/agent.js"},
+			{Name: "opencode", Format: "opencode", Launch: "node " + fixtureAbs("/opt/opencode/oc")},
+			{Name: "my-agent", Format: "pi", Launch: "node " + fixtureAbs("/opt/agent.js")},
 		}
+		launch := harnesses[1].Launch
 		names := map[string]bool{"opencode": true, "my-agent": true, "node": true}
 
 		ocRouteDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "opencode-tui")
@@ -2418,27 +2431,27 @@ func TestCodexRoundTwentyHardeningMux(t *testing.T) {
 		}
 		staleViewer := Pane{ID: "%4", Cmd: "node", Start: "zsh", PID: 1}
 		_, _, _ = prepareTmuxForegroundForConfig(&staleViewer, names, harnesses, nil)
-		applyTmuxForegroundListingForConfig(&staleViewer, strconv.Itoa(pid)+" 500 500 node /opt/agent.js --extra\n", names, harnesses, "")
+		applyTmuxForegroundListingForConfig(&staleViewer, strconv.Itoa(pid)+" 500 500 "+launch+" --extra\n", names, harnesses, "")
 		if staleViewer.Agent != "" || !staleViewer.fgRejected {
 			t.Fatalf("expected expired OpenCode route file not to authorize flattened script match, got pane=%+v", staleViewer)
 		}
 
-		if err := live.StartDirect("sess-reg-a", pid, "node /opt/agent.js"); err != nil {
+		if err := live.StartDirect("sess-reg-a", pid, launch); err != nil {
 			t.Fatal(err)
 		}
 		regPane := Pane{ID: "%5", Cmd: "node", Start: "zsh", Tag: "sess-reg-a", SessionID: "sess-reg-a", PID: 1}
 		_, _, _ = prepareTmuxForegroundForConfig(&regPane, names, harnesses, nil)
-		applyTmuxForegroundListingForConfig(&regPane, strconv.Itoa(pid)+" 500 500 node /opt/agent.js\n", names, harnesses, "")
+		applyTmuxForegroundListingForConfig(&regPane, strconv.Itoa(pid)+" 500 500 "+launch+"\n", names, harnesses, "")
 		if regPane.Agent != "my-agent" || regPane.SessionID != "sess-reg-a" || regPane.fgRejected {
 			t.Fatalf("expected bare registered AX PID to authenticate tagged interpreter pane on BSD, got pane=%+v", regPane)
 		}
 
-		if err := live.StartDirect("sess-reg-b", pid, "node /opt/agent.js --session-id sess-reg-b"); err != nil {
+		if err := live.StartDirect("sess-reg-b", pid, launch+" --session-id sess-reg-b"); err != nil {
 			t.Fatal(err)
 		}
 		multiArgPane := Pane{ID: "%6", Cmd: "node", Start: "zsh", Tag: "sess-reg-b", SessionID: "sess-reg-b", PID: 1}
 		_, _, _ = prepareTmuxForegroundForConfig(&multiArgPane, names, harnesses, nil)
-		_, unvMulti := applyTmuxForegroundListingFullForConfig(&multiArgPane, strconv.Itoa(pid)+" 500 500 node /opt/agent.js --session-id sess-reg-b\n", names, harnesses, "")
+		_, unvMulti := applyTmuxForegroundListingFullForConfig(&multiArgPane, strconv.Itoa(pid)+" 500 500 "+launch+" --session-id sess-reg-b\n", names, harnesses, "")
 		if multiArgPane.Agent != "" || multiArgPane.SessionID != "" || !multiArgPane.fgRejected || !slices.Contains(unvMulti, "sess-reg-b") {
 			t.Fatalf("expected multi-arg registered AX PID on BSD to fail closed and mark sess-reg-b unverified, got pane=%+v unv=%v", multiArgPane, unvMulti)
 		}
@@ -3276,7 +3289,8 @@ func TestCodexRoundTwentySevenHardeningMux(t *testing.T) {
 		}
 
 		processArgvFn = func(int) []string { return nil }
-		spacedHost := config.Host{Name: "podbox", Transport: "kubectl --kubeconfig '/opt/Client Files/config' exec -it pod --", RawArgv: true}
+		kubeconfig := fixtureAbs("/opt/Client Files/config")
+		spacedHost := config.Host{Name: "podbox", Transport: "kubectl --kubeconfig " + testcmd.Arg(kubeconfig) + " exec -it pod --", RawArgv: true}
 		rawRem := herdrPane{
 			ID:     "p22",
 			Tokens: map[string]string{"ax_session_0": base64.RawURLEncoding.EncodeToString([]byte("podbox/rem-1"))},
@@ -3289,7 +3303,7 @@ func TestCodexRoundTwentySevenHardeningMux(t *testing.T) {
 			}{{
 				PID:     566,
 				Name:    "kubectl",
-				Cmdline: "kubectl --kubeconfig /opt/Client Files/config exec -it pod -- ax attach rem-1",
+				Cmdline: "kubectl --kubeconfig " + kubeconfig + " exec -it pod -- ax attach rem-1",
 			}},
 		}
 		spacedPane := herdrInventoryPane(rawRem, infoSpaced, map[string]bool{"claude": true}, []config.Host{spacedHost}, nil)
@@ -3506,7 +3520,8 @@ func TestCodexRoundTwentyEightHardeningMux(t *testing.T) {
 		if live.ProcessStartedAt(pid).IsZero() {
 			t.Skip("cannot read process start time")
 		}
-		if err := live.StartDirect("sess-exec-a", pid, "/usr/bin/claude"); err != nil {
+		claude := fixtureAbs("/usr/bin/claude")
+		if err := live.StartDirect("sess-exec-a", pid, claude); err != nil {
 			t.Fatal(err)
 		}
 		running := live.Snapshot()
@@ -3554,7 +3569,7 @@ func TestCodexRoundTwentyEightHardeningMux(t *testing.T) {
 
 		processArgvFn = func(p int) []string {
 			if p == pid {
-				return []string{"/usr/bin/claude"}
+				return []string{claude}
 			}
 			return nil
 		}
@@ -3563,7 +3578,7 @@ func TestCodexRoundTwentyEightHardeningMux(t *testing.T) {
 				PID                int
 				Name, Cmdline, Cwd string
 				Argv               []string
-			}{{PID: pid, Name: "claude", Argv: []string{"/usr/bin/claude"}}},
+			}{{PID: pid, Name: "claude", Argv: []string{claude}}},
 		}
 		claudePane := herdrInventoryPane(raw, claudeInfo, names, nil, running)
 		if owns, unv := herdrPaneOwnsSessionStatus(claudePane, raw, "sess-exec-a", names, nil, nil, running); !owns || unv {
@@ -3726,18 +3741,19 @@ func TestCodexRoundTwentyNineHardeningMux(t *testing.T) {
 		oldArgv := processArgvFn
 		t.Cleanup(func() { processArgvFn = oldArgv })
 
-		spacedHost := config.Host{Name: "podbox", Transport: "'/opt/SDK Tools/kubectl' exec -it pod --", RawArgv: true}
+		exe := fixtureAbs("/opt/SDK Tools/kubectl")
+		spacedHost := config.Host{Name: "podbox", Transport: testcmd.Arg(exe) + " exec -it pod --", RawArgv: true}
 		ep := RemoteEndpointTag(spacedHost)
 
 		processArgvFn = func(pid int) []string {
 			if pid == 988 {
-				return []string{"/opt/SDK Tools/kubectl", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}
+				return []string{exe, "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}
 			}
 			return nil
 		}
 		p := Pane{ID: "%1", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: ep}
 		spec, _, _ := prepareTmuxForegroundWithSpecForConfig(&p, map[string]bool{"claude": true}, nil, []config.Host{spacedHost})
-		applyTmuxForegroundListingDetailWithSpecForConfig(&p, "988 500 500 /opt/SDK Tools/kubectl exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, spec)
+		applyTmuxForegroundListingDetailWithSpecForConfig(&p, "988 500 500 "+exe+" exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, spec)
 		if p.SessionID != "podbox/rem-1" || p.Agent != "kubectl" {
 			t.Fatalf("expected spaced transport binary /opt/SDK Tools/kubectl to verify SessionID, got %+v", p)
 		}
@@ -3745,7 +3761,7 @@ func TestCodexRoundTwentyNineHardeningMux(t *testing.T) {
 		processArgvFn = func(int) []string { return nil }
 		pBSD := Pane{ID: "%2", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: ep}
 		specBSD, _, _ := prepareTmuxForegroundWithSpecForConfig(&pBSD, map[string]bool{"claude": true}, nil, []config.Host{spacedHost})
-		_, unvBSD, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&pBSD, "989 500 500 /opt/SDK Tools/kubectl exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, specBSD)
+		_, unvBSD, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&pBSD, "989 500 500 "+exe+" exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, specBSD)
 		if pBSD.SessionID != "" || !slices.Contains(unvBSD, "podbox/rem-1") {
 			t.Fatalf("expected BSD spaced transport binary to fail closed as unverified, pane=%+v unv=%v", pBSD, unvBSD)
 		}
@@ -3762,7 +3778,7 @@ func TestCodexRoundTwentyNineHardeningMux(t *testing.T) {
 				PID                int
 				Name, Cmdline, Cwd string
 				Argv               []string
-			}{{PID: 990, Name: "kubectl", Cmdline: "/opt/SDK Tools/kubectl exec -it pod -- ax attach rem-1"}},
+			}{{PID: 990, Name: "kubectl", Cmdline: exe + " exec -it pod -- ax attach rem-1"}},
 		}
 		hPane := herdrInventoryPane(raw, info, map[string]bool{"claude": true}, []config.Host{spacedHost}, nil)
 		if owns, unv := herdrPaneOwnsSessionStatus(hPane, raw, "podbox/rem-1", map[string]bool{"claude": true}, nil, []config.Host{spacedHost}, nil); owns || !unv {
@@ -3771,19 +3787,12 @@ func TestCodexRoundTwentyNineHardeningMux(t *testing.T) {
 	})
 
 	t.Run("env-chdir-transport-preserves-endpoint-pin-and-empty-path-pins-cwd", func(t *testing.T) {
-		origWD, err := os.Getwd()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chdir(origWD) })
 		root := t.TempDir()
 		clusterDir := filepath.Join(root, "cluster")
 		if err := os.MkdirAll(clusterDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chdir(root); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(root)
 
 		chdirHost := config.Host{Name: "podbox", Transport: "env -C cluster kubectl exec -it pod --", RawArgv: true}
 		ep := RemoteEndpointTag(chdirHost)
@@ -3819,11 +3828,9 @@ func TestCodexRoundTwentyNineHardeningMux(t *testing.T) {
 			t.Fatalf("expected Herdr env -C cluster pane to own podbox/rem-1, got owns=%v unv=%v", owns, unv)
 		}
 
-		for _, tr := range []string{
-			"env PATH=:/usr/bin transport exec -it pod --",
-			"env PATH=/usr/bin: transport exec -it pod --",
-			"env PATH=/usr/bin::/bin transport exec -it pod --",
-		} {
+		sep, bin := string(os.PathListSeparator), fixtureAbs("/usr/bin")
+		for _, path := range []string{sep + bin, bin + sep, bin + sep + sep + fixtureAbs("/bin")} {
+			tr := "env PATH=" + path + " transport exec -it pod --"
 			h := config.Host{Name: "p", Transport: tr, RawArgv: true}
 			if !HostTransportUsesRelativePaths(h) {
 				t.Fatalf("expected %q with empty PATH component to be cwd-relative", tr)
@@ -3832,15 +3839,15 @@ func TestCodexRoundTwentyNineHardeningMux(t *testing.T) {
 				t.Fatalf("expected %q endpoint tag to vary across dirs", tr)
 			}
 		}
-		absPathHost := config.Host{Name: "p", Transport: "env PATH=/usr/local/bin:/usr/bin transport exec -it pod --", RawArgv: true}
+		absPathHost := config.Host{Name: "p", Transport: "env PATH=" + fixtureAbs("/usr/local/bin") + sep + bin + " transport exec -it pod --", RawArgv: true}
 		if HostTransportUsesRelativePaths(absPathHost) {
 			t.Fatal("expected absolute PATH entries not to be treated as cwd-relative")
 		}
 	})
 
 	t.Run("locked-duplicate-check-honors-placement-endpoint-after-config-change", func(t *testing.T) {
-		clusterA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/a kubectl exec -it pod --", RawArgv: true}
-		clusterB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/b kubectl exec -it pod --", RawArgv: true}
+		clusterA := fixtureKubeHost("/tmp/a")
+		clusterB := fixtureKubeHost("/tmp/b")
 		epA := RemoteEndpointTag(clusterA)
 		epB := RemoteEndpointTag(clusterB)
 		cfgB := config.Config{Hosts: []config.Host{clusterB}}
@@ -3858,7 +3865,7 @@ func TestCodexRoundTwentyNineHardeningMux(t *testing.T) {
 		}
 
 		cfgPath := filepath.Join(t.TempDir(), "config.toml")
-		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"podbox\"\ntransport = \"env KUBECONFIG=/tmp/b kubectl exec -it pod --\"\nraw_argv = true\n"), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"podbox\"\ntransport = \""+clusterB.Transport+"\"\nraw_argv = true\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("AX_CONFIG", cfgPath)
@@ -3948,19 +3955,12 @@ func TestCodexRoundThirtyHardeningMux(t *testing.T) {
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 
 	t.Run("long-form-env-chdir-unwraps-and-pins-cwd", func(t *testing.T) {
-		origWD, err := os.Getwd()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chdir(origWD) })
 		root := t.TempDir()
 		clusterDir := filepath.Join(root, "cluster")
 		if err := os.MkdirAll(clusterDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chdir(root); err != nil {
-			t.Fatal(err)
-		}
+		t.Chdir(root)
 
 		for _, tr := range []string{
 			"env --chdir=cluster KUBECONFIG=config kubectl exec -it pod --",
@@ -4059,19 +4059,21 @@ func TestCodexRoundThirtyHardeningMux(t *testing.T) {
 		t.Cleanup(func() { processArgvFn = oldArgv })
 		processArgvFn = func(int) []string { return nil }
 
-		sshHost := config.Host{Name: "peer", Transport: "ssh -F '/opt/a -o ProxyCommand=evil' peer"}
+		configPath := fixtureAbs("/opt/a -o ProxyCommand=evil")
+		sshHost := config.Host{Name: "peer", Transport: "ssh -F " + testcmd.Arg(configPath) + " peer"}
 		ep := RemoteEndpointTag(sshHost)
 		p := Pane{ID: "%1", Cmd: "ssh", Tag: "peer/rem-1", Endpoint: ep}
 		spec, _, _ := prepareTmuxForegroundWithSpecForConfig(&p, map[string]bool{"claude": true}, nil, []config.Host{sshHost})
-		_, unv, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&p, "997 500 500 ssh -t -F /opt/a -o ProxyCommand=evil peer 'ax' 'attach' 'rem-1'\n", map[string]bool{"claude": true}, nil, spec)
+		_, unv, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&p, "997 500 500 ssh -t -F "+configPath+" peer 'ax' 'attach' 'rem-1'\n", map[string]bool{"claude": true}, nil, spec)
 		if p.SessionID != "" || !slices.Contains(unv, "peer/rem-1") {
 			t.Fatalf("expected BSD flattened SSH not to set SessionID and to mark unverified, pane=%+v unv=%v", p, unv)
 		}
 
-		spacedSSH := config.Host{Name: "peer", Transport: "'/opt/SDK Tools/ssh' peer"}
+		ssh := fixtureAbs("/opt/SDK Tools/ssh")
+		spacedSSH := config.Host{Name: "peer", Transport: testcmd.Arg(ssh) + " peer"}
 		pSpaced := Pane{ID: "%2", Cmd: "ssh", Tag: "peer/rem-1", Endpoint: RemoteEndpointTag(spacedSSH)}
 		specSpaced, _, _ := prepareTmuxForegroundWithSpecForConfig(&pSpaced, map[string]bool{"claude": true}, nil, []config.Host{spacedSSH})
-		_, unvSpaced, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&pSpaced, "998 500 500 /opt/SDK Tools/ssh -t peer 'ax' 'attach' 'rem-1'\n", map[string]bool{"claude": true}, nil, specSpaced)
+		_, unvSpaced, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&pSpaced, "998 500 500 "+ssh+" -t peer 'ax' 'attach' 'rem-1'\n", map[string]bool{"claude": true}, nil, specSpaced)
 		if pSpaced.SessionID != "" || !slices.Contains(unvSpaced, "peer/rem-1") {
 			t.Fatalf("expected BSD spaced SSH not to set SessionID and to mark unverified, pane=%+v unv=%v", pSpaced, unvSpaced)
 		}
@@ -4153,10 +4155,11 @@ func TestCodexRoundThirtyHardeningMux(t *testing.T) {
 			}
 		}()
 
-		clusterA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/tmp/a kubectl exec -it pod --", RawArgv: true}
+		clusterA := fixtureKubeHost("/tmp/a")
+		clusterB := fixtureKubeHost("/tmp/b")
 		epA := RemoteEndpointTag(clusterA)
 		cfgPath := filepath.Join(t.TempDir(), "config.toml")
-		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"podbox\"\ntransport = \"env KUBECONFIG=/tmp/b kubectl exec -it pod --\"\nraw_argv = true\n"), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"podbox\"\ntransport = \""+clusterB.Transport+"\"\nraw_argv = true\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("AX_CONFIG", cfgPath)
@@ -4167,7 +4170,7 @@ func TestCodexRoundThirtyHardeningMux(t *testing.T) {
 				"foreground_processes": []map[string]any{{
 					"pid":  801,
 					"name": "sh",
-					"argv": []string{"/bin/sh", "-c", "exec env KUBECONFIG=/tmp/a kubectl exec -it pod -- ax attach rem-1", restoreWrapperMarker("podbox/rem-1")},
+					"argv": []string{"/bin/sh", "-c", "exec " + clusterA.Transport + " ax attach rem-1", restoreWrapperMarker("podbox/rem-1")},
 				}},
 			},
 		}
@@ -4265,7 +4268,7 @@ func TestCodexRoundThirtyOneHardeningMux(t *testing.T) {
 	})
 
 	t.Run("env-split-string-splicing-and-optional-signal-flags", func(t *testing.T) {
-		splitKube := config.Host{Name: "podbox", Transport: "env -S 'kubectl --kubeconfig' config exec -it pod --", RawArgv: true}
+		splitKube := config.Host{Name: "podbox", Transport: "env -S " + testcmd.Arg("kubectl --kubeconfig") + " config exec -it pod --", RawArgv: true}
 		fields, _, err := splitKube.TransportFields(true)
 		if err != nil {
 			t.Fatal(err)
@@ -4329,7 +4332,7 @@ func TestCodexRoundThirtyOneHardeningMux(t *testing.T) {
 			processExePathFn = oldExe
 		})
 
-		host := config.Host{Name: "podbox", Transport: "env --argv0=cluster-client /opt/a/kubectl exec -it pod --", RawArgv: true}
+		host := config.Host{Name: "podbox", Transport: "env --argv0=cluster-client " + fixtureAbs("/opt/a/kubectl") + " exec -it pod --", RawArgv: true}
 		ep := RemoteEndpointTag(host)
 		processArgvFn = func(pid int) []string {
 			if pid == 902 {
@@ -4339,7 +4342,7 @@ func TestCodexRoundThirtyOneHardeningMux(t *testing.T) {
 		}
 		processExePathFn = func(pid int) string {
 			if pid == 902 {
-				return "/opt/a/kubectl"
+				return fixtureAbs("/opt/a/kubectl")
 			}
 			return ""
 		}
@@ -4867,7 +4870,7 @@ func TestCodexRoundThirtyTwoHardeningMux(t *testing.T) {
 		oldArgv := processArgvFn
 		t.Cleanup(func() { processArgvFn = oldArgv })
 
-		host := config.Host{Name: "podbox", Transport: "env -S 'kubectl --context=${CTX} exec -it pod --'", RawArgv: true}
+		host := config.Host{Name: "podbox", Transport: "env -S " + testcmd.Arg("kubectl --context=${CTX} exec -it pod --"), RawArgv: true}
 		t.Setenv("CTX", "cluster-a")
 		epA := RemoteEndpointTag(host)
 		if !HostTransportUsesDynamicEnv(host) {
@@ -4913,7 +4916,7 @@ func TestCodexRoundThirtyTwoHardeningMux(t *testing.T) {
 			t.Fatalf("expected cluster-a process not to verify under CTX=cluster-b, got %+v", pWrong)
 		}
 
-		dynKubeHost := config.Host{Name: "podbox", Transport: "env -S 'KUBECONFIG=${KCFG} kubectl exec -it pod --'", RawArgv: true}
+		dynKubeHost := config.Host{Name: "podbox", Transport: "env -S " + testcmd.Arg("KUBECONFIG=${KCFG} kubectl exec -it pod --"), RawArgv: true}
 		t.Setenv("KCFG", "/etc/kube-a.yaml")
 		pUnpinnedDyn := Pane{
 			ID:    "%3",
@@ -4948,13 +4951,13 @@ func TestCodexRoundThirtyTwoHardeningMux(t *testing.T) {
 			processArgvFn = oldArgv
 			processExePathFn = oldExe
 		})
-		host := config.Host{Name: "podbox", Transport: "env --argv0=cluster-client /opt/a/kubectl exec -it pod --", RawArgv: true}
+		host := config.Host{Name: "podbox", Transport: "env --argv0=cluster-client " + fixtureAbs("/opt/a/kubectl") + " exec -it pod --", RawArgv: true}
 		ep := RemoteEndpointTag(host)
 		processArgvFn = func(pid int) []string {
 			return []string{"cluster-client", "exec", "-it", "pod", "--", "ax", "attach", "rem-1"}
 		}
 
-		processExePathFn = func(int) string { return "/opt/b/kubectl" }
+		processExePathFn = func(int) string { return fixtureAbs("/opt/b/kubectl") }
 		pSpoof := Pane{ID: "%1", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: ep}
 		spec, _, _ := prepareTmuxForegroundWithSpecForConfig(&pSpoof, map[string]bool{"claude": true}, nil, []config.Host{host})
 		_, unvSpoof, _ := applyTmuxForegroundListingDetailWithSpecForConfig(&pSpoof, "970 500 500 cluster-client exec -it pod -- ax attach rem-1\n", map[string]bool{"claude": true}, nil, spec)
@@ -5035,7 +5038,7 @@ func TestCodexRoundThirtyTwoHardeningMux(t *testing.T) {
 
 func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 	t.Run("resolve-host-transport-bakes-dynamic-env-s", func(t *testing.T) {
-		h := config.Host{Name: "podbox", Transport: "env -S 'KUBECONFIG=${KCFG} kubectl exec -it pod --'", RawArgv: true}
+		h := config.Host{Name: "podbox", Transport: "env -S " + testcmd.Arg("KUBECONFIG=${KCFG} kubectl exec -it pod --"), RawArgv: true}
 		t.Setenv("KCFG", "/etc/kube-a.yaml")
 		fields, ep, ok := ResolveHostTransport(h, "")
 		if !ok {
@@ -5070,8 +5073,8 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 		if _, ok := any(&probedDesktop{}).(EndpointOpener); !ok {
 			t.Fatal("expected probedDesktop to implement EndpointOpener")
 		}
-		hostA := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
-		hostB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/b.yaml kubectl exec -it pod --", RawArgv: true}
+		hostA := fixtureKubeHost("/etc/a.yaml")
+		hostB := fixtureKubeHost("/etc/b.yaml")
 		epA := RemoteEndpointTag(hostA)
 		epB := RemoteEndpointTag(hostB)
 		var term desktopTerminal
@@ -5251,7 +5254,7 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 	})
 
 	t.Run("gnu-env-s-distinguishes-defined-empty-from-unset", func(t *testing.T) {
-		host := config.Host{Name: "podbox", Transport: "/opt/homebrew/bin/genv -S 'kubectl --namespace ${AX_R33_NS} exec -it pod --'", RawArgv: true}
+		host := config.Host{Name: "podbox", Transport: "/opt/homebrew/bin/genv -S " + testcmd.Arg("kubectl --namespace ${AX_R33_NS} exec -it pod --"), RawArgv: true}
 		fields, _, err := host.TransportFields(true)
 		if err != nil {
 			t.Fatal(err)
@@ -5294,7 +5297,7 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 	})
 
 	t.Run("gnu-env-s-single-quote-escapes-and-failed-split-unverified", func(t *testing.T) {
-		hQuote := config.Host{Name: "podbox", Transport: `env -S "kubectl --context='it\\'s' --user='a\\\\b' exec -it pod --"`, RawArgv: true}
+		hQuote := config.Host{Name: "podbox", Transport: "env -S " + testcmd.Arg(`kubectl --context='it\'s' --user='a\\b' exec -it pod --`), RawArgv: true}
 		fieldsQ, _, err := hQuote.TransportFields(true)
 		if err != nil {
 			t.Fatal(err)
@@ -5304,7 +5307,7 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 			t.Fatalf("expected GNU env -S single-quote escapes to parse %q, got %q", wantQ, gotQ)
 		}
 
-		hBad := config.Host{Name: "podbox", Transport: "env -S 'kubectl --context=$BAD exec -it pod --'", RawArgv: true}
+		hBad := config.Host{Name: "podbox", Transport: "env -S " + testcmd.Arg("kubectl --context=$BAD exec -it pod --"), RawArgv: true}
 		epBad := RemoteEndpointTag(hBad)
 		ps := []Pane{{ID: "%1", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: epBad}}
 		unvTmux, _ := inspectTmuxForegroundBatchStatusForConfig(ps, []string{"/dev/ttys999"}, map[string]bool{"claude": true}, nil, []config.Host{hBad})
@@ -5321,7 +5324,7 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 func TestCodexRoundThirtyFourHardeningMux(t *testing.T) {
 	t.Run("platform-env-s-empty-var-and-genv-endpoint-pinning", func(t *testing.T) {
 		t.Setenv("AX_R34_OPT", "")
-		sshEnv := config.Host{Name: "box", Transport: "/usr/bin/env -S 'ssh -t ${AX_R34_OPT} box'"}
+		sshEnv := config.Host{Name: "box", Transport: "/usr/bin/env -S " + testcmd.Arg("ssh -t ${AX_R34_OPT} box")}
 		fields, _, ok := ResolveHostTransport(sshEnv, "")
 		if !ok {
 			t.Fatal("expected ResolveHostTransport to succeed for /usr/bin/env -S")
@@ -5338,7 +5341,7 @@ func TestCodexRoundThirtyFourHardeningMux(t *testing.T) {
 			}
 		}
 
-		genvHost := config.Host{Name: "podbox", Transport: "/opt/homebrew/bin/genv -S 'kubectl --context=${AX_R34_CTX} exec -it pod --'", RawArgv: true}
+		genvHost := config.Host{Name: "podbox", Transport: "/opt/homebrew/bin/genv -S " + testcmd.Arg("kubectl --context=${AX_R34_CTX} exec -it pod --"), RawArgv: true}
 		if !HostTransportUsesDynamicEnv(genvHost) {
 			t.Fatal("expected /opt/homebrew/bin/genv -S to report HostTransportUsesDynamicEnv=true")
 		}
@@ -5524,15 +5527,15 @@ func TestCodexRoundThirtyFiveHardeningMux(t *testing.T) {
 
 	t.Run("zellij-verifies-matching-remote-transport-and-rejects-stale-vim", func(t *testing.T) {
 		sshHost := config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"}
-		kHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
-		kHostB := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/b.yaml kubectl exec -it pod --", RawArgv: true}
+		kHost := fixtureKubeHost("/etc/a.yaml")
+		kHostB := fixtureKubeHost("/etc/b.yaml")
 
 		pSSH := Pane{ID: "s/terminal_1", Locator: "s:tab.1", Tag: "devbox/rem-1", Cmd: "ssh", Start: `/bin/sh -c "exec 'ssh' '-t' 'devbox' ''\''ax'\'' '\''attach'\'' '\''rem-1'\'''"`}
 		if matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(pSSH, pSSH.Cmd, pSSH.Start, "devbox/rem-1", []config.Host{sshHost}); !matched || unv {
 			t.Fatalf("expected live Zellij SSH attach pane to match devbox/rem-1, got matched=%v unv=%v", matched, unv)
 		}
 
-		pKube := Pane{ID: "s/terminal_2", Locator: "s:tab.2", Tag: "podbox/rem-1", Cmd: "kubectl", Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=/etc/a.yaml' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`}
+		pKube := Pane{ID: "s/terminal_2", Locator: "s:tab.2", Tag: "podbox/rem-1", Cmd: "kubectl", Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=` + fixtureAbs("/etc/a.yaml") + `' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`}
 		if matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(pKube, pKube.Cmd, pKube.Start, "podbox/rem-1", []config.Host{kHost}); !matched || unv {
 			t.Fatalf("expected live Zellij kubectl attach pane to match podbox/rem-1, got matched=%v unv=%v", matched, unv)
 		}
@@ -5634,7 +5637,8 @@ func TestCodexRoundThirtySixHardeningMux(t *testing.T) {
 
 	t.Run("zellij-sh-c-launch-matches-and-diverged-pane-command-rejected", func(t *testing.T) {
 		sshHost := config.Host{Name: "devbox", Transport: "ssh -t devbox", Shell: "posix"}
-		kHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
+		kHost := fixtureKubeHost("/etc/a.yaml")
+		kubeStart := `/bin/sh -c 'env' 'KUBECONFIG=` + fixtureAbs("/etc/a.yaml") + `' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`
 		realStart := `/bin/sh -c 'ssh' '-t' 'devbox' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`
 
 		if matched, unv, bin := zellijPaneMatchesRemoteTransportStatus(Pane{ID: "s/terminal_1", Tag: "devbox/rem-1"}, "", realStart, "devbox/rem-1", []config.Host{sshHost}); !matched || unv || bin != "ssh" {
@@ -5646,13 +5650,13 @@ func TestCodexRoundThirtySixHardeningMux(t *testing.T) {
 		if matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(Pane{ID: "s/terminal_1", Tag: "devbox/rem-1", Cmd: "sh"}, "/bin/sh", `'ssh' '-t' 'devbox' ''\''ax'\''' ''\''attach'\''' ''\''rem-1'\'''`, "devbox/rem-1", []config.Host{sshHost}); matched || unv {
 			t.Fatalf("expected idle sh without /bin/sh -c launch not to match, got matched=%v unv=%v", matched, unv)
 		}
-		if matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(Pane{ID: "s/terminal_2", Tag: "podbox/rem-1", Cmd: "kubectl"}, "kubectl logs pod", `/bin/sh -c 'env' 'KUBECONFIG=/etc/a.yaml' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`, "podbox/rem-1", []config.Host{kHost}); matched || unv {
+		if matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(Pane{ID: "s/terminal_2", Tag: "podbox/rem-1", Cmd: "kubectl"}, "kubectl logs pod", kubeStart, "podbox/rem-1", []config.Host{kHost}); matched || unv {
 			t.Fatalf("expected Zellij pane running kubectl logs not to match attach rem-1, got matched=%v unv=%v", matched, unv)
 		}
 		if matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(Pane{ID: "s/terminal_3", Tag: "devbox/rem-1", Cmd: "ssh"}, `'ssh' '-t' 'devbox' ''\''ax'\''' ''\''attach'\''' ''\''rem-2'\'''`, realStart, "devbox/rem-1", []config.Host{sshHost}); matched || unv {
 			t.Fatalf("expected Zellij pane running ssh attach rem-2 not to match rem-1, got matched=%v unv=%v", matched, unv)
 		}
-		if matched, unv, bin := zellijPaneMatchesRemoteTransportStatus(Pane{ID: "s/terminal_4", Tag: "podbox/rem-1", Cmd: "kubectl"}, `'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`, `/bin/sh -c 'env' 'KUBECONFIG=/etc/a.yaml' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`, "podbox/rem-1", []config.Host{kHost}); !matched || unv || bin != "kubectl" {
+		if matched, unv, bin := zellijPaneMatchesRemoteTransportStatus(Pane{ID: "s/terminal_4", Tag: "podbox/rem-1", Cmd: "kubectl"}, `'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`, kubeStart, "podbox/rem-1", []config.Host{kHost}); !matched || unv || bin != "kubectl" {
 			t.Fatalf("expected Zellij pane with matching foreground kubectl and env start to match, got matched=%v unv=%v bin=%q", matched, unv, bin)
 		}
 	})
@@ -5832,7 +5836,7 @@ func TestCodexRoundThirtySixHardeningMux(t *testing.T) {
 
 func TestCodexRoundThirtySevenHardeningMux(t *testing.T) {
 	t.Run("zellij-env-wrapped-transport-empty-start-marks-unverified", func(t *testing.T) {
-		kHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=/etc/a.yaml kubectl exec -it pod --", RawArgv: true}
+		kHost := fixtureKubeHost("/etc/a.yaml")
 		matched, unv, _ := zellijPaneMatchesRemoteTransportStatus(
 			Pane{ID: "s/terminal_1", Tag: "podbox/rem-1", Cmd: "kubectl"},
 			`'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'`,

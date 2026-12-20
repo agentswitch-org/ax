@@ -34,9 +34,8 @@ func (herdr) HasWindows() bool { return true }
 func (h herdr) scope() string  { return "herdr:" + h.socket }
 
 func (h herdr) call(method string, params herdrParams, result any) error {
-	if runtime.GOOS == "windows" {
-		return fmt.Errorf("the Herdr adapter requires a Unix socket")
-	}
+	// Active still gates automatic discovery. For an explicit socket, let
+	// net.DialTimeout determine AF_UNIX support (including modern Windows).
 	if h.socket == "" {
 		return fmt.Errorf("Herdr socket is unavailable; run ax in a Herdr TUI pane")
 	}

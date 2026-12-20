@@ -691,30 +691,54 @@ func TestPeerRelayReplacementDoesNotClearNewSnapshot(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	peerSvc := service.New(service.Options{
-		LoadConfig: func() (config.Config, error) { return config.Config{NodeID: "peer-node-1"}, nil },
-		Mux:        mux.New("none"),
-		LocalOnly:  true,
-		IndexSessions: func(config.Config) []session.Session {
-			return []session.Session{{Details: session.Details{ID: "stay-alive", Harness: "claude"}}}
-		},
-		PollInterval: 100 * time.Millisecond,
-	})
-
-	a1, _ := relayagent.New(relayagent.Options{ServerURL: ts.URL, Name: "laptop-a", Token: "named-peer-secret", Service: peerSvc, Log: io.Discard})
-	a2, _ := relayagent.New(relayagent.Options{ServerURL: ts.URL, Name: "laptop-a", Token: "named-peer-secret", Service: peerSvc, Log: io.Discard})
-
-	ctx1, cancel1 := context.WithCancel(context.Background())
-	go func() { _ = a1.Run(ctx1) }()
-	time.Sleep(250 * time.Millisecond)
-
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	go func() { _ = a2.Run(ctx2) }()
-	time.Sleep(250 * time.Millisecond)
-
-	cancel1()
-	time.Sleep(300 * time.Millisecond)
+	// An online handshake precedes the first inventory. Observe distinct
+	// reports so the original peer cannot satisfy the replacement check.
+	start := func(sessionID string) context.CancelFunc {
+		t.Helper()
+		peerSvc := service.New(service.Options{
+			LoadConfig: func() (config.Config, error) { return config.Config{NodeID: "peer-node-1"}, nil },
+			Mux:        mux.New("none"),
+			LocalOnly:  true,
+			IndexSessions: func(config.Config) []session.Session {
+				return []session.Session{{Details: session.Details{ID: sessionID, Harness: "claude"}}}
+			},
+			PollInterval: 100 * time.Millisecond,
+		})
+		a, err := relayagent.New(relayagent.Options{ServerURL: ts.URL, Name: "laptop-a", Token: "named-peer-secret", Service: peerSvc, Log: io.Discard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = a.Run(ctx)
+		}()
+		stop := func() { cancel(); <-done }
+		t.Cleanup(stop)
+		return stop
+	}
+	awaitReport := func(id string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			snap, err := serverSvc.Snapshot(t.Context(), service.ListOptions{IncludeArchived: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snap.PeerStatus["laptop-a"] == "online" && len(snap.Sessions) == 1 && snap.Sessions[0].Key == "laptop-a/"+id {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("never received report for %s", id)
+	}
+	stopFirst := start("old")
+	awaitReport("old")
+	stopSecond := start("stay-alive")
+	defer stopSecond()
+	awaitReport("stay-alive")
+	stopFirst()
 
 	snap, err := serverSvc.Snapshot(context.Background(), service.ListOptions{IncludeArchived: true})
 	if err != nil {

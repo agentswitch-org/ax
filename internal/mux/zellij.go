@@ -400,7 +400,7 @@ func (zellij) inventoryWithConfigAndHosts(cfg config.Config, hosts []config.Host
 				continue
 			}
 			command := p.Command
-			if args, err := shell.Split(command); err == nil && len(args) > 0 {
+			if args, err := shell.SplitPosix(command); err == nil && len(args) > 0 {
 				command = filepath.Base(args[0])
 			}
 			start := p.Start
@@ -546,7 +546,8 @@ func zellijPaneMatchesRemoteTransportStatus(pane Pane, rawCmd, rawStart, agent s
 	rawStart = strings.TrimSpace(rawStart)
 	var cmdArgs []string
 	if rawCmd != "" {
-		if parsed, err := shell.Split(rawCmd); err == nil && len(parsed) > 0 {
+		// Zellij reports sh command text, not a native Windows command line.
+		if parsed, err := shell.SplitPosix(rawCmd); err == nil && len(parsed) > 0 {
 			cmdArgs = parsed
 		} else {
 			cmdArgs = strings.Fields(rawCmd)
