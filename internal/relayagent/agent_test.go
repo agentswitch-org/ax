@@ -725,7 +725,9 @@ func TestPeerRelayReplacementDoesNotClearNewSnapshot(t *testing.T) {
 
 	// An online handshake precedes the first inventory. Observe distinct
 	// reports so the original peer cannot satisfy the replacement check.
-	start := func(sessionID string) context.CancelFunc {
+	// Each fixture represents one connection. A reconnect by the old agent
+	// would legitimately replace its successor while the new report is built.
+	start := func(sessionID string) <-chan struct{} {
 		t.Helper()
 		peerSvc := service.New(service.Options{
 			LoadConfig: func() (config.Config, error) { return config.Config{NodeID: "peer-node-1"}, nil },
@@ -744,11 +746,12 @@ func TestPeerRelayReplacementDoesNotClearNewSnapshot(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			_ = a.Run(ctx)
+			if connected, err := relayagent.RunOnceForTest(a, ctx); !connected && ctx.Err() == nil {
+				t.Errorf("connect %s: %v", sessionID, err)
+			}
 		}()
-		stop := func() { cancel(); <-done }
-		t.Cleanup(stop)
-		return stop
+		t.Cleanup(func() { cancel(); <-done })
+		return done
 	}
 	awaitReport := func(id string) {
 		t.Helper()
@@ -765,12 +768,15 @@ func TestPeerRelayReplacementDoesNotClearNewSnapshot(t *testing.T) {
 		}
 		t.Fatalf("never received report for %s", id)
 	}
-	stopFirst := start("old")
+	firstDone := start("old")
 	awaitReport("old")
-	stopSecond := start("stay-alive")
-	defer stopSecond()
+	start("stay-alive")
 	awaitReport("stay-alive")
-	stopFirst()
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replaced connection did not close")
+	}
 
 	snap, err := serverSvc.Snapshot(context.Background(), service.ListOptions{IncludeArchived: true})
 	if err != nil {

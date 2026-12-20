@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
@@ -34,11 +35,24 @@ func (f *fakeMux) MoveWindow(string, string) error { return nil }
 func (f *fakeMux) CloseWindow(string) error        { return nil }
 func (f *fakeMux) Retag(string) error              { return nil }
 
-func windowActionPicker(mx mux.Multiplexer) *picker {
+func windowActionPicker(t *testing.T, mx mux.Multiplexer) *picker {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := inputPicker()
 	p.mx = mx
 	p.Meta = map[string]view.RowMeta{}
 	p.reindexReady = make(chan HostUpdate, 1)
+	// Opening a Target starts an async reindex. Join it before restoring
+	// XDG_STATE_HOME so first-seen markers cannot land in the next test.
+	t.Cleanup(func() {
+		if p.reindexInFlight {
+			select {
+			case <-p.reindexReady:
+			case <-time.After(3 * time.Second):
+				t.Error("window action reindex did not finish")
+			}
+		}
+	})
 	p.recompute()
 	return p
 }
@@ -68,7 +82,7 @@ func TestPlacementHints(t *testing.T) {
 
 func TestWindowActionsCursorFallback(t *testing.T) {
 	mx := &fakeMux{open: map[string]bool{}}
-	p := windowActionPicker(mx)
+	p := windowActionPicker(t, mx)
 	p.cursor = 2
 
 	var openGot []session.Session
@@ -91,7 +105,7 @@ func TestWindowActionsCursorFallback(t *testing.T) {
 
 func TestOpenWindowsMarkedSet(t *testing.T) {
 	mx := &fakeMux{open: map[string]bool{}}
-	p := windowActionPicker(mx)
+	p := windowActionPicker(t, mx)
 	p.marks["a"] = true
 	p.marks["c"] = true
 
@@ -114,13 +128,13 @@ func TestOpenWindowsMarkedSet(t *testing.T) {
 }
 
 func TestWindowActionsNilCallback(t *testing.T) {
-	p := windowActionPicker(&fakeMux{open: map[string]bool{}})
+	p := windowActionPicker(t, &fakeMux{open: map[string]bool{}})
 	p.OnOpenWindows = nil
 	p.dispatch(keys.OpenWin)
 }
 
 func TestOpenWindowsUsesRefreshedSnapshot(t *testing.T) {
-	p := windowActionPicker(nil)
+	p := windowActionPicker(t, nil)
 	p.reindexReady = nil
 	called := false
 	p.OnOpenWindows = func(cfg config.Config, picked, sessions []session.Session, _ map[string]mux.Location) (int, error) {
@@ -152,7 +166,7 @@ func ids(ss []session.Session) []string {
 }
 
 func TestOpenWindowsReportsPartialFailureWithoutRescanning(t *testing.T) {
-	p := windowActionPicker(nil)
+	p := windowActionPicker(t, nil)
 	p.reindexReady = nil
 	p.marks["a"], p.marks["c"] = true, true
 	p.OnOpenWindows = func(_ config.Config, sel, _ []session.Session, _ map[string]mux.Location) (int, error) {
@@ -179,8 +193,7 @@ func (*movePickerMux) Inventory() (mux.Inventory, error) {
 
 func TestMoveWindowFailuresRemainVisible(t *testing.T) {
 	mx := &movePickerMux{}
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	p := windowActionPicker(mx)
+	p := windowActionPicker(t, mx)
 	p.reindexReady = nil
 	p.marks["a"], p.marks["c"] = true, true
 	out, err := os.CreateTemp(t.TempDir(), "terminal")
