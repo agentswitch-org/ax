@@ -157,6 +157,33 @@ func TestPeerGraphOneHopMergesSessionsAndLocations(t *testing.T) {
 	}
 }
 
+func TestConnectionKindUsesActualTransport(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) {
+			return config.Config{Mux: "none", Hosts: []config.Host{
+				{Name: "box", Transport: "ssh -J jump box"},
+				{Name: "worker", Transport: "work-command worker", RawArgv: true},
+			}}, nil
+		},
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			return wire.Report{SchemaVersion: wire.SchemaVersion}, nil
+		},
+	})
+	conns, err := svc.ListConnections(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, c := range conns {
+		got[c.Name] = c.Kind
+	}
+	if got["local"] != "local" || got["box"] != "ssh" || got["worker"] != "custom" {
+		t.Fatalf("connection kinds: %v", got)
+	}
+}
+
 func TestPeerLocationMuxBeforeHostQualification(t *testing.T) {
 	for _, tc := range []struct {
 		backend, instance, want string

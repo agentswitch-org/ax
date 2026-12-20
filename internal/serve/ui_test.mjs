@@ -73,6 +73,115 @@ test("mobile media stays inside AgentSwitch with retry, zoom and a way back", as
   assert.match(element("lb-status").textContent, /unavailable/);
 });
 
+async function settingsFixture(t, tab = "connections") {
+  const { S, MOBILE_MQ } = await import("./ui/js/state.js");
+  const { openSettingsModal, renderSettingsModal } = await import("./ui/js/modals.js");
+  const prior = { ...S }, mobile = MOBILE_MQ.matches, oldWindow = globalThis.window;
+  t.after(() => {
+    S.modal?.requests?.abort();
+    Object.assign(S, prior);
+    MOBILE_MQ.matches = mobile;
+    globalThis.window = oldWindow;
+  });
+  MOBILE_MQ.matches = true;
+  globalThis.window = { ...oldWindow, location: new URL("https://example.org/") };
+  S.snap = { mux: "none", hosts: ["local", "peer", "alias"], peer_status: { peer: "online", alias: "duplicate" },
+    sessions: [{ host: "peer", state: "live" }], version: "v1.2.3" };
+  const shell = { addEventListener(k, f) { this[k] = f; } };
+  const pane = { dataset: { tab }, scrollTop: 0 };
+  const bd = { querySelector: s => s === ".set-shell" ? shell : s === ".set-pane" ? pane : bd,
+    querySelectorAll: () => [], addEventListener() {}, focus() {} };
+  t.mock.method(document, "getElementById", id => id === "modal-backdrop" ? bd : null);
+  const requests = [];
+  t.mock.method(globalThis, "fetch", (path, { signal }) => new Promise(resolve => requests.push({ path, signal, resolve })));
+  openSettingsModal(tab);
+  const reply = async (i, body, status = 200) => {
+    requests[i].resolve(Response.json(body, { status }));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const click = (id, dataset = {}) => shell.click({ target: { closest: s => s === "button" ? { id, dataset, getAttribute: () => null } : null } });
+  return { S, bd, pane, requests, reply, click, renderSettingsModal };
+}
+
+test("Settings never guesses SSH or counts the web server as a computer", async t => {
+  const { bd, requests, reply, click } = await settingsFixture(t);
+  assert.equal(requests[0].path, "/api/v1/hosts");
+  assert.match(bd.innerHTML, /1 live Session/);
+  assert.doesNotMatch(bd.innerHTML, /SSH|alias|This server|Add a computer/);
+  await reply(0, { error: "internal relay error" }, 503);
+  assert.match(bd.innerHTML, /last known status/);
+  assert.doesNotMatch(bd.innerHTML, /SSH|relay|alias/);
+  const refresh = click("set-conn-refresh");
+  await reply(1, { relay_enabled: true, connections: [
+    { name: "local", kind: "local", status: "gateway" },
+    { name: "peer", kind: "relay", status: "online", os: "darwin", mux: "composite", live_sessions: 2, harnesses: ["pi", "<test>"] },
+    { name: "other", kind: "ssh", status: "offline", os: "linux", live_sessions: 0 },
+  ] });
+  await refresh;
+  assert.match(bd.innerHTML, /1 of 2 online/);
+  assert.match(bd.innerHTML, /macOS · 2 live Sessions/);
+  assert.match(bd.innerHTML, /Pi, &lt;test&gt;/);
+  assert.match(bd.innerHTML, /peer connects to the server/);
+  assert.match(bd.innerHTML, /SSH from the server/);
+  assert.match(bd.innerHTML, /<details[^>]+id="set-setup"[\s\S]*ax connect https:\/\/example.org/);
+  assert.doesNotMatch(bd.innerHTML, /<test>|relay|1-hop|darwin|composite|gateway|0 live Sessions|Verified/i);
+});
+
+test("connection checks survive a redraw, report failure and ignore a replaced computer", async t => {
+  const { bd, requests, reply, click, pane } = await settingsFixture(t);
+  const inventory = node_id => ({ connections: [{ name: "peer", kind: "relay", status: "online", node_id }] });
+  await reply(0, inventory("first"));
+  pane.scrollTop = 81;
+  const check = () => click("conn-check-peer", { checkHost: "peer" });
+  const slow = check();
+  assert.match(bd.innerHTML, /Checking…/);
+  const refresh = click("set-conn-refresh");
+  await reply(2, inventory("first"));
+  await refresh;
+  await check();
+  assert.deepEqual(requests.map(r => r.path), ["/api/v1/hosts", "/api/v1/hosts/peer/check", "/api/v1/hosts"]);
+  await reply(1, { host: "peer", online: false, error: "connection timed out" });
+  await slow;
+  assert.match(bd.innerHTML, /0 of 1 online/);
+  assert.match(bd.innerHTML, /Retry connection to peer/);
+  assert.match(bd.innerHTML, /timed out/);
+  const retry = check();
+  await reply(3, { host: "peer", online: true, latency_ms: 375, home: "/private/path" });
+  await retry;
+  assert.match(bd.innerHTML, /1 of 1 online/);
+  assert.match(bd.innerHTML, /375 ms/);
+  assert.doesNotMatch(bd.innerHTML, /private|timed out|Retry connection/);
+  const late = check(), replace = click("set-conn-refresh");
+  await reply(5, inventory("second"));
+  await replace;
+  await reply(4, { host: "peer", online: true, node_id: "first", latency_ms: 250 });
+  await late;
+  assert.doesNotMatch(bd.innerHTML, /250 ms|375 ms|Checking…/);
+  assert.equal(pane.scrollTop, 81);
+});
+
+test("Settings distinguishes a server sign-in, device themes and About from connection setup", async t => {
+  const { S, bd, click, reply, renderSettingsModal } = await settingsFixture(t, "general");
+  S.authRequired = true;
+  S.authIdentity = { provider: "header", subject: "person" };
+  S.webTheme = { profiles: [{ id: "day", name: "Paper", built_in: true, appearance: "light" },
+    { id: "night", name: "Ink", built_in: true, appearance: "dark" }] };
+  S.themeAuto = true;
+  S.themeRandom = false;
+  await reply(0, { connections: [{ kind: "local", name: "local", status: "gateway", os: "linux" }] });
+  assert.match(bd.innerHTML, /Signed in through your server/);
+  assert.match(bd.innerHTML, /No computers connected/);
+  await click("", { setTab: "appearance" });
+  assert.match(bd.innerHTML, /role="switch" aria-checked="true"/);
+  assert.match(bd.innerHTML, /id="set-theme-light"[^>]*><option value="day" selected>Paper/);
+  assert.match(bd.innerHTML, /id="set-theme-dark"[^>]*><option value="night" selected>Ink/);
+  S.modal.tab = "about";
+  renderSettingsModal();
+  assert.match(bd.innerHTML, /AgentSwitch[\s\S]*v1.2.3/);
+  assert.match(bd.innerHTML, /example.org[\s\S]*Linux/);
+  assert.doesNotMatch(bd.innerHTML, /Layer-3|gateway|relay|1-hop|config.toml/i);
+});
+
 test("New Session retries a timed-out check without using directory suggestions as a launch gate", async t => {
   const { S } = await import("./ui/js/state.js");
   const { verifyNewSessionHost, browseNewSessionDirs } = await import("./ui/js/modals.js");

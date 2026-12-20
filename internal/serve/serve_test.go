@@ -381,7 +381,7 @@ func TestWebUITaxonomyPurge(t *testing.T) {
 
 func TestServeModularJSAssets(t *testing.T) {
 	srv, _, _, _ := newTestServer(t, false)
-	for _, p := range []string{"/assets/js/main.js", "/assets/js/state.js", "/assets/js/locations.js", "/assets/js/sessions.js", "/assets/js/target.js", "/assets/js/modals.js", "/assets/js/events.js"} {
+	for _, p := range []string{"/assets/js/main.js", "/assets/js/state.js", "/assets/js/locations.js", "/assets/js/sessions.js", "/assets/js/target.js", "/assets/js/modals.js", "/assets/js/settings.js", "/assets/js/events.js"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest("GET", p, nil))
 		if rec.Code != http.StatusOK {

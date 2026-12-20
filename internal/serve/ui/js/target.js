@@ -1957,7 +1957,7 @@ export function renderTargetBar() {
   const moreDeskBtn = !!activeSess
     ? `<button type="button" class="target-icon-btn" id="tb-sess-more" title="Session & Target actions" aria-label="Session and Target actions">⋯</button>`
     : "";
-  const settingsBtn = `<button type="button" class="target-icon-btn tb-settings-btn" id="tb-settings" title="Settings & themes" aria-label="Settings">${settingsIconSVG()}</button>`;
+  const settingsBtn = `<button type="button" class="target-icon-btn tb-settings-btn" id="tb-settings" title="Settings" aria-label="Settings">${settingsIconSVG()}</button>`;
 
   const hasTools = !!(forkBtn || traceBtn || splitBtns || zoomBadge || layoutBtn || moreDeskBtn);
   const rightEl = $("term-bar-right");
@@ -2204,7 +2204,7 @@ export function openMobileTargetMenu() {
     <button type="button" class="mob-sheet-row" data-mt-act="settings">
       <span class="mob-sheet-ico">${settingsIconSVG()}</span>
       <span class="mob-sheet-lbl">Settings</span>
-      <span class="mob-sheet-dim">${esc(axVersion())} ›</span>
+      <span class="mob-sheet-dim">›</span>
     </button>
   </div>`);
 

@@ -9,6 +9,7 @@ initThemeAndViewport(
   () => {
     if (S.target) renderTargetCanvas();
     recomputeAndRender();
+    if (S.modal?.type === "settings") renderSettingsModal();
   },
   () => {
     applyTermTheme();

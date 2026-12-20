@@ -1613,13 +1613,15 @@ func (s *Service) ListConnections(ctx context.Context) ([]ConnectionInfo, error)
 		if st == "" {
 			st = "checking"
 		}
-		kind := "ssh"
+		kind := "custom"
 		source := "config"
 		if s.isRelayHost(cfg, name) {
 			kind = "relay"
 			if !configuredRelay[name] && !configuredSSH[name] {
 				source = "dynamic"
 			}
+		} else if _, ssh, err := h.TransportFields(false); err == nil && ssh {
+			kind = "ssh"
 		}
 
 		ci := ConnectionInfo{
