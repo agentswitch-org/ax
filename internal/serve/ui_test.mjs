@@ -13,6 +13,76 @@ const { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } = awa
 
 const user = (text, second) => ({ Role: "user", Text: text, Time: new Date(second * 1000).toISOString() });
 
+test("New Session retries a timed-out check without using directory suggestions as a launch gate", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { verifyNewSessionHost, browseNewSessionDirs } = await import("./ui/js/modals.js");
+  const old = S.modal;
+  t.after(() => { S.modal = old; });
+  const bd = { querySelector: () => bd, querySelectorAll: () => [], addEventListener() {}, focus() {} };
+  t.mock.method(document, "getElementById", id => id === "modal-backdrop" ? bd : null);
+  const paths = [];
+  const timeout = { online: false, error: "connection timed out" };
+  const responses = [timeout, { online: true, harnesses: ["pi"], recent_dirs: ["/work"] }, timeout, timeout, timeout];
+  t.mock.method(globalThis, "fetch", async path => {
+    paths.push(path);
+    return Response.json(responses.shift());
+  });
+  const m = S.modal = {
+    type: "new_session", hostSeq: 0, dirBrowseSeq: 0, fields: ["host", "harness", "dir", "launch"],
+    cursor: 0, mode: "normal", values: { host: "mac", dir: "/work", harness: "pi" }, dirTouched: true,
+    dirChoices: [], browsedDirs: [], modelsByHarness: {},
+  };
+  await verifyNewSessionHost(m, "mac", false);
+  assert.deepEqual(paths, ["/api/v1/hosts/mac/check", "/api/v1/hosts/mac/check"]);
+  assert.equal(m.hostState.status, "online");
+  await browseNewSessionDirs(m, "/work", false);
+  assert.equal(m.hostState.status, "online");
+  assert.equal(m.dirBrowsing, false);
+  assert.match(m.dirError, /type a path/);
+  assert.ok(m.dirChoices.includes("/work"));
+  assert.equal(m.values.dir, "/work");
+  assert.doesNotMatch(bd.innerHTML, /id="ns-launch"[^>]*disabled/);
+  await verifyNewSessionHost(m, "mac", false);
+  assert.equal(paths.length, 5);
+  assert.equal(m.hostState.status, "offline");
+  assert.match(bd.innerHTML, /id="ns-retry"/);
+  assert.match(bd.innerHTML, /id="ns-launch"[^>]*disabled/);
+});
+
+test("New Session cancels old host requests and ignores late paths across a switch", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { verifyNewSessionHost, browseNewSessionDirs } = await import("./ui/js/modals.js");
+  const old = S.modal;
+  t.after(() => { S.modal = old; });
+  const bd = { querySelector: () => bd, querySelectorAll: () => [], addEventListener() {}, focus() {} };
+  t.mock.method(document, "getElementById", id => id === "modal-backdrop" ? bd : null);
+  const requests = [];
+  t.mock.method(globalThis, "fetch", (path, { signal }) => new Promise(resolve => requests.push({ path, signal, resolve })));
+  const m = S.modal = {
+    type: "new_session", hostSeq: 0, dirBrowseSeq: 0, fields: ["host", "harness", "dir", "launch"],
+    cursor: 0, mode: "normal", values: { host: "mac", dir: "/old-home", harness: "pi", target: "old" },
+    hostState: { status: "online", home: "/old-home" }, selectedLocation: { host: "mac" },
+    dirChoices: ["/old-home"], browsedDirs: [], modelsByHarness: {},
+  };
+  const dirs = browseNewSessionDirs(m, "/old-home", false);
+  const first = verifyNewSessionHost(m, "first", true);
+  assert.ok(requests[0].signal.aborted);
+  assert.ok(!m.dirChoices.includes("/old-home"));
+  assert.equal(m.selectedLocation, null);
+  assert.equal(m.values.target, "");
+  const second = verifyNewSessionHost(m, "second", true);
+  assert.ok(requests[1].signal.aborted);
+  requests[2].resolve(Response.json({ online: true, home: "/second", harnesses: ["pi"] }));
+  await second;
+  requests[0].resolve(Response.json({ online: true, dirs: ["/old-home/late"] }));
+  requests[1].resolve(Response.json({ online: false, error: "connection timed out" }));
+  await Promise.all([dirs, first]);
+  assert.equal(requests.length, 3);
+  assert.equal(m.hostState.status, "online");
+  assert.equal(m.values.dir, "/second");
+  assert.deepEqual(m.browsedDirs, []);
+});
+
 test("pending UI actions coalesce identical requests, not other hosts or values", async t => {
   const { api } = await import("./ui/js/state.js");
   const status = { textContent: "" };

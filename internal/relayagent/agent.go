@@ -239,9 +239,10 @@ func (a *Agent) runOnce(ctx context.Context) (bool, error) {
 	dialer := a.opts.Dialer
 	if dialer == nil {
 		dialer = &websocket.Dialer{
-			Proxy:            http.ProxyFromEnvironment,
-			HandshakeTimeout: 15 * time.Second,
-			TLSClientConfig:  a.tlsCfg,
+			Proxy:             http.ProxyFromEnvironment,
+			HandshakeTimeout:  15 * time.Second,
+			TLSClientConfig:   a.tlsCfg,
+			EnableCompression: true,
 		}
 		if strings.HasPrefix(a.wsURL, "ws://") && !a.opts.InsecureHTTP {
 			dialer.NetDialContext = loopbackVerifiedDialContext
@@ -319,14 +320,8 @@ func (a *Agent) runOnce(ctx context.Context) (bool, error) {
 	}
 	fmt.Fprintf(a.log, "ax connect: connected to %s as host %q\n", a.wsURL, welcome.Name)
 
-	go func() {
-		rctx, rcancel := context.WithTimeout(sessCtx, 15*time.Second)
-		defer rcancel()
-		if rep, rErr := a.opts.Service.BuildLocalReport(rctx); rErr == nil {
-			_ = conn.SendReport(rep)
-		}
-	}()
-
+	// Subscribe sends an initial snapshot. A separate startup report would
+	// duplicate the entire inventory and could arrive after a newer update.
 	go a.pushReportsLoop(sessCtx, conn)
 	go a.sweepIdleTransfersLoop(sessCtx)
 
@@ -418,9 +413,13 @@ func (a *Agent) pushReportsLoop(ctx context.Context, conn *peerlink.Conn) {
 			return
 		case <-conn.Done():
 			return
-		case _, ok := <-evCh:
+		case ev, ok := <-evCh:
 			if !ok {
 				return
+			}
+			if ev.Type == service.EventSnapshot && debounce == nil {
+				push()
+				continue
 			}
 			if debounce == nil {
 				debounce = time.NewTimer(250 * time.Millisecond)
@@ -515,7 +514,9 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		if err := validateLocalSessionID(req.SessionID, false); err != nil {
 			return nil, err
 		}
-		turns, ls, err := svc.ReadTurns(ctx, req.SessionID, req.Limit, req.IncludeTools, !req.HistoryOnly)
+		turns, ls, err := svc.ReadTurnsWithOptions(ctx, req.SessionID, service.TurnOptions{
+			Limit: req.Limit, IncludeTools: req.IncludeTools, IncludeStatus: !req.HistoryOnly, TraceSummary: req.TraceSummary,
+		})
 		if err != nil {
 			return nil, rpcErr(err)
 		}

@@ -892,6 +892,45 @@ func (s *Service) TurnsWithStatus(ctx context.Context, id string, limit int, inc
 }
 
 func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTools, includeStatus bool) ([]session.Turn, session.LiveStatus, error) {
+	return s.ReadTurnsWithOptions(ctx, id, TurnOptions{Limit: limit, IncludeTools: includeTools, IncludeStatus: includeStatus})
+}
+
+type TurnOptions struct {
+	Limit         int
+	IncludeTools  bool
+	IncludeStatus bool
+	TraceSummary  bool
+}
+
+// ReadTurnsWithOptions applies the projection at the owner, before relay
+// serialization, and also handles local reads, SSH and older connectors.
+func (s *Service) ReadTurnsWithOptions(ctx context.Context, id string, opts TurnOptions) ([]session.Turn, session.LiveStatus, error) {
+	turns, ls, err := s.readTurns(ctx, id, opts)
+	if err == nil && opts.TraceSummary {
+		// Never modify a cached transcript that a subsequent expansion needs.
+		cloned := false
+		for i, turn := range turns {
+			if !slices.ContainsFunc(turn.Trace, func(item session.TraceItem) bool {
+				return item.Input != "" || item.Output != "" || item.Text != ""
+			}) {
+				continue
+			}
+			if !cloned {
+				turns = slices.Clone(turns)
+				cloned = true
+			}
+			turns[i].Trace = slices.Clone(turn.Trace)
+			for j := range turns[i].Trace {
+				item := &turns[i].Trace[j]
+				item.Input, item.Output, item.Text = "", "", ""
+			}
+		}
+	}
+	return turns, ls, err
+}
+
+func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([]session.Turn, session.LiveStatus, error) {
+	limit, includeTools, includeStatus := opts.Limit, opts.IncludeTools, opts.IncludeStatus
 	if err := ctx.Err(); err != nil {
 		return nil, session.LiveStatus{}, err
 	}
@@ -930,7 +969,8 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 		)
 		if useRelay {
 			var rConn any
-			turns, ls, resolvedID, rConn, tErr = s.relayTurns(ctx, host, targetID, limit, includeTools, includeStatus, relayConn)
+			opts.Limit = limit
+			turns, ls, resolvedID, rConn, tErr = s.relayTurns(ctx, host, targetID, opts, relayConn)
 			ownerConn = rConn
 		} else {
 			if h, ok := findConfiguredHost(cfg, host); ok {
@@ -955,7 +995,8 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 						n = 6
 					}
 					if useRelay {
-						history, _, alias, _, tErr = s.relayTurns(ctx, host, candidate.ID, n, true, false, relayConn)
+						// The legacy Pi screen match needs full trace text before projection.
+						history, _, alias, _, tErr = s.relayTurns(ctx, host, candidate.ID, TurnOptions{Limit: n, IncludeTools: true}, relayConn)
 					} else if ownerTarget != "" {
 						history, _, alias, tErr = peerTurnsResolved(ctx, cfg, host, candidate.ID, n, true)
 					}

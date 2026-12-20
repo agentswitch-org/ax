@@ -113,6 +113,7 @@ type TurnsReq struct {
 	SessionID    string `json:"session_id"`
 	Limit        int    `json:"limit"`
 	IncludeTools bool   `json:"include_tools"`
+	TraceSummary bool   `json:"trace_summary,omitempty"`
 	HistoryOnly  bool   `json:"history_only,omitempty"`
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -243,15 +244,19 @@ func (c *Conn) SendFrameCtx(ctx context.Context, f Frame) error {
 	if len(data) > MaxFrameBytes {
 		return fmt.Errorf("%w: %d bytes (max %d)", ErrFrameTooLarge, len(data), MaxFrameBytes)
 	}
-	deadline := time.Now().Add(defaultWriteWait)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Start the socket's write budget when we own the writer. A previous
+	// slow write must not give the next RPC an already expired deadline.
+	deadline := time.Now().Add(defaultWriteWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	// Only bulk peer traffic benefits from negotiated per-message deflate.
+	c.ws.EnableWriteCompression(len(data) >= 1024 && (f.Type == FrameReport || f.Type == FrameRPCRes))
 	if err := c.ws.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
@@ -268,9 +273,18 @@ func (c *Conn) sendPing() error {
 }
 
 func (c *Conn) ReadFrame() (Frame, error) {
-	_, raw, err := c.ws.ReadMessage()
+	_, reader, err := c.ws.NextReader()
 	if err != nil {
 		return Frame{}, err
+	}
+	// Gorilla's SetReadLimit counts compressed wire bytes. Bound decoded
+	// bytes too, before allocating a JSON frame.
+	raw, err := io.ReadAll(io.LimitReader(reader, MaxFrameBytes+1))
+	if err != nil {
+		return Frame{}, err
+	}
+	if len(raw) > MaxFrameBytes {
+		return Frame{}, ErrFrameTooLarge
 	}
 	var f Frame
 	if err := json.Unmarshal(raw, &f); err != nil {
@@ -434,6 +448,11 @@ func (c *Conn) Run(ctx context.Context) error {
 
 func (c *Conn) dispatchRPC(ctx context.Context, req Frame) {
 	res, err := c.handlers.OnRPC(ctx, req.Method, req.Payload)
+	// The client may have left a chat for New Session during a slow read.
+	// Don't queue its abandoned transcript ahead of the host check.
+	if ctx.Err() != nil {
+		return
+	}
 	out := Frame{Type: FrameRPCRes, ID: req.ID}
 	if err != nil {
 		var re *RPCError
@@ -453,8 +472,8 @@ func (c *Conn) dispatchRPC(ctx context.Context, req Frame) {
 			out.Payload = raw
 		}
 	}
-	if err := c.SendFrame(out); errors.Is(err, ErrFrameTooLarge) {
-		_ = c.SendFrame(Frame{
+	if err := c.SendFrameCtx(ctx, out); errors.Is(err, ErrFrameTooLarge) {
+		_ = c.SendFrameCtx(ctx, Frame{
 			Type:      FrameRPCRes,
 			ID:        req.ID,
 			Error:     err.Error(),

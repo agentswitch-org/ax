@@ -32,6 +32,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
+	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/uistate"
 )
 
@@ -549,8 +550,10 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 30
 	}
-	includeTools := q.Get("tools") != "0" && q.Get("tools") != "false"
-	turns, liveStatus, err := s.svc.ReadTurns(r.Context(), id, limit, includeTools, q.Get("status") != "0")
+	tools := q.Get("tools")
+	turns, liveStatus, err := s.svc.ReadTurnsWithOptions(r.Context(), id, service.TurnOptions{
+		Limit: limit, IncludeTools: tools != "0" && tools != "false", IncludeStatus: q.Get("status") != "0", TraceSummary: tools == "summary",
+	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) && r.Context().Err() == context.Canceled {
 			if rec, ok := w.(*statusRecorder); ok {
@@ -563,19 +566,8 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"id": id}
-	if q.Get("tools") == "summary" {
-		turns = slices.Clone(turns)
-		for i, turn := range turns {
-			if len(turn.Trace) == 0 {
-				continue
-			}
-			resp["trace_summary"] = true
-			turns[i].Trace = slices.Clone(turn.Trace)
-			for j := range turns[i].Trace {
-				item := &turns[i].Trace[j]
-				item.Input, item.Output, item.Text = "", "", ""
-			}
-		}
+	if tools == "summary" && slices.ContainsFunc(turns, func(t session.Turn) bool { return len(t.Trace) > 0 }) {
+		resp["trace_summary"] = true
 	}
 	resp["turns"] = turns
 	if canonical := s.svc.CanonicalSessionKey(id); canonical != "" && canonical != id {

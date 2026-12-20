@@ -31,6 +31,10 @@ function containSheetKeys(event) {
 
 export function closeModal() {
   const prev = S.modal;
+  if (prev?.type === "new_session") {
+    prev.hostCheck?.abort();
+    cancelDirectoryBrowse(prev);
+  }
   S.modal = null;
   $("modal-backdrop").hidden = true;
   $("modal-backdrop")._sheet = null;
@@ -873,16 +877,27 @@ export function selectNewSessionHarness(m, harness) {
   const next = defaultDirForNewSession(m);
   if (next && next !== m.values.dir) {
     m.values.dir = next;
+    cancelDirectoryBrowse(m);
     m.browsedDirs = [];
-    browseNewSessionDirs(m, next, true);
   }
 }
 
 export async function verifyNewSessionHost(m, hostName, resetDir) {
   if (!m || S.modal !== m) return;
   const seq = ++m.hostSeq;
+  m.hostCheck?.abort();
+  m.hostCheck = new AbortController();
+  cancelDirectoryBrowse(m);
   const harness = m.values.harness;
   m.values.host = hostName;
+  // Clear the previous owner's home before seeding directory choices.
+  m.hostState = {
+    status: hostName === "local" ? "online" : "checking",
+    latency_ms: 0,
+    os: "",
+    home: "",
+    error: "",
+  };
   if (resetDir) {
     m.values.dir = "";
     m.dirTouched = false;
@@ -899,17 +914,21 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
     const seedDir = (m.dirChoices || [])[0] || "";
     if (seedDir) m.values.dir = seedDir;
   }
-  m.hostState = {
-    status: hostName === "local" ? "online" : "checking",
-    latency_ms: 0,
-    os: "",
-    home: "",
-    error: "",
-  };
   renderNewSessionModal();
   try {
-    const info = await api(`/api/v1/hosts/${encodeURIComponent(hostName)}/check`);
+    const path = `/api/v1/hosts/${encodeURIComponent(hostName)}/check`;
+    const options = { signal: m.hostCheck.signal, timeoutMs: 6500 };
+    // A brief relay stall can exhaust the gateway's four-second probe.
+    // Retry only this read, never the launch or fork POST.
+    let info = await api(path, options).catch(err => {
+      if (err.name === "TimeoutError" || err.httpStatus === 504 || err.httpStatus === 408) return null;
+      throw err;
+    });
     if (S.modal !== m || m.hostSeq !== seq) return;
+    if (!info || (!info.online && /timed out|deadline exceeded/i.test(info.error || ""))) {
+      info = await api(path, options);
+      if (S.modal !== m || m.hostSeq !== seq) return;
+    }
     m.hostState = {
       status: info.online ? "online" : "offline",
       latency_ms: info.latency_ms || 0,
@@ -948,61 +967,68 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
         m.values.dir = defaultDirForNewSession(m);
       }
       renderNewSessionModal();
-      browseNewSessionDirs(m, m.values.dir || info.home || "~", true);
+      // Recent paths are already in the check response. Only scan the
+      // filesystem when the user actually opens the directory picker.
+      if (m.fields[m.cursor] === "dir" && (m.mode === "dropdown" || m.mode === "dropdown_filter")) {
+        browseNewSessionDirs(m, m.ddFilter || m.values.dir || info.home || "~", false);
+      }
     } else {
-      m.dirChoices = [];
       m.browsedDirs = [];
       renderNewSessionModal();
     }
   } catch (err) {
     if (S.modal !== m || m.hostSeq !== seq) return;
     m.hostState = { status: "offline", latency_ms: 0, os: "", home: "", error: err.message };
-    m.dirChoices = [];
     m.browsedDirs = [];
     renderNewSessionModal();
   }
 }
 
-export function scheduleBrowseNewSessionDirs(m, query) {
-  if (!m || S.modal !== m) return;
-  if (m.hostState && m.hostState.status === "offline") return;
+function cancelDirectoryBrowse(m) {
   clearTimeout(m.dirBrowseTimer);
+  m.dirRequest?.abort();
+  m.dirRequest = null;
+  m.dirBrowseSeq++;
+  m.dirBrowsing = false;
+  m.dirError = "";
+}
+
+export function scheduleBrowseNewSessionDirs(m, query) {
+  if (!m || S.modal !== m || m.hostState.status !== "online") return;
+  cancelDirectoryBrowse(m);
   m.dirBrowseTimer = setTimeout(() => browseNewSessionDirs(m, query, false), 180);
 }
 
 export async function browseNewSessionDirs(m, query, quiet) {
-  if (!m || S.modal !== m) return;
-  if (m.hostState && m.hostState.status === "offline") return;
+  if (!m || S.modal !== m || m.hostState.status !== "online") return;
+  cancelDirectoryBrowse(m);
   const hostName = m.values.host || "local";
-  const seq = ++m.dirBrowseSeq;
-  if (!quiet) {
-    m.dirBrowsing = true;
-    renderNewSessionModal();
-  }
+  const seq = m.dirBrowseSeq;
+  m.dirRequest = new AbortController();
+  m.dirBrowsing = true;
+  if (!quiet) renderNewSessionModal();
   try {
-    const res = await api(`/api/v1/hosts/${encodeURIComponent(hostName)}/dirs?prefix=${encodeURIComponent(query || "")}`);
+    const res = await api(`/api/v1/hosts/${encodeURIComponent(hostName)}/dirs?prefix=${encodeURIComponent(query || "")}`, {
+      signal: m.dirRequest.signal, timeoutMs: 6500,
+    });
     if (S.modal !== m || m.dirBrowseSeq !== seq || m.values.host !== hostName) return;
-    m.dirBrowsing = false;
-    if (!res.online) {
-      m.hostState = { ...m.hostState, status: "offline", error: res.error || "host unreachable" };
-      m.browsedDirs = [];
-    } else {
-      const list = [];
-      const seen = new Set();
-      const add = (d) => { if (d && !seen.has(d)) { seen.add(d); list.push(d); } };
-      if (res.exists && res.prefix) add(res.prefix);
-      (res.dirs || []).forEach(add);
-      m.browsedDirs = list;
-      if (!m.dirTouched && !m.values.dir && (res.prefix || res.home)) {
-        m.values.dir = res.prefix || res.home;
-      }
+    if (!res.online) throw new Error(res.error || "Directory lookup failed");
+    const dirs = new Set();
+    if (res.exists && res.prefix) dirs.add(res.prefix);
+    for (const dir of res.dirs || []) if (dir) dirs.add(dir);
+    m.browsedDirs = [...dirs];
+    if (!m.dirTouched && !m.values.dir && (res.prefix || res.home)) {
+      m.values.dir = res.prefix || res.home;
     }
-    renderNewSessionModal();
   } catch {
-    if (S.modal !== m || m.dirBrowseSeq !== seq) return;
-    m.dirBrowsing = false;
-    renderNewSessionModal();
+    if (S.modal !== m || m.dirBrowseSeq !== seq || m.values.host !== hostName) return;
+    // Suggestions are optional. The owner checks the actual path at launch.
+    m.browsedDirs = [];
+    m.dirError = "Can’t list directories. Choose a recent directory or type a path.";
   }
+  m.dirBrowsing = false;
+  m.dirRequest = null;
+  if (!m.submitting) renderNewSessionModal();
 }
 
 export function newSessionDropdownItems(m) {
@@ -1130,6 +1156,7 @@ export function renderNewSessionModal() {
           <span class="c-cyan mono">${m.mode === "dropdown_filter" ? "INSERT /" : "/"}</span>
           <input id="ns-dd-in" aria-label="Filter ${esc(label)}" type="text" value="${esc(m.ddFilter)}" placeholder="${esc(filterPH)}" ${m.mode === "dropdown_filter" ? "" : "readonly"}>
         </div>
+        ${key === "dir" && m.dirError ? `<div class="c-yellow" role="status">${esc(m.dirError)}</div>` : ""}
         <div class="ns-dd-list">${listHTML}</div>
       </div>`;
     }
@@ -1186,6 +1213,7 @@ export function renderNewSessionModal() {
   const primaryLbl = m.submitting ? "Launching…" : hs.status === "checking" ? "Checking…" : (m.forkSource ? "Fork & Open" : "Launch");
   const actions = `
       <button type="button" class="term-btn" id="ns-cancel" title="Cancel (Esc)">Cancel</button>
+      ${hs.status === "offline" && !m.submitting ? '<button type="button" class="term-btn" id="ns-retry">Retry check</button>' : ""}
       <button type="button" class="term-btn primary ${m.cursor === launchIdx ? "selected" : ""}" id="ns-launch" title="${m.forkSource ? "Fork Session (Ctrl+Enter)" : "Launch Session (Ctrl+Enter)"}" ${launchDisabled ? "disabled" : ""} style="${m.cursor === launchIdx ? "outline:2px solid var(--border-focus);outline-offset:2px" : ""}">${primaryLbl}</button>`;
 
   const footHTML = ddOpen
@@ -1232,6 +1260,7 @@ export function renderNewSessionModal() {
     });
   });
   $("ns-cancel")?.addEventListener("click", closeModal);
+  $("ns-retry")?.addEventListener("click", () => verifyNewSessionHost(m, m.values.host, false));
   $("ns-launch")?.addEventListener("click", submitNewSessionModal);
 
   const editIn = $("ns-edit-in");
@@ -1285,11 +1314,12 @@ export function commitNewSessionDropdown() {
       m.hostTouched = true;
       m.mode = "normal";
       m.ddFilter = "";
-      if (picked.value !== prevHost) {
-        verifyNewSessionHost(m, picked.value, true);
+      if (picked.value !== prevHost || m.hostState.status === "offline") {
+        verifyNewSessionHost(m, picked.value, picked.value !== prevHost);
         return;
       }
     } else if (f === "dir") {
+      cancelDirectoryBrowse(m);
       m.dirTouched = true;
     } else if (f === "harness") {
       selectNewSessionHarness(m, picked.value);
@@ -1332,6 +1362,7 @@ export function splitArgs(raw) {
 }
 
 async function launchSession(m, path, body) {
+  cancelDirectoryBrowse(m);
   m.submitting = true;
   m.launchError = "";
   renderNewSessionModal();

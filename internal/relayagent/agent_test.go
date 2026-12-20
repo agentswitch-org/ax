@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -183,12 +185,31 @@ func TestPeerRelayEndpointAuthAndOrigin(t *testing.T) {
 	}
 }
 
+type measuredPeerConn struct {
+	net.Conn
+	written *atomic.Int64
+}
+
+func (c measuredPeerConn) Write(p []byte) (int, error) {
+	// Count before handing data to the socket: the gateway can finish
+	// its HTTP response before the connector goroutine runs again.
+	c.written.Add(int64(len(p)))
+	return c.Conn.Write(p)
+}
+
 func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	workDir := t.TempDir()
 	transcriptPath := filepath.Join(workDir, "sess-1.jsonl")
+	// A substantial trace body that is still several KiB after compression.
+	var output strings.Builder
+	for i := range 3000 {
+		output.WriteString(strconv.Itoa(i) + " ")
+	}
 	transcriptBody := strings.Join([]string{
 		`{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hello from laptop-a"}}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"fixture"}}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"` + output.String() + `"}]}}`,
 		`{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"relay reply confirmed"}]}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(transcriptPath, []byte(transcriptBody), 0o600); err != nil {
@@ -255,7 +276,16 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
+	var written atomic.Int64
+	dialer := &websocket.Dialer{EnableCompression: true, NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return measuredPeerConn{conn, &written}, nil
+	}}
 	agent, err := relayagent.New(relayagent.Options{
+		Dialer:       dialer,
 		ServerURL:    ts.URL,
 		Name:         "spoofed-name",
 		Token:        "named-peer-secret",
@@ -332,9 +362,23 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 		t.Fatalf("connections = %+v, want online relay laptop-a", hostsPayload.Connections)
 	}
 
-	resp, body = apiDo(http.MethodGet, "/api/v1/sessions/sess-relay-1/turns?host=laptop-a&limit=10", nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "relay reply confirmed") {
-		t.Fatalf("turns status=%d body=%s", resp.StatusCode, string(body))
+	// Measure the connector uplink, not just the already-filtered HTTP body.
+	const turnsPath = "/api/v1/sessions/sess-relay-1/turns?host=laptop-a&limit=10&status=0"
+	before := written.Load()
+	resp, body = apiDo(http.MethodGet, turnsPath+"&tools=summary", nil)
+	summaryBytes := written.Load() - before
+	if resp.StatusCode != 200 || !bytes.Contains(body, []byte(`"trace_summary":true`)) || bytes.Contains(body, []byte("2998 2999")) {
+		t.Fatalf("summary status=%d bytes=%d", resp.StatusCode, len(body))
+	}
+	before = written.Load()
+	resp, body = apiDo(http.MethodGet, turnsPath+"&tools=1", nil)
+	fullBytes := written.Load() - before
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "relay reply confirmed") || !bytes.Contains(body, []byte("2998 2999")) {
+		t.Fatalf("expanded turns status=%d bytes=%d", resp.StatusCode, len(body))
+	}
+	t.Logf("relay bytes: summary %d, expanded %d, uncompressed HTTP body %d", summaryBytes, fullBytes, len(body))
+	if summaryBytes >= fullBytes/2 || fullBytes >= int64(len(body)) {
+		t.Fatal("expected trace projection before relay and compression of the expanded response")
 	}
 
 	chk, err := serverSvc.CheckHost(context.Background(), "laptop-a")

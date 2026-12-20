@@ -189,8 +189,9 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 	doneLimit(false)
 
 	upgrader := websocket.Upgrader{
-		ReadBufferSize:  8192,
-		WriteBufferSize: 16384,
+		ReadBufferSize:    8192,
+		WriteBufferSize:   16384,
+		EnableCompression: true,
 	}
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {

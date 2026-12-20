@@ -1243,7 +1243,7 @@ func TestRelayDispatchPinsResolvedAliasConn(t *testing.T) {
 	if err := svc.relayUpdateMeta(t.Context(), host, remoteID, MetaPatch{}, gotConn); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("relayUpdateMeta stale conn err = %v, want ErrNotFound", err)
 	}
-	if _, _, _, _, err := svc.relayTurns(t.Context(), host, remoteID, 10, false, true, gotConn); !errors.Is(err, ErrNotFound) {
+	if _, _, _, _, err := svc.relayTurns(t.Context(), host, remoteID, TurnOptions{Limit: 10, IncludeStatus: true}, gotConn); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("relayTurns stale conn err = %v, want ErrNotFound", err)
 	}
 	if _, _, err := svc.relayExportIR(t.Context(), host, remoteID, gotConn); !errors.Is(err, ErrNotFound) {

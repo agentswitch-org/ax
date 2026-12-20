@@ -559,7 +559,7 @@ func (s *Service) relayRefreshNow(ctx context.Context, host string, expectedConn
 	return true
 }
 
-func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, includeTools, includeStatus bool, expectedConn *peerlink.Conn) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
+func (s *Service) relayTurns(ctx context.Context, host, id string, opts TurnOptions, expectedConn *peerlink.Conn) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
 	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
 		return nil, session.LiveStatus{}, "", nil, err
@@ -569,9 +569,10 @@ func (s *Service) relayTurns(ctx context.Context, host, id string, limit int, in
 	var res peerlink.TurnsRes
 	err = rp.conn.Call(rctx, peerlink.MethodTurns, peerlink.TurnsReq{
 		SessionID:    id,
-		Limit:        limit,
-		IncludeTools: includeTools,
-		HistoryOnly:  !includeStatus,
+		Limit:        opts.Limit,
+		IncludeTools: opts.IncludeTools,
+		TraceSummary: opts.TraceSummary,
+		HistoryOnly:  !opts.IncludeStatus,
 	}, &res)
 	if err != nil {
 		return nil, session.LiveStatus{}, "", nil, mapRelayErr("read peer Session", host, err)
