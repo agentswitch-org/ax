@@ -44,9 +44,35 @@ irm https://agentswitch.org/install.ps1 | iex
 
 Prebuilt archives (macOS, Linux, Windows for `amd64`/`arm64`) plus `.deb` and `.rpm` packages are attached to every [GitHub Release](https://github.com/agentswitch-org/ax/releases).
 
-- Update anytime by re-running the installer or running `brew upgrade --cask agentswitch-org/ax/ax`.
-- Standalone Unix installs go to `~/.local/bin` (`AX_INSTALL_DIR` overrides it; `AX_RELEASE_TAG` pins a tag).
-- Prereleases are published to the `agentswitch-org/ax/ax-rc` cask.
+Standalone Unix installs go to `~/.local/bin` (`AX_INSTALL_DIR` overrides it; `AX_RELEASE_TAG` pins a tag). Homebrew prereleases use the `agentswitch-org/ax/ax-rc` cask.
+
+### Updates
+
+Check `ax help` first. If it doesn't list `ax update`, use your original installer to get a release with update support. Older versions may treat an unknown command as an agent prompt.
+
+```sh
+ax version --json                  # How this copy was built and whether it can update itself
+ax update --check                  # Compare with the latest stable GitHub release
+ax update                          # Install a newer stable release
+ax update --host homelab --check   # Inspect one configured SSH host
+ax update --host homelab --require-attestation
+ax update --rollback               # Restore the previous local binary
+```
+
+Self-update works on standalone macOS and Linux releases (amd64 or arm64) installed directly at `~/.local/bin/ax`. The caller downloads the archive, checks its size, GitHub SHA-256 digest and `checksums.txt`, then sends it over SSH for a remote update. The destination checks the transfer and runs the staged binary before replacing `ax` atomically. No `sudo`, agent restart or remote GitHub access is needed. Use `--host NAME` with `--rollback` to restore a remote binary. Rollback keeps automatic updates from reinstalling that release.
+
+Use `--version vX.Y.Z` to select a stable release or set `AX_RELEASE_TAG`. Neither permits a downgrade. Add `--json` for scripts. A check reads release metadata only; it doesn't verify a download.
+
+**Automatic updates are off by default.** On macOS and Linux, put these top-level settings before any tables in `~/.config/ax/config.toml` to keep a development machine on source and update just one SSH host:
+
+```toml
+auto_update = false
+auto_update_hosts = ["homelab"]
+```
+
+Set `auto_update = true` to include a local standalone release. Opening the interactive picker starts a background check at most once per day. See `ax log` for results. Automatic installs and `--require-attestation` require an authenticated GitHub CLI (`gh attestation verify`) on the **calling** computer. They skip installation unless GitHub verifies the archive against this repository's release workflow on `master` and a GitHub-hosted runner. `offline = true` or `AX_OFFLINE` disables network updates.
+
+**Other installations:** use `brew upgrade --cask agentswitch-org/ax/ax`, your package manager, the Windows installer or your original installation method. For a Go install, run `go install github.com/agentswitch-org/ax/cmd/ax@latest`. To track development, use `ax update --channel canary --check` to compare against `master`, then test and rebuild your checkout with `make build`. The updater never replaces these builds or follows a symlink to update a managed executable.
 
 ### Teach your coding agents to use `ax`
 
@@ -201,7 +227,7 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 | `yolo_icon = "nerd"` | Monochrome YOLO badge preset (`"nerd"`, `"skull"`, `"plain"`, or literal glyph) |
 | `popup_vim = false` | Disable Vim modes in filterable popups |
 | `node_id = "my-workstation"` | Optional explicit node UUID/ID for SSH mesh self-loop and alias deduplication |
-| `offline = true` | Disable model catalog downloads (`ax models update`) |
+| `offline = true` | Disable model catalog downloads and network updates |
 | `[server]` / `[server.sso]` | Defaults, password accounts, trusted proxy headers, or OIDC PKCE for `ax serve` |
 
 ### Bind `Ctrl-s a` in your multiplexer

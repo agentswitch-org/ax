@@ -160,6 +160,8 @@ type Config struct {
 	Binds             []Bind                `toml:"bind"`
 	DefaultHarness    string                `toml:"default_harness"`
 	Offline           bool                  `toml:"offline"`
+	AutoUpdate        bool                  `toml:"auto_update"`
+	AutoUpdateHosts   []string              `toml:"auto_update_hosts"`
 	AutoStores        *bool                 `toml:"auto_stores"`
 }
 

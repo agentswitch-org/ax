@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/muxkeys"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/skill"
+	"github.com/agentswitch-org/ax/internal/update"
 	"golang.org/x/term"
 )
 
@@ -71,6 +73,22 @@ func main() {
 		return
 	}
 	rawArgs := os.Args[1:]
+	if len(rawArgs) == 2 && rawArgs[0] == "version" && rawArgs[1] == "--json" {
+		if err := json.NewEncoder(os.Stdout).Encode(update.Current()); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if len(rawArgs) == 1 && rawArgs[0] == "--receive-update" {
+		os.Exit(update.Receive(os.Stdin, os.Stdout))
+	}
+	if len(rawArgs) > 0 && rawArgs[0] == "update" {
+		os.Exit(update.Run(rawArgs[1:], os.Stdout, os.Stderr))
+	}
+	if len(rawArgs) == 1 && rawArgs[0] == "__ax_auto_update" {
+		update.Automatic()
+		return
+	}
 	if len(rawArgs) == 1 && rawArgs[0] == "__ax_mux_refresh" {
 		if err := muxkeys.Refresh(); err != nil {
 			fmt.Fprintln(os.Stderr, "ax binding refresh:", err)
@@ -166,6 +184,9 @@ func main() {
 
 	switch action {
 	case actionPick:
+		if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+			update.Start(cfg)
+		}
 		a.Pick()
 	case actionHarness, actionDefault:
 		a.LaunchNative(name, args)
@@ -360,7 +381,7 @@ func nearVerb(cmd string) string {
 		"pick", "new", "list", "attach", "restore", "preview", "search", "kill", "permissions",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
 		"metrics", "host", "config", "hook", "skill", "adapter", "serve", "connect", "mcp", "bindings",
-		"log", "models", "version", "help",
+		"log", "models", "update", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
 			return v
@@ -392,7 +413,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "permissions", "fork", "restore", "adapter", "serve", "connect", "mcp", "bindings", "log", "models", "version", "--version", "help", "-h", "--help":
+	case "pick", "permissions", "fork", "restore", "adapter", "serve", "connect", "mcp", "bindings", "log", "models", "update", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -477,7 +498,9 @@ func usage() {
                           inspect mux shortcuts or configure mux launchers
   ax log                  print the diagnostic log
   ax models update        refresh model prices and context sizes
-  ax version              print the build version
+  ax update [--check | --rollback] [--host NAME] [--json]
+                          update a standalone release; ax update --help for channels and verification
+  ax version [--json]     print the build version and optional installation details
   ax <verb> ...           run an ax-<verb> executable from PATH
 
 Picker keys

@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+// Only the release pipeline sets Distribution to "release". A version alone
+// cannot distinguish a release from go install or a build at a tagged commit.
+var Distribution = "source"
+
 var Version = "dev"
 
 func Display() string {
@@ -37,6 +41,9 @@ func applyInfo(info *debug.BuildInfo) {
 	}
 	if Version == "dev" && info.Main.Version != "" && info.Main.Version != "(devel)" {
 		Version = strings.TrimPrefix(info.Main.Version, "v")
+		if info.Main.Path == "github.com/agentswitch-org/ax" && info.Main.Sum != "" {
+			Distribution = "go"
+		}
 	}
 	if modified && Commit != "" && !strings.HasSuffix(Commit, "-dirty") {
 		Commit += "-dirty"

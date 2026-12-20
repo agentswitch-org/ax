@@ -5,6 +5,16 @@ import (
 	"testing"
 )
 
+func TestGoInstallIsNotAReleaseArchive(t *testing.T) {
+	oldVersion, oldDistribution := Version, Distribution
+	t.Cleanup(func() { Version, Distribution = oldVersion, oldDistribution })
+	Version, Distribution = "dev", "source"
+	applyInfo(&debug.BuildInfo{Main: debug.Module{Path: "github.com/agentswitch-org/ax", Version: "v1.2.3", Sum: "h1:example"}})
+	if Display() != "v1.2.3" || Distribution != "go" {
+		t.Fatalf("module identity: %s %s", Display(), Distribution)
+	}
+}
+
 func TestBuildIdentity(t *testing.T) {
 	oldVersion, oldCommit, oldDate := Version, Commit, Date
 	t.Cleanup(func() { Version, Commit, Date = oldVersion, oldCommit, oldDate })

@@ -102,6 +102,38 @@ Inspect built-in and configured external JSON-RPC adapters.
 .TP
 .BI "ax skill" " show|setup|status|remove"
 Display or install the embedded AgentSwitch operating guide for coding agents.
+.TP
+.BI "ax version" " [--json]"
+Print the build version. JSON also reports the installation type and
+update eligibility.
+.TP
+.BI "ax update" " [--check | --rollback] [--host NAME] [--json]"
+.BI "" " [--version vX.Y.Z] [--require-attestation]"
+Install a newer stable release at a user-owned, unlinked
+.I ~/.local/bin/ax
+on macOS or Linux. For a configured SSH host the caller downloads and checks the
+archive locally. The recipient tests the staged executable before replacing the
+binary. Running processes keep their current version.
+.B --check
+compares versions without installing.
+.B --rollback
+restores the previous binary and prevents automatic reinstallation of the
+rejected release.
+.B --require-attestation
+also verifies the release workflow with the caller's authenticated GitHub CLI.
+.PP
+Set top-level
+.B auto_update = true
+for this computer or
+.B auto_update_hosts = [\(dqhomelab\(dq]
+for selected SSH hosts. Both are off by default. Interactive picker startup on
+macOS and Linux checks in the background at most daily, requires attestations
+for installation and records results in
+.BR "ax log" .
+.PP
+.B ax update --channel canary --check
+compares the local build with master. Rebuild source installs from the desired
+revision. Use the original installer for Go, Windows and package-managed copies.
 .SH ENVIRONMENT
 .TP
 .B AX_CONFIG
@@ -127,8 +159,10 @@ Optional bearer token override for
 .BR "ax serve" .
 .TP
 .B AX_OFFLINE
-Disable network calls such as
-.BR "ax models update" .
+Disable network updates, including automatic checks and model catalog downloads.
+.TP
+.B AX_RELEASE_TAG
+Select a stable release tag for updates. Does not permit downgrades.
 .SH FILES
 .TP
 .I ~/.config/ax/config.toml

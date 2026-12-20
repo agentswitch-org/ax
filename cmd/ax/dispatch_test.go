@@ -40,6 +40,15 @@ func TestClassifyCmd_FlagOnlyArgs(t *testing.T) {
 	}
 }
 
+func TestUpdateNeverStartsAHarness(t *testing.T) {
+	for _, args := range [][]string{{"update"}, {"update", "--host", "example"}, {"update", "--check"}} {
+		action, name, _ := classifyCmd(args, cfgWithDefault("pi"))
+		if action != actionVerb || name != "update" {
+			t.Fatalf("%v dispatched as %v %s", args, action, name)
+		}
+	}
+}
+
 func TestClassifyCmd_KnownVerb(t *testing.T) {
 	action, name, args := classifyCmd([]string{"list", "--json"}, cfgNoDefault())
 	if action != actionVerb || name != "list" {

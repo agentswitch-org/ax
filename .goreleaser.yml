@@ -23,7 +23,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w -X github.com/agentswitch-org/ax/internal/build.Version={{.Version}} -X github.com/agentswitch-org/ax/internal/build.Commit={{.Commit}} -X github.com/agentswitch-org/ax/internal/build.Date={{.Date}}
+      - -s -w -X github.com/agentswitch-org/ax/internal/build.Distribution=release -X github.com/agentswitch-org/ax/internal/build.Version={{.Version}} -X github.com/agentswitch-org/ax/internal/build.Commit={{.Commit}} -X github.com/agentswitch-org/ax/internal/build.Date={{.Date}}
 
 archives:
   - formats:
