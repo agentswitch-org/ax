@@ -437,6 +437,9 @@ func buildTmuxViewerArgs(socket, sessionID, windowID, paneID string, hideStatus 
 		"new-session", "-t", sessionID, "-s", viewerName,
 		";", "set-option", "destroy-unattached", "on",
 		";", "set-option", "@ax_viewer", "1",
+		// Only the private browser viewer receives wheel reports. Do not
+		// change the user's original session or global mouse setting.
+		";", "set-option", "-t", "="+viewerName, "mouse", "on",
 	)
 	if hideStatus {
 		args = append(args, ";", "set-option", "status", "off")

@@ -1186,6 +1186,9 @@ func TestRelayTerminalAndImportRejectReplacedConn(t *testing.T) {
 	if _, err := svc.FinalizeSessionTerminal(t.Context(), plan); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("FinalizeSessionTerminal replaced conn err = %v, want ErrNotFound", err)
 	}
+	if _, err := svc.relayForkLocal(t.Context(), "worker-a", "source", peerlink.ImportIRReq{Harness: "agy", Dir: "/work"}, conn1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("same-host fork on replaced connection: %v", err)
+	}
 	if _, _, err := svc.relayImportIR(t.Context(), "worker-a", peerlink.ImportIRReq{Harness: "codex", Dir: "/work"}, conn1); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("relayImportIR replaced conn err = %v, want ErrNotFound", err)
 	}

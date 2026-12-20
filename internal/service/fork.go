@@ -65,7 +65,9 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		return ForkResult{}, err
 	}
 
+	rawDestHost := strings.TrimSpace(opts.DestHost)
 	var (
+		localForkID  string
 		srcHost      string
 		srcOwnerKind string
 		srcRelayConn *peerlink.Conn
@@ -87,7 +89,18 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			srcSess = resolved
 		}
 		if useRelay {
-			conv, srcRelayConn, err = s.relayExportIR(ctx, host, remoteID, relayConn)
+			// With an explicit destination directory and harness we don't need
+			// transcript metadata to fill defaults. Keep same-owner forks on
+			// that connection. Never replay a write if its reply is lost.
+			rp, pErr := s.requireExpectedRelayConn(host, relayConn)
+			if pErr != nil {
+				return ForkResult{}, pErr
+			}
+			if rp.cap.LocalFork && (rawDestHost == host || rawDestHost == "") && strings.TrimSpace(opts.Dir) != "" && strings.TrimSpace(opts.Harness) != "" {
+				localForkID, srcRelayConn = remoteID, relayConn
+			} else {
+				conv, srcRelayConn, err = s.relayExportIR(ctx, host, remoteID, relayConn)
+			}
 		} else {
 			if h, ok := findConfiguredHost(cfg, host); ok {
 				srcSSHTarget = sshTargetKey(h)
@@ -109,7 +122,6 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		}
 	}
 
-	rawDestHost := strings.TrimSpace(opts.DestHost)
 	destHost := srcHost
 	if strings.EqualFold(rawDestHost, "local") {
 		destHost = ""
@@ -257,7 +269,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		if dstName != "" && conv.Source.Title == "" {
 			conv.Source.Title = dstName
 		}
-		res, rConn, err := s.relayImportIR(ctx, destHost, peerlink.ImportIRReq{
+		req := peerlink.ImportIRReq{
 			Conversation: conv,
 			Harness:      dstHarnessName,
 			Dir:          dstDir,
@@ -269,7 +281,14 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			Location:     toPeerLinkLocation(opts.Location, destHost),
 			Launch:       shouldLaunch,
 			Focus:        opts.Focus,
-		}, expectedRelayConn)
+		}
+		var res ForkResult
+		rConn := expectedRelayConn
+		if localForkID != "" {
+			res, err = s.relayForkLocal(ctx, destHost, localForkID, req, expectedRelayConn)
+		} else {
+			res, rConn, err = s.relayImportIR(ctx, destHost, req, expectedRelayConn)
+		}
 		if err != nil {
 			return ForkResult{}, err
 		}

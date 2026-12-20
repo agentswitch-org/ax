@@ -45,6 +45,7 @@ type Capability struct {
 	Shell       string   `json:"shell,omitempty"`
 	Mux         string   `json:"mux,omitempty"`
 	Headless    bool     `json:"headless,omitempty"`
+	LocalFork   bool     `json:"local_fork,omitempty"`
 }
 
 type Session struct {

@@ -597,7 +597,7 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 		})
 	}
 
-	cfg, _, err := s.configAndMux()
+	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return nil, err
 	}
@@ -668,8 +668,19 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 			}
 			return results, nil
 		}
-		if _, _, err := s.resolveLocalSession(cfg, trimmedID); err != nil {
-			return nil, err
+		if _, sessions, err := s.resolveLocalSession(cfg, trimmedID); err != nil {
+			// Pi saves its transcript after the first prompt. Allow staging
+			// that prompt's files only for a verified active Pi identity.
+			if !errors.Is(err, ErrNotFound) || uuid.Validate(trimmedID) != nil || m == nil || !m.Active() {
+				return nil, err
+			}
+			p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), trimmedID)
+			if paneErr != nil {
+				return nil, paneErr
+			}
+			if !verifiedPiSession(p, trimmedID) {
+				return nil, err
+			}
 		}
 	}
 

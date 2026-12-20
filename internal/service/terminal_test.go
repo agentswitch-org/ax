@@ -17,6 +17,7 @@ func TestBuildTmuxViewerArgv(t *testing.T) {
 	for _, want := range []string{
 		"new-session -t $3 -s ax-web-",
 		"; set-option destroy-unattached on",
+		"; set-option -t =" + argv[7] + " mouse on",
 		"; select-window -t @7",
 		"; select-pane -t %12",
 	} {

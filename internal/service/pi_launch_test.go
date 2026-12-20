@@ -105,6 +105,16 @@ func TestPiBeforeFirstSave(t *testing.T) {
 	if turns, err := svc.Turns(t.Context(), id, 24, false); err != nil || len(turns) != 0 {
 		t.Fatalf("fresh Pi history = %+v, %v", turns, err)
 	}
+	attach := func() (AttachmentResult, error) {
+		return svc.SaveSessionAttachment(t.Context(), id, "prompt.txt", "text/plain", []byte("first attachment"))
+	}
+	file, err := attach()
+	if err != nil {
+		t.Fatalf("first attachment: %v", err)
+	}
+	if data, err := os.ReadFile(file.Path); err != nil || string(data) != "first attachment" {
+		t.Fatalf("wrong first attachment: %q, %v", data, err)
+	}
 	if err := svc.Touch(t.Context(), id); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +135,9 @@ func TestPiBeforeFirstSave(t *testing.T) {
 	saved[0].ID = next
 	if _, err := svc.Turns(t.Context(), id, 24, false); !errors.Is(err, ErrNotFound) || svc.CanonicalSessionKey(id) != id {
 		t.Fatalf("stale launch followed /new: %v", err)
+	}
+	if _, err := attach(); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("accepted stale upload: %v", err)
 	}
 	if err := svc.Send(t.Context(), SendOptions{ID: id, Text: "stale"}); err == nil || len(fm.sent) != 1 {
 		t.Fatalf("accepted stale input: %v, %v", fm.sent, err)

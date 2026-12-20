@@ -426,6 +426,9 @@ type tmuxPaneState struct {
 	CursorY      int
 	AlternateOn  bool
 	CursorShown  bool
+	MouseMode    int
+	MouseSGR     bool
+	HistoryLines int
 	WindowPanes  int
 	WindowLinked bool
 	Resizable    bool
@@ -451,9 +454,9 @@ func runTmuxPaneQuery(ctx context.Context, cfg service.PaneStreamConfig, args ..
 
 func queryTmuxPaneState(ctx context.Context, cfg service.PaneStreamConfig) tmuxPaneState {
 	st := tmuxPaneState{CursorShown: true}
-	out, err := runTmuxPaneQuery(ctx, cfg, "display-message", "-p", "-t", cfg.PaneID, "#{session_id}\t#{window_id}\t#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{cursor_flag}\t#{window_panes}\t#{window_linked}")
+	out, err := runTmuxPaneQuery(ctx, cfg, "display-message", "-p", "-t", cfg.PaneID, "#{session_id}\t#{window_id}\t#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{cursor_flag}\t#{window_panes}\t#{window_linked}\t#{mouse_standard_flag}\t#{mouse_button_flag}\t#{mouse_all_flag}\t#{mouse_sgr_flag}\t#{history_size}")
 	if err == nil {
-		if f := strings.SplitN(strings.TrimSpace(string(out)), "\t", 10); len(f) == 10 {
+		if f := strings.Split(strings.TrimRight(string(out), "\r\n"), "\t"); len(f) >= 10 {
 			st.SessionID = f[0]
 			st.WindowID = f[1]
 			st.Cols, _ = strconv.Atoi(f[2])
@@ -464,6 +467,18 @@ func queryTmuxPaneState(ctx context.Context, cfg service.PaneStreamConfig) tmuxP
 			st.CursorShown = f[7] != "0"
 			st.WindowPanes, _ = strconv.Atoi(f[8])
 			st.WindowLinked = f[9] == "1"
+			if len(f) >= 15 {
+				switch {
+				case f[12] == "1":
+					st.MouseMode = 1003
+				case f[11] == "1":
+					st.MouseMode = 1002
+				case f[10] == "1":
+					st.MouseMode = 1000
+				}
+				st.MouseSGR = f[13] == "1"
+				st.HistoryLines, _ = strconv.Atoi(f[14])
+			}
 		}
 	}
 	if st.matchesTarget(cfg) && st.WindowPanes == 1 && !st.WindowLinked {
@@ -539,6 +554,14 @@ func formatTmuxPaneSnapshot(normalScreen, activeScreen string, st tmuxPaneState)
 	} else {
 		buf.WriteString("\x1b[?25l")
 	}
+	// The initial mouse negotiation predates our attachment. Without it
+	// xterm translates wheel events in a full-screen app into cursor keys.
+	if st.MouseMode != 0 {
+		fmt.Fprintf(&buf, "\x1b[?%dh", st.MouseMode)
+		if st.MouseSGR {
+			buf.WriteString("\x1b[?1006h")
+		}
+	}
 	fmt.Fprintf(&buf, "\x1b[0m\x1b[%d;%dH", st.CursorY+1, st.CursorX+1)
 	return buf.Bytes()
 }
@@ -554,7 +577,22 @@ func captureTmuxPaneSnapshot(ctx context.Context, cfg service.PaneStreamConfig, 
 			normalScreen = string(saved)
 		}
 	}
-	return formatTmuxPaneSnapshot(normalScreen, string(activeScreen), st)
+	screen := formatTmuxPaneSnapshot(normalScreen, string(activeScreen), st)
+	if st.AlternateOn || st.HistoryLines <= 0 || st.Rows < 1 {
+		return screen
+	}
+	// Seed normal scrollback without entering copy mode on the shared pane.
+	start := strconv.Itoa(-min(500, st.HistoryLines))
+	history, err := runTmuxPaneQuery(ctx, cfg, "capture-pane", "-p", "-S", start, "-E", "-1", "-t", cfg.PaneID)
+	if err != nil || len(history) > 256<<10 {
+		return screen
+	}
+	var buf bytes.Buffer
+	buf.WriteString("\x1b[H")
+	buf.Write(bytes.ReplaceAll(history, []byte("\n"), []byte("\r\n")))
+	buf.WriteString(strings.Repeat("\r\n", st.Rows-1))
+	buf.Write(screen)
+	return buf.Bytes()
 }
 
 func sendHexKeys(sendCmd func(string) error, paneID string, data []byte) error {

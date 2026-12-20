@@ -47,6 +47,7 @@ const (
 	MethodSearch         = "search"
 	MethodCheck          = "check"
 	MethodDirs           = "dirs"
+	MethodForkLocal      = "fork_local"
 	MethodExportIR       = "export_ir"
 	MethodExportIRBegin  = "export_ir_begin"
 	MethodExportIRChunk  = "export_ir_chunk"
@@ -237,6 +238,13 @@ type DirsRes struct {
 	RecentDirs []string `json:"recent_dirs,omitempty"`
 }
 
+// ForkLocalReq never carries transcript data. Both Sessions belong to
+// this connector, which performs the same export and import locally.
+type ForkLocalReq struct {
+	SessionID   string           `json:"session_id"`
+	Destination ImportIRBeginReq `json:"destination"`
+}
+
 type ExportIRReq struct {
 	SessionID string `json:"session_id"`
 }
@@ -313,6 +321,22 @@ type ImportIRReq struct {
 	Location     *TargetLocation      `json:"location,omitempty"`
 	Launch       bool                 `json:"launch"`
 	Focus        bool                 `json:"focus,omitempty"`
+}
+
+func (r ImportIRReq) Begin(size int64) ImportIRBeginReq {
+	return ImportIRBeginReq{
+		Harness: r.Harness, Dir: r.Dir, Model: r.Model, Name: r.Name,
+		Yolo: r.Yolo, Args: r.Args, Target: r.Target, Location: r.Location,
+		Launch: r.Launch, Focus: r.Focus, Size: size,
+	}
+}
+
+func (r ImportIRBeginReq) WithConversation(conv convert.Conversation) ImportIRReq {
+	return ImportIRReq{
+		Harness: r.Harness, Dir: r.Dir, Model: r.Model, Name: r.Name,
+		Yolo: r.Yolo, Args: r.Args, Target: r.Target, Location: r.Location,
+		Launch: r.Launch, Focus: r.Focus, Conversation: conv,
+	}
 }
 
 type ImportIRRes struct {

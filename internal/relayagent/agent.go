@@ -284,6 +284,7 @@ func (a *Agent) runOnce(ctx context.Context) (bool, error) {
 		AxVersion:   build.Version,
 		WireVersion: wire.SchemaVersion,
 		OS:          runtime.GOOS,
+		LocalFork:   true,
 	}
 	hostname, _ := os.Hostname()
 	helloRaw, err := json.Marshal(peerlink.HelloMsg{
@@ -723,6 +724,29 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 			RecentDirs: res.RecentDirs,
 		}, nil
 
+	case peerlink.MethodForkLocal:
+		var req peerlink.ForkLocalReq
+		if err := json.Unmarshal(payload, &req); err != nil {
+			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
+		}
+		if err := validateLocalSessionID(req.SessionID, false); err != nil {
+			return nil, err
+		}
+		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID)
+		if err != nil {
+			return nil, rpcErr(err)
+		}
+		// Keep the transfer limit even though no transcript crosses the link.
+		raw, err := json.Marshal(conv)
+		if err != nil {
+			return nil, rpcErr(err)
+		}
+		if len(raw) > maxForkIRTransfer {
+			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: fmt.Sprintf("transcript exceeds %d MiB fork limit", maxForkIRTransfer>>20)}
+		}
+		res, err := svc.ImportForkIRLocal(ctx, req.Destination.WithConversation(conv))
+		return res, rpcErr(err)
+
 	case peerlink.MethodExportIR:
 		var req peerlink.ExportIRReq
 		if err := json.Unmarshal(payload, &req); err != nil {
@@ -905,19 +929,7 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		if err := json.Unmarshal(imp.buf.Bytes(), &conv); err != nil {
 			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
 		}
-		res, err := svc.ImportForkIRLocal(ctx, peerlink.ImportIRReq{
-			Conversation: conv,
-			Harness:      imp.req.Harness,
-			Dir:          imp.req.Dir,
-			Model:        imp.req.Model,
-			Name:         imp.req.Name,
-			Yolo:         imp.req.Yolo,
-			Args:         imp.req.Args,
-			Target:       imp.req.Target,
-			Location:     imp.req.Location,
-			Launch:       imp.req.Launch,
-			Focus:        imp.req.Focus,
-		})
+		res, err := svc.ImportForkIRLocal(ctx, imp.req.WithConversation(conv))
 		return res, rpcErr(err)
 
 	case peerlink.MethodImportIRAbort:

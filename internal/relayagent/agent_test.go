@@ -231,7 +231,10 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 
 	peerSvc := service.New(service.Options{
 		LoadConfig: func() (config.Config, error) {
-			return config.Config{NodeID: "peer-node-1"}, nil
+			return config.Config{NodeID: "peer-node-1", Harnesses: []config.Harness{
+				{Name: "claude", Format: "claude"},
+				{Name: "agy", Format: "antigravity", DB: config.StringList{filepath.Join(workDir, "agy", "conversation_summaries.db")}},
+			}}, nil
 		},
 		Mux:       mux.New("none"),
 		LocalOnly: true,
@@ -510,6 +513,35 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 	if multiResp.StatusCode != http.StatusPartialContent || !bytes.Contains(multiBody, movie[700000:700022]) || !bytes.Contains(multiBody, movie[100:201]) {
 		t.Fatalf("non-contiguous ranges: status=%d len=%d", multiResp.StatusCode, len(multiBody))
 	}
+	// Same-owner forks should not upload the conversation and then send it
+	// back. Include enough distinct text to detect even a compressed export.
+	extra := `{"type":"user","message":{"role":"user","content":"` + output.String() + `"}}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcriptBody+extra), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launch := false
+	beforeFork := written.Load()
+	fork, err := serverSvc.Fork(t.Context(), service.ForkOptions{
+		ID: "laptop-a/sess-relay-1", DestHost: "laptop-a", Harness: "agy", Dir: workDir, Launch: &launch,
+	})
+	if err != nil || fork.ID == "" || fork.Key != "laptop-a/"+fork.ID || fork.Harness != "agy" || fork.Messages < 3 || fork.Launched {
+		t.Fatalf("same-host fork: %+v, %v", fork, err)
+	}
+	if size := written.Load() - beforeFork; size >= 4096 {
+		t.Fatalf("same-host fork transferred %d bytes", size)
+	} else {
+		t.Logf("same-host fork: %d bytes", size)
+	}
+	// A saved fork with no active mux must surface a launch failure, not a
+	// transport failure that invites creating the same fork a second time.
+	attempt, err := serverSvc.Fork(t.Context(), service.ForkOptions{
+		ID: "laptop-a/sess-relay-1", Harness: "agy", Dir: workDir, Name: "offline fork", Model: "fixture",
+	})
+	if err != nil || attempt.ID == "" || attempt.ID == fork.ID || attempt.LaunchError == "" || attempt.Launched ||
+		attempt.Key != "laptop-a/"+attempt.ID || attempt.Messages != fork.Messages || attempt.Name != "offline fork" || attempt.Model != "fixture" {
+		t.Fatalf("same-host saved fork with failed launch: %+v, %v", attempt, err)
+	}
+
 	metricsRec := httptest.NewRecorder()
 	srv.MetricsHandler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(metricsRec.Body.String(), `ax_serve_peers{status="online"} 1`) ||

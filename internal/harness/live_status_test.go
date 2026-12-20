@@ -12,6 +12,7 @@ Some output line above
 • Exploring 4 files (14s • esc to interrupt)
   ↳ also check mobile breakpoints after tests
   ↳ update the docs when done
+  ↳ Option+Up to edit all queued messages
 ────────────────────────────
 › 
   gpt-6.2-astra xhigh · 64% context left

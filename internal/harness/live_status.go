@@ -157,6 +157,11 @@ func extractQueuedText(t string) (string, bool) {
 	for _, pref := range []string{"↳ ", "↳", "Queued:", "Queued message:", "Follow-up:", "Steering:", "Pending:"} {
 		if strings.HasPrefix(t, pref) {
 			rest := strings.TrimSpace(strings.TrimPrefix(t, pref))
+			// Some harnesses prefix the queue's keyboard hint just like a message.
+			switch strings.ToLower(rest) {
+			case "option+up to edit all queued messages", "alt+up to edit all queued messages":
+				return "", false
+			}
 			if rest != "" && !isFooterChromeLine(rest) {
 				if len([]rune(rest)) > 140 {
 					r := []rune(rest)

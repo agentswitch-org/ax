@@ -918,6 +918,20 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string, expectedCo
 	return sanitizePortableConversation(conv), rp.conn, nil
 }
 
+func (s *Service) relayForkLocal(ctx context.Context, host, id string, req peerlink.ImportIRReq, expected *peerlink.Conn) (ForkResult, error) {
+	rp, err := s.requireExpectedRelayConn(host, expected)
+	if err != nil {
+		return ForkResult{}, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, forkTransferTimeout)
+	defer cancel()
+	var res peerlink.ImportIRRes
+	if err := rp.conn.Call(rctx, peerlink.MethodForkLocal, peerlink.ForkLocalReq{SessionID: id, Destination: req.Begin(0)}, &res); err != nil {
+		return ForkResult{}, mapRelayErr("fork Session", host, err)
+	}
+	return relayForkResult(host, req, res), nil
+}
+
 func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.ImportIRReq, expectedConn *peerlink.Conn) (ForkResult, *peerlink.Conn, error) {
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
@@ -936,19 +950,7 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 	rctx, cancel := context.WithTimeout(ctx, forkTransferTimeout)
 	defer cancel()
 	var beginRes peerlink.ImportIRBeginRes
-	if err := rp.conn.Call(rctx, peerlink.MethodImportIRBegin, peerlink.ImportIRBeginReq{
-		Harness:  req.Harness,
-		Dir:      req.Dir,
-		Model:    req.Model,
-		Name:     req.Name,
-		Yolo:     req.Yolo,
-		Args:     req.Args,
-		Target:   req.Target,
-		Location: req.Location,
-		Launch:   req.Launch,
-		Focus:    req.Focus,
-		Size:     int64(len(payload)),
-	}, &beginRes); err != nil {
+	if err := rp.conn.Call(rctx, peerlink.MethodImportIRBegin, req.Begin(int64(len(payload))), &beginRes); err != nil {
 		var re *peerlink.RPCError
 		if errors.As(err, &re) && strings.Contains(re.Message, "unknown rpc method") {
 			legacyReq := req
@@ -957,22 +959,7 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 			if lErr := rp.conn.Call(rctx, peerlink.MethodImportIR, legacyReq, &legacyRes); lErr != nil {
 				return ForkResult{}, nil, mapRelayErr("import peer Session", host, lErr)
 			}
-			return ForkResult{
-				ID:          legacyRes.ID,
-				Key:         host + "/" + legacyRes.ID,
-				Host:        host,
-				Harness:     cmp.Or(legacyRes.Harness, req.Harness),
-				Dir:         cmp.Or(legacyRes.Dir, req.Dir),
-				Model:       cmp.Or(legacyRes.Model, req.Model),
-				Name:        cmp.Or(legacyRes.Name, req.Name),
-				Messages:    legacyRes.Messages,
-				Launched:    legacyRes.Launched,
-				LaunchError: legacyRes.LaunchError,
-				PaneID:      legacyRes.PaneID,
-				Location:    fromPeerLinkLocation(legacyRes.Location, host),
-				Losses:      legacyRes.Losses,
-				Notes:       legacyRes.Notes,
-			}, rp.conn, nil
+			return relayForkResult(host, req, legacyRes), rp.conn, nil
 		}
 		return ForkResult{}, nil, mapRelayErr("import peer Session", host, err)
 	}
@@ -998,6 +985,10 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 		abortImport()
 		return ForkResult{}, nil, mapRelayErr("import peer Session", host, err)
 	}
+	return relayForkResult(host, req, res), rp.conn, nil
+}
+
+func relayForkResult(host string, req peerlink.ImportIRReq, res peerlink.ImportIRRes) ForkResult {
 	return ForkResult{
 		ID:          res.ID,
 		Key:         host + "/" + res.ID,
@@ -1013,7 +1004,7 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 		Location:    fromPeerLinkLocation(res.Location, host),
 		Losses:      res.Losses,
 		Notes:       res.Notes,
-	}, rp.conn, nil
+	}
 }
 
 func (s *Service) relaySaveAttachments(ctx context.Context, host, remoteID string, batch []AttachmentUpload, expectedConn *peerlink.Conn) ([]AttachmentResult, error) {

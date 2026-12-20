@@ -158,7 +158,12 @@ func TestStripTmuxClientProbeRepliesAndAltScreenSnapshot(t *testing.T) {
 		CursorY:     1,
 		AlternateOn: true,
 		CursorShown: true,
+		MouseMode:   1002,
+		MouseSGR:    true,
 	}))
+	if !strings.Contains(snap, "\x1b[?1002h\x1b[?1006h") || strings.Contains(string(formatTmuxPaneSnapshot("", "", tmuxPaneState{})), "\x1b[?1002h") {
+		t.Fatal("mouse negotiation should follow the attached program")
+	}
 	if !bytes.Contains([]byte(snap), []byte("\x1b[?1049h")) {
 		t.Fatalf("expected alt-screen entry in snapshot: %q", snap)
 	}
