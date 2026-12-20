@@ -933,6 +933,18 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 	}
 }
 
+// TestTmuxPickerClient runs as the offline foreground client in TestTmuxLocationsPicker.
+func TestTmuxPickerClient(t *testing.T) {
+	switch filepath.Base(os.Args[0]) {
+	case "pi":
+		fmt.Println("PI_READY", os.Args[len(os.Args)-1])
+	case "claude":
+	default:
+		return
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
+}
+
 func TestTmuxLocationsPicker(t *testing.T) {
 	candidate := os.Getenv("AX_TEST_BINARY")
 	if candidate == "" || os.Getenv("AX_TEST_TMUX") != "1" {
@@ -967,9 +979,36 @@ func TestTmuxLocationsPicker(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	t.Cleanup(func() { exec.Command("tmux", "-L", socket, "kill-server").Run() })
-	pane := run("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "projects", "-P", "-F", "#{pane_id}", "-x", "160", "-y", "35", "cat")
+	// A tagged cat process is not a live Session. Give each fixture its own
+	// executable name (not a symlink) and register the active Claude UUID.
+	clientBin, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"claude", "pi"} {
+		if err := os.WriteFile(filepath.Join(root, name), clientBin, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	command := "exec " + shell.QuotePosix(root+"/claude") + " -test.run=^TestTmuxPickerClient$"
+	pane := run("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "projects", "-P", "-F", "#{pane_id}", "-x", "160", "-y", "35", command)
 	run("set", "-g", "default-shell", "/bin/sh")
-	run("set-option", "-p", "-t", pane, "@ax_session", "00000000-0000-0000-0000-000000000001")
+	pid := run("display-message", "-p", "-t", pane, "#{pane_pid}")
+	started := time.Now().UnixMilli()
+	registration := filepath.Join(root, ".claude", "sessions", pid+".json")
+	if err := os.MkdirAll(filepath.Dir(registration), 0700); err != nil {
+		t.Fatal(err)
+	}
+	register := func(id string) {
+		t.Helper()
+		data := fmt.Appendf(nil, `{"pid":%s,"startedAt":%d,"sessionId":%q}`, pid, started, id)
+		if err := os.WriteFile(registration, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		run("set-option", "-p", "-t", pane, "@ax_session", id)
+	}
+	const agent = "00000000-0000-0000-0000-000000000001"
+	register(agent)
 	run("new-session", "-d", "-s", "other", "-n", "anchor", "-x", "160", "-y", "35", "cat")
 	open := func() string {
 		return run("new-window", "-t", "other:", "-n", "picker", "-P", "-F", "#{pane_id}", "exec "+shell.QuotePosix(candidate)+" pick")
@@ -1008,7 +1047,6 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	wait("1/3 sessions")
 	send("t", "i", "all", "Enter")
 	wait("Sample conversation 3")
-	const agent = "00000000-0000-0000-0000-000000000001"
 	if err := state.WriteHook(agent, "blocked"); err != nil {
 		t.Fatal(err)
 	}
@@ -1122,7 +1160,7 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	wait("No sessions in this location")
 	find("projects")
 	wait("1/3 sessions")
-	run("set-option", "-p", "-t", pane, "@ax_session", "00000000-0000-0000-0000-000000000002")
+	register("00000000-0000-0000-0000-000000000002")
 	wait("2/3 sessions")
 	// One live conversation and one stopped conversation remembered here.
 	// Toggle history from Sessions as well as from the Locations sidebar.
@@ -1253,19 +1291,13 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	if err := os.MkdirAll(piDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	script := filepath.Join(root, "pi-harness")
-	if err := os.WriteFile(script, []byte(`printf 'PI_READY %s\n' "$2"
-exec /bin/cat
-`), 0600); err != nil {
-		t.Fatal(err)
-	}
 	cfg := fmt.Sprintf(`offline=true
 auto_stores=false
 default_location='all'
 [[harness]]
 name='pi'
-resume_argv=['/bin/sh',%q,'--session','{transcript}']
-`, script)
+resume_argv=[%q,'-test.run=^TestTmuxPickerClient$','--','--session','{transcript}']
+`, filepath.Join(root, "pi"))
 	if err := os.WriteFile(root+"/ax.toml", []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
