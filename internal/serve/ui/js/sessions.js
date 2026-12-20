@@ -1233,6 +1233,7 @@ export function renderPromptAndHints() {
 
 
 export function renderPreview() {
+  const headHost = $("pv-head-host");
   const sc = $("preview-scroll");
   const s = currentSession();
   const div = $("pane-divider");
@@ -1241,6 +1242,8 @@ export function renderPreview() {
   if (!s) {
     const emptyHTML = `<div class="empty-state">Select a Session to preview its conversation.</div>`;
     if (sc._emptyHTML !== emptyHTML) {
+      headHost._lastHTML = null;
+      headHost.replaceChildren();
       sc._emptyHTML = emptyHTML;
       sc.innerHTML = emptyHTML;
     }
@@ -1250,11 +1253,9 @@ export function renderPreview() {
   }
   sc._emptyHTML = null;
 
-  let headHost = sc.querySelector("#pv-head-host");
   let bodyHost = sc.querySelector("#pv-body-host");
-  if (!headHost || !bodyHost) {
-    sc.innerHTML = `<div id="pv-head-host"></div><div id="pv-body-host" class="pv-body"></div><div id="pv-outbox" class="pv-body" role="status" hidden></div>`;
-    headHost = sc.querySelector("#pv-head-host");
+  if (!bodyHost) {
+    sc.innerHTML = `<div id="pv-body-host" class="pv-body"></div><div id="pv-outbox" class="pv-body" role="status" hidden></div>`;
     bodyHost = sc.querySelector("#pv-body-host");
   }
 
@@ -1356,15 +1357,18 @@ export function renderPreview() {
 
   bodyHost._preview = previewing ? { turns: S.previewTurns, key: S.previewKey, q, active: pvActive, harness: s.harness } : null;
   const bodyChanged = bodyHost._lastHTML !== turnsHTML;
-  const prevTop = bodyChanged ? sc.scrollTop : 0;
-  const wasAtBottom = bodyChanged && prevTop + sc.clientHeight >= sc.scrollHeight - 24;
+  const headChanged = headHost._lastHTML !== headHTML;
   const sessionSwitched = bodyHost._sessionKey !== sessionKey(s);
+  const changed = headChanged || bodyChanged || sessionSwitched;
+  const prevTop = changed ? sc.scrollTop : 0;
+  const wasAtBottom = changed && prevTop + sc.clientHeight >= sc.scrollHeight - 24;
   bodyHost._sessionKey = sessionKey(s);
 
-  if (headHost._lastHTML !== headHTML) {
+  if (headChanged) {
     headHost._lastHTML = headHTML;
     headHost.innerHTML = headHTML;
   }
+  if (sessionSwitched) headHost.scrollTop = headHost.scrollLeft = 0;
   renderOutgoing($("pv-outbox"), S.previewKey === sessionKey(s) ? S.previewOutbox : [], true);
   if (bodyChanged) {
     bodyHost._lastHTML = turnsHTML;
@@ -1379,7 +1383,7 @@ export function renderPreview() {
       hits[S.matchIdx].classList.add("cur");
       if (bodyChanged || sessionSwitched) hits[S.matchIdx].scrollIntoView({ block: "center" });
     }
-  } else if (bodyChanged || sessionSwitched) {
+  } else if (changed) {
     if (sessionSwitched || wasAtBottom) {
       sc.scrollTop = sc.scrollHeight;
     } else {

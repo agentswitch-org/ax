@@ -1705,7 +1705,8 @@ export function initEvents() {
     }
   });
 
-  $("preview-scroll").addEventListener("click", (e) => {
+  $("preview-area").addEventListener("click", (e) => {
+    if (!e.target.closest("#pv-head-host, #preview-scroll")) return;
     const pv = currentSession();
     const enterBtn = e.target.closest("#pv-enter-btn");
     if (enterBtn) { activateSessionEnter(); return; }

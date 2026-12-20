@@ -519,6 +519,45 @@ test("archive is immediate across snapshots, rolls back only failures, and prese
   assert.equal(sessionArchived(latest[0]), false);
 });
 
+test("preview scrolls the transcript without moving or retaining another Session’s header", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { renderPreview } = await import("./ui/js/sessions.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  const head = { replaceChildren() { this.innerHTML = ""; } };
+  const body = { querySelector: () => null };
+  const sc = { scrollTop: 0, clientHeight: 250, scrollHeight: 3000,
+    querySelector: selector => selector === "#pv-body-host" ? body : null };
+  const elements = { "preview-scroll": sc, "pv-head-host": head, "pane-divider": {}, "send-bar": {} };
+  t.mock.method(document, "getElementById", id => elements[id] || null);
+  const s = { id: "example", name: "First", host: "one", harness: "pi", state: "live" };
+  Object.assign(S, { cursor: 0, rows: [{ kind: "session", s }], previewKey: "one/example",
+    previewTurns: [{ Role: "user", Text: "Last message" }], previewOutbox: [], query: "", readOnly: false });
+  renderPreview();
+  assert.match(head.innerHTML, /Session host">one</);
+  assert.match(head.innerHTML, /pv-rename-btn/);
+  assert.match(body.innerHTML, /Last message/);
+  assert.doesNotMatch(sc.innerHTML || "", /pv-head-host/);
+  assert.equal(sc.scrollTop, sc.scrollHeight);
+  sc.scrollTop = 340;
+  s.name = "Renamed";
+  renderPreview();
+  assert.match(head.innerHTML, /Renamed/);
+  assert.equal(sc.scrollTop, 340);
+  S.rows = [];
+  renderPreview();
+  assert.equal(head.innerHTML, "");
+  S.rows = [{ kind: "session", s }];
+  renderPreview();
+  assert.match(head.innerHTML, /Renamed/);
+  head.scrollTop = 30;
+  s.host = "two";
+  renderPreview();
+  assert.equal(head.scrollTop, 0);
+  assert.match(head.innerHTML, /Session host">two</);
+  assert.doesNotMatch(body.innerHTML, /Last message/);
+});
+
 test("preview drafts follow the host-qualified Session, not the next row after archive", async t => {
   const { S } = await import("./ui/js/state.js");
   const { selectPreviewDraft } = await import("./ui/js/sessions.js");
