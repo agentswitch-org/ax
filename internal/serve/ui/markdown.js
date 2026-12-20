@@ -48,133 +48,133 @@
 
   function normalizeMediaPath(raw) {
     let s = String(raw || "").trim();
-    if (!s) return "";
+    if (!s || /[\x00-\x1f]/.test(s)) return "";
+    // Markdown destinations can be bracketed, escaped, and followed by a title.
+    s = s.replace(/\s+(?:"[^"\n]*"|'[^'\n]*')$/, "").replace(/\\([() ])/g, "$1");
     if ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith("<") && s.endsWith(">"))) {
       s = s.slice(1, -1).trim();
     }
-    const isFileURI = /^file:\/\//i.test(s);
-    if (isFileURI) {
-      s = s.slice("file://".length);
+    if (/^https?:\/\//i.test(s)) {
+      try {
+        const u = new URL(s);
+        return !u.username && !u.password ? u.href : "";
+      } catch { return ""; }
     }
-    const hIdx = s.indexOf("#");
-    if (hIdx >= 0) s = s.slice(0, hIdx);
-    const qIdx = s.indexOf("?");
-    if (qIdx >= 0) s = s.slice(0, qIdx);
-    if (isFileURI || !/^(https?:|data:|javascript:|mailto:)/i.test(s)) {
-      try { s = decodeURIComponent(s); } catch {}
-    }
+    s = s.replace(/^file:\/\/(?:localhost)?(?=\/)/i, "").replace(/^sandbox:(?=\/)/i, "");
+    s = s.split(/[?#]/, 1)[0];
+    try { s = decodeURIComponent(s); } catch {}
+    if (/^[a-z][\w+.-]*:/i.test(s) && !/^[A-Za-z]:[\\/]/.test(s)) return "";
+    if (/^[\\/]{2}|[\x00-\x1f]/.test(s)) return "";
     return s.trim();
   }
 
   function mediaKindForCleanPath(clean) {
-    if (!clean || /^(https?:|data:|javascript:|mailto:)/i.test(clean)) return "";
+    if (!clean) return "";
     const base = clean.split(/[\\/]/).pop() || "";
     const dot = base.lastIndexOf(".");
     if (dot <= 0 || dot === base.length - 1) return "";
     const ext = base.slice(dot + 1).toLowerCase();
-    return MEDIA_EXT_KIND[ext] || "";
+    return Object.hasOwn(MEDIA_EXT_KIND, ext) ? MEDIA_EXT_KIND[ext] : "";
+  }
+
+  function mediaRef(raw, imageSyntax = false) {
+    const path = normalizeMediaPath(raw);
+    if (!path) return null;
+    const external = /^https?:\/\//i.test(path);
+    let file = path, origin = "", kind = "";
+    if (external) {
+      const u = new URL(path);
+      // The viewport only permits HTTPS media. Keep insecure URLs as
+      // ordinary links rather than rendering a guaranteed broken player.
+      if (u.protocol !== "https:") return null;
+      origin = u.host;
+      file = u.searchParams.get("filename") || u.pathname;
+      try { file = decodeURIComponent(file); } catch {}
+      kind = mediaKindForCleanPath(file) || mediaKindForCleanPath("x." + u.searchParams.get("format")) || (imageSyntax ? "image" : "");
+      if (kind !== "image" && kind !== "video") return null;
+    } else {
+      kind = mediaKindForCleanPath(file);
+    }
+    if (!kind) return null;
+    const name = file.split(/[\\/]/).filter(Boolean).pop() || origin || path;
+    return { path, kind, name, origin };
   }
 
   function mediaKindForPath(raw) {
-    return mediaKindForCleanPath(normalizeMediaPath(raw));
+    return mediaRef(raw)?.kind || "";
+  }
+
+  function mediaTarget(raw, imageSyntax = false) {
+    if (!activeRenderOpts?.mediaURL) return null;
+    const ref = mediaRef(raw, imageSyntax);
+    if (!ref) return null;
+    // Never proxy external links through a Session owner. Only the explicit
+    // lightbox action can contact the origin, not rendering the transcript.
+    const url = ref.origin ? ref.path : activeRenderOpts.mediaURL(ref.path);
+    if (!url) return null;
+    const refs = activeRenderOpts.mediaRefs;
+    if (refs && !ref.origin && refs.size < 12) refs.set(ref.path, ref);
+    const attrs = `data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(ref.path)}" data-media-kind="${ref.kind}" data-media-name="${esc(ref.name)}"`;
+    return { ...ref, url, attrs };
+  }
+
+  function mediaLink(ref, label) {
+    const site = ref.origin ? `<span class="md-file-line">${esc(ref.origin)}</span>` : "";
+    return `<button type="button" class="md-file-link md-media-link" ${ref.attrs} title="Preview ${esc(ref.name)}">${FILE_ICON_SVG}<span>${label}</span>${site}</button>`;
   }
 
   function extractMediaRefs(rawText) {
-    const text = String(rawText == null ? "" : rawText).replace(/\r\n?/g, "\n");
-    if (!text) return [];
-    const lines = text.split("\n");
-    const nonFenced = [];
-    let openFence = null;
-    for (const ln of lines) {
-      let line = ln;
-      let qDepth = 0;
-      while (/^\s*>/.test(line)) {
-        line = line.replace(/^\s*>\s?/, "");
-        qDepth++;
-      }
-      if (openFence && qDepth < openFence.qDepth) {
-        openFence = null;
-      }
-      if (!openFence) {
-        const f = isFenceOpen(line);
-        if (f) {
-          openFence = { ...f, qDepth };
-          continue;
-        }
-        nonFenced.push(line);
-      } else if (qDepth === openFence.qDepth && isFenceClose(line, openFence)) {
-        openFence = null;
-      }
-    }
-    const body = nonFenced.join("\n");
-    const seen = new Set();
-    const out = [];
-    const add = (candidate) => {
-      if (out.length >= 12) return;
-      const norm = normalizeMediaPath(candidate);
-      if (!norm || seen.has(norm)) return;
-      const kind = mediaKindForCleanPath(norm);
-      if (!kind) return;
-      seen.add(norm);
-      const name = norm.split(/[\\/]/).filter(Boolean).pop() || norm;
-      out.push({ path: norm, name, kind });
-    };
-
-    for (let i = 0; i < body.length; i++) {
-      const ch = body[i];
-      if (ch === "\\" && i + 1 < body.length) {
-        i++;
-        continue;
-      }
-      if (ch === "`") {
-        let ticks = 0;
-        while (i + ticks < body.length && body[i + ticks] === "`") ticks++;
-        const close = findClosingTicks(body, i + ticks, ticks);
-        if (close >= 0) {
-          const code = body.slice(i + ticks, close).trim();
-          if (code.length >= 2 && code.length <= 512 && !code.includes("\n")) add(code);
-          i = close + ticks - 1;
-          continue;
-        }
-        i += ticks - 1;
-        continue;
-      }
-      if (ch === "[") {
-        const link = parseLinkAt(body, i);
-        if (link) {
-          add(link.href);
-          i = link.end - 1;
-        }
-      }
-    }
-
-    const bareRe = /(?:^|[\s([{"'])(file:\/\/\/[^\s<>()'"`]+|(?:~\/|\.{1,2}\/|\/)[^\s<>()'"`]+\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg|mp4|m4v|webm|mov|mp3|wav|ogg|m4a|flac|pdf))(?=$|[\s)\]}"'.,;:!?])/gi;
-    let m;
-    while ((m = bareRe.exec(body)) !== null) add(m[1]);
-
-    return out;
+    const refs = new Map();
+    render(rawText, "", { mediaURL: path => path, mediaRefs: refs });
+    return [...refs.values()];
   }
 
-  function renderImage(altRaw, srcRaw, q) {
+  function renderPlain(text, q) {
+    if (!activeRenderOpts?.mediaURL || !text.includes(".")) return highlight(text, q);
+    let result = "", pos = 0;
+    // Match only whole path tokens, never pieces of a larger URL or code block.
+    const tokens = /(?:^|[\s([{"'<])([^\s<>"'`()[\]{}]+\.[a-z0-9]{2,5})(?=$|[\s)>\]}"'.,;:!?])/gi;
+    for (const m of text.matchAll(tokens)) {
+      const ref = mediaTarget(m[1]);
+      if (!ref || ref.origin || !["image", "video"].includes(ref.kind)) continue;
+      const end = m.index + m[0].length;
+      result += highlight(text.slice(pos, end - m[1].length), q) + mediaLink(ref, highlight(m[1], q));
+      pos = end;
+    }
+    return result + highlight(text.slice(pos), q);
+  }
+
+  // A filename used as a link label is not another media destination.
+  // Keep its formatting without injecting buttons into the enclosing link.
+  function renderLabel(text, q) {
+    const prev = activeRenderOpts;
+    activeRenderOpts = null;
+    try { return renderInline(text, q); }
+    finally { activeRenderOpts = prev; }
+  }
+
+  function renderImage(altRaw, srcRaw, q, destination = null) {
     const src = srcRaw.trim();
     const norm = normalizeMediaPath(src);
     const base = norm.split(/[\\/]/).filter(Boolean).pop() || norm;
-    const alt = altRaw.trim() || base;
-    const kind = mediaKindForCleanPath(norm);
-    if (kind === "image" && activeRenderOpts && typeof activeRenderOpts.mediaURL === "function") {
-      const url = activeRenderOpts.mediaURL(norm);
-      if (url) {
-        if (activeRenderOpts.inlineSeen) activeRenderOpts.inlineSeen.add(norm);
-        return `<button type="button" class="md-inline-media" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(norm)}" data-media-kind="image" data-media-name="${esc(base)}" title="Preview ${esc(alt)}"><img src="${esc(url)}" alt="${esc(alt)}" loading="lazy"><span class="md-inline-media-cap">${esc(alt)}</span></button>`;
+    const alt = altRaw.trim() || destination?.name || base;
+    const thumb = mediaTarget(src, true);
+    const ref = destination || thumb;
+    if (ref && (ref.kind === "image" || ref.kind === "video")) {
+      if (thumb?.kind === "image" && !thumb.origin) {
+        activeRenderOpts.inlineSeen?.add(thumb.path);
+        activeRenderOpts.inlineSeen?.add(ref.path);
+        return `<button type="button" class="md-inline-media" ${ref.attrs} title="Preview ${esc(ref.name)}"><img src="${esc(thumb.url)}&amp;thumbnail=1" alt="${esc(alt)}" loading="lazy" decoding="async"><span class="md-inline-media-cap">${ref.kind === "video" ? "Play · " : ""}${highlight(alt, q)}${ref.origin ? ` · ${esc(ref.origin)}` : ""}</span></button>`;
       }
+      return mediaLink(ref, highlight(altRaw.trim() || ref.name, q));
     }
     if (norm && !/^(https?:|data:|javascript:)/i.test(src)) {
-      return `<button type="button" class="md-file-link" data-copy-path="${esc(norm)}" title="Click to copy path: ${esc(norm)}">${FILE_ICON_SVG}<span>${renderInline(alt, q)}</span></button>`;
+      return `<button type="button" class="md-file-link" data-copy-path="${esc(norm)}" title="Click to copy path: ${esc(norm)}">${FILE_ICON_SVG}<span>${highlight(alt, q)}</span></button>`;
     }
     if (/^https?:\/\//i.test(src)) {
-      return `<a class="md-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer" title="${esc(src)}">${renderInline(alt || src, q)}</a>`;
+      return `<a class="md-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer" title="${esc(src)}">${highlight(alt || src, q)}</a>`;
     }
-    return renderInline(alt, q);
+    return highlight(alt, q);
   }
 
   function parseFileHref(href) {
@@ -198,17 +198,24 @@
 
   function renderLink(labelRaw, hrefRaw, q) {
     const href = hrefRaw.trim();
+    const ref = mediaTarget(href);
+    if (ref && (ref.kind === "image" || ref.kind === "video")) {
+      const label = labelRaw.trim();
+      const thumb = label.startsWith("![") && parseLinkAt(label, 1);
+      if (thumb && thumb.end === label.length) return renderImage(thumb.label, thumb.href, q, ref);
+      return mediaLink(ref, highlight(label || ref.name, q));
+    }
     if (/^file:\/\//i.test(href)) {
       const info = parseFileHref(href);
       const labelText = labelRaw.trim() || info.base;
       const showLine = info.lineRange && !labelText.includes(":" + info.lineRange) && !labelText.includes("#L" + info.lineRange);
-      return `<button type="button" class="md-file-link" data-copy-path="${esc(info.copyTarget)}" title="Click to copy path: ${esc(info.copyTarget)}">${FILE_ICON_SVG}<span>${renderInline(labelText, q)}</span>${showLine ? `<span class="md-file-line">:${esc(info.lineRange)}</span>` : ""}</button>`;
+      return `<button type="button" class="md-file-link" data-copy-path="${esc(info.copyTarget)}" title="Click to copy path: ${esc(info.copyTarget)}">${FILE_ICON_SVG}<span>${renderLabel(labelText, q)}</span>${showLine ? `<span class="md-file-line">:${esc(info.lineRange)}</span>` : ""}</button>`;
     }
     if (/^(https?:\/\/|mailto:)/i.test(href)) {
-      return `<a class="md-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(href)}">${renderInline(labelRaw, q)}</a>`;
+      return `<a class="md-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(href)}">${renderLabel(labelRaw, q)}</a>`;
     }
     // Reject unsafe schemes (javascript:, data:, etc.) safely to plain text.
-    return renderInline(labelRaw, q);
+    return renderLabel(labelRaw, q);
   }
 
   // Find matching delimiter outside backtick code spans.
@@ -318,7 +325,7 @@
 
     const flush = () => {
       if (plain) {
-        out += highlight(plain, q);
+        out += renderPlain(plain, q);
         plain = "";
       }
     };
@@ -344,7 +351,9 @@
           if (code.length >= 2 && code[0] === " " && code[code.length - 1] === " " && /[^ ]/.test(code)) {
             code = code.slice(1, -1);
           }
-          out += `<code class="md-code">${highlight(code, q)}</code>`;
+          const formatted = `<code class="md-code">${highlight(code, q)}</code>`;
+          const ref = code.length <= 2048 && mediaTarget(code);
+          out += ref && (ref.kind === "image" || ref.kind === "video") ? mediaLink(ref, formatted) : formatted;
           i = close + ticks;
           continue;
         }
@@ -384,7 +393,9 @@
             let url = m[0];
             while (/[.,;:!?]$/.test(url)) url = url.slice(0, -1);
             flush();
-            out += `<a class="md-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(url)}">${highlight(url, q)}</a>`;
+            const ref = mediaTarget(url);
+            out += ref ? mediaLink(ref, highlight(ref.name, q))
+              : `<a class="md-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(url)}">${highlight(url, q)}</a>`;
             i += url.length;
             continue;
           }

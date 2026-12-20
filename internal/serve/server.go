@@ -426,7 +426,7 @@ func serveUIAsset(w http.ResponseWriter, r *http.Request) {
 	handler(w, r)
 }
 
-const uiCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+const uiCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' https:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	if s.auth.HandleQueryLogin(w, r) {

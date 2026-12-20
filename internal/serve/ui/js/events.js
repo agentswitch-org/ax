@@ -1721,8 +1721,11 @@ export function initEvents() {
     const mediaTrigger = e.target.closest("[data-media-open=\"1\"]");
     if (mediaTrigger) {
       e.stopPropagation();
-      const scope = mediaTrigger.closest(".media-gallery, .surf-stream, #preview-scroll, .surf-attach-strip") || document;
-      const all = Array.from(scope.querySelectorAll("[data-media-open=\"1\"]")).filter((el) => el.dataset.mediaSrc);
+      const scope = mediaTrigger.closest(".surf-stream, #preview-scroll, .surf-attach-strip, .surf-live-guts") || mediaTrigger;
+      // External URLs require a deliberate tap on that particular link, not
+      // just browsing to the next item in a local gallery.
+      const all = /^https?:/i.test(mediaTrigger.dataset.mediaSrc) ? [mediaTrigger]
+        : Array.from(scope.querySelectorAll('[data-media-open="1"]')).filter(el => el.dataset.mediaSrc && !/^https?:/i.test(el.dataset.mediaSrc));
       const indexByKey = new Map();
       const items = [];
       for (const el of all) {
@@ -1771,17 +1774,21 @@ export function initEvents() {
     if (!el || !el.tagName) return;
     const tag = el.tagName.toUpperCase();
     if (tag !== "IMG" && tag !== "VIDEO" && tag !== "AUDIO") return;
-    const inlineBtn = el.closest?.(".md-inline-media");
-    if (inlineBtn) {
-      const p = inlineBtn.dataset.mediaPath || "";
-      const name = inlineBtn.dataset.mediaName || p;
-      const fallback = document.createElement("button");
-      fallback.type = "button";
-      fallback.className = "md-file-link";
-      fallback.dataset.copyPath = p;
-      fallback.title = `Click to copy path: ${p}`;
-      fallback.textContent = name;
-      inlineBtn.replaceWith(fallback);
+    if (el.closest?.(".lb-stage")) {
+      const message = document.createElement("span");
+      message.className = "c-dim lb-error";
+      message.setAttribute("role", "status");
+      message.textContent = "Preview unavailable. Check the file or try Open raw.";
+      el.replaceWith(message);
+      return;
+    }
+    const thumb = el.closest?.(".md-inline-media, .media-thumb-btn");
+    if (thumb) {
+      // A missing poster or a transient relay failure must not destroy the
+      // original link. Opening it retries the full file, not the thumbnail.
+      thumb.className = "md-file-link md-media-link";
+      thumb.textContent = `Open ${thumb.dataset.mediaName || "media"}`;
+      thumb.title = "Thumbnail unavailable. Open preview";
       return;
     }
     const card = el.closest?.("[data-media-card=\"1\"]");

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -459,6 +460,56 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 		t.Fatalf("GET suffix range status=%d body=%q want=%q", suffixResp.StatusCode, string(suffixBody), string(largePayload[len(largePayload)-10:]))
 	}
 
+	// Incompressible fixture: verifying one prefix must not pull the rest
+	// through the same writer used for interactive RPCs.
+	movie := make([]byte, 750012)
+	copy(movie, "\x00\x00\x00\x18ftypisom")
+	rng := rand.New(rand.NewPCG(42, 7))
+	for i := 12; i < len(movie); i++ {
+		movie[i] = byte(rng.Uint32())
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "clip.mp4"), movie, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	beforeVideo := written.Load()
+	preview, err := serverSvc.OpenSessionMedia(ctx, "laptop-a/sess-relay-1", "clip.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := make([]byte, 4096)
+	_, readErr := io.ReadFull(preview.Reader, prefix)
+	if err := preview.Close(); err != nil {
+		t.Fatal(err)
+	}
+	prefixBytes := written.Load() - beforeVideo
+	if readErr != nil || !bytes.Equal(prefix, movie[:len(prefix)]) || prefixBytes >= 2*peerlink.MediaChunkSize {
+		t.Fatalf("early video close: %d wire bytes for %d byte file: %v", prefixBytes, len(movie), readErr)
+	}
+	t.Logf("video prefix: %d wire bytes for %d byte file", prefixBytes, len(movie))
+	for _, tc := range []struct {
+		rangeHeader string
+		want        []byte
+	}{
+		{"bytes=0-1", movie[:2]},
+		{"bytes=0-", movie},
+		{"bytes=5000-512345", movie[5000:512346]},
+		{"bytes=-100", movie[len(movie)-100:]},
+	} {
+		resp, body := apiDo(http.MethodGet, "/api/v1/sessions/sess-relay-1/media?host=laptop-a&path=clip.mp4", map[string]string{"Range": tc.rangeHeader})
+		if resp.StatusCode != 206 || resp.Header.Get("Content-Type") != "video/mp4" || !bytes.Equal(body, tc.want) {
+			t.Fatalf("video %s: status=%d, got %d bytes, want %d", tc.rangeHeader, resp.StatusCode, len(body), len(tc.want))
+		}
+	}
+
+	clipPath := "/api/v1/sessions/sess-relay-1/media?host=laptop-a&path=clip.mp4"
+	staleResp, staleBody := apiDo(http.MethodGet, clipPath, map[string]string{"Range": "bytes=10-30", "If-Range": `"stale"`})
+	if staleResp.StatusCode != http.StatusOK || !bytes.Equal(staleBody, movie) {
+		t.Fatalf("stale If-Range: status=%d len=%d", staleResp.StatusCode, len(staleBody))
+	}
+	multiResp, multiBody := apiDo(http.MethodGet, clipPath, map[string]string{"Range": "bytes=700000-700021,100-200"})
+	if multiResp.StatusCode != http.StatusPartialContent || !bytes.Contains(multiBody, movie[700000:700022]) || !bytes.Contains(multiBody, movie[100:201]) {
+		t.Fatalf("non-contiguous ranges: status=%d len=%d", multiResp.StatusCode, len(multiBody))
+	}
 	metricsRec := httptest.NewRecorder()
 	srv.MetricsHandler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(metricsRec.Body.String(), `ax_serve_peers{status="online"} 1`) ||

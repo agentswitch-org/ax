@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/png"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,6 +141,69 @@ func TestSaveAndOpenSessionMediaLocal(t *testing.T) {
 	}
 	if _, err := svc.OpenSessionMedia(ctx, "sess-media", `//evil-host/share/photo.png`); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for UNC slash media path, got %v", err)
+	}
+}
+
+func TestGeneratedMediaOwnershipAndThumbnail(t *testing.T) {
+	store, work := t.TempDir(), t.TempDir()
+	t.Setenv("CODEX_HOME", store)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "01900000-0000-7000-8000-000000000001"
+	const other = "01900000-0000-7000-8000-000000000002"
+	out := filepath.Join(store, "generated_images", id)
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, 1024, 512))
+	rng := rand.New(rand.NewPCG(7, 3))
+	for i := 0; i < len(img.Pix); i += 4 {
+		v := rng.Uint32()
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = byte(v), byte(v>>8), byte(v>>16), 255
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(out, "art.png")
+	if err := os.WriteFile(name, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return config.Default(), nil },
+		Mux:        mux.New("none"),
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{
+				{Details: session.Details{ID: id, Harness: "custom", Dir: work}, Format: "codex"},
+				{Details: session.Details{ID: other, Harness: "codex", Dir: store}, Format: "codex"},
+			}
+		},
+	})
+	ctx := t.Context()
+	thumb, err := svc.OpenSessionMediaWithOptions(ctx, id, name, MediaOpenOptions{Thumbnail: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = thumb.Close() }()
+	cfg, err := png.DecodeConfig(bytes.NewReader(thumb.Data))
+	if err != nil || cfg.Width != 640 || cfg.Height != 320 || len(thumb.Data) >= buf.Len()/2 {
+		t.Fatalf("thumbnail %dx%d, %d of %d bytes: %v", cfg.Width, cfg.Height, len(thumb.Data), buf.Len(), err)
+	}
+	full, err := svc.OpenSessionMedia(ctx, id, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = full.Close() }()
+	if full.File == nil || full.Size != int64(buf.Len()) {
+		t.Fatal("full image replaced by thumbnail")
+	}
+	if _, err := svc.OpenSessionMedia(ctx, other, name); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other Session could open generated media: %v", err)
+	}
+	if got := mediaHeaderMIME(".png", []byte{0xff, 0xd8, 0xff, 0xe0}); got != "image/jpeg" {
+		t.Fatalf("JPEG saved as PNG: %q", got)
+	}
+	if mediaHeaderMIME(".png", []byte("<svg></svg>")) != "" {
+		t.Fatal("accepted markup as raster")
 	}
 }
 

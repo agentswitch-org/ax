@@ -58,6 +58,34 @@ func TestReadRemoteSessionMediaConfinedAndRanged(t *testing.T) {
 		t.Fatalf("ranged slice mismatch: n=%d err=%v", n, err)
 	}
 
+	const codexID = "01900000-0000-7000-8000-000000000001"
+	t.Setenv("CODEX_HOME", outsideDir)
+	out := filepath.Join(outsideDir, "generated_images", codexID)
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	generated := filepath.Join(out, "photo.png")
+	if err := os.WriteFile(generated, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := MediaOpenOptions{HasRange: true, RangeStart: 5000, RangeEnd: 5127, codexID: codexID}
+	art, err := readRemoteSessionMedia(t.Context(), localHost, codexID, workDir, "", generated, ".png", "image/png", "image", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = art.Close() }()
+	if _, err := art.Reader.Seek(5000, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(art.Reader, sliceBuf); err != nil || !bytes.Equal(sliceBuf, body[5000:5128]) {
+		t.Fatalf("generated media range: %v", err)
+	}
+	for _, other := range []string{"", "01900000-0000-7000-8000-000000000002"} {
+		if _, err := readRemoteSessionMedia(t.Context(), localHost, other, outsideDir, "", generated, ".png", "image/png", "image", MediaOpenOptions{codexID: other}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("unrelated Session %q: %v", other, err)
+		}
+	}
+
 	if _, err := readRemoteSessionMedia(context.Background(), localHost, "r1", workDir, "", "pipe.png", ".png", "image/png", "image", MediaOpenOptions{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected FIFO to be rejected without blocking, got %v", err)
 	}

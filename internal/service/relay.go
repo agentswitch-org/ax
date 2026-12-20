@@ -1109,6 +1109,84 @@ func (r *relaySliceReadSeeker) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// Keep just the current chunk. Sequential playback reuses the owner's open
+// file; a non-contiguous range (e.g. a suffix or multipart seek) reopens on
+// the same connection, never a replacement peer. ServeContent probes the size
+// with Seek, so only an actual Read should cause a transfer.
+type relayVideoReader struct {
+	relaySliceReadSeeker
+	ctx     context.Context
+	conn    *peerlink.Conn
+	req     peerlink.MediaOpenReq
+	modTime time.Time
+	mu      sync.Mutex // a multipart response can be closed while a read is in flight
+	handle  string
+	closed  bool
+}
+
+func (r *relayVideoReader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	return r.closeHandle()
+}
+
+func (r *relayVideoReader) closeHandle() error {
+	if r.handle == "" {
+		return nil
+	}
+	id := r.handle
+	r.handle = ""
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return r.conn.Call(ctx, peerlink.MethodMediaClose, peerlink.MediaCloseReq{HandleID: id}, nil)
+}
+
+func (r *relayVideoReader) Read(p []byte) (int, error) {
+	if r.pos >= r.size || r.pos >= r.sliceStart && r.pos < r.sliceStart+int64(len(r.slice)) {
+		return r.relaySliceReadSeeker.Read(p)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, peerUploadTimeout)
+	defer cancel()
+	var data []byte
+	if r.pos == r.sliceStart+int64(len(r.slice)) && r.handle != "" {
+		var chunk peerlink.MediaReadRes
+		req := peerlink.MediaReadReq{HandleID: r.handle, Limit: peerlink.MediaChunkSize}
+		if err := r.conn.Call(ctx, peerlink.MethodMediaRead, req, &chunk); err != nil {
+			return 0, err
+		}
+		if chunk.EOF {
+			r.handle = ""
+		}
+		data = chunk.Data
+	} else {
+		_ = r.closeHandle()
+		r.req.HasRange, r.req.RangeStart, r.req.RangeEnd = true, r.pos, -1
+		var part peerlink.MediaOpenRes
+		if err := r.conn.Call(ctx, peerlink.MethodMediaOpen, r.req, &part); err != nil {
+			return 0, err
+		}
+		r.handle = part.HandleID
+		if part.Size != r.size || !part.ModTime.Equal(r.modTime) {
+			return 0, fmt.Errorf("%w: peer video changed during playback", ErrInvalidInput)
+		}
+		data = part.Data
+	}
+	if len(data) == 0 || len(data) > peerlink.TransferChunkCap || int64(len(data)) > r.size-r.pos {
+		return 0, io.ErrUnexpectedEOF
+	}
+	r.sliceStart, r.slice = r.pos, data
+	return r.relaySliceReadSeeker.Read(p)
+}
+
 func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, ext, mediaMIME, kind string, opts MediaOpenOptions, expectedConn *peerlink.Conn) (*MediaFile, error) {
 	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
@@ -1117,14 +1195,16 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 	rctx, cancel := context.WithTimeout(ctx, peerUploadTimeout)
 	defer cancel()
 	var openRes peerlink.MediaOpenRes
-	err = rp.conn.Call(rctx, peerlink.MethodMediaOpen, peerlink.MediaOpenReq{
+	req := peerlink.MediaOpenReq{
 		SessionID:  remoteID,
 		Path:       cleanReq,
 		MetaOnly:   opts.MetaOnly,
+		Thumbnail:  opts.Thumbnail,
 		HasRange:   opts.HasRange,
 		RangeStart: opts.RangeStart,
 		RangeEnd:   opts.RangeEnd,
-	}, &openRes)
+	}
+	err = rp.conn.Call(rctx, peerlink.MethodMediaOpen, req, &openRes)
 	if err != nil {
 		return nil, mapRelayErr("read peer media", host, err)
 	}
@@ -1137,6 +1217,9 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 		return nil, fmt.Errorf("%w: media file exceeds %d MiB limit", ErrInvalidInput, MaxMediaBytes>>20)
 	}
 	safeName := path.Base(cleanReq)
+	if rasterMIME(mediaMIME) && rasterMIME(openRes.ContentType) {
+		mediaMIME = openRes.ContentType
+	}
 	if opts.MetaOnly {
 		return &MediaFile{
 			Name:        safeName,
@@ -1163,6 +1246,18 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 			expectedBytes = end - start + 1
 		}
 	}
+	if kind == "video" && !openRes.EOF && openRes.HandleID != "" {
+		r := &relayVideoReader{
+			relaySliceReadSeeker: relaySliceReadSeeker{size: openRes.Size, sliceStart: sliceStart, slice: openRes.Data},
+			ctx:                  ctx, conn: rp.conn, req: req, modTime: openRes.ModTime, handle: openRes.HandleID,
+		}
+		if len(r.slice) == 0 || len(r.slice) > peerlink.TransferChunkCap || int64(len(r.slice)) > expectedBytes ||
+			(sliceStart == 0 && !validateMediaHeader(ext, r.slice)) {
+			_ = r.Close()
+			return nil, fmt.Errorf("%w: invalid peer video data", ErrInvalidInput)
+		}
+		return &MediaFile{Name: safeName, ContentType: mediaMIME, Kind: kind, ModTime: r.modTime, Size: r.size, Reader: r}, nil
+	}
 	if openRes.HandleID != "" && !openRes.EOF {
 		defer func() {
 			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1178,11 +1273,15 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 		buf.Write(openRes.Data)
 	}
 	if !openRes.EOF && openRes.HandleID != "" {
+		limit := peerlink.TransferChunkCap
+		if opts.Thumbnail {
+			limit = peerlink.MediaChunkSize
+		}
 		for {
 			var chunk peerlink.MediaReadRes
 			if err := rp.conn.Call(rctx, peerlink.MethodMediaRead, peerlink.MediaReadReq{
 				HandleID: openRes.HandleID,
-				Limit:    peerlink.TransferChunkCap,
+				Limit:    limit,
 			}, &chunk); err != nil {
 				return nil, mapRelayErr("read peer media", host, err)
 			}
@@ -1204,8 +1303,11 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 	if int64(len(data)) != expectedBytes {
 		return nil, fmt.Errorf("read peer media on %s: incomplete stream (%d/%d bytes)", host, len(data), expectedBytes)
 	}
-	if sliceStart == 0 && len(data) > 0 && (int64(len(data)) == openRes.Size || len(data) >= 4096) && !validateMediaHeader(ext, data[:min(len(data), 4096)]) {
-		return nil, fmt.Errorf("%w: remote file contents do not match media type %s", ErrInvalidInput, ext)
+	if sliceStart == 0 && len(data) > 0 && (int64(len(data)) == openRes.Size || len(data) >= 4096) {
+		mediaMIME = mediaHeaderMIME(ext, data[:min(len(data), 4096)])
+		if mediaMIME == "" {
+			return nil, fmt.Errorf("%w: remote file contents do not match media type %s", ErrInvalidInput, ext)
+		}
 	}
 	return &MediaFile{
 		Name:        safeName,

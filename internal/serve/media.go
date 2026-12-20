@@ -121,7 +121,12 @@ func buildSessionMediaURL(sessionKey, filePath string) string {
 
 func parseMediaOpenOptions(r *http.Request) service.MediaOpenOptions {
 	opts := service.MediaOpenOptions{
-		MetaOnly: r.Method == http.MethodHead,
+		MetaOnly:  r.Method == http.MethodHead,
+		Thumbnail: r.URL.Query().Get("thumbnail") == "1",
+	}
+	// ServeContent may ignore Range when the supplied validator is stale.
+	if r.Header.Get("If-Range") != "" {
+		return opts
 	}
 	rawRange := strings.TrimSpace(r.Header.Get("Range"))
 	if !strings.HasPrefix(rawRange, "bytes=") {

@@ -1492,9 +1492,8 @@ const MEDIA_COPY_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="no
 const MEDIA_EXPAND_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9"/></svg>`;
 const MEDIA_PDF_SVG = `<svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/><path d="M9.5 2V5.5H13"/><path d="M5.5 9.5h5M5.5 11.5h3.2"/></svg>`;
 
-export function renderMediaGallery(raw, sess, excludePaths = null) {
-  if (!sess || !sessionKey(sess) || !window.AXMarkdown || typeof window.AXMarkdown.extractMediaRefs !== "function") return "";
-  const refs = window.AXMarkdown.extractMediaRefs(raw).filter((r) => !excludePaths || !excludePaths.has(r.path));
+function renderMediaGallery(mediaRefs, sess, inlineSeen) {
+  const refs = [...mediaRefs.values()].filter(r => !inlineSeen.has(r.path));
   if (!refs.length) return "";
   const cards = refs.map((r) => {
     const url = sessionMediaURL(sess, r.path);
@@ -1502,7 +1501,7 @@ export function renderMediaGallery(raw, sess, excludePaths = null) {
     if (r.kind === "image") {
       return `<div class="media-card media-card-img" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
         <button type="button" class="media-thumb-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="image" data-media-name="${esc(r.name)}" title="Preview ${esc(r.name)}">
-          <img class="media-thumb-img" src="${esc(url)}" alt="${esc(r.name)}" loading="lazy">
+          <img class="media-thumb-img" src="${esc(url)}&amp;thumbnail=1" alt="${esc(r.name)}" loading="lazy" decoding="async">
         </button>
         <div class="media-card-bar">
           <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
@@ -1512,7 +1511,10 @@ export function renderMediaGallery(raw, sess, excludePaths = null) {
     }
     if (r.kind === "video") {
       return `<div class="media-card media-card-video" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
-        <video class="media-video" src="${esc(url)}" controls preload="metadata"></video>
+        <button type="button" class="media-thumb-btn media-video-thumb" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="video" data-media-name="${esc(r.name)}" aria-label="Play ${esc(r.name)}">
+          <video class="media-video" src="${esc(url)}#t=0.1" muted playsinline loading="lazy" preload="metadata" aria-hidden="true"></video>
+          <svg class="media-play" width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="17" fill="rgba(0,0,0,.65)"/><path d="M14 10l12 8-12 8z" fill="white"/></svg>
+        </button>
         <div class="media-card-bar">
           <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
           <button type="button" class="media-copy-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="video" data-media-name="${esc(r.name)}" title="Expand video" aria-label="Expand">${MEDIA_EXPAND_SVG}</button>
@@ -1548,12 +1550,11 @@ export function renderMediaGallery(raw, sess, excludePaths = null) {
 
 export function renderMarkdown(raw, highlightQ, sess = null) {
   if (window.AXMarkdown && typeof window.AXMarkdown.render === "function") {
-    const inlineSeen = new Set();
     const opts = sess && sessionKey(sess)
-      ? { mediaURL: (p) => sessionMediaURL(sess, p), inlineSeen }
+      ? { mediaURL: p => sessionMediaURL(sess, p), inlineSeen: new Set(), mediaRefs: new Map() }
       : null;
     const html = window.AXMarkdown.render(raw, highlightQ || "", opts);
-    const gallery = opts ? renderMediaGallery(raw, sess, inlineSeen) : "";
+    const gallery = opts ? renderMediaGallery(opts.mediaRefs, sess, opts.inlineSeen) : "";
     return html + gallery;
   }
   return `<p class="md-p">${applyHighlight(String(raw || ""), highlightQ)}</p>`;

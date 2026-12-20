@@ -14,6 +14,7 @@ const (
 	ProtoVersion      = 1
 	MaxFrameBytes     = 8 << 20
 	TransferChunkCap  = 256 << 10
+	MediaChunkSize    = 64 << 10 // yield the shared writer between thumbnail/video chunks
 	MaxPTYStreams     = 32
 	MaxPTYChunkBytes  = 64 << 10
 	MaxPTYQueueBytes  = 2 << 20
@@ -361,6 +362,7 @@ type MediaOpenReq struct {
 	SessionID  string `json:"session_id"`
 	Path       string `json:"path"`
 	MetaOnly   bool   `json:"meta_only,omitempty"`
+	Thumbnail  bool   `json:"thumbnail,omitempty"`
 	HasRange   bool   `json:"has_range,omitempty"`
 	RangeStart int64  `json:"range_start,omitempty"`
 	RangeEnd   int64  `json:"range_end,omitempty"`

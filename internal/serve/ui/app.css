@@ -3373,12 +3373,20 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
 .media-thumb-img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
+.md-media-link { max-width: 100%; vertical-align: middle; }
+.md-media-link > :is(span, code) { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.lb-error { padding: 18px; text-align: center; }
 .media-card-video { width: min(320px, 100%); }
+.media-video-thumb { position: relative; height: auto; aspect-ratio: 16/9; }
+.media-play { position: absolute; inset: 0; margin: auto; pointer-events: none; }
 .media-video {
+  pointer-events: none;
   width: 100%;
+  height: 100%;
+  object-fit: contain;
   max-height: 200px;
   background: var(--code-bg);
   display: block;

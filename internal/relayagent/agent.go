@@ -1036,6 +1036,7 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		}
 		mf, err := svc.OpenSessionMediaWithOptions(ctx, req.SessionID, req.Path, service.MediaOpenOptions{
 			MetaOnly:   req.MetaOnly,
+			Thumbnail:  req.Thumbnail,
 			HasRange:   req.HasRange,
 			RangeStart: req.RangeStart,
 			RangeEnd:   req.RangeEnd,
@@ -1094,7 +1095,11 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 			res.EOF = true
 			return res, nil
 		}
-		buf := make([]byte, peerlink.TransferChunkCap)
+		chunkSize := peerlink.TransferChunkCap
+		if req.Thumbnail || mf.Kind == "video" {
+			chunkSize = peerlink.MediaChunkSize
+		}
+		buf := make([]byte, chunkSize)
 		n, rErr := io.ReadFull(rdr, buf)
 		if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
 			res.Data = buf[:n]

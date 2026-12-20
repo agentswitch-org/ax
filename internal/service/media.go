@@ -23,7 +23,9 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
+	"github.com/google/uuid"
 )
 
 const (
@@ -52,9 +54,11 @@ type AttachmentResult struct {
 
 type MediaOpenOptions struct {
 	MetaOnly   bool
+	Thumbnail  bool
 	RangeStart int64
 	RangeEnd   int64
 	HasRange   bool
+	codexID    string // verified on the gateway for SSH reads only
 }
 
 type MediaFile struct {
@@ -69,8 +73,14 @@ type MediaFile struct {
 }
 
 func (m *MediaFile) Close() error {
-	if m != nil && m.File != nil {
+	if m == nil {
+		return nil
+	}
+	if m.File != nil {
 		return m.File.Close()
+	}
+	if c, ok := m.Reader.(io.Closer); ok {
+		return c.Close()
 	}
 	return nil
 }
@@ -150,6 +160,30 @@ func isValidSVGRoot(head []byte) bool {
 			return false
 		}
 	}
+}
+
+// Some agents and iOS uploads save a JPEG with a .png suffix. Only accept
+// a mismatch between recognized raster formats, never active content or text.
+func mediaHeaderMIME(ext string, head []byte) string {
+	if validateMediaHeader(ext, head) {
+		return mediaByExt[ext].mime
+	}
+	if rasterMIME(mediaByExt[ext].mime) {
+		for _, suffix := range []string{".jpg", ".png", ".gif", ".webp"} {
+			if validateMediaHeader(suffix, head) {
+				return mediaByExt[suffix].mime
+			}
+		}
+	}
+	return ""
+}
+
+func rasterMIME(mime string) bool {
+	switch mime {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	}
+	return false
 }
 
 func validateMediaHeader(ext string, head []byte) bool {
@@ -776,6 +810,46 @@ func sessionMediaRoots(sessDir, sessFile string) []string {
 	return roots
 }
 
+func codexMediaID(sess session.Session) string {
+	if sess.Format != "codex" && !(sess.Format == "" && sess.Harness == "codex") {
+		return ""
+	}
+	if len(sess.ID) != 36 || uuid.Validate(sess.ID) != nil {
+		return ""
+	}
+	return sess.ID
+}
+
+// Generated outputs are scoped to the indexed Codex Session, even when the
+// Session working directory happens to be the user's entire home directory.
+func mediaRootsForPath(sess session.Session, target string) []string {
+	home := config.ExpandHome(strings.TrimSpace(os.Getenv("CODEX_HOME")))
+	if home == "" {
+		home = config.ExpandHome("~/.codex")
+	}
+	if filepath.IsAbs(home) && !isFilesystemRoot(home) {
+		for _, folder := range []string{"generated_images", "generated_videos"} {
+			base := filepath.Join(home, folder)
+			rel, err := filepath.Rel(base, target)
+			if err != nil || !filepath.IsLocal(rel) {
+				continue
+			}
+			id := codexMediaID(sess)
+			if id == "" || !strings.HasPrefix(rel, id+string(filepath.Separator)) {
+				return nil
+			}
+			out := filepath.Join(base, id)
+			for _, dir := range []string{base, out} {
+				if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+					return nil
+				}
+			}
+			return []string{out}
+		}
+	}
+	return sessionMediaRoots(sess.Dir, sess.File)
+}
+
 func (s *Service) OpenSessionMedia(ctx context.Context, id, rawPath string) (*MediaFile, error) {
 	return s.OpenSessionMediaWithOptions(ctx, id, rawPath, MediaOpenOptions{})
 }
@@ -817,6 +891,7 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		if !ok {
 			return nil, fmt.Errorf("%w: unknown host %q", ErrNotFound, host)
 		}
+		opts.codexID = codexMediaID(sess)
 		return readRemoteSessionMedia(ctx, h, remoteID, sess.Dir, sess.File, cleanReq, ext, mediaMIME, kind, opts)
 	}
 
@@ -844,8 +919,7 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 	}
 
 	reqVol := filepath.VolumeName(expanded)
-	roots := sessionMediaRoots(sess.Dir, sess.File)
-	for _, rootDir := range roots {
+	for _, rootDir := range mediaRootsForPath(sess, expanded) {
 		if !strings.EqualFold(filepath.VolumeName(rootDir), reqVol) {
 			continue
 		}
@@ -877,13 +951,20 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 			_ = f.Close()
 			return nil, readErr
 		}
-		if !validateMediaHeader(ext, headBuf[:n]) {
+		mediaMIME = mediaHeaderMIME(ext, headBuf[:n])
+		if mediaMIME == "" {
 			_ = f.Close()
 			return nil, fmt.Errorf("%w: file contents do not match media type %s", ErrInvalidInput, ext)
 		}
 		if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
 			_ = f.Close()
 			return nil, seekErr
+		}
+		if opts.Thumbnail && kind == "image" {
+			if data := mediaThumbnail(ctx, f, info.Size(), mediaMIME); data != nil {
+				_ = f.Close()
+				return &MediaFile{Name: info.Name(), ContentType: mediaMIME, Kind: kind, ModTime: info.ModTime(), Data: data, Size: int64(len(data))}, nil
+			}
 		}
 		return &MediaFile{
 			Name:        info.Name(),
@@ -907,6 +988,7 @@ req = sys.argv[5]
 sess_dir = sys.argv[6]
 sess_id = sys.argv[7]
 sess_file = sys.argv[8]
+codex_id = sys.argv[9]
 home = os.environ.get("HOME", "")
 
 def is_root_path(p):
@@ -947,6 +1029,19 @@ if sess_id and all(ch.isalnum() or ch in "-_." for ch in sess_id) and "/" not in
 tr = transcript_root(sess_file)
 if tr:
     raw_roots.append(tr)
+codex_home = os.path.expanduser(os.environ.get('CODEX_HOME', '').strip() or os.path.join(home, '.codex'))
+if os.path.isabs(codex_home) and not is_root_path(codex_home):
+    for folder in ('generated_images', 'generated_videos'):
+        base = os.path.normpath(os.path.join(codex_home, folder))
+        if not target.startswith(base + '/'):
+            continue
+        if len(codex_id) != 36 or not all(c in '0123456789abcdefABCDEF-' for c in codex_id):
+            sys.exit(43)
+        out = os.path.join(base, codex_id)
+        if not target.startswith(out + '/') or os.path.islink(base) or os.path.islink(out):
+            sys.exit(43)
+        raw_roots = [out]
+        break
 
 roots = []
 seen = set()
@@ -1085,8 +1180,8 @@ func parseRemoteMediaPacket(raw []byte) (size int64, modTime time.Time, payload 
 	return sz, time.Unix(0, ns).UTC(), raw[nl+1:], nil
 }
 
-func runPeerMediaPython(ctx context.Context, h config.Host, mode string, offset, length int64, reqPath, sessDir, sessID, sessFile string) ([]byte, error) {
-	const wrapper = `py=$(command -v python3 || command -v python) || exit 46; exec "$py" -c "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"`
+func runPeerMediaPython(ctx context.Context, h config.Host, mode string, offset, length int64, reqPath, sessDir, sessID, sessFile, codexID string) ([]byte, error) {
+	const wrapper = `py=$(command -v python3 || command -v python) || exit 46; exec "$py" -c "$@"`
 	cmd, err := remotePosixCommand(
 		h,
 		wrapper,
@@ -1099,6 +1194,7 @@ func runPeerMediaPython(ctx context.Context, h config.Host, mode string, offset,
 		sessDir,
 		sessID,
 		sessFile,
+		codexID,
 	)
 	if err != nil {
 		return nil, err
@@ -1132,6 +1228,7 @@ type remoteMediaReadSeeker struct {
 	sessDir  string
 	sessID   string
 	sessFile string
+	codexID  string
 	size     int64
 	modTime  time.Time
 	pos      int64
@@ -1187,7 +1284,7 @@ func (r *remoteMediaReadSeeker) Read(p []byte) (int, error) {
 	if want <= 0 {
 		return 0, io.EOF
 	}
-	raw, err := runPeerMediaPython(r.ctx, r.host, "slice", r.pos, want, r.reqPath, r.sessDir, r.sessID, r.sessFile)
+	raw, err := runPeerMediaPython(r.ctx, r.host, "slice", r.pos, want, r.reqPath, r.sessDir, r.sessID, r.sessFile, r.codexID)
 	if err != nil {
 		return 0, err
 	}
@@ -1216,7 +1313,7 @@ func readRemoteSessionMedia(ctx context.Context, h config.Host, sessID, sessDir,
 	if opts.MetaOnly || opts.HasRange {
 		inlineCap = 4096
 	}
-	raw, err := runPeerMediaPython(ctx, h, "open", 0, inlineCap, reqPath, sessDir, sessID, sessFile)
+	raw, err := runPeerMediaPython(ctx, h, "open", 0, inlineCap, reqPath, sessDir, sessID, sessFile, opts.codexID)
 	if err != nil {
 		return nil, err
 	}
@@ -1224,7 +1321,8 @@ func readRemoteSessionMedia(ctx context.Context, h config.Host, sessID, sessDir,
 	if err != nil {
 		return nil, err
 	}
-	if !validateMediaHeader(ext, payload[:min(len(payload), 4096)]) {
+	mediaMIME = mediaHeaderMIME(ext, payload[:min(len(payload), 4096)])
+	if mediaMIME == "" {
 		return nil, fmt.Errorf("%w: remote file contents do not match media type %s", ErrInvalidInput, ext)
 	}
 	name := path.Base(reqPath)
@@ -1251,6 +1349,7 @@ func readRemoteSessionMedia(ctx context.Context, h config.Host, sessID, sessDir,
 			sessDir:  sessDir,
 			sessID:   sessID,
 			sessFile: sessFile,
+			codexID:  opts.codexID,
 			size:     size,
 			modTime:  modTime,
 			head:     payload,

@@ -13,6 +13,44 @@ const { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } = awa
 
 const user = (text, second) => ({ Role: "user", Text: text, Time: new Date(second * 1000).toISOString() });
 
+test("agent image and video links open the full file on the Session owner and share thumbnails", async () => {
+  await import("./ui/markdown.js");
+  const { renderMarkdown } = await import("./ui/js/state.js");
+  const s = { id: "abc", host: "mac" };
+  const html = renderMarkdown('[View](<file:///work/art%20(1).png> "title") ![Detail](/work/art%20(1).png) `films/final.mp4` films/final.mp4.', "", s);
+  assert.equal(html.match(/<img /g)?.length, 1);
+  assert.equal(html.match(/<video /g)?.length, 1);
+  assert.match(html, /data-media-src="\/api\/v1\/sessions\/abc\/media\?path=%2Fwork%2Fart%20\(1\).png&amp;host=mac"/);
+  assert.match(html, /<img src="[^" ]+&amp;thumbnail=1"/);
+  assert.match(html, /data-media-kind="video"[^>]*><svg[^>]*class="md-file-ico"/);
+  assert.match(html, /class="media-thumb-btn media-video-thumb"[^>]+data-media-open="1"/);
+  const poster = renderMarkdown("[![Play](poster.jpg)](movie.webm)", "", s);
+  assert.match(poster, /data-media-src="[^" ]+movie.webm&amp;host=mac"[^>]*data-media-kind="video"[^>]*><img src="[^" ]+poster.jpg/);
+  assert.doesNotMatch(poster, /media-gallery/);
+  assert.match(renderMarkdown("[Open](sandbox:/mnt/data/result.webp)", "", s), /path=%2Fmnt%2Fdata%2Fresult.webp/);
+  assert.match(renderMarkdown("![clip](movies/demo.mov)", "", s), /<video /);
+  const docs = renderMarkdown("[Report](results.pdf) and `track.mp3`", "", s);
+  assert.match(docs, /data-media-kind="pdf"/);
+  assert.match(docs, /<audio [^>]*src="[^" ]+track.mp3&amp;host=mac"/);
+});
+
+test("external media requires a click, retains signed URLs and never enters the host file API", async () => {
+  await import("./ui/markdown.js");
+  const { renderMarkdown } = await import("./ui/js/state.js");
+  const s = { id: "s" };
+  const html = renderMarkdown("![generated](https://cdn.example/art?id=123&sig=a%2Bb) https://cdn.example/view?filename=movie.mp4&token=x [site](https://example.org/)", "", s);
+  assert.match(html, /data-media-src="https:\/\/cdn.example\/art\?id=123&amp;sig=a%2Bb"/);
+  assert.match(html, /data-media-kind="video"/);
+  assert.match(html, /href="https:\/\/example.org\/"/);
+  assert.doesNotMatch(html, /<img |<video |\/api\//);
+  const site = renderMarkdown("[example.png](https://example.org/gallery) http://example.org/movie.mp4", "", s);
+  assert.match(site, /href="http:\/\/example.org\/movie.mp4"/);
+  assert.doesNotMatch(site, /data-media-open|\/api\//);
+  for (const raw of ["```\n/demo.png\n```", "![x](javascript:bad.png)", "[x](data:text/html,abc.jpg)", "![x](//host/test.png)", "[x](file://host/private.png)"]) {
+    assert.doesNotMatch(renderMarkdown(raw, "", s), /data-media-open|<img |<video /, raw);
+  }
+});
+
 test("New Session retries a timed-out check without using directory suggestions as a launch gate", async t => {
   const { S } = await import("./ui/js/state.js");
   const { verifyNewSessionHost, browseNewSessionDirs } = await import("./ui/js/modals.js");
