@@ -1585,7 +1585,12 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 	var ps []Pane
 	var deadPS []Pane
 	var ttys []string
-	origin := cmp.Or(os.Getenv("AX_ORIGIN_TMUX_PANE"), os.Getenv("TMUX_PANE"))
+	origin := os.Getenv("AX_ORIGIN_TMUX_PANE")
+	// display-popup can pass our format literally instead of expanding it.
+	// Treat only that placeholder as absent, never a stale explicit pane ID.
+	if origin == "" || origin == "#{pane_id}" {
+		origin = os.Getenv("TMUX_PANE")
+	}
 	caller := strings.Split(os.Getenv("TMUX"), ",")
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
 		fields := strings.SplitN(line, "\t", 22)

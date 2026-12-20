@@ -1010,6 +1010,22 @@ func TestTmuxLocationsPicker(t *testing.T) {
 	const agent = "00000000-0000-0000-0000-000000000001"
 	register(agent)
 	run("new-session", "-d", "-s", "other", "-n", "anchor", "-x", "160", "-y", "35", "cat")
+	addr := run("display-message", "-p", "-t", pane, "#{socket_path},#{pid},#{session_id}")
+	t.Run("popup origin", func(t *testing.T) {
+		// A popup has TMUX but no TMUX_PANE. Resolve the active pane in
+		// the invoking parent only, even when another parent is active too.
+		t.Setenv("TMUX", strings.Replace(addr, ",$", ",", 1))
+		t.Setenv("TMUX_PANE", "")
+		for _, tc := range []struct{ override, want string }{
+			{"", pane}, {"#{pane_id}", pane}, {pane, pane}, {"%999999", ""},
+		} {
+			t.Setenv("AX_ORIGIN_TMUX_PANE", tc.override)
+			inv, err := (tmux{}).Inventory()
+			if err != nil || inv.OriginPane != tc.want {
+				t.Fatalf("origin override %q: got %q, want %q, err %v", tc.override, inv.OriginPane, tc.want, err)
+			}
+		}
+	})
 	open := func() string {
 		return run("new-window", "-t", "other:", "-n", "picker", "-P", "-F", "#{pane_id}", "exec "+shell.QuotePosix(candidate)+" pick")
 	}
