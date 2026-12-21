@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/shell"
@@ -68,7 +69,19 @@ func focusTmuxLocationFromTern(inv *Inventory, dst, rawLoc Location) (string, er
 		return "", errors.New("refresh the Tern and tmux Locations before opening this Target")
 	}
 	dstKey := dst.Key()
+	// Only tmux's active pane carries the window layout. Visiting a Target
+	// (rather than a specific Session) must not change the active split.
+	var active string
 	for _, p := range inv.Panes {
+		if !p.Dead && p.Location.Key() == dstKey && p.WindowLayout != "" {
+			active = p.ID
+			break
+		}
+	}
+	for _, p := range inv.Panes {
+		if active != "" && p.ID != active {
+			continue
+		}
 		if p.Dead || p.Location.Key() != dstKey {
 			continue
 		}
@@ -126,10 +139,11 @@ func ternTargetViewerCondition(p Pane) string {
 // All values interpolated into the tmux command language are validated numeric
 // IDs or generated hex. Never interpolate names, titles, paths or shell text.
 func ternViewerArgs(socket string, p Pane) []string {
-	return ternViewerArgsWithCond(socket, p, ternViewerCondition(p))
+	args, _ := ternViewerArgsWithCond(socket, p, ternViewerCondition(p))
+	return args
 }
 
-func ternViewerArgsWithCond(socket string, p Pane, cond string) []string {
+func ternViewerArgsWithCond(socket string, p Pane, cond string) ([]string, string) {
 	var nonce [8]byte
 	rand.Read(nonce[:])
 	viewer := ternViewerPrefix + hex.EncodeToString(nonce[:])
@@ -146,7 +160,7 @@ func ternViewerArgsWithCond(socket string, p Pane, cond string) []string {
 		"select-pane -Z -t " + window + "." + p.ID,
 		"attach-session -E -f ignore-size -t " + viewer,
 	}
-	return []string{"-N", "-S", socket, "if-shell", "-F", "-t", src, cond, strings.Join(commands, " ; "), "display-message -p 'AX: tmux Target changed; refresh and retry'"}
+	return []string{"-N", "-S", socket, "if-shell", "-F", "-t", src, cond, strings.Join(commands, " ; "), "display-message -p 'AX: tmux Target changed; refresh and retry'"}, viewer
 }
 
 // Only an attached client in this exact Tern window counts as an existing
@@ -167,25 +181,52 @@ func viewerBlockWithCond(sock string, p Pane, panes []Pane, cond string) (string
 	if verified != "1" {
 		return "", errors.New("tmux pane changed, exited, or has synchronized input; refresh and retry")
 	}
+	refreshed := false
 	for row := range strings.SplitSeq(clients, "\n") {
 		f := strings.Split(row, "\t")
-		if len(f) != 6 || f[0] != p.Location.Instance || f[1] != p.Location.WindowID || f[2] != p.ID || f[3] != "1" || !strings.HasPrefix(f[4], ternViewerPrefix) {
+		if len(f) != 6 || f[0] != p.Location.Instance || f[1] != p.Location.WindowID || f[3] != "1" || !strings.HasPrefix(f[4], ternViewerPrefix) {
 			continue
 		}
 		pid, err := strconv.Atoi(f[5])
 		if err != nil || pid <= 0 {
 			continue
 		}
-		for _, block := range panes {
-			if block.PID != pid {
-				continue
+		block := ternViewerBlock(panes, pid)
+		if block == "" && !refreshed && currentTern().Active() {
+			// A second caller may have collected its inventory before the
+			// first acquired the lock. Refresh only on an unknown client.
+			fresh, err := currentTern().Inventory()
+			if err != nil {
+				return "", err
 			}
-			if owner, raw, ok := unwrapComposite(block.ID); ok && owner == "tern" {
-				return raw, nil
+			panes, refreshed = fresh.Panes, true
+			block = ternViewerBlock(panes, pid)
+		}
+		if block == "" {
+			continue
+		}
+		if f[2] != p.ID {
+			if err := runTmux("-N", "-S", sock, "select-pane", "-Z", "-t", f[4]+":"+p.Location.WindowID+"."+p.ID); err != nil {
+				return "", err
 			}
 		}
+		return block, nil
 	}
 	return "", nil
+}
+
+func ternViewerBlock(panes []Pane, pid int) string {
+	for _, block := range panes {
+		if block.PID != pid || block.Dead {
+			continue
+		}
+		if owner, raw, ok := unwrapComposite(block.ID); ok && owner == "tern" {
+			return raw
+		} else if !ok && strings.HasPrefix(block.ID, "tern:") {
+			return block.ID // fresh, non-composite Tern inventory
+		}
+	}
+	return ""
 }
 
 func (t ternMux) viewTmux(socket string, p Pane, panes []Pane) error {
@@ -202,8 +243,33 @@ func (t ternMux) viewTmuxWithCond(socket string, p Pane, panes []Pane, cond stri
 	if err != nil {
 		return err
 	}
-	cmd := "exec env -u TMUX -u TMUX_PANE -u AX_SESSION_ID " + shell.QuotePosix(path) + " " + quoteShellArgv(ternViewerArgsWithCond(socket, p, cond))
-	return t.Open("", "tmux "+p.Location.DisplayPath(), cmd, "", "", true)
+	args, viewer := ternViewerArgsWithCond(socket, p, cond)
+	cmd := "exec env -u TMUX -u TMUX_PANE -u AX_SESSION_ID " + shell.QuotePosix(path) + " " + quoteShellArgv(args)
+	if err := t.Open("", "tmux "+p.Location.DisplayPath(), cmd, "", "", true); err != nil {
+		return err
+	}
+	// Keep tern-viewer.lock until this exact client is visible to the next
+	// caller. A different Tern window may already be viewing the same Target.
+	return waitForTernViewer(socket, viewer)
+}
+
+func waitForTernViewer(socket, viewer string) error {
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for {
+		rows, err := tmuxStdout("-N", "-S", socket, "list-clients", "-F", "#{@ax_viewer}\t#{session_name}")
+		if err != nil {
+			return fmt.Errorf("wait for tmux viewer: %w", err)
+		}
+		for row := range strings.SplitSeq(string(rows), "\n") {
+			if row == "1\t"+viewer {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return errors.New("tmux viewer did not attach; inspect the Tern tab before retrying")
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
 }
 
 type ternViewerClient struct {
@@ -272,7 +338,6 @@ func deduplicateTernTmuxViewers(inv *Inventory) {
 		return
 	}
 	tmuxByPane := map[string]Pane{}
-	tmuxByWindow := map[string]Pane{}
 	for _, p := range inv.Panes {
 		if p.Dead {
 			continue
@@ -284,16 +349,11 @@ func deduplicateTernTmuxViewers(inv *Inventory) {
 		_, rawID, _ := unwrapComposite(p.ID)
 		paneKey := rawLoc.Instance + "\x00" + rawLoc.WindowID + "\x00" + rawID
 		tmuxByPane[paneKey] = p
-		winKey := rawLoc.Instance + "\x00" + rawLoc.WindowID
-		if _, exists := tmuxByWindow[winKey]; !exists {
-			tmuxByWindow[winKey] = p
-		}
 	}
 
 	type tabCounts struct{ total, viewers int }
 	counts := map[string]*tabCounts{}
 	viewerTargetByPane := map[string]Pane{}
-	viewerTargetByTab := map[string]Pane{}
 	for _, p := range inv.Panes {
 		if p.Dead {
 			continue
@@ -317,14 +377,6 @@ func deduplicateTernTmuxViewers(inv *Inventory) {
 		paneKey := vc.instance + "\x00" + vc.windowID + "\x00" + vc.paneID
 		if tp, ok := tmuxByPane[paneKey]; ok {
 			viewerTargetByPane[p.ID] = tp
-			if _, exists := viewerTargetByTab[tabKey]; !exists {
-				viewerTargetByTab[tabKey] = tp
-			}
-		} else if tp, ok := tmuxByWindow[vc.instance+"\x00"+vc.windowID]; ok {
-			viewerTargetByPane[p.ID] = tp
-			if _, exists := viewerTargetByTab[tabKey]; !exists {
-				viewerTargetByTab[tabKey] = tp
-			}
 		}
 	}
 
@@ -334,21 +386,15 @@ func deduplicateTernTmuxViewers(inv *Inventory) {
 			hiddenTabs[tabKey] = true
 		}
 	}
-	if len(hiddenTabs) == 0 {
-		return
-	}
-
 	if tp, ok := viewerTargetByPane[inv.OriginPane]; ok {
 		inv.Origin = tp.Location
 		inv.OriginPane = tp.ID
 	} else if hiddenTabs[inv.Origin.Key()] {
-		if tp, ok := viewerTargetByTab[inv.Origin.Key()]; ok {
-			inv.Origin = tp.Location
-			inv.OriginPane = tp.ID
-		} else {
-			inv.Origin = Location{}
-			inv.OriginPane = ""
-		}
+		// A split may have closed between snapshots. Never substitute its sibling.
+		inv.Origin, inv.OriginPane = Location{}, ""
+	}
+	if len(hiddenTabs) == 0 {
+		return
 	}
 
 	hiddenParents := map[string]bool{}

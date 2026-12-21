@@ -1665,6 +1665,44 @@ func TestTernTmuxViewerGuard(t *testing.T) {
 	if got := strings.TrimSpace(run("show-options", "-t", viewerName, "-v", "detach-on-destroy")); got != "on" {
 		t.Fatalf("viewer detach-on-destroy = %q, want on", got)
 	}
+	// Attach real clients to two legacy viewers. The first client starts
+	// asynchronously, as it does after a Tern tab has been created.
+	t.Setenv("TERN_PANE", "")
+	attachViewer := func(name string) Pane {
+		t.Helper()
+		client := exec.Command("sh", "-c", `sleep 0.08; exec tmux -S "$1" attach-session -t "$2"`, "sh", socket, name)
+		client.Env = append(os.Environ(), "TMUX=", "TERM=xterm-256color")
+		terminal, err := pty.StartWithSize(client, &pty.Winsize{Rows: 30, Cols: 90})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { terminal.Close(); _ = client.Process.Kill(); _ = client.Wait() })
+		go func() { _, _ = io.Copy(io.Discard, terminal) }()
+		if err := waitForTernViewer(socket, name); err != nil {
+			t.Fatal(err)
+		}
+		return Pane{ID: "tern::" + name, PID: client.Process.Pid, Cmd: "tmux"}
+	}
+	first := attachViewer(viewerName)
+	legacy := ternViewerPrefix + "legacy"
+	run("new-session", "-d", "-s", legacy, "-t", viewerName)
+	run("set-option", "-t", legacy, "@ax_viewer", "1")
+	second := attachViewer(legacy)
+	blocks := []Pane{second, first}
+	want := strings.Fields(run("list-clients", "-F", "#{session_name}"))[0]
+	other := run("split-window", "-t", "source:linked", "-P", "-F", "#{pane_id}", "cat")
+	for range 2 {
+		run("select-pane", "-t", other)
+		if block, err := viewerBlock(socket, linkedPane, blocks); err != nil || block != want {
+			t.Fatalf("split reuse: block=%q want=%q err=%v", block, want, err)
+		}
+		if got := run("display-message", "-p", "-t", viewerName+":", "#{pane_id}"); got != linkedPane.ID {
+			t.Fatalf("viewer left on %s, want %s", got, linkedPane.ID)
+		}
+	}
+	if block, err := viewerBlock(socket, linkedPane, nil); err != nil || block != "" {
+		t.Fatalf("reused a different Tern window: %q %v", block, err)
+	}
 	run("kill-window", "-t", linkedMeta[1]+":"+linkedMeta[2])
 	if sessions := run("list-sessions", "-F", "#{session_name}"); strings.Contains(sessions, viewerName) {
 		t.Fatalf("viewer session %q survived after target window was killed: %q", viewerName, sessions)

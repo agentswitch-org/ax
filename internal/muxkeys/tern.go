@@ -229,6 +229,8 @@ func applyTern(h History, launcher bool) error {
 				}
 			}
 		}
+		// A transferred binding or a longer sequence owns the chord first.
+		_ = addKey("ctrl+s>y", "plugin.agentswitch.yank")
 		next, err := cfg.render()
 		return next, ownership{"window": {After: digest(string(next))}}, err
 	}

@@ -40,6 +40,13 @@ Pass
 .B --detach
 to resume non-interactively in the background multiplexer.
 .TP
+.BI "ax current" " [--last] [--yank] [--json]"
+Print the verified Session ID in the calling pane.
+.B --last
+falls back to the last opened Session.
+.B --yank
+also copies the ID to the clipboard. The JSON source is origin or last_opened.
+.TP
 .BI "ax list" " [--all] [--archived] [--group NAME] [--federated] [--json]"
 List local Sessions (add
 .B --federated

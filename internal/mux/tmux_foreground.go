@@ -2730,7 +2730,8 @@ func prepareTmuxForegroundWithSpecForConfig(p *Pane, names map[string]bool, harn
 	checkOpenCode := isOpenCodePaneForConfig(*p, names, harnesses)
 	checkAgy := p.Cmd == "agy" && names["agy"]
 	cmdBase := normalizeExecBase(p.Cmd)
-	checkNative := (!interpreter(p.Cmd) && !p.Shell() && (names[p.Cmd] || (names["claude"] && semverBinaryName(cmdBase)) || harnessNameForExec(p.Cmd, harnesses) != "")) ||
+	versioned := (names["claude"] || names["omp"]) && semverBinaryName(cmdBase)
+	checkNative := (!interpreter(p.Cmd) && !p.Shell() && (names[p.Cmd] || versioned || harnessNameForExec(p.Cmd, harnesses) != "")) ||
 		checkOpenCode || isCodexPaneForConfig(*p, names, harnesses)
 	needPS = checkNative || checkAgy || checkGrok || spec.line != "" || interpreter(p.Cmd) || p.Cmd == "muse" || strings.HasPrefix(p.Cmd, "muse-bin-")
 	if needPS && spec.line == "" && !p.Shell() {
@@ -3672,6 +3673,10 @@ func foregroundClientStatusWithAttachSpecForConfig(listing, paneCmd, paneTag str
 			name = "muse"
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && names[cmd]:
 			name = cmd
+		case names["omp"] && cmd == "omp" && semverBinaryName(normalizeExecBase(paneCmd)):
+			// macOS reports the versioned executable as comm, but argv[0]
+			// remains omp. Only the adapter's fresh PID route supplies an ID.
+			name = "omp"
 		case names["claude"] && !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && isClaudeVersionedForeground(argv[0], n, harnesses):
 			name = "claude"
 		case !isInteractiveShell(paneCmd) && !interpreter(paneCmd) && cmd == paneCmd && harnessNameForExec(cmd, harnesses) != "":

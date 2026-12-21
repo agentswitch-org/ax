@@ -257,6 +257,45 @@ func TestTernFocusSessionSafety(t *testing.T) {
 	}
 }
 
+func TestTernDuplicateViewersKeepExactOrigin(t *testing.T) {
+	orig := ternViewerClientsFn
+	t.Cleanup(func() { ternViewerClientsFn = orig })
+	ternViewerClientsFn = func([]string) map[int]ternViewerClient {
+		return map[int]ternViewerClient{
+			10: {instance: "100:200", windowID: "@1", paneID: "%2"},
+			20: {instance: "100:200", windowID: "@1", paneID: "%2"},
+			30: {instance: "100:200", windowID: "@1", paneID: "%gone"},
+		}
+	}
+	target := Location{Instance: "tmux::100:200", SessionID: "$1", WindowID: "@1"}
+	sock := filepath.Join(t.TempDir(), "s")
+	for _, origin := range []int{10, 20, 30} {
+		inv := Inventory{Scope: "composite:tern+tmux", memberScopes: map[string]string{"tern": "tern:test", "tmux": "tmux:" + sock},
+			Windows: map[string]LocationRecord{target.Key(): {Location: target}},
+			Panes:   []Pane{{Location: target, ID: "tmux::%1"}, {Location: target, ID: "tmux::%2"}}}
+		for _, pid := range []int{10, 20, 30} {
+			loc := Location{Instance: "tern::inst", SessionID: "1", WindowID: fmt.Sprint(pid)}
+			id := fmt.Sprintf("tern::inst-%d", pid)
+			inv.Windows[loc.Key()] = LocationRecord{Location: loc}
+			inv.Panes = append(inv.Panes, Pane{Location: loc, ID: id, Cmd: "tmux", PID: pid})
+			if pid == origin {
+				inv.Origin, inv.OriginPane = loc, id
+			}
+		}
+		deduplicateTernTmuxViewers(&inv)
+		if len(inv.Windows) != 1 || len(inv.viewerPanes) != 3 || len(inv.Panes) != 2 {
+			t.Fatalf("viewer leaked into Locations: %+v", inv)
+		}
+		if origin == 30 {
+			if inv.OriginPane != "" {
+				t.Fatal("guessed a sibling for a vanished split")
+			}
+		} else if inv.Origin != target || inv.OriginPane != "tmux::%2" {
+			t.Fatalf("origin %d resolved to %+v %s", origin, inv.Origin, inv.OriginPane)
+		}
+	}
+}
+
 func TestDeduplicateTernTmuxViewers(t *testing.T) {
 	orig := ternViewerClientsFn
 	t.Cleanup(func() { ternViewerClientsFn = orig })

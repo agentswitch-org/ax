@@ -49,10 +49,45 @@ local function launch(cx, verb)
     cx.layout:new_tab(spec)
 end
 
-local launchKeys = { pick = {}, new = {} }
+local function yank(cx)
+    if cx.hosts:current().kind ~= "local" then
+        cx:toast("warning", "Copy a Session ID on the local host")
+        return
+    end
+    local origin = cx.session:focused()
+    if not origin then return end
+    local pane = string.format("%.0f", origin)
+    -- A window process gets TERN_WINDOW_KEY, but no terminal block environment.
+    local settings = tern.getenv("TERN_CONFIG_DIR") or tern.plugin.dir:match("^(.*)/plugins/agentswitch$")
+    local socket = tern.getenv("TERN_DAEMON_SOCKET") or tern.getenv("TERN_PANE_SOCKET")
+    if not socket and settings then socket = settings .. "/daemon.sock" end
+    local env = { AX_ORIGIN_TERN_PANE = pane, TERN_PANE = pane, TERM_PROGRAM = "tern",
+        TERN_PANE_SOCKET = socket, TMUX = "", TMUX_PANE = "" }
+    local argv = { "/bin/sh", "-c", "exec " .. config.command .. " current --last --yank --json" }
+    local started, err = pcall(tern.process.run, argv, { env = env, timeout_ms = 15000 }, function(result, window)
+        if result.status ~= 0 then
+            window:toast("error", "Cannot copy Session ID", result.stderr)
+            return
+        end
+        local ok, data = pcall(tern.json.decode, result.stdout)
+        if not ok or type(data) ~= "table" or type(data.id) ~= "string" then
+            window:toast("error", "Invalid AgentSwitch response")
+            return
+        end
+        -- OSC 52 from a background process is captured, not sent to a terminal.
+        if result.stderr:find("\27]52;", 1, true) then window:copy(data.id) end
+        local title = data.name ~= "" and data.name or data.title
+        local source = data.source == "origin" and "origin" or "last opened"
+        window:toast("success", "Copied " .. data.id, title and title ~= "" and title .. " (" .. source .. ")" or source)
+    end)
+    if not started then cx:toast("error", "Cannot start AgentSwitch", tostring(err)) end
+end
+
+local launchKeys = { pick = {}, new = {}, yank = {} }
 local function registerLaunchers()
     tern.command({ id = "pick", title = "AgentSwitch: Switch Session", keys = launchKeys.pick, run = function(cx) launch(cx, "pick") end })
     tern.command({ id = "new", title = "AgentSwitch: New Session", keys = launchKeys.new, run = function(cx) launch(cx, "new") end })
+    tern.command({ id = "yank", title = "AgentSwitch: Copy Session ID", keys = launchKeys.yank, run = yank })
 end
 
 local editorKeys = { ["C-h"] = "\8", ["C-j"] = "\10", ["C-k"] = "\11", ["C-l"] = "\12", ["C-Left"] = "\27[1;5D", ["C-Right"] = "\27[1;5C" }
@@ -180,6 +215,8 @@ for chord, action in pairs(config.keys) do
         table.insert(launchKeys.pick, chord)
     elseif action == "plugin.agentswitch.new" then
         table.insert(launchKeys.new, chord)
+    elseif action == "plugin.agentswitch.yank" then
+        table.insert(launchKeys.yank, chord)
     elseif key and editor[chord] then
         tern.command({ id = "nav_" .. chord:sub(-1), title = "AgentSwitch: Navigate " .. directions[direction],
             run = function(cx) navigate(cx, key, direction) end })

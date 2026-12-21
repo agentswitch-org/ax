@@ -59,6 +59,13 @@ func TestClassifyCmd_KnownVerb(t *testing.T) {
 	}
 }
 
+func TestCurrentDispatchWithDefaultHarness(t *testing.T) {
+	action, name, args := classifyCmd([]string{"current", "--last", "--yank", "--json"}, cfgWithDefault("pi"))
+	if action != actionVerb || name != "current" || len(args) != 3 {
+		t.Fatalf("current dispatched as %v %s %v", action, name, args)
+	}
+}
+
 func TestClassifyCmd_KnownHarness(t *testing.T) {
 	action, name, args := classifyCmd([]string{"claude", "fix the flaky test"}, cfgNoDefault())
 	if action != actionHarness || name != "claude" {

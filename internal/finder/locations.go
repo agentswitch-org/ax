@@ -1463,7 +1463,10 @@ func (p *picker) handleLocationKey(e ev) bool {
 		return false
 	case keys.FocusLocations:
 		return false
-	case keys.New, keys.NewArgs, keys.Layout, keys.Columns:
+	case keys.Yank:
+		p.yankLocation()
+		return false
+	case keys.New, keys.NewArgs, keys.Layout, keys.Columns, keys.JumpOrigin, keys.YankOrigin:
 		return p.dispatch(action)
 	case keys.Visual:
 		l.toggleVisual()

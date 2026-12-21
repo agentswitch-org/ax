@@ -96,6 +96,7 @@ ax new                            # Start a new native Session in a chosen direc
 ax new --detach --host devbox     # Launch a Session detached on a configured SSH host
 ax codex "fix the failing test"   # Launch a harness directly in this terminal
 ax list --all                     # List local Sessions (add --federated for SSH hosts)
+ax current --last --yank          # Print and copy the current Session ID, or the last opened one
 ax search "rate limiter"          # Full-text search across saved transcripts
 ax attach <id>                    # Focus a live pane or resume a stopped Session
 ax attach <host>/<id>             # Attach to a Session on a configured SSH host
@@ -134,7 +135,9 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive in
 | `E` | Resume Session with custom flags |
 | `H`, `B`, `Space` | Focus Locations, toggle sidebar, collapse/expand parent |
 | `M` | Move selected Sessions to a Target (tmux / Herdr) |
-| `Y` | Toggle YOLO permission mode on verified local or remote peer Sessions |
+| `.` / `Y` | Reveal / copy the origin Session ID, falling back to the last opened Session |
+| `y` | Copy the highlighted Session ID, or a live Session ID at the highlighted Target |
+| `U` | Toggle YOLO permission mode on verified local or remote peer Sessions |
 | `t`, `b`, `m`, `X` | Cycle State, Group-by, Machine/Host, or Active Mux filter |
 | `h` / `l`, `s`, `\`, `\|` | Select column, sort, configure columns, toggle stacked/side-by-side |
 | `o`, `O` | Toggle closed history; restore a Session's latest Target |
@@ -142,9 +145,11 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive in
 | `v`, `V`, `T`, `D`, `x` | Visual range, mark row, tag local Sessions, archive, stop |
 | `?`, `q` | Searchable help menu; quit |
 
+To copy without opening the picker, use `Ctrl-s` then `y` in Tern (or **AgentSwitch: Copy Session ID** in the command palette), or prefix then `y` with `integrations/tmux/ax.tmux`. Both fall back to the last opened Session when the current pane is a shell.
+
 ### YOLO Permissions & Context Usage
 
-- Press `Y` on a highlighted local or remote peer Session (or run `ax permissions <id> on|off`) to toggle bypass/YOLO mode (marked with a centered monochrome `☠︎` in the YOLO column). Live Codex threads update in place over the control socket; restart-only harnesses safely stage a replacement at the verified Target.
+- Press `U` in the picker (`Y` in the browser) on a highlighted local or remote peer Session, or run `ax permissions <id> on|off`, to toggle bypass/YOLO mode (marked with a centered monochrome `☠︎` in the YOLO column). Live Codex threads update in place over the control socket; restart-only harnesses safely stage a replacement at the verified Target.
 - Set `yolo_icon = "nerd"` in `~/.config/ax/config.toml` for a larger full-height monochrome Nerd Font skull (`"skull"`, `"plain"`, or any literal monochrome glyph also work).
 - **Ctx%** shows context window usage; press `\` to enable **Ctx ratio** (`21K/128K`), **Cost**, **Last opened**, or custom tag columns.
 

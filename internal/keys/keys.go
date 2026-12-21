@@ -29,7 +29,9 @@ const (
 	ColWiden        Action = "col_widen"
 	FilterColumn    Action = "filter_col"
 	Jump            Action = "jump"
+	JumpOrigin      Action = "jump_origin"
 	Yank            Action = "yank"
+	YankOrigin      Action = "yank_origin"
 	Scope           Action = "scope"
 	Archive         Action = "archive"
 	ResetView       Action = "reset_view"
@@ -114,7 +116,9 @@ var Defs = []Def{
 	{Filter, "search", "filter across every column as you type", []string{"i"}},
 	{FilterColumn, "search", "filter only the selected column as you type", []string{"I"}},
 	{Jump, "search", "find and open a session across all filters", nil},
-	{Yank, "session", "yank the session id to the clipboard", []string{"y"}},
+	{JumpOrigin, "move", "reveal the origin or last opened Session", []string{"."}},
+	{Yank, "session", "copy the highlighted Session or Target's live Session ID", []string{"y"}},
+	{YankOrigin, "session", "copy the origin or last opened Session ID", []string{"Y"}},
 	{Search, "search", "search the transcript text", []string{"/"}},
 	{Mark, "session", "mark or unmark one session and move down", []string{"V"}},
 	{Visual, "session", "visual select: j and k extend, v marks the range", []string{"v"}},
@@ -128,7 +132,7 @@ var Defs = []Def{
 	{Open, "session", "resume the session with no extra flags", nil},
 	{OpenArgs, "session", "resume the session with configured flags", []string{"E"}},
 	{Kill, "session", "stop the selected sessions", []string{"x"}},
-	{Permissions, "session", "toggle YOLO on the highlighted Session", []string{"Y"}},
+	{Permissions, "session", "toggle YOLO on the highlighted Session", []string{"U"}},
 	{Fork, "session", "fork Session to any host, harness, or model", []string{"F"}},
 	{Restore, "session", "restore dead sessions into resurrected targets", []string{"r"}},
 	{New, "session", "start a new session with no extra flags", []string{"c"}},
@@ -145,9 +149,26 @@ type Map struct {
 }
 
 func Build[S ~[]string](overrides map[string]S) Map {
+	return build(overrides, false)
+}
+
+// The browser has no originating terminal. Keep its existing permissions key.
+func BuildWeb[S ~[]string](overrides map[string]S) Map {
+	return build(overrides, true)
+}
+
+func build[S ~[]string](overrides map[string]S, web bool) Map {
 	toKeys := make(map[Action][]string, len(Defs))
 	explicit := map[Action]bool{}
 	for _, d := range Defs {
+		if web {
+			switch d.Action {
+			case JumpOrigin, YankOrigin:
+				continue
+			case Permissions:
+				d.Default = []string{"Y"}
+			}
+		}
 		ks, ok := overrides[string(d.Action)]
 		if !ok && d.Action == Groups {
 			ks, ok = overrides["groups"]

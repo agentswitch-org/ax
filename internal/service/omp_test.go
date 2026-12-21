@@ -117,6 +117,41 @@ func TestOMPForkRequiresConfirmationAfterPlacement(t *testing.T) {
 	}
 }
 
+func TestOMPVersionedPreSaveLaunchAndSend(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "10000000-0000-4000-8000-000000000006"
+	root := axdir.State("omp-tui")
+	pid := os.Getpid()
+	if live.ProcessStartedAt(pid).IsZero() {
+		t.Skip("requires process birth tokens")
+	}
+	if err := live.StartOMP(id, pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, fmt.Sprint(pid)), []byte(id+"\t"+id), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	loc := mux.Location{Instance: "1:2", SessionID: "$1", WindowID: "@1"}
+	p := mux.Pane{ID: "%9", Locator: "work:1.0", Location: loc, Cmd: "19.8.6", PID: pid, Agent: "omp", Tag: id}
+	m := &checkedSendFakeMux{fakeMux: fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:test", Complete: true,
+		Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}, Panes: []mux.Pane{p}}}}
+	mux.IdentifyPanes(m.inv.Panes, cfg.Harnesses)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if got, err := waitForRoutedLaunch(ctx, m, id, p.ID); err != nil || got.PID != pid {
+		t.Fatalf("detached launch: %+v %v", got, err)
+	}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session { return nil }})
+	snap, err := svc.Snapshot(ctx, ListOptions{IncludeArchived: true})
+	if err != nil || len(snap.Sessions) != 1 || snap.Sessions[0].ID != id || snap.Sessions[0].State != state.Live {
+		t.Fatalf("pre-save snapshot: %+v %v", snap.Sessions, err)
+	}
+	if err := svc.Send(ctx, SendOptions{ID: id, Text: "message", Enter: true, ResumeIfStopped: true}); err != nil || !slices.Equal(m.sent, []string{"%9:message"}) || len(m.opened) != 0 {
+		t.Fatalf("pre-save send: %v sent=%v opened=%v", err, m.sent, m.opened)
+	}
+}
+
 func TestOMPSendTracksActiveSessionNotLaunch(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	const first = "10000000-0000-4000-8000-000000000001"

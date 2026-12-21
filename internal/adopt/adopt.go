@@ -550,7 +550,13 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			if name == screenHarness || isCodex || (name == "ssh" && rowHarness == screenHarness) {
 				row.Model = p.ScreenModel
 			}
-			row.LastOpened = meta.OpenedAt(key)
+			// A routed launch records the visit under its UUID even before
+			// the first save. The pane handle can outlive /new.
+			openedKey := key
+			if p.SessionVerified && p.SessionID != "" {
+				openedKey = p.SessionID
+			}
+			row.LastOpened = meta.OpenedAt(openedKey)
 			if p.AgentName != "" {
 				row.Name = title
 			}

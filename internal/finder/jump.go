@@ -2,13 +2,9 @@ package finder
 
 import (
 	"cmp"
-	"context"
-	"encoding/base64"
-	"os/exec"
-	"runtime"
 	"strings"
-	"time"
 
+	"github.com/agentswitch-org/ax/internal/clipboard"
 	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -62,33 +58,66 @@ func (p *picker) yankSel() {
 	if !ok {
 		return
 	}
-	if !yankNative(s.ID) {
-		p.sc.out.WriteString("\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(s.ID)) + "\x07")
-	}
-	p.notice = view.ANSI("1;36", "yanked "+s.ID)
+	p.yankID(s.ID, "")
 }
 
-func yankNative(text string) bool {
-	commands := [][]string{{"wl-copy"}, {"xclip", "-selection", "clipboard"}, {"xsel", "--clipboard", "--input"}}
-	switch runtime.GOOS {
-	case "darwin":
-		commands = [][]string{{"pbcopy"}}
-	case "windows":
-		commands = [][]string{{"clip.exe"}, {"clip"}}
+func (p *picker) yankID(id, source string) {
+	if err := clipboard.Copy(id, p.sc.out); err != nil {
+		p.reportError("Copy Session ID: ", err)
+		return
 	}
-	for _, argv := range commands {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		c := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		if c.Err != nil {
-			cancel()
+	if source != "" {
+		source = " (" + source + ")"
+	}
+	p.notice = view.ANSI("1;36", "yanked "+id+source)
+}
+
+func (p *picker) yankOrigin() {
+	if s, source := p.originOrRecent(); source != "" {
+		p.yankID(p.SessionID(s), source)
+	}
+}
+
+// Pre-save routed Sessions keep a pane key in the picker until first save.
+func (v *View) SessionID(s session.Session) string {
+	if s.LivePane != "" && v.Inventory != nil {
+		if pane := v.Inventory.LiveSessions[session.Key(s)]; pane.SessionVerified && pane.SessionID != "" {
+			return pane.SessionID
+		}
+	}
+	return session.Key(s)
+}
+
+func (p *picker) yankLocation() {
+	l := &p.locations
+	r := l.selected
+	p.notice = "no live session in target"
+	if !r.IsTarget() || r.closed || l.unavailable && !r.remote() || len(l.visible) == 0 {
+		return
+	}
+	origin := p.OriginKey()
+	var best session.Session
+	count := 0
+	for _, s := range p.Sessions {
+		key := session.Key(s)
+		if r.remote() {
+			loc, ok := l.remoteLive[key]
+			if !ok || s.Host != r.host || !r.includes(loc) {
+				continue
+			}
+		} else if pane, ok := l.native[key]; !ok || pane.Dead || !r.includes(pane.Location) {
 			continue
 		}
-		c.Stdin = strings.NewReader(text)
-		err := c.Run()
-		cancel()
-		if err == nil {
-			return true
+		count++
+		if count == 1 || key == origin || (session.Key(best) != origin && s.LastOpened.After(best.LastOpened)) {
+			best = s
 		}
 	}
-	return false
+	if count > 0 {
+		var source string
+		if count > 1 {
+			source = r.path()
+		}
+		p.yankID(p.SessionID(best), source)
+	}
 }

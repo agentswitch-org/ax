@@ -27,6 +27,7 @@ var appCommands = map[string]func(app.App, []string){
 	"new":       func(a app.App, args []string) { a.New(newArgs(args)) },
 	"kill":      app.App.Kill,
 	"list":      app.App.List,
+	"current":   app.App.Current,
 	"attach":    app.App.Attach,
 	"preview":   app.App.Preview,
 	"search":    app.App.Search,
@@ -382,7 +383,7 @@ func nearVerb(cmd string) string {
 		return ""
 	}
 	for _, v := range []string{
-		"pick", "new", "list", "attach", "restore", "preview", "search", "kill", "permissions",
+		"pick", "new", "list", "current", "attach", "restore", "preview", "search", "kill", "permissions",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
 		"metrics", "host", "config", "hook", "skill", "adapter", "serve", "connect", "mcp", "bindings",
 		"log", "models", "update", "version", "help",
@@ -453,6 +454,8 @@ func usage() {
                           restore dead sessions into resurrected mux targets in place
   ax permissions [--host H] <id> on|off
                           toggle YOLO permission mode on a saved session
+  ax current [--last] [--yank] [--json]
+                          print the current pane's Session ID; optionally fall back to last opened or copy
   ax list [--run R] [--json] [--federated|--hosts] [--all|--archived]
                           list sessions; include remote hosts or archived history
   ax search <query> [--json]

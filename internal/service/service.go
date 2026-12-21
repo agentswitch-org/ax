@@ -612,7 +612,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	for _, h := range cfg.Harnesses {
 		harnessList = append(harnessList, h.Name)
 	}
-	km := keys.Build(cfg.Keys)
+	km := keys.BuildWeb(cfg.Keys)
 	keyMap := make(map[string][]string, len(keys.Defs))
 	for _, d := range keys.Defs {
 		ks := km.Keys(d.Action)

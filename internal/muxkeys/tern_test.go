@@ -27,6 +27,7 @@ func TestTernImportAndReapply(t *testing.T) {
 	}
 	for key, want := range map[string]string{
 		"ctrl+s>a": "plugin.agentswitch.pick", "ctrl+s>shift+a": "plugin.agentswitch.new",
+		"ctrl+s>y": "plugin.agentswitch.yank",
 		"ctrl+s>-": "split_down", "ctrl+s>space>s>shift+n": "new_session", "ctrl+s>space>w>c": "new_tab",
 		"ctrl+s>space>p>r>h": "resize_split:left", "ctrl+s>space>p>r>j": "resize_split:down",
 		"ctrl+s>space>p>r>k": "resize_split:up", "ctrl+s>space>p>r>l": "resize_split:right",
@@ -73,6 +74,24 @@ func TestTernImportAndReapply(t *testing.T) {
 		t.Fatal("AX modified Tern settings")
 	}
 }
+
+func TestTernYankDoesNotReplaceTransferredKey(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TERN_CONFIG_DIR", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	h := History{Prefix: "C-s", ConfiguredBindings: []Binding{{Table: "prefix", Key: "y", Action: "new-window"}}}
+	if err := Apply("tern", h); err != nil {
+		t.Fatal(err)
+	}
+	if err := Launcher("tern"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadTarget("tern")
+	if err != nil || cfg.tern.Keys["ctrl+s>y"] != "new_tab" {
+		t.Fatalf("overrode transferred binding: %v %v", cfg.tern.Keys, err)
+	}
+}
+
 func TestTernRejectsLauncherConflict(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TERN_CONFIG_DIR", dir)

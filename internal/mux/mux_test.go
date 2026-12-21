@@ -14,6 +14,33 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
+func TestTmuxVersionedOMPForeground(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := config.Default()
+	names := map[string]bool{"omp": true}
+	old := processArgvFn
+	t.Cleanup(func() { processArgvFn = old })
+	processArgvFn = func(pid int) []string { return []string{"omp", "--session-id", "stale"} }
+	p := Pane{Cmd: "19.8.6", Tag: "stale", SessionID: "stale"}
+	spec, inspect, _ := prepareTmuxForegroundWithSpecForConfig(&p, names, cfg.Harnesses, nil)
+	if !inspect || p.SessionID != "" {
+		t.Fatal("did not inspect versioned executable independently of Claude")
+	}
+	applyTmuxForegroundListingDetailWithSpecForConfig(&p, "123 123 123 19.8.6", names, cfg.Harnesses, spec)
+	if p.PID != 123 || p.Agent != "omp" || p.SessionID != "" || p.SessionVerified || !PaneCmdMayOwnHarnessForConfig(p, "omp", names, cfg.Harnesses) {
+		t.Fatalf("expected foreground omp, not an assumed Session: %+v", p)
+	}
+	if PaneCmdMayOwnHarnessForConfig(p, "claude", cfg.HarnessNames(), cfg.Harnesses) {
+		t.Fatal("versioned omp mistaken for Claude")
+	}
+	processArgvFn = func(int) []string { return []string{"other"} }
+	p = Pane{Cmd: "19.8.6", Tag: "stale"}
+	applyTmuxForegroundListingDetailWithSpecForConfig(&p, "123 123 123 omp", names, cfg.Harnesses, spec)
+	if p.Agent != "" || p.SessionID != "" {
+		t.Fatalf("version or flattened args alone identified omp: %+v", p)
+	}
+}
+
 func TestCommandSessionIdentity(t *testing.T) {
 	const id = "abc-123"
 	cases := []struct {

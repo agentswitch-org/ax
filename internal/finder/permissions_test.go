@@ -23,7 +23,7 @@ func TestPermissionPicker(t *testing.T) {
 	s := p.Sessions[0]
 	key := session.Key(s)
 	p.Meta = map[string]view.RowMeta{}
-	action := p.km.Lookup("Y")
+	action := p.km.Lookup("U")
 	if action != keys.Permissions {
 		t.Fatal(action)
 	}
@@ -64,7 +64,7 @@ func TestCodexNativePermissionPicker(t *testing.T) {
 		return true, nil
 	}
 	for _, want := range []bool{true, false} {
-		if p.dispatch(p.km.Lookup("Y")) || p.Meta[key].Yolo != want {
+		if p.dispatch(keys.Permissions) || p.Meta[key].Yolo != want {
 			t.Fatal("no in-place acknowledgement", want, p.notice)
 		}
 		m := p.Meta[key]
@@ -79,7 +79,7 @@ func TestCodexNativePermissionPicker(t *testing.T) {
 		t.Fatal(calls)
 	}
 	p.CodexPermissions = func(config.Harness, session.Session, string) (bool, error) { return false, errors.New("rejected") }
-	p.dispatch(p.km.Lookup("Y"))
+	p.dispatch(keys.Permissions)
 	if p.Meta[key].Yolo || !strings.Contains(p.notice, "rejected") {
 		t.Fatal("false success", p.notice)
 	}
@@ -95,7 +95,7 @@ func TestCodexAcknowledgedModePersistsPastTTLUntilTranscriptUpdates(t *testing.T
 	s := p.Sessions[0]
 	key := session.Key(s)
 	p.CodexPermissions = func(config.Harness, session.Session, string) (bool, error) { return true, nil }
-	p.dispatch(p.km.Lookup("Y"))
+	p.dispatch(keys.Permissions)
 	if !p.Meta[key].Yolo {
 		t.Fatal("expected yolo=true after acknowledge")
 	}

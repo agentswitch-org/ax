@@ -1,12 +1,17 @@
 package finder
 
 import (
+	"encoding/base64"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/view"
 )
 
 func TestPickerStartsOnOriginAndDoesNotFollowItOnRefresh(t *testing.T) {
@@ -42,6 +47,97 @@ func TestPickerStartsOnOriginAndDoesNotFollowItOnRefresh(t *testing.T) {
 	if got := originSession(inv, "1"); got != "" {
 		t.Fatalf("guessed a sibling: %q", got)
 	}
+}
+
+func TestRevealArchivedOriginAndRecent(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	dst := mux.Location{Instance: "mux", SessionID: "s", WindowID: "w"}
+	v := p.View
+	v.Inventory = &mux.Inventory{Scope: "tmux:fixture", Origin: dst, OriginPane: "%1",
+		Windows:      map[string]mux.LocationRecord{dst.Key(): {Location: dst}},
+		LiveSessions: map[string]mux.Pane{"1": {ID: "%1", Location: dst}}}
+	v.Sessions[1].Archived, v.Sessions[1].Subagent = true, true
+	v.Sessions[2].LastOpened = time.Now()
+	p.scope, p.archive = scopeWorking, retention.ActiveOnly
+	p.groupBy, p.collapsed = "dir", map[string]bool{}
+	p.applyInitialLoad(v, false)
+	check := func(want string) {
+		t.Helper()
+		if s, ok := p.cur(); !ok || s.ID != want || p.locations.focused || p.previewFocused {
+			t.Fatalf("want %s, got %+v, notice %q", want, s, p.notice)
+		}
+	}
+	check("1")
+	for _, sidebar := range []bool{true, false} {
+		group, _ := p.pivotKey(p.Sessions[0])
+		p.collapsed[group] = true
+		p.scope, p.archive = scopeNeedsYou, retention.ActiveOnly
+		p.committed, p.query = mFilter, "never matches"
+		p.hostFilter, p.groupFilter = "other", "other"
+		p.locations.focused = sidebar
+		p.locations.selectRow(locationRow{unlocated: true})
+		p.recompute()
+		p.handle(ev{t: evRune, r: '.'})
+		check("1")
+	}
+	p.Inventory.OriginPane = "%shell"
+	p.handle(ev{t: evRune, r: '.'})
+	check("2")
+	if p.notice != "jumped to last opened" {
+		t.Fatal(p.notice)
+	}
+	for i := range p.Sessions {
+		p.Sessions[i].LastOpened = time.Time{}
+	}
+	p.handle(ev{t: evRune, r: '.'})
+	if p.notice != "no origin or recent session" {
+		t.Fatal(p.notice)
+	}
+}
+
+func TestYankSessionTargetAndOrigin(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	t.Setenv("PATH", t.TempDir()) // exercise OSC 52 without touching a real clipboard
+	out, err := os.CreateTemp(t.TempDir(), "osc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc.out = out
+	dst := mux.Location{SessionID: "space", WindowID: "work"}
+	inv := &mux.Inventory{Scope: "tmux:fixture", Origin: dst, OriginPane: "%1",
+		Windows:      map[string]mux.LocationRecord{dst.Key(): {Location: dst}},
+		LiveSessions: map[string]mux.Pane{"1": {ID: "%1", Location: dst}, "2": {ID: "%2", Location: dst}}}
+	p.Sessions[1].Archived = true
+	p.Sessions[2].LastOpened = time.Now()
+	p.applyLocations(inv, nil)
+	p.chooseLocation(locationRow{Location: dst})
+	var copied strings.Builder
+	press := func(key rune, id, notice string) {
+		t.Helper()
+		p.handle(ev{t: evRune, r: key})
+		if id != "" {
+			copied.WriteString("\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(id)) + "\x07")
+		}
+		got, err := os.ReadFile(out.Name())
+		if err != nil || string(got) != copied.String() || view.StripANSI(p.notice) != notice {
+			t.Fatalf("%c: %q, %q, %v", key, got, p.notice, err)
+		}
+	}
+	press('y', "2", "yanked 2")
+	press('Y', "1", "yanked 1 (origin)")
+	p.locations.focused = true
+	press('Y', "1", "yanked 1 (origin)")
+	press('y', "1", "yanked 1 (space / work)")
+	inv.OriginPane = "%shell"
+	press('y', "2", "yanked 2 (space / work)")
+	press('Y', "2", "yanked 2 (last opened)")
+	delete(inv.LiveSessions, "2")
+	press('y', "1", "yanked 1")
+	delete(inv.LiveSessions, "1")
+	press('y', "", "no live session in target")
+	p.Sessions[2].LastOpened = time.Time{}
+	press('Y', "", "no origin or recent session")
 }
 
 func TestReopenSelectedTargetWithSameSession(t *testing.T) {
