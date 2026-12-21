@@ -1093,7 +1093,7 @@ export function initEvents() {
         else if (e.key === "ArrowRight" || e.key === "l") { e.preventDefault(); stepMediaLightbox(1); }
         return;
       }
-      if (m.type === "plain" || m.type === "settings") {
+      if (m.type === "plain" || m.type === "settings" || m.type === "backups") {
         if (e.key === "Escape") { e.preventDefault(); closeModal(); }
         return;
       }
