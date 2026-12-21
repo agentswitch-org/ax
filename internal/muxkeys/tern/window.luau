@@ -1,4 +1,5 @@
 -- AX supplies the launch command and bindings. Tern owns the keymap and UI.
+local popupPane = nil
 local function launch(cx, verb)
     if cx.hosts:current().kind ~= "local" then
         cx:toast("warning", "Open AgentSwitch on the local host")
@@ -6,11 +7,46 @@ local function launch(cx, verb)
     end
     local origin = cx.session:focused()
     if not origin then return end
+    if popupPane then
+        local existing = cx.session:pane(popupPane)
+        if existing then
+            cx.layout:focus(popupPane)
+            return
+        end
+        popupPane = nil
+    end
     local info = cx.session:pane(origin)
-    cx.layout:new_tab({
+    local spec = {
         cwd = info and info.cwd ~= "" and info.cwd or nil,
         command = "exec env AX_ORIGIN_TERN_PANE=" .. string.format("%.0f", origin) .. " " .. config.command .. " " .. verb,
-    })
+    }
+    local tabPanes = 1
+    if info and info.tab then
+        for _, t in ipairs(cx.session:tabs()) do
+            if t.id == info.tab then
+                tabPanes = t.panes or 1
+                break
+            end
+        end
+    end
+    local pane = cx.layout:split(origin, "right", spec, { focus = false })
+    if pane then
+        if tabPanes <= 1 then
+            local ok = cx.layout:float(pane, origin, "tr", { focus = true, size = { 0.9, 0.85 } })
+            if ok then
+                popupPane = pane
+                cx.layout:focus(pane)
+                return
+            end
+        else
+            popupPane = pane
+            cx.layout:focus(pane)
+            cx:action("zoom")
+            return
+        end
+        cx.layout:close(pane)
+    end
+    cx.layout:new_tab(spec)
 end
 
 local launchKeys = { pick = {}, new = {} }
@@ -111,7 +147,10 @@ tern.on("focus", function(ev, cx)
     ensurePluginLayer(cx)
 end)
 tern.on("pane_created", function(_ev, cx) ensurePluginLayer(cx) end)
-tern.on("pane_closed", function(_ev, cx) ensurePluginLayer(cx) end)
+tern.on("pane_closed", function(ev, cx)
+    if ev.pane == popupPane then popupPane = nil end
+    ensurePluginLayer(cx)
+end)
 tern.on("tab_created", function(_ev, cx) ensurePluginLayer(cx) end)
 tern.on("tab_closed", function(ev) current[ev.tab], previous[ev.tab] = nil, nil end)
 local function lastPane(cx)

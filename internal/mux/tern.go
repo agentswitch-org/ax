@@ -213,10 +213,29 @@ func (s *ternSnapshot) named(name string) (Location, error) {
 }
 
 func (tab ternTab) anchor() (string, error) {
+	caller := os.Getenv("TERN_PANE")
+	origin := os.Getenv("AX_ORIGIN_TERN_PANE")
+	skipCaller := caller != "" && origin != "" && origin != caller
+	var fallback string
 	for _, b := range tab.Blocks {
-		if b.Focused && b.running() {
-			return ternID(b.ID), nil
+		if !b.running() {
+			continue
 		}
+		id := ternID(b.ID)
+		if skipCaller && id == caller {
+			continue
+		}
+		if b.Focused {
+			return id, nil
+		}
+		if skipCaller && id == origin {
+			fallback = id
+		} else if fallback == "" {
+			fallback = id
+		}
+	}
+	if fallback != "" {
+		return fallback, nil
 	}
 	return "", errors.New("no live focused block in this Tern tab")
 }
@@ -298,8 +317,11 @@ func (t ternMux) Inventory() (Inventory, error) {
 				if !b.running() {
 					continue
 				}
-				id := s.paneID(b.ID)
 				raw := ternID(b.ID)
+				if caller != "" && origin != caller && raw == caller {
+					continue
+				}
+				id := s.paneID(b.ID)
 				if origin == raw {
 					inv.Origin, inv.OriginPane = loc, id
 				}

@@ -11,6 +11,9 @@
 - Allow Enter in Locations to focus any live non-Session Target (shells,
   editors, or non-agent processes), opening or reusing a Tern viewer when
   visiting a tmux Target from Tern.
+- Open `ax` inside Tern as a native floating popup overlay on unsplit tabs (and
+  as a full-size zoomed overlay on split tabs) instead of spawning a temporary
+  tab in the tab bar, returning focus cleanly to the origin pane on close.
 - Unwrap tmux 3.8 `floating_pane_flag` resize bindings so all four directions
   of `Ctrl+Arrow` and `Alt+Arrow` split resizing import into Tern, and
   automatically rebuild Tern's plugin keymap layer if a settings reload drops it.

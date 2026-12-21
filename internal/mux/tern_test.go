@@ -399,3 +399,22 @@ func TestTernFocusLocationSafety(t *testing.T) {
 		t.Fatalf("ternTargetViewerCondition must allow shell targets: %q", cond)
 	}
 }
+
+func TestTernTabAnchorSkipsPopupCaller(t *testing.T) {
+	t.Setenv("TERN_PANE", "99")
+	t.Setenv("AX_ORIGIN_TERN_PANE", "42")
+	tab := ternTab{
+		ID: 10,
+		Blocks: []ternBlock{
+			{ID: 42, Live: true, Focused: false},
+			{ID: 99, Live: true, Focused: true},
+		},
+	}
+	got, err := tab.anchor()
+	if err != nil {
+		t.Fatalf("anchor() error: %v", err)
+	}
+	if got != "42" {
+		t.Fatalf("anchor() = %q, want origin block \"42\" instead of popup caller \"99\"", got)
+	}
+}
