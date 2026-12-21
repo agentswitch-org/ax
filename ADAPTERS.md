@@ -139,14 +139,14 @@ When an external harness adapter advertises both `export` and `import`, `ax adap
 
 ## Built-In Harness Acceptance Gate (CI)
 
-Every built-in harness declared in `internal/config/harnesses.toml` is **mandatory-gated in CI** (`.github/workflows/ci.yml`, `make check-harness-acceptance`, and `make release-check`) by `TestAllBuiltinHarnessesBackupAcceptance` in `internal/backup/harness_acceptance_test.go`.
+`TestAllBuiltinHarnessesBackupAcceptance` in `internal/backup/harness_acceptance_test.go` covers every built-in harness declared in `internal/config/harnesses.toml`. The existing CI matrix runs it with the backup and adapter regression tests as part of `go test -race ./...` on Linux and macOS and `go test ./...` on Windows. `make release-check` includes the focused `make check-harness-acceptance` gate.
 
 When adding a new built-in harness to AgentSwitch, you must complete all four items or CI will fail:
 
 1. **Capabilities:** advertise `adapter.CapExport` and `adapter.CapImport` on the harness adapter in `internal/harness/`.
 2. **Full canonical read & write:** implement canonical load and write support in `internal/convert/` (`Load`, `LoadForBackup`, `WriteWithID`, `SupportsWrite`, `targetRoot`).
-3. **Lossless native backup & restore:** implement native capture, restore (supporting ID and directory remapping), and overwrite cleanup in `internal/backup/harness_native.go`.
-4. **Acceptance fixture:** register a deterministic seed builder in `builtinAcceptanceFixtures` inside `internal/backup/harness_acceptance_test.go`.
+3. **Lossless native backup & restore:** preserve native ownership and support ID and directory remapping. Preflight before replacing any files or database rows. A failed overwrite must leave the existing Session usable.
+4. **Acceptance fixture:** register a deterministic seed builder in `builtinAcceptanceFixtures` inside `internal/backup/harness_acceptance_test.go`. Include an independent native layout or provider schema, not just output from the AX writer. Exercise both a successful restore and a failed overwrite. Run `make check-harness-acceptance` to run the full backup and adapter gates locally.
 
 The CI gate dynamically iterates over `config.Default().Harnesses` and verifies for every built-in harness:
 - native `.axbak` export → ZIP checksum verification → manifest inspection → native restore into an isolated store with `--remap-dir` and AX `meta` preservation (`Name`, `Group`, `Labels`, `RestoredFrom`),
@@ -154,6 +154,10 @@ The CI gate dynamically iterates over `config.Default().Harnesses` and verifies 
 - canonical-only (`--no-native`) restore into the same harness,
 - cross-harness restore into another built-in harness,
 - re-discovery via `session.Index` and readable turns via `session.Turns`.
+
+The Web Explorer uses `[[backup]]` names only. Configure the locations on the host running AX. The HTTP API accepts relative `.axbak` object names within those locations; it does not accept raw locations, standard input, or working-directory remaps. Use the local CLI for those operations. Stateless gateways (`mux = "none"`) do not provide local backup access.
+
+`ax backup create` reports export omissions in the manifest and exits nonzero on a partial backup. Verify rejects partial archives; an unchanged incremental with zero Sessions and no omissions is valid. Restore requires `--all` or an explicit selector. Restore native children with their parent. Use `--dry-run` before overwriting or converting; only pass `--allow-loss` if the reported losses are acceptable.
 
 ## Reference Plugins
 

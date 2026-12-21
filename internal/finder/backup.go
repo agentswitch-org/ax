@@ -123,10 +123,6 @@ func (p *picker) openBackupExplorer(initialTarget string) {
 			case evCtrlC:
 				return
 			case evEsc:
-				if !menu.filter.navigating() {
-					menu.filter = filterNormal
-					continue
-				}
 				return
 			case evBack:
 				if !menu.filter.navigating() {
@@ -241,10 +237,6 @@ func (p *picker) openBackupExplorer(initialTarget string) {
 		case evCtrlC:
 			return
 		case evEsc:
-			if !menu.filter.navigating() {
-				menu.filter = filterNormal
-				continue
-			}
 			return
 		case evBack:
 			if !menu.filter.navigating() {
@@ -281,7 +273,7 @@ func (p *picker) openBackupExplorer(initialTarget string) {
 				if err != nil {
 					notice = "backup failed: " + err.Error()
 				} else {
-					notice = fmt.Sprintf("created %s (%d sessions)", res.Filename, res.SessionCount)
+					notice = backupCreatedNotice(res)
 					reload()
 				}
 			case 'q':
@@ -316,7 +308,7 @@ func (p *picker) openBackupExplorer(initialTarget string) {
 				if err != nil {
 					notice = "backup failed: " + err.Error()
 				} else {
-					notice = fmt.Sprintf("created %s (%d sessions)", res.Filename, res.SessionCount)
+					notice = backupCreatedNotice(res)
 					reload()
 				}
 			case 'm':
@@ -367,10 +359,6 @@ func (p *picker) openBackupArchiveSessions(ctx context.Context, fromTarget strin
 		case evCtrlC:
 			return ""
 		case evEsc:
-			if !menu.filter.navigating() {
-				menu.filter = filterNormal
-				continue
-			}
 			return ""
 		case evBack:
 			if !menu.filter.navigating() {
@@ -446,13 +434,23 @@ func (p *picker) openBackupArchiveSessions(ctx context.Context, fromTarget strin
 	}
 }
 
+func backupCreatedNotice(res backup.CreateResult) string {
+	if len(res.Warnings) > 0 {
+		label := "warning"
+		if res.Partial {
+			label = "PARTIAL"
+		}
+		return fmt.Sprintf("%s: %s (%d warnings, %d saved)", label, res.Warnings[0], len(res.Warnings), res.SessionCount)
+	}
+	return fmt.Sprintf("created %s (%d sessions)", res.Filename, res.SessionCount)
+}
+
 func (p *picker) restoreFullArchive(ctx context.Context, fromTarget, archiveName string) string {
 	res, err := backup.Restore(ctx, p.Config, backup.RestoreOptions{
 		From:       fromTarget,
 		ArchiveRef: archiveName,
 		All:        true,
 		Conflict:   backup.ConflictSkip,
-		AllowLoss:  true,
 	})
 	if err != nil {
 		return "restore failed: " + err.Error()
@@ -468,7 +466,6 @@ func (p *picker) restoreFromArchive(ctx context.Context, fromTarget, archiveName
 		TargetHarness: toHarness,
 		DirOverride:   dirOverride,
 		Conflict:      conflict,
-		AllowLoss:     true,
 	}
 	if !restoreAll {
 		var ids []string
@@ -516,7 +513,6 @@ func (p *picker) restoreSelectedMerged(ctx context.Context, fromTarget string, r
 			TargetHarness: toHarness,
 			DirOverride:   dirOverride,
 			Conflict:      conflict,
-			AllowLoss:     true,
 		})
 		if err != nil {
 			errs += len(ids)

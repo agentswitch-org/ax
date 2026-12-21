@@ -1564,6 +1564,7 @@ test("non-agent panes render subdued, group by Target, toggle persistently, and 
 test("backup explorer filters sessions and renders archive & merged controls without color emojis", async t => {
   const { S } = await import("./ui/js/state.js");
   const { filterBackupSessions, renderBackupModal } = await import("./ui/js/backup.js");
+  const { openMobileListMenu } = await import("./ui/js/sessions.js");
 
   const items = [
     { hostname: "cx-001", backup_name: "a.axbak", backup_time: "2026-12-21T14:00:00Z", summary: { session_id: "s1", harness: "claude", title: "Deploy lab backup", dir: "/home/noah/ax", message_count: 6, has_native: true } },
@@ -1580,7 +1581,7 @@ test("backup explorer filters sessions and renders archive & merged controls wit
   const controls = {};
   const el = key => controls[key] ??= {
     isConnected: true, hidden: true, innerHTML: "", classList: { add() {}, remove() {} },
-    focus() {}, addEventListener() {}, querySelector(sel) { return el(sel); }, querySelectorAll() { return []; },
+    focus() {}, addEventListener(event, callback) { this[event] = callback; }, querySelector(sel) { return el(sel); }, querySelectorAll() { return []; },
   };
   t.mock.method(document, "getElementById", el);
   S.modal = {
@@ -1589,14 +1590,12 @@ test("backup explorer filters sessions and renders archive & merged controls wit
     locations: [{ name: "space-ssd", uri: "sftp://space/backups" }],
     harnesses: ["claude", "opencode"],
     from: "space-ssd",
-    customURI: "",
     backups: [],
     merged: items,
     query: "",
     harnessFilter: "",
     selected: new Set(["a.axbak/s1"]),
     conflict: "skip",
-    dirOverride: "",
     toHarness: "",
     busy: false,
     status: "",
@@ -1609,4 +1608,36 @@ test("backup explorer filters sessions and renders archive & merged controls wit
   assert.match(html, /Restore Selected \(1\)/);
   assert.match(html, /Dry Run \(1\)/);
   assert.doesNotMatch(html, /[\p{Emoji_Presentation}\uFE0F]/u);
+  assert.match(html, /aria-label="Select Deploy lab backup from a.axbak"/);
+  assert.doesNotMatch(html, /sftp:\/\/space|bak-uri-input|bak-dir-override/);
+  const m = S.modal;
+  Object.assign(m, { view: "archive", activeArchive: "a.axbak", manifest: { sessions: [items[0].summary], omissions: ["s3: read failed"] } });
+  renderBackupModal();
+  assert.match(el("modal-backdrop").innerHTML, /Partial backup: s3: read failed/);
+  el("bak-conflict").change({ target: { value: "overwrite" } });
+  el("bak-to-harness").change({ target: { value: "opencode" } });
+  const prompts = [];
+  const prev = window.confirm;
+  t.after(() => { window.confirm = prev; });
+  window.confirm = msg => { prompts.push(msg); return false; };
+  await el("bak-restore-all").click();
+  assert.match(prompts[0], /a\.axbak.*opencode.*overwrite/s);
+  m.busy = true;
+  renderBackupModal();
+  assert.match(el("modal-backdrop").innerHTML, /fieldset class="bak-modal" disabled/);
+  await el("bak-restore-all").click();
+  assert.equal(prompts.length, 1);
+  m.busy = false;
+  el("bak-back").click();
+  assert.equal(m.conflict, "skip");
+  assert.equal(m.toHarness, "");
+  assert.equal(m.selected.size, 0);
+  const oldSnap = S.snap;
+  t.after(() => { S.snap = oldSnap; });
+  S.snap = { mux: "none" };
+  openMobileListMenu();
+  assert.doesNotMatch(el("modal-backdrop").innerHTML, /data-ml-act="backups"/);
+  S.snap = { backups_available: true };
+  openMobileListMenu();
+  assert.match(el("modal-backdrop").innerHTML, /data-ml-act="backups"/);
 });

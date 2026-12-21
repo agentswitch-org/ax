@@ -3,10 +3,12 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -114,6 +116,7 @@ func TestS3StoreSigV4RangeReadsAndList(t *testing.T) {
 	var fullGets atomic.Int64
 	var sawSigV4 atomic.Bool
 
+	var transferred atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") &&
 			r.Header.Get("X-Amz-Content-Sha256") != "" &&
@@ -185,6 +188,8 @@ func TestS3StoreSigV4RangeReadsAndList(t *testing.T) {
 					end = int64(len(data)) - 1
 				}
 				chunk := data[start : end+1]
+				transferred.Add(int64(len(chunk)))
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
 				w.Header().Set("Content-Length", strconv.Itoa(len(chunk)))
 				w.WriteHeader(http.StatusPartialContent)
 				_, _ = w.Write(chunk)
@@ -220,8 +225,11 @@ func TestS3StoreSigV4RangeReadsAndList(t *testing.T) {
 	var recs []SessionRecord
 	for i := range 5 {
 		r := makeTestRecord("s3-sess-"+strconv.Itoa(i), "claude", "/repo", "session "+strconv.Itoa(i), now.Add(time.Duration(i)*time.Second), 0)
-		// Add incompressible-ish text bulk to simulate real transcripts.
-		r.Messages[1].Parts[0].Text = strings.Repeat("payload-chunk-"+strconv.Itoa(i)+"-", 4000)
+		var text strings.Builder
+		for j := range 6000 {
+			fmt.Fprintf(&text, "%x", sha256.Sum256([]byte(fmt.Sprintf("%d/%d", i, j))))
+		}
+		r.Messages[1].Parts[0].Text = text.String()
 		recs = append(recs, r)
 	}
 	var archiveBuf bytes.Buffer
@@ -264,6 +272,9 @@ func TestS3StoreSigV4RangeReadsAndList(t *testing.T) {
 	gotRec, _, err := ReadSessionRecord(ctx, cfg, fname, "test-s3", "s3-sess-3", nil)
 	if err != nil || gotRec.Origin.SessionID != "s3-sess-3" {
 		t.Fatalf("ReadSessionRecord s3 failed: rec=%+v err=%v", gotRec.Origin, err)
+	}
+	if total := transferred.Load(); total <= 0 || total >= int64(archiveBuf.Len()/2) {
+		t.Fatalf("manifest + selective Session read transferred %d of %d bytes", total, archiveBuf.Len())
 	}
 }
 

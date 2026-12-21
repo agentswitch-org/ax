@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,12 +46,17 @@ func captureNative(format string, s session.Session) (*NativePayload, error) {
 		if err != nil {
 			return nil, err
 		}
+		name := filepath.Base(s.File)
+		if format == "pi" && s.Subagent {
+			run := filepath.Dir(s.File)
+			name = filepath.ToSlash(filepath.Join(filepath.Base(filepath.Dir(run)), filepath.Base(run), name))
+		}
 		return &NativePayload{
 			Format:   format,
 			Version:  1,
 			Encoding: "files",
 			Files: []NativeFile{{
-				Path:          filepath.Base(s.File),
+				Path:          name,
 				ContentBase64: base64.StdEncoding.EncodeToString(raw),
 			}},
 		}, nil
@@ -105,46 +111,29 @@ func captureOpenCodeNative(s session.Session) (*NativePayload, error) {
 	}
 	defer db.Close()
 
-	// Try v2 schema first when isolated or present, then fall back to v1.
-	variant := "opencode-v2"
-	tableSpecs := []struct{ name, where string }{
-		{"session_v2", "id = ?"},
-		{"session_message", "session_id = ?"},
-		{"session_part", "session_id = ?"},
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
 	}
-	if !s.Isolated {
-		variant = "opencode-v1"
-		tableSpecs = []struct{ name, where string }{
-			{"session", "id = ?"},
-			{"message", "session_id = ?"},
-			{"part", "session_id = ?"},
-		}
-	}
+	defer tx.Rollback()
+	return captureOpenCodeRows(tx, s)
+}
 
-	tables, err := dumpSQLiteTables(db, tableSpecs, s.ID)
-	if err != nil || len(tables) == 0 || len(tables[0].Rows) == 0 {
-		// Try the alternate schema version.
-		if variant == "opencode-v2" {
-			variant = "opencode-v1"
-			tableSpecs = []struct{ name, where string }{
-				{"session", "id = ?"},
-				{"message", "session_id = ?"},
-				{"part", "session_id = ?"},
-			}
-		} else {
-			variant = "opencode-v2"
-			tableSpecs = []struct{ name, where string }{
-				{"session_v2", "id = ?"},
-				{"session_message", "session_id = ?"},
-				{"session_part", "session_id = ?"},
-			}
-		}
-		tables, err = dumpSQLiteTables(db, tableSpecs, s.ID)
-		if err != nil {
-			return nil, err
+func captureOpenCodeRows(tx *sql.Tx, s session.Session) (*NativePayload, error) {
+	variant := "opencode-v1"
+	specs := []struct{ name, where string }{
+		{"session", "id = ?"}, {"message", "session_id = ?"}, {"part", "session_id = ?"},
+	}
+	if s.Isolated {
+		variant = "opencode-v2"
+		specs = []struct{ name, where string }{
+			{"session_v2", "id = ?"}, {"session_message", "session_id = ?"}, {"session_part", "session_id = ?"},
 		}
 	}
-
+	tables, err := dumpSQLiteTables(tx, specs, s.ID)
+	if err != nil {
+		return nil, err
+	}
 	return &NativePayload{
 		Format:   "opencode",
 		Version:  1,
@@ -161,10 +150,15 @@ func captureAntigravityNative(s session.Session) (*NativePayload, error) {
 	if err != nil {
 		return nil, err
 	}
-	tables, err := dumpSQLiteTables(db, []struct{ name, where string }{
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	tables, err := dumpSQLiteTables(tx, []struct{ name, where string }{
 		{"conversation_summaries", "conversation_id = ?"},
 	}, s.ID)
-	_ = db.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +177,8 @@ func captureAntigravityNative(s session.Session) (*NativePayload, error) {
 			Path:          "conversation.db",
 			ContentBase64: base64.StdEncoding.EncodeToString(raw),
 		})
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 
 	// Capture brain transcript log if present.
@@ -193,7 +189,8 @@ func captureAntigravityNative(s session.Session) (*NativePayload, error) {
 				Path:          name,
 				ContentBase64: base64.StdEncoding.EncodeToString(raw),
 			})
-			break
+		} else if !os.IsNotExist(err) {
+			return nil, err
 		}
 	}
 
@@ -225,20 +222,16 @@ func snapshotSQLiteFile(srcPath string) ([]byte, error) {
 	_, vacErr := db.Exec("VACUUM INTO '" + escaped + "'")
 	_ = db.Close()
 	if vacErr != nil {
-		// Fall back to direct read if VACUUM INTO isn't permitted on a read-only FS.
-		return os.ReadFile(srcPath)
+		return nil, fmt.Errorf("snapshot SQLite: %w", vacErr)
 	}
 	return os.ReadFile(dst)
 }
 
-func dumpSQLiteTables(db *sql.DB, specs []struct{ name, where string }, id string) ([]NativeTable, error) {
+func dumpSQLiteTables(db *sql.Tx, specs []struct{ name, where string }, id string) ([]NativeTable, error) {
 	var out []NativeTable
 	for _, spec := range specs {
 		rows, err := db.Query("SELECT * FROM "+spec.name+" WHERE "+spec.where, id)
 		if err != nil {
-			if strings.Contains(err.Error(), "no such table") {
-				continue
-			}
 			return nil, err
 		}
 		cols, err := rows.Columns()
@@ -278,6 +271,9 @@ func dumpSQLiteTables(db *sql.DB, specs []struct{ name, where string }, id strin
 		if err != nil {
 			return nil, err
 		}
+		if len(out) == 0 && len(tbl.Rows) != 1 {
+			return nil, fmt.Errorf("expected one %s row for Session %s, got %d", spec.name, id, len(tbl.Rows))
+		}
 		out = append(out, tbl)
 	}
 	return out, nil
@@ -303,6 +299,9 @@ func restoreNative(format string, h config.Harness, rec SessionRecord, targetID,
 		if err != nil {
 			return "", fmt.Errorf("decode native payload: %w", err)
 		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return "", fmt.Errorf("empty %s native transcript", format)
+		}
 		rewritten, err := rewriteJSONLNative(format, raw, rec.Origin.SessionID, targetID, rec.Origin.Dir, targetDir)
 		if err != nil {
 			return "", err
@@ -326,9 +325,6 @@ func restoreNative(format string, h config.Harness, rec SessionRecord, targetID,
 
 	case "grok":
 		return restoreGrokNative(h, rec, targetID, targetDir)
-
-	case "opencode":
-		return restoreOpenCodeNative(h, rec, targetID, targetDir)
 
 	case "antigravity":
 		return restoreAntigravityNative(h, rec, targetID, targetDir)
@@ -410,7 +406,7 @@ func rewriteJSONLNative(format string, raw []byte, oldID, newID, oldDir, newDir 
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 && trimmed[0] == '{' {
-				rewritten, changed := rewriteJSONLLine(format, lineIdx, trimmed, newID, newDir, idChanged, dirChanged)
+				rewritten, changed := rewriteJSONLLine(format, lineIdx, trimmed, oldID, newID, newDir, idChanged, dirChanged)
 				if changed {
 					out.Write(rewritten)
 					if !bytes.HasSuffix(rewritten, []byte("\n")) {
@@ -434,7 +430,7 @@ func rewriteJSONLNative(format string, raw []byte, oldID, newID, oldDir, newDir 
 	return out.Bytes(), nil
 }
 
-func rewriteJSONLLine(format string, lineIdx int, trimmed []byte, newID, newDir string, idChanged, dirChanged bool) ([]byte, bool) {
+func rewriteJSONLLine(format string, lineIdx int, trimmed []byte, oldID, newID, newDir string, idChanged, dirChanged bool) ([]byte, bool) {
 	switch format {
 	case "claude":
 		if !bytes.Contains(trimmed, []byte(`"sessionId"`)) && !bytes.Contains(trimmed, []byte(`"cwd"`)) {
@@ -467,16 +463,26 @@ func rewriteJSONLLine(format string, lineIdx int, trimmed []byte, newID, newDir 
 		return b, true
 
 	case "codex":
-		if lineIdx > 2 && !bytes.Contains(trimmed, []byte(`"session_meta"`)) {
+		if lineIdx > 2 && !bytes.Contains(trimmed, []byte(`"session_meta"`)) && !(idChanged && bytes.Contains(trimmed, []byte(`"thread_id"`))) {
 			return nil, false
 		}
 		var obj map[string]any
-		if json.Unmarshal(trimmed, &obj) != nil || obj["type"] != "session_meta" {
+		decoder := json.NewDecoder(bytes.NewReader(trimmed))
+		decoder.UseNumber()
+		if decoder.Decode(&obj) != nil {
 			return nil, false
 		}
 		payload, ok := obj["payload"].(map[string]any)
 		if !ok {
 			return nil, false
+		}
+		if obj["type"] != "session_meta" {
+			if !idChanged || payload["thread_id"] != oldID {
+				return nil, false
+			}
+			payload["thread_id"] = newID
+			b, err := marshalNoEscape(obj)
+			return b, err == nil
 		}
 		changed := false
 		if idChanged {
@@ -561,13 +567,22 @@ func restoreGrokNative(h config.Harness, rec SessionRecord, targetID, targetDir 
 	dirChanged := targetDir != "" && targetDir != rec.Origin.Dir
 
 	for _, nf := range rec.Native.Files {
-		name := filepath.Base(nf.Path)
+		name := nf.Path
 		raw, err := base64.StdEncoding.DecodeString(nf.ContentBase64)
 		if err != nil {
 			return "", err
 		}
 		switch name {
 		case "summary.json":
+			var summary struct {
+				Info struct {
+					ID  string `json:"id"`
+					Cwd string `json:"cwd"`
+				} `json:"info"`
+			}
+			if json.Unmarshal(raw, &summary) != nil || summary.Info.ID != rec.Origin.SessionID || summary.Info.Cwd == "" {
+				return "", fmt.Errorf("invalid Grok summary")
+			}
 			if idChanged || dirChanged {
 				var obj map[string]any
 				if json.Unmarshal(raw, &obj) == nil {
@@ -608,6 +623,11 @@ func restoreGrokNative(h config.Harness, rec SessionRecord, targetID, targetDir 
 			return "", err
 		}
 	}
+	for _, required := range []string{"summary.json", "updates.jsonl"} {
+		if _, err := os.Stat(filepath.Join(sessDir, required)); err != nil {
+			return "", err
+		}
+	}
 	return filepath.Join(sessDir, "summary.json"), nil
 }
 
@@ -645,53 +665,45 @@ func rewriteGrokUpdatesSessionID(raw []byte, oldID, newID string) ([]byte, error
 	return out.Bytes(), nil
 }
 
-func restoreOpenCodeNative(h config.Harness, rec SessionRecord, targetID, targetDir string) (string, error) {
-	if rec.Native.SQLite == nil || len(rec.Native.SQLite.Tables) == 0 {
-		return "", fmt.Errorf("missing OpenCode SQLite native rows")
+func mergeOpenCode(tx *sql.Tx, rec SessionRecord, targetID, targetDir string, overwrite bool) error {
+	data := rec.Native.SQLite
+	if data == nil || len(data.Tables) != 3 {
+		return fmt.Errorf("incomplete OpenCode snapshot")
 	}
-	dbPath, err := harnessStoreRoot("opencode", h)
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
-		return "", err
-	}
-	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
-		_ = f.Close()
-	} else if !os.IsExist(err) {
-		return "", err
-	}
-
-	db, err := openSQLite(dbPath, "rw")
-	if err != nil {
-		return "", err
-	}
-	defer db.Close()
-
-	tx, err := db.Begin()
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-
-	if rec.Native.SQLite.Variant == "opencode-v1" {
+	names := []string{"session_v2", "session_message", "session_part"}
+	switch data.Variant {
+	case "opencode-v1":
+		names = []string{"session", "message", "part"}
 		if err := ensureOpenCodeV1Tables(tx); err != nil {
-			return "", err
+			return err
 		}
-	} else {
+	case "opencode-v2":
 		if err := ensureOpenCodeV2Tables(tx); err != nil {
-			return "", err
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown OpenCode variant %q", data.Variant)
+	}
+	for i, tbl := range data.Tables {
+		if tbl.Name != names[i] || i == 0 && (len(tbl.Rows) != 1 || !slices.Contains(tbl.Columns, "id")) {
+			return fmt.Errorf("invalid OpenCode table %s", tbl.Name)
 		}
 	}
-
+	if overwrite {
+		for _, table := range []string{names[2], names[1]} {
+			if _, err := tx.Exec("DELETE FROM "+table+" WHERE session_id=?", targetID); err != nil {
+				return err
+			}
+		}
+		if err := deleteOwner(tx, names[0], "id", targetID); err != nil {
+			return err
+		}
+	}
 	idChanged := rec.Origin.SessionID != "" && targetID != rec.Origin.SessionID
 	msgIDMap := map[string]string{}
 	partSeq := 0
 
 	for _, tbl := range rec.Native.SQLite.Tables {
-		if !isAllowedOpenCodeTable(tbl.Name) {
-			continue
-		}
 		if err := insertSQLiteRows(tx, tbl, func(col string, val any) any {
 			switch tbl.Name {
 			case "session_v2", "session":
@@ -733,23 +745,10 @@ func restoreOpenCodeNative(h config.Harness, rec SessionRecord, targetID, target
 			}
 			return val
 		}); err != nil {
-			return "", fmt.Errorf("restore opencode table %s: %w", tbl.Name, err)
+			return fmt.Errorf("restore opencode table %s: %w", tbl.Name, err)
 		}
 	}
-
-	if err := tx.Commit(); err != nil {
-		return "", err
-	}
-	return dbPath, nil
-}
-
-func isAllowedOpenCodeTable(name string) bool {
-	switch name {
-	case "session_v2", "session_message", "session_part", "session", "message", "part":
-		return true
-	default:
-		return false
-	}
+	return nil
 }
 
 func ensureOpenCodeV2Tables(tx *sql.Tx) error {
@@ -844,11 +843,18 @@ func restoreAntigravityNative(h config.Harness, rec SessionRecord, targetID, tar
 			if err := axdir.WriteFileAtomic(convPath, raw, 0o600); err != nil {
 				return "", err
 			}
-			if rec.Origin.SessionID != "" && targetID != rec.Origin.SessionID {
-				if cdb, err := openSQLite(convPath, "rw"); err == nil {
-					_, _ = cdb.Exec("UPDATE trajectory_meta SET cascade_id = ?", targetID)
-					_ = cdb.Close()
-				}
+			cdb, err := openSQLite(convPath, "rw")
+			if err != nil {
+				return "", err
+			}
+			var count int
+			err = cdb.QueryRow("SELECT count(*) FROM steps").Scan(&count)
+			if err == nil && targetID != rec.Origin.SessionID {
+				_, err = cdb.Exec("UPDATE trajectory_meta SET cascade_id = ?", targetID)
+			}
+			_ = cdb.Close()
+			if err != nil {
+				return "", err
 			}
 		case "transcript_full.jsonl", "transcript.jsonl":
 			logsDir := filepath.Join(root, "brain", targetID, ".system_generated", "logs")
@@ -861,77 +867,48 @@ func restoreAntigravityNative(h config.Harness, rec SessionRecord, targetID, tar
 		}
 	}
 
-	sumPath := filepath.Join(root, "conversation_summaries.db")
-	if err := os.MkdirAll(filepath.Dir(sumPath), 0o700); err != nil {
-		return "", err
-	}
-	if f, err := os.OpenFile(sumPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
-		_ = f.Close()
-	} else if !os.IsExist(err) {
-		return "", err
-	}
-	db, err := openSQLite(sumPath, "rw")
-	if err != nil {
-		return "", err
-	}
-	defer db.Close()
+	return cmp.Or(convPath, filepath.Join(root, "conversation_summaries.db")), nil
+}
 
-	tx, err := db.Begin()
-	if err != nil {
-		return "", err
+func mergeAntigravity(tx *sql.Tx, rec SessionRecord, targetID, targetDir string, overwrite bool) error {
+	if rec.Native.SQLite == nil || len(rec.Native.SQLite.Tables) != 1 {
+		return fmt.Errorf("missing Antigravity summary")
 	}
-	defer tx.Rollback()
-
-	_, err = tx.Exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (
+	tbl := rec.Native.SQLite.Tables[0]
+	if tbl.Name != "conversation_summaries" || len(tbl.Rows) != 1 || !slices.Contains(tbl.Columns, "conversation_id") {
+		return fmt.Errorf("invalid Antigravity summary")
+	}
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (
 conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', preview TEXT NOT NULL DEFAULT '', step_count INTEGER NOT NULL DEFAULT 0,
 last_modified_time DATETIME NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
 project_id TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '', parent_conversation_id TEXT NOT NULL DEFAULT '', nesting_depth INTEGER NOT NULL DEFAULT 0,
 battle_id TEXT NOT NULL DEFAULT '', winning_conversation_id TEXT NOT NULL DEFAULT '', not_fully_idle NUMERIC NOT NULL DEFAULT false, killed NUMERIC NOT NULL DEFAULT false,
 last_user_input_time DATETIME NOT NULL DEFAULT '', last_user_input_step_index INTEGER NOT NULL DEFAULT -1, app_data_dir TEXT NOT NULL DEFAULT '', raw_summary BLOB, group_id TEXT NOT NULL DEFAULT '')`)
 	if err != nil {
-		return "", err
+		return err
 	}
-
+	if overwrite {
+		if err := deleteOwner(tx, "conversation_summaries", "conversation_id", targetID); err != nil {
+			return err
+		}
+	}
 	uri := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(targetDir), "/")}).String()
 	workspacesJSON, _ := json.Marshal([]string{uri})
-
-	if rec.Native.SQLite != nil && len(rec.Native.SQLite.Tables) > 0 {
-		for _, tbl := range rec.Native.SQLite.Tables {
-			if tbl.Name != "conversation_summaries" {
-				continue
-			}
-			if err := insertSQLiteRows(tx, tbl, func(col string, val any) any {
-				switch col {
-				case "conversation_id":
-					return targetID
-				case "workspace_uris":
-					if targetDir != "" {
-						return string(workspacesJSON)
-					}
-				}
-				return val
-			}); err != nil {
-				return "", err
+	return insertSQLiteRows(tx, tbl, func(col string, val any) any {
+		switch col {
+		case "conversation_id":
+			return targetID
+		case "workspace_uris":
+			if targetDir != rec.Origin.Dir {
+				return string(workspacesJSON)
 			}
 		}
-	} else {
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		title := cmp.Or(rec.Meta.Name, rec.Summary.Title)
-		_, err = tx.Exec(`INSERT OR REPLACE INTO conversation_summaries(conversation_id, title, preview, last_modified_time, workspace_uris, status, last_user_input_time)
-VALUES(?,?,?,?,?,'CASCADE_RUN_STATUS_IDLE',?)`, targetID, title, title, now, string(workspacesJSON), now)
-		if err != nil {
-			return "", err
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return "", err
-	}
-	return cmp.Or(convPath, sumPath), nil
+		return val
+	})
 }
 
 func insertSQLiteRows(tx *sql.Tx, tbl NativeTable, transform func(col string, val any) any) error {
-	if len(tbl.Columns) == 0 || len(tbl.Rows) == 0 {
+	if len(tbl.Rows) == 0 {
 		return nil
 	}
 	// Discover columns present in the destination table so older/newer schemas merge cleanly.
@@ -945,9 +922,11 @@ func insertSQLiteRows(tx *sql.Tx, tbl NativeTable, transform func(col string, va
 		var name, ctype string
 		var notnull, pk int
 		var dflt any
-		if err := cRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
-			destCols[name] = true
+		if err := cRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = cRows.Close()
+			return err
 		}
+		destCols[name] = true
 	}
 	_ = cRows.Close()
 
@@ -962,11 +941,14 @@ func insertSQLiteRows(tx *sql.Tx, tbl NativeTable, transform func(col string, va
 		keepCols = append(keepCols, col)
 		placeholders = append(placeholders, "?")
 	}
+	if err := cRows.Err(); err != nil {
+		return err
+	}
 	if len(keepCols) == 0 {
-		return nil
+		return fmt.Errorf("no compatible columns in %s", tbl.Name)
 	}
 
-	query := fmt.Sprintf("INSERT OR REPLACE INTO %s(%s) VALUES(%s)",
+	query := fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)",
 		tbl.Name, strings.Join(keepCols, ","), strings.Join(placeholders, ","))
 	stmt, err := tx.Prepare(query)
 	if err != nil {
@@ -975,6 +957,9 @@ func insertSQLiteRows(tx *sql.Tx, tbl NativeTable, transform func(col string, va
 	defer stmt.Close()
 
 	for rIdx, row := range tbl.Rows {
+		if len(row) != len(tbl.Columns) {
+			return fmt.Errorf("invalid row in %s", tbl.Name)
+		}
 		args := make([]any, len(keepIdx))
 		for pos, cIdx := range keepIdx {
 			var v any
@@ -983,9 +968,11 @@ func insertSQLiteRows(tx *sql.Tx, tbl NativeTable, transform func(col string, va
 			}
 			if tbl.Blobs != nil {
 				if b64, ok := tbl.Blobs[strconv.Itoa(rIdx)+":"+strconv.Itoa(cIdx)]; ok {
-					if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
-						v = raw
+					raw, err := base64.StdEncoding.DecodeString(b64)
+					if err != nil {
+						return err
 					}
+					v = raw
 				}
 			}
 			if transform != nil {
@@ -1012,61 +999,14 @@ func isSafeIdentifier(s string) bool {
 	return true
 }
 
-func removeExistingSession(format string, h config.Harness, ex session.Session) error {
-	switch format {
-	case "claude", "codex", "pi", "omp":
-		if ex.File != "" {
-			if err := os.Remove(ex.File); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-		return nil
-	case "grok":
-		if ex.File != "" {
-			return os.RemoveAll(filepath.Dir(ex.File))
-		}
-		return nil
-	case "opencode":
-		dbPath := ex.Database
-		if dbPath == "" {
-			var err error
-			dbPath, err = harnessStoreRoot("opencode", h)
-			if err != nil {
-				return err
-			}
-		}
-		db, err := openSQLite(dbPath, "rw")
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		for _, q := range []string{
-			"DELETE FROM session_part WHERE session_id = ?",
-			"DELETE FROM session_message WHERE session_id = ?",
-			"DELETE FROM session_v2 WHERE id = ?",
-			"DELETE FROM part WHERE session_id = ?",
-			"DELETE FROM message WHERE session_id = ?",
-			"DELETE FROM session WHERE id = ?",
-		} {
-			_, _ = db.Exec(q, ex.ID)
-		}
-		return nil
-	case "antigravity":
-		root, err := harnessStoreRoot("antigravity", h)
-		if err != nil {
-			return err
-		}
-		_ = os.Remove(filepath.Join(root, "conversations", ex.ID+".db"))
-		_ = os.RemoveAll(filepath.Join(root, "brain", ex.ID))
-		sumPath := filepath.Join(root, "conversation_summaries.db")
-		if _, err := os.Stat(sumPath); err == nil {
-			if db, err := openSQLite(sumPath, "rw"); err == nil {
-				_, _ = db.Exec("DELETE FROM conversation_summaries WHERE conversation_id = ?", ex.ID)
-				_ = db.Close()
-			}
-		}
-		return nil
-	default:
-		return nil
+func deleteOwner(tx *sql.Tx, table, col, id string) error {
+	res, err := tx.Exec("DELETE FROM "+table+" WHERE "+col+"=?", id)
+	if err != nil {
+		return err
 	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return fmt.Errorf("expected exactly one existing %s row for %s", table, id)
+	}
+	return nil
 }

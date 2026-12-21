@@ -609,6 +609,11 @@ export function openMobileListMenu() {
       <span class="mob-sheet-lbl">${label}</span>
     </button>`);
   }
+  if (snap.backups_available) appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="backups">
+    <span class="mob-sheet-ico" aria-hidden="true">▤</span>
+    <span class="mob-sheet-lbl">Session Backups</span>
+    <span class="mob-sheet-dim">›</span>
+  </button>`);
   appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="settings">
     <span class="mob-sheet-ico">${settingsIconSVG()}</span>
     <span class="mob-sheet-lbl">Settings</span>
@@ -811,7 +816,7 @@ export function renderNavbar() {
     connWarn,
     `<span class="bar-sep"></span>`,
     !S.readOnly ? `<button type="button" class="term-btn sm nav-new-btn" id="nav-new" title="New Session (c)"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
-    `<button type="button" class="nav-pill icon-btn" id="nav-backups" title="Session Backups (W)" aria-label="Session Backups"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v4H4z"/><path d="M6 10v9a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-9"/><path d="M10 14h4"/></svg></button>`,
+    S.snap?.backups_available ? `<button type="button" class="nav-pill icon-btn" id="nav-backups" title="Session Backups (W)" aria-label="Session Backups"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v4H4z"/><path d="M6 10v9a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-9"/><path d="M10 14h4"/></svg></button>` : "",
     `<button type="button" class="nav-pill icon-btn" id="nav-settings" title="Settings" aria-label="Settings">${settingsIcon}</button>`,
   ];
   const navRight = $("nav-right");

@@ -95,16 +95,42 @@ func (c *Conversation) readOpenCode() error {
 	}
 	defer db.Close()
 
-	if err := c.readOpenCodeTable(db, c.Source.Isolated); err != nil {
-		if err2 := c.readOpenCodeTable(db, !c.Source.Isolated); err2 == nil {
-			return nil
-		}
+	tx, err := db.Begin()
+	if err != nil {
 		return err
 	}
-	return nil
+	defer tx.Rollback()
+	loaded, err := ReadOpenCodeSnapshot(tx, c.Source)
+	if err == nil {
+		*c = loaded
+	}
+	return err
 }
 
-func (c *Conversation) readOpenCodeTable(db *sql.DB, v2 bool) error {
+// ReadOpenCodeSnapshot lets backup read both projections in one transaction.
+func ReadOpenCodeSnapshot(db *sql.Tx, source session.Session) (Conversation, error) {
+	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
+	for _, v2 := range []bool{source.Isolated, !source.Isolated} {
+		table := "session"
+		if v2 {
+			table = "session_v2"
+		}
+		var one int
+		err := db.QueryRow("SELECT 1 FROM "+table+" WHERE id=?", source.ID).Scan(&one)
+		if err == sql.ErrNoRows || err != nil && strings.Contains(err.Error(), "no such table") {
+			continue
+		}
+		if err != nil {
+			return c, err
+		}
+		c.Source.Isolated = v2
+		err = c.readOpenCodeTable(db, v2)
+		return c, err
+	}
+	return c, fmt.Errorf("missing OpenCode Session %s", source.ID)
+}
+
+func (c *Conversation) readOpenCodeTable(db *sql.Tx, v2 bool) error {
 	msgQuery := `SELECT m.id, json_extract(m.data,'$.role'), m.time_created, m.data FROM message m WHERE m.session_id=? AND json_extract(m.data,'$.role') IN ('user','assistant') ORDER BY m.rowid`
 	partQuery := `SELECT p.message_id, '', p.data FROM part p WHERE p.session_id=? ORDER BY p.time_created, p.id`
 	if v2 {
@@ -137,32 +163,37 @@ func (c *Conversation) readOpenCodeTable(db *sql.DB, v2 bool) error {
 	}
 
 	partsByMsg := map[string][]openCodePartRow{}
-	if pRows, err := db.Query(partQuery, c.Source.ID); err == nil {
-		defer pRows.Close()
-		for pRows.Next() {
-			var mid, pType string
-			var pData []byte
-			if err := pRows.Scan(&mid, &pType, &pData); err != nil {
-				continue
-			}
-			var p openCodePartRow
-			if json.Unmarshal(pData, &p) != nil {
-				continue
-			}
-			if p.Type == "" {
-				p.Type = pType
-			}
-			if p.Synthetic {
-				continue
-			}
-			partsByMsg[mid] = append(partsByMsg[mid], p)
+	pRows, err := db.Query(partQuery, c.Source.ID)
+	if err != nil {
+		return err
+	}
+	defer pRows.Close()
+	for pRows.Next() {
+		var mid, pType string
+		var pData []byte
+		if err := pRows.Scan(&mid, &pType, &pData); err != nil {
+			return err
 		}
+		var p openCodePartRow
+		if err := json.Unmarshal(pData, &p); err != nil {
+			return fmt.Errorf("decode part of %s: %w", mid, err)
+		}
+		if p.Type == "" {
+			p.Type = pType
+		}
+		if p.Synthetic {
+			continue
+		}
+		partsByMsg[mid] = append(partsByMsg[mid], p)
+	}
+	if err := pRows.Err(); err != nil {
+		return err
 	}
 
 	for _, mr := range msgs {
 		var md openCodeMsgData
-		if json.Unmarshal(mr.data, &md) != nil {
-			continue
+		if err := json.Unmarshal(mr.data, &md); err != nil {
+			return fmt.Errorf("decode message %s: %w", mr.id, err)
 		}
 		var at time.Time
 		if mr.created > 0 {
@@ -358,6 +389,8 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 					for _, rp := range tr.Parts {
 						if rp.Kind == "text" {
 							resTexts = append(resTexts, rp.Text)
+						} else {
+							c.Losses["OpenCode tool content: "+rp.Kind]++
 						}
 					}
 					joined := strings.Join(resTexts, "\n")
@@ -477,18 +510,17 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 	if c.Source.HasCost {
 		cost = c.Source.Cost
 	}
-	if _, err := tx.Exec(`INSERT INTO session_v2(
-		id, directory, title, model, cost,
-		tokens_input, tokens_output, tokens_cache_read, tokens_cache_write,
-		time_created, time_updated, time_busy, time_idle, parent_id
-	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		result.ID, c.Source.Dir, title, string(modelJSON), cost,
-		c.Source.InTok, c.Source.OutTok, c.Source.CacheReadT, c.Source.CacheWriteT,
-		firstAt.UnixMilli(), lastAt.UnixMilli(), 0, lastAt.UnixMilli(), c.Source.Parent,
-	); err != nil {
+	sessionInsert, err := openCodeInsert(tx, "session_v2", []string{"id", "directory", "title", "model", "cost", "tokens_input", "tokens_output", "tokens_cache_read", "tokens_cache_write", "time_updated", "time_created", "time_busy", "time_idle", "parent_id"}, 10)
+	if err != nil {
 		return result, err
 	}
-
+	if err := sessionInsert(result.ID, c.Source.Dir, title, string(modelJSON), cost, c.Source.InTok, c.Source.OutTok, c.Source.CacheReadT, c.Source.CacheWriteT, lastAt.UnixMilli(), firstAt.UnixMilli(), 0, lastAt.UnixMilli(), c.Source.Parent); err != nil {
+		return result, err
+	}
+	partInsert, err := openCodeInsert(tx, "session_part", []string{"session_id", "message_id", "ordinal", "type", "data", "id"}, 5)
+	if err != nil {
+		return result, err
+	}
 	for _, em := range encoded {
 		if _, err := tx.Exec(`INSERT INTO session_message(id, session_id, seq, type, time_created, data) VALUES(?,?,?,?,?,?)`,
 			em.id, result.ID, em.seq, em.role, em.created, string(em.data),
@@ -497,9 +529,7 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 		}
 		for ord, p := range em.parts {
 			partID := fmt.Sprintf("%s_p%03d", em.id, ord)
-			if _, err := tx.Exec(`INSERT INTO session_part(id, session_id, message_id, ordinal, type, data) VALUES(?,?,?,?,?,?)`,
-				partID, result.ID, em.id, ord, p.pType, string(p.data),
-			); err != nil {
+			if err := partInsert(result.ID, em.id, ord, p.pType, string(p.data), partID); err != nil {
 				return result, err
 			}
 		}
@@ -510,6 +540,44 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 	}
 	result.Path = dbPath
 	return result, nil
+}
+
+// Provider versions vary in the optional columns after the required prefix.
+func openCodeInsert(tx *sql.Tx, table string, cols []string, required int) (func(...any) error, error) {
+	rows, err := tx.Query("SELECT name FROM pragma_table_info(?)", table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var names []string
+	var indexes []int
+	for i, col := range cols {
+		if have[col] {
+			names = append(names, col)
+			indexes = append(indexes, i)
+		} else if i < required {
+			return nil, fmt.Errorf("missing %s.%s", table, col)
+		}
+	}
+	query := "INSERT INTO " + table + "(" + strings.Join(names, ",") + ") VALUES(?" + strings.Repeat(",?", len(names)-1) + ")"
+	return func(values ...any) error {
+		for i, j := range indexes {
+			values[i] = values[j]
+		}
+		_, err := tx.Exec(query, values[:len(indexes)]...)
+		return err
+	}, nil
 }
 
 func ensureOpenCodeV2Schema(tx *sql.Tx) error {

@@ -5863,7 +5863,8 @@ button.pop-row:not(.selected):not(:hover) { background: transparent; }
   .surf-dock { padding-block: 4px max(4px, env(safe-area-inset-bottom)); }
 }
 
-.bak-modal { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+.bak-modal { margin: 0; padding: 0; border: 0; min-width: 0; width: 100%; display: flex; flex-direction: column; gap: 10px; overflow-wrap: anywhere; }
+.bak-modal select, .bak-modal input, .bak-opt { min-width: 0; max-width: 100%; }
 .bak-toolbar { display: flex; flex-direction: column; gap: 8px; }
 .bak-loc-row, .bak-mode-row, .bak-filters, .bak-subbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .bak-loc-row input, .bak-filters input { flex: 1 1 200px; min-width: 140px; }
@@ -5881,6 +5882,14 @@ button.pop-row:not(.selected):not(:hover) { background: transparent; }
 .bak-turn { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; background: var(--surface); }
 .bak-turn-hdr { font-size: .78rem; margin-bottom: 4px; }
 .bak-turn-body { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: .82rem; }
+@media (max-width: 520px) {
+  .bak-row, .bak-row-acts, .bak-restore-acts { flex-wrap: wrap; }
+  .bak-row-main { flex: 1 1 60%; }
+  .bak-row-acts, .bak-restore-acts { width: 100%; }
+  .bak-row-title, .bak-row-sub { white-space: normal; overflow-wrap: anywhere; }
+  .bak-list, .bak-preview-list { max-height: none; overflow: visible; }
+  .bak-check { display: grid; place-items: center; min-width: 40px; min-height: 44px; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }

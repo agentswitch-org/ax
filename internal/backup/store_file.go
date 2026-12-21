@@ -25,11 +25,11 @@ func (s *fileStore) resolveSafe(name string) (string, error) {
 	if strings.TrimSpace(name) == "" || strings.ContainsRune(name, '\x00') {
 		return "", fmt.Errorf("invalid backup object name %q", name)
 	}
-	rel := filepath.FromSlash(strings.TrimPrefix(name, "/"))
+	rel := filepath.FromSlash(name)
 	if !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("backup object path %q escapes backup directory", name)
 	}
-	return filepath.Join(s.dir, rel), nil
+	return rel, nil
 }
 
 func (s *fileStore) List(ctx context.Context) ([]ObjectInfo, error) {
@@ -45,7 +45,7 @@ func (s *fileStore) List(ctx context.Context) ([]ObjectInfo, error) {
 	}
 	var out []ObjectInfo
 	addFile := func(rel string, info os.FileInfo) {
-		if info == nil || info.IsDir() || !strings.HasSuffix(strings.ToLower(rel), ArchiveExt) {
+		if info == nil || !info.Mode().IsRegular() || !strings.HasSuffix(strings.ToLower(rel), ArchiveExt) {
 			return
 		}
 		out = append(out, ObjectInfo{
@@ -91,13 +91,18 @@ func (s *fileStore) Stat(ctx context.Context, name string) (ObjectInfo, error) {
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	info, err := os.Stat(p)
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	defer root.Close()
+	info, err := root.Stat(p)
 	if err != nil {
 		return ObjectInfo{}, err
 	}
 	return ObjectInfo{
 		Name:    filepath.ToSlash(name),
-		URI:     p,
+		URI:     filepath.Join(s.dir, p),
 		Size:    info.Size(),
 		ModTime: info.ModTime().UTC(),
 	}, nil
@@ -111,7 +116,7 @@ func (s *fileStore) OpenReaderAt(ctx context.Context, name string) (ReaderAtClos
 	if err != nil {
 		return nil, 0, err
 	}
-	f, err := os.Open(p)
+	f, err := os.OpenInRoot(s.dir, p)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -131,19 +136,27 @@ func (s *fileStore) Put(ctx context.Context, name string, r io.Reader) (int64, e
 	if err != nil {
 		return 0, err
 	}
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return 0, err
 	}
-	tmp, err := os.CreateTemp(dir, ".axbak-tmp-*")
+	root, err := os.OpenRoot(s.dir)
 	if err != nil {
 		return 0, err
 	}
-	tmpPath := tmp.Name()
+	defer root.Close()
+	dir := filepath.Dir(p)
+	if err := root.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
+	}
+	tmpPath := filepath.Join(dir, ".axbak-tmp-"+NewBackupID())
+	tmp, err := root.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return 0, err
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpPath)
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
@@ -162,7 +175,7 @@ func (s *fileStore) Put(ctx context.Context, name string, r io.Reader) (int64, e
 	if closeErr != nil {
 		return n, closeErr
 	}
-	if err := os.Rename(tmpPath, p); err != nil {
+	if err := root.Rename(tmpPath, p); err != nil {
 		return n, err
 	}
 	cleanup = false

@@ -133,6 +133,10 @@ func (s *s3Store) objectURL(key string, query url.Values) (string, string, error
 		}
 	}
 
+	if base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		return "", "", fmt.Errorf("invalid S3 endpoint")
+	}
+	rawPath = strings.TrimRight(base.EscapedPath(), "/") + rawPath
 	full := base.Scheme + "://" + base.Host + rawPath
 	if len(query) > 0 {
 		full += "?" + s3CanonicalQuery(query)
@@ -302,6 +306,7 @@ type s3ListResult struct {
 func (s *s3Store) List(ctx context.Context) ([]ObjectInfo, error) {
 	var out []ObjectInfo
 	var token string
+	seen := map[string]bool{}
 	listPrefix := s.prefix
 	if listPrefix != "" {
 		listPrefix += "/"
@@ -345,10 +350,14 @@ func (s *s3Store) List(ctx context.Context) ([]ObjectInfo, error) {
 				ModTime: item.LastModified.UTC(),
 			})
 		}
-		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
+		if !parsed.IsTruncated {
 			break
 		}
 		token = parsed.NextContinuationToken
+		if token == "" || seen[token] {
+			return nil, fmt.Errorf("truncated S3 listing without a new continuation token")
+		}
+		seen[token] = true
 	}
 
 	sortObjectsNewestFirst(out)
@@ -373,6 +382,9 @@ func (s *s3Store) Stat(ctx context.Context, name string) (ObjectInfo, error) {
 				size = n
 			}
 		}
+	}
+	if size < 0 {
+		return ObjectInfo{}, fmt.Errorf("missing S3 content length for %s", key)
 	}
 	var mod time.Time
 	if lm := resp.Header.Get("Last-Modified"); lm != "" {
@@ -400,20 +412,18 @@ func (s *s3Store) OpenReaderAt(ctx context.Context, name string) (ReaderAtCloser
 		if err != nil {
 			return nil, err
 		}
-		raw, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, readErr
+		defer resp.Body.Close()
+		expected := fmt.Sprintf("bytes %d-%d/%d", start, end, info.Size)
+		if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != expected {
+			return nil, fmt.Errorf("S3 range %s: expected 206 %s, got %d %q", key, expected, resp.StatusCode, resp.Header.Get("Content-Range"))
 		}
-		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("s3 range get %s (%d-%d) failed (%d): %s", key, start, end, resp.StatusCode, strings.TrimSpace(string(raw)))
+		want := end - start + 1
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, want+1))
+		if err != nil {
+			return nil, err
 		}
-		// If server ignored Range and returned the full object (200 OK), slice the requested range.
-		if resp.StatusCode == http.StatusOK && int64(len(raw)) > end-start+1 {
-			if start < int64(len(raw)) {
-				hi := min(int64(len(raw)), end+1)
-				return raw[start:hi], nil
-			}
+		if int64(len(raw)) != want {
+			return nil, fmt.Errorf("S3 range %s: expected %d bytes, got %d", key, want, len(raw))
 		}
 		return raw, nil
 	}, nil)

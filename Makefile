@@ -48,7 +48,7 @@ check-portable:
 	done
 
 check-harness-acceptance:
-	go test -count=1 -v ./internal/backup -run TestAllBuiltinHarnessesBackupAcceptance
+	go test -count=1 -v ./internal/backup
 	go test -count=1 -v ./internal/adapter ./adapters/...
 
 release-check: check-portable check-harness-acceptance

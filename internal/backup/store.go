@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -163,34 +164,34 @@ func OpenSingleArchive(ctx context.Context, cfg config.Config, ref, fromTarget s
 
 	// Direct local .axbak file path that exists on disk.
 	expanded := config.ExpandHome(ref)
-	if info, err := os.Stat(expanded); err == nil && !info.IsDir() {
-		f, err := os.Open(expanded)
-		if err != nil {
-			return nil, nil, ObjectInfo{}, err
+	if fromTarget == "" || filepath.IsAbs(expanded) {
+		if info, err := os.Stat(expanded); err == nil && !info.IsDir() {
+			f, err := os.Open(expanded)
+			if err != nil {
+				return nil, nil, ObjectInfo{}, err
+			}
+			ar, err := OpenArchive(f, info.Size())
+			if err != nil {
+				_ = f.Close()
+				return nil, nil, ObjectInfo{}, err
+			}
+			abs, _ := filepath.Abs(expanded)
+			return ar, f, ObjectInfo{
+				Name:    filepath.Base(expanded),
+				URI:     abs,
+				Size:    info.Size(),
+				ModTime: info.ModTime().UTC(),
+			}, nil
 		}
-		ar, err := OpenArchive(f, info.Size())
-		if err != nil {
-			_ = f.Close()
-			return nil, nil, ObjectInfo{}, err
-		}
-		abs, _ := filepath.Abs(expanded)
-		return ar, f, ObjectInfo{
-			Name:    filepath.Base(expanded),
-			URI:     abs,
-			Size:    info.Size(),
-			ModTime: info.ModTime().UTC(),
-		}, nil
-	}
 
+	}
 	// Otherwise resolve ref as an object name or backup ID prefix inside fromTarget.
 	st, err := OpenStore(cfg, fromTarget)
 	if err != nil {
 		return nil, nil, ObjectInfo{}, err
 	}
 	if strings.HasSuffix(strings.ToLower(ref), ArchiveExt) {
-		if ar, cl, info, err := openFromStore(ctx, st, ref); err == nil {
-			return ar, cl, info, nil
-		}
+		return openFromStore(ctx, st, ref)
 	}
 	objs, err := st.List(ctx)
 	if err != nil {
@@ -241,6 +242,10 @@ func splitObjectURI(u *url.URL) (dirURI, name string) {
 		return clone.String(), cleaned
 	}
 	clone.Path = cleaned[:idx]
+	if idx == 0 {
+		clone.Path = "/"
+	}
+	clone.RawPath = ""
 	return clone.String(), cleaned[idx+1:]
 }
 
@@ -267,6 +272,7 @@ func sortObjectsNewestFirst(objs []ObjectInfo) {
 // with a prefetched tail window and bounded LRU-ish block cache so Go's
 // archive/zip reads the Central Directory + manifest.json in 1-2 range calls.
 type rangeBlockReader struct {
+	mu        sync.Mutex
 	size      int64
 	fetch     func(start, end int64) ([]byte, error) // inclusive [start, end]
 	closeFn   func() error
@@ -281,8 +287,14 @@ func newRangeBlockReader(size int64, blockSize int64, fetch func(start, end int6
 		blockSize = 64 << 10
 	}
 	return &rangeBlockReader{
-		size:      size,
-		fetch:     fetch,
+		size: size,
+		fetch: func(start, end int64) ([]byte, error) {
+			data, err := fetch(start, end)
+			if err == nil && int64(len(data)) != end-start+1 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return data, err
+		},
 		closeFn:   closeFn,
 		tailStart: -1,
 		blocks:    map[int64][]byte{},
@@ -291,6 +303,8 @@ func newRangeBlockReader(size int64, blockSize int64, fetch func(start, end int6
 }
 
 func (r *rangeBlockReader) ReadAt(p []byte, off int64) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if off < 0 {
 		return 0, fmt.Errorf("negative read offset %d", off)
 	}
@@ -378,6 +392,8 @@ func (r *rangeBlockReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (r *rangeBlockReader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.closeFn != nil {
 		return r.closeFn()
 	}

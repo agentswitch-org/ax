@@ -44,14 +44,13 @@ function fmtDate(iso) {
 }
 
 export async function openBackupModal() {
-  if (S.modal?.type === "backups") return;
+  if (!S.snap?.backups_available || S.modal?.type === "backups") return;
   const m = S.modal = {
     type: "backups",
     view: "files", // "files" | "merged" | "archive" | "preview"
     locations: [],
     harnesses: [],
     from: "",
-    customURI: "",
     backups: [],
     merged: [],
     activeArchive: null,
@@ -61,9 +60,8 @@ export async function openBackupModal() {
     harnessFilter: "",
     selected: new Set(),
     conflict: "skip",
-    dirOverride: "",
     toHarness: "",
-    busy: false,
+    busy: true,
     status: "",
     error: "",
   };
@@ -73,6 +71,7 @@ export async function openBackupModal() {
     if (S.modal !== m) return;
     m.locations = Array.isArray(data?.locations) ? data.locations : [];
     m.harnesses = Array.isArray(data?.harnesses) ? data.harnesses : [];
+    m.busy = false;
     if (m.locations.length > 0) {
       m.from = m.locations[0].Name || m.locations[0].name || "";
       await loadBackupLocation(m);
@@ -81,26 +80,33 @@ export async function openBackupModal() {
     }
   } catch (err) {
     if (S.modal !== m) return;
+    m.busy = false;
     m.error = err.message || "Failed to load backup locations";
     renderBackupModal();
   }
 }
 
-function activeFrom(m) {
-  return (m.customURI || "").trim() || (m.from || "").trim();
+function resetRestore(m) {
+  m.selected.clear();
+  m.conflict = "skip";
+  m.toHarness = "";
+  m.status = "";
+  m.query = "";
+  m.harnessFilter = "";
 }
 
 async function loadBackupLocation(m) {
-  const from = activeFrom(m);
+  const from = m.from;
   if (!from) {
-    m.error = "Choose a configured backup location or enter a path / file:// / s3:// / sftp:// URI.";
+    m.error = "Configure a [[backup]] location on this AX host first.";
     renderBackupModal();
     return;
   }
   m.busy = true;
   m.error = "";
-  m.status = "";
-  m.selected.clear();
+  resetRestore(m);
+  m.backups = [];
+  m.merged = [];
   renderBackupModal();
   try {
     const isMerged = m.view === "merged";
@@ -112,7 +118,6 @@ async function loadBackupLocation(m) {
     } else {
       m.backups = Array.isArray(data?.backups) ? data.backups : [];
     }
-    m.resolvedLocation = data?.location || from;
   } catch (err) {
     if (S.modal !== m) return;
     m.error = err.message || "Failed to list backups";
@@ -125,11 +130,10 @@ async function loadBackupLocation(m) {
 }
 
 async function openArchiveInModal(m, archiveName) {
-  const from = activeFrom(m);
+  const from = m.from;
   m.busy = true;
   m.error = "";
-  m.status = "";
-  m.selected.clear();
+  resetRestore(m);
   m.activeArchive = archiveName;
   renderBackupModal();
   try {
@@ -150,7 +154,7 @@ async function openArchiveInModal(m, archiveName) {
 }
 
 async function openPreviewInModal(m, archiveName, sessionID) {
-  const from = activeFrom(m);
+  const from = m.from;
   m.busy = true;
   m.error = "";
   m.prevView = m.view;
@@ -174,7 +178,7 @@ async function openPreviewInModal(m, archiveName, sessionID) {
 }
 
 async function runBackupCreate(m, changedOnly) {
-  const target = activeFrom(m);
+  const target = m.from;
   if (!target) { m.error = "Specify a backup location first."; renderBackupModal(); return; }
   m.busy = true;
   m.error = "";
@@ -187,9 +191,12 @@ async function runBackupCreate(m, changedOnly) {
       timeoutMs: 60000,
     });
     if (S.modal !== m) return;
-    m.status = `Created ${res.filename} (${res.session_count} sessions, ${fmtSize(res.bytes)})`;
-    flash(m.status);
     await loadBackupLocation(m);
+    if (S.modal !== m) return;
+    m.status = `${res.partial ? "Partial backup" : "Created"} ${res.filename} (${res.session_count} sessions, ${fmtSize(res.bytes)})`;
+    m.error = [m.error, ...(res.warnings || [])].filter(Boolean).join("; ");
+    if (!m.error && !res.partial) flash(m.status);
+    renderBackupModal();
   } catch (err) {
     if (S.modal !== m) return;
     m.error = err.message || "Backup creation failed";
@@ -199,7 +206,7 @@ async function runBackupCreate(m, changedOnly) {
 }
 
 async function runBackupVerify(m, archiveName) {
-  const from = activeFrom(m);
+  const from = m.from;
   m.busy = true;
   m.error = "";
   m.status = `Verifying ${archiveName}…`;
@@ -228,8 +235,20 @@ async function runBackupVerify(m, archiveName) {
   }
 }
 
+function restoreDetails(res) {
+  return (res.items || []).flatMap((item) => {
+    if (item.error) return [item.error];
+    return Object.entries(item.losses || {}).map(([kind, count]) => `${kind}: ${count}`);
+  });
+}
+
 async function runBackupRestore(m, { archive, all, sessions, dryRun }) {
-  const from = activeFrom(m);
+  if (m.busy || S.modal !== m) return;
+  const from = m.from;
+  const scoped = m.view === "archive" && m.activeArchive === archive;
+  const harness = scoped ? m.toHarness : "";
+  const conflict = scoped ? m.conflict : "skip";
+  if (all && !window.confirm(`Restore all Sessions in ${archive} from ${from}?\nDestination: ${harness || "original harness"}, original directories on this AX host.\nConflicts: ${conflict}.`)) return;
   m.busy = true;
   m.error = "";
   m.status = dryRun ? "Computing restore dry-run…" : "Restoring sessions…";
@@ -242,10 +261,8 @@ async function runBackupRestore(m, { archive, all, sessions, dryRun }) {
         archive,
         all: !!all,
         sessions: sessions || [],
-        to_harness: (m.toHarness || "").trim(),
-        dir: (m.dirOverride || "").trim(),
-        on_conflict: m.conflict || "skip",
-        allow_loss: true,
+        to_harness: harness,
+        on_conflict: conflict,
         dry_run: !!dryRun,
       }),
       timeoutMs: 60000,
@@ -253,7 +270,8 @@ async function runBackupRestore(m, { archive, all, sessions, dryRun }) {
     if (S.modal !== m) return;
     const tag = dryRun ? "Dry-run" : "Restore";
     m.status = `${tag}: restored=${res.restored} forked=${res.forked} overwritten=${res.overwritten} skipped=${res.skipped} errors=${res.errors}`;
-    if (!dryRun && res.errors === 0) flash(m.status);
+    m.error = restoreDetails(res).join("; ");
+    if (!dryRun && !m.error && res.errors === 0) flash(m.status);
   } catch (err) {
     if (S.modal !== m) return;
     m.error = err.message || "Restore failed";
@@ -266,6 +284,8 @@ async function runBackupRestore(m, { archive, all, sessions, dryRun }) {
 }
 
 async function runMergedRestore(m, dryRun) {
+  if (m.busy || S.modal !== m) return;
+  const details = [];
   const byArch = new Map();
   for (const row of m.merged) {
     const key = `${row.backup_name}/${row.summary.session_id}`;
@@ -285,7 +305,7 @@ async function runMergedRestore(m, dryRun) {
   renderBackupModal();
   let restored = 0, forked = 0, overwritten = 0, skipped = 0, errors = 0;
   try {
-    const from = activeFrom(m);
+    const from = m.from;
     for (const [arch, ids] of byArch.entries()) {
       const res = await api("/api/v1/backups/restore", {
         method: "POST",
@@ -294,9 +314,7 @@ async function runMergedRestore(m, dryRun) {
           archive: arch,
           sessions: ids,
           to_harness: (m.toHarness || "").trim(),
-          dir: (m.dirOverride || "").trim(),
           on_conflict: m.conflict || "skip",
-          allow_loss: true,
           dry_run: !!dryRun,
         }),
         timeoutMs: 60000,
@@ -306,11 +324,13 @@ async function runMergedRestore(m, dryRun) {
       overwritten += res.overwritten || 0;
       skipped += res.skipped || 0;
       errors += res.errors || 0;
+      details.push(...restoreDetails(res));
     }
     if (S.modal !== m) return;
     const tag = dryRun ? "Dry-run" : "Restore";
     m.status = `${tag}: restored=${restored} forked=${forked} overwritten=${overwritten} skipped=${skipped} errors=${errors}`;
-    if (!dryRun && errors === 0) flash(m.status);
+    m.error = details.join("; ");
+    if (!dryRun && !m.error && errors === 0) flash(m.status);
   } catch (err) {
     if (S.modal !== m) return;
     m.error = err.message || "Restore failed";
@@ -328,8 +348,7 @@ export function renderBackupModal() {
 
   const locOptions = m.locations.map((l) => {
     const name = l.Name || l.name || "";
-    const uri = l.URI || l.uri || "";
-    return `<option value="${esc(name)}"${name === m.from ? " selected" : ""}>${esc(name)} (${esc(uri)})</option>`;
+    return `<option value="${esc(name)}"${name === m.from ? " selected" : ""}>${esc(name)}</option>`;
   }).join("");
 
   const harnessOptions = `<option value="">Original harness</option>` +
@@ -364,7 +383,7 @@ export function renderBackupModal() {
       const checked = m.selected.has(s.session_id) ? " checked" : "";
       const title = s.name || s.title || s.session_id;
       return `<div class="bak-row">
-        <label class="bak-check"><input type="checkbox" data-bak-sel="${esc(s.session_id)}"${checked}></label>
+        <label class="bak-check"><input type="checkbox" aria-label="Select ${esc(title)}" data-bak-sel="${esc(s.session_id)}"${checked}></label>
         <div class="bak-row-main">
           <div class="bak-row-title">${esc(title)}</div>
           <div class="bak-row-sub mono c-dim">${esc(s.harness)} · ${s.message_count} msgs · ${s.has_native ? "native" : "canon"} · ${esc(s.dir || "")}</div>
@@ -376,6 +395,7 @@ export function renderBackupModal() {
       <div class="bak-subbar">
         <button type="button" class="term-btn sm" id="bak-back">← Backups</button>
         <span class="mono">${esc(m.activeArchive)} · ${esc(m.manifest.hostname || "")} · ${filtered.length}/${m.manifest.sessions.length} sessions</span>
+        ${m.manifest.omissions?.length ? `<div class="bak-banner is-err">Partial backup: ${esc(m.manifest.omissions.join("; "))}</div>` : ""}
         ${!S.readOnly ? `<button type="button" class="term-btn sm" id="bak-restore-all">Restore Full</button>` : ""}
       </div>
       <div class="bak-filters">
@@ -395,7 +415,7 @@ export function renderBackupModal() {
       const checked = m.selected.has(key) ? " checked" : "";
       const title = s.name || s.title || s.session_id;
       return `<div class="bak-row">
-        <label class="bak-check"><input type="checkbox" data-bak-sel="${esc(key)}"${checked}></label>
+        <label class="bak-check"><input type="checkbox" aria-label="Select ${esc(title)} from ${esc(r.backup_name)}" data-bak-sel="${esc(key)}"${checked}></label>
         <div class="bak-row-main">
           <div class="bak-row-title">${esc(title)}</div>
           <div class="bak-row-sub mono c-dim">${esc(r.hostname || "")} · ${esc(s.harness)} · ${fmtDate(r.backup_time)} · ${esc(s.dir || "")}</div>
@@ -424,6 +444,7 @@ export function renderBackupModal() {
         <div class="bak-row-main">
           <div class="bak-row-title mono">${esc(obj.name || "")}</div>
           <div class="bak-row-sub mono c-dim">${meta}</div>
+          ${mf?.omissions?.length ? `<div class="bak-banner is-err">Partial: ${mf.omissions.length} omitted</div>` : ""}
         </div>
         <div class="bak-row-acts">
           <button type="button" class="term-btn sm" data-bak-open="${esc(obj.name || "")}">Explore</button>
@@ -439,7 +460,6 @@ export function renderBackupModal() {
     <div class="bak-toolbar">
       <div class="bak-loc-row">
         ${m.locations.length > 0 ? `<select id="bak-loc-select" aria-label="Configured backup location">${locOptions}</select>` : ""}
-        <input id="bak-uri-input" type="text" placeholder="Or enter path / file:// / s3:// / sftp:// URI" value="${esc(m.customURI)}">
         <button type="button" class="term-btn sm" id="bak-load-btn"${m.busy ? " disabled" : ""}>Load</button>
       </div>
       <div class="bak-mode-row">
@@ -451,26 +471,24 @@ export function renderBackupModal() {
     </div>` : "";
 
   const modalBody = `
-    <div class="bak-modal">
+    <fieldset class="bak-modal"${m.busy ? " disabled" : ""}>
       ${topTabs}
       ${m.error ? `<div class="bak-banner is-err">${esc(m.error)}</div>` : ""}
       ${m.status ? `<div class="bak-banner">${esc(m.status)}</div>` : ""}
       ${m.busy ? `<div class="bak-banner c-dim">Loading…</div>` : ""}
       ${bodyHTML}
-    </div>
+    </fieldset>
   `;
-  const sub = m.resolvedLocation || activeFrom(m) || "Configure [[backup]] or enter URI";
-  const foot = '<span><kbd class="kbd">esc</kbd> close</span><span class="c-dim">file:// · s3:// · sftp://</span>';
+  const sub = m.from || "Configure [[backup]] on this AX host";
+  const foot = '<span><kbd class="kbd">esc</kbd> close</span><span class="c-dim">Configured locations</span>';
   showModal("Session Backups", sub, modalBody, foot, 840, "", { hideVersion: true });
 
   const bd = $("modal-backdrop");
+  if (m.busy) return;
   $("bak-loc-select")?.addEventListener("change", (e) => {
     m.from = e.target.value;
-    m.customURI = "";
     loadBackupLocation(m);
   });
-  $("bak-uri-input")?.addEventListener("input", (e) => { m.customURI = e.target.value; });
-  $("bak-uri-input")?.addEventListener("keydown", (e) => { if (e.key === "Enter") loadBackupLocation(m); });
   $("bak-load-btn")?.addEventListener("click", () => loadBackupLocation(m));
   $("bak-tab-files")?.addEventListener("click", () => { m.view = "files"; loadBackupLocation(m); });
   $("bak-tab-merged")?.addEventListener("click", () => { m.view = "merged"; loadBackupLocation(m); });
@@ -480,6 +498,9 @@ export function renderBackupModal() {
     if (m.view === "preview") {
       m.view = m.prevView || "archive";
     } else {
+      resetRestore(m);
+      m.activeArchive = null;
+      m.manifest = null;
       m.view = "files";
     }
     m.error = "";
@@ -502,7 +523,6 @@ export function renderBackupModal() {
   });
   $("bak-sel-none")?.addEventListener("click", () => { m.selected.clear(); renderBackupModal(); });
   $("bak-conflict")?.addEventListener("change", (e) => { m.conflict = e.target.value; });
-  $("bak-dir-override")?.addEventListener("input", (e) => { m.dirOverride = e.target.value; });
   $("bak-to-harness")?.addEventListener("change", (e) => { m.toHarness = e.target.value; });
   $("bak-restore-all")?.addEventListener("click", () => runBackupRestore(m, { archive: m.activeArchive, all: true, dryRun: false }));
   $("bak-restore-sel")?.addEventListener("click", () => {
@@ -545,9 +565,7 @@ function restoreControlsHTML(m, harnessOptions, selCount) {
       <label class="bak-opt">Harness
         <select id="bak-to-harness">${harnessOptions}</select>
       </label>
-      <label class="bak-opt">Dir override
-        <input id="bak-dir-override" type="text" placeholder="Optional path" value="${esc(m.dirOverride)}">
-      </label>
+      <span class="c-dim">Original directories on this AX host</span>
       <div class="bak-restore-acts">
         <button type="button" class="term-btn sm" id="bak-restore-dry"${selCount === 0 || m.busy ? " disabled" : ""}>Dry Run (${selCount})</button>
         <button type="button" class="term-btn sm primary" id="bak-restore-sel"${selCount === 0 || m.busy ? " disabled" : ""}>Restore Selected (${selCount})</button>

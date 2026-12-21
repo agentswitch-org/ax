@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +39,7 @@ func TestBackupHTTPEndpointsAndReadOnlyGuard(t *testing.T) {
 			cfg.Harnesses[i].DB = nil
 		}
 	}
-	cfg.Backups = []config.BackupLocation{{Name: "ssd", URI: bakDir}}
+	cfg.Backups = []config.BackupLocation{{Name: "ssd", URI: bakDir}, {Name: "remote", URI: "s3://invalid", Endpoint: "http://invalid?private-endpoint", Profile: "private-profile"}}
 	config.ResolveStores(&cfg, map[string]bool{"claude": true})
 
 	var claudeH config.Harness
@@ -91,6 +93,9 @@ func TestBackupHTTPEndpointsAndReadOnlyGuard(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
+		if strings.Contains(rec.Body.String(), "private-") || strings.Contains(rec.Body.String(), bakDir) {
+			t.Fatalf("%s exposed backup configuration", target)
+		}
 		return rec
 	}
 
@@ -144,6 +149,53 @@ func TestBackupHTTPEndpointsAndReadOnlyGuard(t *testing.T) {
 	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"forked":1`)) {
 		t.Fatalf("restore dry-run failed: %d %s", w.Code, w.Body.String())
 	}
+
+	fileURI := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(bakDir), "/")}).String()
+	for _, target := range []string{"", "-", bakDir, fileURI, "s3://invalid", "sftp://invalid"} {
+		if got := doReq("GET", "/api/v1/backups?from="+url.QueryEscape(target), nil); got.Code != 400 {
+			t.Fatalf("list accepted %q: %d", target, got.Code)
+		}
+		if got := doReq("POST", "/api/v1/backups/create", map[string]any{"target": target}); got.Code != 400 {
+			t.Fatalf("create accepted %q: %d", target, got.Code)
+		}
+	}
+	for _, name := range []string{"-", "../other.axbak", "a/../b.axbak", `C:\data.axbak`, filepath.Join(bakDir, created.Filename), fileURI + "/" + created.Filename, "s3://invalid/a.axbak", "sftp://invalid/a.axbak", "~/a.axbak"} {
+		if got := doReq("GET", "/api/v1/backups/inspect?from=ssd&archive="+url.QueryEscape(name), nil); got.Code != 400 || !strings.Contains(got.Body.String(), "relative") {
+			t.Fatalf("inspect accepted %q: %d %s", name, got.Code, got.Body.String())
+		}
+		for _, action := range []string{"verify", "restore"} {
+			got := doReq("POST", "/api/v1/backups/"+action, map[string]any{"from": "ssd", "archive": name})
+			if got.Code != 400 || !strings.Contains(got.Body.String(), "relative") {
+				t.Fatalf("%s accepted %q: %d", action, name, got.Code)
+			}
+		}
+	}
+	for _, body := range []map[string]any{{}, {"query": " "}, {"all": true, "dir": home}, {"all": true, "remap_dirs": map[string]string{proj: home}}} {
+		body["from"], body["archive"], body["dry_run"] = "ssd", created.Filename, true
+		if got := doReq("POST", "/api/v1/backups/restore", body); got.Code != 400 {
+			t.Fatalf("unsafe restore %v: %d", body, got.Code)
+		}
+	}
+	if got := doReq("GET", "/api/v1/backups?from=remote", nil); got.Code != 400 {
+		t.Fatalf("invalid endpoint %d", got.Code)
+	}
+	cfg.Mux = "none"
+	gateway, err := New(Options{Token: tok, Service: service.New(service.Options{LoadConfig: func() (config.Config, error) { return cfg, nil }})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv = gateway
+	for _, path := range []string{"", "/locations", "/inspect", "/create", "/verify", "/restore"} {
+		method := "GET"
+		if path == "/create" || path == "/verify" || path == "/restore" {
+			method = "POST"
+		}
+		got := doReq(method, "/api/v1/backups"+path+"?from=ssd", map[string]any{"from": "ssd", "target": "ssd", "archive": created.Filename, "all": true})
+		if got.Code != 403 {
+			t.Fatalf("stateless %s: %d", path, got.Code)
+		}
+	}
+	cfg.Mux = ""
 
 	// 6. Read-only server rejects backup mutations.
 	roSrv, err := New(Options{

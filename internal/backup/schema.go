@@ -69,6 +69,7 @@ type Manifest struct {
 	AxVersion     string           `json:"ax_version,omitempty"`
 	SessionCount  int              `json:"session_count"`
 	Sessions      []SessionSummary `json:"sessions"`
+	Omissions     []string         `json:"omissions,omitempty"`
 }
 
 // SessionSummary is the lightweight index row embedded in Manifest for each
@@ -116,6 +117,7 @@ type SessionRecord struct {
 	Meta          meta.Meta       `json:"meta,omitzero"`
 	Messages      []Message       `json:"messages"`
 	OmittedMedia  []OmittedMedia  `json:"omitted_media,omitempty"`
+	Losses        map[string]int  `json:"losses,omitempty"`
 	Native        *NativePayload  `json:"native,omitempty"`
 }
 

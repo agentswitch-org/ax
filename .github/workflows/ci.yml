@@ -54,12 +54,6 @@ jobs:
       - name: test (race)
         run: go test -race ./...
 
-      - name: harness backup acceptance gate
-        run: |
-          go test -race -count=1 -v ./internal/backup -run TestAllBuiltinHarnessesBackupAcceptance
-          go test -race -count=1 -v ./internal/adapter ./adapters/...
-
-
   test-windows:
     name: test-windows
     runs-on: windows-latest
@@ -79,12 +73,6 @@ jobs:
 
       - name: test
         run: go test ./...
-
-      - name: harness backup acceptance gate (windows)
-        run: |
-          go test -count=1 -v ./internal/backup -run TestAllBuiltinHarnessesBackupAcceptance
-          go test -count=1 -v ./internal/adapter ./adapters/...
-
 
   snapshot:
     name: snapshot cross-compile

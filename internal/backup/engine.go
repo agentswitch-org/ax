@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -50,6 +51,7 @@ type CreateResult struct {
 	Skipped      int      `json:"skipped,omitempty"`
 	Bytes        int64    `json:"bytes"`
 	Warnings     []string `json:"warnings,omitempty"`
+	Partial      bool     `json:"partial,omitempty"`
 }
 
 // BackupEntry combines storage object metadata with optional manifest metadata.
@@ -115,10 +117,9 @@ type watermarkState struct {
 }
 
 type sessionWatermark struct {
-	Last        int64 `json:"last"`
-	MetaUpdated int64 `json:"meta_updated,omitempty"`
-	FileSize    int64 `json:"file_size,omitempty"`
-	FileMTime   int64 `json:"file_mtime,omitempty"`
+	Last        int64  `json:"last"`
+	MetaUpdated int64  `json:"meta_updated,omitempty"`
+	Artifacts   string `json:"artifacts"`
 }
 
 func watermarkPath() string {
@@ -139,19 +140,44 @@ func saveWatermarks(st watermarkState) error {
 	return axdir.WriteJSON(watermarkPath(), st)
 }
 
-func currentWatermark(s session.Session) sessionWatermark {
-	m := meta.Load(s.ID)
-	wm := sessionWatermark{
-		Last:        s.Last.UnixNano(),
-		MetaUpdated: m.Updated.UnixNano(),
-	}
-	if path := cmp.Or(s.File, s.Database); path != "" {
-		if info, err := os.Stat(path); err == nil {
-			wm.FileSize = info.Size()
-			wm.FileMTime = info.ModTime().UnixNano()
+func watermarkKey(st Store, opts CreateOptions) string {
+	location := st.Location()
+	switch v := st.(type) {
+	case *s3Store:
+		location += fmt.Sprintf("\x00%s\x00%s\x00%s\x00%t", v.endpoint, v.region, v.profile, v.pathStyle)
+	case *fileStore:
+		if p, err := filepath.Abs(location); err == nil {
+			location = p
 		}
 	}
-	return wm
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%t:%t:%d", location, opts.NoNative, opts.IncludeMedia, opts.MaxMediaBytes))))
+}
+
+func currentWatermark(s session.Session) sessionWatermark {
+	paths := []string{s.File}
+	if s.Database != "" {
+		paths = append(paths, s.Database, s.Database+"-wal")
+	}
+	switch s.Format {
+	case "grok":
+		dir := filepath.Dir(s.File)
+		paths = append(paths, filepath.Join(dir, "summary.json"), filepath.Join(dir, "usage.json"))
+	case "antigravity":
+		root := filepath.Dir(s.Database)
+		db := filepath.Join(root, "conversations", s.ID+".db")
+		logs := filepath.Join(root, "brain", s.ID, ".system_generated", "logs")
+		paths = append(paths, db, db+"-wal", filepath.Join(logs, "transcript.jsonl"), filepath.Join(logs, "transcript_full.jsonl"))
+	}
+	hash := sha256.New()
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if info, err := os.Stat(path); err == nil {
+			fmt.Fprintf(hash, "%q:%d:%d;", path, info.Size(), info.ModTime().UnixNano())
+		}
+	}
+	return sessionWatermark{Last: s.Last.UnixNano(), MetaUpdated: meta.Load(s.ID).Updated.UnixNano(), Artifacts: fmt.Sprintf("%x", hash.Sum(nil))}
 }
 
 // Create builds a self-contained .axbak ZIP archive from local indexed
@@ -180,21 +206,32 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 	}
 
 	sessions := session.Index(cfg)
-	session.ApplyMetadata(sessions)
+	byID := make(map[string]int, len(sessions))
+	var ids []SessionSummary
+	for i := range sessions {
+		s := &sessions[i]
+		byID[sessionKey(s.Harness, s.ID)] = i
+		if len(opts.Sessions) > 0 && (len(opts.Harnesses) == 0 || matchesAnyFold(s.Harness, opts.Harnesses)) {
+			ids = append(ids, SessionSummary{SessionID: s.ID})
+		}
+	}
+	wanted, err := selectIDs(ids, opts.Sessions)
+	if err != nil {
+		return CreateResult{}, err
+	}
 
 	harnessByName := map[string]config.Harness{}
 	for _, h := range cfg.Harnesses {
 		harnessByName[strings.ToLower(h.Name)] = h
-		if h.Format != "" {
-			harnessByName[strings.ToLower(h.Format)] = h
-		}
 	}
 
 	var wmState watermarkState
 	var prevMarks map[string]sessionWatermark
-	if opts.ChangedOnly {
+	var wmTarget string
+	if opts.ChangedOnly && !toStdout {
+		wmTarget = watermarkKey(targetStore, opts)
 		wmState = loadWatermarks()
-		prevMarks = wmState.Targets[targetLocation]
+		prevMarks = wmState.Targets[wmTarget]
 	}
 
 	kind := KindFull
@@ -209,8 +246,10 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 	var warnings []string
 	newMarks := map[string]sessionWatermark{}
 	skipped := 0
-
-	for _, s := range sessions {
+	selected := make([]bool, len(sessions))
+	unchanged := make(map[int]bool)
+	links := map[int]NativeFile{}
+	for i, s := range sessions {
 		if err := ctx.Err(); err != nil {
 			return CreateResult{}, err
 		}
@@ -220,7 +259,7 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 		if len(opts.Harnesses) > 0 && !matchesAnyFold(s.Harness, opts.Harnesses) {
 			continue
 		}
-		if len(opts.Sessions) > 0 && !matchesSessionID(s.ID, opts.Sessions) {
+		if len(wanted) > 0 && !wanted[s.ID] {
 			continue
 		}
 		if opts.DirGlob != "" && !matchesDir(s.Dir, opts.DirGlob) {
@@ -230,16 +269,59 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 			continue
 		}
 
-		wm := currentWatermark(s)
-		wmKey := s.Harness + "/" + s.ID
-		if opts.ChangedOnly && prevMarks != nil {
-			if prev, ok := prevMarks[wmKey]; ok && prev == wm {
-				skipped++
-				newMarks[wmKey] = wm
+		child := linkedChild(s.Format, s.Subagent)
+		if child {
+			parent, ok := byID[sessionKey(s.Harness, s.Parent)]
+			if !ok || opts.NoNative {
+				warnings = append(warnings, fmt.Sprintf("%s/%s: child requires a native parent Session", s.Harness, s.ID))
+				continue
+			}
+			if s.Format == "grok" {
+				link, err := grokRelationship(sessions[parent], s.ID)
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("%s/%s: %v", s.Harness, s.ID, err))
+					continue
+				}
+				links[i] = link
+			}
+		}
+		if wmTarget != "" {
+			key := sessionKey(s.Harness, s.ID)
+			wm := currentWatermark(s)
+			if link, ok := links[i]; ok {
+				wm.Artifacts += fmt.Sprintf(":%x", sha256.Sum256([]byte(link.Path+link.ContentBase64)))
+			}
+			newMarks[key] = wm
+			if prev, ok := prevMarks[key]; ok && prev == wm {
+				unchanged[i] = true
 				continue
 			}
 		}
-
+		// A changed child needs its parent even if the parent was filtered
+		// out or unchanged. Never create an orphan incremental by design.
+		for j := i; !selected[j]; {
+			selected[j] = true
+			p := &sessions[j]
+			if !linkedChild(p.Format, p.Subagent) {
+				break
+			}
+			next, ok := byID[sessionKey(p.Harness, p.Parent)]
+			if !ok {
+				break
+			}
+			j = next
+		}
+	}
+	for i, s := range sessions {
+		if !selected[i] {
+			if unchanged[i] {
+				skipped++
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return CreateResult{}, err
+		}
 		h, ok := harnessByName[strings.ToLower(cmp.Or(s.Harness, s.Format))]
 		if !ok {
 			h = config.Harness{Name: s.Harness, Format: cmp.Or(s.Format, s.Harness)}
@@ -251,12 +333,25 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 			NodeID:        nodeID,
 			Hostname:      hostname,
 		})
+		if err == nil && rec.Native != nil && s.Format == "grok" && s.Subagent {
+			link, ok := links[i]
+			if !ok {
+				idx, found := byID[sessionKey(s.Harness, s.Parent)]
+				if !found {
+					err = fmt.Errorf("missing parent %s", s.Parent)
+				} else {
+					link, err = grokRelationship(sessions[idx], s.ID)
+				}
+			}
+			if err == nil {
+				rec.Native.Files = append(rec.Native.Files, link)
+			}
+		}
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s/%s: %v", s.Harness, s.ID, err))
 			continue
 		}
 		records = append(records, rec)
-		newMarks[wmKey] = wm
 	}
 
 	manifest := Manifest{
@@ -268,6 +363,7 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 		Hostname:      hostname,
 		OS:            runtime.GOOS,
 		AxVersion:     build.Version,
+		Omissions:     warnings,
 	}
 
 	filename := FormatFilename(now, cmp.Or(hostname, nodeID), backupID)
@@ -298,14 +394,16 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 		}
 	}
 
-	if opts.ChangedOnly && !toStdout {
-		if wmState.Targets[targetLocation] == nil {
-			wmState.Targets[targetLocation] = map[string]sessionWatermark{}
+	if wmTarget != "" && len(newMarks) > 0 && len(manifest.Omissions) == 0 {
+		if wmState.Targets[wmTarget] == nil {
+			wmState.Targets[wmTarget] = map[string]sessionWatermark{}
 		}
 		for k, v := range newMarks {
-			wmState.Targets[targetLocation][k] = v
+			wmState.Targets[wmTarget][k] = v
 		}
-		_ = saveWatermarks(wmState)
+		if err := saveWatermarks(wmState); err != nil {
+			warnings = append(warnings, err.Error())
+		}
 	}
 
 	return CreateResult{
@@ -320,6 +418,7 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 		Skipped:      skipped,
 		Bytes:        written,
 		Warnings:     warnings,
+		Partial:      len(manifest.Omissions) > 0,
 	}, nil
 }
 
@@ -473,20 +572,17 @@ func ReadSessionRecord(ctx context.Context, cfg config.Config, archiveRef, fromT
 	if err != nil {
 		return SessionRecord{}, Manifest{}, err
 	}
-	var matched []SessionSummary
+	ids, err := selectIDs(m.Sessions, []string{sessionID})
+	if err != nil {
+		return SessionRecord{}, m, err
+	}
 	for _, s := range m.Sessions {
-		if s.SessionID == sessionID || strings.HasPrefix(s.SessionID, sessionID) {
-			matched = append(matched, s)
+		if ids[s.SessionID] {
+			rec, err := ar.ReadSession(s.Entry, s.SHA256)
+			return rec, m, err
 		}
 	}
-	if len(matched) == 0 {
-		return SessionRecord{}, m, fmt.Errorf("session %q not found in backup %s", sessionID, m.BackupID)
-	}
-	if len(matched) > 1 {
-		return SessionRecord{}, m, fmt.Errorf("session prefix %q matched %d sessions in backup %s", sessionID, len(matched), m.BackupID)
-	}
-	rec, err := ar.ReadSession(matched[0].Entry, matched[0].SHA256)
-	return rec, m, err
+	return SessionRecord{}, m, fmt.Errorf("Session %q not found", sessionID)
 }
 
 // Verify checks ZIP integrity, schema version, and SHA-256 digests of every
@@ -503,6 +599,15 @@ func Verify(ctx context.Context, cfg config.Config, archiveRef, fromTarget strin
 // Restore retrieves either an entire backup (--all) or a filtered subset of
 // sessions into local harness stores with conflict protection and dir remapping.
 func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (RestoreResult, error) {
+	if strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
+		return RestoreResult{}, fmt.Errorf("local restore disabled on a stateless gateway")
+	}
+	f := opts.Filter
+	f.Harness, f.Dir, f.Query = strings.TrimSpace(f.Harness), strings.TrimSpace(f.Dir), strings.TrimSpace(f.Query)
+	filtered := len(f.Sessions) > 0 || f.Harness != "" || f.Dir != "" || f.Query != "" || !f.Since.IsZero()
+	if opts.All == filtered {
+		return RestoreResult{}, fmt.Errorf("choose either --all or a non-empty Session selector")
+	}
 	ar, cl, info, err := OpenSingleArchive(ctx, cfg, opts.ArchiveRef, opts.From, opts.Stdin)
 	if err != nil {
 		return RestoreResult{}, err
@@ -516,9 +621,22 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 
 	selected := m.Sessions
 	if !opts.All {
-		selected = FilterSummaries(m.Sessions, opts.Filter)
+		requested := f.Sessions
+		f.Sessions = nil
+		selected = FilterSummaries(m.Sessions, f)
+		wanted, err := selectIDs(selected, requested)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		if len(wanted) > 0 {
+			selected = slices.DeleteFunc(selected, func(s SessionSummary) bool { return !wanted[s.SessionID] })
+		}
 	}
-
+	selected, err = orderFamilies(selected)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	parents := map[string]*ImportResult{}
 	existing := session.Index(cfg)
 	res := RestoreResult{
 		BackupID: m.BackupID,
@@ -533,6 +651,9 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 			return res, err
 		}
 		rec, err := ar.ReadSession(sum.Entry, sum.SHA256)
+		if err == nil && (rec.Origin.SessionID != sum.SessionID || rec.Origin.Harness != sum.Harness || rec.Origin.ParentID != sum.Parent) {
+			err = fmt.Errorf("manifest identity mismatch for %s", sum.Entry)
+		}
 		if err != nil {
 			res.Errors++
 			res.Items = append(res.Items, ImportResult{
@@ -543,6 +664,10 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 			})
 			continue
 		}
+		var parent *ImportResult
+		if linkedChild(sum.Format, sum.Subagent) {
+			parent = parents[sessionKey(sum.Harness, sum.Parent)]
+		}
 		imp := ImportSession(cfg, rec, existing, ImportOptions{
 			TargetHarness: opts.TargetHarness,
 			DirOverride:   opts.DirOverride,
@@ -551,8 +676,17 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 			AllowLoss:     opts.AllowLoss,
 			ForceCanon:    opts.ForceCanon,
 			DryRun:        opts.DryRun,
+			parent:        parent,
 		})
 		res.Items = append(res.Items, imp)
+		if imp.Status != "error" {
+			parents[sessionKey(sum.Harness, sum.SessionID)] = &imp
+			if imp.Status != "skipped" {
+				// Reservations have no store path: a later overwrite in the
+				// same batch cannot replace a Session we just planned.
+				existing = append(existing, session.Session{Details: session.Details{ID: imp.RestoredID, Harness: imp.Harness}})
+			}
+		}
 		switch imp.Status {
 		case "restored", "would_restore":
 			res.Restored++
@@ -567,6 +701,36 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 		}
 	}
 	return res, nil
+}
+
+func selectIDs(rows []SessionSummary, requested []string) (map[string]bool, error) {
+	if len(requested) == 0 {
+		return nil, nil
+	}
+	ids := make(map[string]bool, len(requested))
+	for _, raw := range requested {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, fmt.Errorf("empty Session selector")
+		}
+		exact, count, match := 0, 0, ""
+		for _, s := range rows {
+			if s.SessionID == id {
+				exact++
+			}
+			if strings.HasPrefix(s.SessionID, id) {
+				match = s.SessionID
+				count++
+			}
+		}
+		if exact == 1 {
+			match = id
+		} else if count != 1 {
+			return nil, fmt.Errorf("Session selector %q matched %d Sessions; specify a unique ID", id, count)
+		}
+		ids[match] = true
+	}
+	return ids, nil
 }
 
 // FilterSummaries filters backup manifest summaries by session ID, harness,

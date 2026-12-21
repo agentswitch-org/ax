@@ -91,10 +91,7 @@ func newSFTPStore(u *url.URL) (*sftpStore, error) {
 			return nil, fmt.Errorf("invalid sftp port %q", port)
 		}
 	}
-	dir := strings.TrimRight(u.Path, "/")
-	if dir == "" {
-		dir = "."
-	}
+	dir := path.Clean(u.Path)
 	st := &sftpStore{
 		location: u.String(),
 		host:     host,
@@ -109,7 +106,7 @@ func newSFTPStore(u *url.URL) (*sftpStore, error) {
 func newSFTPStoreWithDialer(location, dir string, dial func(ctx context.Context) (sftpTransport, error)) *sftpStore {
 	return &sftpStore{
 		location: location,
-		dir:      strings.TrimRight(dir, "/"),
+		dir:      path.Clean(dir),
 		dial:     dial,
 	}
 }
@@ -128,7 +125,7 @@ func (t *sshSubprocTransport) Close() error {
 	return t.cmd.Wait()
 }
 
-func (s *sftpStore) dialSSH(ctx context.Context) (sftpTransport, error) {
+func (s *sftpStore) sshArgs() []string {
 	args := []string{"-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes"}
 	if s.port != "" {
 		args = append(args, "-p", s.port)
@@ -137,8 +134,11 @@ func (s *sftpStore) dialSSH(ctx context.Context) (sftpTransport, error) {
 	if s.user != "" {
 		dest = s.user + "@" + s.host
 	}
-	args = append(args, "--", dest, "-s", "sftp")
-	cmd := exec.CommandContext(ctx, "ssh", args...)
+	return append(args, "-s", "--", dest, "sftp")
+}
+
+func (s *sftpStore) dialSSH(ctx context.Context) (sftpTransport, error) {
+	cmd := exec.CommandContext(ctx, "ssh", s.sshArgs()...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -164,7 +164,7 @@ func (s *sftpStore) remotePath(name string) (string, error) {
 	if s.dir == "" || s.dir == "." {
 		return cleaned, nil
 	}
-	return s.dir + "/" + cleaned, nil
+	return path.Join(s.dir, cleaned), nil
 }
 
 func (s *sftpStore) openClient(ctx context.Context) (*sftpClient, error) {
@@ -284,8 +284,7 @@ func (s *sftpStore) OpenReaderAt(ctx context.Context, name string) (ReaderAtClos
 	}, func() error {
 		mu.Lock()
 		defer mu.Unlock()
-		_ = c.closeHandle(handle)
-		return c.Close()
+		return errors.Join(c.closeHandle(handle), c.Close())
 	})
 	return ra, attrs.size, nil
 }
@@ -301,8 +300,9 @@ func (s *sftpStore) Put(ctx context.Context, name string, r io.Reader) (int64, e
 	if err != nil {
 		return 0, err
 	}
-	// Ensure target directory exists (ignore failure when already present).
-	_ = c.mkdirAll(path.Dir(rp))
+	if err := c.mkdirAll(path.Dir(rp)); err != nil {
+		return 0, err
+	}
 
 	tmpPath := path.Join(path.Dir(rp), ".axbak-tmp-"+NewBackupID())
 	handle, err := c.open(tmpPath, sftpFlagWrite|sftpFlagCreate|sftpFlagTrunc)
@@ -393,6 +393,9 @@ func (c *sftpClient) recvPacket() (byte, []byte, error) {
 	if _, err := io.ReadFull(c.tr, body); err != nil {
 		return 0, nil, err
 	}
+	if c.nextID != 0 && (len(body) < 5 || binary.BigEndian.Uint32(body[1:5]) != c.nextID) {
+		return 0, nil, fmt.Errorf("SFTP response does not match request %d", c.nextID)
+	}
 	return body[0], body[1:], nil
 }
 
@@ -408,6 +411,9 @@ func (c *sftpClient) handshake() error {
 	}
 	if typ != sftpVersion || len(body) < 4 {
 		return fmt.Errorf("unexpected sftp handshake response type %d", typ)
+	}
+	if version := binary.BigEndian.Uint32(body); version != 3 {
+		return fmt.Errorf("unsupported SFTP version %d, require v3", version)
 	}
 	return nil
 }
@@ -561,10 +567,10 @@ func (c *sftpClient) closeHandle(h string) error {
 	if err != nil {
 		return err
 	}
-	if typ == sftpStatus {
-		return sftpStatusErr(body)
+	if typ != sftpStatus {
+		return fmt.Errorf("expected SFTP status, got %d", typ)
 	}
-	return nil
+	return sftpStatusErr(body)
 }
 
 func (c *sftpClient) stat(p string) (sftpEntry, error) {
@@ -698,7 +704,7 @@ func (c *sftpClient) readRange(handle string, offset, length int64) ([]byte, err
 				return nil, err
 			}
 			if code == sftpFXEOF {
-				break
+				return nil, io.ErrUnexpectedEOF
 			}
 			return nil, fmt.Errorf("sftp read status %d: %s", code, msg)
 		}
@@ -713,11 +719,8 @@ func (c *sftpClient) readRange(handle string, offset, length int64) ([]byte, err
 		if err != nil {
 			return nil, err
 		}
-		if uint32(len(rest)) < n {
+		if n == 0 || int64(n) > chunk || uint32(len(rest)) != n {
 			return nil, io.ErrUnexpectedEOF
-		}
-		if n == 0 {
-			break
 		}
 		out = append(out, rest[:n]...)
 		cur += int64(n)
@@ -770,7 +773,18 @@ func (c *sftpClient) mkdirAll(dir string) error {
 		if err := c.sendPacket(sftpMkdir, buf); err != nil {
 			return err
 		}
-		_, _, _ = c.recvPacket()
+		typ, body, err := c.recvPacket()
+		if err != nil {
+			return err
+		}
+		if typ != sftpStatus {
+			return fmt.Errorf("sftp mkdir: unexpected packet %d", typ)
+		}
+		if err := sftpStatusErr(body); err != nil {
+			if attr, statErr := c.stat(cur); statErr != nil || !attr.isDir {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -786,10 +800,10 @@ func (c *sftpClient) remove(p string) error {
 	if err != nil {
 		return err
 	}
-	if typ == sftpStatus {
-		return sftpStatusErr(body)
+	if typ != sftpStatus {
+		return fmt.Errorf("expected SFTP status, got %d", typ)
 	}
-	return nil
+	return sftpStatusErr(body)
 }
 
 func (c *sftpClient) rename(oldPath, newPath string) error {
@@ -804,8 +818,8 @@ func (c *sftpClient) rename(oldPath, newPath string) error {
 	if err != nil {
 		return err
 	}
-	if typ == sftpStatus {
-		return sftpStatusErr(body)
+	if typ != sftpStatus {
+		return fmt.Errorf("expected SFTP status, got %d", typ)
 	}
-	return nil
+	return sftpStatusErr(body)
 }

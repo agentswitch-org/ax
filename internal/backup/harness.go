@@ -16,6 +16,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/harness"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
@@ -39,6 +40,7 @@ type ImportOptions struct {
 	AllowLoss     bool              // accept canonical losses on cross-harness / non-native restore
 	ForceCanon    bool              // ignore rec.Native even on same-harness restore
 	DryRun        bool              // compute plan without writing to disk
+	parent        *ImportResult
 }
 
 // ImportResult reports the outcome for one restored session.
@@ -132,6 +134,28 @@ func ExportSession(cfg config.Config, h config.Harness, s session.Session, opts 
 		if opts.IncludeNative && resp.Native != nil {
 			rec.Native = fromAdapterNative(resp.Native)
 		}
+	} else if format == "opencode" {
+		db, err := openSQLite(s.Database, "ro")
+		if err != nil {
+			return SessionRecord{}, err
+		}
+		defer db.Close()
+		tx, err := db.Begin()
+		if err != nil {
+			return SessionRecord{}, err
+		}
+		defer tx.Rollback()
+		conv, err := convert.ReadOpenCodeSnapshot(tx, s)
+		if err != nil {
+			return SessionRecord{}, err
+		}
+		rec.Messages, rec.Losses = fromConvertMessages(conv.Messages), conv.Losses
+		if opts.IncludeNative {
+			rec.Native, err = captureOpenCodeRows(tx, conv.Source)
+			if err != nil {
+				return SessionRecord{}, err
+			}
+		}
 	} else {
 		// Built-in harness: export canonical messages without sanitization.
 		conv, err := convert.LoadForBackup(format, s)
@@ -139,6 +163,7 @@ func ExportSession(cfg config.Config, h config.Harness, s session.Session, opts 
 			return SessionRecord{}, fmt.Errorf("export canonical %s/%s: %w", format, s.ID, err)
 		}
 		rec.Messages = fromConvertMessages(conv.Messages)
+		rec.Losses = conv.Losses
 		if opts.IncludeNative {
 			native, err := captureNative(format, s)
 			if err != nil {
@@ -166,83 +191,88 @@ func ImportSession(cfg config.Config, rec SessionRecord, existing []session.Sess
 		OriginNode: rec.Origin.NodeID,
 	}
 
-	conflict := opts.Conflict
-	if conflict == "" {
-		conflict = ConflictSkip
-	}
-
-	targetName := cmp.Or(strings.TrimSpace(opts.TargetHarness), rec.Origin.Harness)
-	targetH, ok := findHarness(cfg, targetName, rec.Origin.Format)
-	if !ok {
-		res.Harness = targetName
-		res.Status = "error"
-		res.Error = fmt.Sprintf("target harness %q is not configured on this host", targetName)
+	fail := func(err error) ImportResult {
+		res.Status, res.Error = "error", err.Error()
 		return res
+	}
+	conflict, err := ParseConflictPolicy(string(opts.Conflict))
+	if err != nil {
+		return fail(err)
+	}
+	targetName := cmp.Or(strings.TrimSpace(opts.TargetHarness), rec.Origin.Harness)
+	targetH, ok := findHarness(cfg, targetName)
+	if !ok {
+		return fail(fmt.Errorf("target harness %q is not configured on this host", targetName))
 	}
 	res.Harness = targetH.Name
 	targetFormat := normalizeFormat(cmp.Or(targetH.Format, targetH.Name))
-
+	targetH.Format = targetFormat
 	targetDir := resolveTargetDir(rec.Origin.Dir, opts.DirOverride, opts.RemapDirs)
+	if !filepath.IsAbs(targetDir) || strings.ContainsRune(targetDir, 0) {
+		return fail(fmt.Errorf("incompatible working directory %q; specify --remap-dir or --dir", rec.Origin.Dir))
+	}
 	res.Dir = targetDir
-
 	sameHarness := normalizeFormat(rec.Origin.Format) == targetFormat
 	useNative := sameHarness && !opts.ForceCanon && rec.Native != nil && normalizeFormat(rec.Native.Format) == targetFormat
-
-	// Check for an existing local session with the same ID (AX keys sessions and
-	// metadata globally by ID, so cross-harness ID collisions must also honor
-	// the conflict policy).
-	var existingMatch *session.Session
-	for i := range existing {
-		ex := &existing[i]
-		if ex.ID == rec.Origin.SessionID {
-			existingMatch = ex
-			break
-		}
-	}
-
 	targetID := rec.Origin.SessionID
-	if targetID == "" {
-		targetID = uuid.NewString()
+	if err := axdir.ValidateSessionID(targetID); err != nil {
+		return fail(err)
 	}
-	// Grok and Antigravity require valid UUID session IDs; generate one on cross-harness restore if needed.
 	if (targetFormat == "grok" || targetFormat == "antigravity") && uuid.Validate(targetID) != nil {
 		targetID = uuid.NewString()
 	}
-
+	external := strings.HasPrefix(targetFormat, "adapter:")
+	if !external {
+		var label string
+		if sameHarness && opts.TargetHarness == "" {
+			label = rec.Origin.Store
+		}
+		targetH, err = destinationStore(targetH, label)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	var owner *session.Session
 	plannedStatus := "restored"
-	if existingMatch != nil {
+	for i := range existing {
+		ex := &existing[i]
+		if ex.ID != targetID || ex.Host != "" {
+			continue
+		}
 		switch conflict {
 		case ConflictSkip:
-			res.RestoredID = existingMatch.ID
-			res.Status = "skipped"
-			res.Path = cmp.Or(existingMatch.File, existingMatch.Database)
+			res.RestoredID, res.Status = ex.ID, "skipped"
+			if !external && ex.Harness == targetH.Name && ownsSession(targetH, *ex) {
+				res.Path = cmp.Or(ex.File, ex.Database)
+			}
 			return res
 		case ConflictFork:
-			targetID = uuid.NewString()
-			plannedStatus = "forked"
+			targetID, plannedStatus = uuid.NewString(), "forked"
 		case ConflictOverwrite:
-			plannedStatus = "overwritten"
+			if owner != nil || external || ex.Harness != targetH.Name || normalizeFormat(cmp.Or(ex.Format, ex.Harness)) != targetFormat || !ownsSession(targetH, *ex) {
+				return fail(fmt.Errorf("cannot overwrite %s: ambiguous or different harness/store owner", targetID))
+			}
+			if ex.LivePane != "" || activeSession(targetID) {
+				return fail(fmt.Errorf("cannot overwrite active Session %s", targetID))
+			}
+			owner, plannedStatus = ex, "overwritten"
 		}
 	}
-	res.RestoredID = targetID
-	res.UsedNative = useNative
-
+	res.RestoredID, res.UsedNative, res.Messages = targetID, useNative, len(rec.Messages)
+	res.Status = plannedStatus
 	if opts.DryRun {
-		res.Status = "would_" + strings.TrimSuffix(plannedStatus, "ed")
-		switch plannedStatus {
-		case "restored":
-			res.Status = "would_restore"
-		case "forked":
-			res.Status = "would_fork"
-		case "overwritten":
-			res.Status = "would_overwrite"
-		}
-		res.Messages = len(rec.Messages)
-		return res
+		res.Status = map[string]string{"restored": "would_restore", "forked": "would_fork", "overwritten": "would_overwrite"}[plannedStatus]
 	}
-
-	// External adapter harness (`adapter:<name>`).
-	if strings.HasPrefix(targetFormat, "adapter:") {
+	if owner != nil && len(rec.Messages) == 0 {
+		return fail(fmt.Errorf("cannot overwrite a Session with an empty conversation"))
+	}
+	if linkedChild(rec.Origin.Format, rec.Summary.Subagent) && (!useNative || opts.parent == nil || opts.parent.Path == "" || opts.parent.Harness != targetH.Name) {
+		return fail(fmt.Errorf("restore child %s with its native parent Session", rec.Origin.SessionID))
+	}
+	if external {
+		if opts.DryRun {
+			return res
+		}
 		impReq := adapter.HarnessImportRequest{
 			ID:         targetID,
 			Dir:        targetDir,
@@ -272,69 +302,23 @@ func ImportSession(cfg config.Config, rec SessionRecord, existing []session.Sess
 		res.Messages = impResp.Messages
 		res.UsedNative = impResp.UsedNative
 		res.Status = plannedStatus
-		saveRestoredMeta(res.RestoredID, rec)
+		if err := saveRestoredMeta(res.RestoredID, rec); err != nil {
+			return fail(err)
+		}
 		return res
 	}
-
-	// Remove existing native session on explicit overwrite.
-	if existingMatch != nil && conflict == ConflictOverwrite {
-		exFormat := normalizeFormat(cmp.Or(existingMatch.Format, existingMatch.Harness))
-		exHarness, ok := findHarness(cfg, existingMatch.Harness, exFormat)
-		if !ok {
-			exHarness = targetH
-		}
-		if err := removeExistingSession(exFormat, exHarness, *existingMatch); err != nil {
-			res.Status = "error"
-			res.Error = fmt.Sprintf("overwrite cleanup failed: %v", err)
-			return res
-		}
+	if err := restoreBuiltin(targetH, rec, owner, opts, &res); err != nil {
+		return fail(err)
 	}
-
-	// Same-harness lossless native restore.
-	if useNative {
-		outPath, err := restoreNative(targetFormat, targetH, rec, targetID, targetDir)
-		if err != nil {
-			res.Status = "error"
-			res.Error = fmt.Sprintf("native restore %s/%s: %v", targetFormat, targetID, err)
-			return res
-		}
-		res.Path = outPath
-		res.Messages = len(rec.Messages)
-		res.Status = plannedStatus
-		saveRestoredMeta(targetID, rec)
-		return res
-	}
-
-	// Canonical restore via convert.WriteWithID (works for same-harness --no-native AND cross-harness!).
-	conv := toConvertConversation(rec, targetDir)
-	sanitizeCanonicalForWrite(&conv)
-	allowLoss := opts.AllowLoss || !sameHarness
-	if !opts.AllowLoss && sameHarness {
-		// Canonical-only restore of the same harness explicitly accepts minor
-		// harness representation differences (e.g. Codex tool error flag).
-		allowLoss = true
-	}
-	wres, err := convert.WriteWithID(conv, targetH, targetID, allowLoss)
-	if err != nil {
-		res.Status = "error"
-		res.Error = fmt.Sprintf("canonical restore to %s: %v", targetH.Name, err)
-		return res
-	}
-	res.RestoredID = wres.ID
-	res.Path = wres.Path
-	res.Messages = wres.Messages
-	if len(wres.Losses) > 0 {
-		res.Losses = wres.Losses
-	}
-	res.Status = plannedStatus
-	saveRestoredMeta(wres.ID, rec)
 	return res
 }
 
-func saveRestoredMeta(targetID string, rec SessionRecord) {
-	if axdir.ValidateSessionID(targetID) != nil {
-		return
-	}
+func activeSession(id string) bool {
+	entry, ok := live.Lookup(id)
+	return live.LaunchPendingOrRunning(id) || ok && live.Running(entry)
+}
+
+func saveRestoredMeta(targetID string, rec SessionRecord) error {
 	m := rec.Meta
 	if m.Name == "" && rec.Summary.Name != "" {
 		m.Name = rec.Summary.Name
@@ -355,7 +339,7 @@ func saveRestoredMeta(targetID string, rec SessionRecord) {
 	originHost := cmp.Or(rec.Origin.Hostname, rec.Origin.NodeID, "backup")
 	m.RestoredFrom = fmt.Sprintf("%s/%s/%s", originHost, rec.Origin.Harness, rec.Origin.SessionID)
 	m.Updated = time.Now().UTC()
-	_ = meta.Save(targetID, m)
+	return meta.Save(targetID, m)
 }
 
 func normalizeFormat(f string) string {
@@ -366,16 +350,10 @@ func normalizeFormat(f string) string {
 	return f
 }
 
-func findHarness(cfg config.Config, name, format string) (config.Harness, bool) {
-	wantName := strings.ToLower(strings.TrimSpace(name))
-	wantFmt := normalizeFormat(format)
+func findHarness(cfg config.Config, name string) (config.Harness, bool) {
+	wantName := strings.TrimSpace(name)
 	for _, h := range cfg.Harnesses {
 		if wantName != "" && strings.EqualFold(h.Name, wantName) {
-			return h, true
-		}
-	}
-	for _, h := range cfg.Harnesses {
-		if wantFmt != "" && normalizeFormat(cmp.Or(h.Format, h.Name)) == wantFmt {
 			return h, true
 		}
 	}
@@ -391,12 +369,6 @@ func resolveTargetDir(orig, override string, remaps map[string]string) string {
 			return abs
 		}
 		return strings.TrimSpace(override)
-	}
-	if orig == "" {
-		if wd, err := os.Getwd(); err == nil {
-			return wd
-		}
-		return orig
 	}
 	// Apply longest matching prefix from remaps.
 	normOrig := strings.ReplaceAll(orig, "\\", "/")
@@ -417,11 +389,6 @@ func resolveTargetDir(orig, override string, remaps map[string]string) string {
 		rest := strings.TrimPrefix(normOrig, bestOld)
 		joined := bestNew + rest
 		return filepath.FromSlash(joined)
-	}
-	if !filepath.IsAbs(orig) {
-		if wd, err := os.Getwd(); err == nil {
-			return wd
-		}
 	}
 	return orig
 }
@@ -470,11 +437,18 @@ func toConvertConversation(rec SessionRecord, targetDir string) convert.Conversa
 		src.Name = rec.Meta.Name
 	}
 	msgs := make([]convert.Message, 0, len(rec.Messages))
+	losses := make(map[string]int, len(rec.Losses))
+	for k, n := range rec.Losses {
+		losses[k] = n
+	}
+	if len(rec.OmittedMedia) > 0 {
+		losses["media omitted at backup"] = len(rec.OmittedMedia)
+	}
 	for _, m := range rec.Messages {
 		parts := make([]convert.Part, 0, len(m.Parts))
 		for _, p := range m.Parts {
-			if p.Kind == "thinking" {
-				// Portable convert.Write accepts text/call/image; omit thinking only during portable write.
+			if p.Kind != "text" && p.Kind != "image" && p.Kind != "call" {
+				losses["unsupported part: "+p.Kind]++
 				continue
 			}
 			parts = append(parts, convert.Part{
@@ -503,7 +477,7 @@ func toConvertConversation(rec SessionRecord, targetDir string) convert.Conversa
 	return convert.Conversation{
 		Source:   src,
 		Messages: msgs,
-		Losses:   map[string]int{},
+		Losses:   losses,
 		Notes:    map[string]int{},
 	}
 }
@@ -537,10 +511,12 @@ func sanitizeCanonicalForWrite(c *convert.Conversation) {
 	cleaned := make([]convert.Message, 0, len(c.Messages))
 	for _, m := range c.Messages {
 		if m.Role != "user" && m.Role != "assistant" && m.Role != "tool" {
+			c.Losses["unsupported role: "+m.Role]++
 			continue
 		}
 		if m.Role == "tool" {
 			if m.CallID == "" || !matched[m.CallID] || emittedRes[m.CallID] {
+				c.Losses["unmatched tool result"]++
 				continue
 			}
 			emittedRes[m.CallID] = true
@@ -549,6 +525,7 @@ func sanitizeCanonicalForWrite(c *convert.Conversation) {
 		for _, p := range m.Parts {
 			if p.Kind == "call" {
 				if m.Role != "assistant" || !matched[p.ID] || emittedCall[p.ID] {
+					c.Losses["unmatched tool call"]++
 					continue
 				}
 				emittedCall[p.ID] = true

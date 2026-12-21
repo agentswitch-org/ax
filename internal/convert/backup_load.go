@@ -2,6 +2,8 @@ package convert
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -21,8 +23,14 @@ func LoadForBackup(format string, source session.Session) (Conversation, error) 
 	switch norm {
 	case "antigravity":
 		if err := c.readAntigravitySteps(); err != nil {
+			if _, statErr := os.Stat(filepath.Join(filepath.Dir(source.Database), "conversations", source.ID+".db")); !os.IsNotExist(statErr) {
+				return c, err
+			}
 			// Fall back to transcript_full.jsonl turns when conversations/<id>.db is absent.
 			if source.File != "" {
+				if _, err := os.Stat(source.File); err != nil {
+					return c, err
+				}
 				turns, _ := session.Turns("antigravity", source.File, 0)
 				for _, t := range turns {
 					if t.Role != "user" && t.Role != "assistant" {

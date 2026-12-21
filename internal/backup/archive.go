@@ -42,10 +42,10 @@ func WriteArchive(w io.Writer, manifest Manifest, records []SessionRecord) (Mani
 			rec.SchemaVersion = SchemaVersion
 		}
 		entry := SessionEntryName(rec.Origin.Harness, rec.Origin.SessionID)
-		if n := seenEntries[entry]; n > 0 {
-			ext := path.Ext(entry)
-			base := strings.TrimSuffix(entry, ext)
-			entry = fmt.Sprintf("%s_%d%s", base, n+1, ext)
+		base := entry
+		for n := 2; seenEntries[entry] > 0; n++ {
+			ext := path.Ext(base)
+			entry = fmt.Sprintf("%s_%d%s", strings.TrimSuffix(base, ext), n, ext)
 		}
 		seenEntries[entry]++
 
@@ -261,6 +261,9 @@ func (a *ArchiveReader) Verify() VerifyResult {
 	res.Hostname = m.Hostname
 	res.CreatedAt = m.CreatedAt.UTC().Format(time.RFC3339)
 	res.SessionCount = len(m.Sessions)
+	for _, omission := range m.Omissions {
+		res.Errors = append(res.Errors, "export omitted: "+omission)
+	}
 	if m.SessionCount != len(m.Sessions) {
 		res.Errors = append(res.Errors, fmt.Sprintf("manifest session_count (%d) != sessions length (%d)", m.SessionCount, len(m.Sessions)))
 	}

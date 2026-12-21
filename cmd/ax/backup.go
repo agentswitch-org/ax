@@ -175,6 +175,9 @@ func runBackupCreate(ctx context.Context, cfg config.Config, args []string, stdo
 	}
 	if jsonOut {
 		_ = encodeJSON(summaryOut, res)
+		if res.Partial {
+			return 1
+		}
 		return 0
 	}
 	fmt.Fprintf(summaryOut, "backup created: %s (%d sessions, %s, %s)\n",
@@ -185,6 +188,9 @@ func runBackupCreate(ctx context.Context, cfg config.Config, args []string, stdo
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintf(stderr, "  warning: %s\n", w)
+	}
+	if res.Partial {
+		return 1
 	}
 	return 0
 }
@@ -646,6 +652,9 @@ func runBackupRestore(ctx context.Context, cfg config.Config, args []string, std
 		}
 		if it.Error != "" {
 			line += "  error: " + it.Error
+		}
+		if len(it.Losses) > 0 {
+			line += fmt.Sprintf("  losses: %v", it.Losses)
 		}
 		fmt.Fprintln(stdout, line)
 	}

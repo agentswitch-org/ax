@@ -126,13 +126,18 @@ func (c *Conversation) readGrok() error {
 	toolOrder := []string{}
 	tools := map[string]*pendingTool{}
 
-	flushTools := func() {
+	flushTools := func(final bool) {
+		pending := toolOrder[:0]
 		var callParts []Part
 		var results []Message
 		var callAt time.Time
 		for _, tid := range toolOrder {
 			pt := tools[tid]
 			if pt.emitted {
+				continue
+			}
+			if !final && !pt.done {
+				pending = append(pending, tid)
 				continue
 			}
 			pt.emitted = true
@@ -170,7 +175,7 @@ func (c *Conversation) readGrok() error {
 			}
 			c.Messages = append(c.Messages, results...)
 		}
-		toolOrder = nil
+		toolOrder = pending
 	}
 
 	sc := bufio.NewScanner(f)
@@ -181,8 +186,8 @@ func (c *Conversation) readGrok() error {
 			continue
 		}
 		var rec grokRawUpdate
-		if json.Unmarshal(line, &rec) != nil {
-			continue
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return fmt.Errorf("decode Grok update: %w", err)
 		}
 		if rec.Params.SessionID != "" && id != "" && rec.Params.SessionID != id {
 			continue
@@ -191,7 +196,7 @@ func (c *Conversation) readGrok() error {
 		u := rec.Params.Update
 		if rec.Method == "_x.ai/session/update" && u.SessionUpdate == "turn_completed" {
 			flushText()
-			flushTools()
+			flushTools(true)
 			continue
 		}
 		if rec.Method != "session/update" {
@@ -212,9 +217,7 @@ func (c *Conversation) readGrok() error {
 			}
 			if curRole != nextRole {
 				flushText()
-				if nextRole == "user" {
-					flushTools()
-				}
+				flushTools(nextRole == "user")
 				curRole = nextRole
 				curAt = at
 			}
@@ -273,7 +276,7 @@ func (c *Conversation) readGrok() error {
 		return err
 	}
 	flushText()
-	flushTools()
+	flushTools(true)
 	return nil
 }
 

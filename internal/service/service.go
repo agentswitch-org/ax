@@ -147,6 +147,12 @@ func (s *Service) lockSession(id string) func() {
 	}
 }
 
+// LocalConfig loads this Service's host configuration, not a peer's or a
+// default configuration from a different AX environment.
+func (s *Service) LocalConfig() (config.Config, error) {
+	return s.loadCfg()
+}
+
 // New constructs a Service with the supplied options.
 func New(opts Options) *Service {
 	loadCfg := opts.LoadConfig
@@ -335,30 +341,31 @@ type WebThemeSnapshot struct {
 
 // Snapshot is a complete point-in-time view of AX sessions and Layer-2 Locations.
 type Snapshot struct {
-	GeneratedAt     time.Time                       `json:"generated_at"`
-	Version         string                          `json:"version"`
-	Mux             string                          `json:"mux"`
-	HostMux         string                          `json:"host_mux,omitempty"`
-	MuxActive       bool                            `json:"mux_active"`
-	ActiveMuxes     []string                        `json:"active_muxes,omitempty"`
-	Scope           string                          `json:"scope,omitempty"`
-	OriginPath      string                          `json:"origin_path,omitempty"`
-	Layout          string                          `json:"layout,omitempty"`
-	DefaultLocation string                          `json:"default_location,omitempty"`
-	Columns         []string                        `json:"columns,omitempty"`
-	ColWidths       map[string]int                  `json:"col_widths,omitempty"`
-	ColumnRegistry  []view.ColInfo                  `json:"column_registry,omitempty"`
-	ColumnSettings  []view.ColumnSetting            `json:"column_settings,omitempty"`
-	UIPrefs         uistate.Prefs                   `json:"ui_prefs"`
-	WebTheme        WebThemeSnapshot                `json:"web_theme"`
-	Harnesses       []string                        `json:"harnesses,omitempty"`
-	Hosts           []string                        `json:"hosts,omitempty"`
-	PeerStatus      map[string]string               `json:"peer_status,omitempty"`
-	Keys            map[string][]string             `json:"keys,omitempty"`
-	MuxControls     map[string]mux.LocationControls `json:"mux_controls,omitempty"`
-	Controls        mux.LocationControls            `json:"controls"`
-	Sessions        []SessionView                   `json:"sessions"`
-	Locations       []LocationView                  `json:"locations"`
+	GeneratedAt      time.Time                       `json:"generated_at"`
+	Version          string                          `json:"version"`
+	Mux              string                          `json:"mux"`
+	HostMux          string                          `json:"host_mux,omitempty"`
+	MuxActive        bool                            `json:"mux_active"`
+	ActiveMuxes      []string                        `json:"active_muxes,omitempty"`
+	Scope            string                          `json:"scope,omitempty"`
+	OriginPath       string                          `json:"origin_path,omitempty"`
+	Layout           string                          `json:"layout,omitempty"`
+	DefaultLocation  string                          `json:"default_location,omitempty"`
+	Columns          []string                        `json:"columns,omitempty"`
+	ColWidths        map[string]int                  `json:"col_widths,omitempty"`
+	ColumnRegistry   []view.ColInfo                  `json:"column_registry,omitempty"`
+	ColumnSettings   []view.ColumnSetting            `json:"column_settings,omitempty"`
+	UIPrefs          uistate.Prefs                   `json:"ui_prefs"`
+	WebTheme         WebThemeSnapshot                `json:"web_theme"`
+	BackupsAvailable bool                            `json:"backups_available,omitempty"`
+	Harnesses        []string                        `json:"harnesses,omitempty"`
+	Hosts            []string                        `json:"hosts,omitempty"`
+	PeerStatus       map[string]string               `json:"peer_status,omitempty"`
+	Keys             map[string][]string             `json:"keys,omitempty"`
+	MuxControls      map[string]mux.LocationControls `json:"mux_controls,omitempty"`
+	Controls         mux.LocationControls            `json:"controls"`
+	Sessions         []SessionView                   `json:"sessions"`
+	Locations        []LocationView                  `json:"locations"`
 }
 
 // Snapshot loads sessions and mux inventory in parallel and merges runtime
@@ -687,30 +694,31 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		Profiles:  themeProfiles,
 	}
 	snap := Snapshot{
-		MuxControls:     controls,
-		GeneratedAt:     time.Now().UTC(),
-		Version:         build.Display(),
-		Mux:             muxName,
-		HostMux:         mux.DetectedName(),
-		MuxActive:       m != nil && m.Active(),
-		ActiveMuxes:     active,
-		Scope:           scope,
-		OriginPath:      originPath,
-		Layout:          layout,
-		DefaultLocation: defLoc,
-		Columns:         resolvedCols,
-		ColWidths:       resolvedWidths,
-		ColumnRegistry:  colRegistry,
-		ColumnSettings:  colSettings,
-		UIPrefs:         prefs,
-		WebTheme:        webTheme,
-		Harnesses:       harnessList,
-		Hosts:           s.visibleHostNamesWithRelay(cfg, peerStatus),
-		PeerStatus:      peerStatus,
-		Keys:            keyMap,
-		Controls:        mux.Controls(muxName),
-		Sessions:        views,
-		Locations:       locViews,
+		MuxControls:      controls,
+		GeneratedAt:      time.Now().UTC(),
+		Version:          build.Display(),
+		Mux:              muxName,
+		HostMux:          mux.DetectedName(),
+		MuxActive:        m != nil && m.Active(),
+		ActiveMuxes:      active,
+		Scope:            scope,
+		OriginPath:       originPath,
+		Layout:           layout,
+		DefaultLocation:  defLoc,
+		Columns:          resolvedCols,
+		ColWidths:        resolvedWidths,
+		ColumnRegistry:   colRegistry,
+		ColumnSettings:   colSettings,
+		UIPrefs:          prefs,
+		WebTheme:         webTheme,
+		BackupsAvailable: len(cfg.Backups) > 0 && !strings.EqualFold(strings.TrimSpace(cfg.Mux), "none"),
+		Harnesses:        harnessList,
+		Hosts:            s.visibleHostNamesWithRelay(cfg, peerStatus),
+		PeerStatus:       peerStatus,
+		Keys:             keyMap,
+		Controls:         mux.Controls(muxName),
+		Sessions:         views,
+		Locations:        locViews,
 	}
 	if opts.IncludeArchived && !opts.ExcludeNonAgent && opts.Harness == "" && opts.State == "" && opts.LocationKey == "" {
 		cp := snap
