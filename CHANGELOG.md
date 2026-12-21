@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.0 - 2026-12-21
+
+- Back up Sessions from all seven built-in harnesses with `ax backup create`.
+  Save `.axbak` files locally, over SFTP, or in S3-compatible storage. Use
+  `--changed` for incremental backups and `ax backup verify` to check an archive.
+- Press `W` in the picker to browse archives and preview Sessions. Web and
+  mobile offer Session Backups on hosts with configured `[[backup]]` stores,
+  not on stateless gateways.
+- Restore selected Sessions or a whole archive. `ax backup restore --dry-run`
+  previews conflicts. Restore skips existing Sessions by default and refuses
+  to overwrite an active Session. Restore child Sessions with their parent.
+- Preserve native history by default. Use `--include-media` for inline media
+  over 10 MiB. Archives can contain sensitive Session data and are not
+  encrypted by AX. Store them in a protected location.
+
 ## 0.9.5 - 2026-12-21
 
 - Remove the Targets list and New Target action from Session settings.
