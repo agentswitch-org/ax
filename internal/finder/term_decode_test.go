@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/session"
 )
 
 func decodeBytes(bytes <-chan byte, out chan<- ev, stop <-chan struct{}) {
@@ -57,6 +60,14 @@ func TestDecodeSequences(t *testing.T) {
 		want []ev
 	}{
 		{"held navigation ignores release and modifiers", "h\x1b[104;1:2u\x1b[104;1:3u\x1b[106;1:1u\x1b[106;1:2u\x1b[107;1:2u\x1b[108;1:2u\x1b[108;5:2u", []ev{{t: evRune, r: 'h'}, {t: evRune, r: 'h'}, {t: evRune, r: 'j'}, {t: evRune, r: 'j'}, {t: evRune, r: 'k'}, {t: evRune, r: 'l'}}},
+		{"tsp hold on and off for j and k", "\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"j\",\"on\":true}\x1b\\\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"j\",\"on\":false}\x1b\\\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"k\",\"on\":true}\x1b\\\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"k\",\"on\":false}\x1b\\", []ev{
+			{t: evHold, r: 'j', holdOn: true},
+			{t: evHold, r: 'j', holdOn: false},
+			{t: evHold, r: 'k', holdOn: true},
+			{t: evHold, r: 'k', holdOn: false},
+		}},
+		{"ignores unrelated malformed and oversized apc", "\x1b_Gi=1;OK\x1b\\\x1b_ tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"j\",\"on\":true}\x1b\\\x1b_tsp;r;{\"ok\":true}\x1b\\\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"other\",\"id\":\"in\",\"key\":\"j\",\"on\":true}\x1b\\\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"other\",\"key\":\"j\",\"on\":true}\x1b\\\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"h\",\"on\":true}\x1b\\\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"j\"}\x1b\\\x1b_tsp;e;{\"ev\":\"focus\",\"sf\":\"ax\",\"id\":\"in\"}\x1b\\\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"j\",\"on\":true}\x07\x1b_tsp;e;" + strings.Repeat("a", maxTSPAPC+64) + "\x1b\\q", []ev{{t: evRune, r: 'q'}}},
+		{"csi focus out cancels hold", "\x1b[Oq", []ev{{t: evHold, holdOn: false}, {t: evRune, r: 'q'}}},
 		{"plain arrows", "\x1b[A\x1b[B\x1b[C\x1b[D", []ev{{t: evUp}, {t: evDown}, {t: evRight}, {t: evLeft}}},
 		{"ss3 arrows", "\x1bOA\x1bOD", []ev{{t: evUp}, {t: evLeft}}},
 		{"modified arrow leaks nothing", "\x1b[1;5A", []ev{{t: evUp}}},
@@ -218,6 +229,174 @@ func TestDecodeRecoversAfterRepeatedTimeouts(t *testing.T) {
 		if got := recvEv(t, out); got != (ev{t: evRune, r: 'x'}) {
 			t.Fatalf("text after %q timeout = %v", prefix, got)
 		}
+	}
+}
+
+func TestPickerHeldPlainJKRepeatsAcrossSessionsLocationsAndFilter(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	sessions := []session.Session{
+		{Details: session.Details{ID: "s0", Name: "alpha"}},
+		{Details: session.Details{ID: "s1", Name: "bravo"}},
+		{Details: session.Details{ID: "s2", Name: "charlie"}},
+		{Details: session.Details{ID: "s3", Name: "delta"}},
+		{Details: session.Details{ID: "s4", Name: "echo"}},
+		{Details: session.Details{ID: "s5", Name: "foxtrot"}},
+	}
+	p := newTestPicker(sessions, nil)
+	p.Config.DefaultLocation = "all"
+	p.sc = &screen{rows: 24, cols: 100, events: make(chan ev, 64), tsp: true}
+	defer p.stopHold()
+
+	l1 := mux.Location{Instance: "tern:win1", SessionID: "1", Session: "main", WindowID: "10", Window: "one"}
+	l2 := mux.Location{Instance: "tern:win1", SessionID: "1", Session: "main", WindowID: "11", Window: "two"}
+	l3 := mux.Location{Instance: "tern:win1", SessionID: "1", Session: "main", WindowID: "12", Window: "three"}
+	inv := mux.Inventory{
+		Scope: "tern:win1",
+		Windows: map[string]mux.LocationRecord{
+			l1.Key(): {Location: l1, Agents: []string{"s0", "s1"}},
+			l2.Key(): {Location: l2, Agents: []string{"s2", "s3"}},
+			l3.Key(): {Location: l3, Agents: []string{"s4", "s5"}},
+		},
+	}
+	p.applyLocations(&inv, nil)
+	p.recompute()
+
+	tspHold := func(key string, on bool) string {
+		state := "false"
+		if on {
+			state = "true"
+		}
+		return "\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":\"" + key + "\",\"on\":" + state + "}\x1b\\"
+	}
+	feed := func(raw string) {
+		t.Helper()
+		evs := decodeString(t, raw)
+		if len(evs) == 0 {
+			return
+		}
+		for _, e := range evs[1:] {
+			p.sc.events <- e
+		}
+		if p.handleInputBatch(evs[0]) {
+			t.Fatalf("unexpected picker exit while handling %q", raw)
+		}
+	}
+
+	// Ordinary tap moves exactly once and does not start hold repeat.
+	feed("j")
+	if p.cursor != 1 || p.holdKey != 0 || p.holdTimerCh() != nil {
+		t.Fatalf("single tap j: cursor=%d holdKey=%q", p.cursor, p.holdKey)
+	}
+
+	// Explicit TSP hold ON advances immediately and drives cancellable ticks until OFF.
+	feed(tspHold("j", true))
+	if p.cursor != 2 || p.holdKey != 'j' || p.holdTimerCh() == nil {
+		t.Fatalf("hold j on: cursor=%d holdKey=%q", p.cursor, p.holdKey)
+	}
+	now := time.Now()
+	for want := 3; want <= 5; want++ {
+		if !p.handleHoldTick(now) || p.cursor != want {
+			t.Fatalf("hold j tick: cursor=%d want=%d", p.cursor, want)
+		}
+	}
+	feed(tspHold("j", false))
+	if p.holdKey != 0 || p.holdTimerCh() != nil {
+		t.Fatalf("hold j off left timer active: holdKey=%q", p.holdKey)
+	}
+	if p.handleHoldTick(time.Now()) || p.cursor != 5 {
+		t.Fatalf("fired after keyup: cursor=%d", p.cursor)
+	}
+
+	// Same-batch ON followed by OFF emits zero steps after keyup.
+	feed(tspHold("k", true) + tspHold("k", false))
+	if p.cursor != 5 || p.holdKey != 0 {
+		t.Fatalf("same-batch on+off moved cursor=%d holdKey=%q", p.cursor, p.holdKey)
+	}
+
+	// Held k moves continuously up Sessions and stops on any other real input.
+	feed(tspHold("k", true))
+	if p.cursor != 4 || p.holdKey != 'k' {
+		t.Fatalf("hold k on: cursor=%d holdKey=%q", p.cursor, p.holdKey)
+	}
+	if !p.handleHoldTick(time.Now()) || p.cursor != 3 {
+		t.Fatalf("hold k tick: cursor=%d want 3", p.cursor)
+	}
+	feed("l") // real input cancels hold
+	if p.holdKey != 0 || p.holdTimerCh() != nil {
+		t.Fatalf("other real input did not stop hold: holdKey=%q", p.holdKey)
+	}
+
+	// Timeout safety stops a stuck hold if OFF is never received.
+	feed(tspHold("k", true))
+	if p.cursor != 2 || p.holdKey != 'k' {
+		t.Fatalf("hold k on before timeout: cursor=%d", p.cursor)
+	}
+	if p.handleHoldTick(p.holdUntil.Add(time.Millisecond)) || p.holdKey != 0 || p.cursor != 2 {
+		t.Fatalf("timeout did not stop hold: cursor=%d holdKey=%q", p.cursor, p.holdKey)
+	}
+
+	// Focus loss CSI O cancels active hold.
+	feed(tspHold("k", true))
+	if p.cursor != 1 || p.holdKey != 'k' {
+		t.Fatalf("hold k before focus loss: cursor=%d", p.cursor)
+	}
+	feed("\x1b[O")
+	if p.holdKey != 0 || p.holdTimerCh() != nil {
+		t.Fatalf("focus loss did not cancel hold: holdKey=%q", p.holdKey)
+	}
+
+	// Focus Locations sidebar: tap moves once, TSP hold j/k move continuously down and up.
+	feed("H")
+	if !p.locations.focused {
+		t.Fatal("H did not focus Locations")
+	}
+	startIdx := p.locations.index()
+	feed("j")
+	if got := p.locations.index(); got != startIdx+1 || p.holdKey != 0 {
+		t.Fatalf("single tap j in Locations = %d, want %d", got, startIdx+1)
+	}
+	feed(tspHold("j", true))
+	if got := p.locations.index(); got != startIdx+2 || p.holdKey != 'j' {
+		t.Fatalf("hold j on in Locations = %d, want %d", got, startIdx+2)
+	}
+	if !p.handleHoldTick(time.Now()) || p.locations.index() != startIdx+3 {
+		t.Fatalf("hold j tick in Locations = %d, want %d", p.locations.index(), startIdx+3)
+	}
+	feed(tspHold("j", false))
+	if p.holdKey != 0 || p.handleHoldTick(time.Now()) || p.locations.index() != startIdx+3 {
+		t.Fatalf("Locations moved after hold j off: %d", p.locations.index())
+	}
+	feed(tspHold("k", true))
+	if !p.handleHoldTick(time.Now()) || p.locations.index() != startIdx+1 {
+		t.Fatalf("hold k in Locations = %d, want %d", p.locations.index(), startIdx+1)
+	}
+	feed(tspHold("k", false))
+
+	// Filter mode ignores TSP holds while preserving ordinary taps/typing.
+	feed("l")
+	feed("i")
+	if p.mode != mFilter {
+		t.Fatalf("i did not enter filter mode: mode=%d", p.mode)
+	}
+	feed("j" + tspHold("j", true) + tspHold("j", false) + "k")
+	if p.query != "jk" || p.holdKey != 0 {
+		t.Fatalf("filter query = %q holdKey = %q, want %q and 0", p.query, p.holdKey, "jk")
+	}
+	feed("\x1b")
+
+	// Popups/menus ignore evHold cleanly without altering selection or exiting.
+	menu := &menuState{cursor: 1}
+	p.sc.events <- ev{t: evHold, r: 'j', holdOn: true}
+	if e, handled := menu.next(p.sc, 4, true, ev{t: evEnter}); !handled || e.t != evHold || menu.cursor != 1 {
+		t.Fatalf("menu did not ignore evHold: e=%+v handled=%v cursor=%d", e, handled, menu.cursor)
+	}
+
+	// Non-TSP (manual / tmux / other terminal) picker ignores TSP holds entirely.
+	p.sc.tsp = false
+	before := p.cursor
+	feed(tspHold("j", true))
+	if p.cursor != before || p.holdKey != 0 || p.holdTimerCh() != nil {
+		t.Fatalf("non-TSP picker accepted hold: cursor=%d (was %d) holdKey=%q", p.cursor, before, p.holdKey)
 	}
 }
 

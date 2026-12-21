@@ -178,6 +178,9 @@ func (m *menuState) next(sc *screen, count int, vim bool, activate ev) (ev, bool
 	if !ok || e.t == evEOF {
 		return ev{t: evCtrlC}, false
 	}
+	if e.t == evHold {
+		return e, true
+	}
 	if sc.acceptResize(e) {
 		m.held = false
 		return e, true

@@ -52,6 +52,8 @@ const (
 	reindexInterval      = 900 * time.Millisecond
 	livePreviewWorkEvery = 800 * time.Millisecond
 	livePreviewIdleEvery = 2500 * time.Millisecond
+	holdRepeatInterval   = 45 * time.Millisecond
+	holdRepeatMaxDur     = 10 * time.Second
 )
 
 type archiveEdit struct {
@@ -166,15 +168,19 @@ type picker struct {
 	summary           view.Metrics
 	working           bool
 	attention         int
+	holdKey           rune
+	holdUntil         time.Time
+	holdTimer         *time.Timer
 }
 
 func (p *picker) run(act func(Choice) error) error {
-	sc, err := openScreen()
+	sc, err := openPickerScreen()
 	if err != nil {
 		return err
 	}
 	p.sc = sc
 	defer sc.close()
+	defer p.stopHold()
 	p.done = make(chan struct{})
 	defer close(p.done)
 
@@ -223,6 +229,32 @@ func (p *picker) run(act func(Choice) error) error {
 	nextReindex := time.Now().Add(reindexInterval)
 	nextPreviewRefresh := time.Now().Add(livePreviewWorkEvery)
 	redraw := true
+	finishChoice := func() (bool, error) {
+		p.stopHold()
+		choice := p.finish()
+		if !choice.New && !choice.NewArgs && len(choice.Picked) == 0 {
+			return true, nil
+		}
+		// Release the terminal for a dialog or an exec handoff, but keep
+		// the picker, its live updates, filters and selection until commit.
+		sc.close()
+		err := act(choice)
+		if choice.Permissions != "" && len(choice.Picked) == 1 {
+			if err != nil {
+				p.reportError("Permissions: ", err)
+			} else {
+				p.notice = ""
+				p.rememberMode(choice.Picked[0], choice.Permissions == "on", false)
+			}
+		} else if !errors.Is(err, context.Canceled) {
+			return true, err
+		}
+		p.choice = Choice{}
+		if err := sc.resume(); err != nil {
+			return true, err
+		}
+		return false, nil
+	}
 	for {
 		if redraw {
 			p.sc.setMouse(p.mouseEnabled())
@@ -240,31 +272,29 @@ func (p *picker) run(act func(Choice) error) error {
 		select {
 		case e, ok := <-sc.events:
 			if !ok || e.t == evEOF {
+				p.stopHold()
 				return nil
 			}
 			if p.handleInputBatch(e) {
-				choice := p.finish()
-				if !choice.New && !choice.NewArgs && len(choice.Picked) == 0 {
+				if done, err := finishChoice(); done {
+					return err
+				}
+			}
+		case <-p.holdTimerCh():
+			// Prioritize queued real input or hold-off over a concurrent tick.
+			select {
+			case next, ok := <-sc.events:
+				if !ok || next.t == evEOF {
+					p.stopHold()
 					return nil
 				}
-				// Release the terminal for a dialog or an exec handoff, but keep
-				// the picker, its live updates, filters and selection until commit.
-				sc.close()
-				err := act(choice)
-				if choice.Permissions != "" && len(choice.Picked) == 1 {
-					if err != nil {
-						p.reportError("Permissions: ", err)
-					} else {
-						p.notice = ""
-						p.rememberMode(choice.Picked[0], choice.Permissions == "on", false)
+				if p.handleInputBatch(next) {
+					if done, err := finishChoice(); done {
+						return err
 					}
-				} else if !errors.Is(err, context.Canceled) {
-					return err
 				}
-				p.choice = Choice{}
-				if err := sc.resume(); err != nil {
-					return err
-				}
+			default:
+				redraw = p.handleHoldTick(time.Now())
 			}
 		case lv := <-loadReady:
 			loadReady = nil
@@ -1842,6 +1872,9 @@ func (p *picker) modeName() string {
 }
 
 func (p *picker) handle(e ev) bool {
+	if e.t == evHold {
+		return false
+	}
 	if e.t == evResize {
 		p.cancelMouse()
 		p.sc.acceptResize(e)
@@ -1971,21 +2004,106 @@ func (p *picker) handle(e ev) bool {
 	return false
 }
 
+func (p *picker) holdTimerCh() <-chan time.Time {
+	if p.holdKey == 0 || p.holdTimer == nil {
+		return nil
+	}
+	return p.holdTimer.C
+}
+
+func (p *picker) stopHold() {
+	p.holdKey = 0
+	if p.holdTimer != nil {
+		p.holdTimer.Stop()
+		p.holdTimer = nil
+	}
+}
+
+func (p *picker) canHoldNav() bool {
+	if p.sc == nil || !p.sc.tsp || p.loading || p.mode != mNormal || p.awaitingBind || p.previewFocused {
+		return false
+	}
+	if p.locations.focused && p.locations.typing {
+		return false
+	}
+	return true
+}
+
+func (p *picker) stepHoldKey(key rune) bool {
+	if !p.canHoldNav() {
+		return false
+	}
+	if p.locations.focused {
+		l := &p.locations
+		idx := l.index()
+		switch key {
+		case 'k':
+			p.moveLocation(idx - 1)
+		case 'j':
+			p.moveLocation(idx + 1)
+		default:
+			return false
+		}
+		return l.index() != idx
+	}
+	if key != 'j' && key != 'k' {
+		return false
+	}
+	action := p.km.Lookup(string(key))
+	if action != keys.Down && action != keys.Up {
+		return false
+	}
+	prev := p.cursor
+	p.dispatch(action)
+	return p.cursor != prev
+}
+
+func (p *picker) handleHoldTick(now time.Time) bool {
+	if p.holdKey == 0 || !p.canHoldNav() || !now.Before(p.holdUntil) {
+		p.stopHold()
+		return false
+	}
+	moved := p.stepHoldKey(p.holdKey)
+	if p.holdTimer == nil {
+		p.holdTimer = time.NewTimer(holdRepeatInterval)
+	} else {
+		p.holdTimer.Reset(holdRepeatInterval)
+	}
+	return moved
+}
+
 func (p *picker) handleInputBatch(e ev) bool {
 	p.batchInput = true
+	var startedHold rune
 	defer func() {
 		p.batchInput = false
 		p.flushFilter()
 	}()
 	for n := 0; n < 64; n++ {
-		if e.t != evRune && e.t != evBack {
-			p.flushFilter()
-		}
-		if e.t == evEOF {
-			return true
-		}
-		if p.handle(e) {
-			return true
+		if e.t == evHold {
+			if e.holdOn && p.canHoldNav() && (e.r == 'j' || e.r == 'k') && p.holdKey != e.r {
+				p.stopHold()
+				startedHold = e.r
+			} else if !e.holdOn {
+				if e.r == 0 || p.holdKey == e.r {
+					p.stopHold()
+				}
+				if e.r == 0 || startedHold == e.r {
+					startedHold = 0
+				}
+			}
+		} else {
+			p.stopHold()
+			startedHold = 0
+			if e.t != evRune && e.t != evBack {
+				p.flushFilter()
+			}
+			if e.t == evEOF {
+				return true
+			}
+			if p.handle(e) {
+				return true
+			}
 		}
 		if n == 63 {
 			break
@@ -1993,12 +2111,22 @@ func (p *picker) handleInputBatch(e ev) bool {
 		select {
 		case next, ok := <-p.sc.events:
 			if !ok {
+				p.stopHold()
 				return true
 			}
 			e = next
 		default:
-			return false
+			goto done
 		}
+	}
+done:
+	// A queued release or other input in the same batch cancels the hold
+	// before even the first repeat can move the cursor.
+	if startedHold != 0 {
+		now := time.Now()
+		p.holdKey = startedHold
+		p.holdUntil = now.Add(holdRepeatMaxDur)
+		p.handleHoldTick(now)
 	}
 	return false
 }
@@ -2901,6 +3029,9 @@ func (p *picker) showHelp() {
 		e, ok := <-p.sc.events
 		if !ok || e.t == evEOF {
 			return
+		}
+		if e.t == evHold {
+			continue
 		}
 		if p.sc.acceptResize(e) {
 			menu.held = false

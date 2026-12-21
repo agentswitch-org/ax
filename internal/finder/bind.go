@@ -38,6 +38,7 @@ func (p *picker) runBind(b config.Bind) bool {
 	if strings.TrimSpace(cmd) == "" {
 		return false
 	}
+	p.stopHold()
 	p.sc.suspend()
 	c := shell.Command(cmd)
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr

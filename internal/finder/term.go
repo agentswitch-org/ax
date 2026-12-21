@@ -1,7 +1,9 @@
 package finder
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"slices"
 	"strconv"
@@ -31,13 +33,15 @@ const (
 	evResize
 	evCycle // popup binding, not a terminal escape sequence
 	evAction
+	evHold
 	evEOF
 )
 
 type ev struct {
-	t evType
-	r rune
-	m mouseEvent
+	t      evType
+	r      rune
+	m      mouseEvent
+	holdOn bool
 }
 
 var (
@@ -131,6 +135,7 @@ type screen struct {
 	stopTerm   func()
 	lastFrame  []string
 	mouse      bool
+	tsp        bool
 }
 
 const reportingModeResets = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?9001l"
@@ -138,6 +143,50 @@ const reportingModeResets = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1
 const screenTeardown = "\x1b[?7h\x1b[?25h\x1b[?1049l" + reportingModeResets
 
 const screenEnter = "\x1b[0m\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[H\x1b[2J"
+
+// Tern Surface Protocol (TSP) messages for the plugin-launched Tern picker tab.
+// Framed as APC without spaces before tsp; flow mode runs on the main screen
+// and scrolls its anchored first row off-screen before the ANSI grid renders.
+const (
+	tspHello = "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"ax\"}\x1b\\"
+	tspOpen  = "\x1b_tsp;o;{\"id\":\"ax\",\"mode\":\"flow\"}\x1b\\"
+	tspFrame = "\x1b_tsp;f;{\"sf\":\"ax\",\"s\":1,\"ops\":[[\"add\",\"in\",\"ax\",null,{\"id\":\"in\",\"k\":\"input\",\"p\":{\"hidden\":true,\"text\":\"\",\"hold\":[\"j\",\"k\"]}}],[\"focus\",\"in\"],[\"suspend\"]]}\x1b\\"
+	tspClose = "\x1b_tsp;x;{\"id\":\"ax\",\"keep\":false}\x1b\\"
+)
+
+const screenEnterTSP = "\x1b[H" + tspHello + tspOpen + tspFrame + "\x1b[999;1H"
+
+const screenTeardownTSP = tspClose + "\x1b[?7h\x1b[?25h" + reportingModeResets
+
+const maxTSPAPC = 512
+
+func ternPluginPickerEnv() bool {
+	if os.Getenv("TERM_PROGRAM") != "tern" {
+		return false
+	}
+	if os.Getenv("TMUX") != "" || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_CLIENT") != "" || os.Getenv("ZELLIJ") != "" || os.Getenv("HERDR_SOCKET") != "" || os.Getenv("HC_TERMINAL_ID") != "" {
+		return false
+	}
+	pane, err1 := strconv.ParseUint(os.Getenv("TERN_PANE"), 10, 64)
+	origin, err2 := strconv.ParseUint(os.Getenv("AX_ORIGIN_TERN_PANE"), 10, 64)
+	return err1 == nil && pane != 0 && err2 == nil && origin != 0 && pane != origin
+}
+
+func (s *screen) enterSequence() string {
+	if s.tsp {
+		// A flow anchor inside the visible grid is discarded by ED 2. Scroll
+		// a full screen first, including when Tern starts us below row one.
+		return screenEnterTSP + strings.Repeat("\r\n", s.rows+1) + "\x1b[0m\x1b[?25l\x1b[?7l\x1b[H\x1b[2J"
+	}
+	return screenEnter
+}
+
+func (s *screen) teardownSequence() string {
+	if s.tsp {
+		return screenTeardownTSP
+	}
+	return screenTeardown
+}
 
 const mouseReporting = "\x1b[?1000l\x1b[?1003l\x1b[?1002h\x1b[?1006h"
 const mouseReportingOff = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
@@ -180,7 +229,15 @@ func chooseTerminalSize(candidates ...terminalSize) (int, int, bool) {
 }
 
 func openScreen() (*screen, error) {
-	s := &screen{}
+	return openScreenWithTSP(false)
+}
+
+func openPickerScreen() (*screen, error) {
+	return openScreenWithTSP(ternPluginPickerEnv())
+}
+
+func openScreenWithTSP(tsp bool) (*screen, error) {
+	s := &screen{tsp: tsp}
 	if err := s.resume(); err != nil {
 		return nil, err
 	}
@@ -200,7 +257,7 @@ func (s *screen) close() {
 		s.stopResize = nil
 	}
 	if s.out != nil {
-		s.out.WriteString(screenTeardown)
+		s.out.WriteString(s.teardownSequence())
 	}
 	if s.tty != nil {
 		restoreInput(s.tty, s.old)
@@ -218,7 +275,7 @@ func (s *screen) suspend() {
 		s.stopResize = nil
 	}
 	if s.out != nil {
-		s.out.WriteString(screenTeardown)
+		s.out.WriteString(s.teardownSequence())
 	}
 	restoreSharedOutputMode()
 	shutdownInput()
@@ -243,7 +300,7 @@ func (s *screen) resume() error {
 	s.stopResize = s.watchResize()
 	s.stopTerm = s.watchTerm()
 	s.measure()
-	s.out.WriteString(screenEnter)
+	s.out.WriteString(s.enterSequence())
 	s.lastFrame = nil
 	setConsoleMouse(s.tty, s.mouse)
 	if s.mouse {
@@ -348,6 +405,8 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 	mode := ""
 	pending := make([]byte, 0, 65)
 	stringEscape := false
+	isAPC := false
+	apcOverflow := false
 	for {
 		var timeout time.Duration
 		if mode != "" && mode != "utf8" {
@@ -361,7 +420,8 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 			if mode == "escape" && !sendEv(out, stop, ev{t: evEsc}) {
 				return
 			}
-			mode = ""
+			mode, stringEscape, isAPC, apcOverflow = "", false, false, false
+			pending = pending[:0]
 			continue
 		}
 		switch mode {
@@ -378,7 +438,7 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 			case 'O':
 				mode = "ss3"
 			case ']', 'P', 'X', '^', '_':
-				mode, stringEscape = "string", false
+				mode, stringEscape, isAPC, apcOverflow = "string", false, b == '_', false
 			default:
 				if !sendEv(out, stop, ev{t: evEsc}) || !emitKey(out, stop, b) {
 					return
@@ -390,8 +450,30 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 				return
 			}
 		case "string":
-			if b == 0x07 || stringEscape && b == '\\' {
-				mode = ""
+			if b == 0x07 {
+				mode, stringEscape, isAPC, apcOverflow = "", false, false, false
+				pending = pending[:0]
+				continue
+			}
+			if stringEscape && b == '\\' {
+				mode, stringEscape = "", false
+				if isAPC && !apcOverflow && !emitAPC(out, stop, pending) {
+					return
+				}
+				isAPC, apcOverflow = false, false
+				pending = pending[:0]
+				continue
+			}
+			if isAPC && !apcOverflow {
+				if stringEscape {
+					apcOverflow = true
+				} else if b != 0x1b {
+					if len(pending) < maxTSPAPC {
+						pending = append(pending, b)
+					} else {
+						apcOverflow = true
+					}
+				}
 			}
 			stringEscape = b == 0x1b
 		case "csi":
@@ -441,7 +523,42 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 	}
 }
 
+func parseTSPHold(raw []byte) (key rune, on bool, ok bool) {
+	payload, found := bytes.CutPrefix(raw, []byte("tsp;e;"))
+	if !found {
+		return 0, false, false
+	}
+	var msg struct {
+		Ev  string `json:"ev"`
+		SF  string `json:"sf"`
+		ID  string `json:"id"`
+		Key string `json:"key"`
+		On  *bool  `json:"on"`
+	}
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return 0, false, false
+	}
+	if msg.Ev != "hold" || msg.SF != "ax" || msg.ID != "in" || msg.On == nil {
+		return 0, false, false
+	}
+	if msg.Key != "j" && msg.Key != "k" {
+		return 0, false, false
+	}
+	return rune(msg.Key[0]), *msg.On, true
+}
+
+func emitAPC(out chan<- ev, stop <-chan struct{}, raw []byte) bool {
+	key, on, ok := parseTSPHold(raw)
+	if !ok {
+		return true
+	}
+	return sendEv(out, stop, ev{t: evHold, r: key, holdOn: on})
+}
+
 func emitCSI(out chan<- ev, stop <-chan struct{}, final byte, params []byte) bool {
+	if final == 'O' && len(params) == 0 {
+		return sendEv(out, stop, ev{t: evHold, holdOn: false})
+	}
 	// Kitty reports a held key as CSI code;modifiers:2u. A release
 	// (:3) is not another movement. Legacy PTYs simply repeat the rune.
 	if final == 'u' && len(params) >= 3 && len(params) <= 7 {
