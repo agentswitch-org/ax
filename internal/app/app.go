@@ -1413,6 +1413,14 @@ func (a App) openNewAt(dst sessionDestination, launch mux.AgentPlacement) error 
 	if !loc.IsTarget() || (dst.SessionID != "" && loc.ParentKey() != dst.ParentKey()) || (dst.SessionID == "" && loc.Session != dst.Session) || loc.Window != dst.newTargetName {
 		return errors.New("multiplexer did not return the requested Target")
 	}
+	if owner, _, wrapped := mux.UnwrapLocation(loc); wrapped && owner == "tmux" && mux.DetectedName() == "tern" {
+		if insp, ok := a.mux.(mux.Inspector); ok {
+			if inv, invErr := insp.Inventory(); invErr == nil {
+				_, err = mux.FocusLocation(a.mux, &inv, loc)
+				return err
+			}
+		}
+	}
 	_, err = windows.FocusLocation(loc)
 	return err
 }

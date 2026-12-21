@@ -332,16 +332,19 @@ func (m *shellTargetMux) FocusLocation(dst mux.Location) (string, error) {
 }
 func (*shellTargetMux) NewPane(mux.Location, string) error { panic("unexpected split") }
 
-func TestEnterShellOnlyTarget(t *testing.T) {
+func TestEnterNonSessionTarget(t *testing.T) {
 	dst := mux.Location{Instance: "server", SessionID: "space", WindowID: "tab"}
 	other := mux.Location{Instance: "server", SessionID: "other", WindowID: "tab"}
-	for _, scenario := range []string{"focus", "now running editor", "focus error"} {
+	for _, scenario := range []string{"focus shell", "focus editor", "now hosting agent", "focus error"} {
 		t.Run(scenario, func(t *testing.T) {
 			p := mousePicker(t, "stacked")
 			p.sc.cols = 80
 			inv := mux.Inventory{Scope: "tmux:fixture", Windows: map[string]mux.LocationRecord{dst.Key(): {Location: dst}}, Panes: []mux.Pane{
 				{Location: dst, Cmd: "sh"}, {Location: dst, Cmd: "zsh"}, {Location: other, Cmd: "vi"},
 			}}
+			if scenario == "focus editor" {
+				inv.Panes = []mux.Pane{{Location: dst, Cmd: "vi"}, {Location: other, Cmd: "sh"}}
+			}
 			m := &shellTargetMux{inv: inv}
 			p.mx = m
 			p.applyLocations(&inv, nil)
@@ -349,21 +352,22 @@ func TestEnterShellOnlyTarget(t *testing.T) {
 			p.chooseLocation(locationRow{Location: dst})
 			hints := view.StripANSI(p.hintLine())
 			if !strings.Contains(hints, "enter focus target  c new session") {
-				t.Fatal("missing shell Target actions:", hints)
+				t.Fatal("missing non-Session Target actions:", hints)
 			}
 			switch scenario {
-			case "now running editor":
-				m.inv.Panes = []mux.Pane{{Location: dst, Cmd: "sh"}, {Location: dst, Cmd: "vi"}}
+			case "now hosting agent":
+				m.inv.Panes = []mux.Pane{{Location: dst, Cmd: "sh"}, {Location: dst, Cmd: "claude", Agent: "claude"}}
 			case "focus error":
 				m.focusErr = errors.New("tab disappeared")
 			}
+			wantFocus := scenario == "focus shell" || scenario == "focus editor"
 			done := p.handle(ev{t: evEnter})
-			if done != (scenario == "focus") || p.choice.New || len(p.choice.Picked) != 0 {
+			if done != wantFocus || p.choice.New || len(p.choice.Picked) != 0 {
 				t.Fatalf("done=%v choice=%+v", done, p.choice)
 			}
-			if scenario == "now running editor" {
+			if scenario == "now hosting agent" {
 				if m.focused.IsTarget() || p.locationEnterAction() != enterNew {
-					t.Fatalf("focused changed Target: %+v", m.focused)
+					t.Fatalf("focused Target that changed to host an agent: %+v", m.focused)
 				}
 			} else if m.focused != dst {
 				t.Fatalf("focused %+v, want %+v", m.focused, dst)

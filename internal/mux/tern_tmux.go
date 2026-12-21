@@ -16,8 +16,8 @@ import (
 
 // FocusSession visits a live Session from the interactive picker or attach.
 // A tmux switch-client cannot bring a different terminal's client into Tern.
-// Share the original PTY through a private grouped client instead. The agent
-// and its AX identity stay exclusively in the original tmux Target.
+// Share the original PTY through a private single-window linked client instead.
+// The agent and its AX identity stay exclusively in the original tmux Target.
 func FocusSession(m Multiplexer, inv *Inventory, target string) error {
 	owner, raw, wrapped := unwrapComposite(target)
 	if !wrapped || owner != "tmux" || DetectedName() != "tern" {
@@ -40,9 +40,60 @@ func FocusSession(m Multiplexer, inv *Inventory, target string) error {
 		if p.Dead || p.CodexOpenElsewhere || p.Shell() || p.rootPID <= 0 || !isValidTmuxInstance(loc.Instance) || !isValidTmuxID(loc.SessionID, '$') || !isValidTmuxID(loc.WindowID, '@') {
 			return errors.New("the tmux Session is no longer available")
 		}
-		return axdir.WithLock(filepath.Join(axdir.State("locations"), "tern-viewer.lock"), func() error { return t.viewTmux(sock, p, inv.Panes) })
+		return axdir.WithLock(filepath.Join(axdir.State("locations"), "tern-viewer.lock"), func() error {
+			return t.viewTmux(sock, p, inv.ternViewerSearchPanes())
+		})
 	}
 	return errors.New("the selected tmux pane is no longer live")
+}
+
+// FocusLocation visits a live non-Session Target from the interactive picker.
+// When called from inside Tern for a tmux Target, open or reuse a private
+// single-window linked viewer tab rather than invoking tmux switch-client.
+func FocusLocation(m Multiplexer, inv *Inventory, dst Location) (string, error) {
+	owner, rawLoc, wrapped := unwrapCompositeLocation(dst)
+	if wrapped && owner == "tmux" && DetectedName() == "tern" {
+		return focusTmuxLocationFromTern(inv, dst, rawLoc)
+	}
+	windows, ok := m.(WindowActions)
+	if !ok {
+		return "", errors.New("this multiplexer does not support focusing a Target")
+	}
+	return windows.FocusLocation(dst)
+}
+
+func focusTmuxLocationFromTern(inv *Inventory, dst, rawLoc Location) (string, error) {
+	t := currentTern()
+	if inv == nil || inv.memberScopes["tern"] != t.scope() || !rawLoc.IsTarget() {
+		return "", errors.New("refresh the Tern and tmux Locations before opening this Target")
+	}
+	dstKey := dst.Key()
+	for _, p := range inv.Panes {
+		if p.Dead || p.Location.Key() != dstKey {
+			continue
+		}
+		owner, rawID, wrapped := unwrapComposite(p.ID)
+		if !wrapped || owner != "tmux" || !isValidTmuxID(rawID, '%') {
+			continue
+		}
+		sock, ok := inv.TmuxSocket(p.Location)
+		if !ok {
+			return "", errors.New("cannot verify the tmux socket for this Target")
+		}
+		rawPane := p
+		rawPane.Location, rawPane.ID = rawLoc, rawID
+		if rawPane.rootPID <= 0 || !isValidTmuxInstance(rawLoc.Instance) || !isValidTmuxID(rawLoc.SessionID, '$') || !isValidTmuxID(rawLoc.WindowID, '@') {
+			return "", errors.New("the tmux Target is no longer available")
+		}
+		err := axdir.WithLock(filepath.Join(axdir.State("locations"), "tern-viewer.lock"), func() error {
+			return t.viewTmuxWithCond(sock, rawPane, inv.ternViewerSearchPanes(), ternTargetViewerCondition(rawPane))
+		})
+		if err != nil {
+			return "", err
+		}
+		return p.ID, nil
+	}
+	return "", errors.New("the selected tmux Target is no longer live")
 }
 
 const ternViewerPrefix = "ax-tern-"
@@ -54,25 +105,46 @@ func ternViewerCondition(p Pane) string {
 	return fmt.Sprintf("#{&&:%s,#{==:#{pid}:#{start_time} #{pane_id} #{synchronize-panes},%s %s 0}}", buildTmuxSendCond(p), p.Location.Instance, p.ID)
 }
 
-// Use the same @ax_viewer convention as browser terminals. Grouped sessions
-// have their own current window, but tmux shares split focus within a window.
+func ternTargetViewerCondition(p Pane) string {
+	loc := p.Location
+	cond := fmt.Sprintf("#{&&:#{==:#{pane_dead},0},#{==:#{pane_pid},%d}}", p.rootPID)
+	if p.rawCmd != "" && tmuxFormatSafeValue(p.rawCmd) {
+		cond = fmt.Sprintf("#{&&:%s,#{==:#{pane_current_command},%s}}", cond, p.rawCmd)
+	}
+	if tmuxFormatSafeValue(p.Tag) {
+		cond = fmt.Sprintf("#{&&:%s,#{==:#{@ax_session},%s}}", cond, p.Tag)
+	}
+	cond = fmt.Sprintf("#{&&:%s,#{==:#{session_id},%s}}", cond, loc.SessionID)
+	cond = fmt.Sprintf("#{&&:%s,#{==:#{window_id},%s}}", cond, loc.WindowID)
+	return fmt.Sprintf("#{&&:%s,#{==:#{pid}:#{start_time} #{pane_id} #{synchronize-panes},%s %s 0}}", cond, loc.Instance, p.ID)
+}
+
+// Use the same @ax_viewer convention as browser terminals, linking only the
+// single target window into a private viewer session. When that window closes,
+// detach-on-destroy forces the viewer client to exit rather than drifting onto
+// another window in the source session.
 // All values interpolated into the tmux command language are validated numeric
 // IDs or generated hex. Never interpolate names, titles, paths or shell text.
 func ternViewerArgs(socket string, p Pane) []string {
+	return ternViewerArgsWithCond(socket, p, ternViewerCondition(p))
+}
+
+func ternViewerArgsWithCond(socket string, p Pane, cond string) []string {
 	var nonce [8]byte
 	rand.Read(nonce[:])
 	viewer := ternViewerPrefix + hex.EncodeToString(nonce[:])
 	loc := p.Location
 	src := loc.tmuxTarget() + "." + p.ID
 	window := viewer + ":" + loc.WindowID
-	cond := ternViewerCondition(p)
 	commands := []string{
-		"new-session -E -f ignore-size -t " + loc.SessionID + " -s " + viewer,
-		"set-option -t " + viewer + " destroy-unattached on",
+		"new-session -d -s " + viewer + " 'exec sleep 60'",
 		"set-option -t " + viewer + " @ax_viewer 1",
 		"set-option -t " + viewer + " status off",
-		"select-window -t " + window,
+		"set-option -t " + viewer + " detach-on-destroy on",
+		"link-window -k -s " + loc.SessionID + ":" + loc.WindowID + " -t " + viewer + ":^",
+		"set-option -t " + viewer + " destroy-unattached on",
 		"select-pane -Z -t " + window + "." + p.ID,
+		"attach-session -E -f ignore-size -t " + viewer,
 	}
 	return []string{"-N", "-S", socket, "if-shell", "-F", "-t", src, cond, strings.Join(commands, " ; "), "display-message -p 'AX: tmux Target changed; refresh and retry'"}
 }
@@ -80,8 +152,12 @@ func ternViewerArgs(socket string, p Pane) []string {
 // Only an attached client in this exact Tern window counts as an existing
 // viewer. A title, a cached pane ID, or another window's client is not enough.
 func viewerBlock(sock string, p Pane, panes []Pane) (string, error) {
+	return viewerBlockWithCond(sock, p, panes, ternViewerCondition(p))
+}
+
+func viewerBlockWithCond(sock string, p Pane, panes []Pane, cond string) (string, error) {
 	rows, err := tmuxStdout("-N", "-S", sock,
-		"if-shell", "-F", "-t", p.Location.tmuxTarget()+"."+p.ID, ternViewerCondition(p),
+		"if-shell", "-F", "-t", p.Location.tmuxTarget()+"."+p.ID, cond,
 		"display-message -p 1", "display-message -p 0", ";",
 		"list-clients", "-F", "#{pid}:#{start_time}\t#{window_id}\t#{pane_id}\t#{@ax_viewer}\t#{session_name}\t#{client_pid}")
 	if err != nil {
@@ -113,7 +189,11 @@ func viewerBlock(sock string, p Pane, panes []Pane) (string, error) {
 }
 
 func (t ternMux) viewTmux(socket string, p Pane, panes []Pane) error {
-	if existing, err := viewerBlock(socket, p, panes); err != nil {
+	return t.viewTmuxWithCond(socket, p, panes, ternViewerCondition(p))
+}
+
+func (t ternMux) viewTmuxWithCond(socket string, p Pane, panes []Pane, cond string) error {
+	if existing, err := viewerBlockWithCond(socket, p, panes, cond); err != nil {
 		return err
 	} else if existing != "" {
 		return t.Focus(existing)
@@ -122,6 +202,182 @@ func (t ternMux) viewTmux(socket string, p Pane, panes []Pane) error {
 	if err != nil {
 		return err
 	}
-	cmd := "exec env -u TMUX -u TMUX_PANE -u AX_SESSION_ID " + shell.QuotePosix(path) + " " + quoteShellArgv(ternViewerArgs(socket, p))
+	cmd := "exec env -u TMUX -u TMUX_PANE -u AX_SESSION_ID " + shell.QuotePosix(path) + " " + quoteShellArgv(ternViewerArgsWithCond(socket, p, cond))
 	return t.Open("", "tmux "+p.Location.DisplayPath(), cmd, "", "", true)
+}
+
+type ternViewerClient struct {
+	instance string
+	windowID string
+	paneID   string
+	pid      int
+}
+
+var ternViewerClientsFn = queryTernViewerClients
+
+func queryTernViewerClients(sockets []string) map[int]ternViewerClient {
+	out := map[int]ternViewerClient{}
+	for _, sock := range sockets {
+		rows, err := tmuxStdout("-N", "-S", sock, "list-clients", "-F",
+			"#{pid}:#{start_time}\t#{window_id}\t#{pane_id}\t#{@ax_viewer}\t#{session_name}\t#{client_pid}")
+		if err != nil {
+			continue
+		}
+		for row := range strings.SplitSeq(string(rows), "\n") {
+			f := strings.Split(row, "\t")
+			if len(f) != 6 || f[3] != "1" || !strings.HasPrefix(f[4], ternViewerPrefix) {
+				continue
+			}
+			pid, err := strconv.Atoi(f[5])
+			if err != nil || pid <= 0 {
+				continue
+			}
+			out[pid] = ternViewerClient{
+				instance: f[0],
+				windowID: f[1],
+				paneID:   f[2],
+				pid:      pid,
+			}
+		}
+	}
+	return out
+}
+
+// deduplicateTernTmuxViewers treats Tern tabs that contain only AX-managed
+// @ax_viewer tmux clients as viewports rather than separate Locations.
+// Their blocks are retained in inv.viewerPanes so viewer reuse still works,
+// and an Origin inside a viewer tab resolves through to the authoritative
+// tmux Target and pane.
+func deduplicateTernTmuxViewers(inv *Inventory) {
+	if inv == nil || inv.memberScopes["tern"] == "" || inv.memberScopes["tmux"] == "" {
+		return
+	}
+	sockSeen := map[string]bool{}
+	var sockets []string
+	for _, rec := range inv.Windows {
+		owner, _, wrapped := unwrapCompositeLocation(rec.Location)
+		if !wrapped || owner != "tmux" {
+			continue
+		}
+		if sock, ok := inv.TmuxSocket(rec.Location); ok && !sockSeen[sock] {
+			sockSeen[sock] = true
+			sockets = append(sockets, sock)
+		}
+	}
+	if len(sockets) == 0 {
+		return
+	}
+	clients := ternViewerClientsFn(sockets)
+	if len(clients) == 0 {
+		return
+	}
+	tmuxByPane := map[string]Pane{}
+	tmuxByWindow := map[string]Pane{}
+	for _, p := range inv.Panes {
+		if p.Dead {
+			continue
+		}
+		owner, rawLoc, wrapped := unwrapCompositeLocation(p.Location)
+		if !wrapped || owner != "tmux" {
+			continue
+		}
+		_, rawID, _ := unwrapComposite(p.ID)
+		paneKey := rawLoc.Instance + "\x00" + rawLoc.WindowID + "\x00" + rawID
+		tmuxByPane[paneKey] = p
+		winKey := rawLoc.Instance + "\x00" + rawLoc.WindowID
+		if _, exists := tmuxByWindow[winKey]; !exists {
+			tmuxByWindow[winKey] = p
+		}
+	}
+
+	type tabCounts struct{ total, viewers int }
+	counts := map[string]*tabCounts{}
+	viewerTargetByPane := map[string]Pane{}
+	viewerTargetByTab := map[string]Pane{}
+	for _, p := range inv.Panes {
+		if p.Dead {
+			continue
+		}
+		owner, _, wrapped := unwrapCompositeLocation(p.Location)
+		if !wrapped || owner != "tern" {
+			continue
+		}
+		tabKey := p.Location.Key()
+		c := counts[tabKey]
+		if c == nil {
+			c = &tabCounts{}
+			counts[tabKey] = c
+		}
+		c.total++
+		vc, ok := clients[p.PID]
+		if !ok || normalizeExecBase(p.Cmd) != "tmux" || p.Agent != "" || p.SessionID != "" {
+			continue
+		}
+		c.viewers++
+		paneKey := vc.instance + "\x00" + vc.windowID + "\x00" + vc.paneID
+		if tp, ok := tmuxByPane[paneKey]; ok {
+			viewerTargetByPane[p.ID] = tp
+			if _, exists := viewerTargetByTab[tabKey]; !exists {
+				viewerTargetByTab[tabKey] = tp
+			}
+		} else if tp, ok := tmuxByWindow[vc.instance+"\x00"+vc.windowID]; ok {
+			viewerTargetByPane[p.ID] = tp
+			if _, exists := viewerTargetByTab[tabKey]; !exists {
+				viewerTargetByTab[tabKey] = tp
+			}
+		}
+	}
+
+	hiddenTabs := map[string]bool{}
+	for tabKey, c := range counts {
+		if c.total > 0 && c.viewers == c.total {
+			hiddenTabs[tabKey] = true
+		}
+	}
+	if len(hiddenTabs) == 0 {
+		return
+	}
+
+	if tp, ok := viewerTargetByPane[inv.OriginPane]; ok {
+		inv.Origin = tp.Location
+		inv.OriginPane = tp.ID
+	} else if hiddenTabs[inv.Origin.Key()] {
+		if tp, ok := viewerTargetByTab[inv.Origin.Key()]; ok {
+			inv.Origin = tp.Location
+			inv.OriginPane = tp.ID
+		} else {
+			inv.Origin = Location{}
+			inv.OriginPane = ""
+		}
+	}
+
+	hiddenParents := map[string]bool{}
+	for key, rec := range inv.Windows {
+		if hiddenTabs[key] {
+			hiddenParents[rec.Location.ParentKey()] = true
+			delete(inv.Windows, key)
+		}
+	}
+	for parentKey := range hiddenParents {
+		hasChild := false
+		for _, rec := range inv.Windows {
+			if rec.Location.IsTarget() && rec.Location.ParentKey() == parentKey {
+				hasChild = true
+				break
+			}
+		}
+		if !hasChild {
+			delete(inv.Windows, parentKey+"\x00")
+		}
+	}
+
+	kept := inv.Panes[:0]
+	for _, p := range inv.Panes {
+		if hiddenTabs[p.Location.Key()] {
+			inv.viewerPanes = append(inv.viewerPanes, p)
+			continue
+		}
+		kept = append(kept, p)
+	}
+	inv.Panes = kept
 }

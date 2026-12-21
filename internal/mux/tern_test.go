@@ -238,16 +238,162 @@ func TestTernFocusSessionSafety(t *testing.T) {
 		t.Fatalf("unexpected tmux target prefix: %q", joined)
 	}
 	for _, want := range []string{
-		"new-session -E -f ignore-size -t $1 -s " + ternViewerPrefix,
-		"destroy-unattached on",
+		"new-session -d -s " + ternViewerPrefix,
 		"@ax_viewer 1",
 		"status off",
-		"select-window -t " + ternViewerPrefix,
+		"detach-on-destroy on",
+		"link-window -k -s $1:@2 -t " + ternViewerPrefix,
+		"destroy-unattached on",
 		"select-pane -Z -t " + ternViewerPrefix,
 		":@2.%5",
+		"attach-session -E -f ignore-size -t " + ternViewerPrefix,
 	} {
 		if !strings.Contains(commands, want) {
 			t.Fatalf("ternViewerArgs commands missing %q in %q", want, commands)
 		}
+	}
+	if strings.Contains(commands, "new-session -E -f ignore-size -t $1") {
+		t.Fatalf("ternViewerArgs must link only the target window, not group the full session: %q", commands)
+	}
+}
+
+func TestDeduplicateTernTmuxViewers(t *testing.T) {
+	orig := ternViewerClientsFn
+	t.Cleanup(func() { ternViewerClientsFn = orig })
+	ternViewerClientsFn = func(sockets []string) map[int]ternViewerClient {
+		return map[int]ternViewerClient{
+			48536: {instance: "100:200", windowID: "@49", paneID: "%52", pid: 48536},
+			55187: {instance: "100:200", windowID: "@50", paneID: "%54", pid: 55187},
+			60156: {instance: "100:200", windowID: "@8", paneID: "%8", pid: 60156},
+		}
+	}
+
+	ternDefaultParent := Location{Instance: "tern::inst", SessionID: "4", Session: "Default"}
+	ternDefaultViewerTab := Location{Instance: "tern::inst", SessionID: "4", Session: "Default", WindowID: "10", Window: "tmux ax-project / OMP review"}
+	ternProjectParent := Location{Instance: "tern::inst", SessionID: "5", Session: "ax:project"}
+	ternNativeTab := Location{Instance: "tern::inst", SessionID: "5", Session: "ax:project", WindowID: "20", Window: "ax·omp"}
+	ternPureViewerTab := Location{Instance: "tern::inst", SessionID: "5", Session: "ax:project", WindowID: "21", Window: "tmux OMP / Tern integration"}
+	ternMixedTab := Location{Instance: "tern::inst", SessionID: "5", Session: "ax:project", WindowID: "22", Window: "mixed split"}
+
+	tmuxParent := Location{Instance: "tmux::100:200", SessionID: "$3", Session: "ax-project"}
+	tmuxDev := Location{Instance: "tmux::100:200", SessionID: "$3", Session: "ax-project", WindowID: "@8", Window: "Development"}
+	tmuxReview := Location{Instance: "tmux::100:200", SessionID: "$3", Session: "ax-project", WindowID: "@49", Window: "OMP review"}
+	tmuxTernInt := Location{Instance: "tmux::100:200", SessionID: "$25", Session: "OMP", WindowID: "@50", Window: "Tern integration"}
+
+	inv := Inventory{
+		Scope: "composite:tern+tmux",
+		memberScopes: map[string]string{
+			"tern": "tern:scope",
+			"tmux": "tmux:/tmp/tmux-test.sock",
+		},
+		Origin:     ternDefaultViewerTab,
+		OriginPane: "tern::inst-101",
+		Windows: map[string]LocationRecord{
+			ternDefaultParent.Key():    {Location: ternDefaultParent},
+			ternDefaultViewerTab.Key(): {Location: ternDefaultViewerTab},
+			ternProjectParent.Key():    {Location: ternProjectParent},
+			ternNativeTab.Key():        {Location: ternNativeTab},
+			ternPureViewerTab.Key():    {Location: ternPureViewerTab},
+			ternMixedTab.Key():         {Location: ternMixedTab},
+			tmuxParent.Key():           {Location: tmuxParent},
+			tmuxDev.Key():              {Location: tmuxDev},
+			tmuxReview.Key():           {Location: tmuxReview},
+			tmuxTernInt.Key():          {Location: tmuxTernInt},
+		},
+		Panes: []Pane{
+			{Location: ternDefaultViewerTab, ID: "tern::inst-101", PID: 48536, Cmd: "tmux"},
+			{Location: ternNativeTab, ID: "tern::inst-201", PID: 34710, Cmd: "omp", Agent: "omp", SessionID: "omp-1"},
+			{Location: ternPureViewerTab, ID: "tern::inst-211", PID: 55187, Cmd: "tmux"},
+			{Location: ternMixedTab, ID: "tern::inst-221", PID: 60156, Cmd: "tmux"},
+			{Location: ternMixedTab, ID: "tern::inst-222", PID: 60999, Cmd: "zsh"},
+			{Location: tmuxDev, ID: "tmux::%8", PID: 83847, Cmd: "node"},
+			{Location: tmuxReview, ID: "tmux::%52", PID: 59903, Cmd: "codex"},
+			{Location: tmuxTernInt, ID: "tmux::%54", PID: 49817, Cmd: "agy"},
+		},
+	}
+
+	deduplicateTernTmuxViewers(&inv)
+
+	// Pure viewer tabs and empty viewer-only parent must be hidden from Windows.
+	for _, hidden := range []Location{ternDefaultParent, ternDefaultViewerTab, ternPureViewerTab} {
+		if _, exists := inv.Windows[hidden.Key()]; exists {
+			t.Fatalf("expected pure viewer Location %s to be hidden from Windows", hidden.DisplayPath())
+		}
+	}
+	// Native Tern parent, native tab, mixed native+viewer tab, and tmux Targets remain visible.
+	for _, kept := range []Location{ternProjectParent, ternNativeTab, ternMixedTab, tmuxParent, tmuxDev, tmuxReview, tmuxTernInt} {
+		if _, exists := inv.Windows[kept.Key()]; !exists {
+			t.Fatalf("expected non-viewer Location %s to remain visible", kept.DisplayPath())
+		}
+	}
+	// Origin inside a hidden Tern viewer tab resolves to the authoritative tmux Target and pane.
+	if inv.Origin.Key() != tmuxReview.Key() || inv.OriginPane != "tmux::%52" {
+		t.Fatalf("origin = (%+v, %q), want (%+v, %q)", inv.Origin, inv.OriginPane, tmuxReview, "tmux::%52")
+	}
+	// Hidden viewer blocks are moved out of inv.Panes and retained in viewerPanes for reuse.
+	for _, p := range inv.Panes {
+		if p.ID == "tern::inst-101" || p.ID == "tern::inst-211" {
+			t.Fatalf("hidden viewer pane %q leaked into inv.Panes", p.ID)
+		}
+	}
+	search := inv.ternViewerSearchPanes()
+	found101, found211, found221 := false, false, false
+	for _, p := range search {
+		switch p.ID {
+		case "tern::inst-101":
+			found101 = true
+		case "tern::inst-211":
+			found211 = true
+		case "tern::inst-221":
+			found221 = true
+		}
+	}
+	if !found101 || !found211 || !found221 {
+		t.Fatalf("ternViewerSearchPanes missing viewer blocks: 101=%v 211=%v 221=%v", found101, found211, found221)
+	}
+}
+
+func TestTernFocusLocationSafety(t *testing.T) {
+	t.Setenv("TERM_PROGRAM", "tern")
+	t.Setenv("TERN_PANE", "1")
+	t.Setenv("TERN_PANE_SOCKET", "/tmp/tern.sock")
+	t.Setenv("TERN_WINDOW_KEY", "")
+
+	scope := currentTern().scope()
+	dst := Location{Instance: "tmux::100:200", SessionID: "$1", Session: "proj", WindowID: "@2", Window: "shell"}
+	inv := &Inventory{
+		Scope:        "composite:tern+tmux",
+		memberScopes: map[string]string{"tern": scope, "tmux": "tmux:/tmp/tmux-test.sock"},
+		Windows:      map[string]LocationRecord{dst.Key(): {Location: dst}},
+	}
+	if _, err := FocusLocation(none{}, nil, dst); err == nil {
+		t.Fatal("accepted tmux FocusLocation from Tern without inventory")
+	}
+	// Dead pane must be rejected.
+	inv.Panes = []Pane{{Location: dst, ID: "tmux::%5", rootPID: 4242, rawCmd: "zsh", Dead: true}}
+	if _, err := FocusLocation(none{}, inv, dst); err == nil {
+		t.Fatal("accepted dead pane in FocusLocation")
+	}
+	// Target viewer condition allows shells and editors while still checking pane identity and broadcast.
+	cond := ternTargetViewerCondition(Pane{
+		Location: Location{Instance: "100:200", SessionID: "$1", WindowID: "@2"},
+		ID:       "%5",
+		rootPID:  4242,
+		rawCmd:   "zsh",
+	})
+	for _, want := range []string{
+		"#{==:#{pane_dead},0}",
+		"#{==:#{pane_pid},4242}",
+		"#{==:#{pane_current_command},zsh}",
+		"#{==:#{session_id},$1}",
+		"#{==:#{window_id},@2}",
+		"#{==:#{pid}:#{start_time} #{pane_id} #{synchronize-panes},100:200 %5 0}",
+	} {
+		if !strings.Contains(cond, want) {
+			t.Fatalf("ternTargetViewerCondition missing %q in %q", want, cond)
+		}
+	}
+	if strings.Contains(cond, "#{!=:#{pane_current_command},zsh}") {
+		t.Fatalf("ternTargetViewerCondition must allow shell targets: %q", cond)
 	}
 }

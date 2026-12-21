@@ -1623,4 +1623,50 @@ func TestTernTmuxViewerGuard(t *testing.T) {
 	if _, err := viewerBlock(socket, pane, nil); err == nil {
 		t.Fatal("accepted broadcast input")
 	}
+	run("set-option", "-w", "synchronize-panes", "off")
+
+	// Single-window linked viewer must work under base-index 1 + detach-on-destroy off
+	// and must exit cleanly when its target window is killed instead of drifting to another window.
+	run("set-option", "-g", "base-index", "1")
+	run("set-option", "-g", "detach-on-destroy", "off")
+	run("new-window", "-d", "-t", "source", "-n", "linked", "cat")
+	linkedMeta := strings.Split(strings.TrimSpace(run("list-panes", "-t", "source:linked", "-F", "#{pid}:#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}")), "\t")
+	if len(linkedMeta) != 5 {
+		t.Fatalf("unexpected linked pane metadata: %q", linkedMeta)
+	}
+	linkedPID, err := strconv.Atoi(linkedMeta[4])
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkedPane := Pane{
+		Location: Location{Instance: linkedMeta[0], SessionID: linkedMeta[1], WindowID: linkedMeta[2]},
+		ID:       linkedMeta[3],
+		rootPID:  linkedPID,
+		rawCmd:   "cat",
+	}
+	viewerArgs := ternViewerArgs(socket, linkedPane)
+	// For headless verification without a PTY client, verify destroy-unattached is requested,
+	// then replace attach-session with display-message and keep the unattached session alive
+	// long enough to assert its single linked window, detach-on-destroy, and exit on kill-window.
+	rawCmds := viewerArgs[len(viewerArgs)-2]
+	if !strings.Contains(rawCmds, "destroy-unattached on") {
+		t.Fatalf("ternViewerArgs missing destroy-unattached on: %q", rawCmds)
+	}
+	headlessCmd := strings.Replace(rawCmds, "destroy-unattached on", "destroy-unattached off", 1)
+	headlessCmd = strings.Replace(headlessCmd, " ; attach-session -E -f ignore-size -t ", " ; display-message -p ", 1)
+	headlessArgs := append(append([]string(nil), viewerArgs[:len(viewerArgs)-2]...), headlessCmd, viewerArgs[len(viewerArgs)-1])
+	viewerName := strings.TrimSpace(run(headlessArgs[3:]...))
+	if !strings.HasPrefix(viewerName, ternViewerPrefix) {
+		t.Fatalf("unexpected viewer session name: %q", viewerName)
+	}
+	if wins := strings.Fields(strings.TrimSpace(run("list-windows", "-t", viewerName, "-F", "#{window_id}"))); len(wins) != 1 || wins[0] != linkedMeta[2] {
+		t.Fatalf("viewer session windows = %v, want only [%s]", wins, linkedMeta[2])
+	}
+	if got := strings.TrimSpace(run("show-options", "-t", viewerName, "-v", "detach-on-destroy")); got != "on" {
+		t.Fatalf("viewer detach-on-destroy = %q, want on", got)
+	}
+	run("kill-window", "-t", linkedMeta[1]+":"+linkedMeta[2])
+	if sessions := run("list-sessions", "-F", "#{session_name}"); strings.Contains(sessions, viewerName) {
+		t.Fatalf("viewer session %q survived after target window was killed: %q", viewerName, sessions)
+	}
 }

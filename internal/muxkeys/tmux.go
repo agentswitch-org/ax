@@ -649,6 +649,10 @@ func classify(command string) string {
 	verb := words[0]
 	args := words[1:]
 	switch verb {
+	case "if-shell", "if":
+		if action := classifyFloatingPaneFallback(args); action != "" {
+			return action
+		}
 	case "display-popup", "popup":
 		if action := classifyAXPopup(args); action != "" {
 			return action
@@ -779,6 +783,72 @@ func classifySelectPane(args []string) string {
 		}
 	}
 	return "unsupported select-pane"
+}
+
+func classifyFloatingPaneFallback(args []string) string {
+	formatFlag := false
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if strings.Contains(a[1:], "F") {
+			formatFlag = true
+		}
+		if len(a) == 2 && a == "-t" && i+1 < len(args) {
+			i += 2
+			continue
+		}
+		i++
+	}
+	if !formatFlag || i >= len(args) {
+		return ""
+	}
+	cond := args[i]
+	if cond != "#{?floating_pane_flag}" && cond != "#{floating_pane_flag}" && cond != "#{pane_floating_flag}" {
+		return ""
+	}
+	i++
+	readBranch := func() (string, bool) {
+		if i >= len(args) {
+			return "", false
+		}
+		if args[i] != "{" {
+			b := args[i]
+			i++
+			return b, true
+		}
+		i++
+		start := i
+		depth := 1
+		for i < len(args) && depth > 0 {
+			switch args[i] {
+			case "{":
+				depth++
+			case "}":
+				depth--
+			}
+			i++
+		}
+		if depth != 0 {
+			return "", false
+		}
+		return joinTmuxCommand(args[start : i-1]), true
+	}
+	if _, ok := readBranch(); !ok {
+		return ""
+	}
+	elseBranch, ok := readBranch()
+	if !ok || i != len(args) {
+		return ""
+	}
+	action := classify(elseBranch)
+	if action == "" || strings.HasPrefix(action, "unsupported") {
+		return ""
+	}
+	return action
 }
 
 func classifyResizePane(args []string) string {

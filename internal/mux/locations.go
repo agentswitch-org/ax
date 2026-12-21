@@ -101,8 +101,19 @@ type Inventory struct {
 	Scope                string
 	Windows              map[string]LocationRecord
 	Panes                []Pane
+	viewerPanes          []Pane // hidden cross-mux viewport blocks kept for viewer reuse
 	DeadPanes            []Pane
 	LiveSessions         map[string]Pane
+}
+
+func (i Inventory) ternViewerSearchPanes() []Pane {
+	if len(i.viewerPanes) == 0 {
+		return i.Panes
+	}
+	out := make([]Pane, 0, len(i.Panes)+len(i.viewerPanes))
+	out = append(out, i.Panes...)
+	out = append(out, i.viewerPanes...)
+	return out
 }
 
 func (i Inventory) HasUnverifiedTag(agent string) bool {

@@ -78,3 +78,56 @@ func TestTernRejectsLauncherConflict(t *testing.T) {
 		t.Fatal("activated a conflicted plugin")
 	}
 }
+
+func TestTmuxFloatingPaneResizeImportToTern(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		want string
+	}{
+		{`if-shell -F "#{?floating_pane_flag}" { resize-pane -D -5 } { resize-pane -U 5 }`, "resize-pane -U"},
+		{`if-shell -F "#{?floating_pane_flag}" { resize-pane -R -5 } { resize-pane -L 5 }`, "resize-pane -L"},
+		{`if-shell -F "#{?floating_pane_flag}" { resize-pane -D -1 } { resize-pane -U -- }`, "resize-pane -U"},
+		{`if-shell -F "#{?floating_pane_flag}" { resize-pane -R -1 } { resize-pane -L -- }`, "resize-pane -L"},
+		{`if-shell -F "#{?pane_in_mode}" { send-keys -X cancel } { resize-pane -U 5 }`, "unsupported if-shell"},
+	}
+	for _, tc := range cases {
+		if got := classify(tc.cmd); got != tc.want {
+			t.Errorf("classify(%q) = %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	t.Setenv("TERN_CONFIG_DIR", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	h := History{Prefix: "C-s", ConfiguredBindings: []Binding{
+		{Table: "prefix", Key: "M-Up", Repeat: true, Action: classify(`if-shell -F "#{?floating_pane_flag}" { resize-pane -D -5 } { resize-pane -U 5 }`)},
+		{Table: "prefix", Key: "M-Down", Repeat: true, Action: classify(`resize-pane -D 5`)},
+		{Table: "prefix", Key: "M-Left", Repeat: true, Action: classify(`if-shell -F "#{?floating_pane_flag}" { resize-pane -R -5 } { resize-pane -L 5 }`)},
+		{Table: "prefix", Key: "M-Right", Repeat: true, Action: classify(`resize-pane -R 5`)},
+		{Table: "prefix", Key: "C-Up", Repeat: true, Action: classify(`if-shell -F "#{?floating_pane_flag}" { resize-pane -D -1 } { resize-pane -U -- }`)},
+		{Table: "prefix", Key: "C-Down", Repeat: true, Action: classify(`resize-pane -D --`)},
+		{Table: "prefix", Key: "C-Left", Repeat: true, Action: classify(`if-shell -F "#{?floating_pane_flag}" { resize-pane -R -1 } { resize-pane -L -- }`)},
+		{Table: "prefix", Key: "C-Right", Repeat: true, Action: classify(`resize-pane -R --`)},
+	}}
+	if err := Apply("tern", h); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadTarget("tern")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"ctrl+s>alt+up":     "resize_split:up",
+		"ctrl+s>alt+down":   "resize_split:down",
+		"ctrl+s>alt+left":   "resize_split:left",
+		"ctrl+s>alt+right":  "resize_split:right",
+		"ctrl+s>ctrl+up":    "resize_split:up",
+		"ctrl+s>ctrl+down":  "resize_split:down",
+		"ctrl+s>ctrl+left":  "resize_split:left",
+		"ctrl+s>ctrl+right": "resize_split:right",
+	} {
+		if got := cfg.tern.Keys[key]; got != want {
+			t.Errorf("%s -> %q, want %q", key, got, want)
+		}
+	}
+}

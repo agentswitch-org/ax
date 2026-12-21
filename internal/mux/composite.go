@@ -433,6 +433,7 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 	merged.memberUnverifiedTags = memberUnverifiedTags
 	merged.memberUnverifiedPi = memberUnverifiedPi
 	registerCompositeScopes(merged.Scope, memberScopes)
+	deduplicateTernTmuxViewers(&merged)
 
 	c.mu.Lock()
 	c.sessionOwner = owners

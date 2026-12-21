@@ -77,6 +77,21 @@ end
 tern.command({ id = "enable_navigation", title = "AgentSwitch: Enable Ctrl-J/K navigation", run = function(cx) navigationOverrides(cx, true) end })
 tern.command({ id = "reset_navigation", title = "AgentSwitch: Reset Ctrl-J/K navigation", run = function(cx) navigationOverrides(cx, false) end })
 
+-- Tern 1.0.1 drops the plugin keymap layer whenever settings.json changes.
+-- Re-registering our launcher commands rebuilds the layer without touching
+-- other plugins or requiring a reload.
+local function ensurePluginLayer(cx)
+    if not cx or not cx.actions then return end
+    local keys = cx.actions:keys()
+    for _, chord in ipairs(launchKeys.pick) do
+        local acts = keys[chord]
+        if not acts or #acts == 0 then
+            registerLaunchers()
+            return
+        end
+    end
+end
+
 -- tmux last-pane is the previously focused block in this tab, not the
 -- previous entry in layout order. Only remember focus observed by Tern.
 local current, previous = {}, {}
@@ -86,11 +101,18 @@ local function remember(tab, pane)
     end
 end
 tern.on("window_start", function(cx)
+    ensurePluginLayer(cx)
     local id = cx.session:focused()
     local info = id and cx.session:pane(id)
     if info then remember(info.tab, id) end
 end)
-tern.on("focus", function(ev) remember(ev.tab, ev.pane) end)
+tern.on("focus", function(ev, cx)
+    remember(ev.tab, ev.pane)
+    ensurePluginLayer(cx)
+end)
+tern.on("pane_created", function(_ev, cx) ensurePluginLayer(cx) end)
+tern.on("pane_closed", function(_ev, cx) ensurePluginLayer(cx) end)
+tern.on("tab_created", function(_ev, cx) ensurePluginLayer(cx) end)
 tern.on("tab_closed", function(ev) current[ev.tab], previous[ev.tab] = nil, nil end)
 local function lastPane(cx)
     local pane = cx.session:focused()

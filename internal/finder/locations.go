@@ -1294,7 +1294,7 @@ func (p *picker) locationEnterAction() string {
 			if !p.locations.selected.includes(pane.Location) {
 				continue
 			}
-			if !pane.Shell() || pane.Agent != "" || pane.SessionID != "" {
+			if pane.Dead || pane.Agent != "" || pane.SessionID != "" {
 				return enterNew
 			}
 			found = true
@@ -1352,26 +1352,21 @@ func (p *picker) revealLocationSessions() {
 	p.recompute()
 }
 
-func (p *picker) focusShellTarget() bool {
+func (p *picker) focusTarget() bool {
 	dst := p.locations.selected.Location
-	// A shell might now host a Session, or a window might have moved. Don't
+	// A Target might now host a Session, or a window might have moved. Don't
 	// reinterpret the key as a launch or follow a replacement sidebar row.
 	if !p.refreshLocations() {
 		if !p.locations.unavailable {
-			p.notice = "Cannot verify the shell Target"
+			p.notice = "Cannot verify the Target"
 		}
 		return false
 	}
 	if p.locations.selected.Key() != dst.Key() || p.locationEnterAction() != enterFocus {
-		p.notice = "Target changed; select a shell-only Target to focus"
+		p.notice = "Target changed; select a live non-Session Target to focus"
 		return false
 	}
-	windows, ok := p.mx.(mux.WindowActions)
-	if !ok {
-		p.notice = "This multiplexer does not support focusing a Target"
-		return false
-	}
-	if _, err := windows.FocusLocation(dst); err != nil {
+	if _, err := mux.FocusLocation(p.mx, p.Inventory, dst); err != nil {
 		p.reportError("Focus target: ", err)
 		return false
 	}
@@ -1393,7 +1388,7 @@ func (p *picker) handleLocationKey(e ev) bool {
 		}
 		switch p.locationEnterAction() {
 		case enterFocus:
-			return p.focusShellTarget()
+			return p.focusTarget()
 		case enterNew:
 			return p.dispatch(keys.New)
 		}
