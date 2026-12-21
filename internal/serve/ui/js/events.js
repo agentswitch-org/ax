@@ -475,6 +475,7 @@ export async function boot() {
     S.authRequired = !!health.auth_required;
     S.authIdentity = health.identity || null;
     S.canLogout = !!health.can_logout;
+    S.updateNotice = health.update || null;
     if (!health.authenticated) {
       showAuthGate(health.auth_methods);
       return;

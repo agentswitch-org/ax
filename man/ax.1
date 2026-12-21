@@ -108,33 +108,50 @@ Display or install the embedded AgentSwitch operating guide for coding agents.
 Print the build version. JSON also reports the installation type and
 update eligibility.
 .TP
-.BI "ax update" " [--check | --rollback] [--host NAME] [--json]"
+.BI "ax update" " [--check | --rollback] [--host NAME | --all-hosts | --all] [--json]"
 .BI "" " [--version vX.Y.Z] [--require-attestation]"
-Install a newer stable release at a user-owned, unlinked
-.I ~/.local/bin/ax
-on macOS or Linux. For a configured SSH host the caller downloads and checks the
-archive locally. The recipient tests the staged executable before replacing the
-binary. Running processes keep their current version.
+Install a newer stable release for a user-owned standalone installation on
+macOS, Linux, or Windows (including custom
+.B AX_INSTALL_DIR
+and Windows side-by-side installs), delegate to Homebrew for cask installs,
+or update configured SSH hosts via
+.BR --host ,
+.BR --all-hosts ,
+or
+.BR --all .
+The caller downloads and verifies the archive against GitHub SHA-256 digests and
+.IR checksums.txt .
+The recipient tests the staged executable before replacing the binary
+atomically. Running processes keep their current version.
 .B --check
 compares versions without installing.
 .B --rollback
-restores the previous binary and prevents automatic reinstallation of the
-rejected release.
+restores the previous standalone binary and prevents automatic reinstallation of
+the rejected release.
 .B --require-attestation
-also verifies the release workflow with the caller's authenticated GitHub CLI.
+(or
+.B require_attestation = true
+in config) also verifies the release workflow with the caller's authenticated
+GitHub CLI.
 .PP
-Set top-level
-.B auto_update = true
-for this computer or
+Automatic local updates are enabled by default for standalone release builds
+(set top-level
+.B auto_update = false
+to disable, or
 .B auto_update_hosts = [\(dqhomelab\(dq]
-for selected SSH hosts. Both are off by default. Interactive picker startup on
-macOS and Linux checks in the background at most daily, requires attestations
-for installation and records results in
+to opt in SSH hosts). Interactive picker startup and
+.B ax serve
+check in the background at most daily (retrying hourly after errors), surface
+available updates in the TUI and Web Settings About view, and record results in
 .BR "ax log" .
+Package-managed release installs check daily for notices without running your
+package manager unattended.
 .PP
 .B ax update --channel canary --check
 compares the local build with master. Rebuild source installs from the desired
-revision. Use the original installer for Go, Windows and package-managed copies.
+revision. Use your package manager for system packages or
+.B go install
+for Go installs.
 .SH ENVIRONMENT
 .TP
 .B AX_CONFIG

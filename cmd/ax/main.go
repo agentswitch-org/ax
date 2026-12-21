@@ -502,8 +502,8 @@ func usage() {
                           inspect mux shortcuts or configure mux launchers
   ax log                  print the diagnostic log
   ax models update        refresh model prices and context sizes
-  ax update [--check | --rollback] [--host NAME] [--json]
-                          update a standalone release; ax update --help for channels and verification
+  ax update [--check | --rollback] [--host NAME | --all-hosts | --all] [--json]
+                          update standalone, Homebrew, or SSH releases; ax update --help for details
   ax version [--json]     print the build version and optional installation details
   ax <verb> ...           run an ax-<verb> executable from PATH
 

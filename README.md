@@ -53,26 +53,28 @@ Check `ax help` first. If it doesn't list `ax update`, use your original install
 ```sh
 ax version --json                  # How this copy was built and whether it can update itself
 ax update --check                  # Compare with the latest stable GitHub release
-ax update                          # Install a newer stable release
+ax update                          # Install a newer stable release (standalone or Homebrew)
 ax update --host homelab --check   # Inspect one configured SSH host
-ax update --host homelab --require-attestation
-ax update --rollback               # Restore the previous local binary
+ax update --all-hosts              # Update all configured SSH hosts
+ax update --all                    # Update this computer and all configured SSH hosts
+ax update --rollback               # Restore the previous local standalone binary
 ```
 
-Self-update works on standalone macOS and Linux releases (amd64 or arm64) installed directly at `~/.local/bin/ax`. The caller downloads the archive, checks its size, GitHub SHA-256 digest and `checksums.txt`, then sends it over SSH for a remote update. The destination checks the transfer and runs the staged binary before replacing `ax` atomically. No `sudo`, agent restart or remote GitHub access is needed. Use `--host NAME` with `--rollback` to restore a remote binary. Rollback keeps automatic updates from reinstalling that release.
+Self-update works on standalone macOS, Linux, and Windows releases (`amd64` or `arm64`) installed in a user-owned directory (`~/.local/bin/ax`, custom `AX_INSTALL_DIR`, or Windows `%LOCALAPPDATA%\ax\versions\`). On Homebrew cask installs (`agentswitch-org/ax/ax` or `ax-rc`), manual `ax update` delegates directly to `brew upgrade --cask`. For standalone and SSH installs, the caller downloads the archive, checks its size, GitHub SHA-256 digest and `checksums.txt`, and sends it over SSH when updating remote hosts. The destination verifies Go build metadata and runs the staged binary before replacing `ax` atomically. No `sudo`, agent restart, or remote GitHub access is needed. Use `--host NAME` or `--all-hosts` with `--rollback` to restore previous remote binaries. Rollback keeps automatic updates from reinstalling that release.
 
-Use `--version vX.Y.Z` to select a stable release or set `AX_RELEASE_TAG`. Neither permits a downgrade. Add `--json` for scripts. A check reads release metadata only; it doesn't verify a download.
+Use `--version vX.Y.Z` to select a stable release or set `AX_RELEASE_TAG`. Neither permits a downgrade. Add `--json` for scripts. Pass `--require-attestation` (or set `require_attestation = true`) to additionally verify GitHub workflow provenance via an authenticated `gh` CLI (`gh attestation verify`).
 
-**Automatic updates are off by default.** On macOS and Linux, put these top-level settings before any tables in `~/.config/ax/config.toml` to keep a development machine on source and update just one SSH host:
+**Automatic updates are enabled by default for standalone release builds.** Opening the interactive picker or running `ax serve` checks in the background at most once per day (retrying after 1 hour on transient errors), installs newer stable standalone releases automatically, and surfaces update notices in the TUI and Web Settings → About. Package-managed releases (such as Homebrew) check daily for notices without running your package manager unattended. Source and `go install` builds never self-update. Put these top-level settings before any tables in `~/.config/ax/config.toml` to customize or disable automatic updates:
 
 ```toml
-auto_update = false
-auto_update_hosts = ["homelab"]
+auto_update = true                 # Set false to disable automatic local updates
+auto_update_hosts = ["homelab"]    # Opt in specific configured SSH hosts
+require_attestation = false        # Set true to require `gh attestation verify`
 ```
 
-Set `auto_update = true` to include a local standalone release. Opening the interactive picker starts a background check at most once per day. See `ax log` for results. Automatic installs and `--require-attestation` require an authenticated GitHub CLI (`gh attestation verify`) on the **calling** computer. They skip installation unless GitHub verifies the archive against this repository's release workflow on `master` and a GitHub-hosted runner. `offline = true` or `AX_OFFLINE` disables network updates.
+See `ax log` for background update results. `offline = true` or `AX_OFFLINE` disables all network updates.
 
-**Other installations:** use `brew upgrade --cask agentswitch-org/ax/ax`, your package manager, the Windows installer or your original installation method. For a Go install, run `go install github.com/agentswitch-org/ax/cmd/ax@latest`. To track development, use `ax update --channel canary --check` to compare against `master`, then test and rebuild your checkout with `make build`. The updater never replaces these builds or follows a symlink to update a managed executable.
+**Other installations:** use your system package manager for `.deb`/`.rpm` packages, or `go install github.com/agentswitch-org/ax/cmd/ax@latest` for Go installs. To track development, use `ax update --channel canary --check` to compare against `master`, then test and rebuild your checkout with `make build`. The updater never overwrites source builds or follows a symlink to update a managed executable.
 
 ### Teach your coding agents to use `ax`
 
@@ -258,7 +260,7 @@ Use Tern directly to send input, interrupt, or close blocks. AX does not target 
 
 ### Bind `Ctrl-s a` in your multiplexer
 
-- **tmux**: source [`tmux/ax.tmux`](tmux/ax.tmux) in your `tmux.conf` (opens `ax` in a popup on `Ctrl-s a`).
+- **tmux**: source [`integrations/tmux/ax.tmux`](integrations/tmux/ax.tmux) in your `tmux.conf` (opens `ax` in a popup on `Ctrl-s a`).
 - **Tern**: run `ax bindings launcher tern` (see [Try Tern on macOS](#try-tern-on-macos)).
 - **Herdr TUI / Herdr Desktop**: run `ax bindings launcher herdr` or `ax bindings launcher herdr-app`.
 - **Zellij (0.46+)**: add to `keybinds` in `config.kdl`:
@@ -324,7 +326,9 @@ internal/harness/        Built-in harness adapters, launch/resume planning, tran
 internal/adopt/          Live process/pane reconciliation, footer sampling, ownership verification
 internal/adapter/        External JSON-RPC 2.0 stdio adapter protocol host
 internal/muxkeys/        Bidirectional multiplexer keybinding IR and translators
-examples/                Reference plugins (ax-adapter-sample, ax-mux-wezterm, ax-mux-desktop)
+adapters/                Reference plugins (ax-adapter-sample, ax-mux-wezterm, ax-mux-desktop)
+integrations/            Multiplexer helper scripts (tmux/ax.tmux, herdr/navigation.{lua,zsh})
+examples/deploy/         Deployment manifests (Kubernetes gateway, systemd worker)
 ```
 
 Read [AGENTS.md](AGENTS.md) before changing picker behavior, mux integrations, browser viewport invariants, or terminology.
@@ -348,7 +352,7 @@ Use URL-encoded `host%2Fid` (or `?host=<name>`) to address direct peer Sessions.
 
 ### External Adapters
 
-AgentSwitch supports opt-in external harness and multiplexer plugins over stdio JSON-RPC 2.0. See [ADAPTERS.md](ADAPTERS.md) for the v1 specification and validate plugins with `ax adapter check`, `ax adapter list`, and `ax adapter probe`. Reference plugins live under [`examples/`](examples/).
+AgentSwitch supports opt-in external harness and multiplexer plugins over stdio JSON-RPC 2.0. See [ADAPTERS.md](ADAPTERS.md) for the v1 specification and validate plugins with `ax adapter check`, `ax adapter list`, and `ax adapter probe`. Reference plugins live under [`adapters/`](adapters/).
 
 ---
 

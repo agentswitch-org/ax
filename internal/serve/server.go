@@ -34,6 +34,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/uistate"
+	"github.com/agentswitch-org/ax/internal/update"
 )
 
 //go:embed ui/index.html
@@ -457,6 +458,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	if authed {
 		resp["identity"] = id
+		if notice := update.Notice(); notice != nil {
+			resp["update"] = notice
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

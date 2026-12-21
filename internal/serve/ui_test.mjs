@@ -180,6 +180,10 @@ test("Settings distinguishes a server sign-in, device themes and About from conn
   assert.match(bd.innerHTML, /AgentSwitch[\s\S]*v1.2.3/);
   assert.match(bd.innerHTML, /example.org[\s\S]*Linux/);
   assert.doesNotMatch(bd.innerHTML, /Layer-3|gateway|relay|1-hop|config.toml/i);
+  S.updateNotice = { kind: "available", latest: "v1.3.0", message: "v1.3.0 available · run ax update" };
+  renderSettingsModal();
+  assert.match(bd.innerHTML, /<dt>Update<\/dt><dd>v1\.3\.0 available · run ax update<\/dd>/);
+  S.updateNotice = null;
 });
 
 test("New Session retries a timed-out check without using directory suggestions as a launch gate", async t => {

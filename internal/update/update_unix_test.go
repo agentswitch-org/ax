@@ -5,6 +5,8 @@ package update
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +20,7 @@ import (
 
 func put(t *testing.T, path, body string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -32,7 +34,8 @@ func fakeSSH(t *testing.T) (config.Config, string) {
 	t.Setenv("AX_CONFIG", filepath.Join(dir, "config.toml"))
 	t.Setenv("XDG_STATE_HOME", dir)
 	t.Setenv("FIXTURE", dir)
-	put(t, os.Getenv("AX_CONFIG"), `auto_update_hosts = ["lab", "lab", ""]
+	put(t, os.Getenv("AX_CONFIG"), `auto_update = false
+auto_update_hosts = ["lab", "lab", ""]
 [[host]]
 name = "lab"
 transport = "ssh -tt example"
@@ -78,7 +81,7 @@ func TestAutomaticChecksOnceAndNeverSendsToLegacy(t *testing.T) {
 	}
 }
 
-func TestSSHAutomaticRequiresProvenanceAndConfirmsInstalledCommand(t *testing.T) {
+func TestSSHAutomaticWorksWithoutGHAndEnforcesOptInAttestation(t *testing.T) {
 	cfg, dir := fakeSSH(t)
 	i := installed()
 	writeInfo := func(file string) {
@@ -98,6 +101,8 @@ func TestSSHAutomaticRequiresProvenanceAndConfirmsInstalledCommand(t *testing.T)
 	writeInfo("version")
 	i.Version = "v1.1.0"
 	writeInfo("next")
+
+	// With opt-in attestation enabled, missing or failing gh blocks transfer.
 	put(t, filepath.Join(dir, "gh"), `#!/bin/sh
 set -eu
 [ -f "$3" ]
@@ -106,16 +111,21 @@ shift 3
 [ "$*" = '--hostname github.com --repo agentswitch-org/ax --signer-workflow agentswitch-org/ax/.github/workflows/release.yml --source-ref refs/heads/master --deny-self-hosted-runners' ]
 [ -f "$FIXTURE/verified" ]
 `)
-	if _, err := run(t.Context(), client, cfg, opt); err == nil || !strings.Contains(err.Error(), "attestation") {
+	attestOpt := options{host: "lab", automatic: true, attest: true}
+	if _, err := run(t.Context(), client, cfg, attestOpt); err == nil || !strings.Contains(err.Error(), "attestation") {
 		t.Fatalf("failed attestation: %v", err)
 	}
 	path := filepath.Join(dir, "transfer")
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("unverified transfer")
 	}
-	put(t, filepath.Join(dir, "verified"), "")
+
+	// Default automatic update succeeds without gh (digest + checksums.txt + smoke).
+	if err := os.Remove(filepath.Join(dir, "gh")); err != nil {
+		t.Fatal(err)
+	}
 	if r, err := run(t.Context(), client, cfg, opt); err != nil || r.Status != "updated" || r.Current.Version != "v1.1.0" {
-		t.Fatalf("update: %+v %v", r, err)
+		t.Fatalf("default auto update without gh: %+v %v", r, err)
 	}
 	data, err := os.ReadFile(path)
 	header, body, ok := bytes.Cut(data, []byte{'\n'})
@@ -129,6 +139,81 @@ shift 3
 	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
 	if err != nil || strings.Count(string(calls), "--receive-update") != 1 || strings.Count(string(calls), "--json") != 5 {
 		t.Fatalf("unexpected SSH calls: %s %v", calls, err)
+	}
+}
+
+func TestBatchSSHUpdateSharesArchiveCache(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":/bin:/usr/bin")
+	t.Setenv("AX_OFFLINE", "")
+	t.Setenv("AX_RELEASE_TAG", "")
+	t.Setenv("AX_CONFIG", filepath.Join(dir, "config.toml"))
+	t.Setenv("XDG_STATE_HOME", dir)
+	t.Setenv("FIXTURE", dir)
+	put(t, os.Getenv("AX_CONFIG"), `
+[[host]]
+name = "one"
+transport = "ssh host-one"
+ax = "/home/test/.local/bin/ax"
+
+[[host]]
+name = "two"
+transport = "ssh host-two"
+ax = "/home/test/.local/bin/ax"
+`)
+	put(t, filepath.Join(dir, "ssh"), `#!/bin/sh
+set -eu
+host=""
+for a in "$@"; do
+  case "$a" in
+    host-one|host-two) host="$a";;
+  esac
+done
+for last do :; done
+case "$last" in
+  "'/home/test/.local/bin/ax' 'version' '--json'") cat "$FIXTURE/$host-version";;
+  "'/home/test/.local/bin/ax' '--receive-update'")
+    cat > /dev/null
+    cp "$FIXTURE/next" "$FIXTURE/$host-version"
+    printf '{"version":"v1.1.0"}' ;;
+  *) exit 13;;
+esac
+`)
+	old := installed()
+	next := installed()
+	next.Version = "v1.1.0"
+	for _, f := range []string{"host-one-version", "host-two-version"} {
+		if err := axdir.WriteJSON(filepath.Join(dir, f), old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := axdir.WriteJSON(filepath.Join(dir, "next"), next); err != nil {
+		t.Fatal(err)
+	}
+	payload := archive(t, "ax")
+	baseClient := releaseClient(t, payload, hash(payload))
+	dlCount := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, ".tar.gz") {
+			dlCount++
+		}
+		return baseClient.Transport.RoundTrip(req)
+	})}
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	code := runBatch(client, cfg, options{channel: "stable", allHosts: true, json: true}, &out, io.Discard)
+	if code != 0 {
+		t.Fatalf("batch exit %d: %s", code, out.String())
+	}
+	var br batchResult
+	if err := json.Unmarshal(out.Bytes(), &br); err != nil || !br.OK || len(br.Results) != 2 {
+		t.Fatalf("batch json: %v %s", err, out.String())
+	}
+	if dlCount != 1 {
+		t.Fatalf("archive downloaded %d times across 2 identical hosts, want 1", dlCount)
 	}
 }
 
@@ -150,7 +235,7 @@ transport = "ssh different"
 func TestStandaloneRequiresDirectPrivatePath(t *testing.T) {
 	home := t.TempDir()
 	path := filepath.Join(home, ".local", "bin", "ax")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	put(t, path, "fixture")
@@ -158,6 +243,25 @@ func TestStandaloneRequiresDirectPrivatePath(t *testing.T) {
 	if got := advice(i, path, path, home); (got == "") != (os.Geteuid() != 0) {
 		t.Fatalf("standalone: %q", got)
 	}
+	// Custom AX_INSTALL_DIR owned by the user is supported.
+	custom := filepath.Join(home, "bin", "ax")
+	if err := os.MkdirAll(filepath.Dir(custom), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, custom, "fixture")
+	if got := advice(i, custom, custom, home); (got == "") != (os.Geteuid() != 0) {
+		t.Fatalf("custom dir: %q", got)
+	}
+	// Symlinked $HOME ancestor works when the binary itself is not a symlink.
+	symHome := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(home, symHome); err != nil {
+		t.Fatal(err)
+	}
+	invokedViaSymHome := filepath.Join(symHome, ".local", "bin", "ax")
+	if got := advice(i, path, invokedViaSymHome, symHome); (got == "") != (os.Geteuid() != 0) {
+		t.Fatalf("symlinked home ancestor: %q", got)
+	}
+	// Direct symlink to the binary itself is still rejected.
 	link := filepath.Join(home, "other")
 	if err := os.Symlink(path, link); err != nil {
 		t.Fatal(err)
@@ -174,10 +278,19 @@ func TestStandaloneRequiresDirectPrivatePath(t *testing.T) {
 	if err := os.Remove(link + "2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(filepath.Dir(path), 0777); err != nil {
+	if err := os.Chmod(filepath.Dir(path), 0o777); err != nil {
 		t.Fatal(err)
 	}
 	if advice(i, path, path, home) == "" {
 		t.Fatal("accepted writable bin directory")
+	}
+
+	// Linux User Private Group parsing allows sole-user groups and rejects shared groups.
+	etcGroup := "root:x:0:\nstaff:x:20:alice,bob\nalice:x:1000:\nbob:x:1001:bob\nshared:x:1002:alice,carol\n"
+	if !groupEntryIsSoleUser(etcGroup, "alice", "alice") || !groupEntryIsSoleUser(etcGroup, "bob", "bob") {
+		t.Fatal("rejected valid user private group")
+	}
+	if groupEntryIsSoleUser(etcGroup, "staff", "alice") || groupEntryIsSoleUser(etcGroup, "shared", "shared") || groupEntryIsSoleUser(etcGroup, "missing", "missing") {
+		t.Fatal("accepted non-private group")
 	}
 }

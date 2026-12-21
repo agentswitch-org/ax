@@ -2,6 +2,7 @@ package update
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -30,7 +31,7 @@ func archive(t *testing.T, names ...string) []byte {
 	g := gzip.NewWriter(&buf)
 	tarw := tar.NewWriter(g)
 	for _, name := range names {
-		h := &tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0755, Size: 3}
+		h := &tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o755, Size: 3}
 		if name == "link" {
 			h.Name, h.Typeflag, h.Linkname, h.Size = "ax", tar.TypeSymlink, "other", 0
 		}
@@ -49,6 +50,35 @@ func archive(t *testing.T, names ...string) []byte {
 	return buf.Bytes()
 }
 
+func zipArchive(t *testing.T, entries ...struct {
+	name string
+	mode os.FileMode
+	body string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		h := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
+		mode := e.mode
+		if mode == 0 {
+			mode = 0o755
+		}
+		h.SetMode(mode)
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 type fixtures map[string][]byte
 
 func (f fixtures) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -59,9 +89,17 @@ func (f fixtures) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}, nil
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
 func releaseClient(t *testing.T, payload []byte, sum string) *http.Client {
 	t.Helper()
-	const name = "ax_1.1.0_linux_amd64.tar.gz"
+	return releaseClientFor(t, "ax_1.1.0_linux_amd64.tar.gz", payload, sum)
+}
+
+func releaseClientFor(t *testing.T, name string, payload []byte, sum string) *http.Client {
+	t.Helper()
 	const base = "https://github.com/" + repo + "/releases/download/v1.1.0/"
 	files := fixtures{base + name: payload, base + "checksums.txt": []byte(sum + "  " + name + "\n")}
 	var assets []map[string]any
@@ -109,6 +147,63 @@ func TestStableReleaseChecksEveryDigest(t *testing.T) {
 			break
 		}
 	}
+
+	// Windows targets fetch .zip archives and check digests identically.
+	winZip := zipArchive(t, struct {
+		name string
+		mode os.FileMode
+		body string
+	}{name: "ax.exe", body: "win"})
+	winClient := releaseClientFor(t, "ax_1.1.0_windows_amd64.zip", winZip, hash(winZip))
+	wr, err := getRelease(t.Context(), winClient, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	winInfo := Info{Protocol: 1, OS: "windows", Arch: "amd64", Distribution: "release", Version: "v1.0.0"}
+	if data, err := wr.download(t.Context(), winClient, winInfo, false); err != nil || !bytes.Equal(data, winZip) {
+		t.Fatalf("windows zip release: %v", err)
+	}
+}
+
+func TestRateLimitFallbackStillVerifiesChecksums(t *testing.T) {
+	payload := archive(t, "ax")
+	const name = "ax_1.1.0_linux_amd64.tar.gz"
+	const dlBase = webBase + "/releases/download/v1.1.0/"
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case api + "/releases/latest":
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("rate limited"))}, nil
+		case webBase + "/releases/latest":
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{webBase + "/releases/tag/v1.1.0"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		case dlBase + "checksums.txt":
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(hash(payload) + "  " + name + "\n"))}, nil
+		case dlBase + name:
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(payload))}, nil
+		default:
+			return nil, fmt.Errorf("unexpected request %s", req.URL)
+		}
+	})}
+	r, err := getRelease(t.Context(), client, "")
+	if err != nil || r.Tag != "v1.1.0" || !r.noAPIDigests {
+		t.Fatalf("fallback release: %+v %v", r, err)
+	}
+	data, err := r.download(t.Context(), client, installed(), false)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("fallback download: %v", err)
+	}
+	// Strip Authorization header on redirect and reject non-GitHub hosts.
+	req, _ := http.NewRequest(http.MethodGet, "https://objects.githubusercontent.com/asset", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	if err := githubClient().CheckRedirect(req, nil); err != nil {
+		t.Fatalf("objects.githubusercontent.com rejected: %v", err)
+	}
+	if req.Header.Get("Authorization") != "" {
+		t.Fatal("Authorization header leaked across redirect")
+	}
 }
 
 func TestRejectInvalidReleaseAndUnsafeArchive(t *testing.T) {
@@ -127,6 +222,32 @@ func TestRejectInvalidReleaseAndUnsafeArchive(t *testing.T) {
 			t.Errorf("accepted archive %v", names)
 		}
 	}
+	// Zip extraction rejects traversal, nested paths, symlinks, duplicates, empty bodies, and missing ax.exe.
+	validZip := zipArchive(t, struct {
+		name string
+		mode os.FileMode
+		body string
+	}{name: "ax.exe", body: "ok"})
+	var extracted bytes.Buffer
+	if err := extractZip(validZip, &extracted); err != nil || extracted.String() != "ok" {
+		t.Fatalf("valid zip failed: %v %q", err, extracted.String())
+	}
+	for _, entries := range [][]struct {
+		name string
+		mode os.FileMode
+		body string
+	}{
+		{{name: "README.md", body: "hi"}},
+		{{name: "../ax.exe", body: "bad"}},
+		{{name: "dir/ax.exe", body: "bad"}},
+		{{name: "ax.exe", body: ""}},
+		{{name: "ax.exe", mode: os.ModeSymlink | 0o777, body: "target"}},
+		{{name: "ax.exe", body: "a"}, {name: "ax.exe", body: "b"}},
+	} {
+		if err := extractZip(zipArchive(t, entries...), io.Discard); err == nil {
+			t.Errorf("accepted unsafe zip %+v", entries)
+		}
+	}
 	for _, url := range []string{"http://release-assets.githubusercontent.com/x", "https://other.example/x", "https://github.com.example/x"} {
 		req, _ := http.NewRequest(http.MethodGet, url, nil)
 		if githubClient().CheckRedirect(req, nil) == nil {
@@ -135,9 +256,41 @@ func TestRejectInvalidReleaseAndUnsafeArchive(t *testing.T) {
 	}
 }
 
+func TestWindowsPathAndLayoutHelpers(t *testing.T) {
+	localApp := `C:\Users\Alice\AppData\Local`
+	root, ok := windowsVersionsRoot(`C:\Users\Alice\AppData\Local\ax\versions\0.8.6\ax.exe`, localApp)
+	if !ok || root != `C:\Users\Alice\AppData\Local\ax\versions` {
+		t.Fatalf("windowsVersionsRoot valid: ok=%v root=%q", ok, root)
+	}
+	for _, bad := range []string{
+		`C:\Users\Alice\bin\ax.exe`,
+		`C:\Users\Alice\AppData\Local\ax\versions\0.8.6\sub\ax.exe`,
+		`C:\Users\Alice\AppData\Local\ax\versions\..\ax.exe`,
+		`C:\Users\Alice\AppData\Local\ax\versions\0.8.6\other.exe`,
+	} {
+		if _, ok := windowsVersionsRoot(bad, localApp); ok {
+			t.Errorf("accepted non-side-by-side path %q", bad)
+		}
+	}
+	gotPath := rewriteWindowsPath(
+		`C:\Windows\System32;C:\Users\Alice\AppData\Local\ax\versions\0.8.5;C:\Tools;C:\Users\Alice\AppData\Local\ax\versions\0.8.6\`,
+		`C:\Users\Alice\AppData\Local\ax\versions\0.8.6`,
+		`C:\Users\Alice\AppData\Local\ax\versions`,
+	)
+	wantPath := `C:\Users\Alice\AppData\Local\ax\versions\0.8.6;C:\Windows\System32;C:\Tools`
+	if gotPath != wantPath {
+		t.Fatalf("rewriteWindowsPath = %q, want %q", gotPath, wantPath)
+	}
+	if !windowsForbiddenDir(`C:\Program Files\ax\ax.exe`, []string{`C:\Program Files`}) ||
+		!windowsForbiddenDir(`C:\Users\Alice\scoop\shims\ax.exe`, nil) ||
+		windowsForbiddenDir(`C:\Users\Alice\AppData\Local\ax\versions\0.8.6\ax.exe`, []string{`C:\Windows`, `C:\Program Files`}) {
+		t.Fatal("windowsForbiddenDir classification wrong")
+	}
+}
+
 func TestReplacementRollbackAndFailureAtomicity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ax")
-	if err := os.WriteFile(path, []byte("old"), 0755); err != nil {
+	if err := os.WriteFile(path, []byte("old"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	payload := archive(t, "ax")
@@ -170,7 +323,7 @@ func TestReplacementRollbackAndFailureAtomicity(t *testing.T) {
 			t.Fatalf("unsafe replacement: %+v", bad)
 		}
 	}
-	lock, err := os.OpenFile(path+".update-lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(path+".update-lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,21 +342,104 @@ func TestReplacementRollbackAndFailureAtomicity(t *testing.T) {
 	}
 	i.Version = "v1.1.0"
 	back := transfer{From: i, Rollback: true}
-	if err := os.WriteFile(path+".previous", []byte("bad"), 0600); err != nil {
+	if err := os.WriteFile(path+".previous", []byte("bad"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if applyTest(back) == nil || verify(t.Context(), path, i.Version) != nil {
 		t.Fatal("corrupt rollback accepted")
 	}
-	if err := os.WriteFile(path+".previous", []byte("old"), 0600); err != nil {
+	if err := os.WriteFile(path+".previous", []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := applyTest(back); err != nil {
 		t.Fatal(err)
 	}
 	var held string
-	if verify(t.Context(), path, "v1.0.0") != nil || axdir.ReadJSON(path+".update-hold", &held) != nil || held != "v1.1.0" {
+	if verify(t.Context(), path, "v1.0.0") != nil || axdir.ReadJSON(holdPathFor(path), &held) != nil || held != "v1.1.0" {
 		t.Fatalf("rollback did not hold release: %q", held)
+	}
+}
+
+func TestHomebrewCheckAndDelegation(t *testing.T) {
+	origBrew, origProbe := runBrewUpgrade, probeLocalAX
+	t.Cleanup(func() { runBrewUpgrade, probeLocalAX = origBrew, origProbe })
+
+	brewInfo := Info{Protocol: 1, OS: "darwin", Arch: "arm64", Distribution: "release", Version: "v1.0.0", ManagedBy: "homebrew"}
+	if msg, mgr := inspectInstall(brewInfo, "/opt/homebrew/Caskroom/ax/1.0.0/ax", "/opt/homebrew/bin/ax", "/Users/alice"); mgr != "homebrew" || !strings.Contains(msg, "ax update") {
+		t.Fatalf("homebrew detection: %q %q", msg, mgr)
+	}
+	if _, mgr := inspectInstall(brewInfo, "/opt/homebrew/Caskroom/ax-rc/1.0.0/ax", "/opt/homebrew/bin/ax", "/Users/alice"); mgr != "homebrew-rc" {
+		t.Fatalf("homebrew-rc detection: %q", mgr)
+	}
+
+	client := releaseClient(t, archive(t, "ax"), hash(archive(t, "ax")))
+	brewCalled := ""
+	runBrewUpgrade = func(_ context.Context, cask string, _ io.Writer) error {
+		brewCalled = cask
+		return nil
+	}
+	probeLocalAX = func(context.Context) (Info, error) {
+		return Info{Protocol: 1, Version: "v1.1.0", Distribution: "release"}, nil
+	}
+
+	// Automatic check must NOT invoke brew.
+	r, err := runHomebrew(t.Context(), client, brewInfo, options{channel: "stable", automatic: true})
+	if err != nil || r.Status != "available" || brewCalled != "" {
+		t.Fatalf("auto homebrew check: %+v err=%v brew=%q", r, err, brewCalled)
+	}
+	// Manual check reports available without invoking brew.
+	r, err = runHomebrew(t.Context(), client, brewInfo, options{channel: "stable", check: true})
+	if err != nil || r.Status != "available" || brewCalled != "" {
+		t.Fatalf("manual homebrew check: %+v err=%v brew=%q", r, err, brewCalled)
+	}
+	// Manual upgrade delegates to brew upgrade --cask agentswitch-org/ax/ax.
+	r, err = runHomebrew(t.Context(), client, brewInfo, options{channel: "stable"})
+	if err != nil || r.Status != "updated" || r.Current.Version != "v1.1.0" || brewCalled != "agentswitch-org/ax/ax" {
+		t.Fatalf("manual homebrew upgrade: %+v err=%v brew=%q", r, err, brewCalled)
+	}
+	// Rejects unsupported flags on Homebrew.
+	if _, err := runHomebrew(t.Context(), client, brewInfo, options{rollback: true}); err == nil {
+		t.Fatal("accepted --rollback on Homebrew")
+	}
+	if _, err := runHomebrew(t.Context(), client, brewInfo, options{tag: "v1.1.0"}); err == nil {
+		t.Fatal("accepted --version on Homebrew")
+	}
+}
+
+func TestUpdateNoticeAndBackoff(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_OFFLINE", "")
+	rel := installed()
+	src := Info{Protocol: 1, OS: "linux", Arch: "amd64", Distribution: "source", Version: "v1.0.0"}
+
+	if n := noticeFor(src, Status{Latest: "v1.1.0"}); n != nil {
+		t.Fatalf("source build got notice: %+v", n)
+	}
+	if n := noticeFor(rel, Status{Latest: "v1.1.0"}); n == nil || n.Kind != "available" || !strings.Contains(n.Message, "v1.1.0") {
+		t.Fatalf("available notice: %+v", n)
+	}
+	if n := noticeFor(rel, Status{Installed: "v1.1.0", Latest: "v1.1.0"}); n == nil || n.Kind != "updated" || !strings.Contains(n.Message, "restart") {
+		t.Fatalf("updated notice: %+v", n)
+	}
+	paused := rel
+	paused.Paused = "v1.1.0"
+	if n := noticeFor(paused, Status{Latest: "v1.1.0"}); n != nil {
+		t.Fatalf("rolled-back release got notice: %+v", n)
+	}
+
+	now := time.Now()
+	if err := SaveStatus(Status{CheckedAt: now, State: "error", Message: "offline"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{}
+	if due(cfg, now.Add(30*time.Minute)) || !due(cfg, now.Add(65*time.Minute)) {
+		t.Fatal("error retry backoff should wait 1 hour")
+	}
+	if err := SaveStatus(Status{CheckedAt: now, State: "current"}); err != nil {
+		t.Fatal(err)
+	}
+	if due(cfg, now.Add(12*time.Hour)) || !due(cfg, now.Add(25*time.Hour)) {
+		t.Fatal("normal cadence should wait 24 hours")
 	}
 }
 
@@ -229,8 +465,20 @@ func TestUpdatePolicy(t *testing.T) {
 	t.Setenv("AX_RELEASE_TAG", "")
 	cfg := config.Config{}
 	now := time.Now()
+	// Local auto-update is enabled by default for release builds.
+	if !due(cfg, now) {
+		t.Fatal("expected auto-update due by default")
+	}
+	if autoTargetsConfigured(cfg, Info{Distribution: "source", Version: "v1.0.0"}) {
+		t.Fatal("source build with no hosts must not run auto-update")
+	}
+	if !autoTargetsConfigured(cfg, installed()) {
+		t.Fatal("release build must be eligible for auto-update by default")
+	}
+	off := false
+	cfg.AutoUpdate = &off
 	if due(cfg, now) {
-		t.Fatal("enabled by default")
+		t.Fatal("auto_update = false ignored")
 	}
 	cfg.AutoUpdateHosts = []string{"demo"}
 	if !due(cfg, now) {
@@ -240,7 +488,7 @@ func TestUpdatePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if due(cfg, now.Add(time.Hour)) || !due(cfg, now.Add(25*time.Hour)) {
-		t.Fatal("automatic cadence")
+		t.Fatal("automatic cadence with legacy stamp")
 	}
 	cfg.Offline = true
 	if due(cfg, now.Add(25*time.Hour)) {
@@ -254,7 +502,18 @@ func TestUpdatePolicy(t *testing.T) {
 	if due(cfg, now.Add(25*time.Hour)) {
 		t.Fatal("ignored AX_OFFLINE")
 	}
-	for _, args := range [][]string{{"--host="}, {"--host", "--rollback"}, {"--check", "--rollback"}, {"--channel", "canary"}, {"--version", "v1.0.0-rc.1"}, {"--host", "peer", "extra"}} {
+	for _, args := range [][]string{
+		{"--host="},
+		{"--host", "--rollback"},
+		{"--host", "a", "--all"},
+		{"--host", "a", "--all-hosts"},
+		{"--all", "--all-hosts"},
+		{"--check", "--rollback"},
+		{"--channel", "canary"},
+		{"--channel", "canary", "--check", "--all"},
+		{"--version", "v1.0.0-rc.1"},
+		{"--host", "peer", "extra"},
+	} {
 		if code := Run(args, io.Discard, io.Discard); code != 2 {
 			t.Errorf("%v exited %d", args, code)
 		}

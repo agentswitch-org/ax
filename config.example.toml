@@ -5,11 +5,12 @@ mouse = true
 popup_vim = true
 mux_binding_history = true
 
-# Once a day on interactive picker start, install newer stable releases for
-# selected standalone installs. Requires gh attestation verify on this computer.
-# Local and SSH updates are independent. Neither is enabled by default.
-# auto_update = false
+# Automatic daily updates are enabled by default for standalone release builds
+# (checked on interactive picker start and periodically while `ax serve` runs).
+# Source, Go, and package-manager installs are never overwritten automatically.
+# auto_update = true
 # auto_update_hosts = ["homelab"]
+# require_attestation = false      # Require `gh attestation verify` before installing
 
 # Aggregate live Targets across every active local multiplexer (tmux, Herdr TUI,
 # Herdr Desktop, Zellij, the current Tern window, and enabled external mux adapters). Press X in the TUI

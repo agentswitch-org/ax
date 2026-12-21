@@ -25,6 +25,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/search"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/update"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/google/uuid"
 )
@@ -1135,6 +1136,11 @@ func (p *picker) applyInitialLoad(v View, recordOpen bool) {
 	p.selCol = max(0, p.sortCol)
 
 	p.updateUnread(recordOpen, nil)
+	if p.notice == "" {
+		if n := update.Notice(); n != nil {
+			p.notice = view.ANSI("1;36", "↑ ") + view.ANSI("2", n.Message)
+		}
+	}
 	if recordOpen {
 		p.saveCurrentPrefs()
 	}

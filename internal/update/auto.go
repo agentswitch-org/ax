@@ -5,8 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
-	"slices"
 	"strings"
 	"time"
 
@@ -15,10 +13,11 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
-// One short-lived process for an opted-in interactive picker. Never start a
-// second picker, wait for the network on the input loop, or write to the TTY.
+// Start spawns one short-lived detached updater process when a check is due.
+// Never blocks the interactive picker, never writes to the TTY, and skips
+// source/dev builds unless remote auto_update_hosts are configured.
 func Start(cfg config.Config) {
-	if runtime.GOOS == "windows" || !due(cfg, time.Now()) {
+	if !autoTargetsConfigured(cfg, Current()) || !due(cfg, time.Now()) {
 		return
 	}
 	exe, err := os.Executable()
@@ -32,12 +31,67 @@ func Start(cfg config.Config) {
 	}
 }
 
-func due(cfg config.Config, now time.Time) bool {
-	if offline(cfg) || (!cfg.AutoUpdate && len(cfg.AutoUpdateHosts) == 0) {
+// StartLoop periodically triggers background update checks for long-running
+// `ax serve` processes until ctx is canceled.
+func StartLoop(ctx context.Context, cfg config.Config) {
+	if !autoTargetsConfigured(cfg, Current()) {
+		return
+	}
+	go func() {
+		// Delay briefly so startup I/O and initial snapshot stay snappy.
+		initial := time.NewTimer(5 * time.Second)
+		defer initial.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-initial.C:
+			Start(cfg)
+		}
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if latestCfg, err := config.Load(); err == nil {
+					Start(latestCfg)
+				} else {
+					Start(cfg)
+				}
+			}
+		}
+	}()
+}
+
+func autoTargetsConfigured(cfg config.Config, cur Info) bool {
+	if offline(cfg) {
 		return false
 	}
-	fi, err := os.Stat(axdir.StatePath("update-check"))
-	return os.IsNotExist(err) || err == nil && now.Sub(fi.ModTime()) >= 24*time.Hour
+	if cfg.AutoUpdateOn() && cur.Distribution == "release" && stable(cur.Version) {
+		return true
+	}
+	for _, host := range cfg.AutoUpdateHosts {
+		if strings.TrimSpace(host) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func due(cfg config.Config, now time.Time) bool {
+	if offline(cfg) || (!cfg.AutoUpdateOn() && len(cfg.AutoUpdateHosts) == 0) {
+		return false
+	}
+	checkedAt, state, ok := lastCheckTime()
+	if !ok {
+		return true
+	}
+	interval := checkInterval
+	if state == "error" {
+		interval = retryInterval
+	}
+	return now.Sub(checkedAt) >= interval
 }
 
 func Automatic() {
@@ -45,7 +99,7 @@ func Automatic() {
 	if err != nil || !due(cfg, time.Now()) {
 		return
 	}
-	lock, err := os.OpenFile(filepath.Join(axdir.State(), "update-check.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(axdir.State(), "update-check.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		axlog.Printf("automatic update: cannot open lock: %v", err)
 		return
@@ -54,25 +108,54 @@ func Automatic() {
 	if axdir.Lock(lock, false) != nil || !due(cfg, time.Now()) {
 		return
 	}
-	if err := axdir.WriteFileAtomic(axdir.StatePath("update-check"), nil, 0600); err != nil {
+	// Record attempt timestamp upfront so crashes or host-only runs still
+	// respect the daily cadence.
+	prev, _ := LoadStatus()
+	prev.CheckedAt = time.Now().UTC()
+	if err := SaveStatus(prev); err != nil {
 		axlog.Printf("automatic update: cannot record attempt: %v", err)
 		return
 	}
-	var targets []string
-	if cfg.AutoUpdate && Current().supported() {
-		targets = append(targets, "")
+
+	cur := Current()
+	type autoTarget struct {
+		host      string
+		checkOnly bool
 	}
+	var targets []autoTarget
+	if cfg.AutoUpdateOn() && cur.Distribution == "release" && stable(cur.Version) {
+		// Standalone installs update automatically; package-managed release
+		// installs (Homebrew, deb/rpm, mise) check daily so UI notices stay
+		// fresh without silently invoking external package managers.
+		targets = append(targets, autoTarget{host: "", checkOnly: !cur.supported()})
+	}
+	seenHosts := map[string]bool{}
 	for _, host := range cfg.AutoUpdateHosts {
-		if strings.TrimSpace(host) != "" && !slices.Contains(targets, host) {
-			targets = append(targets, host)
+		host = strings.TrimSpace(host)
+		if host != "" && !seenHosts[host] {
+			seenHosts[host] = true
+			targets = append(targets, autoTarget{host: host})
 		}
 	}
+	if len(targets) == 0 {
+		return
+	}
+
 	client := githubClient()
+	cache := map[string][]byte{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	for _, name := range targets {
+	for _, target := range targets {
 		child, stop := context.WithTimeout(ctx, timeout)
-		r, err := run(child, client, cfg, options{host: name, channel: "stable", automatic: true})
+		opt := options{
+			host:      target.host,
+			channel:   "stable",
+			check:     target.checkOnly,
+			attest:    cfg.RequireAttestation,
+			automatic: true,
+			cache:     cache,
+		}
+		r, err := run(child, client, cfg, opt)
 		stop()
 		if err != nil {
 			axlog.Printf("automatic update %q: %v", r.Host, err)
@@ -83,4 +166,20 @@ func Automatic() {
 			return
 		}
 	}
+}
+
+func configuredSSHHosts(cfg config.Config) []config.Host {
+	var out []config.Host
+	seen := map[string]bool{}
+	for _, h := range cfg.Hosts {
+		if h.Name == "" || seen[h.Name] {
+			continue
+		}
+		if _, ssh, err := h.TransportFields(false); err != nil || !ssh {
+			continue
+		}
+		seen[h.Name] = true
+		out = append(out, h)
+	}
+	return out
 }

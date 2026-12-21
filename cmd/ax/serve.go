@@ -22,6 +22,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/serve"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/update"
 	"golang.org/x/term"
 )
 
@@ -385,6 +386,7 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	update.StartLoop(ctx, cfg)
 
 	var (
 		metricsLn  net.Listener

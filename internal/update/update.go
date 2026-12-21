@@ -20,14 +20,16 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = `ax update [--check | --rollback] [--host NAME] [--json]
+const usage = `ax update [--check | --rollback] [--host NAME | --all-hosts | --all] [--json]
           [--version vX.Y.Z] [--require-attestation]
 ax update --channel canary --check [--json]
 
-Stable: update a standalone ~/.local/bin/ax release on this computer or one
-configured SSH host. The caller downloads and verifies the archive. Never
-installs over source builds or package managers. --rollback restores the last
-binary without downloading. --require-attestation also checks GitHub provenance.
+Stable: update a standalone release on this computer (Unix or Windows), a
+Homebrew cask installation, or configured SSH hosts (--host, --all-hosts, --all).
+The caller downloads and verifies the archive against GitHub SHA-256 digests and
+checksums.txt. Never overwrites source builds or Go installs. --rollback restores
+the previous standalone binary without downloading. --require-attestation also
+verifies GitHub provenance via gh attestation verify.
 Canary: compare a development checkout build to master; rebuild from source.
 `
 
@@ -36,7 +38,9 @@ const timeout = 2 * time.Minute
 type options struct {
 	host, channel, tag                       string
 	check, rollback, json, attest, automatic bool
+	all, allHosts                            bool
 	progress                                 io.Writer
+	cache                                    map[string][]byte
 }
 
 func (o options) report(format string, args ...any) {
@@ -54,12 +58,19 @@ type result struct {
 	Message string `json:"message"`
 }
 
+type batchResult struct {
+	OK      bool     `json:"ok"`
+	Results []result `json:"results"`
+}
+
 func Run(args []string, stdout, stderr io.Writer) int {
 	var opt options
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
 	fs.StringVar(&opt.host, "host", "", "")
+	fs.BoolVar(&opt.allHosts, "all-hosts", false, "")
+	fs.BoolVar(&opt.all, "all", false, "")
 	fs.StringVar(&opt.channel, "channel", "stable", "")
 	fs.StringVar(&opt.tag, "version", "", "")
 	fs.BoolVar(&opt.check, "check", false, "")
@@ -74,30 +85,55 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	invalid := false
+	hostSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "host":
+			hostSet = true
 			invalid = invalid || strings.TrimSpace(opt.host) == "" || strings.HasPrefix(opt.host, "-") || hosts.ValidateName(opt.host) != nil
 		case "version":
 			invalid = invalid || !stable(opt.tag)
 		}
 	})
-	if invalid || fs.NArg() != 0 || opt.check && (opt.rollback || opt.attest) || opt.rollback && (opt.tag != "" || opt.attest) ||
-		(opt.channel != "stable" && !(opt.channel == "canary" && opt.check && opt.host == "" && opt.tag == "" && !opt.attest)) {
+	targetCount := 0
+	if hostSet {
+		targetCount++
+	}
+	if opt.allHosts {
+		targetCount++
+	}
+	if opt.all {
+		targetCount++
+	}
+	if invalid || fs.NArg() != 0 || targetCount > 1 ||
+		opt.check && (opt.rollback || opt.attest) ||
+		opt.rollback && (opt.tag != "" || opt.attest) ||
+		(opt.channel != "stable" && !(opt.channel == "canary" && opt.check && targetCount == 0 && opt.tag == "" && !opt.attest)) {
 		fs.Usage()
 		return 2
 	}
 	cfg, err := config.Load()
-	var r result
-	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		if !opt.json {
-			opt.progress = stderr
-			opt.report("Checking installation…")
-		}
-		r, err = run(ctx, githubClient(), cfg, opt)
+	if err != nil {
+		return emitSingleResult(opt, result{Host: "local", Channel: opt.channel}, err, stdout, stderr)
 	}
+	if cfg.RequireAttestation && !opt.check && !opt.rollback {
+		opt.attest = true
+	}
+	client := githubClient()
+	if !opt.json {
+		opt.progress = stderr
+	}
+	if opt.all || opt.allHosts {
+		return runBatch(client, cfg, opt, stdout, stderr)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	opt.report("Checking installation…")
+	r, err := run(ctx, client, cfg, opt)
+	return emitSingleResult(opt, r, err, stdout, stderr)
+}
+
+func emitSingleResult(opt options, r result, err error, stdout, stderr io.Writer) int {
 	if err != nil {
 		r.Status, r.Message = "error", err.Error()
 	}
@@ -116,19 +152,81 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runBatch(client *http.Client, cfg config.Config, opt options, stdout, stderr io.Writer) int {
+	var targets []string
+	if opt.all {
+		targets = append(targets, "")
+	}
+	for _, h := range configuredSSHHosts(cfg) {
+		targets = append(targets, h.Name)
+	}
+	if len(targets) == 0 {
+		err := errors.New("no configured SSH hosts found in config.toml")
+		if opt.json {
+			_ = json.NewEncoder(stdout).Encode(batchResult{OK: false, Results: []result{{Host: "hosts", Channel: opt.channel, Status: "error", Message: err.Error()}}})
+		} else {
+			fmt.Fprintln(stderr, "ax update:", err)
+		}
+		return 1
+	}
+	cache := map[string][]byte{}
+	var results []result
+	ok := true
+	for _, host := range targets {
+		label := host
+		if label == "" {
+			label = "local"
+		}
+		opt.report("Checking %s…", label)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		targetOpt := opt
+		targetOpt.host = host
+		targetOpt.all = false
+		targetOpt.allHosts = false
+		targetOpt.cache = cache
+		r, err := run(ctx, client, cfg, targetOpt)
+		cancel()
+		if err != nil {
+			ok = false
+			r.Status, r.Message = "error", err.Error()
+		}
+		results = append(results, r)
+		if !opt.json {
+			if err != nil {
+				fmt.Fprintf(stderr, "ax update (%s): %v\n", r.Host, err)
+			} else {
+				fmt.Fprintf(stdout, "%s: %s\n", r.Host, r.Message)
+			}
+		}
+	}
+	if opt.json {
+		if e := json.NewEncoder(stdout).Encode(batchResult{OK: ok, Results: results}); e != nil {
+			return 1
+		}
+	}
+	if !ok {
+		return 1
+	}
+	return 0
+}
+
 func offline(cfg config.Config) bool { return cfg.Offline || os.Getenv("AX_OFFLINE") != "" }
 
-func run(ctx context.Context, client *http.Client, cfg config.Config, opt options) (result, error) {
-	r := result{Host: "local", Channel: opt.channel}
+func run(ctx context.Context, client *http.Client, cfg config.Config, opt options) (r result, err error) {
+	r = result{Host: "local", Channel: opt.channel}
 	if offline(cfg) && (!opt.rollback || opt.host != "") {
 		return r, errors.New("offline mode is on; no network request made")
 	}
 	var h config.Host
 	if opt.host == "" {
 		r.Current = Current()
+		defer func() {
+			if opt.channel == "stable" {
+				recordLocalResult(r.Current, r, err)
+			}
+		}()
 	} else {
 		r.Host = opt.host
-		var err error
 		h, err = sshHost(cfg, opt.host)
 		if err != nil {
 			return r, err
@@ -156,6 +254,9 @@ func run(ctx context.Context, client *http.Client, cfg config.Config, opt option
 			r.Status, r.Message = "current", "already at master "+head.SHA[:12]
 		}
 		return r, nil
+	}
+	if opt.host == "" && i.homebrew() {
+		return runHomebrew(ctx, client, i, opt)
 	}
 	if !i.supported() && !opt.check {
 		if i.Advice == "" {
@@ -195,15 +296,23 @@ func run(ctx context.Context, client *http.Client, cfg config.Config, opt option
 			r.Status = "available"
 			return r, nil
 		}
-		opt.report("Downloading and verifying %s for %s/%s…", rel.Tag, i.OS, i.Arch)
-		data, err = rel.download(ctx, client, i, opt.attest || opt.automatic)
-		if err != nil {
-			return r, err
+		cacheKey := fmt.Sprintf("%s/%s/%s/%t", rel.Tag, i.OS, i.Arch, opt.attest)
+		if opt.cache != nil {
+			data = opt.cache[cacheKey]
+		}
+		if len(data) == 0 {
+			opt.report("Downloading and verifying %s for %s/%s…", rel.Tag, i.OS, i.Arch)
+			data, err = rel.download(ctx, client, i, opt.attest)
+			if err != nil {
+				return r, err
+			}
+			if opt.cache != nil {
+				opt.cache[cacheKey] = data
+			}
 		}
 		req.To, req.Digest, req.Size = rel.Tag, hash(data), len(data)
 	}
 	var version string
-	var err error
 	if opt.rollback {
 		opt.report("Restoring the previous binary on %s…", r.Host)
 	} else {
@@ -227,6 +336,48 @@ func run(ctx context.Context, client *http.Client, cfg config.Config, opt option
 		r.Current.Paused = i.Version
 	}
 	r.Message = fmt.Sprintf("%s → %s. New launches use this version; running processes were not restarted.", i.Version, version)
+	return r, nil
+}
+
+func runHomebrew(ctx context.Context, client *http.Client, i Info, opt options) (result, error) {
+	r := result{Host: "local", Channel: opt.channel, Current: i}
+	cask := brewCaskName(i.ManagedBy)
+	if opt.rollback {
+		return r, fmt.Errorf("Homebrew cask installs do not support --rollback; manage versions via Homebrew")
+	}
+	if opt.tag != "" || opt.attest {
+		return r, fmt.Errorf("Homebrew cask installs upgrade via %q and do not support --version or --require-attestation", "brew upgrade --cask "+cask)
+	}
+	rel, err := getRelease(ctx, client, "")
+	if err != nil {
+		return r, err
+	}
+	r.Latest = rel.Tag
+	r.Message = fmt.Sprintf("installed %s; stable %s", i.Version, rel.Tag)
+	if stable(i.Version) && semver.Compare(rel.Tag, i.Version) <= 0 {
+		r.Status = "current"
+		if rel.Tag != i.Version {
+			r.Status, r.Message = "ahead", r.Message+". Not downgrading."
+		}
+		return r, nil
+	}
+	if opt.check || opt.automatic {
+		r.Status = "available"
+		r.Message = fmt.Sprintf("installed %s; stable %s; run ax update (or brew upgrade --cask %s)", i.Version, rel.Tag, cask)
+		return r, nil
+	}
+	opt.report("Upgrading Homebrew cask %s…", cask)
+	if err := runBrewUpgrade(ctx, cask, opt.progress); err != nil {
+		return r, err
+	}
+	newVersion := rel.Tag
+	if updated, probeErr := probeLocalAX(ctx); probeErr == nil && updated.Version != "" {
+		newVersion = updated.Version
+	}
+	r.Status = "updated"
+	r.Current.Version = newVersion
+	r.Current.Commit = ""
+	r.Message = fmt.Sprintf("%s → %s via Homebrew (%s). New launches use this version; running processes were not restarted.", i.Version, newVersion, cask)
 	return r, nil
 }
 

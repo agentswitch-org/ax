@@ -483,3 +483,21 @@ read_only_users = ["viewer@example.com"]
 		})
 	}
 }
+
+func TestAutoUpdateConfigDefaultsAndOverrides(t *testing.T) {
+	if !Default().AutoUpdateOn() {
+		t.Fatal("default AutoUpdateOn() = false, want true")
+	}
+	p := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(p, []byte("auto_stores=false\nauto_update = false\nrequire_attestation = true\nauto_update_hosts = [\"lab\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", p)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.AutoUpdateOn() || !cfg.RequireAttestation || len(cfg.AutoUpdateHosts) != 1 || cfg.AutoUpdateHosts[0] != "lab" {
+		t.Fatalf("unexpected update config: auto=%v attest=%v hosts=%v", cfg.AutoUpdateOn(), cfg.RequireAttestation, cfg.AutoUpdateHosts)
+	}
+}

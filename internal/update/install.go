@@ -31,23 +31,28 @@ type Info struct {
 	OS           string `json:"os"`
 	Arch         string `json:"arch"`
 	Distribution string `json:"distribution"`
+	ManagedBy    string `json:"managed_by,omitempty"`
 	Advice       string `json:"advice,omitempty"`
 	Paused       string `json:"paused,omitempty"`
 }
 
 func (i Info) supported() bool {
 	return i.Protocol == 1 && i.Distribution == "release" && stable(i.Version) && i.Advice == "" &&
-		(i.OS == "linux" || i.OS == "darwin") && (i.Arch == "amd64" || i.Arch == "arm64")
+		(i.OS == "linux" || i.OS == "darwin" || i.OS == "windows") && (i.Arch == "amd64" || i.Arch == "arm64")
+}
+
+func (i Info) homebrew() bool {
+	return i.Protocol == 1 && i.Distribution == "release" && (i.ManagedBy == "homebrew" || i.ManagedBy == "homebrew-rc")
 }
 
 func Current() Info {
 	i := Info{Protocol: 1, Version: build.Display(), Commit: build.Commit, Distribution: build.Distribution, OS: runtime.GOOS, Arch: runtime.GOARCH}
 	path, _ := os.Executable()
 	home, _ := os.UserHomeDir()
-	i.Advice = advice(i, path, os.Args[0], home)
+	i.Advice, i.ManagedBy = inspectInstall(i, path, os.Args[0], home)
 	if i.supported() {
 		var hold string
-		if axdir.ReadJSON(path+".update-hold", &hold) == nil && stable(hold) {
+		if axdir.ReadJSON(holdPathFor(path), &hold) == nil && stable(hold) {
 			i.Paused = hold
 		}
 	}
@@ -55,30 +60,54 @@ func Current() Info {
 }
 
 func advice(i Info, path, invoked, home string) string {
-	switch {
-	case i.Distribution == "go":
-		return "Go install: run go install github.com/agentswitch-org/ax/cmd/ax@latest"
-	case i.Distribution != "release":
-		return "source build: rebuild with make build from the desired revision; ax will not replace it"
-	case i.OS == "windows":
-		return "Windows: use the official side-by-side installer or your package manager"
-	case strings.Contains(path, "/Caskroom/") || strings.Contains(path, "/Cellar/"):
-		return "Homebrew: run brew upgrade --cask agentswitch-org/ax/ax"
-	case strings.Contains(path, "/mise/") || strings.Contains(invoked, "/mise/"):
-		return "mise: update with mise or the original installation method"
-	case i.OS != "linux" && i.OS != "darwin" || i.Arch != "amd64" && i.Arch != "arm64":
-		return "no supported standalone archive; build from source"
-	case !stable(i.Version):
-		return "non-stable build: use the original installation method"
+	msg, _ := inspectInstall(i, path, invoked, home)
+	return msg
+}
+
+func invokedMatches(path, invoked string) bool {
+	if path == "" || invoked == "" {
+		return false
 	}
 	actual, err := exec.LookPath(invoked)
-	if err == nil {
-		actual, err = filepath.Abs(actual)
+	if err != nil {
+		return false
 	}
-	if err != nil || actual != path || !filepath.IsAbs(home) || path != filepath.Join(home, ".local", "bin", "ax") || !owned(path, home) {
-		return "use the original installer or package manager; self-update requires a user-owned, non-linked ~/.local/bin/ax release"
+	actual, err = filepath.Abs(actual)
+	if err != nil {
+		return false
 	}
-	return ""
+	fiActual, err := os.Lstat(actual)
+	if err != nil || fiActual.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	fiPath, err := os.Lstat(path)
+	if err != nil || fiPath.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	return os.SameFile(fiActual, fiPath)
+}
+
+func inspectInstall(i Info, path, invoked, home string) (string, string) {
+	switch {
+	case i.Distribution == "go":
+		return "Go install: run go install github.com/agentswitch-org/ax/cmd/ax@latest", "go"
+	case i.Distribution != "release":
+		return "source build: rebuild with make build from the desired revision; ax will not replace it", "source"
+	case strings.Contains(path, "/Caskroom/ax-rc/"):
+		return "Homebrew: run ax update (or brew upgrade --cask agentswitch-org/ax/ax-rc)", "homebrew-rc"
+	case strings.Contains(path, "/Caskroom/") || strings.Contains(path, "/Cellar/"):
+		return "Homebrew: run ax update (or brew upgrade --cask agentswitch-org/ax/ax)", "homebrew"
+	case strings.Contains(path, "/mise/") || strings.Contains(invoked, "/mise/"):
+		return "mise: update with mise or the original installation method", "mise"
+	case i.OS != "linux" && i.OS != "darwin" && i.OS != "windows" || i.Arch != "amd64" && i.Arch != "arm64":
+		return "no supported standalone archive; build from source", ""
+	case !stable(i.Version):
+		return "non-stable build: use the original installation method", ""
+	}
+	if !invokedMatches(path, invoked) || !owned(path, home) {
+		return "use the original installer or package manager; self-update requires a user-owned, non-linked standalone release", ""
+	}
+	return "", managedByPlatform(path)
 }
 
 // A transfer comes from the authenticated SSH operator, not a URL supplied by
@@ -89,6 +118,13 @@ type transfer struct {
 	Digest   string `json:"sha256"`
 	Size     int    `json:"size"`
 	Rollback bool   `json:"rollback,omitempty"`
+}
+
+func extractArchive(osName string, data []byte, dst io.Writer) error {
+	if osName == "windows" {
+		return extractZip(data, dst)
+	}
+	return extract(data, dst)
 }
 
 func extract(data []byte, dst io.Writer) error {
@@ -154,14 +190,14 @@ func apply(ctx context.Context, req transfer, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return replace(ctx, path, Current, smoke, req, data)
+	return applyPlatform(ctx, path, Current, smoke, req, data)
 }
 
 func replace(ctx context.Context, path string, current func() Info, verify func(context.Context, string, string) error, req transfer, data []byte) (string, error) {
 	if !req.From.supported() || req.From != current() {
 		return "", errors.New("installation changed or is not self-managed; check the version again")
 	}
-	lock, err := os.OpenFile(path+".update-lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(path+".update-lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return "", err
 	}
@@ -201,7 +237,7 @@ func replace(ctx context.Context, path string, current func() Info, verify func(
 		if len(data) != req.Size || hash(data) != req.Digest {
 			return "", errors.New("incomplete archive or transfer checksum mismatch")
 		}
-		if err := extract(data, stage); err != nil {
+		if err := extractArchive(req.From.OS, data, stage); err != nil {
 			return "", err
 		}
 	}
@@ -222,13 +258,13 @@ func replace(ctx context.Context, path string, current func() Info, verify func(
 		if err != nil {
 			return "", err
 		}
-		if err := axdir.WriteFileAtomic(prev, old, 0600); err != nil {
+		if err := axdir.WriteFileAtomic(prev, old, 0o600); err != nil {
 			return "", err
 		}
 		if err := axdir.WriteJSON(prev+".json", backup{req.From.Version, hash(old), req.To}); err != nil {
 			return "", err
 		}
-	} else if err := axdir.WriteJSON(path+".update-hold", req.From.Version); err != nil {
+	} else if err := axdir.WriteJSON(holdPathFor(path), req.From.Version); err != nil {
 		return "", err
 	}
 	fi, err := os.Lstat(path)

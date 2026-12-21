@@ -133,39 +133,44 @@ func (s ServerSSOConfig) HasHeader() bool {
 }
 
 type Config struct {
-	NodeID            string                `toml:"node_id"`          // optional stable unique identifier for this AX host
-	LargeSkullFont    bool                  `toml:"large_skull_font"` // opt in only with the generated AX Badge terminal face
-	YoloIcon          string                `toml:"yolo_icon"`        // "", "nerd" (U+EF0E), "skull" (U+EE15), "plain" (U+2620+FE0E), or custom monochrome glyph
-	PopupVim          *bool                 `toml:"popup_vim"`
-	MuxBindingHistory *bool                 `toml:"mux_binding_history"`
-	Layout            string                `toml:"layout"`
-	DefaultLocation   string                `toml:"default_location"`
-	Mouse             *bool                 `toml:"mouse"`
-	Harnesses         []Harness             `toml:"harness"`
-	Adapters          []Adapter             `toml:"adapter"`
-	Hosts             []Host                `toml:"host"`
-	Columns           []string              `toml:"columns"`
-	ColumnDefaults    []ColumnDefault       `toml:"column"`
-	ColWidths         map[string]int        `toml:"-"`
-	Keys              map[string]StringList `toml:"keys"`
-	Shell             string                `toml:"shell"`
-	Notify            notify.Config         `toml:"notify"`
-	Server            ServerConfig          `toml:"server"`
-	Mux               string                `toml:"mux"`
-	Muxes             []string              `toml:"muxes"`
-	MuxPrefix         string                `toml:"mux_prefix"`
-	MuxGroup          string                `toml:"mux_group"`
-	TmuxCloseOnExit   bool                  `toml:"tmux_close_on_exit"`
-	MuxCloseOnExit    bool                  `toml:"mux_close_on_exit"`
-	Binds             []Bind                `toml:"bind"`
-	DefaultHarness    string                `toml:"default_harness"`
-	Offline           bool                  `toml:"offline"`
-	AutoUpdate        bool                  `toml:"auto_update"`
-	AutoUpdateHosts   []string              `toml:"auto_update_hosts"`
-	AutoStores        *bool                 `toml:"auto_stores"`
+	NodeID             string                `toml:"node_id"`          // optional stable unique identifier for this AX host
+	LargeSkullFont     bool                  `toml:"large_skull_font"` // opt in only with the generated AX Badge terminal face
+	YoloIcon           string                `toml:"yolo_icon"`        // "", "nerd" (U+EF0E), "skull" (U+EE15), "plain" (U+2620+FE0E), or custom monochrome glyph
+	PopupVim           *bool                 `toml:"popup_vim"`
+	MuxBindingHistory  *bool                 `toml:"mux_binding_history"`
+	Layout             string                `toml:"layout"`
+	DefaultLocation    string                `toml:"default_location"`
+	Mouse              *bool                 `toml:"mouse"`
+	Harnesses          []Harness             `toml:"harness"`
+	Adapters           []Adapter             `toml:"adapter"`
+	Hosts              []Host                `toml:"host"`
+	Columns            []string              `toml:"columns"`
+	ColumnDefaults     []ColumnDefault       `toml:"column"`
+	ColWidths          map[string]int        `toml:"-"`
+	Keys               map[string]StringList `toml:"keys"`
+	Shell              string                `toml:"shell"`
+	Notify             notify.Config         `toml:"notify"`
+	Server             ServerConfig          `toml:"server"`
+	Mux                string                `toml:"mux"`
+	Muxes              []string              `toml:"muxes"`
+	MuxPrefix          string                `toml:"mux_prefix"`
+	MuxGroup           string                `toml:"mux_group"`
+	TmuxCloseOnExit    bool                  `toml:"tmux_close_on_exit"`
+	MuxCloseOnExit     bool                  `toml:"mux_close_on_exit"`
+	Binds              []Bind                `toml:"bind"`
+	DefaultHarness     string                `toml:"default_harness"`
+	Offline            bool                  `toml:"offline"`
+	AutoUpdate         *bool                 `toml:"auto_update"`
+	AutoUpdateHosts    []string              `toml:"auto_update_hosts"`
+	RequireAttestation bool                  `toml:"require_attestation"`
+	AutoStores         *bool                 `toml:"auto_stores"`
 }
 
 func (c Config) PopupVimOn() bool { return c.PopupVim == nil || *c.PopupVim }
+
+// AutoUpdateOn reports whether automatic background updates are enabled for
+// standalone release installations (defaults to true unless set to false).
+func (c Config) AutoUpdateOn() bool { return c.AutoUpdate == nil || *c.AutoUpdate }
 
 func (c Config) AutoStoresOn() bool {
 	return c.AutoStores == nil || *c.AutoStores

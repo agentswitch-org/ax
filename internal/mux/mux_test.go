@@ -108,7 +108,7 @@ func TestNewUsesSelectedBackend(t *testing.T) {
 
 func clearMuxHost(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"TMUX", "ZELLIJ", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID"} {
+	for _, key := range []string{"TMUX", "ZELLIJ", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "TERM_PROGRAM", "TERN_PANE", "TERN_PANE_SOCKET", "TERN_DAEMON_SOCKET", "TERN_WINDOW_KEY"} {
 		t.Setenv(key, "")
 	}
 }

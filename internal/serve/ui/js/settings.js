@@ -276,6 +276,7 @@ function aboutPane(m) {
   return `<div class="set-brand"><img alt="" width="44" height="44" src="${esc(new URL("../icon.svg", import.meta.url).href)}">
     <div class="set-text"><strong>AgentSwitch</strong><span>${esc(axVersion())}</span></div></div>
     ${facts([["Server", window.location.host], ["Operating system", systemName(server?.os)],
+      ["Update", S.updateNotice?.message || ""],
       ["Session access", S.readOnly ? "Read only" : "View and manage"], ["Where Sessions run", server?.status === "gateway" ? "On other computers" : ""]])}
     ${link("agentswitch.org", "https://agentswitch.org")}${link("Source on GitHub", repo)}${link("MIT License", `${repo}/blob/master/LICENSE`)}`;
 }

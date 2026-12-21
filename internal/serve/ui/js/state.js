@@ -181,6 +181,7 @@ export const S = {
   authRequired: false,
   authIdentity: null,
   canLogout: false,
+  updateNotice: null,
   filterColKey: "",
   query: "",
   searchHits: null,
