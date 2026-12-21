@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.4 - 2026-12-21
+
+- Restore cycling, Normal/Insert-mode searchable `cycleView` popups across
+  both Session and Location pickers for Group (`b`), State (`t` / pill), Host
+  (`m`), and Mux (`X`), with live preview isolation on `Ctrl-C` and smooth
+  Tern hold-to-scroll `j`/`k` repeat inside popups.
+- Allow Session picker grouping by any reasonable active column from the `\`
+  column selector (`status`, `lifecycle`, `activity`, `effort`, `yolo`,
+  `archived`, plus `host`, `dir`, `harness`, `win`/`location` as Target,
+  `model`, `run`, `state`, and `tag:<k>`) across TUI, Web, and Mobile.
+- Surface live non-agent mux panes (`proc-<24hex>`) in the TUI and Web/Mobile
+  Session picker with subdued dark/light styling, `Enter` focus navigation
+  (including guarded Tern viewers for tmux panes), Target grouping, agent
+  action guards, and a persisted `p` (`Panes: on/off`) toggle, while keeping
+  `ax list` and relay exports strictly agent-only.
+- Automatically stage referenced Session media under macOS TCC-protected
+  directories (`~/Documents`, `~/Desktop`, `~/Downloads`) into confined
+  `session-media` storage from Pi/OMP turn extensions, `ax hook`, and
+  `ax media sync [id]`, and preserve user-uploaded attachments referenced by
+  active Sessions past upload retention limits.
+
 ## 0.9.3 - 2026-12-21
 
 - Render Mermaid diagrams (` ```mermaid ` / `~~~mermaid`, including
