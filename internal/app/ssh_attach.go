@@ -206,7 +206,7 @@ func sshTmuxRoute(path string, persist bool, panes []mux.Pane, pid int, h config
 	if _, err := resumePlan(h, s, override); err != nil {
 		return nil, err
 	}
-	cmd, err := nativeWindowCommand(attachArgs(s.ID, override, self()), s.ID)
+	cmd, err := resumeWindowCommand(h, s, override)
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +310,11 @@ func (a App) sshAttachLivePane(cfg config.Config, id string) ([]string, error) {
 		target     string
 		targetPane mux.Pane
 	)
+	omp := live.IsOMPLaunch(id)
 	for _, p := range inv.Panes {
+		if (omp || mux.IsOMPPane(p)) && !mux.VerifiedOMP(p, id) {
+			continue
+		}
 		if !(p.SessionID == id || (p.SessionID == "" && p.Tag == id && !mux.IsOMPPane(p))) {
 			continue
 		}

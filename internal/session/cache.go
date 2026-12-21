@@ -25,6 +25,7 @@ type cacheEntry struct {
 	LastMsgID    string     `json:"li,omitempty"`
 	LastMsgTok   NormTokens `json:"lt,omitzero"`
 	Format       string     `json:"f"`
+	PiFamily     string     `json:"pf,omitempty"` // observed header, independent of configured reader
 	IDRe         string     `json:"r"`
 	Sess         Session    `json:"s"`
 }

@@ -3,6 +3,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,28 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 )
+
+func TestOMPLaunchCannotAliasReplacement(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const launch = "10000000-0000-4000-8000-000000000003"
+	const other = "10000000-0000-4000-8000-000000000004"
+	release, err := live.ClaimOMP(launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	p := mux.Pane{ID: "%2", Locator: "fixture:1.0", Tag: launch, Agent: "claude", Cmd: "claude", SessionID: other, SessionVerified: true, Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+	m := &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:test", Complete: true, Panes: []mux.Pane{p}, LiveSessions: map[string]mux.Pane{other: p}}}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return config.Default(), nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: other, Harness: "claude"}, File: "fixture.jsonl"}}
+	}})
+	if _, err := svc.Turns(t.Context(), launch, 10, false); !errors.Is(err, ErrNotFound) || svc.CanonicalSessionKey(launch) != launch {
+		t.Fatalf("stale claim mapped to %q, err=%v", svc.CanonicalSessionKey(launch), err)
+	}
+	if svc.Send(t.Context(), SendOptions{ID: launch, Text: "wrong"}) == nil || svc.Kill(t.Context(), launch) == nil || len(m.sent)+len(m.closed) != 0 {
+		t.Fatal("acted on the unrelated replacement Session")
+	}
+}
 
 func TestOMPSendTracksActiveSessionNotLaunch(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())

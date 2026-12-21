@@ -195,6 +195,15 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 		if err := validateOMPArgs(extra); err != nil {
 			return CommandPlan{}, err
 		}
+		for _, arg := range extra {
+			flag, _, _ := strings.Cut(arg, "=")
+			if flag == "--" {
+				break
+			}
+			if flag == "--profile" || flag == "--session-dir" {
+				return CommandPlan{}, fmt.Errorf("%s overrides the saved omp store", flag)
+			}
+		}
 	}
 	model := strings.TrimSpace(opts.Model)
 	if strings.HasPrefix(h.Format, "adapter:") {
@@ -279,7 +288,7 @@ func applyTranscriptEnv(p *CommandPlan, h config.Harness, path string) {
 	if h.Format == "omp" {
 		// A named profile takes precedence over PI_CODING_AGENT_DIR.
 		// Pin the saved store even if the caller changed profiles.
-		p.UnsetEnv = append(p.UnsetEnv, "OMP_PROFILE", "PI_PROFILE")
+		p.UnsetEnv = append(p.UnsetEnv, "OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR")
 	}
 	if name, root := h.TranscriptEnv(path); name != "" {
 		if root == "" {

@@ -120,6 +120,16 @@ func WrapRoutedLaunch(plan *CommandPlan) error {
 	if err != nil {
 		return err
 	}
+	if plan.Argv[0] == "omp" {
+		// A persistent mux may have a different profile from the caller.
+		for _, key := range []string{"OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR"} {
+			if value, ok := os.LookupEnv(key); ok {
+				plan.Env = append(plan.Env, key+"="+value)
+			} else {
+				plan.UnsetEnv = append(plan.UnsetEnv, key)
+			}
+		}
+	}
 	plan.Env = append(plan.Env, "AX_CONFIG="+path, "XDG_STATE_HOME="+filepath.Dir(axdir.StatePath()))
 	plan.Argv = append([]string{exe, "__ax_" + plan.Argv[0] + "_launch"}, plan.Argv[2:]...)
 	return nil

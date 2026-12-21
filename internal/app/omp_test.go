@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
@@ -68,6 +69,31 @@ type ompKillMux struct{ killMux }
 
 func (m *ompKillMux) Inventory() (mux.Inventory, error) {
 	return mux.Inventory{Scope: "tmux:test", Complete: true, Panes: m.Panes()}, nil
+}
+
+func TestOMPRejectsFocusAndScreenOfReplacement(t *testing.T) {
+	home := isolate(t)
+	id := uuid.NewString()
+	release, err := live.ClaimOMP(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	cfg := config.Default()
+	m := &ompKillMux{}
+	m.panes = []mux.Pane{{ID: "%2", Locator: "fixture:1.0", Cmd: "cat", Tag: id, Cwd: home}}
+	a := App{mux: m}
+	saved := session.Session{Details: session.Details{ID: id, Harness: "omp", Dir: home}}
+	find, err := a.sessionWindows(cfg, []session.Session{saved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := find(saved, ""); got != "" {
+		t.Fatalf("stale tag selected %q", got)
+	}
+	if _, ok := a.readLivePaneFallback(cfg, id); ok {
+		t.Fatal("read replacement screen as an unsaved omp Session")
+	}
 }
 
 func TestOMPKillRejectsReplacedPane(t *testing.T) {

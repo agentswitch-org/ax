@@ -1225,6 +1225,16 @@ func IsOMPPane(p Pane) bool {
 	return p.Agent == "omp" || p.Agent == "" && normalizeExecBase(p.Cmd) == "omp"
 }
 
+// OMPPane deliberately has no tag, working-directory or command fallback.
+func OMPPane(panes []Pane, id string) (Pane, bool) {
+	for _, p := range panes {
+		if VerifiedOMP(p, id) {
+			return p, true
+		}
+	}
+	return Pane{}, false
+}
+
 func VerifiedOMP(p Pane, id string) bool {
 	return id != "" && p.Agent == "omp" && p.PID > 0 && !p.Dead && !p.Shell() && p.Location.IsTarget() &&
 		p.SessionVerified && p.SessionID == id && live.OMPOwners()[id].PID == p.PID

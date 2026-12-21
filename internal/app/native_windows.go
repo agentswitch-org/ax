@@ -9,12 +9,15 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
-func execWithOpened(id, path string, argv, env []string) error {
-	recordOpened(session.Session{Details: session.Details{ID: id}})
-	return execNativeProcess("", path, argv, env)
+func execOMPProcess(id, path string, argv, env []string, release func()) error {
+	return runNativeProcess(id, path, argv, env, release)
 }
 
 func execNativeProcess(id, path string, argv, env []string) error {
+	return runNativeProcess(id, path, argv, env, nil)
+}
+
+func runNativeProcess(id, path string, argv, env []string, releaseOMP func()) error {
 	terminalHandoffForExec()
 	c := execCommand(path, argv[1:]...)
 	c.Env = env
@@ -22,7 +25,13 @@ func execNativeProcess(id, path string, argv, env []string) error {
 	if err := c.Start(); err != nil {
 		return err
 	}
-	if id != "" {
+	if releaseOMP != nil {
+		// Unlike Unix exec, waiting here would keep the launch UUID locked
+		// for the lifetime of the child, including after /new.
+		releaseOMP()
+		recordOpened(session.Session{Details: session.Details{ID: id}})
+		id = ""
+	} else if id != "" {
 		if err := live.StartDirect(id, c.Process.Pid, nativeShellCommand(argv)); err != nil {
 			c.Process.Kill()
 			c.Wait()

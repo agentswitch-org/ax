@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 type transcriptFile struct {
 	path         string
+	piFamily     string
 	usageMTime   int64
 	usageSize    int64
 	updatesMTime int64
@@ -32,6 +34,10 @@ type transcriptFile struct {
 
 func transcriptFiles(h config.Harness, store config.Store, re *regexp.Regexp, idIdx int, cache map[string]cacheEntry) []transcriptFile {
 	paths, _ := filepath.Glob(store.Glob)
+	// A shell and a long-lived connector can disagree on PI_CODING_AGENT_DIR.
+	// Never infer a file's native format from a prior reader's selection.
+	mainStore := strings.HasSuffix(filepath.ToSlash(store.Glob), "/sessions/*/*.jsonl")
+	checkFamily := (h.Format == "pi" || h.Format == "omp") && (mainStore || store.Source == "env:PI_CODING_AGENT_DIR")
 	files := make([]transcriptFile, len(paths))
 	var next atomic.Int64
 	var workers sync.WaitGroup
@@ -39,21 +45,25 @@ func transcriptFiles(h config.Harness, store config.Store, re *regexp.Regexp, id
 		workers.Go(func() {
 			for i := int(next.Add(1) - 1); i < len(paths); i = int(next.Add(1) - 1) {
 				path := paths[i]
-				// Both CLIs honor PI_CODING_AGENT_DIR. Only omp writes a
-				// padded title before the Session header in this shared store.
-				if store.Source == "env:PI_CODING_AGENT_DIR" {
-					e, cached := cache[path]
-					omp := e.Format == "omp"
+				if checkFamily {
+					e := cache[path]
+					family := e.PiFamily
 					if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 						continue
-					} else if !cached || e.MTime != info.ModTime().UnixNano() || e.Size != info.Size() {
-						_, omp = OMPHeader(path)
+					} else if family == "" || e.MTime != info.ModTime().UnixNano() || e.Size != info.Size() {
+						family = "pi"
+						if _, hasTitle := OMPHeader(path); hasTitle {
+							family = "omp"
+						}
 					}
-					if omp != (h.Format == "omp") {
+					if family != h.Format {
 						continue
 					}
 				}
 				file := readTranscript(h, path, cache)
+				if checkFamily {
+					file.piFamily = h.Format
+				}
 				if file.sess != nil && file.sess.ID == "" {
 					m := re.FindStringSubmatch(filepath.ToSlash(path))
 					if m == nil || idIdx < 0 || idIdx >= len(m) {

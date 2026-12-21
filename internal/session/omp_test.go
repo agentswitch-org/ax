@@ -66,6 +66,42 @@ func TestOMPReclassifiesLegacyPiCache(t *testing.T) {
 	}
 }
 
+func TestOMPSwitchToSharedRootAndOrphanedChild(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".pi", "agent")
+	cfg := ompTestConfig(t, home, "")
+	dir := filepath.Join(root, "sessions", "-repo")
+	if err := os.MkdirAll(filepath.Join(dir, "deleted-parent"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const padded = `{"type":"title","v":1,"pad":"  "}` + "\n"
+	for file, data := range map[string]string{
+		"main.jsonl":                padded + `{"type":"session","id":"main"}`,
+		"plain.jsonl":               `{"type":"session","id":"plain"}`,
+		"deleted-parent/task.jsonl": padded + `{"type":"session","id":"task"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(data+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, shared := range []bool{false, true, false, true} {
+		if shared {
+			t.Setenv("PI_CODING_AGENT_DIR", root)
+		} else {
+			t.Setenv("PI_CODING_AGENT_DIR", "")
+		}
+		config.ResolveStores(&cfg, nil)
+		rows := Index(cfg)
+		seen := map[string]Session{}
+		for _, row := range rows {
+			seen[row.ID] = row
+		}
+		if len(seen) != len(rows) || seen["plain"].Harness != "pi" || seen["main"].Harness == "pi" || shared && (seen["main"].Harness != "omp" || !seen["task"].Subagent) {
+			t.Fatalf("shared=%t: unexpected classification: %+v", shared, rows)
+		}
+	}
+}
+
 func TestOMPHistory(t *testing.T) {
 	home := t.TempDir()
 	shared := filepath.Join(home, "custom store")

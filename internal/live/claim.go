@@ -11,7 +11,20 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
-func Claim(id string) (func(), error) { return claim("claims", id) }
+func Claim(id string) (func(), error) { return claim(id, false) }
+
+// ClaimOMP marks the existing claim file so a launch UUID cannot become an
+// alias for a replacement process after /new, even after the original exits.
+// This is only a veto: the marker never authorizes access to a Session.
+func ClaimOMP(id string) (func(), error) { return claim(id, true) }
+
+func IsOMPLaunch(id string) bool {
+	if axdir.ValidateSessionID(id) != nil {
+		return false
+	}
+	data, err := os.ReadFile(axdir.StatePath("claims", id))
+	return string(data) == "omp" || err != nil && !errors.Is(err, os.ErrNotExist)
+}
 
 func ClaimPermissionRestart(id string) (func(), error) {
 	return ClaimPermissionRestartMode(id, "")
@@ -155,17 +168,23 @@ func ReadPermissionError(id string, since time.Time) string {
 	return strings.TrimSpace(string(data))
 }
 
-func claim(dir, id string) (func(), error) {
+func claim(id string, omp bool) (func(), error) {
 	if err := axdir.ValidateSessionID(id); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(axdir.State(dir), id), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(filepath.Join(axdir.State("claims"), id), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
 	if err := axdir.Lock(f, false); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("session %s is already in use: %w", id, err)
+	}
+	if omp {
+		if _, err := f.WriteAt([]byte("omp"), 0); err != nil {
+			f.Close()
+			return nil, err
+		}
 	}
 	return func() { f.Close() }, nil
 }

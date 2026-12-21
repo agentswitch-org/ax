@@ -22,6 +22,11 @@ func execNativeProcess(id, path string, argv, env []string) error {
 	return execWithOpened(id, path, argv, env)
 }
 
+// The claim descriptor closes automatically on successful exec.
+func execOMPProcess(id, path string, argv, env []string, _ func()) error {
+	return execWithOpened(id, path, argv, env)
+}
+
 func execWithOpened(id, path string, argv, env []string) error {
 	finish, err := meta.BeginOpened(id, time.Now())
 	if err != nil {

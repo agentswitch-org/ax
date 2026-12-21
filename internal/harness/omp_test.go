@@ -28,6 +28,9 @@ func TestOMPLaunchAndResume(t *testing.T) {
 	if err != nil || !slices.Equal(plan.Argv, []string{"omp", "--session-id", id, "--model", "vendor/model", "a prompt"}) {
 		t.Fatalf("launch: %+v, %v", plan, err)
 	}
+	if err := WrapRoutedLaunch(&plan); err != nil || !slices.Contains(plan.Env, "OMP_PROFILE=work") || !slices.Contains(plan.Env, "PI_CODING_AGENT_DIR=") {
+		t.Fatalf("lost caller's store when placing launch: %+v, %v", plan, err)
+	}
 	if got := mux.SessionIDFromCmd("omp --session-id "+id, cfg.HarnessNames()); got != "" {
 		t.Fatalf("trusted launch argv after /new: %q", got)
 	}
@@ -38,7 +41,7 @@ func TestOMPLaunchAndResume(t *testing.T) {
 	if err != nil || plan.Dir != root || !slices.Equal(plan.Argv, []string{"omp", "--resume", path, "--thinking", "high"}) || !slices.Contains(plan.Env, "PI_CODING_AGENT_DIR="+agent) {
 		t.Fatalf("resume: %+v, %v", plan, err)
 	}
-	for _, arg := range []string{"-c", "--resume=other", "--session-id other", "--no-session", "--restore other"} {
+	for _, arg := range []string{"-c", "--resume=other", "--session-id other", "--no-session", "--restore other", "--profile other", "--session-dir=other"} {
 		if _, err := PlanResume(cfg, h, s, ResumePlanOptions{Args: arg}); err == nil {
 			t.Fatalf("allowed redirect: %s", arg)
 		}

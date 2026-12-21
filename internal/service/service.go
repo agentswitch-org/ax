@@ -1006,6 +1006,11 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 			return nil, session.LiveStatus{}, tErr
 		}
 		if resolvedID != "" && resolvedID != targetID {
+			// An omp UUID is final, not a provisional handle. An unknown
+			// UUID is not evidence of an aliasable launch either.
+			if cmp.Or(sess.Format, sess.Harness) == "omp" || rErr != nil && uuid.Validate(targetID) == nil {
+				return nil, session.LiveStatus{}, fmt.Errorf("%w: peer returned a different Session", ErrNotFound)
+			}
 			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner, ownerConn, ownerTarget)
 		}
 		if cmp.Or(sess.Format, sess.Harness) == "pi" {
@@ -1074,7 +1079,8 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		}
 	}
 	if m != nil && m.Active() {
-		if !adopt.IsNativeID(id) {
+		omp := live.IsOMPLaunch(id)
+		if !adopt.IsNativeID(id) && !omp {
 			if _, _, inv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && inv != nil {
 				var paneID, paneLoc string
 				for _, p := range inv.Panes {
@@ -1122,6 +1128,9 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 		if err != nil {
 			return nil, session.LiveStatus{}, err
+		}
+		if omp && !mux.VerifiedOMP(p, id) {
+			return nil, session.LiveStatus{}, fmt.Errorf("%w: omp has not confirmed Session %q", ErrNotFound, id)
 		}
 		if p.ID != "" {
 			var ls session.LiveStatus
@@ -1607,6 +1616,24 @@ func classifySessionState(archived bool, st, act, waiting string) string {
 	return "idle"
 }
 
+func focusTarget(sess session.Session, inv *mux.Inventory, locators map[string]string) string {
+	if sess.Host == "" && cmp.Or(sess.Format, sess.Harness) == "omp" {
+		if inv != nil {
+			if p, ok := mux.OMPPane(inv.Panes, sess.ID); ok {
+				return p.Target()
+			}
+		}
+		return ""
+	}
+	key := session.Key(sess)
+	if inv != nil {
+		if p, ok := inv.LiveSessions[key]; ok && p.Target() != "" {
+			return p.Target()
+		}
+	}
+	return locators[key]
+}
+
 // Focus switches the active multiplexer to the running Target owning session id.
 func (s *Service) Focus(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
@@ -1642,16 +1669,7 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	key := session.Key(sess)
-	win := ""
-	if inv != nil {
-		if p, ok := inv.LiveSessions[key]; ok {
-			win = p.Target()
-		}
-	}
-	if win == "" {
-		win = locators[key]
-	}
+	win := focusTarget(sess, inv, locators)
 	if win == "" {
 		return fmt.Errorf("%w: session %q is not running in %s", ErrNotFound, sess.ID, mux.BackendName(m, cfg))
 	}
@@ -1734,16 +1752,7 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		return err
 	}
 	if !opts.Yolo {
-		key := session.Key(sess)
-		win := ""
-		if inv != nil {
-			if p, ok := inv.LiveSessions[key]; ok {
-				win = p.Target()
-			}
-		}
-		if win == "" {
-			win = locators[key]
-		}
+		win := focusTarget(sess, inv, locators)
 		if win == "" && h.Format != "omp" && s.wasRecentlyOpened(sess.ID) {
 			if inv != nil {
 				for _, p := range inv.Panes {
@@ -2869,6 +2878,8 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 			if p, nErr := adopt.NativePane(inv, key, cfg.HarnessNames()); nErr == nil {
 				livePane = p
 			}
+		} else if sess.Host == "" && cmp.Or(sess.Format, sess.Harness) == "omp" {
+			livePane, _ = mux.OMPPane(inv.Panes, sess.ID)
 		} else if p, ok := mux.SessionPane(inv.Panes, key); ok {
 			screenMismatch := sess.Host == "" && !p.SessionVerified && p.ScreenObserved && p.ScreenThreadID != "" && p.ScreenThreadID != key
 			if !screenMismatch && (sess.Host != "" || sess.Harness == "" || p.SessionVerified || mux.PaneCmdMayOwnHarnessForConfig(p, sess.Harness, cfg.HarnessNames(), cfg.Harnesses)) {
@@ -3139,7 +3150,7 @@ func buildResumeCommandWithModel(cfg config.Config, h config.Harness, s session.
 		}
 		plan.Env = append(plan.Env, "AX_CONFIG="+path)
 		if stockOMP {
-			plan.Env = append(plan.Env, "XDG_STATE_HOME="+filepath.Dir(axdir.StatePath()))
+			plan.Env = append(plan.Env, "XDG_STATE_HOME="+filepath.Dir(axdir.StatePath()), "AX_OMP_RESUME_FILE="+s.File)
 		}
 		var flags []string
 		for _, arg := range plan.Argv[3:] {

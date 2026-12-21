@@ -343,12 +343,16 @@ func discoverSessionPane(m mux.Multiplexer, sessions []session.Session, names ma
 	}
 	// A stale launch tag can coexist with a verified owner in another
 	// Target after /new. Prefer the current report, never the tag.
-	for _, p := range inv.Panes {
-		if p.SessionID == id && mux.VerifiedOMP(p, id) {
-			return p, nil
-		}
+	if p, ok := mux.OMPPane(inv.Panes, id); ok {
+		return p, nil
+	}
+	if live.IsOMPLaunch(id) {
+		return mux.Pane{}, nil
 	}
 	for _, sess := range sessions {
+		if sess.ID == id && cmp.Or(sess.Format, sess.Harness) == "omp" {
+			return mux.Pane{}, nil
+		}
 		if sess.ID != id || cmp.Or(sess.Format, sess.Harness) != "pi" {
 			continue
 		}

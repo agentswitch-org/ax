@@ -473,6 +473,9 @@ func (a App) computeReadLiveStatus(cfg config.Config, sessions []session.Session
 }
 
 func (a App) resolveAdoptedPaneSession(cfg config.Config, sessions []session.Session, id string) string {
+	if live.IsOMPLaunch(id) {
+		return ""
+	}
 	m := mux.ProbeForInventory(a.mux, cfg)
 	if m == nil || !m.Active() {
 		return ""
@@ -536,11 +539,12 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 	} else {
 		panes = m.Panes()
 	}
+	omp := live.IsOMPLaunch(id)
 	for _, p := range panes {
 		if p.SessionID != id && p.Tag != id {
 			continue
 		}
-		if mux.IsOMPPane(p) {
+		if omp || mux.IsOMPPane(p) {
 			if mux.VerifiedOMP(p, id) {
 				return readRow{ID: id, Turns: []session.NormTurn{}}, true
 			}

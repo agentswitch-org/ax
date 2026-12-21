@@ -188,7 +188,7 @@ func Index(cfg config.Config) []Session {
 						ByteOffset: file.byteOffset, HeadHash: file.headHash,
 						HasActivity: file.hasActivity, UnknownCost: file.unknownCost,
 						LastMsgID: file.lastMsgID, LastMsgTok: file.lastMsgTok,
-						Format: h.Format, IDRe: h.IDRe, Sess: cachedSess,
+						Format: h.Format, IDRe: h.IDRe, Sess: cachedSess, PiFamily: file.piFamily,
 					}
 				} else if res.changed != nil {
 					delete(res.changed, file.path)
@@ -205,6 +205,11 @@ func Index(cfg config.Config) []Session {
 				add := func(s Session) {
 					if axdir.ValidateSessionID(s.ID) != nil {
 						return
+					}
+					// Nested task files remain children even if the parent file
+					// was removed or moved. Never offer a standalone resume.
+					if h.Format == "omp" && strings.HasSuffix(filepath.ToSlash(store.Glob), "/sessions/*/*/*.jsonl") {
+						s.Subagent = true
 					}
 					// Resolve missing clocks after merging any database summary, on
 					// both fresh reads and cache hits, before deduplication and sorting.

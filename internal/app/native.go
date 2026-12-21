@@ -178,8 +178,13 @@ func execNative(id string, command nativeCommand) error {
 	if err != nil {
 		return err
 	}
+	var release func()
 	if id != "" {
-		release, err := live.Claim(id)
+		claim := live.Claim
+		if omp {
+			claim = live.ClaimOMP
+		}
+		release, err = claim(id)
 		if err != nil {
 			return err
 		}
@@ -203,13 +208,13 @@ func execNative(id string, command nativeCommand) error {
 			}
 		}
 		// Never register the launch UUID as a static owner across /new.
-		return execWithOpened(id, path, command.Argv, env)
+		return execOMPProcess(id, path, command.Argv, env, release)
 	}
 	return execNativeProcess(id, path, command.Argv, env)
 }
 
 func nativeEnvironment(id string, command nativeCommand) []string {
-	env := shell.MergeEnv(os.Environ(), nil, append([]string{"AX_SESSION_ID"}, command.UnsetEnv...)...)
+	env := shell.MergeEnv(os.Environ(), nil, append([]string{"AX_SESSION_ID", "AX_OMP_RESUME_FILE"}, command.UnsetEnv...)...)
 	if id != "" {
 		env = append(env, "AX_SESSION_ID="+id)
 	}
@@ -226,6 +231,14 @@ func transcriptCommand(h config.Harness, transcript, command string) string {
 		op = shell.Unset(name)
 	}
 	return shell.InheritEnv([]shell.Op{op}, command)
+}
+
+func resumeWindowCommand(h config.Harness, s session.Session, override *string) (string, error) {
+	argv := attachArgs(s.ID, override, self())
+	if h.Format == "omp" {
+		return nativeWindowCommand(argv, s.ID, shell.SetLiteral("AX_OMP_RESUME_FILE", s.File))
+	}
+	return nativeWindowCommand(argv, s.ID)
 }
 
 func attachArgs(id string, override *string, prefix ...string) []string {
