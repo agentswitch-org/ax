@@ -216,6 +216,27 @@ type readTestMux struct{ inactiveMux }
 
 func (readTestMux) PaneTail(string, int) string { return "" }
 
+func TestReadOMPFailureCursor(t *testing.T) {
+	path := t.TempDir() + "/worker.jsonl"
+	const failure = `{"type":"message","message":{"role":"assistant","model":"first","stopReason":"error","errorMessage":"rate limit","content":[]}}` + "\n"
+	data := strings.Repeat(failure, 4) + `{"type":"model_change","model":"second"}` + "\n" +
+		`{"type":"message","message":{"role":"assistant","model":"second","content":"done"}}` + "\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := follow.Target{ID: "worker", Format: "omp", File: path}
+	out := captureStdout(t, func() { readOnce(target, readOpts{since: 1, format: "json"}, nil) })
+	var row readRow
+	if err := json.Unmarshal([]byte(out), &row); err != nil || row.Cursor != 6 || len(row.Turns) != 4 || row.Turns[3].Seq != 6 || row.Turns[3].Model != "second" {
+		t.Fatalf("unexpected read: %s", out)
+	}
+	for i, turn := range row.Turns[:3] {
+		if turn.Role != "error" || turn.Seq != i+2 || turn.Text != "rate limit" || turn.Model != "first" {
+			t.Fatalf("failure lost before recovery: %+v", turn)
+		}
+	}
+}
+
 func TestDirectReadText(t *testing.T) {
 	home := isolate(t)
 	id := "00000000-0000-0000-0000-00000000c0de"

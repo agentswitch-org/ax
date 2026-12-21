@@ -188,9 +188,11 @@ func indexOpencode(dbPath string) []Session {
 					at := opencodeTime(stamp)
 					activity[i-start] = at
 					switch {
+					case speaker == "assistant" && (failed || finish == "error"):
+						out[i].recordTurn("stop", at)
 					case speaker == "user" || finish == "tool-calls":
 						out[i].recordTurn("working", at)
-					case failed || completed.Valid && finish != "":
+					case completed.Valid && finish != "":
 						out[i].recordTurn("stop", at)
 					}
 				}
@@ -211,6 +213,9 @@ func indexOpencode(dbPath string) []Session {
 					fresh = at
 				}
 			}
+			if out[i].TurnState == "stop" && out[i].TurnAt.After(fresh) {
+				fresh = out[i].TurnAt
+			}
 			out[i].File = ensureOpencodeSidecar(db, out[i], fresh)
 		}
 	}
@@ -220,6 +225,21 @@ func indexOpencode(dbPath string) []Session {
 // A busy/idle transition belongs to a conversation, not to the lifetime of
 // the shared server. It must not make a closed Session live or reorder history.
 func openCodeExecutionTimes(db *sql.DB, sessions []Session, byID map[string]int) {
+	// Some v2 stores record failure only in the idle event, without a
+	// completed assistant or session_v2.time_idle.
+	if rows, err := db.Query(`SELECT session_id, MAX(time_created) FROM session_message
+		WHERE type='idle' AND json_extract(data,'$.outcome')='failed' GROUP BY session_id`); err == nil {
+		for rows.Next() {
+			var id string
+			var at sql.NullInt64
+			if err := rows.Scan(&id, &at); err != nil {
+				axlog.Printf("opencode failed turn: %v", err)
+			} else if i, ok := byID[id]; ok {
+				sessions[i].recordTurn("stop", opencodeTime(at))
+			}
+		}
+		rows.Close()
+	}
 	rows, err := db.Query(`SELECT id, time_busy, time_idle FROM session_v2`)
 	if err != nil {
 		return // older v2 databases predate execution timestamps
@@ -269,7 +289,7 @@ func opencodeModel(j string) string {
 }
 
 func ensureOpencodeSidecar(db *sql.DB, s Session, fresh time.Time) string {
-	key := sha256.Sum256([]byte("messages-v2\x00" + s.Database + "\x00" + s.ID))
+	key := sha256.Sum256([]byte("messages-v3\x00" + s.Database + "\x00" + s.ID))
 	path := filepath.Join(opencodeSidecarDir(), fmt.Sprintf("%x.txt", key))
 	if st, err := os.Stat(path); err == nil && !fresh.IsZero() && fresh.Truncate(time.Millisecond).Equal(st.ModTime().Truncate(time.Millisecond)) {
 		return path
@@ -288,22 +308,41 @@ func ensureOpencodeSidecar(db *sql.DB, s Session, fresh time.Time) string {
 			return ""
 		}
 		for _, turn := range turns {
-			write(turn.Text)
+			if turn.Role == "error" {
+				write("Request failed: " + turn.Text)
+			} else {
+				write(turn.Text)
+			}
 		}
 	} else {
 		// Older v1 stores can have plain text parts without a parent message.
-		rows, err := db.Query(`SELECT json_extract(data,'$.text') FROM part WHERE session_id=? AND json_extract(data,'$.type')='text' AND NOT COALESCE(json_extract(data,'$.synthetic'),0) ORDER BY time_created`, s.ID)
+		rows, err := db.Query(`SELECT json_extract(data,'$.text'), NULL, time_created FROM part
+			WHERE session_id=? AND json_extract(data,'$.type')='text' AND NOT COALESCE(json_extract(data,'$.synthetic'),0)
+			UNION ALL SELECT NULL, data, COALESCE(json_extract(data,'$.time.completed'),time_created) FROM message
+			WHERE session_id=? AND json_extract(data,'$.role')='assistant' AND
+			(json_extract(data,'$.error') IS NOT NULL OR json_extract(data,'$.finish')='error') ORDER BY 3`, s.ID, s.ID)
 		if err != nil {
 			return ""
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var text sql.NullString
-			if err := rows.Scan(&text); err != nil {
+			var data []byte
+			var stamp sql.NullInt64
+			if err := rows.Scan(&text, &data, &stamp); err != nil {
 				axlog.Printf("opencode text: %v", err)
 				return ""
 			}
-			write(text.String)
+			if data == nil {
+				write(text.String)
+			} else {
+				var m openCodeMessage
+				if json.Unmarshal(data, &m) == nil {
+					if msg := m.failure("assistant"); msg != "" {
+						write("Request failed: " + msg)
+					}
+				}
+			}
 		}
 		if err := rows.Err(); err != nil {
 			axlog.Printf("opencode text: %v", err)

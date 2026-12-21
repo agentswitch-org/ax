@@ -47,7 +47,7 @@ func TestOpenCodeV2MessageCursorAndPreview(t *testing.T) {
 		('idle','ses_test','idle',11,3000,'{"outcome":"failed"}');
 		UPDATE session_v2 SET time_idle=3000;`)
 	turns, cursor = OpenCodeTurns(path, "ses_test", true, cursor)
-	if len(turns) != 3 || cursor != 10 || turns[0].Seq != 7 || turns[0].Text != "first\nsecond" || turns[0].Model != "local" || turns[0].Ts != "1970-01-01T00:00:01.002Z" || turns[0].Tokens != (NormTokens{22, 3, 5, 1}) || turns[1].Text != "inline" || turns[2].Text != "OpenCode error: quota" {
+	if len(turns) != 3 || cursor != 10 || turns[0].Seq != 7 || turns[0].Text != "first\nsecond" || turns[0].Model != "local" || turns[0].Ts != "1970-01-01T00:00:01.002Z" || turns[0].Tokens != (NormTokens{22, 3, 5, 1}) || turns[1].Text != "inline" || turns[2].Role != "error" || turns[2].Text != "quota" {
 		t.Fatalf("unexpected normalized turns: %+v / %d", turns, cursor)
 	}
 	if more, next := OpenCodeTurns(path, "ses_test", true, cursor); len(more) != 0 || next != cursor {
@@ -58,8 +58,27 @@ func TestOpenCodeV2MessageCursorAndPreview(t *testing.T) {
 		t.Fatalf("idle must end work without reordering: %+v", ss)
 	}
 	data, err := os.ReadFile(ss[0].File)
-	if err != nil || strings.TrimSpace(string(data)) != "question\n\nfirst\nsecond\n\ninline\n\nOpenCode error: quota" {
+	if err != nil || strings.TrimSpace(string(data)) != "question\n\nfirst\nsecond\n\ninline\n\nRequest failed: quota" {
 		t.Fatalf("text cache: %q %v", data, err)
+	}
+	exec(`INSERT INTO session_message VALUES
+		('u2','ses_test','user',12,4000,'{"text":"retry"}'),
+		('pending','ses_test','assistant',13,4001,'{"time":{"created":4001}}'),
+		('failed','ses_test','idle',14,4002,'{"outcome":"failed","error":{"message":"capacity"}}');`)
+	turns, cursor = OpenCodeTurns(path, "ses_test", true, cursor)
+	if len(turns) != 2 || cursor != 14 || turns[1].Role != "error" || turns[1].Text != "capacity" {
+		t.Fatalf("idle-only failure or replay: %+v / %d", turns, cursor)
+	}
+	trace := RecentTurnsWithTrace("opencode", "ses_test", "", path, true, 3)
+	if len(trace) != 3 || trace[0].Role != "error" || trace[0].Text != "quota" || trace[1].Text != "retry" || trace[2].Role != "error" || trace[2].Text != "capacity" {
+		t.Fatalf("trace lost failure: %+v", trace)
+	}
+	if ls := ReadLiveStatus("opencode", "ses_test", "", path); !ls.Empty() {
+		t.Fatalf("idle after failure: %+v", ls)
+	}
+	ss = indexOpencode(path)
+	if len(ss) != 1 || ss[0].TurnState != "stop" || ss[0].TurnAt.UnixMilli() != 4002 {
+		t.Fatalf("failure did not stop work: %+v", ss)
 	}
 }
 
@@ -80,5 +99,25 @@ func TestOpenCodeV1MessageParts(t *testing.T) {
 	turns, cursor := OpenCodeTurns(path, "x", false, 0)
 	if len(turns) != 2 || turns[0].Text != "one" || turns[1].Text != "two\nthree" || turns[1].Model != "v1" || turns[1].Tokens.Out != 5 || cursor != 2 {
 		t.Fatalf("legacy turns: %+v / %d", turns, cursor)
+	}
+	if _, err := db.Exec(`INSERT INTO message VALUES
+		('abort','x',5,'{"role":"assistant","error":{"name":"MessageAbortedError","data":{"message":"cancelled"}}}'),
+		('failed','x',6,'{"role":"assistant","modelID":"v1","error":{"name":"APIError","data":{"message":"quota","responseBody":"private"}}}');
+		INSERT INTO part VALUES ('p5','failed','x',6,'{"type":"text","text":"partial"}');`); err != nil {
+		t.Fatal(err)
+	}
+	turns, cursor = OpenCodeTurns(path, "x", false, cursor)
+	if len(turns) != 1 || turns[0].Role != "error" || turns[0].Text != "quota" || turns[0].Model != "v1" || cursor != 4 {
+		t.Fatalf("failed message with parts: %+v / %d", turns, cursor)
+	}
+	trace := RecentTurnsWithTrace("opencode", "x", "", path, false, 2)
+	if len(trace) != 2 || trace[0].Text != "partial" || trace[1].Role != "error" || trace[1].Text != "quota" {
+		t.Fatalf("trace lost partial reply or error: %+v", trace)
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	file := ensureOpencodeSidecar(db, Session{Details: Details{ID: "x"}, Database: path}, time.Time{})
+	data, err := os.ReadFile(file)
+	if err != nil || strings.Contains(string(data), "private") || strings.Contains(string(data), "cancelled") || !strings.Contains(string(data), "Request failed: quota") {
+		t.Fatalf("legacy preview: %q, %v", data, err)
 	}
 }

@@ -521,16 +521,8 @@ func tokensPtr(t NormTokens) *NormTokens {
 }
 
 type agyTraceRec struct {
-	Source    string `json:"source"`
-	Type      string `json:"type"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at"`
-	Content   string `json:"content"`
+	antigravityRecord
 	Thinking  string `json:"thinking"`
-	Model     string `json:"model"`
-	Input     int    `json:"input_tokens"`
-	Output    int    `json:"output_tokens"`
-	CacheRead int    `json:"cache_read_tokens"`
 	ExitCode  *int   `json:"exit_code"`
 	ToolCalls []struct {
 		Name string         `json:"name"`
@@ -625,11 +617,16 @@ func readAntigravityTrace(r io.Reader) []Turn {
 	for dec.Next() {
 		rec := dec.Record
 		at := parseTime(rec.CreatedAt)
+		if rec.failed() {
+			settleBatch()
+			t := rec.turn()
+			ts.addMessage(t.Role, t.Text, at, t.Model, tokensPtr(t.Tokens))
+			continue
+		}
 		switch rec.Type {
 		case "USER_INPUT":
 			settleBatch()
-			text := antigravityRecord{Source: rec.Source, Type: rec.Type, Content: rec.Content}.text()
-			ts.addMessage("user", text, at, "", nil)
+			ts.addMessage("user", rec.text(), at, "", nil)
 		case "SYSTEM_MESSAGE":
 			if taskID, st, out, durMs, ok := parseAgyTaskCompletion(rec.Content); ok {
 				if callID, exists := bgTasks[taskID]; exists {
@@ -762,29 +759,6 @@ type blockTraceContent struct {
 	IsError   bool            `json:"is_error"`
 }
 
-type blockTraceRec struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
-	Message   struct {
-		Role       string          `json:"role"`
-		Model      string          `json:"model"`
-		ToolCallID string          `json:"toolCallId"`
-		ToolName   string          `json:"toolName"`
-		IsError    bool            `json:"isError"`
-		Content    json.RawMessage `json:"content"`
-		Usage      struct {
-			Input        int `json:"input_tokens"`
-			Output       int `json:"output_tokens"`
-			CacheRead    int `json:"cache_read_input_tokens"`
-			CacheWrite   int `json:"cache_creation_input_tokens"`
-			PiInput      int `json:"input"`
-			PiOutput     int `json:"output"`
-			PiCacheRead  int `json:"cacheRead"`
-			PiCacheWrite int `json:"cacheWrite"`
-		} `json:"usage"`
-	} `json:"message"`
-}
-
 func decodeTraceBlocks(raw json.RawMessage) ([]blockTraceContent, string) {
 	if len(raw) == 0 {
 		return nil, ""
@@ -809,23 +783,12 @@ func readPiTrace(r io.Reader) []Turn {
 }
 
 func readMessageBlockTrace(r io.Reader, claude bool) []Turn {
-	dec := newRecordDecoder[blockTraceRec](r)
+	dec := newRecordDecoder[messageRecord](r)
 	ts := newTraceStream()
 	for dec.Next() {
 		rec := dec.Record
 		at := parseTime(rec.Timestamp)
-		role := ""
-		if claude {
-			if rec.Type == "user" || rec.Type == "assistant" {
-				role = rec.Type
-			}
-		} else if rec.Type == "message" {
-			role = rec.Message.Role
-		}
-		if role == "" {
-			continue
-		}
-		switch role {
+		switch rec.role(claude) {
 		case "user":
 			blocks, plain := decodeTraceBlocks(rec.Message.Content)
 			var userParts []string
@@ -870,16 +833,15 @@ func readMessageBlockTrace(r io.Reader, claude bool) []Turn {
 				}
 			})
 		case "assistant":
-			u := rec.Message.Usage
-			var tok *NormTokens
-			if claude {
-				tok = tokensPtr(NormTokens{In: u.Input, Out: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite})
-			} else {
-				tok = tokensPtr(NormTokens{In: u.PiInput, Out: u.PiOutput, CacheRead: u.PiCacheRead, CacheWrite: u.PiCacheWrite})
-			}
+			tok := tokensPtr(rec.Message.tokens(claude))
 			model := rec.Message.Model
 			if claude && strings.HasPrefix(model, "<") {
 				model = ""
+			}
+			if rec.failed(claude) {
+				ts.settleRunning()
+				ts.addMessage("error", rec.failure(claude), at, model, tok)
+				continue
 			}
 			blocks, plain := decodeTraceBlocks(rec.Message.Content)
 			if plain != "" {
@@ -959,6 +921,7 @@ type codexTraceRec struct {
 	Timestamp string `json:"timestamp"`
 	Type      string `json:"type"`
 	Payload   struct {
+		codexFailure
 		Type      string          `json:"type"`
 		Role      string          `json:"role"`
 		Model     string          `json:"model"`
@@ -1040,9 +1003,12 @@ func readCodexTrace(r io.Reader) []Turn {
 						Time:    at,
 					})
 				}
-			case "task_complete", "turn_aborted":
+			case "error", "turn_failed", "task_failed", "task_complete", "turn_aborted":
 				ts.settleRunning()
 				lastThought = ""
+				if codexFailed(p.Type) {
+					ts.addMessage("error", p.message(), at, model, nil)
+				}
 			}
 		case "response_item":
 			switch p.Type {
@@ -1446,7 +1412,7 @@ func queryOpenCodeTrace(db *sql.DB, id string, v2 bool) ([]Turn, bool) {
 	msgQuery := `SELECT m.id, json_extract(m.data,'$.role'), m.time_created, m.data FROM message m WHERE m.session_id=? AND json_extract(m.data,'$.role') IN ('user','assistant') ORDER BY m.rowid`
 	partQuery := `SELECT p.message_id, p.data FROM part p WHERE p.session_id=? ORDER BY p.time_created, p.id`
 	if v2 {
-		msgQuery = `SELECT m.id, m.type, m.time_created, m.data FROM session_message m WHERE m.session_id=? AND m.type IN ('user','assistant') ORDER BY m.seq`
+		msgQuery = `SELECT m.id, m.type, m.time_created, m.data FROM session_message m WHERE m.session_id=? AND ` + openCodeV2Conversation + ` ORDER BY m.seq`
 		partQuery = `SELECT p.message_id, p.type, p.data FROM session_part p WHERE p.session_id=? ORDER BY p.ordinal`
 	}
 	rows, err := db.Query(msgQuery, id)
@@ -1559,11 +1525,14 @@ func queryOpenCodeTrace(db *sql.DB, id string, v2 bool) ([]Turn, bool) {
 					inline = append(inline, strings.TrimSpace(c.Text))
 				}
 			}
-			text := strings.Join(inline, "\n")
-			if text == "" && m.Error != nil && m.Error.Message != "" {
-				text = "OpenCode error: " + m.Error.Message
+			if len(inline) > 0 {
+				ts.addMessage("assistant", strings.Join(inline, "\n"), at, model, tok)
+				tok = nil
 			}
-			ts.addMessage("assistant", text, at, model, tok)
+		}
+		if msg := m.failure(mr.role); msg != "" {
+			ts.settleRunning()
+			ts.addMessage("error", msg, at, model, tok)
 		}
 	}
 	return ts.finish(), true

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Keep failed requests in Session history, previews and `ax read` across
+  model changes and later replies, even when the harness saved no answer.
+
 ## 0.9.4 - 2026-12-21
 
 - Restore cycling, Normal/Insert-mode searchable `cycleView` popups across

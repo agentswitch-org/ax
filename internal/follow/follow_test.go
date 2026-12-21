@@ -165,6 +165,32 @@ func TestStreamExitEventIncludesWorkerName(t *testing.T) {
 	}
 }
 
+func TestStreamPreservesFailuresBeforeLaterReply(t *testing.T) {
+	path := t.TempDir() + "/session.jsonl"
+	const failure = `{"type":"message","message":{"role":"assistant","stopReason":"error","errorStatus":429,"errorMessage":"limit","content":[]}}` + "\n"
+	data := strings.Repeat(failure, 3) + `{"type":"model_change","model":"next"}` + "\n" +
+		`{"type":"message","message":{"role":"assistant","content":"done"}}` + "\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var got []Event
+	for event := range Stream(ctx, Target{ID: "session", Format: "omp", File: path}, Options{Since: 1, Snap: func() map[string]live.Entry {
+		return map[string]live.Entry{"session": {PID: 99999999, StartToken: "direct:missing-process"}}
+	}}) {
+		got = append(got, event)
+	}
+	if len(got) != 4 || got[2].Role != "assistant" || got[2].Preview != "done" || got[2].Cursor != 5 || got[3].Event != "exit" {
+		t.Fatalf("wrong events: %+v", got)
+	}
+	for i, event := range got[:2] {
+		if event.Role != "error" || event.Event != "turn" || event.Preview != "HTTP 429 limit" || event.Cursor != i+2 {
+			t.Fatalf("wrong failure cursor: %+v", event)
+		}
+	}
+}
+
 func TestStreamFlushesFinalTurnBeforeNativeExit(t *testing.T) {
 	path := t.TempDir() + "/session.jsonl"
 	appendClaudeTurn(t, path, "assistant", "final response before exit")

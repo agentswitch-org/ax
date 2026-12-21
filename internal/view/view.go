@@ -1241,7 +1241,7 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 		case "assistant":
 			who, style = "agent", "1"
 		case "error":
-			who, style = "error", "1;31"
+			who, style = "Request failed", "1;31"
 		case "tool", "toolResult":
 			who, style = "tool", "2"
 		}
@@ -1255,7 +1255,10 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 				date = day
 			}
 		}
-		text := transcriptText(clipLines(t.Text, 6))
+		text := t.Text
+		if t.Role != "error" {
+			text = transcriptText(clipLines(text, 6))
+		}
 		if who == "tool" {
 			lines := strings.Split(text, "\n")
 			for i, line := range lines {

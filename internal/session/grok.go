@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/google/uuid"
 )
@@ -232,19 +231,7 @@ func (c grokCompletion) failure() string {
 	if c.StopReason != "error" {
 		return ""
 	}
-	var rpc struct {
-		Message string
-		Data    struct{ Message string }
-	}
-	if len(c.Error) > 0 && c.Error[0] == '"' {
-		_ = json.Unmarshal(c.Error, &rpc.Message)
-	} else {
-		_ = json.Unmarshal(c.Error, &rpc)
-	}
-	// The outer RPC message is often just "Internal error".
-	msg := cmp.Or(strings.TrimSpace(rpc.Data.Message), strings.TrimSpace(rpc.Message))
-	msg = strings.TrimSpace(strings.Join(strings.FieldsFunc(msg, unicode.IsControl), " "))
-	return cmp.Or(clipTraceBody(msg, 2048), "Grok ended the turn with an unspecified error.")
+	return failureText(cmp.Or(decodeRequestError(c.Error).message(), "Grok ended the turn with an unspecified error."))
 }
 
 type grokUpdate struct {

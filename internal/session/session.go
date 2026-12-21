@@ -470,18 +470,24 @@ type messageRecord struct {
 	ThinkingLevel string          `json:"thinkingLevel"`
 	CustomType    string          `json:"customType"`
 	Details       json.RawMessage `json:"details"`
+	APIError      bool            `json:"isApiErrorMessage"`
+	Error         json.RawMessage `json:"error"`
 	Message       messageBody     `json:"message"`
 }
 
 type messageBody struct {
-	ID         string          `json:"id"`
-	Role       string          `json:"role"`
-	Model      string          `json:"model"`
-	ClaudeStop string          `json:"stop_reason"`
-	PiStop     string          `json:"stopReason"`
-	Provider   string          `json:"provider"`
-	Content    json.RawMessage `json:"content"`
-	Usage      struct {
+	ID           string          `json:"id"`
+	Role         string          `json:"role"`
+	Model        string          `json:"model"`
+	ClaudeStop   string          `json:"stop_reason"`
+	PiStop       string          `json:"stopReason"`
+	ErrorMessage json.RawMessage `json:"errorMessage"`
+	ErrorStatus  json.RawMessage `json:"errorStatus"`
+	ToolCallID   string          `json:"toolCallId"`
+	IsError      bool            `json:"isError"`
+	Provider     string          `json:"provider"`
+	Content      json.RawMessage `json:"content"`
+	Usage        struct {
 		Input        int `json:"input_tokens"`
 		Output       int `json:"output_tokens"`
 		CacheRead    int `json:"cache_read_input_tokens"`
@@ -648,13 +654,13 @@ func parseMessagesWithState(path string, claude, omp bool, prev *cacheEntry) par
 			}
 		}
 		switch {
-		case role == "assistant" && claude && (m.ClaudeStop == "end_turn" || m.ClaudeStop == "max_tokens" || m.ClaudeStop == "stop_sequence" || m.ClaudeStop == "refusal"):
+		case role == "assistant" && (r.failed(claude) || claude && (m.ClaudeStop == "end_turn" || m.ClaudeStop == "max_tokens" || m.ClaudeStop == "stop_sequence" || m.ClaudeStop == "refusal")):
 			clear(questions)
 			s.recordTurn("stop", stamp)
 		case len(questions) > 0:
 		case role == "user" && (text == "" || titleText(text) != "") || role == "toolResult":
 			s.recordTurn("working", stamp)
-		case role == "assistant" && !claude && (m.PiStop == "stop" || m.PiStop == "aborted" || m.PiStop == "error"):
+		case role == "assistant" && !claude && (m.PiStop == "stop" || m.PiStop == "aborted"):
 			s.recordTurn("stop", stamp)
 		case role == "assistant" && (claude && m.ClaudeStop == "tool_use" || !claude && m.PiStop == "toolUse"):
 			s.recordTurn("working", stamp)
@@ -849,7 +855,10 @@ func parseCodexWithState(path string, prev *cacheEntry) parseResult {
 				if p.CtxWindow > 0 {
 					s.CtxWindow = p.CtxWindow
 				}
-			case "task_complete", "turn_aborted":
+			case "error", "turn_failed", "task_failed", "task_complete", "turn_aborted":
+				if codexFailed(p.Type) && stamp.After(activity) {
+					activity = stamp
+				}
 				clear(inputCalls)
 				s.recordTurn("stop", stamp)
 			}
@@ -939,6 +948,11 @@ func RecentTextForSession(format, id, path string, n int, includeTools ...bool) 
 	if adapterName, ok := strings.CutPrefix(format, "adapter:"); ok {
 		tools := len(includeTools) > 0 && includeTools[0]
 		if turns, handled := readExternalTurns(adapterName, id, path, n, tools); handled {
+			for i := range turns {
+				if turns[i].Role == "error" {
+					turns[i].Text = failureText(turns[i].Text)
+				}
+			}
 			return turns
 		}
 	}
@@ -960,6 +974,9 @@ func recentTextTurns(n int, walk func(func(NormTurn))) []Turn {
 	next := 0
 	walk(func(record NormTurn) {
 		t := Turn{Role: record.Role, Text: record.Text, Time: parseTime(record.Ts)}
+		if record.Role == "error" {
+			t.Model, t.Tokens = record.Model, tokensPtr(record.Tokens)
+		}
 		if len(turns) < n {
 			turns = append(turns, t)
 			return

@@ -775,6 +775,74 @@ func TestServeForkEndpoint(t *testing.T) {
 	}
 }
 
+func TestServeOMPFailureHistory(t *testing.T) {
+	srv, _, mu, sessions := newTestServer(t, true)
+	path := (*sessions)[0].File
+	const start = `{"type":"session","id":"s1","cwd":"/example"}
+{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"Check the build"}}
+{"type":"message","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"read","name":"read","arguments":{"path":"example"}}],"stopReason":"toolUse"}}
+`
+	const failure = `{"type":"message","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","model":"small","provider":"old","stopReason":"error","errorStatus":429,"errorMessage":"You have reached your monthly allowance","credentialId":"private-credential","errorId":"private-id","content":[],"usage":{"input":3,"output":0}}}` + "\n"
+	const recovery = `{"type":"model_change","model":"other/large"}
+{"type":"message","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"Try again"}}
+{"type":"message","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","model":"large","provider":"other","stopReason":"stop","content":[{"type":"text","text":"Build passed"}]}}
+`
+	save := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s := session.ParseByFormat("omp", path)
+		s.Format, s.Harness = "omp", "omp"
+		mu.Lock()
+		(*sessions)[0] = *s
+		mu.Unlock()
+	}
+	history := start + strings.Repeat(failure, 4)
+	save(history)
+	etags := map[string]string{}
+	for _, recovered := range []bool{false, true} {
+		if recovered {
+			save(history + recovery)
+		}
+		for _, tools := range []string{"0", "summary", "1"} {
+			req := httptest.NewRequest("GET", "/api/v1/sessions/s1/turns?tools="+tools, nil)
+			req.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+			req.Header.Set("If-None-Match", etags[tools])
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			var response struct {
+				Turns        []session.Turn     `json:"turns"`
+				Status       session.LiveStatus `json:"live_status"`
+				TraceSummary bool               `json:"trace_summary"`
+			}
+			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &response) != nil || strings.Contains(rec.Body.String(), "private-") || !response.Status.Empty() || response.TraceSummary != (tools == "summary") {
+				t.Fatalf("tools=%s: %d %s", tools, rec.Code, rec.Body.String())
+			}
+			etags[tools] = rec.Header().Get("ETag")
+			turns := response.Turns
+			if recovered {
+				if len(turns) < 2 || turns[len(turns)-2].Text != "Try again" || turns[len(turns)-1].Text != "Build passed" {
+					t.Fatalf("later messages missing: %+v", turns)
+				}
+				turns = turns[:len(turns)-2]
+			}
+			first := 1
+			if tools != "0" {
+				first++ // tool trace
+			}
+			if len(turns) != first+4 {
+				t.Fatalf("lost repeated failures: %+v", turns)
+			}
+			for _, turn := range turns[first:] {
+				if turn.Role != "error" || turn.Text != "HTTP 429 You have reached your monthly allowance" || turn.Model != "small" || turn.Tokens == nil || turn.Tokens.In != 3 {
+					t.Fatalf("wrong failure after switch: %+v", turn)
+				}
+			}
+		}
+	}
+}
+
 func TestServeTurnsIncludesStructuredTraceAndLiveGuts(t *testing.T) {
 	srv, _, mu, sessions := newTestServer(t, false)
 	const tok = "test-secret-token-0123456789abcdef"

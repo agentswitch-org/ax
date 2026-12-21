@@ -76,7 +76,10 @@ func Stream(ctx context.Context, t Target, o Options) iter.Seq[Event] {
 	return func(yield func(Event) bool) {
 		cursor := o.Since
 		send := func(ev Event) bool {
-			ev.ID, ev.Name, ev.Group, ev.Cursor = t.ID, t.Name, t.Group, cursor
+			ev.ID, ev.Name, ev.Group = t.ID, t.Name, t.Group
+			if ev.Cursor == 0 {
+				ev.Cursor = cursor
+			}
 			return !o.wants(ev.Event) || ctx.Err() == nil && yield(ev)
 		}
 		var pending []session.NormTurn
@@ -137,7 +140,23 @@ func Stream(ctx context.Context, t Target, o Options) iter.Seq[Event] {
 					fresh, cursor, fileOffset = session.TurnsFromOffset(t.Format, t.File, cursor, fileOffset)
 				}
 			}
-			if len(fresh) > 0 {
+			// Errors are terminal events, not streaming text. Emit each with
+			// its own resume cursor before coalescing later output in this poll.
+			for i, turn := range fresh {
+				if turn.Role != "error" {
+					continue
+				}
+				pending = nil
+				ev := Event{Cursor: turn.Seq, Role: turn.Role, Ts: turn.Ts, Preview: preview(fresh[i:i+1], o.WithContent), Event: "output"}
+				if !send(ev) {
+					return
+				}
+				ev.Event = "turn"
+				if !send(ev) {
+					return
+				}
+			}
+			if len(fresh) > 0 && fresh[len(fresh)-1].Role != "error" {
 				pending = fresh[len(fresh)-1:]
 				if !send(Event{Event: "output", Preview: preview(fresh, o.WithContent)}) {
 					return

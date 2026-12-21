@@ -277,20 +277,6 @@ func appendStepCapped(steps []StatusStep, step StatusStep, capN int) []StatusSte
 	return steps
 }
 
-type agyStatusRec struct {
-	Source    string `json:"source"`
-	Type      string `json:"type"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at"`
-	Content   string `json:"content"`
-	Thinking  string `json:"thinking"`
-	ExitCode  *int   `json:"exit_code"`
-	ToolCalls []struct {
-		Name string         `json:"name"`
-		Args map[string]any `json:"args"`
-	} `json:"tool_calls"`
-}
-
 func parseAgyChecklist(raw any) []StatusStep {
 	arr, ok := raw.([]any)
 	if !ok {
@@ -328,11 +314,16 @@ func parseAgyChecklist(raw any) []StatusStep {
 }
 
 func parseAntigravityLiveStatus(lines [][]byte) LiveStatus {
-	var recs []agyStatusRec
+	var recs []agyTraceRec
 	lastUserIdx := -1
 	for _, ln := range lines {
-		var r agyStatusRec
+		var r agyTraceRec
 		if json.Unmarshal(ln, &r) != nil {
+			continue
+		}
+		if r.failed() {
+			recs = recs[:0]
+			lastUserIdx = -1
 			continue
 		}
 		if r.Type == "USER_INPUT" {
@@ -529,18 +520,6 @@ func parseAntigravityLiveStatus(lines [][]byte) LiveStatus {
 	return LiveStatus{}
 }
 
-type claudePiRec struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
-	Message   struct {
-		Role       string          `json:"role"`
-		ToolCallID string          `json:"toolCallId"`
-		ToolName   string          `json:"toolName"`
-		IsError    bool            `json:"isError"`
-		Content    json.RawMessage `json:"content"`
-	} `json:"message"`
-}
-
 type contentBlock struct {
 	Type      string          `json:"type"`
 	ID        string          `json:"id"`
@@ -569,7 +548,7 @@ func decodeBlocks(raw json.RawMessage) ([]contentBlock, string) {
 	return nil, ""
 }
 
-func isClaudeUserPrompt(r claudePiRec) bool {
+func isClaudeUserPrompt(r messageRecord) bool {
 	if r.Type != "user" && r.Message.Role != "user" {
 		return false
 	}
@@ -586,11 +565,16 @@ func isClaudeUserPrompt(r claudePiRec) bool {
 }
 
 func parseClaudeLiveStatus(lines [][]byte) LiveStatus {
-	var recs []claudePiRec
+	var recs []messageRecord
 	lastUserIdx := -1
 	for _, ln := range lines {
-		var r claudePiRec
+		var r messageRecord
 		if json.Unmarshal(ln, &r) != nil {
+			continue
+		}
+		if r.Type == "assistant" && r.failed(true) {
+			recs = recs[:0]
+			lastUserIdx = -1
 			continue
 		}
 		if r.Type == "user" || r.Type == "assistant" {
@@ -625,14 +609,19 @@ func parseClaudeLiveStatus(lines [][]byte) LiveStatus {
 }
 
 func parsePiLiveStatus(lines [][]byte) LiveStatus {
-	var recs []claudePiRec
+	var recs []messageRecord
 	lastUserIdx := -1
 	for _, ln := range lines {
-		var r claudePiRec
+		var r messageRecord
 		if json.Unmarshal(ln, &r) != nil {
 			continue
 		}
 		if r.Type != "message" {
+			continue
+		}
+		if r.Message.Role == "assistant" && (r.failed(false) || r.Message.PiStop == "aborted") {
+			recs = recs[:0]
+			lastUserIdx = -1
 			continue
 		}
 		if r.Message.Role == "user" {
@@ -650,7 +639,7 @@ func parsePiLiveStatus(lines [][]byte) LiveStatus {
 	return evaluateBlockTurn(recs[startIdx:], nil)
 }
 
-func evaluateBlockTurn(slice []claudePiRec, checklist []StatusStep) LiveStatus {
+func evaluateBlockTurn(slice []messageRecord, checklist []StatusStep) LiveStatus {
 	if len(slice) == 0 {
 		return LiveStatus{}
 	}
@@ -888,7 +877,7 @@ func parseCodexLiveStatus(lines [][]byte) LiveStatus {
 			switch p.Type {
 			case "task_started":
 				completed = false
-			case "task_complete", "turn_aborted":
+			case "error", "turn_failed", "task_failed", "task_complete", "turn_aborted":
 				completed = true
 			case "agent_reasoning":
 				if think := strings.TrimSpace(p.Text); think != "" && think != lastFullReasoning {
@@ -1214,8 +1203,9 @@ func readOpenCodeLiveStatus(database, id string) LiveStatus {
 	v2 := false
 	row := db.QueryRow(`SELECT m.id, m.time_created, m.data FROM message m WHERE m.session_id=? AND json_extract(m.data,'$.role')='assistant' ORDER BY m.rowid DESC LIMIT 1`, id)
 	if err := row.Scan(&msgID, &created, &data); err != nil {
-		row = db.QueryRow(`SELECT m.id, m.time_created, m.data FROM session_message m WHERE m.session_id=? AND m.type='assistant' ORDER BY m.seq DESC LIMIT 1`, id)
-		if err := row.Scan(&msgID, &created, &data); err != nil {
+		var role string
+		row = db.QueryRow(`SELECT m.id, m.time_created, m.data, m.type FROM session_message m WHERE m.session_id=? AND m.type IN ('assistant','idle') ORDER BY m.seq DESC LIMIT 1`, id)
+		if err := row.Scan(&msgID, &created, &data, &role); err != nil || role == "idle" {
 			return LiveStatus{}
 		}
 		v2 = true

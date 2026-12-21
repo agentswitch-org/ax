@@ -107,15 +107,35 @@ func recentJSONLText(format, path string, limit int, includeTools ...bool) []Tur
 	return turns
 }
 
+// Keep potentially large tool outputs out of ordinary reads and searches.
+type codexTurnPayload struct {
+	codexFailure
+	Type, Role string
+	Content    json.RawMessage
+}
+
+func (p codexTurnPayload) turn(kind, timestamp string) NormTurn {
+	if kind == "event_msg" && codexFailed(p.Type) {
+		return NormTurn{Role: "error", Ts: timestamp, Text: p.message()}
+	}
+	if kind == "response_item" && p.Type == "message" && (p.Role == "user" || p.Role == "assistant") {
+		return NormTurn{Role: p.Role, Ts: timestamp, Text: extractText(p.Content)}
+	}
+	return NormTurn{}
+}
+
 func readNormJSONL(f io.Reader, format string, since, startCursor int, offset int64, textOnly bool, emit func(NormTurn), includeTools ...bool) (int, int64) {
 	tools := len(includeTools) > 0 && includeTools[0]
 	switch format {
-	case "antigravity":
+	case "antigravity", "agy":
 		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r antigravityRecord) NormTurn { return r.turn() })
 	case "claude", "pi", "omp":
 		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r messageRecord) NormTurn {
 			claude := format == "claude"
 			if role := r.role(claude); role != "" {
+				if role == "assistant" && r.failed(claude) {
+					return NormTurn{Role: "error", Model: r.Message.Model, Ts: r.Timestamp, Text: r.failure(claude), Tokens: r.Message.tokens(claude)}
+				}
 				if format == "omp" && role != "user" && role != "assistant" && role != "toolResult" {
 					return NormTurn{}
 				}
@@ -141,37 +161,25 @@ func readNormJSONL(f io.Reader, format string, since, startCursor int, offset in
 		})
 	case "codex":
 		if tools {
-			return decodeTurnsOffset(f, since, startCursor, offset, true, emit, func(r struct {
+			return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r struct {
 				Type, Timestamp string
 				Payload         struct {
-					Type, Role      string
-					Content, Output json.RawMessage
+					codexTurnPayload
+					Output json.RawMessage
 				}
 			}) NormTurn {
-				if r.Type != "response_item" {
-					return NormTurn{}
-				}
 				p := r.Payload
-				switch p.Type {
-				case "function_call_output", "custom_tool_call_output":
+				if r.Type == "response_item" && (p.Type == "function_call_output" || p.Type == "custom_tool_call_output") {
 					return NormTurn{Role: "tool", Ts: r.Timestamp, Text: extractText(p.Output)}
-				case "message":
-					if p.Role == "user" || p.Role == "assistant" {
-						return NormTurn{Role: p.Role, Ts: r.Timestamp, Text: extractText(p.Content)}
-					}
 				}
-				return NormTurn{}
+				return p.turn(r.Type, r.Timestamp)
 			})
 		}
-		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r codexRec) NormTurn {
-			if r.Type != "response_item" {
-				return NormTurn{}
-			}
-			p := r.Payload
-			if p.Type != "message" || (p.Role != "user" && p.Role != "assistant") {
-				return NormTurn{}
-			}
-			return NormTurn{Role: p.Role, Ts: r.Timestamp, Text: extractText(p.Content)}
+		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r struct {
+			Type, Timestamp string
+			Payload         codexTurnPayload
+		}) NormTurn {
+			return r.Payload.turn(r.Type, r.Timestamp)
 		})
 	}
 	return 0, 0

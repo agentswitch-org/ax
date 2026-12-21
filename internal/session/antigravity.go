@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"encoding/json"
 	"net/url"
 	"os"
@@ -14,14 +15,16 @@ import (
 
 type antigravityRecord struct {
 	conversionRecord
-	Source    string `json:"source"`
-	Type      string `json:"type"`
-	CreatedAt string `json:"created_at"`
-	Content   string `json:"content"`
-	Model     string `json:"model"`
-	Input     int    `json:"input_tokens"`
-	Output    int    `json:"output_tokens"`
-	CacheRead int    `json:"cache_read_tokens"`
+	Status    string          `json:"status"`
+	Error     json.RawMessage `json:"error"`
+	Source    string          `json:"source"`
+	Type      string          `json:"type"`
+	CreatedAt string          `json:"created_at"`
+	Content   string          `json:"content"`
+	Model     string          `json:"model"`
+	Input     int             `json:"input_tokens"`
+	Output    int             `json:"output_tokens"`
+	CacheRead int             `json:"cache_read_tokens"`
 }
 
 // The CLI wraps explicit user messages with local time, editor context and
@@ -40,12 +43,25 @@ func (r antigravityRecord) text() string {
 	return text
 }
 
+func (r antigravityRecord) failed() bool {
+	switch r.Type {
+	case "ERROR_MESSAGE":
+		return !strings.EqualFold(r.Status, "ABORTED") && !strings.EqualFold(r.Status, "CANCELLED")
+	case "PLANNER_RESPONSE":
+		return strings.EqualFold(r.Status, "ERROR") || strings.EqualFold(r.Status, "FAILED")
+	}
+	return false
+}
+
 func (r antigravityRecord) turn() NormTurn {
 	role := ""
-	switch r.Type {
-	case "USER_INPUT":
+	switch {
+	case r.failed():
+		role = "error"
+		r.Content = failureText(cmp.Or(decodeRequestError(r.Error).message(), r.Content))
+	case r.Type == "USER_INPUT":
 		role = "user"
-	case "PLANNER_RESPONSE":
+	case r.Type == "PLANNER_RESPONSE":
 		role = "assistant"
 	default:
 		return NormTurn{}
@@ -73,7 +89,13 @@ func parseAntigravityWithState(path string, prev *cacheEntry) parseResult {
 		return &Session{File: path}
 	}, func(s *Session, r *antigravityRecord) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
-		s.recordTime(r.CreatedAt)
+		at := s.recordTime(r.CreatedAt)
+		if r.failed() {
+			s.recordTurn("stop", at)
+		} else if r.Type == "USER_INPUT" || r.Type == "PLANNER_RESPONSE" {
+			// A previous failed request must not mask newer summary state.
+			s.TurnState, s.TurnAt = "", time.Time{}
+		}
 		if r.Type == "USER_INPUT" && s.Title == "" {
 			s.Title = r.text()
 		}
@@ -207,7 +229,9 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 		// and advances last_modified_time only when the turn finishes.
 		switch r.Status {
 		case "CASCADE_RUN_STATUS_RUNNING":
-			s.recordTurn("working", s.Last)
+			if s.TurnState != "stop" || stamp.After(s.TurnAt) {
+				s.recordTurn("working", s.Last)
+			}
 		case "CASCADE_RUN_STATUS_IDLE":
 			if !stamp.Before(s.Last) {
 				s.recordTurn("stop", stamp)

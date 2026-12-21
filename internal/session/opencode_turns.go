@@ -17,7 +17,17 @@ const openCodeV2Messages = `SELECT m.seq, m.type, m.time_created, m.data,
 		FROM session_part p
 		WHERE p.session_id=m.session_id AND p.message_id=m.id AND p.type='text'
 	) END
-	FROM session_message m WHERE m.session_id=? AND m.seq>? AND m.type IN ('user','assistant') ORDER BY m.seq`
+	FROM session_message m WHERE m.session_id=? AND m.seq>? AND ` + openCodeV2Conversation + ` ORDER BY m.seq`
+
+// A failed idle transition can be the only record of a failed request.
+// Do not replay a failure already recorded by the preceding assistant, even
+// when that row is before the caller's cursor.
+const openCodeV2Conversation = `(m.type IN ('user','assistant') OR
+	(m.type='idle' AND json_extract(m.data,'$.outcome')='failed' AND NOT COALESCE((
+		SELECT prev.type='assistant' AND (json_extract(prev.data,'$.error') IS NOT NULL OR json_extract(prev.data,'$.finish')='error')
+		FROM session_message prev WHERE prev.session_id=m.session_id AND prev.seq<m.seq
+		AND prev.type IN ('user','assistant','idle') ORDER BY prev.seq DESC LIMIT 1
+	),0)))`
 
 const openCodeV1Messages = `SELECT m.rowid, json_extract(m.data,'$.role'), m.time_created, m.data, (
 	SELECT group_concat(json_extract(p.data,'$.text'), char(10) ORDER BY p.time_created, p.id)
@@ -31,11 +41,25 @@ type openCodeMessage struct {
 	Model                 json.RawMessage
 	Content               []struct{ Type, Text string }
 	Time                  struct{ Created, Completed int64 }
-	Error                 *struct{ Message string }
+	Error                 *json.RawMessage
 	Tokens                struct {
 		Input, Output int
 		Cache         struct{ Read, Write int }
 	}
+}
+
+func (m openCodeMessage) failure(role string) string {
+	if role != "idle" && (role != "assistant" || m.Error == nil && m.Finish != "error") {
+		return ""
+	}
+	var e requestError
+	if m.Error != nil {
+		e = decodeRequestError(*m.Error)
+	}
+	if e.aborted() || m.Finish == "aborted" || m.Finish == "cancelled" || m.Finish == "canceled" {
+		return ""
+	}
+	return failureText(e.message())
 }
 
 func (m openCodeMessage) turn(t NormTurn, created int64, parts string) NormTurn {
@@ -47,6 +71,10 @@ func (m openCodeMessage) turn(t NormTurn, created int64, parts string) NormTurn 
 		t.Ts = time.UnixMilli(created).UTC().Format(time.RFC3339Nano)
 	}
 	t.Tokens = NormTokens{In: m.Tokens.Input, Out: m.Tokens.Output, CacheRead: m.Tokens.Cache.Read, CacheWrite: m.Tokens.Cache.Write}
+	if msg := m.failure(t.Role); msg != "" {
+		t.Role, t.Text = "error", msg
+		return t
+	}
 	t.Text = parts
 	if t.Text == "" && t.Role == "user" {
 		t.Text = m.Text
@@ -59,9 +87,6 @@ func (m openCodeMessage) turn(t NormTurn, created int64, parts string) NormTurn 
 			}
 		}
 		t.Text = strings.Join(text, "\n")
-		if t.Text == "" && m.Error != nil && m.Error.Message != "" {
-			t.Text = "OpenCode error: " + m.Error.Message
-		}
 	}
 	return t
 }

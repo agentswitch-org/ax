@@ -1131,13 +1131,7 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		var sess session.Session
 		sess, sessions, err = s.resolveLocalSession(cfg, id)
 		if err == nil {
-			format := cmp.Or(sess.Format, sess.Harness)
-			var turns []session.Turn
-			if includeTools {
-				turns = session.RecentTurnsWithTrace(format, sess.ID, sess.File, sess.Database, sess.Isolated, limit)
-			} else {
-				turns = session.RecentTextForSession(format, sess.ID, sess.File, limit, false)
-			}
+			turns := recentSessionTurns(sess, limit, includeTools)
 			if !includeStatus {
 				return turns, session.LiveStatus{}, nil
 			}
@@ -1154,13 +1148,7 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 			if _, _, inv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil {
 				if real, ok := adopt.LaunchedSession(inv, sessions, id, name); ok {
 					s.recordLocalLaunchAlias(id, real.ID)
-					format := cmp.Or(real.Format, real.Harness)
-					var turns []session.Turn
-					if includeTools {
-						turns = session.RecentTurnsWithTrace(format, real.ID, real.File, real.Database, real.Isolated, limit)
-					} else {
-						turns = session.RecentTextForSession(format, real.ID, real.File, limit, false)
-					}
+					turns := recentSessionTurns(real, limit, includeTools)
 					var ls session.LiveStatus
 					if includeStatus {
 						ls = s.localLiveStatus(cfg, m, real, sessions)
@@ -1204,6 +1192,25 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		}
 	}
 	return nil, session.LiveStatus{}, fmt.Errorf("%w: session %q", ErrNotFound, id)
+}
+
+func recentSessionTurns(s session.Session, limit int, tools bool) []session.Turn {
+	format := cmp.Or(s.Format, s.Harness)
+	if tools {
+		return session.RecentTurnsWithTrace(format, s.ID, s.File, s.Database, s.Isolated, limit)
+	}
+	if format == "opencode" && s.Database != "" {
+		// The search sidecar is plain text, not a JSONL transcript.
+		rows, _ := session.OpenCodeTurns(s.Database, s.ID, s.Isolated, 0)
+		rows = rows[max(0, len(rows)-limit):]
+		turns := make([]session.Turn, len(rows))
+		for i, row := range rows {
+			at, _ := time.Parse(time.RFC3339Nano, row.Ts)
+			turns[i] = session.Turn{Role: row.Role, Text: row.Text, Model: row.Model, Time: at}
+		}
+		return turns
+	}
+	return session.RecentTextForSession(format, s.ID, s.File, limit, false)
 }
 
 func (s *Service) localLiveStatus(cfg config.Config, m mux.Multiplexer, sess session.Session, sessions []session.Session) session.LiveStatus {

@@ -312,6 +312,7 @@ func TestLegacyPiHistoryDoesNotRedirectThePane(t *testing.T) {
 		case strings.Contains(cmd, saved):
 			return json.Marshal(map[string]any{"id": saved, "turns": []session.NormTurn{
 				{Role: "user", Text: "Improve the chart"},
+				{Role: "error", Text: "quota"},
 				{Role: "trace", Trace: []session.TraceItem{{Kind: "tool", Output: first}}},
 				{Role: "assistant", Text: "**Updated**\n\n" + second},
 			}})
@@ -322,11 +323,11 @@ func TestLegacyPiHistoryDoesNotRedirectThePane(t *testing.T) {
 	key := host.Name + "/" + pane
 	for _, tools := range []bool{false, true} {
 		turns, _, err := svc.ReadTurns(t.Context(), key, 24, tools, false)
-		want := 2
+		want := 3
 		if tools {
 			want++
 		}
-		if err != nil || len(turns) != want || turns[0].Role != "user" || turns[len(turns)-1].Text != "**Updated**\n\n"+second {
+		if err != nil || len(turns) != want || turns[0].Role != "user" || turns[1].Role != "error" || turns[1].Text != "quota" || turns[len(turns)-1].Text != "**Updated**\n\n"+second {
 			t.Fatalf("tools=%v turns=%v error=%v", tools, turns, err)
 		}
 		if svc.CanonicalSessionKey(key) != key {

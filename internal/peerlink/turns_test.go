@@ -13,6 +13,7 @@ func TestTurnsBasis(t *testing.T) {
 	b := session.Turn{Role: "assistant", Text: strings.Repeat("b", 9000)}
 	c := session.Turn{Role: "trace", Trace: []session.TraceItem{{ID: "c", Summary: "read"}}}
 	d := session.Turn{Role: "assistant", Text: "d"}
+	failure := session.Turn{Role: "error", Text: "provider limit"}
 	req := TurnsReq{SessionID: "s", Limit: 4, IncludeTools: true, TraceSummary: true}
 	basis := NewTurnsBasis(req, TurnsRes{Turns: []session.Turn{a, b, c}})
 	req.KnownTurns = basis.Match(req)
@@ -22,6 +23,7 @@ func TestTurnsBasis(t *testing.T) {
 	}{
 		{[]session.Turn{a, b, c}, 3},
 		{[]session.Turn{a, b, c, d}, 3},
+		{[]session.Turn{b, failure, failure, d}, 1},
 		{[]session.Turn{b, c, d}, 2},
 		{[]session.Turn{a, b, d}, 2},
 		{[]session.Turn{a}, 1},

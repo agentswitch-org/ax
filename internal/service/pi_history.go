@@ -163,7 +163,7 @@ func (s *Service) piPaneHistory(cfg config.Config, p mux.Pane, screen string, li
 func piTextOnly(turns []session.Turn, limit int) []session.Turn {
 	text := make([]session.Turn, 0, min(limit, len(turns)))
 	for _, turn := range slices.Backward(turns) {
-		if (turn.Role == "user" || turn.Role == "assistant") && turn.Text != "" {
+		if (turn.Role == "user" || turn.Role == "assistant" || turn.Role == "error") && turn.Text != "" {
 			turn.Trace = nil
 			text = append(text, turn)
 			if len(text) == limit {

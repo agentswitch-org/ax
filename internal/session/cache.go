@@ -8,8 +8,8 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
-// v23 could cache padded omp transcripts as Pi in PI_CODING_AGENT_DIR.
-const cacheVersion = 24
+// Rebuild pre-failure activity states and OpenCode preview paths.
+const cacheVersion = 25
 
 type cacheEntry struct {
 	UsageMTime   int64      `json:"u,omitempty"`
