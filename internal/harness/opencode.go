@@ -19,6 +19,7 @@ func (opencodeAdapter) Capabilities() []adapter.Capability {
 	return []adapter.Capability{
 		adapter.CapDiscover, adapter.CapTurns, adapter.CapLaunch,
 		adapter.CapResume, adapter.CapPermissionMode,
+		adapter.CapExport, adapter.CapImport,
 	}
 }
 

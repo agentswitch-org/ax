@@ -64,6 +64,7 @@ const (
 	Permissions     Action = "permissions"
 	Fork            Action = "fork"
 	Restore         Action = "restore"
+	Backups         Action = "backups"
 	New             Action = "new"
 	NewArgs         Action = "new_args"
 	Quit            Action = "quit"
@@ -137,6 +138,8 @@ var Defs = []Def{
 	{Permissions, "session", "toggle YOLO on the highlighted Session", []string{"U"}},
 	{Fork, "session", "fork Session to any host, harness, or model", []string{"F"}},
 	{Restore, "session", "restore dead sessions into resurrected targets", []string{"r"}},
+	{Backups, "view", "explore and restore session backups", []string{"W"}},
+
 	{New, "session", "start a new session with no extra flags", []string{"c"}},
 	{NewArgs, "session", "start a new session with configured flags", []string{"C"}},
 	{Bind, "session", "leader key: run a configured [[bind]] command", []string{"`"}},

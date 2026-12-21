@@ -2032,6 +2032,8 @@ export function openLocationActionsModal(rowIdx) {
 }
 
 export { openSettingsModal, renderSettingsModal, refreshSettingsConnections } from "./settings.js";
+export { openBackupModal, renderBackupModal } from "./backup.js";
+
 
 export function openMediaLightbox(items, index = 0) {
   const list = Array.isArray(items)

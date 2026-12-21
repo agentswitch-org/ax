@@ -116,6 +116,12 @@ var boundedRoutes = map[string]string{
 	"GET /api/v1/adapters":                   "/api/v1/adapters",
 	"GET /api/v1/metrics":                    "/api/v1/metrics",
 	"GET /api/v1/events":                     "/api/v1/events",
+	"GET /api/v1/backups/locations":          "/api/v1/backups/locations",
+	"GET /api/v1/backups":                    "/api/v1/backups",
+	"GET /api/v1/backups/inspect":            "/api/v1/backups/inspect",
+	"POST /api/v1/backups/create":            "/api/v1/backups/create",
+	"POST /api/v1/backups/restore":           "/api/v1/backups/restore",
+	"POST /api/v1/backups/verify":            "/api/v1/backups/verify",
 	"GET /api/v1/peers/connect":              "/api/v1/peers/connect",
 	"PATCH /api/v1/ui-prefs":                 "/api/v1/ui-prefs",
 }

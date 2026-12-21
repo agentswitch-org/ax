@@ -44,6 +44,17 @@ type Host struct {
 	Shell     string `toml:"shell"`
 }
 
+// BackupLocation configures a named backup destination (local directory,
+// file://, s3://, or sftp://) for `ax backup` and the Backup Explorer.
+type BackupLocation struct {
+	Name      string `toml:"name" json:"name"`
+	URI       string `toml:"uri" json:"uri"`
+	Region    string `toml:"region,omitempty" json:"region,omitempty"`
+	Endpoint  string `toml:"endpoint,omitempty" json:"endpoint,omitempty"`
+	PathStyle bool   `toml:"path_style,omitempty" json:"path_style,omitempty"`
+	Profile   string `toml:"profile,omitempty" json:"profile,omitempty"`
+}
+
 // Adapter configures an explicitly enabled external harness or mux plugin
 // executable speaking AX's versioned JSON-RPC 2.0 stdio protocol.
 type Adapter struct {
@@ -144,6 +155,7 @@ type Config struct {
 	Harnesses          []Harness             `toml:"harness"`
 	Adapters           []Adapter             `toml:"adapter"`
 	Hosts              []Host                `toml:"host"`
+	Backups            []BackupLocation      `toml:"backup"`
 	Columns            []string              `toml:"columns"`
 	ColumnDefaults     []ColumnDefault       `toml:"column"`
 	ColWidths          map[string]int        `toml:"-"`
@@ -199,6 +211,16 @@ func (c Config) AdapterByName(kind, name string) (Adapter, bool) {
 		}
 	}
 	return Adapter{}, false
+}
+
+// BackupByName returns the configured backup location matching name.
+func (c Config) BackupByName(name string) (BackupLocation, bool) {
+	for _, b := range c.Backups {
+		if b.Name == name {
+			return b, true
+		}
+	}
+	return BackupLocation{}, false
 }
 
 type ColumnDefault struct {
@@ -366,6 +388,28 @@ func Load() (Config, error) {
 					Format: format,
 				})
 			}
+		}
+	}
+	seenBackups := map[string]bool{}
+	for i := range cfg.Backups {
+		b := &cfg.Backups[i]
+		b.Name = strings.TrimSpace(b.Name)
+		b.URI = strings.TrimSpace(b.URI)
+		b.Region = strings.TrimSpace(b.Region)
+		b.Endpoint = strings.TrimSpace(b.Endpoint)
+		b.Profile = strings.TrimSpace(b.Profile)
+		if b.Name == "" {
+			return cfg, fmt.Errorf("backup entry must have a non-empty name")
+		}
+		if b.URI == "" {
+			return cfg, fmt.Errorf("backup %q must specify a non-empty uri", b.Name)
+		}
+		if seenBackups[b.Name] {
+			return cfg, fmt.Errorf("duplicate backup location %q", b.Name)
+		}
+		seenBackups[b.Name] = true
+		if !strings.Contains(b.URI, "://") {
+			b.URI = ExpandHome(b.URI)
 		}
 	}
 	if len(cfg.Muxes) > 0 {

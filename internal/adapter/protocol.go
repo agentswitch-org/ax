@@ -1,6 +1,9 @@
 package adapter
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // ProtocolVersion is the current JSON-RPC 2.0 stdio adapter protocol version.
 const ProtocolVersion = 1
@@ -22,6 +25,8 @@ const (
 	CapIdentifyPanes  Capability = "identifyPanes"
 	CapLiveState      Capability = "liveState"
 	CapPermissionMode Capability = "permissionMode"
+	CapExport         Capability = "export"
+	CapImport         Capability = "import"
 
 	// Mux capabilities.
 	CapInventory  Capability = "inventory"
@@ -46,6 +51,8 @@ const (
 	MethodHarnessIdentifyPanes     = "harness/identifyPanes"
 	MethodHarnessObserveState      = "harness/observeState"
 	MethodHarnessSetPermissionMode = "harness/setPermissionMode"
+	MethodHarnessExport            = "harness/export"
+	MethodHarnessImport            = "harness/import"
 
 	MethodMuxInventory      = "mux/inventory"
 	MethodMuxFocus          = "mux/focus"
@@ -203,6 +210,90 @@ type SetPermissionModeRequest struct {
 type SetPermissionModeResponse struct {
 	Applied bool   `json:"applied"`
 	Message string `json:"message,omitempty"`
+}
+
+type BackupPart struct {
+	Kind      string          `json:"kind"`
+	Text      string          `json:"text,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	MIME      string          `json:"mime,omitempty"`
+	Data      string          `json:"data,omitempty"`
+	URL       string          `json:"url,omitempty"`
+	Custom    bool            `json:"custom,omitempty"`
+	Namespace string          `json:"namespace,omitempty"`
+}
+
+type BackupTokens struct {
+	In         int `json:"in,omitempty"`
+	Out        int `json:"out,omitempty"`
+	CacheRead  int `json:"cache_read,omitempty"`
+	CacheWrite int `json:"cache_write,omitempty"`
+}
+
+type BackupMessage struct {
+	Role   string        `json:"role"`
+	Model  string        `json:"model,omitempty"`
+	Time   time.Time     `json:"time,omitzero"`
+	CallID string        `json:"call_id,omitempty"`
+	Tool   string        `json:"tool,omitempty"`
+	Error  bool          `json:"error,omitempty"`
+	Tokens *BackupTokens `json:"tokens,omitempty"`
+	Parts  []BackupPart  `json:"parts"`
+}
+
+type BackupNativeFile struct {
+	Path          string `json:"path"`
+	ContentBase64 string `json:"content_base64"`
+}
+
+type BackupNative struct {
+	Format   string             `json:"format"`
+	Version  int                `json:"version,omitempty"`
+	Encoding string             `json:"encoding,omitempty"`
+	Files    []BackupNativeFile `json:"files,omitempty"`
+	Data     json.RawMessage    `json:"data,omitempty"`
+}
+
+type HarnessExportRequest struct {
+	ID            string `json:"id"`
+	File          string `json:"file,omitempty"`
+	Database      string `json:"database,omitempty"`
+	ConfigDir     string `json:"config_dir,omitempty"`
+	IncludeNative bool   `json:"include_native,omitempty"`
+}
+
+type HarnessExportResponse struct {
+	ID       string          `json:"id"`
+	Dir      string          `json:"dir,omitempty"`
+	Title    string          `json:"title,omitempty"`
+	Model    string          `json:"model,omitempty"`
+	Created  time.Time       `json:"created,omitzero"`
+	Last     time.Time       `json:"last,omitzero"`
+	Messages []BackupMessage `json:"messages"`
+	Native   *BackupNative   `json:"native,omitempty"`
+}
+
+type HarnessImportRequest struct {
+	ID         string          `json:"id,omitempty"`
+	Dir        string          `json:"dir,omitempty"`
+	Title      string          `json:"title,omitempty"`
+	Model      string          `json:"model,omitempty"`
+	Created    time.Time       `json:"created,omitzero"`
+	Last       time.Time       `json:"last,omitzero"`
+	Messages   []BackupMessage `json:"messages"`
+	Native     *BackupNative   `json:"native,omitempty"`
+	ConfigDir  string          `json:"config_dir,omitempty"`
+	OnConflict string          `json:"on_conflict,omitempty"`
+}
+
+type HarnessImportResponse struct {
+	ID         string `json:"id"`
+	Path       string `json:"path,omitempty"`
+	Database   string `json:"database,omitempty"`
+	Messages   int    `json:"messages"`
+	UsedNative bool   `json:"used_native,omitempty"`
 }
 
 // --- Mux protocol DTOs ---

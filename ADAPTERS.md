@@ -102,6 +102,9 @@ AgentSwitch only invokes methods whose capability is declared in `adapter/descri
 | `launch` | `harness/planLaunch` | Params `{ "dir", "model", "yolo", "args" }` -> `{ "argv", "env", "dir" }`. |
 | `resume` | `harness/planResume` | Params `{ "id", "file", "dir", "yolo", "args" }` -> `{ "argv", "env", "dir" }`. |
 | `permissionMode` | `harness/setPermissionMode` | Params `{ "id", "file", "mode": "on" \| "off" }` -> `{ "applied": true, "message": "" }`. |
+| `export` | `harness/export` | Params `{ "id", "file", "database", "config_dir", "include_native" }` -> normalized `ax.backup.v1` session (`{ "id", "dir", "title", "model", "created", "last", "messages", "native" }`). |
+| `import` | `harness/import` | Params `{ "id", "dir", "title", "model", "created", "last", "messages", "native", "config_dir", "on_conflict" }` -> `{ "id", "path", "database", "messages", "used_native" }`. |
+
 
 Conversation fields supported by `harness/list`:
 `id` (required), `store`, `name`, `title`, `dir`, `model`, `effort`, `file`, `database`, `parent`, `subagent`, `created`, `last`, `transcript_at`, `turn_state` (`"working"`, `"blocked"`, `"stop"`), `turn_at`, `in_tok`, `out_tok`, `cache_read_tok`, `cache_write_tok`, `ctx_tok`, `ctx_window`, `cost`, `has_cost`, `bypass`, `bypass_at`.
@@ -131,6 +134,26 @@ ax adapter check ./path/to/my-adapter
 ax adapter list
 ax adapter probe
 ```
+
+When an external harness adapter advertises both `export` and `import`, `ax adapter check` automatically runs an isolated temporary-directory round-trip (`harness/import` followed by `harness/export`) verifying that canonical messages (including tool calls and outputs) survive intact.
+
+## Built-In Harness Acceptance Gate (CI)
+
+Every built-in harness declared in `internal/config/harnesses.toml` is **mandatory-gated in CI** (`.github/workflows/ci.yml`, `make check-harness-acceptance`, and `make release-check`) by `TestAllBuiltinHarnessesBackupAcceptance` in `internal/backup/harness_acceptance_test.go`.
+
+When adding a new built-in harness to AgentSwitch, you must complete all four items or CI will fail:
+
+1. **Capabilities:** advertise `adapter.CapExport` and `adapter.CapImport` on the harness adapter in `internal/harness/`.
+2. **Full canonical read & write:** implement canonical load and write support in `internal/convert/` (`Load`, `LoadForBackup`, `WriteWithID`, `SupportsWrite`, `targetRoot`).
+3. **Lossless native backup & restore:** implement native capture, restore (supporting ID and directory remapping), and overwrite cleanup in `internal/backup/harness_native.go`.
+4. **Acceptance fixture:** register a deterministic seed builder in `builtinAcceptanceFixtures` inside `internal/backup/harness_acceptance_test.go`.
+
+The CI gate dynamically iterates over `config.Default().Harnesses` and verifies for every built-in harness:
+- native `.axbak` export → ZIP checksum verification → manifest inspection → native restore into an isolated store with `--remap-dir` and AX `meta` preservation (`Name`, `Group`, `Labels`, `RestoredFrom`),
+- conflict policies (`skip`, `fork`, `overwrite`),
+- canonical-only (`--no-native`) restore into the same harness,
+- cross-harness restore into another built-in harness,
+- re-discovery via `session.Index` and readable turns via `session.Turns`.
 
 ## Reference Plugins
 

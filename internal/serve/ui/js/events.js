@@ -4,7 +4,7 @@ import { beginOutgoing, finishOutgoing, renderOutgoing } from "./outbox.js";
 import { clearActions } from "./actions.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setGroup, setSort, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleNonAgentPanes, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderTargetCanvas, renderPaneSurface, renderTargetBar, runTargetAction, schedulePaneUpdate, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
-import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, refreshSettingsConnections, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
+import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openBackupModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, refreshSettingsConnections, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
 import { applyMermaidTheme, collectMermaidLightboxItems, hydrateMermaid, toggleMermaidBlockView } from "./diagrams.js";
 
 
@@ -1436,6 +1436,8 @@ export function initEvents() {
         case "half_up": e.preventDefault(); selectLocByIndex(locIndex() - 8); return;
         case "help": e.preventDefault(); openHelpModal(); return;
         case "restore": e.preventDefault(); openRestoreModal(); return;
+        case "backups": e.preventDefault(); openBackupModal(); return;
+
         case "quit": e.preventDefault(); returnToLastOrLatestSession(); return;
         case "reset_view": e.preventDefault(); resetView(); return;
       }
@@ -1581,6 +1583,8 @@ export function initEvents() {
       case "new_args": openNewSessionModal(true); break;
       case "fork": openForkSessionModal(currentSession()); break;
       case "restore": openRestoreModal(); break;
+      case "backups": openBackupModal(); break;
+
       case "open_target": restoreTarget(); break;
       case "open_args": openResumeArgsModal(); break;
       case "kill": confirmKillSelected(); break;

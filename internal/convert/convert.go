@@ -58,18 +58,29 @@ type Result struct {
 
 func Load(format string, source session.Session) (Conversation, error) {
 	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-	if format == "antigravity" {
+	switch format {
+	case "antigravity", "agy":
 		err := c.readAntigravity()
 		return c, err
-	}
-	if !slices.Contains([]string{"codex", "claude", "pi", "omp"}, format) {
+	case "opencode":
+		if err := c.readOpenCode(); err != nil {
+			return c, err
+		}
+		return c, c.validate()
+	case "grok":
+		if err := c.readGrok(); err != nil {
+			return c, err
+		}
+		return c, c.validate()
+	case "codex", "claude", "pi", "omp":
+		c, _, err := loadJSONL(format, source, "")
+		if err != nil {
+			return c, err
+		}
+		return c, c.validate()
+	default:
 		return c, fmt.Errorf("conversion from %q is not supported", format)
 	}
-	c, _, err := loadJSONL(format, source, "")
-	if err != nil {
-		return c, err
-	}
-	return c, c.validate()
 }
 
 func (c Conversation) validate() error {
@@ -127,6 +138,12 @@ func (c Conversation) validate() error {
 }
 
 func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error) {
+	return WriteWithID(c, target, "", allowLoss)
+}
+
+// WriteWithID encodes c into target's native store using explicitID when
+// non-empty (otherwise generating a fresh UUID).
+func WriteWithID(c Conversation, target config.Harness, explicitID string, allowLoss bool) (Result, error) {
 	native := len(c.PiEntries) != 0 && piFormat(target.Format)
 	if native {
 		// The portable projection and its conversion losses aren't used.
@@ -176,14 +193,23 @@ func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error
 	if err != nil {
 		return result, err
 	}
-	id, err := uuid.NewRandom()
-	if err != nil {
-		return result, err
+	if explicitID != "" {
+		result.ID = explicitID
+	} else {
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return result, err
+		}
+		result.ID = id.String()
 	}
-	result.ID = id.String()
 	now := time.Now().UTC()
-	if target.Format == "antigravity" {
+	switch target.Format {
+	case "antigravity":
 		return c.writeAntigravity(root, result, now, allowLoss)
+	case "opencode":
+		return c.writeOpenCode(root, result, now, allowLoss)
+	case "grok":
+		return c.writeGrok(root, result, now, allowLoss)
 	}
 	data, count, err := c.encode(target.Format, result.ID, now)
 	result.Messages = count
@@ -272,7 +298,22 @@ func targetRoot(h config.Harness) (string, error) {
 			}
 		}
 	}
-	suffix := map[string]string{"claude": "/projects/*/*.jsonl", "pi": "/sessions/*/*.jsonl", "omp": "/sessions/*/*.jsonl", "codex": "/sessions/*/*/*/rollout-*.jsonl"}[h.Format]
+	if h.Format == "opencode" {
+		for _, store := range h.EffectiveStores() {
+			if store.Xlate != "" || store.DB == "" {
+				continue
+			}
+			return filepath.Abs(store.DB)
+		}
+		return "", fmt.Errorf("%s has no configured native destination store", h.Name)
+	}
+	suffix := map[string]string{
+		"claude": "/projects/*/*.jsonl",
+		"pi":     "/sessions/*/*.jsonl",
+		"omp":    "/sessions/*/*.jsonl",
+		"codex":  "/sessions/*/*/*/rollout-*.jsonl",
+		"grok":   "/sessions/*/*/summary.json",
+	}[h.Format]
 	if suffix == "" {
 		return "", fmt.Errorf("conversion to %q is not supported", h.Format)
 	}

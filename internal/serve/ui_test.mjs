@@ -1561,3 +1561,52 @@ test("non-agent panes render subdued, group by Target, toggle persistently, and 
   syncUIPrefsFromSnapshot({ ui_prefs: { hideNonAgentPanes: false } }, true);
   assert.equal(S.hideNonAgentPanes, false);
 });
+test("backup explorer filters sessions and renders archive & merged controls without color emojis", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { filterBackupSessions, renderBackupModal } = await import("./ui/js/backup.js");
+
+  const items = [
+    { hostname: "cx-001", backup_name: "a.axbak", backup_time: "2026-12-21T14:00:00Z", summary: { session_id: "s1", harness: "claude", title: "Deploy lab backup", dir: "/home/noah/ax", message_count: 6, has_native: true } },
+    { hostname: "macbook", backup_name: "b.axbak", backup_time: "2026-12-21T12:00:00Z", summary: { session_id: "s2", harness: "opencode", title: "SQLite migration", dir: "/Users/noah/db", message_count: 4, has_native: true } },
+  ];
+  assert.equal(filterBackupSessions(items, "cx-001", "").length, 1);
+  assert.equal(filterBackupSessions(items, "", "opencode")[0].summary.session_id, "s2");
+  assert.equal(filterBackupSessions(items, "lab", "claude").length, 1);
+
+  const oldModal = S.modal;
+  const oldRO = S.readOnly;
+  t.after(() => { S.modal = oldModal; S.readOnly = oldRO; });
+  S.readOnly = false;
+  const controls = {};
+  const el = key => controls[key] ??= {
+    isConnected: true, hidden: true, innerHTML: "", classList: { add() {}, remove() {} },
+    focus() {}, addEventListener() {}, querySelector(sel) { return el(sel); }, querySelectorAll() { return []; },
+  };
+  t.mock.method(document, "getElementById", el);
+  S.modal = {
+    type: "backups",
+    view: "merged",
+    locations: [{ name: "space-ssd", uri: "sftp://space/backups" }],
+    harnesses: ["claude", "opencode"],
+    from: "space-ssd",
+    customURI: "",
+    backups: [],
+    merged: items,
+    query: "",
+    harnessFilter: "",
+    selected: new Set(["a.axbak/s1"]),
+    conflict: "skip",
+    dirOverride: "",
+    toHarness: "",
+    busy: false,
+    status: "",
+    error: "",
+  };
+  renderBackupModal();
+  const html = el("modal-backdrop").innerHTML;
+  assert.match(html, /Session Backups/);
+  assert.match(html, /Deploy lab backup/);
+  assert.match(html, /Restore Selected \(1\)/);
+  assert.match(html, /Dry Run \(1\)/);
+  assert.doesNotMatch(html, /[\p{Emoji_Presentation}\uFE0F]/u);
+});

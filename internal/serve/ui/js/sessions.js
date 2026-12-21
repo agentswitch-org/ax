@@ -4,7 +4,7 @@ import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { availableLocGroups, buildLocationRows, canActOnLocation, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML, syncTargetArchive } from "./target.js";
 import { applyMermaidTheme, hydrateMermaid } from "./diagrams.js";
-import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
+import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openBackupModal, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 const LIFECYCLE_LABELS = {
   "live-working": "working-live",
@@ -639,6 +639,7 @@ export function openMobileListMenu() {
       const act = btn.dataset.mlAct;
       closeModal();
       if (act === "restore") openRestoreModal();
+      else if (act === "backups") openBackupModal();
       else if (act === "settings") openSettingsModal();
       else if (act === "reload") location.reload();
       else if (act === "collapse-groups") { S.focus = "sessions"; collapseAllGroups(true); }
@@ -810,6 +811,7 @@ export function renderNavbar() {
     connWarn,
     `<span class="bar-sep"></span>`,
     !S.readOnly ? `<button type="button" class="term-btn sm nav-new-btn" id="nav-new" title="New Session (c)"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New</button>` : "",
+    `<button type="button" class="nav-pill icon-btn" id="nav-backups" title="Session Backups (W)" aria-label="Session Backups"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v4H4z"/><path d="M6 10v9a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-9"/><path d="M10 14h4"/></svg></button>`,
     `<button type="button" class="nav-pill icon-btn" id="nav-settings" title="Settings" aria-label="Settings">${settingsIcon}</button>`,
   ];
   const navRight = $("nav-right");
@@ -818,6 +820,7 @@ export function renderNavbar() {
     navRight._lastHTML = navRightHTML;
     navRight.innerHTML = navRightHTML;
     $("nav-new")?.addEventListener("click", () => openNewSessionModal(false));
+    $("nav-backups")?.addEventListener("click", openBackupModal);
     $("nav-settings")?.addEventListener("click", openSettingsModal);
     $("nav-reconnect")?.addEventListener("click", connectSSE);
   }

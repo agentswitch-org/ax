@@ -74,6 +74,11 @@ func main() {
 		printRestoreUsage(os.Stdout)
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "backup" && (len(os.Args) == 2 || os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
+		printBackupUsage(os.Stdout)
+		return
+	}
+
 	rawArgs := os.Args[1:]
 	if len(rawArgs) == 2 && rawArgs[0] == "version" && rawArgs[1] == "--json" {
 		if err := json.NewEncoder(os.Stdout).Encode(update.Current()); err != nil {
@@ -246,6 +251,12 @@ func main() {
 			adapter.CloseAll()
 			os.Exit(code)
 		}
+		if name == "backup" {
+			code := runBackupCommand(cfg, args, os.Stdin, os.Stdout, os.Stderr)
+			adapter.CloseAll()
+			os.Exit(code)
+		}
+
 		if run := appCommands[name]; run != nil {
 			run(a, args)
 			return
@@ -387,7 +398,7 @@ func nearVerb(cmd string) string {
 		"pick", "new", "list", "current", "attach", "restore", "preview", "search", "kill", "permissions",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
 		"metrics", "host", "config", "hook", "media", "skill", "adapter", "serve", "connect", "mcp", "bindings",
-		"log", "models", "update", "version", "help",
+		"backup", "log", "models", "update", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
 			return v
@@ -419,7 +430,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "permissions", "fork", "restore", "adapter", "serve", "connect", "mcp", "bindings", "log", "models", "update", "version", "--version", "help", "-h", "--help":
+	case "pick", "permissions", "fork", "restore", "backup", "adapter", "serve", "connect", "mcp", "bindings", "log", "models", "update", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -453,6 +464,9 @@ func usage() {
                           focus a running pane, or resume in this terminal or detached
   ax restore [--dry-run] [--here|--session S|--target T] [--snapshot|--dismiss] [--json]
                           restore dead sessions into resurrected mux targets in place
+  ax backup create|list|inspect|restore|verify|browse ...
+                          back up, discover, explore, and restore normalized sessions (file://, s3://, sftp://, -)
+
   ax permissions [--host H] <id> on|off
                           toggle YOLO permission mode on a saved session
   ax current [--last] [--yank] [--json]

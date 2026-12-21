@@ -13,14 +13,15 @@ import (
 )
 
 type Meta struct {
-	Name       string    `json:"name,omitempty"`
-	Group      string    `json:"group,omitempty"`
-	Mode       string    `json:"mode,omitempty"`
-	Effort     string    `json:"effort,omitempty"`
-	Labels     []string  `json:"labels,omitempty"`
-	Archived   bool      `json:"archived,omitempty"`
-	ArchivedAt time.Time `json:"archived_at,omitzero"`
-	Updated    time.Time `json:"updated,omitempty"`
+	Name         string    `json:"name,omitempty"`
+	Group        string    `json:"group,omitempty"`
+	Mode         string    `json:"mode,omitempty"`
+	Effort       string    `json:"effort,omitempty"`
+	Labels       []string  `json:"labels,omitempty"`
+	Archived     bool      `json:"archived,omitempty"`
+	ArchivedAt   time.Time `json:"archived_at,omitzero"`
+	RestoredFrom string    `json:"restored_from,omitempty"`
+	Updated      time.Time `json:"updated,omitempty"`
 }
 
 func dir() string { return axdir.State("meta") }

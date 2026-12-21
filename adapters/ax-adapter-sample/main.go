@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -35,8 +37,33 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
+type sampleSession struct {
+	ID       string            `json:"id"`
+	Dir      string            `json:"dir,omitempty"`
+	Title    string            `json:"title,omitempty"`
+	Model    string            `json:"model,omitempty"`
+	Created  time.Time         `json:"created,omitzero"`
+	Last     time.Time         `json:"last,omitzero"`
+	Messages []json.RawMessage `json:"messages"`
+	Native   json.RawMessage   `json:"native,omitempty"`
+}
+
 func main() {
 	started := time.Now().UTC()
+	sessions := map[string]sampleSession{
+		"sample-session-1": {
+			ID:      "sample-session-1",
+			Dir:     os.TempDir(),
+			Title:   "Sample external adapter conversation",
+			Model:   "sample-model",
+			Created: started,
+			Last:    started,
+			Messages: []json.RawMessage{
+				json.RawMessage(`{"role":"user","parts":[{"kind":"text","text":"Hello from sample external harness"}]}`),
+				json.RawMessage(`{"role":"assistant","model":"sample-model","parts":[{"kind":"text","text":"Adapter protocol v1 is working."}]}`),
+			},
+		},
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 4<<20)
 	enc := json.NewEncoder(os.Stdout)
@@ -61,6 +88,7 @@ func main() {
 				"kinds":            []string{"harness", "mux"},
 				"capabilities": []string{
 					"discover", "turns", "identifyPanes", "liveState", "launch", "resume", "permissionMode",
+					"export", "import",
 					"inventory", "focus", "open", "place", "locations", "readScreen", "send", "close",
 				},
 			}
@@ -110,6 +138,76 @@ func main() {
 				"applied": true,
 				"message": "sample adapter acknowledged permission change",
 			}
+		case "harness/import":
+			var p struct {
+				ID        string            `json:"id"`
+				Dir       string            `json:"dir"`
+				Title     string            `json:"title"`
+				Model     string            `json:"model"`
+				Created   time.Time         `json:"created"`
+				Last      time.Time         `json:"last"`
+				Messages  []json.RawMessage `json:"messages"`
+				Native    json.RawMessage   `json:"native"`
+				ConfigDir string            `json:"config_dir"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				resp.Error = &rpcError{Code: -32602, Message: err.Error()}
+				break
+			}
+			if strings.TrimSpace(p.ID) == "" {
+				p.ID = fmt.Sprintf("sample-imported-%d", time.Now().UnixNano())
+			}
+			rec := sampleSession{
+				ID:       p.ID,
+				Dir:      p.Dir,
+				Title:    p.Title,
+				Model:    p.Model,
+				Created:  p.Created,
+				Last:     p.Last,
+				Messages: p.Messages,
+				Native:   p.Native,
+			}
+			sessions[p.ID] = rec
+			var outPath string
+			if strings.TrimSpace(p.ConfigDir) != "" {
+				outPath = filepath.Join(p.ConfigDir, p.ID+".json")
+				if raw, err := json.Marshal(rec); err == nil {
+					_ = os.MkdirAll(p.ConfigDir, 0o700)
+					_ = os.WriteFile(outPath, raw, 0o600)
+				}
+			}
+			resp.Result = map[string]any{
+				"id":          p.ID,
+				"path":        outPath,
+				"messages":    len(p.Messages),
+				"used_native": len(p.Native) > 0,
+			}
+		case "harness/export":
+			var p struct {
+				ID        string `json:"id"`
+				File      string `json:"file"`
+				ConfigDir string `json:"config_dir"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				resp.Error = &rpcError{Code: -32602, Message: err.Error()}
+				break
+			}
+			rec, ok := sessions[p.ID]
+			if !ok && strings.TrimSpace(p.File) != "" {
+				if raw, err := os.ReadFile(p.File); err == nil {
+					ok = json.Unmarshal(raw, &rec) == nil
+				}
+			}
+			if !ok && strings.TrimSpace(p.ConfigDir) != "" {
+				if raw, err := os.ReadFile(filepath.Join(p.ConfigDir, p.ID+".json")); err == nil {
+					ok = json.Unmarshal(raw, &rec) == nil
+				}
+			}
+			if !ok {
+				resp.Error = &rpcError{Code: -32004, Message: fmt.Sprintf("session %q not found", p.ID)}
+				break
+			}
+			resp.Result = rec
 		case "mux/inventory":
 			resp.Result = map[string]any{
 				"scope":       "sample:local",

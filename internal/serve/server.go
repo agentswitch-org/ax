@@ -29,6 +29,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/build"
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
@@ -91,6 +92,7 @@ type Options struct {
 	LogWriter        io.Writer
 	PlanSessionTerm  func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error)
 	PlanLocationTerm func(context.Context, mux.Location) (service.TerminalPlan, error)
+	LoadConfig       func() (config.Config, error)
 }
 
 // Server wraps an http.Handler serving AX's authenticated /api/v1/* endpoints
@@ -114,6 +116,7 @@ type Server struct {
 	maxBodySize      int64
 	planSessionTerm  func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error)
 	planLocationTerm func(context.Context, mux.Location) (service.TerminalPlan, error)
+	loadConfig       func() (config.Config, error)
 	mux              *http.ServeMux
 }
 
@@ -172,6 +175,7 @@ func New(opts Options) (*Server, error) {
 		maxBodySize:      maxBody,
 		planSessionTerm:  opts.PlanSessionTerm,
 		planLocationTerm: opts.PlanLocationTerm,
+		loadConfig:       opts.LoadConfig,
 		mux:              http.NewServeMux(),
 	}
 	s.routes()
@@ -268,6 +272,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/search", s.requireAuth(s.handleSearch))
 	s.mux.HandleFunc("GET /api/v1/locations", s.requireAuth(s.handleLocations))
 	s.mux.HandleFunc("GET /api/v1/restore/plan", s.requireAuth(s.handleRestorePlan))
+	s.mux.HandleFunc("GET /api/v1/backups/locations", s.requireAuth(s.handleBackupLocations))
+	s.mux.HandleFunc("GET /api/v1/backups", s.requireAuth(s.handleBackupList))
+	s.mux.HandleFunc("GET /api/v1/backups/inspect", s.requireAuth(s.handleBackupInspect))
+	s.mux.HandleFunc("POST /api/v1/backups/verify", s.requireAuth(s.handleBackupVerify))
+
 	s.mux.HandleFunc("GET /api/v1/hosts", s.requireAuth(s.handleHosts))
 	s.mux.HandleFunc("GET /api/v1/hosts/{host}/check", s.requireAuth(s.handleHostCheck))
 	s.mux.HandleFunc("GET /api/v1/hosts/{host}/dirs", s.requireAuth(s.handleHostDirs))
@@ -301,6 +310,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/locations/action", s.requireWrite(s.handleChangeLocation))
 	s.mux.HandleFunc("POST /api/v1/restore", s.requireWrite(s.handleRestoreExecute))
 	s.mux.HandleFunc("POST /api/v1/restore/dismiss", s.requireWrite(s.handleRestoreDismiss))
+	s.mux.HandleFunc("POST /api/v1/backups/create", s.requireWrite(s.handleBackupCreate))
+	s.mux.HandleFunc("POST /api/v1/backups/restore", s.requireWrite(s.handleBackupRestore))
+
 	s.mux.HandleFunc("PATCH /api/v1/ui-prefs", s.requireWrite(s.handlePatchUIPrefs))
 }
 

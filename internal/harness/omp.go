@@ -25,7 +25,10 @@ type ompAdapter struct{}
 func (ompAdapter) Name() string   { return "omp" }
 func (ompAdapter) Format() string { return "omp" }
 func (ompAdapter) Capabilities() []adapter.Capability {
-	return []adapter.Capability{adapter.CapDiscover, adapter.CapTurns, adapter.CapLaunch, adapter.CapResume, adapter.CapIdentifyPanes}
+	return []adapter.Capability{
+		adapter.CapDiscover, adapter.CapTurns, adapter.CapLaunch, adapter.CapResume,
+		adapter.CapIdentifyPanes, adapter.CapExport, adapter.CapImport,
+	}
 }
 func (ompAdapter) MatchBinary(argv0 string) bool {
 	return strings.EqualFold(strings.TrimSuffix(filepath.Base(argv0), ".exe"), "omp")

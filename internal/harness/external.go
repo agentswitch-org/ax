@@ -391,6 +391,56 @@ func SetExternalPermissionMode(cfg config.Config, h config.Harness, s session.Se
 	return resp.Applied, nil
 }
 
+// ExportExternalSession invokes harness/export on an external harness adapter
+// when it advertises CapExport.
+func ExportExternalSession(cfg config.Config, h config.Harness, req adapter.HarnessExportRequest) (adapter.HarnessExportResponse, bool, error) {
+	adapterName, ok := strings.CutPrefix(h.Format, "adapter:")
+	if !ok {
+		return adapter.HarnessExportResponse{}, false, nil
+	}
+	a, ok := resolveExternalHarness(cfg, adapterName)
+	if !ok {
+		return adapter.HarnessExportResponse{}, false, nil
+	}
+	client := clientForAdapter(a)
+	ctx := context.Background()
+	desc, err := client.Describe(ctx)
+	if err != nil {
+		return adapter.HarnessExportResponse{}, true, err
+	}
+	if !hasCap(desc.Capabilities, adapter.CapExport) {
+		return adapter.HarnessExportResponse{}, false, nil
+	}
+	var resp adapter.HarnessExportResponse
+	err = client.Call(ctx, adapter.MethodHarnessExport, req, &resp)
+	return resp, true, err
+}
+
+// ImportExternalSession invokes harness/import on an external harness adapter
+// when it advertises CapImport.
+func ImportExternalSession(cfg config.Config, h config.Harness, req adapter.HarnessImportRequest) (adapter.HarnessImportResponse, bool, error) {
+	adapterName, ok := strings.CutPrefix(h.Format, "adapter:")
+	if !ok {
+		return adapter.HarnessImportResponse{}, false, nil
+	}
+	a, ok := resolveExternalHarness(cfg, adapterName)
+	if !ok {
+		return adapter.HarnessImportResponse{}, false, nil
+	}
+	client := clientForAdapter(a)
+	ctx := context.Background()
+	desc, err := client.Describe(ctx)
+	if err != nil {
+		return adapter.HarnessImportResponse{}, true, err
+	}
+	if !hasCap(desc.Capabilities, adapter.CapImport) {
+		return adapter.HarnessImportResponse{}, false, nil
+	}
+	var resp adapter.HarnessImportResponse
+	err = client.Call(ctx, adapter.MethodHarnessImport, req, &resp)
+	return resp, true, err
+}
+
 func hasCap(caps []adapter.Capability, want adapter.Capability) bool {
 	for _, c := range caps {
 		if c == want {

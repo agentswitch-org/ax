@@ -16,7 +16,7 @@ import (
 
 func SupportsWrite(format string) bool {
 	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "claude", "codex", "pi", "omp", "antigravity", "agy":
+	case "claude", "codex", "pi", "omp", "antigravity", "agy", "opencode", "grok":
 		return true
 	default:
 		return false
@@ -150,54 +150,19 @@ func loadJSONL(format string, source session.Session, destination string) (Conve
 
 func loadGrokForFork(source session.Session) (Conversation, error) {
 	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-	turns, _ := session.Turns("grok", source.File, 0)
-	for _, t := range turns {
-		if t.Role != "user" && t.Role != "assistant" {
-			continue
-		}
-		text := t.Text
-		if text == "" {
-			continue
-		}
-		at, _ := time.Parse(time.RFC3339Nano, t.Ts)
-		c.Messages = append(c.Messages, Message{
-			Role:  t.Role,
-			Model: t.Model,
-			Time:  at,
-			Parts: []Part{{Kind: "text", Text: text}},
-		})
+	if err := c.readGrok(); err != nil {
+		return c, err
 	}
-	if len(c.Messages) > 0 {
-		c.Notes["Grok tool payloads omitted during portable fork"]++
-	}
+	c.sanitizeForFork()
 	return c, c.validate()
 }
 
 func loadOpenCodeForFork(source session.Session) (Conversation, error) {
 	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-	if source.Database == "" {
-		return c, fmt.Errorf("OpenCode session has no source database")
+	if err := c.readOpenCode(); err != nil {
+		return c, err
 	}
-	turns, _ := session.OpenCodeTurns(source.Database, source.ID, source.Isolated, 0)
-	for _, t := range turns {
-		if t.Role != "user" && t.Role != "assistant" {
-			continue
-		}
-		text := t.Text
-		if text == "" {
-			continue
-		}
-		at, _ := time.Parse(time.RFC3339Nano, t.Ts)
-		c.Messages = append(c.Messages, Message{
-			Role:  t.Role,
-			Model: t.Model,
-			Time:  at,
-			Parts: []Part{{Kind: "text", Text: text}},
-		})
-	}
-	if len(c.Messages) > 0 {
-		c.Notes["OpenCode tool payloads omitted during portable fork"]++
-	}
+	c.sanitizeForFork()
 	return c, c.validate()
 }
 

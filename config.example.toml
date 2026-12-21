@@ -40,6 +40,20 @@ mux_binding_history = true
 # transport = "ssh homelab"
 # shell = "posix"
 
+# Optional dumb session backup locations (`ax backup` and the Backup Explorer, key `W`).
+# Supported URIs: local path, file:///path, s3://bucket/prefix, sftp://[user@]host[:port]/path.
+# [[backup]]
+# name = "space-ssd"
+# uri = "sftp://space/mnt/ssds/ax-backups"
+#
+# [[backup]]
+# name = "team-s3"
+# uri = "s3://my-org-ax-backups/workstations"
+# region = "us-east-1"
+# # endpoint = "https://s3.lab.internal"   # S3-compatible (MinIO, Garage, R2, B2)
+# # path_style = true
+# # profile = "default"
+
 # Optional HTTP/SSE API and offline Web/Mobile companion (`ax serve`).
 # [server]
 # listen = "127.0.0.1:7742"

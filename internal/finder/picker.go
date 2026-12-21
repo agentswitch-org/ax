@@ -2516,6 +2516,9 @@ func (p *picker) dispatch(a keys.Action) bool {
 	case keys.Restore:
 		p.openRestoreModal()
 		return false
+	case keys.Backups:
+		p.openBackupExplorer("")
+		return false
 	case keys.Fork:
 		sel := p.selection()
 		if len(sel) != 1 {

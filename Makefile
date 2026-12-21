@@ -8,7 +8,7 @@ DATE   := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 PKG    := github.com/agentswitch-org/ax/internal/build
 LDFLAGS := -X $(PKG).Version=$(VERSION) -X $(PKG).Commit=$(COMMIT)$(DIRTY) -X $(PKG).Date=$(DATE)
 
-.PHONY: build install clean models linux deploy check check-portable release-check canary dev
+.PHONY: build install clean models linux deploy check check-portable check-harness-acceptance release-check canary dev
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/ax
@@ -47,7 +47,11 @@ check-portable:
 		GOOS=windows GOARCH=amd64 go test -c "$$pkg" -o "$$tmp/$$(basename "$$pkg").test.exe" || exit 1; \
 	done
 
-release-check: check-portable
+check-harness-acceptance:
+	go test -count=1 -v ./internal/backup -run TestAllBuiltinHarnessesBackupAcceptance
+	go test -count=1 -v ./internal/adapter ./adapters/...
+
+release-check: check-portable check-harness-acceptance
 	node scripts/check-emoji.mjs
 	go vet ./...
 	@files=$$(git ls-files '*.go' | xargs gofmt -l); \
