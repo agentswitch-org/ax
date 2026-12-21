@@ -30,8 +30,8 @@ type transcriptFile struct {
 	sess         *Session
 }
 
-func transcriptFiles(h config.Harness, glob string, re *regexp.Regexp, idIdx int, cache map[string]cacheEntry) []transcriptFile {
-	paths, _ := filepath.Glob(glob)
+func transcriptFiles(h config.Harness, store config.Store, re *regexp.Regexp, idIdx int, cache map[string]cacheEntry) []transcriptFile {
+	paths, _ := filepath.Glob(store.Glob)
 	files := make([]transcriptFile, len(paths))
 	var next atomic.Int64
 	var workers sync.WaitGroup
@@ -39,6 +39,20 @@ func transcriptFiles(h config.Harness, glob string, re *regexp.Regexp, idIdx int
 		workers.Go(func() {
 			for i := int(next.Add(1) - 1); i < len(paths); i = int(next.Add(1) - 1) {
 				path := paths[i]
+				// Both CLIs honor PI_CODING_AGENT_DIR. Only omp writes a
+				// padded title before the Session header in this shared store.
+				if store.Source == "env:PI_CODING_AGENT_DIR" {
+					e, cached := cache[path]
+					omp := e.Format == "omp"
+					if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+						continue
+					} else if !cached || e.MTime != info.ModTime().UnixNano() || e.Size != info.Size() {
+						_, omp = OMPHeader(path)
+					}
+					if omp != (h.Format == "omp") {
+						continue
+					}
+				}
 				file := readTranscript(h, path, cache)
 				if file.sess != nil && file.sess.ID == "" {
 					m := re.FindStringSubmatch(filepath.ToSlash(path))

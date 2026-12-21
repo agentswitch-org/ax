@@ -40,6 +40,7 @@ var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "
 var harnessHues = map[string]string{
 	"claude":      "38;5;215",
 	"pi":          "38;5;140",
+	"omp":         "38;5;147",
 	"codex":       "38;5;114",
 	"opencode":    "38;5;75",
 	"grok":        "38;5;210",

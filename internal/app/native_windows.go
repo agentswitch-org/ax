@@ -9,6 +9,11 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
+func execWithOpened(id, path string, argv, env []string) error {
+	recordOpened(session.Session{Details: session.Details{ID: id}})
+	return execNativeProcess("", path, argv, env)
+}
+
 func execNativeProcess(id, path string, argv, env []string) error {
 	terminalHandoffForExec()
 	c := execCommand(path, argv[1:]...)

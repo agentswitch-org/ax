@@ -146,6 +146,9 @@ func sshPane(panes []mux.Pane, s session.Session, pid int) (string, error) {
 	var target string
 	unknown := false
 	for _, p := range panes {
+		if (s.Harness == "omp" || mux.IsOMPPane(p)) && !mux.VerifiedOMP(p, s.ID) {
+			continue
+		}
 		if p.SessionID != s.ID && (pid == 0 || pid != p.PID) {
 			if p.SessionID == "" && sameWorkDir(p.Cwd, s.Dir) && (p.Cmd == s.Harness || p.Agent == s.Harness) {
 				unknown = true
@@ -308,7 +311,7 @@ func (a App) sshAttachLivePane(cfg config.Config, id string) ([]string, error) {
 		targetPane mux.Pane
 	)
 	for _, p := range inv.Panes {
-		if !(p.SessionID == id || (p.SessionID == "" && p.Tag == id)) {
+		if !(p.SessionID == id || (p.SessionID == "" && p.Tag == id && !mux.IsOMPPane(p))) {
 			continue
 		}
 		pid := p.ID

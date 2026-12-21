@@ -47,7 +47,7 @@ func RecentTurnsWithTrace(format, id, filePath, database string, isolated bool, 
 		return readTailOrFullTrace(filePath, limit, readAntigravityTrace)
 	case "claude":
 		return readTailOrFullTrace(filePath, limit, readClaudeTrace)
-	case "pi":
+	case "pi", "omp":
 		return readTailOrFullTrace(filePath, limit, readPiTrace)
 	case "codex":
 		return readTailOrFullTrace(filePath, limit, readCodexTrace)

@@ -26,7 +26,7 @@ func TestBuiltinsRegistryAndCapabilities(t *testing.T) {
 			t.Fatalf("adapter %q reports no capabilities", a.Name())
 		}
 	}
-	for _, want := range []string{"claude", "codex", "pi", "opencode", "grok", "agy"} {
+	for _, want := range []string{"claude", "codex", "pi", "omp", "opencode", "grok", "agy"} {
 		if !slices.Contains(names, want) {
 			t.Fatalf("missing built-in adapter %q in %v", want, names)
 		}

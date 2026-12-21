@@ -24,6 +24,15 @@ resume_argv = ["pi", "--session", "{transcript}"]
 launch_argv = ["pi", "--session-id", "{newid}"]
 
 [[harness]]
+name = "omp"
+glob = ["~/.omp/agent/sessions/*/*.jsonl"]
+format = "omp"
+resume = "cd {dir} && omp --resume {transcript} {args}"
+launch = "omp --session-id {newid} {args}"
+resume_argv = ["omp", "--resume", "{transcript}"]
+launch_argv = ["omp", "--session-id", "{newid}"]
+
+[[harness]]
 name = "codex"
 glob = ["~/.codex/sessions/*/*/*/rollout-*.jsonl"]
 id_regex = "-(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.jsonl$"

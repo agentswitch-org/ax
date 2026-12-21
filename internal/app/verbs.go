@@ -483,7 +483,7 @@ func (a App) resolveAdoptedPaneSession(cfg config.Config, sessions []session.Ses
 	}
 	var paneID, paneLoc string
 	for _, p := range inv.Panes {
-		if p.Tag == id || p.SessionID == id {
+		if !mux.IsOMPPane(p) && (p.Tag == id || p.SessionID == id) {
 			paneID, paneLoc = p.ID, p.Locator
 			break
 		}
@@ -538,6 +538,12 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 	}
 	for _, p := range panes {
 		if p.SessionID != id && p.Tag != id {
+			continue
+		}
+		if mux.IsOMPPane(p) {
+			if mux.VerifiedOMP(p, id) {
+				return readRow{ID: id, Turns: []session.NormTurn{}}, true
+			}
 			continue
 		}
 		turns := []session.NormTurn{}

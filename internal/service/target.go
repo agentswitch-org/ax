@@ -730,8 +730,8 @@ func assembleTmuxTargetLayout(cfg config.Config, snap Snapshot, loc mux.Location
 		found := false
 		if s, ok := byPane[rp.PaneID]; ok {
 			sv, found = s, true
-		} else if rp.Tag != "" {
-			if s, ok := byID[rp.Tag]; ok {
+		} else if rp.Tag != "" && filepath.Base(rp.Cmd) != "omp" {
+			if s, ok := byID[rp.Tag]; ok && s.Harness != "omp" {
 				sv, found = s, true
 			}
 		}
@@ -747,7 +747,9 @@ func assembleTmuxTargetLayout(cfg config.Config, snap Snapshot, loc mux.Location
 			if base := filepath.Base(rp.Cmd); harnessNames[base] {
 				tp.Kind = "agent"
 				tp.Harness = base
-				tp.SessionID = cmp.Or(rp.Tag, rp.PaneID)
+				if base != "omp" {
+					tp.SessionID = cmp.Or(rp.Tag, rp.PaneID)
+				}
 				tp.Title = cmp.Or(rp.Title, base)
 			} else if rp.Tag != "" {
 				tp.Kind = "agent"
@@ -893,7 +895,7 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		return nil
 	}
 
-	var trackPi bool
+	var trackRoute bool
 	switch opts.Action {
 	case "split_h", "split_v":
 		flag := "-h"
@@ -920,7 +922,7 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 			if cmdErr != nil {
 				return TargetLayout{}, cmdErr
 			}
-			trackPi = launch.trackPi
+			trackRoute = launch.trackRoute
 			if launch.dir != launchDir {
 				cwd = launch.dir
 			}
@@ -941,8 +943,8 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 				_, _ = tmuxQueryRunner(ctx, tmuxBin, sock, "set-option", "-p", "-t", createdPane, "@ax_session", newSessionTag)
 			}
 		}
-		if trackPi {
-			if _, err := waitForPiLaunch(ctx, m, newSessionTag, createdPane); err != nil {
+		if trackRoute {
+			if _, err := waitForRoutedLaunch(ctx, m, newSessionTag, createdPane); err != nil {
 				return TargetLayout{}, err
 			}
 		}
@@ -1122,7 +1124,7 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 		s.NotifyRefresh()
 	}
 	var snap Snapshot
-	if trackPi {
+	if trackRoute {
 		// The cached layout can still contain the transient native pane.
 		snap, err = s.Snapshot(ctx, ListOptions{IncludeArchived: true})
 	} else {

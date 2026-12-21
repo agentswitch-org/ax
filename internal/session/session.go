@@ -64,7 +64,8 @@ type Session struct {
 	TurnState    string    `json:",omitempty"` // last explicit harness turn signal, not process liveness
 	TurnAt       time.Time `json:",omitzero"`
 	Bypass       bool      `json:",omitempty"`
-	BypassAt     time.Time `json:",omitzero"` // last explicit Codex permission setting
+	BypassAt     time.Time `json:",omitzero"`  // last explicit Codex permission setting
+	OMPMoved     bool      `json:",omitempty"` // native resume would fork this departed copy
 }
 
 func (s *Session) setModel(model string) {
@@ -162,7 +163,7 @@ func Index(cfg config.Config) []Session {
 				return
 			}
 			var parents map[string]string
-			if h.Format == "pi" {
+			if h.Format == "pi" || h.Format == "omp" {
 				parents = make(map[string]string)
 			}
 			seenID := map[string]struct{ row, store int }{}
@@ -248,7 +249,7 @@ func Index(cfg config.Config) []Session {
 				if !reOK {
 					continue
 				}
-				for _, file := range transcriptFiles(h, store.Glob, re, idIdx, cache) {
+				for _, file := range transcriptFiles(h, store, re, idIdx, cache) {
 					if s := remember(file); s != nil {
 						add(*s)
 					}
@@ -256,6 +257,13 @@ func Index(cfg config.Config) []Session {
 			}
 			if h.Format == "pi" {
 				markPiSubagents(res.sessions, parents)
+			} else if h.Format == "omp" {
+				for i := range res.sessions {
+					s := &res.sessions[i]
+					if id := parents[filepath.Dir(s.File)+".jsonl"]; id != "" && id != s.ID {
+						s.Parent, s.Subagent = id, true
+					}
+				}
 			} else if h.Format == "grok" {
 				markGrokSubagents(res.sessions)
 				grokContextWindows(res.sessions)
@@ -435,17 +443,22 @@ type conversionRecord struct {
 
 type messageRecord struct {
 	conversionRecord
-	Type      string      `json:"type"`
-	ID        string      `json:"id"`
-	SessionID string      `json:"sessionId"`
-	AgentID   string      `json:"agentId"`
-	Sidechain bool        `json:"isSidechain"`
-	Cwd       string      `json:"cwd"`
-	Name      string      `json:"name"`
-	AiTitle   string      `json:"aiTitle"`
-	Timestamp string      `json:"timestamp"`
-	ModelID   string      `json:"modelId"`
-	Message   messageBody `json:"message"`
+	Type          string          `json:"type"`
+	ID            string          `json:"id"`
+	SessionID     string          `json:"sessionId"`
+	AgentID       string          `json:"agentId"`
+	Sidechain     bool            `json:"isSidechain"`
+	Cwd           string          `json:"cwd"`
+	Name          string          `json:"name"`
+	AiTitle       string          `json:"aiTitle"`
+	Timestamp     string          `json:"timestamp"`
+	ModelID       string          `json:"modelId"`
+	Model         string          `json:"model"`
+	Title         string          `json:"title"`
+	ThinkingLevel string          `json:"thinkingLevel"`
+	CustomType    string          `json:"customType"`
+	Details       json.RawMessage `json:"details"`
+	Message       messageBody     `json:"message"`
 }
 
 type messageBody struct {
@@ -454,6 +467,7 @@ type messageBody struct {
 	Model      string          `json:"model"`
 	ClaudeStop string          `json:"stop_reason"`
 	PiStop     string          `json:"stopReason"`
+	Provider   string          `json:"provider"`
 	Content    json.RawMessage `json:"content"`
 	Usage      struct {
 		Input        int `json:"input_tokens"`
@@ -500,10 +514,10 @@ type parseResult struct {
 }
 
 func parseMessages(path string, claude bool) *Session {
-	return parseMessagesWithState(path, claude, nil).sess
+	return parseMessagesWithState(path, claude, false, nil).sess
 }
 
-func parseMessagesWithState(path string, claude bool, prev *cacheEntry) parseResult {
+func parseMessagesWithState(path string, claude, omp bool, prev *cacheEntry) parseResult {
 	unknownCost := false
 	seen := map[string]NormTokens{}
 	questions := map[string]bool{}
@@ -551,6 +565,39 @@ func parseMessagesWithState(path string, claude bool, prev *cacheEntry) parseRes
 		if claude && r.Sidechain {
 			s.Subagent, s.Parent = true, cmp.Or(s.Parent, r.SessionID)
 			s.ID = cmp.Or(r.AgentID, s.ID)
+		}
+		if omp {
+			switch r.Type {
+			case "title", "session":
+				if title := strings.Join(strings.Fields(r.Title), " "); title != "" {
+					s.Title = title
+				}
+			case "thinking_level_change":
+				s.Effort = r.ThinkingLevel
+			case "custom_message":
+				if r.CustomType == "session-transfer" {
+					var transfer struct{ Kind string }
+					if json.Unmarshal(r.Details, &transfer) == nil {
+						switch transfer.Kind {
+						case "departed":
+							s.OMPMoved = true
+						case "arrived", "forked":
+							s.OMPMoved = false
+						}
+					}
+				}
+			case "model_change":
+				provider, model, ok := strings.Cut(r.Model, "/")
+				if !ok {
+					provider, model = "", r.Model
+				}
+				s.ModelProvider = provider
+				s.setModel(model)
+			case "message":
+				if r.Message.Role == "assistant" && r.Message.Provider != "" {
+					s.ModelProvider = r.Message.Provider
+				}
+			}
 		}
 		if !claude && r.Type == "session_info" {
 			s.Name = strings.TrimSpace(strings.Join(strings.FieldsFunc(r.Name, unicode.IsControl), " "))
@@ -653,7 +700,7 @@ func parseMessagesWithState(path string, claude bool, prev *cacheEntry) parseRes
 		if !activity.IsZero() {
 			s.Last = activity
 		}
-		if s.Dir == "" {
+		if s.Dir == "" && !omp {
 			s.Dir = dirFromMangled(path)
 		}
 		s.HasCost = s.HasCost && !unknownCost
@@ -848,8 +895,8 @@ func parseCodexWithState(path string, prev *cacheEntry) parseResult {
 
 func parseByFormatWithState(format, path string, prev *cacheEntry) parseResult {
 	switch format {
-	case "claude", "pi":
-		return parseMessagesWithState(path, format == "claude", prev)
+	case "claude", "pi", "omp":
+		return parseMessagesWithState(path, format == "claude", format == "omp", prev)
 	case "codex":
 		return parseCodexWithState(path, prev)
 	case "grok":

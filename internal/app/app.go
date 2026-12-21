@@ -1185,7 +1185,7 @@ func (a App) killLocalWithMux(cfg config.Config, m mux.Multiplexer, sessions []s
 						if p.ID == "" || p.Shell() {
 							continue
 						}
-						if p.SessionID == id || (p.SessionID == "" && p.Tag == id) {
+						if p.SessionID == id || (p.SessionID == "" && p.Tag == id && !mux.IsOMPPane(p)) {
 							if !slices.Contains(matched, p.ID) {
 								matched = append(matched, p.ID)
 							}
@@ -1325,6 +1325,11 @@ func (a App) newLocalSession(name string, withArgs bool, explicit []string, dst 
 	prepareOpenCode(h, &plan)
 	prepareCodexIdentity(h, &plan)
 	if muxHasWindows(a.mux) {
+		if harness.StockOMPLaunch(h) {
+			if err := harness.WrapRoutedLaunch(&plan); err != nil {
+				return err
+			}
+		}
 		argv, err := configuredNativeArgv(plan.Argv, cfg.Shell)
 		if err != nil {
 			return err
@@ -1975,6 +1980,11 @@ func listReport(v finder.View) wire.Report {
 	for i, s := range v.Sessions {
 		rep.Sessions[i] = toWire(s, v.Meta[session.Key(s)].Runtime)
 		rep.Sessions[i].ID = session.Key(s)
+		if s.LivePane != "" && s.Harness == "omp" && v.Inventory != nil {
+			if p := v.Inventory.LiveSessions[session.Key(s)]; mux.VerifiedOMP(p, p.SessionID) {
+				rep.Sessions[i].ID = p.SessionID
+			}
+		}
 	}
 	// Only export live local mux Locations belonging to this node (never
 	// transitively re-broadcasting peer Locations from other hosts).

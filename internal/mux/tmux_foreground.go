@@ -2829,7 +2829,7 @@ func applyTmuxForegroundListingDetailWithSpecForConfig(p *Pane, listing string, 
 			} else {
 				p.SessionID = ""
 			}
-		} else if name == "grok" {
+		} else if name == "grok" || name == "omp" {
 			p.SessionID = ""
 		} else if fgSessionID != "" {
 			p.SessionID = fgSessionID

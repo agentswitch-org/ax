@@ -154,6 +154,13 @@ func execNative(id string, command nativeCommand) error {
 	if err != nil {
 		return err
 	}
+	omp := id != "" && len(command.Argv) >= 3 && command.Argv[0] == "omp" && (command.Argv[1] == "--session-id" || command.Argv[1] == "--resume")
+	trackOMP := omp && runtime.GOOS != "windows" && harness.OMPInteractive(command.Argv[3:])
+	if trackOMP {
+		if err := prepareOMPRoute(&command); err != nil {
+			return err
+		}
+	}
 	command.Argv, err = configuredNativeArgv(command.Argv, cfg.Shell)
 	if err != nil {
 		return err
@@ -188,7 +195,17 @@ func execNative(id string, command nativeCommand) error {
 			mux.RememberCurrentPane(id, pid)
 		}
 	}
-	return execNativeProcess(id, path, command.Argv, nativeEnvironment(id, command))
+	env := nativeEnvironment(id, command)
+	if omp {
+		if trackOMP {
+			if err := live.StartOMP(id, os.Getpid()); err != nil {
+				return err
+			}
+		}
+		// Never register the launch UUID as a static owner across /new.
+		return execWithOpened(id, path, command.Argv, env)
+	}
+	return execNativeProcess(id, path, command.Argv, env)
 }
 
 func nativeEnvironment(id string, command nativeCommand) []string {

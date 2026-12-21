@@ -16,7 +16,7 @@ Most terminal agent setups mix three different jobs together. Keeping them separ
 | --- | --- | --- |
 | **Layer 3 — Control plane** | **`ax` (AgentSwitch)** | Cross-harness indexing, full-text search, Locations sidebar, live status & attention dots, YOLO permission toggling, history conversion, optional `ax serve` viewport & `ax mcp` |
 | **Layer 2 — Multiplexer & transport** | tmux, Zellij, Herdr TUI, Herdr Desktop, SSH, external mux plugins | Live panes, splits, windows/tabs, rendering, persistence, and remote connections |
-| **Layer 1 — Agent harnesses** | Claude Code, Codex, pi, OpenCode, Grok Build TUI, Antigravity CLI, external plugins | The model loop, tools, auth, native TUI, and on-disk transcripts/databases |
+| **Layer 1 — Agent harnesses** | Claude Code, Codex, pi, Oh My Pi, OpenCode, Grok Build TUI, Antigravity CLI, external plugins | The model loop, tools, auth, native TUI, and on-disk transcripts/databases |
 
 `ax` runs your real harness CLIs directly instead of wrapping them in a proprietary editor or custom daemon. Ordinary `ax` commands run and exit immediately; your host multiplexer keeps every live agent running even if you close a terminal or browser tab.
 
@@ -106,6 +106,12 @@ ax mcp                            # Expose AgentSwitch tools over Model Context 
 ---
 
 ## Core Workflows
+
+### Oh My Pi (`omp`)
+
+Run `ax omp` or choose **omp** in **New session**. AX reads `~/.omp/agent/sessions`, the active `OMP_PROFILE`, and `PI_CODING_AGENT_DIR` separately from Pi. Use `ax search`, `ax preview <id>` and `ax read <id> --follow` for saved history. `ax attach <id>` resumes the exact JSONL file after checking `omp session lease`; moved copies and child Sessions are not resumed.
+
+On Unix, AX loads a per-launch extension without editing omp settings. `ax send <id>` requires a fresh report from the foreground omp process in a verified Target. After `/new`, use the new ID from `ax list --json`. A bare `omp`, `--no-tools`, or a mux without foreground identity cannot provide this route. Attach a stopped Session explicitly before sending.
 
 ### Interactive TUI & Locations
 
@@ -207,7 +213,7 @@ ax mcp --read-only    # Inspection tools only
 
 | Category | Built-in support | Extensibility |
 | --- | --- | --- |
-| **Harnesses (Layer 1)** | Claude Code, Codex, pi, OpenCode (v1 & v2 SQLite), Grok Build TUI, Antigravity CLI (`agy`) | Custom `[[harness]]` entries or JSON-RPC stdio plugins (`[[adapter]]`) |
+| **Harnesses (Layer 1)** | Claude Code, Codex, pi, Oh My Pi (`omp`), OpenCode (v1 & v2 SQLite), Grok Build TUI, Antigravity CLI (`agy`) | Custom `[[harness]]` entries or JSON-RPC stdio plugins (`[[adapter]]`) |
 | **Multiplexers (Layer 2)** | tmux (3.2+), Zellij (0.46+), Herdr TUI, Herdr Desktop, SSH (`[[host]]`) | External mux plugins (`[[adapter]]`), including WezTerm & desktop WM examples |
 
 ---

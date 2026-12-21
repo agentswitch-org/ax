@@ -16,24 +16,24 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
-// A newly tagged Target is not ready for input until Pi reports its UUID.
+// A newly tagged Target is not ready for input until Pi or omp reports its UUID.
 // Check the cheap process record before scanning the entire mux inventory.
-func waitForPiLaunch(ctx context.Context, m mux.Multiplexer, id, paneID string) (mux.Pane, error) {
+func waitForRoutedLaunch(ctx context.Context, m mux.Multiplexer, id, paneID string) (mux.Pane, error) {
 	inspector, ok := m.(mux.Inspector)
 	if !ok {
-		return mux.Pane{}, fmt.Errorf("cannot verify Pi Session %s without a Target inventory", id)
+		return mux.Pane{}, fmt.Errorf("cannot verify Session %s without a Target inventory", id)
 	}
 	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	for {
 		entry, _ := live.Lookup(id)
-		if launch, active := live.PiRoute(entry.PID); launch == id && active == id {
+		if entry.PID > 0 {
 			if inv, err := inspector.Inventory(); err == nil {
 				for _, p := range inv.Panes {
 					if p.PID != entry.PID || !p.Location.IsTarget() || (paneID != "" && stripCompositePrefix(p.ID) != stripCompositePrefix(paneID)) {
 						continue
 					}
-					if verifiedPiSession(p, id) {
+					if verifiedRoutedSession(p, id) {
 						return p, nil
 					}
 				}
@@ -44,17 +44,20 @@ func waitForPiLaunch(ctx context.Context, m mux.Multiplexer, id, paneID string) 
 			if ctx.Err() != nil {
 				return mux.Pane{}, ctx.Err()
 			}
-			return mux.Pane{}, fmt.Errorf("Pi did not confirm Session %s; check the opened Target before starting another Session", id)
+			return mux.Pane{}, fmt.Errorf("harness did not confirm Session %s; check the opened Target before starting another Session", id)
 		case <-time.After(60 * time.Millisecond):
 		}
 	}
 }
 
-// Only the foreground process with a fresh Pi route can identify a Session
+// Only the foreground process with a fresh route can identify a Session
 // before its transcript exists. A tmux tag or launch command alone cannot.
-func verifiedPiSession(p mux.Pane, id string) bool {
+func verifiedRoutedSession(p mux.Pane, id string) bool {
 	if id == "" || p.ID == "" || p.Dead || p.Shell() || !p.SessionVerified || p.SessionID != id {
 		return false
+	}
+	if mux.IsOMPPane(p) {
+		return mux.VerifiedOMP(p, id)
 	}
 	_, active := live.PiRoute(p.PID)
 	return active == id

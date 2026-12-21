@@ -29,7 +29,7 @@ type StateOverlay struct {
 }
 
 // Adapter defines a self-contained vertical harness integration. Every
-// built-in harness (claude, codex, pi, opencode, grok, antigravity) and every
+// built-in harness (claude, codex, pi, omp, opencode, grok, antigravity) and every
 // external JSON-RPC harness plugin implements this contract.
 type Adapter interface {
 	Name() string
@@ -144,6 +144,7 @@ func init() {
 	Register(claudeAdapter{})
 	Register(codexAdapter{})
 	Register(piAdapter{})
+	Register(ompAdapter{})
 	Register(opencodeAdapter{})
 	Register(grokAdapter{})
 	Register(antigravityAdapter{})
@@ -180,7 +181,7 @@ func IdentifyPanes(panes []mux.Pane, harnesses []config.Harness) {
 			pm.IdentifyPanes(panes, harnesses, batch)
 			// These matchers verify the newly reported identity themselves.
 			// Other ID changes invalidate any earlier verification.
-			if a.Format() != "codex" && a.Format() != "pi" {
+			if a.Format() != "codex" && a.Format() != "pi" && a.Format() != "omp" {
 				for i := range panes {
 					if panes[i].SessionID != prevIDs[i] {
 						panes[i].SessionVerified = false
