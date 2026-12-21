@@ -1,9 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.9.5 - 2026-12-21
 
-- Keep failed requests in Session history, previews and `ax read` across
-  model changes and later replies, even when the harness saved no answer.
+- Remove the Targets list and New Target action from Session settings.
+  Locations and desktop tabs are unchanged.
+- Switch between Chat and PTY from the mobile header or Session menu
+  without losing your draft or scroll position. If a Session doesn't
+  support Web PTY, the control explains why.
+- Open the requested tmux window and pane over a Web relay even when
+  another window is active on the desktop.
+- Keep recorded request failures in Session history, previews and `ax read`
+  across model changes and later replies, even when the harness saved no answer.
 
 ## 0.9.4 - 2026-12-21
 
