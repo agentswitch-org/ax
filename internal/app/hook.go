@@ -7,15 +7,25 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/notify"
+	"github.com/agentswitch-org/ax/internal/service"
+	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
+)
+
+const (
+	hookMediaStageTurnLimit = 12
+	hookMediaStageMaxFiles  = 16
+	hookMediaStageTimeout   = 1500 * time.Millisecond
 )
 
 func (a App) HookState(args []string) {
@@ -23,9 +33,11 @@ func (a App) HookState(args []string) {
 		return
 	}
 	var payload struct {
-		SessionID    string `json:"session_id"`
-		Event        string `json:"hook_event_name"`
-		Notification string `json:"notification_type"`
+		SessionID      string `json:"session_id"`
+		Event          string `json:"hook_event_name"`
+		Notification   string `json:"notification_type"`
+		Cwd            string `json:"cwd"`
+		TranscriptPath string `json:"transcript_path"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&payload); err != nil && err != io.EOF {
 		fmt.Fprintln(os.Stderr, "ax: invalid hook payload:", err)
@@ -60,6 +72,86 @@ func (a App) HookState(args []string) {
 		m := meta.Load(id)
 		notify.Fire(cfg.Notify, notify.Event{ID: id, State: notify.NeedsYou, Summary: m.Name, Name: m.Name, Group: m.Group})
 	}
+	if isTurnCompletionHook(activity, payload.Event) {
+		stageHookSessionMedia(id, payload.Cwd, payload.TranscriptPath, nil)
+	}
+}
+
+func isTurnCompletionHook(activity, event string) bool {
+	switch activity {
+	case "stop", "idle", "done":
+		return true
+	}
+	return event == "Stop" || event == "SubagentStop"
+}
+
+func inferHookTranscriptFormat(path string) string {
+	slash := filepath.ToSlash(path)
+	switch {
+	case strings.Contains(slash, "/.codex/"):
+		return "codex"
+	case strings.Contains(slash, "/.pi/"):
+		return "pi"
+	case strings.Contains(slash, "/.omp/"):
+		return "omp"
+	default:
+		return "claude"
+	}
+}
+
+func stageHookSessionMedia(id, cwd, transcriptPath string, isProtected func(string) bool) {
+	if id == "" {
+		return
+	}
+	if isProtected == nil {
+		if runtime.GOOS != "darwin" {
+			return
+		}
+		isProtected = service.IsProtectedMediaPath
+	}
+	if cwd != "" && !isProtected(cwd) {
+		return
+	}
+	var sess session.Session
+	if cwd != "" && transcriptPath != "" {
+		sess = session.Session{
+			Details: session.Details{ID: id, Dir: cwd},
+			Format:  inferHookTranscriptFormat(transcriptPath),
+			File:    transcriptPath,
+		}
+	} else {
+		cfg, err := config.Load()
+		if err != nil {
+			return
+		}
+		for _, s := range session.Index(cfg) {
+			if s.Host == "" && s.ID == id {
+				sess = s
+				break
+			}
+		}
+		if sess.ID == "" {
+			return
+		}
+		if sess.Dir == "" {
+			sess.Dir = cwd
+		}
+		if sess.File == "" {
+			sess.File = transcriptPath
+		}
+	}
+	if sess.Dir == "" || !isProtected(sess.Dir) {
+		return
+	}
+	turns := service.RecentNormTurns(sess, hookMediaStageTurnLimit)
+	if len(turns) == 0 {
+		return
+	}
+	_, _ = service.StageSessionMediaWithOptions(sess, turns, service.MediaStageOptions{
+		IsProtected: isProtected,
+		MaxFiles:    hookMediaStageMaxFiles,
+		Timeout:     hookMediaStageTimeout,
+	})
 }
 
 func (a App) Hook(args []string) {
