@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.3 - 2026-12-21
+
+- Render Mermaid diagrams (` ```mermaid ` / `~~~mermaid`, including
+  list-indented fences) offline across Web and Mobile desktop previews, Target
+  streams, thinking docks, and expanded traces using a lazy-loaded vendored
+  Mermaid v11 bundle with strict CSP and XSS sanitization.
+- Match active dark, light, and custom `.toml` themes dynamically with live
+  re-rendering on theme changes, flicker-free SVG caching across polls/SSE,
+  graceful fallback for streaming/invalid fences, `Source`/`Diagram` toggle,
+  and tap-to-expand lightbox zoom (`Fit` / `Actual size`) down to 320px mobile.
+
 ## 0.9.2 - 2026-12-21
 
 - Discover Tern windows in `ax serve` and `ax connect` outside a Tern pane.
