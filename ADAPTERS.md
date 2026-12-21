@@ -134,18 +134,18 @@ ax adapter probe
 
 ## Reference Plugins
 
-Three zero-dependency Go reference plugins live under `examples/`:
+Three zero-dependency Go reference plugins live under `adapters/`:
 
-- `examples/ax-adapter-sample`: minimal dual-kind (`harness` + `mux`) scaffold demonstrating every v1 protocol method.
-- `examples/ax-mux-wezterm`: Layer-2 mux adapter driving WezTerm over `wezterm cli` IPC (`inventory`, `focus`, `open`, `place`, `locations`, `readScreen`, `send`, `close`).
-- `examples/ax-mux-desktop`: Layer-2 mux adapter treating desktop window managers and GUI terminals as multiplexers — supports Hyprland (`hyprctl`), Sway/i3 (`swaymsg`/`i3-msg`), macOS AeroSpace (`aerospace`), and Windows Terminal (`wt`). Advertises capabilities honestly (`inventory`, `focus`, `open`, `close` for tiling WMs; `open` only for `wt`) and never fabricates `readScreen` or `send`.
+- `adapters/ax-adapter-sample`: minimal dual-kind (`harness` + `mux`) scaffold demonstrating every v1 protocol method.
+- `adapters/ax-mux-wezterm`: Layer-2 mux adapter driving WezTerm over `wezterm cli` IPC (`inventory`, `focus`, `open`, `place`, `locations`, `readScreen`, `send`, `close`).
+- `adapters/ax-mux-desktop`: Layer-2 mux adapter treating desktop window managers and GUI terminals as multiplexers — supports Hyprland (`hyprctl`), Sway/i3 (`swaymsg`/`i3-msg`), macOS AeroSpace (`aerospace`), and Windows Terminal (`wt`). Advertises capabilities honestly (`inventory`, `focus`, `open`, `close` for tiling WMs; `open` only for `wt`) and never fabricates `readScreen` or `send`.
 
 Build and validate any of them directly:
 
 ```sh
-go build -o ~/.local/bin/ax-mux-wezterm ./examples/ax-mux-wezterm
+go build -o ~/.local/bin/ax-mux-wezterm ./adapters/ax-mux-wezterm
 ax adapter check ~/.local/bin/ax-mux-wezterm
 
-go build -o ~/.local/bin/ax-mux-desktop ./examples/ax-mux-desktop
+go build -o ~/.local/bin/ax-mux-desktop ./adapters/ax-mux-desktop
 ax adapter check ~/.local/bin/ax-mux-desktop
 ```

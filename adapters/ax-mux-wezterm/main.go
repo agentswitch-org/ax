@@ -4,7 +4,7 @@
 //
 // Build and validate it with AX:
 //
-//	go build -o ~/.local/bin/ax-mux-wezterm ./examples/ax-mux-wezterm
+//	go build -o ~/.local/bin/ax-mux-wezterm ./adapters/ax-mux-wezterm
 //	ax adapter check ~/.local/bin/ax-mux-wezterm
 //
 // Then enable it in ~/.config/ax/config.toml:

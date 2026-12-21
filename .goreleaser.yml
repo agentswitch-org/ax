@@ -38,9 +38,9 @@ archives:
       - CHANGELOG.md
       - config.example.toml
       - man/ax.1
-      - tmux/ax.tmux
-      - herdr/navigation.lua
-      - herdr/navigation.zsh
+      - integrations/tmux/ax.tmux
+      - integrations/herdr/navigation.lua
+      - integrations/herdr/navigation.zsh
       - LICENSE
       - THIRD-PARTY-NOTICES
       - internal/serve/ui/vendor/LICENSE.xterm
@@ -69,11 +69,11 @@ nfpms:
         dst: /usr/share/doc/ax/THIRD-PARTY-NOTICES
       - src: internal/serve/ui/vendor/LICENSE.xterm
         dst: /usr/share/doc/ax/LICENSE.xterm
-      - src: tmux/ax.tmux
+      - src: integrations/tmux/ax.tmux
         dst: /usr/share/doc/ax/ax.tmux
-      - src: herdr/navigation.lua
+      - src: integrations/herdr/navigation.lua
         dst: /usr/share/doc/ax/herdr/navigation.lua
-      - src: herdr/navigation.zsh
+      - src: integrations/herdr/navigation.zsh
         dst: /usr/share/doc/ax/herdr/navigation.zsh
 
 checksum:

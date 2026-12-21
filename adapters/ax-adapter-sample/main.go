@@ -4,7 +4,7 @@
 //
 // Build and validate it directly with AX:
 //
-//	go build -o ./ax-adapter-sample ./examples/ax-adapter-sample
+//	go build -o ./ax-adapter-sample ./adapters/ax-adapter-sample
 //	ax adapter check ./ax-adapter-sample
 package main
 

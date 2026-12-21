@@ -739,7 +739,7 @@ func testTmuxNativeResume(t *testing.T, harness string) {
 		key, value, _ := strings.Cut(entry, "=")
 		run("set-environment", "-t", "fixture", key, value)
 	}
-	bindings, err := filepath.Abs(filepath.Join("..", "..", "tmux", "ax.tmux"))
+	bindings, err := filepath.Abs(filepath.Join("..", "..", "integrations", "tmux", "ax.tmux"))
 	if err != nil {
 		t.Fatal(err)
 	}

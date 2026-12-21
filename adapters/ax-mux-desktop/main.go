@@ -14,7 +14,7 @@
 //
 // Build and validate:
 //
-//	go build -o ~/.local/bin/ax-mux-desktop ./examples/ax-mux-desktop
+//	go build -o ~/.local/bin/ax-mux-desktop ./adapters/ax-mux-desktop
 //	ax adapter check ~/.local/bin/ax-mux-desktop
 //
 // Enable alongside tmux in ~/.config/ax/config.toml:
