@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.0 - 2026-12-21
+
+- Add native Oh My Pi (`omp`) Session discovery, history, search, preview,
+  follow, exact resume, verified live Target routing, and cross-harness
+  forking (`F` / `ax fork --to omp`) preserving compacted context summaries.
+- Add native Tern multiplexer integration (`tern`) on macOS with native
+  Targets, AX shortcuts (`ax bindings launcher tern`), explicit hold-to-scroll
+  `j/k` navigation in Sessions and Locations, and shared grouped tmux viewers.
+- Add `ax update` for standalone macOS, Linux, and Windows releases, Homebrew
+  cask delegation, and SSH host updates (`--host`, `--all-hosts`, `--all`,
+  `--check`, `--rollback`, optional `--require-attestation`), with daily
+  background update checks and notices in the TUI and Web Settings.
+- Add inline generated media previews, thumbnails, lightbox navigation, and
+  streaming on the Session owner, plus same-host local fork optimization and
+  incremental relay history deltas.
+- Redesign Web Settings, add direct Filter, Group, and Sort controls on mobile,
+  keep the preview header and actions pinned above scrolling transcripts, group
+  Locations by multiplexer backend across hosts, and support renaming remote
+  Sessions from the TUI picker.
+- Reorganize reference adapters under `adapters/` and multiplexer helper
+  scripts under `integrations/`, and fix Pi launch ownership, tmux popup origin
+  handling, TUI arrow alignment, and Windows test portability.
+
 ## 0.8.6 - 2026-12-19
 
 - Load tool details on expansion or search. Keep conversation text visible
