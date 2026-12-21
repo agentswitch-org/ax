@@ -67,6 +67,11 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	}
 	parts := strings.Split(metaOut, "\t")
 	sid, wid, pid := parts[0], parts[1], parts[2]
+	// Opening a browser viewer must select the requested Target even when
+	// the desktop is on a different window, without changing desktop focus.
+	if out, err := runTmux("new-window", "-t", "work:", "-n", "other", "/bin/sh"); err != nil {
+		t.Fatalf("create sibling: %v (%s)", err, out)
+	}
 
 	t.Setenv("TMUX", socket+",1,0")
 	t.Setenv("TMUX_PANE", pid)
@@ -93,6 +98,8 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	q.Set("session", "work")
 	q.Set("window_id", wid)
 	q.Set("window", "main")
+	q.Set("status", "off")
+	q.Set("pane_id", pid)
 	q.Set("cols", "100")
 	q.Set("rows", "30")
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/locations/terminal?" + q.Encode()
@@ -126,12 +133,28 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 			c.Close()
 			t.Fatalf("unexpected meta frame: %s", string(data))
 		}
+		// The meta frame precedes the tmux client executing its commands.
+		for {
+			mt, _, err := c.ReadMessage()
+			if err != nil {
+				c.Close()
+				t.Fatal(err)
+			}
+			if mt == websocket.BinaryMessage {
+				break
+			}
+		}
 		return c
 	}
 
 	// Open two competing browser PTY viewers on the same real tmux Target.
 	c1 := dialViewer()
 	c2 := dialViewer()
+	t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+	viewers, err := runTmux("list-sessions", "-F", "#{session_name} #{window_name} #{status}")
+	if err != nil || strings.Count(viewers, " main off") != 2 || !strings.Contains(viewers, "work other ") {
+		t.Fatalf("browser viewers missed the Target or changed desktop focus: %q (%v)", viewers, err)
+	}
 
 	// While both viewers are attached, mux.Inventory() MUST NOT leak ax-web-* sessions.
 	inv, err := realMux.(mux.Inspector).Inventory()
@@ -187,7 +210,6 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	login := httptest.NewRecorder()
 	srv.ServeHTTP(login, httptest.NewRequest("POST", "/api/v1/auth", strings.NewReader(`{"token":"`+tok+`"}`)))
 	cookie := login.Result().Cookies()[0]
-	q.Set("pane_id", pid)
 	streamURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/targets/pane-stream?" + q.Encode()
 	stream, _, err := websocket.DefaultDialer.Dial(streamURL, http.Header{"Cookie": []string{cookie.String()}, "Origin": []string{ts.URL}})
 	if err != nil {

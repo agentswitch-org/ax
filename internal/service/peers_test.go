@@ -385,6 +385,49 @@ func TestSharedPeerTargetSelectsExactSession(t *testing.T) {
 	}
 }
 
+func TestRelaySessionPTYUsesOwningMux(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	svc := New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return config.Config{Mux: "none"}, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	conn := &peerlink.Conn{}
+	capability := wire.Capability{OS: "darwin", Mux: "composite"}
+	unregister, err := svc.ActivateRelayPeer("mac", "node-mac", true, conn, capability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unregister()
+	svc.ApplyRelayReport("mac", conn, wire.Report{
+		SchemaVersion: wire.SchemaVersion,
+		Capability:    &capability,
+		Sessions: []wire.Session{
+			{Details: session.Details{ID: "native"}, Runtime: state.Runtime{State: state.Live}},
+			{Details: session.Details{ID: "viewer"}, Runtime: state.Runtime{State: state.Live}},
+			{Details: session.Details{ID: "unlocated"}, Runtime: state.Runtime{State: state.Live}},
+		},
+		Locations: []wire.Location{
+			{Instance: "tern::tern:mac", SessionID: "1", WindowID: "2", Agents: []string{"native"}},
+			{Instance: "tmux::123:456", SessionID: "$1", WindowID: "@2", Agents: []string{"viewer"}},
+		},
+	})
+	for id, backend := range map[string]string{"mac/native": "tern", "mac/viewer": "tmux", "mac/unlocated": ""} {
+		layout, err := svc.SessionTargetLayout(t.Context(), id)
+		if err != nil || !layout.Relay || !layout.Live || layout.Mux != backend || layout.Controllable || len(layout.Panes) != 1 || layout.Panes[0].SessionID != id {
+			t.Fatalf("%s: layout=%+v err=%v", id, layout, err)
+		}
+		plan, err := svc.PlanSessionTerminal(t.Context(), id, TerminalOptions{AttachOnly: true})
+		if backend == "tern" {
+			if !errors.Is(err, errTernTerminal) {
+				t.Fatalf("native Tern attachment: %v", err)
+			}
+		} else if err != nil || plan.Mode != "relay-pty" || plan.SessionID != id || !plan.Options.AttachOnly {
+			t.Fatalf("%s: plan=%+v err=%v", id, plan, err)
+		}
+	}
+}
+
 func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	host := config.Host{Name: "worker-a", Transport: "ssh worker-a", Ax: "/home/ops/.local/bin/ax"}
@@ -405,7 +448,7 @@ func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 
 	// Unlocated live remote peer session must still report Live: true in SessionTargetLayout.
 	layout, err := svc.SessionTargetLayout(t.Context(), "worker-a/qwen-1")
-	if err != nil || !layout.Live || layout.ActivePaneID != "remote:worker-a/qwen-1" {
+	if err != nil || !layout.Live || layout.Relay || layout.ActivePaneID != "remote:worker-a/qwen-1" {
 		t.Fatalf("unexpected remote SessionTargetLayout: %+v err=%v", layout, err)
 	}
 

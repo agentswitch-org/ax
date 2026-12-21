@@ -87,6 +87,7 @@ type TargetLayout struct {
 	Location     TargetLocation  `json:"location"`
 	Label        string          `json:"label"`
 	Mux          string          `json:"mux"`
+	Relay        bool            `json:"relay,omitempty"`
 	Live         bool            `json:"live"`
 	Controllable bool            `json:"controllable"`
 	Closed       bool            `json:"closed,omitempty"`
@@ -355,9 +356,15 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 	if isLive && matched.Host != "" {
 		paneID = "remote:" + matched.Key
 	}
+	// A peer without a reported Location does not use the gateway's mux.
+	backend := snap.Mux
+	if matched.Host != "" {
+		backend = matched.Mux
+	}
 	return TargetLayout{
 		Label:        label,
-		Mux:          snap.Mux,
+		Mux:          backend,
+		Relay:        matched.Host != "" && s.isRelayHost(cfg, matched.Host),
 		Live:         isLive,
 		Controllable: false,
 		WindowWidth:  120,
@@ -451,7 +458,9 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 		cand := locationFromView(lv)
 		if sameTargetLocation(cand, loc) {
 			normLoc, remote = cand, lv.Remote
-			backend = cmp.Or(lv.Mux, backend)
+			if remote || lv.Mux != "" {
+				backend = lv.Mux
+			}
 			break
 		}
 	}
@@ -539,6 +548,7 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 		Location:     toTargetLocation(normLoc),
 		Label:        label,
 		Mux:          backend,
+		Relay:        remote && s.isRelayHost(cfg, chosen.Host),
 		Live:         locLive && chosen.State == "live",
 		Controllable: false,
 		WindowWidth:  100,

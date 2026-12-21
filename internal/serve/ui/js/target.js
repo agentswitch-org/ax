@@ -68,13 +68,27 @@ export function activeTargetPane() {
   return targetPaneById(T.activePaneId) || T.layout.panes.find((p) => p.active) || T.layout.panes[0];
 }
 
-function terminalAvailable(layout = S.target?.layout) {
-  return S.terminalEnabled && !(layout?.live && layout.mux === "tern");
+function ptyUnavailable(layout = S.target?.layout) {
+  if (layout?.live && layout.mux === "tern") {
+    return "Tern doesn’t expose a live browser PTY. Open this Target in Tern, or start a Session in tmux for Web PTY.";
+  }
+  if (layout?.live && layout.mux === "zellij") {
+    return "Web PTY can’t attach to Zellij. Open this Target in Zellij, or start a Session in tmux.";
+  }
+  if (S.readOnly) return "PTY requires write access. Sign in with a writable account or ask the server administrator.";
+  if (!S.terminalEnabled && !(S.relayTerminalEnabled && layout?.relay)) {
+    return "This gateway doesn’t offer PTY for this Session. Open the Target on its host or ask the administrator to enable Web terminals.";
+  }
+  return "";
+}
+
+function hasViewChoice(pane) {
+  return pane && (pane.kind === "agent" || !!pane.session_id);
 }
 
 export function effectivePaneMode(pane) {
   const T = S.target;
-  if (!pane || !terminalAvailable()) return "surface";
+  if (!pane || T?.openingSession || ptyUnavailable()) return "surface";
   if (T && T.paneModes && T.paneModes[pane.pane_id]) {
     return T.paneModes[pane.pane_id];
   }
@@ -518,7 +532,7 @@ export async function openSessionWorkspace(s, opts = {}) {
   const synthLayout = {
     location: { session_id: "", window_id: "" },
     label: s.location_path || displayName(s),
-    mux: location ? locationMuxName(location) : S.snap?.mux,
+    mux: s.mux || (location ? locationMuxName(location) : sessionHost(s) ? "" : S.snap?.mux),
     live: s.state === "live",
     controllable: false,
     window_width: 120,
@@ -539,18 +553,15 @@ export async function openSessionWorkspace(s, opts = {}) {
     }],
     siblings: [],
   };
-  const initModes = {};
-  if (opts.forceTerminal && terminalAvailable(synthLayout) && !opts.fromURL && s.state !== "live") {
-    initModes[synthPaneId] = "pty";
-  }
-
   const T = createTargetState(synthLayout, {
     preferPaneId: synthPaneId,
-    paneModes: initModes,
     dormantSession: s,
     yolo: opts.yolo,
     args: opts.args,
   });
+  // Don't open a socket from a route stub or cancel the initial owner lookup
+  // when the user taps PTY before the real Target arrives.
+  T.openingSession = { key, forceTerminal: opts.forceTerminal, fromURL: opts.fromURL };
   S.target = T;
   if (S.previewKey === key && S.previewTurns.length) {
     setPaneHistory(ensurePaneTurnState(synthLayout.panes[0]), S.previewTurns.slice());
@@ -563,20 +574,7 @@ export async function openSessionWorkspace(s, opts = {}) {
   renderTargetCanvas();
   startTargetPoll();
 
-  return fetchLayout(sessionPath(s, "/target"), {}, (layout) => {
-    if (opts.forceTerminal && layout.live && layout.mux === "tern") {
-      flash("Tern has no interactive browser terminal. Showing the conversation instead.");
-      syncBrowserURL(sessionRouteURL(s, ""), true);
-    } else if (opts.forceTerminal && terminalAvailable(layout) && layout.active_pane_id) {
-      if (!opts.fromURL || layout.live) {
-        if (opts.fromURL) T.attachedSessions.add(key);
-        T.paneModes[layout.active_pane_id] = "pty";
-      } else {
-        flash("Session is stopped — switch to PTY manually to resume");
-      }
-    }
-    return applyNewTargetLayout(layout, { visit: true });
-  });
+  return fetchLayout(sessionPath(s, "/target"), {}, layout => applyNewTargetLayout(layout, { visit: true }));
 }
 
 function locationPath(loc) {
@@ -709,6 +707,24 @@ export function applyNewTargetLayout(layout, opts = {}) {
     T.dormantSession = activeAfter.session;
   }
   const current = paneSession(activeAfter);
+  // The first successful lookup can also be a retry after reconnect.
+  const opening = T.openingSession;
+  T.openingSession = null;
+  let explainPTY = false;
+  if (opening?.forceTerminal || opening?.requestPTY) {
+    const reason = ptyUnavailable(layout);
+    if (opening.requestPTY && sessionKey(current) !== opening.key) {
+      flash("Session changed; PTY canceled", true);
+    } else if (reason) {
+      if (opening.requestPTY) explainPTY = true;
+      else flash(reason);
+    } else if (opening.fromURL && !opening.requestPTY && !layout.live) {
+      flash("Session is stopped — switch to PTY manually to resume");
+    } else if (activeAfter) {
+      if (opening.fromURL && layout.live) T.attachedSessions.add(sessionKey(current));
+      T.paneModes[activeAfter.pane_id] = "pty";
+    }
+  }
   if (layout.controllable && to?.session_id && to.window_id && !sessionHost(current)) {
     S.lastEntered = { kind: "location", loc: layout.location, label: layout.label || "", paneId: T.activePaneId };
   } else if (current && sessionKey(current)) {
@@ -716,6 +732,7 @@ export function applyNewTargetLayout(layout, opts = {}) {
   }
   renderTargetCanvas();
   syncTargetURL(true);
+  if (explainPTY && !S.modal) openMobileTargetMenu();
   if (opts.visit || (!opts.preserveActive && sessionKey(current) !== prevKey)) return visitActivePane();
 }
 
@@ -1317,10 +1334,15 @@ export function focusActivePaneInputOrPTY(shouldFocusPTY = false) {
 
 export function togglePaneMode(paneId) {
   const T = S.target;
-  if (!T || !S.terminalEnabled) return;
-  if (!terminalAvailable()) return flash("Interactive terminal unavailable. Open this Target in Tern.", true);
   const pane = targetPaneById(paneId);
   if (!pane) return;
+  if (T.openingSession) {
+    T.openingSession.requestPTY = true;
+    renderTargetBar();
+    if (T.layoutError) refreshTargetLayout();
+    return;
+  }
+  if (ptyUnavailable()) return openMobileTargetMenu();
   const sess = paneSession(pane);
   if (sess && !canInteractSession(sess)) return;
   const cur = effectivePaneMode(pane);
@@ -1339,8 +1361,11 @@ export function togglePaneMode(paneId) {
   }
   renderTargetCanvas();
   syncTargetURL(true);
-  if (next === "pty") {
-    focusActivePaneInputOrPTY(true);
+  // Desktop focus moves to xterm on socket open. On touch devices keep
+  // focus on the switch without raising the keyboard over the terminal.
+  if (T.activePaneId === paneId && (isMobile() || next === "surface")) {
+    const control = isMobile() ? $("tb-mob-pretty") : T.tileEls[paneId]?.querySelector('[data-act="flip"]');
+    control?.focus({ preventScroll: true });
   }
 }
 
@@ -1870,7 +1895,6 @@ export function renderTargetBar() {
     ].join("");
     if (left && left._lastHTML !== leftHTML) {
       left._lastHTML = leftHTML;
-      left._siblings = siblings;
       left.innerHTML = leftHTML;
       $("tb-detach")?.addEventListener("click", () => closeWorkspace(true));
       $("tb-mob-title")?.addEventListener("click", openMobileTargetMenu);
@@ -1878,14 +1902,17 @@ export function renderTargetBar() {
 
     const terminal = activeMode === "pty";
     const searchBtn = ap && !terminal && !activeNonAgent ? `<button type="button" class="mob-icon-btn" id="tb-mob-search" aria-label="Search transcript"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10 10l4 4"/></svg></button>` : "";
-    const canFlip = terminalAvailable() && ap && (ap.kind === "agent" || ap.session_id);
-    const prettyBtn = canFlip ? `<button type="button" class="mob-new-fab" id="tb-mob-pretty" aria-label="${terminal ? (activeNonAgent ? "Show screen snapshot" : "Return to conversation") : "Open terminal"}"><svg viewBox="0 0 20 20" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" fill="none" aria-hidden="true"><path d="${terminal ? "M3 4h14v10H8l-5 3z M7 8h6m-6 3h3" : "M3 5l5 5-5 5m7 0h7"}"/></svg></button>` : "";
+    const reason = ptyUnavailable();
+    const view = terminal ? (activeNonAgent ? "Snapshot" : "Chat") : T.openingSession?.requestPTY ? "PTY…" : "PTY";
+    const prettyBtn = hasViewChoice(ap) ? `<button type="button" class="mob-new-fab" id="tb-mob-pretty" aria-label="${reason ? "Why PTY is unavailable" : `Switch to ${view}`}"${reason ? ' aria-haspopup="dialog"' : ""}>${view}${reason ? "?" : ""}</button>` : "";
     const menuBtn = `<button type="button" class="mob-icon-btn" id="tb-mob-menu" aria-label="Session menu">${MORE_DOTS_SVG}</button>`;
     const rightEl = $("term-bar-right");
     const rightHTML = [searchBtn, prettyBtn, menuBtn].filter(Boolean).join("");
     if (rightEl && rightEl._lastHTML !== rightHTML) {
+      const refocus = rightEl.contains(document.activeElement) && document.activeElement.id;
       rightEl._lastHTML = rightHTML;
       rightEl.innerHTML = rightHTML;
+      if (refocus) $(refocus)?.focus({ preventScroll: true });
       $("tb-mob-pretty")?.addEventListener("click", () => {
         const cur = activeTargetPane();
         if (cur) togglePaneMode(cur.pane_id);
@@ -2008,13 +2035,11 @@ export function openMobileTargetMenu() {
   const T = S.target;
   if (!T || !T.layout) return;
   const layout = T.layout;
-  const loc = layout.location || {};
   const ap = activeTargetPane();
   const sess = ap ? paneSession(ap) : T.dormantSession;
   const nonAgent = isNonAgentPane(sess);
   const mode = ap ? effectivePaneMode(ap) : "surface";
   const panes = layout.panes || [];
-  const siblings = layout.siblings || [];
   const host = sessionHost(sess);
   const harness = nonAgent
     ? (sess?.cmd || ap?.cmd || "pane")
@@ -2031,8 +2056,8 @@ export function openMobileTargetMenu() {
   const canFork = !nonAgent && !S.readOnly && !!sess && !!sess.id && !sess.live_pane;
   const canYolo = !nonAgent && !!sess && ap?.kind === "agent" && !S.readOnly;
   const yoloPend = sess ? yoloPendingMode(sess) : "";
-  const canSwitchMode = terminalAvailable() && !!ap && (ap.kind === "agent" || !!ap.session_id);
   const openedTarget = T;
+  const opening = T.openingSession;
   const openedLocKey = locCacheKey(layout.location);
   const openedPaneId = ap ? ap.pane_id : "";
   const openedSessKey = sessionKey(sess);
@@ -2043,12 +2068,19 @@ export function openMobileTargetMenu() {
   const forkSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="3.5" r="1.75"/><circle cx="11" cy="3.5" r="1.75"/><circle cx="8" cy="12.5" r="1.75"/><path d="M5 5.25v1.4c0 1.4 3 1.7 3 3.35v.75M11 5.25v1.4c0 1.4-3 1.7-3 3.35"/></svg>`;
   const searchSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></svg>`;
   const traceSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M3 8h7M3 11.5h10"/></svg>`;
-  const plusSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>`;
   const splitVSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>`;
   const splitHSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>`;
   const zoomSvg = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9"/></svg>`;
 
   const sections = [];
+  if (hasViewChoice(ap)) {
+    const reason = ptyUnavailable();
+    sections.push(`<div class="mob-seg" role="group" aria-label="View mode">
+      <button type="button" class="mob-seg-btn${mode === "surface" ? " active" : ""}" data-mt-act="mode-surface" aria-pressed="${mode === "surface"}">${nonAgent ? "Snapshot" : "Chat"}</button>
+      <button type="button" class="mob-seg-btn${mode === "pty" ? " active" : ""}" data-mt-act="mode-pty" aria-pressed="${mode === "pty"}"${reason ? ' disabled aria-describedby="pty-reason"' : ""}>PTY</button>
+    </div>`);
+    if (reason) sections.push(`<div id="pty-reason">${esc(reason)}</div>`);
+  }
 
   const canMoveSess = !nonAgent && !S.readOnly && !!sess && !host && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
   const canMultiPaneOps = panes.length > 1 && layout.controllable && !S.readOnly && !!ap;
@@ -2073,13 +2105,6 @@ export function openMobileTargetMenu() {
     : "";
   if (metaBits.length || tagsHTML) {
     sections.push(`<details class="mob-details"><summary>${nonAgent ? "Pane details" : "Session details"}</summary><div class="mob-sheet-meta">${metaBits.join("")}${tagsHTML}</div></details>`);
-  }
-
-  if (canSwitchMode) {
-    sections.push(`<div class="mob-seg" role="group" aria-label="View mode">
-      <button type="button" class="mob-seg-btn${mode === "surface" ? " active" : ""}" data-mt-act="mode-surface" aria-pressed="${mode === "surface"}">${nonAgent ? "Snapshot" : "Chat"}</button>
-      <button type="button" class="mob-seg-btn${mode === "pty" ? " active" : ""}" data-mt-act="mode-pty" aria-pressed="${mode === "pty"}">Terminal</button>
-    </div>`);
   }
 
   const actionRows = [];
@@ -2202,28 +2227,6 @@ export function openMobileTargetMenu() {
     </div>`);
   }
 
-  if (siblings.length > 1 || (layout.controllable && !S.readOnly && siblings.length)) {
-    const parentName = loc.session || loc.session_id || "";
-    const sibRows = siblings.map((sb, idx) => {
-      const cnt = sb.agents > 0 ? `<span class="mob-sheet-dim">${sb.agents}</span>` : "";
-      const check = sb.active ? `<span class="mob-sheet-check">✓</span>` : "";
-      return `<button type="button" class="mob-sheet-row${sb.active ? " is-active" : ""}" data-mt-sib="${idx}">
-        <span class="mob-sheet-lbl">${esc(sb.label)}</span>
-        ${cnt}${check}
-      </button>`;
-    });
-    if (layout.controllable && !S.readOnly) {
-      sibRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="new-target">
-        <span class="mob-sheet-ico">${plusSvg}</span>
-        <span class="mob-sheet-lbl">New Target</span>
-      </button>`);
-    }
-    sections.push(`<div class="mob-sheet-sec">
-      <div class="mob-sheet-sec-lbl">${esc(parentName ? `Targets · ${parentName}` : "Targets")}</div>
-      <div class="mob-sheet-group">${sibRows.join("")}</div>
-    </div>`);
-  }
-
   sections.push(`<div class="mob-sheet-group">
     <button type="button" class="mob-sheet-row" data-mt-act="settings">
       <span class="mob-sheet-ico">${settingsIconSVG()}</span>
@@ -2247,25 +2250,26 @@ export function openMobileTargetMenu() {
         openSettingsModal();
         return;
       }
-      if (S.target !== openedTarget || locCacheKey(S.target.layout?.location) !== openedLocKey) {
+      const switching = act === "mode-surface" || act === "mode-pty";
+      const resolved = switching && opening && !openedTarget.openingSession;
+      if (S.target !== openedTarget || (!resolved && locCacheKey(S.target.layout?.location) !== openedLocKey)) {
         flash("Target changed; action canceled", true);
         return;
       }
-      if (act === "new-target") {
-        runTargetAction("new_target");
-        return;
-      }
-      const cur = openedPaneId ? targetPaneById(openedPaneId) : null;
+      const cur = resolved ? activeTargetPane() : targetPaneById(openedPaneId);
       if (openedPaneId && !cur) {
         flash("Pane is no longer open", true);
         return;
       }
       const curSess = cur ? paneSession(cur) : openedTarget.dormantSession;
-      if (sessionKey(curSess) !== openedSessKey) {
+      if (sessionKey(curSess) !== openedSessKey || (switching && cur !== activeTargetPane())) {
         flash("Session changed; action canceled", true);
         return;
       }
-      if (act === "mode-surface" && cur && effectivePaneMode(cur) !== "surface") {
+      if (act === "mode-surface" && T.openingSession) {
+        T.openingSession.forceTerminal = T.openingSession.requestPTY = false;
+        renderTargetBar();
+      } else if (act === "mode-surface" && cur && effectivePaneMode(cur) !== "surface") {
         togglePaneMode(cur.pane_id);
       } else if (act === "mode-pty" && cur && effectivePaneMode(cur) !== "pty") {
         togglePaneMode(cur.pane_id);
@@ -2310,14 +2314,6 @@ export function openMobileTargetMenu() {
       } else if (act === "close-pane" && cur) {
         runTargetAction("close_pane", { pane_id: cur.pane_id });
       }
-    });
-  });
-  bd?.querySelectorAll("[data-mt-sib]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sb = siblings[Number(btn.dataset.mtSib)];
-      closeModal();
-      if (S.target !== openedTarget || locCacheKey(S.target.layout?.location) !== openedLocKey) return;
-      if (sb?.location && !sb.active) switchTargetSibling(sb.location);
     });
   });
 }
@@ -2479,7 +2475,12 @@ export function renderTargetCanvas() {
       const wantTransport = panePTYTransportKey(pane, T);
       const curPTY = T.ptyMap[pid];
       if (prevMode !== "pty") {
-        body.querySelector(".surf-scroll")?._ro?.disconnect();
+        const sc = body.querySelector(".surf-scroll");
+        if (sc) {
+          stopFollowing(sc);
+          sc._ro?.disconnect();
+          if (sc.clientHeight && T.paneTurns[pid]) T.paneTurns[pid].scrollTop = sc.scrollTop;
+        }
         body.dataset.mode = "pty";
         body.innerHTML = `<div class="pane-pty-shell"><div class="pane-pty-wrap"></div><div class="pty-reconnect-bar" hidden><span class="c-dim">Terminal disconnected</span><button type="button" class="term-btn sm primary" data-pty-reconnect>Reconnect</button></div><div class="pty-touch-bar" role="group" aria-label="Terminal keys" data-pty-pid="${esc(pid)}">
           <button type="button" class="pty-key" data-pty-fit hidden aria-pressed="false">Fit</button>
@@ -2681,10 +2682,10 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     : "";
   const surfaceLabel = nonAgent ? "Snapshot" : "Pretty";
   let modeBtn = "";
-  if (terminalAvailable() && (pane.kind === "agent" || pane.session_id)) {
-    modeBtn = isMobile()
-      ? ["surface", "pty"].map((view) => `<button type="button" class="pane-chip${mode === view ? " on" : ""}" data-act="flip" aria-pressed="${mode === view}">${view === "surface" ? surfaceLabel : "PTY"}</button>`).join("")
-      : `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : `Return pane to ${surfaceLabel} view (Ctrl-s t)`}">${mode === "surface" ? "PTY" : surfaceLabel}</button>`;
+  if (!isMobile() && hasViewChoice(pane)) {
+    const reason = ptyUnavailable();
+    const title = reason || (mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : `Return pane to ${surfaceLabel} view (Ctrl-s t)`);
+    modeBtn = `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${esc(title)}">${mode === "surface" ? (reason ? "PTY?" : "PTY") : surfaceLabel}</button>`;
   }
   const attachBtn = mode === "pty" && !S.readOnly
     ? `<button type="button" class="pane-chip" data-act="pty-attach" title="Attach files or images (inserts path into PTY)" aria-label="Attach files">${ATTACH_CLIP_SVG}</button>`
@@ -2716,7 +2717,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     e.stopPropagation();
     if (!S.readOnly) tile.querySelector(".pane-file-in")?.click();
   });
-  foot.querySelector('[data-act="flip"]:not([aria-pressed="true"])')?.addEventListener("click", (e) => {
+  foot.querySelector('[data-act="flip"]')?.addEventListener("click", (e) => {
     e.stopPropagation();
     selectTargetPane(pane.pane_id, false);
     togglePaneMode(pane.pane_id);
@@ -4072,7 +4073,7 @@ export function renderPaneSurface(pane) {
     const waiting = isMobile() ? (sess.waiting === "auth" ? "Authentication required" : "Input required")
       : `⚑ Waiting for interactive ${esc(sess.waiting)} (approval, login, or TUI prompt).`;
     alertEl.innerHTML = `<span>${waiting}</span>
-      ${terminalAvailable() ? `<button type="button" class="term-btn sm primary" data-act="open-pty" title="Switch pane to raw PTY to answer this prompt (t)">Open PTY${isMobile() ? "" : " (t)"}</button>` : T.layout.mux === "tern" ? "Respond in Tern." : ""}`;
+      ${!ptyUnavailable() ? `<button type="button" class="term-btn sm primary" data-act="open-pty" title="Switch pane to raw PTY to answer this prompt (t)">Open PTY${isMobile() ? "" : " (t)"}</button>` : T.layout.mux === "tern" ? "Respond in Tern." : ""}`;
     alertEl.querySelector('[data-act="open-pty"]')?.addEventListener("click", () => togglePaneMode(pane.pane_id));
   } else if (st.error && pane.pane_id !== T.activePaneId) {
     alertEl.hidden = false;
@@ -4222,7 +4223,7 @@ export function renderPaneSurface(pane) {
       if (role === "error") {
         addBlock(turnKey, turnErrorHTML(text, q, stamp, turnKey));
       } else if (role === "screen" && T.layout.mux !== "tern" && (!sess?.harness || sess.harness === "pi")) {
-        addBlock(turnKey, `<div class="empty-state">${sess?.harness ? "Pi hasn’t linked a saved conversation." : "Finding conversation…"}${S.terminalEnabled && sess?.harness ? '<button type="button" class="term-btn" data-show-terminal>Open terminal</button>' : ""}</div>`);
+        addBlock(turnKey, `<div class="empty-state">${sess?.harness ? "Pi hasn’t linked a saved conversation." : "Finding conversation…"}${!ptyUnavailable() && sess?.harness ? '<button type="button" class="term-btn" data-show-terminal>Open PTY</button>' : ""}</div>`);
       } else if (role === "screen") {
         addBlock(turnKey, `<div class="surf-screen" data-turn-key="${key}"><div class="surf-screen-head">Terminal snapshot</div><pre>${applyHighlight(text, q)}</pre></div>`);
       } else {

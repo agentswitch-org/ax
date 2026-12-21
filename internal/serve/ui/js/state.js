@@ -111,6 +111,7 @@ export const S = {
   pickerPosition: null,
   readOnly: false,
   terminalEnabled: false,
+  relayTerminalEnabled: false,
   bootId: "",
   wasConnected: false,
   conn: "connecting",
