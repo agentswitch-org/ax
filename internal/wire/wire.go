@@ -25,6 +25,7 @@ type Report struct {
 // reporting peer node. Peer nodes only report their own local Locations — never
 // Locations forwarded from other peers (strict 1-hop peer graph).
 type Location struct {
+	Mux         string   `json:"mux,omitempty"`
 	Instance    string   `json:"instance,omitempty"`
 	SessionID   string   `json:"session_id,omitempty"`
 	Session     string   `json:"session,omitempty"`
@@ -38,14 +39,15 @@ type Location struct {
 }
 
 type Capability struct {
-	AxVersion   string   `json:"ax_version,omitempty"`
-	WireVersion int      `json:"wire_version,omitempty"`
-	Harnesses   []string `json:"harnesses,omitempty"`
-	OS          string   `json:"os,omitempty"`
-	Shell       string   `json:"shell,omitempty"`
-	Mux         string   `json:"mux,omitempty"`
-	Headless    bool     `json:"headless,omitempty"`
-	LocalFork   bool     `json:"local_fork,omitempty"`
+	AxVersion     string   `json:"ax_version,omitempty"`
+	WireVersion   int      `json:"wire_version,omitempty"`
+	Harnesses     []string `json:"harnesses,omitempty"`
+	OS            string   `json:"os,omitempty"`
+	Shell         string   `json:"shell,omitempty"`
+	Mux           string   `json:"mux,omitempty"`
+	Headless      bool     `json:"headless,omitempty"`
+	LocalFork     bool     `json:"local_fork,omitempty"`
+	TernLocations bool     `json:"tern_locations,omitempty"`
 }
 
 type Session struct {

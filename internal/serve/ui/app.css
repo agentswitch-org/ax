@@ -5413,7 +5413,8 @@ button.pop-row:not(.selected):not(:hover) { background: transparent; }
   }
   #loc-header { flex-basis: 52px; padding: 0 4px 0 12px; gap: 4px; }
   .loc-header-actions { gap: 0; }
-  .loc-header-title { font-size: 1rem; letter-spacing: normal; text-transform: none; }
+  .loc-header-title { font-size: clamp(.875rem, 4.4vw, 1rem); letter-spacing: normal; text-transform: none; }
+  .loc-more-btn { opacity: 1; }
   #loc-header .rail-icon-btn, #loc-filter-clear, .loc-sort-btn, .loc-more-btn { width: 44px; height: 44px; font-size: 1rem; }
   #loc-tools { margin: 6px 10px; gap: 4px; flex-wrap: wrap; }
   #loc-filter-row { height: 46px; padding: 0 0 0 10px; border-radius: 12px; }

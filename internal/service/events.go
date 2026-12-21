@@ -319,6 +319,7 @@ func locationsEqual(a, b []LocationView) bool {
 	for i := range a {
 		if a[i].Key != b[i].Key ||
 			a[i].Mux != b[i].Mux ||
+			a[i].RelayActions != b[i].RelayActions ||
 			a[i].DisplayName != b[i].DisplayName ||
 			a[i].Live != b[i].Live ||
 			a[i].DisplayPath != b[i].DisplayPath ||

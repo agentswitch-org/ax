@@ -18,6 +18,8 @@ import (
 	"github.com/agentswitch-org/ax/internal/state"
 )
 
+var errTernTerminal = fmt.Errorf("%w: Tern does not provide an interactive browser terminal; use the conversation or focus the Target in Tern", ErrInvalidInput)
+
 // TerminalPlan describes the command and environment to run inside a server-side
 // PTY for an interactive browser terminal session.
 type TerminalPlan struct {
@@ -113,6 +115,16 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 		} else if h, ok := findConfiguredHost(cfg, host); ok {
 			wantTarget = sshTargetKey(h)
 		}
+		s.peers.mu.Lock()
+		peer := s.peers.entries[host]
+		tern := peer != nil && peer.ownerKind == wantOwner && peer.ownerConn == wantConn && peer.ownerTarget == wantTarget &&
+			slices.ContainsFunc(peer.locations, func(loc LocationView) bool {
+				return loc.Live && loc.Mux == "tern" && slices.Contains(loc.Agents, host+"/"+remoteID)
+			})
+		s.peers.mu.Unlock()
+		if tern {
+			return TerminalPlan{}, errTernTerminal
+		}
 		if opts.AttachOnly {
 			if opts.Yolo || strings.TrimSpace(opts.Args) != "" {
 				return TerminalPlan{}, fmt.Errorf("%w: attach-only terminal cannot apply resume options", ErrInvalidInput)
@@ -152,6 +164,10 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 	livePane, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 	if err != nil {
 		return TerminalPlan{}, err
+	}
+	if strings.HasPrefix(livePane.Location.Instance, "tern:") {
+		// A live Tern Session must never fall through to deferred tmux resume.
+		return TerminalPlan{}, errTernTerminal
 	}
 	label := cmp.Or(sess.Name, sess.Title, livePane.AgentName, livePane.Agent, livePane.Cmd, id)
 	if livePane.ID != "" && !opts.Yolo && strings.TrimSpace(opts.Args) == "" && isTmuxTargetLocation(livePane.Location) {

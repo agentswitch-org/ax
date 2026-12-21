@@ -1,7 +1,7 @@
 import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionArchived, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acceptSnapshot, boot, connectSSE, scheduleLiveRecompute } from "./events.js";
 import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
-import { availableLocGroups, buildLocationRows, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
+import { availableLocGroups, buildLocationRows, canActOnLocation, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML, syncTargetArchive } from "./target.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
@@ -354,7 +354,7 @@ export function renderMobileFilterBar() {
     : "";
 
   const host = $("mobile-filter-pills");
-  const html = hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear mux filter">${esc(S.muxFilter)} ×</button>` : "");
+  const html = hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear mux filter">${esc(muxLabel(S.muxFilter))} ×</button>` : "");
   if (host._lastHTML !== html) {
     host.hidden = !html;
     host.innerHTML = host._lastHTML = html;
@@ -471,12 +471,12 @@ export function openMobileListMenu() {
     const mRows = ["", ...activeMuxes].map((m) => {
       const active = S.muxFilter === m;
       return `<button type="button" class="mob-sheet-row${active ? " is-active" : ""}" data-ml-mux="${esc(m)}">
-        <span class="mob-sheet-lbl">${esc(m || "All multiplexers")}</span>
+        <span class="mob-sheet-lbl">${esc(muxLabel(m) || "All multiplexers")}</span>
         ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
       </button>`;
     });
     sections.push(`<details class="mob-details">
-      <summary>Multiplexer · ${esc(S.muxFilter || "All")}</summary>
+      <summary>Multiplexer · ${esc(muxLabel(S.muxFilter) || "All")}</summary>
       <div class="mob-sheet-group">${mRows.join("")}</div>
     </details>`);
   }
@@ -667,9 +667,9 @@ export function renderNavbar() {
   let muxControlPill = "";
   if (activeMuxes.length > 1 || S.muxFilter) {
     muxControlPill = pickerChoice("nav-mux-flt", "Mux", ["", ...activeMuxes], S.muxFilter, "",
-      `Filter by multiplexer (${keyFor("mux_filter", "X")}) · Active: ${activeMuxes.join(", ")}`);
+      `Filter by multiplexer (${keyFor("mux_filter", "X")}) · Active: ${activeMuxes.map(muxLabel).join(", ")}`, m => muxLabel(m) || "All");
   } else if (primaryMux) {
-    muxControlPill = `<span class="nav-pill muted mono" title="Active multiplexer: ${esc(primaryMux)}"><span class="c-dim">Mux</span> <b>${esc(primaryMux)}</b></span>`;
+    muxControlPill = `<span class="nav-pill muted mono" title="Active multiplexer: ${esc(muxLabel(primaryMux))}"><span class="c-dim">Mux</span> <b>${esc(muxLabel(primaryMux))}</b></span>`;
   }
 
   // Global Scope Bar (narrows both Locations & Sessions): Host, Mux, attention, and selection state.
@@ -1096,16 +1096,16 @@ export function renderPromptAndHints() {
       add(right, keyFor("help", "?"), "help", openHelpModal);
     } else {
       const r = selectedLocRow();
-      const isRemote = !!(r.loc && r.loc.remote);
+      const canAct = !S.readOnly && canActOnLocation(r.loc);
       const ctrl = locationControls(r.loc);
       if (r.kind === "group") {
         add(left, "enter", r.collapsed ? "expand" : "collapse", () => toggleLocGroupFold(r.groupKey));
-      } else if (r.kind === "target" && r.live && r.shellOnly && !isRemote && !S.readOnly) {
+      } else if (r.kind === "target" && r.live && r.shellOnly && canAct) {
         add(left, "enter", "focus", activateLocationEnter);
       } else {
         add(left, "enter", "show Sessions", activateLocationEnter);
       }
-      if (!S.readOnly && !isRemote && (r.kind === "all" || r.kind === "live" || ((r.kind === "parent" || r.kind === "target") && r.live))) {
+      if (canAct && (r.kind === "all" || r.kind === "live" || ((r.kind === "parent" || r.kind === "target") && r.live))) {
         const createLbl = (r.kind === "all" || r.kind === "live")
           ? `new ${ctrl.parent}`
           : `new ${ctrl.child} in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
@@ -1137,10 +1137,10 @@ export function renderPromptAndHints() {
         add(left, keyFor("visual", "v"), "select", toggleVisual);
         add(left, keyFor("mark", "V"), "mark", toggleMarkAndAdvance);
       }
-      if (!S.readOnly && !isRemote && (r.kind === "parent" || r.kind === "target")) {
+      if (canAct && (r.kind === "parent" || r.kind === "target")) {
         add(left, "x", r.closed ? "forget" : "close", confirmLocationCloseOrForget);
         if (!r.closed) add(left, "R", "rename", openRenameLocationModal);
-        if (r.kind === "target" && !r.closed) {
+        if (r.kind === "target" && !r.closed && !r.loc.remote && locationMuxName(r.loc) !== "tern") {
           add(left, "M", ctrl.reorder ? "reorder" : "move", () => openMoveOrSwapLocationModal("move"));
           if (ctrl.swap) add(left, "S", "swap", () => openMoveOrSwapLocationModal("swap"));
         }
@@ -1331,11 +1331,11 @@ export function renderPreview() {
       let whoLbl = role, whoCls = "c-dim", turnCls = "";
       if (role === "user") { whoLbl = "You"; whoCls = "c-bold"; turnCls = "user"; }
       else if (role === "assistant") { whoLbl = "Agent"; whoCls = "c-bold"; turnCls = "assistant"; }
-      else if (role === "screen" && s.harness === "pi") return '<div class="empty-state">Pi hasn’t linked a saved conversation.</div>';
+      else if (role === "screen" && s.harness === "pi" && !S.snap?.locations?.some(l => l.key === s.location_key && locationMuxName(l) === "tern")) return '<div class="empty-state">Pi hasn’t linked a saved conversation.</div>';
       else if (role === "screen") { whoLbl = "Terminal snapshot"; whoCls = "c-dim"; turnCls = "pv-screen"; }
       else if (role === "tool" || role === "toolResult") { whoLbl = "Tool"; whoCls = "c-dim"; turnCls = "pv-tool"; }
       let stamp = "";
-      if (ts) {
+      if (ts && ts !== "0001-01-01T00:00:00Z") {
         const d = new Date(ts);
         if (!isNaN(d.getTime())) {
           const day = d.toISOString().slice(0, 10);
@@ -1488,7 +1488,7 @@ export function recomputeAndRender(enterLocation = false) {
   recomputeRows(enterLocation);
   if (enterLocation) {
     const r = selectedLocRow();
-    S.focus = r.shellOnly && r.live && !r.loc.remote && !S.readOnly && !S.rows.length ? "locations" : "sessions";
+    S.focus = r.shellOnly && r.live && canActOnLocation(r.loc) && !S.readOnly && !S.rows.length ? "locations" : "sessions";
   }
   render();
   if (isMobile() || S.target || document.hidden) return;
@@ -1928,7 +1928,7 @@ export function cycleMuxFilter() {
   }
   const order = ["", ...activeMuxes];
   setMuxFilter(order[(order.indexOf(S.muxFilter) + 1) % order.length]);
-  flash(S.muxFilter ? `Mux: ${S.muxFilter}` : `Mux: All (${activeMuxes.join(" + ")})`);
+  flash(S.muxFilter ? `Mux: ${muxLabel(S.muxFilter)}` : `Mux: All (${activeMuxes.map(muxLabel).join(" + ")})`);
 }
 
 function setMuxFilter(mux) {

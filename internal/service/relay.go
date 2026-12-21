@@ -613,6 +613,96 @@ func (s *Service) relaySend(ctx context.Context, host, id string, opts SendOptio
 	return mapRelayErr("send to peer Session", host, err)
 }
 
+func (s *Service) ternRelayHost(cfg config.Config, loc mux.Location) (string, bool) {
+	host, native, tagged := mux.UnwrapValue(loc.Instance)
+	return host, tagged && strings.HasPrefix(native, "tern:") && s.isRelayHost(cfg, host)
+}
+
+// Only address a Location advertised by the current connection. Never retry
+// a mutation on a replacement connector, or fall back to the gateway's mux.
+func (s *Service) relayTernLocation(ctx context.Context, host string, loc mux.Location, verb, value string) (peerlink.TernLocationRes, error) {
+	var out peerlink.TernLocationRes
+	rp, err := s.requireRelayConn(host)
+	if err != nil {
+		return out, err
+	}
+	s.peers.mu.Lock()
+	e := s.peers.entries[host]
+	allowed := e != nil && e.ownerKind == "relay" && e.ownerConn == rp.conn && e.status == "online" &&
+		slices.ContainsFunc(e.locations, func(v LocationView) bool {
+			if !v.RelayActions || v.Instance != loc.Instance || !v.Live {
+				return false
+			}
+			if verb == "create" && loc.WindowID == "" {
+				return loc.SessionID == "" || v.SessionID == loc.SessionID
+			}
+			return v.SessionID == loc.SessionID && v.WindowID == loc.WindowID
+		})
+	s.peers.mu.Unlock()
+	if !allowed {
+		return out, fmt.Errorf("%w: refresh the live Tern Location on %s", ErrInvalidInput, host)
+	}
+	target := toTargetLocation(loc)
+	req := peerlink.TernLocationReq{Location: *toPeerLinkLocation(&target, host), Verb: verb, Value: value}
+	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
+	defer cancel()
+	if err := rp.conn.Call(rctx, peerlink.MethodTernLocation, req, &out); err != nil {
+		return out, mapRelayErr(verb+" Tern Location", host, err)
+	}
+	if verb == "create" && (out.Location.Instance != req.Location.Instance || out.Location.SessionID == "" ||
+		(loc.SessionID != "" && (out.Location.SessionID != loc.SessionID || out.Location.WindowID == ""))) {
+		return out, fmt.Errorf("peer did not confirm the requested Tern Location; refresh before retrying")
+	}
+	return out, nil
+}
+
+// LocalTernLocation handles one hop only. Require the connector's exact
+// native address form; an unqualified ID must not select a composite default.
+func (s *Service) LocalTernLocation(ctx context.Context, req peerlink.TernLocationReq) (peerlink.TernLocationRes, error) {
+	var out peerlink.TernLocationRes
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	cfg, m, err := s.configAndMux()
+	if err != nil {
+		return out, err
+	}
+	loc := fromPeerLinkLocation(&req.Location, "").ToMux()
+	owner, raw, wrapped := mux.UnwrapLocation(loc)
+	backend := mux.BackendName(m, cfg)
+	if !strings.HasPrefix(raw.Instance, "tern:") || strings.Contains(raw.Instance, "::") ||
+		!(backend == "composite" && wrapped && owner == "tern" || backend == "tern" && !wrapped) {
+		return out, fmt.Errorf("%w: expected a local Tern Location", ErrInvalidInput)
+	}
+	switch req.Verb {
+	case "focus":
+		wa, ok := m.(mux.WindowActions)
+		if !ok || !loc.IsTarget() {
+			return out, fmt.Errorf("%w: select a live Tern tab", ErrInvalidInput)
+		}
+		out.PaneID, err = wa.FocusLocation(loc)
+	case "create":
+		if loc.WindowID != "" {
+			return out, fmt.Errorf("%w: select a Tern session for a new tab", ErrInvalidInput)
+		}
+		loc.Session = "" // never resolve a parent by a forwarded label
+		var created mux.Location
+		created, err = mux.CreateLocation(m, loc, req.Value)
+		if err == nil {
+			result := toTargetLocation(created)
+			out.Location = *toPeerLinkLocation(&result, "")
+		}
+	case "rename", "close":
+		err = mux.ChangeLocation(m, loc, req.Verb, req.Value, mux.Location{})
+	default:
+		return out, fmt.Errorf("%w: unsupported Tern Location action", ErrInvalidInput)
+	}
+	if err == nil {
+		s.NotifyRefresh()
+	}
+	return out, err
+}
+
 func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host string, opts LaunchOptions) (LaunchResult, *peerlink.Conn, error) {
 	rp, err := s.requireRelayConn(host)
 	if err != nil {
@@ -1363,16 +1453,15 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		}
 	}
 	sessions := make([]wire.Session, 0, len(snap.Sessions))
-	liveByLoc := map[string]map[string]bool{}
+	// Native pane handles are deliberately absent from persisted Location
+	// history. Use observed live ownership, including pre-transcript Sessions.
+	liveByLoc := map[string][]string{}
 	for _, sv := range snap.Sessions {
-		if sv.Host != "" || strings.Contains(sv.ID, "/") {
+		if sv.Host != "" || sv.ID == "" || strings.Contains(sv.ID, "/") {
 			continue
 		}
 		if sv.State == state.Live && sv.LocationKey != "" {
-			if liveByLoc[sv.LocationKey] == nil {
-				liveByLoc[sv.LocationKey] = map[string]bool{}
-			}
-			liveByLoc[sv.LocationKey][sv.ID] = true
+			liveByLoc[sv.LocationKey] = append(liveByLoc[sv.LocationKey], sv.ID)
 		}
 		rt := state.Runtime{
 			State:       sv.State,
@@ -1402,14 +1491,9 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		if lv.Remote || lv.Host != "" || !lv.Live {
 			continue
 		}
-		liveAtLoc := liveByLoc[lv.Key]
-		var localAgents []string
-		for _, a := range lv.Agents {
-			if a != "" && !strings.Contains(a, "/") && liveAtLoc[a] {
-				localAgents = append(localAgents, a)
-			}
-		}
+		localAgents := liveByLoc[lv.Key]
 		locs = append(locs, wire.Location{
+			Mux:         lv.Mux,
 			Instance:    lv.Instance,
 			SessionID:   lv.SessionID,
 			Session:     lv.Session,
@@ -1431,13 +1515,14 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		Locations:     locs,
 		Sessions:      sessions,
 		Capability: &wire.Capability{
-			AxVersion:   build.Version,
-			WireVersion: wire.SchemaVersion,
-			Harnesses:   harnesses,
-			OS:          runtime.GOOS,
-			Shell:       cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
-			Mux:         mux.BackendName(m, cfg),
-			Headless:    m == nil || !m.Active(),
+			AxVersion:     build.Version,
+			WireVersion:   wire.SchemaVersion,
+			Harnesses:     harnesses,
+			OS:            runtime.GOOS,
+			Shell:         cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
+			Mux:           mux.BackendName(m, cfg),
+			Headless:      m == nil || !m.Active(),
+			TernLocations: slices.Contains(snap.ActiveMuxes, "tern"),
 		},
 	}, nil
 }

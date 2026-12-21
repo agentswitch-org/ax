@@ -311,6 +311,71 @@ test("Location Mux groups follow the backend across hosts, folds and inventory c
   assert.deepEqual(ids(), ["0", "1", "2"]);
 });
 
+test("Tern shares Mux groups across hosts and keeps exact desktop and phone destinations", async t => {
+  const { S, MOBILE_MQ } = await import("./ui/js/state.js");
+  const { recomputeRows } = await import("./ui/js/sessions.js");
+  const { canActOnLocation, locationControls, locationOwner, muxLabel } = await import("./ui/js/locations.js");
+  const { newSessionDropdownItems } = await import("./ui/js/modals.js");
+  const prior = { ...S }, mobile = MOBILE_MQ.matches;
+  t.after(() => { Object.assign(S, prior); MOBILE_MQ.matches = mobile; });
+  assert.equal(muxLabel("tern"), "Tern");
+  const make = (host, instance, mux) => {
+    const parent_key = `${instance}\0${1}`;
+    return { host, instance, mux, remote: !!host, parent_key, key: `${parent_key}\0${2}`,
+      session_id: "1", window_id: "2", session: "work", window: "dev", display_path: "work / dev", live: true };
+  };
+  const locations = [make("", "tern::tern:first", "tern"), make("", "tmux::1:2", "tmux"),
+    make("mac", "mac::tern::tern:second"), make("mac", "mac::tmux::1:2"), make("other", "other::tern:third")];
+  locations[2].relay_actions = true;
+  const sessions = locations.map((l, i) => ({ id: String(i), host: l.host, state: "live", location_key: l.key }));
+  Object.assign(S, { snap: { locations, sessions, mux: "composite", active_muxes: ["tmux", "tern"] },
+    groupBy: "none", locCollapsed: new Set(), locHideClosed: true, stateFilter: "Live", query: "", hostFilter: "", muxFilter: "" });
+  assert.equal(locationOwner(locations[2]), "");
+  assert.equal(canActOnLocation(locations[2]), true);
+  assert.equal(canActOnLocation(locations[4]), false);
+  assert.equal(locationControls(locations[2]).child, "tab");
+  assert.equal(locationControls(locations[0]).parent, "Tern session");
+  for (const phone of [false, true]) {
+    MOBILE_MQ.matches = phone;
+    Object.assign(S, { locGroupBy: "mux", locQuery: "", locSelectedKey: "grp:group:mux:tern" });
+    recomputeRows();
+    assert.deepEqual(S.locRows.filter(r => r.kind === "group").map(r => [r.label, r.count]), [["Tern", 3], ["tmux", 2]]);
+    assert.deepEqual(S.rows.map(r => r.s.id).sort(), ["0", "2", "4"]);
+    assert.equal(S.locRows.filter(r => r.kind === "parent" && r.groupHeader === "tern").length, 3);
+    for (const group of ["host", "none", "mux"]) {
+      S.locGroupBy = group;
+      S.locQuery = "TeRn";
+      recomputeRows();
+      assert.deepEqual(S.locRows.filter(r => r.kind === "target").map(r => r.loc.instance).sort(),
+        [locations[0], locations[2], locations[4]].map(l => l.instance).sort());
+    }
+    for (const forkSource of [null, sessions[1]]) {
+      for (const [host, want] of [["local", locations[0]], ["mac", locations[2]], ["other", locations[4]]]) {
+        const items = newSessionDropdownItems({ fields: ["target"], cursor: 0, values: { host }, ddFilter: "tern", forkSource });
+        const exact = items.filter(it => it.loc?.window_id);
+        assert.equal(exact.length, 1);
+        assert.match(exact[0].meta, /Tern/);
+        assert.deepEqual([exact[0].loc.instance, exact[0].loc.session_id, exact[0].loc.window_id], [want.instance, "1", "2"]);
+        assert.ok(items.some(it => it.loc?.instance === want.instance && !it.loc.window_id));
+      }
+    }
+  }
+});
+
+test("a live Tern pane cannot inherit an interactive terminal from tmux", async t => {
+  const { S, cellPlainText } = await import("./ui/js/state.js");
+  assert.equal(cellPlainText("age", { last: "0001-01-01T00:00:00Z" }), "");
+  const { effectivePaneMode } = await import("./ui/js/target.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  S.terminalEnabled = true;
+  S.target = { layout: { live: true, mux: "tern" }, paneModes: { a: "pty" } };
+  assert.equal(effectivePaneMode({ pane_id: "a", kind: "agent" }), "surface");
+  assert.equal(effectivePaneMode({ pane_id: "b", kind: "shell" }), "surface");
+  S.target.layout.mux = "tmux";
+  assert.equal(effectivePaneMode({ pane_id: "a", kind: "agent" }), "pty");
+});
+
 test("the phone picker starts on Live without changing the desktop default", async t => {
   t.mock.method(window, "matchMedia", query => ({ matches: query.includes("max-width") }));
   const mobile = await import("./ui/js/state.js?mobile-picker");

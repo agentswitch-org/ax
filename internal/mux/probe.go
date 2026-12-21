@@ -134,7 +134,7 @@ func BackendName(m Multiplexer, cfg config.Config) string {
 		return "herdr-app"
 	case zellij, *probedZellij:
 		return "zellij"
-	case ternMux:
+	case ternMux, *probedTern:
 		return "tern"
 	case *externalMux:
 		return backend.adapter.Name
@@ -155,7 +155,7 @@ func ProbeForInventory(m Multiplexer, cfg config.Config) Multiplexer {
 		return m
 	}
 	switch m.(type) {
-	case tmux, zellij, herdr, desktop:
+	case tmux, zellij, herdr, desktop, ternMux:
 	default:
 		return m
 	}
@@ -260,7 +260,7 @@ func (b *bootstrapTmux) Panes() []Pane {
 }
 
 // probeBackend wraps a named multiplexer for composite multi-mux mode so that
-// running local servers (tmux, Herdr TUI, Herdr Desktop, Zellij) are discovered
+// running local servers are discovered
 // even when ax was launched from a different terminal or outside the mux.
 func probeBackend(name string) Multiplexer {
 	switch name {
@@ -272,6 +272,12 @@ func probeBackend(name string) Multiplexer {
 		return &probedDesktop{}
 	case "zellij":
 		return &probedZellij{}
+	case "tern":
+		if ternCaller() {
+			// Interactive viewers and popup origins belong to the caller's window.
+			return currentTern()
+		}
+		return &probedTern{}
 	default:
 		return New(name)
 	}

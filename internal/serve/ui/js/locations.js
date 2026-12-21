@@ -48,23 +48,31 @@ export function locationOwner(loc) {
 // local controls. Older snapshots wrap a composite as host::mux::instance.
 export function locationMuxName(loc) {
   if (loc.mux) return loc.mux;
+  if (loc.instance?.startsWith("tern:")) return "tern";
   if (!loc.remote) {
     const owner = locationOwner(loc);
     if (owner && owner !== "none" && owner !== "composite") return owner;
   } else if (loc.host && loc.instance?.startsWith(loc.host + "::")) {
     const native = loc.instance.slice(loc.host.length + 2);
+    if (native.startsWith("tern:")) return "tern";
     const sep = native.indexOf("::");
     if (sep > 0) return native.slice(0, sep);
   }
   return "Unknown mux";
 }
 
-function muxLabel(name) {
+export function muxLabel(name) {
+  if (name === "tern") return "Tern";
   return name === "herdr-app" ? "Herdr Desktop" : name === "herdr" ? "Herdr" : name;
 }
 
+export function canActOnLocation(loc) {
+  return !loc?.remote || !!loc.relay_actions;
+}
+
 export function locationControls(loc) {
-  const owner = loc ? locationOwner(loc) : S.muxFilter || S.snap?.mux;
+  const owner = loc ? locationMuxName(loc) : S.muxFilter || S.snap?.mux;
+  if (owner === "tern") return { parent: "Tern session", child: "tab", reorder: false, swap: false };
   const ctrl = S.snap?.mux_controls?.[owner] || (owner === S.snap?.mux && S.snap?.controls) || {};
   return {
     parent: (ctrl.parent_name || ctrl.ParentName || "Location").replace(/^tmux /, ""),
@@ -236,7 +244,7 @@ export function buildLocationRows() {
         session_id: l.session_id, session: l.session || l.session_id,
         window_id: "", window: "", display_name: l.session || l.session_id,
         display_path: l.session || l.session_id, live: l.live, isParent: true,
-        host: l.host || "", remote: !!l.remote, mux: l.mux,
+        host: l.host || "", remote: !!l.remote, mux: l.mux, relay_actions: l.relay_actions,
       });
     }
   }
@@ -637,10 +645,10 @@ export function renderLocations() {
       : "";
     // Text filtering flattens the tree, including folded groups. Keep the
     // backend visible on matches even when their heading is hidden.
-    const showMux = activeLocGroup === "mux" ? filtering : !isRemote && multiMux && r.kind === "parent";
+    const showMux = filtering || (activeLocGroup !== "mux" && (isRemote || multiMux) && r.kind === "parent");
     const mux = showMux && !S.muxFilter && r.loc && locationMuxName(r.loc);
     const muxOwner = mux
-      ? `<span class="loc-mux-tag" title="Multiplexer: ${esc(muxLabel(mux))}">${esc(mux)}</span>`
+      ? `<span class="loc-mux-tag" title="Multiplexer: ${esc(muxLabel(mux))}">${esc(muxLabel(mux))}</span>`
       : "";
     const lblCls = r.closed ? "c-dim" : "";
 

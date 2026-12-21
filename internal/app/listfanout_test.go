@@ -264,6 +264,23 @@ func TestRemoteLastOpenedUsesNativeReportAndClientFocus(t *testing.T) {
 	}
 }
 
+func TestListReportNativeTernTarget(t *testing.T) {
+	loc := mux.Location{Instance: "tern::tern:window", SessionID: "1", WindowID: "2"}
+	pane := mux.Pane{ID: loc.Instance + "-3", Location: loc, Cmd: "agy"}
+	const id = "pane-0123456789abcdef01234567"
+	rep := listReport(finder.View{
+		Inventory: &mux.Inventory{
+			Scope: "composite:tern,tmux", Panes: []mux.Pane{pane},
+			Windows:      map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+			LiveSessions: map[string]mux.Pane{id: pane},
+		},
+		Sessions: []session.Session{{Details: session.Details{ID: id, Harness: "agy"}, LivePane: pane.ID}},
+	})
+	if len(rep.Locations) != 1 || rep.Locations[0].Mux != "tern" || len(rep.Locations[0].Agents) != 1 || rep.Locations[0].Agents[0] != id {
+		t.Fatalf("native Tern pane detached from SSH report: %+v", rep.Locations)
+	}
+}
+
 func TestListReportExportsLocalLocationsOnly(t *testing.T) {
 	loc := mux.Location{
 		Instance:  "tmux::default",

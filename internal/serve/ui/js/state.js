@@ -1031,7 +1031,7 @@ export function costShort(c) {
 }
 
 export function ageOf(iso) {
-  if (!iso) return "";
+  if (!iso || iso === "0001-01-01T00:00:00Z") return "";
   const ms = Date.now() - new Date(iso).getTime();
   if (isNaN(ms) || ms < 0) return "now";
   const sec = Math.floor(ms / 1000);

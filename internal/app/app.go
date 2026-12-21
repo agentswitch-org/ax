@@ -2005,12 +2005,22 @@ func listReport(v finder.View) wire.Report {
 		SchemaVersion: wire.SchemaVersion, NodeID: axdir.LoadOrCreateNodeID(v.Config.NodeID), Hostname: host, GeneratedAt: time.Now(),
 		Sessions: make([]wire.Session, len(v.Sessions)), Capability: capabilityReport(v.Config),
 	}
+	var nativeByLoc map[string][]string
 	for i, s := range v.Sessions {
 		rep.Sessions[i] = toWire(s, v.Meta[session.Key(s)].Runtime)
 		rep.Sessions[i].ID = session.Key(s)
-		if s.LivePane != "" && s.Harness == "omp" && v.Inventory != nil {
-			if p := v.Inventory.LiveSessions[session.Key(s)]; mux.VerifiedOMP(p, p.SessionID) {
+		if s.LivePane != "" && s.Host == "" && v.Inventory != nil {
+			p := v.Inventory.LiveSessions[session.Key(s)]
+			if s.Harness == "omp" && mux.VerifiedOMP(p, p.SessionID) {
 				rep.Sessions[i].ID = p.SessionID
+			}
+			// Ephemeral pane handles aren't stored in Location history.
+			if p.Location.IsTarget() {
+				if nativeByLoc == nil {
+					nativeByLoc = make(map[string][]string)
+				}
+				key := p.Location.Key()
+				nativeByLoc[key] = append(nativeByLoc[key], rep.Sessions[i].ID)
 			}
 		}
 	}
@@ -2018,7 +2028,7 @@ func listReport(v finder.View) wire.Report {
 	// transitively re-broadcasting peer Locations from other hosts).
 	if v.Inventory != nil && v.Inventory.Scope != "" {
 		rep.ActiveMuxes = reportActiveMuxes(v.Inventory)
-		rep.Locations = reportLocalLocations(v.Inventory)
+		rep.Locations = reportLocalLocations(v.Inventory, nativeByLoc)
 	}
 	return rep
 }
@@ -2052,7 +2062,7 @@ func reportActiveMuxes(inv *mux.Inventory) []string {
 	return out
 }
 
-func reportLocalLocations(inv *mux.Inventory) []wire.Location {
+func reportLocalLocations(inv *mux.Inventory, nativeByLoc map[string][]string) []wire.Location {
 	if inv == nil || len(inv.Windows) == 0 {
 		return nil
 	}
@@ -2069,6 +2079,7 @@ func reportLocalLocations(inv *mux.Inventory) []wire.Location {
 	}
 	slices.Sort(keys)
 	out := make([]wire.Location, 0, len(keys))
+	backend, _, _ := strings.Cut(inv.Scope, ":")
 	for _, k := range keys {
 		rec := inv.Windows[k]
 		shellOnly := false
@@ -2090,7 +2101,17 @@ func reportLocalLocations(inv *mux.Inventory) []wire.Location {
 				localAgents = append(localAgents, id)
 			}
 		}
+		for _, id := range nativeByLoc[k] {
+			if id != "" && !strings.Contains(id, "/") && !slices.Contains(localAgents, id) {
+				localAgents = append(localAgents, id)
+			}
+		}
+		owner := backend
+		if backend == "composite" {
+			owner, _, _ = mux.UnwrapValue(rec.Instance)
+		}
 		out = append(out, wire.Location{
+			Mux:         owner,
 			Instance:    rec.Instance,
 			SessionID:   rec.SessionID,
 			Session:     rec.Session,

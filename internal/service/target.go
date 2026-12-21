@@ -195,6 +195,10 @@ func (s *Service) verifiedTmuxTargetWithMux(ctx context.Context, m mux.Multiplex
 	if err := ctx.Err(); err != nil {
 		return PaneStreamConfig{}, err
 	}
+	_, native, _ := mux.UnwrapValue(loc.Instance)
+	if strings.HasPrefix(loc.Instance, "tern:") || strings.HasPrefix(native, "tern:") {
+		return PaneStreamConfig{}, errTernTerminal
+	}
 	if !isTmuxTargetLocation(loc) {
 		return PaneStreamConfig{}, fmt.Errorf("%w: a live tmux Target is required", ErrInvalidInput)
 	}
@@ -441,11 +445,13 @@ func (s *Service) finishTmuxTargetLayout(cfg config.Config, snap Snapshot, loc m
 func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap Snapshot, loc mux.Location, preferPaneID string) (TargetLayout, error) {
 	// Normalize location display metadata from snapshot when available.
 	normLoc := loc
+	backend := snap.Mux
 	remote := false
 	for _, lv := range snap.Locations {
 		cand := locationFromView(lv)
 		if sameTargetLocation(cand, loc) {
 			normLoc, remote = cand, lv.Remote
+			backend = cmp.Or(lv.Mux, backend)
 			break
 		}
 	}
@@ -498,6 +504,26 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 			}
 		}
 	}
+	if backend == "tern" {
+		if chosen == nil && locLive {
+			return TargetLayout{}, fmt.Errorf("%w: this Tern tab has no live AX Session; focus it in Tern from Locations", ErrInvalidInput)
+		}
+		// The conversation switcher can open only tabs with a Session. Shell
+		// tabs remain focusable and valid launch destinations in Locations.
+		counts := make(map[string]int)
+		for _, sv := range snap.Sessions {
+			if sv.LocationKey != "" && sv.State == state.Live {
+				counts[sv.LocationKey]++
+			}
+		}
+		open := siblings[:0]
+		for _, sb := range siblings {
+			if sb.Agents = counts[sb.Location.ToMux().Key()]; sb.Agents > 0 {
+				open = append(open, sb)
+			}
+		}
+		siblings = open
+	}
 	if chosen == nil {
 		return TargetLayout{}, fmt.Errorf("%w: target %q is not live", ErrNotFound, label)
 	}
@@ -509,7 +535,7 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 	return TargetLayout{
 		Location:     toTargetLocation(normLoc),
 		Label:        label,
-		Mux:          snap.Mux,
+		Mux:          backend,
 		Live:         locLive && chosen.State == "live",
 		Controllable: false,
 		WindowWidth:  100,
