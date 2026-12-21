@@ -83,6 +83,40 @@ func TestOMPResumeRequiresConfirmationAfterPlacement(t *testing.T) {
 	}
 }
 
+func TestOMPForkRequiresConfirmationAfterPlacement(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(root, "omp"), []byte("#!/bin/sh\necho '{\"held\":[],\"unknown\":[]}'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const id = "10000000-0000-4000-8000-000000000042"
+	file := filepath.Join(root, "source.jsonl")
+	if err := os.WriteFile(file, []byte(`{"type":"session","version":3,"id":"`+id+`"}
+{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"original"}}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Mux, cfg.Muxes = "tern", nil
+	for i := range cfg.Harnesses {
+		if cfg.Harnesses[i].Name == "omp" {
+			cfg.Harnesses[i].Stores = []config.Store{{Glob: filepath.Join(root, "store", "sessions", "*", "*.jsonl")}}
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := &ompOpeningMux{fakeMux: fakeMux{active: true, inv: mux.Inventory{Scope: "tern:test", Complete: true}}, cancel: cancel}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: id, Harness: "pi", Dir: root}, Format: "pi", File: file}}
+	}})
+	res, err := svc.Fork(ctx, ForkOptions{ID: id, Harness: "omp", Name: "copy"})
+	if err != nil || res.ID == "" || res.ID == id || res.Launched || res.LaunchError != context.Canceled.Error() || len(m.opened) != 1 {
+		t.Fatalf("expected one saved fork and unconfirmed launch: %+v, %v, %v", res, err, m.opened)
+	}
+}
+
 func TestOMPSendTracksActiveSessionNotLaunch(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	const first = "10000000-0000-4000-8000-000000000001"
@@ -227,25 +261,6 @@ func TestOMPResumeRequiresConfirmationOnTern(t *testing.T) {
 	}
 }
 
-type ternTmuxCompositeFakeMux struct {
-	checkedSendFakeMux
-}
-
-func (m *ternTmuxCompositeFakeMux) SendChecked(target, expectedSessionID, text string, enter bool, verify mux.PaneVerifier) error {
-	if strings.HasPrefix(target, "tern::") || strings.HasPrefix(target, "tern:") {
-		if verify != nil {
-			inv, _ := m.Inventory()
-			if p, ok := mux.SessionPane(inv.Panes, target); ok {
-				if err := verify(p); err != nil {
-					return err
-				}
-			}
-		}
-		return errors.New("Tern cannot guard input against a foreground change; use the live Session")
-	}
-	return m.checkedSendFakeMux.SendChecked(target, expectedSessionID, text, enter, verify)
-}
-
 func TestOMPTernAndTmuxCompositeVerification(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -262,7 +277,7 @@ func TestOMPTernAndTmuxCompositeVerification(t *testing.T) {
 	cfg := config.Default()
 	ternLoc := mux.Location{Instance: "tern::tern:win1", SessionID: "1", Session: "main", WindowID: "2", Window: "omp-tern"}
 	tmuxLoc := mux.Location{Instance: "tmux::100:200", SessionID: "$1", Session: "work", WindowID: "@2", Window: "omp-tmux"}
-	m := &ternTmuxCompositeFakeMux{checkedSendFakeMux: checkedSendFakeMux{fakeMux: fakeMux{
+	m := &checkedSendFakeMux{fakeMux: fakeMux{
 		active:  true,
 		screens: map[string]string{"tern::tern:win1-3": "OMP startup banner"},
 		inv: mux.Inventory{
@@ -273,7 +288,7 @@ func TestOMPTernAndTmuxCompositeVerification(t *testing.T) {
 				tmuxLoc.Key(): {Location: tmuxLoc},
 			},
 		},
-	}}}
+	}}
 	if err := live.StartOMP(ternLaunch, pidTern); err != nil {
 		t.Fatal(err)
 	}
@@ -338,12 +353,12 @@ func TestOMPTernAndTmuxCompositeVerification(t *testing.T) {
 		t.Fatalf("Touch pre-save Tern omp: %v", err)
 	}
 
-	// Verified tmux OMP delivers through composite; verified Tern OMP refuses send without auto-resume.
+	// Both verified Sessions receive input through the composite without auto-resume.
 	if err := svc.Send(t.Context(), SendOptions{ID: tmuxID, Text: "to-tmux", Enter: true}); err != nil || !slices.Equal(m.sent, []string{"tmux::%5:to-tmux"}) {
 		t.Fatalf("tmux omp send in composite: err=%v sent=%v", err, m.sent)
 	}
-	if err := svc.Send(t.Context(), SendOptions{ID: ternNext, Text: "to-tern", Enter: true, ResumeIfStopped: true}); err == nil || !strings.Contains(err.Error(), "Tern cannot guard input") || len(m.opened) != 0 {
-		t.Fatalf("Tern omp send should refuse cleanly without resume: err=%v opened=%v", err, m.opened)
+	if err := svc.Send(t.Context(), SendOptions{ID: ternNext, Text: "to-tern", Enter: true, ResumeIfStopped: true}); err != nil || !slices.Equal(m.sent, []string{"tmux::%5:to-tmux", "tern::tern:win1-3:to-tern"}) || len(m.opened) != 0 {
+		t.Fatalf("Tern omp send: err=%v sent=%v opened=%v", err, m.sent, m.opened)
 	}
 	if err := svc.Send(t.Context(), SendOptions{ID: ternLaunch, Text: "stale", Enter: true, ResumeIfStopped: true}); err == nil || len(m.opened) != 0 {
 		t.Fatalf("stale Tern omp launch send should fail without resume: err=%v opened=%v", err, m.opened)

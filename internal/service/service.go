@@ -1850,17 +1850,24 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 			return err
 		}
 	}
+	// Keep the cross-process resume lock until the child reports the active UUID.
+	if _, err := confirmOMPResume(ctx, m, cfg, h, destination, opts.Args, sess.ID, ""); err != nil {
+		return err
+	}
 	s.markRecentlyOpened(sess.ID)
-	if stockOMPResume(h) {
-		// Keep the cross-process resume lock until the child reports the
-		// active UUID. Opening a Target precedes both the lease and route.
-		extra, _ := shell.SplitPosix(opts.Args)
-		if slices.Contains([]string{"tmux", "tern"}, mux.LaunchBackendName(m, cfg, destination)) && harness.OMPInteractive(extra) {
-			_, err := waitForRoutedLaunch(ctx, m, sess.ID, "")
-			return err
+	return nil
+}
+
+// Opening a Target precedes both the OMP lease and the active Session route.
+// Fork and resume must not report success based on placement alone.
+func confirmOMPResume(ctx context.Context, m mux.Multiplexer, cfg config.Config, h config.Harness, destination, args, id, pane string) (mux.Pane, error) {
+	if stockOMPResume(h) && slices.Contains([]string{"tmux", "tern"}, mux.LaunchBackendName(m, cfg, destination)) {
+		extra, _ := shell.SplitPosix(args)
+		if harness.OMPInteractive(extra) {
+			return waitForRoutedLaunch(ctx, m, id, pane)
 		}
 	}
-	return nil
+	return mux.Pane{}, nil
 }
 
 func (s *Service) placeAgentInLocation(cfg config.Config, m mux.Multiplexer, loc *TargetLocation, placeDir, title, agentID, cmd string) (mux.Location, string, error) {
@@ -2692,7 +2699,7 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 				}
 			}
 		}
-		killErr = m.CloseWindow(p.ID)
+		killErr = adopt.CloseSessionPane(m, p, id, harnessNames)
 	} else if err != nil {
 		return err
 	} else {

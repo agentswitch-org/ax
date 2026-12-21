@@ -116,7 +116,12 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			return ForkResult{}, err
 		}
 		srcH, _ := lookupHarness(cfg.Harnesses, srcSess.Harness)
-		conv, err = convert.LoadForFork(cmp.Or(srcH.Format, srcSess.Format, srcSess.Harness), srcSess)
+		var destination string
+		if rawDestHost == "" || strings.EqualFold(rawDestHost, "local") {
+			dstH, _ := lookupHarness(cfg.Harnesses, cmp.Or(strings.TrimSpace(opts.Harness), srcSess.Harness))
+			destination = dstH.Format
+		}
+		conv, err = convert.LoadForForkTo(cmp.Or(srcH.Format, srcSess.Format, srcSess.Harness), srcSess, destination)
 		if err != nil {
 			return ForkResult{}, err
 		}
@@ -178,8 +183,8 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			return ForkResult{}, fmt.Errorf("%w: directory does not exist: %s", ErrInvalidInput, absDir)
 		}
 		conv.Source.Dir = absDir
-		if dstName != "" && conv.Source.Title == "" {
-			conv.Source.Title = dstName
+		if dstName != "" {
+			conv.Source.Name = dstName
 		}
 		writeRes, wErr := convert.Write(conv, dstH, true)
 		if wErr != nil {
@@ -227,11 +232,19 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 						paneID    string
 						openErr   error
 					)
+					destination := cmp.Or(strings.TrimSpace(opts.Target), cfg.MuxGroup)
 					if opts.Location != nil {
+						destination = opts.Location.Instance
 						placedLoc, paneID, openErr = s.placeAgentInLocation(cfg, m, opts.Location, placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), newSess.ID, cmd)
 					} else {
-						target := cmp.Or(strings.TrimSpace(opts.Target), cfg.MuxGroup)
-						openErr = m.Open(placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), cmd, newSess.ID, target, opts.Focus)
+						openErr = m.Open(placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), cmd, newSess.ID, destination, opts.Focus)
+					}
+					if openErr == nil {
+						var confirmed mux.Pane
+						confirmed, openErr = confirmOMPResume(ctx, m, cfg, dstH, destination, dstArgs, newSess.ID, paneID)
+						if confirmed.ID != "" {
+							placedLoc, paneID = confirmed.Location, confirmed.ID
+						}
 					}
 					if openErr != nil {
 						res.LaunchError = openErr.Error()
@@ -251,6 +264,10 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		return res, nil
 	}
 
+	// Don't send a second, native representation to a portable-only destination.
+	if dst, ok := lookupHarness(cfg.Harnesses, dstHarnessName); ok && dst.Format != "pi" && dst.Format != "omp" {
+		conv.PiEntries = nil
+	}
 	samePeerHost := srcHost != "" && destHost == srcHost
 	useDestRelay := s.isRelayHost(cfg, destHost)
 	var expectedRelayConn *peerlink.Conn
@@ -413,24 +430,7 @@ func peerImportIR(ctx context.Context, cfg config.Config, host string, conv conv
 	if !ok {
 		return convert.Result{}, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
 	}
-	transfer := convert.Conversation{
-		Source: session.Session{
-			Details: session.Details{
-				Harness: conv.Source.Harness,
-				Dir:     conv.Source.Dir,
-				Model:   conv.Source.Model,
-				Name:    conv.Source.Name,
-				Title:   conv.Source.Title,
-				Last:    conv.Source.Last,
-			},
-			Format: conv.Source.Format,
-		},
-		Compaction: conv.Compaction,
-		Messages:   conv.Messages,
-		Losses:     conv.Losses,
-		Notes:      conv.Notes,
-	}
-	payload, err := json.Marshal(transfer)
+	payload, err := json.Marshal(sanitizePortableConversation(conv))
 	if err != nil {
 		return convert.Result{}, err
 	}

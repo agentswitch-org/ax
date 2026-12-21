@@ -24,6 +24,12 @@ func SupportsWrite(format string) bool {
 }
 
 func LoadForFork(format string, source session.Session) (Conversation, error) {
+	return LoadForForkTo(format, source, "")
+}
+
+// With a known compatible destination, pass through native entries without
+// interpreting the contents of messages or running the portable converter.
+func LoadForForkTo(format string, source session.Session, destination string) (Conversation, error) {
 	norm := strings.ToLower(strings.TrimSpace(format))
 	if norm == "agy" {
 		norm = "antigravity"
@@ -39,8 +45,11 @@ func LoadForFork(format string, source session.Session) (Conversation, error) {
 	case "codex", "claude", "pi", "omp":
 		var lastErr error
 		for attempt := 0; attempt < 3; attempt++ {
-			c, changed, err := loadJSONLForFork(norm, source)
+			c, changed, err := loadJSONL(norm, source, destination)
 			if err == nil {
+				if piFormat(destination) && len(c.PiEntries) > 0 {
+					return c, nil
+				}
 				c.sanitizeForFork()
 				return c, c.validate()
 			}
@@ -60,7 +69,7 @@ func LoadForFork(format string, source session.Session) (Conversation, error) {
 	}
 }
 
-func loadJSONLForFork(format string, source session.Session) (Conversation, bool, error) {
+func loadJSONL(format string, source session.Session, destination string) (Conversation, bool, error) {
 	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
 	f, err := os.Open(source.File)
 	if err != nil {
@@ -77,7 +86,11 @@ func loadJSONLForFork(format string, source session.Session) (Conversation, bool
 	for line := 1; ; line++ {
 		var r nativeRecord
 		offset := dec.InputOffset()
-		err := dec.Decode(&r)
+		var dst any = &r
+		if piFormat(format) {
+			dst = &r.raw
+		}
+		err := dec.Decode(dst)
 		_, badJSON := err.(*json.SyntaxError)
 		if multiline == nil && badJSON {
 			if _, seekErr := f.Seek(offset, io.SeekStart); seekErr != nil {
@@ -85,7 +98,15 @@ func loadJSONLForFork(format string, source session.Session) (Conversation, bool
 			}
 			multiline = newMultilineJSONReader(f)
 			dec = json.NewDecoder(multiline)
-			err = dec.Decode(&r)
+			err = dec.Decode(dst)
+		}
+		if err == nil && r.raw != nil {
+			var e piEnvelope
+			err = json.Unmarshal(r.raw, &e)
+			r.Type, r.ID, r.ParentID = e.Type, e.ID, e.ParentID
+			if e.Type == "session" && c.Source.Dir == "" {
+				c.Source.Dir = e.Cwd
+			}
 		}
 		if err == io.EOF {
 			break
@@ -109,12 +130,20 @@ func loadJSONLForFork(format string, source session.Session) (Conversation, bool
 	if len(records) < count {
 		c.Notes["records on inactive or rolled-back branches not forked"] = count - len(records)
 	}
-	if err := c.readRecords(format, records); err != nil {
-		return c, false, err
+	if piFormat(format) && (destination == "" || piFormat(destination)) {
+		c.PiEntries = nativePiEntries(records)
+	}
+	if !piFormat(destination) || len(c.PiEntries) == 0 {
+		if err := c.readRecords(format, records); err != nil {
+			return c, false, err
+		}
 	}
 	after, err := f.Stat()
-	if err == nil && (before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime())) {
-		return c, true, fmt.Errorf("source changed during fork read")
+	if err != nil {
+		return c, false, err
+	}
+	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return c, true, fmt.Errorf("source changed during conversion; finish the active turn and retry")
 	}
 	return c, false, nil
 }
@@ -126,7 +155,7 @@ func loadGrokForFork(source session.Session) (Conversation, error) {
 		if t.Role != "user" && t.Role != "assistant" {
 			continue
 		}
-		text := strings.TrimSpace(t.Text)
+		text := t.Text
 		if text == "" {
 			continue
 		}
@@ -154,7 +183,7 @@ func loadOpenCodeForFork(source session.Session) (Conversation, error) {
 		if t.Role != "user" && t.Role != "assistant" {
 			continue
 		}
-		text := strings.TrimSpace(t.Text)
+		text := t.Text
 		if text == "" {
 			continue
 		}
@@ -184,7 +213,7 @@ func loadFallbackTurnsForFork(format string, source session.Session) (Conversati
 		if t.Role != "user" && t.Role != "assistant" {
 			continue
 		}
-		text := strings.TrimSpace(t.Text)
+		text := t.Text
 		if text == "" {
 			continue
 		}
@@ -227,15 +256,7 @@ func (c *Conversation) sanitizeForFork() {
 	emittedCall := map[string]bool{}
 	emittedRes := map[string]bool{}
 	cleaned := make([]Message, 0, len(c.Messages))
-	for i, m := range c.Messages {
-		if cp := c.Compaction; cp != nil {
-			if i == cp.FirstKept {
-				cp.FirstKept = len(cleaned)
-			}
-			if i == cp.End {
-				cp.End = len(cleaned)
-			}
-		}
+	for _, m := range c.Messages {
 		if !slices.Contains([]string{"user", "assistant", "tool"}, m.Role) {
 			continue
 		}
@@ -278,9 +299,6 @@ func (c *Conversation) sanitizeForFork() {
 		}
 		m.Parts = parts
 		cleaned = append(cleaned, m)
-	}
-	if cp := c.Compaction; cp != nil && cp.End == len(c.Messages) {
-		cp.End = len(cleaned)
 	}
 	c.Messages = cleaned
 }

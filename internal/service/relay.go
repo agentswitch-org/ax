@@ -838,10 +838,10 @@ func sanitizePortableConversation(conv convert.Conversation) convert.Conversatio
 			},
 			Format: conv.Source.Format,
 		},
-		Compaction: conv.Compaction,
-		Messages:   conv.Messages,
-		Losses:     conv.Losses,
-		Notes:      conv.Notes,
+		PiEntries: conv.PiEntries,
+		Messages:  conv.Messages,
+		Losses:    conv.Losses,
+		Notes:     conv.Notes,
 	}
 }
 
@@ -1460,8 +1460,8 @@ func (s *Service) ImportForkIRLocal(ctx context.Context, req peerlink.ImportIRRe
 	}
 	conv := req.Conversation
 	conv.Source.Dir = dstDir
-	if strings.TrimSpace(req.Name) != "" && conv.Source.Title == "" {
-		conv.Source.Title = strings.TrimSpace(req.Name)
+	if name := strings.TrimSpace(req.Name); name != "" {
+		conv.Source.Name = name
 	}
 	writeRes, err := convert.Write(conv, dstHarness, true)
 	if err != nil {
@@ -1510,7 +1510,7 @@ func (s *Service) ImportForkIRLocal(ctx context.Context, req peerlink.ImportIRRe
 	return out, nil
 }
 
-func (s *Service) ExportForkIRLocal(ctx context.Context, id string) (convert.Conversation, error) {
+func (s *Service) ExportForkIRLocal(ctx context.Context, id, localDestination string) (convert.Conversation, error) {
 	if err := ctx.Err(); err != nil {
 		return convert.Conversation{}, err
 	}
@@ -1523,7 +1523,8 @@ func (s *Service) ExportForkIRLocal(ctx context.Context, id string) (convert.Con
 		return convert.Conversation{}, err
 	}
 	srcH, _ := lookupHarness(cfg.Harnesses, sess.Harness)
-	conv, err := convert.LoadForFork(cmp.Or(srcH.Format, sess.Format, sess.Harness), sess)
+	dst, _ := lookupHarness(cfg.Harnesses, localDestination)
+	conv, err := convert.LoadForForkTo(cmp.Or(srcH.Format, sess.Format, sess.Harness), sess, dst.Format)
 	if err != nil {
 		return convert.Conversation{}, err
 	}

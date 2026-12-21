@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math/big"
 	"net/url"
@@ -39,20 +38,13 @@ type Message struct {
 	Error                     bool
 }
 
-// Compaction records the active Pi-family context boundary in portable
-// message offsets, never in IDs from the original Session.
-type Compaction struct {
-	FirstKept, End int
-	Summary        string
-	TokensBefore   int
-}
-
 type Conversation struct {
-	Compaction *Compaction `json:",omitempty"`
-	Source     session.Session
-	Messages   []Message
-	Losses     map[string]int
-	Notes      map[string]int
+	// Pi and OMP share a v3 entry format. Only the Session envelope changes.
+	PiEntries []json.RawMessage `json:",omitempty"`
+	Source    session.Session
+	Messages  []Message
+	Losses    map[string]int
+	Notes     map[string]int
 }
 
 type Result struct {
@@ -73,60 +65,9 @@ func Load(format string, source session.Session) (Conversation, error) {
 	if !slices.Contains([]string{"codex", "claude", "pi", "omp"}, format) {
 		return c, fmt.Errorf("conversion from %q is not supported", format)
 	}
-	f, err := os.Open(source.File)
+	c, _, err := loadJSONL(format, source, "")
 	if err != nil {
 		return c, err
-	}
-	defer f.Close()
-	before, err := f.Stat()
-	if err != nil {
-		return c, err
-	}
-	dec := json.NewDecoder(f)
-	var multiline *multilineJSONReader
-	var records []nativeRecord
-	for line := 1; ; line++ {
-		var r nativeRecord
-		offset := dec.InputOffset()
-		err := dec.Decode(&r)
-		_, badJSON := err.(*json.SyntaxError)
-		if multiline == nil && badJSON {
-			if _, err := f.Seek(offset, io.SeekStart); err != nil {
-				return c, err
-			}
-			multiline = newMultilineJSONReader(f)
-			dec = json.NewDecoder(multiline)
-			err = dec.Decode(&r)
-		}
-		if err == io.EOF {
-			break
-		} else if err != nil {
-			return c, fmt.Errorf("record %d: %w", line, err)
-		}
-		records = append(records, r)
-	}
-	if multiline != nil && multiline.Newlines > 0 {
-		c.Notes["literal newlines preserved from source"] = multiline.Newlines
-	}
-	{
-		count := len(records)
-		records, err = activeBranch(records, format)
-		if err != nil {
-			return c, err
-		}
-		if len(records) < count {
-			c.Notes["records on inactive or rolled-back branches not converted"] = count - len(records)
-		}
-	}
-	if err := c.readRecords(format, records); err != nil {
-		return c, err
-	}
-	after, err := f.Stat()
-	if err != nil {
-		return c, err
-	}
-	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return c, fmt.Errorf("source changed during conversion; finish the active turn and retry")
 	}
 	return c, c.validate()
 }
@@ -186,6 +127,11 @@ func (c Conversation) validate() error {
 }
 
 func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error) {
+	native := len(c.PiEntries) != 0 && piFormat(target.Format)
+	if native {
+		// The portable projection and its conversion losses aren't used.
+		c.Messages, c.Losses, c.Notes = nil, nil, nil
+	}
 	c.Losses, c.Notes = maps.Clone(c.Losses), maps.Clone(c.Notes)
 	if c.Losses == nil {
 		c.Losses = map[string]int{}
@@ -202,8 +148,10 @@ func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error
 		c.Messages = msgs
 	}
 	result := Result{Harness: target.Name, Messages: len(c.Messages), Losses: c.Losses, Notes: c.Notes}
-	if err := c.validate(); err != nil {
-		return result, err
+	if !native {
+		if err := c.validate(); err != nil {
+			return result, err
+		}
 	}
 	if target.Format != "codex" {
 		for _, m := range c.Messages {

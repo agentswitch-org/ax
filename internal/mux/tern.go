@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -452,13 +453,96 @@ func (t ternMux) PaneTail(id string, n int) string {
 	return text
 }
 
-func (ternMux) Send(string, string, bool) error {
-	return errors.New("Tern cannot guard input against a foreground change; use the live Session")
+// Tern addresses a block, not a harness. Resolve a fresh foreground owner for
+// each action, including Enter after paste. Never use a title or @focused.
+func (t ternMux) checkedBlock(target, expected string, verify PaneVerifier) (string, Pane, error) {
+	inv, err := t.Inventory()
+	if err != nil {
+		return "", Pane{}, err
+	}
+	p, ok := SessionPane(inv.Panes, target)
+	if !ok || p.PID <= 0 || p.Cmd == "" || p.Dead || !p.Location.IsTarget() {
+		return "", Pane{}, errors.New("no live Tern harness at the selected Target")
+	}
+	expected = effectiveExpectedSessionID(p, target, expected)
+	if expected == "" && verify == nil {
+		expected = p.SessionID
+		if expected == "" {
+			return "", Pane{}, errors.New("no identified Session in Tern block")
+		}
+	}
+	if err := verifyPaneOwner(p, expected, loadHarnessNamesForSend(), verify); err != nil {
+		return "", Pane{}, err
+	}
+	if IsOMPPane(p) && !VerifiedOMP(p, cmp.Or(expected, p.SessionID)) {
+		return "", Pane{}, errors.New("omp has not confirmed the Tern Session")
+	}
+	inst, err := t.instance()
+	block, found := strings.CutPrefix(p.ID, inst+"-")
+	n, parseErr := strconv.ParseUint(block, 10, 64)
+	if err != nil || inst != p.Location.Instance || !found || parseErr != nil || n == 0 {
+		return "", Pane{}, errors.New("Tern block or daemon changed")
+	}
+	return block, p, nil
 }
 
-func (ternMux) Interrupt(string) error { return errors.New("interrupt the Session in Tern") }
+func (t ternMux) Send(id, text string, enter bool) error {
+	return t.SendChecked(id, "", text, enter, nil)
+}
 
-func (ternMux) CloseWindow(string) error { return errors.New("close the individual block in Tern") }
+func (t ternMux) SendChecked(target, expected, text string, enter bool, verify PaneVerifier) error {
+	block, orig, err := t.checkedBlock(target, expected, verify)
+	if err != nil {
+		return err
+	}
+	if text != "" {
+		if err := t.blockAction("send", block, "paste", "--", text); err != nil {
+			return fmt.Errorf("Tern paste not confirmed; inspect the draft before retrying: %w", err)
+		}
+	}
+	if !enter {
+		return nil
+	}
+	if text != "" {
+		time.Sleep(submitDelay)
+		_, cur, err := t.checkedBlock(orig.ID, cmp.Or(expected, orig.SessionID), verify)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrTextStaged, err)
+		}
+		if cur.ID != orig.ID || cur.Location.Key() != orig.Location.Key() || cur.PID != orig.PID || cur.Cmd != orig.Cmd || cur.SessionID != orig.SessionID {
+			return fmt.Errorf("%w: Tern Session changed before Enter", ErrTextStaged)
+		}
+	}
+	err = t.blockAction("send", block, "keys", "enter")
+	if err != nil && text != "" {
+		return fmt.Errorf("%w: %w", ErrTextStaged, err)
+	}
+	return err
+}
+
+func (t ternMux) Interrupt(id string) error {
+	return t.InterruptChecked(id, "", nil)
+}
+
+func (t ternMux) InterruptChecked(target, expected string, verify PaneVerifier) error {
+	block, _, err := t.checkedBlock(target, expected, verify)
+	if err != nil {
+		return err
+	}
+	return t.blockAction("send", block, "keys", "ctrl+c")
+}
+
+func (t ternMux) CloseWindow(id string) error {
+	return t.closeChecked(id, "", nil)
+}
+
+func (t ternMux) closeChecked(target, expected string, verify PaneVerifier) error {
+	block, _, err := t.checkedBlock(target, expected, verify)
+	if err != nil {
+		return err
+	}
+	return t.blockAction("close", block)
+}
 
 func ternName(name string) error {
 	if strings.TrimSpace(name) == "" || strings.HasPrefix(name, "--") || name == "-h" || strings.IndexFunc(name, unicode.IsControl) >= 0 {

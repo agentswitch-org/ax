@@ -10,19 +10,17 @@ import (
 )
 
 type nativeRecord struct {
-	Type             string          `json:"type"`
-	Timestamp        string          `json:"timestamp"`
-	ID               string          `json:"id"`
-	UUID             string          `json:"uuid"`
-	ParentID         string          `json:"parentId"`
-	ParentUUID       string          `json:"parentUuid"`
-	Cwd              string          `json:"cwd"`
-	Payload          json.RawMessage `json:"payload"`
-	Message          *nativeMessage  `json:"message"`
-	Imported         importMetadata  `json:"axConversion"`
-	Summary          json.RawMessage `json:"summary"`
-	FirstKeptEntryID string          `json:"firstKeptEntryId"`
-	TokensBefore     int             `json:"tokensBefore"`
+	Type       string          `json:"type"`
+	Timestamp  string          `json:"timestamp"`
+	ID         string          `json:"id"`
+	UUID       string          `json:"uuid"`
+	ParentID   string          `json:"parentId"`
+	ParentUUID string          `json:"parentUuid"`
+	Cwd        string          `json:"cwd"`
+	Payload    json.RawMessage `json:"payload"`
+	Message    *nativeMessage  `json:"message"`
+	Imported   importMetadata  `json:"axConversion"`
+	raw        json.RawMessage
 }
 
 type importMetadata struct {
@@ -148,27 +146,13 @@ func activeBranch(records []nativeRecord, format string) ([]nativeRecord, error)
 	return out, nil
 }
 
+func piFormat(format string) bool { return format == "pi" || format == "omp" }
+
 func (c *Conversation) readRecords(format string, records []nativeRecord) error {
-	// A long Session can have many compactions. Only the latest active
-	// summary is needed to resume; keep all earlier messages for scrollback.
-	var keep string
-	if format == "pi" || format == "omp" {
-		for i := len(records) - 1; i >= 0; i-- {
-			if records[i].Type == "compaction" {
-				keep = records[i].FirstKeptEntryID
-				break
-			}
-		}
-	}
-	first := -1
 	for i, r := range records {
-		if keep != "" && r.ID == keep {
-			first = len(c.Messages)
-		}
-		if first >= 0 && r.Type == "compaction" && r.FirstKeptEntryID == keep {
-			var summary string
-			if json.Unmarshal(r.Summary, &summary) == nil && summary != "" {
-				c.Compaction = &Compaction{FirstKept: first, End: len(c.Messages), Summary: summary, TokensBefore: r.TokensBefore}
+		if r.raw != nil {
+			if err := json.Unmarshal(r.raw, &r); err != nil {
+				return fmt.Errorf("record %d: %w", i+1, err)
 			}
 		}
 		if err := c.readRecord(format, r); err != nil {

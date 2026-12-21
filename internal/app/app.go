@@ -1193,7 +1193,7 @@ func (a App) killLocalWithMux(cfg config.Config, m mux.Multiplexer, sessions []s
 	if e, ok := live.Snapshot()[id]; ok && live.Running(e) {
 		err = live.Kill(id)
 	} else if muxHasWindows(m) {
-		target := ""
+		var target mux.Pane
 		if sessions == nil {
 			sessions = session.Index(cfg)
 		}
@@ -1206,25 +1206,25 @@ func (a App) killLocalWithMux(cfg config.Config, m mux.Multiplexer, sessions []s
 		unsaved := i < 0 && uuid.Validate(id) == nil
 		if _, _, inv, discoverErr := adopt.Discover(m, sessions, cfg.HarnessNames()); discoverErr == nil && inv != nil {
 			if p, ok := inv.LiveSessions[id]; ok && !unsaved && p.ID != "" && !p.Shell() {
-				target = p.ID
+				target = p
 			} else {
 				for _, p := range inv.Panes {
 					if p.ID == "" || p.Shell() || p.SessionID != id || (unsaved && !p.SessionVerified) {
 						continue
 					}
-					if target != "" && target != p.ID {
+					if target.ID != "" && target.ID != p.ID {
 						return fmt.Errorf("multiple live panes match session %q; refusing to close ambiguously", id)
 					}
-					target = p.ID
+					target = p
 				}
 			}
 		} else if _, inspectable := m.(mux.Inspector); !inspectable && !unsaved && !strings.HasPrefix(id, "%") {
-			target = id
+			target.ID = id
 		}
-		if target == "" {
+		if target.ID == "" {
 			err = fmt.Errorf("session %q is not running in a known process or pane", id)
 		} else {
-			err = m.CloseWindow(target)
+			err = adopt.CloseSessionPane(m, target, id, cfg.HarnessNames())
 		}
 	} else {
 		err = fmt.Errorf("session is not running in a known process or pane")

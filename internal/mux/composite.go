@@ -899,12 +899,20 @@ func (c *compositeMux) MoveWindow(sessionID, target string) error {
 }
 
 func (c *compositeMux) CloseWindow(sessionID string) error {
+	return c.closeChecked(sessionID, "", nil)
+}
+
+func (c *compositeMux) closeChecked(sessionID, expected string, verify PaneVerifier) error {
 	if owner, raw, ok := unwrapComposite(sessionID); ok {
 		m, found := c.memberByName(owner)
 		if !found || !m.backend.Active() || raw == "" {
 			return fmt.Errorf("no live pane %q", sessionID)
 		}
-		return m.backend.CloseWindow(raw)
+		var memberVerify PaneVerifier
+		if verify != nil {
+			memberVerify = func(p Pane) error { return verify(wrapCompositePane(owner, p)) }
+		}
+		return CloseChecked(m.backend, raw, expected, memberVerify)
 	}
 	m, ok := c.ownerForSession(sessionID)
 	if !ok {

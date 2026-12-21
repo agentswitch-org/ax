@@ -39,8 +39,10 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 		}})
 	}
 	var parent any
-	var firstKept string
-	for i, m := range c.Messages {
+	if piFormat(format) && len(c.PiEntries) != 0 {
+		return c.encodeNativePi(format, records[0], now)
+	}
+	for _, m := range c.Messages {
 		at := m.Time
 		if at.IsZero() {
 			at = now
@@ -140,20 +142,6 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 		}
 		records = append(records, record)
 		parent = entry.String()
-		if cp := c.Compaction; format == "omp" && cp != nil && cp.FirstKept >= 0 && i >= cp.FirstKept && i < cp.End {
-			if firstKept == "" {
-				firstKept = entry.String()
-			}
-			if i+1 == cp.End && cp.Summary != "" {
-				compactID, err := uuid.NewRandom()
-				if err != nil {
-					return nil, 0, err
-				}
-				records = append(records, object{"type": "compaction", "id": compactID.String(), "parentId": parent, "timestamp": stamp,
-					"firstKeptEntryId": firstKept, "summary": cp.Summary, "tokensBefore": cp.TokensBefore})
-				parent = compactID.String()
-			}
-		}
 	}
 	var out bytes.Buffer
 	if format == "omp" {

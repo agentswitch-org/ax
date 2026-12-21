@@ -76,6 +76,9 @@ func (a App) Convert(args []string) {
 				exitOnError(fmt.Errorf("directory does not exist: %s", c.Source.Dir), 1, "ax convert:")
 			}
 		}
+		if strings.TrimSpace(name) != "" {
+			c.Source.Name = strings.TrimSpace(name)
+		}
 		result, writeErr := convert.Write(c, h, allowLoss)
 		if writeErr == nil && strings.TrimSpace(name) != "" {
 			_ = meta.Update(result.ID, func(m *meta.Meta) {

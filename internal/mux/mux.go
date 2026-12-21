@@ -1923,6 +1923,17 @@ func tmuxPaneMatchesExpected(p Pane, expectedSessionID string, names map[string]
 	return nil
 }
 
+// CloseChecked retains the selected Session identity for backends where a
+// long-lived block can acquire a different foreground process.
+func CloseChecked(m Multiplexer, target, expected string, verify PaneVerifier) error {
+	if closer, ok := m.(interface {
+		closeChecked(string, string, PaneVerifier) error
+	}); ok {
+		return closer.closeChecked(target, expected, verify)
+	}
+	return m.CloseWindow(target)
+}
+
 func SendCheckedOrVerified(m Multiplexer, target, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
 	if cs, ok := m.(CheckedSender); ok {
 		return cs.SendChecked(target, expectedSessionID, text, enter, verify)

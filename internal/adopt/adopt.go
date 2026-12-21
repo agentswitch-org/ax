@@ -776,6 +776,18 @@ func VerifyPaneSession(mx mux.Multiplexer, p mux.Pane, expectedID string, names 
 	return nil
 }
 
+func CloseSessionPane(mx mux.Multiplexer, orig mux.Pane, id string, names map[string]bool) error {
+	if IsNativeID(id) {
+		id = orig.SessionID
+	}
+	return mux.CloseChecked(mx, orig.ID, id, func(p mux.Pane) error {
+		if p.ID != orig.ID || p.Location.Key() != orig.Location.Key() || p.PID != orig.PID || p.Cmd != orig.Cmd || p.SessionID != orig.SessionID {
+			return fmt.Errorf("Session changed before close")
+		}
+		return VerifyPaneSession(mx, p, id, names)
+	})
+}
+
 func VerifyNativePane(mx mux.Multiplexer, orig mux.Pane, origCodexScreenID string, cur mux.Pane, names map[string]bool) error {
 	if cur.Shell() {
 		return fmt.Errorf("pane foreground is a shell (%s), not the expected harness", cur.Cmd)

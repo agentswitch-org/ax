@@ -155,7 +155,7 @@ func (a App) Send(args []string) {
 	if stdin {
 		b, err := io.ReadAll(os.Stdin)
 		exitOnError(err, 1, "ax send:")
-		text = strings.TrimRight(string(b), "\n")
+		text = string(b)
 		hasText = true
 	}
 	cfg := loadConfig()

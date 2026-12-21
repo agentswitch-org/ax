@@ -199,7 +199,7 @@ ax convert <id> --to codex --dir ~/src/other-repo --json
 ax fork <id> --to omp              # Open a new Oh My Pi Session and keep the original
 ```
 
-Supports Claude Code, Codex, pi, Oh My Pi (`omp`), and Antigravity CLI. Forking a compacted Pi Session into OMP keeps its portable history and the latest active context summary. Unsupported artifacts (such as encrypted reasoning blocks) stop conversion unless you pass `--allow-loss`.
+Supports Claude Code, Codex, pi, Oh My Pi (`omp`), and Antigravity CLI. Pi and OMP share a v3 history format. When forking between them, AX copies the active branch into a new Session without rewriting messages, tool calls, usage, or compactions. The destination harness decides which entries to use as context. Other formats use portable conversion. Unsupported artifacts (such as encrypted reasoning blocks) stop conversion unless you pass `--allow-loss`.
 
 ### MCP Server (`ax mcp`)
 
@@ -256,7 +256,7 @@ With a `Ctrl-s` prefix, try `Ctrl-s a`, `Ctrl-s A`, pane navigation, splits, zoo
 
 To work on a live tmux Session from Tern, use `mux = "all"` or `muxes = ["tern", "tmux"]`, select the Session in AX and press Enter. `ax attach ID` uses the same path. AX opens a grouped tmux client in a Tern tab, or focuses a matching viewer already open in that window. The original Session stays in tmux and inputs from both clients reach the same program. Each client can view a different window, but tmux shares the active split within a window. Close the Tern tab to leave the viewer; quitting the agent itself ends it for both clients. This is a visit, not **Move to target**.
 
-Use Tern directly to send input, interrupt, or close blocks. AX does not target parked blocks, remote hosts, other Tern windows, or closed tabs by name. Cross-session moves to a parent go through a split before becoming a separate tab. If Tern interrupts a move, inspect the block before retrying.
+Use `ax send ID -- TEXT`, `ax send --interrupt ID`, or `ax kill ID` for a live local Tern Session. AX checks the foreground owner before each action and again before submitting pasted text. Tern cannot make those checks atomic with delivery. If submission fails, check the draft before retrying. AX does not target parked blocks, remote hosts, other Tern windows, or closed tabs by name. Cross-session moves to a parent go through a split before becoming a separate tab. If Tern interrupts a move, inspect the block before retrying.
 
 ### Bind `Ctrl-s a` in your multiplexer
 

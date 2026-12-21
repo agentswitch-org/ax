@@ -732,7 +732,7 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		if err := validateLocalSessionID(req.SessionID, false); err != nil {
 			return nil, err
 		}
-		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID)
+		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID, req.Destination.Harness)
 		if err != nil {
 			return nil, rpcErr(err)
 		}
@@ -755,7 +755,7 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		if err := validateLocalSessionID(req.SessionID, false); err != nil {
 			return nil, err
 		}
-		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID)
+		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID, "")
 		if err != nil {
 			return nil, rpcErr(err)
 		}
@@ -769,7 +769,7 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		if err := validateLocalSessionID(req.SessionID, false); err != nil {
 			return nil, err
 		}
-		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID)
+		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID, "")
 		if err != nil {
 			return nil, rpcErr(err)
 		}
