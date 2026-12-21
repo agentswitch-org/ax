@@ -16,6 +16,9 @@ import (
 
 func TestSnapshotExposesNonAgentPanesAndEnforcesGuards(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("TERM_PROGRAM", "")
+	t.Setenv("TERN_PANE", "")
+	t.Setenv("TERN_PANE_SOCKET", "")
 	now := time.Now().UTC().Truncate(time.Second)
 
 	locTmux := mux.Location{Instance: "tmux::1:100", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}

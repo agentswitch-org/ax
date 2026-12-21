@@ -219,6 +219,9 @@ func TestNonAgentTargetGroupingAndShellOnlyLocationEnter(t *testing.T) {
 }
 
 func TestNonAgentEnterPreviewAndActionGuards(t *testing.T) {
+	t.Setenv("TERM_PROGRAM", "")
+	t.Setenv("TERN_PANE", "")
+	t.Setenv("TERN_PANE_SOCKET", "")
 	p, _, nvimRow, _, _ := newNonAgentTestPicker(t)
 	nvimIdx := p.matchIndexOf(session.Key(nvimRow))
 	if nvimIdx < 0 {

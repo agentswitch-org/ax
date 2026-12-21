@@ -36,6 +36,9 @@ func (m *nonAgentTestMux) ReadScreen(target string) (string, error) {
 
 func TestDiscoverNonAgentPanesExclusionsAndIdentity(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("TERM_PROGRAM", "")
+	t.Setenv("TERN_PANE", "")
+	t.Setenv("TERN_PANE_SOCKET", "")
 	now := time.Now().UTC().Truncate(time.Second)
 
 	locDev := mux.Location{Instance: "tmux::1:100", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
