@@ -52,6 +52,7 @@ var builtinAcceptanceFixtures = map[string]fixtureBuilder{
 
 func isolatedHarnessConfig(home string) config.Config {
 	cfg := config.Default()
+	cfg.Mux, cfg.Muxes = "process", nil // never probe the developer's mux
 	// Bind every built-in harness explicitly to the isolated temp home so tests
 	// never touch the workstation's real ~/.claude, ~/.codex, ~/.omp, etc.
 	for i := range cfg.Harnesses {

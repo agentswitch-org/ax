@@ -75,6 +75,28 @@ func ClaudeSession(h config.Harness, pid int, birth time.Time) string {
 	return found
 }
 
+// ClaudeSessionOpen checks native clients even when no mux Target is visible.
+func ClaudeSessionOpen(h config.Harness, id string) bool {
+	for _, st := range h.EffectiveStores() {
+		root, ok := config.StoreRoot("claude", st)
+		if !ok || st.Xlate != "" {
+			continue
+		}
+		files, _ := os.ReadDir(filepath.Join(root, "sessions"))
+		for _, file := range files {
+			name, ok := strings.CutSuffix(file.Name(), ".json")
+			if !ok || file.IsDir() {
+				continue
+			}
+			pid, err := strconv.Atoi(name)
+			if err == nil && pid > 0 && ClaudeSession(h, pid, ProcessStartedAt(pid)) == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // PermissionOwner never registers an adopted launch or makes it killable by
 // AX's generic stop action. A foreign process needs independent native proof
 // of both this conversation and its birth, not a pane tag or matching cwd.

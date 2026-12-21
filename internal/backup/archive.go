@@ -277,6 +277,10 @@ func (a *ArchiveReader) Verify() VerifyResult {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: manifest session_id mismatch with record (%s)", s.Entry, rec.Origin.SessionID))
 			continue
 		}
+		if err := requireChildNative(rec); err != nil {
+			res.Errors = append(res.Errors, err.Error())
+			continue
+		}
 		res.Verified++
 	}
 	res.OK = len(res.Errors) == 0

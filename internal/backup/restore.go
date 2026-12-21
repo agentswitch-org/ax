@@ -187,8 +187,10 @@ func restoreBuiltin(h config.Harness, rec SessionRecord, owner *session.Session,
 	if opts.DryRun {
 		return nil
 	}
-	if owner != nil && activeSession(id) {
-		return fmt.Errorf("Session %s became active", id)
+	if owner != nil {
+		if err := opts.guard.check(h, owner, true); err != nil {
+			return err
+		}
 	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
@@ -291,7 +293,35 @@ func planFiles(h config.Harness, rec SessionRecord, owner *session.Session, pare
 			return nil, err
 		}
 	}
-	single := h.Format != "antigravity" && h.Format != "grok"
+	if h.Format == "antigravity" {
+		// The steps DB and either transcript can be authoritative. Retire
+		// missing variants through the same rollback log as replacements.
+		db := filepath.Join("conversations", res.RestoredID+".db")
+		logs := filepath.Join("brain", res.RestoredID, ".system_generated", "logs")
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, err := os.Lstat(filepath.Join(root, db) + suffix); !os.IsNotExist(err) {
+				return nil, fmt.Errorf("close Antigravity database before replacing %s", db)
+			}
+		}
+		hasReplacement := false
+		for _, rel := range []string{db, filepath.Join(logs, "transcript_full.jsonl"), filepath.Join(logs, "transcript.jsonl")} {
+			src := ""
+			if _, err := os.Stat(filepath.Join(stage, rel)); err == nil {
+				src = filepath.Join(filepath.Base(stage), rel)
+				hasReplacement = true
+			} else if !os.IsNotExist(err) {
+				return nil, err
+			}
+			if err := add(src, filepath.Join(root, rel), owner != nil); err != nil {
+				return nil, err
+			}
+		}
+		if owner != nil && !hasReplacement {
+			return nil, fmt.Errorf("missing Antigravity replacement conversation")
+		}
+		return files, nil
+	}
+	single := h.Format != "grok"
 	if owner != nil && single && parent == nil {
 		if owner.Dir == res.Dir || h.Format == "codex" {
 			res.Path = owner.File
@@ -304,10 +334,8 @@ func planFiles(h config.Harness, rec SessionRecord, owner *session.Session, pare
 	if owner != nil && h.Format == "grok" {
 		res.Path = filepath.Join(filepath.Dir(owner.File), "summary.json")
 	}
-	if single || h.Format == "grok" {
-		if _, ok := h.TranscriptStore(res.Path); !ok {
-			return nil, fmt.Errorf("destination %q is not indexed by %s", res.Path, h.Name)
-		}
+	if _, ok := h.TranscriptStore(res.Path); !ok {
+		return nil, fmt.Errorf("destination %q is not indexed by %s", res.Path, h.Name)
 	}
 	err := filepath.WalkDir(stage, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -316,9 +344,6 @@ func planFiles(h config.Harness, rec SessionRecord, owner *session.Session, pare
 		rel, err := filepath.Rel(stage, path)
 		if err != nil {
 			return err
-		}
-		if db := h.Stores[0].DB; db != "" && (rel == filepath.Base(db) || strings.HasPrefix(rel, filepath.Base(db)+"-")) {
-			return nil
 		}
 		dest := filepath.Join(root, rel)
 		replace := owner != nil
@@ -331,13 +356,6 @@ func planFiles(h config.Harness, rec SessionRecord, owner *session.Session, pare
 				replace = replace && parent != nil && !strings.Contains(parent.Status, "fork")
 			} else {
 				dest = filepath.Join(filepath.Dir(res.Path), d.Name())
-			}
-		}
-		if h.Format == "antigravity" && strings.HasSuffix(dest, ".db") {
-			for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-				if _, err := os.Stat(dest + suffix); !os.IsNotExist(err) {
-					return fmt.Errorf("close Antigravity database before replacing %s", dest)
-				}
 			}
 		}
 		return add(filepath.Join(filepath.Base(stage), rel), dest, replace)

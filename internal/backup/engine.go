@@ -638,6 +638,7 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 	}
 	parents := map[string]*ImportResult{}
 	existing := session.Index(cfg)
+	guard := overwriteGuard{cfg: &cfg, indexed: existing}
 	res := RestoreResult{
 		BackupID: m.BackupID,
 		Archive:  info.Name,
@@ -677,6 +678,7 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 			ForceCanon:    opts.ForceCanon,
 			DryRun:        opts.DryRun,
 			parent:        parent,
+			guard:         &guard,
 		})
 		res.Items = append(res.Items, imp)
 		if imp.Status != "error" {

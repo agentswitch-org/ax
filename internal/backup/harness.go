@@ -16,7 +16,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/harness"
-	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
@@ -41,6 +40,7 @@ type ImportOptions struct {
 	ForceCanon    bool              // ignore rec.Native even on same-harness restore
 	DryRun        bool              // compute plan without writing to disk
 	parent        *ImportResult
+	guard         *overwriteGuard
 }
 
 // ImportResult reports the outcome for one restored session.
@@ -180,6 +180,9 @@ func ExportSession(cfg config.Config, h config.Harness, s session.Session, opts 
 		}
 		ApplyMediaLimit(&rec, maxBytes)
 	}
+	if err := requireChildNative(rec); err != nil {
+		return SessionRecord{}, err
+	}
 	return rec, nil
 }
 
@@ -252,8 +255,11 @@ func ImportSession(cfg config.Config, rec SessionRecord, existing []session.Sess
 			if owner != nil || external || ex.Harness != targetH.Name || normalizeFormat(cmp.Or(ex.Format, ex.Harness)) != targetFormat || !ownsSession(targetH, *ex) {
 				return fail(fmt.Errorf("cannot overwrite %s: ambiguous or different harness/store owner", targetID))
 			}
-			if ex.LivePane != "" || activeSession(targetID) {
-				return fail(fmt.Errorf("cannot overwrite active Session %s", targetID))
+			if opts.guard == nil {
+				opts.guard = &overwriteGuard{cfg: &cfg, indexed: existing}
+			}
+			if err := opts.guard.check(targetH, ex, false); err != nil {
+				return fail(err)
 			}
 			owner, plannedStatus = ex, "overwritten"
 		}
@@ -270,6 +276,12 @@ func ImportSession(cfg config.Config, rec SessionRecord, existing []session.Sess
 		return fail(fmt.Errorf("restore child %s with its native parent Session", rec.Origin.SessionID))
 	}
 	if external {
+		if !useNative {
+			res.Losses = canonicalLosses(rec)
+			if len(res.Losses) > 0 && !opts.AllowLoss {
+				return fail(fmt.Errorf("canonical restore would omit content; inspect losses and use --allow-loss to accept them"))
+			}
+		}
 		if opts.DryRun {
 			return res
 		}
@@ -311,11 +323,6 @@ func ImportSession(cfg config.Config, rec SessionRecord, existing []session.Sess
 		return fail(err)
 	}
 	return res
-}
-
-func activeSession(id string) bool {
-	entry, ok := live.Lookup(id)
-	return live.LaunchPendingOrRunning(id) || ok && live.Running(entry)
 }
 
 func saveRestoredMeta(targetID string, rec SessionRecord) error {
@@ -424,6 +431,17 @@ func fromConvertMessages(in []convert.Message) []Message {
 	return out
 }
 
+func canonicalLosses(rec SessionRecord) map[string]int {
+	losses := make(map[string]int, len(rec.Losses))
+	for k, n := range rec.Losses {
+		losses[k] = n
+	}
+	if len(rec.OmittedMedia) > 0 {
+		losses["media omitted at backup"] = len(rec.OmittedMedia)
+	}
+	return losses
+}
+
 func toConvertConversation(rec SessionRecord, targetDir string) convert.Conversation {
 	src := session.Session{
 		Details: rec.Summary,
@@ -437,13 +455,7 @@ func toConvertConversation(rec SessionRecord, targetDir string) convert.Conversa
 		src.Name = rec.Meta.Name
 	}
 	msgs := make([]convert.Message, 0, len(rec.Messages))
-	losses := make(map[string]int, len(rec.Losses))
-	for k, n := range rec.Losses {
-		losses[k] = n
-	}
-	if len(rec.OmittedMedia) > 0 {
-		losses["media omitted at backup"] = len(rec.OmittedMedia)
-	}
+	losses := canonicalLosses(rec)
 	for _, m := range rec.Messages {
 		parts := make([]convert.Part, 0, len(m.Parts))
 		for _, p := range m.Parts {

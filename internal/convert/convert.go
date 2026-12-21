@@ -83,6 +83,18 @@ func Load(format string, source session.Session) (Conversation, error) {
 	}
 }
 
+func validateImage(p Part) error {
+	if p.URL != "" {
+		u, err := url.Parse(p.URL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || p.Data != "" {
+			return fmt.Errorf("invalid image URL")
+		}
+	} else if data, err := base64.StdEncoding.DecodeString(p.Data); err != nil || len(data) == 0 || !strings.HasPrefix(p.MIME, "image/") {
+		return fmt.Errorf("invalid base64 image")
+	}
+	return nil
+}
+
 func (c Conversation) validate() error {
 	if len(c.Messages) == 0 {
 		return fmt.Errorf("no conversation messages found")
@@ -96,13 +108,8 @@ func (c Conversation) validate() error {
 		for j := range m.Parts {
 			p := &m.Parts[j]
 			if p.Kind == "image" {
-				if p.URL != "" {
-					u, err := url.Parse(p.URL)
-					if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || p.Data != "" {
-						return fmt.Errorf("invalid image URL")
-					}
-				} else if data, err := base64.StdEncoding.DecodeString(p.Data); err != nil || len(data) == 0 || !strings.HasPrefix(p.MIME, "image/") {
-					return fmt.Errorf("invalid base64 image")
+				if err := validateImage(*p); err != nil {
+					return err
 				}
 			}
 			if p.Kind == "call" {

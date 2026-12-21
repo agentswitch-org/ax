@@ -17,6 +17,17 @@ func linkedChild(format string, sub bool) bool {
 	return sub && (format == "pi" || format == "omp" || format == "grok")
 }
 
+// A portable conversation cannot reconstruct a provider's child layout.
+func requireChildNative(rec SessionRecord) error {
+	if !linkedChild(rec.Origin.Format, rec.Summary.Subagent) {
+		return nil
+	}
+	if rec.Native == nil || rec.Native.Format != rec.Origin.Format || len(rec.Native.Files) == 0 {
+		return fmt.Errorf("child %s requires native files; enable native backup and use --include-media for oversized attachments", rec.Origin.SessionID)
+	}
+	return nil
+}
+
 func sessionKey(harness, id string) string { return harness + "\x00" + id }
 
 // Parents must be planned before children so a fork uses the new parent path

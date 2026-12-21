@@ -54,6 +54,22 @@ func PiRouteStatus(pid int) (launch, active string, fresh bool) {
 	return launch, active, fresh
 }
 
+// PiSessionOpen is a write veto, not authority to send input or stop a PID.
+// After /new the launch record remains under a different Session ID.
+func PiSessionOpen(id string) bool {
+	files, _ := os.ReadDir(axdir.StatePath("pi-tui"))
+	for _, file := range files {
+		pid, err := strconv.Atoi(file.Name())
+		if err != nil || file.IsDir() {
+			continue
+		}
+		if _, active := PiRoute(pid); active != "" && active == id {
+			return true
+		}
+	}
+	return false
+}
+
 func stalePiLaunch(id string, e Entry) bool {
 	if !strings.Contains(e.Cmd, piRouteMarker) {
 		return false

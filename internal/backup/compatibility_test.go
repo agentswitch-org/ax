@@ -118,7 +118,7 @@ func TestOverwriteSafetyAndLossPreflight(t *testing.T) {
 	}
 	for _, h := range []string{"opencode", "claude"} {
 		media := canonical(childID, h, home)
-		media.Messages[0].Parts = append(media.Messages[0].Parts, backup.Part{Kind: "image", MIME: "image/png", Data: "QQ=="})
+		media.OmittedMedia = []backup.OmittedMedia{{MIME: "image/png", DecodedBytes: 10}}
 		for _, dry := range []bool{true, false} {
 			res := backup.ImportSession(cfg, media, nil, backup.ImportOptions{TargetHarness: "opencode", DryRun: dry})
 			if res.Status != "error" || len(res.Losses) == 0 {
@@ -240,6 +240,85 @@ func TestOpenCodeProviderSchemaAndTransactionalOverwrite(t *testing.T) {
 	}
 }
 
+func TestOpenCodeCanonicalAttachmentsAndLosses(t *testing.T) {
+	home, cfg := fixtureHost(t, "opencode")
+	id := seedOpenCodeFixture(t, home, home).sessionID
+	db, err := sql.Open("sqlite", cfg.Harnesses[0].Stores[0].DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	add := func(role string, ordinal int, kind, data string) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO session_part(id,session_id,message_id,ordinal,type,data)
+			SELECT ?,session_id,id,?,?,? FROM session_message WHERE session_id=? AND type=? ORDER BY seq LIMIT 1`,
+			fmt.Sprintf("%s-%d", role, ordinal), ordinal, kind, data, id, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("user", 1, "file", `{"mime":"image/png","filename":"diagram.png","url":"data:image/png;base64,QUJD"}`)
+	add("assistant", 2, "file", `{"type":"file","mime":"image/jpeg","url":"https://example.invalid/plot.jpg"}`)
+	if _, err := db.Exec(`UPDATE session_part SET data=json_set(data,'$.state.attachments',json('[{"type":"file","mime":"image/png","url":"data:image/png;base64,REVG"}]')) WHERE type='tool'`); err != nil {
+		t.Fatal(err)
+	}
+	checkImages := func(rec backup.SessionRecord) {
+		t.Helper()
+		if len(rec.Messages) != 4 || len(rec.Messages[0].Parts) != 2 || len(rec.Messages[1].Parts) != 3 || len(rec.Messages[2].Parts) != 2 {
+			t.Fatalf("lost attachment: %+v", rec.Messages)
+		}
+		img := rec.Messages[0].Parts[1]
+		if img.Kind != "image" || img.Name != "diagram.png" || img.Data != "QUJD" || img.MIME != "image/png" || rec.Messages[1].Parts[2].URL != "https://example.invalid/plot.jpg" || rec.Messages[2].Parts[1].Data != "REVG" {
+			t.Fatalf("changed attachment: %+v", rec.Messages)
+		}
+	}
+	store := t.TempDir()
+	create := func() (string, backup.SessionRecord) {
+		t.Helper()
+		r, err := backup.Create(t.Context(), cfg, backup.CreateOptions{Target: store, NoNative: true})
+		if err != nil || r.Partial || r.SessionCount != 1 {
+			t.Fatalf("create: %+v %v", r, err)
+		}
+		rec, _, err := backup.ReadSessionRecord(t.Context(), cfg, r.Filename, store, id, nil)
+		if err != nil || rec.Native != nil {
+			t.Fatalf("read canonical: %+v %v", rec.Native, err)
+		}
+		checkImages(rec)
+		return r.Filename, rec
+	}
+	clean, rec := create()
+	if len(rec.Losses) != 0 {
+		t.Fatalf("loss on portable images: %v", rec.Losses)
+	}
+	add("user", 2, "file", `{"type":"file","mime":"application/pdf","url":"file:///notes.pdf"}`)
+	add("assistant", 3, "reasoning", `{"type":"reasoning","text":"private reasoning"}`)
+	lossy, rec := create()
+	if rec.Losses["OpenCode content: file"] != 1 || rec.Losses["OpenCode content: reasoning"] != 1 {
+		t.Fatalf("unreported losses: %v", rec.Losses)
+	}
+	dst, destCfg := fixtureHost(t, "opencode")
+	opts := backup.RestoreOptions{From: store, ArchiveRef: lossy, All: true, DirOverride: dst}
+	for _, dry := range []bool{true, false} {
+		opts.DryRun = dry
+		r, err := backup.Restore(t.Context(), destCfg, opts)
+		if err != nil || r.Errors != 1 || len(r.Items) != 1 || !strings.Contains(r.Items[0].Error, "--allow-loss") || len(session.Index(destCfg)) != 0 {
+			t.Fatalf("dry=%t: accepted loss: %+v %v", dry, r, err)
+		}
+	}
+	opts.AllowLoss = true
+	if r, err := backup.Restore(t.Context(), destCfg, opts); err != nil || r.Restored != 1 || len(r.Items[0].Losses) != 2 {
+		t.Fatalf("loss opt-in: %+v %v", r, err)
+	}
+	opts.ArchiveRef, opts.AllowLoss, opts.Conflict = clean, false, backup.ConflictOverwrite
+	if r, err := backup.Restore(t.Context(), destCfg, opts); err != nil || r.Overwritten != 1 {
+		t.Fatalf("portable image restore: %+v %v", r, err)
+	}
+	roundTrip, err := backup.ExportSession(destCfg, destCfg.Harnesses[0], fixtureSession(t, destCfg, id), backup.ExportOptions{})
+	if err != nil || len(roundTrip.Losses) != 0 {
+		t.Fatalf("re-export: %v %v", roundTrip.Losses, err)
+	}
+	checkImages(roundTrip)
+}
+
 func TestGrokChronologyAndPartialExport(t *testing.T) {
 	home, cfg := fixtureHost(t, "grok")
 	dir := filepath.Join(home, ".grok", "sessions", "work", parentID)
@@ -303,9 +382,13 @@ func TestChildSessionProviderLayouts(t *testing.T) {
 					title = `{"type":"title","v":1,"title":"Research","pad":"     "}` + "\n"
 				}
 				for id, path := range map[string]string{parentID: stem + ".jsonl", childID: child} {
+					attachment := ""
+					if id == childID {
+						attachment = `,{"type":"image","mimeType":"image/png","data":"QUJD"}`
+					}
 					putFixture(t, path, title+fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":"2025-05-01T12:00:00.000Z","cwd":%q}
-{"type":"message","id":"a1","parentId":null,"timestamp":"2025-05-01T12:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"research task"}],"timestamp":1746100801000}}
-`, id, home))
+{"type":"message","id":"a1","parentId":null,"timestamp":"2025-05-01T12:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"research task"}%s],"timestamp":1746100801000}}
+`, id, home, attachment))
 				}
 			}
 			child := fixtureSession(t, cfg, childID)
@@ -313,10 +396,44 @@ func TestChildSessionProviderLayouts(t *testing.T) {
 				t.Fatalf("invalid input layout: %+v", child)
 			}
 			loc := t.TempDir()
+			for _, noNative := range []bool{true, false} {
+				if !noNative && format == "grok" {
+					continue // this provider fixture is text only
+				}
+				limited := backup.CreateOptions{Target: loc, ChangedOnly: true, NoNative: noNative, MaxMediaBytes: 1}
+				// Neither the omitted child nor the included parent may
+				// advance its watermark on a partial export.
+				for range 2 {
+					r, err := backup.Create(t.Context(), cfg, limited)
+					if err != nil || !r.Partial || r.Skipped != 0 || r.SessionCount != 1 || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], childID) {
+						t.Fatalf("no-native=%v: %+v %v", noNative, r, err)
+					}
+					vr, _, err := backup.Verify(t.Context(), cfg, r.Filename, loc, nil)
+					if err != nil || vr.OK || len(vr.Errors) != 1 || !strings.Contains(vr.Errors[0], childID) {
+						t.Fatalf("verified missing child: %+v %v", vr, err)
+					}
+				}
+			}
 			opts := backup.CreateOptions{Target: loc, ChangedOnly: true}
 			created, err := backup.Create(t.Context(), cfg, opts)
 			if err != nil || created.Partial || created.SessionCount != 2 {
 				t.Fatalf("create: %+v %v", created, err)
+			}
+			if format == "pi" {
+				// Older archives could have a valid digest but no child payload.
+				childRec, _, err := backup.ReadSessionRecord(t.Context(), cfg, created.Filename, loc, childID, nil)
+				if err != nil || childRec.Native == nil {
+					t.Fatalf("read child: %+v %v", childRec, err)
+				}
+				childRec.Native = nil
+				var buf bytes.Buffer
+				if _, err := backup.WriteArchive(&buf, backup.Manifest{}, []backup.SessionRecord{childRec}); err != nil {
+					t.Fatal(err)
+				}
+				vr, _, err := backup.Verify(t.Context(), cfg, "-", "", &buf)
+				if err != nil || vr.OK || !strings.Contains(strings.Join(vr.Errors, " "), "requires native") {
+					t.Fatalf("verified unrestorable child: %+v %v", vr, err)
+				}
 			}
 			if empty, err := backup.Create(t.Context(), cfg, opts); err != nil || empty.SessionCount != 0 || empty.Partial {
 				t.Fatalf("unchanged family: %+v %v", empty, err)
@@ -380,6 +497,86 @@ func TestAntigravityOverwriteKeepsBrain(t *testing.T) {
 	}
 	if b, err := os.ReadFile(keep); err != nil || string(b) != "unrelated artifact" {
 		t.Fatalf("lost brain artifact: %q %v", b, err)
+	}
+}
+
+func TestAntigravityOverwriteRetiresAbsentArtifacts(t *testing.T) {
+	home, cfg := fixtureHost(t, "antigravity")
+	id := seedAntigravityFixture(t, home, home).sessionID
+	owner := fixtureSession(t, cfg, id)
+	root := filepath.Dir(owner.Database)
+	db := filepath.Join(root, "conversations", id+".db")
+	logs := filepath.Join(root, "brain", id, ".system_generated", "logs")
+	full := filepath.Join(logs, "transcript_full.jsonl")
+	short := filepath.Join(logs, "transcript.jsonl")
+	keep := filepath.Join(logs, "unrelated.log")
+	putFixture(t, keep, "keep me")
+	read := func(p string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	oldDB, oldLog := read(db), read(full)
+	rec, err := backup.ExportSession(cfg, cfg.Harnesses[0], owner, backup.ExportOptions{IncludeNative: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-01-02T03:04:05Z","content":"replacement"}` + "\n"
+	rec.Messages = canonical(id, "antigravity", home).Messages
+	rec.Native.Files = []backup.NativeFile{{Path: "transcript.jsonl", ContentBase64: base64.StdEncoding.EncodeToString([]byte(replacement))}}
+	restore := func(dry bool) backup.ImportResult {
+		return backup.ImportSession(cfg, rec, []session.Session{owner}, backup.ImportOptions{Conflict: backup.ConflictOverwrite, DryRun: dry})
+	}
+	unchanged := func() {
+		t.Helper()
+		if !bytes.Equal(read(db), oldDB) || !bytes.Equal(read(full), oldLog) || string(read(keep)) != "keep me" {
+			t.Fatal("lost original files")
+		}
+		if _, err := os.Stat(short); !os.IsNotExist(err) {
+			t.Fatalf("published new transcript: %v", err)
+		}
+	}
+	if r := restore(true); r.Status != "would_overwrite" {
+		t.Fatal(r)
+	}
+	unchanged()
+	putFixture(t, db+"-wal", "in use")
+	if r := restore(false); r.Status != "error" || !strings.Contains(r.Error, "close Antigravity") {
+		t.Fatalf("ignored sidecar: %+v", r)
+	}
+	if err := os.Remove(db + "-wal"); err != nil {
+		t.Fatal(err)
+	}
+	unchanged()
+	metaPath := axdir.StatePath("meta", id+".json")
+	if err := os.MkdirAll(metaPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if r := restore(false); r.Status != "error" || !strings.Contains(r.Error, "meta") {
+		t.Fatalf("expected late failure: %+v", r)
+	}
+	unchanged()
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	if r := restore(false); r.Status != "overwritten" {
+		t.Fatal(r)
+	}
+	for _, p := range []string{db, full} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("stale artifact %s: %v", p, err)
+		}
+	}
+	fresh := fixtureSession(t, cfg, id)
+	if fresh.File != short || string(read(short)) != replacement || string(read(keep)) != "keep me" {
+		t.Fatalf("wrong transcript or lost sibling: %+v", fresh)
+	}
+	roundTrip, err := backup.ExportSession(cfg, cfg.Harnesses[0], fresh, backup.ExportOptions{IncludeNative: true})
+	if err != nil || len(roundTrip.Messages) != 1 || roundTrip.Messages[0].Parts[0].Text != "replacement" || len(roundTrip.Native.Files) != 1 {
+		t.Fatalf("prior conversation still authoritative: %+v %v", roundTrip.Messages, err)
 	}
 }
 

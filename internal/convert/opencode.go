@@ -18,16 +18,20 @@ import (
 type openCodePartRow struct {
 	Type      string `json:"type"`
 	Text      string `json:"text"`
+	MIME      string `json:"mime"`
+	URL       string `json:"url"`
+	Filename  string `json:"filename"`
 	Tool      string `json:"tool"`
 	CallID    string `json:"callID"`
 	Synthetic bool   `json:"synthetic"`
 	State     struct {
-		Status string          `json:"status"`
-		Title  string          `json:"title"`
-		Input  json.RawMessage `json:"input"`
-		Output string          `json:"output"`
-		Error  string          `json:"error"`
-		Time   struct {
+		Status      string            `json:"status"`
+		Title       string            `json:"title"`
+		Input       json.RawMessage   `json:"input"`
+		Output      string            `json:"output"`
+		Error       string            `json:"error"`
+		Attachments []openCodePartRow `json:"attachments"`
+		Time        struct {
 			Start int64 `json:"start"`
 			End   int64 `json:"end"`
 		} `json:"time"`
@@ -35,16 +39,13 @@ type openCodePartRow struct {
 }
 
 type openCodeMsgData struct {
-	Role    string          `json:"role,omitempty"`
-	Text    string          `json:"text,omitempty"`
-	ModelID string          `json:"modelID,omitempty"`
-	Model   json.RawMessage `json:"model,omitempty"`
-	Finish  string          `json:"finish,omitempty"`
-	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content,omitempty"`
-	Time struct {
+	Role    string            `json:"role,omitempty"`
+	Text    string            `json:"text,omitempty"`
+	ModelID string            `json:"modelID,omitempty"`
+	Model   json.RawMessage   `json:"model,omitempty"`
+	Finish  string            `json:"finish,omitempty"`
+	Content []openCodePartRow `json:"content,omitempty"`
+	Time    struct {
 		Created   int64 `json:"created,omitempty"`
 		Completed int64 `json:"completed,omitempty"`
 	} `json:"time,omitempty"`
@@ -181,9 +182,6 @@ func (c *Conversation) readOpenCodeTable(db *sql.Tx, v2 bool) error {
 		if p.Type == "" {
 			p.Type = pType
 		}
-		if p.Synthetic {
-			continue
-		}
 		partsByMsg[mid] = append(partsByMsg[mid], p)
 	}
 	if err := pRows.Err(); err != nil {
@@ -202,36 +200,32 @@ func (c *Conversation) readOpenCodeTable(db *sql.Tx, v2 bool) error {
 			at = time.UnixMilli(md.Time.Created).UTC()
 		}
 		parts := partsByMsg[mr.id]
-		if mr.role == "user" {
-			var outParts []Part
-			for _, p := range parts {
-				if p.Type == "text" && p.Text != "" {
-					outParts = append(outParts, Part{Kind: "text", Text: p.Text})
-				}
-			}
-			if len(outParts) == 0 && md.Text != "" {
-				outParts = append(outParts, Part{Kind: "text", Text: md.Text})
-			}
-			if len(outParts) > 0 {
-				c.Messages = append(c.Messages, Message{Role: "user", Time: at, Parts: outParts})
-			}
-			continue
+		if len(parts) == 0 {
+			parts = md.Content
 		}
-
-		model := cmp.Or(md.ModelID, openCodeModelID(md.Model))
-		var assistantParts []Part
+		msg := Message{Role: mr.role, Time: at}
+		if mr.role == "assistant" {
+			msg.Model = cmp.Or(md.ModelID, openCodeModelID(md.Model))
+		}
 		var toolResults []Message
-		for idx, p := range parts {
-			switch p.Type {
-			case "text":
+		hasText := false
+		for idx := range parts {
+			p := &parts[idx]
+			if p.Synthetic {
+				c.Losses["OpenCode synthetic content: "+p.Type]++
+				continue
+			}
+			switch {
+			case p.Type == "text":
 				if p.Text != "" {
-					assistantParts = append(assistantParts, Part{Kind: "text", Text: p.Text})
+					msg.Parts = append(msg.Parts, Part{Kind: "text", Text: p.Text})
+					hasText = true
 				}
-			case "tool":
+			case p.Type == "tool" && mr.role == "assistant":
 				callID := cmp.Or(strings.TrimSpace(p.CallID), fmt.Sprintf("oc_%s_%d", mr.id, idx))
 				toolName := cmp.Or(strings.TrimSpace(p.Tool), "tool")
 				args := normalizeJSONObject(p.State.Input)
-				assistantParts = append(assistantParts, Part{
+				msg.Parts = append(msg.Parts, Part{
 					Kind:      "call",
 					ID:        callID,
 					Name:      toolName,
@@ -244,43 +238,63 @@ func (c *Conversation) readOpenCodeTable(db *sql.Tx, v2 bool) error {
 					outText = p.State.Error
 				}
 				// Always pair completed/errored tool calls (or any call with output) with a tool result.
-				if status != "pending" && status != "running" || outText != "" {
+				if status != "pending" && status != "running" || outText != "" || len(p.State.Attachments) != 0 {
 					resAt := at
 					if p.State.Time.End > 0 {
 						resAt = time.UnixMilli(p.State.Time.End).UTC()
 					}
-					toolResults = append(toolResults, Message{
-						Role:   "tool",
-						CallID: callID,
-						Tool:   toolName,
-						Error:  isErr,
-						Time:   resAt,
-						Parts:  []Part{{Kind: "text", Text: outText}},
-					})
+					result := Message{Role: "tool", CallID: callID, Tool: toolName, Error: isErr, Time: resAt, Parts: []Part{{Kind: "text", Text: outText}}}
+					for i := range p.State.Attachments {
+						c.appendOpenCodeAttachment(&result, &p.State.Attachments[i])
+					}
+					toolResults = append(toolResults, result)
 				}
+			default:
+				c.appendOpenCodeAttachment(&msg, p)
 			}
 		}
-		if len(parts) == 0 {
-			for _, item := range md.Content {
-				if item.Type == "text" && item.Text != "" {
-					assistantParts = append(assistantParts, Part{Kind: "text", Text: item.Text})
-				}
-			}
-			if len(assistantParts) == 0 && md.Error != nil && md.Error.Message != "" {
-				assistantParts = append(assistantParts, Part{Kind: "text", Text: "OpenCode error: " + md.Error.Message})
-			}
+		if mr.role == "user" && !hasText && md.Text != "" {
+			msg.Parts = append(msg.Parts, Part{Kind: "text", Text: md.Text})
 		}
-		if len(assistantParts) > 0 {
-			c.Messages = append(c.Messages, Message{
-				Role:  "assistant",
-				Model: model,
-				Time:  at,
-				Parts: assistantParts,
-			})
+		if mr.role == "assistant" && len(msg.Parts) == 0 && md.Error != nil && md.Error.Message != "" {
+			msg.Parts = append(msg.Parts, Part{Kind: "text", Text: "OpenCode error: " + md.Error.Message})
+		}
+		if len(msg.Parts) > 0 {
+			c.Messages = append(c.Messages, msg)
 		}
 		c.Messages = append(c.Messages, toolResults...)
 	}
 	return nil
+}
+
+// Keep embedded bytes and portable URLs. Never read a file:// reference
+// from the exporting host or silently discard an unrepresentable part.
+func (c *Conversation) appendOpenCodeAttachment(msg *Message, p *openCodePartRow) {
+	if p.Type == "file" || p.Type == "image" {
+		image := Part{Kind: "image", Name: p.Filename, MIME: p.MIME, URL: p.URL}
+		if raw, inline := strings.CutPrefix(p.URL, "data:"); inline {
+			if mime, data, ok := strings.Cut(raw, ";base64,"); ok {
+				image.MIME, image.Data, image.URL = mime, data, ""
+			}
+		}
+		if strings.HasPrefix(image.MIME, "image/") && validateImage(image) == nil {
+			msg.Parts = append(msg.Parts, image)
+			return
+		}
+	}
+	c.Losses["OpenCode content: "+p.Type]++
+}
+
+func openCodeImage(p Part) map[string]string {
+	url := p.URL
+	if url == "" {
+		url = "data:" + p.MIME + ";base64," + p.Data
+	}
+	file := map[string]string{"type": "file", "mime": cmp.Or(p.MIME, "image/*"), "url": url}
+	if p.Name != "" {
+		file["filename"] = p.Name
+	}
+	return file
 }
 
 func normalizeJSONObject(raw json.RawMessage) json.RawMessage {
@@ -378,17 +392,26 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 					return result, err
 				}
 				parts = append(parts, encodedPart{pType: "text", data: raw})
+			case "image":
+				raw, err := json.Marshal(openCodeImage(p))
+				if err != nil {
+					return result, err
+				}
+				parts = append(parts, encodedPart{pType: "file", data: raw})
 			case "call":
 				hasCalls = true
 				tr, hasRes := toolByCall[p.ID]
 				status := "completed"
 				var outText, errText string
+				var attachments []map[string]string
 				endMS := ms
 				if hasRes {
 					var resTexts []string
 					for _, rp := range tr.Parts {
 						if rp.Kind == "text" {
 							resTexts = append(resTexts, rp.Text)
+						} else if rp.Kind == "image" && !tr.Error {
+							attachments = append(attachments, openCodeImage(rp))
 						} else {
 							c.Losses["OpenCode tool content: "+rp.Kind]++
 						}
@@ -404,19 +427,18 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 						endMS = tr.Time.UnixMilli()
 					}
 				}
-				partObj := map[string]any{
-					"type":   "tool",
-					"tool":   p.Name,
-					"callID": p.ID,
-					"state": map[string]any{
-						"status": status,
-						"title":  p.Name,
-						"input":  normalizeJSONObject(p.Arguments),
-						"output": outText,
-						"error":  errText,
-						"time":   map[string]int64{"start": ms, "end": endMS},
-					},
+				state := map[string]any{
+					"status": status,
+					"title":  p.Name,
+					"input":  normalizeJSONObject(p.Arguments),
+					"output": outText,
+					"error":  errText,
+					"time":   map[string]int64{"start": ms, "end": endMS},
 				}
+				if len(attachments) > 0 {
+					state["attachments"] = attachments
+				}
+				partObj := map[string]any{"type": "tool", "tool": p.Name, "callID": p.ID, "state": state}
 				raw, err := json.Marshal(partObj)
 				if err != nil {
 					return result, err
