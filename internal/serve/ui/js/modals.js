@@ -3,6 +3,7 @@ import { canActOnLocation, locSelection, locationControls, locationMuxName, loca
 import { activateLocationEnter, availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderMobileFilterBar, renderNavbar, renderSessionsToolbar, resumeSession } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 import { actionPending, renderProgress, runAction } from "./actions.js";
+import { mountMermaidSVG } from "./diagrams.js";
 
 // --- Modals (Help, Columns, Settings, New Session, Move Target, Rename, Tags, Create Location, Confirm) ---
 let modalInvoker;
@@ -2031,7 +2032,9 @@ export function openLocationActionsModal(rowIdx) {
 export { openSettingsModal, renderSettingsModal, refreshSettingsConnections } from "./settings.js";
 
 export function openMediaLightbox(items, index = 0) {
-  const list = Array.isArray(items) ? items.filter((it) => it && it.src) : [];
+  const list = Array.isArray(items)
+    ? items.filter((it) => it && (it.src || (it.kind === "mermaid" && it.svg)))
+    : [];
   if (!list.length) return;
   const idx = Math.max(0, Math.min(list.length - 1, index));
   S.modal = { type: "media", items: list, index: idx };
@@ -2051,10 +2054,13 @@ export function renderMediaLightbox() {
   const item = m.items[m.index];
   if (!item) return;
   const multi = m.items.length > 1;
-  const sub = multi ? `${m.index + 1} / ${m.items.length}` : (item.kind || "media");
+  const isMermaid = item.kind === "mermaid";
+  const sub = multi ? `${m.index + 1} / ${m.items.length}` : (isMermaid ? "mermaid" : (item.kind || "media"));
 
   let stageHTML = "";
-  if (item.kind === "video") {
+  if (isMermaid) {
+    stageHTML = `<div class="lb-svg-wrap" data-mermaid-lightbox="1"></div>`;
+  } else if (item.kind === "video") {
     stageHTML = `<video class="lb-video" src="${esc(item.src)}" controls autoplay playsinline></video>`;
   } else if (item.kind === "audio") {
     stageHTML = `<audio class="lb-audio" src="${esc(item.src)}" controls autoplay></audio>`;
@@ -2066,21 +2072,26 @@ export function renderMediaLightbox() {
 
   const photo = item.kind === "image";
   const preview = photo && item.thumbnail ? `<img class="lb-preview" src="${esc(item.thumbnail)}" alt="">` : "";
-  const body = `<div class="lb-stage">${preview}${stageHTML}</div>
+  const stageCls = isMermaid ? "lb-stage lb-stage-svg" : "lb-stage";
+  const body = `<div class="${stageCls}">${preview}${stageHTML}</div>
     <div id="lb-status" class="ax-busy" role="status"${photo ? "" : " hidden"}>Loading original…</div>
     ${item.path ? `<div class="lb-path-row"><code class="set-file-path">${esc(item.path)}</code></div>` : ""}`;
 
   const navBtns = multi
     ? `<button type="button" class="term-btn sm ghost" id="lb-prev" title="Previous (←)">‹ Prev</button><button type="button" class="term-btn sm ghost" id="lb-next" title="Next (→)">Next ›</button>`
     : "";
-  const copyBtn = item.path
-    ? `<button type="button" class="term-btn sm ghost" id="lb-copy" title="Copy file path">Copy path</button>`
-    : "";
+  const copyBtn = isMermaid && item.source
+    ? `<button type="button" class="term-btn sm ghost" id="lb-copy" title="Copy Mermaid source">Copy source</button>`
+    : (item.path
+      ? `<button type="button" class="term-btn sm ghost" id="lb-copy" title="Copy file path">Copy path</button>`
+      : "");
   // A standalone iOS window has no browser Back control. Never navigate it
   // to a raw file, including when a transfer fails or is still pending.
-  const openBtn = !installedApp && !isMobile()
+  const openBtn = !isMermaid && !installedApp && !isMobile()
     ? `<a class="term-btn sm ghost" href="${esc(item.src)}" target="_blank" rel="noopener noreferrer">Open raw</a>` : "";
-  const zoom = photo ? `<button type="button" class="term-btn sm ghost" id="lb-zoom" aria-pressed="false" disabled>Actual size</button>` : "";
+  const zoom = photo
+    ? `<button type="button" class="term-btn sm ghost" id="lb-zoom" aria-pressed="false" disabled>Actual size</button>`
+    : (isMermaid ? `<button type="button" class="term-btn sm ghost" id="lb-zoom" aria-pressed="false">Actual size</button>` : "");
   const actions = `${navBtns}${copyBtn}${openBtn}${zoom}<button type="button" class="term-btn sm ghost" id="lb-retry" hidden>Retry</button><button type="button" class="term-btn sm" id="lb-close">Done</button>`;
 
   const foot = multi
@@ -2094,6 +2105,13 @@ export function renderMediaLightbox() {
   const status = $("lb-status");
   const retry = $("lb-retry");
   const zoomBtn = $("lb-zoom");
+  const bindZoom = () => {
+    zoomBtn?.addEventListener("click", () => {
+      const full = stage.classList.toggle("lb-actual");
+      zoomBtn.textContent = full ? "Fit" : "Actual size";
+      zoomBtn.setAttribute("aria-pressed", String(full));
+    });
+  };
   const unavailable = () => {
     if (!stage.isConnected) return;
     status.hidden = false;
@@ -2103,7 +2121,11 @@ export function renderMediaLightbox() {
     if (original) original.hidden = true;
     if (zoomBtn) zoomBtn.disabled = true;
   };
-  if (original) {
+  if (isMermaid) {
+    const svgWrap = stage.querySelector(".lb-svg-wrap");
+    mountMermaidSVG(svgWrap, item.svg, item.baseId, item);
+    bindZoom();
+  } else if (original) {
     const loaded = () => {
       if (!stage.isConnected) return;
       stage.querySelector(".lb-preview")?.remove();
@@ -2114,11 +2136,7 @@ export function renderMediaLightbox() {
     original.addEventListener("load", loaded);
     original.addEventListener("error", unavailable);
     if (original.complete) (original.naturalWidth ? loaded : unavailable)();
-    zoomBtn.addEventListener("click", () => {
-      const full = stage.classList.toggle("lb-actual");
-      zoomBtn.textContent = full ? "Fit" : "Actual size";
-      zoomBtn.setAttribute("aria-pressed", String(full));
-    });
+    bindZoom();
   } else {
     stage.querySelector("video,audio")?.addEventListener("error", unavailable);
   }
@@ -2127,8 +2145,9 @@ export function renderMediaLightbox() {
   $("lb-next")?.addEventListener("click", () => stepMediaLightbox(1));
   $("lb-copy")?.addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(item.path);
-      flash(`copied ${item.path}`);
+      const text = isMermaid ? (item.source || "") : (item.path || "");
+      await navigator.clipboard.writeText(text);
+      flash(isMermaid ? "copied Mermaid source" : `copied ${item.path}`);
     } catch {
       flash("copy failed", true);
     }

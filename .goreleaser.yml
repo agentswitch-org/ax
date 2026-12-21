@@ -44,6 +44,7 @@ archives:
       - LICENSE
       - THIRD-PARTY-NOTICES
       - internal/serve/ui/vendor/LICENSE.xterm
+      - internal/serve/ui/vendor/LICENSE.mermaid
 
 nfpms:
   - id: ax
@@ -69,6 +70,8 @@ nfpms:
         dst: /usr/share/doc/ax/THIRD-PARTY-NOTICES
       - src: internal/serve/ui/vendor/LICENSE.xterm
         dst: /usr/share/doc/ax/LICENSE.xterm
+      - src: internal/serve/ui/vendor/LICENSE.mermaid
+        dst: /usr/share/doc/ax/LICENSE.mermaid
       - src: integrations/tmux/ax.tmux
         dst: /usr/share/doc/ax/ax.tmux
       - src: integrations/herdr/navigation.lua

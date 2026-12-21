@@ -3,6 +3,7 @@ import { acceptSnapshot, boot, connectSSE, scheduleLiveRecompute } from "./event
 import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { availableLocGroups, buildLocationRows, canActOnLocation, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML, syncTargetArchive } from "./target.js";
+import { applyMermaidTheme, hydrateMermaid } from "./diagrams.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 // --- Sessions Filtering, Sorting & Grouping ---
@@ -1374,6 +1375,11 @@ export function renderPreview() {
     bodyHost._lastHTML = turnsHTML;
     bodyHost.innerHTML = turnsHTML;
     bodyHost.querySelector("[data-preview-retry]")?.addEventListener("click", () => loadPreview(currentSession(), true));
+    hydrateMermaid(bodyHost, {
+      scrollEl: sc,
+      scopeId: `pv:${sessionKey(s)}`,
+      isPinnedBottom: () => !q && sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 24,
+    });
   }
 
   if (q) {
@@ -2097,6 +2103,7 @@ export function selectThemeProfile(id, persist = true) {
   applyResolvedTheme();
   saveWebThemePref(persist);
   applyTermTheme();
+  applyMermaidTheme();
   renderNavbar();
   if (S.target) renderTargetBar();
 }
@@ -2131,6 +2138,7 @@ export function setThemeAutoMode(enabled, opts = {}, persist = true) {
   applyResolvedTheme();
   saveWebThemePref(persist);
   applyTermTheme();
+  applyMermaidTheme();
   renderNavbar();
   if (S.target) renderTargetBar();
 }
@@ -2149,6 +2157,7 @@ export function setThemeRandomMode(enabled, persist = true) {
   applyResolvedTheme();
   saveWebThemePref(persist);
   applyTermTheme();
+  applyMermaidTheme();
   renderNavbar();
   if (S.target) renderTargetBar();
 }
@@ -2159,6 +2168,7 @@ export function rollRandomTheme() {
   pickRandomBuiltInTheme(S.webTheme?.profiles || [], current?.id || "", S.themeAuto);
   applyResolvedTheme();
   applyTermTheme();
+  applyMermaidTheme();
   renderNavbar();
   if (S.target) renderTargetBar();
 }

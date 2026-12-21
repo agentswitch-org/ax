@@ -5,6 +5,7 @@ Full license texts ship with each Go module in the module cache.
 
 Go dependencies are listed in go.mod (github.com/agentswitch-org/ax).
 The xterm.js license is included in internal/serve/ui/vendor/LICENSE.xterm.
+The mermaid license is included in internal/serve/ui/vendor/LICENSE.mermaid.
 
 --------------------------------------------------------------------------------
 

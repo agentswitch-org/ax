@@ -877,3 +877,247 @@ test("installed app restores explicit choices without pinning server defaults or
   assert.equal(browser.S.themeAuto, false);
   assert.equal(browser.S.themeId, "light");
 });
+
+function mockClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add(...names) { for (const n of names) set.add(n); },
+    remove(...names) { for (const n of names) set.delete(n); },
+    toggle(n, force) {
+      const next = force !== undefined ? !!force : !set.has(n);
+      if (next) set.add(n); else set.delete(n);
+      return next;
+    },
+    contains(n) { return set.has(n); },
+  };
+}
+
+function mockMermaidBlock(source, closed = true, hasSearchHit = false) {
+  const b64 = Buffer.from(source, "utf8").toString("base64");
+  const props = new Map();
+  const stage = {
+    hidden: true,
+    _svgMarkup: "",
+    style: { setProperty(k, v) { props.set(k, v); }, getPropertyValue: k => props.get(k) || "" },
+    replaceChildren() { this._svgMarkup = ""; },
+  };
+  const srcEl = { hidden: false };
+  const errEl = { hidden: true, textContent: "" };
+  const toggleBtn = { hidden: true, textContent: "Source", attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
+  const expandBtn = { hidden: true };
+  const block = {
+    isConnected: true,
+    dataset: { mermaid: "1", mermaidClosed: closed ? "1" : "0", mermaidB64: b64 },
+    classList: mockClassList(["md-code-block", "md-mermaid-block", ...(closed ? [] : ["is-streaming"])]),
+    querySelector(sel) {
+      if (sel === ".md-mermaid-stage") return stage;
+      if (sel === ".md-mermaid-src") return srcEl;
+      if (sel === ".md-mermaid-err") return errEl;
+      if (sel === "[data-mermaid-toggle]") return toggleBtn;
+      if (sel === "[data-mermaid-expand]") return expandBtn;
+      if (sel === "pre mark.pv-hit") return hasSearchHit ? {} : null;
+      return null;
+    },
+    closest() { return null; },
+    stage, srcEl, errEl, toggleBtn, expandBtn,
+  };
+  return block;
+}
+
+test("markdown renders closed, unclosed streaming, tilde, and list-indented mermaid fences safely", async () => {
+  await import("./ui/markdown.js");
+  const { renderMarkdown } = await import("./ui/js/state.js");
+
+  const closed = renderMarkdown("```mermaid\ngraph TD\n  A[<script>alert(1)</script>] --> B\n```");
+  assert.match(closed, /class="md-code-block md-mermaid-block"/);
+  assert.match(closed, /data-mermaid="1" data-mermaid-closed="1"/);
+  assert.match(closed, /data-mermaid-toggle="1"/);
+  assert.match(closed, /data-mermaid-expand="1"/);
+  assert.match(closed, /data-copy-b64="/);
+  assert.match(closed, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(closed, /<script>/);
+
+  const streaming = renderMarkdown("```mermaid\ngraph LR\n  A --> B");
+  assert.match(streaming, /is-streaming/);
+  assert.match(streaming, /data-mermaid-closed="0"/);
+  assert.match(streaming, /streaming…/);
+
+  const tilde = renderMarkdown("~~~mermaid\nsequenceDiagram\n  A->>B: ping\n~~~");
+  assert.match(tilde, /data-mermaid="1" data-mermaid-closed="1"/);
+
+  const inList = renderMarkdown("- Step one\n  ```mermaid\n  stateDiagram-v2\n    [*] --> Ready\n  ```\n- Step two");
+  assert.match(inList, /<ul class="md-list">[\s\S]*data-mermaid="1" data-mermaid-closed="1"[\s\S]*<\/ul>/);
+
+  const unclosedInList = renderMarkdown("1. Draft\n   ```mermaid\n   graph TD\n     X --> Y");
+  assert.match(unclosedInList, /<ol class="md-list">[\s\S]*data-mermaid-closed="0"[\s\S]*<\/ol>/);
+});
+
+test("mermaid hydration skips streaming blocks, caches by (source, theme), preserves Source toggle, and degrades cleanly on syntax error", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const diagrams = await import("./ui/js/diagrams.js");
+  const prevTheme = S.theme;
+  const prevWebTheme = S.webTheme;
+  t.after(() => {
+    diagrams.setMermaidEngineForTest(null);
+    diagrams.clearMermaidCacheForTest();
+    S.theme = prevTheme;
+    S.webTheme = prevWebTheme;
+  });
+
+  diagrams.clearMermaidCacheForTest();
+  S.webTheme = null;
+  S.theme = "dark";
+
+  const initCalls = [];
+  const renderCalls = [];
+  diagrams.setMermaidEngineForTest({
+    initialize(cfg) { initCalls.push(cfg); },
+    async render(id, code) {
+      renderCalls.push({ id, code });
+      if (code.includes("INVALID")) throw new Error("Syntax error in text\n  line 2 details");
+      return { svg: `<svg id="${id}" viewBox="0 0 420 180"><g><text>ok</text></g></svg>` };
+    },
+  });
+
+  const streamingBlock = mockMermaidBlock("graph TD\n  A --> B", false);
+  const validBlock = mockMermaidBlock("graph TD\n  A --> B", true);
+  const badBlock = mockMermaidBlock("graph TD\n  INVALID", true);
+  const root = { id: "pv-body-host", querySelectorAll: () => [streamingBlock, validBlock, badBlock] };
+
+  await Promise.all(diagrams.hydrateMermaid(root, { scopeId: "pv:test" }));
+
+  // Streaming block never invokes Mermaid.
+  assert.equal(renderCalls.length, 2);
+  assert.equal(streamingBlock.stage.hidden, true);
+  assert.equal(streamingBlock.srcEl.hidden, false);
+
+  // Security config enforced.
+  assert.equal(initCalls.length, 1);
+  assert.equal(initCalls[0].startOnLoad, false);
+  assert.equal(initCalls[0].securityLevel, "strict");
+  assert.equal(initCalls[0].suppressErrorRendering, true);
+  assert.equal(initCalls[0].theme, "base");
+  assert.equal(initCalls[0].themeVariables.darkMode, true);
+
+  // Valid block hydrated with SVG and controls shown.
+  assert.equal(validBlock.stage.hidden, false);
+  assert.equal(validBlock.srcEl.hidden, true);
+  assert.equal(validBlock.toggleBtn.hidden, false);
+  assert.equal(validBlock.toggleBtn.textContent, "Source");
+  assert.equal(validBlock.expandBtn.hidden, false);
+  assert.match(validBlock.stage._svgMarkup, /<svg id="ax-mmd-1-i\d+"/);
+
+  // Invalid syntax block shows concise inline error and preserves source.
+  assert.equal(badBlock.classList.contains("is-error"), true);
+  assert.equal(badBlock.errEl.hidden, false);
+  assert.equal(badBlock.errEl.textContent, "Syntax error in text");
+  assert.equal(badBlock.srcEl.hidden, false);
+  assert.equal(badBlock.stage.hidden, true);
+  assert.equal(badBlock.toggleBtn.hidden, true);
+  assert.equal(badBlock.expandBtn.hidden, true);
+
+  // Toggle valid block to Source and verify redraw hits cache synchronously while preserving Source view.
+  diagrams.toggleMermaidBlockView(validBlock);
+  assert.equal(validBlock.stage.hidden, true);
+  assert.equal(validBlock.srcEl.hidden, false);
+  assert.equal(validBlock.toggleBtn.textContent, "Diagram");
+  assert.equal(validBlock.toggleBtn.attrs["aria-pressed"], "true");
+
+  const redrawnValid = mockMermaidBlock("graph TD\n  A --> B", true);
+  const pendingCacheHit = diagrams.hydrateMermaid({ id: "pv-body-host", querySelectorAll: () => [redrawnValid] }, { scopeId: "pv:test" });
+  assert.equal(pendingCacheHit.length, 0);
+  assert.equal(renderCalls.length, 2);
+  assert.equal(redrawnValid.stage.hidden, true);
+  assert.equal(redrawnValid.srcEl.hidden, false);
+  assert.equal(redrawnValid.toggleBtn.textContent, "Diagram");
+
+  // Switching theme triggers one re-render with darkMode: false, and switching back hits dark cache.
+  S.theme = "light";
+  await Promise.all(diagrams.hydrateMermaid({ id: "pv-body-host", querySelectorAll: () => [redrawnValid] }, { scopeId: "pv:test" }));
+  assert.equal(renderCalls.length, 3);
+  assert.equal(initCalls.at(-1).themeVariables.darkMode, false);
+  assert.equal(redrawnValid.toggleBtn.textContent, "Diagram");
+
+  S.theme = "dark";
+  const backToDark = diagrams.hydrateMermaid({ id: "pv-body-host", querySelectorAll: () => [redrawnValid] }, { scopeId: "pv:test" });
+  assert.equal(backToDark.length, 0);
+  assert.equal(renderCalls.length, 3);
+});
+
+test("mermaid SVG sanitizer strips scripts, inline handlers, javascript: links, and remote fetches while keeping internal markers", async () => {
+  const { sanitizeMermaidSVG } = await import("./ui/js/diagrams.js");
+  const hostile = `<svg id="ax-mmd-9" viewBox="0 0 300 120" onload="alert(1)">` +
+    `<style>@import url("https://evil.example/a.css"); .edge { marker-end: url(#ax-mmd-9-arrow); background: url(https://evil.example/px.png); }</style>` +
+    `<script>alert(1)</script><iframe src="https://evil.example"></iframe>` +
+    `<image href="https://evil.example/track.png" width="10" height="10"/>` +
+    `<a href="javascript:alert(1)" onclick="evil()" target="_blank"><rect width="20" height="20" onerror="evil()"/></a>` +
+    `<a xlink:href="JavaScript:alert(2)"><text>click</text></a>` +
+    `<a href="https://docs.example.org"><text>safe</text></a>` +
+    `<path d="M0 0 L10 10" marker-end="url(#ax-mmd-9-arrow)"/>` +
+    `</svg>`;
+  const res = sanitizeMermaidSVG(hostile);
+  assert.equal(res.width, 300);
+  assert.equal(res.height, 120);
+  assert.equal(res.baseId, "ax-mmd-9");
+  assert.doesNotMatch(res.svg, /<script|<iframe|onload=|onclick=|onerror=|javascript:|@import|evil\.example|target="_blank"/i);
+  assert.match(res.svg, /url\(#ax-mmd-9-arrow\)/);
+  assert.match(res.svg, /href="https:\/\/docs\.example\.org"/);
+});
+
+test("mermaid lightbox mode opens without target=_blank and supports Fit/Actual size zoom and Copy source", async t => {
+  const { S, MOBILE_MQ } = await import("./ui/js/state.js");
+  const { openMediaLightbox } = await import("./ui/js/modals.js");
+  const oldModal = S.modal;
+  const oldMobile = MOBILE_MQ.matches;
+  t.after(() => { S.modal = oldModal; MOBILE_MQ.matches = oldMobile; });
+
+  MOBILE_MQ.matches = false;
+  const controls = {};
+  function element(key) {
+    if (!controls[key]) {
+      const attrs = {};
+      const props = new Map();
+      controls[key] = {
+        isConnected: true,
+        classList: mockClassList(),
+        style: { setProperty(k, v) { props.set(k, v); } },
+        focus() {},
+        setAttribute(k, v) { attrs[k] = v; },
+        getAttribute(k) { return attrs[k]; },
+        addEventListener(k, f) { this[k] = f; },
+        querySelector: element,
+      };
+    }
+    return controls[key];
+  }
+  t.mock.method(document, "getElementById", element);
+
+  openMediaLightbox([{
+    kind: "mermaid",
+    svg: '<svg id="ax-mmd-7" viewBox="0 0 640 320"><rect width="640" height="320"/></svg>',
+    width: 640,
+    height: 320,
+    baseId: "ax-mmd-7",
+    source: "graph TD\n  A --> B",
+    name: "Mermaid diagram",
+  }]);
+
+  const html = element("modal-backdrop").innerHTML;
+  assert.match(html, /lb-stage-svg/);
+  assert.match(html, /data-mermaid-lightbox="1"/);
+  assert.match(html, /id="lb-copy"[^>]*>Copy source</);
+  assert.match(html, /id="lb-zoom"[^>]*aria-pressed="false">Actual size</);
+  assert.doesNotMatch(html, /id="lb-zoom"[^>]*disabled/);
+  assert.doesNotMatch(html, /target="_blank"|Open raw/);
+  assert.match(element(".lb-svg-wrap")._svgMarkup, /<svg id="ax-mmd-7-i\d+"/);
+
+  element("lb-zoom").click();
+  assert.equal(element(".lb-stage").classList.contains("lb-actual"), true);
+  assert.equal(element("lb-zoom").textContent, "Fit");
+  assert.equal(element("lb-zoom").getAttribute("aria-pressed"), "true");
+
+  element("lb-zoom").click();
+  assert.equal(element(".lb-stage").classList.contains("lb-actual"), false);
+  assert.equal(element("lb-zoom").textContent, "Actual size");
+  assert.equal(element("lb-zoom").getAttribute("aria-pressed"), "false");
+});

@@ -413,12 +413,17 @@ func TestChatEntryPointAndVersionedAssets(t *testing.T) {
 	page := get("/s/s1", "", "")
 	markup := page.Body.String()
 	prefix := "/assets/" + embeddedUI().prefix
+	csp := page.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe-eval") {
+		t.Fatalf("unexpected UI CSP header: %q", csp)
+	}
 	if page.Code != 200 || !strings.Contains(markup, "<title>AgentSwitch "+build.Display()+"</title>") ||
 		!strings.Contains(markup, prefix+"js/main.js") || !strings.Contains(markup, prefix+"app.css") ||
-		strings.Contains(markup, "xterm") || strings.Contains(markup, "addon-fit") {
-		t.Fatal("chat entry point missing build, versioned modules, or eagerly loading Terminal")
+		!strings.Contains(markup, prefix+"js/diagrams.js") ||
+		strings.Contains(markup, "xterm") || strings.Contains(markup, "addon-fit") || strings.Contains(markup, "mermaid") {
+		t.Fatal("chat entry point missing build, versioned modules, or eagerly loading heavy vendor assets")
 	}
-	for _, file := range []string{"js/target.js", "js/events.js", "app.css", "xterm.js", "addon-fit.js", "xterm.css"} {
+	for _, file := range []string{"js/target.js", "js/events.js", "js/diagrams.js", "app.css", "xterm.js", "addon-fit.js", "xterm.css", "mermaid.min.js"} {
 		plain := get("/assets/"+file, "identity", "")
 		res := get(prefix+file, "br, gzip", plain.Header().Get("ETag"))
 		if res.Code != 200 || res.Header().Get("Content-Encoding") != "gzip" ||

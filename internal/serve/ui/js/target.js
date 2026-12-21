@@ -5,6 +5,7 @@ import { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } from
 import { runAction } from "./actions.js";
 import { locationMuxName } from "./locations.js";
 import { closeModal, confirmKillSelected, openForkSessionModal, openMoveSessionModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
+import { hydrateMermaid } from "./diagrams.js";
 
 export function xtermTheme() {
   const prof = activeThemeProfile();
@@ -3160,6 +3161,13 @@ export function buildPaneSurfaceDOM(body, pane) {
       det.querySelector(".surf-trace-list").innerHTML = rows();
       sc._traceRows.delete(tk);
     }
+    if (det.open) {
+      hydrateMermaid(det, {
+        scrollEl: sc,
+        scopeId: `trace:${pane.pane_id}`,
+        isPinnedBottom: () => st.stickToBottom !== false && !(st.searchQuery || "").trim(),
+      });
+    }
     if (st.searchQuery.trim()) return syncStickyFromScroll();
     const opened = det.open && !st.openTraces.has(tk);
     if (det.open) {
@@ -4002,6 +4010,11 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   }
   statusEl._rendering = true;
   statusEl.innerHTML = parts.join("");
+  hydrateMermaid(statusEl, {
+    scrollEl: sc,
+    scopeId: `live:${pane.pane_id}`,
+    isPinnedBottom: () => st.stickToBottom !== false && !(st.searchQuery || "").trim(),
+  });
   statusEl._rendering = false;
   if (sc) {
     if (st.stickToBottom !== false && !(st.searchQuery || "").trim()) {
@@ -4220,6 +4233,11 @@ export function renderPaneSurface(pane) {
       turnsEl.replaceChildren(stream);
     }
     patchKeyedList(stream, entries);
+    hydrateMermaid(turnsEl, {
+      scrollEl: sc,
+      scopeId: `pane:${pane.pane_id}`,
+      isPinnedBottom: () => st.stickToBottom !== false && !(st.searchQuery || "").trim(),
+    });
   } else {
     turnsEl.innerHTML = streamHTML;
   }

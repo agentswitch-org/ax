@@ -2,6 +2,7 @@
 import { S, initThemeAndViewport } from "./state.js";
 import { recomputeAndRender } from "./sessions.js";
 import { applyTermTheme, renderTargetCanvas } from "./target.js";
+import { applyMermaidTheme } from "./diagrams.js";
 import { renderSettingsModal } from "./modals.js";
 import { initEvents, boot } from "./events.js";
 
@@ -13,6 +14,7 @@ initThemeAndViewport(
   },
   () => {
     applyTermTheme();
+    applyMermaidTheme();
     if (S.modal?.type === "settings") renderSettingsModal();
   },
 );

@@ -64,6 +64,9 @@ var xtermCSS []byte
 //go:embed ui/vendor/addon-fit.js
 var xtermFitJS []byte
 
+//go:embed ui/vendor/mermaid.min.js
+var mermaidJS []byte
+
 const authCookieName = "ax_session"
 
 // Options configures the HTTP + SSE API server.
@@ -395,6 +398,8 @@ var embeddedUI = sync.OnceValue(func() webBundle {
 	add("xterm.css", "text/css", xtermCSS)
 	add("xterm.js", "application/javascript", xtermJS)
 	add("addon-fit.js", "application/javascript", xtermFitJS)
+	add("mermaid.min.js", "application/javascript", mermaidJS)
+
 	entries, err := uiJSFS.ReadDir("ui/js")
 	if err != nil {
 		panic(err)

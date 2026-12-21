@@ -5,6 +5,8 @@ import { clearActions } from "./actions.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setGroup, setSort, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, schedulePaneUpdate, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, refreshSettingsConnections, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
+import { applyMermaidTheme, collectMermaidLightboxItems, hydrateMermaid, toggleMermaidBlockView } from "./diagrams.js";
+
 
 // --- Pointer Drag Resizing (Sidebar, Split Divider, Columns) ---
 let activeDragEnd = null;
@@ -282,6 +284,7 @@ export function acceptSnapshot(snap, includesArchive) {
   }
   if (S.webThemeSig !== prevThemeSig) {
     applyTermTheme();
+    applyMermaidTheme();
     if (S.modal?.type === "settings") renderSettingsModal();
   }
   if (S.modal?.type === "settings" && JSON.stringify(previousPeers) !== JSON.stringify(snap.peer_status)) {
@@ -545,6 +548,7 @@ export function initEvents() {
   setOnDeferredPrefsReplay((themeChanged) => {
     if (themeChanged) {
       applyTermTheme();
+      applyMermaidTheme();
       if (S.modal?.type === "settings") renderSettingsModal();
     }
     recomputeAndRender();
@@ -1731,7 +1735,52 @@ export function initEvents() {
     if (S.focus !== "preview") { S.focus = "preview"; render(); }
   });
 
+  $("preview-scroll")?.addEventListener("toggle", (ev) => {
+    const det = ev.target;
+    if (det?.open) {
+      const sc = $("preview-scroll");
+      hydrateMermaid(det, {
+        scrollEl: sc,
+        scopeId: `pv:${S.previewKey || "doc"}`,
+        isPinnedBottom: () => sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 24,
+      });
+    }
+  }, true);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const stage = e.target?.closest?.('.md-mermaid-stage[data-mermaid-stage="1"]');
+    if (!stage || e.target.closest("a[href]")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const lb = collectMermaidLightboxItems(stage.closest(".md-mermaid-block"));
+    if (lb) openMediaLightbox(lb.items, lb.index);
+  });
+
   document.addEventListener("click", async (e) => {
+    const mermaidToggle = e.target.closest('.md-mermaid-toggle[data-mermaid-toggle="1"]');
+    if (mermaidToggle) {
+      e.stopPropagation();
+      toggleMermaidBlockView(mermaidToggle.closest(".md-mermaid-block"));
+      return;
+    }
+    const mermaidExpand = e.target.closest('.md-mermaid-expand[data-mermaid-expand="1"]');
+    if (mermaidExpand) {
+      e.stopPropagation();
+      const lb = collectMermaidLightboxItems(mermaidExpand.closest(".md-mermaid-block"));
+      if (lb) openMediaLightbox(lb.items, lb.index);
+      return;
+    }
+    const mermaidStage = e.target.closest('.md-mermaid-stage[data-mermaid-stage="1"]');
+    if (mermaidStage && !e.target.closest("a[href]")) {
+      const sel = typeof window !== "undefined" && window.getSelection ? window.getSelection().toString() : "";
+      if (!sel) {
+        e.stopPropagation();
+        const lb = collectMermaidLightboxItems(mermaidStage.closest(".md-mermaid-block"));
+        if (lb) openMediaLightbox(lb.items, lb.index);
+        return;
+      }
+    }
     const copyBtn = e.target.closest(".chat-code-copy[data-copy-b64]");
     if (copyBtn) {
       e.stopPropagation();

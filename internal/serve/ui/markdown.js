@@ -660,9 +660,36 @@
     return out;
   }
 
-  function renderCodeBlock(codeLines, langRaw, q) {
-    const lang = normalizeLang(langRaw);
+  function renderMermaidBlock(codeLines, q, closed) {
+    const rawCode = codeLines.join("\n");
+    const b64 = base64UTF8(rawCode);
+    const lineCount = codeLines.length;
+    const body = codeLines.map((l) => highlightLine(l, "text", q)).join("\n");
+    const isClosed = closed !== false;
+    const meta = isClosed ? `${lineCount} line${lineCount === 1 ? "" : "s"}` : "streaming…";
+    const cls = isClosed ? "md-code-block md-mermaid-block" : "md-code-block md-mermaid-block is-streaming";
+    return `<div class="${cls}" data-mermaid="1" data-mermaid-closed="${isClosed ? "1" : "0"}" data-mermaid-b64="${b64}">` +
+      `<div class="md-code-bar md-mermaid-bar">` +
+      `<span class="md-code-lang">mermaid</span>` +
+      `<span class="md-code-meta md-mermaid-meta">${meta}</span>` +
+      `<div class="md-mermaid-actions">` +
+      `<button type="button" class="chat-code-copy md-mermaid-toggle" data-mermaid-toggle="1" aria-pressed="false" title="Toggle Mermaid source and diagram" hidden>Source</button>` +
+      `<button type="button" class="chat-code-copy md-mermaid-expand" data-mermaid-expand="1" title="Expand diagram" hidden>Expand</button>` +
+      `<button type="button" class="chat-code-copy" data-copy-b64="${b64}" title="Copy Mermaid source to clipboard">Copy</button>` +
+      `</div>` +
+      `</div>` +
+      `<div class="md-mermaid-err" role="alert" hidden></div>` +
+      `<div class="md-mermaid-stage" data-mermaid-stage="1" tabindex="0" role="button" aria-label="Expand Mermaid diagram" hidden></div>` +
+      `<pre class="md-mermaid-src"><code>${body}</code></pre>` +
+      `</div>`;
+  }
+
+  function renderCodeBlock(codeLines, langRaw, q, closed = true) {
     const label = (langRaw || "").trim().split(/\s+/)[0] || "text";
+    if (label.toLowerCase() === "mermaid") {
+      return renderMermaidBlock(codeLines, q, closed);
+    }
+    const lang = normalizeLang(langRaw);
     const rawCode = codeLines.join("\n");
     const b64 = base64UTF8(rawCode);
     const lineCount = codeLines.length;
@@ -755,8 +782,9 @@
           codeLines.push(lines[i]);
           i++;
         }
-        if (i < n) i++;
-        out.push(renderCodeBlock(codeLines, fence.lang, q));
+        const closed = i < n;
+        if (closed) i++;
+        out.push(renderCodeBlock(codeLines, fence.lang, q, closed));
         continue;
       }
 
@@ -884,8 +912,9 @@
               codeLines.push(rawL.slice(strip));
               i++;
             }
-            if (i < n) i++;
-            listHTML += renderCodeBlock(codeLines, innerFence.lang, q);
+            const closed = i < n;
+            if (closed) i++;
+            listHTML += renderCodeBlock(codeLines, innerFence.lang, q, closed);
             continue;
           }
 
