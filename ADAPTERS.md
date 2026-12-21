@@ -5,7 +5,7 @@ AgentSwitch separates built-in and out-of-tree integrations into two independent
 - **Harness adapters** (`kind = "harness"`): discover Sessions, read preview turns, identify live mux panes, observe turn/permission state, plan launch/resume argv, and optionally apply permission changes natively.
 - **Mux adapters** (`kind = "mux"`): expose Layer-2 Targets and Locations (`inventory`, `focus`, `open`, `place`, `locations`, `readScreen`, `send`, `close`) without knowing anything about individual coding agents.
 
-Built-in harnesses (`claude`, `codex`, `pi`, `opencode`, `grok`, `agy`) and muxes (`tmux`, `zellij`, `herdr`, `herdr-app`, `none`) live inside AgentSwitch as reference implementations. Open-source contributors can build and ship external adapters in any language as standalone executables speaking JSON-RPC 2.0 over stdio.
+Built-in harnesses (`claude`, `codex`, `pi`, `omp`, `opencode`, `grok`, `agy`) and muxes (`tmux`, `zellij`, `herdr`, `herdr-app`, `none`) live inside AgentSwitch as reference implementations. Open-source contributors can build and ship external adapters in any language as standalone executables speaking JSON-RPC 2.0 over stdio.
 
 ## Security Model
 

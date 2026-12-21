@@ -528,6 +528,12 @@ func (a App) sessionWindowsWithInventory(cfg config.Config, sessions []session.S
 	}
 	var matched map[string]mux.Pane
 	return func(s session.Session, exclude string) string {
+		if s.Host == "" && cmp.Or(s.Format, s.Harness) == "omp" {
+			if p, ok := mux.OMPPane(panes, s.ID); ok && p.Target() != exclude && (exclude == "" || p.Locator != exclude) {
+				return p.Target()
+			}
+			return ""
+		}
 		if p, ok := inv.LiveSessions[session.Key(s)]; ok && p.Target() != exclude && (exclude == "" || p.Locator != exclude) {
 			return p.Target()
 		}
@@ -764,7 +770,7 @@ func sessionWindowCommand(h config.Harness, host config.Host, s session.Session,
 		if err := localAttachPreflight(h, s, resumeCmd(h, s, override)); err != nil {
 			return "", "", "", err
 		}
-		cmd, err = nativeWindowCommand(attachArgs(s.ID, override, self()), s.ID)
+		cmd, err = resumeWindowCommand(h, s, override)
 	}
 	if err != nil {
 		return "", "", "", err
@@ -799,6 +805,10 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			}
 		}
 		pane, identified := mux.SessionPane(inventory.Panes, key)
+		omp := s.Host == "" && cmp.Or(s.Format, s.Harness) == "omp"
+		if omp {
+			pane, identified = mux.OMPPane(inventory.Panes, s.ID)
+		}
 		if identified && s.LivePane == "" && s.Host == "" && !pane.SessionVerified {
 			if (pane.ScreenObserved && pane.ScreenThreadID != "" && pane.ScreenThreadID != key) ||
 				(s.Harness != "" && !mux.PaneCmdMayOwnHarnessForConfig(pane, s.Harness, cfg.HarnessNames(), cfg.Harnesses)) {
@@ -821,7 +831,7 @@ func (a App) placeSessions(cfg config.Config, picked, all []session.Session, dst
 			entry := running[key]
 			if locators[key] != "" {
 				for _, candidate := range inventory.Panes {
-					if candidate.Locator == locators[key] && mux.PaneMatchesRegisteredEntry(candidate, entry, s.Harness, cfg.HarnessNames(), cfg.Harnesses) {
+					if !omp && candidate.Locator == locators[key] && mux.PaneMatchesRegisteredEntry(candidate, entry, s.Harness, cfg.HarnessNames(), cfg.Harnesses) {
 						pane, identified = candidate, true
 						break
 					}
@@ -983,6 +993,12 @@ func (a App) Attach(args []string) {
 	byName := harnessByName(cfg.Harnesses)
 	id = resolveIDFromSessions(id, sessions)
 	i := slices.IndexFunc(sessions, func(s session.Session) bool { return s.ID == id })
+	if file := os.Getenv("AX_OMP_RESUME_FILE"); file != "" && os.Getenv("AX_SESSION_ID") == id {
+		if i < 0 || cmp.Or(sessions[i].Format, sessions[i].Harness) != "omp" || sessions[i].File != file {
+			exitf(1, "ax: omp transcript for %q changed before resume", id)
+			return
+		}
+	}
 	if i < 0 {
 		if !yolo && override == nil {
 			if argv, err := a.sshAttachLivePane(cfg, id); err != nil {
@@ -995,6 +1011,17 @@ func (a App) Attach(args []string) {
 					exitFn(1)
 				}
 				return
+			}
+			// Before the first save the UUID is known only to the route.
+			if live.OMPOwners()[id].PID > 0 {
+				fresh := session.Session{Details: session.Details{ID: id, Harness: "omp"}}
+				windowFor, err := a.sessionWindows(cfg, sessions)
+				if err == nil {
+					if target := windowFor(fresh, mux.CurrentPane(cfg.Mux)); target != "" {
+						exitOnError(a.focusSession(fresh, target), 1, "ax: focus omp:")
+						return
+					}
+				}
 			}
 		}
 		exitf(1, "ax: no session %q", id)
@@ -1170,35 +1197,28 @@ func (a App) killLocalWithMux(cfg config.Config, m mux.Multiplexer, sessions []s
 		if sessions == nil {
 			sessions = session.Index(cfg)
 		}
-		if _, inv, snapErr := adopt.Snapshot(m, sessions, cfg.HarnessNames()); snapErr == nil && inv != nil {
-			if p, ok := inv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
+		// An omp owner is reported directly above. A launch tag can survive
+		// both /new and replacement of the foreground process.
+		i := slices.IndexFunc(sessions, func(s session.Session) bool { return s.Host == "" && s.ID == id })
+		if i >= 0 && cmp.Or(sessions[i].Format, sessions[i].Harness) == "omp" {
+			return fmt.Errorf("omp has not confirmed Session %q", id)
+		}
+		unsaved := i < 0 && uuid.Validate(id) == nil
+		if _, _, inv, discoverErr := adopt.Discover(m, sessions, cfg.HarnessNames()); discoverErr == nil && inv != nil {
+			if p, ok := inv.LiveSessions[id]; ok && !unsaved && p.ID != "" && !p.Shell() {
 				target = p.ID
 			} else {
-				if _, _, dInv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && dInv != nil {
-					if p, ok := dInv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
-						target = p.ID
+				for _, p := range inv.Panes {
+					if p.ID == "" || p.Shell() || p.SessionID != id || (unsaved && !p.SessionVerified) {
+						continue
 					}
-				}
-				if target == "" {
-					var matched []string
-					for _, p := range inv.Panes {
-						if p.ID == "" || p.Shell() {
-							continue
-						}
-						if p.SessionID == id || (p.SessionID == "" && p.Tag == id) {
-							if !slices.Contains(matched, p.ID) {
-								matched = append(matched, p.ID)
-							}
-						}
-					}
-					if len(matched) == 1 {
-						target = matched[0]
-					} else if len(matched) > 1 {
+					if target != "" && target != p.ID {
 						return fmt.Errorf("multiple live panes match session %q; refusing to close ambiguously", id)
 					}
+					target = p.ID
 				}
 			}
-		} else if _, inspectable := m.(mux.Inspector); !inspectable && !strings.HasPrefix(id, "%") {
+		} else if _, inspectable := m.(mux.Inspector); !inspectable && !unsaved && !strings.HasPrefix(id, "%") {
 			target = id
 		}
 		if target == "" {
@@ -1325,6 +1345,11 @@ func (a App) newLocalSession(name string, withArgs bool, explicit []string, dst 
 	prepareOpenCode(h, &plan)
 	prepareCodexIdentity(h, &plan)
 	if muxHasWindows(a.mux) {
+		if harness.StockOMPLaunch(h) {
+			if err := harness.WrapRoutedLaunch(&plan); err != nil {
+				return err
+			}
+		}
 		argv, err := configuredNativeArgv(plan.Argv, cfg.Shell)
 		if err != nil {
 			return err
@@ -1975,6 +2000,11 @@ func listReport(v finder.View) wire.Report {
 	for i, s := range v.Sessions {
 		rep.Sessions[i] = toWire(s, v.Meta[session.Key(s)].Runtime)
 		rep.Sessions[i].ID = session.Key(s)
+		if s.LivePane != "" && s.Harness == "omp" && v.Inventory != nil {
+			if p := v.Inventory.LiveSessions[session.Key(s)]; mux.VerifiedOMP(p, p.SessionID) {
+				rep.Sessions[i].ID = p.SessionID
+			}
+		}
 	}
 	// Only export live local mux Locations belonging to this node (never
 	// transitively re-broadcasting peer Locations from other hosts).

@@ -142,12 +142,16 @@ func main() {
 		}
 		return
 	}
-	if len(rawArgs) > 0 && rawArgs[0] == "__ax_pi_launch" {
+	if len(rawArgs) > 0 && (rawArgs[0] == "__ax_pi_launch" || rawArgs[0] == "__ax_omp_launch") {
 		if err == nil {
-			err = app.ExecPiLaunch(rawArgs[1:])
+			if rawArgs[0] == "__ax_omp_launch" {
+				err = app.ExecOMPLaunch(cfg, rawArgs[1:])
+			} else {
+				err = app.ExecPiLaunch(rawArgs[1:])
+			}
 		}
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "ax: Pi launch:", err)
+			fmt.Fprintln(os.Stderr, "ax: harness launch:", err)
 			os.Exit(1)
 		}
 		return

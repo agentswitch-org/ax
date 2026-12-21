@@ -112,10 +112,13 @@ func readNormJSONL(f io.Reader, format string, since, startCursor int, offset in
 	switch format {
 	case "antigravity":
 		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r antigravityRecord) NormTurn { return r.turn() })
-	case "claude", "pi":
+	case "claude", "pi", "omp":
 		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r messageRecord) NormTurn {
 			claude := format == "claude"
 			if role := r.role(claude); role != "" {
+				if format == "omp" && role != "user" && role != "assistant" && role != "toolResult" {
+					return NormTurn{}
+				}
 				if !claude && textOnly && role != "user" && role != "assistant" && !(tools && role == "toolResult") {
 					return NormTurn{}
 				}

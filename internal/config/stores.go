@@ -32,6 +32,7 @@ var storeSpecs = []storeSpec{
 	{format: "claude", envVar: "CLAUDE_CONFIG_DIR", homeSub: []string{".claude"}, fileSub: []string{"projects", "*", "*.jsonl"}, extraFileSubs: [][]string{{"projects", "*", "*", "subagents", "agent-*.jsonl"}}},
 	{format: "codex", envVar: "CODEX_HOME", homeSub: []string{".codex"}, fileSub: []string{"sessions", "*", "*", "*", "rollout-*.jsonl"}, extraFileSubs: [][]string{{"archived_sessions", "rollout-*.jsonl"}}},
 	{format: "pi", envVar: "PI_CODING_AGENT_DIR", homeSub: []string{".pi", "agent"}, fileSub: []string{"sessions", "*", "*.jsonl"}, extraFileSubs: [][]string{{"sessions", "*", "*", "*", "run-*", "session.jsonl"}}},
+	{format: "omp", envVar: "PI_CODING_AGENT_DIR", homeSub: []string{".omp", "agent"}, fileSub: []string{"sessions", "*", "*.jsonl"}, extraFileSubs: [][]string{{"sessions", "*", "*", "*.jsonl"}}},
 
 	{format: "grok", envVar: "GROK_HOME", homeSub: []string{".grok"}, fileSub: []string{"sessions", "*", "*", "summary.json"}},
 	{format: "opencode", dbEnv: "OPENCODE_DB", envVar: "XDG_DATA_HOME", homeSub: []string{".local", "share"}, dbSub: []string{"opencode", "opencode.db"}},
@@ -107,6 +108,13 @@ func buildStores(h Harness, auto bool) []Store {
 			}
 			st.DB = path
 			push(st)
+		}
+	}
+	if auto && h.Format == "omp" {
+		profile := cmp.Or(os.Getenv("OMP_PROFILE"), os.Getenv("PI_PROFILE"))
+		if profile != "" && profile != "." && profile != ".." && filepath.Base(profile) == profile && !strings.ContainsAny(profile, `*?[]\/`) {
+			glob, _ := spec.underRoot(filepath.Join("~", ".omp", "profiles", profile, "agent"))
+			push(Store{Glob: glob, Source: "env:OMP_PROFILE"})
 		}
 	}
 	if auto && known && spec.envVar != "" {
@@ -266,10 +274,10 @@ func TranslateCwd(st Store, dir string) string {
 }
 
 func StoreEnvironmentKeys() []string {
-	var keys []string
+	keys := []string{"OMP_PROFILE", "PI_PROFILE"}
 	for _, spec := range storeSpecs {
 		for _, key := range []string{spec.dbEnv, spec.envVar} {
-			if key != "" {
+			if key != "" && !slices.Contains(keys, key) {
 				keys = append(keys, key)
 			}
 		}

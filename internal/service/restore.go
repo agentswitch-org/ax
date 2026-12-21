@@ -381,7 +381,7 @@ func (s *Service) ensureRemotePeerHostForRestore(ctx context.Context, cfg config
 
 func isKnownBuiltinHarnessFormat(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "claude", "codex", "opencode", "pi", "grok", "agy", "antigravity":
+	case "claude", "codex", "opencode", "pi", "omp", "grok", "agy", "antigravity":
 		return true
 	}
 	return false
@@ -2246,7 +2246,7 @@ func isOpaqueScrollbackAgentCommand(raw []string) bool {
 	}
 	bin := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[0])), ".exe")
 	switch bin {
-	case "codex", "claude", "pi", "grok", "opencode", "agy", "antigravity":
+	case "codex", "claude", "pi", "omp", "grok", "opencode", "agy", "antigravity":
 		if len(raw) == 2 {
 			switch raw[1] {
 			case "--version", "-V", "--help", "-h", "version", "help":
@@ -2295,7 +2295,7 @@ func scrollbackResumeCommandIDs(line, paneCwd string) ([]string, bool, bool) {
 	var ids []string
 	sawUnresolvedAgent := false
 	names := map[string]bool{
-		"codex": true, "claude": true, "pi": true, "grok": true,
+		"codex": true, "claude": true, "pi": true, "omp": true, "grok": true,
 		"opencode": true, "agy": true, "antigravity": true, "ax": true,
 	}
 	for _, raw := range commands {
@@ -2791,6 +2791,9 @@ func paneRunningSessionProcess(
 	sess, ok := sessionByKey[sessionID]
 	if !ok || strings.TrimSpace(sess.Harness) == "" {
 		return false
+	}
+	if sess.Harness == "omp" || mux.IsOMPPane(lp) {
+		return sess.Harness == "omp" && mux.VerifiedOMP(lp, sessionID)
 	}
 	gotHarness := trimExeLower(lp.Harness(harnessNames))
 	expected := expectedHarnessNames(sess.Harness, harnessByName)

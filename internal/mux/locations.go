@@ -117,6 +117,13 @@ func (i Inventory) UnverifiedSessionError(agent, harness string, harnesses []con
 	if i.HasUnverifiedTag(agent) {
 		return fmt.Errorf("could not verify live foreground transport for %q", agent)
 	}
+	if agent != "" && harness == "omp" {
+		for _, p := range i.Panes {
+			if p.Tag == agent && !p.Dead && !p.Shell() && IsOMPPane(p) && !VerifiedOMP(p, p.SessionID) {
+				return fmt.Errorf("omp in pane %s has not reported its active Session", p.Target())
+			}
+		}
+	}
 	if agent != "" && isPiHarnessName(harness, harnesses) {
 		for _, p := range i.Panes {
 			if p.Tag == agent && p.SessionID == "" && !p.Dead && !p.Shell() && IsPiPaneForConfig(p, nil, harnesses) {
@@ -1730,7 +1737,7 @@ func (i *Inventory) indexPanes(panes []Pane) {
 		if p.SessionID != "" && !isNativePaneID(p.SessionID) {
 			i.RecordPaneBinding(p, p.SessionID, p.Agent, false, time.Time{})
 		}
-		if p.SessionID == "" && p.Tag != "" && !strings.Contains(p.Tag, "/") && p.Location.WindowID != "" {
+		if p.SessionID == "" && !IsOMPPane(p) && p.Tag != "" && !strings.Contains(p.Tag, "/") && p.Location.WindowID != "" {
 			key := p.Location.Key()
 			r := i.Windows[key]
 			if !slices.Contains(r.Agents, p.Tag) {

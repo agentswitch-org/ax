@@ -94,6 +94,11 @@ func PlanLaunch(cfg config.Config, h config.Harness, opts LaunchPlanOptions) (Co
 		rawWords = words
 		extra = append(extra, words...)
 	}
+	if h.Format == "omp" {
+		if err := validateOMPArgs(extra); err != nil {
+			return CommandPlan{}, err
+		}
+	}
 	if strings.HasPrefix(h.Format, "adapter:") {
 		extPlan, handled, err := PlanExternalLaunch(cfg, h, opts.Dir, opts.Model, opts.Yolo, extra)
 		if handled {
@@ -183,6 +188,23 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 		}
 		extra = words
 	}
+	if h.Format == "omp" {
+		if err := ResumeSupported(h, s); err != nil {
+			return CommandPlan{}, err
+		}
+		if err := validateOMPArgs(extra); err != nil {
+			return CommandPlan{}, err
+		}
+		for _, arg := range extra {
+			flag, _, _ := strings.Cut(arg, "=")
+			if flag == "--" {
+				break
+			}
+			if flag == "--profile" || flag == "--session-dir" {
+				return CommandPlan{}, fmt.Errorf("%s overrides the saved omp store", flag)
+			}
+		}
+	}
 	model := strings.TrimSpace(opts.Model)
 	if strings.HasPrefix(h.Format, "adapter:") {
 		extExtra := slices.Clone(extra)
@@ -258,14 +280,23 @@ func PlanResume(cfg config.Config, h config.Harness, s session.Session, opts Res
 		return p, fmt.Errorf("harness %q has no resume command", h.Name)
 	}
 
-	if name, root := h.TranscriptEnv(cmp.Or(s.Database, s.File)); name != "" {
+	applyTranscriptEnv(&p, h, cmp.Or(s.Database, s.File))
+	return p, nil
+}
+
+func applyTranscriptEnv(p *CommandPlan, h config.Harness, path string) {
+	if h.Format == "omp" {
+		// A named profile takes precedence over PI_CODING_AGENT_DIR.
+		// Pin the saved store even if the caller changed profiles.
+		p.UnsetEnv = append(p.UnsetEnv, "OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR")
+	}
+	if name, root := h.TranscriptEnv(path); name != "" {
 		if root == "" {
 			p.UnsetEnv = append(p.UnsetEnv, name)
 		} else {
 			p.Env = append(p.Env, name+"="+root)
 		}
 	}
-	return p, nil
 }
 
 func appendCodexNoUpdateCheck(h config.Harness, p *CommandPlan) {
@@ -361,7 +392,7 @@ func RenderShellCommand(plan CommandPlan, sessionID string) string {
 func ResumeTemplateValues(h config.Harness, s session.Session) map[string]string {
 	transcript := cmp.Or(s.File, s.ID)
 	target := s.ID
-	if h.Format == "pi" {
+	if h.Format == "pi" || h.Format == "omp" {
 		target = transcript
 	}
 	isolation := ""

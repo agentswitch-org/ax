@@ -154,6 +154,13 @@ func execNative(id string, command nativeCommand) error {
 	if err != nil {
 		return err
 	}
+	omp := id != "" && len(command.Argv) >= 3 && command.Argv[0] == "omp" && (command.Argv[1] == "--session-id" || command.Argv[1] == "--resume")
+	trackOMP := omp && runtime.GOOS != "windows" && harness.OMPInteractive(command.Argv[3:])
+	if trackOMP {
+		if err := prepareOMPRoute(&command); err != nil {
+			return err
+		}
+	}
 	command.Argv, err = configuredNativeArgv(command.Argv, cfg.Shell)
 	if err != nil {
 		return err
@@ -171,8 +178,13 @@ func execNative(id string, command nativeCommand) error {
 	if err != nil {
 		return err
 	}
+	var release func()
 	if id != "" {
-		release, err := live.Claim(id)
+		claim := live.Claim
+		if omp {
+			claim = live.ClaimOMP
+		}
+		release, err = claim(id)
 		if err != nil {
 			return err
 		}
@@ -188,11 +200,21 @@ func execNative(id string, command nativeCommand) error {
 			mux.RememberCurrentPane(id, pid)
 		}
 	}
-	return execNativeProcess(id, path, command.Argv, nativeEnvironment(id, command))
+	env := nativeEnvironment(id, command)
+	if omp {
+		if trackOMP {
+			if err := live.StartOMP(id, os.Getpid()); err != nil {
+				return err
+			}
+		}
+		// Never register the launch UUID as a static owner across /new.
+		return execOMPProcess(id, path, command.Argv, env, release)
+	}
+	return execNativeProcess(id, path, command.Argv, env)
 }
 
 func nativeEnvironment(id string, command nativeCommand) []string {
-	env := shell.MergeEnv(os.Environ(), nil, append([]string{"AX_SESSION_ID"}, command.UnsetEnv...)...)
+	env := shell.MergeEnv(os.Environ(), nil, append([]string{"AX_SESSION_ID", "AX_OMP_RESUME_FILE"}, command.UnsetEnv...)...)
 	if id != "" {
 		env = append(env, "AX_SESSION_ID="+id)
 	}
@@ -209,6 +231,14 @@ func transcriptCommand(h config.Harness, transcript, command string) string {
 		op = shell.Unset(name)
 	}
 	return shell.InheritEnv([]shell.Op{op}, command)
+}
+
+func resumeWindowCommand(h config.Harness, s session.Session, override *string) (string, error) {
+	argv := attachArgs(s.ID, override, self())
+	if h.Format == "omp" {
+		return nativeWindowCommand(argv, s.ID, shell.SetLiteral("AX_OMP_RESUME_FILE", s.File))
+	}
+	return nativeWindowCommand(argv, s.ID)
 }
 
 func attachArgs(id string, override *string, prefix ...string) []string {

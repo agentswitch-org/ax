@@ -460,6 +460,9 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			continue
 		}
 		if p.SessionID == id {
+			if IsOMPPane(p) && !VerifiedOMP(p, id) {
+				continue
+			}
 			if p.ScreenObserved && !p.SessionVerified && p.ScreenThreadID != "" && p.ScreenThreadID != id {
 				continue
 			}
@@ -482,7 +485,7 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			n, hs := loadCfg()
 			checkPane := p
 			checkPane.fgRejected = false
-			if !isOpenCodePaneForConfig(checkPane, n, hs) && !isFormatPaneForConfig(checkPane, n, hs, "pi") {
+			if !IsOMPPane(checkPane) && !isOpenCodePaneForConfig(checkPane, n, hs) && !isFormatPaneForConfig(checkPane, n, hs, "pi") {
 				idFallback = p
 			}
 		}
@@ -864,7 +867,7 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 		scriptBases:          map[string]bool{},
 		otherNonAdapterNames: map[string]bool{},
 	}
-	for _, builtin := range []string{"claude", "codex", "pi", "opencode", "grok", "agy", "antigravity", "muse"} {
+	for _, builtin := range []string{"claude", "codex", "pi", "omp", "opencode", "grok", "agy", "antigravity", "muse"} {
 		if !strings.EqualFold(builtin, format) {
 			m.otherNonAdapterNames[builtin] = true
 		}
@@ -985,7 +988,7 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool, harness
 
 func harnessNamesFromHarnesses(harnesses []config.Harness) map[string]bool {
 	names := map[string]bool{
-		"claude": true, "codex": true, "pi": true, "opencode": true,
+		"claude": true, "codex": true, "pi": true, "omp": true, "opencode": true,
 		"grok": true, "agy": true, "antigravity": true,
 	}
 	for _, h := range harnesses {
@@ -1007,7 +1010,7 @@ func formatForHarnessName(wantHarness string, harnesses []config.Harness) string
 		}
 	}
 	switch strings.ToLower(want) {
-	case "claude", "codex", "pi", "opencode", "grok", "antigravity", "muse":
+	case "claude", "codex", "pi", "omp", "opencode", "grok", "antigravity", "muse":
 		return strings.ToLower(want)
 	case "agy":
 		return "antigravity"
@@ -1139,7 +1142,7 @@ func PaneCmdMayOwnHarnessForConfig(p Pane, wantHarness string, names map[string]
 		return true
 	}
 	if paneCmdLaunchedForTag(p) {
-		for _, otherFmt := range []string{"claude", "codex", "pi", "opencode", "grok", "antigravity"} {
+		for _, otherFmt := range []string{"claude", "codex", "pi", "omp", "opencode", "grok", "antigravity"} {
 			if otherFmt == wantFmt {
 				continue
 			}
@@ -1218,6 +1221,25 @@ func IsCodexPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harn
 	return isCodexPaneForConfig(p, names, harnesses)
 }
 
+func IsOMPPane(p Pane) bool {
+	return p.Agent == "omp" || p.Agent == "" && normalizeExecBase(p.Cmd) == "omp"
+}
+
+// OMPPane deliberately has no tag, working-directory or command fallback.
+func OMPPane(panes []Pane, id string) (Pane, bool) {
+	for _, p := range panes {
+		if VerifiedOMP(p, id) {
+			return p, true
+		}
+	}
+	return Pane{}, false
+}
+
+func VerifiedOMP(p Pane, id string) bool {
+	return id != "" && p.Agent == "omp" && p.PID > 0 && !p.Dead && !p.Shell() && p.Location.IsTarget() &&
+		p.SessionVerified && p.SessionID == id && live.OMPOwners()[id].PID == p.PID
+}
+
 func IsPiPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
 	return p.Agent == "pi" || isFormatPaneForConfig(p, names, harnesses, "pi")
 }
@@ -1257,6 +1279,9 @@ func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
 }
 
 func paneSessionIDForConfig(p Pane, names map[string]bool, harnesses []config.Harness, checkStale bool) string {
+	if IsOMPPane(p) {
+		return ""
+	}
 	if isOpenCodePaneForConfig(p, names, harnesses) {
 		if p.PID <= 0 {
 			return ""
@@ -1330,6 +1355,9 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 	ocMatcher := buildFormatHarnessMatcher(harnesses, "opencode")
 	cxMatcher := buildFormatHarnessMatcher(harnesses, "codex")
 	base := normalizeExecBase(effective)
+	if base == "omp" {
+		return "", true // argv identifies a launch, not the current Session
+	}
 	isOC := effective == "opencode" || ocMatcher.names[effective] || ocMatcher.execs[base] || ocMatcher.scriptBases[filepath.Base(effective)]
 	allowResumeSub := ax || base == "codex" || cxMatcher.names[effective] || cxMatcher.execs[base] || cxMatcher.scriptBases[filepath.Base(effective)]
 	if ax && (len(args) == 0 || args[0] != "attach") {
@@ -1951,7 +1979,7 @@ func directStartMatchesTag(p Pane, expectedSessionID string, names map[string]bo
 	if p.Tag == "" {
 		return sessionIDFromCmd(p.Start, names) == expectedSessionID
 	}
-	if p.Tag != expectedSessionID || p.Cmd == "opencode" || p.Agent == "opencode" {
+	if p.Tag != expectedSessionID || p.Cmd == "opencode" || p.Agent == "opencode" || IsOMPPane(p) {
 		return false
 	}
 	fields := strings.Fields(p.Start)

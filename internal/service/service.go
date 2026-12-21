@@ -544,11 +544,14 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		}
 		var screenCtx string
 		if p, ok := paneBySession[sess.ID]; ok && sess.Host == "" {
-			// Pi reports the active UUID before writing its first transcript.
+			// Pi and omp can report a UUID before writing a transcript.
 			// Keep the Web/relay key stable across that first save without
 			// changing the picker's native pane handle or inventing a file.
-			if sess.LivePane != "" && verifiedPiSession(p, p.SessionID) {
+			if sess.LivePane != "" && verifiedRoutedSession(p, p.SessionID) {
 				sv.ID, sv.Key, sv.Format = p.SessionID, p.SessionID, "pi"
+				if mux.IsOMPPane(p) {
+					sv.Format = "omp"
+				}
 				sv.LastOpened = meta.OpenedAt(sv.ID)
 			}
 			sv.PaneID = p.ID
@@ -892,7 +895,7 @@ func (s *Service) Touch(ctx context.Context, id string) error {
 		if paneErr != nil {
 			return paneErr
 		}
-		if p.ID != "" && (adopt.IsNativeID(id) || verifiedPiSession(p, id)) {
+		if p.ID != "" && (adopt.IsNativeID(id) || verifiedRoutedSession(p, id)) {
 			return meta.SaveOpened(id, time.Now())
 		}
 	}
@@ -1003,6 +1006,11 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 			return nil, session.LiveStatus{}, tErr
 		}
 		if resolvedID != "" && resolvedID != targetID {
+			// An omp UUID is final, not a provisional handle. An unknown
+			// UUID is not evidence of an aliasable launch either.
+			if cmp.Or(sess.Format, sess.Harness) == "omp" || rErr != nil && uuid.Validate(targetID) == nil {
+				return nil, session.LiveStatus{}, fmt.Errorf("%w: peer returned a different Session", ErrNotFound)
+			}
 			s.recordPeerLaunchAlias(host, targetID, resolvedID, wantOwner, ownerConn, ownerTarget)
 		}
 		if cmp.Or(sess.Format, sess.Harness) == "pi" {
@@ -1071,54 +1079,32 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		}
 	}
 	if m != nil && m.Active() {
-		if !adopt.IsNativeID(id) {
-			if _, _, inv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && inv != nil {
-				var paneID, paneLoc string
-				for _, p := range inv.Panes {
-					if p.Tag == id || p.SessionID == id {
-						// Pi's launch ID is not an alias. After /new the same
-						// Target may show a different, unrelated conversation.
-						if mux.IsPiPaneForConfig(p, cfg.HarnessNames(), cfg.Harnesses) {
-							break
-						}
-						paneID, paneLoc = p.ID, p.Locator
-						break
+		omp := live.IsOMPLaunch(id)
+		if name := adopt.LaunchHarness(id); name != "" && !omp {
+			if _, _, inv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil {
+				if real, ok := adopt.LaunchedSession(inv, sessions, id, name); ok {
+					s.recordLocalLaunchAlias(id, real.ID)
+					format := cmp.Or(real.Format, real.Harness)
+					var turns []session.Turn
+					if includeTools {
+						turns = session.RecentTurnsWithTrace(format, real.ID, real.File, real.Database, real.Isolated, limit)
+					} else {
+						turns = session.RecentTextForSession(format, real.ID, real.File, limit, false)
 					}
-				}
-				if paneID != "" || paneLoc != "" {
-					byID := make(map[string]session.Session, len(sessions))
-					for _, sItem := range sessions {
-						if sItem.Host == "" && sItem.LivePane == "" {
-							byID[sItem.ID] = sItem
-						}
+					var ls session.LiveStatus
+					if includeStatus {
+						ls = s.localLiveStatus(cfg, m, real, sessions)
 					}
-					for sid, p := range inv.LiveSessions {
-						realSess, ok := byID[sid]
-						if !ok || sid == id {
-							continue
-						}
-						if (paneID != "" && p.ID == paneID) || (paneLoc != "" && p.Locator == paneLoc) {
-							s.recordLocalLaunchAlias(id, realSess.ID)
-							format := cmp.Or(realSess.Format, realSess.Harness)
-							var turns []session.Turn
-							if includeTools {
-								turns = session.RecentTurnsWithTrace(format, realSess.ID, realSess.File, realSess.Database, realSess.Isolated, limit)
-							} else {
-								turns = session.RecentTextForSession(format, realSess.ID, realSess.File, limit, false)
-							}
-							if !includeStatus {
-								return turns, session.LiveStatus{}, nil
-							}
-							ls := s.localLiveStatus(cfg, m, realSess, sessions)
-							return turns, ls, nil
-						}
-					}
+					return turns, ls, nil
 				}
 			}
 		}
 		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
 		if err != nil {
 			return nil, session.LiveStatus{}, err
+		}
+		if omp && !mux.VerifiedOMP(p, id) {
+			return nil, session.LiveStatus{}, fmt.Errorf("%w: omp has not confirmed Session %q", ErrNotFound, id)
 		}
 		if p.ID != "" {
 			var ls session.LiveStatus
@@ -1131,8 +1117,8 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 					}
 				}
 			}
-			if verifiedPiSession(p, id) {
-				// Linked, but Pi hasn't persisted a turn yet. A startup screen
+			if verifiedRoutedSession(p, id) {
+				// Linked, but no turn has been persisted yet. A startup screen
 				// is neither a conversation nor evidence of a failed link.
 				return []session.Turn{}, ls, nil
 			}
@@ -1604,6 +1590,24 @@ func classifySessionState(archived bool, st, act, waiting string) string {
 	return "idle"
 }
 
+func focusTarget(sess session.Session, inv *mux.Inventory, locators map[string]string) string {
+	if sess.Host == "" && cmp.Or(sess.Format, sess.Harness) == "omp" {
+		if inv != nil {
+			if p, ok := mux.OMPPane(inv.Panes, sess.ID); ok {
+				return p.Target()
+			}
+		}
+		return ""
+	}
+	key := session.Key(sess)
+	if inv != nil {
+		if p, ok := inv.LiveSessions[key]; ok && p.Target() != "" {
+			return p.Target()
+		}
+	}
+	return locators[key]
+}
+
 // Focus switches the active multiplexer to the running Target owning session id.
 func (s *Service) Focus(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
@@ -1628,7 +1632,7 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 		if paneErr != nil {
 			return paneErr
 		}
-		if verifiedPiSession(p, id) {
+		if verifiedRoutedSession(p, id) {
 			return m.Focus(p.Target())
 		}
 	}
@@ -1639,16 +1643,7 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	key := session.Key(sess)
-	win := ""
-	if inv != nil {
-		if p, ok := inv.LiveSessions[key]; ok {
-			win = p.Target()
-		}
-	}
-	if win == "" {
-		win = locators[key]
-	}
+	win := focusTarget(sess, inv, locators)
 	if win == "" {
 		return fmt.Errorf("%w: session %q is not running in %s", ErrNotFound, sess.ID, mux.BackendName(m, cfg))
 	}
@@ -1731,17 +1726,8 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		return err
 	}
 	if !opts.Yolo {
-		key := session.Key(sess)
-		win := ""
-		if inv != nil {
-			if p, ok := inv.LiveSessions[key]; ok {
-				win = p.Target()
-			}
-		}
-		if win == "" {
-			win = locators[key]
-		}
-		if win == "" && s.wasRecentlyOpened(sess.ID) {
+		win := focusTarget(sess, inv, locators)
+		if win == "" && h.Format != "omp" && s.wasRecentlyOpened(sess.ID) {
 			if inv != nil {
 				for _, p := range inv.Panes {
 					if p.SessionID == sess.ID || p.Tag == sess.ID {
@@ -1861,6 +1847,19 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		}
 	}
 	s.markRecentlyOpened(sess.ID)
+	if stockOMPResume(h) {
+		// Keep the cross-process resume lock until the child reports the
+		// active UUID. Opening a Target precedes both the lease and route.
+		destination := cmp.Or(opts.Target, cfg.MuxGroup)
+		if opts.Location != nil {
+			destination = opts.Location.Instance
+		}
+		extra, _ := shell.SplitPosix(opts.Args)
+		if mux.LaunchBackendName(m, cfg, destination) == "tmux" && harness.OMPInteractive(extra) {
+			_, err := waitForRoutedLaunch(ctx, m, sess.ID, "")
+			return err
+		}
+	}
 	return nil
 }
 
@@ -2049,11 +2048,11 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		return LaunchResult{}, fmt.Errorf("%w: directory does not exist: %s", ErrInvalidInput, dir)
 	}
 	var (
-		cmd      string
-		title    string
-		placeDir = dir
-		format   string
-		waitPi   bool
+		cmd       string
+		title     string
+		placeDir  = dir
+		format    string
+		waitRoute bool
 	)
 	if strings.EqualFold(hName, "shell") {
 		hName = "shell"
@@ -2072,11 +2071,14 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		}
 		launch, err := buildLaunchCommand(cfg, h, harness.LaunchPlanOptions{
 			Dir: dir, NewID: newID, Model: opts.Model, Yolo: opts.Yolo, Args: opts.Args,
-		}, h.Format == "pi" && mux.LaunchBackendName(m, cfg, destination) == "tmux")
+		}, (h.Format == "pi" || h.Format == "omp") && mux.LaunchBackendName(m, cfg, destination) == "tmux")
 		if err != nil {
 			return LaunchResult{}, err
 		}
-		cmd, placeDir, waitPi = launch.command, launch.dir, launch.trackPi
+		if err := adopt.RecordLaunchHandle(newID, h); err != nil {
+			return LaunchResult{}, err
+		}
+		cmd, placeDir, waitRoute = launch.command, launch.dir, launch.trackRoute
 		dir = placeDir
 		title = h.Name + ":" + filepath.Base(dir)
 	}
@@ -2165,8 +2167,8 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		locCopy := toTargetLocation(placedLoc)
 		res.Location = &locCopy
 	}
-	if waitPi {
-		p, err := waitForPiLaunch(ctx, m, newID, placedPaneID)
+	if waitRoute {
+		p, err := waitForRoutedLaunch(ctx, m, newID, placedPaneID)
 		if err != nil {
 			return LaunchResult{}, err
 		}
@@ -2341,6 +2343,11 @@ func (s *Service) deliverInput(ctx context.Context, opts SendOptions) error {
 		opts.waitForPi = false
 	}
 	paneErr := deliverPaneInput(cfg, m, sessions, id, opts, err)
+	if paneErr != nil && err == nil && cmp.Or(sess.Format, sess.Harness) == "omp" && errors.Is(paneErr, ErrNotFound) {
+		// A missing route can be /new or an expired heartbeat. Never turn
+		// that into an implicit launch and send to a different client.
+		return fmt.Errorf("no verified live omp Target for Session %s; use ax attach to resume it", id)
+	}
 	if paneErr == nil || errors.Is(paneErr, mux.ErrTextStaged) || err != nil || !opts.Enter || opts.Interrupt || opts.Text == "" || strings.HasPrefix(strings.TrimSpace(opts.Text), "/") {
 		return paneErr
 	}
@@ -2365,6 +2372,9 @@ func deliverPaneInput(cfg config.Config, m mux.Multiplexer, sessions []session.S
 	harnessNames := cfg.HarnessNames()
 	var origNativePane mux.Pane
 	isNativeTarget := false
+	omp := slices.ContainsFunc(sessions, func(s session.Session) bool {
+		return s.Host == "" && s.ID == id && cmp.Or(s.Format, s.Harness) == "omp"
+	})
 	if _, inspectable := m.(mux.Inspector); inspectable {
 		p, err := discoverSessionPane(m, sessions, harnessNames, id)
 		if err != nil {
@@ -2372,6 +2382,13 @@ func deliverPaneInput(cfg config.Config, m mux.Multiplexer, sessions []session.S
 		}
 		if p.ID == "" || p.Shell() {
 			return fmt.Errorf("%w: Session %q has no live pane", ErrNotFound, id)
+		}
+		if omp || mux.IsOMPPane(p) {
+			if !mux.VerifiedOMP(p, id) {
+				return fmt.Errorf("no verified live omp Target for Session %s", id)
+			}
+			omp = true
+			origNativePane = p
 		}
 		if opts.waitForPi && !p.SessionVerified && (strings.HasPrefix(p.ID, "%") || strings.HasPrefix(p.ID, "tmux::%")) {
 			launch, active := live.PiRoute(p.PID)
@@ -2386,12 +2403,17 @@ func deliverPaneInput(cfg config.Config, m mux.Multiplexer, sessions []session.S
 			origNativePane = p
 			isNativeTarget = true
 		}
+	} else if omp {
+		return fmt.Errorf("multiplexer cannot verify omp Session ownership")
 	} else if resolveErr != nil {
 		return resolveErr
 	}
 	var verify mux.PaneVerifier
 	if expectedSessionID != "" {
 		verify = func(p mux.Pane) error {
+			if omp && (p.PID != origNativePane.PID || p.ID != origNativePane.ID || p.Location.Key() != origNativePane.Location.Key() || !mux.IsOMPPane(p)) {
+				return fmt.Errorf("omp Target changed before input delivery")
+			}
 			return adopt.VerifyPaneSession(m, p, expectedSessionID, harnessNames)
 		}
 	} else if isNativeTarget {
@@ -2522,7 +2544,7 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 			if paneErr != nil {
 				return paneErr
 			}
-			if p.ID != "" && (adopt.IsNativeID(id) || verifiedPiSession(p, id)) {
+			if p.ID != "" && (adopt.IsNativeID(id) || verifiedRoutedSession(p, id)) {
 				targetID = id
 				err = nil
 			}
@@ -2652,12 +2674,16 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 	if paneErr != nil {
 		return paneErr
 	}
-	if err != nil && !adopt.IsNativeID(id) && !wasAliased && !verifiedPiSession(p, id) {
+	if err != nil && !adopt.IsNativeID(id) && !wasAliased && !verifiedRoutedSession(p, id) {
 		return err
 	}
 	var killErr error
 	if e, ok := live.Snapshot()[id]; ok && live.Running(e) && (p.PID == 0 || p.PID == e.PID) {
 		killErr = live.StopOwner(id, e)
+	} else if cmp.Or(sess.Format, sess.Harness) == "omp" || (mux.IsOMPPane(p) && !adopt.IsNativeID(id)) {
+		// An expired report or a replacement foreground must not turn a
+		// Session kill into a close of the old Target.
+		return fmt.Errorf("%w: omp has not confirmed Session %q", ErrNotFound, id)
 	} else if p.ID != "" && !p.Shell() && m.HasWindows() && (err == nil || p.Harness(harnessNames) != "" || p.Agent != "") {
 		if !adopt.IsNativeID(id) && mux.IsCodexPane(p, harnessNames) && !p.SessionVerified {
 			if _, canRead := m.(mux.ScreenReader); canRead {
@@ -2842,6 +2868,8 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 			if p, nErr := adopt.NativePane(inv, key, cfg.HarnessNames()); nErr == nil {
 				livePane = p
 			}
+		} else if sess.Host == "" && cmp.Or(sess.Format, sess.Harness) == "omp" {
+			livePane, _ = mux.OMPPane(inv.Panes, sess.ID)
 		} else if p, ok := mux.SessionPane(inv.Panes, key); ok {
 			screenMismatch := sess.Host == "" && !p.SessionVerified && p.ScreenObserved && p.ScreenThreadID != "" && p.ScreenThreadID != key
 			if !screenMismatch && (sess.Host != "" || sess.Harness == "" || p.SessionVerified || mux.PaneCmdMayOwnHarnessForConfig(p, sess.Harness, cfg.HarnessNames(), cfg.Harnesses)) {
@@ -3049,9 +3077,9 @@ func lookupHarness(harnesses []config.Harness, name string) (config.Harness, boo
 }
 
 type launchCommand struct {
-	command string
-	dir     string
-	trackPi bool
+	command    string
+	dir        string
+	trackRoute bool
 }
 
 func buildLaunchCommand(cfg config.Config, h config.Harness, opts harness.LaunchPlanOptions, onTmux bool) (launchCommand, error) {
@@ -3059,27 +3087,26 @@ func buildLaunchCommand(cfg config.Config, h config.Harness, opts harness.Launch
 	if err != nil {
 		return launchCommand{}, err
 	}
-	trackPi := onTmux && h.Format == "pi" && slices.Equal(h.LaunchArgv, []string{"pi", "--session-id", "{newid}"}) &&
+	trackRoute := onTmux && h.Format == "pi" && slices.Equal(h.LaunchArgv, []string{"pi", "--session-id", "{newid}"}) &&
 		len(plan.Argv) >= 3 && plan.Argv[2] == opts.NewID && harness.PiRouteAllowed(plan.Argv[3:])
-	if trackPi {
-		// The child inside the Target must register its own PID, not the
-		// connector's. Keep the service's ID, state directory and argv.
-		exe, err := os.Executable()
-		if err != nil {
-			return launchCommand{}, err
-		}
-		path, err := filepath.Abs(config.Path())
-		if err != nil {
-			return launchCommand{}, err
-		}
-		plan.Env = append(plan.Env, "AX_CONFIG="+path, "XDG_STATE_HOME="+filepath.Dir(axdir.StatePath()))
-		plan.Argv = append([]string{exe, "__ax_pi_launch"}, plan.Argv[2:]...)
+	omp := harness.StockOMPLaunch(h)
+	if omp {
+		trackRoute = onTmux && harness.OMPInteractive(plan.Argv[3:])
 	}
-	return launchCommand{command: harness.RenderShellCommand(plan, opts.NewID), dir: plan.Dir, trackPi: trackPi}, nil
+	if omp || trackRoute {
+		if err := harness.WrapRoutedLaunch(&plan); err != nil {
+			return launchCommand{}, err
+		}
+	}
+	return launchCommand{command: harness.RenderShellCommand(plan, opts.NewID), dir: plan.Dir, trackRoute: trackRoute}, nil
 }
 
 func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, yolo bool, extraStr string) (string, string, error) {
 	return buildResumeCommandWithModel(cfg, h, s, "", yolo, extraStr)
+}
+
+func stockOMPResume(h config.Harness) bool {
+	return h.Format == "omp" && slices.Equal(h.ResumeArgv, []string{"omp", "--resume", "{transcript}"})
 }
 
 func stockPiResume(h config.Harness) bool {
@@ -3105,7 +3132,8 @@ func buildResumeCommandWithModel(cfg config.Config, h config.Harness, s session.
 		return "", "", err
 	}
 	stockCodex := h.Format == "codex" && slices.Equal(h.ResumeArgv, []string{"codex", "resume", "{id}"})
-	if (stockPiResume(h) || stockCodex) && len(plan.Argv) >= 3 {
+	stockOMP := stockOMPResume(h)
+	if (stockPiResume(h) || stockOMP || stockCodex) && len(plan.Argv) >= 3 {
 		exe, err := os.Executable()
 		if err != nil {
 			return "", "", err
@@ -3115,6 +3143,9 @@ func buildResumeCommandWithModel(cfg config.Config, h config.Harness, s session.
 			return "", "", err
 		}
 		plan.Env = append(plan.Env, "AX_CONFIG="+path)
+		if stockOMP {
+			plan.Env = append(plan.Env, "XDG_STATE_HOME="+filepath.Dir(axdir.StatePath()), "AX_OMP_RESUME_FILE="+s.File)
+		}
 		var flags []string
 		for _, arg := range plan.Argv[3:] {
 			flags = append(flags, shell.QuotePosix(arg))

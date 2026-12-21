@@ -753,6 +753,7 @@ func TestPeerPiLaunchKeepsItsUUIDUntilExactReport(t *testing.T) {
 	key := mux.Location{Instance: "mac::" + loc.Instance, SessionID: loc.SessionID, WindowID: loc.WindowID}.Key()
 	for _, tc := range []struct{ name, harness, launchFormat, reportFormat string }{
 		{"stock", "pi", "", ""},
+		{"omp", "omp", "", ""},
 		{"custom launch", "my-pi", "pi", ""},
 		{"older connector", "my-pi", "", "pi"},
 	} {

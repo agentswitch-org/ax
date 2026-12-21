@@ -42,7 +42,7 @@ func TestPiLaunchCommand(t *testing.T) {
 		}
 		opts := harness.LaunchPlanOptions{NewID: "10000000-0000-4000-8000-000000000001", Dir: t.TempDir(), Model: "my model", Args: []string{tc.extra}}
 		launch, err := buildLaunchCommand(cfg, pi, opts, tc.tmux)
-		if err != nil || launch.trackPi != tc.track || strings.Contains(launch.command, "__ax_pi_launch") != tc.track || launch.dir != opts.Dir {
+		if err != nil || launch.trackRoute != tc.track || strings.Contains(launch.command, "__ax_pi_launch") != tc.track || launch.dir != opts.Dir {
 			t.Fatalf("%+v: launch = %+v, %v", tc, launch, err)
 		}
 		for _, value := range []string{opts.NewID, opts.Model, tc.extra} {
@@ -80,13 +80,13 @@ func TestPiBeforeFirstSave(t *testing.T) {
 	var saved []session.Session
 	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session { return slices.Clone(saved) }})
 	route(id)
-	p, err := waitForPiLaunch(t.Context(), fm, id, "tmux::%9")
+	p, err := waitForRoutedLaunch(t.Context(), fm, id, "tmux::%9")
 	if err != nil || p.ID != "%9" {
 		t.Fatalf("expected verified launch: %+v, %v", p, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := waitForPiLaunch(ctx, fm, id, "%8"); !errors.Is(err, context.Canceled) {
+	if _, err := waitForRoutedLaunch(ctx, fm, id, "%8"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("accepted the wrong pane: %v", err)
 	}
 	check := func() {

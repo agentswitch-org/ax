@@ -473,6 +473,10 @@ func (a App) computeReadLiveStatus(cfg config.Config, sessions []session.Session
 }
 
 func (a App) resolveAdoptedPaneSession(cfg config.Config, sessions []session.Session, id string) string {
+	name := adopt.LaunchHarness(id)
+	if name == "" || live.IsOMPLaunch(id) {
+		return ""
+	}
 	m := mux.ProbeForInventory(a.mux, cfg)
 	if m == nil || !m.Active() {
 		return ""
@@ -481,31 +485,8 @@ func (a App) resolveAdoptedPaneSession(cfg config.Config, sessions []session.Ses
 	if err != nil || inv == nil {
 		return ""
 	}
-	var paneID, paneLoc string
-	for _, p := range inv.Panes {
-		if p.Tag == id || p.SessionID == id {
-			paneID, paneLoc = p.ID, p.Locator
-			break
-		}
-	}
-	if paneID == "" && paneLoc == "" {
-		return ""
-	}
-	indexed := make(map[string]bool, len(sessions))
-	for _, s := range sessions {
-		if s.Host == "" && s.LivePane == "" {
-			indexed[s.ID] = true
-		}
-	}
-	for sid, p := range inv.LiveSessions {
-		if !indexed[sid] || sid == id {
-			continue
-		}
-		if (paneID != "" && p.ID == paneID) || (paneLoc != "" && p.Locator == paneLoc) {
-			return sid
-		}
-	}
-	return ""
+	s, _ := adopt.LaunchedSession(inv, sessions, id, name)
+	return s.ID
 }
 
 func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) {
@@ -536,8 +517,16 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 	} else {
 		panes = m.Panes()
 	}
+	omp := live.IsOMPLaunch(id)
+	name := adopt.LaunchHarness(id)
 	for _, p := range panes {
-		if p.SessionID != id && p.Tag != id {
+		if p.SessionID != id && (p.Tag != id || name == "" || p.Harness(cfg.HarnessNames()) != name) {
+			continue
+		}
+		if omp || mux.IsOMPPane(p) {
+			if mux.VerifiedOMP(p, id) {
+				return readRow{ID: id, Turns: []session.NormTurn{}}, true
+			}
 			continue
 		}
 		turns := []session.NormTurn{}

@@ -49,7 +49,7 @@ func TestNativeResumePreservesArgumentsAndStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := s.ID
-			if h.Name == "pi" || h.Name == "claude" {
+			if h.Name == "pi" || h.Name == "omp" || h.Name == "claude" {
 				want = s.File
 			}
 			wantArgv := []string{h.ResumeArgv[0], h.ResumeArgv[1], want}

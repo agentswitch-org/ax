@@ -122,7 +122,7 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 	byDir := map[string][]session.Session{}
 	for _, s := range slices.Backward(sessions) {
 		key := session.Key(s)
-		if s.Host != "" || s.LivePane != "" || s.Subagent || s.Harness == "grok" || resolvedKey[key] {
+		if s.Host != "" || s.LivePane != "" || s.Subagent || s.Harness == "grok" || cmp.Or(s.Format, s.Harness) == "omp" || resolvedKey[key] {
 			continue
 		}
 		resolvedKey[key] = true
@@ -141,9 +141,9 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 			continue
 		}
 		paneHarness := p.Harness(harnesses)
-		if paneHarness == "grok" {
+		if paneHarness == "grok" || paneHarness == "omp" {
 			continue
-		} // A directory cannot identify Grok's current conversation.
+		} // A directory cannot identify the current conversation.
 		// OpenCode tabs can change without changing the PID or directory.
 		if paneHarness == "opencode" {
 			continue
@@ -204,6 +204,11 @@ func Snapshot(mx mux.Multiplexer, sessions []session.Session, harnesses map[stri
 }
 
 func snapshotFromInventory(panes []mux.Pane, inventory *mux.Inventory, err error, sessions []session.Session, harnesses map[string]bool) (map[string]string, *mux.Inventory, error) {
+	for i, p := range panes {
+		if mux.IsOMPPane(p) && p.SessionID != "" && !mux.VerifiedOMP(p, p.SessionID) {
+			panes[i].SessionID, panes[i].SessionVerified = "", false
+		}
+	}
 	loc := mux.Live(panes)
 	for k, p := range Match(panes, sessions, loc, harnesses, live.ProcessStartedAt) {
 		loc[k] = p.Locator
@@ -754,6 +759,9 @@ func VerifyPaneSession(mx mux.Multiplexer, p mux.Pane, expectedID string, names 
 			return nil
 		}
 		return fmt.Errorf("session %q: %w", expectedID, mux.ErrThreadUnverified)
+	}
+	if mux.IsOMPPane(p) && !mux.VerifiedOMP(p, expectedID) {
+		return fmt.Errorf("omp has not confirmed Session %q", expectedID)
 	}
 	if p.SessionID == "" {
 		if mux.IsOpenCodePane(p, names) {

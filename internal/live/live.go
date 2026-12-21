@@ -60,6 +60,11 @@ type Entry struct {
 func Snapshot() map[string]Entry {
 	out := map[string]Entry{}
 	d := readDir()
+	for id, e := range OMPOwners() {
+		if e.PID > 0 {
+			out[id] = e
+		}
+	}
 	es, err := os.ReadDir(d)
 	if err != nil {
 		return out
@@ -106,6 +111,9 @@ func Lookup(id string) (Entry, bool) {
 		return Entry{}, false
 	}
 	entry := launchRecord(id)
+	if entry.PID <= 0 && len(id) == 36 {
+		entry = OMPOwners()[id]
+	}
 	if entry.PID <= 0 || staleAntigravityLaunch(id, entry) || staleOpenCodeLaunch(id, entry) || stalePiLaunch(id, entry) {
 		return Entry{}, false
 	}
