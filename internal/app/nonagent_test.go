@@ -19,10 +19,10 @@ type nonAgentAppMux struct {
 	focused []string
 }
 
-func (m *nonAgentAppMux) Active() bool                                      { return true }
-func (m *nonAgentAppMux) HasWindows() bool                                  { return true }
+func (m *nonAgentAppMux) Active() bool                                            { return true }
+func (m *nonAgentAppMux) HasWindows() bool                                        { return true }
 func (m *nonAgentAppMux) Open(string, string, string, string, string, bool) error { return nil }
-func (m *nonAgentAppMux) Panes() []mux.Pane                                 { return slices.Clone(m.inv.Panes) }
+func (m *nonAgentAppMux) Panes() []mux.Pane                                       { return slices.Clone(m.inv.Panes) }
 func (m *nonAgentAppMux) Focus(target string) error {
 	m.focused = append(m.focused, target)
 	return nil

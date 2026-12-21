@@ -16,10 +16,10 @@ type nonAgentTestMux struct {
 	screens map[string]string
 }
 
-func (m *nonAgentTestMux) Active() bool                                      { return true }
-func (m *nonAgentTestMux) HasWindows() bool                                  { return true }
+func (m *nonAgentTestMux) Active() bool                                            { return true }
+func (m *nonAgentTestMux) HasWindows() bool                                        { return true }
 func (m *nonAgentTestMux) Open(string, string, string, string, string, bool) error { return nil }
-func (m *nonAgentTestMux) Panes() []mux.Pane                                 { return slices.Clone(m.inv.Panes) }
+func (m *nonAgentTestMux) Panes() []mux.Pane                                       { return slices.Clone(m.inv.Panes) }
 func (m *nonAgentTestMux) Focus(target string) error {
 	m.focused = append(m.focused, target)
 	return nil

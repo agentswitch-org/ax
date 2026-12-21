@@ -22,10 +22,10 @@ type nonAgentPickerMux struct {
 	focused []string
 }
 
-func (m *nonAgentPickerMux) Active() bool                                      { return true }
-func (m *nonAgentPickerMux) HasWindows() bool                                  { return true }
+func (m *nonAgentPickerMux) Active() bool                                            { return true }
+func (m *nonAgentPickerMux) HasWindows() bool                                        { return true }
 func (m *nonAgentPickerMux) Open(string, string, string, string, string, bool) error { return nil }
-func (m *nonAgentPickerMux) Panes() []mux.Pane                                 { return slices.Clone(m.inv.Panes) }
+func (m *nonAgentPickerMux) Panes() []mux.Pane                                       { return slices.Clone(m.inv.Panes) }
 func (m *nonAgentPickerMux) Focus(w string) error {
 	m.focused = append(m.focused, w)
 	return nil
@@ -84,7 +84,9 @@ func newNonAgentTestPicker(t *testing.T) (*picker, session.Session, session.Sess
 			Sessions:  sessions,
 			Meta:      meta,
 			Inventory: inv,
-			OnPlace:   func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error) { return mux.Location{}, nil },
+			OnPlace: func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error) {
+				return mux.Location{}, nil
+			},
 			OnKill:    func([]session.Session) error { return nil },
 			OnArchive: func([]ArchiveChange) map[string]error { return nil },
 		},
