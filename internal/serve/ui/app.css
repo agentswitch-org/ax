@@ -5136,6 +5136,8 @@ html[data-theme="light"] .sess-card.non-agent-pane {
   transition: background 110ms ease, color 110ms ease;
   min-height: 44px;
 }
+.mob-seg-btn:disabled { cursor: default; color: var(--dim); }
+#pty-reason { color: var(--fg); font-size: .9375rem; line-height: 1.4; white-space: normal; }
 .mob-seg-btn.active {
   background: var(--surface-3);
   color: var(--bright);
@@ -5449,6 +5451,9 @@ button.pop-row:not(.selected):not(:hover) { background: transparent; }
   .mob-icon-btn.is-active { background: var(--surface-2); color: var(--accent); }
   #term-bar-left { flex: 1 1 0; min-width: 0; gap: 2px; }
   #term-bar-right { flex: none; max-width: none; overflow: visible; gap: 2px; }
+  #tb-mob-pretty { flex: none; width: auto; padding: 0 8px; font: 650 .875rem/1 var(--sans); }
+  #tb-mob-pretty[aria-haspopup] { color: var(--fg); background: var(--surface-2); }
+  .pane-pty-wrap .xterm-helper-textarea { font-size: max(16px, 1rem); }
   .h-badge { height: auto; padding: 0; flex: none; font-size: inherit; background: transparent; border: none; }
   .h-badge::before, #term-bar .bar-sep, #term-bar .tb-sep { display: none; }
   .mob-icon-btn {

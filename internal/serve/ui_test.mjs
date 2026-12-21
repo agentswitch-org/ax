@@ -376,6 +376,47 @@ test("a live Tern pane cannot inherit an interactive terminal from tmux", async 
   assert.equal(effectivePaneMode({ pane_id: "a", kind: "agent" }), "pty");
 });
 
+test("Session view selection respects the owner and explains unavailable PTY without sibling Targets", async t => {
+  const { S, MOBILE_MQ } = await import("./ui/js/state.js");
+  const { createTargetState, effectivePaneMode, openMobileTargetMenu } = await import("./ui/js/target.js");
+  const prior = { ...S }, mobile = MOBILE_MQ.matches;
+  t.after(() => { Object.assign(S, prior); MOBILE_MQ.matches = mobile; });
+  const sheet = { classList: { add() {} }, querySelector: () => sheet, querySelectorAll: () => [], addEventListener() {}, focus() {} };
+  t.mock.method(document, "getElementById", id => id === "modal-backdrop" ? sheet : null);
+  const session = { id: "one", host: "mac", harness: "pi", state: "live" };
+  const pane = { pane_id: "mac/one", kind: "agent", session_id: "mac/one", session };
+  const layout = { live: true, mux: "tmux", relay: true, location: { session: "work" },
+    panes: [pane], siblings: [{ label: "Alpha sibling" }, { label: "Beta sibling" }] };
+  S.target = createTargetState(layout, { paneModes: { "mac/one": "pty" } });
+  S.terminalEnabled = false;
+  S.relayTerminalEnabled = true;
+  for (const phone of [true, false]) {
+    MOBILE_MQ.matches = phone;
+    layout.mux = "tmux";
+    layout.relay = true;
+    S.readOnly = false;
+    assert.equal(effectivePaneMode(pane), "pty");
+    openMobileTargetMenu();
+    assert.match(sheet.innerHTML, /aria-pressed="true">PTY</);
+    assert.match(sheet.innerHTML, />Chat</);
+    assert.match(sheet.innerHTML, />Settings</);
+    assert.doesNotMatch(sheet.innerHTML, /Targets ·|Alpha sibling|Beta sibling|New Target|data-mt-sib/);
+    for (const [mux, relay, readOnly, explanation] of [
+      ["tern", true, false, /Open this Target in Tern/],
+      ["tmux", false, false, /enable Web terminals/],
+      ["tmux", true, true, /write access/],
+    ]) {
+      layout.mux = mux;
+      layout.relay = relay;
+      S.readOnly = readOnly;
+      assert.equal(effectivePaneMode(pane), "surface");
+      openMobileTargetMenu();
+      assert.match(sheet.innerHTML, /disabled aria-describedby="pty-reason">PTY</);
+      assert.match(sheet.innerHTML, explanation);
+    }
+  }
+});
+
 test("the phone picker starts on Live without changing the desktop default", async t => {
   t.mock.method(window, "matchMedia", query => ({ matches: query.includes("max-width") }));
   const mobile = await import("./ui/js/state.js?mobile-picker");

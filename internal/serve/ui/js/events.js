@@ -3,7 +3,7 @@ import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByI
 import { beginOutgoing, finishOutgoing, renderOutgoing } from "./outbox.js";
 import { clearActions } from "./actions.js";
 import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setGroup, setSort, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleNonAgentPanes, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
-import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, schedulePaneUpdate, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
+import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderTargetCanvas, renderPaneSurface, renderTargetBar, runTargetAction, schedulePaneUpdate, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, refreshSettingsConnections, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
 import { applyMermaidTheme, collectMermaidLightboxItems, hydrateMermaid, toggleMermaidBlockView } from "./diagrams.js";
 
@@ -302,6 +302,17 @@ export function acceptSnapshot(snap, includesArchive) {
   }
 }
 
+function applyAccess(health) {
+  const readOnly = !!health.read_only;
+  const terminal = !!health.terminal_enabled;
+  const relay = !!health.relay_terminal_enabled;
+  if (S.readOnly === readOnly && S.terminalEnabled === terminal && S.relayTerminalEnabled === relay) return;
+  S.readOnly = readOnly;
+  S.terminalEnabled = terminal;
+  S.relayTerminalEnabled = relay;
+  if (S.target) renderTargetCanvas();
+}
+
 export function connectSSE() {
   S.es?.close();
   if (S.wasConnected && S.conn !== "live") {
@@ -337,6 +348,7 @@ export function connectSSE() {
         showAuthGate(h.auth_methods);
         return;
       }
+      applyAccess(h);
       if (h.boot_id && S.bootId && h.boot_id !== S.bootId) {
         S.bootId = h.boot_id;
         S.needsReload = true;
@@ -474,8 +486,7 @@ export async function boot() {
   try {
     const health = await api("/api/v1/health", { timeoutMs: 8000 });
     S.bootId = health.boot_id || "";
-    S.readOnly = !!health.read_only;
-    S.terminalEnabled = !!health.terminal_enabled;
+    applyAccess(health);
     S.authMethods = health.auth_methods || [];
     S.authRequired = !!health.auth_required;
     S.authIdentity = health.identity || null;
@@ -1221,7 +1232,7 @@ export function initEvents() {
         toggleAllPaneTraces();
         return;
       }
-      if (e.key === "t" && S.terminalEnabled) {
+      if (e.key === "t") {
         e.preventDefault();
         toggleActivePaneMode();
         return;

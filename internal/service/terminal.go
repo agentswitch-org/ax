@@ -485,6 +485,9 @@ func buildTmuxViewerArgs(socket, sessionID, windowID, paneID string, hideStatus 
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	viewerName := "ax-web-" + hex.EncodeToString(b[:])
+	// set-option takes a pane target. Without the colon tmux treats the
+	// leading '=' as part of a name and aborts before selecting the Target.
+	viewer := "=" + viewerName + ":"
 
 	var args []string
 	if socket != "" {
@@ -496,14 +499,14 @@ func buildTmuxViewerArgs(socket, sessionID, windowID, paneID string, hideStatus 
 		";", "set-option", "@ax_viewer", "1",
 		// Only the private browser viewer receives wheel reports. Do not
 		// change the user's original session or global mouse setting.
-		";", "set-option", "-t", "="+viewerName, "mouse", "on",
+		";", "set-option", "-t", viewer, "mouse", "on",
 	)
 	if hideStatus {
 		args = append(args, ";", "set-option", "status", "off")
 	}
-	args = append(args, ";", "select-window", "-t", windowID)
+	args = append(args, ";", "select-window", "-t", viewer+windowID)
 	if paneID != "" {
-		args = append(args, ";", "select-pane", "-t", paneID)
+		args = append(args, ";", "select-pane", "-t", viewer+windowID+"."+paneID)
 	}
 	return args
 }
