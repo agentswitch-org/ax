@@ -248,6 +248,8 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 
 Run AX in a **local Tern terminal**, outside tmux. AX uses the stock Tern CLI (tested with 1.0.1). Automatic detection and `mux = "all"` include the calling Tern window. Use `mux = "tern"` for Tern alone. A Tern session groups Targets; each tab is a Target. AX Sessions run in terminal blocks. Selecting a parent filters; launching there creates a tab. Launching in a selected tab splits it.
 
+For Web and Mobile, `ax serve` and `ax connect` can discover a running local Tern daemon outside a terminal, including under launchd. With `mux = "all"`, group Locations by **Mux** to see **Tern** alongside tmux across hosts. Select a live tab to launch, resume or fork there. A connected Mac can also focus, create, rename and close Tern Locations. Closing a tab closes its blocks; closing a Tern session ends all its tabs. The browser shows conversations and read-only screen snapshots, not an interactive Tern terminal. Answer terminal-only prompts in Tern.
+
 ```sh
 ax bindings status tmux tern  # preview recorded and configured shortcuts
 ax bindings apply tmux tern   # install the native window plugin

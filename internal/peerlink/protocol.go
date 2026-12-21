@@ -40,6 +40,7 @@ const (
 	MethodTurns          = "turns"
 	MethodSend           = "send"
 	MethodLaunch         = "launch"
+	MethodTernLocation   = "tern_location"
 	MethodResume         = "resume"
 	MethodKill           = "kill"
 	MethodSetMeta        = "set_meta"
@@ -144,6 +145,17 @@ type TargetLocation struct {
 	WindowID    string `json:"window_id,omitempty"`
 	Window      string `json:"window,omitempty"`
 	DisplayPath string `json:"display_path,omitempty"`
+}
+
+type TernLocationReq struct {
+	Location TargetLocation `json:"location"`
+	Verb     string         `json:"verb"`
+	Value    string         `json:"value,omitempty"`
+}
+
+type TernLocationRes struct {
+	Location TargetLocation `json:"location"`
+	PaneID   string         `json:"pane_id,omitempty"`
 }
 
 type LaunchReq struct {

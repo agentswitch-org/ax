@@ -3,6 +3,7 @@ import { acknowledgeSession, focusHostSession, refreshSnapshot, restoreTarget, s
 import { connectSSE, flushDeferredRecompute, startDrag } from "./events.js";
 import { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { runAction } from "./actions.js";
+import { locationMuxName } from "./locations.js";
 import { closeModal, confirmKillSelected, openForkSessionModal, openMoveSessionModal, openRenameSessionModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 export function xtermTheme() {
@@ -66,14 +67,17 @@ export function activeTargetPane() {
   return targetPaneById(T.activePaneId) || T.layout.panes.find((p) => p.active) || T.layout.panes[0];
 }
 
+function terminalAvailable(layout = S.target?.layout) {
+  return S.terminalEnabled && !(layout?.live && layout.mux === "tern");
+}
+
 export function effectivePaneMode(pane) {
   const T = S.target;
-  if (!pane) return "surface";
+  if (!pane || !terminalAvailable()) return "surface";
   if (T && T.paneModes && T.paneModes[pane.pane_id]) {
-    if (T.paneModes[pane.pane_id] === "pty" && !S.terminalEnabled) return "surface";
     return T.paneModes[pane.pane_id];
   }
-  if (pane.kind === "shell" && S.terminalEnabled) return "pty";
+  if (pane.kind === "shell") return "pty";
   return "surface";
 }
 
@@ -509,10 +513,11 @@ export async function openSessionWorkspace(s, opts = {}) {
   // Immediate synthetic placeholder so opening feels instantaneous while the
   // real multi-pane Mux Target Layout loads from /api/v1/sessions/{id}/target.
   const synthPaneId = s.pane_id ? stripCompositeJS(s.pane_id) : ("dormant:" + key);
+  const location = s.location_key && S.snap?.locations?.find(l => l.key === s.location_key);
   const synthLayout = {
     location: { session_id: "", window_id: "" },
     label: s.location_path || displayName(s),
-    mux: (S.snap && S.snap.mux) || "tmux",
+    mux: location ? locationMuxName(location) : S.snap?.mux,
     live: s.state === "live",
     controllable: false,
     window_width: 120,
@@ -534,7 +539,7 @@ export async function openSessionWorkspace(s, opts = {}) {
     siblings: [],
   };
   const initModes = {};
-  if (opts.forceTerminal && S.terminalEnabled && !opts.fromURL && (s.state !== "live" || !!sessionHost(s))) {
+  if (opts.forceTerminal && terminalAvailable(synthLayout) && !opts.fromURL && s.state !== "live") {
     initModes[synthPaneId] = "pty";
   }
 
@@ -558,7 +563,10 @@ export async function openSessionWorkspace(s, opts = {}) {
   startTargetPoll();
 
   return fetchLayout(sessionPath(s, "/target"), {}, (layout) => {
-    if (opts.forceTerminal && S.terminalEnabled && layout.active_pane_id) {
+    if (opts.forceTerminal && layout.live && layout.mux === "tern") {
+      flash("Tern has no interactive browser terminal. Showing the conversation instead.");
+      syncBrowserURL(sessionRouteURL(s, ""), true);
+    } else if (opts.forceTerminal && terminalAvailable(layout) && layout.active_pane_id) {
       if (!opts.fromURL || layout.live) {
         if (opts.fromURL) T.attachedSessions.add(key);
         T.paneModes[layout.active_pane_id] = "pty";
@@ -1309,6 +1317,7 @@ export function focusActivePaneInputOrPTY(shouldFocusPTY = false) {
 export function togglePaneMode(paneId) {
   const T = S.target;
   if (!T || !S.terminalEnabled) return;
+  if (!terminalAvailable()) return flash("Interactive terminal unavailable. Open this Target in Tern.", true);
   const pane = targetPaneById(paneId);
   if (!pane) return;
   const sess = paneSession(pane);
@@ -1863,7 +1872,7 @@ export function renderTargetBar() {
 
     const terminal = activeMode === "pty";
     const searchBtn = ap && !terminal ? `<button type="button" class="mob-icon-btn" id="tb-mob-search" aria-label="Search transcript"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10 10l4 4"/></svg></button>` : "";
-    const canFlip = S.terminalEnabled && ap && (ap.kind === "agent" || ap.session_id);
+    const canFlip = terminalAvailable() && ap && (ap.kind === "agent" || ap.session_id);
     const prettyBtn = canFlip ? `<button type="button" class="mob-new-fab" id="tb-mob-pretty" aria-label="${terminal ? "Return to conversation" : "Open terminal"}"><svg viewBox="0 0 20 20" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" fill="none" aria-hidden="true"><path d="${terminal ? "M3 4h14v10H8l-5 3z M7 8h6m-6 3h3" : "M3 5l5 5-5 5m7 0h7"}"/></svg></button>` : "";
     const menuBtn = `<button type="button" class="mob-icon-btn" id="tb-mob-menu" aria-label="Session menu">${MORE_DOTS_SVG}</button>`;
     const rightEl = $("term-bar-right");
@@ -2012,7 +2021,7 @@ export function openMobileTargetMenu() {
   const canFork = !S.readOnly && !!sess && !!sess.id && !sess.live_pane;
   const canYolo = !!sess && ap?.kind === "agent" && !S.readOnly;
   const yoloPend = sess ? yoloPendingMode(sess) : "";
-  const canSwitchMode = S.terminalEnabled && !!ap && (ap.kind === "agent" || !!ap.session_id);
+  const canSwitchMode = terminalAvailable() && !!ap && (ap.kind === "agent" || !!ap.session_id);
   const openedTarget = T;
   const openedLocKey = locCacheKey(layout.location);
   const openedPaneId = ap ? ap.pane_id : "";
@@ -2653,7 +2662,7 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     ? `<button type="button" class="pane-chip yolo-icon-btn${sessYoloPending ? " is-pending" : (sess.yolo ? " active-yolo" : "")}" data-act="yolo" title="${sessYoloPending ? (sessYoloPending === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…") : (sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable")}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>`
     : "";
   let modeBtn = "";
-  if (S.terminalEnabled && (pane.kind === "agent" || pane.session_id)) {
+  if (terminalAvailable() && (pane.kind === "agent" || pane.session_id)) {
     modeBtn = isMobile()
       ? ["surface", "pty"].map((view) => `<button type="button" class="pane-chip${mode === view ? " on" : ""}" data-act="flip" aria-pressed="${mode === view}">${view === "surface" ? "Pretty" : "PTY"}</button>`).join("")
       : `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : "Return pane to Pretty view (Ctrl-s t)"}">${mode === "surface" ? "PTY" : "Pretty"}</button>`;
@@ -4031,7 +4040,7 @@ export function renderPaneSurface(pane) {
     const waiting = isMobile() ? (sess.waiting === "auth" ? "Authentication required" : "Input required")
       : `⚑ Waiting for interactive ${esc(sess.waiting)} (approval, login, or TUI prompt).`;
     alertEl.innerHTML = `<span>${waiting}</span>
-      ${S.terminalEnabled ? `<button type="button" class="term-btn sm primary" data-act="open-pty" title="Switch pane to raw PTY to answer this prompt (t)">Open PTY${isMobile() ? "" : " (t)"}</button>` : ""}`;
+      ${terminalAvailable() ? `<button type="button" class="term-btn sm primary" data-act="open-pty" title="Switch pane to raw PTY to answer this prompt (t)">Open PTY${isMobile() ? "" : " (t)"}</button>` : T.layout.mux === "tern" ? "Respond in Tern." : ""}`;
     alertEl.querySelector('[data-act="open-pty"]')?.addEventListener("click", () => togglePaneMode(pane.pane_id));
   } else if (st.error && pane.pane_id !== T.activePaneId) {
     alertEl.hidden = false;
@@ -4180,7 +4189,7 @@ export function renderPaneSurface(pane) {
       const key = esc(turnKey);
       if (role === "error") {
         addBlock(turnKey, turnErrorHTML(text, q, stamp, turnKey));
-      } else if (role === "screen" && (!sess?.harness || sess.harness === "pi")) {
+      } else if (role === "screen" && T.layout.mux !== "tern" && (!sess?.harness || sess.harness === "pi")) {
         addBlock(turnKey, `<div class="empty-state">${sess?.harness ? "Pi hasn’t linked a saved conversation." : "Finding conversation…"}${S.terminalEnabled && sess?.harness ? '<button type="button" class="term-btn" data-show-terminal>Open terminal</button>' : ""}</div>`);
       } else if (role === "screen") {
         addBlock(turnKey, `<div class="surf-screen" data-turn-key="${key}"><div class="surf-screen-head">Terminal snapshot</div><pre>${applyHighlight(text, q)}</pre></div>`);

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,10 +25,13 @@ import (
 
 // A Tern window has its own session namespace. The empty window key is a
 // real key. Never let a command fall back to the first or focused window.
-type ternMux struct{ socket, window string }
+type ternMux struct {
+	socket, window string
+	exe            string // set only for daemon windows resolved by probedTern
+}
 
 func currentTern() ternMux {
-	return ternMux{os.Getenv("TERN_PANE_SOCKET"), os.Getenv("TERN_WINDOW_KEY")}
+	return ternMux{socket: os.Getenv("TERN_PANE_SOCKET"), window: os.Getenv("TERN_WINDOW_KEY")}
 }
 
 func ternCaller() bool {
@@ -35,7 +39,7 @@ func ternCaller() bool {
 	return err == nil && id != 0 && os.Getenv("TERM_PROGRAM") == "tern" && filepath.IsAbs(os.Getenv("TERN_PANE_SOCKET"))
 }
 
-func (t ternMux) Active() bool { return ternCaller() && t == currentTern() }
+func (t ternMux) Active() bool { return t.exe != "" || (ternCaller() && t == currentTern()) }
 
 func (ternMux) HasWindows() bool { return true }
 
@@ -48,7 +52,7 @@ func (t ternMux) instance() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if info.Mode()&os.ModeSocket == 0 {
+	if info.Mode()&os.ModeSocket == 0 || !ownedByCurrentUser(info) {
 		return "", errors.New("not a Tern daemon socket")
 	}
 	// A restarted daemon can reuse both its path and its numeric block IDs.
@@ -61,13 +65,19 @@ func (t ternMux) output(ctx context.Context, verb string, args ...string) ([]byt
 	}
 	ctx, cancel := context.WithTimeout(ctx, muxCmdTimeout)
 	defer cancel()
-	argv := []string{verb, "--window", t.window}
+	argv := []string{verb}
+	if verb != "inspect" {
+		argv = append(argv, "--window", t.window)
+	}
 	if verb != "capture" {
 		argv = append(argv, "--json")
 	}
-	exe := os.Getenv("TERN_EXE")
-	if !filepath.IsAbs(exe) {
-		exe = "tern"
+	exe := t.exe
+	if exe == "" {
+		exe = ternExecutable()
+		if exe == "" {
+			return nil, errors.New("cannot find the Tern executable")
+		}
 	}
 	cmd := exec.CommandContext(ctx, exe, append(argv, args...)...)
 	cmd.Env = append(os.Environ(), "TERN_DAEMON_SOCKET="+t.socket, "TERN_PANE_SOCKET="+t.socket)
@@ -158,8 +168,10 @@ func (t ternMux) snapshot() (*ternSnapshot, error) {
 			}
 		}
 	}
-	if _, _, err := s.find(s.instance + "-" + os.Getenv("TERN_PANE")); err != nil {
-		return nil, errors.New("the calling Tern block is no longer in this window; reopen AX from its current window")
+	if t.exe == "" {
+		if _, _, err := s.find(s.instance + "-" + os.Getenv("TERN_PANE")); err != nil {
+			return nil, errors.New("the calling Tern block is no longer in this window; reopen AX from its current window")
+		}
 	}
 	if now, err := t.instance(); err != nil || now != inst {
 		return nil, errors.New("Tern daemon changed during inventory")
@@ -298,8 +310,11 @@ func (t ternMux) Inventory() (Inventory, error) {
 		return inv, err
 	}
 	names := cfg.HarnessNames()
-	caller := os.Getenv("TERN_PANE")
-	origin := cmp.Or(os.Getenv("AX_ORIGIN_TERN_PANE"), caller)
+	var caller, origin string
+	if t.exe == "" {
+		caller = os.Getenv("TERN_PANE")
+		origin = cmp.Or(os.Getenv("AX_ORIGIN_TERN_PANE"), caller)
+	}
 	var panes []Pane
 	var blocks []string
 	for _, p := range s.Sessions {
@@ -574,11 +589,13 @@ func ternName(name string) error {
 }
 
 func (t ternMux) changeLocation(loc Location, verb, value string, _ Location) error {
-	if verb != "rename" {
+	if verb != "rename" && verb != "close" {
 		return fmt.Errorf("Tern does not support Location action %q from AX", verb)
 	}
-	if err := ternName(value); err != nil {
-		return err
+	if verb == "rename" {
+		if err := ternName(value); err != nil {
+			return err
+		}
 	}
 	s, err := t.snapshot()
 	if err != nil {
@@ -587,6 +604,33 @@ func (t ternMux) changeLocation(loc Location, verb, value string, _ Location) er
 	_, tab, err := s.lookup(loc)
 	if err != nil {
 		return err
+	}
+	if verb == "close" {
+		if !loc.IsTarget() {
+			r, err := t.action("kill", "session", loc.SessionID)
+			if err == nil && ternID(r.Session) != loc.SessionID {
+				return errors.New("Tern did not confirm session closure")
+			}
+			return err
+		}
+		// Tern closes individual blocks, not tabs. Never close a new block
+		// or follow a block moved to a different Target during the action.
+		for i, b := range tab.Blocks {
+			if i > 0 {
+				s, err = t.snapshot()
+				if err != nil {
+					return err
+				}
+				_, current, err := s.lookup(loc)
+				if err != nil || !slices.ContainsFunc(current.Blocks, func(c ternBlock) bool { return c.ID == b.ID }) {
+					return errors.New("Tern tab changed during close; inspect before retrying")
+				}
+			}
+			if err := t.blockAction("close", ternID(b.ID)); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if loc.IsTarget() {
 		id, err := tab.anchor()
@@ -616,9 +660,6 @@ func (t ternMux) createLocation(parent Location, name string) (Location, error) 
 }
 
 func (t ternMux) Open(dir, title, command, agent, target string, focus bool) error {
-	if strings.TrimSpace(command) == "" {
-		return errors.New("missing Tern launch command")
-	}
 	s, err := t.snapshot()
 	if err != nil {
 		return err
@@ -639,6 +680,13 @@ func (t ternMux) Open(dir, title, command, agent, target string, focus bool) err
 		if err != nil {
 			return err
 		}
+	}
+	return t.openAt(dst, dir, title, command, agent, focus)
+}
+
+func (t ternMux) openAt(dst Location, dir, title, command, agent string, focus bool) error {
+	if strings.TrimSpace(command) == "" {
+		return errors.New("missing Tern launch command")
 	}
 	_, id, err := t.PlaceAgentPane(dst, AgentPlacement{Dir: dir, Title: title, Command: command, Agent: agent})
 	if err == nil && focus {
@@ -668,6 +716,14 @@ func (t ternMux) NewPane(loc Location, cmd string) error {
 		return err
 	}
 	return t.Focus(id)
+}
+
+func (t ternMux) LaunchInParent(parent Location, a AgentPlacement) error {
+	if parent.IsTarget() || a.Pane != "" {
+		return errors.New("select a Tern session for a new tab")
+	}
+	_, err := t.PlaceAgent(parent, a)
+	return err
 }
 
 func (t ternMux) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {

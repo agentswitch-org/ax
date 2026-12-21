@@ -1062,6 +1062,11 @@ func applyPeerReportLocked(e *peerSnapshot, host string, rep wire.Report, err er
 		return
 	}
 	sessions, rt, locs := unpackPeerReport(host, rep)
+	if e.ownerKind == "relay" && rep.Capability != nil && rep.Capability.TernLocations {
+		for i := range locs {
+			locs[i].RelayActions = locs[i].Mux == "tern"
+		}
+	}
 	locByKey := make(map[string]LocationView, len(locs))
 	for _, lv := range locs {
 		locByKey[lv.Key] = lv
@@ -1643,7 +1648,7 @@ func unpackPeerReport(host string, rep wire.Report) ([]session.Session, map[stri
 		locs = append(locs, LocationView{
 			Key:         ml.Key(),
 			ParentKey:   ml.ParentKey(),
-			Mux:         locationViewMux(backend, wl.Instance, rep.ActiveMuxes),
+			Mux:         cmp.Or(wl.Mux, locationViewMux(backend, wl.Instance, rep.ActiveMuxes)),
 			Instance:    ml.Instance,
 			SessionID:   ml.SessionID,
 			Session:     ml.Session,

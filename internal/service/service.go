@@ -287,6 +287,7 @@ type LocationView struct {
 	DisplayPath  string   `json:"display_path"`
 	Host         string   `json:"host,omitempty"`
 	Remote       bool     `json:"remote,omitempty"`
+	RelayActions bool     `json:"relay_actions,omitempty"`
 	Live         bool     `json:"live"`
 	Origin       bool     `json:"origin,omitempty"`
 	ShellOnly    bool     `json:"shell_only,omitempty"`
@@ -301,6 +302,9 @@ type LocationView struct {
 // locationViewMux names the backend for display without changing the native
 // address. Resolve composite members before adding a peer's host prefix.
 func locationViewMux(backend, instance string, active []string) string {
+	if strings.HasPrefix(instance, "tern:") {
+		return "tern"
+	}
 	// A native instance (e.g. a socket path) can itself contain ::.
 	if owner, _, ok := mux.UnwrapValue(instance); ok {
 		if backend == "composite" || slices.Contains(active, owner) || (backend == "" && len(active) == 0) {
@@ -563,6 +567,10 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		} else if pl, ok := peerLocByAgent[key]; ok {
 			sv.LocationKey = pl.Key
 			sv.LocationPath = pl.DisplayPath
+			if adopt.IsNativeID(sess.ID) {
+				// Peer pane handles are host-qualified, never local mux addresses.
+				sv.LivePane = key
+			}
 		}
 		if opts.LocationKey != "" && sv.LocationKey != opts.LocationKey {
 			continue
@@ -2723,6 +2731,10 @@ func (s *Service) FocusLocation(ctx context.Context, loc mux.Location) (string, 
 	if err != nil {
 		return "", err
 	}
+	if host, ok := s.ternRelayHost(cfg, loc); ok {
+		res, err := s.relayTernLocation(ctx, host, loc, "focus", "")
+		return res.PaneID, err
+	}
 	if isRemoteLocation(loc, hostreg.Merge(cfg.Hosts)) {
 		return "", fmt.Errorf("%w: cannot focus remote peer Location on local multiplexer", ErrInvalidInput)
 	}
@@ -2747,6 +2759,13 @@ func (s *Service) CreateLocation(ctx context.Context, parent mux.Location, name 
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return mux.Location{}, err
+	}
+	if host, ok := s.ternRelayHost(cfg, parent); ok {
+		res, err := s.relayTernLocation(ctx, host, parent, "create", name)
+		if err != nil {
+			return mux.Location{}, err
+		}
+		return fromPeerLinkLocation(&res.Location, host).ToMux(), nil
 	}
 	parent, err = validateLocalDestination(cfg, m, parent)
 	if err != nil {
@@ -2821,6 +2840,13 @@ func (s *Service) ChangeLocation(ctx context.Context, scope string, loc mux.Loca
 	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {
+		return err
+	}
+	if host, ok := s.ternRelayHost(cfg, loc); ok {
+		if verb != "rename" && verb != "close" {
+			return fmt.Errorf("%w: unsupported remote Tern Location action", ErrInvalidInput)
+		}
+		_, err := s.relayTernLocation(ctx, host, loc, verb, value)
 		return err
 	}
 	if isRemoteLocation(loc, hostreg.Merge(cfg.Hosts)) || isRemoteLocation(dest, hostreg.Merge(cfg.Hosts)) {

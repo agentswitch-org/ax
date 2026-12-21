@@ -551,6 +551,14 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		}
 		return nil, rpcErr(sendErr)
 
+	case peerlink.MethodTernLocation:
+		var req peerlink.TernLocationReq
+		if err := json.Unmarshal(payload, &req); err != nil {
+			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
+		}
+		res, err := svc.LocalTernLocation(ctx, req)
+		return res, rpcErr(err)
+
 	case peerlink.MethodLaunch:
 		var req peerlink.LaunchReq
 		if err := json.Unmarshal(payload, &req); err != nil {

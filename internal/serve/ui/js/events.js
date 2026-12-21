@@ -293,7 +293,9 @@ export function acceptSnapshot(snap, includesArchive) {
   if (!S.target) refreshRestorePlan(first);
   if (S.target?.layout) {
     reconcileTargetPanesFromSnapshot();
-    if (!document.hidden && S.target?.layout.controllable) refreshTargetLayout(true);
+    // Tern has no PTY control stream to update renamed or closed siblings.
+    const layout = S.target.layout;
+    if (!document.hidden && (layout.controllable || (layout.mux === "tern" && layout.live))) refreshTargetLayout(true);
   }
 }
 

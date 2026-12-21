@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Discover Tern windows in `ax serve` and `ax connect` outside a Tern pane.
+  Web and Mobile group Tern Targets across hosts and support Tern Location
+  actions, Session placement and read-only screen previews.
+
 ## 0.9.1 - 2026-12-21
 
 - Deduplicate AX-managed `@ax_viewer` tmux viewer tabs from Tern Locations while

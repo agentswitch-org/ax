@@ -50,11 +50,12 @@ func LaunchInParent(m Multiplexer, dst Location, a AgentPlacement) (handled bool
 		if err != nil {
 			return true, err
 		}
-		launcher, ok := member.backend.(ParentLauncher)
-		if !ok {
-			return false, nil
-		}
-		return true, launcher.LaunchInParent(rawDst, a)
+		m, dst = member.backend, rawDst
+	}
+	// Prefer exact placement results when the backend can return them.
+	// Otherwise a shell launch could be mistaken for another new pane.
+	if _, ok := m.(PanePlacer); ok {
+		return false, nil
 	}
 	launcher, ok := m.(ParentLauncher)
 	if !ok {

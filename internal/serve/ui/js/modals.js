@@ -1,5 +1,5 @@
 import { $, COL_BY_KEY, COL_REGISTRY, S, api, axVersion, canMutateSession, colWidth, displayName, esc, flash, harnessClass, installedApp, isMobile, keyFor, saveColumnsPrefs, serializeLocation, sessionHost, sessionPath, setMobileDrawer, tildeTail } from "./state.js";
-import { locSelection, locationControls, locationOwner, selectLocByIndex, selectedLocRow, unusedClosedLocations } from "./locations.js";
+import { canActOnLocation, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, selectLocByIndex, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { activateLocationEnter, availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderMobileFilterBar, renderNavbar, renderSessionsToolbar, resumeSession } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 import { actionPending, renderProgress, runAction } from "./actions.js";
@@ -501,12 +501,13 @@ function newSessionTargetChoices() {
   for (const r of liveTargetRows()) {
     if (paths.has(r.path)) duplicates.add(r.path);
     paths.add(r.path);
-    choices.push({ value: r.path, label: r.path, meta: r.kind === "parent" ? "Location" : "Target", loc: serializeLocation(r.loc) });
+    const kind = r.kind === "parent" ? "Location" : "Target";
+    choices.push({ value: r.path, label: r.path, meta: `${muxLabel(locationMuxName(r.loc))} · ${kind}`, loc: serializeLocation(r.loc) });
   }
   for (const choice of choices) {
     if (!duplicates.has(choice.value)) continue;
     const l = choice.loc;
-    choice.meta = [l.instance, l.session_id, l.window_id].filter(Boolean).join(" / ");
+    choice.meta += " · " + [l.instance, l.session_id, l.window_id].filter(Boolean).join(" / ");
   }
   choices.push({ label: "New Target", newTarget: true });
   return choices;
@@ -1061,10 +1062,8 @@ export function newSessionDropdownItems(m) {
       const seenTargets = new Set();
       items = [{ value: "", label: "(default remote Target)", meta: `${m.values.host} auto`, loc: null }];
       const remoteMuxLabel = (loc) => {
-        const inst = String(loc?.instance || "");
-        const afterHost = inst.includes("::") ? inst.slice(inst.indexOf("::") + 2) : inst;
-        const backend = afterHost.split(":")[0];
-        return backend && backend !== "mux" ? `${m.values.host} ${backend}` : `${m.values.host}`;
+        const backend = locationMuxName(loc);
+        return backend === "Unknown mux" ? m.values.host : `${m.values.host} ${muxLabel(backend)}`;
       };
       for (const l of (S.snap && S.snap.locations) || []) {
         if (!l.remote || !l.live || l.host !== m.values.host || !l.session_id) continue;
@@ -1531,7 +1530,9 @@ export async function submitNewSessionModal() {
   const res = await launchSession(m, "/api/v1/sessions", body);
   if (res) {
     flash(`launched ${res.host ? `${res.host} ` : ""}${res.harness} (${(res.id || "").slice(0, 8)})`);
-    if (res.harness === "shell" && !res.host && S.terminalEnabled) {
+    if (res.harness === "shell" && res.location && locationMuxName(res.location) === "tern") {
+      flash(`Shell opened in Tern · ${res.location.display_path}`);
+    } else if (res.harness === "shell" && !res.host && S.terminalEnabled) {
       if (res.location && res.location.session_id && res.location.window_id) {
         openLocationTerminal(res.location, `${res.harness} · ${tildeTail(res.dir, 0)}`, {
           paneId: res.pane_id || "",
@@ -1821,17 +1822,25 @@ export function confirmKillSelected(explicitSessions = null) {
 export function openCreateLocationModal(explicitRow = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
   const r = explicitRow || selectedLocRow();
-  if (r.loc && r.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
-  const ctrl = locationControls(r.loc);
+  if (!canActOnLocation(r.loc)) { flash("remote peer Locations are read-only from this node", true); return; }
   const creatingParent = r.kind === "all" || r.kind === "live";
+  const remoteHost = creatingParent && S.hostFilter && S.hostFilter !== "local" ? S.hostFilter : "";
+  let scope = r.loc;
+  if (remoteHost) {
+    const live = (S.snap?.locations || []).filter(l => l.host === remoteHost && l.live && l.relay_actions);
+    if (!live.length) { flash("Remote Location creation is unavailable on this host", true); return; }
+    if (new Set(live.map(l => l.instance)).size !== 1) { flash("Multiple Tern windows. Select a session to create a tab.", true); return; }
+    scope = live[0];
+  }
+  const ctrl = locationControls(scope);
   if (!creatingParent && (!r.loc || !r.live)) {
     flash("Select All Locations, Live Locations, or a live Location", true);
     return;
   }
-  const parent = creatingParent ? {} : { instance: r.loc.instance, session_id: r.loc.session_id, session: r.loc.session };
-  const mux = creatingParent && S.muxFilter ? S.muxFilter : undefined;
+  const parent = creatingParent ? (remoteHost ? { instance: scope.instance } : {}) : { instance: r.loc.instance, session_id: r.loc.session_id, session: r.loc.session };
+  const mux = creatingParent && !remoteHost && S.muxFilter ? S.muxFilter : undefined;
   const label = creatingParent ? ctrl.parent : ctrl.child;
-  const title = creatingParent ? `New ${label}` : `New ${label} in ${parent.session || parent.session_id}`;
+  const title = creatingParent ? `New ${label}${remoteHost ? ` on ${remoteHost}` : ""}` : `New ${label} in ${parent.session || parent.session_id}`;
   openSimpleInputModal(title, label, "", "enter name", async (val) => {
     if (!val.trim()) return;
     try {
@@ -1844,7 +1853,7 @@ export function openCreateLocationModal(explicitRow = null) {
 export function openRenameLocationModal(explicitRow = null) {
   if (S.readOnly) { flash("read-only mode", true); return; }
   const r = explicitRow || selectedLocRow();
-  if (r.loc && r.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
+  if (!canActOnLocation(r.loc)) { flash("remote peer Locations are read-only from this node", true); return; }
   if (!r.loc || r.closed) return;
   openSimpleInputModal("Rename Location", "name", r.label, "new name", async (val) => {
     if (!val.trim()) return;
@@ -1903,10 +1912,10 @@ export function confirmLocationCloseOrForget(explicitRow = null) {
   }
   const r = explicitRow || selectedLocRow();
   if (!r.loc) return;
-  if (r.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
+  if (!canActOnLocation(r.loc)) { flash("remote peer Locations are read-only from this node", true); return; }
   const verb = r.closed ? "forget" : "close";
   openConfirmModal(r.closed ? "Forget closed Location" : "Close live Location",
-    `${r.closed ? "Forget history for" : "Close"} ${r.path}?`, verb, async () => {
+    `${r.closed ? "Forget history for" : "Close"} ${r.loc.host ? r.loc.host + " · " : ""}${r.path}?`, verb, async () => {
       try {
         await api("/api/v1/locations/action", {
           method: "POST", progress: r.closed ? "Forgetting Location…" : "Closing Location…",
@@ -1985,13 +1994,13 @@ export function openLocationActionsModal(rowIdx) {
       fn: () => { setMobileDrawer(false); openNewSessionModal(false, r); },
     });
   }
-  if (!S.readOnly && !isRemote) {
+  if (!S.readOnly && canActOnLocation(r.loc)) {
     if (r.live) {
       if (r.kind === "parent") {
         acts.push({ label: `New ${ctrl.child} in ${r.label}…`, fn: () => openCreateLocationModal(r) });
       }
       acts.push({ label: "Rename Location…", fn: () => openRenameLocationModal(r) });
-      if (r.kind === "target") {
+      if (r.kind === "target" && !isRemote && locationMuxName(r.loc) !== "tern") {
         acts.push({ label: ctrl.reorder ? "Reorder Target…" : "Move Target…", fn: () => openMoveOrSwapLocationModal("move", r) });
         if (ctrl.swap) acts.push({ label: "Swap Target…", fn: () => openMoveOrSwapLocationModal("swap", r) });
       }
