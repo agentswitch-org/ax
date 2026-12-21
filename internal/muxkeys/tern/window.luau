@@ -1,5 +1,34 @@
 -- AX supplies the launch command and bindings. Tern owns the keymap and UI.
 local popupPane = nil
+local popupCSSActive = false
+local popupModalCSS = [[
+.tn-stage > section.tn-pane.pip.pip-focus {
+  left: 5% !important;
+  top: 6% !important;
+  right: 5% !important;
+  bottom: 6% !important;
+  width: 90% !important;
+  height: 88% !important;
+  max-width: none !important;
+  max-height: none !important;
+  transform: none !important;
+  border-radius: 16px !important;
+  box-shadow: var(--modal-shadow) !important;
+  z-index: 900 !important;
+}
+.tn-stage > section.tn-pane.pip.pip-focus > .tn-head {
+  display: none !important;
+}
+.tn-stage > section.tn-pane:not(.pip-focus) {
+  opacity: 0.45 !important;
+  filter: blur(1.5px) !important;
+}
+]]
+local function setPopupCSS(on)
+    if popupCSSActive == on then return end
+    popupCSSActive = on
+    tern.css("ax_popup", on and popupModalCSS or "")
+end
 local function launch(cx, verb)
     if cx.hosts:current().kind ~= "local" then
         cx:toast("warning", "Open AgentSwitch on the local host")
@@ -10,38 +39,25 @@ local function launch(cx, verb)
     if popupPane then
         local existing = cx.session:pane(popupPane)
         if existing then
+            setPopupCSS(true)
             cx.layout:focus(popupPane)
             return
         end
         popupPane = nil
+        setPopupCSS(false)
     end
     local info = cx.session:pane(origin)
     local spec = {
         cwd = info and info.cwd ~= "" and info.cwd or nil,
         command = "exec env AX_ORIGIN_TERN_PANE=" .. string.format("%.0f", origin) .. " " .. config.command .. " " .. verb,
     }
-    local tabPanes = 1
-    if info and info.tab then
-        for _, t in ipairs(cx.session:tabs()) do
-            if t.id == info.tab then
-                tabPanes = t.panes or 1
-                break
-            end
-        end
-    end
     local pane = cx.layout:split(origin, "right", spec, { focus = false })
     if pane then
-        if tabPanes <= 1 then
-            local ok = cx.layout:float(pane, origin, "tr", { focus = true, size = { 0.9, 0.85 } })
-            if ok then
-                popupPane = pane
-                cx.layout:focus(pane)
-                return
-            end
-        else
+        local ok = cx.layout:float(pane, origin, "tr", { focus = true, size = { 0.9, 0.85 } })
+        if ok then
             popupPane = pane
+            setPopupCSS(true)
             cx.layout:focus(pane)
-            cx:action("zoom")
             return
         end
         cx.layout:close(pane)
@@ -179,15 +195,27 @@ tern.on("window_start", function(cx)
 end)
 tern.on("focus", function(ev, cx)
     remember(ev.tab, ev.pane)
+    if popupPane then
+        if not cx.session:pane(popupPane) then
+            popupPane = nil
+            setPopupCSS(false)
+        else
+            setPopupCSS(ev.pane == popupPane)
+        end
+    end
     ensurePluginLayer(cx)
 end)
 tern.on("pane_created", function(_ev, cx) ensurePluginLayer(cx) end)
 tern.on("pane_closed", function(ev, cx)
-    if ev.pane == popupPane then popupPane = nil end
+    if ev.pane == popupPane then
+        popupPane = nil
+        setPopupCSS(false)
+    end
     ensurePluginLayer(cx)
 end)
 tern.on("tab_created", function(_ev, cx) ensurePluginLayer(cx) end)
 tern.on("tab_closed", function(ev) current[ev.tab], previous[ev.tab] = nil, nil end)
+tern.on("unload", function() setPopupCSS(false) end)
 local function lastPane(cx)
     local pane = cx.session:focused()
     local info = pane and cx.session:pane(pane)

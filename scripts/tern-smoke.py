@@ -143,22 +143,44 @@ def tern_serve(plugin_dir: Path, ax_bin: Path):
 
 
 def generate_plugin(ax_bin: Path, out_dir: Path) -> Path:
-    """Apply a representative tmux profile into an isolated TERN_CONFIG_DIR."""
+    """Generate an AX-managed Tern plugin with a deterministic representative keyset."""
     cfg_dir = out_dir / "tern-cfg"
     state_dir = out_dir / "state"
     cfg_dir.mkdir(parents=True)
     state_dir.mkdir(parents=True)
     env = dict(os.environ, TERN_CONFIG_DIR=str(cfg_dir), XDG_STATE_HOME=str(state_dir))
     r = sp.run(
-        [str(ax_bin), "bindings", "apply", "tmux", "tern"],
+        [str(ax_bin), "bindings", "launcher", "tern"],
         env=env,
         text=True,
         capture_output=True,
         timeout=15,
     )
     if r.returncode != 0:
-        raise RuntimeError(f"ax bindings apply tmux tern failed: {r.stderr.strip()}")
-    return cfg_dir / "plugins" / "agentswitch"
+        raise RuntimeError(f"ax bindings launcher tern failed: {r.stderr.strip()}")
+    pdir = cfg_dir / "plugins" / "agentswitch"
+    wpath = pdir / "window.luau"
+    line, body = wpath.read_text().split("\n", 1)
+    prefix = "local config = tern.json.decode("
+    parsed = json.loads(json.loads(line[len(prefix) : -1]))
+    parsed["keys"].update(
+        {
+            "ctrl+h": "navigator C-h L",
+            "ctrl+j": "navigator C-j D",
+            "ctrl+k": "navigator C-k U",
+            "ctrl+l": "navigator C-l R",
+            "ctrl+s>alt+left": "resize_split:left",
+            "ctrl+s>alt+right": "resize_split:right",
+            "ctrl+s>alt+up": "resize_split:up",
+            "ctrl+s>alt+down": "resize_split:down",
+            "ctrl+s>space>p>r>h": "resize_split:left",
+            "ctrl+s>space>p>r>l": "resize_split:right",
+            "ctrl+s>space>p>r>k": "resize_split:up",
+            "ctrl+s>space>p>r>j": "resize_split:down",
+        }
+    )
+    wpath.write_text(prefix + json.dumps(json.dumps(parsed)) + ")\n" + body)
+    return pdir
 
 
 def main() -> int:
@@ -191,7 +213,30 @@ def main() -> int:
                     ctl("wait", str(int(settle * 1000)))
                     time.sleep(settle)
 
-            # 1. Floating popup on 1-pane tab + duplicate guard + clean restore.
+            def assert_centered_popup(name: str):
+                shot = json.loads(ctl("shot", name))
+                layout = json.loads(Path(shot["layout"]).read_text())
+                vp_w = layout["viewport"]["width"]
+                rects = [
+                    el["rect"]
+                    for el in layout.get("elements", [])
+                    if el.get("visible")
+                    and "section.tn-pane" in el.get("path", "")
+                    and ".pip-focus" in el.get("path", "")
+                    and el["path"].count(">") == 2
+                ]
+                assert len(rects) == 1, f"{name}: expected 1 centered pip-focus pane, got {rects}"
+                x, _y, w, h = rects[0]
+                left_margin = x
+                right_margin = vp_w - (x + w)
+                assert abs(left_margin - right_margin) < 6, f"{name}: popup not horizontally centered: {rects[0]} in {vp_w}"
+                assert w >= vp_w * 0.82 and h >= 500, f"{name}: popup too small: {rects[0]}"
+                if shot_dir:
+                    shutil.copy2(shot["png"], shot_dir / f"{name}.png")
+
+            # 1. Centered modal popup on 1-pane tab + duplicate guard + clean restore.
+            ctl("size", "1280", "800")
+            time.sleep(0.15)
             s0 = st()
             tabs0 = len(s0["tabs"])
             origin0 = s0["focused"]["id"]
@@ -200,16 +245,14 @@ def main() -> int:
             assert len(s1["tabs"]) == tabs0, f"popup added tab: {len(s1['tabs'])}"
             assert len(s1["pips"]) == 1 and s1["pips"][0]["mode"] == "focus", s1["pips"]
             popup_id = s1["focused"]["id"]
-            if shot_dir:
-                ctl("shot", "popup-float")
-                shutil.copy2(next((d / "out").rglob("popup-float.png")), shot_dir / "popup-float.png")
+            assert_centered_popup("popup-float")
             press("Ctrl+s", "a", settle=0.3)
             assert len(st()["pips"]) == 1 and st()["focused"]["id"] == popup_id
             press("q", settle=0.4)
             assert len(st()["pips"]) == 0 and st()["focused"]["id"] == origin0
-            print("PASS 1-pane floating popup lifecycle")
+            print("PASS 1-pane centered modal popup lifecycle")
 
-            # 2. 2x2 split: zoomed overlay popup + HJKL + resize checks.
+            # 2. Split tab: centered modal popup over splits + HJKL + resize checks.
             ctl("plugins", "run", "plugin.agentswitch.enable_navigation")
             time.sleep(0.15)
             ctl("split", "right")
@@ -222,12 +265,13 @@ def main() -> int:
 
             press("Ctrl+s", "a", settle=0.9)
             s3 = st()
-            assert len(s3["tabs"]) == tabs0 and s3["tabs"][0]["zoomed"] is True
+            assert len(s3["tabs"]) == tabs0 and len(s3["pips"]) == 1 and s3["tabs"][0]["zoomed"] is False
+            assert_centered_popup("popup-split")
             press("q", settle=0.4)
             s4 = st()
-            assert s4["tabs"][0]["zoomed"] is False and s4["focused"]["id"] == origin2
+            assert len(s4["pips"]) == 0 and s4["tabs"][0]["zoomed"] is False and s4["focused"]["id"] == origin2
             assert [(p["id"], p["cols"], p["rows"]) for p in s4["panes"]] == before_panes
-            print("PASS 2x2 zoomed popup lifecycle")
+            print("PASS split centered modal popup lifecycle")
 
             # Check HJKL navigation across all 3 panes.
             ids = [p["id"] for p in s4["panes"]]
