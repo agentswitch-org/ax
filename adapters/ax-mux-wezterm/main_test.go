@@ -77,7 +77,7 @@ func TestWezTermAdapterOperations(t *testing.T) {
 	srv.getenv = func(k string) string {
 		switch k {
 		case "WEZTERM_UNIX_SOCKET":
-			return "/tmp/wez.sock"
+			return "/tmp/wez.sock" // portable-ok: simulated Linux socket scope
 		case "WEZTERM_PANE":
 			return "42"
 		default:

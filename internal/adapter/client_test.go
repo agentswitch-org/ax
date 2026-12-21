@@ -47,7 +47,7 @@ func TestAdapterHelperProcess(t *testing.T) {
 			_ = enc.Encode(map[string]any{
 				"jsonrpc": "2.0", "id": req.ID,
 				"result": HarnessListResponse{
-					Conversations: []Conversation{{ID: "conv-1", Title: "Fixture Chat", Dir: "/tmp/work", Model: "test-model"}},
+					Conversations: []Conversation{{ID: "conv-1", Title: "Fixture Chat", Dir: "/work", Model: "test-model"}},
 				},
 			})
 		case MethodHarnessTurns:

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -79,7 +80,8 @@ func TestAntigravityGuardedModeIsNotPlan(t *testing.T) {
 func TestNativeArgvAppendsLiteralArgsWithoutShellWrapper(t *testing.T) {
 	hs := harnessByName(config.Default().Harnesses)
 	h := hs["claude"]
-	s := session.Session{Details: session.Details{Harness: "claude", ID: "abc", Dir: t.TempDir()}, File: "/tmp/abc.jsonl"}
+	dir := t.TempDir()
+	s := session.Session{Details: session.Details{Harness: "claude", ID: "abc", Dir: dir}, File: filepath.Join(dir, "abc.jsonl")}
 	yolo := h.SkipPermissions
 	argv := resumeArgv(h, s, &yolo)
 	if len(argv) == 0 || argv[0] != "claude" || !slices.Contains(argv, "--dangerously-skip-permissions") {

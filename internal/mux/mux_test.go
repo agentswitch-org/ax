@@ -340,7 +340,7 @@ func TestTmuxGroupedFocusSwitchesToNewWindow(t *testing.T) {
 func TestTmuxGroupedFocusPinsCurrentPaneClient(t *testing.T) {
 	installFakeTmux(t)
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "absent.toml"))
-	t.Setenv("TMUX", "/tmp/tmux-test,1,0")
+	t.Setenv("TMUX", "/tmp/tmux-test,1,0") // portable-ok: fake tmux client environment
 	t.Setenv("TMUX_PANE", "%42")
 	t.Setenv("TMUX_FAKE_FAIL_DISPLAY", "1")
 	t.Setenv("TMUX_FAKE_HAS_SESSION", "1")
@@ -365,7 +365,7 @@ func TestTmuxGroupedFocusPinsCurrentPaneClient(t *testing.T) {
 func TestTmuxGroupedFocusPinsDisplayMessageClientWithSamePaneClients(t *testing.T) {
 	installFakeTmux(t)
 	t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "absent.toml"))
-	t.Setenv("TMUX", "/tmp/tmux-test,1,0")
+	t.Setenv("TMUX", "/tmp/tmux-test,1,0") // portable-ok: fake tmux client environment
 	t.Setenv("TMUX_PANE", "%42")
 	t.Setenv("TMUX_FAKE_HAS_SESSION", "1")
 	t.Setenv("TMUX_FAKE_CURRENT_CLIENT", "/dev/pts/8")

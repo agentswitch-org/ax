@@ -100,8 +100,9 @@ func TestTmuxAttachPaneArgvSelectsWindowAndPane(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	gotSock := tmuxAttachPaneArgv("/usr/bin/tmux", "/tmp/tmux-1000/default", "$4", "@8", "%8")
-	wantSock := []string{"/usr/bin/tmux", "-S", "/tmp/tmux-1000/default", "select-window", "-t", "$4:@8", ";", "select-pane", "-t", "%8", ";", "attach-session", "-t", "$4"}
+	const sock = "/tmp/tmux-1000/default" // portable-ok: remote tmux argv
+	gotSock := tmuxAttachPaneArgv("/usr/bin/tmux", sock, "$4", "@8", "%8")
+	wantSock := []string{"/usr/bin/tmux", "-S", sock, "select-window", "-t", "$4:@8", ";", "select-pane", "-t", "%8", ";", "attach-session", "-t", "$4"}
 	if !slices.Equal(gotSock, wantSock) {
 		t.Fatalf("got %q, want %q", gotSock, wantSock)
 	}

@@ -1772,8 +1772,8 @@ func TestRestoreCompositeWritesToCapturedSocketNotGloballyReRegisteredSocket(t *
 	repo := t.TempDir()
 	now := time.Date(2026, 12, 16, 22, 20, 0, 0, time.UTC)
 
-	sockA := "/tmp/ax-comp-sock-a.sock"
-	sockB := "/tmp/ax-comp-sock-b.sock"
+	sockA := filepath.Join(repo, "ax-comp-sock-a.sock")
+	sockB := filepath.Join(repo, "ax-comp-sock-b.sock")
 	oldRaw := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
 	oldInv := mux.Inventory{Scope: "tmux:" + sockA, Complete: true, Windows: map[string]mux.LocationRecord{}}
 	oldInv.RecordPaneBinding(mux.Pane{Location: oldRaw, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "A"}, "sess-comp-a", "claude", false, now)
@@ -1856,9 +1856,10 @@ func TestDismissRestorePreservesOfflineCompositeMemberHistory(t *testing.T) {
 	now := time.Date(2026, 12, 16, 22, 30, 0, 0, time.UTC)
 
 	tmuxScope := "tmux:/tmp/dismiss-comp-tmux.sock"
-	herdrScope := "herdr:/tmp/dismiss-comp-herdr.sock"
+	herdrSock := filepath.Join(repo, "dismiss-comp-herdr.sock")
+	herdrScope := "herdr:" + herdrSock
 	oldTmux := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "dev"}
-	oldHerdr := mux.Location{Instance: "/tmp/dismiss-comp-herdr.sock", SessionID: "w1", Session: "work", WindowID: "t1", Window: "api"}
+	oldHerdr := mux.Location{Instance: herdrSock, SessionID: "w1", Session: "work", WindowID: "t1", Window: "api"}
 	invT := mux.Inventory{Scope: tmuxScope, Complete: true, Windows: map[string]mux.LocationRecord{}}
 	invT.RecordPaneBinding(mux.Pane{Location: oldTmux, WindowIndex: 1, PaneIndex: 0, ID: "%1", Cwd: repo, Title: "T"}, "sess-t", "claude", false, now)
 	if _, err := mux.RememberLocations(invT); err != nil {

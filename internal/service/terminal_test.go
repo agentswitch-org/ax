@@ -9,8 +9,9 @@ import (
 )
 
 func TestBuildTmuxViewerArgv(t *testing.T) {
-	argv := buildTmuxViewerArgv("/usr/bin/tmux", "/tmp/tmux-501/default", "$3", "@7", "%12", false)
-	if argv[0] != "/usr/bin/tmux" || argv[1] != "-S" || argv[2] != "/tmp/tmux-501/default" {
+	const sock = "/tmp/tmux-501/default" // portable-ok: Unix tmux argv fixture
+	argv := buildTmuxViewerArgv("/usr/bin/tmux", sock, "$3", "@7", "%12", false)
+	if argv[0] != "/usr/bin/tmux" || argv[1] != "-S" || argv[2] != sock {
 		t.Fatalf("unexpected socket prefix: %v", argv)
 	}
 	joined := strings.Join(argv, " ")

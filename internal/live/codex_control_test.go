@@ -82,14 +82,14 @@ func TestReadCodexLoadedThreadsPrefersDirectReadOverThreadList(t *testing.T) {
 							name = "Second Thread"
 						}
 						_ = ws.WriteJSON(map[string]any{"id": q.ID, "result": map[string]any{
-							"thread": map[string]any{"id": tid, "name": name, "cwd": "/tmp/work"},
+							"thread": map[string]any{"id": tid, "name": name, "cwd": "/work"},
 						}})
 					case "thread/list":
 						listCalls.Add(1)
 						_ = ws.WriteJSON(map[string]any{"id": q.ID, "result": map[string]any{
 							"data": []map[string]any{
-								{"id": id1, "name": "First Thread", "cwd": "/tmp/work"},
-								{"id": id2, "name": "Second Thread", "cwd": "/tmp/work"},
+								{"id": id1, "name": "First Thread", "cwd": "/work"},
+								{"id": id2, "name": "Second Thread", "cwd": "/work"},
 							},
 						}})
 					default:

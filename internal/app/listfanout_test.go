@@ -278,7 +278,7 @@ func TestListReportExportsLocalLocationsOnly(t *testing.T) {
 			loc.Key(): {
 				Location: loc,
 				Agents:   []string{"local-1", "other-peer/forwarded-2"},
-				Dirs:     []string{"/tmp/proj"},
+				Dirs:     []string{t.TempDir()},
 			},
 		},
 		Panes: []mux.Pane{

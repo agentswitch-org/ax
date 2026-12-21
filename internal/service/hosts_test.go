@@ -202,7 +202,7 @@ func TestSecurityBoundariesAndDoubleLaunchGuards(t *testing.T) {
 		t.Fatalf("ResolvePaneStream missing window_id = %v, want ErrInvalidInput", err)
 	}
 	if _, err := svc.ResolvePaneStream(context.Background(), mux.Location{
-		Instance:  "/tmp/untrusted-caller-socket",
+		Instance:  "/tmp/untrusted-caller-socket", // portable-ok: simulated untrusted Unix socket argument
 		SessionID: "$1",
 		WindowID:  "@1",
 	}, "%99"); !errors.Is(err, ErrInvalidInput) {

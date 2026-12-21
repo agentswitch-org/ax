@@ -284,7 +284,7 @@ func TestDesktopHelperProcess(t *testing.T) {
 		case "HYPRLAND_INSTANCE_SIGNATURE":
 			return "sig-test"
 		case "SWAYSOCK":
-			return "/tmp/sway-test.sock"
+			return "/tmp/sway-test.sock" // portable-ok: simulated SWAYSOCK, never opened
 		default:
 			return ""
 		}

@@ -135,12 +135,12 @@ func TestInprocLongLineWithoutTrailingNewline(t *testing.T) {
 }
 
 func TestSplitMatchValid(t *testing.T) {
-	file, line, ok := splitMatch("/tmp/session.json:42:some text here")
+	file, line, ok := splitMatch("/abs/session.json:42:some text here")
 	if !ok {
 		t.Fatal("want ok=true")
 	}
-	if file != "/tmp/session.json" {
-		t.Errorf("file: want /tmp/session.json, got %q", file)
+	if file != "/abs/session.json" {
+		t.Errorf("file: want /abs/session.json, got %q", file)
 	}
 	if line != 42 {
 		t.Errorf("line: want 42, got %d", line)
@@ -148,7 +148,7 @@ func TestSplitMatchValid(t *testing.T) {
 }
 
 func TestSplitMatchNullDelimitedPaths(t *testing.T) {
-	for _, path := range []string{`C:\Users\alice\session.txt`, "/tmp/project:2026/chat.txt", "/tmp/project\nname/chat.txt"} {
+	for _, path := range []string{`C:\Users\alice\session.txt`, "/abs/project:2026/chat.txt", "/abs/project\nname/chat.txt"} {
 		file, line, ok := splitMatch(path + "\x00" + "42:some: text")
 		if !ok || file != path || line != 42 {
 			t.Fatalf("path %q parsed as %q:%d (%v)", path, file, line, ok)
@@ -171,7 +171,7 @@ func TestSplitMatchOneColon(t *testing.T) {
 }
 
 func TestSplitMatchNonNumericLine(t *testing.T) {
-	_, _, ok := splitMatch("/tmp/file.txt:abc:content")
+	_, _, ok := splitMatch("/abs/file.txt:abc:content")
 	if ok {
 		t.Error("want ok=false for non-numeric line")
 	}

@@ -211,7 +211,7 @@ func TestTernFocusSessionSafety(t *testing.T) {
 		Tag:      "sess-1",
 		Location: Location{Instance: "100:200", SessionID: "$1", WindowID: "@2"},
 	}
-	args := ternViewerArgs("/tmp/tmux-test.sock", viewerPane)
+	args := ternViewerArgs("/tmp/tmux-test.sock", viewerPane) // portable-ok: literal socket in expected argv
 	if len(args) != 10 || args[7] != ternViewerCondition(viewerPane) {
 		t.Fatalf("unexpected ternViewerArgs shape: %q", args)
 	}

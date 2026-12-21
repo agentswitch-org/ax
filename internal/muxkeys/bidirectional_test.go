@@ -201,7 +201,7 @@ func TestTmuxPopupRoundTripWithTildeAndBackslashExecutable(t *testing.T) {
 	h := History{Prefix: "C-a"}
 	for _, exe := range []string{
 		`C:\Users\RUNNER~1\AppData\Local\Temp\ax.exe`,
-		`/tmp/user~1/bin/ax`,
+		`/home/user~1/bin/ax`,
 	} {
 		block, err := renderTmuxBlock(h, true, exe)
 		if err != nil {

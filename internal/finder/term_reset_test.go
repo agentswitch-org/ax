@@ -59,7 +59,7 @@ func TestTernPluginPickerEnvAndTSPSequences(t *testing.T) {
 			{"zero pane", "TERN_PANE", "0"},
 			{"non-numeric pane", "TERN_PANE", "abc"},
 			{"other terminal", "TERM_PROGRAM", "WezTerm"},
-			{"tmux set", "TMUX", "/tmp/tmux-501/default,1,0"},
+			{"tmux set", "TMUX", "/tmp/tmux-501/default,1,0"}, // portable-ok: TMUX environment format
 			{"ssh tty set", "SSH_TTY", "/dev/pts/0"},
 			{"ssh connection set", "SSH_CONNECTION", "1.2.3.4 1 5.6.7.8 22"},
 			{"ssh client set", "SSH_CLIENT", "1.2.3.4 1 22"},

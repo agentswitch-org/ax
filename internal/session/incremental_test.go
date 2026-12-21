@@ -47,7 +47,7 @@ func TestIncrementalAppendMatchesColdParse(t *testing.T) {
 			format: "codex",
 			file:   "rollout-2026-01-01T00-00-00-01900000-0000-7000-8000-000000000001.jsonl",
 			initial: strings.Join([]string{
-				`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"01900000-0000-7000-8000-000000000001","cwd":"/tmp/work"}}`,
+				`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"01900000-0000-7000-8000-000000000001","cwd":"/work"}}`,
 				`{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"model":"gpt-5.4","effort":"high"}}`,
 				`{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"initial codex prompt"}}`,
 				`{"timestamp":"2026-01-01T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":30},"last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":30},"model_context_window":200000}}}`,
@@ -66,7 +66,7 @@ func TestIncrementalAppendMatchesColdParse(t *testing.T) {
 			format: "claude",
 			file:   "claude-session-1.jsonl",
 			initial: strings.Join([]string{
-				`{"type":"user","sessionId":"claude-session-1","cwd":"/tmp/work","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"first question"}}`,
+				`{"type":"user","sessionId":"claude-session-1","cwd":"/work","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"first question"}}`,
 				`{"type":"assistant","sessionId":"claude-session-1","timestamp":"2026-01-01T00:00:02Z","message":{"id":"msg_1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":50,"cache_creation_input_tokens":20}}}`,
 			}, "\n") + "\n",
 			appends: []string{
@@ -83,7 +83,7 @@ func TestIncrementalAppendMatchesColdParse(t *testing.T) {
 			format: "pi",
 			file:   "pi-session-1.jsonl",
 			initial: strings.Join([]string{
-				`{"type":"session","id":"pi-session-1","cwd":"/tmp/work","timestamp":"2026-01-01T00:00:00Z"}`,
+				`{"type":"session","id":"pi-session-1","cwd":"/work","timestamp":"2026-01-01T00:00:00Z"}`,
 				`{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"fix tests"}}`,
 				`{"type":"message","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"ok"}],"usage":{"input":100,"output":20,"cacheRead":10,"cacheWrite":5,"cost":{"total":0.015}}}}`,
 			}, "\n") + "\n",
@@ -159,7 +159,7 @@ func TestIncrementalAppendMatchesColdParse(t *testing.T) {
 
 			// Replacing file with different head bytes (even if larger) must fall back to a full re-parse.
 			replacement := strings.Repeat(tc.initial, 3)
-			replacement = strings.Replace(replacement, "/tmp/work", "/tmp/replaced-work-dir-longer", 1)
+			replacement = strings.Replace(replacement, "/work", "/replaced-work-dir-longer", 1)
 			if err := os.WriteFile(path, []byte(replacement), 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -180,7 +180,7 @@ func TestIndexClipsLongTitlesWithoutAffectingParseByFormat(t *testing.T) {
 	dir := t.TempDir()
 	longTitle := strings.Repeat("word ", 500) // 2500 chars
 	path := filepath.Join(dir, "s1.jsonl")
-	content := `{"type":"user","sessionId":"s1","cwd":"/tmp/work","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"` + longTitle + `"}}` + "\n"
+	content := `{"type":"user","sessionId":"s1","cwd":"/work","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"` + longTitle + `"}}` + "\n"
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}

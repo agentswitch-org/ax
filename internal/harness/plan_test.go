@@ -13,6 +13,7 @@ import (
 
 func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 	accountDir := filepath.Join(t.TempDir(), "accounts", "work")
+	repo := t.TempDir()
 	h := config.Harness{
 		Name:            "claude",
 		Format:          "claude",
@@ -24,7 +25,7 @@ func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 	}
 
 	lp, err := PlanLaunch(config.Config{}, h, LaunchPlanOptions{
-		Dir:   "/tmp/repo",
+		Dir:   repo,
 		NewID: "abc-123",
 		Model: "sonnet",
 		Yolo:  true,
@@ -47,7 +48,7 @@ func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 	}
 
 	rp, err := PlanResume(config.Config{}, h, session.Session{
-		Details:  session.Details{ID: "sess-1", Dir: "/tmp/repo"},
+		Details:  session.Details{ID: "sess-1", Dir: repo},
 		File:     filepath.Join(accountDir, "projects", "repo", "sess-1.jsonl"),
 		Isolated: true,
 	}, ResumePlanOptions{Model: "opus", Yolo: true, Args: "--debug"})
@@ -67,6 +68,7 @@ func TestPlanLaunchAndResumeCanonicalParity(t *testing.T) {
 }
 
 func TestCodexPlansSuppressStartupUpdatePopup(t *testing.T) {
+	repo := t.TempDir()
 	h := config.Harness{
 		Name:            "codex",
 		Format:          "codex",
@@ -75,7 +77,7 @@ func TestCodexPlansSuppressStartupUpdatePopup(t *testing.T) {
 		SkipPermissions: "--dangerously-bypass-approvals-and-sandbox",
 	}
 
-	lp, err := PlanLaunch(config.Config{}, h, LaunchPlanOptions{Dir: "/tmp/repo", Yolo: true})
+	lp, err := PlanLaunch(config.Config{}, h, LaunchPlanOptions{Dir: repo, Yolo: true})
 	if err != nil {
 		t.Fatalf("PlanLaunch: %v", err)
 	}
@@ -85,7 +87,7 @@ func TestCodexPlansSuppressStartupUpdatePopup(t *testing.T) {
 	}
 
 	rp, err := PlanResume(config.Config{}, h, session.Session{
-		Details: session.Details{ID: "019a0000-0000-7000-8000-000000000001", Dir: "/tmp/repo"},
+		Details: session.Details{ID: "019a0000-0000-7000-8000-000000000001", Dir: repo},
 	}, ResumePlanOptions{Yolo: true})
 	if err != nil {
 		t.Fatalf("PlanResume: %v", err)
@@ -97,7 +99,7 @@ func TestCodexPlansSuppressStartupUpdatePopup(t *testing.T) {
 
 	// Explicit user override must be respected without duplication.
 	override, err := PlanLaunch(config.Config{}, h, LaunchPlanOptions{
-		Dir:  "/tmp/repo",
+		Dir:  repo,
 		Args: []string{"-c", "check_for_update_on_startup=true"},
 	})
 	if err != nil {

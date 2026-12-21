@@ -670,11 +670,12 @@ func TestMoveSessionRequiresUnownedWriter(t *testing.T) {
 
 func TestConcurrentWebMessagesResumeOnce(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	transcript := filepath.Join(t.TempDir(), "fixture.jsonl")
 	const id = "10000000-0000-4000-8000-000000000001"
 	p := mux.Pane{ID: "%1", Locator: "work:1.0", Agent: "pi", Cmd: "pi", Tag: id, SessionID: id, SessionVerified: true, Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
 	fm := &fakeMux{active: true, inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}}}
 	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { return config.Default(), nil }, IndexSessions: func(config.Config) []session.Session {
-		return []session.Session{{Details: session.Details{ID: id, Harness: "pi"}, File: "/tmp/fixture.jsonl"}}
+		return []session.Session{{Details: session.Details{ID: id, Harness: "pi"}, File: transcript}}
 	}})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

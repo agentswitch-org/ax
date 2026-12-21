@@ -470,11 +470,11 @@ func TestHerdrRestoreWindowIgnoresExitedFallbackShellMetadata(t *testing.T) {
 }
 
 func TestTmuxForegroundEnvEndpointChangeAndPSFailure(t *testing.T) {
-	hosts := []config.Host{fixtureKubeHost("/tmp/cluster-b")}
+	hosts := []config.Host{fixtureKubeHost("/config/cluster-b")}
 	staleClusterA := Pane{
 		Tag:   "podbox/rem-1",
 		Cmd:   "kubectl",
-		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=` + fixtureAbs("/tmp/cluster-a") + `' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
+		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=` + fixtureAbs("/config/cluster-a") + `' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
 	}
 	attach, _ := prepareTmuxForeground(&staleClusterA, map[string]bool{"claude": true}, hosts)
 	if attach != "" || staleClusterA.SessionID != "" {
@@ -484,7 +484,7 @@ func TestTmuxForegroundEnvEndpointChangeAndPSFailure(t *testing.T) {
 	sameClusterB := Pane{
 		Tag:   "podbox/rem-1",
 		Cmd:   "kubectl",
-		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=` + fixtureAbs("/tmp/cluster-b") + `' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
+		Start: `/bin/sh -c "exec 'env' 'KUBECONFIG=` + fixtureAbs("/config/cluster-b") + `' 'kubectl' 'exec' '-it' 'pod' '--' 'ax' 'attach' 'rem-1'"`,
 	}
 	ps := []Pane{sameClusterB}
 	unverified := inspectTmuxForegroundBatch(ps, []string{"/dev/nonexistent-ax-tty"}, map[string]bool{"claude": true}, hosts)
@@ -531,8 +531,8 @@ esac
 }
 
 func TestEnvWrappedTransportMatchesWithEndpointTagAcrossTmuxAndHerdr(t *testing.T) {
-	clusterA := fixtureKubeHost("/tmp/cluster-a")
-	clusterB := fixtureKubeHost("/tmp/cluster-b")
+	clusterA := fixtureKubeHost("/config/cluster-a")
+	clusterB := fixtureKubeHost("/config/cluster-b")
 	epA := RemoteEndpointTag(clusterA)
 	epB := RemoteEndpointTag(clusterB)
 	if epA == "" || epB == "" || epA == epB {
@@ -3846,8 +3846,8 @@ func TestCodexRoundTwentyNineHardeningMux(t *testing.T) {
 	})
 
 	t.Run("locked-duplicate-check-honors-placement-endpoint-after-config-change", func(t *testing.T) {
-		clusterA := fixtureKubeHost("/tmp/a")
-		clusterB := fixtureKubeHost("/tmp/b")
+		clusterA := fixtureKubeHost("/config/a")
+		clusterB := fixtureKubeHost("/config/b")
 		epA := RemoteEndpointTag(clusterA)
 		epB := RemoteEndpointTag(clusterB)
 		cfgB := config.Config{Hosts: []config.Host{clusterB}}
@@ -4155,8 +4155,8 @@ func TestCodexRoundThirtyHardeningMux(t *testing.T) {
 			}
 		}()
 
-		clusterA := fixtureKubeHost("/tmp/a")
-		clusterB := fixtureKubeHost("/tmp/b")
+		clusterA := fixtureKubeHost("/config/a")
+		clusterB := fixtureKubeHost("/config/b")
 		epA := RemoteEndpointTag(clusterA)
 		cfgPath := filepath.Join(t.TempDir(), "config.toml")
 		if err := os.WriteFile(cfgPath, []byte("[[host]]\nname = \"podbox\"\ntransport = \""+clusterB.Transport+"\"\nraw_argv = true\n"), 0o600); err != nil {
@@ -5182,8 +5182,9 @@ func TestCodexRoundThirtyThreeHardeningMux(t *testing.T) {
 	t.Run("herdr-legacy-wrapper-unverified-persists-across-refresh", func(t *testing.T) {
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
-		scope := "herdr:/tmp/r33-legacy-wrap.sock"
-		loc := Location{Instance: "/tmp/r33-legacy-wrap.sock", SessionID: "ws1", Session: "work", WindowID: "t1", Window: "k8s"}
+		sock := filepath.Join(t.TempDir(), "r33-legacy-wrap.sock")
+		scope := "herdr:" + sock
+		loc := Location{Instance: sock, SessionID: "ws1", Session: "work", WindowID: "t1", Window: "k8s"}
 		relHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./config kubectl exec -it pod --", RawArgv: true}
 		legacyEP := legacyRemoteEndpointTag(relHost)
 
@@ -5405,8 +5406,8 @@ func TestCodexRoundThirtyFourHardeningMux(t *testing.T) {
 		now := time.Date(2026, 12, 17, 13, 0, 0, 0, time.UTC)
 
 		seed := Inventory{Scope: scope, Complete: true, Windows: map[string]LocationRecord{}}
-		seed.RecordPaneBinding(Pane{Location: loc, ID: "%5", PaneIndex: 1, Endpoint: "ep-a", Cwd: "/tmp/a"}, "podbox/rem-1", "ssh", false, now)
-		seed.RecordPaneBinding(Pane{Location: loc, ID: "%6", PaneIndex: 2, Endpoint: "ep-b", Cwd: "/tmp/b"}, "podbox/rem-1", "ssh", false, now)
+		seed.RecordPaneBinding(Pane{Location: loc, ID: "%5", PaneIndex: 1, Endpoint: "ep-a", Cwd: "/repo/a"}, "podbox/rem-1", "ssh", false, now)
+		seed.RecordPaneBinding(Pane{Location: loc, ID: "%6", PaneIndex: 2, Endpoint: "ep-b", Cwd: "/repo/b"}, "podbox/rem-1", "ssh", false, now)
 		if _, err := RememberLocations(seed); err != nil {
 			t.Fatal(err)
 		}
@@ -5416,8 +5417,8 @@ func TestCodexRoundThirtyFourHardeningMux(t *testing.T) {
 			Complete: true,
 			Windows:  map[string]LocationRecord{loc.Key(): {Location: loc, WindowIndex: 1}},
 			Panes: []Pane{
-				{Location: loc, ID: "%5", PaneIndex: 0, Cmd: "kubectl", Tag: "podbox/rem-1", foreignTag: "podbox/rem-1", Endpoint: "ep-a", Cwd: "/tmp/a"},
-				{Location: loc, ID: "%6", PaneIndex: 1, Cmd: "kubectl", Tag: "podbox/rem-1", SessionID: "podbox/rem-1", Endpoint: "ep-b", Cwd: "/tmp/b"},
+				{Location: loc, ID: "%5", PaneIndex: 0, Cmd: "kubectl", Tag: "podbox/rem-1", foreignTag: "podbox/rem-1", Endpoint: "ep-a", Cwd: "/repo/a"},
+				{Location: loc, ID: "%6", PaneIndex: 1, Cmd: "kubectl", Tag: "podbox/rem-1", SessionID: "podbox/rem-1", Endpoint: "ep-b", Cwd: "/repo/b"},
 			},
 		}
 		refresh.RecordPaneBinding(refresh.Panes[1], "podbox/rem-1", "ssh", false, now.Add(time.Minute))

