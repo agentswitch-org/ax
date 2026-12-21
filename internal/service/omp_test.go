@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -32,11 +33,50 @@ func TestOMPLaunchCannotAliasReplacement(t *testing.T) {
 	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return config.Default(), nil }, IndexSessions: func(config.Config) []session.Session {
 		return []session.Session{{Details: session.Details{ID: other, Harness: "claude"}, File: "fixture.jsonl"}}
 	}})
-	if _, err := svc.Turns(t.Context(), launch, 10, false); !errors.Is(err, ErrNotFound) || svc.CanonicalSessionKey(launch) != launch {
-		t.Fatalf("stale claim mapped to %q, err=%v", svc.CanonicalSessionKey(launch), err)
+	for _, state := range []string{os.Getenv("XDG_STATE_HOME"), t.TempDir()} {
+		t.Setenv("XDG_STATE_HOME", state)
+		if _, err := svc.Turns(t.Context(), launch, 10, false); !errors.Is(err, ErrNotFound) || svc.CanonicalSessionKey(launch) != launch {
+			t.Fatalf("stale claim mapped to %q, err=%v", svc.CanonicalSessionKey(launch), err)
+		}
+		if svc.Send(t.Context(), SendOptions{ID: launch, Text: "wrong"}) == nil || svc.Kill(t.Context(), launch) == nil || len(m.sent)+len(m.closed) != 0 {
+			t.Fatal("acted on the unrelated replacement Session")
+		}
 	}
-	if svc.Send(t.Context(), SendOptions{ID: launch, Text: "wrong"}) == nil || svc.Kill(t.Context(), launch) == nil || len(m.sent)+len(m.closed) != 0 {
-		t.Fatal("acted on the unrelated replacement Session")
+}
+
+type ompOpeningMux struct {
+	fakeMux
+	cancel context.CancelFunc
+}
+
+func (m *ompOpeningMux) Open(dir, title, cmd, id, target string, focus bool) error {
+	// The mux has accepted placement but the child has not yet taken its lease.
+	m.cancel()
+	return m.fakeMux.Open(dir, title, cmd, id, target, focus)
+}
+
+func TestOMPResumeRequiresConfirmationAfterPlacement(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(root, "omp"), []byte("#!/bin/sh\necho '{\"held\":[],\"unknown\":[]}'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const id = "10000000-0000-4000-8000-000000000005"
+	file := filepath.Join(root, "saved.jsonl")
+	if err := os.WriteFile(file, []byte(fmt.Sprintf(`{"type":"session","id":%q}`, id)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Mux, cfg.Muxes = "tmux", nil
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := &ompOpeningMux{fakeMux: fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:test", Complete: true}}, cancel: cancel}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: id, Harness: "omp", Dir: root}, Format: "omp", File: file}}
+	}})
+	if err := svc.Resume(ctx, ResumeOptions{ID: id, NoFocus: true}); !errors.Is(err, context.Canceled) || len(m.opened) != 1 {
+		t.Fatalf("expected one placement and no confirmed resume, got %v, %v", m.opened, err)
 	}
 }
 

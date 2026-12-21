@@ -311,11 +311,12 @@ func (a App) sshAttachLivePane(cfg config.Config, id string) ([]string, error) {
 		targetPane mux.Pane
 	)
 	omp := live.IsOMPLaunch(id)
+	name := adopt.LaunchHarness(id)
 	for _, p := range inv.Panes {
 		if (omp || mux.IsOMPPane(p)) && !mux.VerifiedOMP(p, id) {
 			continue
 		}
-		if !(p.SessionID == id || (p.SessionID == "" && p.Tag == id && !mux.IsOMPPane(p))) {
+		if p.SessionID != id && (p.SessionID != "" || p.Tag != id || name == "" || p.Harness(cfg.HarnessNames()) != name) {
 			continue
 		}
 		pid := p.ID

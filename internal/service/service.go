@@ -1080,48 +1080,22 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 	}
 	if m != nil && m.Active() {
 		omp := live.IsOMPLaunch(id)
-		if !adopt.IsNativeID(id) && !omp {
-			if _, _, inv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && inv != nil {
-				var paneID, paneLoc string
-				for _, p := range inv.Panes {
-					if p.Tag == id || p.SessionID == id {
-						// Pi's launch ID is not an alias. After /new the same
-						// Target may show a different, unrelated conversation.
-						if mux.IsOMPPane(p) || mux.IsPiPaneForConfig(p, cfg.HarnessNames(), cfg.Harnesses) {
-							break
-						}
-						paneID, paneLoc = p.ID, p.Locator
-						break
+		if name := adopt.LaunchHarness(id); name != "" && !omp {
+			if _, _, inv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil {
+				if real, ok := adopt.LaunchedSession(inv, sessions, id, name); ok {
+					s.recordLocalLaunchAlias(id, real.ID)
+					format := cmp.Or(real.Format, real.Harness)
+					var turns []session.Turn
+					if includeTools {
+						turns = session.RecentTurnsWithTrace(format, real.ID, real.File, real.Database, real.Isolated, limit)
+					} else {
+						turns = session.RecentTextForSession(format, real.ID, real.File, limit, false)
 					}
-				}
-				if paneID != "" || paneLoc != "" {
-					byID := make(map[string]session.Session, len(sessions))
-					for _, sItem := range sessions {
-						if sItem.Host == "" && sItem.LivePane == "" {
-							byID[sItem.ID] = sItem
-						}
+					var ls session.LiveStatus
+					if includeStatus {
+						ls = s.localLiveStatus(cfg, m, real, sessions)
 					}
-					for sid, p := range inv.LiveSessions {
-						realSess, ok := byID[sid]
-						if !ok || sid == id {
-							continue
-						}
-						if (paneID != "" && p.ID == paneID) || (paneLoc != "" && p.Locator == paneLoc) {
-							s.recordLocalLaunchAlias(id, realSess.ID)
-							format := cmp.Or(realSess.Format, realSess.Harness)
-							var turns []session.Turn
-							if includeTools {
-								turns = session.RecentTurnsWithTrace(format, realSess.ID, realSess.File, realSess.Database, realSess.Isolated, limit)
-							} else {
-								turns = session.RecentTextForSession(format, realSess.ID, realSess.File, limit, false)
-							}
-							if !includeStatus {
-								return turns, session.LiveStatus{}, nil
-							}
-							ls := s.localLiveStatus(cfg, m, realSess, sessions)
-							return turns, ls, nil
-						}
-					}
+					return turns, ls, nil
 				}
 			}
 		}
@@ -1873,6 +1847,19 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 		}
 	}
 	s.markRecentlyOpened(sess.ID)
+	if stockOMPResume(h) {
+		// Keep the cross-process resume lock until the child reports the
+		// active UUID. Opening a Target precedes both the lease and route.
+		destination := cmp.Or(opts.Target, cfg.MuxGroup)
+		if opts.Location != nil {
+			destination = opts.Location.Instance
+		}
+		extra, _ := shell.SplitPosix(opts.Args)
+		if mux.LaunchBackendName(m, cfg, destination) == "tmux" && harness.OMPInteractive(extra) {
+			_, err := waitForRoutedLaunch(ctx, m, sess.ID, "")
+			return err
+		}
+	}
 	return nil
 }
 
@@ -2086,6 +2073,9 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 			Dir: dir, NewID: newID, Model: opts.Model, Yolo: opts.Yolo, Args: opts.Args,
 		}, (h.Format == "pi" || h.Format == "omp") && mux.LaunchBackendName(m, cfg, destination) == "tmux")
 		if err != nil {
+			return LaunchResult{}, err
+		}
+		if err := adopt.RecordLaunchHandle(newID, h); err != nil {
 			return LaunchResult{}, err
 		}
 		cmd, placeDir, waitRoute = launch.command, launch.dir, launch.trackRoute
@@ -3115,6 +3105,10 @@ func buildResumeCommand(cfg config.Config, h config.Harness, s session.Session, 
 	return buildResumeCommandWithModel(cfg, h, s, "", yolo, extraStr)
 }
 
+func stockOMPResume(h config.Harness) bool {
+	return h.Format == "omp" && slices.Equal(h.ResumeArgv, []string{"omp", "--resume", "{transcript}"})
+}
+
 func stockPiResume(h config.Harness) bool {
 	return h.Format == "pi" && slices.Equal(h.ResumeArgv, []string{"pi", "--session", "{transcript}"})
 }
@@ -3138,7 +3132,7 @@ func buildResumeCommandWithModel(cfg config.Config, h config.Harness, s session.
 		return "", "", err
 	}
 	stockCodex := h.Format == "codex" && slices.Equal(h.ResumeArgv, []string{"codex", "resume", "{id}"})
-	stockOMP := h.Format == "omp" && slices.Equal(h.ResumeArgv, []string{"omp", "--resume", "{transcript}"})
+	stockOMP := stockOMPResume(h)
 	if (stockPiResume(h) || stockOMP || stockCodex) && len(plan.Argv) >= 3 {
 		exe, err := os.Executable()
 		if err != nil {

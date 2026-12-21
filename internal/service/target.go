@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -921,6 +922,9 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 			}, true)
 			if cmdErr != nil {
 				return TargetLayout{}, cmdErr
+			}
+			if err := adopt.RecordLaunchHandle(newSessionTag, h); err != nil {
+				return TargetLayout{}, err
 			}
 			trackRoute = launch.trackRoute
 			if launch.dir != launchDir {

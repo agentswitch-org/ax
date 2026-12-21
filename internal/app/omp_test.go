@@ -91,8 +91,11 @@ func TestOMPRejectsFocusAndScreenOfReplacement(t *testing.T) {
 	if got := find(saved, ""); got != "" {
 		t.Fatalf("stale tag selected %q", got)
 	}
-	if _, ok := a.readLivePaneFallback(cfg, id); ok {
-		t.Fatal("read replacement screen as an unsaved omp Session")
+	for _, state := range []string{os.Getenv("XDG_STATE_HOME"), t.TempDir()} {
+		t.Setenv("XDG_STATE_HOME", state)
+		if _, ok := a.readLivePaneFallback(cfg, id); ok {
+			t.Fatal("read replacement screen as an unsaved omp Session")
+		}
 	}
 }
 
