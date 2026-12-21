@@ -409,6 +409,31 @@ func TestResolveColumnLayoutHonorsColumnDefaultsAndUIPrefs(t *testing.T) {
 	}
 }
 
+func TestOMPKillRejectsReplacedPane(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "10000000-0000-4000-8000-000000000001"
+	for _, saved := range []bool{false, true} {
+		var rows []session.Session
+		if saved {
+			rows = []session.Session{{Details: session.Details{ID: id, Harness: "omp"}}}
+		}
+		for _, binding := range []string{"", id} {
+			m := &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:test", Complete: true, Panes: []mux.Pane{{
+				ID: "%1", Locator: "test:1.0", Cmd: "cat", Tag: id, SessionID: binding,
+				Location: mux.Location{SessionID: "$1", WindowID: "@1"},
+			}}}}
+			svc := New(Options{
+				LoadConfig:    func() (config.Config, error) { return config.Default(), nil },
+				Mux:           m,
+				IndexSessions: func(config.Config) []session.Session { return rows },
+			})
+			if err := svc.Kill(t.Context(), id); !errors.Is(err, ErrNotFound) || len(m.closed) != 0 {
+				t.Fatalf("saved=%t binding=%q: err=%v closed=%v", saved, binding, err, m.closed)
+			}
+		}
+	}
+}
+
 func TestServiceKillPropagatesMuxErrorAndPreservesHook(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateDir)

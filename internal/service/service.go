@@ -2681,6 +2681,10 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 	var killErr error
 	if e, ok := live.Snapshot()[id]; ok && live.Running(e) && (p.PID == 0 || p.PID == e.PID) {
 		killErr = live.StopOwner(id, e)
+	} else if cmp.Or(sess.Format, sess.Harness) == "omp" || (mux.IsOMPPane(p) && !adopt.IsNativeID(id)) {
+		// An expired report or a replacement foreground must not turn a
+		// Session kill into a close of the old Target.
+		return fmt.Errorf("%w: omp has not confirmed Session %q", ErrNotFound, id)
 	} else if p.ID != "" && !p.Shell() && m.HasWindows() && (err == nil || p.Harness(harnessNames) != "" || p.Agent != "") {
 		if !adopt.IsNativeID(id) && mux.IsCodexPane(p, harnessNames) && !p.SessionVerified {
 			if _, canRead := m.(mux.ScreenReader); canRead {

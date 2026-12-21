@@ -8,7 +8,8 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
-const cacheVersion = 23
+// v23 could cache padded omp transcripts as Pi in PI_CODING_AGENT_DIR.
+const cacheVersion = 24
 
 type cacheEntry struct {
 	UsageMTime   int64      `json:"u,omitempty"`

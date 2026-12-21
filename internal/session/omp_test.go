@@ -6,16 +6,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
-func TestOMPHistory(t *testing.T) {
-	home := t.TempDir()
+func ompTestConfig(t *testing.T, home, shared string) config.Config {
+	t.Helper()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("OMP_PROFILE", "")
 	t.Setenv("PI_PROFILE", "")
-	shared := filepath.Join(home, "custom store")
 	t.Setenv("PI_CODING_AGENT_DIR", shared)
 	cfg := config.Default()
 	cfg.Harnesses = nil
@@ -25,6 +26,50 @@ func TestOMPHistory(t *testing.T) {
 		}
 	}
 	config.ResolveStores(&cfg, nil)
+	return cfg
+}
+
+func TestOMPReclassifiesLegacyPiCache(t *testing.T) {
+	for _, store := range []string{"custom", ".omp/agent"} {
+		t.Run(store, func(t *testing.T) {
+			home := t.TempDir()
+			root := filepath.Join(home, store)
+			cfg := ompTestConfig(t, home, root)
+			path := filepath.Join(root, "sessions", "-example", "saved.jsonl")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			const transcript = `{"type":"title","v":1,"title":"Original title","pad":"     "}
+{"type":"session","version":3,"id":"saved","cwd":"/work"}
+`
+			if err := os.WriteFile(path, []byte(transcript), 0600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy := indexCache{Version: 23, Entries: map[string]cacheEntry{
+				path: {Format: "pi", Size: info.Size(), MTime: info.ModTime().UnixNano(),
+					Sess: Session{Details: Details{ID: "saved", Harness: "pi"}, File: path}},
+			}}
+			if err := axdir.WriteJSON(filepath.Join(axdir.State(), "index-v23.json"), legacy); err != nil {
+				t.Fatal(err)
+			}
+			for pass := range 2 {
+				rows := Index(cfg)
+				if len(rows) != 1 || rows[0].ID != "saved" || rows[0].Harness != "omp" || rows[0].Title != "Original title" {
+					t.Fatalf("pass %d: stale Pi classification: %+v", pass, rows)
+				}
+			}
+		})
+	}
+}
+
+func TestOMPHistory(t *testing.T) {
+	home := t.TempDir()
+	shared := filepath.Join(home, "custom store")
+	cfg := ompTestConfig(t, home, shared)
 	write := func(root, file, body string) string {
 		t.Helper()
 		path := filepath.Join(root, "sessions", "-example", file)

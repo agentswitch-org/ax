@@ -1170,35 +1170,28 @@ func (a App) killLocalWithMux(cfg config.Config, m mux.Multiplexer, sessions []s
 		if sessions == nil {
 			sessions = session.Index(cfg)
 		}
-		if _, inv, snapErr := adopt.Snapshot(m, sessions, cfg.HarnessNames()); snapErr == nil && inv != nil {
-			if p, ok := inv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
+		// An omp owner is reported directly above. A launch tag can survive
+		// both /new and replacement of the foreground process.
+		i := slices.IndexFunc(sessions, func(s session.Session) bool { return s.Host == "" && s.ID == id })
+		if i >= 0 && cmp.Or(sessions[i].Format, sessions[i].Harness) == "omp" {
+			return fmt.Errorf("omp has not confirmed Session %q", id)
+		}
+		unsaved := i < 0 && uuid.Validate(id) == nil
+		if _, _, inv, discoverErr := adopt.Discover(m, sessions, cfg.HarnessNames()); discoverErr == nil && inv != nil {
+			if p, ok := inv.LiveSessions[id]; ok && !unsaved && p.ID != "" && !p.Shell() {
 				target = p.ID
 			} else {
-				if _, _, dInv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil && dInv != nil {
-					if p, ok := dInv.LiveSessions[id]; ok && p.ID != "" && !p.Shell() {
-						target = p.ID
+				for _, p := range inv.Panes {
+					if p.ID == "" || p.Shell() || p.SessionID != id || (unsaved && !p.SessionVerified) {
+						continue
 					}
-				}
-				if target == "" {
-					var matched []string
-					for _, p := range inv.Panes {
-						if p.ID == "" || p.Shell() {
-							continue
-						}
-						if p.SessionID == id || (p.SessionID == "" && p.Tag == id && !mux.IsOMPPane(p)) {
-							if !slices.Contains(matched, p.ID) {
-								matched = append(matched, p.ID)
-							}
-						}
-					}
-					if len(matched) == 1 {
-						target = matched[0]
-					} else if len(matched) > 1 {
+					if target != "" && target != p.ID {
 						return fmt.Errorf("multiple live panes match session %q; refusing to close ambiguously", id)
 					}
+					target = p.ID
 				}
 			}
-		} else if _, inspectable := m.(mux.Inspector); !inspectable && !strings.HasPrefix(id, "%") {
+		} else if _, inspectable := m.(mux.Inspector); !inspectable && !unsaved && !strings.HasPrefix(id, "%") {
 			target = id
 		}
 		if target == "" {

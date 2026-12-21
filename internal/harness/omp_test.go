@@ -14,6 +14,7 @@ import (
 func TestOMPLaunchAndResume(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv("OMP_PROFILE", "work")
 	t.Setenv("PI_CODING_AGENT_DIR", "")
 	cfg := config.Default()

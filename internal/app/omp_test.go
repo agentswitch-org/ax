@@ -2,10 +2,13 @@ package app
 
 import (
 	"os"
+	"runtime"
 	"slices"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
 )
 
@@ -52,7 +55,39 @@ func TestOMPNewAndNativeLaunch(t *testing.T) {
 	if plan.Argv[3] != "--extension" || !slices.Equal(plan.Argv[5:], args) {
 		t.Fatalf("extension displaced user arguments: %q", plan.Argv)
 	}
-	if info, err := os.Stat(plan.Argv[4]); err != nil || info.Mode().Perm()&0077 != 0 {
-		t.Fatalf("missing or nonprivate extension: %v, %v", info, err)
+	info, err := os.Stat(plan.Argv[4])
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("missing extension file: %v, %v", info, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		t.Fatalf("nonprivate extension: %v", info.Mode())
+	}
+}
+
+type ompKillMux struct{ killMux }
+
+func (m *ompKillMux) Inventory() (mux.Inventory, error) {
+	return mux.Inventory{Scope: "tmux:test", Complete: true, Panes: m.Panes()}, nil
+}
+
+func TestOMPKillRejectsReplacedPane(t *testing.T) {
+	home := isolate(t)
+	const id = "10000000-0000-4000-8000-000000000001"
+	for _, saved := range []bool{false, true} {
+		rows := []session.Session{}
+		if saved {
+			rows = append(rows, session.Session{Details: session.Details{ID: id, Harness: "omp", Dir: home}})
+		}
+		for _, binding := range []string{"", id} {
+			m := &ompKillMux{}
+			m.panes = []mux.Pane{{
+				ID: "%1", Locator: "test:1.0", Cmd: "cat", Cwd: home, Tag: id, SessionID: binding,
+				Location: mux.Location{SessionID: "$1", WindowID: "@1"},
+			}}
+			err := (App{}).killLocalWithMux(config.Default(), m, rows, id)
+			if err == nil || len(m.closed) != 0 {
+				t.Fatalf("saved=%t binding=%q: err=%v closed=%v", saved, binding, err, m.closed)
+			}
+		}
 	}
 }
