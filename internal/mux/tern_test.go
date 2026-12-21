@@ -280,11 +280,12 @@ func TestDeduplicateTernTmuxViewers(t *testing.T) {
 	tmuxReview := Location{Instance: "tmux::100:200", SessionID: "$3", Session: "ax-project", WindowID: "@49", Window: "OMP review"}
 	tmuxTernInt := Location{Instance: "tmux::100:200", SessionID: "$25", Session: "OMP", WindowID: "@50", Window: "Tern integration"}
 
+	sock := filepath.Join(t.TempDir(), "tmux-test.sock")
 	inv := Inventory{
 		Scope: "composite:tern+tmux",
 		memberScopes: map[string]string{
 			"tern": "tern:scope",
-			"tmux": "tmux:/tmp/tmux-test.sock",
+			"tmux": "tmux:" + sock,
 		},
 		Origin:     ternDefaultViewerTab,
 		OriginPane: "tern::inst-101",
@@ -354,16 +355,17 @@ func TestDeduplicateTernTmuxViewers(t *testing.T) {
 }
 
 func TestTernFocusLocationSafety(t *testing.T) {
+	td := t.TempDir()
 	t.Setenv("TERM_PROGRAM", "tern")
 	t.Setenv("TERN_PANE", "1")
-	t.Setenv("TERN_PANE_SOCKET", "/tmp/tern.sock")
+	t.Setenv("TERN_PANE_SOCKET", filepath.Join(td, "tern.sock"))
 	t.Setenv("TERN_WINDOW_KEY", "")
 
 	scope := currentTern().scope()
 	dst := Location{Instance: "tmux::100:200", SessionID: "$1", Session: "proj", WindowID: "@2", Window: "shell"}
 	inv := &Inventory{
 		Scope:        "composite:tern+tmux",
-		memberScopes: map[string]string{"tern": scope, "tmux": "tmux:/tmp/tmux-test.sock"},
+		memberScopes: map[string]string{"tern": scope, "tmux": "tmux:" + filepath.Join(td, "tmux-test.sock")},
 		Windows:      map[string]LocationRecord{dst.Key(): {Location: dst}},
 	}
 	if _, err := FocusLocation(none{}, nil, dst); err == nil {
