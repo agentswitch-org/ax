@@ -1,10 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.9.2 - 2026-12-21
 
 - Discover Tern windows in `ax serve` and `ax connect` outside a Tern pane.
   Web and Mobile group Tern Targets across hosts and support Tern Location
-  actions, Session placement and read-only screen previews.
+  actions, Session placement, and conversation/snapshot previews without
+  unsupported browser PTY attachment.
+- Add `.` to reveal the opening Session, `y` to copy the selected Session or
+  Target's live Session ID, `Y` to copy the origin Session ID, `ax current`
+  (`--last`, `--yank`, `--json`), and native Tern (`Ctrl-S y`) and tmux copy
+  shortcuts. Toggling permissions in the TUI picker moved from `Y` to `U` (Web
+  retains `Y`).
+- Reuse Tern tmux viewers across split panes, guard viewer attachment, and
+  deduplicate duplicate views of the same tmux Session.
+- Recognize versioned `omp` binaries (`omp-X.Y.Z`) during pre-save launch,
+  discovery, and input delivery.
+- Style the Tern AX popup as a centered modal overlay with dimmed backdrop over
+  both single-pane and split tabs, and import tmux `which-key` pane-resize
+  bindings (`Ctrl-S Space p r` `h/j/k/l`, `H/J/K/L`) alongside `Ctrl`/`Alt`
+  arrow resizing.
+- Support comma-separated and repeated `--host` flags on `ax update`, and
+  enforce real portable-test and no-color-emoji checks in `make release-check`.
 
 ## 0.9.1 - 2026-12-21
 
