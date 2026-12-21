@@ -442,6 +442,17 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 }
 
 func emitCSI(out chan<- ev, stop <-chan struct{}, final byte, params []byte) bool {
+	// Kitty reports a held key as CSI code;modifiers:2u. A release
+	// (:3) is not another movement. Legacy PTYs simply repeat the rune.
+	if final == 'u' && len(params) >= 3 && len(params) <= 7 {
+		key, mods, _ := strings.Cut(string(params), ";")
+		if (mods == "" || mods == "1" || mods == "1:1" || mods == "1:2") && len(key) == 3 {
+			code, err := strconv.Atoi(key)
+			if err == nil && strings.ContainsRune("hjkl", rune(code)) {
+				return emitKey(out, stop, byte(code))
+			}
+		}
+	}
 	if final >= 'A' && final <= 'D' {
 		return emitArrow(out, stop, final)
 	}

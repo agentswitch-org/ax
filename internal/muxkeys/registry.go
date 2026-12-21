@@ -54,6 +54,7 @@ func SupportedBackends() []string {
 }
 
 func init() {
+	RegisterBackend(Backend{Name: "tern", Apply: func(h History) error { return applyTern(h, false) }, Launcher: func() error { return applyTern(History{}, true) }, FormatChord: formatTernChord})
 	RegisterBackend(Backend{
 		Name: "tmux",
 		Available: func() bool {

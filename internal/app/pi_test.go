@@ -17,7 +17,7 @@ func TestExecPiLaunchPreservesServiceIdentity(t *testing.T) {
 	t.Setenv("AX_SESSION_ID", id)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("TMUX", "fixture")
-	for _, key := range []string{"ZELLIJ", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "HC_TERMINAL_ID"} {
+	for _, key := range []string{"ZELLIJ", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "HC_TERMINAL_ID", "TERN_PANE", "TERN_PANE_SOCKET", "TERM_PROGRAM"} {
 		t.Setenv(key, "")
 	}
 	old := execNativeFn
@@ -48,7 +48,7 @@ func TestPreparePiRoute(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state with spaces")
 	t.Setenv("XDG_STATE_HOME", root)
 	t.Setenv("TMUX", "fixture")
-	for _, key := range []string{"ZELLIJ", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "HC_TERMINAL_ID"} {
+	for _, key := range []string{"ZELLIJ", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "HC_TERMINAL_ID", "TERN_PANE", "TERN_PANE_SOCKET", "TERM_PROGRAM"} {
 		t.Setenv(key, "")
 	}
 	h := config.Harness{Format: "pi"}
@@ -81,4 +81,10 @@ func TestPreparePiRoute(t *testing.T) {
 	unchanged("pi", "--session-id", "other")
 	t.Setenv("TMUX", "")
 	unchanged("pi", "--session-id", "new")
+	t.Setenv("TERM_PROGRAM", "tern")
+	t.Setenv("TERN_PANE", "3")
+	t.Setenv("TERN_PANE_SOCKET", filepath.Join(root, "daemon.sock"))
+	if got := prepare("pi", "--session-id", "new"); !slices.Equal(got, []string{"pi", "--session-id", "new", "--extension", path}) {
+		t.Fatalf("Tern Pi route = %q", got)
+	}
 }

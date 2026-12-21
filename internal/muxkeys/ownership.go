@@ -120,6 +120,13 @@ func updateKeymap(path string, allowMissing bool, render keymapEdit, validate fu
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
+	// A missing destination under a symlinked ancestor (notably /var on
+	// macOS) must have the same receipt path before and after first apply.
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	path = filepath.Join(dir, filepath.Base(path))
 	return locked(filepath.Join(dir, ".ax-bindings.lock"), func() error {
 		raw, err := os.ReadFile(path)
 		missing := os.IsNotExist(err)

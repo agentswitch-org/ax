@@ -764,7 +764,7 @@ func compositeMemberScopes(scope string, explicit map[string]string) map[string]
 		// Only synthesize fallback native scopes for known built-in muxes when
 		// no live member scope was observed yet.
 		switch name {
-		case "tmux", "herdr", "herdr-app", "zellij":
+		case "tmux", "herdr", "herdr-app", "zellij", "tern":
 			if sc := locationScope(name); sc != "" {
 				out[name] = sc
 			}
@@ -1598,6 +1598,8 @@ func (c LocationControls) NewPathLabel() string {
 
 func Controls(backend string) LocationControls {
 	switch backend {
+	case "tern":
+		return LocationControls{ParentName: "Tern session", ChildName: "tab"}
 	case "herdr-app":
 		return LocationControls{ParentName: "space", ChildName: "tab", Reorder: true, Restore: true}
 	case "herdr":
@@ -1692,6 +1694,9 @@ func (zellij) changeLocation(loc Location, verb, value string, _ Location) error
 }
 
 func locationScope(backend string) string {
+	if backend == "tern" {
+		return currentTern().scope()
+	}
 	if backend == "herdr" {
 		return currentHerdr().scope()
 	}

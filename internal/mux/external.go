@@ -54,7 +54,7 @@ func BuiltinNames() []string {
 	factoryMu.RLock()
 	extra := slices.Clone(factoryOrder)
 	factoryMu.RUnlock()
-	out := []string{"tmux", "zellij", "herdr", "herdr-app", "none"}
+	out := []string{"tmux", "zellij", "herdr", "herdr-app", "tern", "none"}
 	for _, name := range extra {
 		if !slices.Contains(out, name) {
 			out = append(out, name)

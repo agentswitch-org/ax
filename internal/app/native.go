@@ -192,7 +192,7 @@ func execNative(id string, command nativeCommand) error {
 		if err := live.CheckIdle(id); err != nil {
 			return err
 		}
-		if os.Getenv("HC_TERMINAL_ID") != "" || os.Getenv("TMUX") != "" && os.Getenv("ZELLIJ") == "" {
+		if mux.DetectedName() == "tern" || os.Getenv("HC_TERMINAL_ID") != "" || os.Getenv("TMUX") != "" && os.Getenv("ZELLIJ") == "" {
 			pid := 0
 			if runtime.GOOS != "windows" {
 				pid = os.Getpid()

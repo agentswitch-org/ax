@@ -658,11 +658,11 @@ func NativePane(inv *mux.Inventory, key string, names map[string]bool) (mux.Pane
 }
 
 func FocusNative(mx mux.Multiplexer, key string, names map[string]bool) error {
-	p, err := resolveNativePane(mx, nil, key, names)
+	p, inv, err := resolveNativePane(mx, nil, key, names)
 	if err != nil {
 		return err
 	}
-	return mx.Focus(p.Target())
+	return mux.FocusSession(mx, inv, p.Target())
 }
 
 func ReadNativeScreen(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (mux.Pane, string, error) {
@@ -670,7 +670,7 @@ func ReadNativeScreen(mx mux.Multiplexer, inventory *mux.Inventory, key string, 
 	if !ok {
 		return mux.Pane{}, "", fmt.Errorf("this adapter cannot read a Session screen")
 	}
-	p, err := resolveNativePane(mx, inventory, key, names)
+	p, _, err := resolveNativePane(mx, inventory, key, names)
 	if err != nil {
 		return mux.Pane{}, "", err
 	}
@@ -678,19 +678,20 @@ func ReadNativeScreen(mx mux.Multiplexer, inventory *mux.Inventory, key string, 
 	return p, text, err
 }
 
-func resolveNativePane(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (mux.Pane, error) {
-	if inventory != nil {
-		return NativePane(inventory, key, names)
+func resolveNativePane(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (mux.Pane, *mux.Inventory, error) {
+	if inventory == nil {
+		inspector, ok := mx.(mux.Inspector)
+		if !ok || !mx.Active() {
+			return mux.Pane{}, nil, fmt.Errorf("Session requires its original Location")
+		}
+		inv, err := inspector.Inventory()
+		if err != nil {
+			return mux.Pane{}, nil, err
+		}
+		inventory = &inv
 	}
-	inspector, ok := mx.(mux.Inspector)
-	if !ok || !mx.Active() {
-		return mux.Pane{}, fmt.Errorf("Session requires its original Location")
-	}
-	inv, err := inspector.Inventory()
-	if err != nil {
-		return mux.Pane{}, err
-	}
-	return NativePane(&inv, key, names)
+	p, err := NativePane(inventory, key, names)
+	return p, inventory, err
 }
 
 func isCodexPane(p mux.Pane, names map[string]bool) bool {

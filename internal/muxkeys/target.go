@@ -16,7 +16,18 @@ func chord(key string) (string, bool) {
 }
 
 func mappingLimit(target, sourceAction string) string {
-	if target == "herdr-app" && sourceAction == "which-key creation menu" {
+	if target == "tern" {
+		switch sourceAction {
+		case "session tree":
+			return "Tern session switcher, not tmux tree commands"
+		case "window tree":
+			return "Tern tab peek, not tmux tree commands"
+		}
+		if validNavigator(sourceAction) {
+			return "editor pass-through requires a reported Vim, Neovim or fzf command"
+		}
+	}
+	if (target == "herdr-app" || target == "tern") && sourceAction == "which-key creation menu" {
 		return "session and window creation chords only"
 	}
 	if target == "herdr" && (sourceAction == "session tree" || sourceAction == "window tree") {
@@ -62,6 +73,13 @@ func mapping(target, prefix string, b Binding) (string, bool) {
 	}
 	if b.Table == "prefix" && b.Key == "a" && b.Action != "ax pick" && (target == "herdr" || target == "herdr-app" && prefix == "C-s") {
 		return "", false
+	}
+	if target == "tern" {
+		if ternChord(b.Key) == "" || b.Table == "prefix" && (ternChord(prefix) == "" || b.Key == "a" && b.Action != "ax pick") {
+			return "", false
+		}
+		action := ternAction(b.Action)
+		return action, action != "" && mappingLimit(target, b.Action) == ""
 	}
 	if spec, ok := canonicalActions[b.Action]; ok {
 		action := targetActionFor(target, spec)
@@ -131,7 +149,7 @@ func Launcher(target string) error {
 func LoadSource(source string) (History, error) {
 	b, ok := LookupBackend(source)
 	if !ok || b.Read == nil {
-		return History{}, fmt.Errorf("unsupported binding source %q (supported: %s)", source, strings.Join(SupportedBackends(), ", "))
+		return History{}, fmt.Errorf("unsupported binding source %q (supported: %s)", source, strings.Join(allSupportedMuxes, ", "))
 	}
 	return b.Read()
 }
@@ -151,7 +169,7 @@ func AvailableSources(excludeTarget string) []string {
 	}
 	if len(out) == 0 {
 		for _, src := range supported {
-			if src != excludeTarget {
+			if src != excludeTarget && SourceSupported(src) {
 				out = append(out, src)
 			}
 		}

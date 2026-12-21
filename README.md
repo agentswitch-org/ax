@@ -15,7 +15,7 @@ Most terminal agent setups mix three different jobs together. Keeping them separ
 | Layer | Examples | What it owns |
 | --- | --- | --- |
 | **Layer 3 — Control plane** | **`ax` (AgentSwitch)** | Cross-harness indexing, full-text search, Locations sidebar, live status & attention dots, YOLO permission toggling, history conversion, optional `ax serve` viewport & `ax mcp` |
-| **Layer 2 — Multiplexer & transport** | tmux, Zellij, Herdr TUI, Herdr Desktop, SSH, external mux plugins | Live panes, splits, windows/tabs, rendering, persistence, and remote connections |
+| **Layer 2 — Multiplexer & transport** | tmux, Zellij, Tern, Herdr TUI, Herdr Desktop, SSH, external mux plugins | Live panes, splits, windows/tabs, rendering, persistence, and remote connections |
 | **Layer 1 — Agent harnesses** | Claude Code, Codex, pi, Oh My Pi, OpenCode, Grok Build TUI, Antigravity CLI, external plugins | The model loop, tools, auth, native TUI, and on-disk transcripts/databases |
 
 `ax` runs your real harness CLIs directly instead of wrapping them in a proprietary editor or custom daemon. Ordinary `ax` commands run and exit immediately; your host multiplexer keeps every live agent running even if you close a terminal or browser tab.
@@ -117,7 +117,7 @@ On Unix, AX loads a per-launch extension without editing omp settings. `ax send 
 
 Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive interface.
 
-- **Sessions** are agent conversations (live or saved). A **Target** is a concrete mux window or tab (`session / window` in tmux, `space / tab` in Herdr Desktop, `workspace / tab` in Herdr TUI, `session / tab` in Zellij).
+- **Sessions** are agent conversations (live or saved). A **Target** is a concrete mux window or tab (`session / window` in tmux, `space / tab` in Herdr Desktop, `workspace / tab` in Herdr TUI, `session / tab` in Tern or Zellij).
 - **Locations sidebar** (`H` to focus, `B` to hide/show, `/` or `i` to filter Locations, `b` to group Locations by Mux in TUI or Host/Mux in Web, `Space` to collapse/expand parents) filters Sessions by live Target, parent, or closed history (`o` toggles closed history).
 - **Global Scope vs. Pane Controls**: the top bar scopes BOTH panes by **Host** and **Mux** (`m` / `X`), while the Sessions toolbar controls **State** (`t`) and **Group** (`b`, including `Host`, `Directory`, `Harness`, `Location`, `Model`, `Run`, `State`, and `Tag:<k>`).
 - **Unified status & attention**: animated braille spinner (`⠋⠙⠹…`) for working Sessions, red dot for unread input/auth requests, yellow dot for unread completions or failures. Visiting a Session acknowledges the dot without answering the harness prompt.
@@ -169,7 +169,7 @@ ax serve --listen 0.0.0.0:7742 --allow-remote
 Run `ax` across multiple local multiplexers at once without losing muscle memory:
 
 - Set `mux = "all"` (or `muxes = ["tmux", "herdr-app", "zellij"]`) to aggregate live Targets across every active multiplexer. Press `X` (or click the compact active-mux header badge) to filter by mux.
-- Press `P` or run `ax bindings status` / `ax bindings apply tmux` to translate observed tmux shortcuts cleanly to Herdr TUI or Herdr Desktop.
+- Press `P` or run `ax bindings status` / `ax bindings apply tmux` to translate observed tmux shortcuts cleanly to Tern, Herdr TUI or Herdr Desktop.
 
 ### Remote Hosts over SSH & Topology Identity
 
@@ -214,7 +214,7 @@ ax mcp --read-only    # Inspection tools only
 | Category | Built-in support | Extensibility |
 | --- | --- | --- |
 | **Harnesses (Layer 1)** | Claude Code, Codex, pi, Oh My Pi (`omp`), OpenCode (v1 & v2 SQLite), Grok Build TUI, Antigravity CLI (`agy`) | Custom `[[harness]]` entries or JSON-RPC stdio plugins (`[[adapter]]`) |
-| **Multiplexers (Layer 2)** | tmux (3.2+), Zellij (0.46+), Herdr TUI, Herdr Desktop, SSH (`[[host]]`) | External mux plugins (`[[adapter]]`), including WezTerm & desktop WM examples |
+| **Multiplexers (Layer 2)** | tmux (3.2+), Zellij (0.46+), Tern (local macOS), Herdr TUI, Herdr Desktop, SSH (`[[host]]`) | External mux plugins (`[[adapter]]`), including WezTerm & desktop WM examples |
 
 ---
 
@@ -227,7 +227,7 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 | `layout = "side-by-side"` | Explorer left, preview right (default `"stacked"`) |
 | `default_location = "live"` | Startup Locations filter (`"live"` or `"all"`) |
 | `default_harness = "codex"` | Enables `ax "prompt"` shorthand |
-| `mux = "all"` | Auto-discover and aggregate all active local multiplexers (`"auto"`, `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-app"`, `"none"`) |
+| `mux = "all"` | Auto-discover and aggregate all active local multiplexers (`"auto"`, `"tmux"`, `"tern"`, `"zellij"`, `"herdr"`, `"herdr-app"`, `"none"`) |
 | `muxes = ["tmux", "herdr-app"]` | Explicit list of local multiplexers to aggregate |
 | `mux_close_on_exit = true` | Close panes created by `ax` when a harness exits (default returns to a shell) |
 | `yolo_icon = "nerd"` | Monochrome YOLO badge preset (`"nerd"`, `"skull"`, `"plain"`, or literal glyph) |
@@ -236,9 +236,29 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 | `offline = true` | Disable model catalog downloads and network updates |
 | `[server]` / `[server.sso]` | Defaults, password accounts, trusted proxy headers, or OIDC PKCE for `ax serve` |
 
+### Try Tern on macOS
+
+Run AX in a **local Tern terminal**, outside tmux. AX uses the stock Tern CLI (tested with 1.0.1). Automatic detection and `mux = "all"` include the calling Tern window. Use `mux = "tern"` for Tern alone. A Tern session groups Targets; each tab is a Target. AX Sessions run in terminal blocks. Selecting a parent filters; launching there creates a tab. Launching in a selected tab splits it.
+
+```sh
+ax bindings status tmux tern  # preview recorded and configured shortcuts
+ax bindings apply tmux tern   # install the native window plugin
+```
+
+For just the launcher, use `ax bindings launcher tern`. The plugin registers **AgentSwitch: Switch Session** and **AgentSwitch: New Session**. It opens AX in a temporary tab and remembers the source block. Keep the AX executable in place or reapply after moving it. Tern watches `~/Library/Application Support/Tern/plugins/agentswitch` (or `$TERN_CONFIG_DIR/plugins/agentswitch`). Installation leaves `settings.json` and tmux untouched.
+
+Tern’s editor reserves `Ctrl-j` and `Ctrl-k`. For unprefixed pane navigation, run **AgentSwitch: Enable Ctrl-J/K navigation** from Tern’s command palette after importing. This adds terminal fallbacks to those two defaults in Tern settings, preserving editor actions and skipping existing overrides. To uninstall, run **AgentSwitch: Reset Ctrl-J/K navigation** first, then move the package outside `plugins`.
+
+With a `Ctrl-s` prefix, try `Ctrl-s a`, `Ctrl-s A`, pane navigation, splits, zoom and numbered tabs. Session and window trees use Tern’s switcher and tab peek. The creation shortcuts under Space work without a which-key menu. Editor pass-through needs a running command reported by Tern. For continuous pane movement, hold `Ctrl` and `h`, `j`, `k` or `l`. You can also tap `s` first **without releasing Ctrl**. If you release Ctrl after the prefix, Tern 1.0.1 waits about half a second for repeats. A longer keyboard repeat delay sends the next letter to the program. Inside the AX picker, hold plain `h/j/k/l`. No tmux command language, copy-mode tables or detach shortcut. [Tern keymap precedence](https://docs.stencil.so/tern/guides/commands/#keymap-layering) can mask plugin shortcuts. Use `P` in AX to test them; installation does not mark them passed.
+
+To work on a live tmux Session from Tern, use `mux = "all"` or `muxes = ["tern", "tmux"]`, select the Session in AX and press Enter. `ax attach ID` uses the same path. AX opens a grouped tmux client in a Tern tab, or focuses a matching viewer already open in that window. The original Session stays in tmux and inputs from both clients reach the same program. Each client can view a different window, but tmux shares the active split within a window. Close the Tern tab to leave the viewer; quitting the agent itself ends it for both clients. This is a visit, not **Move to target**.
+
+Use Tern directly to send input, interrupt, or close blocks. AX does not target parked blocks, remote hosts, other Tern windows, or closed tabs by name. Cross-session moves to a parent go through a split before becoming a separate tab. If Tern interrupts a move, inspect the block before retrying.
+
 ### Bind `Ctrl-s a` in your multiplexer
 
 - **tmux**: source [`tmux/ax.tmux`](tmux/ax.tmux) in your `tmux.conf` (opens `ax` in a popup on `Ctrl-s a`).
+- **Tern**: run `ax bindings launcher tern` (see [Try Tern on macOS](#try-tern-on-macos)).
 - **Herdr TUI / Herdr Desktop**: run `ax bindings launcher herdr` or `ax bindings launcher herdr-app`.
 - **Zellij (0.46+)**: add to `keybinds` in `config.kdl`:
   ```kdl
@@ -298,7 +318,7 @@ internal/service/        Shared domain service: snapshots, SSE EventHub, launch/
 internal/serve/          HTTP/SSE/WebSocket server, auth/SSO providers, embedded Web UI (ui/js/, ui/app.css)
 internal/mcp/            Model Context Protocol stdio JSON-RPC server
 internal/finder/         Interactive TUI, Locations sidebar, preview, Vim popups, mouse handling
-internal/mux/            Multiplexer adapters (tmux, Zellij, Herdr TUI, Herdr Desktop, composite, external)
+internal/mux/            Multiplexer adapters (tmux, Zellij, Tern, Herdr TUI, Herdr Desktop, composite, external)
 internal/harness/        Built-in harness adapters, launch/resume planning, transcript & SQLite readers
 internal/adopt/          Live process/pane reconciliation, footer sampling, ownership verification
 internal/adapter/        External JSON-RPC 2.0 stdio adapter protocol host

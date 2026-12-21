@@ -16,9 +16,9 @@ directories and jobs that return a final report. Direct harness launches,
 print mode, and background processes can leave a transcript without a Target.
 
 1. Match the requested live Session with `ax list --json` and the mux inventory.
-   To delegate to it, use `ax send` as described below. Don't resume a second copy.
+   To delegate to it, use `ax send` where supported (not on Tern). Don't resume a second copy.
 2. For an authorized new Session, use the requested Target. A Target is a tmux
-   session and window, Zellij session and tab, or Herdr workspace (Desktop
+   session and window, Tern or Zellij session and tab, or Herdr workspace (Desktop
    space) and tab. If only a parent is specified, create a child there. Prefer
    the existing harness parent when no destination was given. Verify native IDs.
 3. Use the mux to place the interactive `ax <harness>` command in the intended

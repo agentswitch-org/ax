@@ -291,7 +291,7 @@ func TestHeadlessDiscoveryPreservesLocationOwner(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", root)
 	t.Setenv("AX_CONFIG", filepath.Join(root, "absent.toml"))
-	for _, k := range []string{"TMUX", "TMUX_PANE", "ZELLIJ", "ZELLIJ_SESSION_NAME", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HC_SOCKET", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"} {
+	for _, k := range []string{"TMUX", "TMUX_PANE", "ZELLIJ", "ZELLIJ_SESSION_NAME", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HC_SOCKET", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "TERM_PROGRAM", "TERN_PANE", "TERN_PANE_SOCKET"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("PATH", root)

@@ -37,7 +37,7 @@ func bindingCommand(args []string) error {
 		case 2:
 			target = args[1]
 			if !muxkeys.TargetSupported(target) {
-				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, or zellij)", target)
+				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, tern, or zellij)", target)
 			}
 		case 3:
 			source, target = args[1], args[2]
@@ -45,7 +45,7 @@ func bindingCommand(args []string) error {
 				return fmt.Errorf("unknown binding source %q (use tmux, herdr, herdr-app, or zellij)", source)
 			}
 			if !muxkeys.TargetSupported(target) {
-				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, or zellij)", target)
+				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, tern, or zellij)", target)
 			}
 		default:
 			return errors.New("use ax bindings status [[FROM] TO]")
@@ -92,7 +92,7 @@ func bindingCommand(args []string) error {
 				target = args[2]
 			}
 			if !muxkeys.TargetSupported(target) {
-				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, or zellij)", target)
+				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, tern, or zellij)", target)
 			}
 			if source == target {
 				return fmt.Errorf("source and target multiplexer are both %q", target)
@@ -105,6 +105,9 @@ func bindingCommand(args []string) error {
 				return err
 			}
 			fmt.Printf("%s -> %s: %s\n", source, target, h.ApplySummary(target))
+			if target == "tern" {
+				fmt.Println("For bare Ctrl-J/K, choose AgentSwitch: Enable Ctrl-J/K navigation in Tern’s command palette.")
+			}
 			return nil
 		}
 	case "navigate":
@@ -112,5 +115,5 @@ func bindingCommand(args []string) error {
 			return mux.NavigateHerdr(args[1], args[2])
 		}
 	}
-	return errors.New("use status [[FROM] TO], apply FROM [TO], launcher tmux|herdr|herdr-app|zellij, on or off")
+	return errors.New("use status [[FROM] TO], apply FROM [TO], launcher tmux|herdr|herdr-app|tern|zellij, on or off")
 }

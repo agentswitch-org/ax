@@ -36,7 +36,7 @@ func ExecPiLaunch(args []string) error {
 func preparePiRoute(h config.Harness, id, transcript string, plan *nativeCommand) {
 	args := plan.Argv
 	if h.Format != "pi" || id == "" || len(args) < 3 || filepath.Base(args[0]) != "pi" ||
-		mux.DetectedName() != "tmux" {
+		!slices.Contains([]string{"tmux", "tern"}, mux.DetectedName()) {
 		return
 	}
 	launch := args[1] == "--session-id" && args[2] == id

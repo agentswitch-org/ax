@@ -63,7 +63,7 @@ func ExpandAutoMuxes(names []string) []string {
 			if host := DetectedName(); host != "" && host != "none" {
 				add(host)
 			}
-			for _, b := range []string{"tmux", "herdr", "herdr-app", "zellij"} {
+			for _, b := range []string{"tmux", "herdr", "herdr-app", "zellij", "tern"} {
 				add(b)
 			}
 			for _, name := range configuredMuxAdapterNames() {
@@ -134,6 +134,8 @@ func BackendName(m Multiplexer, cfg config.Config) string {
 		return "herdr-app"
 	case zellij, *probedZellij:
 		return "zellij"
+	case ternMux:
+		return "tern"
 	case *externalMux:
 		return backend.adapter.Name
 	case none:

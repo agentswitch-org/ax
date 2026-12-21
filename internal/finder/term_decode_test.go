@@ -56,6 +56,7 @@ func TestDecodeSequences(t *testing.T) {
 		in   string
 		want []ev
 	}{
+		{"held navigation ignores release and modifiers", "h\x1b[104;1:2u\x1b[104;1:3u\x1b[106;1:1u\x1b[106;1:2u\x1b[107;1:2u\x1b[108;1:2u\x1b[108;5:2u", []ev{{t: evRune, r: 'h'}, {t: evRune, r: 'h'}, {t: evRune, r: 'j'}, {t: evRune, r: 'j'}, {t: evRune, r: 'k'}, {t: evRune, r: 'l'}}},
 		{"plain arrows", "\x1b[A\x1b[B\x1b[C\x1b[D", []ev{{t: evUp}, {t: evDown}, {t: evRight}, {t: evLeft}}},
 		{"ss3 arrows", "\x1bOA\x1bOD", []ev{{t: evUp}, {t: evLeft}}},
 		{"modified arrow leaks nothing", "\x1b[1;5A", []ev{{t: evUp}}},

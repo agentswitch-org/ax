@@ -170,7 +170,7 @@ func (a App) act(choice finder.Choice) error {
 		}
 		if win := windowFor(s, ""); win != "" {
 			if single {
-				if err := a.focusSession(s, win); err != nil {
+				if err := a.focusSession(s, win, &windowInv); err != nil {
 					fail(key, "focus pane", err)
 				}
 			}
@@ -550,8 +550,8 @@ func (a App) sessionWindowsWithInventory(cfg config.Config, sessions []session.S
 	}, inv, nil
 }
 
-func (a App) focusSession(s session.Session, window string) error {
-	if err := a.mux.Focus(window); err != nil {
+func (a App) focusSession(s session.Session, window string, inv *mux.Inventory) error {
+	if err := mux.FocusSession(a.mux, inv, window); err != nil {
 		return err
 	}
 	recordOpened(s)
@@ -1015,10 +1015,10 @@ func (a App) Attach(args []string) {
 			// Before the first save the UUID is known only to the route.
 			if live.OMPOwners()[id].PID > 0 {
 				fresh := session.Session{Details: session.Details{ID: id, Harness: "omp"}}
-				windowFor, err := a.sessionWindows(cfg, sessions)
+				windowFor, windowInv, err := a.sessionWindowsWithInventory(cfg, sessions)
 				if err == nil {
 					if target := windowFor(fresh, mux.CurrentPane(cfg.Mux)); target != "" {
-						exitOnError(a.focusSession(fresh, target), 1, "ax: focus omp:")
+						exitOnError(a.focusSession(fresh, target, &windowInv), 1, "ax: focus omp:")
 						return
 					}
 				}
@@ -1063,7 +1063,7 @@ func (a App) Attach(args []string) {
 			}
 		}
 		if win := windowFor(s, exclude); win != "" {
-			if err := a.focusSession(s, win); err != nil {
+			if err := a.focusSession(s, win, &windowInv); err != nil {
 				reportAttachError(s.ID, "focus pane", err)
 				exitFn(1)
 			}

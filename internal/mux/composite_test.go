@@ -338,7 +338,7 @@ func TestNewForConfigAndEffectiveMuxName(t *testing.T) {
 		t.Fatalf("muxes=[auto] -> %q, want composite", got)
 	}
 	expanded := ExpandAutoMuxes([]string{"auto"})
-	for _, want := range []string{"tmux", "herdr", "herdr-app", "zellij"} {
+	for _, want := range []string{"tmux", "herdr", "herdr-app", "zellij", "tern"} {
 		if !slices.Contains(expanded, want) {
 			t.Fatalf("ExpandAutoMuxes missing %q: %v", want, expanded)
 		}

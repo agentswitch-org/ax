@@ -10,7 +10,7 @@ ax \- Layer 3 session control plane for command-line coding agents
 (AgentSwitch) indexes, searches, previews, resumes, moves, and converts
 coding-agent Sessions across harnesses (Claude Code, Codex, pi, Oh My Pi (omp), OpenCode,
 Grok Build, AntiGravity CLI, and external JSON-RPC plugins) while delegating
-panes, splits, and persistence to your host terminal multiplexer (tmux, Zellij,
+panes, splits, and persistence to your host terminal multiplexer (tmux, Zellij, Tern,
 Herdr TUI, Herdr Desktop, or external mux plugins).
 .PP
 Running
@@ -95,7 +95,8 @@ Manage local host registry overrides for 1-hop SSH peers.
 .TP
 .BI "ax bindings" " status|apply|off"
 Inspect or translate observed multiplexer shortcuts across tmux, Herdr TUI,
-and Herdr Desktop.
+Herdr Desktop, and Zellij. Use ax bindings apply tmux tern to install the
+local Tern window plugin with translated shortcuts on macOS.
 .TP
 .BI "ax adapter" " list|probe|check"
 Inspect built-in and configured external JSON-RPC adapters.

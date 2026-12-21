@@ -125,6 +125,8 @@ func (p Pane) Target() string { return cmp.Or(p.ID, p.Window, p.Locator) }
 func New(name string) Multiplexer {
 	eff := EffectiveName(name)
 	switch eff {
+	case "tern":
+		return currentTern()
 	case "zellij":
 		return zellij{}
 	case "herdr-app":
@@ -154,7 +156,7 @@ func effectiveName(name, goos string) string {
 	switch name {
 	case "process":
 		return "none"
-	case "zellij", "none", "tmux", "herdr", "herdr-app":
+	case "tern", "zellij", "none", "tmux", "herdr", "herdr-app":
 		return name
 	}
 	if name != "" {
@@ -190,6 +192,9 @@ func detectedName(goos string) string {
 	}
 	if goos != "windows" && (tmux{}).Active() {
 		return "tmux"
+	}
+	if goos != "windows" && ternCaller() {
+		return "tern"
 	}
 	return ""
 }

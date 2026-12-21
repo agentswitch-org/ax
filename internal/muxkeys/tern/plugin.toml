@@ -1,0 +1,5 @@
+schema = 1
+id = "agentswitch"
+name = "AgentSwitch"
+version = "1.0.0"
+window = "window.luau"

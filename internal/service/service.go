@@ -1817,11 +1817,13 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	destination := cmp.Or(strings.TrimSpace(opts.Target), cfg.MuxGroup)
 	if opts.RestoreTarget {
 		dst, err := rememberedTarget(inv, sess.ID)
 		if err != nil {
 			return err
 		}
+		destination = dst.Instance
 		restorer, ok := m.(mux.WindowRestorer)
 		if !ok {
 			return fmt.Errorf("%w: multiplexer cannot restore a Target", ErrInvalidInput)
@@ -1830,11 +1832,12 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 			return err
 		}
 	} else if opts.Location != nil {
+		destination = opts.Location.Instance
 		if _, _, err := s.placeAgentInLocation(cfg, m, opts.Location, dir, view.WindowTitle(sess, mux.BackendName(m, cfg)), sess.ID, cmd); err != nil {
 			return err
 		}
 	} else {
-		target := cmp.Or(strings.TrimSpace(opts.Target), cfg.MuxGroup)
+		target := destination
 		if opts.tmuxViewer && inv != nil && strings.HasPrefix(inv.Scope, "composite:") {
 			_, group, tagged := strings.Cut(target, "::")
 			if tagged {
@@ -1842,6 +1845,7 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 			}
 			target = "tmux::" + target
 		}
+		destination = target
 		if err := m.Open(dir, view.WindowTitle(sess, mux.BackendName(m, cfg)), cmd, sess.ID, target, !opts.NoFocus); err != nil {
 			return err
 		}
@@ -1850,12 +1854,8 @@ func (s *Service) resumeUnlocked(ctx context.Context, cfg config.Config, m mux.M
 	if stockOMPResume(h) {
 		// Keep the cross-process resume lock until the child reports the
 		// active UUID. Opening a Target precedes both the lease and route.
-		destination := cmp.Or(opts.Target, cfg.MuxGroup)
-		if opts.Location != nil {
-			destination = opts.Location.Instance
-		}
 		extra, _ := shell.SplitPosix(opts.Args)
-		if mux.LaunchBackendName(m, cfg, destination) == "tmux" && harness.OMPInteractive(extra) {
+		if slices.Contains([]string{"tmux", "tern"}, mux.LaunchBackendName(m, cfg, destination)) && harness.OMPInteractive(extra) {
 			_, err := waitForRoutedLaunch(ctx, m, sess.ID, "")
 			return err
 		}
@@ -2071,7 +2071,7 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 		}
 		launch, err := buildLaunchCommand(cfg, h, harness.LaunchPlanOptions{
 			Dir: dir, NewID: newID, Model: opts.Model, Yolo: opts.Yolo, Args: opts.Args,
-		}, (h.Format == "pi" || h.Format == "omp") && mux.LaunchBackendName(m, cfg, destination) == "tmux")
+		}, (h.Format == "pi" || h.Format == "omp") && slices.Contains([]string{"tmux", "tern"}, mux.LaunchBackendName(m, cfg, destination)))
 		if err != nil {
 			return LaunchResult{}, err
 		}
@@ -2390,7 +2390,7 @@ func deliverPaneInput(cfg config.Config, m mux.Multiplexer, sessions []session.S
 			omp = true
 			origNativePane = p
 		}
-		if opts.waitForPi && !p.SessionVerified && (strings.HasPrefix(p.ID, "%") || strings.HasPrefix(p.ID, "tmux::%")) {
+		if opts.waitForPi && !p.SessionVerified && (strings.HasPrefix(p.ID, "%") || strings.HasPrefix(p.ID, "tmux::%") || strings.HasPrefix(stripCompositePrefix(p.ID), "tern:")) {
 			launch, active := live.PiRoute(p.PID)
 			if launch == "" || active != id {
 				return fmt.Errorf("%w: waiting for Pi to identify its session", ErrNotFound)
@@ -3082,16 +3082,16 @@ type launchCommand struct {
 	trackRoute bool
 }
 
-func buildLaunchCommand(cfg config.Config, h config.Harness, opts harness.LaunchPlanOptions, onTmux bool) (launchCommand, error) {
+func buildLaunchCommand(cfg config.Config, h config.Harness, opts harness.LaunchPlanOptions, supportsRoute bool) (launchCommand, error) {
 	plan, err := harness.PlanLaunch(cfg, h, opts)
 	if err != nil {
 		return launchCommand{}, err
 	}
-	trackRoute := onTmux && h.Format == "pi" && slices.Equal(h.LaunchArgv, []string{"pi", "--session-id", "{newid}"}) &&
+	trackRoute := supportsRoute && h.Format == "pi" && slices.Equal(h.LaunchArgv, []string{"pi", "--session-id", "{newid}"}) &&
 		len(plan.Argv) >= 3 && plan.Argv[2] == opts.NewID && harness.PiRouteAllowed(plan.Argv[3:])
 	omp := harness.StockOMPLaunch(h)
 	if omp {
-		trackRoute = onTmux && harness.OMPInteractive(plan.Argv[3:])
+		trackRoute = supportsRoute && harness.OMPInteractive(plan.Argv[3:])
 	}
 	if omp || trackRoute {
 		if err := harness.WrapRoutedLaunch(&plan); err != nil {

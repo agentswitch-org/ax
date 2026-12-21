@@ -12,7 +12,7 @@ mux_binding_history = true
 # auto_update_hosts = ["homelab"]
 
 # Aggregate live Targets across every active local multiplexer (tmux, Herdr TUI,
-# Herdr Desktop, Zellij, and enabled external mux adapters). Press X in the TUI
+# Herdr Desktop, Zellij, the current Tern window, and enabled external mux adapters). Press X in the TUI
 # or Web UI to cycle between active multiplexers.
 # mux = "all"
 # muxes = ["tmux", "herdr-app"]

@@ -1,11 +1,14 @@
 package app
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -118,5 +121,68 @@ func TestOMPKillRejectsReplacedPane(t *testing.T) {
 				t.Fatalf("saved=%t binding=%q: err=%v closed=%v", saved, binding, err, m.closed)
 			}
 		}
+	}
+}
+
+type ompAttachMux struct {
+	recordingWindowMux
+	scope string
+}
+
+func (m *ompAttachMux) Inventory() (mux.Inventory, error) {
+	return mux.Inventory{Scope: m.scope, Complete: true, Panes: m.Panes()}, nil
+}
+
+func TestAttachPreSaveOMPFocusesViaInventory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("omp route uses Unix process birth tokens")
+	}
+	home := isolate(t)
+	for _, k := range []string{"SSH_TTY", "TMUX", "ZELLIJ", "HERDR_SOCKET", "HC_TERMINAL_ID", "TERN_PANE", "TERN_PANE_SOCKET", "TERM_PROGRAM"} {
+		t.Setenv(k, "")
+	}
+	pid := os.Getpid()
+	if live.ProcessStartedAt(pid).IsZero() {
+		t.Skip("requires process birth tokens")
+	}
+	const (
+		launchID = "10000000-0000-4000-8000-000000000041"
+		activeID = "10000000-0000-4000-8000-000000000042"
+	)
+	ompDir := axdir.State("omp-tui")
+	if err := live.StartOMP(launchID, pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ompDir, fmt.Sprint(pid)), []byte(launchID+"\t"+activeID), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loc := mux.Location{Instance: "tern:win1", SessionID: "1", WindowID: "2"}
+	m := &ompAttachMux{
+		scope: "tern:win1",
+		recordingWindowMux: recordingWindowMux{
+			panes: []mux.Pane{{
+				ID:              "tern:win1-3",
+				Locator:         "tern:win1-3",
+				PID:             pid,
+				Agent:           "omp",
+				Cmd:             "omp",
+				Cwd:             home,
+				SessionID:       activeID,
+				SessionVerified: true,
+				Location:        loc,
+			}},
+		},
+	}
+	expectExit(t, -1)
+	(App{mux: m}).Attach([]string{activeID})
+	if !slices.Equal(m.focuses, []string{"tern:win1-3"}) {
+		t.Fatalf("expected pre-save omp attach to focus Tern pane, focuses=%v", m.focuses)
+	}
+
+	// Stale launch UUID after /new must not focus the pane.
+	expectExit(t, 1)
+	(App{mux: m}).Attach([]string{launchID})
+	if len(m.focuses) != 1 {
+		t.Fatalf("stale launch ID focused pane: %v", m.focuses)
 	}
 }

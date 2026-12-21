@@ -1,0 +1,135 @@
+-- AX supplies the launch command and bindings. Tern owns the keymap and UI.
+local function launch(cx, verb)
+    if cx.hosts:current().kind ~= "local" then
+        cx:toast("warning", "Open AgentSwitch on the local host")
+        return
+    end
+    local origin = cx.session:focused()
+    if not origin then return end
+    local info = cx.session:pane(origin)
+    cx.layout:new_tab({
+        cwd = info and info.cwd ~= "" and info.cwd or nil,
+        command = "exec env AX_ORIGIN_TERN_PANE=" .. string.format("%.0f", origin) .. " " .. config.command .. " " .. verb,
+    })
+end
+
+local launchKeys = { pick = {}, new = {} }
+local function registerLaunchers()
+    tern.command({ id = "pick", title = "AgentSwitch: Switch Session", keys = launchKeys.pick, run = function(cx) launch(cx, "pick") end })
+    tern.command({ id = "new", title = "AgentSwitch: New Session", keys = launchKeys.new, run = function(cx) launch(cx, "new") end })
+end
+
+local editorKeys = { ["C-h"] = "\8", ["C-j"] = "\10", ["C-k"] = "\11", ["C-l"] = "\12", ["C-Left"] = "\27[1;5D", ["C-Right"] = "\27[1;5C" }
+local directions = { L = "left", D = "down", U = "up", R = "right" }
+local function navigate(cx, key, direction)
+    local pane = cx.session:focused()
+    local info = pane and cx.session:pane(pane)
+    -- Never infer an editor from a tab title, the last command, or a prompt.
+    local line = info and info.running and info.running.line
+    local program = line and line:match("^%s*(%S+)")
+    local base = program and program:match("([^/]+)$")
+    if info and not info.at_prompt and (base == "vim" or base == "nvim" or base == "fzf") then
+        cx:run(pane, editorKeys[key])
+    else
+        cx:action("focus_pane:" .. directions[direction])
+    end
+end
+
+local function cycle(cx, delta)
+    local current = cx.sessions:current()
+    local ids, at = {}, nil
+    for _, session in ipairs(cx.sessions:list()) do
+        if session.host == current.host then
+            table.insert(ids, session.id)
+            if session.id == current.id then at = #ids end
+        end
+    end
+    if at then cx.sessions:switch(ids[(at - 1 + delta) % #ids + 1]) end
+end
+
+-- Tern reserves Ctrl-J/K for its editor. Plugin defaults cannot take those
+-- chords. Only a deliberate palette command adds a terminal fallback.
+local editor = { ["ctrl+j"] = "editor.join_lines", ["ctrl+k"] = "editor.delete_to_line_end" }
+local function navigationOverrides(cx, enable)
+    local current = cx.settings:keybinds()
+    local effective = cx.actions:keys()
+    local count = 0
+    for chord, first in pairs(editor) do
+        local id = "plugin.agentswitch.nav_" .. chord:sub(-1)
+        local value = current[chord]
+        local actions = effective[chord]
+        if enable then
+            local source = config.keys[chord]
+            if source and source:match("^navigator ") and value == nil and actions and #actions == 1 and actions[1] == first then
+                cx.settings:bind(chord, { first, id })
+                count += 1
+            end
+        elseif type(value) == "table" and #value == 2 and value[1] == first and value[2] == id then
+            cx.settings:reset(chord)
+            count += 1
+        end
+    end
+    -- Tern 1.0.1 drops the plugin layer when settings change. Registering
+    -- our command keys again rebuilds it without reloading other plugins.
+    if count > 0 then registerLaunchers() end
+    cx:toast("info", "AgentSwitch: " .. count .. " navigation shortcuts changed")
+end
+tern.command({ id = "enable_navigation", title = "AgentSwitch: Enable Ctrl-J/K navigation", run = function(cx) navigationOverrides(cx, true) end })
+tern.command({ id = "reset_navigation", title = "AgentSwitch: Reset Ctrl-J/K navigation", run = function(cx) navigationOverrides(cx, false) end })
+
+-- tmux last-pane is the previously focused block in this tab, not the
+-- previous entry in layout order. Only remember focus observed by Tern.
+local current, previous = {}, {}
+local function remember(tab, pane)
+    if tab and current[tab] ~= pane then
+        previous[tab], current[tab] = current[tab], pane
+    end
+end
+tern.on("window_start", function(cx)
+    local id = cx.session:focused()
+    local info = id and cx.session:pane(id)
+    if info then remember(info.tab, id) end
+end)
+tern.on("focus", function(ev) remember(ev.tab, ev.pane) end)
+tern.on("tab_closed", function(ev) current[ev.tab], previous[ev.tab] = nil, nil end)
+local function lastPane(cx)
+    local pane = cx.session:focused()
+    local info = pane and cx.session:pane(pane)
+    local id = info and previous[info.tab]
+    local other = id and cx.session:pane(id)
+    if other and other.tab == info.tab and not other.parked then cx.layout:focus(id) end
+end
+
+for chord, action in pairs(config.keys) do
+    local key, direction = action:match("^navigator (%S+) ([LDUR])$")
+    -- A sequence consumes the prefix once. Keep Ctrl down across both
+    -- strokes so subsequent OS repeats reach the normal navigator. Never
+    -- intercept plain letters or change the user's keymap during a hold.
+    local prefix, letter = chord:match("^(ctrl%+[^>]+)>([hjkl])$")
+    if prefix and action:match("^focus_pane:") then
+        tern.bind(chord, action)
+        local ctrl = "ctrl+" .. letter
+        local held = prefix .. ">" .. ctrl
+        local nav = config.keys[ctrl]
+        local dir = nav and nav:match("^navigator %S+ ([LDUR])$")
+        if not config.keys[held] and (nav == action or (dir and action == "focus_pane:" .. directions[dir])) then
+            tern.bind(held, action)
+        end
+    elseif action == "plugin.agentswitch.pick" then
+        table.insert(launchKeys.pick, chord)
+    elseif action == "plugin.agentswitch.new" then
+        table.insert(launchKeys.new, chord)
+    elseif key and editor[chord] then
+        tern.command({ id = "nav_" .. chord:sub(-1), title = "AgentSwitch: Navigate " .. directions[direction],
+            run = function(cx) navigate(cx, key, direction) end })
+    elseif key then
+        tern.bind(chord, function(cx) navigate(cx, key, direction) end)
+    elseif action == "last-pane" then
+        tern.bind(chord, lastPane)
+    elseif action == "switch-client -n" or action == "switch-client -p" then
+        tern.bind(chord, function(cx) cycle(cx, action == "switch-client -n" and 1 or -1) end)
+    else
+        tern.bind(chord, action)
+    end
+end
+registerLaunchers()

@@ -12,6 +12,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 type Gesture struct {
@@ -92,9 +93,9 @@ type Trial struct {
 func gestureKey(g Gesture) string { return resultKey(g.Binding) + "\x00" + g.Steps }
 
 func (t Trial) Result(g Gesture) string {
-	creation := t.target == "herdr-app" && g.Binding.Action == "which-key creation menu" && (g.Steps == "s N" || g.Steps == "w c")
+	creation := (t.target == "herdr-app" || t.target == "tern") && g.Binding.Action == "which-key creation menu" && (g.Steps == "s N" || g.Steps == "w c")
 	if !g.launcher && !creation {
-		if _, ok := mapping(t.target, t.prefix, g.Binding); !ok {
+		if action, ok := mapping(t.target, t.prefix, g.Binding); !ok && !(t.target == "tern" && action != "") {
 			return "unsupported"
 		}
 	}
@@ -158,6 +159,7 @@ type targetConfig struct {
 			Prompt bool `toml:"prompt_new_tab_name"`
 		}
 	}
+	tern   ternConfig
 	parsed History
 }
 
@@ -165,6 +167,8 @@ func loadTarget(target string) (targetConfig, error) {
 	var c targetConfig
 	var err error
 	switch target {
+	case "tern":
+		c.path, err = ternPath()
 	case "herdr":
 		c.path, err = herdrPathErr()
 	case "herdr-app":
@@ -192,6 +196,14 @@ func loadTarget(target string) (targetConfig, error) {
 		return c, err
 	}
 	switch target {
+	case "tern":
+		installed, e := ternPackage(c.path)
+		if e != nil || !installed {
+			return c, e
+		}
+		if _, body, ok := bytes.Cut(raw, []byte("\n")); ok && bytes.Equal(body, ternWindow) {
+			c.tern, err = parseTern(raw)
+		}
 	case "herdr-app":
 		err = json.Unmarshal(raw, &c.desktop)
 		if err == nil && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -215,6 +227,12 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 	b := g.Binding
 	var identity any
 	switch target {
+	case "tern":
+		key, action := ternBinding(prefix, g)
+		if key == "" || c.tern.Keys[key] != action || c.tern.Command != shell.QuotePosix(exe) {
+			return "", nil
+		}
+		identity = []any{key, action, c.tern.Command, digest(string(ternWindow))}
 	case "herdr-app":
 		e, ok := desktopBinding(prefix, g, exe)
 		if !ok {
@@ -387,6 +405,20 @@ func gestureRevision(action string) string {
 
 func trialState(target string, h History, exe string) (Trial, string, error) {
 	t := Trial{target: target, prefix: h.Prefix, Gestures: h.gestures(), results: map[string]verification{}, current: map[string]string{}}
+	if target == "tern" {
+		for i, g := range t.Gestures {
+			switch g.Binding.Action {
+			case "session tree":
+				t.Gestures[i].Steps = ""
+				t.Gestures[i].Behavior = "Open the Tern session switcher"
+			case "window tree":
+				t.Gestures[i].Steps = ""
+				t.Gestures[i].Behavior = "Open Tern tab peek"
+			case "navigator C-j D", "navigator C-k U":
+				t.Gestures[i].Behavior = "Enable Ctrl-J/K navigation in the AgentSwitch palette commands, then test pane focus"
+			}
+		}
+	}
 	cfg, err := loadTarget(target)
 	if err != nil {
 		return t, "", err

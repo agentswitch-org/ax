@@ -9,14 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 )
 
 func TestOMPLaunchCannotAliasReplacement(t *testing.T) {
@@ -164,4 +167,226 @@ func TestOMPSendTracksActiveSessionNotLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	reject(first)
+}
+
+func TestOMPLaunchCommandSupportsTernAndTmux(t *testing.T) {
+	cfg := config.Default()
+	h, ok := lookupHarness(cfg.Harnesses, "omp")
+	if !ok {
+		t.Fatal("missing omp harness")
+	}
+	for _, tc := range []struct {
+		name          string
+		supportsRoute bool
+		extra         []string
+		wantTrack     bool
+	}{
+		{"tmux or tern interactive", true, nil, true},
+		{"non-routed backend", false, nil, false},
+		{"no-tools disables route", true, []string{"--no-tools"}, false},
+		{"print disables route", true, []string{"--print"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := harness.LaunchPlanOptions{NewID: "10000000-0000-4000-8000-000000000010", Dir: t.TempDir(), Args: tc.extra}
+			launch, err := buildLaunchCommand(cfg, h, opts, tc.supportsRoute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if launch.trackRoute != tc.wantTrack {
+				t.Fatalf("trackRoute = %v, want %v", launch.trackRoute, tc.wantTrack)
+			}
+			if !strings.Contains(launch.command, "__ax_omp_launch") {
+				t.Fatalf("stock omp launch lost wrapper: %q", launch.command)
+			}
+		})
+	}
+}
+
+func TestOMPResumeRequiresConfirmationOnTern(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(root, "omp"), []byte("#!/bin/sh\necho '{\"held\":[],\"unknown\":[]}'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const id = "10000000-0000-4000-8000-000000000011"
+	file := filepath.Join(root, "saved.jsonl")
+	if err := os.WriteFile(file, []byte(fmt.Sprintf(`{"type":"session","id":%q}`, id)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Mux, cfg.Muxes = "tern", nil
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := &ompOpeningMux{fakeMux: fakeMux{active: true, inv: mux.Inventory{Scope: "tern:test", Complete: true}}, cancel: cancel}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
+		return []session.Session{{Details: session.Details{ID: id, Harness: "omp", Dir: root}, Format: "omp", File: file}}
+	}})
+	if err := svc.Resume(ctx, ResumeOptions{ID: id, NoFocus: true}); !errors.Is(err, context.Canceled) || len(m.opened) != 1 {
+		t.Fatalf("expected one Tern placement and route confirmation wait, got %v, %v", m.opened, err)
+	}
+}
+
+type ternTmuxCompositeFakeMux struct {
+	checkedSendFakeMux
+}
+
+func (m *ternTmuxCompositeFakeMux) SendChecked(target, expectedSessionID, text string, enter bool, verify mux.PaneVerifier) error {
+	if strings.HasPrefix(target, "tern::") || strings.HasPrefix(target, "tern:") {
+		if verify != nil {
+			inv, _ := m.Inventory()
+			if p, ok := mux.SessionPane(inv.Panes, target); ok {
+				if err := verify(p); err != nil {
+					return err
+				}
+			}
+		}
+		return errors.New("Tern cannot guard input against a foreground change; use the live Session")
+	}
+	return m.checkedSendFakeMux.SendChecked(target, expectedSessionID, text, enter, verify)
+}
+
+func TestOMPTernAndTmuxCompositeVerification(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	pidTern, pidTmux := os.Getpid(), os.Getppid()
+	if live.ProcessStartedAt(pidTern).IsZero() || live.ProcessStartedAt(pidTmux).IsZero() {
+		t.Skip("requires process birth tokens")
+	}
+	const (
+		ternLaunch = "10000000-0000-4000-8000-000000000021"
+		ternNext   = "10000000-0000-4000-8000-000000000022"
+		tmuxID     = "10000000-0000-4000-8000-000000000023"
+	)
+	root := axdir.State("omp-tui")
+	cfg := config.Default()
+	ternLoc := mux.Location{Instance: "tern::tern:win1", SessionID: "1", Session: "main", WindowID: "2", Window: "omp-tern"}
+	tmuxLoc := mux.Location{Instance: "tmux::100:200", SessionID: "$1", Session: "work", WindowID: "@2", Window: "omp-tmux"}
+	m := &ternTmuxCompositeFakeMux{checkedSendFakeMux: checkedSendFakeMux{fakeMux: fakeMux{
+		active:  true,
+		screens: map[string]string{"tern::tern:win1-3": "OMP startup banner"},
+		inv: mux.Inventory{
+			Scope:    "composite:tern+tmux",
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				ternLoc.Key(): {Location: ternLoc},
+				tmuxLoc.Key(): {Location: tmuxLoc},
+			},
+		},
+	}}}
+	if err := live.StartOMP(ternLaunch, pidTern); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.StartOMP(tmuxID, pidTmux); err != nil {
+		t.Fatal(err)
+	}
+	writeReport := func(pid int, launch, active string) string {
+		t.Helper()
+		p := filepath.Join(root, fmt.Sprint(pid))
+		if err := os.WriteFile(p, []byte(launch+"\t"+active), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	refreshPanes := func() {
+		m.inv.Panes = []mux.Pane{
+			{ID: "tern::tern:win1-3", Locator: "tern:tern:win1-3", PID: pidTern, Agent: "omp", Cmd: "omp", Cwd: root, Location: ternLoc},
+			{ID: "tmux::%5", Locator: "tmux:work:1.0", PID: pidTmux, Agent: "omp", Cmd: "omp", Cwd: root, Tag: tmuxID, Location: tmuxLoc},
+		}
+		mux.IdentifyPanes(m.inv.Panes, cfg.Harnesses)
+	}
+	writeReport(pidTern, ternLaunch, ternNext)
+	writeReport(pidTmux, tmuxID, tmuxID)
+	refreshPanes()
+
+	saved := []session.Session{
+		{Details: session.Details{ID: tmuxID, Harness: "omp", Dir: root}, Format: "omp", File: filepath.Join(root, "tmux.jsonl")},
+	}
+	svc := New(Options{
+		Mux:           m,
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return slices.Clone(saved) },
+	})
+
+	// Pre-save /new OMP Session on Tern is promoted in Snapshot and returns empty turns (not startup screen).
+	snap, err := svc.Snapshot(t.Context(), ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotTern, gotTmux *SessionView
+	for i := range snap.Sessions {
+		switch snap.Sessions[i].ID {
+		case ternNext:
+			gotTern = &snap.Sessions[i]
+		case tmuxID:
+			gotTmux = &snap.Sessions[i]
+		}
+	}
+	if gotTern == nil || gotTern.Format != "omp" || gotTern.State != state.Live || gotTern.LocationKey != ternLoc.Key() {
+		t.Fatalf("missing verified pre-save Tern omp Session: %+v (all=%+v)", gotTern, snap.Sessions)
+	}
+	if gotTmux == nil || gotTmux.State != state.Live || gotTmux.LocationKey != tmuxLoc.Key() {
+		t.Fatalf("missing verified tmux omp Session: %+v", gotTmux)
+	}
+	if turns, err := svc.Turns(t.Context(), ternNext, 5, false); err != nil || len(turns) != 0 {
+		t.Fatalf("pre-save Tern omp turns = %+v, %v", turns, err)
+	}
+	if _, err := svc.Turns(t.Context(), ternLaunch, 5, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale Tern omp launch ID resolved turns: %v", err)
+	}
+	if err := svc.Touch(t.Context(), ternNext); err != nil {
+		t.Fatalf("Touch pre-save Tern omp: %v", err)
+	}
+
+	// Verified tmux OMP delivers through composite; verified Tern OMP refuses send without auto-resume.
+	if err := svc.Send(t.Context(), SendOptions{ID: tmuxID, Text: "to-tmux", Enter: true}); err != nil || !slices.Equal(m.sent, []string{"tmux::%5:to-tmux"}) {
+		t.Fatalf("tmux omp send in composite: err=%v sent=%v", err, m.sent)
+	}
+	if err := svc.Send(t.Context(), SendOptions{ID: ternNext, Text: "to-tern", Enter: true, ResumeIfStopped: true}); err == nil || !strings.Contains(err.Error(), "Tern cannot guard input") || len(m.opened) != 0 {
+		t.Fatalf("Tern omp send should refuse cleanly without resume: err=%v opened=%v", err, m.opened)
+	}
+	if err := svc.Send(t.Context(), SendOptions{ID: ternLaunch, Text: "stale", Enter: true, ResumeIfStopped: true}); err == nil || len(m.opened) != 0 {
+		t.Fatalf("stale Tern omp launch send should fail without resume: err=%v opened=%v", err, m.opened)
+	}
+
+	// Expired Tern OMP route cannot be killed or sent to.
+	p := writeReport(pidTern, ternLaunch, ternNext)
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	refreshPanes()
+	if err := svc.Kill(t.Context(), ternNext); err == nil || len(m.closed) != 0 {
+		t.Fatalf("expired Tern omp kill acted on pane: err=%v closed=%v", err, m.closed)
+	}
+}
+
+func TestPiWaitForRouteOnTernPane(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	const id = "10000000-0000-4000-8000-000000000031"
+	cfg := config.Default()
+	loc := mux.Location{Instance: "tern::tern:win1", SessionID: "1", WindowID: "2"}
+	m := &fakeMux{
+		active: true,
+		inv: mux.Inventory{
+			Scope:    "composite:tern+tmux",
+			Complete: true,
+			Windows:  map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
+			Panes: []mux.Pane{{
+				ID:        "tern::tern:win1-3",
+				Locator:   "tern:tern:win1-3",
+				PID:       os.Getpid(),
+				Cmd:       "pi",
+				Tag:       id,
+				SessionID: id,
+				Location:  loc,
+			}},
+		},
+	}
+	sessions := []session.Session{{Details: session.Details{ID: id, Harness: "pi"}, Format: "pi"}}
+	err := deliverPaneInput(cfg, m, sessions, id, SendOptions{ID: id, Text: "hi", Enter: true, waitForPi: true}, nil)
+	if !errors.Is(err, ErrNotFound) || len(m.sent) != 0 {
+		t.Fatalf("expected waitForPi to wait on unverified Tern pane, got err=%v sent=%v", err, m.sent)
+	}
 }

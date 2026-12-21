@@ -1567,3 +1567,43 @@ func TestTmuxInPlacePaneReplaceIntegration(t *testing.T) {
 		t.Fatalf("expected new live PID != %d, got %q", origPID, after[2])
 	}
 }
+
+func TestTernTmuxViewerGuard(t *testing.T) {
+	if os.Getenv("AX_TEST_TMUX") != "1" {
+		t.Skip("AX_TEST_TMUX=1 enables the isolated tmux server")
+	}
+	socket := filepath.Join(t.TempDir(), "s")
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("tmux", append([]string{"-S", socket, "-f", "/dev/null"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command("tmux", "-S", socket, "kill-server").Run() })
+	run("new-session", "-d", "-s", "source", "/bin/cat", "-")
+	ids := strings.Fields(run("display-message", "-p", "#{pid}:#{start_time} #{session_id} #{window_id} #{pane_id} #{pane_pid}"))
+	pid, err := strconv.Atoi(ids[4])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane := Pane{Location: Location{Instance: ids[0], SessionID: ids[1], WindowID: ids[2]}, ID: ids[3], rootPID: pid, rawCmd: "cat"}
+	if _, err := viewerBlock(socket, pane, nil); err != nil {
+		t.Fatal(err)
+	}
+	stale := pane
+	stale.rootPID++
+	if _, err := viewerBlock(socket, stale, nil); err == nil {
+		t.Fatal("accepted a replacement process")
+	}
+	stale = pane
+	stale.Location.Instance = "1:1"
+	if _, err := viewerBlock(socket, stale, nil); err == nil {
+		t.Fatal("accepted another server")
+	}
+	run("set-option", "-w", "synchronize-panes", "on")
+	if _, err := viewerBlock(socket, pane, nil); err == nil {
+		t.Fatal("accepted broadcast input")
+	}
+}
