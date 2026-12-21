@@ -66,6 +66,13 @@ func TestCurrentDispatchWithDefaultHarness(t *testing.T) {
 	}
 }
 
+func TestMediaDispatchWithDefaultHarness(t *testing.T) {
+	action, name, args := classifyCmd([]string{"media", "sync", "abc", "--json"}, cfgWithDefault("pi"))
+	if action != actionVerb || name != "media" || !slices.Equal(args, []string{"sync", "abc", "--json"}) {
+		t.Fatalf("media dispatched as %v %s %v", action, name, args)
+	}
+}
+
 func TestClassifyCmd_KnownHarness(t *testing.T) {
 	action, name, args := classifyCmd([]string{"claude", "fix the flaky test"}, cfgNoDefault())
 	if action != actionHarness || name != "claude" {

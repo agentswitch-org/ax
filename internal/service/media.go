@@ -31,13 +31,14 @@ import (
 )
 
 const (
-	MaxAttachmentBytes   = 50 << 20
-	MaxMediaBytes        = 50 << 20
-	remoteInlineMediaCap = 2 << 20
-	remoteSliceChunkSize = 2 << 20
-	remoteStageOutCap    = 8192
-	uploadRetainAge      = 7 * 24 * time.Hour
-	uploadPruneInterval  = 10 * time.Minute
+	MaxAttachmentBytes    = 50 << 20
+	MaxMediaBytes         = 50 << 20
+	remoteInlineMediaCap  = 2 << 20
+	remoteSliceChunkSize  = 2 << 20
+	remoteStageOutCap     = 8192
+	uploadRetainAge       = 30 * 24 * time.Hour
+	uploadPruneInterval   = 10 * time.Minute
+	uploadPruneScanBudget = 250 * time.Millisecond
 )
 
 type AttachmentUpload struct {
@@ -460,7 +461,7 @@ func shouldPruneRemote(host string) bool {
 	return true
 }
 
-func pruneOldUploadsBounded(dir string) {
+func pruneOldUploadsBounded(dir string, loadSessions func() []session.Session) {
 	f, err := os.Open(dir)
 	if err != nil {
 		return
@@ -473,21 +474,41 @@ func pruneOldUploadsBounded(dir string) {
 	if len(entries) == 0 {
 		return
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return
-	}
-	defer root.Close()
 	cutoff := time.Now().Add(-uploadRetainAge)
+	unreferenced := map[string][]byte{}
+	var oldestUpload time.Time
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		info, iErr := e.Info()
-		if iErr != nil || info.ModTime().After(cutoff) {
+		if iErr != nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
 			continue
 		}
-		_ = root.Remove(e.Name())
+		name := e.Name()
+		unreferenced[name] = []byte(name)
+		if oldestUpload.IsZero() || info.ModTime().Before(oldestUpload) {
+			oldestUpload = info.ModTime()
+		}
+	}
+	if len(unreferenced) == 0 || loadSessions == nil {
+		return
+	}
+	// Only remove stale uploads after verifying no non-archived local Session
+	// transcript references them within the scan budget.
+	if !filterReferencedUploads(loadSessions(), unreferenced, oldestUpload, uploadPruneScanBudget) {
+		return
+	}
+	if len(unreferenced) == 0 {
+		return
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	for name := range unreferenced {
+		_ = root.Remove(name)
 	}
 }
 
@@ -602,6 +623,7 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 		return nil, err
 	}
 
+	var localSessions []session.Session
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID != "" {
 		if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
@@ -631,7 +653,7 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 				`set -C; cat > "$tmp" || exit 45; ` +
 				`ln "$tmp" "$out" 2>/dev/null || { [ ! -e "$out" ] && mv -f -- "$tmp" "$out"; } || exit 45; ` +
 				`rm -f -- "$tmp"; trap - EXIT; ` +
-				`if [ "$3" = "1" ]; then find "$d" -maxdepth 1 -type f -mtime +7 -delete 2>/dev/null || true; fi; ` +
+				`if [ "$3" = "1" ]; then find "$d" -maxdepth 1 -type f -mtime +90 -delete 2>/dev/null || true; fi; ` +
 				`printf '%s\n' "$out"`
 			results := make([]AttachmentResult, 0, len(prepped))
 			stagedNames := make([]string, 0, len(prepped))
@@ -668,7 +690,8 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 			}
 			return results, nil
 		}
-		if _, sessions, err := s.resolveLocalSession(cfg, trimmedID); err != nil {
+		var sessions []session.Session
+		if _, sessions, err = s.resolveLocalSession(cfg, trimmedID); err != nil {
 			// Allow staging the first prompt's files before the transcript
 			// exists only for a verified active Pi or omp identity.
 			if !errors.Is(err, ErrNotFound) || uuid.Validate(trimmedID) != nil || m == nil || !m.Active() {
@@ -682,6 +705,7 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 				return nil, err
 			}
 		}
+		localSessions = sessions
 	}
 
 	uploadDir := axdir.State("uploads")
@@ -728,7 +752,12 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 		})
 	}
 	if shouldPruneLocal() {
-		pruneOldUploadsBounded(uploadDir)
+		pruneOldUploadsBounded(uploadDir, func() []session.Session {
+			if localSessions != nil {
+				return localSessions
+			}
+			return s.indexFn(cfg)
+		})
 	}
 	return results, nil
 }
@@ -871,6 +900,17 @@ func sharedMediaKey(id, absolute string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(id+"\x00"+absolute)))
 }
 
+func sameMediaRevision(orig, copyInfo os.FileInfo) bool {
+	if orig == nil || copyInfo == nil || !orig.Mode().IsRegular() || !copyInfo.Mode().IsRegular() || orig.Size() != copyInfo.Size() {
+		return false
+	}
+	// Node/Bun utimesSync passes IEEE-754 seconds (~250ns quantization) or
+	// Date values (1ms precision), so allow up to 1ms skew while still
+	// rejecting edits, deletions, size changes, and symlink substitutions.
+	diff := orig.ModTime().Sub(copyInfo.ModTime())
+	return diff >= -time.Millisecond && diff <= time.Millisecond
+}
+
 func sharedMediaFile(id, absolute string) *os.File {
 	root, err := os.OpenRoot(axdir.StatePath("session-media"))
 	if err != nil {
@@ -879,14 +919,21 @@ func sharedMediaFile(id, absolute string) *os.File {
 	defer root.Close()
 	f, err := openConfinedFile(root, sharedMediaKey(id, absolute))
 	if err != nil {
-		return nil
+		if realDir, rErr := filepath.EvalSymlinks(filepath.Dir(absolute)); rErr == nil && realDir != "" {
+			alt := filepath.Join(realDir, filepath.Base(absolute))
+			if alt != absolute {
+				f, err = openConfinedFile(root, sharedMediaKey(id, alt))
+			}
+		}
+		if err != nil {
+			return nil
+		}
 	}
 	// Published copies preserve the original modification time. Never mask
 	// an edit, deletion or symlink substitution with an older preview.
 	orig, err := os.Lstat(absolute)
 	copyInfo, statErr := f.Stat()
-	if err != nil || statErr != nil || !orig.Mode().IsRegular() || !copyInfo.Mode().IsRegular() ||
-		orig.Size() != copyInfo.Size() || !orig.ModTime().Equal(copyInfo.ModTime()) {
+	if err != nil || statErr != nil || !sameMediaRevision(orig, copyInfo) {
 		_ = f.Close()
 		return nil
 	}

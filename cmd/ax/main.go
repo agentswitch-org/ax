@@ -43,6 +43,7 @@ var appCommands = map[string]func(app.App, []string){
 	"config":    app.App.Config,
 	"hook":      app.App.Hook,
 	"hookstate": app.App.HookState,
+	"media":     app.App.Media,
 }
 
 var retiredCommands = map[string]bool{
@@ -385,7 +386,7 @@ func nearVerb(cmd string) string {
 	for _, v := range []string{
 		"pick", "new", "list", "current", "attach", "restore", "preview", "search", "kill", "permissions",
 		"archive", "unarchive", "tag", "read", "send", "move", "convert",
-		"metrics", "host", "config", "hook", "skill", "adapter", "serve", "connect", "mcp", "bindings",
+		"metrics", "host", "config", "hook", "media", "skill", "adapter", "serve", "connect", "mcp", "bindings",
 		"log", "models", "update", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
@@ -491,6 +492,8 @@ func usage() {
                           manage discovery of the guide for the current user
   ax hook install <harness>
                           install native harness activity hooks
+  ax media sync [id] [--json]
+                          stage protected local Session media for remote viewing
   ax config stores        show indexed stores and match counts
   ax config status [--host N|--all] [--json]
                           report remote versions and compatibility
