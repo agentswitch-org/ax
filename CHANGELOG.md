@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.1 - 2026-12-21
+
+- Deduplicate AX-managed `@ax_viewer` tmux viewer tabs from Tern Locations while
+  preserving viewer tab reuse and resolving the `←` opening marker to the
+  authoritative tmux Target.
+- Link Tern tmux viewers to the single target window with `detach-on-destroy`
+  so closing a tmux window exits its viewer cleanly instead of drifting onto
+  another window.
+- Allow Enter in Locations to focus any live non-Session Target (shells,
+  editors, or non-agent processes), opening or reusing a Tern viewer when
+  visiting a tmux Target from Tern.
+- Unwrap tmux 3.8 `floating_pane_flag` resize bindings so all four directions
+  of `Ctrl+Arrow` and `Alt+Arrow` split resizing import into Tern, and
+  automatically rebuild Tern's plugin keymap layer if a settings reload drops it.
+- Preserve native Pi and OMP history across forks, verify fork identity, and
+  enable verified Tern input delivery.
+
 ## 0.9.0 - 2026-12-21
 
 - Add native Oh My Pi (`omp`) Session discovery, history, search, preview,
