@@ -168,7 +168,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			return ForkResult{}, fmt.Errorf("%w: unknown destination harness %q", ErrInvalidInput, dstHarnessName)
 		}
 		if !convert.SupportsWrite(dstH.Format) {
-			return ForkResult{}, fmt.Errorf("%w: forking into %s is not supported natively; choose claude, codex, pi, or agy", ErrInvalidInput, dstH.Name)
+			return ForkResult{}, fmt.Errorf("%w: forking into %s is not supported natively; choose claude, codex, pi, omp, or agy", ErrInvalidInput, dstH.Name)
 		}
 		absDir, absErr := filepath.Abs(config.ExpandHome(dstDir))
 		if absErr != nil {
@@ -425,9 +425,10 @@ func peerImportIR(ctx context.Context, cfg config.Config, host string, conv conv
 			},
 			Format: conv.Source.Format,
 		},
-		Messages: conv.Messages,
-		Losses:   conv.Losses,
-		Notes:    conv.Notes,
+		Compaction: conv.Compaction,
+		Messages:   conv.Messages,
+		Losses:     conv.Losses,
+		Notes:      conv.Notes,
 	}
 	payload, err := json.Marshal(transfer)
 	if err != nil {

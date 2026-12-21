@@ -46,7 +46,7 @@ func targetHarness(format, root string) config.Harness {
 	if format == "antigravity" {
 		return config.Harness{Name: format, Format: format, DB: config.StringList{filepath.Join(root, "conversation_summaries.db")}}
 	}
-	suffix := map[string]string{"claude": "projects/*/*.jsonl", "pi": "sessions/*/*.jsonl", "codex": "sessions/*/*/*/rollout-*.jsonl"}[format]
+	suffix := map[string]string{"claude": "projects/*/*.jsonl", "pi": "sessions/*/*.jsonl", "omp": "sessions/*/*.jsonl", "codex": "sessions/*/*/*/rollout-*.jsonl"}[format]
 	return config.Harness{Name: format, Format: format, Glob: config.StringList{filepath.Join(root, suffix)}}
 }
 
@@ -73,7 +73,7 @@ func TestNativeJSONRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, from := range []string{"codex", "claude", "pi"} {
+	for _, from := range []string{"codex", "claude", "pi", "omp"} {
 		t.Run(from, func(t *testing.T) {
 			result, err := Write(original, targetHarness(from, t.TempDir()), false)
 			if err != nil {
@@ -84,7 +84,7 @@ func TestNativeJSONRoundTrips(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertHistory(t, c, original)
-			for _, to := range []string{"codex", "claude", "pi"} {
+			for _, to := range []string{"codex", "claude", "pi", "omp"} {
 				t.Run(to, func(t *testing.T) {
 					result, err := Write(c, targetHarness(to, t.TempDir()), false)
 					if err != nil {

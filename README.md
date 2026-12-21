@@ -194,9 +194,10 @@ Convert a conversation's active branch (messages, tool calls, and results) into 
 ```sh
 ax convert <id> --to claude
 ax convert <id> --to codex --dir ~/src/other-repo --json
+ax fork <id> --to omp              # Open a new Oh My Pi Session and keep the original
 ```
 
-Supports Claude Code, Codex, pi, and Antigravity CLI. Unsupported artifacts (such as encrypted reasoning blocks) stop conversion unless you pass `--allow-loss`.
+Supports Claude Code, Codex, pi, Oh My Pi (`omp`), and Antigravity CLI. Forking a compacted Pi Session into OMP keeps its portable history and the latest active context summary. Unsupported artifacts (such as encrypted reasoning blocks) stop conversion unless you pass `--allow-loss`.
 
 ### MCP Server (`ax mcp`)
 

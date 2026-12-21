@@ -782,7 +782,7 @@ export function openForkSessionModal(srcSession) {
   if (src.live_pane) { flash("fork requires a saved session", true); return; }
 
   const baseHarnesses = filterForkHarnesses(
-    (S.snap && S.snap.harnesses && S.snap.harnesses.length) ? S.snap.harnesses : ["claude", "codex", "pi", "agy"]
+    (S.snap && S.snap.harnesses && S.snap.harnesses.length) ? S.snap.harnesses : ["claude", "codex", "pi", "omp", "agy"]
   );
   const allHosts = availableHosts();
   const srcHost = sessionHost(src) || "local";

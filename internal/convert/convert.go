@@ -39,11 +39,20 @@ type Message struct {
 	Error                     bool
 }
 
+// Compaction records the active Pi-family context boundary in portable
+// message offsets, never in IDs from the original Session.
+type Compaction struct {
+	FirstKept, End int
+	Summary        string
+	TokensBefore   int
+}
+
 type Conversation struct {
-	Source   session.Session
-	Messages []Message
-	Losses   map[string]int
-	Notes    map[string]int
+	Compaction *Compaction `json:",omitempty"`
+	Source     session.Session
+	Messages   []Message
+	Losses     map[string]int
+	Notes      map[string]int
 }
 
 type Result struct {
@@ -61,7 +70,7 @@ func Load(format string, source session.Session) (Conversation, error) {
 		err := c.readAntigravity()
 		return c, err
 	}
-	if !slices.Contains([]string{"codex", "claude", "pi"}, format) {
+	if !slices.Contains([]string{"codex", "claude", "pi", "omp"}, format) {
 		return c, fmt.Errorf("conversion from %q is not supported", format)
 	}
 	f, err := os.Open(source.File)
@@ -109,10 +118,8 @@ func Load(format string, source session.Session) (Conversation, error) {
 			c.Notes["records on inactive or rolled-back branches not converted"] = count - len(records)
 		}
 	}
-	for i, r := range records {
-		if err := c.readRecord(format, r); err != nil {
-			return c, fmt.Errorf("record %d: %w", i+1, err)
-		}
+	if err := c.readRecords(format, records); err != nil {
+		return c, err
 	}
 	after, err := f.Stat()
 	if err != nil {
@@ -248,8 +255,16 @@ func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error
 	switch target.Format {
 	case "claude":
 		relPath = filepath.Join("projects", project, result.ID+".jsonl")
-	case "pi":
-		project = "--" + strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(strings.TrimLeft(c.Source.Dir, "/\\")) + "--"
+	case "pi", "omp":
+		clean := strings.NewReplacer("/", "-", "\\", "-", ":", "-")
+		project = "--" + clean.Replace(strings.TrimLeft(c.Source.Dir, "/\\")) + "--"
+		if target.Format == "omp" {
+			if home, err := os.UserHomeDir(); err == nil {
+				if rel, err := filepath.Rel(home, c.Source.Dir); err == nil && filepath.IsLocal(rel) && rel != "." {
+					project = "-" + clean.Replace(rel)
+				}
+			}
+		}
 		if !filepath.IsLocal(project) || strings.ContainsAny(project, "/\\\x00") {
 			return result, fmt.Errorf("destination path escapes destination store root")
 		}
@@ -309,7 +324,7 @@ func targetRoot(h config.Harness) (string, error) {
 			}
 		}
 	}
-	suffix := map[string]string{"claude": "/projects/*/*.jsonl", "pi": "/sessions/*/*.jsonl", "codex": "/sessions/*/*/*/rollout-*.jsonl"}[h.Format]
+	suffix := map[string]string{"claude": "/projects/*/*.jsonl", "pi": "/sessions/*/*.jsonl", "omp": "/sessions/*/*.jsonl", "codex": "/sessions/*/*/*/rollout-*.jsonl"}[h.Format]
 	if suffix == "" {
 		return "", fmt.Errorf("conversion to %q is not supported", h.Format)
 	}

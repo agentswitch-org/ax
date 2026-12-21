@@ -13,12 +13,24 @@ import (
 
 type object = map[string]any
 
+// OMP updates the first 256 bytes (including LF) in place. Never let a
+// long or escaped title move the beginning of the Session header.
+func ompTitle(title string, now time.Time) []byte {
+	stamp := now.Format("2006-01-02T15:04:05.000Z")
+	quoted, _ := json.Marshal(title)
+	line := fmt.Sprintf(`{"type":"title","v":1,"title":%s,"updatedAt":"%s","pad":"`, quoted, stamp)
+	if len(line) > 253 {
+		return ompTitle("", now)
+	}
+	return []byte(line + strings.Repeat(" ", 253-len(line)) + "\"}\n")
+}
+
 func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, error) {
 	var records []object
 	count := 0
 	custom := map[string]bool{}
 	stamp := now.Format(time.RFC3339Nano)
-	if format == "pi" {
+	if format == "pi" || format == "omp" {
 		records = append(records, object{"type": "session", "version": 3, "id": id, "timestamp": stamp, "cwd": c.Source.Dir})
 	}
 	if format == "codex" {
@@ -27,7 +39,8 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 		}})
 	}
 	var parent any
-	for _, m := range c.Messages {
+	var firstKept string
+	for i, m := range c.Messages {
 		at := m.Time
 		if at.IsZero() {
 			at = now
@@ -102,7 +115,7 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 				record["type"], message["role"] = "user", "user"
 				message["content"] = []object{{"type": "tool_result", "tool_use_id": m.CallID, "content": parts, "is_error": m.Error}}
 			}
-		case "pi":
+		case "pi", "omp":
 			record["type"], record["id"], record["parentId"] = "message", entry.String(), parent
 			message["timestamp"] = at.UnixMilli()
 			if m.Role == "assistant" {
@@ -127,8 +140,25 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 		}
 		records = append(records, record)
 		parent = entry.String()
+		if cp := c.Compaction; format == "omp" && cp != nil && cp.FirstKept >= 0 && i >= cp.FirstKept && i < cp.End {
+			if firstKept == "" {
+				firstKept = entry.String()
+			}
+			if i+1 == cp.End && cp.Summary != "" {
+				compactID, err := uuid.NewRandom()
+				if err != nil {
+					return nil, 0, err
+				}
+				records = append(records, object{"type": "compaction", "id": compactID.String(), "parentId": parent, "timestamp": stamp,
+					"firstKeptEntryId": firstKept, "summary": cp.Summary, "tokensBefore": cp.TokensBefore})
+				parent = compactID.String()
+			}
+		}
 	}
 	var out bytes.Buffer
+	if format == "omp" {
+		out.Write(ompTitle(cmp.Or(c.Source.Name, c.Source.Title), now))
+	}
 	if count == 0 {
 		return nil, 0, fmt.Errorf("no portable messages remain for %s", format)
 	}
@@ -168,7 +198,7 @@ func (c Conversation) encodeParts(format string, m Message) []object {
 				}
 			case "claude":
 				call = object{"type": "tool_use", "id": p.ID, "name": p.Name, "input": p.Arguments}
-			case "pi":
+			case "pi", "omp":
 				call = object{"type": "toolCall", "id": p.ID, "name": p.Name, "arguments": p.Arguments}
 			}
 			out = append(out, call)
@@ -186,7 +216,7 @@ func (c Conversation) encodeParts(format string, m Message) []object {
 					source = object{"type": "url", "url": p.URL}
 				}
 				out = append(out, object{"type": "image", "source": source})
-			case "pi":
+			case "pi", "omp":
 				if p.URL != "" {
 					c.Losses["remote image URL unsupported by Pi; no network fetch performed"]++
 				} else {

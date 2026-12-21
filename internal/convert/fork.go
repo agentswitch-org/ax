@@ -16,7 +16,7 @@ import (
 
 func SupportsWrite(format string) bool {
 	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "claude", "codex", "pi", "antigravity", "agy":
+	case "claude", "codex", "pi", "omp", "antigravity", "agy":
 		return true
 	default:
 		return false
@@ -36,7 +36,7 @@ func LoadForFork(format string, source session.Session) (Conversation, error) {
 		}
 		c.sanitizeForFork()
 		return c, c.validate()
-	case "codex", "claude", "pi":
+	case "codex", "claude", "pi", "omp":
 		var lastErr error
 		for attempt := 0; attempt < 3; attempt++ {
 			c, changed, err := loadJSONLForFork(norm, source)
@@ -109,10 +109,8 @@ func loadJSONLForFork(format string, source session.Session) (Conversation, bool
 	if len(records) < count {
 		c.Notes["records on inactive or rolled-back branches not forked"] = count - len(records)
 	}
-	for i, r := range records {
-		if err := c.readRecord(format, r); err != nil {
-			return c, false, fmt.Errorf("record %d: %w", i+1, err)
-		}
+	if err := c.readRecords(format, records); err != nil {
+		return c, false, err
 	}
 	after, err := f.Stat()
 	if err == nil && (before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime())) {
@@ -229,7 +227,15 @@ func (c *Conversation) sanitizeForFork() {
 	emittedCall := map[string]bool{}
 	emittedRes := map[string]bool{}
 	cleaned := make([]Message, 0, len(c.Messages))
-	for _, m := range c.Messages {
+	for i, m := range c.Messages {
+		if cp := c.Compaction; cp != nil {
+			if i == cp.FirstKept {
+				cp.FirstKept = len(cleaned)
+			}
+			if i == cp.End {
+				cp.End = len(cleaned)
+			}
+		}
 		if !slices.Contains([]string{"user", "assistant", "tool"}, m.Role) {
 			continue
 		}
@@ -272,6 +278,9 @@ func (c *Conversation) sanitizeForFork() {
 		}
 		m.Parts = parts
 		cleaned = append(cleaned, m)
+	}
+	if cp := c.Compaction; cp != nil && cp.End == len(c.Messages) {
+		cp.End = len(cleaned)
 	}
 	c.Messages = cleaned
 }

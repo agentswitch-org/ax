@@ -10,16 +10,19 @@ import (
 )
 
 type nativeRecord struct {
-	Type       string          `json:"type"`
-	Timestamp  string          `json:"timestamp"`
-	ID         string          `json:"id"`
-	UUID       string          `json:"uuid"`
-	ParentID   string          `json:"parentId"`
-	ParentUUID string          `json:"parentUuid"`
-	Cwd        string          `json:"cwd"`
-	Payload    json.RawMessage `json:"payload"`
-	Message    *nativeMessage  `json:"message"`
-	Imported   importMetadata  `json:"axConversion"`
+	Type             string          `json:"type"`
+	Timestamp        string          `json:"timestamp"`
+	ID               string          `json:"id"`
+	UUID             string          `json:"uuid"`
+	ParentID         string          `json:"parentId"`
+	ParentUUID       string          `json:"parentUuid"`
+	Cwd              string          `json:"cwd"`
+	Payload          json.RawMessage `json:"payload"`
+	Message          *nativeMessage  `json:"message"`
+	Imported         importMetadata  `json:"axConversion"`
+	Summary          json.RawMessage `json:"summary"`
+	FirstKeptEntryID string          `json:"firstKeptEntryId"`
+	TokensBefore     int             `json:"tokensBefore"`
 }
 
 type importMetadata struct {
@@ -101,11 +104,12 @@ func activeBranch(records []nativeRecord, format string) ([]nativeRecord, error)
 		}
 		return out, nil
 	}
+	piFamily := format == "pi" || format == "omp"
 	nodes, active := map[string]int{}, map[int]bool{}
 	leaf := ""
 	for i, r := range records {
 		id := r.UUID
-		if format == "pi" && r.Type != "session" {
+		if piFamily && r.Type != "session" {
 			id = r.ID
 		}
 		if id != "" {
@@ -113,7 +117,7 @@ func activeBranch(records []nativeRecord, format string) ([]nativeRecord, error)
 				return nil, fmt.Errorf("duplicate source record %q", id)
 			}
 			nodes[id] = i
-			if r.Message != nil || format == "pi" {
+			if r.Message != nil || piFamily {
 				leaf = id
 			}
 		}
@@ -131,17 +135,47 @@ func activeBranch(records []nativeRecord, format string) ([]nativeRecord, error)
 		}
 		active[i] = true
 		leaf = records[i].ParentUUID
-		if format == "pi" {
+		if piFamily {
 			leaf = records[i].ParentID
 		}
 	}
 	var out []nativeRecord
 	for i, r := range records {
-		if active[i] || r.Message == nil && (format != "pi" || r.ID == "" || r.Type == "session") {
+		if active[i] || r.Message == nil && (!piFamily || r.ID == "" || r.Type == "session") {
 			out = append(out, r)
 		}
 	}
 	return out, nil
+}
+
+func (c *Conversation) readRecords(format string, records []nativeRecord) error {
+	// A long Session can have many compactions. Only the latest active
+	// summary is needed to resume; keep all earlier messages for scrollback.
+	var keep string
+	if format == "pi" || format == "omp" {
+		for i := len(records) - 1; i >= 0; i-- {
+			if records[i].Type == "compaction" {
+				keep = records[i].FirstKeptEntryID
+				break
+			}
+		}
+	}
+	first := -1
+	for i, r := range records {
+		if keep != "" && r.ID == keep {
+			first = len(c.Messages)
+		}
+		if first >= 0 && r.Type == "compaction" && r.FirstKeptEntryID == keep {
+			var summary string
+			if json.Unmarshal(r.Summary, &summary) == nil && summary != "" {
+				c.Compaction = &Compaction{FirstKept: first, End: len(c.Messages), Summary: summary, TokensBefore: r.TokensBefore}
+			}
+		}
+		if err := c.readRecord(format, r); err != nil {
+			return fmt.Errorf("record %d: %w", i+1, err)
+		}
+	}
+	return nil
 }
 
 func (c *Conversation) readRecord(format string, r nativeRecord) error {
@@ -213,6 +247,9 @@ func (c *Conversation) readRecord(format string, r nativeRecord) error {
 				}
 			}
 		}
+		return nil
+	}
+	if format == "omp" && r.Type == "title" {
 		return nil
 	}
 	switch r.Type {

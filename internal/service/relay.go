@@ -838,9 +838,10 @@ func sanitizePortableConversation(conv convert.Conversation) convert.Conversatio
 			},
 			Format: conv.Source.Format,
 		},
-		Messages: conv.Messages,
-		Losses:   conv.Losses,
-		Notes:    conv.Notes,
+		Compaction: conv.Compaction,
+		Messages:   conv.Messages,
+		Losses:     conv.Losses,
+		Notes:      conv.Notes,
 	}
 }
 
