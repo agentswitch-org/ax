@@ -2048,7 +2048,13 @@ func tmuxSendSingleArg(s string) string {
 
 func runGuardedTmuxSend(sessionID string, p Pane, tmuxCmd string, directArgs ...string) error {
 	if p.rootPID > 0 && isValidTmuxID(p.Target(), '%') {
-		out, err := tmuxOutput("if-shell", "-F", "-t", p.Target(), buildTmuxSendCond(p), tmuxCmd, "display-message -p AX_SEND_REJECTED")
+		// A bare pane ID can resolve through a linked viewer instead of the
+		// original Target. Evaluate the same guards in the verified context.
+		target := p.Target()
+		if isValidTmuxID(p.Location.SessionID, '$') && isValidTmuxID(p.Location.WindowID, '@') {
+			target = p.Location.tmuxTarget() + "." + target
+		}
+		out, err := tmuxOutput("if-shell", "-F", "-t", target, buildTmuxSendCond(p), tmuxCmd, "display-message -p AX_SEND_REJECTED")
 		if err != nil {
 			return err
 		}

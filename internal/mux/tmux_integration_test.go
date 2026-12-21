@@ -1602,6 +1602,23 @@ func TestTernTmuxViewerGuard(t *testing.T) {
 	if _, err := viewerBlock(socket, stale, nil); err == nil {
 		t.Fatal("accepted another server")
 	}
+	// A linked viewer can become tmux's default context for a bare %pane.
+	// Address the original group explicitly without relaxing its identity guard.
+	t.Setenv("TMUX", run("display-message", "-p", "#{socket_path},#{pid},0"))
+	t.Setenv("TMUX_PANE", "")
+	run("new-session", "-d", "-s", "viewer", "-t", "source")
+	run("set-option", "-t", "viewer", "@ax_viewer", "1")
+	if err := runGuardedTmuxSend(pane.ID, pane, "send-keys -t "+pane.ID+" -l test-input"); err != nil {
+		t.Fatal(err)
+	}
+	if got := run("capture-pane", "-pt", "source:"); !strings.Contains(got, "test-input") {
+		t.Fatalf("missing input in original: %q", got)
+	}
+	stale = pane
+	stale.rootPID++
+	if err := runGuardedTmuxSend(pane.ID, stale, "display-message -p invalid"); err == nil {
+		t.Fatal("linked viewer bypassed the process guard")
+	}
 	run("set-option", "-w", "synchronize-panes", "on")
 	if _, err := viewerBlock(socket, pane, nil); err == nil {
 		t.Fatal("accepted broadcast input")
