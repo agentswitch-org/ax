@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -204,32 +205,34 @@ func TestDecodeLoneEsc(t *testing.T) {
 }
 
 func TestDecodeRecoversAfterRepeatedTimeouts(t *testing.T) {
-	bytes, out := make(chan byte), make(chan ev, 8)
-	stop, done := make(chan struct{}), make(chan struct{})
-	go func() { defer close(done); decodeBytes(bytes, out, stop) }()
-	defer func() { close(stop); <-done }()
-	for _, prefix := range []string{"\x1b", "\x1b[1;", "\x1bO", "\x1b]title", "\x1b[M!"} {
-		for _, b := range []byte(prefix) {
-			bytes <- b
-		}
-		time.Sleep(3 * escSeqTimeout)
-		if prefix == "\x1b" {
-			if got := recvEv(t, out); got.t != evEsc {
-				t.Fatalf("lone escape = %v", got)
+	synctest.Test(t, func(t *testing.T) {
+		bytes, out := make(chan byte), make(chan ev, 8)
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() { defer close(done); decodeBytes(bytes, out, stop) }()
+		defer func() { close(stop); <-done }()
+		for _, prefix := range []string{"\x1b", "\x1b[1;", "\x1bO", "\x1b]title", "\x1b[M!"} {
+			for _, b := range []byte(prefix) {
+				bytes <- b
+			}
+			time.Sleep(3 * escSeqTimeout)
+			if prefix == "\x1b" {
+				if got := recvEv(t, out); got.t != evEsc {
+					t.Fatalf("lone escape = %v", got)
+				}
+			}
+			for _, b := range []byte("\x1b[1;5C") {
+				bytes <- b
+				time.Sleep(escSeqTimeout / 4)
+			}
+			if got := recvEv(t, out); got.t != evRight {
+				t.Fatalf("arrow after %q timeout = %v", prefix, got)
+			}
+			bytes <- 'x'
+			if got := recvEv(t, out); got != (ev{t: evRune, r: 'x'}) {
+				t.Fatalf("text after %q timeout = %v", prefix, got)
 			}
 		}
-		for _, b := range []byte("\x1b[1;5C") {
-			bytes <- b
-			time.Sleep(escSeqTimeout / 4)
-		}
-		if got := recvEv(t, out); got.t != evRight {
-			t.Fatalf("arrow after %q timeout = %v", prefix, got)
-		}
-		bytes <- 'x'
-		if got := recvEv(t, out); got != (ev{t: evRune, r: 'x'}) {
-			t.Fatalf("text after %q timeout = %v", prefix, got)
-		}
-	}
+	})
 }
 
 func TestPickerHeldPlainJKRepeatsAcrossSessionsLocationsAndFilter(t *testing.T) {
