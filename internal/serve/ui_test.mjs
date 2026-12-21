@@ -1237,3 +1237,286 @@ test("Web and Mobile group Sessions by new column dimensions and canonicalize wi
   }
   assert.equal(elements["mobile-group-value"].textContent, "Effort");
 });
+
+test("non-agent panes render subdued, group by Target, toggle persistently, and hide agent-only actions", async t => {
+  const { S, MOBILE_MQ, applyColumnRegistry, cellHTML, syncUIPrefsFromSnapshot } = await import("./ui/js/state.js");
+  const { openMobileSessionActions, recomputeRows, renderMobileFilterBar, renderPreview, renderSessions, renderSessionsToolbar, toggleNonAgentPanes } = await import("./ui/js/sessions.js");
+  const { renderPaneStatusDock } = await import("./ui/js/target.js");
+  const prior = { ...S }, mobile = MOBILE_MQ.matches;
+  t.after(() => {
+    Object.assign(S, prior);
+    MOBILE_MQ.matches = mobile;
+  });
+
+  applyColumnRegistry([
+    { key: "harness", label: "Harness", width: 11, default_visible: true },
+    { key: "name", label: "Session", width: 36, default_visible: true },
+    { key: "status", label: "Status", width: 10, default_visible: false },
+    { key: "model", label: "Model", width: 12, default_visible: false },
+    { key: "cost", label: "Cost", width: 8, default_visible: false },
+    { key: "win", label: "Target", width: 14, default_visible: true },
+  ]);
+
+  const now = new Date().toISOString();
+  const sharedLoc = {
+    key: "tmux::1:100\x00$1\x00@1",
+    parent_key: "tmux::1:100\x00$1",
+    mux: "tmux",
+    instance: "tmux::1:100",
+    session_id: "$1",
+    session: "work",
+    window_id: "@1",
+    window: "dev",
+    display_name: "dev",
+    display_path: "work / dev",
+    live: true,
+    agents: ["agent-1"],
+  };
+  const ternLoc = {
+    key: "tern::tern:w1\x001\x002",
+    parent_key: "tern::tern:w1\x001",
+    mux: "tern",
+    instance: "tern::tern:w1",
+    session_id: "1",
+    session: "lab",
+    window_id: "2",
+    window: "notes",
+    display_name: "notes",
+    display_path: "lab / notes",
+    live: true,
+    shell_only: true,
+  };
+  const agentSess = {
+    id: "agent-1", key: "agent-1", harness: "claude", name: "Ship fix",
+    state: "live", activity: "working", model: "claude-sonnet-4",
+    location_key: sharedLoc.key, location_path: sharedLoc.display_path,
+    locator: "work:1.0", mux: "tmux", dir: "/work/repo", last: now,
+  };
+  const nvimPane = {
+    id: "proc-0123456789abcdef01234567", key: "proc-0123456789abcdef01234567",
+    non_agent: true, kind: "pane", cmd: "nvim", mux: "tmux",
+    title: "app.go - NVIM · work / dev", state: "live",
+    location_key: sharedLoc.key, location_path: sharedLoc.display_path,
+    locator: "work:1.1", pane_id: "tmux::%2", dir: "/work/repo", last: now,
+  };
+  const ternShell = {
+    id: "proc-fedcba9876543210fedcba98", key: "proc-fedcba9876543210fedcba98",
+    non_agent: true, kind: "pane", cmd: "zsh", mux: "tern",
+    title: "lab / notes", state: "live",
+    location_key: ternLoc.key, location_path: ternLoc.display_path,
+    locator: "tern:w1-7", pane_id: "tern::tern:w1-7", dir: "/work/notes", last: now,
+  };
+
+  const makeEl = () => ({
+    hidden: false,
+    innerHTML: "",
+    textContent: "",
+    className: "",
+    children: [],
+    dataset: {},
+    style: {},
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, on) { if (on) this.set.add(c); else this.set.delete(c); },
+      contains(c) { return this.set.has(c); },
+    },
+    addEventListener() {},
+    focus() {},
+    remove() {},
+    replaceWith() {},
+    insertBefore(node, ref) {
+      const old = this.children.indexOf(node);
+      if (old >= 0) this.children.splice(old, 1);
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+    },
+    replaceChildren(...nodes) { this.children.splice(0, this.children.length, ...nodes); this.innerHTML = ""; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    setAttribute(k, v) { this[k] = v; },
+    getBoundingClientRect() { return { top: 0, bottom: 0, height: 0 }; },
+  });
+  const els = Object.fromEntries([
+    "sessions-toolbar", "col-header", "sessions-list", "pv-head-host", "preview-scroll",
+    "pane-divider", "send-bar", "footer-left", "footer-right", "flash-error",
+    "modal-backdrop", "mobile-filter-bar", "mobile-filter-pills", "mobile-state-count",
+    "mobile-search-wrap", "mobile-search-mode", "mobile-search-input", "mobile-search-clear",
+    "mobile-restore-bar", "mobile-select-bar", "nav-left", "nav-right", "locations-list",
+    "loc-header", "loc-tools", "loc-host-bar", "prompt-bar", "prompt-label", "prompt-input",
+    "hints-left", "hints-right", "workspace", "sessions-area", "table-scroll",
+  ].map(id => [id, makeEl()]));
+  for (const key of ["state", "group", "sort"]) {
+    els["mobile-" + key] = { options: [], add(opt) { this.options.push(opt); } };
+    els["mobile-" + key + "-value"] = makeEl();
+  }
+  const pvBodyHost = makeEl();
+  els["preview-scroll"].querySelector = (sel) => sel === "#pv-body-host" ? pvBodyHost : null;
+  els["modal-backdrop"].querySelector = () => makeEl();
+  els["locations-list"].querySelector = () => null;
+  const listChildren = [];
+  const makeNode = (html) => {
+    const node = makeEl();
+    node._html = html;
+    node.remove = () => {
+      const idx = listChildren.indexOf(node);
+      if (idx >= 0) listChildren.splice(idx, 1);
+    };
+    node.replaceWith = (fresh) => {
+      const idx = listChildren.indexOf(node);
+      if (idx >= 0) listChildren[idx] = fresh;
+    };
+    return node;
+  };
+  els["sessions-list"] = {
+    ...makeEl(),
+    get children() { return listChildren; },
+    replaceChildren(...nodes) { listChildren.splice(0, listChildren.length, ...nodes); },
+    append(...nodes) { listChildren.push(...nodes); },
+    insertBefore(node, ref) {
+      const old = listChildren.indexOf(node);
+      if (old >= 0) listChildren.splice(old, 1);
+      const idx = ref ? listChildren.indexOf(ref) : -1;
+      if (idx >= 0) listChildren.splice(idx, 0, node);
+      else listChildren.push(node);
+    },
+  };
+  let lastHTMLMarkup = "";
+  globalThis.document.createElement = () => {
+    const tpl = { _inner: "", content: { firstElementChild: null } };
+    Object.defineProperty(tpl, "innerHTML", {
+      get() { return tpl._inner; },
+      set(html) {
+        tpl._inner = html;
+        lastHTMLMarkup += html + "\n";
+        tpl.content.firstElementChild = makeNode(html);
+      },
+    });
+    return tpl;
+  };
+  t.mock.method(document, "getElementById", id => els[id] ??= makeEl());
+  globalThis.Option = class { constructor(text, value) { this.text = text; this.value = value; } };
+  t.after(() => { delete globalThis.Option; delete globalThis.document.createElement; });
+
+  const patches = [];
+  t.mock.method(globalThis, "fetch", (path, opts = {}) => {
+    if (path === "/api/v1/ui-prefs" && opts.method === "PATCH") {
+      patches.push(JSON.parse(opts.body));
+    }
+    return Promise.resolve(Response.json({ ok: true }));
+  });
+
+  MOBILE_MQ.matches = false;
+  Object.assign(S, {
+    snap: {
+      mux: "composite",
+      mux_active: true,
+      active_muxes: ["tmux", "tern"],
+      sessions: [agentSess, nvimPane, ternShell],
+      locations: [sharedLoc, ternLoc],
+      ui_prefs: {},
+    },
+    readOnly: false,
+    columns: ["harness", "name", "status", "model", "cost", "win"],
+    stateFilter: "All",
+    hostFilter: "",
+    muxFilter: "",
+    groupBy: "location",
+    query: "",
+    locQuery: "",
+    locSelectedKey: "__all__",
+    locHideClosed: false,
+    hideNonAgentPanes: false,
+    collapsedGroups: new Set(),
+    marks: new Set(),
+    visual: null,
+    sortColKey: "age",
+    sortDesc: true,
+    focus: "sessions",
+    prefsPending: 0,
+    prefsInFlight: false,
+    prefsSig: "",
+  });
+
+  // 1. Target grouping combines agent-1 and nvimPane under "work / dev" without inflating agent counts.
+  recomputeRows();
+  const groupRows = S.rows.filter(r => r.kind === "group");
+  assert.equal(groupRows.length, 2);
+  const sharedGrp = groupRows.find(g => g.groupKey === sharedLoc.key);
+  assert.equal(sharedGrp.label, "work / dev");
+  assert.equal(sharedGrp.count, 2);
+  assert.equal(sharedGrp.panes, 1);
+  assert.equal(sharedGrp.working, 1);
+  assert.equal(S.scopeCounts.All, 1);
+  assert.equal(S.scopeCounts.Working, 1);
+
+  // State filters: excluded from Working / Needs you / Idle / Archived; included in Live / All.
+  for (const [st, wantPanes] of [["Live", 2], ["Working", 0], ["Needs you", 0], ["Idle", 0], ["Archived", 0], ["All", 2]]) {
+    S.stateFilter = st;
+    recomputeRows();
+    const visiblePanes = S.rows.filter(r => r.kind === "session" && r.s.non_agent).length;
+    assert.equal(visiblePanes, wantPanes, `state=${st} non-agent pane count`);
+  }
+
+  // 2. Desktop row rendering applies subdued class, muted h-pane badge, and blank agent-only cells.
+  assert.match(cellHTML("harness", nvimPane), /h-badge h-pane[\s\S]*nvim/);
+  assert.equal(cellHTML("model", nvimPane), "");
+  assert.equal(cellHTML("cost", nvimPane), "");
+  assert.equal(cellHTML("status", nvimPane), `<span class="c-dimmer">pane</span>`);
+
+  lastHTMLMarkup = "";
+  renderSessions();
+  assert.match(lastHTMLMarkup, /class="sess-row[^"]*non-agent-pane"/);
+  assert.match(lastHTMLMarkup, /1 session · 1 pane/);
+
+  // Desktop toolbar shows accessible Panes toggle.
+  renderSessionsToolbar();
+  assert.match(els["sessions-toolbar"].innerHTML, /id="nav-panes-toggle"[^>]*aria-pressed="true"/);
+
+  // 3. Desktop preview & footer hide agent-only actions (Fork, YOLO, Rename, Tags, Stop, Send).
+  S.cursor = S.rows.findIndex(r => r.kind === "session" && r.s.key === nvimPane.key);
+  S.selectedSessionKey = nvimPane.key;
+  renderPreview();
+  assert.match(els["pv-head-host"].innerHTML, /id="pv-enter-btn"[^>]*>Open Pane</);
+  assert.doesNotMatch(els["pv-head-host"].innerHTML, /pv-fork-btn|pv-yolo-btn|pv-rename-btn|pv-tag-btn|pv-stop-btn/);
+  assert.equal(els["send-bar"].hidden, true);
+  assert.doesNotMatch(els["footer-right"].innerHTML, /yolo|rename|tag|send|stop/i);
+
+  // Target surface dock hides agent composer for non-agent panes.
+  const dockEl = { hidden: false };
+  const fakeWrap = {
+    dataset: {},
+    querySelector: sel => sel === ".surf-dock" ? dockEl : null,
+  };
+  renderPaneStatusDock(fakeWrap, { pane_id: "tern:w1-7", kind: "shell" }, ternShell, { turns: [] });
+  assert.equal(dockEl.hidden, true);
+
+  // 4. Mobile card hides swipe actions & agent-only sheet buttons, and exposes toggle pill.
+  MOBILE_MQ.matches = true;
+  lastHTMLMarkup = "";
+  els["sessions-list"]._keyedMap = null;
+  renderSessions();
+  assert.match(lastHTMLMarkup, /class="sess-card[^"]*non-agent-pane"/);
+  assert.doesNotMatch(lastHTMLMarkup, /data-swipe-key="proc-0123456789abcdef01234567"/);
+
+  renderMobileFilterBar();
+  assert.match(els["mobile-filter-pills"].innerHTML, /id="mob-panes-toggle"[^>]*data-toggle-panes[^>]*aria-pressed="true"/);
+
+  openMobileSessionActions(S.rows.findIndex(r => r.kind === "session" && r.s.key === nvimPane.key));
+  assert.match(els["modal-backdrop"].innerHTML, /Open Pane/);
+  assert.doesNotMatch(els["modal-backdrop"].innerHTML, /Fork|Archive|Rename|Edit Tags|Enable YOLO|Stop Session/);
+
+  // 5. Toggle hides non-agent panes, persists hideNonAgentPanes via PATCH /api/v1/ui-prefs, and syncs back from snapshot.
+  MOBILE_MQ.matches = false;
+  toggleNonAgentPanes();
+  assert.equal(S.hideNonAgentPanes, true);
+  assert.equal(S.rows.filter(r => r.kind === "session" && r.s.non_agent).length, 0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(patches.some(p => p.hideNonAgentPanes === true), `expected hideNonAgentPanes PATCH, got ${JSON.stringify(patches)}`);
+
+  S.prefsSig = "";
+  syncUIPrefsFromSnapshot({ ui_prefs: { hideNonAgentPanes: false } }, true);
+  assert.equal(S.hideNonAgentPanes, false);
+});

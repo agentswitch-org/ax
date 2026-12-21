@@ -153,6 +153,36 @@ func (s *Service) PlanSessionTerminal(ctx context.Context, id string, opts Termi
 	if err := localKey(id); err != nil {
 		return TerminalPlan{}, err
 	}
+	if adopt.IsNonAgentID(id) {
+		if opts.Yolo || strings.TrimSpace(opts.Args) != "" {
+			return TerminalPlan{}, fmt.Errorf("%w: non-agent pane does not support agent launch options", ErrInvalidInput)
+		}
+		if m == nil || !m.Active() {
+			return TerminalPlan{}, ErrNoMux
+		}
+		inspector, ok := m.(mux.Inspector)
+		if !ok {
+			return TerminalPlan{}, fmt.Errorf("%w: multiplexer cannot inspect live panes", ErrInvalidInput)
+		}
+		inv, invErr := inspector.Inventory()
+		if invErr != nil {
+			return TerminalPlan{}, invErr
+		}
+		livePane, pErr := adopt.NonAgentPane(&inv, id, cfg.HarnessNames())
+		if pErr != nil {
+			return TerminalPlan{}, fmt.Errorf("%w: %v", ErrNotFound, pErr)
+		}
+		_, nativeInst, _ := mux.UnwrapValue(livePane.Location.Instance)
+		if strings.HasPrefix(livePane.Location.Instance, "tern:") || strings.HasPrefix(nativeInst, "tern:") {
+			return TerminalPlan{}, errTernTerminal
+		}
+		if isTmuxTargetLocation(livePane.Location) {
+			cmd := adopt.NormalizeProcessName(livePane)
+			label := cmp.Or(livePane.Title, livePane.Location.DisplayPath(), cmd, id)
+			return s.planTmuxViewerForPane(ctx, livePane, id, label, cmd, opts.HideStatus)
+		}
+		return TerminalPlan{}, fmt.Errorf("%w: interactive browser terminal requires a live tmux pane", ErrInvalidInput)
+	}
 
 	sess, sessions, resolveErr := s.resolveLocalSession(cfg, id)
 	if resolveErr != nil && !errors.Is(resolveErr, ErrNotFound) {

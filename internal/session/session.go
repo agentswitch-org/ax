@@ -58,6 +58,9 @@ type Session struct {
 	Isolated     bool
 	File         string
 	LivePane     string `json:"-"`
+	NonAgent     bool   `json:"-"` // live non-agent process pane (never an AX agent Session)
+	Process      string `json:"-"` // normalized foreground process name for NonAgent panes
+	Mux          string `json:"-"` // backend multiplexer name for NonAgent panes
 	LastOpened   time.Time
 	Created      time.Time
 	Effort       string
@@ -82,6 +85,10 @@ func (s *Session) recordTurn(value string, at time.Time) {
 	if !at.IsZero() && !at.Before(s.TurnAt) {
 		s.TurnState, s.TurnAt = value, at
 	}
+}
+
+func (s Session) IsNonAgent() bool {
+	return s.NonAgent
 }
 
 func Key(s Session) string {

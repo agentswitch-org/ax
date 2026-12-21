@@ -1283,6 +1283,46 @@ button:focus-visible, .nav-pill:focus-visible, .target-tab:focus-visible, .targe
 .sess-row.history-dim { color: var(--dimmer); opacity: 0.78; }
 .sess-row.history-dim * { color: var(--dimmer) !important; }
 .sess-row.selected-focus.history-dim { opacity: 1; }
+.sess-row.non-agent-pane {
+  background: color-mix(in srgb, var(--pty-bg) 52%, var(--bg));
+  color: color-mix(in srgb, var(--dimmer) 84%, var(--bg));
+}
+html[data-theme="light"] .sess-row.non-agent-pane {
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--bg));
+  color: var(--dimmer);
+}
+.sess-row.non-agent-pane * { color: inherit !important; }
+.sess-row.non-agent-pane .h-badge,
+.h-badge.h-pane {
+  background: color-mix(in srgb, var(--border-strong) 45%, transparent);
+  border-color: var(--border);
+  color: var(--dimmer);
+  font-weight: 500;
+}
+.sess-row.non-agent-pane:hover {
+  background: color-mix(in srgb, var(--row-hover) 70%, color-mix(in srgb, var(--pty-bg) 45%, var(--bg)));
+  color: var(--dim);
+}
+html[data-theme="light"] .sess-row.non-agent-pane:hover {
+  background: var(--surface-2);
+  color: var(--dim);
+}
+.sess-row.non-agent-pane.selected-focus {
+  background: var(--hl-focus-bg);
+  color: var(--hl-focus-fg);
+  box-shadow: inset 2px 0 0 var(--dimmer);
+}
+.sess-row.non-agent-pane.selected-blur {
+  background: var(--hl-blur-bg);
+  color: var(--hl-blur-fg);
+}
+.nav-pill.pane-toggle-btn {
+  cursor: pointer;
+}
+.nav-pill.pane-toggle-btn.is-off b {
+  color: var(--dim);
+  font-weight: 400;
+}
 .sess-gutter {
   width: 26px;
   flex: 0 0 26px;
@@ -4910,6 +4950,27 @@ button.surf-live-main:hover .surf-live-summary { color: var(--accent); }
   box-shadow: inset 2.5px 0 0 var(--hl-focus-rail);
 }
 .sess-card.history-dim .sess-card-title { color: var(--dim); }
+.sess-card.non-agent-pane {
+  background: color-mix(in srgb, var(--pty-bg) 48%, var(--bg));
+  color: var(--dimmer);
+}
+html[data-theme="light"] .sess-card.non-agent-pane {
+  background: color-mix(in srgb, var(--surface-1) 80%, var(--bg));
+  color: var(--dimmer);
+}
+.sess-card.non-agent-pane .sess-card-title {
+  color: var(--dim);
+  font-weight: 500;
+}
+.sess-card.non-agent-pane .sess-card-sub,
+.sess-card.non-agent-pane .mob-card-h {
+  color: var(--dimmer);
+}
+.sess-card.non-agent-pane.selected-focus,
+.sess-card.non-agent-pane.selected-blur {
+  background: color-mix(in srgb, var(--surface-1) 75%, var(--bg));
+  box-shadow: inset 2.5px 0 0 var(--dimmer);
+}
 .sess-card-body {
   flex: 1 1 0;
   min-width: 0;

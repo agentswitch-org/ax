@@ -102,6 +102,7 @@ type locationSidebar struct {
 	activity                                       map[string]locationActivity
 	records, live                                  map[string]mux.LocationRecord
 	native                                         map[string]mux.Pane
+	nonAgentPanes                                  map[string]mux.Pane
 	remoteRecords                                  map[string]RemoteLocation
 	remoteLive                                     map[string]mux.Location
 }
@@ -282,6 +283,57 @@ func (l *locationSidebar) historyRow(key string) bool {
 	_, liveLocal := l.native[key]
 	_, liveRemote := l.remoteLive[key]
 	return !liveLocal && !liveRemote && (l.selected.liveOnly || l.selected.sectionHeader != "" || l.selected.SessionID != "") && l.agents[key]
+}
+
+func (p *picker) nonAgentPaneFor(s session.Session) (mux.Pane, bool) {
+	key := session.Key(s)
+	if pane, ok := p.locations.nonAgentPanes[key]; ok {
+		return pane, true
+	}
+	if p.Inventory != nil && s.LivePane != "" {
+		for _, pane := range p.Inventory.Panes {
+			if !pane.Dead && pane.Target() == s.LivePane {
+				return pane, true
+			}
+		}
+	}
+	return mux.Pane{}, false
+}
+
+func (p *picker) includeNonAgentLocationRow(s session.Session, m view.RowMeta) bool {
+	l := &p.locations
+	if l.query != "" && len(l.visible) == 0 {
+		return false
+	}
+	if l.selected.unlocated || l.unavailable {
+		return false
+	}
+	pane, ok := p.nonAgentPaneFor(s)
+	if !ok {
+		if l.muxFilter != "" {
+			return cmp.Or(m.Mux, s.Mux) == l.muxFilter && (l.selected == (locationRow{}) || l.selected.liveOnly)
+		}
+		if l.selected == (locationRow{}) || l.selected.liveOnly {
+			return true
+		}
+		if l.selected.sectionHeader != "" && l.selected.groupDim == "host" {
+			return l.selected.sectionHeader == cmp.Or(s.Host, "local")
+		}
+		return m.LocationKey != "" && l.selected.Key() == m.LocationKey
+	}
+	if !l.paneMatchesMux(pane) {
+		return false
+	}
+	if l.selected.sectionHeader != "" {
+		if l.selected.groupDim == "host" {
+			return l.selected.sectionHeader == cmp.Or(s.Host, "local")
+		}
+		return cmp.Or(locationOwner(pane.Location), l.backend(), "mux") == l.selected.sectionHeader
+	}
+	if l.selected.SessionID == "" {
+		return true
+	}
+	return l.selected.includes(pane.Location)
 }
 
 func (p *picker) includeLocationRow(key string, m view.RowMeta) bool {
@@ -660,6 +712,7 @@ func (p *picker) applyLocationsWithRecords(inv *mux.Inventory, err error, preloa
 			l.origin = inv.Origin // once known, keep the opening Target across refreshes
 		}
 		l.native = inv.LiveSessions
+		_, l.nonAgentPanes = adopt.NonAgentPanes(inv, nil, p.Config.HarnessNames())
 		p.Inventory = inv
 	}
 	l.rebuild()
@@ -1283,6 +1336,9 @@ func (p *picker) locationEnterAction() string {
 	}
 	// Search and state filters can hide Sessions that still belong here.
 	for _, s := range p.Sessions {
+		if s.NonAgent {
+			continue // A shell or non-agent process is not a Session.
+		}
 		key := session.Key(s)
 		if p.includeLocationRow(key, p.Meta[key]) {
 			return enterSessions
@@ -1491,6 +1547,9 @@ func (p *picker) handleLocationKey(e ev) bool {
 		return false
 	case keys.ToggleClosed:
 		p.toggleClosed()
+		return false
+	case keys.TogglePanes:
+		p.toggleNonAgentPanes()
 		return false
 	case keys.MuxFilter:
 		p.chooseMux()
@@ -1827,6 +1886,7 @@ func (p *picker) refreshLocations() bool {
 	sessions, locators, inv, err := adopt.Discover(p.mx, p.Sessions, p.Config.HarnessNames())
 	p.applyLocations(inv, err)
 	if inv != nil && err == nil {
+		sessions, locators = appendNonAgentPanes(inv, sessions, locators, p.Config.HarnessNames())
 		p.Sessions = sessions
 		p.Meta = BuildMeta(sessions, locators, p.RemoteState, inv)
 		if p.updateUnread(false, previous) {

@@ -106,9 +106,15 @@ func (a App) act(choice finder.Choice) error {
 		return a.newSession(cfg, choice)
 	}
 	if choice.Fork {
+		if slices.ContainsFunc(choice.Picked, func(s session.Session) bool { return s.NonAgent }) {
+			return errors.New("cannot fork a non-agent pane")
+		}
 		return a.forkSession(cfg, choice)
 	}
 	if choice.Permissions != "" {
+		if slices.ContainsFunc(choice.Picked, func(s session.Session) bool { return s.NonAgent }) {
+			return errors.New("cannot change permissions on a non-agent pane")
+		}
 		return a.changePermissions(choice)
 	}
 	if len(choice.Picked) == 0 {
@@ -131,6 +137,14 @@ func (a App) act(choice finder.Choice) error {
 	}
 	var opened []string
 	for _, s := range choice.Picked {
+		if s.NonAgent {
+			if single {
+				if err := adopt.FocusNonAgent(a.mux, s.ID, cfg.HarnessNames()); err != nil {
+					fail(s.ID, "focus pane", err)
+				}
+			}
+			continue
+		}
 		if s.LivePane != "" {
 			if single {
 				if err := adopt.FocusNative(a.mux, s.ID, cfg.HarnessNames()); err != nil {
@@ -319,6 +333,18 @@ func (a App) loadPickView() finder.View {
 	cfg = composeCols(cfg, false)
 
 	sessions, loc, inv, invErr := adopt.DiscoverWithInventory(a.mux, sessions, cfg.HarnessNames(), preInv, preInvErr)
+	agentSessions := sessions
+	if inv != nil && invErr == nil {
+		if nonAgent, panes := adopt.NonAgentPanes(inv, sessions, cfg.HarnessNames()); len(nonAgent) > 0 {
+			sessions = append(sessions, nonAgent...)
+			if loc == nil {
+				loc = make(map[string]string, len(panes))
+			}
+			for k, p := range panes {
+				loc[k] = p.Locator
+			}
+		}
+	}
 	meta := finder.BuildMeta(sessions, loc, remoteState, inv)
 	d := view.DefaultSortCol(cfg)
 	view.Sort(cfg, sessions, db, d, view.DefaultDescFor(cfg, d), meta)
@@ -352,7 +378,7 @@ func (a App) loadPickView() finder.View {
 		v.OnOpenWindows = a.openWindows
 	}
 	if a.mux != nil && a.mux.Active() {
-		v.RestorePlan = a.restoreSummaryFromFed(fed, cfg, sessions, loc, inv)
+		v.RestorePlan = a.restoreSummaryFromFed(fed, cfg, agentSessions, loc, inv)
 		v.PlanRestore = func(cfg config.Config, sessions []session.Session, locators map[string]string, inv *mux.Inventory) finder.RestoreSummary {
 			return a.restoreSummaryFromFed(fed, cfg, sessions, locators, inv)
 		}

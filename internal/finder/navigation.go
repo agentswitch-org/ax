@@ -141,6 +141,8 @@ func groupLabel(group string) string {
 		return "Harness"
 	case "location":
 		return "Target"
+	case "mux":
+		return "Mux"
 	case "model":
 		return "Model"
 	case "run":
@@ -285,6 +287,9 @@ func (p *picker) enterHint() string {
 	}
 	if p.visual >= 0 {
 		return "mark selection"
+	}
+	if cur, ok := p.cur(); ok && cur.NonAgent {
+		return "focus pane"
 	}
 	return ""
 }

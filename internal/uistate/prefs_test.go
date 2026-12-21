@@ -92,6 +92,7 @@ func TestCanonicalGroupByAndEffectivePrefs(t *testing.T) {
 		{"effort", "effort"},
 		{"yolo", "yolo"},
 		{"archived", "archived"},
+		{"mux", "mux"},
 		{"tag:Team", "tag:Team"},
 	} {
 		if got := CanonicalGroupBy(tc.raw); got != tc.want {
@@ -110,5 +111,26 @@ func TestCanonicalGroupByAndEffectivePrefs(t *testing.T) {
 	collapsed := (Prefs{GroupBy: "location", Collapsed: []string{"dev:1"}}).CollapsedFor("win")
 	if !collapsed["dev:1"] {
 		t.Fatalf("CollapsedFor(win) did not match persisted location group: %v", collapsed)
+	}
+}
+
+func TestHideNonAgentPanesPersistenceAndEquality(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if p := Load(); p.HideNonAgentPanes {
+		t.Fatalf("expected HideNonAgentPanes default false, got %+v", p)
+	}
+	hide := true
+	updated, err := Update(Patch{HideNonAgentPanes: &hide})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.HideNonAgentPanes {
+		t.Fatalf("Update did not set HideNonAgentPanes=true: %+v", updated)
+	}
+	if reloaded := Load(); !reloaded.HideNonAgentPanes || !Equal(updated, reloaded) {
+		t.Fatalf("Reloaded HideNonAgentPanes mismatch: %+v vs %+v", reloaded, updated)
+	}
+	if Equal(Prefs{HideNonAgentPanes: true}, Prefs{HideNonAgentPanes: false}) {
+		t.Fatal("Equal failed to detect HideNonAgentPanes difference")
 	}
 }

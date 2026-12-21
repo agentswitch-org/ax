@@ -137,6 +137,7 @@ type picker struct {
 	expandedCols      map[string]bool
 	scope             scopeMode
 	archive           retention.ArchiveFilter
+	hideNonAgentPanes bool
 	colPrefs          []colPref
 	frame             int
 	preview           []string
@@ -386,6 +387,7 @@ type groupRow struct {
 	key          string
 	label        string
 	live         int
+	panes        int
 	working      int
 	waiting      int
 	doneResident int
@@ -414,7 +416,7 @@ func columnGroupDim(colKey string) string {
 
 func isGroupableDim(dim string) bool {
 	switch dim {
-	case "host", "dir", "harness", "location", "model", "run", "state",
+	case "host", "dir", "harness", "location", "mux", "model", "run", "state",
 		"status", "lifecycle", "activity", "effort", "yolo", "archived":
 		return true
 	}
@@ -433,6 +435,9 @@ func (p *picker) groupByDims() []string {
 			seen[dim] = true
 			dims = append(dims, dim)
 		}
+	}
+	if len(p.locations.browsableMuxes()) > 1 {
+		add("mux")
 	}
 	for i := range view.NumCols(p.Config) {
 		if dim := columnGroupDim(view.ColumnKey(p.Config, i)); dim != "" {
@@ -468,6 +473,7 @@ func (p *picker) applyLoadedPrefs(prefs uiPrefs) {
 	p.locations.width = prefs.LocationsWidth
 	p.locations.hidden = prefs.HideLocations
 	p.locations.hideClosed = prefs.HideClosedLocations
+	p.hideNonAgentPanes = prefs.HideNonAgentPanes
 	p.locations.desc = prefs.LocationsDescending
 	p.locations.groupBy = prefs.locationsGroupBy()
 	if len(prefs.CollapsedLocations) > 0 {
@@ -502,7 +508,7 @@ func (p *picker) saveCurrentPrefs() bool {
 		}
 	}
 	if err := savePrefs(uiPrefs{
-		HideLocations: p.locations.hidden, HideClosedLocations: p.locations.hideClosed,
+		HideLocations: p.locations.hidden, HideClosedLocations: p.locations.hideClosed, HideNonAgentPanes: p.hideNonAgentPanes,
 		LocationsWidth: p.locations.width, LocationsDescending: p.locations.desc,
 		LocationsGroupBy:      cmp.Or(p.locations.groupBy, "none"),
 		StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent,
@@ -533,6 +539,8 @@ func groupKeys(m map[string]bool, folded bool) []string {
 
 func (p *picker) pivotKey(s session.Session) (string, string) {
 	key := session.Key(s)
+	m := p.Meta[key]
+	nonAgent := s.NonAgent || m.NonAgent
 	groupBy := uistate.CanonicalGroupBy(p.groupBy)
 	switch {
 	case groupBy == "host":
@@ -540,25 +548,48 @@ func (p *picker) pivotKey(s session.Session) (string, string) {
 	case groupBy == "dir":
 		return cmp.Or(s.Dir, "\x00nodir"), view.TildePath(s.Dir)
 	case groupBy == "harness":
+		if nonAgent {
+			return "\xffnonagent", "Non-agent panes"
+		}
 		return cmp.Or(s.Harness, "\x00unknown"), cmp.Or(s.Harness, "(unknown)")
 	case groupBy == "location":
-		loc := p.Meta[key].Locator
+		if m.LocationKey != "" {
+			return m.LocationKey, cmp.Or(m.LocationPath, m.Locator)
+		}
+		if loc := p.locations.remoteLive[key]; loc.IsTarget() {
+			return loc.Key(), cmp.Or(loc.DisplayPath(), m.Locator)
+		}
+		loc := m.Locator
 		if loc == "" {
 			return "\x00noloc", "(no target)"
 		}
 		return loc, loc
+	case groupBy == "mux":
+		muxName := cmp.Or(m.Mux, s.Mux)
+		if muxName == "" {
+			return "\x00nomux", "(no mux)"
+		}
+		return muxName, muxName
 	case groupBy == "model":
+		if nonAgent {
+			return "\xffnonagent", "Non-agent panes"
+		}
 		if s.Model == "" {
 			return "\x00nomodel", "(unknown model)"
 		}
 		return s.Model, s.Model
 	case groupBy == "run":
+		if nonAgent {
+			return "\xffnonagent", "Non-agent panes"
+		}
 		if s.Group == "" {
 			return "\x00solo:" + key, "(no run)"
 		}
 		return s.Group, s.Group
 	case groupBy == "state":
-		m := p.Meta[key]
+		if nonAgent {
+			return "5:pane", "Non-agent panes"
+		}
 		switch {
 		case needsAttention(m.Waiting):
 			return "0:needs", "Needs you"
@@ -572,7 +603,9 @@ func (p *picker) pivotKey(s session.Session) (string, string) {
 			return "4:stopped", "Stopped"
 		}
 	case groupBy == "status":
-		m := p.Meta[key]
+		if nonAgent {
+			return "11:pane", "Non-agent panes"
+		}
 		switch m.Waiting {
 		case "input":
 			return "0:needs_you", "Needs you"
@@ -600,7 +633,9 @@ func (p *picker) pivotKey(s session.Session) (string, string) {
 			return "10:inactive", "Inactive"
 		}
 	case groupBy == "lifecycle":
-		m := p.Meta[key]
+		if nonAgent {
+			return "pane", "Non-agent panes"
+		}
 		life := cmp.Or(m.DisplayPhase, m.Lifecycle)
 		if label := view.LifecycleLabel(life); label != "" {
 			return life, label
@@ -610,7 +645,9 @@ func (p *picker) pivotKey(s session.Session) (string, string) {
 		}
 		return "\x00unknown", "(unknown)"
 	case groupBy == "activity":
-		m := p.Meta[key]
+		if nonAgent {
+			return "4:pane", "Non-agent panes"
+		}
 		switch {
 		case m.Waiting != "":
 			return "0:waiting", "Waiting"
@@ -622,18 +659,25 @@ func (p *picker) pivotKey(s session.Session) (string, string) {
 			return "3:inactive", "Inactive"
 		}
 	case groupBy == "effort":
+		if nonAgent {
+			return "\xffnonagent", "Non-agent panes"
+		}
 		if e := strings.TrimSpace(s.Effort); e != "" {
 			return e, e
 		}
 		return "\x00unset", "(unset)"
 	case groupBy == "yolo":
-		m := p.Meta[key]
+		if nonAgent {
+			return "2:pane", "Non-agent panes"
+		}
 		if m.Yolo || m.YoloPending != "" {
 			return "0:yolo", "YOLO"
 		}
 		return "1:standard", "Standard"
 	case groupBy == "archived":
-		m := p.Meta[key]
+		if nonAgent {
+			return "2:pane", "Non-agent panes"
+		}
 		if m.Archived || s.Archived {
 			return "1:archived", "Archived"
 		}
@@ -664,13 +708,17 @@ func (p *picker) groupMatches() {
 		g := &p.groupRows[index]
 		g.members = append(g.members, i)
 		m := p.Meta[session.Key(s)]
-		if m.State == state.Live {
-			g.live++
-		}
-		p.addRunPhaseCounts(g, m)
-		if showCost {
-			if cost := view.Cost(s, p.Models); cost > 0 {
-				g.cost += cost
+		if s.NonAgent || m.NonAgent {
+			g.panes++
+		} else {
+			if m.State == state.Live {
+				g.live++
+			}
+			p.addRunPhaseCounts(g, m)
+			if showCost {
+				if cost := view.Cost(s, p.Models); cost > 0 {
+					g.cost += cost
+				}
 			}
 		}
 		if updated := view.ActivityTime(s, m); updated.After(g.latest) {
@@ -841,12 +889,22 @@ func (p *picker) recomputeKeeping(ref rowRef) {
 	}
 	p.fixScroll()
 	p.working = slices.ContainsFunc(p.matches, func(i int) bool {
-		return i >= 0 && p.Meta[session.Key(p.Sessions[i])].Activity == state.Working
+		if i < 0 {
+			return false
+		}
+		s := p.Sessions[i]
+		return !s.NonAgent && p.Meta[session.Key(s)].Activity == state.Working
 	})
 	p.markPreviewDirty()
 }
 
 func (p *picker) inScope(s session.Session, m view.RowMeta) bool {
+	if s.NonAgent || m.NonAgent {
+		if p.hideNonAgentPanes {
+			return false
+		}
+		return p.scope == scopeMain || p.scope == scopeLive || p.scope == scopeAll
+	}
 	switch p.scope {
 	case scopeMain:
 		return !s.Subagent
@@ -863,6 +921,9 @@ func (p *picker) inScope(s session.Session, m view.RowMeta) bool {
 }
 
 func (p *picker) inArchive(s session.Session) bool {
+	if s.NonAgent {
+		return p.archive != retention.ArchivedOnly
+	}
 	return p.archive == retention.All || s.Archived == (p.archive == retention.ArchivedOnly)
 }
 
@@ -871,7 +932,11 @@ func (p *picker) scoped() []int {
 	for i, s := range p.Sessions {
 		key := session.Key(s)
 		m := p.Meta[key]
-		if !p.includeLocationRow(key, m) {
+		if s.NonAgent || m.NonAgent {
+			if !p.includeNonAgentLocationRow(s, m) {
+				continue
+			}
+		} else if !p.includeLocationRow(key, m) {
 			continue // history is not a current Target for a live Session
 		}
 		if p.inArchive(s) && p.inScope(s, m) &&
@@ -964,8 +1029,9 @@ func (p *picker) columnFilterTextFor(i, col int) string {
 				parts = append(parts, v)
 			}
 		}
+		m := p.Meta[session.Key(s)]
 		parts = append(parts, s.Name, s.Title, view.TildePath(s.Dir), s.Dir,
-			strings.Join(s.Labels, " "), s.ID, s.Harness)
+			strings.Join(s.Labels, " "), s.ID, s.Harness, s.Process, cmp.Or(m.Mux, s.Mux), m.LocationPath)
 		if s.Format == "antigravity" || s.Harness == "agy" {
 			parts = append(parts, "antigravity")
 		}
@@ -1020,9 +1086,16 @@ func (p *picker) kickReindex() {
 		}
 		if update.Err == nil {
 			var loc map[string]string
+			var agentSessions []session.Session
 			if p.mx != nil {
 				update.Sessions, loc, update.Inventory, update.InventoryErr = adopt.DiscoverWithInventory(p.mx, update.Sessions, update.Config.HarnessNames(), preInv, preInvErr)
+				agentSessions = update.Sessions
 				update.locationRevision = revision
+				if update.Inventory != nil && update.InventoryErr == nil {
+					update.Sessions, loc = appendNonAgentPanes(update.Inventory, update.Sessions, loc, update.Config.HarnessNames())
+				}
+			} else {
+				agentSessions = update.Sessions
 			}
 			session.ApplyMetadata(update.Sessions)
 			update.metadataApplied = true
@@ -1030,7 +1103,7 @@ func (p *picker) kickReindex() {
 			if p.mx != nil && update.Inventory != nil && update.InventoryErr == nil {
 				update.rememberedLocations, update.rememberedLocationsErr = mux.RememberLocations(*update.Inventory)
 				if planRestore != nil {
-					update = update.WithRestorePlan(planRestore(update.Config, update.Sessions, loc, update.Inventory))
+					update = update.WithRestorePlan(planRestore(update.Config, agentSessions, loc, update.Inventory))
 				}
 			}
 		}
@@ -1046,13 +1119,13 @@ func localSessionsChanged(prev, next []session.Session) bool {
 	}
 	old := make(map[string]stamp, len(prev))
 	for _, s := range prev {
-		if s.Host == "" {
+		if s.Host == "" && !s.NonAgent {
 			old[s.ID] = stamp{file: s.File, last: s.Last, at: s.TranscriptAt}
 		}
 	}
 	count := 0
 	for _, s := range next {
-		if s.Host != "" {
+		if s.Host != "" || s.NonAgent {
 			continue
 		}
 		count++
@@ -1164,6 +1237,7 @@ func (p *picker) applyHostUpdate(hu HostUpdate) {
 	if p.Inventory != nil && !p.locations.unavailable {
 		var loc map[string]string
 		hu.Sessions, loc, hu.Inventory = adopt.ReconcileHostRows(hu.Sessions, hu.Config.HarnessNames(), *p.Inventory)
+		hu.Sessions, loc = appendNonAgentPanes(hu.Inventory, hu.Sessions, loc, hu.Config.HarnessNames())
 		p.locations.revision++
 		hu.locationRevision = p.locations.revision
 		hu.Meta = BuildMeta(hu.Sessions, loc, hu.RemoteState, hu.Inventory)
@@ -1273,6 +1347,9 @@ func (p *picker) updateUnread(digest bool, previous map[string]mux.Pane) bool {
 	var done, failed, needs int
 	alive := make(map[string]struct{}, len(p.Sessions))
 	for _, s := range p.Sessions {
+		if s.NonAgent {
+			continue
+		}
 		key := session.Key(s)
 		alive[key] = struct{}{}
 		pending := p.unread[key]
@@ -1390,7 +1467,7 @@ func singularS(n int) string {
 func (p *picker) finish() Choice {
 	if !p.loading {
 		changed := p.rememberTarget()
-		if s, ok := p.cur(); ok && session.Key(s) != p.lastSession {
+		if s, ok := p.cur(); ok && !s.NonAgent && session.Key(s) != p.lastSession {
 			p.lastSession = session.Key(s)
 			changed = true
 		}
@@ -1430,10 +1507,19 @@ func sessionByKey(key string, sessions []session.Session) (session.Session, bool
 }
 
 func (p *picker) summarize() {
-	p.summary = view.Metrics{Sessions: len(p.matches), Total: len(p.Sessions), ShowCost: view.ColumnIndex(p.Config, "cost") >= 0}
+	totalAgents := 0
+	for _, s := range p.Sessions {
+		if !s.NonAgent {
+			totalAgents++
+		}
+	}
+	p.summary = view.Metrics{Total: totalAgents, ShowCost: view.ColumnIndex(p.Config, "cost") >= 0}
 	p.attention = 0
 	clear(p.locations.activity)
 	for _, s := range p.Sessions {
+		if s.NonAgent {
+			continue
+		}
 		key := session.Key(s)
 		m := p.Meta[key]
 		if ts, ok := p.unread[key]; ok && !ts.IsZero() && ts.After(s.LastOpened) {
@@ -1457,6 +1543,11 @@ func (p *picker) summarize() {
 	}
 	for _, i := range p.matches {
 		s := p.Sessions[i]
+		if s.NonAgent || p.Meta[session.Key(s)].NonAgent {
+			p.summary.Panes++
+			continue
+		}
+		p.summary.Sessions++
 		if p.summary.ShowCost {
 			if cost := view.Cost(s, p.Models); cost > 0 {
 				p.summary.Cost += cost
@@ -1554,8 +1645,14 @@ func (p *picker) rowLine(mi, w int) string {
 	}
 	key := session.Key(s)
 	m := p.Meta[key]
-	m.Unread = p.unread[key].After(s.LastOpened)
-	m.History = p.locations.historyRow(key) && m.State != state.Live
+	if s.NonAgent || m.NonAgent {
+		m.NonAgent = true
+		m.Unread = false
+		m.History = false
+	} else {
+		m.Unread = p.unread[key].After(s.LastOpened)
+		m.History = p.locations.historyRow(key) && m.State != state.Live
+	}
 	row := view.Row(p.Config, p.Models, s, m, p.frame)
 	marked := p.marks[key] || p.inVisual(mi)
 	mark, sep := " ", " "
@@ -1591,7 +1688,15 @@ func (p *picker) headerLine(g groupRow, mi, w int) string {
 	if g.collapsed {
 		arrow = "▸"
 	}
-	info := strconv.Itoa(len(g.members)) + " session" + plural(len(g.members))
+	agentN := len(g.members) - g.panes
+	var counts []string
+	if agentN > 0 || g.panes == 0 {
+		counts = append(counts, strconv.Itoa(agentN)+" session"+plural(agentN))
+	}
+	if g.panes > 0 {
+		counts = append(counts, strconv.Itoa(g.panes)+" pane"+plural(g.panes))
+	}
+	info := strings.Join(counts, " · ")
 	var phase []string
 	for _, status := range []struct {
 		n            int
@@ -1695,6 +1800,36 @@ func (p *picker) statusSegment() string {
 
 // sessionsToolbarSegment renders Session-pane view controls (State filter +
 // Group organization + active Session query/fold indicators) on row y=1.
+func (p *picker) hasNonAgentPanes() bool {
+	return slices.ContainsFunc(p.Sessions, func(s session.Session) bool { return s.NonAgent })
+}
+
+func (p *picker) panesToolbarLabel() string {
+	if p.hideNonAgentPanes {
+		return "Panes: ↻ off"
+	}
+	return "Panes: ↻ on"
+}
+
+func (p *picker) toggleNonAgentPanes() {
+	p.hideNonAgentPanes = !p.hideNonAgentPanes
+	if p.hideNonAgentPanes {
+		for _, s := range p.Sessions {
+			if s.NonAgent {
+				delete(p.marks, session.Key(s))
+			}
+		}
+		p.clearVisual()
+	}
+	p.saveCurrentPrefs()
+	p.recompute()
+	if p.hideNonAgentPanes {
+		p.flash("Non-agent panes hidden")
+	} else {
+		p.flash("Non-agent panes shown")
+	}
+}
+
 func (p *picker) sessionsToolbarSegment() string {
 	if p.loading {
 		return ""
@@ -1702,6 +1837,13 @@ func (p *picker) sessionsToolbarSegment() string {
 	segs := []string{
 		view.ANSI("2", "State: ") + view.ANSI("36", "↻ ") + p.stateLabel(),
 		view.ANSI("2", "Group: ") + view.ANSI("36", "↻ ") + groupLabel(p.groupBy),
+	}
+	if p.hasNonAgentPanes() || p.hideNonAgentPanes {
+		status := "on"
+		if p.hideNonAgentPanes {
+			status = view.ANSI("2", "off")
+		}
+		segs = append(segs, view.ANSI("2", "Panes: ")+view.ANSI("36", "↻ ")+status)
 	}
 	if p.groupFilter != "" {
 		segs = append(segs, view.ANSI("1;35", "group:"+p.groupFilter))
@@ -1892,7 +2034,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		if n := p.restoreCount(); n > 0 {
 			add(p.km.Key(keys.Restore), fmt.Sprintf("restore %d", n))
 		}
-		if _, highlighted := p.cur(); p.OnPlace != nil && (highlighted || len(p.marks) > 0 || p.visual >= 0) {
+		cur, highlighted := p.cur()
+		curNonAgent := highlighted && cur.NonAgent
+		if p.OnPlace != nil && !curNonAgent && (highlighted || len(p.marks) > 0 || p.visual >= 0) {
 			add(p.km.Key(keys.Move), "move to target")
 		}
 		add(p.km.Key(keys.GroupBy), "group")
@@ -1900,10 +2044,19 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		if p.locations.scope != "" {
 			add(p.km.Key(keys.ToggleClosed), p.locations.closedHint())
 		}
+		if p.hasNonAgentPanes() || p.hideNonAgentPanes {
+			paneHint := "hide panes"
+			if p.hideNonAgentPanes {
+				paneHint = "show panes"
+			}
+			add(p.km.Key(keys.TogglePanes), paneHint)
+		}
 		if len(p.locations.browsableMuxes()) > 1 || p.locations.muxFilter != "" {
 			add(p.km.Key(keys.MuxFilter), "mux:"+cmp.Or(p.locations.muxFilter, "all"))
 		}
-		add(p.km.Key(keys.ToggleArchived), "archive")
+		if !curNonAgent {
+			add(p.km.Key(keys.ToggleArchived), "archive")
+		}
 	}
 	var endParts []string
 	end := ""
@@ -2318,6 +2471,7 @@ var pickerActions = map[keys.Action]func(*picker){
 	keys.Move:            (*picker).moveSelected,
 	keys.OpenWin:         (*picker).reopenWindows,
 	keys.ToggleClosed:    (*picker).toggleClosed,
+	keys.TogglePanes:     (*picker).toggleNonAgentPanes,
 	keys.MuxFilter:       (*picker).chooseMux,
 	keys.GroupBy:         (*picker).chooseGroupBy,
 	keys.Columns:         (*picker).columnEditor,
@@ -2328,6 +2482,13 @@ var pickerActions = map[keys.Action]func(*picker){
 func (p *picker) dispatch(a keys.Action) bool {
 	if p.loading && a != keys.Quit {
 		return false
+	}
+	switch a {
+	case keys.OpenArgs, keys.Kill, keys.Label, keys.Rename, keys.ToggleArchived, keys.OpenWin, keys.Bind, keys.Fork, keys.Permissions, keys.Move, keys.Yank:
+		if slices.ContainsFunc(p.selection(), func(s session.Session) bool { return s.NonAgent }) {
+			p.flash("Not an agent Session")
+			return false
+		}
 	}
 	switch a {
 	case keys.OpenArgs, keys.Kill, keys.Label, keys.ToggleArchived, keys.OpenWin, keys.Bind, keys.Fork:
@@ -2654,6 +2815,10 @@ func (p *picker) renameRow() {
 	if !ok {
 		return
 	}
+	if s.NonAgent {
+		p.flash("Not an agent Session")
+		return
+	}
 	if s.Host != "" && p.RemoteRename == nil {
 		p.notice = "Cannot rename Sessions on " + s.Host
 		return
@@ -2937,6 +3102,10 @@ func (p *picker) moveSelected() {
 		return
 	}
 	picked := p.selection()
+	if slices.ContainsFunc(picked, func(s session.Session) bool { return s.NonAgent }) {
+		p.flash("Not an agent Session")
+		return
+	}
 	if len(picked) == 0 || !p.refreshLocations() {
 		return
 	}
@@ -3014,6 +3183,18 @@ func (p *picker) openWith(withArgs bool) bool {
 	picked := p.selection()
 	if len(picked) == 0 {
 		return false
+	}
+	if slices.ContainsFunc(picked, func(s session.Session) bool { return s.NonAgent }) {
+		if withArgs {
+			p.flash("Not an agent Session")
+			return false
+		}
+		if len(picked) != 1 {
+			p.flash("Select one non-agent pane to focus")
+			return false
+		}
+		p.choice = Choice{Picked: picked}
+		return true
 	}
 	locations, ok := p.resumeLocations(picked)
 	if !ok {
@@ -3252,18 +3433,90 @@ func clamp(n, lo, hi int) int {
 	return max(lo, min(n, hi))
 }
 
+func appendNonAgentPanes(inv *mux.Inventory, sessions []session.Session, loc map[string]string, names map[string]bool) ([]session.Session, map[string]string) {
+	if inv == nil {
+		return sessions, loc
+	}
+	nonAgent, panes := adopt.NonAgentPanes(inv, sessions, names)
+	if len(nonAgent) == 0 {
+		return sessions, loc
+	}
+	sessions = append(sessions, nonAgent...)
+	if loc == nil {
+		loc = make(map[string]string, len(panes))
+	}
+	for k, p := range panes {
+		loc[k] = p.Locator
+	}
+	return sessions, loc
+}
+
+func metaPaneMux(inv *mux.Inventory, loc mux.Location) string {
+	if strings.HasPrefix(loc.Instance, "tern:") {
+		return "tern"
+	}
+	if owner, _, ok := mux.UnwrapValue(loc.Instance); ok && owner != "" {
+		return owner
+	}
+	if inv == nil {
+		return ""
+	}
+	backend, _, _ := strings.Cut(inv.Scope, ":")
+	if backend == "" || backend == "none" || backend == "composite" {
+		return ""
+	}
+	return backend
+}
+
 func BuildMeta(sessions []session.Session, locators map[string]string, remoteState map[string]state.Runtime, inventories ...*mux.Inventory) map[string]view.RowMeta {
+	var inv *mux.Inventory
 	var owners map[string]int
+	var paneByTarget map[string]mux.Pane
 	if len(inventories) > 0 && inventories[0] != nil {
-		owners = make(map[string]int)
-		for key, pane := range inventories[0].LiveSessions {
+		inv = inventories[0]
+		owners = make(map[string]int, len(inv.LiveSessions))
+		for key, pane := range inv.LiveSessions {
 			owners[key] = pane.PID
 		}
+		if len(inv.Panes) > 0 {
+			paneByTarget = make(map[string]mux.Pane, len(inv.Panes))
+			for _, p := range inv.Panes {
+				if !p.Dead && p.Target() != "" {
+					paneByTarget[p.Target()] = p
+				}
+			}
+		}
 	}
-	rt := state.ComputeWithOwners(sessions, locators, owners)
+	agentSessions := make([]session.Session, 0, len(sessions))
+	for _, s := range sessions {
+		if !s.NonAgent {
+			agentSessions = append(agentSessions, s)
+		}
+	}
+	rt := state.ComputeWithOwners(agentSessions, locators, owners)
 
 	rows := make(map[string]view.RowMeta, len(sessions))
 	for _, s := range sessions {
+		if s.NonAgent {
+			var pane mux.Pane
+			if inv != nil {
+				if p, err := adopt.NonAgentPane(inv, s.ID, nil); err == nil {
+					pane = p
+				} else if p, ok := paneByTarget[s.LivePane]; ok {
+					pane = p
+				}
+			}
+			m := view.RowMeta{
+				Runtime:      state.Runtime{State: state.Live, DirExists: true},
+				Locator:      cmp.Or(locators[session.Key(s)], pane.Locator),
+				LocationKey:  pane.Location.Key(),
+				LocationPath: pane.Location.DisplayPath(),
+				Mux:          cmp.Or(s.Mux, metaPaneMux(inv, pane.Location)),
+				NonAgent:     true,
+			}
+			rows[session.Key(s)] = m
+			continue
+		}
 		r, known := rt[s.ID]
 		if s.Host != "" {
 			r, known = remoteState[session.Key(s)]
@@ -3321,6 +3574,11 @@ func BuildMeta(sessions []session.Session, locators map[string]string, remoteSta
 			r.Done, r.Failed, r.TerminalAt = false, false, time.Time{}
 		}
 		m := view.RowMeta{Runtime: r, Locator: locators[session.Key(s)], DirGone: known && s.Dir != "" && !r.DirExists, Archived: s.Archived}
+		if pane.Location.IsTarget() {
+			m.LocationKey = pane.Location.Key()
+			m.LocationPath = pane.Location.DisplayPath()
+			m.Mux = metaPaneMux(inv, pane.Location)
+		}
 		if s.Harness == "pi" {
 			m.ScreenContext = pane.ScreenContext
 		}

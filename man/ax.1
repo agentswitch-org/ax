@@ -19,7 +19,18 @@ with no arguments opens the interactive Session and Location switcher.
 .SH COMMANDS
 .TP
 .B ax
-Open the interactive Session and Location view.
+Open the interactive Session and Location view. Live non-agent mux panes
+(such as shells or editors) appear in subdued styling alongside agent Sessions
+so they can be grouped by Target and focused with Enter; press
+.B p
+to toggle showing or hiding them (customizable via
+.B toggle_panes
+under
+.B [keys]
+in
+.IR config.toml ).
+Non-agent panes are never treated as agent Sessions and are omitted from
+.BR "ax list" .
 .TP
 .BI "ax new" " [--with-args] [--detach --dir PATH [--host HOST] [--model MODEL]"
 .BI "" " [--yolo] [--target TARGET] [--location-json JSON] [--json]] [HARNESS]"

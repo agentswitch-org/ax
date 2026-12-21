@@ -143,6 +143,7 @@ function helpGridData() {
           kRow("machines", "m", "filter by machine"),
           [ [keyFor("fold", "space"), keyFor("collapse_all", "-"), keyFor("expand_all", "=")].filter(Boolean).join(" / "), "fold / collapse all / expand all" ],
           kRow("toggle_closed", "o", "toggle closed Locations history"),
+          kRow("toggle_panes", "p", "show or hide live non-agent panes"),
           kRow("mux_filter", "X", "cycle active multiplexer filter"),
           kRow("reset_view", "ctrl-r", "reset filters & refresh"),
         ]).filter(([k]) => !!k),
@@ -781,6 +782,7 @@ export function openForkSessionModal(srcSession) {
   if (S.readOnly) { flash("read-only mode", true); return; }
   const src = srcSession || currentSession();
   if (!src || !src.id) { flash("select a session to fork", true); return; }
+  if (src.non_agent) { flash("Not an agent Session", true); return; }
   if (src.live_pane) { flash("fork requires a saved session", true); return; }
 
   const baseHarnesses = filterForkHarnesses(

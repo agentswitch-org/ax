@@ -13,7 +13,13 @@ import (
 const jumpRows = 8
 
 func (p *picker) jumpModal() (session.Session, bool) {
-	cands := append([]session.Session(nil), p.Sessions...)
+	cands := make([]session.Session, 0, len(p.Sessions))
+	for _, s := range p.Sessions {
+		if s.NonAgent && p.hideNonAgentPanes {
+			continue
+		}
+		cands = append(cands, s)
+	}
 	view.Sort(p.Config, cands, p.Models, -1, true, p.Meta)
 	texts := make([]string, len(cands))
 	for i, s := range cands {
@@ -22,7 +28,7 @@ func (p *picker) jumpModal() (session.Session, bool) {
 			alias = "antigravity"
 		}
 		texts[i] = strings.Join([]string{
-			s.Name, s.Title, view.TildePath(s.Dir), strings.Join(s.Labels, " "), s.Harness, alias, s.ID,
+			s.Name, s.Title, view.TildePath(s.Dir), strings.Join(s.Labels, " "), s.Harness, s.Process, s.Mux, alias, s.ID,
 		}, " ")
 	}
 	selected, _, ok := chooseItems(p.sc, func(query string) []session.Session {
@@ -56,6 +62,10 @@ func (p *picker) jumpBox(query string, shown []session.Session, menu *menuState)
 func (p *picker) yankSel() {
 	s, ok := p.cur()
 	if !ok {
+		return
+	}
+	if s.NonAgent {
+		p.flash("Not an agent Session")
 		return
 	}
 	p.yankID(s.ID, "")
@@ -99,6 +109,9 @@ func (p *picker) yankLocation() {
 	var best session.Session
 	count := 0
 	for _, s := range p.Sessions {
+		if s.NonAgent {
+			continue
+		}
 		key := session.Key(s)
 		if r.remote() {
 			loc, ok := l.remoteLive[key]

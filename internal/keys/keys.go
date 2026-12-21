@@ -56,6 +56,7 @@ const (
 	FocusSessions   Action = "focus_sessions"
 	Layout          Action = "layout"
 	ToggleClosed    Action = "toggle_closed"
+	TogglePanes     Action = "toggle_panes"
 	MuxFilter       Action = "mux_filter"
 	Open            Action = "open"
 	OpenArgs        Action = "open_args"
@@ -127,6 +128,7 @@ var Defs = []Def{
 	{ToggleArchived, "session", "archive or unarchive the selected sessions", []string{"D"}},
 	{Move, "session", "move selected sessions to a target", []string{"M"}},
 	{ToggleClosed, "view", "show or hide closed Locations and their Session history", []string{"o"}},
+	{TogglePanes, "view", "show or hide live non-agent panes", []string{"p"}},
 	{MuxFilter, "view", "cycle active multiplexer filter", []string{"X"}},
 	{OpenWin, "session", "reopen a target for the selected session and attach it", []string{"O"}},
 	{Open, "session", "resume the session with no extra flags", nil},

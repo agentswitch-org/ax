@@ -1,4 +1,4 @@
-import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, axVersion, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isSendPending, isTransientFetchErr, patchKeyedList, renderMarkdown, serializeLocation, sessionArchived, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { $, S, SPINNER, activeThemeProfile, api, applyHighlight, axVersion, canInteractSession, canMutateLocalSession, cellPlainText, costStr, displayName, esc, flash, harnessClass, humanTok, isMobile, isNonAgentPane, isSendPending, isTransientFetchErr, patchKeyedList, renderMarkdown, serializeLocation, sessionArchived, sessionHost, sessionKey, sessionModelLabel, sessionPath, sendSessionText, sessionRouteURL, settingsIconSVG, statusHTML, stripCompositeJS, syncBrowserURL, targetRouteURL, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acknowledgeSession, focusHostSession, refreshSnapshot, restoreTarget, sessionIndicatorHTML, syncSpinGlyphs, toggleArchiveSelected, toggleYoloBySession, turnErrorHTML, yankSessionID } from "./sessions.js";
 import { connectSSE, flushDeferredRecompute, startDrag } from "./events.js";
 import { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } from "./outbox.js";
@@ -529,12 +529,12 @@ export async function openSessionWorkspace(s, opts = {}) {
       pane_id: synthPaneId,
       left: 0, top: 0, width: 120, height: 40,
       active: true,
-      cmd: s.harness || "",
+      cmd: s.cmd || s.harness || "",
       cwd: s.dir || "",
       title: displayName(s),
-      kind: s.harness === "shell" ? "shell" : "agent",
+      kind: (isNonAgentPane(s) || s.harness === "shell") ? "shell" : "agent",
       session_id: key,
-      harness: s.harness || "",
+      harness: isNonAgentPane(s) ? "" : (s.harness || ""),
       session: s,
     }],
     siblings: [],
@@ -622,7 +622,7 @@ async function fetchLayout(path, options, apply, quiet = false) {
 function visitActivePane() {
   const pane = activeTargetPane();
   const session = paneSession(pane);
-  if (!session) return;
+  if (!session || isNonAgentPane(session)) return;
   if (effectivePaneMode(pane) === "surface") {
     const st = ensurePaneTurnState(pane);
     if (!st.loaded) {
@@ -1826,12 +1826,15 @@ export function renderTargetBar() {
     : "";
 
   if (isMobile()) {
+    const activeNonAgent = isNonAgentPane(activeSess);
     const activeMode = ap ? effectivePaneMode(ap) : "surface";
     const mobTitle = (activeSess ? displayName(activeSess) : "") || (ap && (ap.title || ap.cmd)) || label;
-    const harness = (activeSess && activeSess.harness) || (ap && ap.harness) || (ap && ap.kind === "shell" ? "shell" : "");
+    const harness = activeNonAgent
+      ? (activeSess?.cmd || ap?.cmd || "pane")
+      : ((activeSess && activeSess.harness) || (ap && ap.harness) || (ap && ap.kind === "shell" ? "shell" : ""));
     const st = ap ? T.paneTurns?.[ap.pane_id] : null;
-    const isWorking = isSessionActiveWorking(activeSess, st?.liveStatus);
-    const yoloPend = activeSess ? yoloPendingMode(activeSess) : "";
+    const isWorking = !activeNonAgent && isSessionActiveWorking(activeSess, st?.liveStatus);
+    const yoloPend = !activeNonAgent && activeSess ? yoloPendingMode(activeSess) : "";
 
     let stateWord = "";
     if (activeMode === "pty") {
@@ -1839,17 +1842,19 @@ export function renderTargetBar() {
       if (ps?.status === "connecting") stateWord = "connecting";
       else if (ps?.exited || ps?.status === "closed") stateWord = "closed";
       else stateWord = "PTY";
+    } else if (activeNonAgent) {
+      stateWord = "snapshot";
     } else if (activeSess) {
       if (activeSess.waiting === "auth") stateWord = "auth needed";
       else if (activeSess.waiting === "input") stateWord = "needs input";
       else if (isWorking) stateWord = "working";
     }
 
-    const model = activeSess && harness !== "shell" ? sessionModelLabel(activeSess) : "";
+    const model = !activeNonAgent && activeSess && harness !== "shell" ? sessionModelLabel(activeSess) : "";
     const subTokens = [harness && `<span>${esc(harness)}</span>`,
       model && `<span class="mob-head-model">${esc(model)}</span>`,
       activeHost && `<span class="mob-head-host">${esc(activeHost)}</span>`].filter(Boolean);
-    const yoloMark = activeSess && (activeSess.yolo || yoloPend)
+    const yoloMark = !activeNonAgent && activeSess && (activeSess.yolo || yoloPend)
       ? `<span class="mob-head-yolo${yoloPend ? " is-pending" : ""}" aria-label="YOLO mode">${yoloIconSVG("yolo-svg")}</span>`
       : "";
     const subHTML = `<span class="mob-head-sub-txt">${subTokens.join(`<span class="mob-head-sep" aria-hidden="true">·</span>`)}</span>${yoloMark}`;
@@ -1872,9 +1877,9 @@ export function renderTargetBar() {
     }
 
     const terminal = activeMode === "pty";
-    const searchBtn = ap && !terminal ? `<button type="button" class="mob-icon-btn" id="tb-mob-search" aria-label="Search transcript"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10 10l4 4"/></svg></button>` : "";
+    const searchBtn = ap && !terminal && !activeNonAgent ? `<button type="button" class="mob-icon-btn" id="tb-mob-search" aria-label="Search transcript"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10 10l4 4"/></svg></button>` : "";
     const canFlip = terminalAvailable() && ap && (ap.kind === "agent" || ap.session_id);
-    const prettyBtn = canFlip ? `<button type="button" class="mob-new-fab" id="tb-mob-pretty" aria-label="${terminal ? "Return to conversation" : "Open terminal"}"><svg viewBox="0 0 20 20" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" fill="none" aria-hidden="true"><path d="${terminal ? "M3 4h14v10H8l-5 3z M7 8h6m-6 3h3" : "M3 5l5 5-5 5m7 0h7"}"/></svg></button>` : "";
+    const prettyBtn = canFlip ? `<button type="button" class="mob-new-fab" id="tb-mob-pretty" aria-label="${terminal ? (activeNonAgent ? "Show screen snapshot" : "Return to conversation") : "Open terminal"}"><svg viewBox="0 0 20 20" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor" fill="none" aria-hidden="true"><path d="${terminal ? "M3 4h14v10H8l-5 3z M7 8h6m-6 3h3" : "M3 5l5 5-5 5m7 0h7"}"/></svg></button>` : "";
     const menuBtn = `<button type="button" class="mob-icon-btn" id="tb-mob-menu" aria-label="Session menu">${MORE_DOTS_SVG}</button>`;
     const rightEl = $("term-bar-right");
     const rightHTML = [searchBtn, prettyBtn, menuBtn].filter(Boolean).join("");
@@ -1942,13 +1947,14 @@ export function renderTargetBar() {
         : resizing
           ? `<span class="mode-badge" style="background:var(--row-sel);color:var(--cyan)" title="Quick resize active — tap H/J/K/L to continue resizing">Resize H/J/K/L</span>`
           : "";
-  const canFork = !S.readOnly && !!activeSess && !!activeSess.id && !activeSess.live_pane;
+  const activeNonAgentDesk = isNonAgentPane(activeSess);
+  const canFork = !S.readOnly && !activeNonAgentDesk && !!activeSess && !!activeSess.id && !activeSess.live_pane;
   const forkBtn = canFork
     ? `<button type="button" class="tb-action-btn" id="tb-fork" title="Fork Session to any host, harness, or model (F)" aria-label="Fork Session">${forkSvg}<span>Fork</span></button>`
     : "";
   const activeModeDesk = ap ? effectivePaneMode(ap) : "surface";
   const deskSt = ap ? T.paneTurns?.[ap.pane_id] : null;
-  const traceBtn = activeModeDesk === "surface" && !!ap
+  const traceBtn = activeModeDesk === "surface" && !!ap && !activeNonAgentDesk
     ? `<button type="button" class="tb-action-btn${deskSt?.traceExpandAll ? " is-accent" : ""}" id="tb-traces" title="${deskSt?.traceExpandAll ? "Collapse execution traces (e)" : "Expand execution traces (e)"}">${deskSt?.traceExpandAll ? "Hide traces" : "Traces"}</button>`
     : "";
   const canZoomDesk = layout.zoomed || (panes.length > 1 && layout.controllable && !S.readOnly);
@@ -2005,22 +2011,25 @@ export function openMobileTargetMenu() {
   const loc = layout.location || {};
   const ap = activeTargetPane();
   const sess = ap ? paneSession(ap) : T.dormantSession;
+  const nonAgent = isNonAgentPane(sess);
   const mode = ap ? effectivePaneMode(ap) : "surface";
   const panes = layout.panes || [];
   const siblings = layout.siblings || [];
   const host = sessionHost(sess);
-  const harness = (sess && sess.harness) || (ap && ap.harness) || (ap && ap.kind === "shell" ? "shell" : "");
+  const harness = nonAgent
+    ? (sess?.cmd || ap?.cmd || "pane")
+    : ((sess && sess.harness) || (ap && ap.harness) || (ap && ap.kind === "shell" ? "shell" : ""));
   const title = (sess ? displayName(sess) : "") || (ap && (ap.title || ap.cmd)) || layout.label || "Session";
   const cwd = (sess && sess.dir) || (ap && ap.cwd) || "";
-  const model = sess?.model || sess?.model_provider ? sessionModelLabel(sess) : "";
-  const hasCtx = Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
+  const model = !nonAgent && (sess?.model || sess?.model_provider) ? sessionModelLabel(sess) : "";
+  const hasCtx = !nonAgent && Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
   const ctxPct = (sess && sess.ctx_pct) || 0;
   const ctxCls = ctxPct >= 85 ? "crit" : ctxPct >= 60 ? "warn" : "";
   const st = ap ? T.paneTurns?.[ap.pane_id] : null;
-  const working = isSessionActiveWorking(sess, st?.liveStatus);
-  const canStop = !S.readOnly && !!sess && sess.state === "live" && working && !!ap;
-  const canFork = !S.readOnly && !!sess && !!sess.id && !sess.live_pane;
-  const canYolo = !!sess && ap?.kind === "agent" && !S.readOnly;
+  const working = !nonAgent && isSessionActiveWorking(sess, st?.liveStatus);
+  const canStop = !nonAgent && !S.readOnly && !!sess && sess.state === "live" && working && !!ap;
+  const canFork = !nonAgent && !S.readOnly && !!sess && !!sess.id && !sess.live_pane;
+  const canYolo = !nonAgent && !!sess && ap?.kind === "agent" && !S.readOnly;
   const yoloPend = sess ? yoloPendingMode(sess) : "";
   const canSwitchMode = terminalAvailable() && !!ap && (ap.kind === "agent" || !!ap.session_id);
   const openedTarget = T;
@@ -2041,29 +2050,34 @@ export function openMobileTargetMenu() {
 
   const sections = [];
 
-  const canMoveSess = !S.readOnly && !!sess && !host && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
+  const canMoveSess = !nonAgent && !S.readOnly && !!sess && !host && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
   const canMultiPaneOps = panes.length > 1 && layout.controllable && !S.readOnly && !!ap;
   const metaBits = [];
-  if (model) metaBits.push(`<span class="mob-sheet-model">${esc(model)}</span>`);
-  if (hasCtx) {
-    metaBits.push(`<span class="mob-meta-item"><span class="chat-ctx-bar"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span></span>`);
+  if (nonAgent) {
+    if (harness) metaBits.push(`<span class="mob-meta-item">${esc(harness)}</span>`);
+    if (cwd) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(cwd, 0))}</span>`);
+  } else {
+    if (model) metaBits.push(`<span class="mob-sheet-model">${esc(model)}</span>`);
+    if (hasCtx) {
+      metaBits.push(`<span class="mob-meta-item"><span class="chat-ctx-bar"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span></span>`);
+    }
+    if (sess && (sess.in_tok || sess.out_tok)) {
+      metaBits.push(`<span class="mob-meta-item">${humanTok(sess.in_tok)} in / ${humanTok(sess.out_tok)} out</span>`);
+    }
+    if (sess && sess.has_cost) metaBits.push(`<span class="mob-meta-item">${esc(costStr(sess))}</span>`);
+    if (cwd) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(cwd, 0))}</span>`);
+    if (sess && sess.id) metaBits.push(`<span class="mob-meta-dir mono">${esc(sess.id)}</span>`);
   }
-  if (sess && (sess.in_tok || sess.out_tok)) {
-    metaBits.push(`<span class="mob-meta-item">${humanTok(sess.in_tok)} in / ${humanTok(sess.out_tok)} out</span>`);
-  }
-  if (sess && sess.has_cost) metaBits.push(`<span class="mob-meta-item">${esc(costStr(sess))}</span>`);
-  if (cwd) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(cwd, 0))}</span>`);
-  if (sess && sess.id) metaBits.push(`<span class="mob-meta-dir mono">${esc(sess.id)}</span>`);
-  const tagsHTML = (sess?.labels || []).length
+  const tagsHTML = !nonAgent && (sess?.labels || []).length
     ? `<div class="mob-sheet-tags">${sess.labels.map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join("")}</div>`
     : "";
   if (metaBits.length || tagsHTML) {
-    sections.push(`<details class="mob-details"><summary>Session details</summary><div class="mob-sheet-meta">${metaBits.join("")}${tagsHTML}</div></details>`);
+    sections.push(`<details class="mob-details"><summary>${nonAgent ? "Pane details" : "Session details"}</summary><div class="mob-sheet-meta">${metaBits.join("")}${tagsHTML}</div></details>`);
   }
 
   if (canSwitchMode) {
     sections.push(`<div class="mob-seg" role="group" aria-label="View mode">
-      <button type="button" class="mob-seg-btn${mode === "surface" ? " active" : ""}" data-mt-act="mode-surface" aria-pressed="${mode === "surface"}">Chat</button>
+      <button type="button" class="mob-seg-btn${mode === "surface" ? " active" : ""}" data-mt-act="mode-surface" aria-pressed="${mode === "surface"}">${nonAgent ? "Snapshot" : "Chat"}</button>
       <button type="button" class="mob-seg-btn${mode === "pty" ? " active" : ""}" data-mt-act="mode-pty" aria-pressed="${mode === "pty"}">Terminal</button>
     </div>`);
   }
@@ -2090,7 +2104,7 @@ export function openMobileTargetMenu() {
       <span class="mob-sheet-lbl">Attach file</span>
     </button>`);
   }
-  if (mode === "surface" && ap) {
+  if (!nonAgent && mode === "surface" && ap) {
     actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="search">
       <span class="mob-sheet-ico">${searchSvg}</span>
       <span class="mob-sheet-lbl">Search transcript</span>
@@ -2106,7 +2120,7 @@ export function openMobileTargetMenu() {
       <span class="mob-sheet-lbl">Fork Session…</span>
     </button>`);
   }
-  if (!S.readOnly && sess && !sess.live_pane) {
+  if (!nonAgent && !S.readOnly && sess && !sess.live_pane) {
     actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="rename-sess">
       <span class="mob-sheet-lbl">Rename Session…</span>
     </button>`);
@@ -2119,7 +2133,7 @@ export function openMobileTargetMenu() {
       </button>`);
     }
   }
-  if (sess && sess.id) {
+  if (!nonAgent && sess && sess.id) {
     actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="copy-id">
       <span class="mob-sheet-lbl">Copy Session ID</span>
     </button>`);
@@ -2129,17 +2143,17 @@ export function openMobileTargetMenu() {
       <span class="mob-sheet-lbl">Focus on host</span>
     </button>`);
   }
-  if (!S.readOnly && sess && sess.state !== "live" && !host && sess.location_key) {
+  if (!nonAgent && !S.readOnly && sess && sess.state !== "live" && !host && sess.location_key) {
     actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="restore-target">
       <span class="mob-sheet-lbl">Restore Target</span>
     </button>`);
   }
-  if (!S.readOnly && sess && !sess.live_pane) {
+  if (!nonAgent && !S.readOnly && sess && !sess.live_pane) {
     actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="archive-sess">
       <span class="mob-sheet-lbl">${sessionArchived(sess) ? "Unarchive Session" : "Archive Session"}</span>
     </button>`);
   }
-  if (!S.readOnly && sess && sess.state === "live") {
+  if (!nonAgent && !S.readOnly && sess && sess.state === "live") {
     actionRows.push(`<button type="button" class="mob-sheet-row is-danger" data-mt-act="kill-sess">
       <span class="mob-sheet-lbl">Stop Session</span>
     </button>`);
@@ -2636,10 +2650,13 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
   const foot = tile.querySelector(".pane-foot");
   if (!foot) return;
   const sess = paneSession(pane);
-  const harness = (sess && sess.harness) || pane.harness || (pane.kind === "shell" ? "shell" : "");
+  const nonAgent = isNonAgentPane(sess);
+  const harness = nonAgent
+    ? (pane.cmd || sess?.cmd || "pane")
+    : ((sess && sess.harness) || pane.harness || (pane.kind === "shell" ? (pane.cmd || "shell") : ""));
   const title = (sess ? displayName(sess) : "") || pane.title || pane.cmd || pane.pane_id;
   const cwd = (sess && sess.dir) || pane.cwd || "";
-  const details = [harness, (sess?.model || sess?.model_provider) && sessionModelLabel(sess),
+  const details = [harness, !nonAgent && (sess?.model || sess?.model_provider) && sessionModelLabel(sess),
     sess && (sessionHost(sess) || "local"), tildeTail(cwd, 0)].filter(Boolean).join(" · ");
 
   let statusLabel = "";
@@ -2648,25 +2665,26 @@ export function renderPaneFoot(tile, pane, mode, paneCount) {
     if (ps.status === "connecting") statusLabel = `<span class="c-yellow ax-busy">connecting</span>`;
     else if (ps.exited || ps.status === "closed") statusLabel = `<span class="c-red" style="font-size:11px" title="PTY disconnected — press r to reconnect">closed</span>`;
   } else if (sess) {
-    statusLabel = `<span title="Session status: ${esc(cellPlainText("status", sess) || "inactive")}">${statusHTML(sess, "pane")}</span>`;
+    statusLabel = `<span title="${nonAgent ? "Live non-agent pane" : `Session status: ${esc(cellPlainText("status", sess) || "inactive")}`}">${statusHTML(sess, "pane")}</span>`;
   }
 
-  const hasCtx = Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
+  const hasCtx = !nonAgent && Boolean(sess && (sess.has_ctx || sess.ctx_pct > 0 || (sess.ctx_tok > 0 && sess.ctx_window > 0)));
   const ctxPct = (sess && sess.ctx_pct) || 0;
   const ctxCls = ctxPct >= 85 ? "crit" : ctxPct >= 60 ? "warn" : "";
   const ctxDetail = sess && sess.ctx_tok && sess.ctx_window ? ` (${humanTok(sess.ctx_tok)} / ${humanTok(sess.ctx_window)} tokens)` : "";
   const ctxWidget = hasCtx
     ? `<span class="chat-ctx-bar" title="Context window usage: ${ctxPct}%${esc(ctxDetail)}"><span>${ctxPct}%</span><span class="chat-ctx-track"><span class="chat-ctx-fill ${ctxCls}" style="width:${Math.min(100, ctxPct)}%"></span></span></span>`
     : "";
-  const sessYoloPending = sess ? yoloPendingMode(sess) : "";
-  const yoloBtn = sess && pane.kind === "agent" && !S.readOnly
+  const sessYoloPending = !nonAgent && sess ? yoloPendingMode(sess) : "";
+  const yoloBtn = !nonAgent && sess && pane.kind === "agent" && !S.readOnly
     ? `<button type="button" class="pane-chip yolo-icon-btn${sessYoloPending ? " is-pending" : (sess.yolo ? " active-yolo" : "")}" data-act="yolo" title="${sessYoloPending ? (sessYoloPending === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…") : (sess.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable")}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>`
     : "";
+  const surfaceLabel = nonAgent ? "Snapshot" : "Pretty";
   let modeBtn = "";
   if (terminalAvailable() && (pane.kind === "agent" || pane.session_id)) {
     modeBtn = isMobile()
-      ? ["surface", "pty"].map((view) => `<button type="button" class="pane-chip${mode === view ? " on" : ""}" data-act="flip" aria-pressed="${mode === view}">${view === "surface" ? "Pretty" : "PTY"}</button>`).join("")
-      : `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : "Return pane to Pretty view (Ctrl-s t)"}">${mode === "surface" ? "PTY" : "Pretty"}</button>`;
+      ? ["surface", "pty"].map((view) => `<button type="button" class="pane-chip${mode === view ? " on" : ""}" data-act="flip" aria-pressed="${mode === view}">${view === "surface" ? surfaceLabel : "PTY"}</button>`).join("")
+      : `<button type="button" class="pane-chip${mode === "pty" ? " on" : ""}" data-act="flip" title="${mode === "surface" ? "Switch pane to raw PTY terminal (Ctrl-s t or t)" : `Return pane to ${surfaceLabel} view (Ctrl-s t)`}">${mode === "surface" ? "PTY" : surfaceLabel}</button>`;
   }
   const attachBtn = mode === "pty" && !S.readOnly
     ? `<button type="button" class="pane-chip" data-act="pty-attach" title="Attach files or images (inserts path into PTY)" aria-label="Attach files">${ATTACH_CLIP_SVG}</button>`
@@ -3898,9 +3916,10 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
     if (ta.placeholder !== ph) ta.placeholder = ph;
   }
 
+  const nonAgentDock = isNonAgentPane(sess) || (pane?.kind === "shell" && (!sess || isNonAgentPane(sess)));
+  if (dockWrap) dockWrap.hidden = !!S.readOnly || nonAgentDock;
   if (!statusEl) return;
   const sc = wrap.querySelector(".surf-scroll");
-  if (dockWrap) dockWrap.hidden = !!S.readOnly;
   if (!showDock) {
     const wasVisible = !statusEl.hidden;
     statusEl.hidden = true;

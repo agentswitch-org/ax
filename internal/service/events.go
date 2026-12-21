@@ -221,10 +221,16 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 	var events []Event
 	prevByID := make(map[string]SessionView, len(prev.Sessions))
 	for _, sv := range prev.Sessions {
+		if sv.NonAgent {
+			continue
+		}
 		prevByID[sv.Key] = sv
 	}
 	currByID := make(map[string]SessionView, len(curr.Sessions))
 	for _, sv := range curr.Sessions {
+		if sv.NonAgent {
+			continue
+		}
 		currByID[sv.Key] = sv
 		old, existed := prevByID[sv.Key]
 		if !existed {
@@ -263,7 +269,7 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 			})
 		}
 	}
-	if !maps.Equal(prev.PeerStatus, curr.PeerStatus) || !maps.Equal(prev.MuxControls, curr.MuxControls) || !locationsEqual(prev.Locations, curr.Locations) || !uistate.Equal(prev.UIPrefs, curr.UIPrefs) || prev.WebTheme.Active != curr.WebTheme.Active || !webtheme.ProfilesEqual(prev.WebTheme.Profiles, curr.WebTheme.Profiles) || !slices.Equal(prev.Columns, curr.Columns) || !maps.Equal(prev.ColWidths, curr.ColWidths) {
+	if !maps.Equal(prev.PeerStatus, curr.PeerStatus) || !maps.Equal(prev.MuxControls, curr.MuxControls) || !locationsEqual(prev.Locations, curr.Locations) || !nonAgentPanesEqual(prev.Sessions, curr.Sessions) || !uistate.Equal(prev.UIPrefs, curr.UIPrefs) || prev.WebTheme.Active != curr.WebTheme.Active || !webtheme.ProfilesEqual(prev.WebTheme.Profiles, curr.WebTheme.Profiles) || !slices.Equal(prev.Columns, curr.Columns) || !maps.Equal(prev.ColWidths, curr.ColWidths) {
 		copySnap := *curr
 		events = append(events, Event{
 			Type:     EventLocationUpdated,
@@ -272,6 +278,29 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 		})
 	}
 	return events
+}
+
+func nonAgentPanesEqual(a, b []SessionView) bool {
+	var pa, pb []SessionView
+	for _, sv := range a {
+		if sv.NonAgent {
+			pa = append(pa, sv)
+		}
+	}
+	for _, sv := range b {
+		if sv.NonAgent {
+			pb = append(pb, sv)
+		}
+	}
+	if len(pa) != len(pb) {
+		return false
+	}
+	for i := range pa {
+		if pa[i].Key != pb[i].Key || !sessionViewEqual(pa[i], pb[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func hasPendingYolo(snap Snapshot) bool {
@@ -302,6 +331,11 @@ func sessionViewEqual(a, b SessionView) bool {
 		a.Name == b.Name &&
 		a.Group == b.Group &&
 		a.Archived == b.Archived &&
+		a.NonAgent == b.NonAgent &&
+		a.Kind == b.Kind &&
+		a.Cmd == b.Cmd &&
+		a.Mux == b.Mux &&
+		a.Dir == b.Dir &&
 		a.LocationKey == b.LocationKey &&
 		a.PaneID == b.PaneID &&
 		a.Last.Equal(b.Last) &&

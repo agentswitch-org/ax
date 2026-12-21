@@ -192,6 +192,11 @@ export function buildLocationRows() {
   for (const s of sessions) {
     const key = sessionKey(s);
     const current = byKey.get(s.location_key);
+    if (s.non_agent) {
+      const places = current?.live && current.session_id && current.window_id ? [current] : [];
+      membership.set(key, places);
+      continue;
+    }
     let places = s.state === "live"
       ? (current?.live && current.session_id && current.window_id ? [current] : [])
       : latest.get(key) || history.get(key) || (current ? [current] : []);

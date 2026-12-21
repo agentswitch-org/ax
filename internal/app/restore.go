@@ -37,12 +37,18 @@ func (a App) restoreSummaryFromFed(fed *federation, cfg config.Config, sessions 
 			}
 		}
 	}
+	agentSessions := make([]session.Session, 0, len(sessions))
+	for _, s := range sessions {
+		if !s.NonAgent {
+			agentSessions = append(agentSessions, s)
+		}
+	}
 	svc := service.New(service.Options{
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		Mux:           a.mux,
-		IndexSessions: func(config.Config) []session.Session { return sessions },
+		IndexSessions: func(config.Config) []session.Session { return agentSessions },
 	})
-	plan, err := svc.PlanRestoreFrom(ctx, cfg, a.mux, sessions, locators, inv, service.RestoreOptions{
+	plan, err := svc.PlanRestoreFrom(ctx, cfg, a.mux, agentSessions, locators, inv, service.RestoreOptions{
 		ActiveMuxOnly:       true,
 		IncludeSubagents:    service.BoolPtr(true),
 		VerifiedRemoteHosts: verified,

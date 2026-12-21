@@ -63,6 +63,51 @@ func FocusLocation(m Multiplexer, inv *Inventory, dst Location) (string, error) 
 	return windows.FocusLocation(dst)
 }
 
+// FocusPane visits a live non-agent pane (shell, editor, tool) from the picker.
+// When called from inside Tern for a tmux pane, it opens or reuses a private
+// single-window linked viewer tab targeting that exact pane with the verified
+// target condition instead of invoking tmux switch-client.
+func FocusPane(m Multiplexer, inv *Inventory, p Pane) error {
+	if p.Dead {
+		return errors.New("the selected pane is no longer live")
+	}
+	owner, rawID, wrapped := unwrapComposite(p.ID)
+	if wrapped && owner == "tmux" && DetectedName() == "tern" {
+		return focusTmuxPaneFromTern(inv, p, rawID)
+	}
+	if target := p.Target(); target != "" {
+		return m.Focus(target)
+	}
+	if p.Location.IsTarget() {
+		_, err := FocusLocation(m, inv, p.Location)
+		return err
+	}
+	return errors.New("the selected pane has no focusable Target")
+}
+
+func focusTmuxPaneFromTern(inv *Inventory, p Pane, rawID string) error {
+	t := currentTern()
+	if inv == nil || inv.memberScopes["tern"] != t.scope() || !isValidTmuxID(rawID, '%') {
+		return errors.New("refresh the Tern and tmux Locations before opening this pane")
+	}
+	_, rawLoc, wrapped := unwrapCompositeLocation(p.Location)
+	if !wrapped || !rawLoc.IsTarget() {
+		return errors.New("the tmux Target is no longer available")
+	}
+	sock, ok := inv.TmuxSocket(p.Location)
+	if !ok {
+		return errors.New("cannot verify the tmux socket for this Target")
+	}
+	rawPane := p
+	rawPane.Location, rawPane.ID = rawLoc, rawID
+	if rawPane.Dead || rawPane.rootPID <= 0 || !isValidTmuxInstance(rawLoc.Instance) || !isValidTmuxID(rawLoc.SessionID, '$') || !isValidTmuxID(rawLoc.WindowID, '@') {
+		return errors.New("the tmux pane is no longer available")
+	}
+	return axdir.WithLock(filepath.Join(axdir.State("locations"), "tern-viewer.lock"), func() error {
+		return t.viewTmuxWithCond(sock, rawPane, inv.ternViewerSearchPanes(), ternTargetViewerCondition(rawPane))
+	})
+}
+
 func focusTmuxLocationFromTern(inv *Inventory, dst, rawLoc Location) (string, error) {
 	t := currentTern()
 	if inv == nil || inv.memberScopes["tern"] != t.scope() || !rawLoc.IsTarget() {

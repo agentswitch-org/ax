@@ -236,6 +236,7 @@ func (s *Service) configAndMux() (config.Config, mux.Multiplexer, error) {
 // ListOptions filters a Snapshot query.
 type ListOptions struct {
 	IncludeArchived bool
+	ExcludeNonAgent bool
 	Harness         string
 	State           string // "live", "working", "waiting", "dormant", or ""
 	LocationKey     string
@@ -250,6 +251,10 @@ type SessionView struct {
 	Unread       bool      `json:"unread"`
 	Host         string    `json:"host,omitempty"`
 	LivePane     string    `json:"live_pane,omitempty"`
+	NonAgent     bool      `json:"non_agent,omitempty"`
+	Kind         string    `json:"kind,omitempty"`
+	Cmd          string    `json:"cmd,omitempty"`
+	Mux          string    `json:"mux,omitempty"`
 	Effort       string    `json:"effort,omitempty"`
 	Created      time.Time `json:"created,omitzero"`
 	LastOpened   time.Time `json:"last_opened,omitzero"`
@@ -563,10 +568,12 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			if p.Location.IsTarget() {
 				sv.LocationKey = p.Location.Key()
 				sv.LocationPath = p.Location.DisplayPath()
+				sv.Mux = locationViewMux(muxName, p.Location.Instance, nil)
 			}
 		} else if pl, ok := peerLocByAgent[key]; ok {
 			sv.LocationKey = pl.Key
 			sv.LocationPath = pl.DisplayPath
+			sv.Mux = pl.Mux
 			if adopt.IsNativeID(sess.ID) {
 				// Peer pane handles are host-qualified, never local mux addresses.
 				sv.LivePane = key
@@ -595,11 +602,43 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		views = append(views, sv)
 	}
 
+	if !opts.ExcludeNonAgent && inv != nil && opts.Harness == "" {
+		stateFilter := strings.ToLower(opts.State)
+		if stateFilter == "" || stateFilter == "live" {
+			nonAgentRows, nonAgentPanes := adopt.NonAgentPanes(inv, sessions, cfg.HarnessNames())
+			for _, na := range nonAgentRows {
+				pane := nonAgentPanes[na.ID]
+				locKey := pane.Location.Key()
+				if opts.LocationKey != "" && locKey != opts.LocationKey {
+					continue
+				}
+				views = append(views, SessionView{
+					Details:      na.Details,
+					Key:          na.ID,
+					LivePane:     na.LivePane,
+					NonAgent:     true,
+					Kind:         "pane",
+					Cmd:          na.Process,
+					Mux:          cmp.Or(na.Mux, locationViewMux(muxName, pane.Location.Instance, nil)),
+					State:        state.Live,
+					DirExists:    na.Dir == "" || config.DirExists(na.Dir),
+					LocationKey:  locKey,
+					LocationPath: pane.Location.DisplayPath(),
+					PaneID:       pane.ID,
+					Locator:      pane.Locator,
+				})
+			}
+		}
+	}
+
 	sort.SliceStable(views, func(i, j int) bool {
-		// Live sessions first, then waiting/working, then most recent activity.
+		// Live sessions first (agent Sessions ahead of non-agent panes), then waiting/working, then most recent activity.
 		li, lj := views[i].State == state.Live, views[j].State == state.Live
 		if li != lj {
 			return li
+		}
+		if views[i].NonAgent != views[j].NonAgent {
+			return !views[i].NonAgent
 		}
 		wi, wj := views[i].Waiting != "", views[j].Waiting != ""
 		if wi != wj {
@@ -673,7 +712,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		Sessions:        views,
 		Locations:       locViews,
 	}
-	if opts.IncludeArchived && opts.Harness == "" && opts.State == "" && opts.LocationKey == "" {
+	if opts.IncludeArchived && !opts.ExcludeNonAgent && opts.Harness == "" && opts.State == "" && opts.LocationKey == "" {
 		cp := snap
 		s.targetCacheMu.Lock()
 		s.snapCache = &cp
@@ -877,6 +916,9 @@ func (s *Service) Touch(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if adopt.IsNonAgentID(strings.TrimSpace(id)) {
+		return nil
+	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {
 		return err
@@ -1064,6 +1106,26 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		return turns, ls, nil
 	}
 	id = s.CanonicalSessionKey(id)
+	if adopt.IsNonAgentID(id) {
+		if m == nil || !m.Active() {
+			return nil, session.LiveStatus{}, ErrNoMux
+		}
+		if _, ok := m.(mux.ScreenReader); !ok {
+			return []session.Turn{}, session.LiveStatus{}, nil
+		}
+		_, screen, rErr := adopt.ReadNonAgentScreen(m, nil, id, cfg.HarnessNames())
+		if rErr != nil {
+			return nil, session.LiveStatus{}, fmt.Errorf("%w: %v", ErrNotFound, rErr)
+		}
+		text := cleanScreenForChat(screen)
+		if text == "" {
+			text = strings.TrimSpace(view.ScreenText(screen))
+		}
+		if text != "" {
+			return []session.Turn{{Role: "screen", Text: text}}, session.LiveStatus{}, nil
+		}
+		return []session.Turn{}, session.LiveStatus{}, nil
+	}
 	var sessions []session.Session
 	if !adopt.IsNativeID(id) {
 		var sess session.Session
@@ -1631,6 +1693,9 @@ func (s *Service) Focus(ctx context.Context, id string) error {
 	if m == nil || !m.Active() {
 		return ErrNoMux
 	}
+	if adopt.IsNonAgentID(id) {
+		return adopt.FocusNonAgent(m, id, cfg.HarnessNames())
+	}
 	if adopt.IsNativeID(id) {
 		return adopt.FocusNative(m, id, cfg.HarnessNames())
 	}
@@ -1700,6 +1765,9 @@ func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
 	}
 	if err := localKey(opts.ID); err != nil {
 		return err
+	}
+	if adopt.IsNonAgentID(strings.TrimSpace(opts.ID)) {
+		return fmt.Errorf("%w: non-agent pane is not an agent Session", ErrInvalidInput)
 	}
 	if m == nil || !m.Active() || !m.HasWindows() {
 		return ErrNoMux
@@ -2343,6 +2411,9 @@ func (s *Service) deliverInput(ctx context.Context, opts SendOptions) error {
 	if err := localKey(id); err != nil {
 		return err
 	}
+	if adopt.IsNonAgentID(id) {
+		return fmt.Errorf("%w: non-agent pane is not an agent Session", ErrInvalidInput)
+	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if err == nil {
 		id = sess.ID
@@ -2492,6 +2563,9 @@ func (s *Service) SetPermissions(ctx context.Context, id, mode string) error {
 		s.invalidatePeer(cfg, host)
 		return nil
 	}
+	if adopt.IsNonAgentID(strings.TrimSpace(id)) {
+		return fmt.Errorf("%w: non-agent pane is not an agent Session", ErrInvalidInput)
+	}
 	sess, _, err := s.resolveLocalSession(cfg, id)
 	if err != nil {
 		return err
@@ -2550,6 +2624,9 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 		}
 		s.invalidatePeer(cfg, host)
 		return nil
+	}
+	if adopt.IsNonAgentID(strings.TrimSpace(id)) {
+		return fmt.Errorf("%w: non-agent pane is not an agent Session", ErrInvalidInput)
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	targetID := sess.ID
@@ -2623,6 +2700,9 @@ func (s *Service) Convert(ctx context.Context, opts ConvertOptions) (convert.Res
 	if !ok {
 		return convert.Result{}, fmt.Errorf("%w: unknown destination harness %q", ErrInvalidInput, opts.To)
 	}
+	if adopt.IsNonAgentID(strings.TrimSpace(opts.ID)) {
+		return convert.Result{}, fmt.Errorf("%w: non-agent pane is not an agent Session", ErrInvalidInput)
+	}
 	sess, _, err := s.resolveLocalSession(cfg, opts.ID)
 	if err != nil {
 		return convert.Result{}, err
@@ -2673,6 +2753,9 @@ func (s *Service) Kill(ctx context.Context, id string) error {
 	wasAliased := id != origID
 	if err := localKey(id); err != nil {
 		return err
+	}
+	if adopt.IsNonAgentID(id) {
+		return fmt.Errorf("%w: non-agent pane is not an agent Session", ErrInvalidInput)
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	if err == nil {
@@ -2875,6 +2958,9 @@ func (s *Service) MoveSession(ctx context.Context, id string, dst mux.Location) 
 	}
 	if err := localKey(id); err != nil {
 		return mux.Location{}, err
+	}
+	if adopt.IsNonAgentID(strings.TrimSpace(id)) {
+		return mux.Location{}, fmt.Errorf("%w: non-agent pane is not an agent Session", ErrInvalidInput)
 	}
 	cfg, m, err := s.configAndMux()
 	if err != nil {

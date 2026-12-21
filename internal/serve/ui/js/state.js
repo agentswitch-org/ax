@@ -27,7 +27,7 @@ export const DEFAULT_KEYS = {
   col_narrow: ["["], col_widen: ["]"], scope: ["t"], machines: ["m"], group_by: ["b"], columns: ["\\"],
   fold: ["space"], collapse_all: ["-"], expand_all: ["="], filter: ["i"], filter_col: ["I"],
   yank: ["y"], search: ["/"], mark: ["V"], visual: ["v"], label: ["T"], rename: ["R"],
-  toggle_archived: ["D"], move: ["M"], toggle_closed: ["o"], mux_filter: ["X"], open_target: ["O"],
+  toggle_archived: ["D"], move: ["M"], toggle_closed: ["o"], toggle_panes: ["p"], mux_filter: ["X"], open_target: ["O"],
   open_args: ["E"], kill: ["x"], permissions: ["Y"], fork: ["F"], restore: ["r"], new: ["c"], new_args: ["C"],
   quit: ["q"], help: ["?"],
 };
@@ -56,6 +56,7 @@ export function groupLabel(g) {
     case "host": return "Host";
     case "harness": return "Harness";
     case "location": return "Target";
+    case "mux": return "Mux";
     case "model": return "Model";
     case "run": return "Run";
     case "state": return "State";
@@ -162,6 +163,7 @@ export const S = {
   allLocRows: [],
   locSelectedKey: "__live__",
   locHideClosed: false,
+  hideNonAgentPanes: false,
   locDesc: false,
   locGroupBy: "none",
   locQuery: "",
@@ -720,6 +722,12 @@ export function saveSidebarPrefs() {
   });
 }
 
+export function saveNonAgentPref() {
+  persistUIPrefs({
+    hideNonAgentPanes: !!S.hideNonAgentPanes,
+  });
+}
+
 export function saveGroupPrefs() {
   persistUIPrefs({
     groupBy: canonicalGroupBy(S.groupBy),
@@ -786,6 +794,7 @@ export function syncUIPrefsFromSnapshot(snap, force = false) {
   S.locGroupBy = !prefs.locationsGroupBy || prefs.locationsGroupBy === "none" ? "none" : prefs.locationsGroupBy;
   S.locCollapsed = new Set(Array.isArray(prefs.collapsedLocations) ? prefs.collapsedLocations.filter((k) => typeof k === "string" && !k.includes("\uFFFD")) : []);
   S.locHideClosed = !!prefs.hideClosedLocations;
+  S.hideNonAgentPanes = !!prefs.hideNonAgentPanes;
   S.sidebarHidden = !!prefs.hideLocations;
   S.locDesc = !!prefs.locationsDescending;
   S.sidebarWidthCh = prefs.locationsWidth > 0 ? Math.max(14, Math.min(60, prefs.locationsWidth)) : 27;
@@ -1246,8 +1255,16 @@ export function syncBrowserURL(url, replace = false) {
   } catch {}
 }
 
+export function isNonAgentPane(s) {
+  return !!(s && s.non_agent);
+}
+
 export function canInteractSession(s) {
   if (!sessionKey(s)) return false;
+  if (isNonAgentPane(s)) {
+    flash("Not an agent Session", true);
+    return false;
+  }
   if (S.readOnly) {
     flash("read-only mode", true);
     return false;
@@ -1257,6 +1274,10 @@ export function canInteractSession(s) {
 
 export function canMutateSession(s) {
   if (!sessionKey(s)) return false;
+  if (isNonAgentPane(s)) {
+    flash("Not an agent Session", true);
+    return false;
+  }
   if (S.readOnly) {
     flash("read-only mode", true);
     return false;
@@ -1266,7 +1287,8 @@ export function canMutateSession(s) {
 
 export function canMutateLocalSession(s) {
   if (!sessionKey(s)) return false;
-  if (S.readOnly) flash("read-only mode", true);
+  if (isNonAgentPane(s)) flash("Not an agent Session", true);
+  else if (S.readOnly) flash("read-only mode", true);
   else if (sessionHost(s)) flash("This action is only available for local multiplexer Sessions", true);
   else return true;
   return false;
@@ -1277,6 +1299,7 @@ export function sessionEventTime(s) {
 }
 
 export function attentionLevel(s) {
+  if (isNonAgentPane(s)) return 0;
   const needs = s.waiting === "input" || s.waiting === "auth";
   if (!needs && s.activity === "working") return 0;
   if (s.unread === false) return 0;
@@ -1300,6 +1323,7 @@ export function harnessClass(h) {
 }
 
 export function statusRank(s) {
+  if (isNonAgentPane(s)) return 7;
   if (s.waiting) return 0;
   if (s.failed) return 1;
   if (s.done) return 2;
@@ -1311,6 +1335,7 @@ export function statusRank(s) {
 
 export function statusHTML(s, context = "row") {
   const forFooter = context !== "row";
+  if (isNonAgentPane(s)) return `<span class="c-dimmer">${forFooter ? "non-agent pane" : "pane"}</span>`;
   if (s.waiting === "input") return `<span class="c-red-b">${forFooter ? "needs input" : "needs you"}</span>`;
   if (s.waiting === "auth") return `<span class="c-yellow-b">needs auth</span>`;
   if (s.waiting === "done") return `<span class="c-green">${forFooter ? "✓ review ready" : "✓ review"}</span>`;
@@ -1327,6 +1352,22 @@ export function statusHTML(s, context = "row") {
 }
 
 export function cellPlainText(colKey, s) {
+  if (isNonAgentPane(s)) {
+    switch (colKey) {
+      case "host": return s.host || "";
+      case "status":
+      case "lifecycle":
+      case "state": return "pane";
+      case "harness": return s.cmd || "pane";
+      case "name": return displayName(s);
+      case "age": return s.last ? ageOf(s.last) : "";
+      case "dir": return tildeTail(s.dir, 0);
+      case "win": return s.location_path || s.locator || "";
+      case "title": return s.title || s.cmd || "pane";
+      case "id": return (s.id || "").slice(0, 8);
+      default: return "";
+    }
+  }
   switch (colKey) {
     case "host": return s.host || "";
     case "status": return s.waiting || (s.failed ? "failed" : s.done ? "done" : s.activity === "working" ? "working" : s.state === "live" ? "idle" : s.state || "");
@@ -1365,6 +1406,26 @@ export function cellPlainText(colKey, s) {
 }
 
 export function cellHTML(colKey, s, w) {
+  if (isNonAgentPane(s)) {
+    switch (colKey) {
+      case "host": return `<span class="c-dim">${esc(s.host || "")}</span>`;
+      case "status":
+      case "lifecycle":
+      case "state": return `<span class="c-dimmer">pane</span>`;
+      case "harness": return `<span class="h-badge h-pane"><span class="h-name">${esc(s.cmd || "pane")}</span></span>`;
+      case "name": return esc(displayName(s));
+      case "age": return s.last ? `<span class="c-dimmer">${esc(ageOf(s.last))}</span>` : "";
+      case "dir": {
+        const d = tildeTail(s.dir, w);
+        if (s.dir && s.dir_exists === false) return `<span class="c-yellow-b">!${esc(d)}</span>`;
+        return `<span class="c-dim">${esc(d)}</span>`;
+      }
+      case "win": return `<span class="c-dim">${esc(s.location_path || s.locator || "")}</span>`;
+      case "title": return esc(s.title || s.cmd || "");
+      case "id": return `<span class="c-dim">${esc((s.id || "").slice(0, 8))}</span>`;
+      default: return "";
+    }
+  }
   switch (colKey) {
     case "host": return `<span class="c-dim">${esc(s.host || "")}</span>`;
     case "status": return statusHTML(s);
@@ -1459,6 +1520,18 @@ export function colWidthPx(key) {
 }
 
 export function cellTooltip(colKey, s) {
+  if (isNonAgentPane(s)) {
+    switch (colKey) {
+      case "harness": return `Live non-agent process: ${s.cmd || "pane"}`;
+      case "status":
+      case "state":
+      case "lifecycle": return "Live non-agent mux pane (not an agent Session)";
+      case "win": return (s.location_path || s.locator) ? `Target Location: ${s.location_path || s.locator}` : "";
+      case "dir": return s.dir ? `Working directory: ${s.dir}` : "";
+      case "name": return displayName(s);
+      default: return "";
+    }
+  }
   switch (colKey) {
     case "host": return s.host ? `Host: ${s.host}` : "Local host";
     case "status": {

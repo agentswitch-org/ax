@@ -1,4 +1,4 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, canonicalGroupBy, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionArchived, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, canonicalGroupBy, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isNonAgentPane, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveNonAgentPref, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionArchived, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acceptSnapshot, boot, connectSSE, scheduleLiveRecompute } from "./events.js";
 import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { availableLocGroups, buildLocationRows, canActOnLocation, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
@@ -47,52 +47,67 @@ export function recomputeRows(enterLocation = false) {
   const subagents = [];
   for (const s of all) {
     const key = sessionKey(s);
-    const places = membership.get(key);
-    const stopped = s.state !== "live";
-    const historyDim = stopped && ["live", "parent", "target", "group"].includes(selLoc.kind);
+    const isNonAgent = isNonAgentPane(s);
+    if (isNonAgent && S.hideNonAgentPanes) continue;
+    const places = membership.get(key) || [];
+    const stopped = !isNonAgent && s.state !== "live";
+    const historyDim = !isNonAgent && stopped && ["live", "parent", "target", "group"].includes(selLoc.kind);
     if (historyDim && S.locHideClosed) continue;
-    if (selLoc.kind === "none" && places.length) continue;
+    if (selLoc.kind === "none" && (isNonAgent || places.length)) continue;
     if (selLoc.kind === "group") {
       const ok = selLoc.groupDim === "host"
         ? (places.some((l) => (l.remote ? (l.host || "remote") : "local") === selLoc.groupName) || (!stopped && (sessionHost(s) || "local") === selLoc.groupName))
-        : places.some((l) => locationMuxName(l) === selLoc.groupName);
+        : (places.some((l) => locationMuxName(l) === selLoc.groupName) || (isNonAgent && s.mux === selLoc.groupName));
       if (!ok) continue;
     }
     if (selLoc.kind === "parent" && !places.some((l) => l.parent_key === selLoc.parentKey)) continue;
     if (selLoc.kind === "target" && !places.some((l) => l.key === selLoc.locKey)) continue;
-    const liveRemoteUnlocated = !stopped && !S.muxFilter && !!sessionHost(s);
-    if (selLoc.kind === "live" && !liveRemoteUnlocated && !places.some((l) => l.live && l.window_id && (!S.muxFilter || locationOwner(l) === S.muxFilter))) continue;
+    const liveRemoteUnlocated = !isNonAgent && !stopped && !S.muxFilter && !!sessionHost(s);
+    if (selLoc.kind === "live" && !liveRemoteUnlocated) {
+      const liveInLoc = places.some((l) => l.live && l.window_id && (!S.muxFilter || locationOwner(l) === S.muxFilter));
+      const nonAgentNoLocs = isNonAgent && !places.length && !(S.snap?.locations?.length) && (!S.muxFilter || s.mux === S.muxFilter);
+      if (!liveInLoc && !nonAgentNoLocs) continue;
+    }
     if (S.muxFilter && selLoc.kind !== "none") {
       if (s.host) continue;
       const prefix = (s.locator || "").split(":")[0];
       const matches = places.length ? places.some((l) => locationOwner(l) === S.muxFilter)
-        : activeMuxes.includes(prefix) && prefix === S.muxFilter;
+        : (s.mux === S.muxFilter || (activeMuxes.includes(prefix) && prefix === S.muxFilter));
       if (!matches) continue;
     }
     if (S.hostFilter && (s.host || "local") !== S.hostFilter) {
       if (!enterLocation) continue;
       S.hostFilter = "";
     }
-    const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
-    const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
-    const isArchived = sessionArchived(s);
+    const isWorking = !isNonAgent && !stopped && (s.activity === "working" || s.waiting === "children");
+    const isNeedsYou = !isNonAgent && !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
+    const isArchived = !isNonAgent && sessionArchived(s);
     // Count from the same Location, host, mux and search as the results.
     // Search / Filter query
     if (q) {
       if (activeFilterMode === "search") {
+        if (isNonAgent) continue;
         if (S.searchHits && !S.searchHits.has(key)) continue;
       } else if (activeFilterMode === "filter_col" && S.filterColKey) {
         if (!cellPlainText(S.filterColKey, s).toLowerCase().includes(q)) continue;
       } else if (activeFilterMode === "filter") {
         const hay = [
-          s.harness, s.name, s.title, s.dir, s.model, s.model_provider, key,
+          s.harness, s.cmd, s.mux, s.name, s.title, s.dir, s.model, s.model_provider, key,
           s.locator, s.location_path, s.group, (s.labels || []).join(" "), s.host
         ].join(" ").toLowerCase();
         if (!hay.includes(q)) continue;
       }
     }
 
-    const matches = {
+    const matches = isNonAgent ? {
+      All: true,
+      Live: true,
+      "Needs you": false,
+      Working: false,
+      Idle: false,
+      "All + subagents": true,
+      Archived: false,
+    } : {
       All: !isArchived && !s.subagent,
       Live: !isArchived && !stopped,
       "Needs you": !isArchived && isNeedsYou,
@@ -101,10 +116,12 @@ export function recomputeRows(enterLocation = false) {
       "All + subagents": !isArchived,
       Archived: isArchived,
     };
-    for (const state of STATE_CYCLE) if (matches[state]) counts[state]++;
+    if (!isNonAgent) {
+      for (const state of STATE_CYCLE) if (matches[state]) counts[state]++;
+    }
     if (!matches[S.stateFilter]) {
-      if (enterLocation && isArchived) archived.push({ s, historyDim });
-      else if (enterLocation && S.stateFilter === "All" && s.subagent) subagents.push({ s, historyDim });
+      if (!isNonAgent && enterLocation && isArchived) archived.push({ s, historyDim });
+      else if (!isNonAgent && enterLocation && S.stateFilter === "All" && s.subagent) subagents.push({ s, historyDim });
       continue;
     }
     list.push({ s, historyDim });
@@ -152,6 +169,7 @@ export function recomputeRows(enterLocation = false) {
     const groups = new Map();
     for (const it of list) {
       const s = it.s;
+      const isNonAgent = isNonAgentPane(s);
       let gKey = "";
       let gLabel = "(none)";
       if (groupBy === "host") {
@@ -159,32 +177,46 @@ export function recomputeRows(enterLocation = false) {
         gKey = h || "\x00local";
         gLabel = h || "local";
       } else if (groupBy === "harness") {
-        gKey = s.harness || "\x00unknown";
-        gLabel = s.harness || "(unknown)";
+        if (isNonAgent) { gKey = "\xffnonagent"; gLabel = "Non-agent panes"; }
+        else { gKey = s.harness || "\x00unknown"; gLabel = s.harness || "(unknown)"; }
       } else if (groupBy === "dir") {
         gKey = s.dir || "\x00nodir";
         gLabel = tildeTail(s.dir, 0) || "(no dir)";
       } else if (groupBy === "location") {
-        const loc = s.locator || s.location_path || "";
-        gKey = loc || "\x00noloc";
-        gLabel = loc || "(no target)";
+        if (s.location_key) {
+          gKey = s.location_key;
+          gLabel = s.location_path || s.locator || s.location_key;
+        } else {
+          const loc = s.location_path || s.locator || "";
+          gKey = loc || "\x00noloc";
+          gLabel = loc || "(no target)";
+        }
+      } else if (groupBy === "mux") {
+        const places = membership.get(sessionKey(s)) || [];
+        const mx = s.mux || (places[0] ? locationMuxName(places[0]) : "");
+        gKey = mx || "\x00nomux";
+        gLabel = mx ? muxLabel(mx) : "(no mux)";
       } else if (groupBy === "model") {
-        gKey = s.model || "\x00nomodel";
-        gLabel = s.model || "(unknown model)";
+        if (isNonAgent) { gKey = "\xffnonagent"; gLabel = "Non-agent panes"; }
+        else { gKey = s.model || "\x00nomodel"; gLabel = s.model || "(unknown model)"; }
       } else if (groupBy === "run") {
-        gKey = s.group || ("\x00solo:" + sessionKey(s));
-        gLabel = s.group || "(no run)";
+        if (isNonAgent) { gKey = "\xffnonagent"; gLabel = "Non-agent panes"; }
+        else { gKey = s.group || ("\x00solo:" + sessionKey(s)); gLabel = s.group || "(no run)"; }
       } else if (groupBy === "state") {
-        const stopped = s.state !== "live";
-        const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
-        const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
-        if (isNeedsYou) { gKey = "0:needs"; gLabel = "Needs you"; }
-        else if (isWorking) { gKey = "1:working"; gLabel = "Working"; }
-        else if (s.state === "live") { gKey = "2:live"; gLabel = "Live"; }
-        else if (s.state === "crash") { gKey = "3:crash"; gLabel = "Crash"; }
-        else { gKey = "4:stopped"; gLabel = "Stopped"; }
+        if (isNonAgent) { gKey = "5:pane"; gLabel = "Non-agent panes"; }
+        else {
+          const stopped = s.state !== "live";
+          const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
+          const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
+          if (isNeedsYou) { gKey = "0:needs"; gLabel = "Needs you"; }
+          else if (isWorking) { gKey = "1:working"; gLabel = "Working"; }
+          else if (s.state === "live") { gKey = "2:live"; gLabel = "Live"; }
+          else if (s.state === "crash") { gKey = "3:crash"; gLabel = "Crash"; }
+          else { gKey = "4:stopped"; gLabel = "Stopped"; }
+        }
       } else if (groupBy === "status") {
-        if (s.waiting === "input") { gKey = "0:needs_you"; gLabel = "Needs you"; }
+        if (isNonAgent) { gKey = "11:pane"; gLabel = "Non-agent panes"; }
+        else if (s.waiting === "input") { gKey = "0:needs_you"; gLabel = "Needs you"; }
         else if (s.waiting === "auth") { gKey = "1:needs_auth"; gLabel = "Needs auth"; }
         else if (s.waiting === "done") { gKey = "2:review"; gLabel = "Review"; }
         else if (s.waiting === "children") { gKey = "3:waiting"; gLabel = "Waiting"; }
@@ -196,23 +228,32 @@ export function recomputeRows(enterLocation = false) {
         else if (s.state === "crash") { gKey = "9:crash"; gLabel = "Crash"; }
         else { gKey = "10:inactive"; gLabel = "Inactive"; }
       } else if (groupBy === "lifecycle") {
-        const life = s.display_phase || s.lifecycle || "";
-        if (life) { gKey = life; gLabel = LIFECYCLE_LABELS[life] || life; }
-        else { gKey = "\x00unknown"; gLabel = "(unknown)"; }
+        if (isNonAgent) { gKey = "pane"; gLabel = "Non-agent panes"; }
+        else {
+          const life = s.display_phase || s.lifecycle || "";
+          if (life) { gKey = life; gLabel = LIFECYCLE_LABELS[life] || life; }
+          else { gKey = "\x00unknown"; gLabel = "(unknown)"; }
+        }
       } else if (groupBy === "activity") {
-        if (s.waiting) { gKey = "0:waiting"; gLabel = "Waiting"; }
+        if (isNonAgent) { gKey = "4:pane"; gLabel = "Non-agent panes"; }
+        else if (s.waiting) { gKey = "0:waiting"; gLabel = "Waiting"; }
         else if (s.activity === "working") { gKey = "1:working"; gLabel = "Working"; }
         else if (s.activity === "idle" || s.state === "live") { gKey = "2:idle"; gLabel = "Idle"; }
         else { gKey = "3:inactive"; gLabel = "Inactive"; }
       } else if (groupBy === "effort") {
-        const eff = (s.effort || "").trim();
-        if (eff) { gKey = eff; gLabel = eff; }
-        else { gKey = "\x00unset"; gLabel = "(unset)"; }
+        if (isNonAgent) { gKey = "\xffnonagent"; gLabel = "Non-agent panes"; }
+        else {
+          const eff = (s.effort || "").trim();
+          if (eff) { gKey = eff; gLabel = eff; }
+          else { gKey = "\x00unset"; gLabel = "(unset)"; }
+        }
       } else if (groupBy === "yolo") {
-        if (s.yolo || yoloPendingMode(s)) { gKey = "0:yolo"; gLabel = "YOLO"; }
+        if (isNonAgent) { gKey = "2:pane"; gLabel = "Non-agent panes"; }
+        else if (s.yolo || yoloPendingMode(s)) { gKey = "0:yolo"; gLabel = "YOLO"; }
         else { gKey = "1:standard"; gLabel = "Standard"; }
       } else if (groupBy === "archived") {
-        if (sessionArchived(s)) { gKey = "1:archived"; gLabel = "Archived"; }
+        if (isNonAgent) { gKey = "2:pane"; gLabel = "Non-agent panes"; }
+        else if (sessionArchived(s)) { gKey = "1:archived"; gLabel = "Archived"; }
         else { gKey = "0:active"; gLabel = "Active"; }
       } else if (groupBy.startsWith("tag:")) {
         const tk = groupBy.slice(4);
@@ -227,19 +268,23 @@ export function recomputeRows(enterLocation = false) {
     const out = [];
     for (const bucket of groups.values()) {
       const { key: groupKey, label, members } = bucket;
-      let working = 0, waiting = 0, live = 0, cost = 0, latest = 0;
+      let working = 0, waiting = 0, live = 0, panes = 0, cost = 0, latest = 0;
       for (const it of members) {
-        if (it.s.waiting) waiting++;
-        else if (it.s.activity === "working") working++;
-        if (it.s.state === "live") live++;
-        if (it.s.has_cost) cost += it.s.cost;
+        if (isNonAgentPane(it.s)) {
+          panes++;
+        } else {
+          if (it.s.waiting) waiting++;
+          else if (it.s.activity === "working") working++;
+          if (it.s.state === "live") live++;
+          if (it.s.has_cost) cost += it.s.cost;
+        }
         const t = new Date(it.s.last || it.s.created || 0).getTime();
         if (t > latest) latest = t;
       }
       const collapsed = S.collapsedGroups.has(groupKey);
-      out.push({ kind: "group", groupKey, label, count: members.length, working, waiting, live, cost, latest, collapsed });
+      out.push({ kind: "group", groupKey, label, count: members.length, panes, working, waiting, live, cost, latest, collapsed });
       for (const it of members) {
-        const mustSurface = it.s.waiting === "input" || it.s.waiting === "auth" || it.s.waiting === "children";
+        const mustSurface = !isNonAgentPane(it.s) && (it.s.waiting === "input" || it.s.waiting === "auth" || it.s.waiting === "children");
         if (!collapsed || mustSurface) {
           out.push({ kind: "session", s: it.s, historyDim: it.historyDim });
         }
@@ -393,12 +438,16 @@ export function renderMobileFilterBar() {
   if (!mob) return;
 
   renderMobileChoices();
+  const hasNonAgent = (S.snap?.sessions || []).some(isNonAgentPane);
   const hostHTML = S.hostFilter
     ? `<button type="button" class="mob-chip mob-host-chip active" data-mhost="${esc(S.hostFilter)}" aria-label="Clear host filter ${esc(S.hostFilter)}">${esc(S.hostFilter)} ×</button>`
     : "";
+  const panesHTML = (hasNonAgent || S.hideNonAgentPanes)
+    ? `<button type="button" class="mob-chip${S.hideNonAgentPanes ? "" : " active"}" id="mob-panes-toggle" data-toggle-panes aria-pressed="${!S.hideNonAgentPanes}" aria-label="${S.hideNonAgentPanes ? "Show live non-agent panes" : "Hide live non-agent panes"}">Panes: ${S.hideNonAgentPanes ? "Hidden" : "Shown"}</button>`
+    : "";
 
   const host = $("mobile-filter-pills");
-  const html = hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear mux filter">${esc(muxLabel(S.muxFilter))} ×</button>` : "");
+  const html = hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear mux filter">${esc(muxLabel(S.muxFilter))} ×</button>` : "") + panesHTML;
   if (host._lastHTML !== html) {
     host.hidden = !html;
     host.innerHTML = host._lastHTML = html;
@@ -530,6 +579,10 @@ export function openMobileListMenu() {
     appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="collapse-groups"><span class="mob-sheet-lbl">Collapse all groups</span></button>`);
     appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="expand-groups"><span class="mob-sheet-lbl">Expand all groups</span></button>`);
   }
+  appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="toggle-panes" aria-pressed="${!S.hideNonAgentPanes}">
+    <span class="mob-sheet-lbl">Show non-agent panes</span>
+    <span class="mob-sheet-pill${S.hideNonAgentPanes ? "" : " is-on"}">${S.hideNonAgentPanes ? "Off" : "On"}</span>
+  </button>`);
   if (!S.readOnly) {
     appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="toggle-select">
       <span class="mob-sheet-ico">☑</span>
@@ -591,6 +644,7 @@ export function openMobileListMenu() {
       else if (act === "collapse-groups") { S.focus = "sessions"; collapseAllGroups(true); }
       else if (act === "expand-groups") { S.focus = "sessions"; collapseAllGroups(false); }
       else if (act === "reset-view") resetView();
+      else if (act === "toggle-panes") toggleNonAgentPanes();
       else if (act === "toggle-select") {
         S.mobSelectMode = !S.mobSelectMode;
         if (!S.mobSelectMode) { S.marks.clear(); S.visual = null; }
@@ -691,9 +745,10 @@ export function renderNavbar() {
 
   renderMobileFilterBar();
 
-  const active = (snap.sessions || []).filter(s => !sessionArchived(s));
+  const active = (snap.sessions || []).filter(s => !isNonAgentPane(s) && !sessionArchived(s));
   const all = active.filter(s => S.stateFilter === "All + subagents" || !s.subagent);
-  const visSessions = S.rows.filter((r) => r.kind === "session").length;
+  const visSessions = S.rows.filter((r) => r.kind === "session" && !isNonAgentPane(r.s)).length;
+  const visPanes = S.rows.filter((r) => r.kind === "session" && isNonAgentPane(r.s)).length;
   const liveN = all.filter((s) => s.state === "live").length;
   const needN = active.filter(s => s.waiting === "input" || s.waiting === "auth" || s.waiting === "done").length;
   const totalCost = all.reduce((acc, s) => acc + (s.has_cost ? s.cost : 0), 0);
@@ -744,12 +799,13 @@ export function renderNavbar() {
 
   const countStr = visSessions !== all.length ? `${visSessions}/${all.length} sessions` : `${all.length} sessions`;
   const liveStr = liveN > 0 ? ` · ${liveN} live` : "";
+  const paneStr = visPanes > 0 ? ` · ${visPanes} pane${visPanes === 1 ? "" : "s"}` : "";
   const costPart = totalCost > 0 && S.columns.includes("cost") ? ` · ${costShort(totalCost)}` : "";
   const connWarn = S.conn !== "live"
     ? `<button type="button" id="nav-reconnect" class="nav-pill${S.conn === "offline" ? "" : " ax-busy"}" title="Retry live updates">${S.conn === "offline" ? "Offline · Retry" : esc(S.conn) + "…"}</button>`
     : "";
   const right = [
-    `<span class="nav-pill muted mono" title="${visSessions} visible of ${all.length} non-archived sessions (${liveN} live)">${esc(countStr + liveStr + costPart)}</span>`,
+    `<span class="nav-pill muted mono" title="${visSessions} visible of ${all.length} non-archived sessions (${liveN} live${visPanes ? `, ${visPanes} non-agent panes` : ""})">${esc(countStr + liveStr + paneStr + costPart)}</span>`,
     S.readOnly ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Read-only server mode (mutations disabled)">Read-only</span>` : "",
     connWarn,
     `<span class="bar-sep"></span>`,
@@ -785,10 +841,16 @@ export function renderSessionsToolbar() {
     else S.groupBy = "none";
   }
 
+  const hasNonAgent = (S.snap?.sessions || []).some(isNonAgentPane);
+  const panesKey = keyFor("toggle_panes", "p");
+  const panesBtn = (hasNonAgent || S.hideNonAgentPanes || S.snap?.mux_active)
+    ? `<button type="button" class="nav-pill pane-toggle-btn${S.hideNonAgentPanes ? " is-off" : ""}" id="nav-panes-toggle" aria-pressed="${!S.hideNonAgentPanes}" title="${S.hideNonAgentPanes ? "Show" : "Hide"} live non-agent mux panes${panesKey ? ` (${esc(panesKey)})` : ""}"><span class="c-dim">Panes</span> <b>${S.hideNonAgentPanes ? "Off" : "On"}</b></button>`
+    : "";
   const left = [
     pickerChoice("nav-state", "State", STATE_CYCLE, S.stateFilter, "All", "Filter Sessions by state (t)"),
     pickerChoice("nav-group", "Group", dims, S.groupBy, "none", "Group Sessions by (b)", groupLabel),
-  ];
+    panesBtn,
+  ].filter(Boolean);
   if (S.committedMode === "filter" && S.query) {
     left.push(`<span class="nav-pill active-filter" id="nav-clear-flt" title="Active Session filter — click or press Esc to clear">filter: ${esc(S.query)} ×</span>`);
   } else if (S.committedMode === "filter_col" && S.query) {
@@ -822,6 +884,7 @@ export function renderSessionsToolbar() {
     updatePickerControls(bar, barHTML);
     $("nav-state")?.addEventListener("change", (e) => { S.stateFilter = e.target.value; recomputeAndRender(); });
     $("nav-group")?.addEventListener("change", (e) => setGroup(e.target.value));
+    $("nav-panes-toggle")?.addEventListener("click", () => toggleNonAgentPanes());
     $("nav-clear-flt")?.addEventListener("click", () => clearFilter());
     $("toolbar-restore-btn")?.addEventListener("click", () => openRestoreModal());
     $("toolbar-loc-clr")?.addEventListener("click", () => {
@@ -969,7 +1032,13 @@ export function renderSessions() {
     if (r.kind === "group") {
       const cls = isCur ? (S.focus === "sessions" ? "selected-focus" : "selected-blur") : "";
       const arr = r.collapsed ? "▸" : "▾";
-      const info = [`${r.count} session${r.count === 1 ? "" : "s"}`];
+      const panesN = r.panes || 0;
+      const agentN = r.count - panesN;
+      const countBits = [];
+      if (agentN > 0 || panesN === 0) countBits.push(`${agentN} session${agentN === 1 ? "" : "s"}`);
+      if (panesN > 0) countBits.push(`${panesN} pane${panesN === 1 ? "" : "s"}`);
+      const countSummary = countBits.join(" · ");
+      const info = [countSummary];
       const ph = [];
       if (r.working) ph.push(`<span class="c-green">${r.working} working</span>`);
       if (r.waiting) ph.push(`<span class="c-red">${r.waiting} waiting</span>`);
@@ -977,9 +1046,9 @@ export function renderSessions() {
       else if (r.live) info.push(`${r.live} live`);
       if (r.cost > 0 && S.columns.includes("cost")) info.push(costShort(r.cost));
       if (r.latest) info.push(ageOf(new Date(r.latest).toISOString()));
-      const html = `<div class="group-row ${cls}" data-row-key="${esc(rk)}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${r.count} session${r.count === 1 ? "" : "s"} · Space)">
+      const html = `<div class="group-row ${cls}" data-row-key="${esc(rk)}" title="${r.collapsed ? "Expand" : "Collapse"} group ${esc(r.label)} (${countSummary} · Space)">
         <span class="group-row-title"><span class="group-arrow">${arr}</span>${esc(r.label)}</span>
-        <span class="c-dimmer mono" style="font-size:11px">${mob ? info[0] : info.join(" · ")}</span>
+        <span class="c-dimmer mono" style="font-size:11px">${mob ? countSummary : info.join(" · ")}</span>
       </div>`;
       return {
         key: uniqueEntryKey(rk, i),
@@ -990,38 +1059,45 @@ export function renderSessions() {
 
     const s = r.s;
     const key = sessionKey(s);
-    const marked = S.marks.has(key) || S.visual?.keys.has(key);
+    const nonAgent = isNonAgentPane(s);
+    const marked = !nonAgent && (S.marks.has(key) || S.visual?.keys.has(key));
     const selCls = isCur ? (S.focus === "sessions" ? "selected-focus" : "selected-blur") : (marked ? "marked" : "");
-    const archived = sessionArchived(s);
-    const extraCls = (archived ? " archived" : "") + (r.historyDim ? " history-dim" : "");
+    const archived = !nonAgent && sessionArchived(s);
+    const extraCls = (archived ? " archived" : "") + (r.historyDim ? " history-dim" : "") + (nonAgent ? " non-agent-pane" : "");
 
     const mark = marked ? `<span class="c-mag-b" title="Marked for batch action">+</span>` : "";
-    const indicator = mob || !S.columns.includes("spin") ? sessionIndicatorHTML(s) : "";
+    const indicator = !nonAgent && (mob || !S.columns.includes("spin")) ? sessionIndicatorHTML(s) : "";
 
     if (mob) {
       const ts = s.last || s.created;
       const age = ageOf(ts) || "";
       const hostName = sessionHost(s);
-      const model = s.harness === "shell" ? "" : sessionModelLabel(s);
-      const yoloPend = yoloPendingMode(s);
-      const yoloMark = yoloPend
+      const model = nonAgent || s.harness === "shell" ? "" : sessionModelLabel(s);
+      const yoloPend = nonAgent ? "" : yoloPendingMode(s);
+      const yoloMark = nonAgent ? "" : (yoloPend
         ? `<span class="c-yolo-inline is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>`
-        : (s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : "");
+        : (s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : ""));
       const actBtn = S.mobSelectMode
-        ? `<span class="mob-sel-check${marked ? " is-on" : ""}" aria-hidden="true">${marked ? "✓" : ""}</span>`
-        : `<button type="button" class="mob-card-more" data-mob-act="" title="Session actions" aria-label="Session actions">⋯</button>`;
+        ? (nonAgent ? "" : `<span class="mob-sel-check${marked ? " is-on" : ""}" aria-hidden="true">${marked ? "✓" : ""}</span>`)
+        : `<button type="button" class="mob-card-more" data-mob-act="" title="${nonAgent ? "Pane actions" : "Session actions"}" aria-label="${nonAgent ? "Pane actions" : "Session actions"}">⋯</button>`;
       let stateTag = "";
-      if (s.state === "live") {
+      if (!nonAgent && s.state === "live") {
         if (s.waiting === "input") stateTag = `<span class="mob-state-pill is-warn">Needs input</span>`;
         else if (s.waiting === "auth") stateTag = `<span class="mob-state-pill is-warn">Sign in</span>`;
         else if (s.waiting === "done") stateTag = `<span class="mob-state-pill">Review</span>`;
         else if (s.waiting === "children") stateTag = `<span class="mob-state-pill">Waiting</span>`;
       }
       const metaBits = [];
-      if (s.harness) metaBits.push(`<span class="mob-card-h ${harnessClass(s.harness)}">${esc(s.harness)}</span>`);
+      if (nonAgent) {
+        metaBits.push(`<span class="mob-card-h h-pane">${esc(s.cmd || "pane")}</span>`);
+        if (s.mux) metaBits.push(`<span>${esc(muxLabel(s.mux))}</span>`);
+        if (s.location_path) metaBits.push(`<span>${esc(s.location_path)}</span>`);
+      } else if (s.harness) {
+        metaBits.push(`<span class="mob-card-h ${harnessClass(s.harness)}">${esc(s.harness)}</span>`);
+      }
       if (hostName) metaBits.push(`<span>${esc(hostName)}</span>`);
       const saving = S.archiveEdits.get(key)?.saving;
-      const swipe = S.readOnly || S.mobSelectMode ? "" : `<div class="sess-swipe" data-swipe-key="${esc(key)}">
+      const swipe = nonAgent || S.readOnly || S.mobSelectMode ? "" : `<div class="sess-swipe" data-swipe-key="${esc(key)}">
         <button type="button" data-swipe="rename" aria-label="Rename Session">${actionIcon("rename")}Rename</button>
         <button type="button" data-swipe="copy-id" aria-label="Copy Session ID">${actionIcon("copy-id")}Copy ID</button>
         <button type="button" data-swipe="yolo" data-mode="${s.yolo ? "off" : "on"}" aria-label="${s.yolo ? "Disable" : "Enable"} YOLO"${yoloPend ? ' disabled aria-busy="true"' : ""}>${actionIcon("yolo")}${yoloPend ? "Saving…" : s.yolo ? "YOLO off" : "YOLO on"}</button>
@@ -1218,10 +1294,13 @@ export function renderPromptAndHints() {
     add(left, keyFor("visual", "v"), "select", toggleVisual);
     const curRow = currentRow();
     const cur = currentSession();
+    const curNonAgent = isNonAgentPane(cur);
     if (S.visual) {
       add(left, "enter", "mark selection", activateSessionEnter);
     } else if (curRow && curRow.kind === "group") {
       add(left, "enter", curRow.collapsed ? "expand group" : "collapse group", activateSessionEnter);
+    } else if (curNonAgent) {
+      add(left, "enter", "open pane", activateSessionEnter);
     } else {
       add(left, "enter", cur && cur.state === "live" ? "focus" : "open", activateSessionEnter);
     }
@@ -1234,7 +1313,7 @@ export function renderPromptAndHints() {
     add(left, keyFor("search", "/"), "search", () => startPrompt("search"));
     if (!S.readOnly) {
       add(left, keyFor("new", "c"), "new session", () => openNewSessionModal(false));
-      if (cur) add(left, keyFor("move", "M"), "move to target", openMoveSessionModal);
+      if (cur && !curNonAgent) add(left, keyFor("move", "M"), "move to target", openMoveSessionModal);
     }
     add(left, keyFor("group_by", "b"), "group", cycleGroup);
     add(left, keyFor("scope", "t"), "state", cycleState);
@@ -1245,7 +1324,10 @@ export function renderPromptAndHints() {
       add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
     }
     add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "show closed" : "hide closed", toggleClosedHistory);
-    if (!S.readOnly) {
+    if ((S.snap?.sessions || []).some(isNonAgentPane) || S.hideNonAgentPanes) {
+      add(left, keyFor("toggle_panes", "p"), S.hideNonAgentPanes ? "show panes" : "hide panes", toggleNonAgentPanes);
+    }
+    if (!S.readOnly && !curNonAgent) {
       add(left, keyFor("toggle_archived", "D"), "archive", toggleArchiveSelected);
       add(left, keyFor("permissions", "Y"), "yolo", toggleYoloCurrent);
     }
@@ -1307,19 +1389,29 @@ export function renderPreview() {
     bodyHost = sc.querySelector("#pv-body-host");
   }
 
+  const nonAgent = isNonAgentPane(s);
   const q = ((S.mode === "search" || S.committedMode === "search") ? S.query.trim() : "");
   const title = esc(displayName(s));
-  const hPill = `<span class="h-badge ${harnessClass(s.harness)}" title="Harness: ${esc(s.harness || "")}">${esc(s.harness)}</span>`;
-  const model = s.model || s.model_provider ? sessionModelLabel(s) : "";
-  const yoloPend = yoloPendingMode(s);
-  const yoloChip = yoloPend
+  const hPill = nonAgent
+    ? `<span class="h-badge h-pane" title="Live non-agent process: ${esc(s.cmd || "pane")}">${esc(s.cmd || "pane")}</span>`
+    : `<span class="h-badge ${harnessClass(s.harness)}" title="Harness: ${esc(s.harness || "")}">${esc(s.harness)}</span>`;
+  const model = !nonAgent && (s.model || s.model_provider) ? sessionModelLabel(s) : "";
+  const yoloPend = nonAgent ? "" : yoloPendingMode(s);
+  const yoloChip = nonAgent ? "" : (yoloPend
     ? `<span class="pv-yolo-chip is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO…</span>`
-    : (s.yolo ? `<span class="pv-yolo-chip" title="YOLO permission bypass enabled (press Y to toggle)"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO</span>` : "");
-  const tagChips = (s.labels || []).map((l) => `<span class="pv-tag-chip" title="Tag: ${esc(l)} (press T to edit tags)">${esc(l)}</span>`).join("");
+    : (s.yolo ? `<span class="pv-yolo-chip" title="YOLO permission bypass enabled (press Y to toggle)"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO</span>` : ""));
+  const tagChips = nonAgent ? "" : (s.labels || []).map((l) => `<span class="pv-tag-chip" title="Tag: ${esc(l)} (press T to edit tags)">${esc(l)}</span>`).join("");
 
   const lastAge = ageOf(s.last || s.created);
   const lastStr = !lastAge ? "no output yet" : (lastAge === "now" ? "active now" : `last ${lastAge} ago`);
-  const metaItems = [
+  const metaItems = (nonAgent ? [
+    { txt: "non-agent pane", tip: "Live non-agent process pane (not an AX agent Session)" },
+    s.mux ? { txt: muxLabel(s.mux), tip: `Multiplexer: ${muxLabel(s.mux)}` } : null,
+    { txt: sessionHost(s) || "local", tip: "Host" },
+    s.location_path ? { txt: s.location_path, tip: `Mux Target Location: ${s.location_path}` } : null,
+    s.dir ? { txt: tildeTail(s.dir, 0), tip: `Working directory: ${s.dir}` } : null,
+    lastAge ? { txt: lastStr, tip: `Last output: ${new Date(s.last).toLocaleString()}` } : null,
+  ] : [
     model && { txt: model, tip: `Configured model: ${model}` },
     { txt: sessionHost(s) || "local", tip: "Session host" },
     { txt: lastStr, tip: (s.last || s.created) ? `Last activity: ${new Date(s.last || s.created).toLocaleString()}` : "No output yet" },
@@ -1329,9 +1421,12 @@ export function renderPreview() {
     s.location_path ? { txt: s.location_path, tip: `Mux Target Location: ${s.location_path}` } : null,
     s.dir ? { txt: tildeTail(s.dir, 0), tip: `Working directory: ${s.dir}` } : null,
     { txt: (s.id || "").slice(0, 12), tip: `Full session ID: ${s.id || ""} (press y to copy)` },
-  ].filter(Boolean).map((m) => `<span title="${esc(m.tip)}">${esc(m.txt)}</span>`).join("");
+  ]).filter(Boolean).map((m) => `<span title="${esc(m.tip)}">${esc(m.txt)}</span>`).join("");
 
-  const quickBtns = S.readOnly ? `<div class="pv-head-actions">
+  const quickBtns = nonAgent ? `<div class="pv-head-actions">
+    <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open live pane view (Enter)">Open Pane</button>
+    ${!S.readOnly && !sessionHost(s) ? `<button type="button" class="term-btn sm ghost" id="pv-focus-host-btn" title="Focus pane on host multiplexer (f)">Focus Host</button>` : ""}
+  </div>` : S.readOnly ? `<div class="pv-head-actions">
     <button type="button" class="term-btn sm ghost" id="pv-copy-id-btn" title="Copy Session ID (y)">Copy ID</button>
   </div>` : `<div class="pv-head-actions">
     <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target for this Session (Enter)">Open Session</button>
@@ -1444,7 +1539,7 @@ export function renderPreview() {
     }
   }
 
-  $("send-bar").hidden = !(S.sendOpen === sessionKey(s) && !S.readOnly && s.state === "live");
+  $("send-bar").hidden = !(S.sendOpen === sessionKey(s) && !S.readOnly && !nonAgent && s.state === "live");
   renderFooter();
 }
 
@@ -1455,8 +1550,13 @@ export function renderFooter() {
   const curSess = currentSession();
   if (curSess) {
     const age = ageOf(curSess.last || curSess.created);
-    const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
-    flHTML = `<span title="${esc(cellTooltip("status", curSess) || outStr)}">${statusHTML(curSess, "preview")}<span class="c-dim"> · ${esc(outStr)}</span></span>`;
+    if (isNonAgentPane(curSess)) {
+      const outStr = age ? (age === "now" ? " · last output just now" : ` · last output ${age} ago`) : "";
+      flHTML = `<span title="Live non-agent mux pane">${statusHTML(curSess, "preview")}<span class="c-dim">${esc(outStr)}</span></span>`;
+    } else {
+      const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
+      flHTML = `<span title="${esc(cellTooltip("status", curSess) || outStr)}">${statusHTML(curSess, "preview")}<span class="c-dim"> · ${esc(outStr)}</span></span>`;
+    }
   }
   if (fl && fl._lastHTML !== flHTML) {
     fl._lastHTML = flHTML;
@@ -1474,24 +1574,28 @@ export function renderFooter() {
     return;
   }
   const acts = [];
-  if (s.state === "live") {
-    acts.push({ key: ":", lbl: "send", fn: openSendBar });
-    acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
-    const kk = keyFor("kill", "x");
-    if (kk) acts.push({ key: kk, lbl: "stop", fn: confirmKillSelected });
+  if (isNonAgentPane(s)) {
+    if (!sessionHost(s)) acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
   } else {
-    const ok = keyFor("open_target", "O");
-    if (ok) acts.push({ key: ok, lbl: "restore Target", fn: () => restoreTarget(s) });
+    if (s.state === "live") {
+      acts.push({ key: ":", lbl: "send", fn: openSendBar });
+      acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
+      const kk = keyFor("kill", "x");
+      if (kk) acts.push({ key: kk, lbl: "stop", fn: confirmKillSelected });
+    } else {
+      const ok = keyFor("open_target", "O");
+      if (ok) acts.push({ key: ok, lbl: "restore Target", fn: () => restoreTarget(s) });
+    }
+    const yk = keyFor("permissions", "Y");
+    if (yk) {
+      const yp = yoloPendingMode(s);
+      acts.push({ key: yk, lbl: yp ? "yolo:…" : (s.yolo ? "yolo:on" : "yolo:off"), fn: toggleYoloCurrent });
+    }
+    const rk = keyFor("rename", "R");
+    if (rk) acts.push({ key: rk, lbl: "rename", fn: openRenameSessionModal });
+    const tk = keyFor("label", "T");
+    if (tk) acts.push({ key: tk, lbl: "tag", fn: openTagSessionModal });
   }
-  const yk = keyFor("permissions", "Y");
-  if (yk) {
-    const yp = yoloPendingMode(s);
-    acts.push({ key: yk, lbl: yp ? "yolo:…" : (s.yolo ? "yolo:on" : "yolo:off"), fn: toggleYoloCurrent });
-  }
-  const rk = keyFor("rename", "R");
-  if (rk) acts.push({ key: rk, lbl: "rename", fn: openRenameSessionModal });
-  const tk = keyFor("label", "T");
-  if (tk) acts.push({ key: tk, lbl: "tag", fn: openTagSessionModal });
   if (!fr._actBound) {
     fr._actBound = true;
     fr.addEventListener("click", (ev) => {
@@ -1541,7 +1645,8 @@ export function recomputeAndRender(enterLocation = false) {
   recomputeRows(enterLocation);
   if (enterLocation) {
     const r = selectedLocRow();
-    S.focus = r.shellOnly && r.live && canActOnLocation(r.loc) && !S.readOnly && !S.rows.length ? "locations" : "sessions";
+    const hasAgentRows = S.rows.some((row) => row.kind === "session" && !isNonAgentPane(row.s));
+    S.focus = r.shellOnly && r.live && canActOnLocation(r.loc) && !S.readOnly && !hasAgentRows ? "locations" : "sessions";
   }
   render();
   if (isMobile() || S.target || document.hidden) return;
@@ -1887,8 +1992,26 @@ export function snapSelectedColWidth() {
   snapColWidth(S.selCol);
 }
 
+export function toggleNonAgentPanes() {
+  S.hideNonAgentPanes = !S.hideNonAgentPanes;
+  if (S.hideNonAgentPanes) {
+    for (const s of (S.snap?.sessions || [])) {
+      if (isNonAgentPane(s)) S.marks.delete(sessionKey(s));
+    }
+    S.visual = null;
+  }
+  saveNonAgentPref();
+  recomputeAndRender();
+  flash(S.hideNonAgentPanes ? "Non-agent panes hidden" : "Non-agent panes shown");
+}
+
 export function availableGroupDims() {
   const dims = [...GROUP_CYCLE];
+  const activeMuxes = (S.snap?.active_muxes || []).filter(Boolean);
+  if ((activeMuxes.length > 1 || canonicalGroupBy(S.groupBy) === "mux") && !dims.includes("mux")) {
+    const locIdx = dims.indexOf("location");
+    dims.splice(locIdx >= 0 ? locIdx + 1 : dims.length, 0, "mux");
+  }
   const tagKeys = new Set();
   for (const col of (S.columns || [])) {
     if (typeof col === "string" && col.startsWith("tag:") && col.length > 4) {
@@ -2389,11 +2512,17 @@ export async function activateSessionEnter() {
 }
 
 export async function focusHostSession(s) {
-  if (!canMutateLocalSession(s)) return;
+  if (!sessionKey(s)) return;
+  if (isNonAgentPane(s)) {
+    if (S.readOnly) { flash("read-only mode", true); return; }
+    if (sessionHost(s)) { flash("This action is only available for local multiplexer panes", true); return; }
+  } else if (!canMutateLocalSession(s)) {
+    return;
+  }
   try {
-    await api(sessionPath(s, "/focus"), { method: "POST", progress: "Focusing Session…" });
+    await api(sessionPath(s, "/focus"), { method: "POST", progress: isNonAgentPane(s) ? "Focusing pane…" : "Focusing Session…" });
     flash(`focused ${displayName(s)} on host`);
-    await acknowledgeSession(s);
+    if (!isNonAgentPane(s)) await acknowledgeSession(s);
   } catch (err) {
     flash(err.message, true);
   }
@@ -2444,7 +2573,7 @@ export async function toggleYoloBySession(s, explicitMode = "") {
 
 export function returnToLastOrLatestSession() {
   if (S.readOnly) { flash("read-only mode", true); return; }
-  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !sessionArchived(s));
+  const all = ((S.snap && S.snap.sessions) || []).filter((s) => !isNonAgentPane(s) && !sessionArchived(s));
   if (S.lastEntered && S.lastEntered.kind === "location" && S.lastEntered.loc) {
     openLocationTerminal(S.lastEntered.loc, S.lastEntered.label, {
       paneId: S.lastEntered.paneId || "",
@@ -2488,6 +2617,7 @@ export async function resumeSession(s, options) {
 }
 
 export async function restoreTarget(s = currentSession()) {
+  if (isNonAgentPane(s)) { flash("Not an agent Session", true); return; }
   if (s?.state === "live") return focusHostSession(s);
   if (await resumeSession(s, { restore_target: true })) {
     return openSessionWorkspace(s);
@@ -2609,6 +2739,7 @@ export async function toggleArchiveSelected(explicitSessions = null) {
 export async function yankSessionID(explicitSess = null) {
   const s = explicitSess || currentSession();
   if (!s || !s.id) return;
+  if (isNonAgentPane(s)) { flash("Not an agent Session", true); return; }
   try {
     await navigator.clipboard.writeText(s.id);
     flash(`copied ${s.id.slice(0, 12)}`);
@@ -2669,10 +2800,14 @@ export function openMobileSessionActions(ri) {
   moveSessionCursor(ri);
   const s = r.s;
   const sKey = sessionKey(s);
+  const nonAgent = isNonAgentPane(s);
   const isRemote = !!sessionHost(s);
   const wantYoloMode = s.yolo ? "off" : "on";
-  const canMove = !S.readOnly && !isRemote && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
-  const acts = [
+  const canMove = !nonAgent && !S.readOnly && !isRemote && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
+  const acts = nonAgent ? [
+    { id: "open", label: "Open Pane", cls: "primary", fn: (cur) => openSessionWorkspace(cur) },
+    ...(!S.readOnly && !isRemote ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
+  ] : [
     { id: "open", label: "Open Session", cls: "primary", fn: (cur) => openSessionWorkspace(cur) },
     ...(!S.readOnly && s.state !== "live" && !s.live_pane ? [
       { id: "args", label: "Resume with args…", cls: "", fn: (cur) => openResumeArgsModal(cur) },
@@ -2695,19 +2830,26 @@ export function openMobileSessionActions(ri) {
     ] : []),
   ];
   const metaBits = [];
-  const model = s.harness !== "shell" ? sessionModelLabel(s) : "";
-  if (s.id) metaBits.push(`<span class="mob-meta-dir mono">${esc(s.id)}</span>`);
-  if (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) {
-    metaBits.push(`<span class="mob-meta-item">ctx ${s.ctx_pct || 0}%</span>`);
+  const model = !nonAgent && s.harness !== "shell" ? sessionModelLabel(s) : "";
+  if (nonAgent) {
+    if (s.cmd) metaBits.push(`<span class="mob-meta-item">${esc(s.cmd)}</span>`);
+    if (s.mux) metaBits.push(`<span class="mob-meta-item">${esc(muxLabel(s.mux))}</span>`);
+    if (s.location_path) metaBits.push(`<span class="mob-meta-dir mono">${esc(s.location_path)}</span>`);
+    if (s.dir) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(s.dir, 0))}</span>`);
+  } else {
+    if (s.id) metaBits.push(`<span class="mob-meta-dir mono">${esc(s.id)}</span>`);
+    if (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) {
+      metaBits.push(`<span class="mob-meta-item">ctx ${s.ctx_pct || 0}%</span>`);
+    }
+    if (s.in_tok || s.out_tok) metaBits.push(`<span class="mob-meta-item">${humanTok(s.in_tok)} in / ${humanTok(s.out_tok)} out</span>`);
+    if (s.has_cost) metaBits.push(`<span class="mob-meta-item">${esc(costStr(s))}</span>`);
+    if (s.dir) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(s.dir, 0))}</span>`);
   }
-  if (s.in_tok || s.out_tok) metaBits.push(`<span class="mob-meta-item">${humanTok(s.in_tok)} in / ${humanTok(s.out_tok)} out</span>`);
-  if (s.has_cost) metaBits.push(`<span class="mob-meta-item">${esc(costStr(s))}</span>`);
-  if (s.dir) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(s.dir, 0))}</span>`);
-  const tagHTML = (s.labels || []).length
+  const tagHTML = !nonAgent && (s.labels || []).length
     ? `<div class="mob-sheet-tags">${s.labels.map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join("")}</div>`
     : "";
   const metaHTML = (metaBits.length || tagHTML)
-    ? `<details class="mob-details"><summary>Session details</summary><div class="mob-sheet-meta">${metaBits.join("")}${tagHTML}</div></details>`
+    ? `<details class="mob-details"><summary>${nonAgent ? "Pane details" : "Session details"}</summary><div class="mob-sheet-meta">${metaBits.join("")}${tagHTML}</div></details>`
     : "";
   S.modal = { type: "plain" };
   const order = ["open", "rename", "fork", "copy-id", "tag", "yolo", "focus", "move", "args", "restore-target", "archive", "stop"];
@@ -2718,7 +2860,9 @@ export function openMobileSessionActions(ri) {
     const label = a.label.replace(" Session", "").replace("…", "");
     return `<button type="button" class="mob-action-card ${a.cls}" data-mact="${idx}" aria-label="${esc(a.label)}"${busy ? ' disabled aria-busy="true"' : ""}>${actionIcon(a.id)}<span>${busy ? "Saving…" : esc(label)}</span></button>`;
   }).join("");
-  const sub = [s.harness, model, sessionHost(s)].filter(Boolean).join(" · ");
+  const sub = nonAgent
+    ? [s.cmd || "pane", s.mux ? muxLabel(s.mux) : "", s.location_path, sessionHost(s)].filter(Boolean).join(" · ")
+    : [s.harness, model, sessionHost(s)].filter(Boolean).join(" · ");
   showModal(displayName(s), sub, `<div class="mob-target-sheet"><div class="mob-action-grid">${btns}</div>${metaHTML}</div>`, "", 440, "", { sessionHeader: true });
   $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
   $("modal-backdrop").querySelectorAll("[data-mact]").forEach((btn) => {

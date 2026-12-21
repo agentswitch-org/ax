@@ -146,6 +146,7 @@ func HelpFiltered(km keys.Map, rows, cols int, query string) string {
 			{"t", "create an empty Location"},
 			{km.Key(keys.MuxFilter), "cycle multiplexer filter"},
 			{km.Key(keys.ToggleClosed), "show or hide closed Locations"},
+			{km.Key(keys.TogglePanes), "show or hide live non-agent panes"},
 			{"s", "reverse Location sort order"},
 			{"R", "rename selected Location"},
 			{"M", "move Target or reorder tab left/right"},

@@ -2,7 +2,7 @@ import { $, COL_BY_KEY, S, SPINNER, api, buildKeymap, canInteractSession, clearS
 import { cycleLocGroup, fitSidebarWidth, locIndex, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, setLocGroup, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations } from "./locations.js";
 import { beginOutgoing, finishOutgoing, renderOutgoing } from "./outbox.js";
 import { clearActions } from "./actions.js";
-import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setGroup, setSort, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
+import { activateLocationEnter, activateSessionEnter, adjustSelectedColWidth, applyLayoutDOM, archiveSessions, cancelPrompt, clearFilter, clearSelection, collapseAllGroups, commitPrompt, currentSession, cycleGroup, cycleHostFilter, cycleMuxFilter, cycleState, focusHostSession, jumpMatch, loadPreview, moveSessionCursor, openMobileSessionActions, openSendBar, pageRowsCount, recomputeAndRender, reconcileArchives, refreshSnapshot, render, renderNavbar, renderPreview, renderPromptAndHints, renderSessions, resetSearch, resetView, restoreTarget, returnToLastOrLatestSession, runTranscriptSearch, scrollPreview, selectColDelta, setGroup, setSort, snapColWidth, snapSelectedColWidth, sortBySelectedCol, startPrompt, toggleArchiveSelected, toggleFold, toggleLayout, toggleMarkAndAdvance, toggleNonAgentPanes, toggleVisual, toggleYoloBySession, toggleYoloCurrent, yankSessionID } from "./sessions.js";
 import { activeTargetPane, applyTermTheme, clearConversationCache, clearTargetPrefix, closeWorkspace, effectivePaneMode, ensurePaneTurnState, interruptPane, loadPaneTurns, openLocationTerminal, openSessionWorkspace, paneSession, reconcileTargetPanesFromSnapshot, refreshTargetLayout, renderMobilePaneStrip, resumeWorkspace, suspendWorkspace, renderPaneFoot, renderPaneSurface, renderTargetBar, runTargetAction, schedulePaneUpdate, setTargetModalChord, startResizeHold, stopResizeHold, syncTargetArchive, toggleActivePaneMode, toggleAllPaneTraces } from "./target.js";
 import { browseNewSessionDirs, clearRestoreSelectionInModal, closeModal, commitNewSessionDropdown, confirmKillSelected, confirmLocationCloseOrForget, dismissRestorePrompt, executeDestinationModal, executeRestoreFromModal, focusRestoreFilter, moveRestoreCursor, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openLocationActionsModal, openMediaLightbox, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openTagSessionModal, refreshRestorePlan, refreshSettingsConnections, renderColumnsModal, renderConfirmModal, renderHelpModal, renderDestinationModal, renderNewSessionModal, renderRestoreList, renderSettingsModal, reorderColumnInModal, selectNewSessionHarness, stepMediaLightbox, submitNewSessionModal, toggleAllRestoreInModal, toggleColumnInModal, toggleRestoreCursor, toggleRestoreSessionsInModal, verifyNewSessionHost } from "./modals.js";
 import { applyMermaidTheme, collectMermaidLightboxItems, hydrateMermaid, toggleMermaidBlockView } from "./diagrams.js";
@@ -1416,6 +1416,7 @@ export function initEvents() {
         case "group_by": e.preventDefault(); cycleLocGroup(); return;
         case "machines": e.preventDefault(); cycleHostFilter(); return;
         case "toggle_closed": e.preventDefault(); toggleClosedHistory(); return;
+        case "toggle_panes": e.preventDefault(); toggleNonAgentPanes(); return;
         case "mux_filter": e.preventDefault(); cycleMuxFilter(); return;
         case "fold": e.preventDefault(); toggleFold(); return;
         case "collapse_all": e.preventDefault(); setAllLocParentsCollapsed(true); return;
@@ -1543,6 +1544,7 @@ export function initEvents() {
       case "collapse_all": collapseAllGroups(true); break;
       case "expand_all": collapseAllGroups(false); break;
       case "toggle_closed": toggleClosedHistory(); break;
+      case "toggle_panes": toggleNonAgentPanes(); break;
       case "mux_filter": cycleMuxFilter(); break;
       case "reset_view": resetView(); break;
       case "filter": startPrompt("filter"); break;
@@ -1717,6 +1719,8 @@ export function initEvents() {
     const pv = currentSession();
     const enterBtn = e.target.closest("#pv-enter-btn");
     if (enterBtn) { activateSessionEnter(); return; }
+    const focusHostBtn = e.target.closest("#pv-focus-host-btn");
+    if (focusHostBtn) { if (pv) focusHostSession(pv); return; }
     const forkBtn = e.target.closest("#pv-fork-btn");
     if (forkBtn) { if (pv) openForkSessionModal(pv); return; }
     const yoloBtn = e.target.closest("#pv-yolo-btn");
@@ -1952,6 +1956,10 @@ export function initEvents() {
     setSort(value.replace(/^-/, ""), value.startsWith("-"));
   });
   $("mobile-filter-pills")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-toggle-panes]")) {
+      toggleNonAgentPanes();
+      return;
+    }
     if (e.target.closest("[data-clear-mux]")) {
       S.muxFilter = "";
       S.marks.clear();

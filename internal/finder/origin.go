@@ -47,6 +47,9 @@ func (v *View) OriginKey() string {
 func (v *View) LastOpenedSession() (session.Session, bool) {
 	var latest session.Session
 	for i := range v.Sessions {
+		if v.Sessions[i].NonAgent {
+			continue
+		}
 		if v.Sessions[i].LastOpened.After(latest.LastOpened) {
 			latest = v.Sessions[i]
 		}
@@ -138,6 +141,9 @@ func (p *picker) selectOpeningSession() {
 	var opened time.Time
 	for _, i := range p.scoped() {
 		s := p.Sessions[i]
+		if s.NonAgent {
+			continue
+		}
 		if s.LastOpened.After(opened) {
 			latest, opened = session.Key(s), s.LastOpened
 		}

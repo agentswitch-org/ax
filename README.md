@@ -120,7 +120,7 @@ On Unix, AX loads a per-launch extension without editing omp settings. `ax send 
 
 Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive interface.
 
-- **Sessions** are agent conversations (live or saved). A **Target** is a concrete mux window or tab (`session / window` in tmux, `space / tab` in Herdr Desktop, `workspace / tab` in Herdr TUI, `session / tab` in Tern or Zellij).
+- **Sessions** are agent conversations (live or saved). Live non-agent mux panes (shells, editors, tools) also appear in subdued styling in the interactive picker and Web UI so you can see and focus everything occupying a Target (`p` toggles showing/hiding them; they are never treated as agent Sessions or listed by `ax list`). A **Target** is a concrete mux window or tab (`session / window` in tmux, `space / tab` in Herdr Desktop, `workspace / tab` in Herdr TUI, `session / tab` in Tern or Zellij).
 - **Locations sidebar** (`H` to focus, `B` to hide/show, `/` or `i` to filter Locations, `b` to group Locations by Mux in TUI or Host/Mux in Web, `Space` to collapse/expand parents) filters Sessions by live Target, parent, or closed history (`o` toggles closed history).
 - **Global Scope vs. Pane Controls**: the top bar scopes BOTH panes by **Host** and **Mux** (`m` / `X`), while the Sessions toolbar controls **State** (`t`) and **Group** (`b`, including `Host`, `Directory`, `Harness`, `Location`, `Model`, `Run`, `State`, and `Tag:<k>`).
 - **Unified status & attention**: animated braille spinner (`⠋⠙⠹…`) for working Sessions, red dot for unread input/auth requests, yellow dot for unread completions or failures. Visiting a Session acknowledges the dot without answering the harness prompt.
@@ -141,6 +141,7 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive in
 | `t`, `b`, `m`, `X` | Cycle State, Group-by, Machine/Host, or Active Mux filter |
 | `h` / `l`, `s`, `\`, `\|` | Select column, sort, configure columns, toggle stacked/side-by-side |
 | `o`, `O` | Toggle closed history; restore a Session's latest Target |
+| `p` | Show or hide live non-agent mux panes (shells, editors, tools) |
 | `R` | Rename the focused Session on its own host, including a configured remote host |
 | `v`, `V`, `T`, `D`, `x` | Visual range, mark row, tag local Sessions, archive, stop |
 | `?`, `q` | Searchable help menu; quit |

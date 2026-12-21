@@ -26,6 +26,9 @@ type RowMeta struct {
 	SeenAt        time.Time // observation only, never evidence of conversation activity
 	ScreenContext string    // displayed by a verified Pi pane, e.g. 37.5%/272k
 	Locator       string
+	LocationKey   string
+	LocationPath  string
+	Mux           string
 	DirGone       bool
 	Lifecycle     string
 	DisplayPhase  string
@@ -33,6 +36,7 @@ type RowMeta struct {
 	Detached      bool
 	Unread        bool
 	History       bool
+	NonAgent      bool
 }
 
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -51,6 +55,9 @@ var harnessHues = map[string]string{
 var hueCycle = []string{"38;5;215", "38;5;140", "38;5;114", "38;5;75", "38;5;210", "38;5;80"}
 
 func harnessBadge(s session.Session) string {
+	if s.NonAgent {
+		return ANSI("2", cmp.Or(s.Process, "pane"))
+	}
 	name := ANSI(hueFor(s.Harness), s.Harness)
 	if s.Store == "" {
 		return name
@@ -59,6 +66,9 @@ func harnessBadge(s session.Session) string {
 }
 
 func harnessBadgePlain(s session.Session) string {
+	if s.NonAgent {
+		return cmp.Or(s.Process, "pane")
+	}
 	if s.Store == "" {
 		return s.Harness
 	}
@@ -202,49 +212,80 @@ var registry = []column{
 }
 
 func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) string {
+	nonAgent := s.NonAgent || m.NonAgent
 	switch c.key {
 	case "host":
 		return Clip(s.Host, w)
 	case "status":
 		return statusCell(m, frame)
 	case "lifecycle":
+		if nonAgent {
+			return ANSI("2", "pane")
+		}
 		return lifecycleCell(displayLife(m))
 	case "archived":
-		if m.Archived {
+		if m.Archived && !nonAgent {
 			return ANSI("2", "yes")
 		}
 		return ""
 	case "harness":
 		return Clip(harnessBadge(s), w)
 	case "state":
+		if nonAgent {
+			return ANSI("2", "pane")
+		}
 		return stateCell(m.State)
 	case "spin":
+		if nonAgent {
+			return ""
+		}
 		return StatusIcon(m, frame)
 	case "activity":
+		if nonAgent {
+			return ""
+		}
 		return activityCell(m)
 	case "yolo":
-		if m.Yolo || m.YoloPending != "" {
+		if !nonAgent && (m.Yolo || m.YoloPending != "") {
 			return ANSI(yoloANSI(m, frame), yoloSkull)
 		}
 		return ""
 	case "name":
 		return Clip(displayName(s), w)
 	case "tags":
+		if nonAgent {
+			return ""
+		}
 		return tagsCell(s.Labels, w)
 	case "model":
+		if nonAgent {
+			return ""
+		}
 		m := SessionModelLabel(s)
 		if m == "?" || strings.HasPrefix(m, "<") {
 			return ANSI("2", m)
 		}
 		return m
 	case "opened":
+		if nonAgent {
+			return ""
+		}
 		return ANSI("2", openedAge(s.LastOpened))
 	case "age":
+		if nonAgent {
+			if !s.Last.IsZero() {
+				return ANSI("2", Age(s.Last))
+			}
+			return ""
+		}
 		if at := ActivityTime(s, m); !at.IsZero() {
 			return ageColor(at, Age(at))
 		}
 		return ANSI("2", UpdatedAge(s, m))
 	case "ctx", "ctx_ratio":
+		if nonAgent {
+			return ""
+		}
 		cell, f := contextMetric(c.key, s, db, m)
 		if len(cell) > w {
 			return "" // A truncated denominator would show a different limit.
@@ -257,6 +298,9 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		}
 		return cell
 	case "cost":
+		if nonAgent {
+			return ""
+		}
 		cell := costStr(s, db)
 		switch v := Cost(s, db); {
 		case v >= 100:
@@ -268,6 +312,9 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		}
 		return cell
 	case "tokens":
+		if nonAgent {
+			return ""
+		}
 		if s.InTok == 0 && s.OutTok == 0 {
 			return ANSI("2", "-")
 		}
@@ -278,13 +325,20 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		}
 		return dirCell(s.Dir, w)
 	case "win":
-		return ANSI("36", winTarget(m.Locator, w))
+		target := m.Locator
+		if nonAgent && m.LocationPath != "" && (target == "" || target == s.LivePane) {
+			target = m.LocationPath
+		}
+		return ANSI("36", winTarget(target, w))
 	case "title":
 		return title(s)
 	case "id":
 		return ANSI("2", s.ID[:min(8, len(s.ID))])
 	}
 	if key, ok := strings.CutPrefix(c.key, "tag:"); ok {
+		if nonAgent {
+			return ""
+		}
 		return Clip(session.LabelValue(s.Labels, key), w)
 	}
 	return c.text(s, m)
@@ -303,13 +357,19 @@ func (c column) text(s session.Session, m RowMeta) string {
 	case "tags":
 		return strings.Join(s.Labels, " ")
 	case "model":
+		if s.NonAgent || m.NonAgent {
+			return ""
+		}
 		return SessionModelLabel(s)
 	case "effort":
+		if s.NonAgent || m.NonAgent {
+			return ""
+		}
 		return s.Effort
 	case "dir":
 		return s.Dir
 	case "win":
-		return m.Locator
+		return cmp.Or(m.LocationPath, m.Locator)
 	case "title":
 		return s.Title
 	case "id":
@@ -407,6 +467,12 @@ func ColKey(s string) string { return colKeyAlias(strings.ToLower(strings.TrimSp
 func statusCell(m RowMeta, frame int) string { return runtimeCell(m, frame, false) }
 
 func runtimeCell(m RowMeta, frame int, footer bool) string {
+	if m.NonAgent {
+		if footer {
+			return ANSI("2", "non-agent pane")
+		}
+		return ANSI("2", "pane")
+	}
 	if cell := waitingCell(m.Waiting, footer); cell != "" {
 		return cell
 	}
@@ -441,6 +507,9 @@ func runtimeCell(m RowMeta, frame int, footer bool) string {
 }
 
 func statusRank(m RowMeta) int {
+	if m.NonAgent {
+		return 7
+	}
 	switch {
 	case m.Waiting != "":
 		return 0
@@ -541,6 +610,9 @@ func lifecycleRank(life string) int {
 }
 
 func StatusIcon(m RowMeta, frame int) string {
+	if m.NonAgent {
+		return ""
+	}
 	switch {
 	case m.Unread && (m.Waiting == "input" || m.Waiting == "auth"):
 		return ANSI("1;31", "●")
@@ -571,6 +643,9 @@ func activityCell(m RowMeta) string {
 func FooterState(m RowMeta, frame int) string { return runtimeCell(m, frame, true) }
 
 func FooterLine(m RowMeta, lastOutput time.Time, frame int) string {
+	if m.NonAgent && lastOutput.IsZero() {
+		return FooterState(m, frame)
+	}
 	return FooterState(m, frame) + ANSI("2", "  ·  "+lastOutputAge(lastOutput))
 }
 
@@ -750,33 +825,63 @@ func ColumnFilterText(cfg config.Config, db models.DB, s session.Session, m RowM
 	case "status":
 		return StripANSI(statusCell(m, 0))
 	case "lifecycle":
+		if s.NonAgent || m.NonAgent {
+			return "pane"
+		}
 		return displayLife(m)
 	case "archived":
-		if m.Archived || s.Archived {
+		if !s.NonAgent && !m.NonAgent && (m.Archived || s.Archived) {
 			return "yes"
 		}
 		return ""
 	case "state":
+		if s.NonAgent || m.NonAgent {
+			return "pane"
+		}
 		return m.State
 	case "spin":
+		if s.NonAgent || m.NonAgent {
+			return ""
+		}
 		return m.Activity
 	case "activity":
+		if s.NonAgent || m.NonAgent {
+			return ""
+		}
 		return StripANSI(activityCell(m))
 	case "yolo":
-		if m.Yolo || m.YoloPending != "" {
+		if !s.NonAgent && !m.NonAgent && (m.Yolo || m.YoloPending != "") {
 			return "yolo bypass"
 		}
 		return ""
 	case "opened":
+		if s.NonAgent || m.NonAgent {
+			return ""
+		}
 		return openedAge(s.LastOpened) + " " + TurnTime(s.LastOpened)
 	case "age":
+		if s.NonAgent || m.NonAgent {
+			if s.Last.IsZero() {
+				return ""
+			}
+			return Age(s.Last)
+		}
 		return UpdatedAge(s, m)
 	case "ctx", "ctx_ratio":
+		if s.NonAgent || m.NonAgent {
+			return ""
+		}
 		text, _ := contextMetric(c.key, s, db, m)
 		return text
 	case "cost":
+		if s.NonAgent || m.NonAgent {
+			return ""
+		}
 		return costStr(s, db)
 	case "tokens":
+		if s.NonAgent || m.NonAgent {
+			return ""
+		}
 		if s.InTok == 0 && s.OutTok == 0 {
 			return "-"
 		}
@@ -784,7 +889,7 @@ func ColumnFilterText(cfg config.Config, db models.DB, s session.Session, m RowM
 	case "dir":
 		return strings.TrimSpace(TildePath(s.Dir) + " " + s.Dir)
 	case "win":
-		return winTarget(m.Locator, 0)
+		return strings.TrimSpace(winTarget(m.Locator, 0) + " " + m.LocationPath)
 	case "title":
 		return cmp.Or(s.Title, "(no title)")
 	default:
@@ -813,7 +918,7 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 			}
 			v = centerBadge(v, c.width)
 		}
-		if m.History && c.key != "spin" {
+		if (m.History || m.NonAgent || s.NonAgent) && c.key != "spin" {
 			v = StripANSI(v)
 		}
 		if i < len(cols)-1 {
@@ -822,6 +927,9 @@ func Row(cfg config.Config, db models.DB, s session.Session, m RowMeta, frame in
 		parts[i] = v
 	}
 	row := strings.Join(parts, " ")
+	if m.NonAgent || s.NonAgent {
+		return dimRow(row, nonAgentStyleCode())
+	}
 	if m.History {
 		return dimRow(row, "2;90")
 	}
@@ -982,6 +1090,7 @@ type Metrics struct {
 	Sessions int
 	Total    int
 	Live     int
+	Panes    int
 	Cost     float64
 }
 
@@ -1053,6 +1162,13 @@ func Navbar(mode string, m Metrics, state string, width int) string {
 		}
 		if m.Live > 0 {
 			detail = fmt.Sprintf(" · %d live", m.Live)
+		}
+		if m.Panes > 0 {
+			noun := "panes"
+			if m.Panes == 1 {
+				noun = "pane"
+			}
+			detail += fmt.Sprintf(" · %d %s", m.Panes, noun)
 		}
 		if m.ShowCost {
 			detail += " · " + CostShort(m.Cost)

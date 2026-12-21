@@ -73,6 +73,13 @@ func stylePrefix(code string) string {
 	return "\x1b[" + code + "m"
 }
 
+func nonAgentStyleCode() string {
+	if lightBackground {
+		return "2;38;5;245"
+	}
+	return "2;38;5;240"
+}
+
 func HighlightRow(s string, width int, focused bool) string {
 	code := "48;5;235;38;5;252"
 	if focused {
@@ -87,6 +94,19 @@ func HighlightRow(s string, width int, focused bool) string {
 	prefix := stylePrefix(code)
 	if !colorEnabled && prefix == "" {
 		prefix = "\x1b[7m"
+	}
+	if naPrefix := stylePrefix(nonAgentStyleCode()); naPrefix != "" && strings.Contains(s, naPrefix) {
+		hlCode := "38;5;249"
+		if !focused {
+			hlCode = "38;5;246"
+		}
+		if lightBackground {
+			hlCode = "38;5;240"
+			if !focused {
+				hlCode = "38;5;243"
+			}
+		}
+		s = strings.ReplaceAll(s, naPrefix, stylePrefix(hlCode))
 	}
 	s = prefix + strings.ReplaceAll(s, "\x1b[0m", "\x1b[0m"+prefix)
 	return Pad(s, width) + "\x1b[0m"

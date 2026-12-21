@@ -1457,7 +1457,7 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 	// history. Use observed live ownership, including pre-transcript Sessions.
 	liveByLoc := map[string][]string{}
 	for _, sv := range snap.Sessions {
-		if sv.Host != "" || sv.ID == "" || strings.Contains(sv.ID, "/") {
+		if sv.NonAgent || sv.Host != "" || sv.ID == "" || strings.Contains(sv.ID, "/") {
 			continue
 		}
 		if sv.State == state.Live && sv.LocationKey != "" {
@@ -1633,6 +1633,9 @@ func (s *Service) ListConnections(ctx context.Context) ([]ConnectionInfo, error)
 	sessLive := map[string]int{}
 	locCount := map[string]int{}
 	for _, sv := range snap.Sessions {
+		if sv.NonAgent {
+			continue
+		}
 		h := cmp.Or(sv.Host, "local")
 		sessTotal[h]++
 		if sv.State == state.Live {

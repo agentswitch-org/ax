@@ -133,6 +133,10 @@ func (p *picker) choosePermissions() bool {
 		p.notice = "YOLO: highlight one Session without marks"
 		return false
 	}
+	if s.NonAgent {
+		p.flash("Not an agent Session")
+		return false
+	}
 	if s.Host != "" || s.Subagent {
 		p.notice = "Change permissions on the host running the top-level Session"
 		return false

@@ -286,6 +286,12 @@ func (p *picker) kickPreviewFetch(s session.Session, query string, inventory *mu
 func previewLines(v View, mx mux.Multiplexer, inventory *mux.Inventory, s session.Session, query string) previewResult {
 	result := previewResult{previewID: previewID{session.Key(s), query}, rev: previewRevisionFor(s)}
 	switch {
+	case s.NonAgent:
+		_, screen, err := adopt.ReadNonAgentScreen(mx, inventory, s.ID, v.Config.HarnessNames())
+		if err != nil {
+			screen = "Cannot read pane preview: " + err.Error()
+		}
+		result.lines = strings.Split(view.ScreenText(screen), "\n")
 	case s.LivePane != "":
 		_, screen, err := adopt.ReadNativeScreen(mx, inventory, s.ID, v.Config.HarnessNames())
 		if err != nil {

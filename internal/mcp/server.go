@@ -279,6 +279,7 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 		}
 		snap, err := s.svc.Snapshot(ctx, service.ListOptions{
 			IncludeArchived: a.Archived,
+			ExcludeNonAgent: true,
 			Harness:         a.Harness,
 			State:           a.State,
 			LocationKey:     a.Location,

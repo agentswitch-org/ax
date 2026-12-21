@@ -106,7 +106,7 @@ const slack = 10 * time.Second
 func Match(panes []mux.Pane, sessions []session.Session, located map[string]string, harnesses map[string]bool, procStart func(pid int) time.Time) map[string]mux.Pane {
 	indexed := make(map[string]bool, len(sessions))
 	for _, s := range sessions {
-		if s.Host == "" && s.LivePane == "" && !s.Subagent {
+		if s.Host == "" && s.LivePane == "" && !s.Subagent && !s.NonAgent {
 			indexed[session.Key(s)] = true
 		}
 	}
@@ -122,7 +122,7 @@ func Match(panes []mux.Pane, sessions []session.Session, located map[string]stri
 	byDir := map[string][]session.Session{}
 	for _, s := range slices.Backward(sessions) {
 		key := session.Key(s)
-		if s.Host != "" || s.LivePane != "" || s.Subagent || s.Harness == "grok" || cmp.Or(s.Format, s.Harness) == "omp" || resolvedKey[key] {
+		if s.Host != "" || s.LivePane != "" || s.Subagent || s.NonAgent || s.Harness == "grok" || cmp.Or(s.Format, s.Harness) == "omp" || resolvedKey[key] {
 			continue
 		}
 		resolvedKey[key] = true
@@ -264,7 +264,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 	indexed := map[string]int{}
 	rows := make([]session.Session, 0, len(sessions))
 	for _, s := range sessions {
-		if s.LivePane == "" {
+		if s.LivePane == "" && !s.NonAgent {
 			rows = append(rows, s)
 			indexed[session.Key(s)] = len(rows) - 1
 		}

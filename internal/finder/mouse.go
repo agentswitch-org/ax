@@ -330,7 +330,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 		if m.y == 0 && p.navControlAt(m.x) == gesture.target {
 			p.cycleNavControl(gesture.target)
 		}
-	case "state", "group":
+	case "state", "group", "panes":
 		if g.toolbar.contains(m.x, m.y) && p.toolbarControlAt(m.x, g) == gesture.target {
 			p.cycleNavControl(gesture.target)
 		}
@@ -510,6 +510,10 @@ func (p *picker) dragToLocation(m mouseEvent, g paneGeometry) {
 	}
 	p.fixScroll()
 	picked := p.selection()
+	if slices.ContainsFunc(picked, func(s session.Session) bool { return s.NonAgent }) {
+		p.flash("Not an agent Session")
+		return
+	}
 	if len(picked) != max(1, len(p.marks)) {
 		p.notice = "Selection changed; drop again"
 		return
@@ -547,6 +551,9 @@ func (p *picker) toolbarControlAt(x int, g paneGeometry) string {
 	controls := []struct{ key, label string }{
 		{"state", "State: ↻ " + p.stateLabel()},
 		{"group", "Group: ↻ " + groupLabel(p.groupBy)},
+	}
+	if p.hasNonAgentPanes() || p.hideNonAgentPanes {
+		controls = append(controls, struct{ key, label string }{"panes", p.panesToolbarLabel()})
 	}
 	for _, control := range controls {
 		if at := strings.Index(seg, control.label); at >= 0 {
@@ -607,6 +614,8 @@ func (p *picker) cycleNavControl(control string) {
 		p.chooseState()
 	case "group":
 		p.chooseGroupBy()
+	case "panes":
+		p.toggleNonAgentPanes()
 	}
 }
 

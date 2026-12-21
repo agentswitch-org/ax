@@ -12,6 +12,7 @@ import (
 type Prefs struct {
 	HideClosedLocations   bool                    `json:"hideClosedLocations,omitempty"`
 	HideLocations         bool                    `json:"hideLocations,omitempty"`
+	HideNonAgentPanes     bool                    `json:"hideNonAgentPanes,omitempty"`
 	LocationsWidth        int                     `json:"locationsWidth,omitempty"`
 	LocationsDescending   bool                    `json:"locationsDescending,omitempty"`
 	LocationsGroupBy      string                  `json:"locationsGroupBy,omitempty"`
@@ -40,6 +41,7 @@ type Prefs struct {
 type Patch struct {
 	HideClosedLocations   *bool                    `json:"hideClosedLocations,omitempty"`
 	HideLocations         *bool                    `json:"hideLocations,omitempty"`
+	HideNonAgentPanes     *bool                    `json:"hideNonAgentPanes,omitempty"`
 	LocationsWidth        *int                     `json:"locationsWidth,omitempty"`
 	LocationsDescending   *bool                    `json:"locationsDescending,omitempty"`
 	LocationsGroupBy      *string                  `json:"locationsGroupBy,omitempty"`
@@ -71,7 +73,7 @@ func CanonicalGroupBy(raw string) string {
 		return "location"
 	case "group", "run":
 		return "run"
-	case "host", "dir", "harness", "model", "state",
+	case "host", "dir", "harness", "mux", "model", "state",
 		"status", "lifecycle", "activity", "effort", "yolo", "archived":
 		return strings.ToLower(v)
 	}
@@ -156,6 +158,9 @@ func Update(patch Patch) (Prefs, error) {
 		if patch.HideLocations != nil {
 			p.HideLocations = *patch.HideLocations
 		}
+		if patch.HideNonAgentPanes != nil {
+			p.HideNonAgentPanes = *patch.HideNonAgentPanes
+		}
 		if patch.LocationsWidth != nil {
 			p.LocationsWidth = *patch.LocationsWidth
 		}
@@ -234,6 +239,7 @@ func boolPtrEqual(a, b *bool) bool {
 func Equal(a, b Prefs) bool {
 	return a.HideClosedLocations == b.HideClosedLocations &&
 		a.HideLocations == b.HideLocations &&
+		a.HideNonAgentPanes == b.HideNonAgentPanes &&
 		a.LocationsWidth == b.LocationsWidth &&
 		a.LocationsDescending == b.LocationsDescending &&
 		a.LocationsGroupBy == b.LocationsGroupBy &&

@@ -30,6 +30,10 @@ mux_binding_history = true
 # visible = true
 # width = 2
 
+# Customize picker keybindings (defaults shown):
+# [keys]
+# toggle_panes = ["p"]     # show or hide live non-agent mux panes (shells, editors, tools)
+
 # Independent 1-hop SSH peers (no central controller daemon).
 # [[host]]
 # name = "homelab"

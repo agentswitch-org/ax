@@ -494,9 +494,12 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 		if sv.LocationKey != normLoc.Key() || (remote && preferPaneID != "" && sv.Key != preferPaneID) {
 			continue
 		}
-		svCopy := sv
 		pid := cmp.Or(stripCompositePrefix(sv.PaneID), sv.Key)
 		exactMatch := preferPaneID != "" && (pid == preferPaneID || sv.Key == preferPaneID)
+		if sv.NonAgent && !exactMatch {
+			continue
+		}
+		svCopy := sv
 		if chosen == nil || exactMatch {
 			chosen = &svCopy
 			if exactMatch {
@@ -512,7 +515,7 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 		// tabs remain focusable and valid launch destinations in Locations.
 		counts := make(map[string]int)
 		for _, sv := range snap.Sessions {
-			if sv.LocationKey != "" && sv.State == state.Live {
+			if !sv.NonAgent && sv.LocationKey != "" && sv.State == state.Live {
 				counts[sv.LocationKey]++
 			}
 		}
@@ -529,7 +532,7 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 	}
 	pid := cmp.Or(stripCompositePrefix(chosen.PaneID), chosen.Key)
 	kind := "agent"
-	if chosen.Harness == "shell" {
+	if chosen.NonAgent || chosen.Harness == "shell" {
 		kind = "shell"
 	}
 	return TargetLayout{
@@ -548,9 +551,9 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 			Width:     100,
 			Height:    40,
 			Active:    true,
-			Cmd:       chosen.Harness,
+			Cmd:       cmp.Or(chosen.Cmd, chosen.Harness),
 			Cwd:       chosen.Dir,
-			Title:     cmp.Or(chosen.Name, chosen.Title, chosen.Key),
+			Title:     cmp.Or(chosen.Name, chosen.Title, chosen.Cmd, chosen.Key),
 			Kind:      kind,
 			SessionID: chosen.Key,
 			Harness:   chosen.Harness,
@@ -715,7 +718,7 @@ func assembleTmuxTargetLayout(cfg config.Config, snap Snapshot, loc mux.Location
 	byPane := make(map[string]SessionView, len(snap.Sessions))
 	byID := make(map[string]SessionView, len(snap.Sessions))
 	for _, sv := range snap.Sessions {
-		if sv.Host != "" || sv.LocationKey != "" && sv.LocationKey != loc.Key() {
+		if sv.NonAgent || sv.Host != "" || sv.LocationKey != "" && sv.LocationKey != loc.Key() {
 			continue
 		}
 		byID[sv.ID] = sv
