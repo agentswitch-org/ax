@@ -1121,3 +1121,119 @@ test("mermaid lightbox mode opens without target=_blank and supports Fit/Actual 
   assert.equal(element("lb-zoom").textContent, "Actual size");
   assert.equal(element("lb-zoom").getAttribute("aria-pressed"), "false");
 });
+
+test("Web and Mobile group Sessions by new column dimensions and canonicalize win to Target", async t => {
+  const { S, GROUP_CYCLE, MOBILE_MQ, canonicalGroupBy, groupLabel, syncUIPrefsFromSnapshot } = await import("./ui/js/state.js");
+  const { availableGroupDims, recomputeRows, renderMobileFilterBar } = await import("./ui/js/sessions.js");
+  const prior = { ...S }, mobile = MOBILE_MQ.matches;
+  t.after(() => { Object.assign(S, prior); MOBILE_MQ.matches = mobile; });
+
+  for (const dim of ["status", "lifecycle", "activity", "effort", "yolo", "archived"]) {
+    assert.ok(GROUP_CYCLE.includes(dim), `GROUP_CYCLE missing ${dim}`);
+  }
+  assert.equal(canonicalGroupBy("win"), "location");
+  assert.equal(groupLabel("location"), "Target");
+  assert.equal(groupLabel("win"), "Target");
+  assert.equal(groupLabel("status"), "Status");
+  assert.equal(groupLabel("lifecycle"), "Lifecycle");
+  assert.equal(groupLabel("activity"), "Activity");
+  assert.equal(groupLabel("effort"), "Effort");
+  assert.equal(groupLabel("yolo"), "YOLO");
+  assert.equal(groupLabel("archived"), "Archived");
+
+  const now = new Date().toISOString();
+  const sessions = [
+    { id: "s1", state: "live", waiting: "input", display_phase: "live-waiting", effort: "high", yolo: true, locator: "dev:1", last: now },
+    { id: "s2", state: "live", waiting: "auth", display_phase: "live-waiting", effort: "medium", yolo_pending: "on", last: now },
+    { id: "s3", state: "live", waiting: "done", display_phase: "live-done-resident", last: now },
+    { id: "s4", state: "live", waiting: "children", display_phase: "live-working", last: now },
+    { id: "s5", state: "live", failed: true, display_phase: "concluded", last: now },
+    { id: "s6", state: "live", done: true, display_phase: "live-done-resident", last: now },
+    { id: "s7", state: "live", activity: "working", display_phase: "live-working", last: now },
+    { id: "s8", state: "live", activity: "idle", detached: true, display_phase: "live-waiting", last: now },
+    { id: "s9", state: "live", activity: "idle", display_phase: "live-waiting", last: now },
+    { id: "s10", state: "crash", display_phase: "crashed", last: now },
+    { id: "s11", state: "stopped", display_phase: "dormant", archived: true, last: now },
+  ];
+  Object.assign(S, {
+    snap: { sessions, locations: [] },
+    columns: ["name", "tag:team"],
+    stateFilter: "All + subagents",
+    hostFilter: "",
+    muxFilter: "",
+    query: "",
+    locQuery: "",
+    locSelectedKey: "__all__",
+    locHideClosed: true,
+    collapsedGroups: new Set(),
+    sortColKey: "age",
+    sortDesc: true,
+  });
+
+  const dims = availableGroupDims();
+  for (const want of ["status", "lifecycle", "activity", "effort", "yolo", "archived", "tag:team"]) {
+    assert.ok(dims.includes(want), `availableGroupDims missing ${want}`);
+  }
+
+  const buckets = (dim, stateFilter = "All + subagents") => {
+    S.stateFilter = stateFilter;
+    S.groupBy = dim;
+    recomputeRows();
+    return Object.fromEntries(S.rows.filter(r => r.kind === "group").map(r => [r.label, r.count]));
+  };
+
+  assert.deepEqual(buckets("status"), {
+    "Needs you": 1, "Needs auth": 1, Review: 1, Waiting: 1,
+    Failed: 1, Done: 1, Working: 1, Detached: 1, Idle: 1, Crash: 1,
+  });
+  assert.deepEqual(buckets("lifecycle"), {
+    "waiting-live": 4, "done-resident": 2, "working-live": 2, concluded: 1, crashed: 1,
+  });
+  assert.deepEqual(buckets("activity"), {
+    Waiting: 4, Working: 1, Idle: 4, Inactive: 1,
+  });
+  assert.deepEqual(buckets("effort"), {
+    high: 1, medium: 1, "(unset)": 8,
+  });
+  assert.deepEqual(buckets("yolo"), {
+    YOLO: 2, Standard: 8,
+  });
+  assert.deepEqual(buckets("archived", "Archived"), {
+    Archived: 1,
+  });
+  assert.deepEqual(buckets("archived", "All + subagents"), {
+    Active: 10,
+  });
+  assert.deepEqual(buckets("win"), {
+    "dev:1": 1, "(no target)": 9,
+  });
+
+  // Persisted prefs canonicalize win -> location and preserve new dims on sync.
+  S.prefsSig = "";
+  syncUIPrefsFromSnapshot({ ui_prefs: { groupBy: "win" } }, true);
+  assert.equal(S.groupBy, "location");
+  syncUIPrefsFromSnapshot({ ui_prefs: { groupBy: "effort" } }, true);
+  assert.equal(S.groupBy, "effort");
+
+  // Mobile #mobile-group selector includes all new dimensions and shows exact label.
+  MOBILE_MQ.matches = true;
+  const elements = { "mobile-filter-bar": {}, "mobile-filter-pills": {}, "mobile-state-count": {} };
+  for (const key of ["state", "group", "sort"]) {
+    elements["mobile-" + key] = { options: [], add(opt) { this.options.push(opt); } };
+    elements["mobile-" + key + "-value"] = {};
+  }
+  t.mock.method(document, "getElementById", id => elements[id]);
+  globalThis.Option = class { constructor(text, value) { this.text = text; this.value = value; } };
+  t.after(() => { delete globalThis.Option; });
+
+  S.stateFilter = "All";
+  S.groupBy = "effort";
+  recomputeRows();
+  renderMobileFilterBar();
+  const groupOpts = elements["mobile-group"].options.map(o => [o.value, o.text]);
+  assert.ok(groupOpts.some(([v, txt]) => v === "location" && txt === "Target"));
+  for (const [v, txt] of [["status", "Status"], ["lifecycle", "Lifecycle"], ["activity", "Activity"], ["effort", "Effort"], ["yolo", "YOLO"], ["archived", "Archived"]]) {
+    assert.ok(groupOpts.some(([ov, ot]) => ov === v && ot === txt), `mobile-group missing ${v}=${txt}`);
+  }
+  assert.equal(elements["mobile-group-value"].textContent, "Effort");
+});

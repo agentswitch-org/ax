@@ -33,19 +33,39 @@ export const DEFAULT_KEYS = {
 };
 
 export const STATE_CYCLE = ["All", "Live", "Needs you", "Working", "Idle", "All + subagents", "Archived"];
-export const GROUP_CYCLE = ["none", "host", "dir", "harness", "location", "model", "run", "state"];
+export const GROUP_CYCLE = [
+  "none", "host", "dir", "harness", "location", "model", "run", "state",
+  "status", "lifecycle", "activity", "effort", "yolo", "archived",
+];
+export function canonicalGroupBy(g) {
+  const v = String(g || "").trim();
+  if (!v) return "none";
+  const low = v.toLowerCase();
+  if (low === "none") return "none";
+  if (low === "win" || low === "location") return "location";
+  if (low === "group" || low === "run") return "run";
+  if (v.startsWith("tag:") && v.length > 4) return v;
+  return low;
+}
 export function groupLabel(g) {
-  if (g && g.startsWith("tag:")) return "Tag: " + g.slice(4);
-  switch (g) {
-    case "none": case "": return "None";
+  const c = canonicalGroupBy(g);
+  if (c.startsWith("tag:")) return "Tag: " + c.slice(4);
+  switch (c) {
+    case "none": return "None";
     case "dir": return "Directory";
     case "host": return "Host";
     case "harness": return "Harness";
-    case "location": return "Location";
+    case "location": return "Target";
     case "model": return "Model";
     case "run": return "Run";
     case "state": return "State";
-    default: return g;
+    case "status": return "Status";
+    case "lifecycle": return "Lifecycle";
+    case "activity": return "Activity";
+    case "effort": return "Effort";
+    case "yolo": return "YOLO";
+    case "archived": return "Archived";
+    default: return g || "None";
   }
 }
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -702,7 +722,7 @@ export function saveSidebarPrefs() {
 
 export function saveGroupPrefs() {
   persistUIPrefs({
-    groupBy: S.groupBy || "none",
+    groupBy: canonicalGroupBy(S.groupBy),
     collapsed: Array.from(S.collapsedGroups).sort(),
     expanded: [],
   });
@@ -761,7 +781,7 @@ export function syncUIPrefsFromSnapshot(snap, force = false) {
     S.columns = COL_REGISTRY.filter((c) => c.default_visible).map((c) => c.key);
   }
   S.selCol = Math.max(0, Math.min(S.selCol, Math.max(0, S.columns.length - 1)));
-  S.groupBy = prefs.groupBy === "none" ? "none" : (prefs.groupBy || "dir");
+  S.groupBy = prefs.groupBy ? canonicalGroupBy(prefs.groupBy) : "dir";
   S.collapsedGroups = new Set(Array.isArray(prefs.collapsed) ? prefs.collapsed : []);
   S.locGroupBy = !prefs.locationsGroupBy || prefs.locationsGroupBy === "none" ? "none" : prefs.locationsGroupBy;
   S.locCollapsed = new Set(Array.isArray(prefs.collapsedLocations) ? prefs.collapsedLocations.filter((k) => typeof k === "string" && !k.includes("\uFFFD")) : []);

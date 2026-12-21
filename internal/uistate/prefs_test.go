@@ -74,3 +74,41 @@ func TestUpdatePreservesUnpatchedFieldsAndSharesState(t *testing.T) {
 		t.Fatalf("SavePicker failed to update picker fields: %+v", afterPicker)
 	}
 }
+
+func TestCanonicalGroupByAndEffectivePrefs(t *testing.T) {
+	for _, tc := range []struct {
+		raw, want string
+	}{
+		{"", ""},
+		{"none", ""},
+		{"NONE", ""},
+		{"win", "location"},
+		{"location", "location"},
+		{"group", "run"},
+		{"run", "run"},
+		{"status", "status"},
+		{"lifecycle", "lifecycle"},
+		{"activity", "activity"},
+		{"effort", "effort"},
+		{"yolo", "yolo"},
+		{"archived", "archived"},
+		{"tag:Team", "tag:Team"},
+	} {
+		if got := CanonicalGroupBy(tc.raw); got != tc.want {
+			t.Fatalf("CanonicalGroupBy(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	if got := (Prefs{}).EffectiveGroupBy(); got != "dir" {
+		t.Fatalf("default EffectiveGroupBy = %q, want dir", got)
+	}
+	if got := (Prefs{GroupBy: "none"}).EffectiveGroupBy(); got != "" {
+		t.Fatalf("EffectiveGroupBy(none) = %q, want empty", got)
+	}
+	if got := (Prefs{GroupBy: "win"}).EffectiveGroupBy(); got != "location" {
+		t.Fatalf("EffectiveGroupBy(win) = %q, want location", got)
+	}
+	collapsed := (Prefs{GroupBy: "location", Collapsed: []string{"dev:1"}}).CollapsedFor("win")
+	if !collapsed["dev:1"] {
+		t.Fatalf("CollapsedFor(win) did not match persisted location group: %v", collapsed)
+	}
+}

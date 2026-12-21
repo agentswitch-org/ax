@@ -387,11 +387,23 @@ func TestPickerHeldPlainJKRepeatsAcrossSessionsLocationsAndFilter(t *testing.T) 
 	}
 	feed("\x1b")
 
-	// Popups/menus ignore evHold cleanly without altering selection or exiting.
-	menu := &menuState{cursor: 1}
+	// Popups/menus drive TSP hold-to-scroll in Normal mode and ignore it in Insert mode.
+	menu := &menuState{filter: filterNormal, cursor: 1}
+	defer menu.stopHold()
 	p.sc.events <- ev{t: evHold, r: 'j', holdOn: true}
-	if e, handled := menu.next(p.sc, 4, true, ev{t: evEnter}); !handled || e.t != evHold || menu.cursor != 1 {
-		t.Fatalf("menu did not ignore evHold: e=%+v handled=%v cursor=%d", e, handled, menu.cursor)
+	if e, handled := menu.next(p.sc, 4, true, ev{t: evEnter}); !handled || e.t != evHold || menu.cursor != 2 || menu.holdKey != 'j' {
+		t.Fatalf("menu did not step TSP hold j: e=%+v handled=%v cursor=%d holdKey=%q", e, handled, menu.cursor, menu.holdKey)
+	}
+	if !menu.handleHoldTick(4, time.Now()) || menu.cursor != 3 {
+		t.Fatalf("menu hold tick did not advance: cursor=%d", menu.cursor)
+	}
+	p.sc.events <- ev{t: evHold, r: 'j', holdOn: false}
+	if e, handled := menu.next(p.sc, 4, true, ev{t: evEnter}); !handled || e.t != evHold || menu.holdKey != 0 {
+		t.Fatalf("menu did not stop hold on keyup: e=%+v handled=%v holdKey=%q", e, handled, menu.holdKey)
+	}
+	p.sc.events <- ev{t: evHold, r: 'k', holdOn: true}
+	if e, handled := menu.next(p.sc, 4, false, ev{t: evEnter}); !handled || e.t != evHold || menu.cursor != 3 || menu.holdKey != 0 {
+		t.Fatalf("insert/plain menu did not ignore evHold: e=%+v handled=%v cursor=%d holdKey=%q", e, handled, menu.cursor, menu.holdKey)
 	}
 
 	// Non-TSP (manual / tmux / other terminal) picker ignores TSP holds entirely.

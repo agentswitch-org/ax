@@ -1480,22 +1480,23 @@ func (p *picker) handleLocationKey(e ev) bool {
 		l.filterRows()
 		p.recompute()
 		return false
+	case keys.Scope, keys.Archive:
+		// Preserve existing "t" = create an empty Location in Locations focus.
+		if key != "t" {
+			p.chooseState()
+			return false
+		}
 	case keys.GroupBy:
-		p.cycleLocationGroup()
+		p.chooseLocationGroup()
 		return false
 	case keys.ToggleClosed:
 		p.toggleClosed()
 		return false
 	case keys.MuxFilter:
-		p.cycleMuxFilter()
+		p.chooseMux()
 		return false
 	case keys.Machines:
-		p.cycleFilter(p.machineNames(), &p.hostFilter)
-		if p.locations.hostFilter != p.hostFilter {
-			p.locations.hostFilter = p.hostFilter
-			p.locations.rebuild()
-			p.recompute()
-		}
+		p.chooseHost()
 		return false
 	case keys.Fold:
 		p.toggleLocationFold()
@@ -1620,16 +1621,21 @@ func (p *picker) toggleLocationsFit() {
 	l.fitWidth = p.boundedSidebarWidth(width)
 }
 
-func (p *picker) cycleLocationGroup() {
-	l := &p.locations
-	dims := l.groupDims()
+func (p *picker) chooseLocationGroup() {
+	dims := p.locations.groupDims()
 	if len(dims) <= 1 {
 		return
 	}
-	l.groupBy = cycleNext(dims, l.activeGroupBy())
-	l.rebuild()
-	p.saveCurrentPrefs()
-	p.recompute()
+	labels := make([]string, len(dims))
+	for i, dim := range dims {
+		labels[i] = locGroupLabel(dim)
+	}
+	if p.cycleView("Group Locations", labels, locGroupLabel(p.locations.activeGroupBy()), p.cycleKeys(keys.GroupBy), func(p *picker, i int) {
+		p.locations.groupBy = dims[i]
+		p.locations.rebuild()
+	}) {
+		p.saveCurrentPrefs()
+	}
 }
 
 func (p *picker) moveLocation(i int) {
@@ -1771,7 +1777,7 @@ func (p *picker) toggleClosed() {
 	p.saveCurrentPrefs()
 }
 
-func (p *picker) cycleMuxFilter() {
+func (p *picker) chooseMux() {
 	l := &p.locations
 	muxes := l.browsableMuxes()
 	if len(muxes) < 2 {
@@ -1787,19 +1793,30 @@ func (p *picker) cycleMuxFilter() {
 		}
 		return
 	}
-	l.clearSelection()
-	l.muxFilter = cycleNext(muxes, l.muxFilter)
-	if l.muxFilter != "" && l.selected.SessionID != "" && (l.selected.remote() || locationOwner(l.selected.Location) != l.muxFilter) {
-		l.selected = locationRow{liveOnly: true}
+	values := make([]string, 0, len(muxes)+1)
+	labels := make([]string, 0, len(muxes)+1)
+	values = append(values, "")
+	labels = append(labels, "All")
+	for _, m := range muxes {
+		values = append(values, m)
+		labels = append(labels, m)
 	}
-	l.rebuild()
-	clear(p.marks)
-	p.clearVisual()
-	p.recompute()
-	if l.muxFilter == "" {
-		p.flash("Mux: all (" + strings.Join(muxes, " + ") + ")")
-	} else {
-		p.flash("Mux: " + l.muxFilter)
+	current := cmp.Or(l.muxFilter, "All")
+	if p.cycleView("Mux", labels, current, p.cycleKeys(keys.MuxFilter), func(p *picker, i int) {
+		p.locations.clearSelection()
+		p.locations.muxFilter = values[i]
+		if p.locations.muxFilter != "" && p.locations.selected.SessionID != "" && (p.locations.selected.remote() || locationOwner(p.locations.selected.Location) != p.locations.muxFilter) {
+			p.locations.selected = locationRow{liveOnly: true}
+		}
+		p.locations.rebuild()
+		p.marks = map[string]bool{}
+		p.clearVisual()
+	}) {
+		if p.locations.muxFilter == "" {
+			p.flash("Mux: all (" + strings.Join(muxes, " + ") + ")")
+		} else {
+			p.flash("Mux: " + p.locations.muxFilter)
+		}
 	}
 }
 

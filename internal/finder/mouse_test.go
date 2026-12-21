@@ -17,10 +17,15 @@ import (
 func mousePicker(t *testing.T, layout string) *picker {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { out.Close() })
 	p := loadingPicker()
 	p.loading = false
 	p.Config = config.Config{Layout: layout, Columns: []string{"harness", "opened", "title"}}
-	p.sc = &screen{cols: 120, rows: 40}
+	p.sc = &screen{out: out, cols: 120, rows: 40, events: make(chan ev, 16)}
 	for i := 0; i < 40; i++ {
 		p.Sessions = append(p.Sessions, session.Session{Details: session.Details{ID: fmt.Sprint(i), Title: fmt.Sprintf("session %02d", i)}})
 		p.matches = append(p.matches, i)
@@ -82,6 +87,7 @@ func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 		t.Fatalf("sessions toolbar controls out of order: state=%d group=%d (%q)", xs, xg, view.StripANSI(p.frameLines()[g.toolbar.y]))
 	}
 	for i := 1; i <= len(stateChoices); i++ {
+		p.sc.events <- ev{t: evEsc}
 		click(p, findToolbarControl("state"), g.toolbar.y)
 		if want := stateChoices[i%len(stateChoices)].label; p.stateLabel() != want {
 			t.Fatalf("state=%s, want %s", p.stateLabel(), want)
@@ -90,11 +96,13 @@ func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 	dims := p.groupByDims()
 	for i := 1; i <= len(dims); i++ {
 		want := dims[i%len(dims)]
+		p.sc.events <- ev{t: evEsc}
 		click(p, findToolbarControl("group"), g.toolbar.y)
 		if p.groupBy != want || loadPrefs().groupBy() != want {
 			t.Fatalf("group=%s, saved=%s, want %s", p.groupBy, loadPrefs().groupBy(), want)
 		}
 	}
+	p.sc.events <- ev{t: evEsc}
 	click(p, findNavControl("host"), 0)
 	if p.hostFilter == "" {
 		t.Fatal("clicking host control did not cycle host filter")
@@ -131,6 +139,7 @@ func TestClippedMuxControlClicks(t *testing.T) {
 			}
 		}
 	}
+	p.sc.events <- ev{t: evEsc}
 	click(p, p.sc.cols-1, 0)
 	if p.locations.muxFilter != "herdr" {
 		t.Fatalf("click did not cycle the mux filter: %q", p.locations.muxFilter)

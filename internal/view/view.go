@@ -495,6 +495,13 @@ var lifecycleStyles = map[string]statusStyle{
 	state.LifecycleDormant:        {"dormant", "2", 5},
 }
 
+func LifecycleLabel(life string) string {
+	if style, ok := lifecycleStyles[life]; ok {
+		return style.label
+	}
+	return ""
+}
+
 func lifecycleCell(life string) string {
 	if style, ok := lifecycleStyles[life]; ok {
 		return ANSI(style.color, style.label)

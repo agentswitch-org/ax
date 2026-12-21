@@ -1,10 +1,20 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionArchived, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, canonicalGroupBy, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionArchived, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
 import { acceptSnapshot, boot, connectSSE, scheduleLiveRecompute } from "./events.js";
 import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { availableLocGroups, buildLocationRows, canActOnLocation, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML, syncTargetArchive } from "./target.js";
 import { applyMermaidTheme, hydrateMermaid } from "./diagrams.js";
 import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
+
+const LIFECYCLE_LABELS = {
+  "live-working": "working-live",
+  "live-waiting": "waiting-live",
+  "live-done-resident": "done-resident",
+  live: "live",
+  crashed: "crashed",
+  concluded: "concluded",
+  dormant: "dormant",
+};
 
 // --- Sessions Filtering, Sorting & Grouping ---
 // On phones the two global drawer rows and the State bar are two entry
@@ -135,7 +145,8 @@ export function recomputeRows(enterLocation = false) {
   });
 
   // Optional grouping
-  if (S.groupBy === "none") {
+  const groupBy = canonicalGroupBy(S.groupBy);
+  if (groupBy === "none") {
     S.rows = list.map((it) => ({ kind: "session", s: it.s, historyDim: it.historyDim }));
   } else {
     const groups = new Map();
@@ -143,27 +154,27 @@ export function recomputeRows(enterLocation = false) {
       const s = it.s;
       let gKey = "";
       let gLabel = "(none)";
-      if (S.groupBy === "host") {
+      if (groupBy === "host") {
         const h = sessionHost(s);
         gKey = h || "\x00local";
         gLabel = h || "local";
-      } else if (S.groupBy === "harness") {
+      } else if (groupBy === "harness") {
         gKey = s.harness || "\x00unknown";
         gLabel = s.harness || "(unknown)";
-      } else if (S.groupBy === "dir") {
+      } else if (groupBy === "dir") {
         gKey = s.dir || "\x00nodir";
         gLabel = tildeTail(s.dir, 0) || "(no dir)";
-      } else if (S.groupBy === "location") {
+      } else if (groupBy === "location") {
         const loc = s.locator || s.location_path || "";
         gKey = loc || "\x00noloc";
-        gLabel = loc || "(no location)";
-      } else if (S.groupBy === "model") {
+        gLabel = loc || "(no target)";
+      } else if (groupBy === "model") {
         gKey = s.model || "\x00nomodel";
         gLabel = s.model || "(unknown model)";
-      } else if (S.groupBy === "run") {
+      } else if (groupBy === "run") {
         gKey = s.group || ("\x00solo:" + sessionKey(s));
         gLabel = s.group || "(no run)";
-      } else if (S.groupBy === "state") {
+      } else if (groupBy === "state") {
         const stopped = s.state !== "live";
         const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
         const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
@@ -172,8 +183,39 @@ export function recomputeRows(enterLocation = false) {
         else if (s.state === "live") { gKey = "2:live"; gLabel = "Live"; }
         else if (s.state === "crash") { gKey = "3:crash"; gLabel = "Crash"; }
         else { gKey = "4:stopped"; gLabel = "Stopped"; }
-      } else if (S.groupBy.startsWith("tag:")) {
-        const tk = S.groupBy.slice(4);
+      } else if (groupBy === "status") {
+        if (s.waiting === "input") { gKey = "0:needs_you"; gLabel = "Needs you"; }
+        else if (s.waiting === "auth") { gKey = "1:needs_auth"; gLabel = "Needs auth"; }
+        else if (s.waiting === "done") { gKey = "2:review"; gLabel = "Review"; }
+        else if (s.waiting === "children") { gKey = "3:waiting"; gLabel = "Waiting"; }
+        else if (s.failed) { gKey = "4:failed"; gLabel = "Failed"; }
+        else if (s.done) { gKey = "5:done"; gLabel = "Done"; }
+        else if (s.activity === "working") { gKey = "6:working"; gLabel = "Working"; }
+        else if (s.detached && s.state === "live") { gKey = "7:detached"; gLabel = "Detached"; }
+        else if (s.state === "live") { gKey = "8:idle"; gLabel = "Idle"; }
+        else if (s.state === "crash") { gKey = "9:crash"; gLabel = "Crash"; }
+        else { gKey = "10:inactive"; gLabel = "Inactive"; }
+      } else if (groupBy === "lifecycle") {
+        const life = s.display_phase || s.lifecycle || "";
+        if (life) { gKey = life; gLabel = LIFECYCLE_LABELS[life] || life; }
+        else { gKey = "\x00unknown"; gLabel = "(unknown)"; }
+      } else if (groupBy === "activity") {
+        if (s.waiting) { gKey = "0:waiting"; gLabel = "Waiting"; }
+        else if (s.activity === "working") { gKey = "1:working"; gLabel = "Working"; }
+        else if (s.activity === "idle" || s.state === "live") { gKey = "2:idle"; gLabel = "Idle"; }
+        else { gKey = "3:inactive"; gLabel = "Inactive"; }
+      } else if (groupBy === "effort") {
+        const eff = (s.effort || "").trim();
+        if (eff) { gKey = eff; gLabel = eff; }
+        else { gKey = "\x00unset"; gLabel = "(unset)"; }
+      } else if (groupBy === "yolo") {
+        if (s.yolo || yoloPendingMode(s)) { gKey = "0:yolo"; gLabel = "YOLO"; }
+        else { gKey = "1:standard"; gLabel = "Standard"; }
+      } else if (groupBy === "archived") {
+        if (sessionArchived(s)) { gKey = "1:archived"; gLabel = "Archived"; }
+        else { gKey = "0:active"; gLabel = "Active"; }
+      } else if (groupBy.startsWith("tag:")) {
+        const tk = groupBy.slice(4);
         const match = (s.labels || []).find((l) => l.startsWith(tk + "="));
         if (match) { gKey = match.slice(tk.length + 1); gLabel = match; }
         else { gKey = "\x00untagged"; gLabel = "(untagged)"; }
@@ -325,8 +367,9 @@ function renderMobileChoices() {
   if (badge.textContent !== number) badge.textContent = number;
 
   const dims = availableGroupDims();
-  if (!dims.includes(S.groupBy)) dims.push(S.groupBy);
-  syncMobileChoice("mobile-group", dims.map(key => [key, groupLabel(key)]), S.groupBy, groupLabel(S.groupBy));
+  const groupBy = canonicalGroupBy(S.groupBy);
+  if (!dims.includes(groupBy)) dims.push(groupBy);
+  syncMobileChoice("mobile-group", dims.map(key => [key, groupLabel(key)]), groupBy, groupLabel(groupBy));
 
   const sorts = [...mobileSorts];
   const key = S.sortColKey;
@@ -736,7 +779,11 @@ export function renderSessionsToolbar() {
     return;
   }
   const dims = availableGroupDims();
-  if (S.groupBy !== "none" && !dims.includes(S.groupBy)) S.groupBy = "none";
+  S.groupBy = canonicalGroupBy(S.groupBy);
+  if (S.groupBy !== "none" && !dims.includes(S.groupBy)) {
+    if (S.groupBy.startsWith("tag:") && S.groupBy.length > 4) dims.push(S.groupBy);
+    else S.groupBy = "none";
+  }
 
   const left = [
     pickerChoice("nav-state", "State", STATE_CYCLE, S.stateFilter, "All", "Filter Sessions by state (t)"),
@@ -1843,6 +1890,11 @@ export function snapSelectedColWidth() {
 export function availableGroupDims() {
   const dims = [...GROUP_CYCLE];
   const tagKeys = new Set();
+  for (const col of (S.columns || [])) {
+    if (typeof col === "string" && col.startsWith("tag:") && col.length > 4) {
+      tagKeys.add(col.slice(4));
+    }
+  }
   for (const s of (S.snap?.sessions || [])) {
     for (const lbl of (s.labels || [])) {
       const eq = lbl.indexOf("=");
@@ -1872,7 +1924,7 @@ export function cycleGroup() {
 }
 
 export function setGroup(group) {
-  S.groupBy = group;
+  S.groupBy = canonicalGroupBy(group);
   S.collapsedGroups.clear();
   saveGroupPrefs();
   recomputeAndRender();

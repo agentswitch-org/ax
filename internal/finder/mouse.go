@@ -130,7 +130,7 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 				p.moveLocation(i)
 			} else if m.y == 1 {
 				if p.locGroupAt(m.x, g.header.x-1) {
-					p.cycleLocationGroup()
+					p.gesture = mouseGesture{target: "loc-group", geometry: g}
 				} else {
 					l.clearSelection()
 					l.typing = true
@@ -333,6 +333,10 @@ func (p *picker) handleMouse(m mouseEvent) bool {
 	case "state", "group":
 		if g.toolbar.contains(m.x, m.y) && p.toolbarControlAt(m.x, g) == gesture.target {
 			p.cycleNavControl(gesture.target)
+		}
+	case "loc-group":
+		if m.y == 1 && p.locGroupAt(m.x, g.header.x-1) {
+			p.chooseLocationGroup()
 		}
 	case "locations-divider":
 		if gesture.dragged {
@@ -593,33 +597,17 @@ func (p *picker) navControlAt(x int) string {
 func (p *picker) cycleNavControl(control string) {
 	switch control {
 	case "mux":
-		p.cycleMuxFilter()
-		return
+		p.chooseMux()
 	case "host":
-		p.cycleFilter(p.machineNames(), &p.hostFilter)
-		if p.locations.hostFilter != p.hostFilter {
-			p.locations.hostFilter = p.hostFilter
-			p.locations.rebuild()
-		}
-		return
+		p.chooseHost()
 	case "needs_you":
 		p.scope, p.archive = scopeNeedsYou, retention.ActiveOnly
+		p.recompute()
 	case "state":
-		choices := p.sessionStates()
-		index := 0
-		for i, choice := range choices {
-			if choice.scope == p.scope && choice.archive == p.archive {
-				index = (i + 1) % len(choices)
-				break
-			}
-		}
-		p.scope, p.archive = choices[index].scope, choices[index].archive
-	default:
-		p.groupBy = cycleNext(p.groupByDims(), p.groupBy)
-		p.collapsed = map[string]bool{}
-		p.saveCurrentPrefs()
+		p.chooseState()
+	case "group":
+		p.chooseGroupBy()
 	}
-	p.recompute()
 }
 
 func (p *picker) refAt(index int) rowRef {

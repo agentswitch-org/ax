@@ -25,6 +25,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/search"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/uistate"
 	"github.com/agentswitch-org/ax/internal/update"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/google/uuid"
@@ -396,10 +397,53 @@ type groupRow struct {
 	members      []int
 }
 
+func columnGroupDim(colKey string) string {
+	key := view.ColKey(colKey)
+	switch key {
+	case "host", "dir", "harness", "model", "run", "state",
+		"status", "lifecycle", "activity", "effort", "yolo", "archived":
+		return key
+	case "win":
+		return "location"
+	}
+	if tag, ok := strings.CutPrefix(key, "tag:"); ok && tag != "" {
+		return "tag:" + tag
+	}
+	return ""
+}
+
+func isGroupableDim(dim string) bool {
+	switch dim {
+	case "host", "dir", "harness", "location", "model", "run", "state",
+		"status", "lifecycle", "activity", "effort", "yolo", "archived":
+		return true
+	}
+	tag, ok := strings.CutPrefix(dim, "tag:")
+	return ok && tag != ""
+}
+
 func (p *picker) groupByDims() []string {
 	dims := []string{"", "host", "dir", "harness", "location", "model", "run", "state"}
+	seen := make(map[string]bool, len(dims)+8)
+	for _, d := range dims {
+		seen[d] = true
+	}
+	add := func(dim string) {
+		if dim != "" && !seen[dim] {
+			seen[dim] = true
+			dims = append(dims, dim)
+		}
+	}
+	for i := range view.NumCols(p.Config) {
+		if dim := columnGroupDim(view.ColumnKey(p.Config, i)); dim != "" {
+			add(dim)
+		}
+	}
 	for _, k := range session.LabelKeys(p.Sessions) {
-		dims = append(dims, "tag:"+k)
+		add("tag:" + k)
+	}
+	if cur := uistate.CanonicalGroupBy(p.groupBy); cur != "" && isGroupableDim(cur) {
+		add(cur)
 	}
 	return dims
 }
@@ -411,7 +455,7 @@ func (p *picker) chooseGroupBy() {
 		labels[i] = groupLabel(dim)
 	}
 	if p.cycleView("Group", labels, groupLabel(p.groupBy), p.cycleKeys(keys.GroupBy), func(p *picker, i int) {
-		if p.groupBy != dims[i] {
+		if uistate.CanonicalGroupBy(p.groupBy) != dims[i] {
 			p.groupBy = dims[i]
 			p.collapsed = map[string]bool{}
 		}
@@ -463,7 +507,7 @@ func (p *picker) saveCurrentPrefs() bool {
 		LocationsGroupBy:      cmp.Or(p.locations.groupBy, "none"),
 		StackedPreviewPercent: p.stackedPreviewPercent, SidePreviewPercent: p.sidePreviewPercent,
 		Layout:  p.layout,
-		GroupBy: cmp.Or(p.groupBy, "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false),
+		GroupBy: cmp.Or(uistate.CanonicalGroupBy(p.groupBy), "none"), Collapsed: groupKeys(p.collapsed, true), Expanded: groupKeys(p.collapsed, false),
 		SortCol: sortCol, SortDesc: sortDesc,
 		CollapsedLocations: groupKeys(p.locations.collapsed, true),
 		Columns:            p.colPrefs, LastOpen: p.openStamp, LastSession: p.lastSession, LastTargets: p.lastTargets,
@@ -489,30 +533,31 @@ func groupKeys(m map[string]bool, folded bool) []string {
 
 func (p *picker) pivotKey(s session.Session) (string, string) {
 	key := session.Key(s)
+	groupBy := uistate.CanonicalGroupBy(p.groupBy)
 	switch {
-	case p.groupBy == "host":
+	case groupBy == "host":
 		return cmp.Or(s.Host, "\x00local"), view.HostLabel(s.Host)
-	case p.groupBy == "dir":
+	case groupBy == "dir":
 		return cmp.Or(s.Dir, "\x00nodir"), view.TildePath(s.Dir)
-	case p.groupBy == "harness":
+	case groupBy == "harness":
 		return cmp.Or(s.Harness, "\x00unknown"), cmp.Or(s.Harness, "(unknown)")
-	case p.groupBy == "location":
+	case groupBy == "location":
 		loc := p.Meta[key].Locator
 		if loc == "" {
-			return "\x00noloc", "(no location)"
+			return "\x00noloc", "(no target)"
 		}
 		return loc, loc
-	case p.groupBy == "model":
+	case groupBy == "model":
 		if s.Model == "" {
 			return "\x00nomodel", "(unknown model)"
 		}
 		return s.Model, s.Model
-	case p.groupBy == "run":
+	case groupBy == "run":
 		if s.Group == "" {
 			return "\x00solo:" + key, "(no run)"
 		}
 		return s.Group, s.Group
-	case p.groupBy == "state":
+	case groupBy == "state":
 		m := p.Meta[key]
 		switch {
 		case needsAttention(m.Waiting):
@@ -526,8 +571,75 @@ func (p *picker) pivotKey(s session.Session) (string, string) {
 		default:
 			return "4:stopped", "Stopped"
 		}
-	case strings.HasPrefix(p.groupBy, "tag:"):
-		tk := strings.TrimPrefix(p.groupBy, "tag:")
+	case groupBy == "status":
+		m := p.Meta[key]
+		switch m.Waiting {
+		case "input":
+			return "0:needs_you", "Needs you"
+		case "auth":
+			return "1:needs_auth", "Needs auth"
+		case "done":
+			return "2:review", "Review"
+		case "children":
+			return "3:waiting", "Waiting"
+		}
+		switch {
+		case m.Failed:
+			return "4:failed", "Failed"
+		case m.Done:
+			return "5:done", "Done"
+		case m.Activity == state.Working:
+			return "6:working", "Working"
+		case m.Detached && m.State == state.Live:
+			return "7:detached", "Detached"
+		case m.State == state.Live:
+			return "8:idle", "Idle"
+		case m.State == state.Crash:
+			return "9:crash", "Crash"
+		default:
+			return "10:inactive", "Inactive"
+		}
+	case groupBy == "lifecycle":
+		m := p.Meta[key]
+		life := cmp.Or(m.DisplayPhase, m.Lifecycle)
+		if label := view.LifecycleLabel(life); label != "" {
+			return life, label
+		}
+		if life != "" {
+			return life, life
+		}
+		return "\x00unknown", "(unknown)"
+	case groupBy == "activity":
+		m := p.Meta[key]
+		switch {
+		case m.Waiting != "":
+			return "0:waiting", "Waiting"
+		case m.Activity == state.Working:
+			return "1:working", "Working"
+		case m.Activity == state.Idle || m.State == state.Live:
+			return "2:idle", "Idle"
+		default:
+			return "3:inactive", "Inactive"
+		}
+	case groupBy == "effort":
+		if e := strings.TrimSpace(s.Effort); e != "" {
+			return e, e
+		}
+		return "\x00unset", "(unset)"
+	case groupBy == "yolo":
+		m := p.Meta[key]
+		if m.Yolo || m.YoloPending != "" {
+			return "0:yolo", "YOLO"
+		}
+		return "1:standard", "Standard"
+	case groupBy == "archived":
+		m := p.Meta[key]
+		if m.Archived || s.Archived {
+			return "1:archived", "Archived"
+		}
+		return "0:active", "Active"
+	case strings.HasPrefix(groupBy, "tag:"):
+		tk := strings.TrimPrefix(groupBy, "tag:")
 		if v := session.LabelValue(s.Labels, tk); v != "" {
 			return v, tk + "=" + v
 		}
@@ -2192,32 +2304,25 @@ var pickerActions = map[keys.Action]func(*picker){
 	keys.ColNarrow:       func(p *picker) { p.resizeColumn(-colWidthStep) },
 	keys.ColWiden:        func(p *picker) { p.resizeColumn(colWidthStep) },
 	keys.ResetView:       (*picker).resetView,
-	keys.Machines: func(p *picker) {
-		p.cycleFilter(p.machineNames(), &p.hostFilter)
-		if p.locations.hostFilter != p.hostFilter {
-			p.locations.hostFilter = p.hostFilter
-			p.locations.rebuild()
-			p.recompute()
-		}
-	},
-	keys.Groups:         func(p *picker) { p.cycleFilter(p.groupNames(), &p.groupFilter) },
-	keys.Filter:         (*picker).enterAllFilter,
-	keys.JumpOrigin:     (*picker).jumpOrigin,
-	keys.Yank:           (*picker).yankSel,
-	keys.YankOrigin:     (*picker).yankOrigin,
-	keys.Mark:           (*picker).toggleMark,
-	keys.Visual:         (*picker).toggleVisual,
-	keys.Label:          (*picker).labelEditor,
-	keys.Rename:         (*picker).renameRow,
-	keys.ToggleArchived: (*picker).toggleArchived,
-	keys.Move:           (*picker).moveSelected,
-	keys.OpenWin:        (*picker).reopenWindows,
-	keys.ToggleClosed:   (*picker).toggleClosed,
-	keys.MuxFilter:      (*picker).cycleMuxFilter,
-	keys.GroupBy:        (*picker).chooseGroupBy,
-	keys.Columns:        (*picker).columnEditor,
-	keys.Help:           (*picker).showHelp,
-	keys.MuxBindings:    (*picker).muxBindings,
+	keys.Machines:        (*picker).chooseHost,
+	keys.Groups:          func(p *picker) { p.cycleFilter(p.groupNames(), &p.groupFilter) },
+	keys.Filter:          (*picker).enterAllFilter,
+	keys.JumpOrigin:      (*picker).jumpOrigin,
+	keys.Yank:            (*picker).yankSel,
+	keys.YankOrigin:      (*picker).yankOrigin,
+	keys.Mark:            (*picker).toggleMark,
+	keys.Visual:          (*picker).toggleVisual,
+	keys.Label:           (*picker).labelEditor,
+	keys.Rename:          (*picker).renameRow,
+	keys.ToggleArchived:  (*picker).toggleArchived,
+	keys.Move:            (*picker).moveSelected,
+	keys.OpenWin:         (*picker).reopenWindows,
+	keys.ToggleClosed:    (*picker).toggleClosed,
+	keys.MuxFilter:       (*picker).chooseMux,
+	keys.GroupBy:         (*picker).chooseGroupBy,
+	keys.Columns:         (*picker).columnEditor,
+	keys.Help:            (*picker).showHelp,
+	keys.MuxBindings:     (*picker).muxBindings,
 }
 
 func (p *picker) dispatch(a keys.Action) bool {

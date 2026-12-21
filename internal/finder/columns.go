@@ -160,6 +160,7 @@ func (p *picker) columnEditor() {
 		{"Ctrl-U clear", ev{t: evCtrl, r: 'u'}}, {"Ctrl-R reset", ev{t: evCtrl, r: 'r'}},
 		{"Enter apply", ev{t: evEnter}}, {"Ctrl-C cancel", ev{t: evCtrlC}},
 	}}
+	defer menu.stopHold()
 	query, selected, notice := "", view.ColumnKey(p.Config, p.selCol), ""
 	for {
 		matches := colMatches(rows, query)

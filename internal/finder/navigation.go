@@ -1,12 +1,15 @@
 package finder
 
 import (
+	"cmp"
+	"maps"
 	"slices"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/retention"
+	"github.com/agentswitch-org/ax/internal/uistate"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -89,9 +92,46 @@ func (p *picker) chooseState() {
 	})
 }
 
+func (p *picker) chooseHost() {
+	hosts := p.machineNames()
+	if len(hosts) < 2 {
+		if p.hostFilter != "" || p.locations.hostFilter != "" {
+			p.hostFilter = ""
+			if p.locations.hostFilter != "" {
+				p.locations.hostFilter = ""
+				p.locations.rebuild()
+			}
+			p.recompute()
+		}
+		if len(hosts) == 1 {
+			p.flash("Only one host active (" + hosts[0] + ")")
+		} else {
+			p.flash("Only one host active (local)")
+		}
+		return
+	}
+	values := make([]string, 0, len(hosts)+1)
+	labels := make([]string, 0, len(hosts)+1)
+	values = append(values, "")
+	labels = append(labels, "All")
+	for _, h := range hosts {
+		values = append(values, h)
+		labels = append(labels, h)
+	}
+	current := cmp.Or(p.hostFilter, "All")
+	p.cycleView("Host", labels, current, p.cycleKeys(keys.Machines), func(p *picker, i int) {
+		p.hostFilter = values[i]
+		if p.locations.hostFilter != p.hostFilter {
+			p.locations.hostFilter = p.hostFilter
+			p.locations.rebuild()
+		}
+	})
+}
+
 func groupLabel(group string) string {
+	group = uistate.CanonicalGroupBy(group)
 	switch group {
-	case "", "none":
+	case "":
 		return "None"
 	case "host":
 		return "Host"
@@ -100,13 +140,25 @@ func groupLabel(group string) string {
 	case "harness":
 		return "Harness"
 	case "location":
-		return "Location"
+		return "Target"
 	case "model":
 		return "Model"
 	case "run":
 		return "Run"
 	case "state":
 		return "State"
+	case "status":
+		return "Status"
+	case "lifecycle":
+		return "Lifecycle"
+	case "activity":
+		return "Activity"
+	case "effort":
+		return "Effort"
+	case "yolo":
+		return "YOLO"
+	case "archived":
+		return "Archived"
 	default:
 		return "Tag: " + strings.TrimPrefix(group, "tag:")
 	}
@@ -137,9 +189,27 @@ func (p *picker) cycleKeys(actions ...keys.Action) []string {
 	return bindings
 }
 
+func (p *picker) previewCopy() picker {
+	preview := *p
+	preview.collapsed = maps.Clone(p.collapsed)
+	preview.marks = maps.Clone(p.marks)
+	preview.locations.activity = nil // summarize rebuilds this map in place
+	preview.locations.marks = maps.Clone(p.locations.marks)
+	preview.locations.collapsed = maps.Clone(p.locations.collapsed)
+	preview.locations.agents = maps.Clone(p.locations.agents)
+	preview.locations.childCounts = maps.Clone(p.locations.childCounts)
+	preview.locations.groupCounts = maps.Clone(p.locations.groupCounts)
+	preview.locations.rows = slices.Clone(p.locations.rows)
+	preview.locations.visible = slices.Clone(p.locations.visible)
+	return preview
+}
+
 // The opening key is the first toggle. Preview each toggle against the original
 // picker so cycling through an empty view can't lose the selected Session.
 func (p *picker) cycleView(title string, labels []string, current string, bindings []string, set func(*picker, int)) bool {
+	if len(labels) == 0 {
+		return false
+	}
 	apply := func(i int) bool {
 		if i < 0 {
 			return false
@@ -155,10 +225,10 @@ func (p *picker) cycleView(title string, labels []string, current string, bindin
 	query, matches := "", labels
 	active := (slices.Index(labels, current) + 1) % len(labels)
 	menu := &menuState{filter: filterNormal, cycleKeys: bindings, cursor: active}
+	defer menu.stopHold()
 	var preview picker
 	show := func() {
-		preview = *p
-		preview.locations.activity = nil // summarize rebuilds this map in place
+		preview = p.previewCopy()
 		set(&preview, active)
 		preview.recompute()
 	}

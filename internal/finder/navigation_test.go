@@ -36,6 +36,13 @@ func TestDefaultViewHidesDelegationButKeepsForks(t *testing.T) {
 	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork"}) || p.stateLabel() != "All" {
 		t.Fatalf("reset did not restore default view: %v", got)
 	}
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	p.sc = &screen{out: out, cols: 120, rows: 24, events: make(chan ev, 2)}
+	p.sc.events <- ev{t: evEsc}
 	p.cycleNavControl("state")
 	if p.stateLabel() != "Live" {
 		t.Fatalf("mouse state cycle did not advance to Live: %s", p.stateLabel())
@@ -398,7 +405,8 @@ func TestGroupHotkeyCyclesAndSearches(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "one", Labels: []string{"build=abc"}}}}, nil)
 	p.groupBy, p.collapsed["old"] = "run", true
-	runViewKeys(t, p, "b", "b", "esc")
+	// newTestPicker enables the "status" column, so cycling from "run" visits "state", "status", then "tag:build".
+	runViewKeys(t, p, "b", "b", "b", "esc")
 	if p.groupBy != "tag:build" || loadPrefs().groupBy() != p.groupBy || len(p.collapsed) != 0 {
 		t.Fatalf("group=%q prefs=%+v folds=%v", p.groupBy, loadPrefs(), p.collapsed)
 	}

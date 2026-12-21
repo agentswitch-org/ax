@@ -223,6 +223,7 @@ func TestFilteredLocationCreation(t *testing.T) {
 	for _, tc := range []struct{ backend, noun string }{
 		{"herdr", "workspace"}, {"herdr-app", "space"}, {"tmux", "tmux session"},
 	} {
+		p.sc.events <- ev{t: evEsc}
 		p.handle(ev{t: evRune, r: 'X'})
 		for _, row := range []locationRow{{}, {liveOnly: true}} {
 			p.chooseLocation(row)
@@ -674,6 +675,7 @@ func TestLocationsGroupCyclesOnMultiMux(t *testing.T) {
 	if p.locations.groupBy != "" {
 		t.Fatalf("initial location groupBy=%q", p.locations.groupBy)
 	}
+	p.sc.events <- ev{t: evEsc}
 	p.handle(ev{t: evRune, r: 'b'})
 	if p.locations.groupBy != "mux" {
 		t.Fatalf("b in Locations did not group by mux: %q", p.locations.groupBy)
@@ -687,6 +689,7 @@ func TestLocationsGroupCyclesOnMultiMux(t *testing.T) {
 	if !hasHeader {
 		t.Fatalf("expected mux section headers in visible locations: %+v", p.locations.visible)
 	}
+	p.sc.events <- ev{t: evEsc}
 	p.handle(ev{t: evRune, r: 'b'})
 	if p.locations.groupBy != "" {
 		t.Fatalf("second b did not cycle back to None: %q", p.locations.groupBy)
@@ -1074,6 +1077,7 @@ func TestMuxHeaderCountsLiveOwnersWhileBrowsingHistory(t *testing.T) {
 	if header := view.StripANSI(p.navbar()); strings.Contains(header, "tmux +") || !strings.Contains(header, "Mux: tmux") {
 		t.Errorf("only tmux is active: %q", header)
 	}
+	p.sc.events <- ev{t: evEsc}
 	p.handle(ev{t: evRune, r: 'X'})
 	if l.muxFilter != "herdr" || len(l.visible) != 5 || l.visible[3].Location != offline || !l.visible[3].closed {
 		t.Fatalf("offline history not browsable: %q %+v", l.muxFilter, l.visible)
@@ -1126,6 +1130,7 @@ func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
 	}
 
 	// Press X in Locations: cycles all -> herdr-app.
+	p.sc.events <- ev{t: evEsc}
 	p.handle(ev{t: evRune, r: 'X'})
 	if p.locations.muxFilter != "herdr-app" {
 		t.Fatalf("first X in Locations: muxFilter = %q, want herdr-app", p.locations.muxFilter)
@@ -1144,6 +1149,7 @@ func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
 
 	// Unfocus Locations (Sessions focus) and press X: cycles herdr-app -> tmux.
 	p.locations.focused = false
+	p.sc.events <- ev{t: evEsc}
 	p.handle(ev{t: evRune, r: 'X'})
 	if p.locations.muxFilter != "tmux" {
 		t.Fatalf("second X in Sessions: muxFilter = %q, want tmux", p.locations.muxFilter)
@@ -1171,12 +1177,14 @@ func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
 	if ctrl := p.navControlAt(view.Width(plainNav[:at]) + 2); ctrl != "mux" {
 		t.Fatalf("navControlAt = %q, want mux", ctrl)
 	}
+	p.sc.events <- ev{t: evEsc}
 	p.cycleNavControl("mux")
 	if p.locations.muxFilter != "" {
 		t.Fatalf("third cycle: muxFilter = %q, want empty", p.locations.muxFilter)
 	}
 
 	// Ctrl-r resets an active mux filter back to all.
+	p.sc.events <- ev{t: evEsc}
 	p.handle(ev{t: evRune, r: 'X'})
 	if p.locations.muxFilter == "" {
 		t.Fatal("expected muxFilter set before Ctrl-r")
@@ -1246,6 +1254,7 @@ func TestLocationsGroupByHostAndRemoteFiltering(t *testing.T) {
 		t.Fatalf("Locations toolbar missing Group: ↻ None:\n%s", frame)
 	}
 
+	p.sc.events <- ev{t: evEsc}
 	p.handle(ev{t: evRune, r: 'b'})
 	if p.locations.groupBy != "host" || p.locations.activeGroupBy() != "host" {
 		t.Fatalf("b in Locations did not group by host: groupBy=%q active=%q", p.locations.groupBy, p.locations.activeGroupBy())
@@ -1350,6 +1359,7 @@ func TestLocationsGroupByHostAccordionCollapse(t *testing.T) {
 	p.syncLocationPeers()
 	p.applyLocations(&inv, nil)
 	p.locations.focused = true
+	p.sc.events <- ev{t: evEsc}
 	p.handle(ev{t: evRune, r: 'b'})
 	if p.locations.activeGroupBy() != "host" {
 		t.Fatalf("expected host grouping, got %q", p.locations.activeGroupBy())

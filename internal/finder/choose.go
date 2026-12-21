@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/fuzzy"
@@ -130,6 +131,68 @@ type menuState struct {
 	hints       []menuControl
 	hintLine    string
 	hintArea    paneRect
+	holdKey     rune
+	holdUntil   time.Time
+	holdTimer   *time.Timer
+}
+
+func (m *menuState) holdTimerCh() <-chan time.Time {
+	if m.holdKey == 0 || m.holdTimer == nil {
+		return nil
+	}
+	return m.holdTimer.C
+}
+
+func (m *menuState) stopHold() {
+	m.holdKey = 0
+	if m.holdTimer != nil {
+		m.holdTimer.Stop()
+		m.holdTimer = nil
+	}
+}
+
+func (m *menuState) hasCycleKey(r rune) bool {
+	if !m.filter.navigating() {
+		return false
+	}
+	want := keys.NormKey(string(r))
+	for _, key := range m.cycleKeys {
+		if keys.NormKey(key) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *menuState) stepHoldKey(key rune, count int) bool {
+	if count <= 0 {
+		return false
+	}
+	prev := m.cursor
+	switch key {
+	case 'j':
+		m.cursor++
+	case 'k':
+		m.cursor--
+	default:
+		return false
+	}
+	m.cursor = clamp(m.cursor, 0, count-1)
+	return m.cursor != prev
+}
+
+func (m *menuState) handleHoldTick(count int, now time.Time) bool {
+	if m.holdKey == 0 || count <= 0 || !now.Before(m.holdUntil) {
+		m.stopHold()
+		return false
+	}
+	moved := m.stepHoldKey(m.holdKey, count)
+	if m.holdTimer == nil {
+		m.holdTimer = time.NewTimer(holdRepeatInterval)
+	} else {
+		m.holdTimer.Reset(holdRepeatInterval)
+	}
+	return moved
 }
 
 func (m *menuState) viewport(count, height int) int {
@@ -174,18 +237,56 @@ func (m *menuState) box(sc *screen, width int, heading, body []string, footer ..
 }
 
 func (m *menuState) next(sc *screen, count int, vim bool, activate ev) (ev, bool) {
-	e, ok := <-sc.events
-	if !ok || e.t == evEOF {
-		return ev{t: evCtrlC}, false
+	canHold := vim && sc != nil && sc.tsp && count > 0
+	if !canHold {
+		m.stopHold()
 	}
-	if e.t == evHold {
-		return e, true
+	for {
+		var (
+			e  ev
+			ok bool
+		)
+		select {
+		case e, ok = <-sc.events:
+		case <-m.holdTimerCh():
+			// Prioritize queued real input or hold-off over a concurrent tick.
+			select {
+			case e, ok = <-sc.events:
+			default:
+				key := m.holdKey
+				if m.handleHoldTick(count, time.Now()) {
+					return ev{t: evHold, r: key, holdOn: true}, true
+				}
+				continue
+			}
+		}
+		if !ok || e.t == evEOF {
+			m.stopHold()
+			return ev{t: evCtrlC}, false
+		}
+		if e.t == evHold {
+			if canHold && e.holdOn && (e.r == 'j' || e.r == 'k') && !m.hasCycleKey(e.r) {
+				if m.holdKey != e.r {
+					m.stopHold()
+					now := time.Now()
+					m.holdKey = e.r
+					m.holdUntil = now.Add(holdRepeatMaxDur)
+					m.handleHoldTick(count, now)
+				}
+			} else if !e.holdOn {
+				if e.r == 0 || m.holdKey == e.r {
+					m.stopHold()
+				}
+			}
+			return e, true
+		}
+		m.stopHold()
+		if sc.acceptResize(e) {
+			m.held = false
+			return e, true
+		}
+		return m.input(e, count, vim, activate)
 	}
-	if sc.acceptResize(e) {
-		m.held = false
-		return e, true
-	}
-	return m.input(e, count, vim, activate)
 }
 
 func (m *menuState) input(e ev, count int, vim bool, activate ev) (ev, bool) {
@@ -291,6 +392,7 @@ type chooseOptions struct {
 func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(string, []T, *menuState) []string, opts chooseOptions) (T, string, bool) {
 	query := ""
 	menu := &menuState{filter: initialFilterMode(opts.vim)}
+	defer menu.stopHold()
 	items := itemsFor(query)
 	for {
 		sc.render(render(query, items, menu))

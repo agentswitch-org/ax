@@ -1,8 +1,8 @@
 package uistate
 
 import (
-	"cmp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -60,11 +60,36 @@ type Patch struct {
 	Columns               *[]view.ColumnPreference `json:"columns,omitempty"`
 }
 
+// CanonicalGroupBy normalizes persisted or configured Session grouping keys
+// while keeping legacy keys ("location", "none") backward-compatible.
+func CanonicalGroupBy(raw string) string {
+	v := strings.TrimSpace(raw)
+	switch strings.ToLower(v) {
+	case "", "none":
+		return ""
+	case "win", "location":
+		return "location"
+	case "group", "run":
+		return "run"
+	case "host", "dir", "harness", "model", "state",
+		"status", "lifecycle", "activity", "effort", "yolo", "archived":
+		return strings.ToLower(v)
+	}
+	if tag, ok := strings.CutPrefix(v, "tag:"); ok && tag != "" {
+		return "tag:" + tag
+	}
+	return v
+}
+
 func (p Prefs) EffectiveGroupBy() string {
-	if p.GroupBy == "none" {
+	v := strings.TrimSpace(p.GroupBy)
+	if strings.EqualFold(v, "none") {
 		return ""
 	}
-	return cmp.Or(p.GroupBy, "dir")
+	if v == "" {
+		return "dir"
+	}
+	return CanonicalGroupBy(v)
 }
 
 func (p Prefs) EffectiveLocationsGroupBy() string {
@@ -76,7 +101,7 @@ func (p Prefs) EffectiveLocationsGroupBy() string {
 
 func (p Prefs) CollapsedFor(groupBy string) map[string]bool {
 	set := map[string]bool{}
-	if p.EffectiveGroupBy() != groupBy {
+	if p.EffectiveGroupBy() != CanonicalGroupBy(groupBy) {
 		return set
 	}
 	for _, k := range p.Expanded {

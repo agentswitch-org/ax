@@ -3038,6 +3038,9 @@ func (s *Service) UpdateUIPrefs(ctx context.Context, patch uistate.Patch) (uista
 		if strings.ContainsAny(v, "\x00\r\n") {
 			return uistate.Prefs{}, fmt.Errorf("%w: invalid groupBy", ErrInvalidInput)
 		}
+		if v != "" {
+			v = cmp.Or(uistate.CanonicalGroupBy(v), "none")
+		}
 		patch.GroupBy = &v
 	}
 	if patch.SortCol != nil {
