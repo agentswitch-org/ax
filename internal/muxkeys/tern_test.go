@@ -25,7 +25,14 @@ func TestTernImportAndReapply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for key, want := range map[string]string{"ctrl+s>a": "plugin.agentswitch.pick", "ctrl+s>shift+a": "plugin.agentswitch.new", "ctrl+s>-": "split_down", "ctrl+s>space>s>shift+n": "new_session", "ctrl+s>space>w>c": "new_tab", "ctrl+left": "navigator C-Left L", "ctrl+s>1": "goto_tab:1"} {
+	for key, want := range map[string]string{
+		"ctrl+s>a": "plugin.agentswitch.pick", "ctrl+s>shift+a": "plugin.agentswitch.new",
+		"ctrl+s>-": "split_down", "ctrl+s>space>s>shift+n": "new_session", "ctrl+s>space>w>c": "new_tab",
+		"ctrl+s>space>p>r>h": "resize_split:left", "ctrl+s>space>p>r>j": "resize_split:down",
+		"ctrl+s>space>p>r>k": "resize_split:up", "ctrl+s>space>p>r>l": "resize_split:right",
+		"ctrl+s>space>p>r>shift+h": "resize_split:left", "ctrl+s>space>p>r>shift+l": "resize_split:right",
+		"ctrl+left": "navigator C-Left L", "ctrl+s>1": "goto_tab:1",
+	} {
 		if got := cfg.tern.Keys[key]; got != want {
 			t.Errorf("%s -> %q, want %q", key, got, want)
 		}

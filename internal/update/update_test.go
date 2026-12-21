@@ -526,3 +526,31 @@ func TestUpdatePolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestRunRepeatedHostFlags(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("offline = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", cfgPath)
+	t.Setenv("XDG_STATE_HOME", dir)
+
+	// Invalid second --host must still fail with exit 2.
+	if code := Run([]string{"--host", "good", "--host", "--bad", "--check"}, io.Discard, io.Discard); code != 2 {
+		t.Fatalf("invalid repeated --host exited %d, want 2", code)
+	}
+	// Multiple valid --host flags execute in batch mode and deduplicate repeats.
+	var out bytes.Buffer
+	code := Run([]string{"--host", "alpha", "--host", "beta", "--host", "alpha", "--check", "--json"}, &out, io.Discard)
+	if code != 1 {
+		t.Fatalf("offline repeated --host exited %d, want 1; out=%s", code, out.String())
+	}
+	var batch batchResult
+	if err := json.Unmarshal(out.Bytes(), &batch); err != nil {
+		t.Fatalf("decode batchResult: %v; raw=%s", err, out.String())
+	}
+	if len(batch.Results) != 2 || batch.Results[0].Host != "alpha" || batch.Results[1].Host != "beta" {
+		t.Fatalf("unexpected batch results: %+v", batch.Results)
+	}
+}

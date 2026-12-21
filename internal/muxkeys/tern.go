@@ -198,17 +198,36 @@ func applyTern(h History, launcher bool) error {
 			}
 		}
 		cfg.Command = shell.QuotePosix(exe)
+		addKey := func(key, action string) error {
+			for other, prev := range cfg.Keys {
+				if (other == key && prev != action) || strings.HasPrefix(key, other+">") || strings.HasPrefix(other, key+">") {
+					return fmt.Errorf("conflicting Tern shortcuts %s and %s", key, other)
+				}
+			}
+			cfg.Keys[key] = action
+			return nil
+		}
 		for _, g := range h.installable("tern") {
 			key, action := ternBinding(h.Prefix, g)
 			if key == "" {
 				return nil, nil, fmt.Errorf("invalid Tern binding %s", g.Label(h.Prefix))
 			}
-			for other, prev := range cfg.Keys {
-				if (other == key && prev != action) || strings.HasPrefix(key, other+">") || strings.HasPrefix(other, key+">") {
-					return nil, nil, fmt.Errorf("conflicting Tern shortcuts %s and %s", key, other)
+			if err := addKey(key, action); err != nil {
+				return nil, nil, err
+			}
+			if g.Binding.Action == "which-key creation menu" && g.Steps == "s N" {
+				base := strings.TrimSuffix(key, ">s>shift+n")
+				for suffix, act := range map[string]string{
+					">p>r>h": "resize_split:left", ">p>r>j": "resize_split:down",
+					">p>r>k": "resize_split:up", ">p>r>l": "resize_split:right",
+					">p>r>shift+h": "resize_split:left", ">p>r>shift+j": "resize_split:down",
+					">p>r>shift+k": "resize_split:up", ">p>r>shift+l": "resize_split:right",
+				} {
+					if err := addKey(base+suffix, act); err != nil {
+						return nil, nil, err
+					}
 				}
 			}
-			cfg.Keys[key] = action
 		}
 		next, err := cfg.render()
 		return next, ownership{"window": {After: digest(string(next))}}, err

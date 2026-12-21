@@ -2,6 +2,7 @@ package update
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,7 +21,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = `ax update [--check | --rollback] [--host NAME | --all-hosts | --all] [--json]
+const usage = `ax update [--check | --rollback] [--host NAME... | --all-hosts | --all] [--json]
           [--version vX.Y.Z] [--require-attestation]
 ax update --channel canary --check [--json]
 
@@ -37,10 +38,19 @@ const timeout = 2 * time.Minute
 
 type options struct {
 	host, channel, tag                       string
+	hosts                                    []string
 	check, rollback, json, attest, automatic bool
 	all, allHosts                            bool
 	progress                                 io.Writer
 	cache                                    map[string][]byte
+}
+
+type hostList []string
+
+func (h *hostList) String() string { return strings.Join(*h, ",") }
+func (h *hostList) Set(v string) error {
+	*h = append(*h, v)
+	return nil
 }
 
 func (o options) report(format string, args ...any) {
@@ -65,10 +75,11 @@ type batchResult struct {
 
 func Run(args []string, stdout, stderr io.Writer) int {
 	var opt options
+	var rawHosts hostList
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
-	fs.StringVar(&opt.host, "host", "", "")
+	fs.Var(&rawHosts, "host", "")
 	fs.BoolVar(&opt.allHosts, "all-hosts", false, "")
 	fs.BoolVar(&opt.all, "all", false, "")
 	fs.StringVar(&opt.channel, "channel", "stable", "")
@@ -85,13 +96,23 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	invalid := false
-	hostSet := false
+	hostSet := len(rawHosts) > 0
+	seen := map[string]bool{}
+	for _, h := range rawHosts {
+		if strings.TrimSpace(h) == "" || strings.HasPrefix(h, "-") || hosts.ValidateName(h) != nil {
+			invalid = true
+			continue
+		}
+		if !seen[h] {
+			seen[h] = true
+			opt.hosts = append(opt.hosts, h)
+		}
+	}
+	if len(opt.hosts) == 1 {
+		opt.host = opt.hosts[0]
+	}
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "host":
-			hostSet = true
-			invalid = invalid || strings.TrimSpace(opt.host) == "" || strings.HasPrefix(opt.host, "-") || hosts.ValidateName(opt.host) != nil
-		case "version":
+		if f.Name == "version" {
 			invalid = invalid || !stable(opt.tag)
 		}
 	})
@@ -123,7 +144,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if !opt.json {
 		opt.progress = stderr
 	}
-	if opt.all || opt.allHosts {
+	if opt.all || opt.allHosts || len(opt.hosts) > 1 {
 		return runBatch(client, cfg, opt, stdout, stderr)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -154,11 +175,15 @@ func emitSingleResult(opt options, r result, err error, stdout, stderr io.Writer
 
 func runBatch(client *http.Client, cfg config.Config, opt options, stdout, stderr io.Writer) int {
 	var targets []string
-	if opt.all {
-		targets = append(targets, "")
-	}
-	for _, h := range configuredSSHHosts(cfg) {
-		targets = append(targets, h.Name)
+	if len(opt.hosts) > 1 {
+		targets = append(targets, opt.hosts...)
+	} else {
+		if opt.all {
+			targets = append(targets, "")
+		}
+		for _, h := range configuredSSHHosts(cfg) {
+			targets = append(targets, h.Name)
+		}
 	}
 	if len(targets) == 0 {
 		err := errors.New("no configured SSH hosts found in config.toml")
@@ -213,7 +238,7 @@ func runBatch(client *http.Client, cfg config.Config, opt options, stdout, stder
 func offline(cfg config.Config) bool { return cfg.Offline || os.Getenv("AX_OFFLINE") != "" }
 
 func run(ctx context.Context, client *http.Client, cfg config.Config, opt options) (r result, err error) {
-	r = result{Host: "local", Channel: opt.channel}
+	r = result{Host: cmp.Or(opt.host, "local"), Channel: opt.channel}
 	if offline(cfg) && (!opt.rollback || opt.host != "") {
 		return r, errors.New("offline mode is on; no network request made")
 	}
