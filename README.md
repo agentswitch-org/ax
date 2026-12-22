@@ -102,6 +102,7 @@ ax attach <id>                    # Focus a live pane or resume a stopped Sessio
 ax attach <host>/<id>             # Attach to a Session on a configured SSH host
 ax permissions <id> on            # Toggle YOLO mode locally or on a remote host
 ax convert <id> --to pi           # Convert conversation history to another harness
+ax backup browse                  # Open the Session Backup Explorer (W in the picker)
 ax serve                          # Start the optional Web/Mobile companion & HTTP API
 ax mcp                            # Expose AgentSwitch tools over Model Context Protocol (stdio)
 ```
@@ -146,6 +147,7 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive in
 | `p` | Show or hide live non-agent mux panes (shells, editors, tools) |
 | `R` | Rename the focused Session on its own host, including a configured remote host |
 | `v`, `V`, `T`, `D`, `x` | Visual range, mark row, tag local Sessions, archive, stop |
+| `W` | Open the [Backup Explorer](#session-backups) |
 | `?`, `q` | Searchable help menu; quit |
 
 To copy without opening the picker, use `Ctrl-s` then `y` in Tern (or **AgentSwitch: Copy Session ID** in the command palette), or prefix then `y` with `integrations/tmux/ax.tmux`. Both fall back to the last opened Session when the current pane is a shell.
@@ -197,6 +199,31 @@ shell = "posix"
 - `ax new` verifies remote connectivity and browses directories on the target machine before launching.
 - Set `mux = "tmux"` in the **remote** host's config to keep resumed Sessions persistent across SSH disconnects; `ax attach devbox/<id>` reconnects to the exact remote pane and forwards viewport resizes cleanly.
 
+### Session Backups
+
+Since v0.10.0, `ax backup` saves local Session history from all seven built-in harnesses, including archived Sessions. It does **not** copy project files or running processes. Backups are manual. **AX does not encrypt `.axbak` files**: transcripts, tool output and native history can contain secrets. Choose private storage and keep a protected copy off the machine.
+
+```sh
+ax backup create --to ~/ax-backups
+ax backup list --from ~/ax-backups
+```
+
+Replace `FILE.axbak` with the listed filename and `ID` with a Session ID from `inspect`. Use a trusted archive. Stop if creation reports omissions or verification fails.
+
+```sh
+ax backup verify FILE.axbak --from ~/ax-backups
+ax backup inspect FILE.axbak --from ~/ax-backups --json
+ax backup restore FILE.axbak --from ~/ax-backups --session ID --dry-run
+```
+
+Review the destination, skips and errors before removing `--dry-run`. Existing IDs are skipped by default. Use `--on-conflict fork` to keep both copies. Restore linked children with their parent.
+
+- **Terminal:** press `W` or run `ax backup browse ~/ax-backups`. In the file list, `v` verifies and `Enter` opens an archive. In the Session list, `p` previews; **`Enter` restores**.
+- **Desktop Web:** click **Session Backups** next to Settings or press `W`. **Mobile:** from the Sessions list, open **View and Settings** (`…`) → **Session Backups**.
+- **Missing in the browser?** Add a named `[[backup]]` on the `ax serve` host, not an SSH peer. Stateless gateways (`mux = "none"`) hide backups and cannot restore locally. Read-only users can browse and verify, not create or restore.
+
+See the [backup reference](https://agentswitch.org/manual.html#session-backups) for configuration, SFTP and S3, incremental backups, media limits and recovery options.
+
 ### Session Conversion
 
 Convert a conversation's active branch (messages, tool calls, and results) into another harness's native store without modifying the original:
@@ -245,6 +272,7 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 | `popup_vim = false` | Disable Vim modes in filterable popups |
 | `node_id = "my-workstation"` | Optional explicit node UUID/ID for SSH mesh self-loop and alias deduplication |
 | `offline = true` | Disable model catalog downloads and network updates |
+| `[[backup]]` | Name a backup directory or URI with `name` and `uri`; required for Web and mobile backups |
 | `[server]` / `[server.sso]` | Defaults, password accounts, trusted proxy headers, or OIDC PKCE for `ax serve` |
 
 ### Try Tern on macOS

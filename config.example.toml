@@ -40,19 +40,19 @@ mux_binding_history = true
 # transport = "ssh homelab"
 # shell = "posix"
 
-# Optional dumb session backup locations (`ax backup` and the Backup Explorer, key `W`).
-# Supported URIs: local path, file:///path, s3://bucket/prefix, sftp://[user@]host[:port]/path.
+# Optional Session backups (W in the picker, or ax backup browse).
+# A named store enables Session Backups on Web and mobile unless mux = "none".
+# No automatic backups. Protect the directory: AX does not encrypt archives.
 # [[backup]]
-# name = "space-ssd"
-# uri = "sftp://space/mnt/ssds/ax-backups"
+# name = "local"
+# uri = "~/ax-backups"
 #
-# [[backup]]
-# name = "team-s3"
-# uri = "s3://my-org-ax-backups/workstations"
+# Other URI forms: file:///path, sftp://[user@]host[:port]/path, s3://bucket/prefix.
+# Optional S3 settings in the same [[backup]] table:
 # region = "us-east-1"
-# # endpoint = "https://s3.lab.internal"   # S3-compatible (MinIO, Garage, R2, B2)
-# # path_style = true
-# # profile = "default"
+# endpoint = "https://s3.example.com"
+# path_style = true
+# profile = "default"
 
 # Optional HTTP/SSE API and offline Web/Mobile companion (`ax serve`).
 # [server]

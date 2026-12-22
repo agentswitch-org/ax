@@ -1,4 +1,4 @@
-.TH ax 1 "2026-12-15" "AgentSwitch" "User Commands"
+.TH ax 1 "2026-12-22" "AgentSwitch" "User Commands"
 .SH NAME
 ax \- Layer 3 session control plane for command-line coding agents
 .SH SYNOPSIS
@@ -86,6 +86,45 @@ transcripts.
 .TP
 .BI "ax archive" " [--force] [HOST/]ID... / " "ax unarchive" " [HOST/]ID..."
 Hide or restore Sessions in default views without stopping running processes.
+.TP
+.BI "ax backup create" " [--to STORE] [--changed] [--session ID] [--exclude-archived]"
+Save local Session history, including archived Sessions by default, to an
+unencrypted .axbak file. Protect it like the original transcripts.
+STORE is a directory, file://, sftp:// or s3:// URI, or a configured
+.B [[backup]]
+name. With exactly one configured store, its name is optional.
+.B --changed
+skips unchanged Sessions on subsequent incremental runs. Keep older archives.
+.TP
+.BI "ax backup list" " [--from STORE] [--merged]"
+List archives, or the latest backed-up copy of each Session with
+.BR --merged .
+.TP
+.BI "ax backup browse" " [STORE]"
+Open the Backup Explorer (also
+.B W
+in the picker). Enter opens an archive but restores from the Session list.
+Use
+.B p
+to preview a Session instead.
+.TP
+.BI "ax backup verify" " FILE [--from STORE]"
+Check the manifest and Session digests. Stop on errors or reported omissions.
+.TP
+.BI "ax backup inspect" " FILE [--from STORE] [--session ID] [--json]"
+List Sessions in an archive or display one conversation.
+.TP
+.BI "ax backup restore" " FILE [--from STORE] (--session ID | --all) [--dry-run]"
+Restore to local harness stores, not project files or running processes.
+Start with
+.B --dry-run
+to check the plan. Select linked children with their parent.
+Existing IDs are skipped by default;
+.B --on-conflict fork
+keeps both copies. Overwrite refuses active Sessions.
+See
+.B ax backup --help
+for other selectors, directory remapping and conversion options.
 .TP
 .BI "ax kill" " [HOST/]ID..."
 Stop a running Session process and close its pane.
@@ -204,6 +243,7 @@ Select a stable release tag for updates. Does not permit downgrades.
 .I ~/.config/ax/config.toml
 User configuration (harnesses, multiplexers, columns,
 .BR [[host]] ,
+.BR [[backup]] ,
 and
 .B [server]
 settings).
