@@ -1,0 +1,225 @@
+package service
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/creack/pty"
+)
+
+func TestTernOMPJournalFD(t *testing.T) {
+	binary, err := os.Stat("/bin/cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := binary.Sys().(*syscall.Stat_t)
+	header := "p123\x00\n"
+	text := fmt.Sprintf("ftxt\x00a \x00D%#x\x00i%d\x00n/bin/cat\x00\n", stat.Dev, stat.Ino)
+	write := "f57\x00aw\x00D0x1000011\x00i567\x00n/work/session.jsonl\x00\n"
+	read := strings.Replace(write, "aw", "ar", 1)
+	const file = "/work/session.jsonl"
+	if fd, ok := parseJournalFD(header+text+read+write, 123, file, binary); !ok || fd.ino != 567 || fd.dev != 0x1000011 {
+		t.Fatalf("missing writer: %+v", fd)
+	}
+	for name, data := range map[string]string{
+		"wrong pid":       "p1234\x00\n" + text + write,
+		"wrong image":     header + write,
+		"readonly":        header + text + read,
+		"different path":  header + text + strings.Replace(write, file, "/other"+file, 1),
+		"ambiguous":       header + text + write + strings.Replace(write, file, "/new.jsonl", 1),
+		"other process":   header + text + "p42\x00\n" + write,
+		"cross fd":        header + text + "f8\x00aw\x00n/other\x00\n" + read,
+		"injected fields": header + text + "f9\x00ar\x00n/foo\nf57\naw\nn" + file + "\x00\n",
+		"truncated":       header + text + strings.TrimSuffix(write, "\n"),
+	} {
+		if _, ok := parseJournalFD(data, 123, file, binary); ok {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
+const ternJournalCLI = `#!/bin/sh
+set -eu
+[ "$TERN_DAEMON_SOCKET" = "$HOME/d.sock" ] && [ "$TERN_PANE_SOCKET" = "$HOME/d.sock" ] || exit 1
+if [ "$1" = inspect ]; then
+  printf '{"panes":[{"pane":3,"working":true,"omp_session_file":"%s"}]}\n' "$REPORT"
+  exit
+fi
+[ "$2" = --window ] && [ "$3" = '' ] || exit 2
+case "$1" in
+  ls) echo '{"sessions":[{"id":1,"tabs":[{"id":2,"blocks":[{"id":3,"live":true}]}]}],"detached":[]}';;
+  process) [ "$5" = 3 ]; printf '{"pane":3,"group":%s,"foreground":{"pid":%s}}\n' "$FG" "$FG";;
+  capture) echo 'native screen';;
+  *) exit 3;;
+esac
+`
+
+func TestTernOMPSavedSessionAndTurns(t *testing.T) {
+	if os.Getenv("AX_JOURNAL_TEST_CHILD") == "1" {
+		// Keep the inherited fd open in a non-platform binary: SIP can hide
+		// the process arguments of Apple's executables from the mux.
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	root, err := os.MkdirTemp("/private/tmp", "ax-journal-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(root)
+	for _, key := range []string{"HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "PATH"} {
+		t.Setenv(key, root)
+	}
+	t.Setenv("AX_CONFIG", filepath.Join(root, "ax.toml"))
+	t.Setenv("AX_ORIGIN_TERN_PANE", "")
+	t.Setenv("TERN_PANE", "3")
+	t.Setenv("TERM_PROGRAM", "tern")
+	t.Setenv("TERN_WINDOW_KEY", "")
+	t.Setenv("TERN_EXE", filepath.Join(root, "tern"))
+	t.Setenv("TERN_PANE_SOCKET", filepath.Join(root, "d.sock"))
+	ln, err := net.Listen("unix", os.Getenv("TERN_PANE_SOCKET"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.WriteFile(os.Getenv("TERN_EXE"), []byte(ternJournalCLI), 0700))
+	managed := filepath.Join(root, "omp")
+	bin := filepath.Join(managed, "bin", "omp")
+	versions := filepath.Join(managed, "versions")
+	must(os.MkdirAll(filepath.Dir(bin), 0700))
+	must(os.MkdirAll(versions, 0700))
+	// A real foreground process with a writable descriptor, but no agent,
+	// network, user Sessions, extension, or permission to send input.
+	exe, err := os.Executable()
+	must(err)
+	old := filepath.Join(versions, "19.8.8")
+	must(exec.Command("/bin/cp", "-c", exe, old).Run())
+	must(os.Symlink(old, bin))
+	standalone := filepath.Join(root, "standalone")
+	must(os.Mkdir(standalone, 0700))
+	must(os.Symlink("/bin/cat", filepath.Join(standalone, "omp")))
+	t.Setenv("PATH", standalone)
+	const id = "10000000-0000-4000-8000-000000000051"
+	file := filepath.Join(root, "renamed.jsonl")
+	var data strings.Builder
+	fmt.Fprintf(&data, "{\"type\":\"title\",\"title\":\"Journal\"}\n{\"type\":\"session\",\"version\":3,\"id\":%q}\n", id)
+	for i := range 90 {
+		fmt.Fprintf(&data, "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"question %d\"}}\n", i)
+	}
+	data.WriteString(`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"read","arguments":{"path":"input"}}]}}
+{"type":"message","message":{"role":"toolResult","toolCallId":"call","content":"private result"}}
+{"type":"message","message":{"role":"assistant","content":"saved answer"}}
+`)
+	must(os.WriteFile(file, []byte(data.String()), 0600))
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0)
+	must(err)
+	cmd := exec.CommandContext(t.Context(), bin, "-test.run=^TestTernOMPSavedSessionAndTurns$")
+	cmd.Env = append(os.Environ(), "AX_JOURNAL_TEST_CHILD=1")
+	cmd.ExtraFiles = []*os.File{f}
+	terminal, err := pty.Start(cmd)
+	f.Close()
+	must(err)
+	defer func() {
+		terminal.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+	must(os.Remove(bin))
+	must(os.WriteFile(filepath.Join(versions, "19.8.9"), []byte("new version"), 0700))
+	must(os.Symlink(filepath.Join(versions, "19.8.9"), bin))
+	for _, name := range []string{"19.8.8-dev", "19.8", "omp", "../19.8.8"} {
+		if ternOMPExecutable(managed, bin, name) != nil {
+			t.Fatalf("accepted non-stock executable %q", name)
+		}
+	}
+	if ternOMPExecutable(managed, filepath.Join(standalone, "omp"), "19.8.8") != nil {
+		t.Fatal("accepted unrelated launch path with the same executable name")
+	}
+	t.Setenv("FG", strconv.Itoa(cmd.Process.Pid))
+	t.Setenv("REPORT", file)
+	cfg := config.Default()
+	m := mux.New("tern")
+	rows, _, inv, err := adopt.Discover(m, nil, cfg.HarnessNames())
+	must(err)
+	if len(rows) != 1 || !adopt.IsNativeID(rows[0].ID) {
+		t.Fatalf("missing native row: %+v, panes: %+v", rows, inv.Panes)
+	}
+	key := rows[0].ID
+	pane := inv.LiveSessions[key]
+	saved := session.Session{Details: session.Details{ID: id, Harness: "omp", Name: "indexed name"}, Format: "omp", File: file}
+	indexed := []session.Session{saved}
+	if got, working, ok := ternOMPSavedSession(t.Context(), m, pane, indexed); !ok || !working || got.ID != id || got.File != file || got.Name != saved.Name {
+		t.Fatalf("missed managed previous version: %+v working=%v ok=%v", got, working, ok)
+	}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session { return indexed }})
+	text, status, err := svc.ReadTurns(t.Context(), key, 24, false, true)
+	must(err)
+	if len(text) != 24 || text[0].Text != "question 67" || text[23].Role != "assistant" || text[23].Text != "saved answer" || !status.Empty() {
+		t.Fatalf("wrong text history: %+v", text)
+	}
+	turns, _, err := svc.ReadTurnsWithOptions(t.Context(), key, TurnOptions{Limit: 80, IncludeTools: true, TraceSummary: true})
+	must(err)
+	if len(turns) != 80 || turns[0].Text != "question 12" || turns[78].Role != "trace" || len(turns[78].Trace) != 1 || turns[78].Trace[0].Name != "read" || turns[78].Trace[0].Output != "" || turns[79].Text != "saved answer" {
+		t.Fatalf("wrong summarized history: %+v", turns)
+	}
+	if svc.CanonicalSessionKey(key) != key || pane.SessionVerified || pane.SessionID != "" {
+		t.Fatal("read granted a Session binding")
+	}
+	if _, err := svc.OpenSessionMedia(t.Context(), key, "history.png"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pane acquired media authority: %v", err)
+	}
+	fallback := func() {
+		t.Helper()
+		got, err := svc.Turns(t.Context(), key, 24, false)
+		if err != nil || len(got) != 1 || got[0].Role != "screen" || got[0].Text != "native screen" {
+			t.Fatalf("expected original screen fallback: %+v %v", got, err)
+		}
+	}
+	t.Setenv("REPORT", filepath.Join(root, id+".jsonl"))
+	fallback()
+	t.Setenv("REPORT", file)
+	indexed[0].ID = "stale-index"
+	fallback()
+	indexed[0] = saved
+	for _, key := range []string{"REPORT", "FG"} {
+		orig := os.Getenv(key)
+		_, _, ok := withTernOMPJournal(t.Context(), m, pane, func() []session.Session { return indexed }, func(session.Session) {
+			t.Setenv(key, "1")
+		})
+		if ok || os.Getenv(key) == orig {
+			t.Fatalf("failed to discard a switch of %s during read", key)
+		}
+		t.Setenv(key, orig)
+	}
+	must(os.Rename(file, file+".old"))
+	must(os.WriteFile(file, []byte(data.String()), 0600))
+	fallback()
+	must(os.Rename(file+".old", file))
+	must(os.Chmod(old, 0777))
+	fallback()
+	must(os.Chmod(old, 0700))
+	must(os.Rename(old, old+".old"))
+	must(os.Symlink(old+".old", old))
+	fallback()
+	must(os.Remove(old))
+	must(os.WriteFile(old, []byte("replacement"), 0700))
+	fallback()
+}
