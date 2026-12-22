@@ -150,7 +150,7 @@ const screenEnter = "\x1b[0m\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[H\x1b[2J"
 const (
 	tspHello = "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"ax\"}\x1b\\"
 	tspOpen  = "\x1b_tsp;o;{\"id\":\"ax\",\"mode\":\"flow\"}\x1b\\"
-	tspFrame = "\x1b_tsp;f;{\"sf\":\"ax\",\"s\":1,\"ops\":[[\"add\",\"in\",\"ax\",null,{\"id\":\"in\",\"k\":\"input\",\"p\":{\"hidden\":true,\"text\":\"\",\"hold\":[\"j\",\"k\",\"J\",\"K\"]}}],[\"focus\",\"in\"],[\"suspend\"]]}\x1b\\"
+	tspFrame = "\x1b_tsp;f;{\"sf\":\"ax\",\"s\":1,\"ops\":[[\"add\",\"in\",\"ax\",null,{\"id\":\"in\",\"k\":\"input\",\"p\":{\"hidden\":true,\"text\":\"\",\"hold\":[\"j\",\"k\",\"shift+j\",\"shift+k\"]}}],[\"focus\",\"in\"],[\"suspend\"]]}\x1b\\"
 	tspClose = "\x1b_tsp;x;{\"id\":\"ax\",\"keep\":false}\x1b\\"
 )
 
@@ -541,10 +541,17 @@ func parseTSPHold(raw []byte) (key rune, on bool, ok bool) {
 	if msg.Ev != "hold" || msg.SF != "ax" || msg.ID != "in" || msg.On == nil {
 		return 0, false, false
 	}
-	if len(msg.Key) != 1 || !strings.Contains("jkJK", msg.Key) {
-		return 0, false, false
+	// Tern reports the registered chord name on both hold and release,
+	// unlike a tap, which arrives as the corresponding terminal rune.
+	switch msg.Key {
+	case "j", "k":
+		return rune(msg.Key[0]), *msg.On, true
+	case "shift+j":
+		return 'J', *msg.On, true
+	case "shift+k":
+		return 'K', *msg.On, true
 	}
-	return rune(msg.Key[0]), *msg.On, true
+	return 0, false, false
 }
 
 func emitAPC(out chan<- ev, stop <-chan struct{}, raw []byte) bool {

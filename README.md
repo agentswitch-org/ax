@@ -318,7 +318,7 @@ For Web and Mobile, `ax serve` and `ax connect` can discover a running local Ter
 
 **Open the picker.** Run `ax bindings launcher tern` for the launcher alone. Press `Ctrl-s` then `a`, or choose **AgentSwitch: Switch Session** in Tern’s command palette. **AgentSwitch: New Session** opens the creation flow. Both use a centered native floating pane over the current tab, even with splits. Invoking either again refocuses the open popup. If Tern cannot split or float the pane, the plugin opens a new tab instead. It remembers the source block in either case.
 
-In the plugin-launched picker, hold `j` or `k` to move through Sessions or Locations, including while selecting a range. Release to stop. Tern sends hold events in both the popup and the fallback tab. Running `ax` yourself uses normal terminal key repeat.
+In the plugin-launched picker, hold `j` or `k` to move through Sessions or Locations. While selecting a range with `v`, you can also hold `Shift+j` or `Shift+k`. Release to stop. Tern sends hold events in both the popup and the fallback tab. Running `ax` yourself uses normal terminal key repeat.
 
 **Import tmux shortcuts.** If AgentSwitch has recorded tmux bindings or can read your tmux configuration, use:
 
