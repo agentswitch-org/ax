@@ -43,14 +43,14 @@ func TestLoadAllCacheInvalidation(t *testing.T) {
 
 func TestSetArchivedRoundTrip(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	if err := SetArchived("s1", true); err != nil {
+	if err := SetArchived("s1", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	m := Load("s1")
 	if !m.Archived || m.ArchivedAt.IsZero() {
 		t.Fatalf("SetArchived(true) = %+v", m)
 	}
-	if err := SetArchived("s1", false); err != nil {
+	if err := SetArchived("s1", false, ""); err != nil {
 		t.Fatal(err)
 	}
 	m = Load("s1")

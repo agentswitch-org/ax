@@ -20,6 +20,8 @@ type Meta struct {
 	Labels       []string  `json:"labels,omitempty"`
 	Archived     bool      `json:"archived,omitempty"`
 	ArchivedAt   time.Time `json:"archived_at,omitzero"`
+	ArchiveEdit  time.Time `json:"archive_edit,omitzero"`
+	ArchiveOwner string    `json:"archive_owner,omitempty"`
 	RestoredFrom string    `json:"restored_from,omitempty"`
 	Updated      time.Time `json:"updated,omitempty"`
 }
@@ -203,15 +205,20 @@ func Update(id string, fn func(*Meta)) error {
 	})
 }
 
-func SetArchived(id string, archived bool) error {
-	return Update(id, func(m *Meta) {
-		if archived && !m.Archived {
-			m.ArchivedAt = time.Now()
-		} else if !archived {
-			m.ArchivedAt = time.Time{}
-		}
-		m.Archived = archived
-	})
+func SetArchived(id string, archived bool, owner string) error {
+	return Update(id, func(m *Meta) { m.SetArchive(archived, owner) })
+}
+
+// SetArchive records the last visibility edit independently of renames and
+// labels. A routed, not-yet-indexed Session can have both UUID and pane edits.
+func (m *Meta) SetArchive(archived bool, owner string) {
+	m.ArchiveEdit = time.Now().UTC()
+	if archived && (!m.Archived || m.ArchiveOwner != owner) {
+		m.ArchivedAt = m.ArchiveEdit
+	} else if !archived {
+		m.ArchivedAt = time.Time{}
+	}
+	m.Archived, m.ArchiveOwner = archived, owner
 }
 
 func invalidateLoadAll() {

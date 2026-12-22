@@ -126,7 +126,7 @@ var Defs = []Def{
 	{Visual, "session", "visual select: j and k extend, v marks the range", []string{"v"}},
 	{Label, "session", "tag or untag the selected sessions", []string{"T"}},
 	{Rename, "session", "rename the focused session", []string{"R"}},
-	{ToggleArchived, "session", "archive or unarchive the selected sessions", []string{"D"}},
+	{ToggleArchived, "session", "archive or unarchive immediately without stopping sessions", []string{"D"}},
 	{Move, "session", "move selected sessions to a target", []string{"M"}},
 	{ToggleClosed, "view", "show or hide closed Locations and their Session history", []string{"o"}},
 	{TogglePanes, "view", "show or hide live non-agent panes", []string{"p"}},

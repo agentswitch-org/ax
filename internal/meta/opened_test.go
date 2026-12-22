@@ -25,7 +25,7 @@ func TestOpenedSurvivesMetadataEdits(t *testing.T) {
 	if err := SaveOpened("chat", at); err != nil {
 		t.Fatal(err)
 	}
-	if err := SetArchived("chat", true); err != nil {
+	if err := SetArchived("chat", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := OpenedAt("chat"); !got.Equal(at) {

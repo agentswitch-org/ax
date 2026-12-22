@@ -58,6 +58,7 @@ type Session struct {
 	Isolated     bool
 	File         string
 	LivePane     string `json:"-"`
+	ArchiveOwner string `json:"-"` // scopes pane-only visibility, never a Session ID or routing credential
 	NonAgent     bool   `json:"-"` // live non-agent process pane (never an AX agent Session)
 	Process      string `json:"-"` // normalized foreground process name for NonAgent panes
 	Mux          string `json:"-"` // backend multiplexer name for NonAgent panes
@@ -372,16 +373,17 @@ func markPiSubagents(sessions []Session, parents map[string]string) {
 }
 
 func ApplyMetadata(sessions []Session) {
+	// Discovery already merged pane and routed metadata from one snapshot.
 	ids := make([]string, 0, len(sessions))
 	for _, s := range sessions {
-		if s.Host == "" && s.ID != "" {
+		if s.Host == "" && s.LivePane == "" && s.ID != "" {
 			ids = append(ids, s.ID)
 		}
 	}
 	md := meta.LoadForIDs(ids)
 	for i := range sessions {
 		s := &sessions[i]
-		if m, ok := md[s.ID]; ok && s.Host == "" {
+		if m, ok := md[s.ID]; ok && s.Host == "" && s.LivePane == "" {
 			s.ApplyMeta(m)
 		}
 	}
@@ -390,7 +392,9 @@ func ApplyMetadata(sessions []Session) {
 func (s *Session) ApplyMeta(m meta.Meta) {
 	s.Name, s.Group, s.Mode = cmp.Or(m.Name, s.Name), m.Group, m.Mode
 	s.Effort, s.Labels = cmp.Or(m.Effort, s.Effort), slices.Clone(m.Labels)
-	s.Archived, s.ArchivedAt = m.Archived, m.ArchivedAt
+	if m.ArchiveOwner == "" || m.ArchiveOwner == s.ArchiveOwner {
+		s.Archived, s.ArchivedAt = m.Archived, m.ArchivedAt
+	}
 }
 
 func inStore(s Session, h config.Harness, store config.Store) Session {

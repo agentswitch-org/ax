@@ -46,10 +46,8 @@ func (a App) setArchived(args []string, verb string, archived bool) {
 		}
 	}
 	known := make(map[string]session.Session, len(sessions))
-	wasArchived := make(map[string]bool, len(sessions))
 	for _, s := range sessions {
 		known[s.ID] = s
-		wasArchived[s.ID] = s.Archived
 	}
 	var liveIDs map[string]bool
 	if archived {
@@ -95,18 +93,17 @@ func (a App) setArchived(args []string, verb string, archived bool) {
 	var failed int
 	for _, raw := range ids {
 		id := resolveIDFromSessions(raw, sessions)
-		if _, exists := known[id]; !exists {
-			if archived || !meta.Load(id).Archived {
-				fmt.Fprintf(os.Stderr, "ax %s: no session %q\n", verb, raw)
-				failed++
-				continue
-			}
+		s, exists := known[id]
+		if !exists && (archived || !meta.Load(id).Archived) {
+			fmt.Fprintf(os.Stderr, "ax %s: no session %q\n", verb, raw)
+			failed++
+			continue
 		}
 		var err error
 		if archived {
-			err = archiveSession(id, force, liveIDs)
+			err = archiveSession(s, force, liveIDs)
 		} else {
-			err = meta.SetArchived(id, false)
+			err = meta.SetArchived(id, false, s.ArchiveOwner)
 		}
 		if errors.Is(err, errArchiveLive) {
 			fmt.Fprintf(os.Stderr, "ax archive: %s is live (use --force to archive anyway)\n", id)
@@ -117,7 +114,7 @@ func (a App) setArchived(args []string, verb string, archived bool) {
 			failed++
 			continue
 		}
-		if archived && wasArchived[id] {
+		if archived && s.Archived {
 			fmt.Printf("already archived %s\n", id)
 		} else {
 			fmt.Printf("%sd %s\n", verb, id)
@@ -128,9 +125,9 @@ func (a App) setArchived(args []string, verb string, archived bool) {
 	}
 }
 
-func archiveSession(id string, force bool, liveIDs map[string]bool) error {
-	if liveIDs[id] && !force {
+func archiveSession(s session.Session, force bool, liveIDs map[string]bool) error {
+	if liveIDs[s.ID] && !force {
 		return errArchiveLive
 	}
-	return meta.SetArchived(id, true)
+	return meta.SetArchived(s.ID, true, s.ArchiveOwner)
 }

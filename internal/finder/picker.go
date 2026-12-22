@@ -61,6 +61,7 @@ const (
 type archiveEdit struct {
 	archived   bool
 	archivedAt time.Time
+	owner      string
 }
 
 type archiveBatchResult struct {
@@ -1066,6 +1067,11 @@ func (p *picker) kickReindex() {
 	p.reindexInFlight = true
 	p.lastReindex = time.Now()
 	load := p.Reindex
+	// Only a refresh already in flight can predate a successful write.
+	// The next full load must reflect later CLI and service edits too.
+	if load != nil {
+		clear(p.archiveEdits)
+	}
 	planRestore := p.PlanRestore
 	update := HostUpdate{Sessions: append([]session.Session(nil), p.Sessions...), Config: p.Config, RemoteState: p.RemoteState, RemoteLocations: p.RemoteLocations, Hosts: p.Hosts}
 	revision := p.locations.revision
@@ -1195,7 +1201,7 @@ func (p *picker) applyReindex(rr HostUpdate) {
 		s := &p.Sessions[i]
 		key := session.Key(*s)
 		p.reconcileRename(key, s)
-		if edit, ok := p.archiveEdits[key]; ok {
+		if edit, ok := p.archiveEdits[key]; ok && edit.owner == s.ArchiveOwner {
 			s.Archived, s.ArchivedAt = edit.archived, edit.archivedAt
 		}
 		if row, ok := p.Meta[key]; ok {
@@ -2491,7 +2497,7 @@ func (p *picker) dispatch(a keys.Action) bool {
 		}
 	}
 	switch a {
-	case keys.OpenArgs, keys.Kill, keys.Label, keys.ToggleArchived, keys.OpenWin, keys.Bind, keys.Fork:
+	case keys.OpenArgs, keys.Kill, keys.Label, keys.OpenWin, keys.Bind, keys.Fork:
 		if slices.ContainsFunc(p.selection(), func(s session.Session) bool { return s.LivePane != "" }) {
 			p.notice = "This action requires a saved session"
 			return false
@@ -2948,17 +2954,9 @@ func (p *picker) toggleArchived() {
 	if len(sel) == 0 {
 		return
 	}
-	changes := make([]ArchiveChange, 0, len(sel))
-	liveN := 0
-	for _, s := range sel {
-		ch := ArchiveChange{Session: s, Archived: !s.Archived}
-		changes = append(changes, ch)
-		if ch.Archived && p.Meta[session.Key(s)].State == state.Live {
-			liveN++
-		}
-	}
-	if !p.askConfirm(archiveConfirmMessage(changes, liveN)) {
-		return
+	changes := make([]ArchiveChange, len(sel))
+	for i, s := range sel {
+		changes[i] = ArchiveChange{Session: s, Archived: !s.Archived}
 	}
 	errs := p.OnArchive(changes)
 	result := p.applyArchiveBatch(changes, errs, time.Now())
@@ -2969,44 +2967,22 @@ func (p *picker) toggleArchived() {
 	ref := rowRef{sessionKey: curKey}
 	p.applySort()
 	p.recomputeKeeping(ref)
-	p.settleCursorAfterArchive(curKey)
+	p.settleCursorAfterArchive()
 }
 
-func (p *picker) settleCursorAfterArchive(curKey string) {
-	if p.restoreCursorRef(rowRef{sessionKey: curKey}) {
-		p.fixScroll()
+func (p *picker) settleCursorAfterArchive() {
+	// recomputeKeeping has already restored or clamped the cursor.
+	if _, ok := p.cur(); ok || len(p.matches) == 0 {
 		return
 	}
 	for _, step := range []int{1, -1} {
-		for mi := clamp(p.cursor, 0, len(p.matches)-1); mi >= 0 && mi < len(p.matches); mi += step {
+		for mi := p.cursor; mi >= 0 && mi < len(p.matches); mi += step {
 			if _, ok := p.rowSession(mi); ok {
 				p.cursor = mi
 				p.fixScroll()
 				return
 			}
 		}
-	}
-}
-
-func archiveConfirmMessage(changes []ArchiveChange, liveN int) string {
-	archiveN := 0
-	for _, ch := range changes {
-		if ch.Archived {
-			archiveN++
-		}
-	}
-	unarchiveN := len(changes) - archiveN
-	switch {
-	case archiveN > 0 && unarchiveN == 0:
-		msg := "archive " + strconv.Itoa(archiveN) + " session(s)?"
-		if liveN > 0 {
-			msg += " (" + strconv.Itoa(liveN) + " live)"
-		}
-		return msg
-	case unarchiveN > 0 && archiveN == 0:
-		return "unarchive " + strconv.Itoa(unarchiveN) + " session(s)?"
-	default:
-		return "toggle archive state for " + strconv.Itoa(len(changes)) + " session(s)?"
 	}
 }
 
@@ -3028,7 +3004,7 @@ func (p *picker) applyArchiveBatch(changes []ArchiveChange, errs map[string]erro
 			}
 			continue
 		}
-		edit := archiveEdit{archived: ch.Archived}
+		edit := archiveEdit{archived: ch.Archived, owner: ch.Session.ArchiveOwner}
 		if ch.Archived {
 			edit.archivedAt = now
 			result.archived++

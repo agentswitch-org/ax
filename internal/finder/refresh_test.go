@@ -293,25 +293,25 @@ func TestStateHeaderMatchesMenu(t *testing.T) {
 	}
 }
 
+func rejectArchivePrompt(t *testing.T) func(string) bool {
+	return func(msg string) bool {
+		t.Fatalf("unexpected archive prompt: %s", msg)
+		return false
+	}
+}
+
 func TestToggleArchivedArchivesSelectionAndHidesFromActiveView(t *testing.T) {
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "active"}}}, map[string]view.RowMeta{"active": {}})
-	var confirmed bool
 	var got []ArchiveChange
-	p.confirmFn = func(msg string) bool {
-		confirmed = true
-		if want := "archive 1 session(s)?"; msg != want {
-			t.Fatalf("confirm message = %q, want %q", msg, want)
-		}
-		return true
-	}
+	p.confirmFn = rejectArchivePrompt(t)
 	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		got = append(got, changes...)
 		return nil
 	}
 
 	p.dispatch(keys.ToggleArchived)
-	if !confirmed {
-		t.Fatal("archive action did not ask for confirmation")
+	if got := view.StripANSI(p.notice); got != "archived 1 session" {
+		t.Fatalf("archive notice: %q", got)
 	}
 	if len(got) != 1 || got[0].Session.ID != "active" || !got[0].Archived {
 		t.Fatalf("archive changes = %+v, want active -> archived", got)
@@ -329,29 +329,92 @@ func TestToggleArchivedArchivesSelectionAndHidesFromActiveView(t *testing.T) {
 	}
 }
 
-func TestToggleArchivedConfirmMessageCountsLiveSessions(t *testing.T) {
+func TestToggleArchivedMixedLiveSelectionWithoutPrompt(t *testing.T) {
+	const pane = "pane-0123456789abcdef01234567"
 	p := newTestPicker([]session.Session{
-		{Details: session.Details{ID: "live"}},
-		{Details: session.Details{ID: "idle"}},
+		{Details: session.Details{ID: pane}, LivePane: "block"},
+		{Details: session.Details{ID: "live", Archived: true}},
+		{Details: session.Details{ID: "saved"}},
 	}, map[string]view.RowMeta{
-		"live": {Runtime: state.Runtime{State: state.Live}},
-		"idle": {},
+		pane:   {Runtime: state.Runtime{State: state.Live}},
+		"live": {Runtime: state.Runtime{State: state.Live}, Archived: true},
 	})
-	p.toggleMark()
-	p.toggleMark()
-	var msg string
-	p.confirmFn = func(m string) bool {
-		msg = m
-		return false
-	}
+	p.archive = retention.All
+	p.recompute()
+	p.confirmFn = rejectArchivePrompt(t)
 	p.OnArchive = func(changes []ArchiveChange) map[string]error {
-		t.Fatal("onArchive should not run when confirm is declined")
+		if len(changes) != 3 || !changes[0].Archived || changes[1].Archived || !changes[2].Archived {
+			t.Fatalf("mixed archive changes: %+v", changes)
+		}
 		return nil
 	}
+	for range 3 {
+		p.toggleMark()
+	}
+	p.handle(ev{t: evRune, r: 'D'})
+	if !p.Meta[pane].Archived || p.Meta["live"].Archived || !p.Meta["saved"].Archived || len(p.marks) != 0 {
+		t.Fatalf("mixed selection: %+v, marks=%v", p.Meta, p.marks)
+	}
+	if got := view.StripANSI(p.notice); got != "archived 2 sessions  ·  unarchived 1 session" {
+		t.Fatalf("mixed notice: %q", got)
+	}
+}
 
+func TestToggleArchivedLastLivePane(t *testing.T) {
+	const id = "pane-0123456789abcdef01234567"
+	for _, group := range []string{"", "dir"} {
+		t.Run("group="+group, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			row := session.Session{Details: session.Details{ID: id, Dir: t.TempDir(), Harness: "omp"}, LivePane: "block", ArchiveOwner: "first"}
+			p := newTestPicker([]session.Session{row}, map[string]view.RowMeta{id: {Runtime: state.Runtime{State: state.Live}}})
+			p.sc = &screen{cols: 120, rows: 30}
+			p.groupBy = group
+			p.confirmFn = rejectArchivePrompt(t)
+			p.OnArchive = func([]ArchiveChange) map[string]error { return nil }
+			for _, filter := range []retention.ArchiveFilter{retention.ActiveOnly, retention.ArchivedOnly} {
+				p.archive = filter
+				p.recompute()
+				p.cursor = p.matchIndexOf(id)
+				p.handle(ev{t: evRune, r: 'D'})
+				frame := view.StripANSI(strings.Join(p.frameLines(), "\n"))
+				if len(p.matches) != 0 || p.cursor != 0 || !strings.Contains(frame, "No matching sessions") {
+					t.Fatalf("last row in filter %v: cursor=%d\n%s", filter, p.cursor, frame)
+				}
+			}
+			p.archive = retention.ActiveOnly
+			p.recompute()
+			p.cursor = p.matchIndexOf(id)
+			p.dispatch(keys.ToggleArchived)
+			p.applyReindex(HostUpdate{Config: p.Config, Sessions: []session.Session{row}})
+			if len(p.matches) != 0 {
+				t.Fatal("in-flight reindex resurrected the archived pane")
+			}
+			row.ArchiveOwner = "second"
+			p.applyReindex(HostUpdate{Config: p.Config, Sessions: []session.Session{row}})
+			if p.matchIndexOf(id) < 0 || p.Meta[id].Archived {
+				t.Fatal("old picker edit hid a different conversation in the same pane")
+			}
+		})
+	}
+}
+
+func TestToggleArchivedNextRefreshHonorsExternalChange(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	row := session.Session{Details: session.Details{ID: "saved"}}
+	p := newTestPicker([]session.Session{row}, map[string]view.RowMeta{"saved": {}})
+	p.OnArchive = func([]ArchiveChange) map[string]error { return nil }
 	p.dispatch(keys.ToggleArchived)
-	if want := "archive 2 session(s)? (1 live)"; msg != want {
-		t.Fatalf("confirm message = %q, want %q", msg, want)
+	p.Reindex = func() HostUpdate { return HostUpdate{Config: p.Config, Sessions: []session.Session{row}} }
+	p.reindexReady = make(chan HostUpdate, 1)
+	p.kickReindex()
+	select {
+	case update := <-p.reindexReady:
+		p.applyReindex(update)
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh did not complete")
+	}
+	if p.matchIndexOf("saved") < 0 || p.Meta["saved"].Archived {
+		t.Fatal("stale picker edit overrode newer unarchive")
 	}
 }
 
@@ -364,7 +427,7 @@ func TestToggleArchivedArchivesVisualSelectionAndHidesFromActiveView(t *testing.
 		meta[id] = view.RowMeta{}
 	}
 	p := newTestPicker(sessions, meta)
-	p.confirmFn = func(string) bool { return true }
+	p.confirmFn = rejectArchivePrompt(t)
 	var got []ArchiveChange
 	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		got = append(got, changes...)
@@ -402,7 +465,7 @@ func TestToggleArchivedHidesRowAndMovesSelectionToVisibleSession(t *testing.T) {
 		{Details: session.Details{ID: "third"}},
 	}, map[string]view.RowMeta{"first": {}, "second": {}, "third": {}})
 	p.cursor = 1
-	p.confirmFn = func(string) bool { return true }
+	p.confirmFn = rejectArchivePrompt(t)
 	p.OnArchive = func(changes []ArchiveChange) map[string]error { return nil }
 
 	p.dispatch(keys.ToggleArchived)
@@ -430,12 +493,7 @@ func TestToggleArchivedUnarchivesSelectionAndRestoresActiveView(t *testing.T) {
 		t.Fatalf("archived-only view should start on archived row, got %v", ids)
 	}
 	var got []ArchiveChange
-	p.confirmFn = func(msg string) bool {
-		if want := "unarchive 1 session(s)?"; msg != want {
-			t.Fatalf("confirm message = %q, want %q", msg, want)
-		}
-		return true
-	}
+	p.confirmFn = rejectArchivePrompt(t)
 	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		got = append(got, changes...)
 		return nil
@@ -468,7 +526,7 @@ func TestArchiveSelectionSkipsCollapsedGroupHeaders(t *testing.T) {
 			}, map[string]view.RowMeta{})
 			p.groupBy = "dir"
 			p.collapsed["/projects/middle"] = true
-			p.confirmFn = func(string) bool { return true }
+			p.confirmFn = rejectArchivePrompt(t)
 			p.OnArchive = func([]ArchiveChange) map[string]error { return nil }
 			p.recompute()
 			p.cursor = p.matchIndexOf(tc.selected)
@@ -485,9 +543,9 @@ func TestArchiveSelectionSkipsCollapsedGroupHeaders(t *testing.T) {
 
 func TestToggleArchivedFailedArchiveKeepsRowVisible(t *testing.T) {
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "live"}}}, map[string]view.RowMeta{"live": {Runtime: state.Runtime{State: state.Live}}})
-	p.confirmFn = func(string) bool { return true }
+	p.confirmFn = rejectArchivePrompt(t)
 	p.OnArchive = func([]ArchiveChange) map[string]error {
-		return map[string]error{"live": errors.New("live session requires --force")}
+		return map[string]error{"live": errors.New("metadata: permission denied")}
 	}
 
 	p.dispatch(keys.ToggleArchived)
@@ -497,7 +555,7 @@ func TestToggleArchivedFailedArchiveKeepsRowVisible(t *testing.T) {
 	if ids := testMatchIDs(p); len(ids) != 1 || ids[0] != "live" {
 		t.Fatalf("failed archive should keep row in active view, got %v", ids)
 	}
-	if got := view.StripANSI(p.notice); !strings.Contains(got, "failed 1: live session requires --force") {
+	if got := view.StripANSI(p.notice); !strings.Contains(got, "failed 1: metadata: permission denied") {
 		t.Fatalf("notice = %q, want failure detail", got)
 	}
 }
@@ -509,9 +567,9 @@ func TestToggleArchivedMixedFailureKeepsFailedRowsVisible(t *testing.T) {
 	}, map[string]view.RowMeta{"live": {Runtime: state.Runtime{State: state.Live}}, "done": {}})
 	p.marks["live"] = true
 	p.marks["done"] = true
-	p.confirmFn = func(string) bool { return true }
+	p.confirmFn = rejectArchivePrompt(t)
 	p.OnArchive = func([]ArchiveChange) map[string]error {
-		return map[string]error{"live": errors.New("live session requires --force")}
+		return map[string]error{"live": errors.New("metadata: permission denied")}
 	}
 
 	p.dispatch(keys.ToggleArchived)
@@ -526,7 +584,7 @@ func TestToggleArchivedMixedFailureKeepsFailedRowsVisible(t *testing.T) {
 		t.Fatalf("successful done row should be archived: %+v", p.Sessions[1])
 	}
 	got := view.StripANSI(p.notice)
-	if !strings.Contains(got, "archived 1 session") || !strings.Contains(got, "failed 1: live session requires --force") {
+	if !strings.Contains(got, "archived 1 session") || !strings.Contains(got, "failed 1: metadata: permission denied") {
 		t.Fatalf("notice = %q, want success count and failure detail", got)
 	}
 }
@@ -537,7 +595,7 @@ func TestToggleArchivedSurvivesStaleReindex(t *testing.T) {
 		{Details: session.Details{ID: "second"}},
 		{Details: session.Details{ID: "third"}},
 	}, map[string]view.RowMeta{"first": {}, "second": {}, "third": {}})
-	p.confirmFn = func(string) bool { return true }
+	p.confirmFn = rejectArchivePrompt(t)
 	p.OnArchive = func([]ArchiveChange) map[string]error { return nil }
 
 	p.dispatch(keys.Visual)
@@ -574,7 +632,7 @@ func TestToggleArchivedBulkSelectionBatchesStateMutation(t *testing.T) {
 	for i := 0; i < selected; i++ {
 		p.marks[sessions[i].ID] = true
 	}
-	p.confirmFn = func(string) bool { return true }
+	p.confirmFn = rejectArchivePrompt(t)
 	var calls int
 	p.OnArchive = func(changes []ArchiveChange) map[string]error {
 		calls++
