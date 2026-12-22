@@ -14,6 +14,45 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 )
 
+func TestTernSSHExecTransition(t *testing.T) {
+	dir := t.TempDir()
+	tm := ternMux{socket: filepath.Join(dir, "isolated.sock"), exe: filepath.Join(dir, "tern")}
+	if err := os.WriteFile(tm.exe, []byte(`#!/bin/sh
+[ "$1" = process ] || exit 1
+echo '{"pane":5,"group":123}'
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	original := processArgvFn
+	t.Cleanup(func() { processArgvFn = original })
+	ssh := []string{"ssh", "-t", "box", "'ax'", "'attach'", "'chat'"}
+	launch := append([]string{"/usr/bin/env", "TERM=xterm-256color"}, ssh...)
+	for _, tc := range []struct {
+		name string
+		next []string
+		want bool
+	}{
+		{"exec ssh", ssh, true},
+		{"wrong endpoint", []string{"ssh", "-t", "other", "'ax'", "'attach'", "'chat'"}, false},
+		{"wrong Session", []string{"ssh", "-t", "box", "'ax'", "'attach'", "'chat2'"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := true
+			processArgvFn = func(int) []string {
+				if first {
+					first = false
+					return launch
+				}
+				return tc.next
+			}
+			pid, err := tm.waitSSHProcess("5", launch, ssh)
+			if (err == nil) != tc.want || tc.want && pid != 123 {
+				t.Fatalf("SSH ownership after env exec: pid=%d err=%v", pid, err)
+			}
+		})
+	}
+}
+
 func TestTernCheckedInput(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
