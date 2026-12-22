@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.1 - 2026-12-22
+
+- Restore AX-launched OMP Sessions to **Live** on desktop and mobile when
+  Tern reopens them with the AX extension. AX verifies the running Session
+  before routing input, including after you switch conversations.
+- If Tern already reopened a Session before the update, restart that OMP
+  process once to load the updated extension. Its history remains under **All**.
+
 ## 0.10.0 - 2026-12-21
 
 - Back up Sessions from all seven built-in harnesses with `ax backup create`.
