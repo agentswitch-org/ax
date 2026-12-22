@@ -113,15 +113,15 @@ ax mcp                            # Expose AgentSwitch tools over Model Context 
 
 ### Oh My Pi (`omp`)
 
-Run `ax omp` or choose **omp** in **New session**. AX reads `~/.omp/agent/sessions`, the active `OMP_PROFILE`, and `PI_CODING_AGENT_DIR` separately from Pi. Use `ax search`, `ax preview <id>` and `ax read <id> --follow` for saved history. `ax attach <id>` resumes the exact JSONL file after checking `omp session lease`; moved copies and child Sessions are not resumed.
+Run `ax omp` or choose **omp** in **New session**. AgentSwitch reads `~/.omp/agent/sessions`, the active `OMP_PROFILE`, and `PI_CODING_AGENT_DIR` separately from Pi. Use `ax search`, `ax preview <id>` and `ax read <id> --follow` for saved history. `ax attach <id>` resumes the exact JSONL file after checking `omp session lease`; moved copies and child Sessions are not resumed.
 
-On Unix, AX loads a per-launch extension without editing omp settings. `ax send <id>` requires a fresh report from the foreground omp process in a verified Target. After `/new`, use the new ID from `ax list --json`. A bare `omp`, `--no-tools`, or a mux without foreground identity cannot provide this route. Attach a stopped Session explicitly before sending.
+On Unix, AgentSwitch loads a per-launch extension without editing omp settings. `ax send <id>` requires a fresh report from the foreground omp process in a verified Target. After `/new`, use the new ID from `ax list --json`. A bare `omp`, `--no-tools`, or a mux without foreground identity cannot provide this route. Attach a stopped Session explicitly before sending.
 
-**OMP Web chat (v0.10.3):** Bookmark the Session UUID link, not the temporary `pane-` link. In **Live**, AX can reconnect a saved Session under its UUID when the current foreground process and journal uniquely identify its Target, even if the extension cannot confirm input. Ambiguous matches stay separate. This read-only recovery grants no sending, PTY access or other control. With the host or connector and gateway updated, chat refreshes faster and labels current and recent actions more clearly. It does not stream terminal bytes.
+**OMP Web chat (v0.10.3):** Bookmark the Session UUID link, not the temporary `pane-` link. In **Live**, AgentSwitch can reconnect a saved Session under its UUID when the current foreground process and journal uniquely identify its Target, even if the extension cannot confirm input. Ambiguous matches stay separate. This read-only recovery grants no sending, PTY access or other control. With the host or connector and gateway updated, chat refreshes faster and labels current and recent actions more clearly. It does not stream terminal bytes.
 
-In Zellij, start OMP in a new pane through AX to keep its identity across AX restarts. AX needs both the original launch record and a current report from OMP. Older panes and manual launches in a shell do not have that record.
+In Zellij, start OMP in a new pane through AgentSwitch to keep its identity across restarts. This requires both the original launch record and a current report from OMP. Older panes and manual launches in a shell do not have that record.
 
-Tern can reopen an AX-launched omp Session after a daemon restart if it retains the AX extension. After updating AX, run `ax list --json` from the installed copy to refresh an existing extension before reopening. Omp 19.8.9 does not reload extension hooks with `/reload`; a process that already reopened with the old extension needs a fresh restart. Do not attach a second copy.
+Tern can reopen an omp Session launched through AgentSwitch after a daemon restart if it retains the AgentSwitch extension. After updating `ax`, run `ax list --json` from the installed copy to refresh an existing extension before reopening. Omp 19.8.9 does not reload extension hooks with `/reload`; a process that already reopened with the old extension needs a fresh restart. Do not attach a second copy.
 
 ### Interactive TUI & Locations
 
@@ -158,7 +158,7 @@ To copy without opening the picker, use `Ctrl-s` then `y` in Tern (or **AgentSwi
 
 ### Live Sessions, archive and delegated work
 
-**Live** means a harness is running, including when it is idle. A live **Target** can be empty or contain only a shell. **Updated** tracks activity, not process uptime or your last visit. Where AX can verify the running OMP writer and its journal, the picker and `ax list` show the saved Session instead of a second pane row. A display match does not authorize terminal control.
+**Live** means a harness is running, including when it is idle. A live **Target** can be empty or contain only a shell. **Updated** tracks activity, not process uptime or your last visit. Where AgentSwitch can verify the running OMP writer and its journal, the picker and `ax list` show the saved Session instead of a second pane row. A display match does not authorize terminal control.
 
 Press `D` in Sessions or choose **Archive Session** on mobile to hide the selected rows immediately. This works for live agents without saved history, too. It does not stop the agent, close its Target or delete history. To undo, choose **State → Archived** with `t` and press `D` again (mobile: **Unarchive Session**). A pane-only archive applies to that running owner, not a future Session. The CLI still requires `ax archive --force ID` for a live Session.
 
@@ -170,7 +170,7 @@ For a delegated launch, set `PARENT` to the coordinator's verified full Session 
 ax new --detach --parent "$PARENT" --dir "$PWD" --json omp
 ```
 
-AX adds the `ax.parent` label to the worker. Omit `--parent` for ordinary launches. To opt out, set `tag_delegates = false` under `[advanced]` in `config.toml`. For SSH, update both hosts; either host can opt out. If the launch succeeds but labeling fails, verify the returned worker, then run `ax tag ID --add-label "ax.parent=$PARENT"` instead of launching again. Remove the label with `ax tag ID --rm-label ax.parent`.
+AgentSwitch adds the `ax.parent` label to the worker. Omit `--parent` for ordinary launches. To opt out, set `tag_delegates = false` under `[advanced]` in `config.toml`. For SSH, update both hosts; either host can opt out. If the launch succeeds but labeling fails, verify the returned worker, then run `ax tag ID --add-label "ax.parent=$PARENT"` instead of launching again. Remove the label with `ax tag ID --rm-label ax.parent`.
 
 ### YOLO Permissions & Context Usage
 
@@ -195,6 +195,14 @@ ax serve --listen 0.0.0.0:7742 --allow-remote
   - **Option 1 — Stateless Docker / Kubernetes gateway** ([`examples/deploy/k8s/`](examples/deploy/k8s/)): run `ghcr.io/agentswitch-org/ax` (or build from [`Dockerfile`](Dockerfile)) with `mux = "none"` to expose a mobile PWA entry point over WireGuard, Cloudflare Access, or `oauth2-proxy` + Entra ID without running any Sessions inside Docker.
   - **Option 2 — Worker-hosted `ax serve` + reverse proxy** ([`examples/deploy/systemd/`](examples/deploy/systemd/)): run `ax serve` natively on a worker VM under systemd and proxy to it from Kubernetes (`EndpointSlice`), Caddy, or NGINX — preserving direct local tmux splits on the worker while still federating peer hosts over SSH.
 - **Authentication**: bearer token (`~/.local/state/ax/serve-token`, mode `0600`), local PBKDF2-SHA256 password accounts (`ax serve hash-password`), reverse-proxy trusted headers (`oauth2-proxy` + Entra ID / Tailscale), or direct OIDC Authorization Code + PKCE (`[server.sso]`).
+
+#### Diagrams and media in Web and Mobile
+
+In a Session preview or **Pretty** chat, fenced `mermaid` blocks render as diagrams. Choose **Source** to inspect the text, **Diagram** to switch back, or **Expand** for a larger view and **Copy source**. Incomplete or invalid diagrams stay readable as text.
+
+Tap an image thumbnail or a video, audio or PDF link to open the viewer. Use **Actual size** and **Fit** for images, **Prev** and **Next** to browse, and **Done** to return. External media loads only when you select its link.
+
+If an original is unavailable, check the file and folder permissions on the Session’s host. For files in `~/Documents`, `~/Desktop` or `~/Downloads` on a Mac, run `ax media sync <id>` on that Mac in a terminal with folder access. This stages copies of eligible files referenced in recent turns. Choose **Retry** in the viewer.
 
 ### Multi-Mux Aggregation & Shortcut Translation
 
@@ -221,7 +229,7 @@ shell = "posix"
 
 ### Session Backups
 
-Since v0.10.0, `ax backup` saves local Session history from all seven built-in harnesses, including archived Sessions. It does **not** copy project files or running processes. Backups are manual. **AX does not encrypt `.axbak` files**: transcripts, tool output and native history can contain secrets. Choose private storage and keep a protected copy off the machine.
+Since v0.10.0, `ax backup` saves local Session history from all seven built-in harnesses, including archived Sessions. It does **not** copy project files or running processes. Backups are manual. **AgentSwitch does not encrypt `.axbak` files**: transcripts, tool output and native history can contain secrets. Choose private storage and keep a protected copy off the machine.
 
 ```sh
 ax backup create --to ~/ax-backups
@@ -254,7 +262,7 @@ ax convert <id> --to codex --dir ~/src/other-repo --json
 ax fork <id> --to omp              # Open a new Oh My Pi Session and keep the original
 ```
 
-Supports Claude Code, Codex, pi, Oh My Pi (`omp`), and Antigravity CLI. Pi and OMP share a v3 history format. When forking between them, AX copies the active branch into a new Session without rewriting messages, tool calls, usage, or compactions. The destination harness decides which entries to use as context. Other formats use portable conversion. Unsupported artifacts (such as encrypted reasoning blocks) stop conversion unless you pass `--allow-loss`.
+Supports Claude Code, Codex, pi, Oh My Pi (`omp`), and Antigravity CLI. Pi and OMP share a v3 history format. When forking between them, AgentSwitch copies the active branch into a new Session without rewriting messages, tool calls, usage, or compactions. The destination harness decides which entries to use as context. Other formats use portable conversion. Unsupported artifacts (such as encrypted reasoning blocks) stop conversion unless you pass `--allow-loss`.
 
 ### MCP Server (`ax mcp`)
 
@@ -297,24 +305,34 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 
 ### Try Tern on macOS
 
-Run AX in a **local Tern terminal**, outside tmux. AX uses the stock Tern CLI (tested with 1.0.1). Automatic detection and `mux = "all"` include the calling Tern window. Use `mux = "tern"` for Tern alone. A Tern session groups Targets; each tab is a Target. AX Sessions run in terminal blocks. Selecting a parent filters; launching there creates a tab. Launching in a selected tab splits it.
+Run `ax` in a **local Tern terminal**, outside tmux. AgentSwitch uses the stock Tern CLI (tested with 1.0.1). Automatic detection and `mux = "all"` include the calling Tern window. Use `mux = "tern"` for Tern alone. A Tern session groups Targets; each tab is a Target. AgentSwitch Sessions run in terminal blocks. Selecting a parent filters; launching there creates a tab. Launching in a selected tab splits it.
 
 For Web and Mobile, `ax serve` and `ax connect` can discover a running local Tern daemon outside a terminal, including under launchd. With `mux = "all"`, group Locations by **Mux** to see **Tern** alongside tmux across hosts. Select a live tab to launch, resume or fork there. A connected Mac can also focus, create, rename and close Tern Locations. Closing a tab closes its blocks; closing a Tern session ends all its tabs. The browser shows conversations and read-only screen snapshots, not an interactive Tern terminal. Answer terminal-only prompts in Tern.
 
+**Open the picker.** Run `ax bindings launcher tern` for the launcher alone. Press `Ctrl-s` then `a`, or choose **AgentSwitch: Switch Session** in Tern’s command palette. **AgentSwitch: New Session** opens the creation flow. Both use a centered native floating pane over the current tab, even with splits. Invoking either again refocuses the open popup. If Tern cannot split or float the pane, the plugin opens a new tab instead. It remembers the source block in either case.
+
+In the plugin-launched picker, hold plain `j` or `k` to move through Sessions or Locations in normal mode. Release to stop. Tern sends hold events in both the popup and the fallback tab. Running `ax` yourself uses normal terminal key repeat.
+
+**Import tmux shortcuts.** If AgentSwitch has recorded tmux bindings or can read your tmux configuration, use:
+
 ```sh
 ax bindings status tmux tern  # preview recorded and configured shortcuts
-ax bindings apply tmux tern   # install the native window plugin
+ax bindings apply tmux tern   # install the plugin with translated shortcuts
 ```
 
-For just the launcher, use `ax bindings launcher tern`. The plugin registers **AgentSwitch: Switch Session** and **AgentSwitch: New Session**. It opens AX in a temporary tab and remembers the source block. Keep the AX executable in place or reapply after moving it. Tern watches `~/Library/Application Support/Tern/plugins/agentswitch` (or `$TERN_CONFIG_DIR/plugins/agentswitch`). Installation leaves `settings.json` and tmux untouched.
+Use your imported prefix instead of `Ctrl-s` if it differs. Keep the `ax` executable in place or reapply after moving it. Tern watches `~/Library/Application Support/Tern/plugins/agentswitch` (or `$TERN_CONFIG_DIR/plugins/agentswitch`). Installation leaves `settings.json` and tmux untouched.
+
+**Resize a pane.** With two panes side by side, check for `C-s M-Left` → `resize_split:left` in the preview. After applying that binding, press `Ctrl-s` then `Option-Left` in Tern to move the divider left. Tern controls the step size. If you imported the tmux which-key creation menu on `Ctrl-s Space`, you can also press `Ctrl-s Space p r` then `h`, `j`, `k` or `l` for left, down, up or right. These sequences run directly, without a menu. The launcher alone adds no resize shortcuts.
 
 Tern’s editor reserves `Ctrl-j` and `Ctrl-k`. For unprefixed pane navigation, run **AgentSwitch: Enable Ctrl-J/K navigation** from Tern’s command palette after importing. This adds terminal fallbacks to those two defaults in Tern settings, preserving editor actions and skipping existing overrides. To uninstall, run **AgentSwitch: Reset Ctrl-J/K navigation** first, then move the package outside `plugins`.
 
-With a `Ctrl-s` prefix, try `Ctrl-s a`, `Ctrl-s A`, pane navigation, splits, zoom and numbered tabs. Session and window trees use Tern’s switcher and tab peek. The creation shortcuts under Space work without a which-key menu. Editor pass-through needs a running command reported by Tern. For continuous pane movement, hold `Ctrl` and `h`, `j`, `k` or `l`. You can also tap `s` first **without releasing Ctrl**. If you release Ctrl after the prefix, Tern 1.0.1 waits about half a second for repeats. A longer keyboard repeat delay sends the next letter to the program. In the AX picker opened with `Ctrl-s a`, hold plain `j` or `k` to move through Sessions or Locations. Release to stop. The dedicated picker tab uses Tern's hold events; a manually launched `ax` uses the terminal's normal key repeat. No tmux command language, copy-mode tables or detach shortcut. [Tern keymap precedence](https://docs.stencil.so/tern/guides/commands/#keymap-layering) can mask plugin shortcuts. Use `P` in AX to test them; installation does not mark them passed.
+For continuous pane navigation with imported `Ctrl-h/j/k/l` bindings, keep `Ctrl` down as you hold the direction key. With matching prefix bindings, you can tap `s` first **without releasing Ctrl**. If you release Ctrl after the prefix, Tern 1.0.1 waits about half a second for repeats. A longer keyboard repeat delay sends the next letter to the program. Editor pass-through needs a running command reported by Tern.
 
-To work on a live tmux Session from Tern, use `mux = "all"` or `muxes = ["tern", "tmux"]`, select the Session in AX and press Enter. `ax attach ID` uses the same path. AX opens a grouped tmux client in a Tern tab, or focuses a matching viewer already open in that window. The original Session stays in tmux and inputs from both clients reach the same program. Each client can view a different window, but tmux shares the active split within a window. Close the Tern tab to leave the viewer; quitting the agent itself ends it for both clients. This is a visit, not **Move to target**.
+Other supported imports include `Ctrl-s A` for New Session, splits, zoom and numbered tabs. Session and window trees use Tern’s switcher and tab peek. AgentSwitch does not translate the tmux command language, copy-mode tables or detach shortcut. [Tern keymap precedence](https://docs.stencil.so/tern/guides/commands.html#keymap-layering) can mask plugin shortcuts. Use `P` in AgentSwitch to test them; installation does not mark them passed.
 
-Use `ax send ID -- TEXT`, `ax send --interrupt ID`, or `ax kill ID` for a live local Tern Session. AX checks the foreground owner before each action and again before submitting pasted text. Tern cannot make those checks atomic with delivery. If submission fails, check the draft before retrying. AX does not target parked blocks, remote hosts, other Tern windows, or closed tabs by name. Cross-session moves to a parent go through a split before becoming a separate tab. If Tern interrupts a move, inspect the block before retrying.
+To work on a live tmux Session from Tern, use `mux = "all"` or `muxes = ["tern", "tmux"]`, select the Session in the picker and press Enter. `ax attach ID` uses the same path. AgentSwitch opens a grouped tmux client in a Tern tab, or focuses a matching viewer already open in that window. The original Session stays in tmux and inputs from both clients reach the same program. Each client can view a different window, but tmux shares the active split within a window. Close the Tern tab to leave the viewer; quitting the agent itself ends it for both clients. This is a visit, not **Move to target**.
+
+Use `ax send ID -- TEXT`, `ax send --interrupt ID`, or `ax kill ID` for a live local Tern Session. AgentSwitch checks the foreground owner before each action and again before submitting pasted text. Tern cannot make those checks atomic with delivery. If submission fails, check the draft before retrying. These commands do not target parked blocks, remote hosts, other Tern windows, or closed tabs by name. Cross-session moves to a parent go through a split before becoming a separate tab. If Tern interrupts a move, inspect the block before retrying.
 
 ### Bind `Ctrl-s a` in your multiplexer
 
