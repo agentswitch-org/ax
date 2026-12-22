@@ -463,7 +463,7 @@ func (p *picker) chooseGroupBy() {
 	for i, dim := range dims {
 		labels[i] = groupLabel(dim)
 	}
-	if p.cycleView("Group", labels, groupLabel(p.groupBy), p.cycleKeys(keys.GroupBy), func(p *picker, i int) {
+	if p.cycleView("Group", labels, groupLabel(p.groupBy), p.cycleMenu(keys.GroupBy), func(p *picker, i int) {
 		if uistate.CanonicalGroupBy(p.groupBy) != dims[i] {
 			p.groupBy = dims[i]
 			p.collapsed = map[string]bool{}
@@ -1316,8 +1316,14 @@ func (p *picker) syncLocationPeers() {
 			hosts = append(hosts, name)
 		}
 	}
+	l.sessionHosts = l.sessionHosts[:0]
 	for _, h := range p.Hosts {
 		addHost(h.Name)
+		// Keep an empty selected peer scoped during refresh, never fall back to All.
+		selected := l.selected.remoteHostGroup() && l.selected.sectionHeader == h.Name
+		if selected || h.State == view.HostOnline && h.Sessions > 0 {
+			l.sessionHosts = append(l.sessionHosts, h.Name)
+		}
 	}
 	if len(hosts) == 0 && len(p.Config.Hosts) > 0 {
 		addHost("local")
@@ -1986,7 +1992,7 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		add("↑/↓", "rows")
 	} else if p.locations.focused && p.locations.hasSelection() {
 		add(p.km.Key(keys.Yank), "copy IDs")
-		if n := len(p.locations.selection()); n > 0 {
+		if n := len(p.locations.selection()); n > 0 && !p.locations.peerOnly() {
 			add("x", fmt.Sprintf("forget %d", n))
 		}
 		add("esc", "clear selection")

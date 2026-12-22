@@ -89,7 +89,7 @@ func (p *picker) chooseState() {
 	for i, choice := range choices {
 		labels[i] = choice.label
 	}
-	p.cycleView("State", labels, p.stateLabel(), p.cycleKeys(keys.Scope, keys.Archive), func(p *picker, i int) {
+	p.cycleView("State", labels, p.stateLabel(), p.cycleMenu(keys.Scope, keys.Archive), func(p *picker, i int) {
 		p.scope, p.archive = choices[i].scope, choices[i].archive
 	})
 }
@@ -121,12 +121,18 @@ func (p *picker) chooseHost() {
 		labels = append(labels, h)
 	}
 	current := cmp.Or(p.hostFilter, "All")
-	p.cycleView("Host", labels, current, p.cycleKeys(keys.Machines), func(p *picker, i int) {
-		p.hostFilter = values[i]
-		if p.locations.hostFilter != p.hostFilter {
-			p.locations.hostFilter = p.hostFilter
-			p.locations.rebuild()
+	p.cycleView("Host", labels, current, p.cycleMenu(keys.Machines), func(p *picker, i int) {
+		l := &p.locations
+		p.hostFilter, l.hostFilter = values[i], values[i]
+		if l.remoteHost() {
+			// A peer can have saved Sessions without a single live Target.
+			l.clearSelection()
+			l.muxFilter, l.query, l.typing = "", "", false
+			l.selected = locationRow{}
+			p.marks = map[string]bool{}
+			p.clearVisual()
 		}
+		l.rebuild()
 	})
 }
 
@@ -179,7 +185,7 @@ func locGroupLabel(group string) string {
 	}
 }
 
-func (p *picker) cycleKeys(actions ...keys.Action) []string {
+func (p *picker) cycleMenu(actions ...keys.Action) *menuState {
 	var bindings []string
 	for _, action := range actions {
 		for _, key := range p.km.Keys(action) {
@@ -190,7 +196,7 @@ func (p *picker) cycleKeys(actions ...keys.Action) []string {
 			}
 		}
 	}
-	return bindings
+	return &menuState{filter: filterNormal, cycleKeys: bindings, cancelOnEsc: slices.Contains(actions, keys.Machines)}
 }
 
 func (p *picker) previewCopy() picker {
@@ -210,7 +216,7 @@ func (p *picker) previewCopy() picker {
 
 // The opening key is the first toggle. Preview each toggle against the original
 // picker so cycling through an empty view can't lose the selected Session.
-func (p *picker) cycleView(title string, labels []string, current string, bindings []string, set func(*picker, int)) bool {
+func (p *picker) cycleView(title string, labels []string, current string, menu *menuState, set func(*picker, int)) bool {
 	if len(labels) == 0 {
 		return false
 	}
@@ -228,7 +234,7 @@ func (p *picker) cycleView(title string, labels []string, current string, bindin
 
 	query, matches := "", labels
 	active := (slices.Index(labels, current) + 1) % len(labels)
-	menu := &menuState{filter: filterNormal, cycleKeys: bindings, cursor: active}
+	menu.cursor = active
 	defer menu.stopHold()
 	var preview picker
 	show := func() {
@@ -247,7 +253,7 @@ func (p *picker) cycleView(title string, labels []string, current string, bindin
 		case evCtrlC:
 			return false
 		case evEsc:
-			return apply(active)
+			return !menu.cancelOnEsc && apply(active)
 		case evEnter, evCycle:
 			if len(matches) == 0 {
 				continue

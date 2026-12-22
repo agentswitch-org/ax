@@ -85,7 +85,7 @@ var Defs = []Def{
 	{FocusLocations, "view", "go to location", []string{"H"}},
 	{Layout, "view", "toggle stacked / side-by-side panes", []string{"|"}},
 
-	{ResetView, "view", "reset filters, show archived sessions, and expand groups", []string{"ctrl-r"}},
+	{ResetView, "view", "reset to unarchived top-level Sessions and expand groups", []string{"ctrl-r"}},
 	{Down, "move", "move the selection down one line", []string{"j"}},
 	{Up, "move", "move the selection up one line", []string{"k"}},
 	{Top, "move", "jump to the first row", []string{"g"}},

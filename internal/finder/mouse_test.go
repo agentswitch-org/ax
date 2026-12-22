@@ -102,7 +102,7 @@ func TestNavbarClicksCycleAndPersistGrouping(t *testing.T) {
 			t.Fatalf("group=%s, saved=%s, want %s", p.groupBy, loadPrefs().groupBy(), want)
 		}
 	}
-	p.sc.events <- ev{t: evEsc}
+	p.sc.events <- ev{t: evEnter}
 	click(p, findNavControl("host"), 0)
 	if p.hostFilter == "" {
 		t.Fatal("clicking host control did not cycle host filter")

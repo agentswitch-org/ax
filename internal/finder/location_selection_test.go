@@ -125,6 +125,48 @@ func TestLocationSelectionRejectsLiveRowsAndClearsBeforeFilter(t *testing.T) {
 	}
 }
 
+func TestPeerFiltersCannotCreateOrForgetLocalLocations(t *testing.T) {
+	closed := historyLocation("work", "unused")
+	p, mx := historyPicker(t, nil, mux.LocationRecord{Location: closed})
+	p.Sessions[0].Host = "peer"
+	p.Hosts = []view.HostStatus{{Name: "local", State: view.HostLocal}, {Name: "peer", State: view.HostOnline, Sessions: 1}}
+	p.syncLocationPeers()
+	p.confirmFn = func(msg string) bool { t.Fatalf("unexpected local confirmation: %s", msg); return false }
+	check := func() {
+		t.Helper()
+		hints := view.StripANSI(p.hintLine())
+		if strings.Contains(hints, "t new ") || strings.Contains(hints, "x forget") {
+			t.Fatalf("local action in peer view: %s", hints)
+		}
+		p.sc.events <- ev{t: evEsc} // catch a local name prompt
+		locationKeys(p, "tx")
+		if len(p.sc.events) != 1 {
+			t.Fatal("peer selection prompted for a local Location")
+		}
+		<-p.sc.events
+		got, err := mux.EditLocationHistory(mx.inv.Scope, nil)
+		if err != nil || got[closed.Key()].Location != closed || len(mx.inv.Windows) != 0 {
+			t.Fatalf("peer action changed local Locations: %v %v", got, err)
+		}
+	}
+	host := ev{t: evRune, r: 'm'}
+	runPopupEvs(t, p, host, host, ev{t: evEnter})
+	check()
+	locationKeys(p, "j") // Live Locations
+	check()
+	runPopupEvs(t, p, host, ev{t: evRune, r: 'g'}, ev{t: evEnter})
+	locationKeys(p, "g")
+	if _, kind := p.locations.creation(); kind == "" || !p.locations.canForgetUnused() {
+		t.Fatal("returning to All did not restore local actions")
+	}
+	runPopupEvs(t, p, ev{t: evRune, r: 'b'}, ev{t: evEnter})
+	locationKeys(p, "Gk")
+	if p.locations.selected.sectionHeader != "peer" {
+		t.Fatal("missing history-only peer")
+	}
+	check()
+}
+
 func TestForgetUnusedClosedLocations(t *testing.T) {
 	parent := historyLocation("used", "")
 	used, latest := historyLocation("used", "stopped"), historyLocation("used", "latest")

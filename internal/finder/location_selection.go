@@ -78,7 +78,7 @@ func (p *picker) toggleLocationMark() {
 }
 
 func (l *locationSidebar) canForgetUnused() bool {
-	return l.scope != "" && !l.hideClosed && !l.unavailable && l.query == "" && l.selected == (locationRow{}) && !l.hasSelection()
+	return l.scope != "" && !l.remoteHost() && !l.hideClosed && !l.unavailable && l.query == "" && l.selected == (locationRow{}) && !l.hasSelection()
 }
 
 // A nil selection means the explicit All Locations cleanup. Use the full

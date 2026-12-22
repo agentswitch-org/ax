@@ -121,6 +121,7 @@ func (m *menuState) editQuery(query string, e ev) string {
 type menuState struct {
 	filter      filterMode
 	cycleKeys   []string
+	cancelOnEsc bool
 	cursor, top int
 	area        paneRect
 	filterArea  paneRect
@@ -435,7 +436,11 @@ func chooseBox(sc *screen, header, prompt, query string, matches, suffixes []str
 	pr := cmp.Or(prompt, "❯ ")
 	hint := menu.filter.hint()
 	if menu.filter.navigating() && len(menu.cycleKeys) > 0 {
-		hint = "NORMAL · " + menu.cycleKeys[0] + " cycle · i search · Enter choose · Esc close"
+		esc := "close"
+		if menu.cancelOnEsc {
+			esc = "cancel"
+		}
+		hint = "NORMAL · " + menu.cycleKeys[0] + " cycle · i search · Enter choose · Esc " + esc
 	}
 	innerW := max(24, view.Width(pr)+view.Width(query)+1, view.Width(header), view.Width(hint))
 	for i, label := range matches {

@@ -39,6 +39,16 @@ In Sessions,
 .B D
 immediately hides the selection without stopping it. Choose Archived and
 press D again to undo. A pane-only archive is scoped to the observed owner.
+.PP
+In either list, press
+.B m
+and confirm a configured SSH peer with Enter to browse All Locations, including
+saved Sessions without a live Target. This clears Mux and Location filters but
+keeps State and the Session search. Esc on the Host list cancels.
+The Host count includes hidden Sessions. From All Locations, press Enter to
+focus Sessions, then
+.B t
+for Archived or All + subagents. Choose Host All to remove the host filter.
 .TP
 .BI "ax new" " [--with-args] [--detach --dir PATH [--parent ID] [--host HOST] [--model MODEL]"
 .BI "" " [--yolo] [--target TARGET] [--location-json JSON] [--json]] [HARNESS]"

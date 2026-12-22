@@ -106,9 +106,9 @@ func TestCycleViewHostAndMuxPopupsInSessionsAndLocations(t *testing.T) {
 			p := multiHostMultiMuxPicker(t)
 			p.locations.focused = locFocused
 
-			// Host (m): first press cycles All -> local & previews; repeat cycles local -> worker-a; Esc applies active preview.
-			frame := runPopupEvs(t, p, ev{t: evRune, r: 'm'}, ev{t: evRune, r: 'm'}, ev{t: evEsc})
-			for _, want := range []string{"Host", "› worker-a", "m cycle", "i search", "Esc close"} {
+			// Host (m): preview local, then worker-a. Only Enter applies the preview.
+			frame := runPopupEvs(t, p, ev{t: evRune, r: 'm'}, ev{t: evRune, r: 'm'}, ev{t: evEnter})
+			for _, want := range []string{"Host", "› worker-a", "m cycle", "i search", "Esc cancel"} {
 				if !strings.Contains(frame, want) {
 					t.Fatalf("Host popup missing %q:\n%s", want, frame)
 				}
@@ -181,6 +181,149 @@ func TestCycleViewHostAndMuxPopupsInSessionsAndLocations(t *testing.T) {
 				t.Fatalf("Mux fuzzy search got %q, want herdr-app", p.locations.muxFilter)
 			}
 		})
+	}
+}
+
+func historyPeerPicker(t *testing.T) *picker {
+	t.Helper()
+	p := multiHostMultiMuxPicker(t)
+	p.Sessions = append(p.Sessions,
+		session.Session{Host: "worker-b", Details: session.Details{ID: "saved", Name: "alpha saved"}},
+		session.Session{Host: "worker-b", Details: session.Details{ID: "other", Name: "bravo"}},
+		session.Session{Host: "worker-b", Details: session.Details{ID: "child", Name: "alpha child", Labels: []string{"ax.parent=saved"}}},
+		session.Session{Host: "worker-b", Details: session.Details{ID: "old", Name: "alpha old", Archived: true}},
+	)
+	p.Hosts[2].Sessions = 4
+	p.syncLocationPeers()
+	p.scope, p.archive = scopeMain, retention.ActiveOnly
+	p.locations.hideClosed = true
+	p.locations.rebuild()
+	p.chooseLocation(locationRow{liveOnly: true})
+	return p
+}
+
+func TestRemoteHostHistoryFromBothLists(t *testing.T) {
+	for _, focus := range []string{"Sessions", "Locations"} {
+		t.Run(focus, func(t *testing.T) {
+			p := historyPeerPicker(t)
+			l := &p.locations
+			l.focused = focus == "Locations"
+			if got := testMatchIDs(p); !slices.Equal(got, []string{"s0", "s1", "r1"}) {
+				t.Fatalf("Live Locations leaked history: %v", got)
+			}
+			l.muxFilter = "tmux"
+			if l.focused {
+				l.query = "api"
+			}
+			l.rebuild()
+			p.query, p.committed, p.filterKey = "alpha", mFilter, filterAllKey
+			p.recompute()
+			p.marks["s0"] = true
+			before, ref := l.selected, p.cursorRef()
+			host := ev{t: evRune, r: 'm'}
+			runPopupEvs(t, p, host, host, host, ev{t: evEsc})
+			if l.focused != (focus == "Locations") || l.selected != before || p.cursorRef() != ref || !p.marks["s0"] ||
+				p.hostFilter != "" || l.hostFilter != "" || l.muxFilter != "tmux" || l.focused && l.query != "api" || p.query != "alpha" {
+				t.Fatal("Esc changed picker selection or filters")
+			}
+			// Explicit local and All keep a compatible Location and Mux.
+			runPopupEvs(t, p, host, ev{t: evEnter})
+			runPopupEvs(t, p, host, ev{t: evRune, r: 'g'}, ev{t: evEnter})
+			if l.selected != before || l.muxFilter != "tmux" || p.hostFilter != "" {
+				t.Fatal("local or All reset the Location")
+			}
+			runPopupEvs(t, p, host, ev{t: evRune, r: 'G'}, ev{t: evEnter})
+			if p.hostFilter != "worker-b" || l.hostFilter != p.hostFilter || l.selected != (locationRow{}) || l.muxFilter != "" || l.query != "" ||
+				p.query != "alpha" || p.committed != mFilter || !strings.Contains(view.StripANSI(p.hostControlSegment()), "worker-b 4") {
+				t.Fatalf("remote context: %q %+v %q %q", p.hostFilter, l.selected, l.muxFilter, p.query)
+			}
+			if l.focused {
+				p.handle(ev{t: evEnter})
+			}
+			if l.focused || p.hostFilter != "worker-b" || l.hostFilter != p.hostFilter {
+				t.Fatal("entering Sessions lost the peer filter")
+			}
+			check := func(label, want string) {
+				t.Helper()
+				got := testMatchIDs(p)
+				slices.Sort(got)
+				if p.stateLabel() != label || strings.Join(got, " ") != want || p.summary.Sessions != len(got) || p.summary.Live != 0 {
+					t.Fatalf("want %s: %s, got %s: %v %+v", label, want, p.stateLabel(), got, p.summary)
+				}
+			}
+			check("All", "saved")
+			runPopupEvs(t, p, ev{t: evRune, r: 't'}, ev{t: evRune, r: 'G'}, ev{t: evEnter})
+			check("Archived", "old")
+			runPopupEvs(t, p, host, ev{t: evRune, r: 'G'}, ev{t: evEnter})
+			check("Archived", "old")
+			chooseViewForTest(t, p, keys.Scope, "All + subagents")
+			check("All + subagents", "child saved")
+			p.applyHostUpdate(HostUpdate{Config: p.Config, Hosts: p.Hosts, Sessions: p.Sessions})
+			check("All + subagents", "child saved")
+		})
+	}
+}
+
+func TestHistoryOnlyHostGroupTracksTargets(t *testing.T) {
+	p := historyPeerPicker(t)
+	l := &p.locations
+	l.focused = true
+	runPopupEvs(t, p, ev{t: evRune, r: 'b'}, ev{t: evEnter})
+	find := func(host string, target bool) locationRow {
+		t.Helper()
+		for _, row := range l.visible {
+			if target && row.host == host && row.IsTarget() || !target && row.sectionHeader == host {
+				return row
+			}
+		}
+		t.Fatalf("missing %s target=%v in %+v", host, target, l.visible)
+		return locationRow{}
+	}
+	header := find("worker-b", false)
+	p.chooseLocation(header)
+	if _, kind := l.creation(); kind != "" || header.moveDestination() || l.foldHint() != "" || l.groupCounts[header.groupKey] != 0 {
+		t.Fatal("history-only peer advertised a destination or children")
+	}
+	p.handle(ev{t: evRune, r: ' '})
+	if l.collapsed[header.groupKey] || !slices.Equal(testMatchIDs(p), []string{"saved", "other"}) {
+		t.Fatalf("history-only peer folded or leaked Sessions: %v", testMatchIDs(p))
+	}
+	p.handle(ev{t: evEnter})
+	if l.focused || p.stateLabel() != "All" || !slices.Equal(testMatchIDs(p), []string{"saved", "other"}) {
+		t.Fatalf("Enter on history-only host revealed hidden or unrelated rows: %v", testMatchIDs(p))
+	}
+	l.focused = true
+	loc := mux.Location{Instance: "worker-b::tmux", SessionID: "$1", Session: "proj", WindowID: "@1", Window: "build"}
+	update := HostUpdate{Config: p.Config, Sessions: p.Sessions, Hosts: p.Hosts, RemoteLocations: []RemoteLocation{
+		{Host: "worker-b", LocationRecord: mux.LocationRecord{Location: loc, Agents: []string{"worker-b/saved"}}},
+	}, RemoteState: map[string]state.Runtime{"worker-b/saved": {State: state.Live}}}
+	p.applyHostUpdate(update)
+	if l.selected != header || l.foldHint() != "collapse" || p.summary.Sessions != 2 {
+		t.Fatalf("host with a Target lost history or selection: %+v %v", l.selected, testMatchIDs(p))
+	}
+	p.chooseLocation(find("worker-b", true))
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"saved"}) {
+		t.Fatalf("real Target included unrelated history: %v", got)
+	}
+	p.chooseLocation(header)
+	p.handle(ev{t: evEnter})
+	if !l.focused || !l.collapsed[header.groupKey] {
+		t.Fatal("Enter should fold a host with children")
+	}
+	update.RemoteLocations, update.RemoteState = nil, nil
+	p.applyHostUpdate(update)
+	if l.selected != header || l.foldHint() != "" || p.summary.Sessions != 2 {
+		t.Fatal("last Target disappearing lost the peer filter")
+	}
+	p.handle(ev{t: evRight})
+	if l.focused {
+		t.Fatal("obsolete fold prevented focusing Sessions")
+	}
+	update.Hosts[2].Sessions = 0
+	update.Sessions = update.Sessions[:3]
+	p.applyHostUpdate(update)
+	if len(p.matches) != 0 {
+		t.Fatalf("empty peer refresh exposed unrelated Sessions: %v", testMatchIDs(p))
 	}
 }
 
