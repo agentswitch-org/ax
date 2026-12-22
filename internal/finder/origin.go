@@ -159,7 +159,7 @@ func (p *picker) selectOpeningSession() {
 		if !p.includeLocationRow(key, p.Meta[key]) {
 			continue
 		}
-		if key == p.selfID && s.Subagent && p.scope == scopeMain {
+		if key == p.selfID && p.scope == scopeMain && pickerSubagent(s) {
 			p.scope = scopeAll
 		}
 		if !p.inScope(s, p.Meta[key]) || !p.inArchive(s) {

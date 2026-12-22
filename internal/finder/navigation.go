@@ -33,7 +33,7 @@ func (p *picker) resetView() {
 	p.resetContentSearch()
 	p.saveCurrentPrefs()
 	p.recomputeKeeping(ref)
-	p.notice = "view reset: all active sessions"
+	p.notice = "view reset: active top-level sessions"
 }
 
 func (p *picker) expandGroups() {
@@ -59,6 +59,8 @@ var stateChoices = []stateChoice{
 	{"Working", scopeWorking, retention.ActiveOnly},
 	{"Idle", scopeIdle, retention.ActiveOnly},
 	{"All + subagents", scopeAll, retention.ActiveOnly},
+	{"Live + subagents", scopeLiveAll, retention.ActiveOnly},
+	{"Subagents", scopeSubagents, retention.ActiveOnly},
 	{"Archived", scopeAll, retention.ArchivedOnly},
 }
 

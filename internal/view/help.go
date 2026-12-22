@@ -126,6 +126,13 @@ func HelpFiltered(km keys.Map, rows, cols int, query string) string {
 		groupSec("move"),
 		groupSec("sort"),
 		groupSec("view"),
+		{title: "SESSION STATE", items: []hItem{
+			{"All / Live", "hide native and ax.parent=ID subagents"},
+			{"All + subagents", "include subagents, even when stopped"},
+			{"Live + subagents", "include running subagents"},
+			{"Subagents", "only non-archived subagents"},
+			{"Needs you", "includes subagent alerts"},
+		}},
 		searchSec,
 	}
 	collapseAllKey := km.Key(keys.CollapseAll)

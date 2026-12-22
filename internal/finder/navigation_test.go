@@ -18,7 +18,7 @@ func TestDefaultViewHidesDelegationButKeepsForks(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := newTestPicker([]session.Session{
 		{Details: session.Details{ID: "root"}},
-		{Details: session.Details{ID: "fork", Parent: "root"}},
+		{Details: session.Details{ID: "fork", Parent: "root", Labels: []string{"ax.parent", "ax.parent=", "parent=root", "AX.parent=root", "ax.parent.extra=root"}}},
 		{Details: session.Details{ID: "child", Parent: "root", Subagent: true}},
 		{Details: session.Details{ID: "remote-child", Parent: "remote-root", Subagent: true}, Host: "remote"},
 		{Details: session.Details{ID: "old", Archived: true}},
@@ -383,8 +383,8 @@ func TestStateHotkeyCyclesAndPreviews(t *testing.T) {
 	if p.stateLabel() != "Live" {
 		t.Fatalf("Esc lost opening toggle: %s", p.stateLabel())
 	}
-	// Cycle through empty Needs you/Working/Archived views and wrap without losing the cursor.
-	runViewKeys(t, p, "t", "t", "t", "t", "t", "t", "esc")
+	// Cycle through empty views and wrap without losing the cursor.
+	runViewKeys(t, p, "t", "t", "t", "t", "t", "t", "t", "t", "esc")
 	if p.stateLabel() != "All" || p.cursor != 1 {
 		t.Fatalf("after wrap: state=%s cursor=%d", p.stateLabel(), p.cursor)
 	}

@@ -85,25 +85,121 @@ func TestStateSelection(t *testing.T) {
 		{Details: session.Details{ID: "idle"}},
 		{Details: session.Details{ID: "dead"}},
 		{Details: session.Details{ID: "sub", Subagent: true}},
-		{Details: session.Details{ID: "old", Archived: true}},
+		{Details: session.Details{ID: "worker", Labels: []string{"ax.parent=work"}}},
+		{Details: session.Details{ID: "remote", Labels: []string{"ax.parent=unknown"}}, Host: "peer"},
+		{Details: session.Details{ID: "stopped", Labels: []string{"ax.parent=work"}}},
+		{Details: session.Details{ID: "old", Archived: true, Labels: []string{"ax.parent=work"}}},
 	}, map[string]view.RowMeta{
-		"work": {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
-		"need": {Runtime: state.Runtime{State: state.Live, Waiting: "input"}},
-		"idle": {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
+		"work":        {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+		"need":        {Runtime: state.Runtime{State: state.Live, Waiting: "input"}},
+		"idle":        {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
+		"sub":         {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
+		"worker":      {Runtime: state.Runtime{State: state.Live, Waiting: "auth"}},
+		"peer/remote": {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
 	})
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		label string
-		count int
+		ids   string
+		live  int
 	}{
-		{"All", 4}, {"Live", 3}, {"Needs you", 1}, {"Working", 1}, {"Idle", 1}, {"All + subagents", 5}, {"Archived", 1},
+		{"All", "work need idle dead", 3},
+		{"Live", "work need idle", 3},
+		{"Needs you", "need worker", 2},
+		{"Working", "work remote", 2},
+		{"Idle", "idle sub", 2},
+		{"All + subagents", "work need idle dead sub worker remote stopped", 6},
+		{"Live + subagents", "work need idle sub worker remote", 6},
+		{"Subagents", "sub worker remote stopped", 3},
+		{"Archived", "old", 0},
 	} {
 		chooseViewForTest(t, p, keys.Scope, tc.label)
-		if ids := testMatchIDs(p); len(ids) != tc.count || p.stateLabel() != tc.label {
-			t.Fatalf("selected %s: state %s, rows %v", tc.label, p.stateLabel(), ids)
+		ids := testMatchIDs(p)
+		if strings.Join(ids, " ") != tc.ids || p.stateLabel() != tc.label || stateChoices[i].label != tc.label {
+			t.Fatalf("selected %s: state %s, rows %v, menu item %d = %s", tc.label, p.stateLabel(), ids, i, stateChoices[i].label)
+		}
+		if m := p.summary; m.Sessions != len(ids) || m.Live != tc.live || m.Total != 9 {
+			t.Fatalf("%s: counts %+v, rows %v", tc.label, m, ids)
 		}
 		if !strings.Contains(view.StripANSI(p.frameLines()[p.geometry().toolbar.y]), tc.label) {
 			t.Fatalf("toolbar does not identify %s", tc.label)
 		}
+	}
+}
+
+func TestDelegationRefreshKeepsVisibleSelection(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	sessions := []session.Session{
+		{Details: session.Details{ID: "worker", Parent: "fork-source"}},
+		{Details: session.Details{ID: "root"}},
+	}
+	p := newTestPicker(sessions, map[string]view.RowMeta{
+		"worker": {Runtime: state.Runtime{State: state.Live}},
+		"root":   {Runtime: state.Runtime{State: state.Live}},
+	})
+	chooseViewForTest(t, p, keys.Scope, "Live")
+	p.marks["worker"], p.marks["root"] = true, true
+	p.toggleVisual()
+	refresh := func(label string) {
+		t.Helper()
+		next := append([]session.Session(nil), sessions...)
+		if label != "" {
+			next[0].Labels = []string{label}
+		}
+		p.applyReindex(HostUpdate{Config: p.Config, Sessions: next, Meta: p.Meta, metadataApplied: true})
+	}
+	refresh("ax.parent=one")
+	if cur, ok := p.cur(); !ok || cur.ID != "root" || p.stateLabel() != "Live" || p.visual != -1 || p.marks["worker"] || !p.marks["root"] {
+		t.Fatalf("stale Live selection: current=%s marks=%v visual=%d", cur.ID, p.marks, p.visual)
+	}
+	chooseViewForTest(t, p, keys.Scope, "Subagents")
+	if cur, ok := p.cur(); !ok || cur.ID != "worker" || cur.Subagent || cur.Parent != "fork-source" || len(p.marks) != 0 {
+		t.Fatalf("switching scope changed lineage or kept hidden marks: %+v, %v", cur, p.marks)
+	}
+	p.marks["worker"] = true
+	refresh("ax.parent=two")
+	if cur, ok := p.cur(); !ok || cur.ID != "worker" || !p.marks["worker"] || p.stateLabel() != "Subagents" {
+		t.Fatalf("lost visible worker after relabel: %+v, %v", cur, p.marks)
+	}
+	refresh("")
+	if len(p.matches) != 0 || len(p.marks) != 0 || p.open() {
+		t.Fatal("removed label left a selectable child")
+	}
+	chooseViewForTest(t, p, keys.Scope, "Live")
+	if p.summary.Sessions != 2 || p.matchIndexOf("worker") < 0 {
+		t.Fatal("former worker did not return to Live")
+	}
+}
+
+func TestDelegationTagEditSearchAndGroup(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "worker"}}}, nil)
+	p.Config.Columns = []string{"tags", "name"}
+	p.applyLabelEdit(p.selection(), "ax.parent=one")
+	if len(p.matches) != 0 {
+		t.Fatal("tagged worker still visible in All")
+	}
+	chooseViewForTest(t, p, keys.Scope, "All + subagents")
+	chooseViewForTest(t, p, keys.GroupBy, "Tag: ax.parent")
+	if len(p.groupRows) != 1 || p.groupRows[0].label != "ax.parent=one" || loadPrefs().groupBy() != "tag:ax.parent" {
+		t.Fatalf("missing saved delegation group: %+v", p.groupRows)
+	}
+	typeFilter(p, "ax.parent=one")
+	p.handle(ev{t: evEnter})
+	if p.summary.Sessions != 1 {
+		t.Fatal("exact delegation tag search hid the worker")
+	}
+	p.applyLabelEdit(p.Sessions, "ax.parent=two")
+	if p.summary.Sessions != 0 {
+		t.Fatal("old tag still matched after relabel")
+	}
+	p.handle(ev{t: evEsc})
+	if len(p.groupRows) != 1 || p.groupRows[0].label != "ax.parent=two" {
+		t.Fatalf("stale delegation group: %+v", p.groupRows)
+	}
+	chooseViewForTest(t, p, keys.Scope, "Subagents")
+	p.applyLabelEdit(p.Sessions, "-ax.parent")
+	if p.summary.Sessions != 0 || p.open() {
+		t.Fatal("untagged worker was still selectable in Subagents")
 	}
 }
 

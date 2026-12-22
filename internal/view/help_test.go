@@ -140,6 +140,13 @@ func TestHelpFilteredMatchesDescriptionsAndKeys(t *testing.T) {
 		t.Fatalf("expected multiplexer filter matches:\n%s", muxOut)
 	}
 
+	states := StripANSI(HelpFiltered(km, 40, 90, "subagent"))
+	for _, want := range []string{"All / Live", "ax.parent=ID", "All + subagents", "Live + subagents", "only non-archived subagents", "Needs you"} {
+		if !strings.Contains(states, want) {
+			t.Fatalf("missing %q in subagent help:\n%s", want, states)
+		}
+	}
+
 	closedLoc := StripANSI(HelpFiltered(km, 40, 140, "closed location"))
 	if !strings.Contains(closedLoc, "show or hide closed Locations") {
 		t.Fatalf("expected multi-token closed location match:\n%s", closedLoc)

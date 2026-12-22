@@ -46,6 +46,8 @@ const (
 	scopeNeedsYou
 	scopeWorking
 	scopeIdle
+	scopeLiveAll
+	scopeSubagents
 )
 
 const (
@@ -898,18 +900,27 @@ func (p *picker) recomputeKeeping(ref rowRef) {
 	p.markPreviewDirty()
 }
 
+// Delegation tags affect the picker only. Parent alone can mean a fork.
+func pickerSubagent(s session.Session) bool {
+	return s.Subagent || session.LabelValue(s.Labels, "ax.parent") != ""
+}
+
 func (p *picker) inScope(s session.Session, m view.RowMeta) bool {
 	if s.NonAgent || m.NonAgent {
 		if p.hideNonAgentPanes {
 			return false
 		}
-		return p.scope == scopeMain || p.scope == scopeLive || p.scope == scopeAll
+		return p.scope == scopeMain || p.scope == scopeLive || p.scope == scopeAll || p.scope == scopeLiveAll
 	}
 	switch p.scope {
 	case scopeMain:
-		return !s.Subagent
+		return !pickerSubagent(s)
 	case scopeLive:
+		return m.State == state.Live && !pickerSubagent(s)
+	case scopeLiveAll:
 		return m.State == state.Live
+	case scopeSubagents:
+		return pickerSubagent(s)
 	case scopeNeedsYou:
 		return m.State == state.Live && needsAttention(m.Waiting)
 	case scopeWorking:
@@ -939,8 +950,12 @@ func (p *picker) scoped() []int {
 		} else if !p.includeLocationRow(key, m) {
 			continue // history is not a current Target for a live Session
 		}
-		if p.inArchive(s) && p.inScope(s, m) &&
-			(p.hostFilter == "" || view.HostLabel(s.Host) == p.hostFilter) &&
+		if !p.inArchive(s) || !p.inScope(s, m) {
+			// A State change or a refreshed delegation tag can hide a marked row.
+			delete(p.marks, key)
+			continue
+		}
+		if (p.hostFilter == "" || view.HostLabel(s.Host) == p.hostFilter) &&
 			(p.groupFilter == "" || s.Group == p.groupFilter) {
 			out = append(out, i)
 		}
