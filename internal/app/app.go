@@ -429,14 +429,15 @@ func (a App) applyArchiveChanges(hostByName map[string]config.Host, fed *federat
 	for _, ch := range changes {
 		s := ch.Session
 		key := session.Key(s)
+		if s.NonAgent || adopt.IsNonAgentID(s.ID) {
+			errs[key] = errors.New("not an agent Session")
+			continue
+		}
 		if s.Host == "" {
-			var err error
-			if ch.Archived {
-				err = archiveSession(s.ID, true, nil)
-			} else {
-				err = meta.SetArchived(s.ID, false)
-			}
-			if err != nil {
+			// Persist the selected row, never the current occupant of its pane.
+			if s.LivePane != "" && !adopt.IsNativeID(s.ID) {
+				errs[key] = errors.New("pane identity changed; refresh Sessions")
+			} else if err := meta.SetArchived(s.ID, ch.Archived, s.ArchiveOwner); err != nil {
 				errs[key] = err
 			}
 			continue

@@ -2687,20 +2687,31 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 	}
 	sess, sessions, err := s.resolveLocalSession(cfg, id)
 	targetID := sess.ID
-	if errors.Is(err, ErrNotFound) && (adopt.IsNativeID(id) || uuid.Validate(id) == nil) {
-		if m != nil && m.Active() {
-			p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
-			if paneErr != nil {
-				return paneErr
-			}
-			if p.ID != "" && (adopt.IsNativeID(id) || verifiedRoutedSession(p, id)) {
-				targetID = id
-				err = nil
+	var archiveOwner string
+	if adopt.IsNativeID(id) && patch.Archived != nil {
+		// Only an exact synthetic row can supply the archive owner. Never
+		// follow an alias, prefix or a new saved Session at the same Target.
+		rows, _, _, discoverErr := adopt.Discover(m, sessions, cfg.HarnessNames())
+		if discoverErr != nil {
+			return discoverErr
+		}
+		for _, row := range rows {
+			if row.ID == id && row.LivePane != "" {
+				archiveOwner = row.ArchiveOwner
+				break
 			}
 		}
-		if err != nil && adopt.IsNativeID(id) && patch.Archived != nil && !*patch.Archived && meta.Load(id).Archived {
-			targetID = id
-			err = nil
+		if archiveOwner == "" && (*patch.Archived || !meta.Load(id).Archived) {
+			return fmt.Errorf("%w: %q", ErrNotFound, id)
+		}
+		targetID, err = id, nil
+	} else if errors.Is(err, ErrNotFound) && (adopt.IsNativeID(id) || uuid.Validate(id) == nil) && m != nil && m.Active() {
+		p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
+		if paneErr != nil {
+			return paneErr
+		}
+		if p.ID != "" && (adopt.IsNativeID(id) || verifiedRoutedSession(p, id)) {
+			targetID, err = id, nil
 		}
 	}
 	if err != nil {
@@ -2723,12 +2734,7 @@ func (s *Service) UpdateMeta(ctx context.Context, id string, patch MetaPatch) er
 			m.Labels = session.EditLabels(m.Labels, "-"+l)
 		}
 		if patch.Archived != nil {
-			m.Archived = *patch.Archived
-			if *patch.Archived {
-				m.ArchivedAt = time.Now().UTC()
-			} else {
-				m.ArchivedAt = time.Time{}
-			}
+			m.SetArchive(*patch.Archived, archiveOwner)
 		}
 	})
 }

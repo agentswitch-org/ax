@@ -57,7 +57,7 @@ func TestIndexReflectsChanges(t *testing.T) {
 		t.Fatalf("after re-tag, Index name = %v, want renamed-worker (stale meta cache)", got)
 	}
 
-	if err := meta.SetArchived(id, false); err != nil {
+	if err := meta.SetArchived(id, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := findByID(Index(cfg), id); got == nil || got.Archived || !got.ArchivedAt.IsZero() {

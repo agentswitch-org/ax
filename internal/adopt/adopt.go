@@ -548,6 +548,7 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 				rowHarness = inferSSHPaneHarness(p, names)
 			}
 			row := session.Session{Details: session.Details{ID: key, Harness: rowHarness, Dir: p.Cwd, Title: title + " · " + p.Locator, Last: lastAt}, LivePane: p.Target()}
+			row.ArchiveOwner = paneArchiveOwner(p)
 			if name == screenHarness || isCodex || (name == "ssh" && rowHarness == screenHarness) {
 				row.Model = p.ScreenModel
 			}
@@ -561,10 +562,16 @@ func reconcile(mx mux.Multiplexer, sessions []session.Session, names map[string]
 			if p.AgentName != "" {
 				row.Name = title
 			}
-			if m, ok := md[p.SessionID]; ok {
-				row.ApplyMeta(m)
+			routed, hasRoute := md[p.SessionID]
+			if hasRoute {
+				row.ApplyMeta(routed)
 			}
 			if m, ok := md[key]; ok {
+				// A verified pre-save UUID can also be edited through the service.
+				// Keep the latest archive action, not the latest unrelated rename.
+				if cmp.Or(routed.ArchiveEdit, routed.ArchivedAt).After(cmp.Or(m.ArchiveEdit, m.ArchivedAt)) {
+					m.Archived, m.ArchivedAt = routed.Archived, routed.ArchivedAt
+				}
 				row.ApplyMeta(m)
 			}
 			rows = append(rows, row)
@@ -636,6 +643,15 @@ func inferSSHPaneHarness(p mux.Pane, names map[string]bool) string {
 		}
 	}
 	return ""
+}
+
+// The pane handle includes the mux, target, harness and PID, but can survive
+// a conversation switch or PID reuse. Scope visibility to this observation
+// without changing the handle used for focus or following a route to a UUID.
+func paneArchiveOwner(p mux.Pane) string {
+	start := live.ProcessStartedAt(p.PID)
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s", start.UTC().Format(time.RFC3339Nano), p.SessionID, p.ScreenThreadID)))
+	return hex.EncodeToString(digest[:12])
 }
 
 func nativeID(scope string, p mux.Pane, name string) string {
