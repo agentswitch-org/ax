@@ -110,17 +110,29 @@ func TestVisualYankMotionsAndRepeats(t *testing.T) {
 			hold := func(key string, on bool) string {
 				return fmt.Sprintf("\x1b_tsp;e;{\"ev\":\"hold\",\"sf\":\"ax\",\"id\":\"in\",\"key\":%q,\"on\":%t}\x1b\\", key, on)
 			}
-			feed(hold("J", true), 3, 2)
+			feed(hold("ctrl+j", true), 2, 1)
+			if p.holdKey != 0 {
+				t.Fatal("unrelated modifier started a hold")
+			}
+			feed(hold("shift+j", true), 3, 2)
 			if !p.handleHoldTick(time.Now()) || p.handleHoldTick(time.Now()) {
 				t.Fatal("repeat did not stop at bottom")
 			}
-			feed(hold("J", false), 4, 3)
+			feed(hold("shift+j", false), 4, 3)
 			if p.handleHoldTick(time.Now()) || p.holdKey != 0 {
 				t.Fatal("released hold still active")
 			}
 			feed(hold("k", true), 3, 2)
-			feed(hold("K", true), 2, 1)
-			feed("kKy", 0, 0)
+			feed(hold("shift+k", true), 2, 1)
+			feed(hold("k", false), 2, 1)
+			if !p.handleHoldTick(time.Now()) {
+				t.Fatal("plain k release canceled shifted hold")
+			}
+			feed(hold("shift+k", false), 1, 2)
+			if p.handleHoldTick(time.Now()) || p.holdKey != 0 {
+				t.Fatal("shift+k kept moving after release")
+			}
+			feed("Ky", 0, 0)
 			expectYank(t, p, "0\n1\n2", "yanked 3 Session IDs")
 			if p.modeName() != "NORMAL" || p.holdKey != 0 {
 				t.Fatal("yank left visual or repeat active")
