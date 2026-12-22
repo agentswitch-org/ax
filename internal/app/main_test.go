@@ -9,6 +9,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("AX_TEST_TERN_SSH") == "1" && os.Args[0] == "ssh" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
 	if os.Getenv("AX_APP_TEST_ISOLATED") == "1" {
 		os.Exit(m.Run())
 	}
