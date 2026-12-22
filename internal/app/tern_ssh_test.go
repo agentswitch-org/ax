@@ -46,6 +46,7 @@ ls)
 process)
   pid=0
   if [ -f "pid-$5" ]; then read -r pid < "pid-$5"; fi
+  if [ -s "starting-$5" ]; then : > "starting-$5"; pid=0; fi
   printf '{"pane":%s,"group":%s}\n' "$5" "$pid" ;;
 new)
   [ "$5 $6 $7" = 'tab 1 --' ]
@@ -56,6 +57,10 @@ new)
   printf 'new %s' "$b" >> actions
   printf ' [%s]' "$@" >> actions
   echo >> actions
+  if [ "$1" = /usr/bin/env ]; then
+    TERM=xterm-kitty "$@" >> actions
+    echo starting > "starting-$b"
+  fi
   printf '{"session":1,"tab":%d,"block":%d}\n' "$((b-1))" "$b" ;;
 rename)
   [ "$#" = 6 ]
@@ -101,6 +106,7 @@ func TestTernSSHViewer(t *testing.T) {
 	t.Setenv("TERN_PANE_SOCKET", filepath.Join(home, "tern.sock"))
 	t.Setenv("TERN_EXE", filepath.Join(home, "tern"))
 	must(os.WriteFile(os.Getenv("TERN_EXE"), []byte(ternSSHFixture), 0700))
+	must(os.WriteFile("ssh", []byte("#!/bin/sh\nprintf 'SSH TERM=%s\\n' \"$TERM\"\n"), 0700))
 	configure := func(dest string) config.Config {
 		t.Helper()
 		writeAppCfg(t, fmt.Sprintf("offline=true\nauto_stores=false\nmux='tern'\n[[host]]\nname='peer'\ntransport='ssh %s'\nshell='posix'\n[[host]]\nname='alias'\ntransport='ssh box'\nshell='posix'\n", dest))
@@ -111,7 +117,7 @@ func TestTernSSHViewer(t *testing.T) {
 	cfg := configure("box")
 	exe, err := os.Executable()
 	must(err)
-	prepare := func(block int, dest, id string) int {
+	prepare := func(block int, dest, id string) (int, func()) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), exe, "-t", dest, "'ax'", "'attach'", "'"+id+"'", "'--args'", "''")
 		cmd.Args[0] = "ssh"
@@ -119,9 +125,15 @@ func TestTernSSHViewer(t *testing.T) {
 		in, err := cmd.StdinPipe()
 		must(err)
 		must(cmd.Start())
-		t.Cleanup(func() { in.Close(); cmd.Wait() })
+		stop := func() {
+			if cmd.ProcessState == nil {
+				in.Close()
+				cmd.Wait()
+			}
+		}
+		t.Cleanup(stop)
 		must(os.WriteFile("next", fmt.Appendf(nil, "%d %d\n", block, cmd.Process.Pid), 0600))
-		return cmd.Process.Pid
+		return cmd.Process.Pid, stop
 	}
 	check := func(want string) {
 		t.Helper()
@@ -133,7 +145,7 @@ func TestTernSSHViewer(t *testing.T) {
 		must(os.Truncate("actions", 0))
 	}
 	launch := func(block int, dest, id, label string) string {
-		return fmt.Sprintf("new %d [ssh] [-t] [%s] ['ax'] ['attach'] ['%s'] ['--args'] ['']\nrename %d [%s]\nfocus %d\n", block, dest, id, block, label, block)
+		return fmt.Sprintf("new %d [/usr/bin/env] [TERM=xterm-256color] [ssh] [-t] [%s] ['ax'] ['attach'] ['%s'] ['--args'] ['']\nSSH TERM=xterm-256color\nrename %d [%s]\nfocus %d\n", block, dest, id, block, label, block)
 	}
 	const title = "peer:only·omp · RemoteDesign"
 	enter := func() {
@@ -233,7 +245,7 @@ func TestTernSSHViewer(t *testing.T) {
 	// Replacing the process in a live, identically titled block invalidates
 	// the record even when its new argv is identical.
 	must(os.WriteFile("name-5", []byte(title+"\n"), 0600))
-	replacement := prepare(13, "box", s.ID)
+	replacement, _ := prepare(13, "box", s.ID)
 	must(os.WriteFile("pid-5", []byte(strconv.Itoa(replacement)+"\n"), 0600))
 	prepare(13, "box", s.ID)
 	must(open(cfg, s, cfg.Hosts[0]))
@@ -243,10 +255,23 @@ func TestTernSSHViewer(t *testing.T) {
 	must(open(cfg, s, cfg.Hosts[0]))
 	check(launch(15, "box", s.ID, title))
 	must(os.RemoveAll(axdir.StatePath("tern-ssh")))
-	prepare(17, "box", s.ID)
+	_, exit := prepare(17, "box", s.ID)
 	must(open(cfg, s, cfg.Hosts[0]))
 	check(launch(17, "box", s.ID, title))
-	must(os.WriteFile("next", []byte("19 0\n"), 0600))
+	// The same visible block with no reported group: refuse to guess while
+	// its SSH process exists, but replace it once the process really exits.
+	must(os.WriteFile("pid-17", []byte("0\n"), 0600))
+	prepare(19, "box", s.ID)
+	if open(all, s, cfg.Hosts[0]) == nil {
+		t.Fatal("unreadable live foreground authorized a second viewer")
+	}
+	check("")
+	exit()
+	must(open(all, s, cfg.Hosts[0]))
+	check(launch(19, "box", s.ID, title))
+	must(open(cfg, s, cfg.Hosts[0]))
+	check("focus 19\n")
+	must(os.WriteFile("next", []byte("21 0\n"), 0600))
 	must(a.mux.Open("", "", "omp --session local", "local", "", true))
-	check("new 19 [/bin/sh] [-c] [omp --session local]\nfocus 19\n")
+	check("new 21 [/bin/sh] [-c] [omp --session local]\nfocus 21\n")
 }

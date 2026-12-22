@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -102,6 +103,14 @@ func (t ternMux) viewSSH(s *ternSnapshot, key, title, dir, endpoint string, argv
 				return started.Equal(v.Started) && matches(args), nil
 			}
 		}
+		// Tern can retain an exited block without a foreground group. Only
+		// definitive process loss permits replacement when inspection failed.
+		if p, err := os.FindProcess(v.PID); err == nil {
+			defer p.Release()
+			if errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+				return false, nil
+			}
+		}
 		return false, errors.New("cannot verify the Tern SSH foreground process; refresh Sessions")
 	}
 	if v.Key == key && v.Endpoint == endpoint && v.PID > 1 && !v.Started.IsZero() {
@@ -126,8 +135,13 @@ func (t ternMux) viewSSH(s *ternSnapshot, key, title, dir, endpoint string, argv
 	if dir != "" {
 		args = append(args, "--cwd", dir)
 	}
+	// Tern sets xterm-kitty in new blocks. Override it inside this block
+	// only, before SSH negotiates its PTY with the remote server.
 	args = append(args, "--")
-	r, err := t.action("new", append(args, argv...)...)
+	start := len(args)
+	args = append(args, "/usr/bin/env", "TERM=xterm-256color")
+	args = append(args, argv...)
+	r, err := t.action("new", args...)
 	if err != nil {
 		return err
 	}
@@ -146,9 +160,10 @@ func (t ternMux) viewSSH(s *ternSnapshot, key, title, dir, endpoint string, argv
 	if err != nil || loc.SessionID != origin.SessionID || loc.WindowID != ternID(r.Tab) {
 		return errors.New("Tern SSH viewer changed during launch; inspect the tab before retrying")
 	}
-	pid := t.foregroundGroup(context.Background(), ternID(r.Block))
-	if pid <= 1 || !slices.Equal(processArgvFn(pid), argv) {
-		return errors.New("cannot verify the new Tern SSH process; inspect the tab before retrying")
+	raw := ternID(r.Block)
+	pid, err := t.waitSSHProcess(raw, args[start:], argv)
+	if err != nil {
+		return err
 	}
 	v = ternSSHViewer{Key: key, Endpoint: endpoint, Block: block, PID: pid, Started: live.ProcessStartedAt(pid)}
 	if v.Started.IsZero() {
@@ -158,7 +173,6 @@ func (t ternMux) viewSSH(s *ternSnapshot, key, title, dir, endpoint string, argv
 		return fmt.Errorf("Tern opened the SSH viewer but could not record it: %w", err)
 	}
 	// Name only the newly confirmed tab. A user rename must survive reopen.
-	raw := ternID(r.Block)
 	if err := t.blockAction("rename", raw, title); err != nil {
 		return fmt.Errorf("Tern opened the SSH viewer but could not name its tab: %w", err)
 	}
@@ -176,4 +190,29 @@ func (t ternMux) viewSSH(s *ternSnapshot, key, title, dir, endpoint string, argv
 		return errors.New("Tern SSH viewer changed before focus; inspect the tab before retrying")
 	}
 	return t.blockAction("focus", raw)
+}
+
+// env execs SSH in place. A not-yet-published group or the exact env
+// command can be transient, but neither authorizes recording the viewer.
+func (t ternMux) waitSSHProcess(block string, launch, ssh []string) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	var pid int
+	for ctx.Err() == nil {
+		if group := t.foregroundGroup(ctx, block); group > 1 {
+			if pid != 0 && group != pid {
+				break
+			}
+			pid = group
+			argv := processArgvFn(pid)
+			if slices.Equal(argv, ssh) {
+				return pid, nil
+			}
+			if len(argv) != 0 && !slices.Equal(argv, launch) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return 0, errors.New("cannot verify the new Tern SSH process; inspect the tab before retrying")
 }
