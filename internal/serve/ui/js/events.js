@@ -1980,7 +1980,7 @@ export function initEvents() {
     // conflicting global selection active after the drawer closes.
     if (["all", "live", "empty"].includes(selectedLocRow().kind)) {
       S.locQuery = "";
-      S.locSelectedKey = state === "Live" ? "__live__" : "__all__";
+      S.locSelectedKey = "__all__"; // recomputeRows syncs the global row with State.
     }
     S.stateFilter = state;
     S.marks.clear();
@@ -2192,8 +2192,9 @@ export function initEvents() {
       if (row && row.kind === "target" && row.live && row.loc.shell_only) {
         activateLocationEnter();
       } else if (row && (row.kind === "parent" || row.kind === "target")) {
-        const hadHidden = S.rows.filter((x) => x.kind === "session").length === 0 && (S.stateFilter !== "All" || S.query);
-        if (hadHidden) {
+        const hiddenWorkers = row.kind === "target" && (S.stateFilter === "All" || S.stateFilter === "Live") && S.scopeCounts.Subagents;
+        const empty = !S.rows.some(x => x.kind === "session") && (S.stateFilter !== "All" || S.query || S.scopeCounts.Subagents);
+        if (hiddenWorkers || empty) {
           S.stateFilter = "All";
           clearFilter({ enterLocation: true });
         }

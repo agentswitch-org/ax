@@ -479,7 +479,8 @@ test("mobile global Location choices and State counts share the filtered invento
   recomputeRows();
   assert.equal(S.locSelectedKey, "__all__");
   assert.equal(S.rows.length, 106);
-  assert.deepEqual(S.scopeCounts, { All: 106, Live: 5, "Needs you": 0, Working: 0, Idle: 5, "All + subagents": 106, Archived: 0 });
+  assert.deepEqual(S.scopeCounts, { All: 106, Live: 5, "Needs you": 0, Working: 0, Idle: 5,
+    "All + subagents": 106, "Live + subagents": 5, Subagents: 0, Archived: 0 });
   S.stateFilter = "Live";
   recomputeRows();
   assert.equal(S.locSelectedKey, "__live__");
@@ -488,7 +489,121 @@ test("mobile global Location choices and State counts share the filtered invento
   S.hostFilter = "other";
   recomputeRows();
   assert.equal(S.rows.length, 1);
-  assert.deepEqual(S.scopeCounts, { All: 1, Live: 0, "Needs you": 0, Working: 0, Idle: 0, "All + subagents": 1, Archived: 0 });
+  assert.deepEqual(S.scopeCounts, { All: 1, Live: 0, "Needs you": 0, Working: 0, Idle: 0,
+    "All + subagents": 1, "Live + subagents": 0, Subagents: 0, Archived: 0 });
+});
+
+test("desktop and phone scopes distinguish delegation from native identity and retain worker alerts", async t => {
+  const { S, MOBILE_MQ, parseRouteURL } = await import("./ui/js/state.js");
+  const { recomputeRows, renderNavbar } = await import("./ui/js/sessions.js");
+  const { findSessionForRoute } = await import("./ui/js/events.js");
+  const prior = { ...S }, mobile = MOBILE_MQ.matches;
+  t.after(() => { Object.assign(S, prior); MOBILE_MQ.matches = mobile; });
+  const bars = { "nav-left": { querySelector: () => null }, "nav-right": {}, "sessions-toolbar": { querySelector: () => null } };
+  t.mock.method(document, "getElementById", id => bars[id]);
+  const worker = Object.freeze({ id: "worker", host: "mac", state: "live", labels: ["team=one", "ax.parent=boss"], waiting: "auth" });
+  const sessions = [
+    { id: "top", state: "live", parent: "other", labels: ["ax.parent=", "ax.parent=  ", "AX.parent=boss", "ax.parent.id=boss", "other=ax.parent=boss"] },
+    { id: "past", state: "stopped" }, worker,
+    { id: "native", state: "live", subagent: true, activity: "working" },
+    { id: "both", state: "live", subagent: true, labels: ["ax.parent=boss"] },
+    { id: "old", state: "stopped", labels: ["ax.parent=missing"] },
+    { id: "arch", state: "stopped", archived: true, labels: ["ax.parent=boss"] },
+    { id: "pane", state: "live", non_agent: true, labels: ["ax.parent=boss"] },
+  ];
+  Object.assign(S, { snap: { sessions }, groupBy: "none", locSelectedKey: "__all__", archiveLoaded: true,
+    hostFilter: "", muxFilter: "", query: "", locQuery: "", hideNonAgentPanes: false, marks: new Set(), visual: null });
+  const expected = {
+    All: ["past", "top"], Live: ["top"], "Needs you": ["worker"], Working: ["native"], Idle: ["both", "top"],
+    "All + subagents": ["both", "native", "old", "past", "top", "worker"],
+    "Live + subagents": ["both", "native", "top", "worker"], Subagents: ["both", "native", "old", "worker"], Archived: ["arch"],
+  };
+  for (const phone of [false, true]) {
+    MOBILE_MQ.matches = phone;
+    for (const [state, ids] of Object.entries(expected)) {
+      S.stateFilter = state;
+      recomputeRows();
+      assert.deepEqual(S.rows.filter(r => !r.s.non_agent).map(r => r.s.id).sort(), ids, state);
+      assert.equal(S.scopeCounts[state], ids.length, state);
+      if (phone) {
+        assert.equal(S.locSelectedKey, state.startsWith("Live") ? "__live__" : "__all__");
+      } else {
+        renderNavbar();
+        assert.match(bars["nav-left"].innerHTML, /1 needs you/);
+        const options = [...bars["sessions-toolbar"].innerHTML.matchAll(/<option [^>]*>([^<]+)<\/option>/g)];
+        assert.deepEqual(options.slice(0, 9).map(m => m[1]), Object.entries(expected).map(([label, rows]) => `${label} (${rows.length})`));
+        const total = { All: 2, Live: 2, Subagents: 4, Archived: 1 }[state] ?? 6;
+        assert.ok(bars["nav-right"].innerHTML.includes(`${ids.length} visible of ${total} `), state);
+      }
+    }
+    S.stateFilter = "Live";
+    recomputeRows();
+    assert.equal(findSessionForRoute(parseRouteURL({ pathname: "/s/mac/worker" })).session, worker);
+  }
+});
+
+test("worker labels refresh selection, tag grouping and filtered counts without changing scope", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { recomputeRows, selectedSessionKeys } = await import("./ui/js/sessions.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  const s = { id: "one", state: "live", labels: ["ax.parent=first"] };
+  Object.assign(S, { snap: { sessions: [s] }, stateFilter: "Subagents", groupBy: "tag:ax.parent", collapsedGroups: new Set(),
+    locSelectedKey: "__all__", hostFilter: "", muxFilter: "", query: "ax.parent=", committedMode: "filter", locQuery: "",
+    selectedSessionKey: "one", marks: new Set(["one"]), visual: { anchorKey: "s:one", keys: new Set(["one"]) } });
+  recomputeRows();
+  assert.equal(S.rows[0].label, "ax.parent=first");
+  s.labels = ["ax.parent=second"];
+  recomputeRows();
+  assert.equal(S.rows[0].label, "ax.parent=second");
+  assert.equal(S.selectedSessionKey, "one");
+  assert.equal(S.scopeCounts.Live, 0);
+  assert.equal(S.scopeCounts["Live + subagents"], 1);
+  delete s.labels;
+  recomputeRows();
+  assert.equal(S.stateFilter, "Subagents");
+  assert.equal(S.scopeCounts.Subagents, 0);
+  assert.equal(S.rows.length, 0);
+  assert.equal(S.selectedSessionKey, "");
+  assert.deepEqual(selectedSessionKeys(), []);
+  S.stateFilter = "Live";
+  S.query = "";
+  S.groupBy = "none";
+  recomputeRows();
+  assert.equal(S.selectedSessionKey, "one");
+  s.labels = ["ax.parent=new"];
+  recomputeRows();
+  assert.equal(S.selectedSessionKey, "");
+  assert.equal(S.scopeCounts.Subagents, 1);
+});
+
+test("entering a worker Target reveals the Session even when a pane is already visible", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { recomputeRows } = await import("./ui/js/sessions.js");
+  const { selectedLocRow } = await import("./ui/js/locations.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  const loc = { key: "target", parent_key: "parent", session_id: "p", window_id: "w", live: true, shell_only: true };
+  const sessions = [
+    { id: "editor", non_agent: true, state: "live", location_key: loc.key },
+    { id: "worker", state: "live", location_key: loc.key, waiting: "input", labels: ["ax.parent=p"] },
+  ];
+  Object.assign(S, { snap: { sessions, locations: [loc] }, groupBy: "none", locSelectedKey: "loc:target", locCollapsed: new Set(),
+    stateFilter: "All", query: "", locQuery: "", hostFilter: "", muxFilter: "", hideNonAgentPanes: false, ackedAt: {} });
+  recomputeRows();
+  assert.equal(selectedLocRow().shellOnly, false);
+  assert.equal(selectedLocRow().attn, 2);
+  assert.equal(S.selectedSessionKey, "editor");
+  recomputeRows(true);
+  assert.equal(S.stateFilter, "All + subagents");
+  assert.equal(S.selectedSessionKey, "worker");
+  recomputeRows();
+  assert.equal(S.selectedSessionKey, "worker");
+  assert.equal(S.scopeCounts["Needs you"], 1);
+  sessions.push({ id: "top", state: "live", location_key: loc.key });
+  S.stateFilter = "All";
+  recomputeRows(true);
+  assert.deepEqual(S.rows.map(r => r.s.id).sort(), ["editor", "top", "worker"]);
 });
 
 test("mobile picker shows current choices and scoped counts without replacing focused options", async t => {
@@ -513,7 +628,8 @@ test("mobile picker shows current choices and scoped counts without replacing fo
   renderMobileFilterBar();
   const opts = elements["mobile-state"].options;
   assert.deepEqual(opts.map(o => o.value), STATE_CYCLE);
-  assert.deepEqual(opts.map(o => o.text), ["All (1)", "Live (2)", "Needs you (1)", "Working (1)", "Idle (0)", "All + subagents (2)", "Archived"]);
+  assert.deepEqual(opts.map(o => o.text), ["All (1)", "Live (1)", "Needs you (1)", "Working (1)", "Idle (0)",
+    "All + subagents (2)", "Live + subagents (2)", "Subagents (1)", "Archived"]);
   assert.equal(elements["mobile-group-value"].textContent, "Tag: team");
   assert.equal(elements["mobile-sort-value"].textContent, "Newest");
   const live = opts[1];
@@ -1814,8 +1930,8 @@ test("non-agent panes render subdued, group by Target, toggle persistently, and 
   assert.equal(S.scopeCounts.All, 1);
   assert.equal(S.scopeCounts.Working, 1);
 
-  // State filters: excluded from Working / Needs you / Idle / Archived; included in Live / All.
-  for (const [st, wantPanes] of [["Live", 2], ["Working", 0], ["Needs you", 0], ["Idle", 0], ["Archived", 0], ["All", 2]]) {
+  for (const [st, wantPanes] of [["Live", 2], ["Working", 0], ["Needs you", 0], ["Idle", 0],
+    ["All + subagents", 2], ["Live + subagents", 2], ["Subagents", 0], ["Archived", 0], ["All", 2]]) {
     S.stateFilter = st;
     recomputeRows();
     const visiblePanes = S.rows.filter(r => r.kind === "session" && r.s.non_agent).length;
