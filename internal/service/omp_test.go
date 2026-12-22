@@ -378,6 +378,17 @@ func TestOMPTernAndTmuxCompositeVerification(t *testing.T) {
 	if gotTmux == nil || gotTmux.State != state.Live || gotTmux.LocationKey != tmuxLoc.Key() {
 		t.Fatalf("missing verified tmux omp Session: %+v", gotTmux)
 	}
+	report, err := svc.BuildLocalReport(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, runtimes, targets := unpackPeerReport("mac", report)
+	if runtimes["mac/"+ternNext].State != state.Live || !slices.ContainsFunc(targets, func(target LocationView) bool {
+		return target.Instance == "mac::"+ternLoc.Instance && target.WindowID == ternLoc.WindowID &&
+			slices.Equal(target.Agents, []string{"mac/" + ternNext})
+	}) {
+		t.Fatalf("gateway lost current Tern omp Session: %+v, %+v", runtimes, targets)
+	}
 	if turns, err := svc.Turns(t.Context(), ternNext, 5, false); err != nil || len(turns) != 0 {
 		t.Fatalf("pre-save Tern omp turns = %+v, %v", turns, err)
 	}

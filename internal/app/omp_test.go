@@ -68,6 +68,90 @@ func TestOMPNewAndNativeLaunch(t *testing.T) {
 	}
 }
 
+func TestOMPReopenRequiresInstrumentedInteractiveParent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ax", "omp-tui", "route.ts")
+	file := filepath.Join(t.TempDir(), "saved session.jsonl")
+	for _, flag := range []string{"--restore", "--resume"} {
+		args := []string{"omp", flag, file, "--extension", path}
+		if !ompReopenArgs(args, path) {
+			t.Fatalf("rejected %v", args)
+		}
+		for _, bad := range [][]string{
+			args[:3],
+			{"sh", flag, file, "--extension", path},
+			{"omp", flag, "relative.jsonl", "--extension", path},
+			{"omp", "--session-id", file, "--extension", path},
+			{"omp", "--", flag, file, "--extension", path},
+			{"omp", flag, file, "--extension", filepath.Join(t.TempDir(), "omp-tui", "route.ts")},
+			append(args, "--print"),
+			append(args, "--no-tools"),
+			append(args, "--mode=rpc"),
+			append(args, "-e", path),
+		} {
+			if ompReopenArgs(bad, path) {
+				t.Fatalf("accepted unverified reopen: %q", bad)
+			}
+		}
+	}
+}
+
+func TestOMPRouteRefresh(t *testing.T) {
+	home := isolate(t)
+	path := axdir.StatePath("omp-tui", "route.ts")
+	if err := RefreshOMPRoute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("refresh provisioned an extension before first launch")
+	}
+	axdir.State("omp-tui")
+	if err := os.WriteFile(path, []byte("old extension"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(home, "installed ax", "ax")
+	if err := writeOMPRoute(path, exe); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil || before.Size() <= int64(len(ompRouteExtension)) {
+		t.Fatalf("missing installed reopen configuration: %v, %v", before, err)
+	}
+	for _, binary := range []string{exe, ""} {
+		if err := writeOMPRoute(path, binary); err != nil {
+			t.Fatal(err)
+		}
+		if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
+			t.Fatalf("unchanged refresh or temporary launch displaced installed extension: %v", err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("throw new Error('not the AX extension')\n")
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	if err := writeOMPRoute(path, ""); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(path); err != nil || after.Size() != int64(len(ompRouteExtension)) {
+		t.Fatalf("expected a clean extension after tampering: %v, %v", after, err)
+	}
+	if runtime.GOOS != "windows" {
+		other := filepath.Join(home, "other")
+		if err := os.Rename(path, other); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, path); err != nil {
+			t.Fatal(err)
+		}
+		if err := RefreshOMPRoute(); err == nil {
+			t.Fatal("followed a symlink in place of the installed extension")
+		}
+	}
+}
+
 type ompKillMux struct{ killMux }
 
 func (m *ompKillMux) Inventory() (mux.Inventory, error) {

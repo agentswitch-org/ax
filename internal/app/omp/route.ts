@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   closeSync,
@@ -16,6 +17,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent'
 
 const MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -556,22 +558,42 @@ function writeAllSync(fd: number, buf: Buffer, len: number) {
   }
 }
 
+// Installed copies include the absolute AX executable and extension paths.
+// Tern preserves --extension but not the original launch environment.
+let axInstall: string[] = []
+
+function reopen(dir: string): string | undefined {
+  const [exe, path] = axInstall
+  try {
+    if (!isAbsolute(exe) || !isAbsolute(path) || realpathSync(path) !== fileURLToPath(import.meta.url)) return
+    const nonce = execFileSync(exe, ['__ax_omp_reopen'], {
+      encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, XDG_STATE_HOME: dirname(dirname(dir)) },
+    })
+    if (nonce.length === 36) return nonce
+  } catch { /* No verified foreground owner: stay unlinked. */ }
+}
+
 export default function route(omp: ExtensionAPI) {
-  const launch = process.env.AX_SESSION_ID
-  const dir = process.env.AX_OMP_ROUTE_DIR
-  if (!launch || !dir) return
+  let launch = process.env.AX_SESSION_ID
+  const restore = !launch && !process.env.AX_OMP_ROUTE_DIR && process.env.TERM_PROGRAM === 'tern' && axInstall.length === 2
+  const dir = restore ? dirname(axInstall[1]) : process.env.AX_OMP_ROUTE_DIR
+  if (!dir || (!launch && !restore)) return
   const file = join(dir, String(process.pid))
   let timer: NodeJS.Timeout | undefined
 
   function clear() {
+    if (!launch) return
     clearInterval(timer)
     timer = undefined
     try { rmSync(file, { force: true }) } catch {}
   }
 
-  function start(_: unknown, ctx: { hasUI: boolean; sessionManager: { getSessionId(): string } }) {
+  function start(_: unknown, ctx: { hasUI: boolean; agent?: { kind: string }; sessionManager: { getSessionId(): string } }) {
+    if (!ctx.hasUI || (restore && ctx.agent?.kind !== 'main')) return
+    if (!launch) launch = reopen(dirname(file))
+    if (!launch) return
     clear()
-    if (!ctx.hasUI) return
     const publish = () => {
       try {
         writeFileSync(file + '.tmp', launch + '\t' + ctx.sessionManager.getSessionId(), { mode: 0o600 })
@@ -588,6 +610,7 @@ export default function route(omp: ExtensionAPI) {
   omp.on('session_shutdown', clear)
   if (process.platform === 'darwin') {
     omp.on('turn_end', (event: { message?: unknown; toolResults?: unknown[] }, ctx: { cwd?: string; sessionManager?: { getSessionId(): string } }) => {
+      if (!launch) return
       try {
         const sid = ctx?.sessionManager?.getSessionId?.() || launch
         const cwd = ctx?.cwd || process.cwd()
@@ -596,6 +619,7 @@ export default function route(omp: ExtensionAPI) {
       } catch { /* Media staging must never interrupt omp. */ }
     })
     omp.on('agent_end', (event: { messages?: unknown[] }, ctx: { cwd?: string; sessionManager?: { getSessionId(): string } }) => {
+      if (!launch) return
       try {
         const sid = ctx?.sessionManager?.getSessionId?.() || launch
         const cwd = ctx?.cwd || process.cwd()
@@ -605,6 +629,7 @@ export default function route(omp: ExtensionAPI) {
     })
   }
   process.once('exit', () => {
+    if (!launch) return
     clear()
     try { rmSync(file + '.owner', { force: true }) } catch {}
   })

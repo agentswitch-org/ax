@@ -80,6 +80,17 @@ func main() {
 	}
 
 	rawArgs := os.Args[1:]
+	if len(rawArgs) > 0 && rawArgs[0] == "__ax_omp_reopen" {
+		if len(rawArgs) != 1 {
+			os.Exit(1)
+		}
+		nonce, err := app.ReopenOMP()
+		if err != nil {
+			os.Exit(1)
+		}
+		fmt.Print(nonce)
+		return
+	}
 	if len(rawArgs) == 2 && rawArgs[0] == "version" && rawArgs[1] == "--json" {
 		if err := json.NewEncoder(os.Stdout).Encode(update.Current()); err != nil {
 			os.Exit(1)
@@ -129,6 +140,9 @@ func main() {
 		return
 	}
 
+	if err := app.RefreshOMPRoute(); err != nil {
+		axlog.Printf("omp extension refresh: %v", err)
+	}
 	cfg, err := config.Load()
 	if err == nil {
 		harness.SetConfiguredAdapters(cfg.Adapters)

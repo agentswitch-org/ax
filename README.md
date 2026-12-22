@@ -116,6 +116,8 @@ Run `ax omp` or choose **omp** in **New session**. AX reads `~/.omp/agent/sessio
 
 On Unix, AX loads a per-launch extension without editing omp settings. `ax send <id>` requires a fresh report from the foreground omp process in a verified Target. After `/new`, use the new ID from `ax list --json`. A bare `omp`, `--no-tools`, or a mux without foreground identity cannot provide this route. Attach a stopped Session explicitly before sending.
 
+Tern can reopen an AX-launched omp Session after a daemon restart if it retains the AX extension. After updating AX, run `ax list --json` from the installed copy to refresh an existing extension before reopening. Omp 19.8.9 does not reload extension hooks with `/reload`; a process that already reopened with the old extension needs a fresh restart. Do not attach a second copy.
+
 ### Interactive TUI & Locations
 
 Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive interface.

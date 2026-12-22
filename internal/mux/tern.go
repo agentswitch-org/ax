@@ -257,25 +257,48 @@ type ternOwner struct {
 	entry live.Entry
 }
 
-// The launch command and title can outlive a foreground process. Resolve the
-// foreground group from Tern, then use the OS argv and AX harness identifiers.
-func (t ternMux) foreground(ctx context.Context, id string, p *Pane, cfg config.Config, names map[string]bool, registered map[int]ternOwner) {
+func (t ternMux) foregroundGroup(ctx context.Context, id string) int {
 	raw, err := t.output(ctx, "process", id)
 	if err != nil {
-		return
+		return 0
 	}
 	var proc struct {
 		Pane  uint64
 		Group int
 	}
 	if json.Unmarshal(raw, &proc) != nil || ternID(proc.Pane) != id || proc.Group <= 0 {
+		return 0
+	}
+	return proc.Group
+}
+
+// TernCallerForeground checks the caller's own block without relying on a
+// Session report (the reopened harness hasn't published one yet).
+func TernCallerForeground(pid int) bool {
+	if pid <= 1 || !ternCaller() {
+		return false
+	}
+	t := currentTern()
+	inst, err := t.instance()
+	if err != nil || t.foregroundGroup(context.Background(), os.Getenv("TERN_PANE")) != pid {
+		return false
+	}
+	now, err := t.instance()
+	return err == nil && now == inst
+}
+
+// The launch command and title can outlive a foreground process. Resolve the
+// foreground group from Tern, then use the OS argv and AX harness identifiers.
+func (t ternMux) foreground(ctx context.Context, id string, p *Pane, cfg config.Config, names map[string]bool, registered map[int]ternOwner) {
+	pid := t.foregroundGroup(ctx, id)
+	if pid == 0 {
 		return
 	}
-	argv := processArgvFn(proc.Group)
+	argv := processArgvFn(pid)
 	if len(argv) == 0 {
 		return
 	}
-	p.PID = proc.Group
+	p.PID = pid
 	p.Cmd = strings.TrimPrefix(filepath.Base(argv[0]), "-")
 	if p.Shell() {
 		return
