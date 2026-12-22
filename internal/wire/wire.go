@@ -58,4 +58,7 @@ type Session struct {
 	Ephemeral  bool      `json:"ephemeral,omitempty"`
 	IdleSince  time.Time `json:"idle_since,omitzero"`
 	LastOpened time.Time `json:"last_opened,omitzero"`
+	// ViewPaneID is a native handle corroborated by this observation only.
+	// Never use it to dispatch an action or populate a launch alias.
+	ViewPaneID string `json:"view_pane_id,omitempty"`
 }
