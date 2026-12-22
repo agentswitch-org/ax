@@ -1173,6 +1173,11 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 			return nil, session.LiveStatus{}, fmt.Errorf("%w: omp has not confirmed Session %q", ErrNotFound, id)
 		}
 		if p.ID != "" {
+			if adopt.IsNativeID(id) && p.Agent == "omp" && !p.SessionVerified {
+				if history := s.ternOMPHistory(ctx, cfg, m, p, limit, includeTools); len(history) != 0 {
+					return history, session.LiveStatus{}, nil
+				}
+			}
 			var ls session.LiveStatus
 			var screen string
 			if reader, ok := m.(mux.ScreenReader); ok {
