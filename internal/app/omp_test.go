@@ -139,6 +139,15 @@ func TestOMPRouteRefresh(t *testing.T) {
 		t.Fatalf("expected a clean extension after tampering: %v, %v", after, err)
 	}
 	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := installOMPRoute(path, false); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("matching extension not made private: %v, %v", info, err)
+		}
 		other := filepath.Join(home, "other")
 		if err := os.Rename(path, other); err != nil {
 			t.Fatal(err)

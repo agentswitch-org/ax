@@ -64,10 +64,19 @@ func RefreshOMPRoute() error {
 	return installOMPRoute(path, true)
 }
 
+// The CLI, connector and extension may enter through different symlinks.
+func ompHelperPath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
+}
+
 // Don't bake a test binary, update staging file or unrelated checkout into a
 // persistent extension. Never search the reopened project's PATH for AX.
 func installedAX() string {
-	exe, err := os.Executable()
+	exe, err := ompHelperPath()
 	if err != nil || filepath.Base(exe) != "ax" {
 		return ""
 	}
@@ -111,6 +120,10 @@ func installOMPRoute(path string, refresh bool) error {
 	if exe == "" && refresh {
 		return nil
 	}
+	if info != nil && runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		// Replace, don't chmod a potentially linked or writable copy.
+		return replaceOMPRoute(path, ompInstallSuffix(path, exe))
+	}
 	return writeOMPRoute(path, exe)
 }
 
@@ -142,6 +155,10 @@ func writeOMPRoute(path, exe string) error {
 	if current && bytes.Equal(rest, suffix) {
 		return nil
 	}
+	return replaceOMPRoute(path, suffix)
+}
+
+func replaceOMPRoute(path string, suffix []byte) error {
 	return axdir.WriteFileAtomic(path, slices.Concat(ompRouteExtension, suffix), 0600)
 }
 
@@ -173,7 +190,7 @@ func ReopenOMP() (string, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return "", errors.New("invalid omp extension file")
 	}
-	exe, err := os.Executable()
+	exe, err := ompHelperPath()
 	if err != nil {
 		return "", err
 	}
