@@ -536,6 +536,11 @@ func (s *Service) requireExpectedRelayConn(host string, expected *peerlink.Conn)
 }
 
 func (s *Service) relayRefreshNow(ctx context.Context, host string, expectedConn *peerlink.Conn) bool {
+	_, ok := s.refreshRelayReport(ctx, host, expectedConn)
+	return ok
+}
+
+func (s *Service) refreshRelayReport(ctx context.Context, host string, expectedConn *peerlink.Conn) (wire.Report, bool) {
 	var (
 		rp  *relayPeer
 		err error
@@ -543,22 +548,25 @@ func (s *Service) relayRefreshNow(ctx context.Context, host string, expectedConn
 	if expectedConn != nil {
 		rp, err = s.requireExpectedRelayConn(host, expectedConn)
 		if err != nil {
-			return false
+			return wire.Report{}, false
 		}
 	} else {
 		rp = s.relay.get(host)
 		if rp == nil {
-			return false
+			return wire.Report{}, false
 		}
 	}
 	rctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
 	defer cancel()
 	var rep wire.Report
 	if err := rp.conn.Call(rctx, peerlink.MethodReport, nil, &rep); err != nil {
-		return false
+		return wire.Report{}, false
+	}
+	if node := strings.TrimSpace(rep.NodeID); node != "" && rp.nodeID != "" && node != rp.nodeID {
+		return wire.Report{}, false
 	}
 	s.ApplyRelayReport(host, rp.conn, rep)
-	return true
+	return rep, s.relay.get(host) == rp
 }
 
 func (s *Service) relayTurns(ctx context.Context, host, id string, opts TurnOptions, expectedConn *peerlink.Conn) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
@@ -1484,6 +1492,7 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 			Ephemeral:  state.Ephemeral(sv.Parent),
 			IdleSince:  sv.Last,
 			LastOpened: sv.LastOpened,
+			ViewPaneID: sv.viewPaneID,
 		})
 	}
 	locs := make([]wire.Location, 0, len(snap.Locations))
