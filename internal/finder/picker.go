@@ -2545,7 +2545,7 @@ func (p *picker) dispatch(a keys.Action) bool {
 		}
 	}
 	switch a {
-	case keys.OpenArgs, keys.Kill, keys.Label, keys.ToggleArchived, keys.OpenWin, keys.Bind, keys.Fork:
+	case keys.OpenArgs, keys.Kill, keys.Label, keys.OpenWin, keys.Bind, keys.Fork:
 		if slices.ContainsFunc(p.selection(), func(s session.Session) bool { return s.LivePane != "" }) {
 			p.notice = "This action requires a saved session"
 			return false
