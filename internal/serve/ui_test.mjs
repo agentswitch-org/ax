@@ -513,6 +513,120 @@ test("a dismissed launch keeps its elapsed status and never replays the write", 
   assert.equal(global.dataset.elapsed, undefined);
 });
 
+async function historyFixture(t, replies) {
+  const { S } = await import("./ui/js/state.js");
+  const { createTargetState, ensurePaneTurnState, loadPaneTurns } = await import("./ui/js/target.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  const session = { id: "saved", host: "other", state: "", harness: "omp" };
+  const pane = { pane_id: "dormant:other/saved", session_id: "other/saved", session, kind: "agent" };
+  S.snap = { sessions: [session] };
+  S.target = createTargetState({ panes: [pane], live: false });
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, opts) => {
+    requests.push({ path, cache: opts.cache, tag: opts.headers["If-None-Match"] });
+    const reply = await replies.shift();
+    if (reply instanceof Response) return reply;
+    return Response.json(reply, { headers: { ETag: '"version"' } });
+  });
+  return { st: ensurePaneTurnState(pane), requests, load: () => loadPaneTurns(pane, true) };
+}
+
+test("blank or invalid history recovers once without HTTP cache or a conditional request", async t => {
+  const saved = [user("Saved question", 1), { Role: "assistant", Text: "Answer" }];
+  for (const [name, replies] of [
+    ["orphan 304", [new Response(null, { status: 304 })]],
+    ["null turn", [{ turns: [null] }]],
+    ["missing turns", [{}]],
+    ["blank turn", [{ turns: [{ role: "assistant", text: "  " }] }]],
+    ["empty initial and summary", [{ turns: [] }, { turns: [] }]],
+    ["summary loses initial text", [{ turns: saved }, { turns: null }]],
+  ]) await t.test(name, async t => {
+    const expected = replies.length + 1;
+    const { st, requests, load } = await historyFixture(t, [...replies, { turns: saved }]);
+    await load();
+    assert.deepEqual(st.turns, saved);
+    assert.equal(st.error, "");
+    assert.equal(st.loaded, true);
+    assert.equal(requests.length, expected);
+    assert.match(requests.at(-1).path, /turns\?limit=80&tools=summary&host=other$/);
+    assert.equal(requests.at(-1).cache, "no-store");
+    assert.equal(requests.at(-1).tag, undefined);
+  });
+});
+
+test("confirmed empty history stays empty and a valid revalidation still saves a download", async t => {
+  const { st, requests, load } = await historyFixture(t, [
+    { turns: null }, { turns: [] }, { turns: null }, new Response(null, { status: 304 }),
+  ]);
+  await load();
+  assert.equal(requests.length, 3);
+  assert.equal(st.loaded, true);
+  assert.deepEqual(st.turns, []);
+  assert.equal(st.error, "");
+  await load();
+  assert.equal(requests.length, 4);
+  assert.equal(requests.at(-1).tag, '"version"');
+  assert.equal(st.error, "");
+});
+
+test("bad refresh keeps initial text, draft and pending send until a successful fresh retry", async t => {
+  const saved = [user("Saved question", 1)];
+  const next = [...saved, { Role: "assistant", Text: "Answer" }];
+  const { st, requests, load } = await historyFixture(t, [
+    { turns: saved }, { turns: [] }, { turns: [null] }, { turns: next }, new Response(null, { status: 304 }),
+  ]);
+  st.draft = "unsent";
+  const outgoing = beginOutgoing(st.outbox, "pending", null);
+  await load();
+  assert.match(st.error, /Couldn’t refresh/);
+  assert.deepEqual(st.turns, saved);
+  assert.equal(requests.length, 3);
+  await load();
+  assert.equal(requests[3].cache, "no-store");
+  assert.equal(requests[3].tag, undefined);
+  assert.deepEqual(st.turns, next);
+  const cached = st.turns;
+  await load();
+  assert.equal(requests[4].tag, '"version"');
+  assert.equal(st.turns, cached);
+  assert.equal(st.draft, "unsent");
+  assert.deepEqual(st.outbox, [outgoing]);
+});
+
+test("permanent history failure stops with a readable error and manual Retry starts fresh", async t => {
+  const { st, requests, load } = await historyFixture(t, [
+    new Response(null, { status: 503 }), new Response(null, { status: 503 }), { turns: [user("Recovered", 2)] },
+  ]);
+  await load();
+  assert.equal(requests.length, 2);
+  assert.match(st.error, /Couldn’t load this conversation/);
+  assert.equal(st.loading, false);
+  assert.equal(st.inFlight, false);
+  await load();
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].cache, "no-store");
+  assert.equal(st.turns[0].Text, "Recovered");
+  assert.equal(st.error, "");
+});
+
+test("a fresh history reply cannot overwrite a newer read after suspend and resume", async t => {
+  const { suspendWorkspace } = await import("./ui/js/target.js");
+  const late = Promise.withResolvers();
+  const { st, requests, load } = await historyFixture(t, [
+    { turns: [null] }, late.promise, { turns: [user("New", 2)] }, { turns: [user("New", 2)] },
+  ]);
+  const first = load();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 2);
+  suspendWorkspace();
+  await load();
+  late.resolve({ turns: [user("Old", 1)] });
+  await first;
+  assert.equal(st.turns[0].Text, "New");
+  assert.equal(st.error, "");
+});
+
 test("one press binds pending uploads to the prompt and Session, in order, or restores unsent input", async t => {
   const { S } = await import("./ui/js/state.js");
   const { ensurePaneTurnState, sendPaneCommand } = await import("./ui/js/target.js");

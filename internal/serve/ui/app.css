@@ -3455,6 +3455,17 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   animation: ax-reveal 165ms ease-out;
 }
 .surf-live-main[aria-expanded=true] .surf-trace-chev { transform: rotate(90deg); }
+.surf-history-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 20px 0;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.surf-history-error button { min-height: 44px; }
 .surf-stream {
   width: 100%;
   max-width: 920px;

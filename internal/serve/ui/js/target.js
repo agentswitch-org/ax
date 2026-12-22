@@ -197,7 +197,6 @@ export function clearConversationCache() {
 
 function cancelTurnRead(st) {
   if (!st) return;
-  clearTimeout(st.retryTimer);
   clearTimeout(st.eventTimer);
   st.eventTimer = null;
   st.refreshPending = false;
@@ -282,8 +281,12 @@ export function resumeWorkspace(restart = true) {
     const pid = pane.pane_id;
     if (effectivePaneMode(pane) === "surface" && pane.session_id) {
       const st = ensurePaneTurnState(pane);
-      if (restart) cancelTurnRead(st);
-      if (!st.inFlight && (restart || !st.lastRead || Date.now() - st.lastRead > 1000)) loadPaneTurns(pane, !st.turns.length);
+      const missing = st.turns.length && !mountedHistory(T.tileEls[pid]?.querySelector(".surf-turns"));
+      if (restart || missing) cancelTurnRead(st);
+      if (missing) renderPaneSurface(pane);
+      if (!st.inFlight && (restart || missing || !st.lastRead || Date.now() - st.lastRead > 1000)) {
+        loadPaneTurns(pane, !st.turns.length, false, missing || !st.turns.length);
+      }
     } else {
       const terminal = T.ptyMap[pid];
       if (terminal?.status === "closed" && !terminal.exited) terminal.reconnect();
@@ -564,7 +567,8 @@ export async function openSessionWorkspace(s, opts = {}) {
   T.openingSession = { key, forceTerminal: opts.forceTerminal, fromURL: opts.fromURL };
   S.target = T;
   if (S.previewKey === key && S.previewTurns.length) {
-    setPaneHistory(ensurePaneTurnState(synthLayout.panes[0]), S.previewTurns.slice());
+    const st = ensurePaneTurnState(synthLayout.panes[0]);
+    if (!st.turns.length && validHistory(S.previewTurns)) setPaneHistory(st, S.previewTurns.slice());
   }
   if (!opts.fromURL) {
     syncBrowserURL(sessionRouteURL(s, opts.forceTerminal ? "pty" : ""), !!opts.replaceURL);
@@ -1531,7 +1535,8 @@ export function startTargetPoll() {
       }
       const st = ensurePaneTurnState(pane);
       const idle = !st.outbox.length && !isSessionActiveWorking(session, st.liveStatus) && S.conn === "live";
-      if (session?.state && session.state !== "live" && st.loaded && !st.error && !st.outbox.length) continue;
+      const dormant = session?.state ? session.state !== "live" : !T.layout.live;
+      if (!st.outbox.length && ((st.error && !st.turns.length) || (dormant && (st.loaded || st.error)))) continue;
       const interval = st.error ? 6000 : idle ? 15000 : 2000;
       if (!st.inFlight && now - (st.lastRead || 0) >= interval) loadPaneTurns(pane, false);
     }
@@ -1609,7 +1614,6 @@ export function ensurePaneTurnState(pane) {
       pendingVisit: null,
       loading: false,
       error: "",
-      failCount: 0,
       searchOpen: false,
       searchQuery: "",
       searchIdx: -1,
@@ -1690,7 +1694,7 @@ function renderWorkspaceConnection() {
   let error = "";
   if (S.conn === "offline") error = "Offline";
   else if (host && peer === "offline") error = `${host} is offline`;
-  else if (effectivePaneMode(pane) === "surface" && st?.error) error = st.error;
+  else if (effectivePaneMode(pane) === "surface" && st?.error && st.turns.length) error = st.error;
   else if (T.layoutError) error = "Couldn’t load the terminal layout";
   else if (S.conn === "reconnecting") error = "Reconnecting to AgentSwitch…";
   banner.hidden = !error;
@@ -1705,6 +1709,21 @@ function renderWorkspaceConnection() {
     if (S.conn !== "live") connectSSE();
     if (peer === "offline") refreshSnapshot();
   };
+}
+
+function validHistory(turns) {
+  let visible = !turns.length;
+  for (const t of turns) {
+    const role = t?.Role || t?.role;
+    const text = t?.Text ?? t?.text ?? "";
+    if (!role || typeof role !== "string" || typeof text !== "string") return false;
+    if (role === "trace") {
+      const items = t.trace || t.Trace;
+      if (!Array.isArray(items) || !items.length || items.some(item => !item || typeof item !== "object")) return false;
+      visible = true;
+    } else if (!visible && text.trim()) visible = true;
+  }
+  return visible;
 }
 
 function setPaneHistory(st, turns) {
@@ -1731,7 +1750,7 @@ export function schedulePaneUpdate(pane) {
   }, 80);
 }
 
-export async function loadPaneTurns(pane, showSpinner = false, updated = false) {
+export async function loadPaneTurns(pane, showSpinner = false, updated = false, fresh = false) {
   const T = S.target;
   if (!pane?.session_id || !visiblePane(pane) || effectivePaneMode(pane) !== "surface") return;
   const st = ensurePaneTurnState(pane);
@@ -1739,20 +1758,35 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
     if (updated) st.refreshPending = true;
     return;
   }
-  clearTimeout(st.retryTimer);
   clearTimeout(st.eventTimer);
   st.eventTimer = null;
   const seq = ++st.reqSeq;
   const controller = new AbortController();
   const current = () => S.target === T && T.paneTurns[pane.pane_id] === st && st.reqSeq === seq;
-  const readHistory = async (params, timeoutMs, revalidate) => {
-    const data = await api(sessionPath(paneSession(pane), "/turns?" + params), { signal: controller.signal, timeoutMs, revalidate });
+  fresh ||= !!st.error;
+  const readHistory = async (params, initial = false) => {
+    // A fresh read can seed the next revalidation, but must not consult either cache.
+    const revalidate = initial ? undefined : fresh ? {} : st.historyResponse;
+    const data = await api(sessionPath(paneSession(pane), "/turns?" + params), {
+      signal: controller.signal, timeoutMs: initial ? 8000 : 20000, revalidate,
+      cache: fresh ? "no-store" : "default",
+    });
     if (!current()) return null;
-    if (!Array.isArray(data.turns) && data.turns !== null) throw new Error("Invalid conversation history");
+    const turns = data?.turns === null ? [] : data?.turns;
+    if (!Array.isArray(turns) || (turns !== st.turns && !validHistory(turns)) ||
+        (data.resolved_id && typeof data.resolved_id !== "string") ||
+        (data.live_status?.queued != null && !Array.isArray(data.live_status.queued))) {
+      throw new Error("Invalid conversation history");
+    }
     if (data.resolved_id && data.resolved_id !== sessionKey(paneSession(pane))) {
       upgradePaneSessionIdentity(pane, data.resolved_id);
     }
-    setPaneHistory(st, data.turns || []);
+    if (!turns.length) {
+      if (initial) return data; // Keep the loader until the full window arrives.
+      if (st.turns.length || (!fresh && !st.loaded)) throw new Error("Missing conversation history");
+    }
+    if (revalidate) st.historyResponse = revalidate;
+    setPaneHistory(st, turns);
     reconcileOutgoing(st.outbox, st.turns, data.live_status, paneSession(pane));
     st.traceSummary = data.trace_summary === true;
     st.loading = false;
@@ -1768,14 +1802,25 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
     renderPaneSurface(pane);
   }
   try {
-    if (!st.loaded && !st.turns.length) {
-      if (!await readHistory("limit=24&tools=0&status=0", 8000)) return;
-      renderPaneSurface(pane);
-    }
     const wantsDetails = () => st.traceExpandAll || st.searchQuery.trim() || T.tileEls?.[pane.pane_id]?.querySelector(".surf-trace[open]");
-    const summary = !wantsDetails();
-    const data = await readHistory(summary ? "limit=80&tools=summary" : "limit=80&tools=1", 20000, st.historyResponse);
-    if (!data) return;
+    let summary, data;
+    const readFull = () => {
+      summary = !wantsDetails();
+      return readHistory(summary ? "limit=80&tools=summary" : "limit=80&tools=1");
+    };
+    try {
+      if (!fresh && !st.loaded && !st.turns.length) {
+        if (!await readHistory("limit=24&tools=0&status=0", true)) return;
+        if (st.turns.length) renderPaneSurface(pane);
+      }
+      data = await readFull();
+    } catch (err) {
+      if (!current() || fresh || navigator.onLine === false || (err.httpStatus >= 400 && err.httpStatus < 500)) throw err;
+      // One unconditional read also handles a 304 without a usable body.
+      fresh = true;
+      data = await readFull();
+    }
+    if (!data || !current()) return;
     const sess = paneSession(pane);
     st.liveStatus = data.live_status || null;
     if (isSessionActiveWorking(sess, st.liveStatus)) {
@@ -1791,7 +1836,6 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
     st.loaded = true;
     st.loading = false;
     st.error = "";
-    st.failCount = 0;
     renderPaneSurface(pane);
     if (summary && st.traceSummary && wantsDetails()) st.refreshPending = true;
     const pending = st.pendingVisit;
@@ -1800,16 +1844,9 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false) 
   } catch (err) {
     if (!current() || controller.signal.aborted) return;
     st.loading = false;
-    st.failCount++;
-    const transient = isTransientFetchErr(err);
-    if (transient && st.failCount <= 2 && navigator.onLine !== false) {
-      st.retryTimer = setTimeout(() => {
-        if (current()) loadPaneTurns(pane, true);
-      }, 700 * st.failCount);
-    }
-    st.error = transient
-      ? (st.turns.length ? "Couldn’t refresh this conversation" : "Couldn’t load this conversation")
-      : err.message;
+    st.historyResponse = {};
+    const message = st.turns.length ? "Couldn’t refresh this conversation" : "Couldn’t load this conversation";
+    st.error = err.httpStatus && !isTransientFetchErr(err) ? `${message}: ${err.message}` : message;
     renderPaneSurface(pane);
   } finally {
     if (current()) {
@@ -2544,7 +2581,7 @@ export function renderTargetCanvas() {
       if (T.ptyMap[pid]) disposePanePTY(pid);
       const st = ensurePaneTurnState(pane);
       const curSessKey = sessionKey(paneSession(pane));
-      const remounted = prevMode !== "surface" || body.dataset.sessKey !== curSessKey;
+      const remounted = prevMode !== "surface" || body.dataset.sessKey !== curSessKey || !body.querySelector(".surf-scroll");
       if (remounted) {
         body.dataset.mode = "surface";
         body.dataset.sessKey = curSessKey;
@@ -2554,9 +2591,10 @@ export function renderTargetCanvas() {
           st.statusSig = "";
         }
       }
+      const missing = !remounted && st.turns.length && !mountedHistory(body.querySelector(".surf-turns"));
       renderPaneSurface(pane);
-      if (pane.session_id && ((!st.loaded && !st.loading && !st.error) || remounted)) {
-        loadPaneTurns(pane, !st.loaded);
+      if (pane.session_id && ((!st.loaded && !st.loading && !st.error) || remounted || missing)) {
+        loadPaneTurns(pane, !st.turns.length, false, missing || (st.loaded && !st.turns.length));
       }
     }
   }
@@ -4054,13 +4092,23 @@ function readingAnchor(sc) {
   return null;
 }
 
+function mountedHistory(turnsEl) {
+  const stream = turnsEl?.querySelector(".surf-stream");
+  return stream?.childElementCount && stream.childElementCount === stream._keyedMap?.size;
+}
+
 export function renderPaneSurface(pane) {
   const T = S.target;
   if (!T || !pane) return;
   const tile = T.tileEls[pane.pane_id];
   if (!tile) return;
-  const wrap = tile.querySelector(".surf-wrap");
-  if (!wrap) return;
+  let wrap = tile.querySelector(".surf-wrap");
+  if (!wrap?.querySelector(".surf-scroll")) {
+    const body = tile.querySelector('.pane-body[data-mode="surface"]');
+    if (!body) return;
+    buildPaneSurfaceDOM(body, pane);
+    wrap = body.querySelector(".surf-wrap");
+  }
 
   const sess = paneSession(pane);
   const st = ensurePaneTurnState(pane);
@@ -4075,7 +4123,7 @@ export function renderPaneSurface(pane) {
     alertEl.innerHTML = `<span>${waiting}</span>
       ${!ptyUnavailable() ? `<button type="button" class="term-btn sm primary" data-act="open-pty" title="Switch pane to raw PTY to answer this prompt (t)">Open PTY${isMobile() ? "" : " (t)"}</button>` : T.layout.mux === "tern" ? "Respond in Tern." : ""}`;
     alertEl.querySelector('[data-act="open-pty"]')?.addEventListener("click", () => togglePaneMode(pane.pane_id));
-  } else if (st.error && pane.pane_id !== T.activePaneId) {
+  } else if (st.error && st.turns.length && pane.pane_id !== T.activePaneId) {
     alertEl.hidden = false;
     alertEl.textContent = st.error;
   } else {
@@ -4111,8 +4159,14 @@ export function renderPaneSurface(pane) {
     st.searchIdx,
   ].join("|");
 
-  if (sig === st.sig) return;
-  st.sig = sig;
+  let turnsEl = sc.querySelector(".surf-turns");
+  if (!turnsEl) {
+    turnsEl = document.createElement("div");
+    turnsEl.className = "surf-turns";
+    sc.prepend(turnsEl);
+  }
+  // A matching payload doesn't prove the old DOM survived a remount.
+  if (sig === st.sig && (st.turns.length ? mountedHistory(turnsEl) : turnsEl.firstElementChild)) return;
 
   const shouldStick = st.stickToBottom !== false;
   const prevTop = st.scrollTop ?? sc.scrollTop;
@@ -4120,7 +4174,6 @@ export function renderPaneSurface(pane) {
   const anchor = !shouldStick && !q ? readingAnchor(sc) : null;
 
   sc._traceRows = new Map();
-  const turnsEl = sc.querySelector(".surf-turns") || sc;
   const stream = turnsEl.querySelector(".surf-stream") || document.createElement("div");
   const hadHistory = stream.isConnected;
   const entries = [];
@@ -4128,7 +4181,7 @@ export function renderPaneSurface(pane) {
   if (st.loading && !st.turns.length) {
     streamHTML = `<div class="c-dim ax-busy" role="status" style="padding:12px 4px">Loading output…</div>`;
   } else if (st.error && !st.turns.length) {
-    streamHTML = "";
+    streamHTML = `<div class="surf-history-error" role="alert"><span>${esc(st.error)}</span><button type="button" class="term-btn primary" data-retry-history>Retry</button></div>`;
   } else if (!st.turns.length) {
     streamHTML = st.loaded ? `<div class="empty-state">No messages yet</div>` : "";
   } else {
@@ -4260,7 +4313,13 @@ export function renderPaneSurface(pane) {
     });
   } else {
     turnsEl.innerHTML = streamHTML;
+    const retry = turnsEl.querySelector("[data-retry-history]");
+    if (retry) retry.onclick = () => {
+      if (S.target !== T || T.paneTurns[pane.pane_id] !== st) return;
+      loadPaneTurns(targetPaneById(pane.pane_id), true);
+    };
   }
+  st.sig = sig;
   if (focusedTrace) {
     const trace = Array.from(turnsEl.querySelectorAll("[data-trace-key]")).find(el => el.dataset.traceKey === focusedTrace);
     trace?.querySelector("summary")?.focus({ preventScroll: true });
