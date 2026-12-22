@@ -117,6 +117,8 @@ Run `ax omp` or choose **omp** in **New session**. AX reads `~/.omp/agent/sessio
 
 On Unix, AX loads a per-launch extension without editing omp settings. `ax send <id>` requires a fresh report from the foreground omp process in a verified Target. After `/new`, use the new ID from `ax list --json`. A bare `omp`, `--no-tools`, or a mux without foreground identity cannot provide this route. Attach a stopped Session explicitly before sending.
 
+**OMP Web chat (v0.10.3):** Bookmark the Session UUID link, not the temporary `pane-` link. In **Live**, AX can reconnect a saved Session under its UUID when the current foreground process and journal uniquely identify its Target, even if the extension cannot confirm input. Ambiguous matches stay separate. This read-only recovery grants no sending, PTY access or other control. With the host or connector and gateway updated, chat refreshes faster and labels current and recent actions more clearly. It does not stream terminal bytes.
+
 Tern can reopen an AX-launched omp Session after a daemon restart if it retains the AX extension. After updating AX, run `ax list --json` from the installed copy to refresh an existing extension before reopening. Omp 19.8.9 does not reload extension hooks with `/reload`; a process that already reopened with the old extension needs a fresh restart. Do not attach a second copy.
 
 ### Interactive TUI & Locations
