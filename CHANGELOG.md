@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.2 - 2026-12-22
+
+- Web and mobile fetch a fresh copy of the conversation if opening a Session
+  returns blank or invalid history. A failed refresh keeps the messages
+  already on screen. If nothing loads, tap **Retry** in the conversation.
+- Returning to a chat after a disconnect restores missing messages without
+  losing your draft or scroll position.
+
 ## 0.10.1 - 2026-12-22
 
 - Restore AX-launched OMP Sessions to **Live** on desktop and mobile when
