@@ -403,7 +403,12 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	}
 
 	indexed := sessions
-	sessions, locators, inv, invErr := adopt.DiscoverWithInventory(m, indexed, cfg.HarnessNames(), preInv, preInvErr)
+	muxName := mux.BackendName(m, cfg)
+	names := cfg.HarnessNames()
+	if preInvErr == nil && preInv != nil && names["omp"] && len(indexed) != 0 {
+		classifyNativeOMP(ctx, muxName, preInv.Panes)
+	}
+	sessions, locators, inv, invErr := adopt.DiscoverWithInventory(m, indexed, names, preInv, preInvErr)
 
 	panePIDs := map[string]int{}
 	paneBySession := map[string]mux.Pane{}
@@ -436,7 +441,6 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	}
 
 	// Remember and merge live + retained closed Locations.
-	muxName := mux.BackendName(m, cfg)
 	var locViews []LocationView
 	var scope, originPath string
 	if inv != nil && inv.Scope != "" {

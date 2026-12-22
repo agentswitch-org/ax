@@ -17,7 +17,10 @@ import (
 // muxOMPSavedSession supplies display evidence, never a route for input or a
 // binding to persist. Each provider must recheck the live Target and writer.
 func muxOMPSavedSession(ctx context.Context, m mux.Multiplexer, p mux.Pane, indexed []session.Session) (saved session.Session, working bool, ok bool) {
-	return ternOMPSavedSession(ctx, m, p, indexed)
+	if locationViewMux("", p.Location.Instance, nil) == "tern" {
+		return ternOMPSavedSession(ctx, m, p, indexed)
+	}
+	return nativeOMPSavedSession(ctx, m, p, indexed)
 }
 
 type ompView struct {
@@ -27,7 +30,7 @@ type ompView struct {
 }
 
 func eligibleOMPView(id string, p mux.Pane) bool {
-	return p.Agent == "omp" && p.SessionID == "" && !p.SessionVerified && p.Tag == "" &&
+	return mux.IsOMPPane(p) && p.SessionID == "" && !p.SessionVerified && p.Tag == "" &&
 		!p.Dead && p.PID > 1 && !p.Shell() && p.Location.IsTarget() && adopt.IsNativeID(id)
 }
 
