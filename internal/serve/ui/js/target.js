@@ -1826,7 +1826,14 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false, 
       }
       data = await readFull();
     } catch (err) {
-      if (!current() || fresh || navigator.onLine === false || (err.httpStatus >= 400 && err.httpStatus < 500)) throw err;
+      if (!current()) return;
+      // WebKit can reject a cancelled fetch with TypeError before pagehide.
+      // Retry only if this document paints again and still owns the read.
+      if (err instanceof TypeError) {
+        await new Promise(requestAnimationFrame);
+        if (!current()) return;
+      }
+      if (fresh || navigator.onLine === false || (err.httpStatus >= 400 && err.httpStatus < 500)) throw err;
       // One unconditional read also handles a 304 without a usable body.
       fresh = true;
       data = await readFull();

@@ -329,15 +329,20 @@ export function connectSSE() {
       if (S.es === es && !document.hidden) refreshSnapshot();
     }, 1500);
   }
+  let opened = false;
   es.onopen = async () => {
     if (S.es !== es) return;
     const reconnected = S.wasConnected;
+    const reopened = opened;
+    opened = true;
     S.wasConnected = true;
     S.conn = "live";
     renderNavbar();
     if (S.target) renderTargetBar();
     if (!reconnected) return;
-    if (S.target && !document.hidden) resumeWorkspace(false);
+    // An automatic EventSource reconnect can leave an older GET stalled.
+    // A new stream on pageshow already restarted the workspace in resume().
+    if (S.target && !document.hidden) resumeWorkspace(reopened);
     try {
       const h = await api("/api/v1/health", { timeoutMs: 8000 });
       if (S.es !== es) return;
@@ -556,7 +561,13 @@ export function initEvents() {
     if (document.hidden) suspend();
     else resume();
   });
-  window.addEventListener("pagehide", suspend);
+  window.addEventListener("pagehide", () => {
+    suspend();
+    clearTimeout(bootTimer);
+    clearTimeout(snapshotTimer);
+    S.es?.close();
+    S.es = null;
+  });
   window.addEventListener("pageshow", (e) => { if (e.persisted && suspended) resume(); });
   window.addEventListener("offline", () => {
     S.conn = "offline";

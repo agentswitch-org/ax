@@ -566,6 +566,7 @@ async function historyFixture(t, replies) {
   t.mock.method(globalThis, "fetch", async (path, opts) => {
     requests.push({ path, cache: opts.cache, tag: opts.headers["If-None-Match"] });
     const reply = await replies.shift();
+    if (reply instanceof Error) throw reply;
     if (reply instanceof Response) return reply;
     return Response.json(reply, { headers: { ETag: '"version"' } });
   });
@@ -726,6 +727,40 @@ test("permanent history failure stops with a readable error and manual Retry sta
   await load();
   assert.equal(requests.length, 3);
   assert.equal(requests[2].cache, "no-store");
+  assert.equal(st.turns[0].Text, "Recovered");
+  assert.equal(st.error, "");
+});
+
+test("navigation cancels WebKit's failed history read before a retry; a visible network failure still recovers", async t => {
+  const { suspendWorkspace } = await import("./ui/js/target.js");
+  const original = globalThis.requestAnimationFrame;
+  t.after(() => {
+    if (original) globalThis.requestAnimationFrame = original;
+    else delete globalThis.requestAnimationFrame;
+  });
+  const saved = { turns: [user("Before", 1)] };
+  const { st, requests, load } = await historyFixture(t, [
+    saved, saved, new TypeError("Load failed"), { turns: [user("Restored", 2)] },
+    new TypeError("Load failed"), { turns: [user("Recovered", 3)] },
+  ]);
+  await load();
+  let frame;
+  globalThis.requestAnimationFrame = callback => { frame = callback; };
+  const cancelled = load();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 3);
+  suspendWorkspace();
+  await load();
+  frame();
+  await cancelled;
+  assert.equal(requests.length, 4);
+  assert.equal(st.turns[0].Text, "Restored");
+  const visible = load();
+  await new Promise(resolve => setImmediate(resolve));
+  frame();
+  await visible;
+  assert.equal(requests.length, 6);
+  assert.equal(requests.at(-1).cache, "no-store");
   assert.equal(st.turns[0].Text, "Recovered");
   assert.equal(st.error, "");
 });
