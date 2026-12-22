@@ -206,6 +206,7 @@ func execNative(id string, command nativeCommand) error {
 			if err := live.StartOMP(id, os.Getpid()); err != nil {
 				return err
 			}
+			mux.RecordZellijOMPLaunch()
 		}
 		// Never register the launch UUID as a static owner across /new.
 		return execOMPProcess(id, path, command.Argv, env, release)
@@ -214,7 +215,7 @@ func execNative(id string, command nativeCommand) error {
 }
 
 func nativeEnvironment(id string, command nativeCommand) []string {
-	env := shell.MergeEnv(os.Environ(), nil, append([]string{"AX_SESSION_ID", "AX_OMP_RESUME_FILE"}, command.UnsetEnv...)...)
+	env := shell.MergeEnv(os.Environ(), nil, append([]string{"AX_SESSION_ID", "AX_OMP_RESUME_FILE", "AX_ZELLIJ_OMP"}, command.UnsetEnv...)...)
 	if id != "" {
 		env = append(env, "AX_SESSION_ID="+id)
 	}
