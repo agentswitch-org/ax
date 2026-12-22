@@ -106,7 +106,7 @@ var Defs = []Def{
 	{ColExpand, "sort", "snap the selected column to its full content width, toggle back", []string{"z"}},
 	{ColNarrow, "sort", "narrow the selected column", []string{"["}},
 	{ColWiden, "sort", "widen the selected column", []string{"]"}},
-	{Scope, "view", "cycle session state; i to search", []string{"t"}},
+	{Scope, "view", "cycle session state and subagent views; i to search", []string{"t"}},
 	{Archive, "view", "cycle archived and other session states", nil},
 	{Machines, "view", "filter the list by machine", []string{"m"}},
 	{Groups, "view", "filter the list to the selected run", nil},

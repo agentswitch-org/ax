@@ -146,7 +146,7 @@ func TestNonAgentTogglePersistsAndFiltersCleanly(t *testing.T) {
 		t.Fatalf("HideNonAgentPanes=false was not persisted: %+v", saved)
 	}
 
-	// State filters: included in All/Live/All+subagents, excluded in Needs you/Working/Idle/Archived.
+	// Panes belong in both All and Live variants, never in child-only or activity views.
 	for _, tc := range []struct {
 		name  string
 		scope scopeMode
@@ -156,6 +156,8 @@ func TestNonAgentTogglePersistsAndFiltersCleanly(t *testing.T) {
 		{"All", scopeMain, retention.ActiveOnly, true},
 		{"Live", scopeLive, retention.ActiveOnly, true},
 		{"All+sub", scopeAll, retention.ActiveOnly, true},
+		{"Live+sub", scopeLiveAll, retention.ActiveOnly, true},
+		{"Subagents", scopeSubagents, retention.ActiveOnly, false},
 		{"NeedsYou", scopeNeedsYou, retention.ActiveOnly, false},
 		{"Working", scopeWorking, retention.ActiveOnly, false},
 		{"Idle", scopeIdle, retention.ActiveOnly, false},

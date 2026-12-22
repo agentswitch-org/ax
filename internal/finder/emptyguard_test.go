@@ -17,6 +17,8 @@ func TestEmptyStateFilterDoesNotBroadenResults(t *testing.T) {
 		archived bool
 	}{
 		{"Live", scopeLive, retention.ActiveOnly, false},
+		{"Live + subagents", scopeLiveAll, retention.ActiveOnly, false},
+		{"Subagents", scopeSubagents, retention.ActiveOnly, false},
 		{"Needs you", scopeNeedsYou, retention.ActiveOnly, false},
 		{"Working", scopeWorking, retention.ActiveOnly, false},
 		{"Idle", scopeIdle, retention.ActiveOnly, false},

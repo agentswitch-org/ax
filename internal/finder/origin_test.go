@@ -49,6 +49,23 @@ func TestPickerStartsOnOriginAndDoesNotFollowItOnRefresh(t *testing.T) {
 	}
 }
 
+func TestOpeningTaggedWorkerRequiresOriginNotLastSelection(t *testing.T) {
+	p := newTestPicker([]session.Session{
+		{Details: session.Details{ID: "root"}},
+		{Details: session.Details{ID: "worker", Labels: []string{"ax.parent=root"}}},
+	}, nil)
+	p.lastSession = "worker"
+	p.selectOpeningSession()
+	if cur, ok := p.cur(); !ok || cur.ID != "root" || p.stateLabel() != "All" {
+		t.Fatalf("last selection broadened default state: %s, %+v", p.stateLabel(), cur)
+	}
+	p.selfID = "worker"
+	p.selectOpeningSession()
+	if cur, ok := p.cur(); !ok || cur.ID != "worker" || p.stateLabel() != "All + subagents" {
+		t.Fatalf("origin worker was not revealed: %s, %+v", p.stateLabel(), cur)
+	}
+}
+
 func TestRevealArchivedOriginAndRecent(t *testing.T) {
 	p := mousePicker(t, "stacked")
 	dst := mux.Location{Instance: "mux", SessionID: "s", WindowID: "w"}

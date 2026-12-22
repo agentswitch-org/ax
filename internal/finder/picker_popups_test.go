@@ -184,6 +184,31 @@ func TestCycleViewHostAndMuxPopupsInSessionsAndLocations(t *testing.T) {
 	}
 }
 
+func TestHiddenWorkerKeepsTargetAndAlert(t *testing.T) {
+	p := multiHostMultiMuxPicker(t)
+	p.Sessions[0].Labels = []string{"ax.parent=s1"}
+	p.Meta["s0"] = view.RowMeta{Runtime: state.Runtime{State: state.Live, Waiting: "input"}}
+	p.unread = map[string]time.Time{"s0": time.Unix(10, 0)}
+	row := locationRow{Location: p.Inventory.LiveSessions["s0"].Location}
+	for _, scope := range []scopeMode{scopeMain, scopeLive} {
+		p.scope, p.locations.focused = scope, true
+		p.chooseLocation(row)
+		if p.summary.Sessions != 0 || p.locationEnterAction() != enterSessions || p.attention != 1 || p.locations.activityDot(row) == "" {
+			t.Fatalf("%s lost hidden worker or alert: %+v, action=%s, alerts=%d", p.stateLabel(), p.summary, p.locationEnterAction(), p.attention)
+		}
+		if p.handle(ev{t: evEnter}) || p.locations.focused || p.locations.selected != row || p.stateLabel() != "All + subagents" {
+			t.Fatalf("Enter did not reveal Sessions in the selected Target: %s, %+v", p.stateLabel(), p.locations.selected)
+		}
+		if cur, ok := p.cur(); !ok || cur.ID != "s0" || len(p.choice.Picked) != 0 || p.attention != 1 {
+			t.Fatalf("Enter should reveal, not open or acknowledge, the worker: %+v", cur)
+		}
+	}
+	p.cycleNavControl("needs_you")
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"s0"}) {
+		t.Fatalf("alert did not show worker: %v", got)
+	}
+}
+
 func TestCycleViewLocationGroupAndStateAndSingleOptionFlashes(t *testing.T) {
 	p := multiHostMultiMuxPicker(t)
 	p.locations.focused = true
