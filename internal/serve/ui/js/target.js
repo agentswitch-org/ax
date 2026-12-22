@@ -1535,8 +1535,12 @@ export function startTargetPoll() {
       }
       const st = ensurePaneTurnState(pane);
       const idle = !st.outbox.length && !isSessionActiveWorking(session, st.liveStatus) && S.conn === "live";
-      const dormant = session?.state ? session.state !== "live" : !T.layout.live;
-      if (!st.outbox.length && ((st.error && !st.turns.length) || (dormant && (st.loaded || st.error)))) continue;
+      if (!st.outbox.length) {
+        if (st.error && !st.turns.length) continue;
+        if (session?.state && session.state !== "live" && (st.loaded || st.error)) continue;
+        // An unlinked Session can still append turns without sending SSE events.
+        if (!session?.state && !T.layout.live && (st.error || (st.loaded && !st.turns.length))) continue;
+      }
       const interval = st.error ? 6000 : idle ? 15000 : 2000;
       if (!st.inFlight && now - (st.lastRead || 0) >= interval) loadPaneTurns(pane, false);
     }

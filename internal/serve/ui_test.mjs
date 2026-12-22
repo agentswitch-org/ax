@@ -555,6 +555,44 @@ test("blank or invalid history recovers once without HTTP cache or a conditional
   });
 });
 
+test("an unlinked Session with unknown state picks up new turns without SSE until explicitly stopped", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { startTargetPoll } = await import("./ui/js/target.js");
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+  const saved = [user("Question", 1)];
+  const grown = [...saved, { Role: "assistant", Text: "Later answer" }];
+  const { st, requests, load } = await historyFixture(t, [
+    { turns: saved }, { turns: saved }, { turns: grown },
+  ]);
+  S.conn = "live";
+  await load();
+  startTargetPoll();
+  t.mock.timers.tick(16000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(st.turns, grown);
+  assert.equal(requests[2].tag, '"version"');
+  S.snap.sessions[0].state = "stopped";
+  t.mock.timers.tick(32000);
+  assert.equal(requests.length, 3);
+});
+
+test("polling does not restart empty or failed unlinked history recovery", async t => {
+  const { startTargetPoll } = await import("./ui/js/target.js");
+  for (const [name, replies] of [
+    ["empty", [{ turns: [] }, { turns: [] }, { turns: [] }]],
+    ["failed", [{ turns: [null] }, { turns: [null] }]],
+    ["failed refresh", [{ turns: [user("Question", 1)] }, { turns: [] }, { turns: [] }]],
+  ]) await t.test(name, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+    const expected = replies.length;
+    const { requests, load } = await historyFixture(t, replies);
+    await load();
+    startTargetPoll();
+    t.mock.timers.tick(32000);
+    assert.equal(requests.length, expected);
+  });
+});
+
 test("confirmed empty history stays empty and a valid revalidation still saves a download", async t => {
   const { st, requests, load } = await historyFixture(t, [
     { turns: null }, { turns: [] }, { turns: null }, new Response(null, { status: 304 }),
