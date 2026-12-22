@@ -80,7 +80,7 @@ func (p *probedTern) socket() string {
 func (p *probedTern) Active() bool   { return p.socket() != "" }
 func (*probedTern) HasWindows() bool { return true }
 
-func (p *probedTern) windows() ([]ternMux, error) {
+func (p *probedTern) windows(ctx context.Context) ([]ternMux, error) {
 	t := ternMux{socket: p.socket(), exe: ternExecutable()}
 	if t.socket == "" || t.exe == "" {
 		return nil, errors.New("no local Tern daemon or executable available")
@@ -88,7 +88,7 @@ func (p *probedTern) windows() ([]ternMux, error) {
 	if _, err := t.instance(); err != nil {
 		return nil, err
 	}
-	raw, err := t.output(context.Background(), "inspect")
+	raw, err := t.output(ctx, "inspect")
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func (p *probedTern) windows() ([]ternMux, error) {
 }
 
 func (p *probedTern) Inventory() (Inventory, error) {
-	windows, err := p.windows()
+	windows, err := p.windows(context.Background())
 	if err != nil {
 		return Inventory{}, err
 	}
@@ -170,7 +170,11 @@ func (p *probedTern) resolve(ref string) (ternMux, error) {
 		}
 		ref = pane.Location.Instance
 	}
-	windows, err := p.windows()
+	return p.resolveWindow(context.Background(), ref)
+}
+
+func (p *probedTern) resolveWindow(ctx context.Context, ref string) (ternMux, error) {
+	windows, err := p.windows(ctx)
 	if err != nil {
 		return ternMux{}, err
 	}
@@ -190,7 +194,7 @@ func (p *probedTern) resolve(ref string) (ternMux, error) {
 }
 
 func (p *probedTern) Open(dir, title, cmd, agent, target string, focus bool) error {
-	windows, err := p.windows()
+	windows, err := p.windows(context.Background())
 	if err != nil {
 		return err
 	}

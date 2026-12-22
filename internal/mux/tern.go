@@ -59,12 +59,10 @@ func (t ternMux) instance() (string, error) {
 	return fmt.Sprintf("%s-%x", t.scope()[:21], info.ModTime().UnixNano()), nil
 }
 
-func (t ternMux) output(ctx context.Context, verb string, args ...string) ([]byte, error) {
+func (t ternMux) command(ctx context.Context, verb string, args ...string) (*exec.Cmd, error) {
 	if !t.Active() {
 		return nil, errors.New("open AgentSwitch inside a local Tern window")
 	}
-	ctx, cancel := context.WithTimeout(ctx, muxCmdTimeout)
-	defer cancel()
 	argv := []string{verb}
 	if verb != "inspect" {
 		argv = append(argv, "--window", t.window)
@@ -81,6 +79,16 @@ func (t ternMux) output(ctx context.Context, verb string, args ...string) ([]byt
 	}
 	cmd := exec.CommandContext(ctx, exe, append(argv, args...)...)
 	cmd.Env = append(os.Environ(), "TERN_DAEMON_SOCKET="+t.socket, "TERN_PANE_SOCKET="+t.socket)
+	return cmd, nil
+}
+
+func (t ternMux) output(ctx context.Context, verb string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, muxCmdTimeout)
+	defer cancel()
+	cmd, err := t.command(ctx, verb, args...)
+	if err != nil {
+		return nil, err
+	}
 	data, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -137,11 +145,15 @@ func (s *ternSnapshot) paneID(id uint64) string { return s.instance + "-" + tern
 func (b ternBlock) running() bool { return b.Live && b.Exited == nil && !b.Hibernated }
 
 func (t ternMux) snapshot() (*ternSnapshot, error) {
+	return t.snapshotContext(context.Background())
+}
+
+func (t ternMux) snapshotContext(ctx context.Context) (*ternSnapshot, error) {
 	inst, err := t.instance()
 	if err != nil {
 		return nil, err
 	}
-	raw, err := t.output(context.Background(), "ls")
+	raw, err := t.output(ctx, "ls")
 	if err != nil {
 		return nil, err
 	}

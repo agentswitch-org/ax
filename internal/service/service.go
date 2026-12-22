@@ -1176,6 +1176,15 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 			var ls session.LiveStatus
 			var screen string
 			if reader, ok := m.(mux.ScreenReader); ok {
+				if adopt.IsNativeID(id) {
+					if text, handled, err := mux.ReadTernSurface(ctx, m, p); handled {
+						if err != nil {
+							return nil, ls, err
+						}
+						// The surface document is not a live status footer or a transcript.
+						return []session.Turn{{Role: "screen", Text: text}}, ls, nil
+					}
+				}
 				if raw, rErr := reader.ReadScreen(p.Target()); rErr == nil {
 					screen = raw
 					if includeStatus {

@@ -2,6 +2,7 @@ package adopt
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -679,6 +680,9 @@ func ReadNativeScreen(mx mux.Multiplexer, inventory *mux.Inventory, key string, 
 	p, _, err := resolveNativePane(mx, inventory, key, names)
 	if err != nil {
 		return mux.Pane{}, "", err
+	}
+	if text, handled, err := mux.ReadTernSurface(context.Background(), mx, p); handled {
+		return p, text, err
 	}
 	text, err := reader.ReadScreen(p.Target())
 	return p, text, err

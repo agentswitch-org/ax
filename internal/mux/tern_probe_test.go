@@ -21,13 +21,27 @@ set -eu
 [ "$TERN_PANE_SOCKET" = "$FIXTURE_SOCKET" ] && [ "$TERN_DAEMON_SOCKET" = "$FIXTURE_SOCKET" ] || exit 11
 if [ "$1" = inspect ]; then
   [ "$2" = --json ] || exit 12
+  if [ -f "$HOME/closed" ]; then FIXTURE_WINDOWS='{"kind":"window","window":""}'; fi
   printf '{"clients":[{"kind":"cli","window":""},%s]}\n' "$FIXTURE_WINDOWS"
   exit
 fi
 [ "$2" = --window ] || exit 13
 w=$3
 case "$w" in '') name=ax:main; pid=411;; 2) name=ax:other; pid=412;; *) exit 14;; esac
-if [ "$1" = capture ]; then printf 'window=%s block=%s' "$w" "$4"; exit; fi
+if [ "$1" = capture ]; then
+  if [ "$#" = 4 ]; then printf 'window=%s block=%s' "$w" "$4"; exit; fi
+  [ "$4" = 3 ] && [ "$5" = --surfaces ] && [ "$#" = 5 ] || exit 17
+  echo "$w" >> "$HOME/surfaces"
+  case "${SURFACE_MODE:-}" in
+    stock) echo 'partial output'; exit 2;;
+    empty) exit 0;;
+    replace) : > "$HOME/replaced";;
+    close) : > "$HOME/closed";;
+  esac
+  printf 'main window=%s' "$w"
+  exit
+fi
+if [ -f "$HOME/replaced" ]; then pid=413; fi
 [ "$4" = --json ] || exit 15
 case "$1" in
   ls) printf '{"sessions":[{"id":1,"name":"%s","shown":true,"tabs":[{"id":2,"name":"dev","number":1,"blocks":[{"id":3,"live":true,"focused":true}]}]}],"detached":[]}\n' "$name";;
@@ -163,6 +177,69 @@ func TestTernProbeWindowIdentity(t *testing.T) {
 	t.Setenv("FIXTURE_WINDOWS", `{"kind":"window"}`)
 	if _, err := p.Inventory(); err == nil {
 		t.Fatal("missing key treated as empty key")
+	}
+}
+
+func TestTernSurfaceGuards(t *testing.T) {
+	root := isolatedTern(t)
+	processArgvFn = func(int) []string { return []string{"omp"} }
+	probe := &probedTern{}
+	inv, err := probe.Inventory()
+	if err != nil || len(inv.Panes) != 2 {
+		t.Fatalf("inventory: %+v, %v", inv, err)
+	}
+	p := inv.Panes[0]
+	read := func(p Pane) (string, error) {
+		t.Helper()
+		text, handled, err := ReadTernSurface(t.Context(), probe, p)
+		if !handled {
+			t.Fatal("unlinked Tern pane fell back to unchecked grid capture")
+		}
+		return text, err
+	}
+	for _, mode := range []string{"stale-owner", "moved-tab", "wrong-window", "linked", "shell"} {
+		stale := p
+		switch mode {
+		case "stale-owner":
+			stale.PID++
+		case "moved-tab":
+			stale.Location.WindowID = "8"
+		case "wrong-window":
+			stale.Location = inv.Panes[1].Location
+		case "linked":
+			stale.SessionID, stale.SessionVerified = "linked", true
+		case "shell":
+			stale.Agent, stale.Cmd = "", "sh"
+		}
+		text, handled, err := ReadTernSurface(t.Context(), probe, stale)
+		if mode == "linked" || mode == "shell" {
+			if handled {
+				t.Errorf("%s used the surface path", mode)
+			}
+		} else if !handled || text != "" || err == nil {
+			t.Errorf("%s: handled=%t text=%q err=%v", mode, handled, text, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "surfaces")); !os.IsNotExist(err) {
+		t.Fatal("captured an ineligible block")
+	}
+	if got, err := read(p); err != nil || got != "main window=2" {
+		t.Fatalf("surface = %q, %v", got, err)
+	}
+	t.Setenv("SURFACE_MODE", "stock")
+	if got, err := read(p); err != nil || got != "window=2 block=3" {
+		t.Fatalf("legacy grid = %q, %v", got, err)
+	}
+	for _, mode := range []string{"empty", "replace", "close"} {
+		t.Setenv("SURFACE_MODE", mode)
+		if got, err := read(p); err == nil || got != "" {
+			t.Fatalf("%s: returned %q, %v", mode, got, err)
+		}
+		if mode == "replace" {
+			if err := os.Remove(filepath.Join(root, "replaced")); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 
