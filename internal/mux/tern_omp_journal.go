@@ -3,12 +3,82 @@ package mux
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/live"
 )
+
+type ternJournalQuery struct {
+	ctx  context.Context
+	file string
+}
+
+type ternJournalInspection struct {
+	Panes []struct {
+		Pane                uint64
+		Hibernated, Working bool
+		Exited              *int
+		File                string `json:"omp_session_file"`
+	}
+}
+
+// TernOMPReadInventory narrows foreground probes for display only. A native
+// handle includes the PID, so try all reporting blocks; a saved journal can
+// also filter by exact path. Keep other backends for competing UUID claims.
+// Neither this partial inventory nor OSC metadata proves ownership.
+func TernOMPReadInventory(ctx context.Context, m Multiplexer, file string) *Inventory {
+	if c, ok := m.(*compositeMux); ok {
+		member, found := c.memberByName("tern")
+		if !found || !member.backend.Active() {
+			return nil
+		}
+	}
+	q := ternJournalQuery{ctx, file}
+	inv, err := q.inventory(m)
+	if err != nil {
+		return nil
+	}
+	return &inv
+}
+
+func (q *ternJournalQuery) inventory(m Multiplexer) (Inventory, error) {
+	var windows []ternMux
+	var raw []byte
+	var err error
+	switch t := m.(type) {
+	case *compositeMux:
+		return t.inventory(q)
+	case ternMux:
+		raw, err = t.output(q.ctx, "inspect")
+	case *probedTern:
+		windows, raw, err = t.inspect(q.ctx)
+	default:
+		return Inventory{}, errors.New("not a Tern backend")
+	}
+	if err != nil {
+		return Inventory{}, err
+	}
+	var info ternJournalInspection
+	if json.Unmarshal(raw, &info) != nil || info.Panes == nil {
+		return Inventory{}, errors.New("invalid Tern pane inspection")
+	}
+	blocks := make(map[uint64]bool)
+	for _, p := range info.Panes {
+		if !p.Hibernated && p.Exited == nil && filepath.IsAbs(p.File) && (q.file == "" || p.File == q.file) {
+			blocks[p.Pane] = true
+		}
+	}
+	if len(blocks) == 0 {
+		return Inventory{}, nil
+	}
+	if direct, ok := m.(ternMux); ok {
+		return direct.inventory(q.ctx, blocks)
+	}
+	return ternWindowsInventory(q.ctx, windows, blocks)
+}
 
 // TernJournalReport is untrusted OSC metadata, not a path to open or a
 // Session binding. The reader must independently verify the index, running
@@ -34,26 +104,31 @@ func TernOMPJournal(ctx context.Context, m Multiplexer, p Pane) (TernJournalRepo
 	if !strings.HasPrefix(p.Location.Instance, "tern:") {
 		return TernJournalReport{}, false
 	}
-	var t ternMux
-	switch backend := m.(type) {
-	case ternMux:
-		t = backend
-	case *probedTern:
-		var err error
-		t, err = backend.resolve(p.Location.Instance)
-		if err != nil {
-			return TernJournalReport{}, false
-		}
-	default:
-		return TernJournalReport{}, false
-	}
-	// inspect is daemon-wide. Bind its numeric pane to the live block via
-	// ls and process, both using the explicit (possibly empty) window key.
+	// inspect is daemon-wide. Resolve the window and journal from the same
+	// response, then bind its block via window-specific ls and process.
 	started := live.ProcessStartedAt(p.PID)
 	if started.IsZero() {
 		return TernJournalReport{}, false
 	}
-	s, err := t.snapshot()
+	var t ternMux
+	var raw []byte
+	switch backend := m.(type) {
+	case ternMux:
+		t = backend
+	case *probedTern:
+		windows, inspection, err := backend.inspect(ctx)
+		if err != nil {
+			return TernJournalReport{}, false
+		}
+		t, err = resolveTernWindow(windows, p.Location.Instance)
+		if err != nil {
+			return TernJournalReport{}, false
+		}
+		raw = inspection
+	default:
+		return TernJournalReport{}, false
+	}
+	s, err := t.snapshotContext(ctx)
 	if err != nil {
 		return TernJournalReport{}, false
 	}
@@ -61,18 +136,13 @@ func TernOMPJournal(ctx context.Context, m Multiplexer, p Pane) (TernJournalRepo
 	if err != nil || loc.Key() != p.Location.Key() {
 		return TernJournalReport{}, false
 	}
-	raw, err := t.output(ctx, "inspect")
-	if err != nil {
-		return TernJournalReport{}, false
-	}
-	var info struct {
-		Panes []struct {
-			Pane                uint64
-			Hibernated, Working bool
-			Exited              *int
-			File                string `json:"omp_session_file"`
+	if raw == nil {
+		raw, err = t.output(ctx, "inspect")
+		if err != nil {
+			return TernJournalReport{}, false
 		}
 	}
+	var info ternJournalInspection
 	if json.Unmarshal(raw, &info) != nil {
 		return TernJournalReport{}, false
 	}

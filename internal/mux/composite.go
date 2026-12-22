@@ -288,6 +288,10 @@ func (c *compositeMux) OpenWithEndpoint(dir, title, cmd, sessionID, target, endp
 }
 
 func (c *compositeMux) Inventory() (Inventory, error) {
+	return c.inventory(nil)
+}
+
+func (c *compositeMux) inventory(query *ternJournalQuery) (Inventory, error) {
 	type result struct {
 		member compositeMember
 		active bool
@@ -301,13 +305,15 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 		wg.Add(1)
 		go func(idx int, member compositeMember) {
 			defer wg.Done()
-			if !member.backend.Active() {
+			if (query != nil && query.file == "" && member.name != "tern") || !member.backend.Active() {
 				results[idx] = result{member: member, active: false}
 				return
 			}
 			var sub Inventory
 			var err error
-			if insp, ok := member.backend.(Inspector); ok {
+			if query != nil && member.name == "tern" {
+				sub, err = query.inventory(member.backend)
+			} else if insp, ok := member.backend.(Inspector); ok {
 				sub, err = insp.Inventory()
 			} else {
 				panes := member.backend.Panes()
@@ -432,12 +438,17 @@ func (c *compositeMux) Inventory() (Inventory, error) {
 	merged.memberComplete = memberComplete
 	merged.memberUnverifiedTags = memberUnverifiedTags
 	merged.memberUnverifiedPi = memberUnverifiedPi
-	registerCompositeScopes(merged.Scope, memberScopes)
-	deduplicateTernTmuxViewers(&merged)
+	if query == nil {
+		registerCompositeScopes(merged.Scope, memberScopes)
+		deduplicateTernTmuxViewers(&merged)
 
-	c.mu.Lock()
-	c.sessionOwner = owners
-	c.mu.Unlock()
+		c.mu.Lock()
+		c.sessionOwner = owners
+		c.mu.Unlock()
+	} else {
+		// A partial read must never replace the composite's routing table.
+		merged.Complete = false
+	}
 
 	if activeOK == 0 && firstErr != nil {
 		return merged, firstErr

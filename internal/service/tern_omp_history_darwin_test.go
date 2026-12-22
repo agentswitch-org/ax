@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
@@ -54,14 +55,19 @@ func TestTernOMPJournalFD(t *testing.T) {
 const ternJournalCLI = `#!/bin/sh
 set -eu
 [ "$TERN_DAEMON_SOCKET" = "$HOME/d.sock" ] && [ "$TERN_PANE_SOCKET" = "$HOME/d.sock" ] || exit 1
+if [ -n "${CALLS:-}" ]; then echo "$1 ${5:-}" >> "$CALLS"; fi
 if [ "$1" = inspect ]; then
-  printf '{"panes":[{"pane":3,"working":%s,"omp_session_file":"%s"}]}\n' "${JOURNAL_WORKING:-true}" "$REPORT"
+  printf '{"clients":[{"kind":"window","window":""}],"panes":[{"pane":3,"working":%s,"omp_session_file":"%s"}%s]}\n' "${JOURNAL_WORKING:-true}" "$REPORT" "${REPORTS:-}"
   exit
 fi
 [ "$2" = --window ] && [ "$3" = '' ] || exit 2
 case "$1" in
-  ls) echo '{"sessions":[{"id":1,"tabs":[{"id":2,"blocks":[{"id":3,"live":true}]}]}],"detached":[]}';;
-  process) [ "$5" = 3 ]; printf '{"pane":3,"group":%s,"foreground":{"pid":%s}}\n' "$FG" "$FG";;
+  ls) printf '{"sessions":[{"id":1,"tabs":[{"id":2,"blocks":[{"id":3,"live":true,"cwd":"%s"}%s]}]}],"detached":[]}\n' "$HOME" "${BLOCKS:-}";;
+  process)
+    pid=0
+    if [ "$5" = 3 ]; then pid=$FG
+    elif [ -f "$HOME/pid-$5" ]; then read -r pid < "$HOME/pid-$5"; fi
+    printf '{"pane":%s,"group":%s,"foreground":{"pid":%s}}\n' "$5" "$pid" "$pid";;
   capture) echo 'native screen';;
   *) exit 3;;
 esac
@@ -84,6 +90,9 @@ func TestTernOMPSavedSessionAndTurns(t *testing.T) {
 	}
 	t.Setenv("AX_CONFIG", filepath.Join(root, "ax.toml"))
 	t.Setenv("AX_ORIGIN_TERN_PANE", "")
+	for _, key := range []string{"REPORTS", "BLOCKS", "CALLS", "JOURNAL_WORKING"} {
+		t.Setenv(key, "")
+	}
 	t.Setenv("TERN_PANE", "3")
 	t.Setenv("TERM_PROGRAM", "tern")
 	t.Setenv("TERN_WINDOW_KEY", "")
@@ -164,7 +173,7 @@ func TestTernOMPSavedSessionAndTurns(t *testing.T) {
 	}
 	key := rows[0].ID
 	pane := inv.LiveSessions[key]
-	saved := session.Session{Details: session.Details{ID: id, Harness: "omp", Name: "indexed name"}, Format: "omp", File: file}
+	saved := session.Session{Details: session.Details{ID: id, Harness: "omp", Name: "indexed name", Dir: root}, Format: "omp", File: file}
 	indexed := []session.Session{saved}
 	if got, working, ok := ternOMPSavedSession(t.Context(), m, pane, indexed); !ok || !working || got.ID != id || got.File != file || got.Name != saved.Name {
 		t.Fatalf("missed managed previous version: %+v working=%v ok=%v", got, working, ok)
@@ -180,6 +189,99 @@ func TestTernOMPSavedSessionAndTurns(t *testing.T) {
 	if len(turns) != 80 || turns[0].Text != "question 12" || turns[78].Role != "trace" || len(turns[78].Trace) != 1 || turns[78].Trace[0].Name != "read" || turns[78].Trace[0].Output != "" || turns[79].Text != "saved answer" {
 		t.Fatalf("wrong summarized history: %+v", turns)
 	}
+	t.Run("busy window", func(t *testing.T) {
+		var blocks, reports strings.Builder
+		for i := 4; i <= 28; i++ {
+			fmt.Fprintf(&blocks, `,{"id":%d,"live":true,"cwd":%q}`, i, root)
+			if i > 8 {
+				continue
+			}
+			path := filepath.Join(root, fmt.Sprintf("worker-%d.jsonl", i))
+			fmt.Fprintf(&reports, `,{"pane":%d,"working":true,"omp_session_file":%q}`, i, path)
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker := exec.CommandContext(t.Context(), old, "-test.run=^TestTernOMPSavedSessionAndTurns$")
+			worker.Args[0] = bin
+			worker.Env = cmd.Env
+			worker.ExtraFiles = []*os.File{f}
+			pt, err := pty.Start(worker)
+			f.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				pt.Close()
+				worker.Process.Kill()
+				worker.Wait()
+			}()
+			if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("pid-%d", i)), []byte(fmt.Sprintln(worker.Process.Pid)), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		log := filepath.Join(root, "calls")
+		t.Setenv("BLOCKS", blocks.String())
+		t.Setenv("REPORTS", reports.String())
+		t.Setenv("CALLS", log)
+		check := func(name string, processes, inspections int, fn func()) {
+			t.Helper()
+			if err := os.WriteFile(log, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			fn()
+			elapsed := time.Since(start)
+			calls, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, insp := strings.Count(string(calls), "process "), strings.Count(string(calls), "inspect ")
+			t.Logf("%s: %s, process=%d inspect=%d", name, elapsed, p, insp)
+			if p != processes || insp != inspections {
+				t.Fatalf("%s: unexpected native probes: %s", name, calls)
+			}
+		}
+		check("full discovery", 26, 0, func() {
+			got, err := discoverSessionPane(m, nil, cfg.HarnessNames(), key)
+			if err != nil || got.ID != pane.ID {
+				t.Fatalf("missing baseline pane: %v", err)
+			}
+		})
+		check("native discovery", 6, 1, func() {
+			got, err := discoverTurnPane(t.Context(), m, nil, cfg.HarnessNames(), key)
+			if err != nil || got.ID != pane.ID {
+				t.Fatalf("missing exact pane: %v", err)
+			}
+		})
+		for _, target := range []string{key, id} {
+			native := target == key
+			probes := 3
+			if native {
+				probes = 8
+			}
+			check("summary "+target, probes, 3, func() {
+				got, status, err := svc.ReadTurnsWithOptions(t.Context(), target, TurnOptions{Limit: 80, IncludeTools: true, TraceSummary: true, IncludeStatus: true})
+				if err != nil || len(got) != 80 || got[79].Text != "saved answer" || len(got[78].Trace) != 1 || got[78].Trace[0].Output != "" || (!native && status.Phase != "working") || (native && !status.Empty()) {
+					t.Fatalf("summary: count=%d status=%+v err=%v", len(got), status, err)
+				}
+			})
+			probes, inspections := 0, 0
+			if native {
+				probes, inspections = 8, 3
+			}
+			check("text "+target, probes, inspections, func() {
+				got, status, err := svc.ReadTurns(t.Context(), target, 24, false, false)
+				if err != nil || len(got) != 24 || got[23].Text != "saved answer" || !status.Empty() {
+					t.Fatalf("text: count=%d status=%+v err=%v", len(got), status, err)
+				}
+			})
+		}
+		t.Setenv("REPORT", file+".switched")
+		if got, status, err := svc.TurnsWithStatus(t.Context(), id, 24, false); err != nil || len(got) != 24 || !status.Empty() {
+			t.Fatalf("UUID retained a switched writer: count=%d status=%+v err=%v", len(got), status, err)
+		}
+	})
 	if svc.CanonicalSessionKey(key) != key || pane.SessionVerified || pane.SessionID != "" {
 		t.Fatal("read granted a Session binding")
 	}
@@ -201,7 +303,7 @@ func TestTernOMPSavedSessionAndTurns(t *testing.T) {
 	indexed[0] = saved
 	for _, key := range []string{"REPORT", "FG"} {
 		orig := os.Getenv(key)
-		_, _, ok := withTernOMPJournal(t.Context(), m, pane, func() []session.Session { return indexed }, func(session.Session) {
+		_, _, ok := withTernOMPJournal(t.Context(), m, pane, indexed, func(session.Session) {
 			t.Setenv(key, "1")
 		})
 		if ok || os.Getenv(key) == orig {

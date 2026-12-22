@@ -335,8 +335,12 @@ func (t ternMux) foreground(ctx context.Context, id string, p *Pane, cfg config.
 }
 
 func (t ternMux) Inventory() (Inventory, error) {
+	return t.inventory(context.Background(), nil)
+}
+
+func (t ternMux) inventory(ctx context.Context, blocksOnly map[uint64]bool) (Inventory, error) {
 	inv := Inventory{Scope: t.scope(), Windows: map[string]LocationRecord{}}
-	s, err := t.snapshot()
+	s, err := t.snapshotContext(ctx)
 	if err != nil {
 		return inv, err
 	}
@@ -364,7 +368,7 @@ func (t ternMux) Inventory() (Inventory, error) {
 			r.WindowIndex = tab.Number
 			inv.Windows[loc.Key()] = r
 			for i, b := range tab.Blocks {
-				if !b.running() {
+				if !b.running() || blocksOnly != nil && !blocksOnly[b.ID] {
 					continue
 				}
 				raw := ternID(b.ID)
@@ -388,7 +392,7 @@ func (t ternMux) Inventory() (Inventory, error) {
 		}
 		registered[entry.PID] = ternOwner{id, entry}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), muxCmdTimeout)
+	ctx, cancel := context.WithTimeout(ctx, muxCmdTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	workers := min(len(panes), 6)
@@ -405,7 +409,7 @@ func (t ternMux) Inventory() (Inventory, error) {
 		return inv, err
 	}
 	inv.Finalize(panes, names, cfg.Harnesses)
-	inv.Complete = s.Detached != nil && len(s.Detached) == 0
+	inv.Complete = blocksOnly == nil && s.Detached != nil && len(s.Detached) == 0
 	return inv, nil
 }
 

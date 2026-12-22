@@ -13,6 +13,7 @@ func TestTernOMPJournalTarget(t *testing.T) {
 	isolatedTern(t)
 	pid := os.Getpid()
 	script := strings.Replace(ternFixture, `{"clients":`, `{"panes":[%s],"clients":`, 1)
+	script = strings.Replace(script, `if [ "$1" = inspect ]; then`, "if [ \"$1\" = inspect ]; then\n  echo inspect >> \"$HOME/inspections\"", 1)
 	script = strings.Replace(script, `"$FIXTURE_WINDOWS"`, `"$REPORT" "$FIXTURE_WINDOWS"`, 1)
 	script = strings.Replace(script, `printf '{"pane":%s,"group":%s}\n' "$5" "$pid"`, `
   [ "$3" = "$EXPECT_WINDOW" ] && [ "$5" = 3 ] || exit 1
@@ -39,6 +40,23 @@ func TestTernOMPJournalTarget(t *testing.T) {
 		}
 		if window != "" {
 			continue
+		}
+		if got, err := os.ReadFile(os.Getenv("HOME") + "/inspections"); err != nil || string(got) != "inspect\n" {
+			t.Fatalf("expected a single inspection for both window and journal: %q, %v", got, err)
+		}
+		m.sessionOwner["other"] = "tmux"
+		for _, file := range []string{"", "/record.jsonl", "/unrelated.jsonl"} {
+			inv := TernOMPReadInventory(t.Context(), m, file)
+			if inv == nil || inv.Complete || m.sessionOwner["other"] != "tmux" {
+				t.Fatal("partial inventory changed action ownership")
+			}
+			if file == "/unrelated.jsonl" {
+				if len(inv.Panes) != 0 {
+					t.Fatal("unrelated journal selected a block")
+				}
+			} else if inv.Scope != "composite:tern" || len(inv.Panes) != 2 || inv.Panes[1].ID != p.ID || inv.Panes[1].PID != pid {
+				t.Fatalf("lost exact composite namespace: %+v", inv.Panes)
+			}
 		}
 		for name, change := range map[string]func(*Pane){
 			"wrong backend": func(p *Pane) { p.ID = "tmux::" + inst + "-3" },
