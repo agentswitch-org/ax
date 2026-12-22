@@ -418,6 +418,11 @@ func (a *Agent) pushReportsLoop(ctx context.Context, conn *peerlink.Conn) {
 			if !ok {
 				return
 			}
+			if ev.Type == service.EventTurnsChanged {
+				raw, _ := json.Marshal(ev.SessionID)
+				_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FrameTurnsChanged, Payload: raw})
+				continue
+			}
 			if ev.Type == service.EventSnapshot && debounce == nil {
 				push()
 				continue
@@ -517,6 +522,7 @@ func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMe
 		}
 		turns, ls, err := svc.ReadTurnsWithOptions(ctx, req.SessionID, service.TurnOptions{
 			Limit: req.Limit, IncludeTools: req.IncludeTools, IncludeStatus: !req.HistoryOnly, TraceSummary: req.TraceSummary,
+			Watch: req.Watch,
 		})
 		if err != nil {
 			return nil, rpcErr(err)

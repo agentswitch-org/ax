@@ -90,6 +90,7 @@ type Service struct {
 
 	hubMu       sync.Mutex
 	subs        map[chan Event]struct{}
+	turnWatches map[string]*turnWatch
 	stopPol     context.CancelFunc
 	last        *Snapshot
 	pollGen     uint64
@@ -982,6 +983,7 @@ type TurnOptions struct {
 	IncludeTools  bool
 	IncludeStatus bool
 	TraceSummary  bool
+	Watch         bool
 }
 
 // ReadTurnsWithOptions applies the projection at the owner, before relay
@@ -1139,6 +1141,9 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		var sess session.Session
 		sess, sessions, err = s.resolveLocalSession(cfg, id)
 		if err == nil {
+			if opts.Watch && cmp.Or(sess.Format, sess.Harness) == "omp" && sess.File != "" {
+				s.watchTurns(sess.ID, sess.File)
+			}
 			turns := recentSessionTurns(sess, limit, includeTools)
 			if !includeStatus {
 				return turns, session.LiveStatus{}, nil

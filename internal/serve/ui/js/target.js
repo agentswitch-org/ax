@@ -1508,6 +1508,15 @@ export async function selectTargetPane(paneId, syncMux = true) {
   if (changed && S.target === T && T.activePaneId === paneId) return visitActivePane();
 }
 
+function canRefreshHistory(session, st, layout) {
+  if (st.outbox.length) return true;
+  if (st.error && !st.turns.length) return false;
+  if (session?.state && session.state !== "live" && (st.loaded || st.error)) return false;
+  // Unlinked histories still grow, but don't restart empty or failed recovery.
+  if (!session?.state && !layout.live && (st.error || (st.loaded && !st.turns.length))) return false;
+  return true;
+}
+
 export function startTargetPoll() {
   const T = S.target;
   if (!T) return;
@@ -1534,13 +1543,8 @@ export function startTargetPoll() {
         refreshTargetLayout(true);
       }
       const st = ensurePaneTurnState(pane);
+      if (!canRefreshHistory(session, st, T.layout)) continue;
       const idle = !st.outbox.length && !isSessionActiveWorking(session, st.liveStatus) && S.conn === "live";
-      if (!st.outbox.length) {
-        if (st.error && !st.turns.length) continue;
-        if (session?.state && session.state !== "live" && (st.loaded || st.error)) continue;
-        // An unlinked Session can still append turns without sending SSE events.
-        if (!session?.state && !T.layout.live && (st.error || (st.loaded && !st.turns.length))) continue;
-      }
       const interval = st.error ? 6000 : idle ? 15000 : 2000;
       if (!st.inFlight && now - (st.lastRead || 0) >= interval) loadPaneTurns(pane, false);
     }
@@ -1741,10 +1745,11 @@ function setPaneHistory(st, turns) {
 // Several SSE events can describe one write. Collapse the burst, but retain
 // a trailing read if it happened during an earlier request. Explicit reads
 // (send, search, retry) take priority over this timer.
-export function schedulePaneUpdate(pane) {
+export function schedulePaneUpdate(pane, journal = false) {
   const T = S.target;
   if (!T || document.hidden || !visiblePane(pane) || !pane.session_id) return;
   const st = ensurePaneTurnState(pane);
+  if (journal && !canRefreshHistory(paneSession(pane), st, T.layout)) return;
   if (st.eventTimer) return;
   st.eventTimer = setTimeout(() => {
     st.eventTimer = null;
@@ -1810,7 +1815,9 @@ export async function loadPaneTurns(pane, showSpinner = false, updated = false, 
     let summary, data;
     const readFull = () => {
       summary = !wantsDetails();
-      return readHistory(summary ? "limit=80&tools=summary" : "limit=80&tools=1");
+      const session = paneSession(pane);
+      const watch = (!session?.state || session.state === "live") && (!session?.harness || session.harness === "omp");
+      return readHistory(`limit=80&tools=${summary ? "summary" : "1"}${watch ? "&watch=1" : ""}`);
     };
     try {
       if (!fresh && !st.loaded && !st.turns.length) {

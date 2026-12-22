@@ -145,14 +145,15 @@ func (s *PTYStream) deliver(ev PTYEvent) {
 }
 
 type Handlers struct {
-	OnRPC       RPCHandler
-	OnReport    ReportHandler
-	OnPTYOpen   PTYOpenHandler
-	OnPTYData   PTYDataHandler
-	OnPTYResize PTYResizeHandler
-	OnPTYClose  PTYCloseHandler
-	PingEvery   time.Duration
-	PongWait    time.Duration
+	OnRPC          RPCHandler
+	OnReport       ReportHandler
+	OnTurnsChanged func(string)
+	OnPTYOpen      PTYOpenHandler
+	OnPTYData      PTYDataHandler
+	OnPTYResize    PTYResizeHandler
+	OnPTYClose     PTYCloseHandler
+	PingEvery      time.Duration
+	PongWait       time.Duration
 }
 
 type Conn struct {
@@ -372,6 +373,11 @@ func (c *Conn) Run(ctx context.Context) error {
 				if json.Unmarshal(f.Payload, &msg) == nil {
 					c.handlers.OnReport(msg)
 				}
+			}
+		case FrameTurnsChanged:
+			var id string
+			if c.handlers.OnTurnsChanged != nil && json.Unmarshal(f.Payload, &id) == nil {
+				c.handlers.OnTurnsChanged(id)
 			}
 		case FrameRPCRes:
 			c.mu.Lock()

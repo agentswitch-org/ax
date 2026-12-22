@@ -574,6 +574,7 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 	tools := q.Get("tools")
 	turns, liveStatus, err := s.svc.ReadTurnsWithOptions(r.Context(), id, service.TurnOptions{
 		Limit: limit, IncludeTools: tools != "0" && tools != "false", IncludeStatus: q.Get("status") != "0", TraceSummary: tools == "summary",
+		Watch: q.Get("watch") == "1",
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) && r.Context().Err() == context.Canceled {

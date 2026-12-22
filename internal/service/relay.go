@@ -561,6 +561,18 @@ func (s *Service) relayRefreshNow(ctx context.Context, host string, expectedConn
 	return true
 }
 
+func (s *Service) RelayTurnsChanged(host string, conn *peerlink.Conn, id string) {
+	if !validPeerSessionID(id) {
+		return
+	}
+	if _, err := s.requireExpectedRelayConn(host, conn); err != nil {
+		return
+	}
+	s.hubMu.Lock()
+	s.notifyTurnsLocked(host + "/" + id)
+	s.hubMu.Unlock()
+}
+
 func (s *Service) relayTurns(ctx context.Context, host, id string, opts TurnOptions, expectedConn *peerlink.Conn) ([]session.Turn, session.LiveStatus, string, *peerlink.Conn, error) {
 	rp, err := s.requireExpectedRelayConn(host, expectedConn)
 	if err != nil {
@@ -575,6 +587,7 @@ func (s *Service) relayTurns(ctx context.Context, host, id string, opts TurnOpti
 		IncludeTools: opts.IncludeTools,
 		TraceSummary: opts.TraceSummary,
 		HistoryOnly:  !opts.IncludeStatus,
+		Watch:        opts.Watch,
 	}
 	basis := rp.history.Load()
 	req.KnownTurns = basis.Match(req)
