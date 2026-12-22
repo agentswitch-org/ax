@@ -3441,6 +3441,9 @@ mark.pv-hit.cur { background: var(--bright-yellow); color: #0b1008; font-weight:
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
 }
+/* While following, AX owns the live edge. Don't let the browser anchor an
+   earlier message as the full history replaces the initial text window. */
+.surf-scroll:has(+ .surf-jump-btn[inert]) { overflow-anchor: none; }
 @keyframes ax-reveal {
   from { opacity: .25; }
   to { opacity: 1; }
