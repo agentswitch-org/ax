@@ -4,7 +4,7 @@ import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
 import { availableLocGroups, buildLocationRows, canActOnLocation, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
 import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML, syncTargetArchive } from "./target.js";
 import { applyMermaidTheme, hydrateMermaid } from "./diagrams.js";
-import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openBackupModal, openColumnsModal, openConfirmModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
+import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openBackupModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 const LIFECYCLE_LABELS = {
   "live-working": "working-live",
@@ -318,6 +318,20 @@ export function selectedSessionKeys() {
   return [...keys];
 }
 
+function archiveSelectionLabel() {
+  // Marks can span filters; a visual range is always in the current list.
+  if (!S.marks.size) return S.stateFilter === "Archived" ? "Unarchive" : "Archive";
+  let archived = false, active = false;
+  for (const s of S.snap?.sessions || []) {
+    const key = sessionKey(s);
+    if (!S.marks.has(key) && !S.visual?.keys.has(key)) continue;
+    if (sessionArchived(s)) archived = true;
+    else active = true;
+    if (archived && active) return "Toggle archive";
+  }
+  return archived ? "Unarchive" : "Archive";
+}
+
 export function mutableSelection() {
   const keys = new Set(selectedSessionKeys());
   const selected = (S.snap?.sessions || []).filter((s) => keys.has(sessionKey(s)));
@@ -507,7 +521,7 @@ export function renderMobileFilterBar() {
         <div class="mob-sel-acts">
           <button type="button" class="mob-sel-btn" data-msel="tag"${dis}>Tag</button>
           <button type="button" class="mob-sel-btn" data-msel="move"${dis}>Move</button>
-          <button type="button" class="mob-sel-btn" data-msel="archive"${dis}>Archive</button>
+          <button type="button" class="mob-sel-btn" data-msel="archive"${dis}>${archiveSelectionLabel()}</button>
           <button type="button" class="mob-sel-btn is-danger" data-msel="stop"${dis}>Stop</button>
           <button type="button" class="mob-sel-btn is-done" data-msel="done">Done</button>
         </div>`;
@@ -1336,7 +1350,7 @@ export function renderPromptAndHints() {
       add(left, keyFor("toggle_panes", "p"), S.hideNonAgentPanes ? "show panes" : "hide panes", toggleNonAgentPanes);
     }
     if (!S.readOnly && !curNonAgent) {
-      add(left, keyFor("toggle_archived", "D"), "archive", toggleArchiveSelected);
+      add(left, keyFor("toggle_archived", "D"), archiveSelectionLabel().toLowerCase(), toggleArchiveSelected);
       add(left, keyFor("permissions", "Y"), "yolo", toggleYoloCurrent);
     }
     add(right, keyFor("layout", "|"), "layout", toggleLayout);
@@ -1354,6 +1368,7 @@ export function renderPromptAndHints() {
         const node = ev.target.closest(".hint-item[data-hi]");
         if (!node || !el._hintItems) return;
         const item = el._hintItems[Number(node.dataset.hi)];
+        if (item?.fn === toggleArchiveSelected && ev.detail > 1) return;
         if (item && typeof item.fn === "function") item.fn();
       });
     }
@@ -2651,8 +2666,8 @@ export function reconcileArchives(sessions) {
 export async function archiveSessions(changes, clearMarks = false) {
   const edits = S.archiveEdits;
   const pending = [];
-  // A confirmation sheet can stay open across an inventory refresh. Check
-  // the current owner-qualified row rather than toggling a captured value.
+  // An action sheet can outlive an inventory refresh. Apply only the
+  // displayed action to the current owner-qualified row.
   const rows = new Map((S.snap?.sessions || []).map(s => [sessionKey(s), s]));
   for (const { s, nextArchived } of changes) {
     const key = sessionKey(s);
@@ -2714,34 +2729,19 @@ export async function archiveSessions(changes, clearMarks = false) {
     return;
   }
   const archived = pending.filter(({ edit }) => edit.archived).length;
-  const verb = archived === pending.length ? "archived" : !archived ? "unarchived" : "updated";
+  const unarchived = pending.length - archived;
+  if (archived && unarchived) return flash(`${archived} archived, ${unarchived} unarchived`);
+  const verb = archived ? "archived" : "unarchived";
   flash(pending.length === 1 ? `Session ${verb}` : `${pending.length} Sessions ${verb}`);
 }
 
-export async function toggleArchiveSelected(explicitSessions = null) {
+export async function toggleArchiveSelected(explicitSessions = null, nextArchived) {
   const explicit = Array.isArray(explicitSessions);
-  const selected = explicit
-    ? explicitSessions.filter((s) => canMutateSession(s))
-    : mutableSelection();
-  if (!selected || !selected.length) return;
+  const selected = explicit ? explicitSessions : mutableSelection();
+  if (!selected?.length || (explicit && !selected.every(canMutateSession))) return;
   if (selected.some(s => S.archiveEdits.get(sessionKey(s))?.saving)) return flash("Archive change already in progress");
-  const changes = selected.map((s) => ({ s, nextArchived: !sessionArchived(s) }));
-  const archN = changes.filter((c) => c.nextArchived).length;
-  const unarchN = changes.length - archN;
-  const liveN = changes.filter((c) => c.nextArchived && c.s.state === "live").length;
-  let title = "Archive session", msg = "", verb = "archive";
-  if (archN > 0 && unarchN === 0) {
-    msg = `Archive ${archN} session${archN === 1 ? "" : "s"}?${liveN ? ` (${liveN} live)` : ""}`;
-  } else if (unarchN > 0 && archN === 0) {
-    title = "Unarchive session";
-    verb = "unarchive";
-    msg = `Unarchive ${unarchN} session${unarchN === 1 ? "" : "s"}?`;
-  } else {
-    title = "Toggle archive state";
-    verb = "apply";
-    msg = `Toggle archive state for ${changes.length} sessions (${archN} archive, ${unarchN} unarchive)?`;
-  }
-  openConfirmModal(title, msg, verb, () => archiveSessions(changes, !explicit));
+  const changes = selected.map(s => ({ s, nextArchived: nextArchived ?? !sessionArchived(s) }));
+  return archiveSessions(changes, !explicit);
 }
 
 export async function yankSessionID(explicitSess = null) {
@@ -2811,6 +2811,7 @@ export function openMobileSessionActions(ri) {
   const nonAgent = isNonAgentPane(s);
   const isRemote = !!sessionHost(s);
   const wantYoloMode = s.yolo ? "off" : "on";
+  const wantArchived = !sessionArchived(s);
   const canMove = !nonAgent && !S.readOnly && !isRemote && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
   const acts = nonAgent ? [
     { id: "open", label: "Open Pane", cls: "primary", fn: (cur) => openSessionWorkspace(cur) },
@@ -2831,7 +2832,7 @@ export function openMobileSessionActions(ri) {
     ...(s.id ? [{ id: "copy-id", label: "Copy Session ID", cls: "", fn: (cur) => yankSessionID(cur) }] : []),
     ...(!S.readOnly && s.state === "live" && !isRemote ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
     ...(!S.readOnly ? [
-      { id: "archive", label: sessionArchived(s) ? "Unarchive Session" : "Archive Session", cls: "", fn: (cur) => toggleArchiveSelected([cur]) },
+      { id: "archive", label: wantArchived ? "Archive Session" : "Unarchive Session", cls: "", fn: (cur) => toggleArchiveSelected([cur], wantArchived) },
     ] : []),
     ...(!S.readOnly && s.state === "live" ? [
       { id: "stop", label: "Stop Session", cls: "danger", fn: (cur) => confirmKillSelected([cur]) },

@@ -2117,6 +2117,7 @@ export function openMobileTargetMenu() {
   const openedPaneId = ap ? ap.pane_id : "";
   const openedSessKey = sessionKey(sess);
   const wantYoloMode = sess?.yolo ? "off" : "on";
+  const wantArchived = sess && !sessionArchived(sess);
   const canSplit = (layout.controllable || !layout.live) && !S.readOnly;
   const canToggleZoom = (layout.zoomed || (panes.length > 1 && layout.controllable && !S.readOnly)) && !!ap;
   const canClosePane = panes.length > 1 && layout.controllable && !S.readOnly && !!ap;
@@ -2228,9 +2229,10 @@ export function openMobileTargetMenu() {
       <span class="mob-sheet-lbl">Restore Target</span>
     </button>`);
   }
-  if (!nonAgent && !S.readOnly && sess && !sess.live_pane) {
-    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="archive-sess">
-      <span class="mob-sheet-lbl">${sessionArchived(sess) ? "Unarchive Session" : "Archive Session"}</span>
+  if (!nonAgent && !S.readOnly && openedSessKey) {
+    const saving = S.archiveEdits.get(openedSessKey)?.saving;
+    actionRows.push(`<button type="button" class="mob-sheet-row" data-mt-act="archive-sess"${saving ? ' disabled aria-busy="true"' : ""}>
+      <span class="mob-sheet-lbl">${saving ? "Saving…" : wantArchived ? "Archive Session" : "Unarchive Session"}</span>
     </button>`);
   }
   if (!nonAgent && !S.readOnly && sess && sess.state === "live") {
@@ -2353,7 +2355,7 @@ export function openMobileTargetMenu() {
       } else if (act === "restore-target" && curSess) {
         restoreTarget(curSess);
       } else if (act === "archive-sess" && curSess) {
-        toggleArchiveSelected([curSess]);
+        toggleArchiveSelected([curSess], wantArchived);
       } else if (act === "kill-sess" && curSess) {
         confirmKillSelected([curSess]);
       } else if (act === "zoom" && cur) {

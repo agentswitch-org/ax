@@ -1597,7 +1597,7 @@ export function initEvents() {
       case "mark": toggleMarkAndAdvance(); break;
       case "yank": yankSessionID(); break;
       case "permissions": toggleYoloCurrent(); break;
-      case "toggle_archived": toggleArchiveSelected(); break;
+      case "toggle_archived": if (!e.repeat) toggleArchiveSelected(); break;
       case "rename": openRenameSessionModal(); break;
       case "label": openTagSessionModal(); break;
       case "move": openMoveSessionModal(); break;
