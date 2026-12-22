@@ -210,7 +210,7 @@ func peerExecErr(action, host string, err error) error {
 		upgradeHint := ""
 		if strings.Contains(detail, `unknown flag "--detach"`) || strings.Contains(detail, `unknown command "permissions"`) ||
 			strings.Contains(detail, `unknown flag "--export-ir"`) || strings.Contains(detail, `unknown flag "--import-ir"`) ||
-			strings.Contains(detail, `unknown flag "--model"`) {
+			strings.Contains(detail, `unknown flag "--model"`) || strings.Contains(detail, `unknown flag "--parent`) {
 			upgradeHint = fmt.Sprintf(" (upgrade ax on %s to latest)", host)
 		}
 		if detail != "" {
@@ -347,8 +347,11 @@ func peerSend(ctx context.Context, cfg config.Config, host, id string, opts Send
 	return nil
 }
 
-func peerLaunchCommand(h config.Host, harnessName, resolvedDir, model, target string, loc *TargetLocation, yolo bool, extra []string) (remoteCmd, error) {
+func peerLaunchCommand(h config.Host, harnessName, resolvedDir, model, target string, loc *TargetLocation, yolo bool, extra []string, parent string) (remoteCmd, error) {
 	args := []string{"new", "--detach", "--dir=" + resolvedDir, "--json"}
+	if parent != "" {
+		args = append(args, "--parent="+parent)
+	}
 	if m := strings.TrimSpace(model); m != "" {
 		args = append(args, "--model="+m)
 	}
@@ -370,7 +373,7 @@ func peerLaunchCommand(h config.Host, harnessName, resolvedDir, model, target st
 }
 
 func peerLaunchArgv(h config.Host, harnessName, resolvedDir, model, target string, loc *TargetLocation, yolo bool, extra []string) ([]string, error) {
-	cmd, err := peerLaunchCommand(h, harnessName, resolvedDir, model, target, loc, yolo, extra)
+	cmd, err := peerLaunchCommand(h, harnessName, resolvedDir, model, target, loc, yolo, extra, "")
 	if err != nil {
 		return nil, err
 	}
@@ -442,19 +445,22 @@ func peerLaunch(ctx context.Context, cfg config.Config, hostName string, opts La
 	if err != nil {
 		return LaunchResult{}, err
 	}
-	cmd, err := peerLaunchCommand(rh, hName, resolvedDir, model, target, workerLoc, opts.Yolo, opts.Args)
+	cmd, err := peerLaunchCommand(rh, hName, resolvedDir, model, target, workerLoc, opts.Yolo, opts.Args, opts.DelegateParent)
 	if err != nil {
 		return LaunchResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	pctx, cancel := context.WithTimeout(ctx, peerLaunchTimeout)
 	defer cancel()
 	out, err := execRemoteHost(pctx, cmd)
-	if err != nil {
+	// A peer can fail after opening the Target (e.g. a metadata error).
+	// Preserve its JSON identity even when the command exits nonzero.
+	var res LaunchResult
+	decodeErr := json.Unmarshal(out, &res)
+	if err != nil && (decodeErr != nil || !validPeerSessionID(res.ID)) {
 		return LaunchResult{}, peerExecErr("launch peer Session", rh.Name, err)
 	}
-	var res LaunchResult
-	if err := json.Unmarshal(out, &res); err != nil {
-		return LaunchResult{}, fmt.Errorf("launch peer Session on %s: invalid JSON response: %w", rh.Name, err)
+	if decodeErr != nil {
+		return LaunchResult{}, fmt.Errorf("launch peer Session on %s: invalid JSON response: %w", rh.Name, decodeErr)
 	}
 	if !validPeerSessionID(res.ID) {
 		return LaunchResult{}, fmt.Errorf("launch peer Session on %s: invalid returned Session id %q", rh.Name, res.ID)
@@ -469,7 +475,7 @@ func peerLaunch(ctx context.Context, cfg config.Config, hostName string, opts La
 			res.Location.Instance = rh.Name + "::" + cmp.Or(inst, "tmux")
 		}
 	}
-	return res, nil
+	return res, peerExecErr("launch peer Session", rh.Name, err)
 }
 
 func peerResume(ctx context.Context, cfg config.Config, host, id string, opts ResumeOptions) error {

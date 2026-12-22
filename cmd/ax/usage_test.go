@@ -13,7 +13,7 @@ func TestUsageDocumentsAcceptedFlags(t *testing.T) {
 	for _, flag := range []string{
 		"--run", "--group", "--name", "--host", "--timeout", "--json",
 		"--with-args", "--federated", "--hosts", "--args", "--force",
-		"--stdin", "--rm-label", "--prom", "--ax", "--yolo",
+		"--stdin", "--rm-label", "--prom", "--ax", "--yolo", "--parent",
 	} {
 		if !strings.Contains(out, flag) {
 			t.Fatalf("usage does not document %s", flag)

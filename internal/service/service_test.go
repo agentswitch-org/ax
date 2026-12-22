@@ -459,6 +459,28 @@ func TestServiceKillPropagatesMuxErrorAndPreservesHook(t *testing.T) {
 	}
 }
 
+func TestDelegateSessionRequiresVerifiedLaunchIdentity(t *testing.T) {
+	launch := LaunchResult{ID: "019b01de-801a-7654-a241-06f3456789ab", Harness: "codex", Dir: t.TempDir()}
+	pane := mux.Pane{
+		ID: "%3", Agent: "codex", Tag: launch.ID, Cwd: launch.Dir, Title: "worker",
+		SessionID: "019b01de-801a-7654-a241-06f3456789ac", SessionVerified: true,
+		Location: mux.Location{Instance: "1", SessionID: "$1", WindowID: "@2"},
+	}
+	unverified, other, synthetic, conflicting := pane, pane, pane, pane
+	unverified.SessionVerified = false
+	other.Tag = "another-launch"
+	synthetic.SessionID = "pane-00112233445566778899aabb"
+	conflicting.ID, conflicting.SessionID = "%4", "019b01de-801a-7654-a241-06f3456789ad"
+	for _, panes := range [][]mux.Pane{{unverified, other, synthetic}, {pane, conflicting}} {
+		fm := &fakeMux{active: true, inv: mux.Inventory{Panes: panes}}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if got, err := waitForDelegateSession(ctx, fm, config.Default(), launch); err == nil || got.SessionID != "" {
+			t.Fatalf("resolved unverifiable worker: %+v, %v", got, err)
+		}
+	}
+}
+
 func TestServiceLaunchPlacesExactChildTargetAndQuotesArgs(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dir := t.TempDir()

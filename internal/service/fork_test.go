@@ -44,6 +44,7 @@ func (m *forkTestMux) Open(dir, title, cmd, sessionID, target string, focus bool
 
 func TestServiceForkLocalCrossHarnessAndModel(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AX_SESSION_ID", "11111111-1111-4111-8111-111111111111")
 	workDir := t.TempDir()
 	claudeRoot := filepath.Join(t.TempDir(), "claude-store")
 	codexRoot := filepath.Join(t.TempDir(), "codex-store")
@@ -107,7 +108,7 @@ func TestServiceForkLocalCrossHarnessAndModel(t *testing.T) {
 		t.Fatalf("unexpected resume cmd: %s", fm.opened[0].cmd)
 	}
 	savedMeta := meta.LoadAll()[res.ID]
-	if savedMeta.Name != "Auth audit (codex)" {
+	if savedMeta.Name != "Auth audit (codex)" || session.HasLabel(savedMeta.Labels, "ax.parent") {
 		t.Fatalf("expected saved fork name, got %+v", savedMeta)
 	}
 }

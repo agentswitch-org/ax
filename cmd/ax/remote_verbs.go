@@ -22,11 +22,11 @@ func hasLeadingFlag(args []string, flag string) bool {
 		if a == "--" {
 			return false
 		}
-		if a == flag {
+		if a == flag || flag == "--parent" && strings.HasPrefix(a, "--parent=") {
 			return true
 		}
 		switch a {
-		case "--dir", "--host", "--model", "--target", "--args", "--location-json":
+		case "--dir", "--host", "--model", "--target", "--args", "--location-json", "--parent":
 			i++
 			continue
 		}
@@ -95,9 +95,10 @@ func resolveDetachedHostID(flagHost, id string) (string, bool, error) {
 
 // runDetachedNew handles non-interactive detached Session launches:
 //
-//	ax new --detach --dir <path> [--host H] [--model M] [--yolo] [--target T] [--location-json JSON] [--json] <harness> [-- <args...>]
+//	ax new --detach --dir <path> [--parent ID] [--host H] [--model M] [--yolo] [--target T] [--location-json JSON] [--json] <harness> [-- <args...>]
 func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout, stderr io.Writer) int {
 	var (
+		parent       string
 		host         string
 		dir          string
 		model        string
@@ -132,6 +133,17 @@ func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 			yolo = true
 		case arg == "--json":
 			jsonOut = true
+		case arg == "--parent" || strings.HasPrefix(arg, "--parent="):
+			_, value, inline := strings.Cut(arg, "=")
+			if !inline && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			if parent != "" || !service.ValidDelegateParent(value) {
+				fmt.Fprintln(stderr, "ax new: --parent requires one full Session ID (UUID or ses_ ID)")
+				return 2
+			}
+			parent = value
 		case arg == "--host" && i+1 < len(args):
 			host = args[i+1]
 			i++
@@ -165,8 +177,15 @@ func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 		}
 	}
 	if strings.TrimSpace(harness) == "" || strings.TrimSpace(dir) == "" {
-		fmt.Fprintln(stderr, "usage: ax new --detach --dir <path> [--host H] [--model M] [--yolo] [--target T] [--location-json JSON] [--json] <harness> [-- <args...>]")
+		fmt.Fprintln(stderr, "usage: ax new --detach --dir <path> [--parent ID] [--host H] [--model M] [--yolo] [--target T] [--location-json JSON] [--json] <harness> [-- <args...>]")
 		return 2
+	}
+	if parent != "" && strings.EqualFold(strings.TrimSpace(harness), "shell") {
+		fmt.Fprintln(stderr, "ax new: --parent requires an agent harness, not a shell")
+		return 2
+	}
+	if !cfg.TagDelegatesOn() {
+		parent = ""
 	}
 	var loc *service.TargetLocation
 	if strings.TrimSpace(locationJSON) != "" {
@@ -183,28 +202,37 @@ func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 	isRemote := host != "" && !strings.EqualFold(strings.TrimSpace(host), "local")
 	svc := newLaunchService(cfg, m, !isRemote)
 	res, err := svc.Launch(ctx, service.LaunchOptions{
-		Host:     host,
-		Harness:  harness,
-		Dir:      dir,
-		Model:    model,
-		Yolo:     yolo,
-		Target:   target,
-		Location: loc,
-		Args:     extra,
-		Focus:    false,
+		Host:           host,
+		Harness:        harness,
+		Dir:            dir,
+		Model:          model,
+		Yolo:           yolo,
+		Target:         target,
+		Location:       loc,
+		Args:           extra,
+		DelegateParent: parent,
 	})
-	if err != nil {
+	if err != nil && res.ID == "" {
 		fmt.Fprintf(stderr, "ax new: %v\n", err)
 		return exitCodeForServiceErr(err)
 	}
+	var outputErr error
 	if jsonOut {
-		if err := json.NewEncoder(stdout).Encode(res); err != nil {
-			fmt.Fprintf(stderr, "ax new: encode result: %v\n", err)
-			return 1
-		}
-		return 0
+		outputErr = json.NewEncoder(stdout).Encode(res)
+	} else {
+		_, outputErr = fmt.Fprintln(stdout, res.ID)
 	}
-	fmt.Fprintln(stdout, res.ID)
+	if outputErr != nil {
+		err = errors.Join(err, fmt.Errorf("write result: %w", outputErr))
+	}
+	if err != nil {
+		key := res.ID
+		if res.Host != "" {
+			key = res.Host + "/" + key
+		}
+		fmt.Fprintf(stderr, "ax new: launched %s; do not retry the launch: %v\n", key, err)
+		return 1
+	}
 	return 0
 }
 
