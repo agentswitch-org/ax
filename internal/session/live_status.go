@@ -52,8 +52,10 @@ func ReadLiveStatus(format, id, filePath, database string) LiveStatus {
 		return parseAntigravityLiveStatus(lines)
 	case "claude":
 		return parseClaudeLiveStatus(lines)
-	case "pi", "omp":
+	case "pi":
 		return parsePiLiveStatus(lines)
+	case "omp":
+		return parseOMPLiveStatus(lines)
 	case "codex":
 		return parseCodexLiveStatus(lines)
 	case "grok":
