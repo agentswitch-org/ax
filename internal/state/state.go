@@ -119,6 +119,7 @@ type Runtime struct {
 	YoloError         string    `json:"yolo_error,omitempty"`
 	Waiting           string    `json:"waiting,omitempty"`
 	SignalAt          time.Time `json:"-"`
+	OwnerStartedAt    time.Time `json:"-"` // rejects stale signals; not conversation activity
 	PendingPermission bool      `json:"-"` // outstanding native request, not a generic idle/blocked hint
 	Done              bool      `json:"done,omitempty"`
 	Failed            bool      `json:"failed,omitempty"`
@@ -330,10 +331,7 @@ func ComputeWithOwners(sessions []session.Session, locators map[string]string, p
 			if turn != "" && !at.Before(start) && (r.PendingPermission || at.After(hook.modified) || legacyIdle || hook.value == Idle && turn == "blocked") {
 				hook = hookRecord{value: turn, modified: at}
 			}
-			r.SignalAt = hook.modified
-			if r.SignalAt.Before(start) {
-				r.SignalAt = start
-			}
+			r.OwnerStartedAt, r.SignalAt = start, hook.modified
 			r.State = Live
 			r.Activity = activityOf(s, hook)
 			if hook.value == "" && s.Last.Before(start) {

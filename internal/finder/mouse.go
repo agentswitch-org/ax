@@ -494,6 +494,9 @@ func (p *picker) dragToLocation(m mouseEvent, g paneGeometry) {
 		p.notice = "Location changed; drop again"
 		return
 	}
+	if p.viewOnly(p.selection()) {
+		return
+	}
 	if !p.refreshLocations() {
 		if !p.locations.unavailable {
 			p.notice = "Cannot verify the destination"

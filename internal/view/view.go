@@ -86,18 +86,19 @@ func hueFor(name string) string {
 	return hueCycle[sum%uint64(len(hueCycle))]
 }
 
-// ActivityTime never substitutes an AX visit or observation for a turn.
-func ActivityTime(s session.Session, m RowMeta) time.Time {
-	if !s.Last.IsZero() {
-		return s.Last
-	}
-	at := s.TurnAt
-	for _, t := range []time.Time{m.SignalAt, m.StoppedAt, m.TerminalAt} {
+// LastEvent excludes file metadata, process birth and AX visits.
+func LastEvent(s session.Session, m RowMeta) time.Time {
+	at := s.Last
+	for _, t := range []time.Time{s.TurnAt, m.SignalAt, m.StoppedAt, m.TerminalAt} {
 		if t.After(at) {
 			at = t
 		}
 	}
-	return cmp.Or(at, s.TranscriptAt, s.Created)
+	return at
+}
+
+func ActivityTime(s session.Session, m RowMeta) time.Time {
+	return cmp.Or(LastEvent(s, m), s.TranscriptAt, s.Created)
 }
 
 // With read-only AX state (or before metadata arrives), retain the first

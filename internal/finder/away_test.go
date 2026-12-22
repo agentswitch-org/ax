@@ -227,8 +227,13 @@ func TestUpdatedSortAndVisitAcknowledgement(t *testing.T) {
 	}
 	p.Meta["grok"] = view.RowMeta{Runtime: state.Runtime{State: state.Live, Waiting: "input", StoppedAt: now.Add(time.Second)}}
 	p.updateUnread(false, nil)
-	p.sortBy(0)
+	p.applySort()
+	p.recompute()
 	if ids := testMatchIDs(p); !slices.Equal(ids, []string{"grok", "newer"}) || p.attention != 1 || !strings.Contains(p.rowLine(0, 80), "●") {
+		t.Fatal(ids, p.unread)
+	}
+	p.sortBy(0)
+	if ids := testMatchIDs(p); !slices.Equal(ids, []string{"newer", "grok"}) || !strings.Contains(p.rowLine(1, 80), "●") {
 		t.Fatal(ids, p.unread)
 	}
 }

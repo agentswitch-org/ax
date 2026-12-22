@@ -684,6 +684,7 @@ func (p *picker) applyLocationsWithRecords(inv *mux.Inventory, err error, preloa
 			}
 		}
 		l.unavailable = true
+		l.native, l.nonAgentPanes = nil, nil
 		p.reportError("Locations: ", err)
 	} else {
 		records, saveErr := preloaded, preloadedErr
@@ -712,6 +713,15 @@ func (p *picker) applyLocationsWithRecords(inv *mux.Inventory, err error, preloa
 			l.origin = inv.Origin // once known, keep the opening Target across refreshes
 		}
 		l.native = inv.LiveSessions
+		if len(p.OMPViews) != 0 {
+			l.native = maps.Clone(l.native)
+			for id, observation := range p.OMPViews {
+				pane := l.native[observation.NativeID]
+				delete(l.native, observation.NativeID)
+				pane.AgentStatus = observation.Activity()
+				l.native[id] = pane
+			}
+		}
 		_, l.nonAgentPanes = adopt.NonAgentPanes(inv, nil, p.Config.HarnessNames())
 		p.Inventory = inv
 	}
@@ -971,10 +981,10 @@ func (p *picker) resumeLocations(picked []session.Session) (map[string]mux.Locat
 	}
 	targets := map[string]mux.Location{}
 	for _, s := range picked {
-		if s.LivePane != "" {
+		key := session.Key(s)
+		if s.LivePane != "" || p.OMPViews[key].NativeID != "" {
 			continue
 		}
-		key := session.Key(s)
 		choices := l.distinctRecoveryWindows(l.rememberedWindows(key))
 		if len(choices) == 1 {
 			targets[key] = choices[0].Location
@@ -1883,12 +1893,16 @@ func (p *picker) refreshLocations() bool {
 	l := &p.locations
 	l.revision++
 	previous := l.native
-	sessions, locators, inv, err := adopt.Discover(p.mx, p.Sessions, p.Config.HarnessNames())
+	update := HostUpdate{Sessions: p.Sessions, Config: p.Config, RemoteState: p.RemoteState}
+	update.DiscoverLocal(p.mx, nil, nil, true)
+	inv, err := update.Inventory, update.InventoryErr
+	if inv != nil && err == nil {
+		p.OMPViews = update.OMPViews
+		p.RestorePlan = update.WithRestorePlan(p.RestorePlan).RestorePlan
+		p.Sessions, p.Meta = update.Sessions, update.Meta
+	}
 	p.applyLocations(inv, err)
 	if inv != nil && err == nil {
-		sessions, locators = appendNonAgentPanes(inv, sessions, locators, p.Config.HarnessNames())
-		p.Sessions = sessions
-		p.Meta = BuildMeta(sessions, locators, p.RemoteState, inv)
 		if p.updateUnread(false, previous) {
 			p.saveCurrentPrefs()
 		}

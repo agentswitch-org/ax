@@ -151,7 +151,7 @@ esac`,
 	for _, pane := range observed.LiveSessions {
 		check(composite, pane, true)
 	}
-	if views := svc.ompViews(ctx, composite, observed, indexed, ""); len(views) != 0 {
+	if views := ObserveOMPViews(ctx, composite, observed, indexed); len(views) != 0 {
 		t.Fatalf("duplicate writer selected a mux: %+v", views)
 	}
 	t.Setenv("PTY", "/dev/null")

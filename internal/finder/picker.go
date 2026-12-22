@@ -23,6 +23,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/search"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/uistate"
@@ -913,7 +914,7 @@ func (p *picker) inScope(s session.Session, m view.RowMeta) bool {
 	case scopeNeedsYou:
 		return m.State == state.Live && needsAttention(m.Waiting)
 	case scopeWorking:
-		return isWorking(m)
+		return m.State == state.Live && isWorking(m)
 	case scopeIdle:
 		return m.State == state.Live && !isWorking(m) && !needsAttention(m.Waiting)
 	}
@@ -1059,6 +1060,50 @@ func (p *picker) content(base []int, query string) []int {
 	})
 }
 
+// DiscoverLocal keeps the mux inventory and locators suitable for occupancy
+// and restore. Only the displayed rows and sidebar use the journal match.
+func (u *HostUpdate) DiscoverLocal(mx mux.Multiplexer, pre *mux.Inventory, err error, includePanes bool) ([]session.Session, map[string]string) {
+	ctx := context.Background()
+	indexed := u.Sessions
+	names := u.Config.HarnessNames()
+	var loc map[string]string
+	u.Sessions, loc, u.Inventory, u.InventoryErr = service.DiscoverForView(ctx, mx, mux.BackendName(mx, u.Config), indexed, names, pre, err)
+	u.OMPViews = nil
+	var panes []session.Session
+	if u.InventoryErr == nil && u.Inventory != nil {
+		u.OMPViews = service.ObserveOMPViews(ctx, mx, u.Inventory, indexed)
+		if includePanes {
+			panes = adopt.DiscoverNonAgentPanes(u.Inventory, u.Sessions, names)
+			u.Sessions = append(u.Sessions, panes...)
+		}
+	}
+	u.buildRows(loc)
+	return u.Sessions[:len(u.Sessions)-len(panes)], loc
+}
+
+func (u *HostUpdate) buildRows(loc map[string]string) {
+	u.Meta = BuildMeta(u.Sessions, loc, u.RemoteState, u.Inventory)
+	if len(u.OMPViews) == 0 {
+		return
+	}
+	for id, observation := range u.OMPViews {
+		m := u.Meta[id]
+		pane := u.Inventory.LiveSessions[observation.NativeID]
+		m.Runtime = observation.Runtime(m.DirExists)
+		m.SignalAt = pane.StatusAt
+		m.Lifecycle, m.DisplayPhase = state.Lifecycle(m.Runtime), state.DisplayPhase(m.Runtime)
+		m.Detached, m.Locator = false, pane.Locator
+		m.LocationKey, m.LocationPath = pane.Location.Key(), pane.Location.DisplayPath()
+		m.Mux = metaPaneMux(u.Inventory, pane.Location)
+		u.Meta[id] = m
+		delete(u.Meta, observation.NativeID)
+	}
+	u.Sessions = slices.DeleteFunc(u.Sessions, func(s session.Session) bool {
+		_, keep := u.Meta[session.Key(s)]
+		return !keep
+	})
+}
+
 func (p *picker) kickReindex() {
 	if p.loading || p.reindexInFlight || p.reindexReady == nil || time.Since(p.lastReindex) < reindexInterval {
 		return
@@ -1085,25 +1130,14 @@ func (p *picker) kickReindex() {
 			update = load()
 		}
 		if update.Err == nil {
-			var loc map[string]string
-			var agentSessions []session.Session
-			if p.mx != nil {
-				update.Sessions, loc, update.Inventory, update.InventoryErr = adopt.DiscoverWithInventory(p.mx, update.Sessions, update.Config.HarnessNames(), preInv, preInvErr)
-				agentSessions = update.Sessions
-				update.locationRevision = revision
-				if update.Inventory != nil && update.InventoryErr == nil {
-					update.Sessions, loc = appendNonAgentPanes(update.Inventory, update.Sessions, loc, update.Config.HarnessNames())
-				}
-			} else {
-				agentSessions = update.Sessions
-			}
 			session.ApplyMetadata(update.Sessions)
 			update.metadataApplied = true
-			update.Meta = BuildMeta(update.Sessions, loc, update.RemoteState, update.Inventory)
+			update.locationRevision = revision
+			agents, loc := update.DiscoverLocal(p.mx, preInv, preInvErr, true)
 			if p.mx != nil && update.Inventory != nil && update.InventoryErr == nil {
 				update.rememberedLocations, update.rememberedLocationsErr = mux.RememberLocations(*update.Inventory)
 				if planRestore != nil {
-					update = update.WithRestorePlan(planRestore(update.Config, agentSessions, loc, update.Inventory))
+					update = update.WithRestorePlan(planRestore(update.Config, agents, loc, update.Inventory))
 				}
 			}
 		}
@@ -1150,8 +1184,13 @@ func (p *picker) applyReindex(rr HostUpdate) {
 	p.RemoteState, p.Hosts, p.RemoteLocations = rr.RemoteState, rr.Hosts, rr.RemoteLocations
 	p.syncLocationPeers()
 	if rr.Inventory != nil {
+		p.OMPViews, p.InventoryErr = rr.OMPViews, rr.InventoryErr
 		p.applyLocationsWithRecords(rr.Inventory, rr.InventoryErr, rr.rememberedLocations, rr.rememberedLocationsErr)
 	} else {
+		if rr.metadataApplied && p.Inventory != nil {
+			p.OMPViews, p.Inventory = nil, nil
+			p.locations.native, p.locations.nonAgentPanes, p.locations.live = nil, nil, nil
+		}
 		p.locations.rebuild()
 	}
 	if rr.Sessions == nil {
@@ -1240,7 +1279,9 @@ func (p *picker) applyHostUpdate(hu HostUpdate) {
 		hu.Sessions, loc = appendNonAgentPanes(hu.Inventory, hu.Sessions, loc, hu.Config.HarnessNames())
 		p.locations.revision++
 		hu.locationRevision = p.locations.revision
-		hu.Meta = BuildMeta(hu.Sessions, loc, hu.RemoteState, hu.Inventory)
+		// This is the very same local inventory, not a fresh mux observation.
+		hu.OMPViews = p.OMPViews
+		hu.buildRows(loc)
 	}
 	if p.loading && len(hu.Sessions) > 0 {
 		p.loading = false
@@ -1475,6 +1516,7 @@ func (p *picker) finish() Choice {
 			p.saveCurrentPrefs()
 		}
 	}
+	p.choice.OMPViews = p.OMPViews
 	p.choice.Config = p.Config
 	p.choice.Hosts = p.Hosts
 	p.choice.Sessions = p.Sessions
@@ -2491,6 +2533,12 @@ func (p *picker) dispatch(a keys.Action) bool {
 		}
 	}
 	switch a {
+	case keys.OpenArgs, keys.Kill, keys.Permissions, keys.Bind:
+		if p.viewOnly(p.selection()) {
+			return false
+		}
+	}
+	switch a {
 	case keys.OpenArgs, keys.Kill, keys.Label, keys.ToggleArchived, keys.OpenWin, keys.Bind, keys.Fork:
 		if slices.ContainsFunc(p.selection(), func(s session.Session) bool { return s.LivePane != "" }) {
 			p.notice = "This action requires a saved session"
@@ -3099,6 +3147,16 @@ func (p *picker) labelBox(items []labelItem, menu *menuState, nSel int) []string
 
 const moveUnsupported = "Moving Sessions requires tmux or Herdr"
 
+func (p *picker) viewOnly(picked []session.Session) bool {
+	for _, s := range picked {
+		if _, ok := p.OMPViews[session.Key(s)]; ok {
+			p.notice = "Cannot change a Session identified only by its journal"
+			return true
+		}
+	}
+	return false
+}
+
 func (p *picker) moveSelected() {
 	if p.OnPlace == nil {
 		p.notice = moveUnsupported
@@ -3109,7 +3167,7 @@ func (p *picker) moveSelected() {
 		p.flash("Not an agent Session")
 		return
 	}
-	if len(picked) == 0 || !p.refreshLocations() {
+	if len(picked) == 0 || p.viewOnly(picked) || !p.refreshLocations() {
 		return
 	}
 	var choices []locationRow
@@ -3132,6 +3190,9 @@ func (p *picker) moveSelected() {
 }
 
 func (p *picker) placeSessions(picked []session.Session, dest mux.Location) {
+	if p.viewOnly(picked) {
+		return
+	}
 	loc, failed := p.OnPlace(p.Config, picked, p.Sessions, dest)
 	p.clearVisual()
 	p.marks = map[string]bool{}
@@ -3160,7 +3221,7 @@ func (p *picker) reopenWindows() {
 		return
 	}
 	sel := p.selection()
-	if len(sel) == 0 {
+	if len(sel) == 0 || p.viewOnly(sel) {
 		return
 	}
 	locations, ok := p.resumeLocations(sel)
@@ -3524,9 +3585,6 @@ func BuildMeta(sessions []session.Session, locators map[string]string, remoteSta
 		if s.Host != "" {
 			r, known = remoteState[session.Key(s)]
 		}
-		// ComputeWithOwners includes the process start when there's no hook.
-		// A clockless mux status can supersede the state but not that evidence.
-		observed := r.SignalAt
 		var pane mux.Pane
 		if len(inventories) > 0 && inventories[0] != nil {
 			pane = inventories[0].LiveSessions[session.Key(s)]
@@ -3534,7 +3592,7 @@ func BuildMeta(sessions []session.Session, locators map[string]string, remoteSta
 		if p := pane; s.Host == "" && !r.PendingPermission {
 			// Generic mux idle doesn't disprove a reported stop or request.
 			// When both sources have event times, prefer the newer signal.
-			newer := !p.StatusAt.IsZero() && r.SignalAt.After(p.StatusAt)
+			newer := !p.StatusAt.IsZero() && (r.SignalAt.After(p.StatusAt) || r.OwnerStartedAt.After(p.StatusAt))
 			genericIdle := p.AgentStatus == "idle" && p.StatusAt.IsZero() && p.CompletedTurns == 0
 			keepActivity := genericIdle && (r.Activity == state.Working || r.Done || r.Failed)
 			keepStop := p.AgentStatus == "idle" && !r.StoppedAt.IsZero() && (p.StatusAt.IsZero() || p.CompletedTurns == 0)
@@ -3543,7 +3601,9 @@ func BuildMeta(sessions []session.Session, locators map[string]string, remoteSta
 			}
 			switch p.AgentStatus {
 			case "working", "blocked", "idle", "done", "failed", "error":
-				r.SignalAt = p.StatusAt
+				if !p.StatusAt.IsZero() {
+					r.SignalAt = p.StatusAt
+				}
 				r.State, r.Activity, r.Waiting = state.Live, state.Idle, ""
 				r.Done, r.Failed = p.AgentStatus == "done", p.AgentStatus == "failed" || p.AgentStatus == "error"
 				// An idle agent may just be starting. Core's turn counter advances
@@ -3569,7 +3629,7 @@ func BuildMeta(sessions []session.Session, locators map[string]string, remoteSta
 			r.State, r.Activity, r.Done, r.Failed = state.Live, state.Working, false, false
 			r.TerminalAt, r.StoppedAt = time.Time{}, time.Time{}
 		}
-		if pane.ScreenInput && s.Harness == "codex" && (pane.ScreenAt.IsZero() || !pane.ScreenAt.Before(r.SignalAt) && !pane.ScreenAt.Before(r.StoppedAt) && !pane.ScreenAt.Before(r.TerminalAt)) {
+		if pane.ScreenInput && s.Harness == "codex" && (pane.ScreenAt.IsZero() || !pane.ScreenAt.Before(r.OwnerStartedAt) && !pane.ScreenAt.Before(r.SignalAt) && !pane.ScreenAt.Before(r.StoppedAt) && !pane.ScreenAt.Before(r.TerminalAt)) {
 			if r.Waiting != "input" {
 				r.StoppedAt = time.Time{}
 			}
@@ -3589,7 +3649,7 @@ func BuildMeta(sessions []session.Session, locators map[string]string, remoteSta
 		m.Lifecycle = state.Lifecycle(m.Runtime)
 		m.DisplayPhase = state.DisplayPhase(m.Runtime)
 		if s.Last.IsZero() && view.ActivityTime(s, m).IsZero() {
-			m.SeenAt = cmp.Or(observed, s.LastOpened)
+			m.SeenAt = s.LastOpened
 			if m.SeenAt.IsZero() {
 				m.SeenAt = meta.FirstSeenAt(session.Key(s))
 			}

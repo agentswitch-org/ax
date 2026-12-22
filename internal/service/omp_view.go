@@ -26,6 +26,62 @@ func muxOMPSavedSession(ctx context.Context, m mux.Multiplexer, p mux.Pane, inde
 	return nativeOMPSavedSession(ctx, m, p, indexed)
 }
 
+// DiscoverForView classifies native harnesses before adoption. It never assigns
+// an identity from a journal to a pane, locator or restore record.
+func DiscoverForView(ctx context.Context, m mux.Multiplexer, backend string, indexed []session.Session, names map[string]bool, inv *mux.Inventory, err error) ([]session.Session, map[string]string, *mux.Inventory, error) {
+	if inv == nil && err == nil {
+		if inspector, ok := m.(mux.Inspector); ok && m.Active() {
+			snapshot, e := inspector.Inventory()
+			inv, err = &snapshot, e
+		}
+	}
+	if err != nil {
+		return indexed, nil, inv, err
+	}
+	if inv != nil {
+		// A retained tag or status on a dead pane or a replacement shell is
+		// not a foreground harness. Keep the Target and live shell visible.
+		inv.Panes = slices.DeleteFunc(inv.Panes, func(p mux.Pane) bool {
+			_, present := inv.Windows[p.Location.Key()]
+			return p.Dead || inv.Complete && (!p.Location.IsTarget() || !present)
+		})
+		for i := range inv.Panes {
+			p := &inv.Panes[i]
+			if p.Shell() {
+				p.Agent, p.SessionID, p.SessionVerified = "", "", false
+			}
+		}
+		if names["omp"] && len(indexed) != 0 {
+			classifyNativeOMP(ctx, backend, inv.Panes)
+		}
+	}
+	return adopt.DiscoverWithInventory(m, indexed, names, inv, err)
+}
+
+// OMPViews is keyed by saved UUID. Valid only for the inventory just observed;
+// neither a route for input nor evidence for a mutation.
+type OMPViews map[string]OMPDisplay
+
+type OMPDisplay struct {
+	NativeID string
+	Working  bool
+}
+
+func (v OMPDisplay) Activity() string {
+	if v.Working {
+		return state.Working
+	}
+	return state.Idle
+}
+
+func (v OMPDisplay) Runtime(dirExists bool) state.Runtime {
+	return state.Runtime{State: state.Live, Activity: v.Activity(), DirExists: dirExists}
+}
+
+func ObserveOMPViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inventory, indexed []session.Session) OMPViews {
+	return ompViews(ctx, m, inv, indexed, "", muxOMPSavedSession)
+}
+
 type ompView struct {
 	nativeID string
 	savedID  string
@@ -42,7 +98,7 @@ func eligibleOMPView(id string, p mux.Pane) bool {
 
 // Probe only native handles from this inventory. A shared deadline and limited
 // parallelism keep a host with many panes from serializing slow mux lookups.
-func (s *Service) ompViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inventory, indexed []session.Session, dir string) []ompView {
+func ompViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inventory, indexed []session.Session, dir string, probe ompViewProbe) OMPViews {
 	if inv == nil || len(indexed) == 0 {
 		return nil
 	}
@@ -67,57 +123,66 @@ func (s *Service) ompViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inve
 			for i := n; i < len(candidates) && ctx.Err() == nil; i += workers {
 				v := &candidates[i]
 				p := inv.LiveSessions[v.nativeID]
-				saved, working, ok := s.ompViewFn(ctx, m, p, indexed)
+				saved, working, ok := probe(ctx, m, p, indexed)
 				if !ok || saved.Host != "" || uuid.Validate(saved.ID) != nil || !sameCleanPath(saved.Dir, p.Cwd) {
 					continue
 				}
 				if _, routed := inv.LiveSessions[saved.ID]; !routed {
 					v.savedID, v.working = saved.ID, working
+					if locationViewMux("", p.Location.Instance, nil) != "tern" && p.AgentStatus == state.Working {
+						v.working = true
+					}
 				}
 			}
 		})
 	}
 	wg.Wait()
-	claims := make(map[string]int, len(candidates))
+	claims := make(OMPViews, len(candidates))
 	for _, v := range candidates {
-		claims[v.savedID]++
+		if v.savedID == "" {
+			continue
+		}
+		if _, duplicate := claims[v.savedID]; duplicate {
+			claims[v.savedID] = OMPDisplay{}
+		} else {
+			claims[v.savedID] = OMPDisplay{NativeID: v.nativeID, Working: v.working}
+		}
 	}
-	return slices.DeleteFunc(candidates, func(v ompView) bool { return v.savedID == "" || claims[v.savedID] != 1 })
+	for id, v := range claims {
+		if v.NativeID == "" {
+			delete(claims, id)
+		}
+	}
+	return claims
 }
 
 // Apply only to the view, after recording native occupancy. In particular,
 // never rewrite Inventory.LiveSessions or carry a binding to the next poll.
-func projectOMPViews(observations []ompView, panes map[string]mux.Pane, locations []LocationView, runtimes map[string]state.Runtime) (nativeBySaved map[string]string, hidden map[string]bool) {
+func projectOMPViews(observations OMPViews, panes map[string]mux.Pane, locations []LocationView, runtimes map[string]state.Runtime) map[string]bool {
 	if len(observations) == 0 {
-		return nil, nil
+		return nil
 	}
-	nativeBySaved = make(map[string]string, len(observations))
-	hidden = make(map[string]bool, len(observations))
-	for _, v := range observations {
-		p := panes[v.nativeID]
-		nativeBySaved[v.savedID] = v.nativeID
-		hidden[v.nativeID] = true
-		panes[v.savedID] = p
-		activity := state.Idle
-		if v.working {
-			activity = state.Working
-		}
-		runtimes[v.savedID] = state.Runtime{State: state.Live, Activity: activity, DirExists: runtimes[v.savedID].DirExists}
+	hidden := make(map[string]bool, len(observations))
+	for id, v := range observations {
+		p := panes[v.NativeID]
+		hidden[v.NativeID] = true
+		panes[id] = p
+		runtimes[id] = v.Runtime(runtimes[id].DirExists)
 		for i := range locations {
 			lv := &locations[i]
 			if !lv.Live || lv.Key != p.Location.Key() {
 				continue
 			}
-			if !slices.Contains(lv.Agents, v.savedID) {
-				lv.Agents = append(lv.Agents, v.savedID)
+			if !slices.Contains(lv.Agents, id) {
+				lv.Agents = append(lv.Agents, id)
 			}
-			if !slices.Contains(lv.Latest, v.savedID) {
-				lv.Latest = append(lv.Latest, v.savedID)
+			if !slices.Contains(lv.Latest, id) {
+				lv.Latest = append(lv.Latest, id)
 			}
 			break
 		}
 	}
-	return nativeBySaved, hidden
+	return hidden
 }
 
 // reportedOMPView accepts an exact handle in a fresh connector response only.

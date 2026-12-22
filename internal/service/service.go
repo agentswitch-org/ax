@@ -70,6 +70,8 @@ type Options struct {
 	LocalOnly      bool
 }
 
+type ompViewProbe func(context.Context, mux.Multiplexer, mux.Pane, []session.Session) (session.Session, bool, bool)
+
 type sessionLockEntry struct {
 	mu   sync.Mutex
 	refs int
@@ -81,7 +83,7 @@ type Service struct {
 	loadCfg     func() (config.Config, error)
 	fixedMux    mux.Multiplexer
 	indexFn     func(config.Config) []session.Session
-	ompViewFn   func(context.Context, mux.Multiplexer, mux.Pane, []session.Session) (session.Session, bool, bool)
+	ompViewFn   ompViewProbe
 	permFn      PermissionToggleFunc
 	fetchPeerFn PeerReportFetcher
 	localOnly   bool
@@ -406,10 +408,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	indexed := sessions
 	muxName := mux.BackendName(m, cfg)
 	names := cfg.HarnessNames()
-	if preInvErr == nil && preInv != nil && names["omp"] && len(indexed) != 0 {
-		classifyNativeOMP(ctx, muxName, preInv.Panes)
-	}
-	sessions, locators, inv, invErr := adopt.DiscoverWithInventory(m, indexed, names, preInv, preInvErr)
+	sessions, locators, inv, invErr := DiscoverForView(ctx, m, muxName, indexed, names, preInv, preInvErr)
 
 	panePIDs := map[string]int{}
 	paneBySession := map[string]mux.Pane{}
@@ -504,11 +503,11 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			})
 		}
 	}
-	var nativeBySaved map[string]string
+	var observations OMPViews
 	var hidden map[string]bool
 	if invErr == nil {
-		observations := s.ompViews(ctx, m, inv, indexed, "")
-		nativeBySaved, hidden = projectOMPViews(observations, paneBySession, locViews, runtimes)
+		observations = ompViews(ctx, m, inv, indexed, "", s.ompViewFn)
+		hidden = projectOMPViews(observations, paneBySession, locViews, runtimes)
 	}
 	if len(peerLocs) > 0 {
 		locViews = append(locViews, peerLocs...)
@@ -589,7 +588,7 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 				sv.LastOpened = meta.OpenedAt(sv.ID)
 			}
 			sv.PaneID = p.ID
-			if sv.viewPaneID = nativeBySaved[key]; sv.viewPaneID != "" {
+			if sv.viewPaneID = observations[key].NativeID; sv.viewPaneID != "" {
 				sv.Locator = p.Locator
 			}
 			screenCtx = p.ScreenContext
@@ -1273,10 +1272,8 @@ func (s *Service) localLiveStatus(ctx context.Context, cfg config.Config, m mux.
 			if p, ok := inv.LiveSessions[sess.ID]; ok {
 				livePane = p
 			} else if format == "omp" && err == nil && sess.Dir != "" {
-				for _, v := range s.ompViews(ctx, m, inv, sessions, sess.Dir) {
-					if v.savedID == sess.ID && v.working {
-						return harness.MergeLiveStatus(tr, session.LiveStatus{}, state.Live, state.Working, "")
-					}
+				if ompViews(ctx, m, inv, sessions, sess.Dir, s.ompViewFn)[sess.ID].Working {
+					return harness.MergeLiveStatus(tr, session.LiveStatus{}, state.Live, state.Working, "")
 				}
 			} else {
 				for _, p := range inv.Panes {

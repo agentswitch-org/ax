@@ -145,6 +145,14 @@ func (a App) act(choice finder.Choice) error {
 			}
 			continue
 		}
+		if observation, ok := choice.OMPViews[session.Key(s)]; ok {
+			if single {
+				if err := a.focusObservedOMP(cfg, s, observation.NativeID); err != nil {
+					fail(s.ID, "focus terminal", err)
+				}
+			}
+			continue
+		}
 		if s.LivePane != "" {
 			if single {
 				if err := adopt.FocusNative(a.mux, s.ID, cfg.HarnessNames()); err != nil {
@@ -287,6 +295,21 @@ func reportAttachError(id, action string, err error) {
 	fmt.Fprintf(os.Stderr, "ax: attach %s: %s: %v\n", id, action, err)
 }
 
+// A display-only match may visit the same native terminal, never launch a
+// replacement. Recheck the journal as well as the handle: /new keeps the PID.
+func (a App) focusObservedOMP(cfg config.Config, s session.Session, native string) error {
+	ctx := context.Background()
+	indexed := session.Index(cfg)
+	_, _, inv, err := service.DiscoverForView(ctx, a.mux, mux.BackendName(a.mux, cfg), indexed, cfg.HarnessNames(), nil, nil)
+	if err != nil {
+		return err
+	}
+	if service.ObserveOMPViews(ctx, a.mux, inv, indexed)[s.ID].NativeID != native {
+		return errors.New("Session changed; refresh and select it again")
+	}
+	return a.focusSession(s, inv.LiveSessions[native].Target(), inv)
+}
+
 func (a App) loadPickView() finder.View {
 	cfg, err := config.Load()
 	if err != nil {
@@ -332,22 +355,9 @@ func (a App) loadPickView() finder.View {
 	}
 	cfg = composeCols(cfg, false)
 
-	sessions, loc, inv, invErr := adopt.DiscoverWithInventory(a.mux, sessions, cfg.HarnessNames(), preInv, preInvErr)
-	agentSessions := sessions
-	if inv != nil && invErr == nil {
-		if nonAgent, panes := adopt.NonAgentPanes(inv, sessions, cfg.HarnessNames()); len(nonAgent) > 0 {
-			sessions = append(sessions, nonAgent...)
-			if loc == nil {
-				loc = make(map[string]string, len(panes))
-			}
-			for k, p := range panes {
-				loc[k] = p.Locator
-			}
-		}
-	}
-	meta := finder.BuildMeta(sessions, loc, remoteState, inv)
-	d := view.DefaultSortCol(cfg)
-	view.Sort(cfg, sessions, db, d, view.DefaultDescFor(cfg, d), meta)
+	local := finder.HostUpdate{Config: cfg, Sessions: sessions, RemoteState: remoteState}
+	agents, loc := local.DiscoverLocal(a.mux, preInv, preInvErr, true)
+	sessions, meta := local.Sessions, local.Meta
 
 	remoteSearch := func(q string) map[string]bool {
 		_, _, hosts := fed.snapshot(0)
@@ -358,7 +368,7 @@ func (a App) loadPickView() finder.View {
 	}
 
 	v := finder.View{
-		Inventory: inv, InventoryErr: invErr,
+		Inventory: local.Inventory, InventoryErr: local.InventoryErr, OMPViews: local.OMPViews,
 		Config: cfg, Models: db, Sessions: sessions, Meta: meta,
 		RemoteState: remoteState, Hosts: hosts, HostUpdates: hostUpdates,
 		CodexPermissions: codexPermissions,
@@ -378,13 +388,15 @@ func (a App) loadPickView() finder.View {
 		v.OnOpenWindows = a.openWindows
 	}
 	if a.mux != nil && a.mux.Active() {
-		v.RestorePlan = a.restoreSummaryFromFed(fed, cfg, agentSessions, loc, inv)
+		v.RestorePlan = local.WithRestorePlan(a.restoreSummaryFromFed(fed, cfg, agents, loc, local.Inventory)).RestorePlan
 		v.PlanRestore = func(cfg config.Config, sessions []session.Session, locators map[string]string, inv *mux.Inventory) finder.RestoreSummary {
 			return a.restoreSummaryFromFed(fed, cfg, sessions, locators, inv)
 		}
 		v.OnRestore = a.runPickerRestore
 		v.OnDismissRestore = a.dismissPickerRestore
 	}
+	d := view.DefaultSortCol(cfg)
+	view.Sort(cfg, sessions, db, d, view.DefaultDescFor(cfg, d), meta)
 	return v
 }
 
@@ -2017,12 +2029,14 @@ func (a App) listView(group string, arch retention.ArchiveFilter, federated bool
 	if len(remote) > 0 {
 		sessions = append(sessions, remote...)
 	}
-	sessions, loc, inv, invErr := adopt.DiscoverWithInventory(m, sessions, cfg.HarnessNames(), preInv, preInvErr)
-	sessions = retention.FilterSessions(sessions, arch)
+	local := finder.HostUpdate{Config: cfg, Sessions: sessions, RemoteState: remoteState}
+	local.DiscoverLocal(m, preInv, preInvErr, false)
+	sessions = retention.FilterSessions(local.Sessions, arch)
 	if group != "" {
 		sessions = filterGroup(sessions, group)
 	}
-	return finder.View{Config: composeCols(cfg, len(remoteState) > 0), Sessions: sessions, Inventory: inv, InventoryErr: invErr, Meta: finder.BuildMeta(sessions, loc, remoteState, inv)}
+	return finder.View{Config: composeCols(cfg, len(remoteState) > 0), Sessions: sessions,
+		Inventory: local.Inventory, InventoryErr: local.InventoryErr, Meta: local.Meta, OMPViews: local.OMPViews}
 }
 
 func listReport(v finder.View) wire.Report {
@@ -2033,11 +2047,16 @@ func listReport(v finder.View) wire.Report {
 	}
 	var nativeByLoc map[string][]string
 	for i, s := range v.Sessions {
-		rep.Sessions[i] = toWire(s, v.Meta[session.Key(s)].Runtime)
-		rep.Sessions[i].ID = session.Key(s)
-		if s.LivePane != "" && s.Host == "" && v.Inventory != nil {
-			p := v.Inventory.LiveSessions[session.Key(s)]
-			if s.Harness == "omp" && mux.VerifiedOMP(p, p.SessionID) {
+		key := session.Key(s)
+		m := v.Meta[key]
+		s.Last = view.LastEvent(s, m)
+		rep.Sessions[i] = toWire(s, m.Runtime)
+		rep.Sessions[i].ID = key
+		native := v.OMPViews[key].NativeID
+		if (s.LivePane != "" || native != "") && s.Host == "" && v.Inventory != nil {
+			rep.Sessions[i].ViewPaneID = native
+			p := v.Inventory.LiveSessions[cmp.Or(native, key)]
+			if native == "" && s.Harness == "omp" && mux.VerifiedOMP(p, p.SessionID) {
 				rep.Sessions[i].ID = p.SessionID
 			}
 			// Ephemeral pane handles aren't stored in Location history.
@@ -2123,6 +2142,9 @@ func reportLocalLocations(inv *mux.Inventory, nativeByLoc map[string][]string) [
 		}
 		var localAgents []string
 		for _, id := range rec.Agents {
+			if inv.LiveSessions != nil && inv.LiveSessions[id].Location.Key() != k {
+				continue
+			}
 			if id != "" && !strings.Contains(id, "/") {
 				localAgents = append(localAgents, id)
 			}

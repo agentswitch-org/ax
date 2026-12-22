@@ -41,7 +41,16 @@ func (v *View) OriginKey() string {
 	if v.InventoryErr != nil || v.Inventory == nil || v.Inventory.OriginPane == "" {
 		return ""
 	}
-	return originSession(v.Inventory, "")
+	return v.displayKey(originSession(v.Inventory, ""))
+}
+
+func (v *View) displayKey(key string) string {
+	for id, observation := range v.OMPViews {
+		if observation.NativeID == key {
+			return id
+		}
+	}
+	return key
 }
 
 func (v *View) LastOpenedSession() (session.Session, bool) {
@@ -129,7 +138,7 @@ func (p *picker) selectSessionRow(s session.Session) {
 // cursor back to the origin after the operator has moved it elsewhere.
 func (p *picker) selectOpeningSession() {
 	if !p.locations.unavailable {
-		p.selfID = originSession(p.Inventory, p.selfID)
+		p.selfID = p.displayKey(originSession(p.Inventory, p.selfID))
 		if p.selfID != "" && p.Inventory != nil && p.Inventory.OriginPane != "" {
 			if s, ok := sessionByKey(p.selfID, p.Sessions); ok {
 				p.revealSession(s)

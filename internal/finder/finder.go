@@ -2,10 +2,12 @@ package finder
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/models"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -53,6 +55,7 @@ type RestoreSummary struct {
 }
 
 type View struct {
+	OMPViews         service.OMPViews
 	Inventory        *mux.Inventory
 	InventoryErr     error
 	Err              error
@@ -86,6 +89,7 @@ type ArchiveChange struct {
 }
 
 type HostUpdate struct {
+	OMPViews               service.OMPViews
 	Inventory              *mux.Inventory
 	InventoryErr           error
 	locationRevision       int
@@ -106,6 +110,12 @@ type HostUpdate struct {
 // WithRestorePlan tags a HostUpdate with a refreshed restore plan so picker
 // reindexes update or clear the restore prompt without clobbering it on host-only ticks.
 func (u HostUpdate) WithRestorePlan(plan RestoreSummary) HostUpdate {
+	// Observed writers veto a duplicate resume, never attest a placement.
+	if len(u.OMPViews) != 0 {
+		plan.Items = slices.DeleteFunc(plan.Items, func(item RestoreItem) bool {
+			return u.OMPViews[item.SessionID].NativeID != ""
+		})
+	}
 	u.RestorePlan = plan
 	u.hasRestorePlan = true
 	return u
@@ -114,6 +124,7 @@ func (u HostUpdate) WithRestorePlan(plan RestoreSummary) HostUpdate {
 const NewTargetLabel = "New Target"
 
 type Choice struct {
+	OMPViews        service.OMPViews
 	NewLocation     mux.Location
 	NewTarget       bool // run the same two-field form as the harness menu
 	TargetOwners    []mux.Location
