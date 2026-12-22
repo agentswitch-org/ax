@@ -148,25 +148,38 @@ func TestDelegationRefreshKeepsVisibleSelection(t *testing.T) {
 		p.applyReindex(HostUpdate{Config: p.Config, Sessions: next, Meta: p.Meta, metadataApplied: true})
 	}
 	refresh("ax.parent=one")
-	if cur, ok := p.cur(); !ok || cur.ID != "root" || p.stateLabel() != "Live" || p.visual != -1 || p.marks["worker"] || !p.marks["root"] {
+	if cur, ok := p.cur(); !ok || cur.ID != "root" || p.stateLabel() != "Live" || p.visual != -1 || !p.marks["worker"] || !p.marks["root"] {
 		t.Fatalf("stale Live selection: current=%s marks=%v visual=%d", cur.ID, p.marks, p.visual)
 	}
 	chooseViewForTest(t, p, keys.Scope, "Subagents")
-	if cur, ok := p.cur(); !ok || cur.ID != "worker" || cur.Subagent || cur.Parent != "fork-source" || len(p.marks) != 0 {
-		t.Fatalf("switching scope changed lineage or kept hidden marks: %+v, %v", cur, p.marks)
+	if cur, ok := p.cur(); !ok || cur.ID != "worker" || cur.Subagent || cur.Parent != "fork-source" || len(p.selection()) != 2 {
+		t.Fatalf("switching scope changed lineage or lost marks: %+v, %v", cur, p.marks)
 	}
-	p.marks["worker"] = true
 	refresh("ax.parent=two")
 	if cur, ok := p.cur(); !ok || cur.ID != "worker" || !p.marks["worker"] || p.stateLabel() != "Subagents" {
 		t.Fatalf("lost visible worker after relabel: %+v, %v", cur, p.marks)
 	}
 	refresh("")
-	if len(p.matches) != 0 || len(p.marks) != 0 || p.open() {
-		t.Fatal("removed label left a selectable child")
+	if _, ok := p.cur(); ok || len(p.matches) != 0 || len(p.selection()) != 2 {
+		t.Fatal("removing the label should clear the child cursor but keep explicit marks")
 	}
 	chooseViewForTest(t, p, keys.Scope, "Live")
 	if p.summary.Sessions != 2 || p.matchIndexOf("worker") < 0 {
 		t.Fatal("former worker did not return to Live")
+	}
+}
+
+func TestStateMarksSpanSubagentsAndArchived(t *testing.T) {
+	p := newTestPicker([]session.Session{
+		{Details: session.Details{ID: "worker", Labels: []string{"ax.parent=root"}}},
+		{Details: session.Details{ID: "old", Archived: true}},
+	}, nil)
+	chooseViewForTest(t, p, keys.Scope, "Subagents")
+	p.dispatch(keys.Mark)
+	chooseViewForTest(t, p, keys.Scope, "Archived")
+	p.dispatch(keys.Mark)
+	if got := p.selection(); len(got) != 2 || got[0].ID != "worker" || got[1].ID != "old" {
+		t.Fatalf("mixed active and archived selection = %+v", got)
 	}
 }
 

@@ -950,12 +950,8 @@ func (p *picker) scoped() []int {
 		} else if !p.includeLocationRow(key, m) {
 			continue // history is not a current Target for a live Session
 		}
-		if !p.inArchive(s) || !p.inScope(s, m) {
-			// A State change or a refreshed delegation tag can hide a marked row.
-			delete(p.marks, key)
-			continue
-		}
-		if (p.hostFilter == "" || view.HostLabel(s.Host) == p.hostFilter) &&
+		if p.inArchive(s) && p.inScope(s, m) &&
+			(p.hostFilter == "" || view.HostLabel(s.Host) == p.hostFilter) &&
 			(p.groupFilter == "" || s.Group == p.groupFilter) {
 			out = append(out, i)
 		}
