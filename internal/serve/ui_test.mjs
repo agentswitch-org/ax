@@ -855,9 +855,101 @@ test("pending UI actions coalesce identical requests, not other hosts or values"
   assert.equal(status.textContent, "");
 });
 
+test("archive toggles live and stopped marks immediately in both directions, without a warning", async t => {
+  const { S, sessionArchived } = await import("./ui/js/state.js");
+  const { toggleArchiveSelected } = await import("./ui/js/sessions.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, opts) => {
+    requests.push([opts.method, path, JSON.parse(opts.body)]);
+    return new Response(null, { status: 204 });
+  });
+  const live = { id: "pane-one", state: "live", live_pane: "%1", activity: "working" };
+  const old = { id: "pane-one", host: "mac", state: "stopped", archived: true };
+  const sessions = [live, old];
+  Object.assign(S, { snap: { sessions }, target: {}, modal: null, readOnly: false, archiveEdits: new Map(),
+    marks: new Set(["mac/pane-one"]), visual: { keys: new Set(["pane-one"]) } });
+  const batch = toggleArchiveSelected();
+  assert.equal(S.modal, null);
+  assert.deepEqual(sessions.map(sessionArchived), [true, false]);
+  assert.deepEqual(requests, [
+    ["PATCH", "/api/v1/sessions/pane-one", { archived: true }],
+    ["PATCH", "/api/v1/sessions/pane-one?host=mac", { archived: false }],
+  ]);
+  assert.equal(S.marks.size, 0);
+  assert.equal(S.visual, null);
+  await batch;
+  assert.equal(S.flashText, "1 archived, 1 unarchived");
+  assert.equal(live.activity, "working");
+  S.marks.add("mac/pane-one");
+  await toggleArchiveSelected([live], true); // stale Archive sheet after another client archived it
+  assert.equal(requests.length, 2);
+  await toggleArchiveSelected([live]);
+  assert.deepEqual(requests[2], ["PATCH", "/api/v1/sessions/pane-one", { archived: false }]);
+  assert.equal(S.flashText, "Session unarchived");
+  assert.deepEqual([...S.marks], ["mac/pane-one"]);
+});
+
+test("archive rejects read-only, non-agent and missing owner selections without clearing marks", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { toggleArchiveSelected } = await import("./ui/js/sessions.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fetch = t.mock.method(globalThis, "fetch");
+  const agent = { id: "one", state: "live" };
+  const shell = { id: "proc-two", non_agent: true, state: "live" };
+  Object.assign(S, { snap: { sessions: [agent, shell] }, target: null, modal: null, readOnly: true,
+    archiveEdits: new Map(), marks: new Set(["one"]), visual: null });
+  await toggleArchiveSelected();
+  assert.match(S.flashText, /read-only/);
+  S.readOnly = false;
+  S.marks.add("proc-two");
+  await toggleArchiveSelected();
+  assert.match(S.flashText, /Not an agent/);
+  S.marks = new Set(["mac/one"]);
+  await toggleArchiveSelected();
+  assert.match(S.flashText, /Selection changed/);
+  assert.deepEqual([...S.marks], ["mac/one"]);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(S.modal, null);
+});
+
+test("Target archive is available for a live pane-only agent but not a shell or read-only viewer", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { createTargetState, openMobileTargetMenu } = await import("./ui/js/target.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  const sheet = { classList: { add() {} }, querySelector: () => sheet, querySelectorAll: () => [], addEventListener() {}, focus() {} };
+  t.mock.method(document, "getElementById", id => id === "modal-backdrop" ? sheet : null);
+  const session = { id: "pane-one", live_pane: "%1", state: "live", harness: "pi" };
+  const pane = { pane_id: "%1", kind: "agent", session_id: session.id, session };
+  const target = createTargetState({ live: true, mux: "tmux", panes: [pane] });
+  Object.assign(S, { target, snap: { sessions: [session] }, readOnly: false, archiveEdits: new Map() });
+  openMobileTargetMenu();
+  assert.match(sheet.innerHTML, />Archive Session</);
+  assert.doesNotMatch(sheet.innerHTML, /Fork Session|Rename Session/);
+  S.archiveEdits.set(session.id, { archived: true, saving: true });
+  openMobileTargetMenu();
+  assert.match(sheet.innerHTML, /data-mt-act="archive-sess" disabled/);
+  S.archiveEdits.clear();
+  session.archived = true;
+  openMobileTargetMenu();
+  assert.match(sheet.innerHTML, />Unarchive Session</);
+  S.readOnly = true;
+  openMobileTargetMenu();
+  assert.doesNotMatch(sheet.innerHTML, /archive-sess/);
+  S.readOnly = false;
+  session.non_agent = true;
+  openMobileTargetMenu();
+  assert.doesNotMatch(sheet.innerHTML, /archive-sess/);
+});
+
 test("archive is immediate across snapshots, rolls back only failures, and preserves later selections", async t => {
   const { S, sessionArchived } = await import("./ui/js/state.js");
-  const { archiveSessions, reconcileArchives } = await import("./ui/js/sessions.js");
+  const { archiveSessions, reconcileArchives, toggleArchiveSelected } = await import("./ui/js/sessions.js");
   const requests = [];
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.mock.method(globalThis, "fetch", (path, opts) => new Promise(resolve => {
@@ -867,13 +959,15 @@ test("archive is immediate across snapshots, rolls back only failures, and prese
   t.after(() => Object.assign(S, prior));
   const a = { id: "one", host: "a" }, b = { id: "one", host: "b" };
   Object.assign(S, { target: {}, snap: { sessions: [a, b] }, marks: new Set(["a/one", "b/one"]), archiveEdits: new Map() });
-  const batch = archiveSessions([a, b].map(s => ({ s, nextArchived: true })), true);
+  const batch = toggleArchiveSelected();
   assert.deepEqual(S.snap.sessions.map(sessionArchived), [true, true]);
   assert.equal(S.marks.size, 0);
   S.marks.add("other");
   const latest = [{ ...a, title: "new title" }, { ...b, activity: "working" }];
   S.snap = { sessions: latest };
   reconcileArchives(latest);
+  await toggleArchiveSelected([latest[0]]);
+  assert.match(S.flashText, /already in progress/);
   await archiveSessions([{ s: latest[0], nextArchived: true }, { s: latest[1], nextArchived: false }]);
   assert.deepEqual(requests.map(r => r.path), ["/api/v1/sessions/one?host=a", "/api/v1/sessions/one?host=b"]);
   requests[0].resolve(new Response(null, { status: 204 }));
