@@ -6,6 +6,9 @@
   Session name, UUID and live Target in Tern, tmux and Herdr. When the match
   is uncertain, AX keeps the entries separate. Reading a recovered Session
   does not grant permission to send input or control its terminal.
+- New AX-launched OMP panes in Zellij can keep their Session identity across
+  AX restarts. Older panes and manual launches lack the launch record needed
+  to verify the match.
 - Open a current Tern pane link to read the conversation. If the saved history
   cannot be verified, AX can show Tern's text surface instead of an empty chat.
   Bookmark the Session UUID for use across restarts.

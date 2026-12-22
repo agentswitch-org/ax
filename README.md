@@ -119,6 +119,8 @@ On Unix, AX loads a per-launch extension without editing omp settings. `ax send 
 
 **OMP Web chat (v0.10.3):** Bookmark the Session UUID link, not the temporary `pane-` link. In **Live**, AX can reconnect a saved Session under its UUID when the current foreground process and journal uniquely identify its Target, even if the extension cannot confirm input. Ambiguous matches stay separate. This read-only recovery grants no sending, PTY access or other control. With the host or connector and gateway updated, chat refreshes faster and labels current and recent actions more clearly. It does not stream terminal bytes.
 
+In Zellij, start OMP in a new pane through AX to keep its identity across AX restarts. AX needs both the original launch record and a current report from OMP. Older panes and manual launches in a shell do not have that record.
+
 Tern can reopen an AX-launched omp Session after a daemon restart if it retains the AX extension. After updating AX, run `ax list --json` from the installed copy to refresh an existing extension before reopening. Omp 19.8.9 does not reload extension hooks with `/reload`; a process that already reopened with the old extension needs a fresh restart. Do not attach a second copy.
 
 ### Interactive TUI & Locations
