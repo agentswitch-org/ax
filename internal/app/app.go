@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -739,6 +740,19 @@ func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.
 	if err != nil {
 		return err
 	}
+	// Enter visits the remote Session, even if the picker remembers a
+	// Location. A local Tern viewer must never restore or split that Target.
+	if focus && s.Host != "" {
+		if host.Name != s.Host || key != session.Key(s) {
+			return errors.New("remote Session changed; refresh and select it again")
+		}
+		if handled, err := mux.VisitTernSSH(a.mux, key, ternSSHViewerTitle(s), dir, cmd, endpoint); handled {
+			if err == nil {
+				recordOpened(s)
+			}
+			return err
+		}
+	}
 	if location.WindowID != "" {
 		restorer, ok := a.mux.(mux.WindowRestorer)
 		if !ok {
@@ -761,6 +775,18 @@ func (a App) openSessionWindow(cfg config.Config, h config.Harness, host config.
 		recordOpened(s)
 	}
 	return err
+}
+
+func ternSSHViewerTitle(s session.Session) string {
+	clean := func(text string) string {
+		return strings.TrimSpace(strings.Join(strings.FieldsFunc(text, unicode.IsControl), " "))
+	}
+	label := cmp.Or(clean(s.Name), clean(s.Title), clean(s.ID))
+	title := clean(view.WindowTitle(s, "tern")) + " · " + view.Clip(label, 48)
+	if strings.HasPrefix(title, "-") {
+		title = "ssh " + title
+	}
+	return title
 }
 
 func herdrClientInTmux(cfg config.Config, s session.Session) ([]string, error) {
