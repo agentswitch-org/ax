@@ -24,6 +24,12 @@ mux_binding_history = true
 #   "skull" -> U+EE15 (Nerd Font skull)
 # yolo_icon = "nerd"
 
+# Only `ax new --detach --parent ID` adds the ax.parent=ID label.
+# Set false on the caller or launch host to opt out. This label does not
+# grant permissions or control the worker's lifetime.
+# [advanced]
+# tag_delegates = true
+
 # Unified monochrome Session activity and unread indicator
 # [[column]]
 # key = "spin"

@@ -2122,6 +2122,13 @@ type LaunchOptions struct {
 	Target   string          `json:"target,omitempty"`
 	Location *TargetLocation `json:"location,omitempty"`
 	Focus    bool            `json:"focus,omitempty"`
+
+	DelegateParent string `json:"-"` // Explicit detached CLI launches only.
+}
+
+// ValidDelegateParent accepts full native Session IDs, never prefixes or pane handles.
+func ValidDelegateParent(id string) bool {
+	return scrollbackSessionIDRe.MatchString(id) && id != "00000000-0000-0000-0000-000000000000"
 }
 
 // LaunchResult identifies a newly opened Session.
@@ -2166,7 +2173,7 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 			res, err = peerLaunch(ctx, cfg, hostName, opts)
 		}
 		if err != nil {
-			return LaunchResult{}, err
+			return res, err
 		}
 		s.recordLaunchedPeerSession(res.Host, res, ownerKind, ownerConn, ownerTarget)
 		s.invalidatePeer(cfg, res.Host)
@@ -2313,18 +2320,26 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 	if waitRoute {
 		p, err := waitForRoutedLaunch(ctx, m, newID, placedPaneID)
 		if err != nil {
-			return LaunchResult{}, err
+			return res, err
 		}
 		res.PaneID = p.ID
 		if res.Location == nil {
 			loc := toTargetLocation(p.Location)
 			res.Location = &loc
 		}
-		return res, nil
-	}
-	if res.PaneID == "" || res.Location == nil {
+	} else if opts.DelegateParent != "" && adopt.LaunchHarness(newID) != "" {
+		// Some harnesses choose their own ID. The mux tag is only a launch
+		// handle; never persist a label against it or guess by directory.
+		p, err := waitForDelegateSession(ctx, m, cfg, res)
+		if err != nil {
+			return res, err
+		}
+		loc := toTargetLocation(p.Location)
+		res.ID, res.PaneID, res.Location = p.SessionID, p.ID, &loc
+	} else if res.PaneID == "" || res.Location == nil {
 		if inspector, ok := m.(mux.Inspector); ok {
 			deadline := time.Now().Add(1200 * time.Millisecond)
+		discover:
 			for time.Now().Before(deadline) {
 				if inv, invErr := inspector.Inventory(); invErr == nil {
 					var (
@@ -2345,13 +2360,60 @@ func (s *Service) Launch(ctx context.Context, opts LaunchOptions) (LaunchResult,
 				}
 				select {
 				case <-ctx.Done():
-					return res, nil
+					break discover
 				case <-time.After(60 * time.Millisecond):
 				}
 			}
 		}
 	}
+	if opts.DelegateParent != "" {
+		// The new UUID may not have a transcript yet. Update it exactly,
+		// without the prefix resolution used by interactive metadata edits.
+		if err := meta.Update(res.ID, func(m *meta.Meta) {
+			m.Labels = session.EditLabels(m.Labels, "ax.parent="+opts.DelegateParent)
+		}); err != nil {
+			return res, fmt.Errorf("could not save ax.parent: %w", err)
+		}
+	}
 	return res, nil
+}
+
+func waitForDelegateSession(ctx context.Context, m mux.Multiplexer, cfg config.Config, launch LaunchResult) (mux.Pane, error) {
+	inspector, ok := m.(mux.Inspector)
+	if !ok {
+		return mux.Pane{}, errors.New("cannot verify worker Session without Target inventory; ax.parent not set")
+	}
+	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	names := cfg.HarnessNames()
+	for {
+		inv, err := inspector.Inventory()
+		if err != nil {
+			return mux.Pane{}, fmt.Errorf("cannot verify worker Session; ax.parent not set: %w", err)
+		}
+		var found mux.Pane
+		for _, p := range inv.Panes {
+			if p.Tag != launch.ID || p.Dead || p.Shell() || !p.SessionVerified || p.SessionID == launch.ID ||
+				!ValidDelegateParent(p.SessionID) || p.Harness(names) != launch.Harness || !p.Location.IsTarget() {
+				continue
+			}
+			if launch.PaneID != "" && stripCompositePrefix(p.ID) != stripCompositePrefix(launch.PaneID) {
+				continue
+			}
+			if found.SessionID != "" && found.SessionID != p.SessionID {
+				return mux.Pane{}, errors.New("ambiguous worker Session; ax.parent not set")
+			}
+			found = p
+		}
+		if found.SessionID != "" {
+			return found, nil
+		}
+		select {
+		case <-wait.Done():
+			return mux.Pane{}, fmt.Errorf("worker did not confirm its Session ID; ax.parent not set: %w", wait.Err())
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // SendOptions delivers text or an interrupt signal to a live Session.

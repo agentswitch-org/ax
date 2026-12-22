@@ -21,11 +21,27 @@ print mode, and background processes can leave a transcript without a Target.
    session and window, Tern or Zellij session and tab, or Herdr workspace (Desktop
    space) and tab. If only a parent is specified, create a child there. Prefer
    the existing harness parent when no destination was given. Verify native IDs.
-3. Use the mux to place the interactive `ax <harness>` command in the intended
-   directory without replacing the caller. For example, with a verified tmux
-   parent ID and a new window, run
-   `tmux new-window -d -P -F '#{window_id} #{pane_id}' -t "${parent_id}:" -c "$workdir" -- ax grok`.
-   This preserves focus. Use native placement for other supported muxes.
+3. For **delegated workers**, coordinators should use `--parent` by default.
+   Get your own full Session ID only from `ax current --json` with `source`
+   equal to `origin`. Verify it against the live Session and Target. Never
+   infer it from an environment variable, title, directory, or `--last`.
+   If the origin is unverified, stop and report that before delegating.
+
+   ```sh
+   parent=$(ax current --json | jq -er 'select(.source == "origin" and .live) | .id') &&
+     ax new --detach --parent "$parent" --dir "$workdir" --json grok
+   ```
+
+   Add `--location-json` for a specific Target, or `--host` for a configured
+   peer that supports `--parent`. The ID is a UUID or OpenCode `ses_…` ID,
+   not a mux parent or a `pane-…` or `proc-…` handle. The `ax.parent=ID`
+   label is metadata only. Setting `tag_delegates = false` under `[advanced]`
+   in either host's `config.toml` disables it. Omit `--parent` for Sessions
+   started for humans. For a harness that chooses its own ID, AX needs a
+   verified live ID before tagging. If launch reports a partial failure,
+   keep the returned identity, verify the worker and Target, and repair
+   only the label with `ax tag ID --add-label "ax.parent=$parent"`. Never
+   retry the launch just to add the label.
 4. Check the new pane and match its Session ID, harness, directory and live
    state in AgentSwitch before sending the task. If indexing requires an initial prompt,
    pass a short non-sensitive prompt to the interactive launch. Report the ID
@@ -38,9 +54,9 @@ print mode, and background processes can leave a transcript without a Target.
   `harness`, `dir`, and `name` or `title`. Use `state` and `activity`, not the
   transcript timestamp, to check whether a Session is live. An indexed Session
   need not have a live pane. An empty list is not an error.
-- For “this Session,” `AX_SESSION_ID`, when set, is a hint; verify it against
-  the inventory. The most recent Session, the focused pane, and your own
-  Session can all be different. Ask if more than one matches the request.
+- For your own Session use `ax current --json` with `source` equal to
+  `origin` only. The most recent Session and the focused pane can differ
+  from your own. Ask if more than one Session matches the user's request.
 - Use `ax list --all --json` for archived history and `ax list --run NAME --json`
   for one group. Use `ax list --federated --json` when the request includes
   configured hosts. Keep remote IDs as `host/id`; don't strip the host prefix.
@@ -51,26 +67,29 @@ print mode, and background processes can leave a transcript without a Target.
 
 ## Coordinate multiple Sessions
 
-List live main Sessions (omit `--federated` for local only):
+List live top-level Sessions (omit `--federated` for local only):
 
 ```sh
 ax list --federated --json | jq '.sessions[] | select(.state == "live" and
-  (.subagent | not) and (.id | test("(^|/)pane-") | not)) | {id,harness,dir,activity}'
+  (.subagent | not) and (.id | test("(^|/)(pane|proc)-") | not) and
+  (any(.labels[]?; test("^ax[.]parent=.+")) | not)) | {id,harness,dir,activity}'
 ```
 
-Keep `pane-…` and `host/pane-…` rows separate. A terminal and a live Session
-can represent the same work. Don't count the terminal as another worker.
+This excludes native subagents, labeled delegates, and terminal rows. To
+monitor a worker, keep its verified ID rather than relying on this list.
 Assign one writer per checkout; use separate worktrees for parallel edits.
 Ask each Session for a commit or changed files, checks and results, and blockers.
 Idle isn't proof of success. Check the reply against the assigned scope:
 
 ```sh
-ax read ID --since N --limit 20 | jq -r '.turns[]? | select(.role == "user" or
-  .role == "assistant") | select(.text != null) | "\(.role): \(.text[:1000])"'
+ax read ID --since N | jq -r '.turns[]? | select(.role == "user" or
+  .role == "assistant") | select(.text != null) | "\(.role): \(.text)"'
 ```
 
-Use the pre-send cursor for `N` (omit `--since N` for recent context). The
-limit applies before filtering, so tool-heavy turns can hide a reply.
+Use the pre-send cursor for `N`. Read without `--limit` and filter locally:
+a tail limit can hide the echoed brief or a reply behind tool activity.
+Retain replies and blockers before advancing the cursor, even while the
+worker is active. On idle or timeout reconcile from the original cursor.
 
 ## When the ID starts with `pane-`
 
@@ -112,17 +131,16 @@ Session is missing, check its database with `ax config stores`.
 1. Delegate only when asked. Identify the intended **live agent** Session and
    verify its harness, host, directory, and recent activity. Don't send to
    yourself, a guessed pane, or a Session waiting for unrelated user input.
-2. Note the `cursor` from `ax read ID --limit 1` **before** sending. Feed a
+2. Note the `cursor` from `ax read ID` **before** sending. Feed a
    brief to `ax send ID --stdin` on standard input: the task, scope,
    constraints, and expected reply. This submits input through a supported
    multiplexer. If no reachable agent pane matches, stop and report that;
    don't spray the request across Sessions or start another agent silently.
-3. A successful send means **delivered**, not **finished**. Read back with
-   the bounded `ax read` above using that cursor, or wait with
-   `ax read ID --since N --follow --timeout 30s`. Starting `--from-now` after
-   sending can miss a fast reply. Check the assistant's turn, not just the
-   echoed prompt. If no reply is visible, report “sent, awaiting reply.”
-   Don't resend automatically.
+3. Send once. Read back with `ax read ID --since N` using that pre-send
+   cursor and no tail limit. Verify the user-turn echo of the brief and a
+   substantive assistant reply separately. An echo is not completion.
+   Starting `--from-now` after sending can miss a fast reply. If no reply is
+   visible, report “sent, awaiting reply.” Don't resend automatically.
 
 Outside a mux, `ax <harness>` launches in the current terminal. It takes over
 that terminal. AgentSwitch doesn't schedule jobs or retries.

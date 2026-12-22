@@ -143,6 +143,10 @@ func (s ServerSSOConfig) HasHeader() bool {
 	return strings.TrimSpace(s.Header) != ""
 }
 
+type AdvancedConfig struct {
+	TagDelegates *bool `toml:"tag_delegates"` // Label explicit ax new --detach --parent launches by default.
+}
+
 type Config struct {
 	NodeID             string                `toml:"node_id"`          // optional stable unique identifier for this AX host
 	LargeSkullFont     bool                  `toml:"large_skull_font"` // opt in only with the generated AX Badge terminal face
@@ -163,6 +167,7 @@ type Config struct {
 	Shell              string                `toml:"shell"`
 	Notify             notify.Config         `toml:"notify"`
 	Server             ServerConfig          `toml:"server"`
+	Advanced           AdvancedConfig        `toml:"advanced"`
 	Mux                string                `toml:"mux"`
 	Muxes              []string              `toml:"muxes"`
 	MuxPrefix          string                `toml:"mux_prefix"`
@@ -179,6 +184,10 @@ type Config struct {
 }
 
 func (c Config) PopupVimOn() bool { return c.PopupVim == nil || *c.PopupVim }
+
+func (c Config) TagDelegatesOn() bool {
+	return c.Advanced.TagDelegates == nil || *c.Advanced.TagDelegates
+}
 
 // AutoUpdateOn reports whether automatic background updates are enabled for
 // standalone release installations (defaults to true unless set to false).

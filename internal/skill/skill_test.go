@@ -224,9 +224,10 @@ func TestEmbeddedGuideCoversCoordination(t *testing.T) {
 	sandbox(t)
 	guide := run(t, 0, "show")
 	for _, fragment := range []string{
-		`ax list --federated --json`, `.state == "live"`, `.subagent | not`, `test("(^|/)pane-") | not`,
-		`Session: not linked`, `one writer per checkout`, `commit or changed files`,
-		`ax read ID --since N --limit`, `.turns[]?`, `.role == "user"`, `.role == "assistant"`, `.text[:`,
+		`ax list --federated --json`, `.state == "live"`, `.subagent | not`, `test("(^|/)(pane|proc)-") | not`,
+		`any(.labels[]?; test("^ax[.]parent=.+")) | not`, `Session: not linked`, `one writer per checkout`, `commit or changed files`,
+		`ax current --json`, `.source == "origin"`, `ax new --detach --parent`, `ax.parent=ID`,
+		`ax read ID --since N |`, `.turns[]?`, `.role == "user"`, `.role == "assistant"`, `user-turn echo`,
 	} {
 		if !strings.Contains(guide, fragment) {
 			t.Errorf("ax skill show missing %q", fragment)
