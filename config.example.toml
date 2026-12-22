@@ -1,6 +1,8 @@
 layout = "stacked"
 # Initial Locations row: "live" or "all".
 default_location = "live"
+# Terminal picker: separate selected Session IDs with "newline" or "comma".
+yank_separator = "newline"
 mouse = true
 popup_vim = true
 mux_binding_history = true

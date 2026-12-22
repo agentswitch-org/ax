@@ -2,11 +2,13 @@ package finder
 
 import (
 	"cmp"
+	"fmt"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/clipboard"
 	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -60,6 +62,36 @@ func (p *picker) jumpBox(query string, shown []session.Session, menu *menuState)
 }
 
 func (p *picker) yankSel() {
+	if p.visual >= 0 || len(p.marks) != 0 {
+		var ids []string
+		visibleMarks := 0
+		for row, i := range p.matches {
+			if i < 0 {
+				continue
+			}
+			s := p.Sessions[i]
+			if p.marks[session.Key(s)] {
+				visibleMarks++
+			} else if !p.inVisual(row) {
+				continue
+			}
+			ids = append(ids, p.selectionID(s))
+		}
+		// Explicit marks persist across filters and collapsed groups. Include
+		// any off-list marks after visible rows, in the current Session sort.
+		if visibleMarks < len(p.marks) {
+			for _, s := range p.Sessions {
+				if p.marks[session.Key(s)] {
+					ids = append(ids, p.selectionID(s))
+				}
+			}
+		}
+		if p.yankSelection(ids, "no Session IDs in selection") {
+			p.clearVisual()
+			clear(p.marks)
+		}
+		return
+	}
 	s, ok := p.cur()
 	if !ok {
 		return
@@ -68,18 +100,60 @@ func (p *picker) yankSel() {
 		p.flash("Not an agent Session")
 		return
 	}
-	p.yankID(s.ID, "")
+	p.yankID(p.SessionID(s), "")
+}
+
+// A routed pane can already have a verified Session ID before first save.
+// Never include a pane handle or process row in a list of Session IDs.
+func (p *picker) selectionID(s session.Session) string {
+	if s.NonAgent || s.ID == "" {
+		return ""
+	}
+	id := p.SessionID(s)
+	local := strings.TrimPrefix(id, s.Host+"/")
+	if strings.HasPrefix(local, "pane-") || strings.HasPrefix(local, "proc-") {
+		return ""
+	}
+	if s.Host != "" && local == id {
+		return s.Host + "/" + id
+	}
+	return id
+}
+
+func (p *picker) yankSelection(ids []string, empty string) bool {
+	seen := make(map[string]bool, len(ids))
+	unique := ids[:0]
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		p.notice = empty
+		return false
+	}
+	sep := "\n"
+	if p.Config.YankSeparator == "comma" {
+		sep = ","
+	}
+	return p.copyIDs(strings.Join(unique, sep), fmt.Sprintf("%d Session ID%s", len(unique), plural(len(unique))))
 }
 
 func (p *picker) yankID(id, source string) {
-	if err := clipboard.Copy(id, p.sc.out); err != nil {
-		p.reportError("Copy Session ID: ", err)
-		return
-	}
 	if source != "" {
 		source = " (" + source + ")"
 	}
-	p.notice = view.ANSI("1;36", "yanked "+id+source)
+	p.copyIDs(id, id+source)
+}
+
+func (p *picker) copyIDs(text, description string) bool {
+	if err := clipboard.Copy(text, p.sc.out); err != nil {
+		p.reportError("Copy Session ID: ", err)
+		return false
+	}
+	p.notice = view.ANSI("1;36", "yanked "+description)
+	return true
 }
 
 func (p *picker) yankOrigin() {
@@ -98,29 +172,73 @@ func (v *View) SessionID(s session.Session) string {
 	return session.Key(s)
 }
 
+// Only a live binding to the exact Target counts. History memberships can
+// include stopped Sessions and Sessions that have since moved elsewhere.
+func (p *picker) liveTargetKey(s session.Session) string {
+	if s.NonAgent {
+		return ""
+	}
+	l := &p.locations
+	key := session.Key(s)
+	if s.Host != "" {
+		loc, ok := l.remoteLive[key]
+		if !ok || !loc.IsTarget() {
+			return ""
+		}
+		if rt, ok := p.RemoteState[key]; ok && rt.State != state.Live {
+			return ""
+		}
+		return loc.Key()
+	}
+	pane, ok := l.native[key]
+	if l.unavailable || !ok || pane.Dead || !pane.Location.IsTarget() {
+		return ""
+	}
+	return pane.Location.Key()
+}
+
+func (p *picker) yankLocationSelection() {
+	l := &p.locations
+	marked := l.selection()
+	// Bucket once in Session order, then emit in displayed Target order.
+	type target struct{ host, key string }
+	byTarget := make(map[target][]string, len(marked))
+	for _, s := range p.Sessions {
+		if key := p.liveTargetKey(s); marked[key] {
+			t := target{s.Host, key}
+			byTarget[t] = append(byTarget[t], p.selectionID(s))
+		}
+	}
+	var ids []string
+	for _, r := range l.visible {
+		if r.IsTarget() && !r.closed {
+			ids = append(ids, byTarget[target{r.host, r.Key()}]...)
+		}
+	}
+	if p.yankSelection(ids, "no live Session IDs in selected Targets") {
+		l.clearSelection()
+	}
+}
+
 func (p *picker) yankLocation() {
 	l := &p.locations
+	if l.hasSelection() {
+		p.yankLocationSelection()
+		return
+	}
 	r := l.selected
 	p.notice = "no live session in target"
 	if !r.IsTarget() || r.closed || l.unavailable && !r.remote() || len(l.visible) == 0 {
 		return
 	}
-	origin := p.OriginKey()
+	origin, target := p.OriginKey(), r.Key()
 	var best session.Session
 	count := 0
 	for _, s := range p.Sessions {
-		if s.NonAgent {
+		if s.Host != r.host || p.liveTargetKey(s) != target {
 			continue
 		}
 		key := session.Key(s)
-		if r.remote() {
-			loc, ok := l.remoteLive[key]
-			if !ok || s.Host != r.host || !r.includes(loc) {
-				continue
-			}
-		} else if pane, ok := l.native[key]; !ok || pane.Dead || !r.includes(pane.Location) {
-			continue
-		}
 		count++
 		if count == 1 || key == origin || (session.Key(best) != origin && s.LastOpened.After(best.LastOpened)) {
 			best = s

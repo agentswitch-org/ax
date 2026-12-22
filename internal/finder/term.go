@@ -150,7 +150,7 @@ const screenEnter = "\x1b[0m\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[H\x1b[2J"
 const (
 	tspHello = "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"ax\"}\x1b\\"
 	tspOpen  = "\x1b_tsp;o;{\"id\":\"ax\",\"mode\":\"flow\"}\x1b\\"
-	tspFrame = "\x1b_tsp;f;{\"sf\":\"ax\",\"s\":1,\"ops\":[[\"add\",\"in\",\"ax\",null,{\"id\":\"in\",\"k\":\"input\",\"p\":{\"hidden\":true,\"text\":\"\",\"hold\":[\"j\",\"k\"]}}],[\"focus\",\"in\"],[\"suspend\"]]}\x1b\\"
+	tspFrame = "\x1b_tsp;f;{\"sf\":\"ax\",\"s\":1,\"ops\":[[\"add\",\"in\",\"ax\",null,{\"id\":\"in\",\"k\":\"input\",\"p\":{\"hidden\":true,\"text\":\"\",\"hold\":[\"j\",\"k\",\"J\",\"K\"]}}],[\"focus\",\"in\"],[\"suspend\"]]}\x1b\\"
 	tspClose = "\x1b_tsp;x;{\"id\":\"ax\",\"keep\":false}\x1b\\"
 )
 
@@ -541,7 +541,7 @@ func parseTSPHold(raw []byte) (key rune, on bool, ok bool) {
 	if msg.Ev != "hold" || msg.SF != "ax" || msg.ID != "in" || msg.On == nil {
 		return 0, false, false
 	}
-	if msg.Key != "j" && msg.Key != "k" {
+	if len(msg.Key) != 1 || !strings.Contains("jkJK", msg.Key) {
 		return 0, false, false
 	}
 	return rune(msg.Key[0]), *msg.On, true
@@ -561,14 +561,24 @@ func emitCSI(out chan<- ev, stop <-chan struct{}, final byte, params []byte) boo
 	}
 	// Kitty reports a held key as CSI code;modifiers:2u. A release
 	// (:3) is not another movement. Legacy PTYs simply repeat the rune.
-	if final == 'u' && len(params) >= 3 && len(params) <= 7 {
+	if final == 'u' {
 		key, mods, _ := strings.Cut(string(params), ";")
-		if (mods == "" || mods == "1" || mods == "1:1" || mods == "1:2") && len(key) == 3 {
-			code, err := strconv.Atoi(key)
-			if err == nil && strings.ContainsRune("hjkl", rune(code)) {
+		key, _, _ = strings.Cut(key, ":") // optional shifted and base key codes
+		code, err := strconv.Atoi(key)
+		if err != nil || len(key) > 3 {
+			return true
+		}
+		switch mods {
+		case "", "1", "1:1", "1:2":
+			if strings.ContainsRune("hjklJK", rune(code)) {
 				return emitKey(out, stop, byte(code))
 			}
+		case "2", "2:1", "2:2":
+			if code == 'j' || code == 'k' {
+				return emitKey(out, stop, byte(code-'a'+'A'))
+			}
 		}
+		return true
 	}
 	if final >= 'A' && final <= 'D' {
 		return emitArrow(out, stop, final)

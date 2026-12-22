@@ -155,6 +155,7 @@ type Config struct {
 	MuxBindingHistory  *bool                 `toml:"mux_binding_history"`
 	Layout             string                `toml:"layout"`
 	DefaultLocation    string                `toml:"default_location"`
+	YankSeparator      string                `toml:"yank_separator"`
 	Mouse              *bool                 `toml:"mouse"`
 	Harnesses          []Harness             `toml:"harness"`
 	Adapters           []Adapter             `toml:"adapter"`
@@ -267,7 +268,7 @@ func (s *StringList) UnmarshalTOML(v any) error {
 }
 
 func Default() Config {
-	return Config{Harnesses: defaultHarnesses(), DefaultLocation: "live"}
+	return Config{Harnesses: defaultHarnesses(), DefaultLocation: "live", YankSeparator: "newline"}
 }
 
 func Path() string {
@@ -306,6 +307,9 @@ func Load() (Config, error) {
 	}
 	if cfg.DefaultLocation != "live" && cfg.DefaultLocation != "all" {
 		return cfg, fmt.Errorf("default_location must be live or all, got %q", cfg.DefaultLocation)
+	}
+	if cfg.YankSeparator != "newline" && cfg.YankSeparator != "comma" {
+		return cfg, fmt.Errorf("yank_separator must be newline or comma, got %q", cfg.YankSeparator)
 	}
 	userStores := map[string]bool{}
 	for _, raw := range user.Harnesses {

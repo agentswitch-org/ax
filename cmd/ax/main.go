@@ -549,6 +549,7 @@ func usage() {
 
 Picker keys
   Enter opens a Target, focuses a live Session, or resumes a stopped Session
+  v selects a range in Sessions or Locations, j/k or J/K extend, y copies IDs
   c starts a Session, | changes layout, \ selects columns, ? shows keys
 Set layout = "stacked" or "side-by-side" in config for the default layout.
 Use terminal shortcuts or native tmux bindings to open AgentSwitch.

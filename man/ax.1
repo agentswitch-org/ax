@@ -228,6 +228,42 @@ compares the local build with master. Rebuild source installs from the desired
 revision. Use your package manager for system packages or
 .B go install
 for Go installs.
+.SH COPYING SESSION IDS
+In the terminal picker, focus Sessions or press
+.B H
+for Locations. Press
+.B v
+and tap or hold
+.B j
+or
+.B J
+to extend down,
+.B k
+or
+.B K
+to extend up. Reversing direction shrinks the range and can cross the anchor.
+Both endpoints count. Outside visual mode J and K scroll the Sessions preview.
+Press v again to mark the range, V to mark individual rows, or Esc to cancel.
+.PP
+Press
+.B y
+to copy distinct Session IDs from top to bottom.
+For example, vjjy copies three Session rows.
+Remote IDs include the host prefix. Headers, non-agent panes and unverified
+pane handles are skipped. Selected Targets contribute all live agent Sessions;
+parent rows and filters do not include their children.
+With no selection, y copies the highlighted Session ID or one live Session ID
+at the highlighted Target, preferring the origin then the most recently opened.
+.B Y
+copies the origin or last opened Session ID.
+AgentSwitch uses the system clipboard or OSC 52. An empty result or clipboard error
+leaves the selection intact for retry.
+.PP
+In config.toml set top-level
+.B yank_separator = \(dqcomma\(dq
+for a literal comma without spaces or a trailing separator.
+The default is
+.BR \(dqnewline\(dq .
 .SH ENVIRONMENT
 .TP
 .B AX_CONFIG

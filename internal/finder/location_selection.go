@@ -16,6 +16,21 @@ func (l *locationSidebar) clearSelection() {
 	l.visualKey, l.marks = "", nil
 }
 
+// Virtual rows share an empty mux address. They can anchor a range but
+// are never themselves marked or expanded into child Targets.
+func (r locationRow) anchorKey() string {
+	switch {
+	case r.sectionHeader != "":
+		return r.groupKey
+	case r.liveOnly:
+		return "live"
+	case r.unlocated:
+		return "unlocated"
+	default:
+		return r.Key()
+	}
+}
+
 // Keep the anchor and marks by mux address, not by position or display name.
 // The cursor still filters Sessions independently of the marked Locations.
 func (l *locationSidebar) selection() map[string]bool {
@@ -24,14 +39,14 @@ func (l *locationSidebar) selection() map[string]bool {
 	}
 	keys := map[string]bool{}
 	maps.Copy(keys, l.marks)
-	anchor := slices.IndexFunc(l.visible, func(r locationRow) bool { return r.Key() == l.visualKey })
+	anchor := slices.IndexFunc(l.visible, func(r locationRow) bool { return r.anchorKey() == l.visualKey })
 	if anchor < 0 {
 		keys[l.visualKey] = true // missing rows must fail validation, not retarget the action
 		return keys
 	}
 	cursor := l.index()
 	for _, r := range l.visible[min(anchor, cursor) : max(anchor, cursor)+1] {
-		if r.SessionID != "" && !r.remote() {
+		if r.SessionID != "" {
 			keys[r.Key()] = true
 		}
 	}
@@ -41,14 +56,14 @@ func (l *locationSidebar) selection() map[string]bool {
 func (l *locationSidebar) toggleVisual() {
 	if l.visualKey != "" {
 		l.marks, l.visualKey = l.selection(), ""
-	} else if len(l.visible) > 0 && l.selected.SessionID != "" && !l.selected.remote() {
-		l.visualKey = l.selected.Key()
+	} else if len(l.visible) > 0 {
+		l.visualKey = l.selected.anchorKey()
 	}
 }
 
 func (p *picker) toggleLocationMark() {
 	l := &p.locations
-	if len(l.visible) == 0 || l.selected.SessionID == "" || l.selected.remote() {
+	if len(l.visible) == 0 || l.selected.SessionID == "" {
 		return
 	}
 	if l.visualKey != "" {
@@ -111,7 +126,7 @@ func (p *picker) forgetLocations() {
 		found := 0
 		for _, r := range l.visible {
 			if marked[r.Key()] {
-				if !r.closed {
+				if r.remote() || !r.closed {
 					p.notice = "Selection includes a live Location; nothing forgotten"
 					return
 				}

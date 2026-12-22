@@ -143,7 +143,7 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive in
 | `H`, `B`, `Space` | Focus Locations, toggle sidebar, collapse/expand parent |
 | `M` | Move selected Sessions to a Target (tmux / Herdr) |
 | `.` / `Y` | Reveal / copy the origin Session ID, falling back to the last opened Session |
-| `y` | Copy the highlighted Session ID, or a live Session ID at the highlighted Target |
+| `y` | Copy selected Session IDs, or one ID from the highlighted Session or Target |
 | `U` | Toggle YOLO permission mode on verified local or remote peer Sessions |
 | `t`, `b`, `m`, `X` | Cycle State, Group-by, Machine/Host, or Active Mux filter |
 | `h` / `l`, `s`, `\`, `\|` | Select column, sort, configure columns, toggle stacked/side-by-side |
@@ -153,6 +153,12 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive in
 | `v`, `V`, `T`, `D`, `x` | Visual range, mark row, tag local Sessions, archive or unarchive immediately, stop |
 | `W` | Open the [Backup Explorer](#session-backups) |
 | `?`, `q` | Searchable help menu; quit |
+
+**Copy a range in the terminal picker.** In Sessions or Locations (`H`), press `v`, then tap or hold `j` / `J` to extend down or `k` / `K` to extend up. Reverse direction to shrink the range or cross the starting row. Both endpoints count: `vjjy` copies three Session rows. Outside visual mode, `J` / `K` still scroll the Sessions preview. Press `v` again to mark a range, or `V` to mark individual rows and advance. `Esc` cancels the selection.
+
+Press `y` to copy distinct IDs from top to bottom. Separately marked Sessions hidden by a filter or collapsed group come after visible rows, in Session sort order. Remote IDs include `host/`. Headers, non-agent panes and unverified pane handles contribute no IDs. In Locations, a selection includes all live agent Sessions at each selected Target, not the children of a parent or filter. Without a selection, `y` on a Target prefers the origin Session, then the most recently opened live Session.
+
+AgentSwitch uses the system clipboard or a terminal that accepts OSC 52. If there are no IDs to copy or the clipboard write fails, the selection stays active for retry. The default is one ID per line. For comma-separated IDs without spaces or a trailing comma, set `yank_separator = "comma"` at the top level of `~/.config/ax/config.toml`.
 
 To copy without opening the picker, use `Ctrl-s` then `y` in Tern (or **AgentSwitch: Copy Session ID** in the command palette), or prefix then `y` with `integrations/tmux/ax.tmux`. Both fall back to the last opened Session when the current pane is a shell.
 
@@ -292,6 +298,7 @@ Everything works out of the box with zero configuration. Copy [config.example.to
 | --- | --- |
 | `layout = "side-by-side"` | Explorer left, preview right (default `"stacked"`) |
 | `default_location = "live"` | Startup Locations filter (`"live"` or `"all"`) |
+| `yank_separator = "comma"` | Top-level terminal picker setting: separate copied IDs with a comma, no spaces or trailing separator (default `"newline"`) |
 | `default_harness = "codex"` | Enables `ax "prompt"` shorthand |
 | `mux = "all"` | Auto-discover and aggregate all active local multiplexers (`"auto"`, `"tmux"`, `"tern"`, `"zellij"`, `"herdr"`, `"herdr-app"`, `"none"`) |
 | `muxes = ["tmux", "herdr-app"]` | Explicit list of local multiplexers to aggregate |
@@ -311,7 +318,7 @@ For Web and Mobile, `ax serve` and `ax connect` can discover a running local Ter
 
 **Open the picker.** Run `ax bindings launcher tern` for the launcher alone. Press `Ctrl-s` then `a`, or choose **AgentSwitch: Switch Session** in Tern’s command palette. **AgentSwitch: New Session** opens the creation flow. Both use a centered native floating pane over the current tab, even with splits. Invoking either again refocuses the open popup. If Tern cannot split or float the pane, the plugin opens a new tab instead. It remembers the source block in either case.
 
-In the plugin-launched picker, hold plain `j` or `k` to move through Sessions or Locations in normal mode. Release to stop. Tern sends hold events in both the popup and the fallback tab. Running `ax` yourself uses normal terminal key repeat.
+In the plugin-launched picker, hold `j` or `k` to move through Sessions or Locations, including while selecting a range. Release to stop. Tern sends hold events in both the popup and the fallback tab. Running `ax` yourself uses normal terminal key repeat.
 
 **Import tmux shortcuts.** If AgentSwitch has recorded tmux bindings or can read your tmux configuration, use:
 

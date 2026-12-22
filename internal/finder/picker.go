@@ -1985,7 +1985,10 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 		add("esc", "clear")
 		add("↑/↓", "rows")
 	} else if p.locations.focused && p.locations.hasSelection() {
-		add("x", fmt.Sprintf("forget %d", len(p.locations.selection())))
+		add(p.km.Key(keys.Yank), "copy IDs")
+		if n := len(p.locations.selection()); n > 0 {
+			add("x", fmt.Sprintf("forget %d", n))
+		}
 		add("esc", "clear selection")
 		if p.locations.visualKey != "" {
 			add(p.km.Key(keys.Visual), "mark range")
@@ -1993,7 +1996,7 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			add(p.km.Key(keys.Visual), "select")
 		}
 		add(p.km.Key(keys.Mark), "mark")
-		add("j/k", "↓/↑")
+		add(pair(keys.Down, keys.Up), "↓/↑")
 	} else if p.locations.focused {
 		enter := p.locationEnterAction()
 		if enter == enterFocus {
@@ -2023,9 +2026,11 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			if foldLbl := p.locations.foldHint(); foldLbl != "" {
 				add(p.km.Key(keys.Fold), foldLbl)
 			}
-			if p.locations.selected.SessionID != "" && !p.locations.selected.remote() && len(p.locations.visible) > 0 {
+			if len(p.locations.visible) > 0 {
 				add(p.km.Key(keys.Visual), "select")
-				add(p.km.Key(keys.Mark), "mark")
+				if p.locations.selected.SessionID != "" {
+					add(p.km.Key(keys.Mark), "mark")
+				}
 			}
 		}
 		if enter != enterFocus && (enter != enterNew || p.locations.typing || p.km.Key(keys.New) == "") {
@@ -2078,6 +2083,9 @@ func (p *picker) hintBar(hit int) (string, ev, bool) {
 			add(p.km.Key(keys.Locations), "hide")
 		}
 	} else if !p.loading {
+		if p.visual >= 0 || len(p.marks) > 0 {
+			add(p.km.Key(keys.Yank), "copy IDs")
+		}
 		add(pair(keys.Down, keys.Up), "↓/↑")
 		add(pair(keys.ColPrev, keys.ColNext), "←/→")
 		add(p.km.Key(keys.Visual), "select")
@@ -2195,10 +2203,32 @@ func (p *picker) modeName() string {
 		return "LOADING"
 	case p.mode != mNormal:
 		return "INSERT"
-	case p.visual >= 0 || p.locations.focused && p.locations.visualKey != "":
+	case p.visualActive():
 		return "VISUAL"
 	}
 	return "NORMAL"
+}
+
+func (p *picker) visualActive() bool {
+	if p.locations.focused {
+		return p.locations.visualKey != ""
+	}
+	return p.visual >= 0 && !p.previewFocused
+}
+
+// Resolve bindings first: preview line motions extend a visual range, but a
+// user who assigned J or K to another action keeps that action.
+func (p *picker) keyAction(key string) keys.Action {
+	action := p.km.Lookup(key)
+	if p.visualActive() {
+		switch action {
+		case keys.PreviewDown:
+			return keys.Down
+		case keys.PreviewUp:
+			return keys.Up
+		}
+	}
+	return action
 }
 
 func (p *picker) handle(e ev) bool {
@@ -2322,7 +2352,7 @@ func (p *picker) handle(e ev) bool {
 				p.queryChanged()
 			}
 		case normal || e.t == evCtrl:
-			return p.dispatch(p.km.Lookup(evToKey(e)))
+			return p.dispatch(p.keyAction(evToKey(e)))
 		case e.t == evRune:
 			p.query += string(e.r)
 			p.queryChanged()
@@ -2363,29 +2393,24 @@ func (p *picker) stepHoldKey(key rune) bool {
 	if !p.canHoldNav() {
 		return false
 	}
-	if p.locations.focused {
-		l := &p.locations
-		idx := l.index()
-		switch key {
-		case 'k':
-			p.moveLocation(idx - 1)
-		case 'j':
-			p.moveLocation(idx + 1)
-		default:
+	action := p.keyAction(string(key))
+	switch action {
+	case keys.Down, keys.Up:
+		if p.locations.focused {
+			idx := p.locations.index()
+			p.stepLocation(action)
+			return p.locations.index() != idx
+		}
+	case keys.PreviewDown, keys.PreviewUp:
+		if p.locations.focused {
 			return false
 		}
-		return l.index() != idx
-	}
-	if key != 'j' && key != 'k' {
+	default:
 		return false
 	}
-	action := p.km.Lookup(string(key))
-	if action != keys.Down && action != keys.Up {
-		return false
-	}
-	prev := p.cursor
+	prev, top := p.cursor, p.previewTop
 	p.dispatch(action)
-	return p.cursor != prev
+	return p.cursor != prev || p.previewTop != top
 }
 
 func (p *picker) handleHoldTick(now time.Time) bool {
@@ -2411,7 +2436,7 @@ func (p *picker) handleInputBatch(e ev) bool {
 	}()
 	for n := 0; n < 64; n++ {
 		if e.t == evHold {
-			if e.holdOn && p.canHoldNav() && (e.r == 'j' || e.r == 'k') && p.holdKey != e.r {
+			if e.holdOn && p.canHoldNav() && p.holdKey != e.r {
 				p.stopHold()
 				startedHold = e.r
 			} else if !e.holdOn {
@@ -2543,7 +2568,7 @@ func (p *picker) dispatch(a keys.Action) bool {
 		return false
 	}
 	switch a {
-	case keys.OpenArgs, keys.Kill, keys.Label, keys.Rename, keys.ToggleArchived, keys.OpenWin, keys.Bind, keys.Fork, keys.Permissions, keys.Move, keys.Yank:
+	case keys.OpenArgs, keys.Kill, keys.Label, keys.Rename, keys.ToggleArchived, keys.OpenWin, keys.Bind, keys.Fork, keys.Permissions, keys.Move:
 		if slices.ContainsFunc(p.selection(), func(s session.Session) bool { return s.NonAgent }) {
 			p.flash("Not an agent Session")
 			return false

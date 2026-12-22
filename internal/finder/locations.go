@@ -1508,8 +1508,11 @@ func (p *picker) handleLocationKey(e ev) bool {
 		p.recompute()
 		return false
 	}
-	action := p.km.Lookup(key)
+	action := p.keyAction(key)
 	switch action {
+	case keys.Down, keys.Up:
+		p.stepLocation(action)
+		return false
 	case keys.Restore:
 		p.openRestoreModal()
 		return false
@@ -1644,10 +1647,10 @@ func (p *picker) handleLocationKey(e ev) bool {
 		} else {
 			l.focused = false
 		}
-	case "up", "k":
-		p.moveLocation(l.index() - 1)
-	case "down", "j":
-		p.moveLocation(l.index() + 1)
+	case "up":
+		p.stepLocation(keys.Up)
+	case "down":
+		p.stepLocation(keys.Down)
 	case "g":
 		if l.query != "" {
 			l.clearSelection()
@@ -1705,6 +1708,14 @@ func (p *picker) chooseLocationGroup() {
 	}) {
 		p.saveCurrentPrefs()
 	}
+}
+
+func (p *picker) stepLocation(action keys.Action) {
+	delta := 1
+	if action == keys.Up {
+		delta = -1
+	}
+	p.moveLocation(p.locations.index() + delta)
 }
 
 func (p *picker) moveLocation(i int) {
