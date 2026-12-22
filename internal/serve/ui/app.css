@@ -4702,6 +4702,7 @@ button.surf-live-main:hover .surf-live-summary { color: var(--accent); }
   pointer-events: none;
 }
 .mob-picker-choice strong { font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mob-picker-choice.is-state strong { white-space: normal; }
 .mob-picker-choice select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 1rem; cursor: pointer; }
 .mob-picker-choice:focus-within strong { text-decoration: underline; text-underline-offset: .15em; }
 .mob-picker-choice:active { opacity: .72; }

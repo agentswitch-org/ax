@@ -32,7 +32,10 @@ export const DEFAULT_KEYS = {
   quit: ["q"], help: ["?"],
 };
 
-export const STATE_CYCLE = ["All", "Live", "Needs you", "Working", "Idle", "All + subagents", "Archived"];
+export const STATE_CYCLE = [
+  "All", "Live", "Needs you", "Working", "Idle",
+  "All + subagents", "Live + subagents", "Subagents", "Archived",
+];
 export const GROUP_CYCLE = [
   "none", "host", "dir", "harness", "location", "model", "run", "state",
   "status", "lifecycle", "activity", "effort", "yolo", "archived",

@@ -17,12 +17,17 @@ const LIFECYCLE_LABELS = {
 };
 
 // --- Sessions Filtering, Sorting & Grouping ---
+// Delegation labels affect the picker only, not the harness relationship.
+function pickerChild(s) {
+  return !!s.subagent || !!s.labels?.some(label => /^ax\.parent=\s*\S/.test(label));
+}
+
 // On phones the two global drawer rows and the State bar are two entry
 // points to one choice. A named Location remains an explicit, removable scope.
 export function recomputeRows(enterLocation = false) {
   const mobile = isMobile();
   if (mobile && !S.locQuery && ["__all__", "__live__"].includes(S.locSelectedKey)) {
-    S.locSelectedKey = S.stateFilter === "Live" ? "__live__" : "__all__";
+    S.locSelectedKey = S.stateFilter === "Live" || S.stateFilter === "Live + subagents" ? "__live__" : "__all__";
   }
   const counts = S.scopeCounts = Object.fromEntries(STATE_CYCLE.map(state => [state, 0]));
   const membership = buildLocationRows();
@@ -82,8 +87,26 @@ export function recomputeRows(enterLocation = false) {
     const isWorking = !isNonAgent && !stopped && (s.activity === "working" || s.waiting === "children");
     const isNeedsYou = !isNonAgent && !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
     const isArchived = !isNonAgent && sessionArchived(s);
+    const child = !isNonAgent && pickerChild(s);
+    const matches = isNonAgent ? {
+      All: true,
+      Live: true,
+      "All + subagents": true,
+      "Live + subagents": true,
+    } : {
+      All: !isArchived && !child,
+      Live: !isArchived && !stopped && !child,
+      "Needs you": !isArchived && isNeedsYou,
+      Working: !isArchived && isWorking,
+      Idle: !isArchived && !stopped && !isWorking && !isNeedsYou,
+      "All + subagents": !isArchived,
+      "Live + subagents": !isArchived && !stopped,
+      Subagents: !isArchived && child,
+      Archived: isArchived,
+    };
+    // Explicit marks span States. Only a pending visual range belongs to this list.
+    if (S.visual?.keys.has(key) && !matches[S.stateFilter] && !enterLocation) S.visual = null;
     // Count from the same Location, host, mux and search as the results.
-    // Search / Filter query
     if (q) {
       if (activeFilterMode === "search") {
         if (isNonAgent) continue;
@@ -98,37 +121,21 @@ export function recomputeRows(enterLocation = false) {
         if (!hay.includes(q)) continue;
       }
     }
-
-    const matches = isNonAgent ? {
-      All: true,
-      Live: true,
-      "Needs you": false,
-      Working: false,
-      Idle: false,
-      "All + subagents": true,
-      Archived: false,
-    } : {
-      All: !isArchived && !s.subagent,
-      Live: !isArchived && !stopped,
-      "Needs you": !isArchived && isNeedsYou,
-      Working: !isArchived && isWorking,
-      Idle: !isArchived && !stopped && !isWorking && !isNeedsYou,
-      "All + subagents": !isArchived,
-      Archived: isArchived,
-    };
     if (!isNonAgent) {
       for (const state of STATE_CYCLE) if (matches[state]) counts[state]++;
     }
     if (!matches[S.stateFilter]) {
       if (!isNonAgent && enterLocation && isArchived) archived.push({ s, historyDim });
-      else if (!isNonAgent && enterLocation && S.stateFilter === "All" && s.subagent) subagents.push({ s, historyDim });
+      else if (enterLocation && S.stateFilter === "All" && child) subagents.push({ s, historyDim });
       continue;
     }
     list.push({ s, historyDim });
   }
-  if (!list.length && subagents.length) {
+  // Enter on a specific Target reveals its workers even alongside a shell
+  // or a top-level Session. A broader Location only expands if necessary.
+  if (subagents.length && (selLoc.kind === "target" || !counts.All)) {
     S.stateFilter = "All + subagents";
-    list = subagents;
+    list = list.length ? list.concat(subagents) : subagents;
   } else if (!list.length && archived.length) {
     S.stateFilter = "Archived";
     list = archived;
@@ -299,6 +306,10 @@ export function recomputeRows(enterLocation = false) {
     if (idx >= 0) S.cursor = idx;
   }
   S.cursor = Math.max(0, Math.min(S.rows.length - 1, S.cursor));
+  if (subagents.length && !counts.All && (!currentSession() || isNonAgentPane(currentSession()))) {
+    const idx = S.rows.findIndex(r => r.kind === "session" && !isNonAgentPane(r.s));
+    if (idx >= 0) S.cursor = idx;
+  }
   S.selectedSessionKey = sessionKey(currentSession());
 }
 
@@ -416,13 +427,20 @@ const mobileSorts = [
   ["ctx", "Context %"], ["cost", "Cost"], ["host", "Host"],
 ];
 
+function scopeCount(state) {
+  return state === "Archived" && !S.archiveLoaded ? undefined : S.scopeCounts?.[state];
+}
+
+function scopeLabel(state) {
+  const count = scopeCount(state);
+  return count == null ? state : `${state} (${count})`;
+}
+
 function renderMobileChoices() {
-  const counts = S.scopeCounts || {};
-  const count = state => state === "Archived" && !S.archiveLoaded ? undefined : counts[state];
-  const states = STATE_CYCLE.map(state => [state, count(state) == null ? state : `${state} (${count(state)})`]);
+  const states = STATE_CYCLE.map(state => [state, scopeLabel(state)]);
   syncMobileChoice("mobile-state", states, S.stateFilter, S.stateFilter);
   const badge = $("mobile-state-count");
-  const number = String(count(S.stateFilter) ?? "");
+  const number = String(scopeCount(S.stateFilter) ?? "");
   if (badge.textContent !== number) badge.textContent = number;
 
   const dims = availableGroupDims();
@@ -765,13 +783,27 @@ export function renderNavbar() {
 
   renderMobileFilterBar();
 
-  const active = (snap.sessions || []).filter(s => !isNonAgentPane(s) && !sessionArchived(s));
-  const all = active.filter(s => S.stateFilter === "All + subagents" || !s.subagent);
-  const visSessions = S.rows.filter((r) => r.kind === "session" && !isNonAgentPane(r.s)).length;
-  const visPanes = S.rows.filter((r) => r.kind === "session" && isNonAgentPane(r.s)).length;
-  const liveN = all.filter((s) => s.state === "live").length;
-  const needN = active.filter(s => s.waiting === "input" || s.waiting === "auth" || s.waiting === "done").length;
-  const totalCost = all.reduce((acc, s) => acc + (s.has_cost ? s.cost : 0), 0);
+  const topOnly = S.stateFilter === "All" || S.stateFilter === "Live";
+  const archivedOnly = S.stateFilter === "Archived";
+  let total = 0, liveN = 0, needN = 0, totalCost = 0;
+  for (const s of snap.sessions || []) {
+    if (isNonAgentPane(s)) continue;
+    const archived = sessionArchived(s);
+    const live = s.state === "live";
+    if (!archived && live && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done")) needN++;
+    if (archived !== archivedOnly) continue;
+    if (topOnly && pickerChild(s)) continue;
+    if (S.stateFilter === "Subagents" && !pickerChild(s)) continue;
+    total++;
+    if (live) liveN++;
+    if (s.has_cost) totalCost += s.cost;
+  }
+  let visSessions = 0, visPanes = 0;
+  for (const row of S.rows) {
+    if (row.kind !== "session") continue;
+    if (isNonAgentPane(row.s)) visPanes++;
+    else visSessions++;
+  }
   const settingsIcon = settingsIconSVG();
   let modeBadge = "";
   if (S.mode !== "normal" || S.locTyping) modeBadge = `<span class="mode-badge mode-insert" title="Typing in filter or search input (Enter to commit, Esc to exit)">INSERT</span>`;
@@ -817,7 +849,7 @@ export function renderNavbar() {
     $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
   }
 
-  const countStr = visSessions !== all.length ? `${visSessions}/${all.length} sessions` : `${all.length} sessions`;
+  const countStr = visSessions !== total ? `${visSessions}/${total} sessions` : `${total} sessions`;
   const liveStr = liveN > 0 ? ` · ${liveN} live` : "";
   const paneStr = visPanes > 0 ? ` · ${visPanes} pane${visPanes === 1 ? "" : "s"}` : "";
   const costPart = totalCost > 0 && S.columns.includes("cost") ? ` · ${costShort(totalCost)}` : "";
@@ -825,7 +857,7 @@ export function renderNavbar() {
     ? `<button type="button" id="nav-reconnect" class="nav-pill${S.conn === "offline" ? "" : " ax-busy"}" title="Retry live updates">${S.conn === "offline" ? "Offline · Retry" : esc(S.conn) + "…"}</button>`
     : "";
   const right = [
-    `<span class="nav-pill muted mono" title="${visSessions} visible of ${all.length} non-archived sessions (${liveN} live${visPanes ? `, ${visPanes} non-agent panes` : ""})">${esc(countStr + liveStr + paneStr + costPart)}</span>`,
+    `<span class="nav-pill muted mono" title="${visSessions} visible of ${total} ${archivedOnly ? "archived" : "non-archived"} sessions (${liveN} live${visPanes ? `, ${visPanes} non-agent panes` : ""})">${esc(countStr + liveStr + paneStr + costPart)}</span>`,
     S.readOnly ? `<span class="nav-pill" style="color:var(--yellow);cursor:default" title="Read-only server mode (mutations disabled)">Read-only</span>` : "",
     connWarn,
     `<span class="bar-sep"></span>`,
@@ -869,7 +901,7 @@ export function renderSessionsToolbar() {
     ? `<button type="button" class="nav-pill pane-toggle-btn${S.hideNonAgentPanes ? " is-off" : ""}" id="nav-panes-toggle" aria-pressed="${!S.hideNonAgentPanes}" title="${S.hideNonAgentPanes ? "Show" : "Hide"} live non-agent mux panes${panesKey ? ` (${esc(panesKey)})` : ""}"><span class="c-dim">Panes</span> <b>${S.hideNonAgentPanes ? "Off" : "On"}</b></button>`
     : "";
   const left = [
-    pickerChoice("nav-state", "State", STATE_CYCLE, S.stateFilter, "All", "Filter Sessions by state (t)"),
+    pickerChoice("nav-state", "State", STATE_CYCLE, S.stateFilter, "All", "Filter Sessions by state (t)", scopeLabel),
     pickerChoice("nav-group", "Group", dims, S.groupBy, "none", "Group Sessions by (b)", groupLabel),
     panesBtn,
   ].filter(Boolean);
