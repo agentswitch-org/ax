@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.3 - 2026-12-22
+
+- Web and mobile can reconnect restored OMP conversations to their saved
+  Session name, UUID and live Target in Tern, tmux and Herdr. When the match
+  is uncertain, AX keeps the entries separate. Reading a recovered Session
+  does not grant permission to send input or control its terminal.
+- Open a current Tern pane link to read the conversation. If the saved history
+  cannot be verified, AX can show Tern's text surface instead of an empty chat.
+  Bookmark the Session UUID for use across restarts.
+- OMP chats refresh when the journal changes and show the current action and
+  recent steps. Reconnecting or returning to the app no longer leaves an old
+  request blocking new messages.
+- Find Session backups in the README, `man ax` and the
+  [backup guide](https://agentswitch.org/tutorials.html#back-up-and-restore-sessions).
+
 ## 0.10.2 - 2026-12-22
 
 - Web and mobile fetch a fresh copy of the conversation if opening a Session
