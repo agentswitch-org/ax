@@ -1983,7 +1983,6 @@ export function initEvents() {
       S.locSelectedKey = "__all__"; // recomputeRows syncs the global row with State.
     }
     S.stateFilter = state;
-    S.marks.clear();
     S.visual = null;
     recomputeAndRender();
   });

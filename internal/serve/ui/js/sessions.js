@@ -104,12 +104,8 @@ export function recomputeRows(enterLocation = false) {
       Subagents: !isArchived && child,
       Archived: isArchived,
     };
-    // A label refresh can remove a marked worker from both the scope and
-    // the current tag search. Don't keep it as an invisible action target.
-    if (!matches[S.stateFilter] && !enterLocation) {
-      if (S.marks.size) S.marks.delete(key);
-      if (S.visual?.keys.has(key)) S.visual = null;
-    }
+    // Explicit marks span States. Only a pending visual range belongs to this list.
+    if (S.visual?.keys.has(key) && !matches[S.stateFilter] && !enterLocation) S.visual = null;
     // Count from the same Location, host, mux and search as the results.
     if (q) {
       if (activeFilterMode === "search") {

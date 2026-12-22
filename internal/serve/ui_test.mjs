@@ -550,7 +550,7 @@ test("worker labels refresh selection, tag grouping and filtered counts without 
   const s = { id: "one", state: "live", labels: ["ax.parent=first"] };
   Object.assign(S, { snap: { sessions: [s] }, stateFilter: "Subagents", groupBy: "tag:ax.parent", collapsedGroups: new Set(),
     locSelectedKey: "__all__", hostFilter: "", muxFilter: "", query: "ax.parent=", committedMode: "filter", locQuery: "",
-    selectedSessionKey: "one", marks: new Set(["one"]), visual: { anchorKey: "s:one", keys: new Set(["one"]) } });
+    selectedSessionKey: "one", marks: new Set(), visual: { anchorKey: "s:one", keys: new Set(["one"]) } });
   recomputeRows();
   assert.equal(S.rows[0].label, "ax.parent=first");
   s.labels = ["ax.parent=second"];
@@ -575,6 +575,37 @@ test("worker labels refresh selection, tag grouping and filtered counts without 
   recomputeRows();
   assert.equal(S.selectedSessionKey, "");
   assert.equal(S.scopeCounts.Subagents, 1);
+});
+
+test("explicit marks span States while the cursor follows visible rows and missing marks block actions", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { mutableSelection, recomputeRows, selectedSessionKeys } = await import("./ui/js/sessions.js");
+  const prior = { ...S };
+  t.after(() => Object.assign(S, prior));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const worker = { id: "one", host: "mac", state: "live", labels: ["ax.parent=lead"] };
+  const archived = { id: "one", state: "stopped", archived: true };
+  const lead = { id: "lead", state: "live" };
+  Object.assign(S, { snap: { sessions: [worker, archived, lead] }, groupBy: "none", locSelectedKey: "__all__",
+    stateFilter: "Subagents", hostFilter: "", muxFilter: "", locQuery: "", query: "", readOnly: false,
+    marks: new Set(), visual: null, archiveEdits: new Map() });
+  recomputeRows();
+  assert.equal(S.selectedSessionKey, "mac/one");
+  S.marks.add(S.selectedSessionKey);
+  S.stateFilter = "Archived";
+  recomputeRows();
+  assert.equal(S.selectedSessionKey, "one");
+  assert.deepEqual(selectedSessionKeys(), ["mac/one"]);
+  S.marks.add(S.selectedSessionKey);
+  S.stateFilter = "Live";
+  recomputeRows();
+  assert.equal(S.selectedSessionKey, "lead");
+  assert.deepEqual(mutableSelection(), [worker, archived]);
+  S.snap.sessions = [archived, lead];
+  recomputeRows();
+  assert.equal(mutableSelection(), null);
+  assert.match(S.flashText, /Selection changed/);
+  assert.deepEqual(selectedSessionKeys(), ["mac/one", "one"]);
 });
 
 test("entering a worker Target reveals the Session even when a pane is already visible", async t => {
