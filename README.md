@@ -150,11 +150,27 @@ Run `ax` (or press `Ctrl-s` then `a` inside your mux) to open the interactive in
 | `o`, `O` | Toggle closed history; restore a Session's latest Target |
 | `p` | Show or hide live non-agent mux panes (shells, editors, tools) |
 | `R` | Rename the focused Session on its own host, including a configured remote host |
-| `v`, `V`, `T`, `D`, `x` | Visual range, mark row, tag local Sessions, archive, stop |
+| `v`, `V`, `T`, `D`, `x` | Visual range, mark row, tag local Sessions, archive or unarchive immediately, stop |
 | `W` | Open the [Backup Explorer](#session-backups) |
 | `?`, `q` | Searchable help menu; quit |
 
 To copy without opening the picker, use `Ctrl-s` then `y` in Tern (or **AgentSwitch: Copy Session ID** in the command palette), or prefix then `y` with `integrations/tmux/ax.tmux`. Both fall back to the last opened Session when the current pane is a shell.
+
+### Live Sessions, archive and delegated work
+
+**Live** means a harness is running, including when it is idle. A live **Target** can be empty or contain only a shell. **Updated** tracks activity, not process uptime or your last visit. Where AX can verify the running OMP writer and its journal, the picker and `ax list` show the saved Session instead of a second pane row. A display match does not authorize terminal control.
+
+Press `D` in Sessions or choose **Archive Session** on mobile to hide the selected rows immediately. This works for live agents without saved history, too. It does not stop the agent, close its Target or delete history. To undo, choose **State → Archived** with `t` and press `D` again (mobile: **Unarchive Session**). A pane-only archive applies to that running owner, not a future Session. The CLI still requires `ax archive --force ID` for a live Session.
+
+**All** and **Live** omit harness subagents and delegated workers. Choose **All + subagents**, **Live + subagents** or **Subagents** in State to include them or see just the children. **Needs you** still includes worker alerts. Use **Tag:ax.parent** grouping to see which coordinator launched each worker. `ax list --all --json` includes workers regardless of picker filters.
+
+For a delegated launch, set `PARENT` to the coordinator's verified full Session ID, not a Target or pane handle:
+
+```sh
+ax new --detach --parent "$PARENT" --dir "$PWD" --json omp
+```
+
+AX adds the `ax.parent` label to the worker. Omit `--parent` for ordinary launches. To opt out, set `tag_delegates = false` under `[advanced]` in `config.toml`. For SSH, update both hosts; either host can opt out. If the launch succeeds but labeling fails, verify the returned worker, then run `ax tag ID --add-label "ax.parent=$PARENT"` instead of launching again. Remove the label with `ax tag ID --rm-label ax.parent`.
 
 ### YOLO Permissions & Context Usage
 

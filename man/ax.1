@@ -31,14 +31,30 @@ in
 .IR config.toml ).
 Non-agent panes are never treated as agent Sessions and are omitted from
 .BR "ax list" .
+Live includes idle running agents. All and Live hide delegated workers and
+native subagents. Press
+.B t
+for Live + subagents, All + subagents or Subagents.
+In Sessions,
+.B D
+immediately hides the selection without stopping it. Choose Archived and
+press D again to undo. A pane-only archive is scoped to the observed owner.
 .TP
-.BI "ax new" " [--with-args] [--detach --dir PATH [--host HOST] [--model MODEL]"
+.BI "ax new" " [--with-args] [--detach --dir PATH [--parent ID] [--host HOST] [--model MODEL]"
 .BI "" " [--yolo] [--target TARGET] [--location-json JSON] [--json]] [HARNESS]"
 Start a new native coding-agent Session in a chosen directory and Target. With
 .B --detach
 it launches non-interactively in the multiplexer (locally or on a configured
 remote peer) and prints the new Session ID (or JSON with
 .BR --json ).
+Use
+.BI --parent " ID"
+for a delegated launch. AX adds the
+.B ax.parent
+label with the coordinator's full Session ID. Omit it for ordinary launches.
+Set tag_delegates = false under [advanced] in config.toml to disable tagging.
+If labeling fails after launch, verify the printed identity and repair the
+label with ax tag rather than launching twice.
 .TP
 .BI "ax " "HARNESS [ARGS...]"
 Launch a configured harness directly in the current terminal while recording
@@ -86,6 +102,9 @@ transcripts.
 .TP
 .BI "ax archive" " [--force] [HOST/]ID... / " "ax unarchive" " [HOST/]ID..."
 Hide or restore Sessions in default views without stopping running processes.
+The archive command requires
+.B --force
+for a live Session.
 .TP
 .BI "ax backup create" " [--to STORE] [--changed] [--session ID] [--exclude-archived]"
 Save local Session history, including archived Sessions by default, to an
