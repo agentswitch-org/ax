@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.4 - 2026-12-22
+
+- Live includes running harnesses, even when idle. The picker now shows the saved Session and its actual Target when AX can verify a restored OMP conversation. Updated reflects activity, not the age of the process.
+- Archive a live Session or a pane-only row immediately with `D`, including marked selections. Restore it with `D` in Archived. Neither action stops the process. A replacement process in the same pane does not inherit the archive.
+- Live and All hide delegated Sessions by default in the terminal and on Web and mobile. Use Live + subagents or All + subagents to include them, or Subagents to see just the workers. Needs you still includes worker requests.
+- Use `ax new --detach --parent ID` for delegated work. AX adds an `ax.parent=ID` label unless `tag_delegates = false` is set under `[advanced]`. Ordinary launches are unchanged.
+- Opening OMP history from a Tern pane link does less work before showing the conversation. AX checks the journal writer before and after reading it, and loads recent actions without scanning the whole journal when a shorter read suffices.
+
 ## 0.10.3 - 2026-12-22
 
 - Web and mobile can reconnect restored OMP conversations to their saved
