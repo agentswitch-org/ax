@@ -20,6 +20,9 @@ func muxOMPSavedSession(ctx context.Context, m mux.Multiplexer, p mux.Pane, inde
 	if locationViewMux("", p.Location.Instance, nil) == "tern" {
 		return ternOMPSavedSession(ctx, m, p, indexed)
 	}
+	if mux.ZellijOMPViewCandidate(p) {
+		return zellijOMPSavedSession(ctx, m, p, indexed)
+	}
 	return nativeOMPSavedSession(ctx, m, p, indexed)
 }
 
@@ -30,6 +33,9 @@ type ompView struct {
 }
 
 func eligibleOMPView(id string, p mux.Pane) bool {
+	if mux.ZellijOMPViewCandidate(p) {
+		return adopt.IsNativeID(id)
+	}
 	return mux.IsOMPPane(p) && p.SessionID == "" && !p.SessionVerified && p.Tag == "" &&
 		!p.Dead && p.PID > 1 && !p.Shell() && p.Location.IsTarget() && adopt.IsNativeID(id)
 }

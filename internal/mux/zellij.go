@@ -342,10 +342,7 @@ func launchZellijPane(owner string, anchor zellijPane, a AgentPlacement, cfg con
 	if a.Dir != "" {
 		args = append(args, "--cwd", a.Dir)
 	}
-	runner, argv := shell.ExecReplaceArgs(a.Command)
-	args = append(args, "--", runner)
-	args = append(args, argv[1:]...)
-	pane, err := zellijOutput(owner, args...)
+	pane, err := zellijNewPane(owner, args, a.Command)
 	if err == nil {
 		_, _, err = splitZellijTarget(owner + "/" + pane)
 	}
@@ -776,12 +773,7 @@ func (z zellij) splitPane(dst Location, command string, focus bool) error {
 	if !focus {
 		args = append(args, "--close-on-exit")
 	}
-	if command != "" {
-		runner, argv := shell.ExecReplaceArgs(command)
-		args = append(args, "--", runner)
-		args = append(args, argv[1:]...)
-	}
-	pane, err := zellijOutput(dst.SessionID, args...)
+	pane, err := zellijNewPane(dst.SessionID, args, command)
 	if err != nil {
 		return err
 	}
