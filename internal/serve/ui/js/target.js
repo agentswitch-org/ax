@@ -3850,11 +3850,31 @@ export function renderTraceClusterHTML(items, clusterKey, opts = {}) {
   if (!Array.isArray(items) || !items.length) return "";
   const q = opts.q || "";
   const sess = opts.sess || null;
+  const omp = sess?.harness === "omp";
+  // Older connectors can include private thinking blocks, even in summaries.
+  if (omp && items.some(it => it.kind === "thought")) {
+    items = items.filter(it => it.kind !== "thought");
+    if (!items.length) return "";
+  }
   const openSet = opts.openSet || null;
   const closedSet = opts.closedSet || null;
   const expandAll = !!opts.expandAll;
   const allowRunning = opts.allowRunning !== false;
   const info = summarizeTraceCluster(items, allowRunning);
+  if (omp && info.tools) {
+    const count = `${info.tools} ${info.tools === 1 ? "action" : "actions"}`;
+    if (opts.activityInDock) {
+      // The dock already shows the current action and recent progress.
+      info.headline = count;
+      info.running = null;
+    } else if (info.tools > 1) {
+      const latest = info.running || items.findLast(it => it.summary && it.kind !== "plan");
+      if (latest?.summary) {
+        info.headline = latest.summary;
+        info.pills.unshift({ cls: "is-count", text: count });
+      }
+    }
+  }
 
   const anyMatch = q ? items.some((it) => traceItemMatches(it, q)) : false;
   let clusterOpen = false;
@@ -3925,6 +3945,23 @@ function renderAssistantMetaHTML(turn) {
   return `<div class="surf-out-meta">${parts.join(`<span class="surf-meta-dot" aria-hidden="true">·</span>`)}</div>`;
 }
 
+function ompProgress(items, summary) {
+  const rows = [];
+  // Keep a pending background action visible even after more recent results.
+  for (const running of [true, false]) {
+    for (let i = items.length - 1; i >= 0 && rows.length < 2; i--) {
+      const it = items[i];
+      if ((it.status === "running") !== running || !it.summary || it.summary === summary ||
+          rows.some(row => row.summary === it.summary)) continue;
+      rows.push(it);
+    }
+  }
+  return rows.reverse().map(it => {
+    const status = it.status === "running" ? "in_progress" : it.status === "error" ? "failed" : "done";
+    return `<div class="surf-step-row is-${status}">${stepGlyphHTML(status)}<span class="surf-step-title">${esc(it.summary)}</span></div>`;
+  }).join("");
+}
+
 export function renderPaneStatusDock(wrap, pane, sess, st) {
   if (!wrap || !st) return;
   const dockWrap = wrap.querySelector(".surf-dock");
@@ -3940,8 +3977,18 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
   const queued = (ls?.queued || []).map(q => String(q || "").trim()).filter(q => q &&
     !(q.endsWith("…") && q.length > 15 && st.outbox?.some(m => m.queued && m.key.startsWith(q.slice(0, -1))))).slice(0, 8);
   const steps = Array.isArray(ls?.steps) ? ls.steps : [];
-  const activeItems = Array.isArray(ls?.active) ? ls.active : [];
-  const liveThinking = String(ls?.thinking || "").trim();
+  const omp = sess?.harness === "omp";
+  let activeItems = Array.isArray(ls?.active) ? ls.active : [];
+  if (omp) {
+    if (activeItems.some(it => it.kind === "thought")) activeItems = activeItems.filter(it => it.kind !== "thought");
+    // A large tool result can displace its call from the short live tail.
+    const tail = st.turns?.at(-1);
+    const trace = tail?.trace || tail?.Trace;
+    if (working && !activeItems.length && (tail?.role || tail?.Role) === "trace" && Array.isArray(trace)) {
+      activeItems = trace.slice(-12).filter(it => it.kind !== "thought");
+    }
+  }
+  const liveThinking = omp ? "" : String(ls?.thinking || "").trim();
   const phase = ls?.phase || (working ? "working" : "");
   const waitingPhase = phase === "waiting_input" || phase === "waiting_auth";
   const showActiveBar = working || (!!ls?.summary && !waitingPhase);
@@ -3981,7 +4028,16 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
 
   statusEl.hidden = false;
 
-  const summary = ls?.summary || (working ? "Working…" : "");
+  let summary = ls?.summary || (working ? "Working…" : "");
+  let prefix = "";
+  if (omp) {
+    const current = activeItems.findLast(it => it.status === "running");
+    const latest = current || activeItems.at(-1);
+    if (latest?.summary) {
+      summary = latest.summary;
+      if (!current) prefix = latest.status === "error" ? "Failed: " : "Last: ";
+    } else if (ls?.thinking) summary = "Thinking…";
+  }
   let sinceMs = 0;
   if (showActiveBar) {
     const parsed = ls?.started_at ? Date.parse(ls.started_at) : NaN;
@@ -4018,10 +4074,14 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
     const stopBtn = canStop
       ? `<button type="button" class="surf-stop-btn" data-act="int" title="Stop active turn (sends Ctrl-C)" aria-label="Stop active turn">${STOP_SQUARE_SVG}<span>Stop</span></button>`
       : "";
-    parts.push(`<div class="surf-live-bar${gutsOpen ? " is-open" : ""}">
+    if (omp && working && !gutsOpen) {
+      const progress = ompProgress(activeItems, summary);
+      if (progress) parts.push(`<div class="surf-omp-progress">${progress}</div>`);
+    }
+    parts.push(`<div class="surf-live-bar${gutsOpen ? " is-open" : ""}${omp ? " is-omp" : ""}">
       <${activity} class="surf-live-main"${controls}>
         <span class="spin-glyph surf-live-spin" aria-hidden="true">${SPINNER[S.frame % SPINNER.length]}</span>
-        <span class="surf-live-summary" title="${esc(summary)}">${esc(summary)}</span>
+        <span class="surf-live-summary" title="${esc(summary)}">${prefix}${esc(summary)}</span>
         ${elapsedEl}
         ${hasGuts ? `<span class="surf-trace-chev" aria-hidden="true">▸</span>` : ""}
       </${activity}>
@@ -4261,6 +4321,7 @@ export function renderPaneSurface(pane) {
           closedSet: st.closedTraces,
           expandAll: st.traceExpandAll,
           allowRunning: isLiveTrailing,
+          activityInDock: isLiveTrailing,
         }));
         continue;
       }

@@ -13,6 +13,46 @@ const { beginOutgoing, finishOutgoing, reconcileOutgoing, renderOutgoing } = awa
 
 const user = (text, second) => ({ Role: "user", Text: text, Time: new Date(second * 1000).toISOString() });
 
+test("OMP shows distinct pending and recent actions without promoting thoughts or tool bodies", async () => {
+  const { renderPaneStatusDock, renderTraceClusterHTML } = await import("./ui/js/target.js");
+  const sess = { id: "sample", harness: "omp", state: "live", activity: "working" };
+  const trace = [
+    { kind: "thought", summary: "private heading", text: "private thoughts" },
+    { kind: "tool", status: "running", summary: "Building packages", input: "private command" },
+    { kind: "tool", status: "done", summary: "Reading files" },
+    { kind: "tool", status: "done", summary: "Checking types" },
+    { kind: "tool", status: "running", summary: "Waiting for <tests>" },
+  ];
+  const dock = {};
+  const wrap = { dataset: {}, querySelector: sel => sel === ".surf-status-dock" ? dock : null };
+  const st = { turns: [{ Role: "trace", trace }], liveStatus: { phase: "working", summary: "private heading", thinking: "private thoughts", active: trace } };
+  const render = () => renderPaneStatusDock(wrap, { pane_id: "example" }, sess, st);
+  render();
+  const cluster = renderTraceClusterHTML(trace, "sample", { sess, summaryOnly: true, activityInDock: true });
+  const visible = dock.innerHTML + cluster;
+  assert.doesNotMatch(visible, /private|Reading files|<tests>/);
+  for (const label of ["Building packages", "Checking types", "Waiting for &lt;tests&gt;"]) {
+    assert.equal(visible.split(`>${label}<`).length - 1, 1);
+  }
+  assert.match(visible, /aria-expanded="false"/);
+  st.liveGutsOpen = true;
+  render();
+  assert.match(dock.innerHTML, /aria-expanded="true"/);
+  assert.doesNotMatch(dock.innerHTML, /private thoughts|private heading/);
+  st.liveGutsOpen = false;
+  st.liveStatus = { phase: "working", summary: "Working…" };
+  trace.at(-1).status = "done";
+  render();
+  assert.match(dock.innerHTML, /surf-live-summary[^>]*>Building packages</);
+  trace[1].status = "done";
+  render();
+  assert.match(dock.innerHTML, /Last: Waiting for &lt;tests&gt;/);
+  const history = renderTraceClusterHTML(trace, "sample", { sess, allowRunning: false, expandAll: true });
+  assert.match(history, /surf-trace-label">Waiting for &lt;tests&gt;/);
+  assert.match(history, /4 actions/);
+  assert.doesNotMatch(history, /private thoughts|private heading|aria-label="running"/);
+});
+
 test("agent image and video links open the full file on the Session owner and share thumbnails", async () => {
   await import("./ui/markdown.js");
   const { renderMarkdown } = await import("./ui/js/state.js");

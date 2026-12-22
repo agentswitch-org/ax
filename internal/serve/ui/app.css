@@ -4336,6 +4336,25 @@ button.surf-live-main:hover .surf-live-summary { color: var(--accent); }
   min-width: 0;
 }
 .surf-live-summary { flex: 1; }
+.surf-omp-progress {
+  display: grid;
+  gap: 4px;
+  padding: 8px 12px 2px;
+  color: var(--dim);
+}
+.surf-omp-progress .surf-step-row { min-width: 0; }
+.surf-omp-progress .surf-step-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.surf-live-bar.is-omp .surf-live-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .surf-live-elapsed { flex: none; white-space: nowrap; }
 .surf-live-elapsed {
   font-family: var(--mono);
@@ -5663,6 +5682,8 @@ button.pop-row:not(.selected):not(:hover) { background: transparent; }
   .surf-status-dock { margin: 8px auto 2px; }
   .surf-live-guts { max-height: none; }
   .surf-live-bar { padding: 4px 0; gap: 8px; min-height: 44px; }
+  .surf-omp-progress { padding-inline: 0; }
+  .surf-omp-progress .surf-step-row { font: 400 1rem/1.5 var(--sans); }
   .surf-live-bar .surf-stop-btn { display: none; }
   .surf-live-main { min-height: 44px; }
   .md-h1, .md-h2, .md-h3, .md-h4 {
