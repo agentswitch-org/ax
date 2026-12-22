@@ -55,7 +55,7 @@ const ternJournalCLI = `#!/bin/sh
 set -eu
 [ "$TERN_DAEMON_SOCKET" = "$HOME/d.sock" ] && [ "$TERN_PANE_SOCKET" = "$HOME/d.sock" ] || exit 1
 if [ "$1" = inspect ]; then
-  printf '{"panes":[{"pane":3,"working":true,"omp_session_file":"%s"}]}\n' "$REPORT"
+  printf '{"panes":[{"pane":3,"working":%s,"omp_session_file":"%s"}]}\n' "${JOURNAL_WORKING:-true}" "$REPORT"
   exit
 fi
 [ "$2" = --window ] && [ "$3" = '' ] || exit 2
@@ -213,6 +213,54 @@ func TestTernOMPSavedSessionAndTurns(t *testing.T) {
 	must(os.WriteFile(file, []byte(data.String()), 0600))
 	fallback()
 	must(os.Rename(file+".old", file))
+	t.Run("standalone idle", func(t *testing.T) {
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		local := filepath.Join(root, ".local", "bin", "omp")
+		must(os.MkdirAll(filepath.Dir(local), 0700))
+		must(exec.Command("/bin/cp", "-c", exe, local).Run())
+		f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0)
+		must(err)
+		cmd := exec.CommandContext(t.Context(), local, "-test.run=^TestTernOMPSavedSessionAndTurns$")
+		cmd.Env = append(os.Environ(), "AX_JOURNAL_TEST_CHILD=1")
+		cmd.ExtraFiles = []*os.File{f}
+		terminal, err := pty.Start(cmd)
+		f.Close()
+		must(err)
+		defer func() {
+			terminal.Close()
+			cmd.Process.Kill()
+			cmd.Wait()
+		}()
+		p := pane
+		p.PID = cmd.Process.Pid
+		t.Setenv("FG", strconv.Itoa(p.PID))
+		t.Setenv("JOURNAL_WORKING", "false")
+		check := func(want bool) {
+			t.Helper()
+			got, working, ok := muxOMPSavedSession(t.Context(), m, p, indexed)
+			if ok != want || working || ok && got.ID != id {
+				t.Fatalf("standalone: %q, working=%v ok=%v, want match=%v", got.ID, working, ok, want)
+			}
+		}
+		check(true)
+		t.Setenv("REPORT", file+".unrelated")
+		check(false)
+		t.Setenv("REPORT", file)
+		must(os.Chmod(local, 0777))
+		check(false)
+		must(os.Chmod(local, 0755))
+		must(os.Rename(local, local+".old"))
+		must(os.Symlink(local+".old", local))
+		check(false)
+		must(os.Remove(local))
+		must(os.WriteFile(local, []byte("replacement"), 0755))
+		check(false)
+	})
 	must(os.Chmod(old, 0777))
 	fallback()
 	must(os.Chmod(old, 0700))

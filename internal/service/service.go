@@ -81,6 +81,7 @@ type Service struct {
 	loadCfg     func() (config.Config, error)
 	fixedMux    mux.Multiplexer
 	indexFn     func(config.Config) []session.Session
+	ompViewFn   func(context.Context, mux.Multiplexer, mux.Pane, []session.Session) (session.Session, bool, bool)
 	permFn      PermissionToggleFunc
 	fetchPeerFn PeerReportFetcher
 	localOnly   bool
@@ -172,6 +173,7 @@ func New(opts Options) *Service {
 		loadCfg:     loadCfg,
 		fixedMux:    opts.Mux,
 		indexFn:     indexFn,
+		ompViewFn:   muxOMPSavedSession,
 		permFn:      opts.SetPermissions,
 		fetchPeerFn: opts.FetchPeer,
 		localOnly:   opts.LocalOnly,
@@ -283,6 +285,7 @@ type SessionView struct {
 	LocationPath string    `json:"location_path,omitempty"`
 	PaneID       string    `json:"pane_id,omitempty"`
 	Locator      string    `json:"locator,omitempty"`
+	viewPaneID   string
 }
 
 // LocationView describes a Layer-2 Location (live or retained closed history).
@@ -400,7 +403,13 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 		return Snapshot{}, err
 	}
 
-	sessions, locators, inv, _ := adopt.DiscoverWithInventory(m, sessions, cfg.HarnessNames(), preInv, preInvErr)
+	indexed := sessions
+	muxName := mux.BackendName(m, cfg)
+	names := cfg.HarnessNames()
+	if preInvErr == nil && preInv != nil && names["omp"] && len(indexed) != 0 {
+		classifyNativeOMP(ctx, muxName, preInv.Panes)
+	}
+	sessions, locators, inv, invErr := adopt.DiscoverWithInventory(m, indexed, names, preInv, preInvErr)
 
 	panePIDs := map[string]int{}
 	paneBySession := map[string]mux.Pane{}
@@ -433,7 +442,6 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 	}
 
 	// Remember and merge live + retained closed Locations.
-	muxName := mux.BackendName(m, cfg)
 	var locViews []LocationView
 	var scope, originPath string
 	if inv != nil && inv.Scope != "" {
@@ -496,6 +504,12 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			})
 		}
 	}
+	var nativeBySaved map[string]string
+	var hidden map[string]bool
+	if invErr == nil {
+		observations := s.ompViews(ctx, m, inv, indexed, "")
+		nativeBySaved, hidden = projectOMPViews(observations, paneBySession, locViews, runtimes)
+	}
 	if len(peerLocs) > 0 {
 		locViews = append(locViews, peerLocs...)
 	}
@@ -510,6 +524,9 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 			continue
 		}
 		key := session.Key(sess)
+		if hidden[key] {
+			continue
+		}
 		rt := runtimes[key]
 		if sess.LivePane != "" {
 			rt.State = state.Live
@@ -572,6 +589,9 @@ func (s *Service) Snapshot(ctx context.Context, opts ListOptions) (Snapshot, err
 				sv.LastOpened = meta.OpenedAt(sv.ID)
 			}
 			sv.PaneID = p.ID
+			if sv.viewPaneID = nativeBySaved[key]; sv.viewPaneID != "" {
+				sv.Locator = p.Locator
+			}
 			screenCtx = p.ScreenContext
 			if p.Location.IsTarget() {
 				sv.LocationKey = p.Location.Key()
@@ -1148,7 +1168,7 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 			if !includeStatus {
 				return turns, session.LiveStatus{}, nil
 			}
-			ls := s.localLiveStatus(cfg, m, sess, sessions)
+			ls := s.localLiveStatus(ctx, cfg, m, sess, sessions)
 			return turns, ls, nil
 		}
 		if !errors.Is(err, ErrNotFound) {
@@ -1164,7 +1184,7 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 					turns := recentSessionTurns(real, limit, includeTools)
 					var ls session.LiveStatus
 					if includeStatus {
-						ls = s.localLiveStatus(cfg, m, real, sessions)
+						ls = s.localLiveStatus(ctx, cfg, m, real, sessions)
 					}
 					return turns, ls, nil
 				}
@@ -1240,18 +1260,24 @@ func recentSessionTurns(s session.Session, limit int, tools bool) []session.Turn
 	return session.RecentTextForSession(format, s.ID, s.File, limit, false)
 }
 
-func (s *Service) localLiveStatus(cfg config.Config, m mux.Multiplexer, sess session.Session, sessions []session.Session) session.LiveStatus {
+func (s *Service) localLiveStatus(ctx context.Context, cfg config.Config, m mux.Multiplexer, sess session.Session, sessions []session.Session) session.LiveStatus {
 	format := cmp.Or(sess.Format, sess.Harness)
 	tr := session.ReadLiveStatus(format, sess.ID, sess.File, sess.Database)
 	var locators map[string]string
 	panePIDs := map[string]int{}
 	var livePane mux.Pane
 	if m != nil && m.Active() {
-		_, locs, inv, _ := adopt.Discover(m, sessions, cfg.HarnessNames())
+		_, locs, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
 		locators = locs
 		if inv != nil {
 			if p, ok := inv.LiveSessions[sess.ID]; ok {
 				livePane = p
+			} else if format == "omp" && err == nil && sess.Dir != "" {
+				for _, v := range s.ompViews(ctx, m, inv, sessions, sess.Dir) {
+					if v.savedID == sess.ID && v.working {
+						return harness.MergeLiveStatus(tr, session.LiveStatus{}, state.Live, state.Working, "")
+					}
+				}
 			} else {
 				for _, p := range inv.Panes {
 					if p.SessionID == sess.ID && !p.Shell() {

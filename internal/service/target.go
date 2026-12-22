@@ -18,6 +18,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/wire"
 	"github.com/google/uuid"
 )
 
@@ -296,20 +297,50 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 	if err != nil {
 		return TargetLayout{}, err
 	}
-	if strings.Contains(id, "/") && matched == nil {
-		if host, _, isPeer, pErr := splitPeerKey(id); isPeer && pErr == nil {
+	if host, remoteID, peer, _ := splitPeerKey(id); peer {
+		// An old pane link may have been superseded since the last push.
+		// Resolve it only from a new report on this very connection. Never
+		// teach CanonicalSessionKey (also used by mutations) this mapping.
+		native := adopt.IsNativeID(remoteID)
+		relay := s.isRelayHost(cfg, host)
+		if matched == nil || native && relay && matched.Harness == "omp" {
+			var rep wire.Report
+			var owner *relayPeer
 			refreshed := false
-			if s.isRelayHost(cfg, host) {
-				refreshed = s.relayRefreshNow(ctx, host, nil)
+			if relay {
+				if owner = s.relay.get(host); owner != nil {
+					rep, refreshed = s.refreshRelayReport(ctx, host, owner.conn)
+				}
 			} else if h, ok := findConfiguredHost(cfg, host); ok {
 				refreshed = s.refreshPeerNow(ctx, h)
 			}
-			if refreshed {
-				id = s.CanonicalSessionKey(id)
-				if fresh, fErr := s.Snapshot(ctx, ListOptions{IncludeArchived: true}); fErr == nil {
-					snap = fresh
-					matched, matchErr = matchSession(snap.Sessions, id, func(sv SessionView) string { return sv.Key })
+			if !refreshed {
+				return TargetLayout{}, fmt.Errorf("%w: %q", ErrNotFound, id)
+			}
+			snap, err = s.Snapshot(ctx, ListOptions{IncludeArchived: true})
+			if err != nil {
+				return TargetLayout{}, err
+			}
+			id = s.CanonicalSessionKey(id)
+			matched, matchErr = matchSession(snap.Sessions, id, func(sv SessionView) string { return sv.Key })
+			if native && relay {
+				if s.relay.get(host) != owner {
+					return TargetLayout{}, fmt.Errorf("%w: peer connection changed for %s", ErrNotFound, host)
 				}
+				if errors.Is(matchErr, ErrNotFound) {
+					matched = reportedOMPView(snap, rep, host, remoteID)
+				}
+			}
+			if matched == nil {
+				return TargetLayout{}, matchErr
+			}
+		}
+	} else if matched == nil && adopt.IsNativeID(id) {
+		for i := range snap.Sessions {
+			sv := &snap.Sessions[i]
+			if sv.Host == "" && sv.viewPaneID == id {
+				matched = sv
+				break
 			}
 		}
 		if matched == nil {
