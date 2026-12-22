@@ -2792,6 +2792,7 @@ function pinSurfaceBottom(sc, st, smooth = false) {
   // reader opted out. Only follow short additions at the live edge.
   if (!smooth || gap < 4 || gap > sc.clientHeight * 0.75 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
     sc.scrollTop = sc.scrollHeight;
+    sc._pinnedTop = sc.scrollTop;
     return;
   }
   const start = performance.now();
@@ -2801,6 +2802,7 @@ function pinSurfaceBottom(sc, st, smooth = false) {
     const t = Math.max(0, Math.min(1, (now - start) / 150));
     sc.scrollTop = from + (sc.scrollHeight - sc.clientHeight - from) * (1 - (1 - t) ** 3);
     if (t < 1) sc._followFrame = requestAnimationFrame(step);
+    else sc._pinnedTop = sc.scrollTop;
   };
   sc._followFrame = requestAnimationFrame(step);
 }
@@ -3210,7 +3212,12 @@ export function buildPaneSurfaceDOM(body, pane) {
     const p = targetPaneById(pane.pane_id);
     if (p) syncSurfacePosition(sc, ensurePaneTurnState(p));
   };
-  sc.addEventListener("scroll", syncStickyFromScroll, { passive: true });
+  sc.addEventListener("scroll", () => {
+    // A scroll from our own write can arrive after content grew again, before
+    // ResizeObserver. A larger gap at the same position isn't a reader scroll.
+    if (jumpBtn.inert && sc.scrollTop === sc._pinnedTop) return;
+    syncStickyFromScroll();
+  }, { passive: true });
   sc.addEventListener("toggle", (ev) => {
     const det = ev.target;
     const tk = det?.dataset?.traceKey;
@@ -3263,8 +3270,8 @@ export function buildPaneSurfaceDOM(body, pane) {
       }
     });
     ro.observe(sc);
-    // Images and video metadata can settle after the turn was inserted.
-    ro.observe(sc.querySelector(".surf-turns"));
+    // History, live activity and the outbox reflow independently of the viewport.
+    for (const child of sc.children) ro.observe(child);
     sc._ro = ro;
   }
 
@@ -4015,7 +4022,7 @@ export function renderPaneStatusDock(wrap, pane, sess, st) {
     statusEl.hidden = true;
     if (statusEl.innerHTML) statusEl.innerHTML = "";
     st.statusSig = "";
-    if (wasVisible && sc && !sc._followFrame) syncSurfacePosition(sc, st);
+    if (wasVisible && sc && st.stickToBottom && !st.searchQuery.trim()) pinSurfaceBottom(sc, st);
     return;
   }
 
@@ -4240,6 +4247,10 @@ export function renderPaneSurface(pane) {
   sc._traceRows = new Map();
   const stream = turnsEl.querySelector(".surf-stream") || document.createElement("div");
   const hadHistory = stream.isConnected;
+  // The fast text preview is not an append. Land directly at the bottom of
+  // the first full window, even if its remaining gap happens to be small.
+  const animateFollow = hadHistory && stream._historyReady;
+  stream._historyReady = st.loaded;
   const entries = [];
   let streamHTML = "";
   if (st.loading && !st.turns.length) {
@@ -4408,7 +4419,7 @@ export function renderPaneSurface(pane) {
   } else {
     if (cntEl) cntEl.textContent = "";
     if (shouldStick) {
-      pinSurfaceBottom(sc, st, hadHistory);
+      pinSurfaceBottom(sc, st, animateFollow);
     } else {
       const same = anchor && Array.from(sc.querySelectorAll("[data-turn-key]")).find(el => el.dataset.turnKey === anchor.key);
       if (same) sc.scrollTop += same.getBoundingClientRect().top - sc.getBoundingClientRect().top - anchor.offset;

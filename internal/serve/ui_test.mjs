@@ -821,6 +821,58 @@ test("archive is immediate across snapshots, rolls back only failures, and prese
   assert.equal(sessionArchived(latest[0]), false);
 });
 
+test("late activity layout follows the live edge but leaves a reader in place", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { buildPaneSurfaceDOM } = await import("./ui/js/target.js");
+  const { st } = await historyFixture(t, []);
+  const [pane] = S.target.layout.panes;
+  const observed = new Map();
+  const original = globalThis.ResizeObserver;
+  t.after(() => {
+    if (original) globalThis.ResizeObserver = original;
+    else delete globalThis.ResizeObserver;
+  });
+  globalThis.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(el) { observed.set(el, this.callback); }
+  };
+  const nodes = new Map();
+  function node(sel) {
+    if (!nodes.has(sel)) nodes.set(sel, Object.assign(new EventTarget(), {
+      dataset: {}, value: "", querySelector: node, querySelectorAll: () => [], classList: { toggle() {} },
+    }));
+    return nodes.get(sel);
+  }
+  const sc = node(".surf-scroll"), dock = node(".surf-status-dock");
+  Object.assign(sc, {
+    children: [node(".surf-turns"), dock, node(".surf-outbox")],
+    parentElement: node(".surf-body"), isConnected: true, clientHeight: 600, scrollHeight: 4800,
+  });
+  let top = 4200;
+  Object.defineProperty(sc, "scrollTop", {
+    get: () => top,
+    set: v => { top = Math.min(sc.scrollHeight - sc.clientHeight, v); },
+  });
+  buildPaneSurfaceDOM(node(".pane-body"), pane);
+  observed.get(sc)();
+  sc.scrollHeight += 185;
+  sc.dispatchEvent(new Event("scroll")); // queued from the previous pin
+  observed.get(dock)?.();
+  assert.equal(sc.scrollTop, 4385);
+  sc.scrollTop -= 300;
+  sc.dispatchEvent(new Event("scroll"));
+  sc.scrollHeight += 200;
+  observed.get(dock)?.();
+  assert.equal(sc.scrollTop, 4085);
+  assert.equal(node(".surf-jump-btn").inert, false);
+  node(".surf-jump-btn").dispatchEvent(new Event("click"));
+  assert.equal(sc.scrollTop, 4585);
+  st.searchQuery = "earlier";
+  sc.scrollHeight += 80;
+  observed.get(dock)?.();
+  assert.equal(sc.scrollTop, 4585);
+});
+
 test("preview scrolls the transcript without moving or retaining another Session’s header", async t => {
   const { S } = await import("./ui/js/state.js");
   const { renderPreview } = await import("./ui/js/sessions.js");
