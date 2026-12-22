@@ -1,9 +1,11 @@
 package session
 
 import (
+	"bufio"
 	"cmp"
 	"encoding/json"
 	"io"
+	"os"
 	"strings"
 	"time"
 )
@@ -66,6 +68,7 @@ type ompJobGroup struct {
 type ompActivity struct {
 	*traceStream
 	live    bool
+	summary bool
 	started time.Time
 	working bool
 	jobs    map[string]*ompJobGroup // job ID -> originating tool call
@@ -124,7 +127,7 @@ func (s *ompActivity) add(r *ompRecord) {
 	case "toolResult":
 		s.settleJobs(m.Details.Jobs, at)
 		s.updateByID(m.ToolCallID, func(it *TraceItem) {
-			if !s.live {
+			if !s.live && !s.summary {
 				it.Output = clipTraceBody(extractText(m.Content), maxTraceBodyBytes)
 			}
 			it.Status = "done"
@@ -199,8 +202,44 @@ func (s *ompActivity) add(r *ompRecord) {
 	}
 }
 
-func readOMPTrace(r io.Reader) []Turn {
-	s := ompActivity{traceStream: newTraceStream()}
+// RecentOMPTrace expands a fixed snapshot backwards instead of jumping from
+// a short tail to the entire journal. Replay in order so results and async
+// completions still update their originating calls across page boundaries.
+func RecentOMPTrace(path string, limit int, summary bool) []Turn {
+	if limit <= 0 {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	end := info.Size()
+	for window := int64(128 << 10); end > 0; window *= 4 {
+		start := max(0, end-window)
+		r := bufio.NewReaderSize(io.NewSectionReader(f, start, end-start), 64<<10)
+		if start > 0 {
+			for {
+				if _, err := r.ReadSlice('\n'); err != bufio.ErrBufferFull {
+					break
+				}
+			}
+		}
+		turns := readOMPTrace(r, summary)
+		// A leading trace may be just the suffix of a contiguous tool group.
+		if start == 0 || len(turns) > limit || len(turns) == limit && turns[0].Role != "trace" {
+			return turns[max(0, len(turns)-limit):]
+		}
+	}
+	return nil
+}
+
+func readOMPTrace(r io.Reader, summary bool) []Turn {
+	s := ompActivity{traceStream: newTraceStream(), summary: summary}
 	dec := newRecordDecoder[ompRecord](r)
 	for dec.Next() {
 		s.add(&dec.Record)

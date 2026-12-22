@@ -131,19 +131,19 @@ func nativeOMPSavedSession(ctx context.Context, m mux.Multiplexer, p mux.Pane, i
 	if !ok {
 		return session.Session{}, false, false
 	}
-	saved, ok := checkedOMPJournal(ctx, p.PID, journalSource{tty: fg.TTY}, func() []session.Session { return indexed }, nil, func() bool {
+	saved, ok := checkedOMPJournal(ctx, p.PID, journalSource{tty: fg.TTY}, indexed, nil, func() bool {
 		now, ok := mux.ObserveForeground(ctx, m, p)
 		return ok && now == fg
 	})
 	return saved, false, ok
 }
 
-func checkedOMPJournal(ctx context.Context, pid int, source journalSource, index func() []session.Session, read func(session.Session), recheck func() bool) (session.Session, bool) {
+func checkedOMPJournal(ctx context.Context, pid int, source journalSource, indexed []session.Session, read func(session.Session), recheck func() bool) (session.Session, bool) {
 	writer, ok := ompJournalWriter(ctx, pid, source)
 	if !ok {
 		return session.Session{}, false
 	}
-	saved, ok := indexedOMPJournal(index(), writer.path)
+	saved, ok := indexedOMPJournal(indexed, writer.path)
 	if !ok || ctx.Err() != nil {
 		return session.Session{}, false
 	}

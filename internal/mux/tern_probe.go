@@ -81,16 +81,25 @@ func (p *probedTern) Active() bool   { return p.socket() != "" }
 func (*probedTern) HasWindows() bool { return true }
 
 func (p *probedTern) windows(ctx context.Context) ([]ternMux, error) {
+	windows, _, err := p.inspect(ctx)
+	return windows, err
+}
+
+func (p *probedTern) inspect(ctx context.Context) ([]ternMux, []byte, error) {
 	t := ternMux{socket: p.socket(), exe: ternExecutable()}
 	if t.socket == "" || t.exe == "" {
-		return nil, errors.New("no local Tern daemon or executable available")
+		return nil, nil, errors.New("no local Tern daemon or executable available")
 	}
-	if _, err := t.instance(); err != nil {
-		return nil, err
+	inst, err := t.instance()
+	if err != nil {
+		return nil, nil, err
 	}
 	raw, err := t.output(ctx, "inspect")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if now, err := t.instance(); err != nil || now != inst {
+		return nil, nil, errors.New("Tern daemon changed during inspection")
 	}
 	var info struct {
 		Clients []struct {
@@ -99,7 +108,7 @@ func (p *probedTern) windows(ctx context.Context) ([]ternMux, error) {
 		}
 	}
 	if json.Unmarshal(raw, &info) != nil || info.Clients == nil {
-		return nil, errors.New("invalid Tern client inventory")
+		return nil, nil, errors.New("invalid Tern client inventory")
 	}
 	var windows []ternMux
 	for _, c := range info.Clients {
@@ -107,7 +116,7 @@ func (p *probedTern) windows(ctx context.Context) ([]ternMux, error) {
 			continue
 		}
 		if c.Window == nil {
-			return nil, errors.New("missing Tern window key")
+			return nil, nil, errors.New("missing Tern window key")
 		}
 		t.window = *c.Window
 		if !slices.Contains(windows, t) {
@@ -116,9 +125,9 @@ func (p *probedTern) windows(ctx context.Context) ([]ternMux, error) {
 	}
 	if len(windows) == 0 {
 		// With no GUI client the daemon keeps the primary namespace alive.
-		return []ternMux{t}, nil
+		return []ternMux{t}, raw, nil
 	}
-	return windows, nil
+	return windows, raw, nil
 }
 
 func (p *probedTern) Inventory() (Inventory, error) {
@@ -126,7 +135,11 @@ func (p *probedTern) Inventory() (Inventory, error) {
 	if err != nil {
 		return Inventory{}, err
 	}
-	inv, err := windows[0].Inventory()
+	return ternWindowsInventory(context.Background(), windows, nil)
+}
+
+func ternWindowsInventory(ctx context.Context, windows []ternMux, blocksOnly map[uint64]bool) (Inventory, error) {
+	inv, err := windows[0].inventory(ctx, blocksOnly)
 	if err != nil {
 		return Inventory{}, err
 	}
@@ -134,7 +147,7 @@ func (p *probedTern) Inventory() (Inventory, error) {
 	// Location and pane retains its own window-specific instance.
 	inv.Scope = (ternMux{socket: windows[0].socket}).scope()
 	for _, w := range windows[1:] {
-		next, err := w.Inventory()
+		next, err := w.inventory(ctx, blocksOnly)
 		if err != nil {
 			return Inventory{}, err
 		}
@@ -178,6 +191,10 @@ func (p *probedTern) resolveWindow(ctx context.Context, ref string) (ternMux, er
 	if err != nil {
 		return ternMux{}, err
 	}
+	return resolveTernWindow(windows, ref)
+}
+
+func resolveTernWindow(windows []ternMux, ref string) (ternMux, error) {
 	if ref == "" {
 		return primaryTernWindow(windows)
 	}

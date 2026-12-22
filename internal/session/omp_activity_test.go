@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,6 +57,57 @@ func TestOMPActivityLabelsAndHistory(t *testing.T) {
 			t.Fatal(ls, turns)
 		}
 	}
+}
+
+func TestOMPTraceAcrossTailBoundary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.jsonl")
+	data := `{"type":"message","message":{"role":"user","content":"start"}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"read"}]}}
+{"type":"message","message":{"role":"toolResult","toolCallId":"a","content":"` + strings.Repeat("x", 160<<10) + `"}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"b","name":"bash"}]}}
+{"type":"message","message":{"role":"toolResult","toolCallId":"b","isError":true,"content":"failed"}}
+{"type":"message","message":{"role":"assistant","content":"done"}}
+{"type":"message","message":{"role":"assistant","content":"unfinished`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, summary := range []bool{true, false} {
+		turns := RecentOMPTrace(path, 2, summary)
+		if len(turns) != 2 || turns[1].Text != "done" || len(turns[0].Trace) != 2 {
+			t.Fatalf("lost a split trace: %d turns", len(turns))
+		}
+		a, b := turns[0].Trace[0], turns[0].Trace[1]
+		if a.ID != "a" || a.Status != "done" || b.ID != "b" || b.Status != "error" || (a.Output == "") != summary || (b.Output == "") != summary {
+			t.Fatalf("incorrect trace projection, summary=%t", summary)
+		}
+	}
+}
+
+func BenchmarkOMPTraceTail(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "trace.jsonl")
+	line := `{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"read"}]}}
+{"type":"message","message":{"role":"toolResult","toolCallId":"a","content":"` + strings.Repeat("x", 2048) + `"}}
+{"type":"message","message":{"role":"assistant","content":"done"}}
+`
+	if err := os.WriteFile(path, []byte(strings.Repeat(line, 2200)), 0600); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("previous", func(b *testing.B) {
+		for b.Loop() {
+			got := readTailOrFullTrace(path, 80, func(r io.Reader) []Turn { return readOMPTrace(r, false) })
+			if len(got) != 80 || got[79].Text != "done" {
+				b.Fatal("lost tail")
+			}
+		}
+	})
+	b.Run("summary", func(b *testing.B) {
+		for b.Loop() {
+			got := RecentOMPTrace(path, 80, true)
+			if len(got) != 80 || got[79].Text != "done" {
+				b.Fatal("lost tail")
+			}
+		}
+	})
 }
 
 func TestOMPBackgroundActivity(t *testing.T) {

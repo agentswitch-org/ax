@@ -13,6 +13,48 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
+func TestConcurrentTurnReadsShareOnlyInFlightIndex(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"message","message":{"role":"user","content":"recent"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var scans atomic.Int32
+		ready := make(chan struct{})
+		svc := New(Options{
+			Mux: mux.New("none"),
+			LoadConfig: func() (config.Config, error) {
+				return config.Config{Mux: "none", NodeID: "fixture"}, nil
+			},
+			IndexSessions: func(config.Config) []session.Session {
+				scans.Add(1)
+				<-ready
+				return []session.Session{{Details: session.Details{ID: "saved", Harness: "omp"}, File: path}}
+			},
+		})
+		read := func(tools bool) {
+			got, _, err := svc.ReadTurns(t.Context(), "saved", 24, tools, false)
+			if err != nil || len(got) != 1 || got[0].Text != "recent" {
+				t.Errorf("read: %+v, %v", got, err)
+			}
+		}
+		go read(false)
+		synctest.Wait()
+		go read(true)
+		synctest.Wait()
+		close(ready)
+		synctest.Wait()
+		if scans.Load() != 1 {
+			t.Fatalf("overlapping scans: %d", scans.Load())
+		}
+		read(false)
+		if scans.Load() != 2 {
+			t.Fatal("reused a completed index")
+		}
+	})
+}
+
 func TestJournalHintWithoutInventoryChange(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	path := filepath.Join(t.TempDir(), "fixture.jsonl")

@@ -15,6 +15,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -109,6 +111,9 @@ type Service struct {
 	cachedMuxAt  time.Time
 	cachedMuxID  string
 	muxProbeDone chan struct{}
+
+	turnIndexMu sync.Mutex
+	turnIndex   *turnIndexRead
 
 	targetCacheMu sync.Mutex
 	targetInv     mux.Inventory
@@ -998,6 +1003,39 @@ func (s *Service) ReadTurns(ctx context.Context, id string, limit int, includeTo
 	return s.ReadTurnsWithOptions(ctx, id, TurnOptions{Limit: limit, IncludeTools: includeTools, IncludeStatus: includeStatus})
 }
 
+type turnIndexRead struct {
+	cfg  config.Config
+	done chan struct{}
+	rows []session.Session
+}
+
+// Concurrent chat projections can share an in-flight scan, never a completed
+// one. These rows are read-only and are not used for actions or routing.
+func (s *Service) indexForTurns(ctx context.Context, cfg config.Config) []session.Session {
+	s.turnIndexMu.Lock()
+	if r := s.turnIndex; r != nil && reflect.DeepEqual(r.cfg, cfg) {
+		s.turnIndexMu.Unlock()
+		select {
+		case <-r.done:
+			return r.rows
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	r := &turnIndexRead{cfg: cfg, done: make(chan struct{})}
+	s.turnIndex = r
+	s.turnIndexMu.Unlock()
+
+	r.rows = s.indexFn(cfg)
+	s.turnIndexMu.Lock()
+	if s.turnIndex == r {
+		s.turnIndex = nil
+	}
+	close(r.done)
+	s.turnIndexMu.Unlock()
+	return r.rows
+}
+
 type TurnOptions struct {
 	Limit         int
 	IncludeTools  bool
@@ -1156,15 +1194,23 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		}
 		return []session.Turn{}, session.LiveStatus{}, nil
 	}
+	opts.Limit = limit
 	var sessions []session.Session
 	if !adopt.IsNativeID(id) {
-		var sess session.Session
-		sess, sessions, err = s.resolveLocalSession(cfg, id)
+		if err := localKey(id); err != nil {
+			return nil, session.LiveStatus{}, err
+		}
+		sessions = s.indexForTurns(ctx, cfg)
+		if err := ctx.Err(); err != nil {
+			return nil, session.LiveStatus{}, err
+		}
+		row, err := matchSession(sessions, id, session.Key)
 		if err == nil {
+			sess := *row
 			if opts.Watch && cmp.Or(sess.Format, sess.Harness) == "omp" && sess.File != "" {
 				s.watchTurns(sess.ID, sess.File)
 			}
-			turns := recentSessionTurns(sess, limit, includeTools)
+			turns := recentSessionTurns(sess, opts)
 			if !includeStatus {
 				return turns, session.LiveStatus{}, nil
 			}
@@ -1181,7 +1227,7 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 			if _, _, inv, dErr := adopt.Discover(m, sessions, cfg.HarnessNames()); dErr == nil {
 				if real, ok := adopt.LaunchedSession(inv, sessions, id, name); ok {
 					s.recordLocalLaunchAlias(id, real.ID)
-					turns := recentSessionTurns(real, limit, includeTools)
+					turns := recentSessionTurns(real, opts)
 					var ls session.LiveStatus
 					if includeStatus {
 						ls = s.localLiveStatus(ctx, cfg, m, real, sessions)
@@ -1190,7 +1236,7 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 				}
 			}
 		}
-		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), id)
+		p, err := discoverTurnPane(ctx, m, sessions, cfg.HarnessNames(), id)
 		if err != nil {
 			return nil, session.LiveStatus{}, err
 		}
@@ -1199,7 +1245,7 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 		}
 		if p.ID != "" {
 			if adopt.IsNativeID(id) && p.Agent == "omp" && !p.SessionVerified {
-				if history := s.ternOMPHistory(ctx, cfg, m, p, limit, includeTools); len(history) != 0 {
+				if history := s.ternOMPHistory(ctx, cfg, m, p, opts); len(history) != 0 {
 					return history, session.LiveStatus{}, nil
 				}
 			}
@@ -1241,9 +1287,27 @@ func (s *Service) readTurns(ctx context.Context, id string, opts TurnOptions) ([
 	return nil, session.LiveStatus{}, fmt.Errorf("%w: session %q", ErrNotFound, id)
 }
 
-func recentSessionTurns(s session.Session, limit int, tools bool) []session.Turn {
+func discoverTurnPane(ctx context.Context, m mux.Multiplexer, sessions []session.Session, names map[string]bool, id string) (mux.Pane, error) {
+	if runtime.GOOS == "darwin" && adopt.IsNativeID(id) && names["omp"] {
+		if inv := mux.TernOMPReadInventory(ctx, m, ""); inv != nil {
+			if p, err := adopt.NativePane(inv, id, names); err == nil && p.Agent == "omp" && eligibleOMPView(id, p) {
+				return p, nil
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return mux.Pane{}, err
+		}
+	}
+	return discoverSessionPane(m, sessions, names, id)
+}
+
+func recentSessionTurns(s session.Session, opts TurnOptions) []session.Turn {
 	format := cmp.Or(s.Format, s.Harness)
-	if tools {
+	limit := opts.Limit
+	if opts.IncludeTools {
+		if format == "omp" && opts.TraceSummary {
+			return session.RecentOMPTrace(s.File, limit, true)
+		}
 		return session.RecentTurnsWithTrace(format, s.ID, s.File, s.Database, s.Isolated, limit)
 	}
 	if format == "opencode" && s.Database != "" {
@@ -1267,7 +1331,17 @@ func (s *Service) localLiveStatus(ctx context.Context, cfg config.Config, m mux.
 	panePIDs := map[string]int{}
 	var livePane mux.Pane
 	if m != nil && m.Active() {
-		_, locs, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
+		var candidates *mux.Inventory
+		if runtime.GOOS == "darwin" && format == "omp" && sess.File != "" {
+			// A routed owner need not publish OSC metadata at all.
+			if _, routed := live.OMPOwners()[sess.ID]; !routed {
+				candidates = mux.TernOMPReadInventory(ctx, m, sess.File)
+			}
+		}
+		if ctx.Err() != nil {
+			return session.LiveStatus{}
+		}
+		_, locs, inv, err := adopt.DiscoverWithInventory(m, sessions, cfg.HarnessNames(), candidates, nil)
 		locators = locs
 		if inv != nil {
 			if p, ok := inv.LiveSessions[sess.ID]; ok {
