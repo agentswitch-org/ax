@@ -416,6 +416,17 @@ export function connectSSE() {
       else if (matched) renderMobilePaneStrip();
     }
   };
+  // Journal hints have no inventory generation. Never advance the snapshot
+  // watermark or refresh a picker, a different host, or a background chat.
+  es.addEventListener("turns.changed", e => {
+    if (S.es !== es || !S.target?.layout || document.hidden) return;
+    const key = JSON.parse(e.data).session_id;
+    for (const pane of S.target.layout.panes || []) {
+      if (key && sessionKey(paneSession(pane)) === key && effectivePaneMode(pane) === "surface") {
+        schedulePaneUpdate(pane, true);
+      }
+    }
+  });
   es.addEventListener("session.updated", onSessionEv);
   es.addEventListener("session.needs_input", onSessionEv);
   es.addEventListener("session.completed", onSessionEv);

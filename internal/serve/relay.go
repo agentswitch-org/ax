@@ -238,6 +238,9 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 		OnReport: func(msg peerlink.ReportMsg) {
 			s.svc.ApplyRelayReport(assignedName, peerConn, msg.Report)
 		},
+		OnTurnsChanged: func(id string) {
+			s.svc.RelayTurnsChanged(assignedName, peerConn, id)
+		},
 	})
 
 	unregister, err := peerConn.Welcome(peerlink.WelcomeMsg{

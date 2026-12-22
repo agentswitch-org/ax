@@ -22,17 +22,18 @@ const (
 )
 
 const (
-	FrameHello     = "hello"
-	FrameWelcome   = "welcome"
-	FrameReport    = "report"
-	FrameRPCReq    = "rpc_req"
-	FrameRPCRes    = "rpc_res"
-	FrameRPCCancel = "rpc_cancel"
-	FramePTYOpen   = "pty_open"
-	FramePTYReady  = "pty_ready"
-	FramePTYData   = "pty_data"
-	FramePTYResize = "pty_resize"
-	FramePTYClose  = "pty_close"
+	FrameHello        = "hello"
+	FrameWelcome      = "welcome"
+	FrameReport       = "report"
+	FrameTurnsChanged = "turns_changed"
+	FrameRPCReq       = "rpc_req"
+	FrameRPCRes       = "rpc_res"
+	FrameRPCCancel    = "rpc_cancel"
+	FramePTYOpen      = "pty_open"
+	FramePTYReady     = "pty_ready"
+	FramePTYData      = "pty_data"
+	FramePTYResize    = "pty_resize"
+	FramePTYClose     = "pty_close"
 )
 
 const (
@@ -118,6 +119,7 @@ type TurnsReq struct {
 	IncludeTools bool   `json:"include_tools"`
 	TraceSummary bool   `json:"trace_summary,omitempty"`
 	HistoryOnly  bool   `json:"history_only,omitempty"`
+	Watch        bool   `json:"watch,omitempty"`
 	KnownTurns   []byte `json:"known_turns,omitempty"`
 }
 

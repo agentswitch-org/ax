@@ -549,7 +549,7 @@ test("blank or invalid history recovers once without HTTP cache or a conditional
     assert.equal(st.error, "");
     assert.equal(st.loaded, true);
     assert.equal(requests.length, expected);
-    assert.match(requests.at(-1).path, /turns\?limit=80&tools=summary&host=other$/);
+    assert.match(requests.at(-1).path, /turns\?limit=80&tools=summary&watch=1&host=other$/);
     assert.equal(requests.at(-1).cache, "no-store");
     assert.equal(requests.at(-1).tag, undefined);
   });
@@ -576,18 +576,60 @@ test("an unlinked Session with unknown state picks up new turns without SSE unti
   assert.equal(requests.length, 3);
 });
 
-test("polling does not restart empty or failed unlinked history recovery", async t => {
-  const { startTargetPoll } = await import("./ui/js/target.js");
+test("journal hints coalesce by host and keep one trailing read across an in-flight refresh", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { connectSSE } = await import("./ui/js/events.js");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const saved = [user("Question", 1)], pending = Promise.withResolvers();
+  const grown = [...saved, { Role: "assistant", Text: "Later answer" }];
+  const { st, requests, load } = await historyFixture(t, [
+    { turns: saved }, { turns: saved }, pending.promise, { turns: grown },
+  ]);
+  await load();
+  st.draft = "keep me";
+  const original = globalThis.EventSource;
+  globalThis.EventSource = class extends EventTarget {};
+  t.after(() => {
+    if (original) globalThis.EventSource = original;
+    else delete globalThis.EventSource;
+  });
+  S.conn = "live";
+  connectSSE();
+  const hint = key => S.es.dispatchEvent(new MessageEvent("turns.changed", { data: JSON.stringify({ session_id: key }) }));
+  hint("different/saved");
+  t.mock.timers.tick(500);
+  assert.equal(requests.length, 2);
+  for (let i = 0; i < 5; i++) hint("other/saved");
+  t.mock.timers.tick(500);
+  assert.equal(requests.length, 3);
+  hint("other/saved");
+  t.mock.timers.tick(500);
+  assert.equal(requests.length, 3);
+  pending.resolve({ turns: saved });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 4);
+  assert.deepEqual(st.turns, grown);
+  assert.equal(st.draft, "keep me");
+  S.snap.sessions[0].state = "stopped";
+  hint("other/saved");
+  t.mock.timers.tick(500);
+  assert.equal(requests.length, 4);
+});
+
+test("polling and journal hints do not restart empty or failed unlinked history recovery", async t => {
+  const { S } = await import("./ui/js/state.js");
+  const { schedulePaneUpdate, startTargetPoll } = await import("./ui/js/target.js");
   for (const [name, replies] of [
     ["empty", [{ turns: [] }, { turns: [] }, { turns: [] }]],
     ["failed", [{ turns: [null] }, { turns: [null] }]],
     ["failed refresh", [{ turns: [user("Question", 1)] }, { turns: [] }, { turns: [] }]],
   ]) await t.test(name, async t => {
-    t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+    t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
     const expected = replies.length;
     const { requests, load } = await historyFixture(t, replies);
     await load();
     startTargetPoll();
+    schedulePaneUpdate(S.target.layout.panes[0], true);
     t.mock.timers.tick(32000);
     assert.equal(requests.length, expected);
   });

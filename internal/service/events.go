@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"maps"
+	"os"
 	"slices"
 	"time"
 
@@ -19,6 +20,7 @@ const (
 	EventSessionCompleted  = "session.completed"
 	EventSessionRemoved    = "session.removed"
 	EventLocationUpdated   = "location.updated"
+	EventTurnsChanged      = "turns.changed"
 )
 
 // Event is a structured live update broadcast to subscribed clients.
@@ -72,6 +74,7 @@ func (s *Service) Subscribe(ctx context.Context) (<-chan Event, func()) {
 			s.stopPol()
 			s.stopPol = nil
 			s.last = nil
+			s.turnWatches = nil
 			s.pollGen++
 		}
 		s.hubMu.Unlock()
@@ -83,6 +86,73 @@ func (s *Service) Subscribe(ctx context.Context) (<-chan Event, func()) {
 	}()
 
 	return ch, unsubscribe
+}
+
+type turnWatch struct {
+	path    string
+	expires time.Time
+}
+
+// Watch the indexed journal before reading it. A write during the read must
+// wake the viewer too. Share one watch across viewers and keep its original
+// baseline even if another viewer reads the new data first.
+func (s *Service) watchTurns(id, path string) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	s.hubMu.Lock()
+	defer s.hubMu.Unlock()
+	if len(s.subs) == 0 {
+		return
+	}
+	expires := time.Now().Add(22 * time.Second) // renewed by the idle 15s fallback
+	if w := s.turnWatches[id]; w != nil && w.path == path {
+		w.expires = expires
+		return
+	}
+	if len(s.turnWatches) >= 8 {
+		return
+	}
+	if s.turnWatches == nil {
+		s.turnWatches = make(map[string]*turnWatch)
+	}
+	w := &turnWatch{path: path, expires: expires}
+	s.turnWatches[id] = w
+	go func() {
+		ticker := time.NewTicker(450 * time.Millisecond)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			next, err := os.Stat(path)
+			s.hubMu.Lock()
+			if s.turnWatches[id] != w {
+				s.hubMu.Unlock()
+				return
+			}
+			if now.Before(w.expires) && err == nil && next.Size() == info.Size() && next.ModTime().Equal(info.ModTime()) {
+				s.hubMu.Unlock()
+				continue
+			}
+			delete(s.turnWatches, id)
+			if err == nil && now.Before(w.expires) {
+				s.notifyTurnsLocked(id)
+			}
+			s.hubMu.Unlock()
+			return
+		}
+	}()
+}
+
+// A hint never advances the inventory watermark or displaces a queued delta.
+// The next successful read rearms the watch; ordinary polling covers losses.
+func (s *Service) notifyTurnsLocked(id string) {
+	ev := Event{Type: EventTurnsChanged, SessionID: id, Time: time.Now().UTC()}
+	for ch := range s.subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
 }
 
 // NotifyRefresh triggers a coalesced poll diff for active subscribers after a
