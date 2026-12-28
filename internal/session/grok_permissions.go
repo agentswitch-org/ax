@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/agentswitch-org/ax/internal/axdir"
 )
 
 // Grok may run tools in parallel. A resolution for another tool, or an ACP
@@ -16,7 +18,8 @@ import (
 // Permission events have a tool name but no call ID; pair same-tool requests
 // in order. Retain timestamps only, never tool arguments or terminal text.
 type grokPermissions struct {
-	info    os.FileInfo
+	stamp   axdir.FileStamp
+	settled bool
 	offset  int64 // through the last complete line
 	pending map[string][]time.Time
 	state   string
@@ -113,22 +116,24 @@ func GrokTurnSignal(s Session) (string, time.Time, GrokMode) {
 	defer f.Close()
 	grokJournals.Lock()
 	defer grokJournals.Unlock()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	start := time.Now()
+	st, err := axdir.StatOpenFile(f)
+	if err != nil || !st.IsReg {
 		return "", time.Time{}, GrokMode{}
 	}
 	g := grokJournals.files[path]
-	if g == nil || !os.SameFile(g.info, info) || info.Size() < g.info.Size() || (info.Size() == g.info.Size() && !info.ModTime().Equal(g.info.ModTime())) {
+	if g == nil || !st.HasCTime || st.Dev != g.stamp.Dev || st.Ino != g.stamp.Ino ||
+		st.Size < g.stamp.Size || (st.Size == g.stamp.Size && (!g.settled || st != g.stamp)) {
 		if len(grokJournals.files) >= 128 {
 			clear(grokJournals.files)
 		}
 		g = &grokPermissions{}
 		grokJournals.files[path] = g
 	}
-	g.info = info
-	if info.Size() > g.offset {
+	g.stamp, g.settled = st, st.SettledAt(start)
+	if st.Size > g.offset {
 		const maxEventLine = 2 << 20
-		r := bufio.NewReaderSize(io.NewSectionReader(f, g.offset, info.Size()-g.offset), 256<<10)
+		r := bufio.NewReaderSize(io.NewSectionReader(f, g.offset, st.Size-g.offset), 256<<10)
 		var buf []byte
 		var lineBytes int64
 		oversize := false

@@ -173,26 +173,32 @@ func TestMetaCacheCorruptAndUnreadableRecovery(t *testing.T) {
 		t.Fatalf("healed file not picked up by LoadAll: %+v", got)
 	}
 
-	// Unreadable file (chmod 0000) must NOT return stale cached Meta in LoadForIDs, then recovers on chmod 0600.
-	if os.Geteuid() != 0 {
-		waitForSettle()
-		_ = LoadForIDs([]string{"good"})
-		if err := os.Chmod(readPath("good"), 0000); err != nil {
-			t.Fatal(err)
+	waitForSettle()
+	_ = LoadAll()
+	withUnreadableFile(t, readPath("good"), func() {
+		if _, err := os.ReadFile(readPath("good")); err == nil {
+			t.Fatal("metadata fixture is still readable")
 		}
-		t.Cleanup(func() { _ = os.Chmod(readPath("good"), 0600) })
+		if got := Load("good"); got.Name != "" {
+			t.Fatalf("unreadable file returned stale Meta: %+v", got)
+		}
+		if got := LoadAll(); len(got) != 0 {
+			t.Fatalf("unreadable file returned stale LoadAll: %+v", got)
+		}
+	})
+	if got := LoadForIDs([]string{"good"}); got["good"].Name != "healed" {
+		t.Fatalf("recovered file missing: %+v", got)
+	}
+	withUnreadableFile(t, readPath("good"), func() {
 		if got := LoadForIDs([]string{"good"}); len(got) != 0 {
 			t.Fatalf("unreadable file returned stale Meta: %+v", got)
 		}
-		if err := os.Chmod(readPath("good"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(readPath("good"), []byte(`{"name":"readable-again"}`), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if got := LoadForIDs([]string{"good"}); got["good"].Name != "readable-again" {
-			t.Fatalf("restored permissions not picked up: %+v", got)
-		}
+	})
+	if err := os.WriteFile(readPath("good"), []byte(`{"name":"readable-again"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadForIDs([]string{"good"}); got["good"].Name != "readable-again" {
+		t.Fatalf("restored permissions not picked up: %+v", got)
 	}
 
 	// Deleting a previously corrupt file must remove it completely.
@@ -359,23 +365,18 @@ func TestOpenedCacheLifecycleCrossProcessAndCorrupt(t *testing.T) {
 		t.Fatalf("healed opened file returned %v, want %v", got, t3)
 	}
 
-	// Unreadable (chmod 0000) must not serve stale cachedOut, then recover.
-	if os.Geteuid() != 0 {
-		waitForSettle()
-		_ = LoadAllOpened()
-		if err := os.Chmod(chatPath, 0000); err != nil {
-			t.Fatal(err)
+	waitForSettle()
+	_ = LoadAllOpened()
+	withUnreadableFile(t, chatPath, func() {
+		if _, err := os.ReadFile(chatPath); err == nil {
+			t.Fatal("opened fixture is still readable")
 		}
-		t.Cleanup(func() { _ = os.Chmod(chatPath, 0600) })
 		if got := LoadAllOpened().At("chat"); !got.IsZero() {
 			t.Fatalf("unreadable opened file served stale %v", got)
 		}
-		if err := os.Chmod(chatPath, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if got := LoadAllOpened().At("chat"); !got.Equal(t3) {
-			t.Fatalf("restored opened file returned %v, want %v", got, t3)
-		}
+	})
+	if got := LoadAllOpened().At("chat"); !got.Equal(t3) {
+		t.Fatalf("restored opened file returned %v, want %v", got, t3)
 	}
 
 	// BeginOpened + rollback invalidates cache.

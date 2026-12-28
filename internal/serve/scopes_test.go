@@ -26,6 +26,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/policy"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -152,6 +153,9 @@ func TestServePerRouteScopesIntersectionAndDiscovery(t *testing.T) {
 		IndexSessions: func(config.Config) []session.Session {
 			return []session.Session{{
 				Details: session.Details{ID: "s1", Harness: "claude", Dir: workDir, Title: "Scoped Session", Last: now},
+				Format:  "claude",
+			}, {
+				Details: session.Details{ID: "stopped", Harness: "claude", Dir: workDir, Last: now},
 				Format:  "claude",
 			}}
 		},
@@ -488,25 +492,40 @@ func TestServePerRouteScopesIntersectionAndDiscovery(t *testing.T) {
 			t.Fatalf("terminal ?resume=1 as interact-only = %d %s, want 403 %s", w.Code, w.Body.String(), service.ScopeSessionLifecycle)
 		}
 
-		// 2. plan.NeedsTmuxResume=true rejected for interact-only before WS upgrade.
-		srv.planSessionTerm = func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error) {
-			return service.TerminalPlan{Mode: "tmux-viewer", NeedsTmuxResume: true, SessionID: "s1"}, nil
+		// Windows plans directly through the service. Supply real stopped and relay
+		// Sessions there, and keep exercising the independent Unix handler gate.
+		stopped, err := svc.PlanSessionTerminal(t.Context(), "stopped", service.TerminalOptions{})
+		if err != nil || stopped.Mode != "tmux-viewer" || !stopped.NeedsTmuxResume {
+			t.Fatalf("expected deferred tmux resume: %+v, %v", stopped, err)
 		}
-		if w := reqAs("interact-only", http.MethodGet, "/api/v1/sessions/s1/terminal", ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), service.ScopeSessionLifecycle) {
+		srv.planSessionTerm = func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error) {
+			return stopped, nil
+		}
+		if w := reqAs("interact-only", http.MethodGet, "/api/v1/sessions/stopped/terminal", ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), service.ScopeSessionLifecycle) {
 			t.Fatalf("terminal NeedsTmuxResume as interact-only = %d %s, want 403 %s", w.Code, w.Body.String(), service.ScopeSessionLifecycle)
 		}
-		if w := reqAs("interact-lifecycle", http.MethodGet, "/api/v1/sessions/s1/terminal", ""); w.Code == http.StatusForbidden {
+		if w := reqAs("interact-lifecycle", http.MethodGet, "/api/v1/sessions/stopped/terminal", ""); w.Code == http.StatusForbidden {
 			t.Fatalf("terminal NeedsTmuxResume as interact-lifecycle unexpectedly forbidden: %s", w.Body.String())
 		}
 
 		// 3. plan.Mode=="relay-pty" without attach_only rejected for interact-remote; allowed with attach_only=1.
-		srv.planSessionTerm = func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error) {
-			return service.TerminalPlan{Mode: "relay-pty", SessionID: "peer1/s1"}, nil
+		conn := &peerlink.Conn{}
+		unregister, err := svc.ActivateRelayPeer("relay", "relay-node", true, conn, wire.Capability{})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if w := reqAs("interact-remote", http.MethodGet, "/api/v1/sessions/s1/terminal?host=peer1", ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), service.ScopeSessionLifecycle) {
+		defer unregister()
+		svc.ApplyRelayReport("relay", conn, wire.Report{
+			SchemaVersion: wire.SchemaVersion, NodeID: "relay-node",
+			Sessions: []wire.Session{{Details: session.Details{ID: "s1", Harness: "claude"}, Runtime: state.Runtime{State: state.Live}}},
+		})
+		srv.planSessionTerm = func(_ context.Context, id string, opts service.TerminalOptions) (service.TerminalPlan, error) {
+			return svc.PlanSessionTerminal(t.Context(), id, opts)
+		}
+		if w := reqAs("interact-remote", http.MethodGet, "/api/v1/sessions/s1/terminal?host=relay", ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), service.ScopeSessionLifecycle) {
 			t.Fatalf("relay-pty without attach_only as interact-remote = %d %s, want 403 %s", w.Code, w.Body.String(), service.ScopeSessionLifecycle)
 		}
-		if w := reqAs("interact-remote", http.MethodGet, "/api/v1/sessions/s1/terminal?host=peer1&attach_only=1", ""); w.Code == http.StatusForbidden {
+		if w := reqAs("interact-remote", http.MethodGet, "/api/v1/sessions/s1/terminal?host=relay&attach_only=1", ""); w.Code == http.StatusForbidden {
 			t.Fatalf("relay-pty with attach_only=1 as interact-remote unexpectedly forbidden: %s", w.Body.String())
 		}
 		srv.planSessionTerm = origPlan

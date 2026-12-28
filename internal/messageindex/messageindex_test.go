@@ -768,7 +768,9 @@ func TestScanIncrementalDeltaPartialEditsRotationDeletesAndWAL(t *testing.T) {
 		t.Fatalf("fixture size mismatch: %d vs %d", len(rewritten), origInfo.Size())
 	}
 	writeFixtureFile(t, claudePath, rewritten)
-	_ = os.Chtimes(claudePath, origInfo.ModTime(), origInfo.ModTime())
+	if err := os.Chtimes(claudePath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
 	gotC1, _ := collectScan(t, ctx, config.Config{}, sessions[:1], Options{})
 	if len(gotC1) != 3 || gotC1[0].Content != "FIRST_EDITED!" {
 		t.Fatalf("same-size same-mtime rewrite missed: %+v", gotC1)

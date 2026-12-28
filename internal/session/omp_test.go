@@ -49,9 +49,9 @@ func TestOMPReclassifiesLegacyPiCache(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			legacy := indexCache{Version: 23, Entries: map[string]cacheEntry{
-				path: {Format: "pi", Size: info.Size(), MTime: info.ModTime().UnixNano(),
-					Sess: Session{Details: Details{ID: "saved", Harness: "pi"}, File: path}},
+			legacy := map[string]any{"v": 23, "e": map[string]any{
+				path: map[string]any{"f": "pi", "z": info.Size(), "m": info.ModTime().UnixNano(),
+					"s": Session{Details: Details{ID: "saved", Harness: "pi"}, File: path}},
 			}}
 			if err := axdir.WriteJSON(filepath.Join(axdir.State(), "index-v23.json"), legacy); err != nil {
 				t.Fatal(err)

@@ -33,23 +33,18 @@ func (s FileStamp) MTime() time.Time {
 
 // SettledAt reports whether readStart (captured before stating and reading)
 // is far enough past the file's timestamps that a subsequent edit cannot land
-// in the same filesystem timestamp tick.
+// in the same filesystem timestamp tick. A restored mtime is never proof
+// of unchanged content without a filesystem change time.
 func (s FileStamp) SettledAt(readStart time.Time) bool {
-	if !s.Valid {
+	if !s.Valid || !s.HasCTime {
 		return false
 	}
 	ts := s.MTime()
-	if s.HasCTime {
-		if c := time.Unix(s.CTimeSec, s.CTimeNsec); c.After(ts) {
-			ts = c
-		}
+	if c := time.Unix(s.CTimeSec, s.CTimeNsec); c.After(ts) {
+		ts = c
 	}
 	slack := subsecStampSlack
-	if s.HasCTime {
-		if s.CTimeNsec == 0 {
-			slack = coarseStampSlack
-		}
-	} else if s.MTimeNsec == 0 {
+	if s.CTimeNsec == 0 {
 		slack = coarseStampSlack
 	}
 	return readStart.Sub(ts) >= slack

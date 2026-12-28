@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -52,7 +53,11 @@ func TestManagedPermissionArgvRequiresExactNodeScript(t *testing.T) {
 	root := t.TempDir()
 	script := filepath.Join(root, "cli.js")
 	node := filepath.Join(root, "node")
-	for _, path := range []string{node, script} {
+	if runtime.GOOS == "windows" {
+		node += ".exe"
+	}
+	other := filepath.Join(root, "other.js")
+	for _, path := range []string{node, script, other} {
 		if err := os.WriteFile(path, []byte("fixture"), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -63,7 +68,7 @@ func TestManagedPermissionArgvRequiresExactNodeScript(t *testing.T) {
 		t.Fatalf("explicit Node script lost boundaries or mutated evidence: %q, %q", got, argv)
 	}
 	for _, bad := range [][]string{
-		{node}, {node, "-e", script}, {node, "--", script}, {node, "cli.js"}, {node, root}, {node, filepath.Join(root, "missing")},
+		{node}, {node, "-e", script}, {node, "--", script}, {node, "cli.js"}, {node, root}, {node, other}, {node, filepath.Join(root, "missing")},
 	} {
 		if got := ManagedPermissionArgv(h, bad); got != nil {
 			t.Fatalf("trusted %q as %q", bad, got)

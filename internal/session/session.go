@@ -187,12 +187,11 @@ func IndexSaved(cfg config.Config) []Session {
 
 func index(cfg config.Config, list func() []broker.Info) []Session {
 	readStart := time.Now()
-	cache, dbCache, fileStamps, cacheGen := loadIndexCaches()
+	cache, dbCache := loadIndexCaches()
 	type harnessResult struct {
 		sessions   []Session
 		seenPaths  []string
 		changed    map[string]cacheEntry
-		newStamps  map[string]transcriptStamp
 		seenDBs    []string
 		dbChanged  map[string]dbCacheEntry
 		storeCount int
@@ -235,30 +234,13 @@ func index(cfg config.Config, list func() []broker.Info) []Session {
 				}
 				parents[filepath.Clean(file.path)] = file.sess.ID
 			}
-			if !file.cached {
+			if file.miss != nil {
 				if res.changed == nil {
 					res.changed = map[string]cacheEntry{}
 				}
-				cachedSess := file.sess
-				cachedSess.Title = clipIndexedTitle(cachedSess.Title)
-				miss := file.miss
-				res.changed[file.path] = cacheEntry{
-					UpdatesMTime: miss.updatesMTime, UpdatesSize: miss.updatesSize,
-					UsageMTime: miss.usageMTime, UsageSize: miss.usageSize,
-					MTime: file.mtime, Size: file.size,
-					ByteOffset: miss.byteOffset, HeadHash: miss.headHash,
-					HasActivity: miss.hasActivity, UnknownCost: miss.unknownCost,
-					LastMsgID: miss.lastMsgID, LastMsgTok: miss.lastMsgTok,
-					Format: h.Format, IDRe: h.IDRe, Sess: cachedSess, PiFamily: miss.piFamily,
-				}
+				res.changed[file.path] = file.cacheEntry(h)
 			} else if res.changed != nil {
 				delete(res.changed, file.path)
-			}
-			if file.newStamp != nil {
-				if res.newStamps == nil {
-					res.newStamps = map[string]transcriptStamp{}
-				}
-				res.newStamps[file.path] = *file.newStamp
 			}
 			return &file.sess
 		}
@@ -311,14 +293,14 @@ func index(cfg config.Config, list func() []broker.Info) []Session {
 					dbKey = "agy:" + store.DB
 					sessions, entry, updated = indexAntigravityCached(store.DB, dbCache[dbKey], func(path string) *Session {
 						var scanned scannedTranscript
-						scanTranscriptInto(h, path, false, cache, fileStamps, readStart, &scanned)
+						scanTranscriptInto(h, path, false, cache, readStart, &scanned)
 						return remember(&scanned)
 					})
 				} else {
 					dbKey = "oc:" + store.DB
 					sessions, entry, updated = indexOpencodeCached(store.DB, dbCache[dbKey])
 				}
-				if entry.DBMTime != 0 || entry.DBSize != 0 {
+				if entry.Stamp.DB.Valid {
 					res.seenDBs = append(res.seenDBs, dbKey)
 					if updated {
 						if res.dbChanged == nil {
@@ -341,7 +323,7 @@ func index(cfg config.Config, list func() []broker.Info) []Session {
 			if !reOK {
 				continue
 			}
-			files := scanTranscriptFiles(h, store, re, idIdx, cache, fileStamps, readStart)
+			files := scanTranscriptFiles(h, store, re, idIdx, cache, readStart)
 			if len(files) > 0 {
 				res.sessions = slices.Grow(res.sessions, len(files))
 				res.seenPaths = slices.Grow(res.seenPaths, len(files))
@@ -390,7 +372,6 @@ func index(cfg config.Config, list func() []broker.Info) []Session {
 	totalSeenDBs := 0
 	totalStores := 0
 	anyChanged := false
-	anyNewStamps := false
 	for i := range results {
 		res := &results[i]
 		if len(res.sessions) > 0 {
@@ -403,9 +384,6 @@ func index(cfg config.Config, list func() []broker.Info) []Session {
 		totalStores += res.storeCount
 		if len(res.changed) > 0 || len(res.dbChanged) > 0 {
 			anyChanged = true
-		}
-		if len(res.newStamps) > 0 {
-			anyNewStamps = true
 		}
 	}
 
@@ -450,25 +428,11 @@ func index(cfg config.Config, list func() []broker.Info) []Session {
 		}
 		var changed map[string]cacheEntry
 		var dbChanged map[string]dbCacheEntry
-		var newStamps map[string]transcriptStamp
 		for i := range results {
 			mergeChanged(&changed, results[i].changed, len(cache))
 			mergeChanged(&dbChanged, results[i].dbChanged, len(dbCache))
-			mergeChanged(&newStamps, results[i].newStamps, len(fileStamps))
 		}
-		nextStamps := mergeIndexCache(fileStamps, newStamps, seenPaths)
-		saveIndexCache(mergeIndexCache(cache, changed, seenPaths), mergeIndexCache(dbCache, dbChanged, seenDBs), nextStamps)
-	} else if anyNewStamps {
-		nextStamps := make(map[string]transcriptStamp, len(cache))
-		for k, v := range fileStamps {
-			nextStamps[k] = v
-		}
-		for i := range results {
-			for k, v := range results[i].newStamps {
-				nextStamps[k] = v
-			}
-		}
-		updateLoadedFileStamps(cacheGen, nextStamps)
+		saveIndexCache(mergeIndexCache(cache, changed, seenPaths), mergeIndexCache(dbCache, dbChanged, seenDBs))
 	}
 
 	if list != nil {

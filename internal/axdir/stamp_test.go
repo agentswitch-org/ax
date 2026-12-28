@@ -50,6 +50,11 @@ func TestFileStampSettledAt(t *testing.T) {
 		t.Fatal("future mtime must not be settled")
 	}
 
+	weak := subsec
+	weak.HasCTime = false
+	if weak.SettledAt(base.Add(time.Hour)) {
+		t.Fatal("mtime alone must never authorize a cache hit")
+	}
 	if (FileStamp{}).SettledAt(base.Add(time.Hour)) {
 		t.Fatal("invalid stamp must not be settled")
 	}

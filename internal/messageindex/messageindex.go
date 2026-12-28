@@ -641,7 +641,7 @@ func syncJSONLTarget(
 			cached, hasCached = reloaded, found
 		}
 
-		// Fast path: settled file with identical FileStamp requires zero file open/read.
+		// A settled, identical stamp needs no transcript data read.
 		if hasCached && cached.StampSettled && cached.Stamp.Valid {
 			stNow, err := axdir.StatPath(t.sourcePath)
 			if err != nil {
@@ -709,7 +709,7 @@ func revalidateWinningJSONLCheckpoint(
 		return false, fmt.Errorf("%w: %s", ErrConcurrentUpdate, t.sessionID)
 	}
 	defer f.Close()
-	cur, err := statOpenFile(f)
+	cur, err := axdir.StatOpenFile(f)
 	if err != nil {
 		return false, fmt.Errorf("%w: %s", ErrConcurrentUpdate, t.sessionID)
 	}
@@ -746,7 +746,7 @@ func syncOpenJSONLFile(
 	readStart time.Time,
 	metrics *scanMetrics,
 ) (ok bool, retry bool, err error) {
-	before, err := statOpenFile(f)
+	before, err := axdir.StatOpenFile(f)
 	if err != nil || !before.IsReg {
 		return false, false, nil
 	}
@@ -770,7 +770,7 @@ func syncOpenJSONLFile(
 			}
 			if readN == before.Size && bytes.Equal(h.Sum(nil), cached.RawHash) {
 				if sameStamp {
-					if after, aErr := statOpenFile(f); aErr == nil && sameFileStamp(after, before) && before.SettledAt(readStart) {
+					if after, aErr := axdir.StatOpenFile(f); aErr == nil && sameFileStamp(after, before) && before.SettledAt(readStart) {
 						_ = st.markSourceSettled(ctx, t.sourceKey, before)
 					}
 				}
@@ -877,7 +877,7 @@ func buildJSONLSourceMeta(
 ) sourceRecord {
 	var stamp axdir.FileStamp
 	var settled bool
-	if after, err := statOpenFile(f); err == nil && sameFileStamp(after, before) && totalRaw == after.Size {
+	if after, err := axdir.StatOpenFile(f); err == nil && sameFileStamp(after, before) && totalRaw == after.Size {
 		stamp = after
 		settled = after.SettledAt(readStart)
 	}

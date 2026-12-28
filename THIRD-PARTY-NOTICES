@@ -48,8 +48,8 @@ Source:  https://cs.opensource.google/go/x/sys/+/v0.48.0:LICENSE
 golang.org/x/term v0.46.0
 Source:  https://cs.opensource.google/go/x/term/+/v0.46.0:LICENSE
 
-golang.org/x/text v0.35.0
-Source:  https://cs.opensource.google/go/x/text/+/v0.35.0:LICENSE
+golang.org/x/text v0.41.0
+Source:  https://cs.opensource.google/go/x/text/+/v0.41.0:LICENSE
 
 Copyright 2009 The Go Authors.
 

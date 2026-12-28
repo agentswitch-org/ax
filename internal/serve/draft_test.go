@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -71,9 +72,13 @@ func TestDraftAccessAndDurability(t *testing.T) {
 	if got := request(s, "PUT", path, put, auth, "", "", 200); got != saved {
 		t.Fatal(got)
 	}
+	wantMode := os.FileMode(0600)
+	if runtime.GOOS == "windows" {
+		wantMode = 0666 // Go reports only the read-only attribute, not ACLs.
+	}
 	for _, f := range mustDraftFiles(t) {
 		info, err := f.Info()
-		if err != nil || info.Mode().Perm()&0077 != 0 {
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != wantMode {
 			t.Fatalf("unsafe draft file: %v, %v", info, err)
 		}
 	}

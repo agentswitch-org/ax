@@ -584,17 +584,10 @@ func writeClaudeRegistration(t *testing.T, home, id string, pid int, started tim
 func TestCodexRoundFortyFourPlaceSessionsRejectsInferredAndMismatchedHarness(t *testing.T) {
 	setupUntaggedClaude := func(t *testing.T) (config.Config, string, string, int, time.Time, mux.Location, *appRestoreTestMux, session.Session) {
 		t.Helper()
-		home := t.TempDir()
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		home := isolate(t)
 		for _, k := range config.StoreEnvironmentKeys() {
 			t.Setenv(k, "")
 		}
-		cfgPath := filepath.Join(home, "config.toml")
-		if err := os.WriteFile(cfgPath, []byte("auto_stores=false\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("AX_CONFIG", cfgPath)
 		cfg, err := config.Load()
 		if err != nil {
 			t.Fatal(err)

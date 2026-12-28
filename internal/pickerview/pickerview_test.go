@@ -1147,7 +1147,7 @@ func TestPickerControlDocsAndConfigExamplesCompile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
-		return string(b)
+		return strings.ReplaceAll(string(b), "\r\n", "\n")
 	}
 
 	readme := readDoc("README.md")

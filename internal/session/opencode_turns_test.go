@@ -115,7 +115,7 @@ func TestOpenCodeV1MessageParts(t *testing.T) {
 		t.Fatalf("trace lost partial reply or error: %+v", trace)
 	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	file := ensureOpencodeSidecar(db, Session{Details: Details{ID: "x"}, Database: path}, time.Time{})
+	file := ensureOpencodeSidecar(db, Session{Details: Details{ID: "x"}, Database: path}, time.Time{}, nil)
 	data, err := os.ReadFile(file)
 	if err != nil || strings.Contains(string(data), "private") || strings.Contains(string(data), "cancelled") || !strings.Contains(string(data), "Request failed: quota") {
 		t.Fatalf("legacy preview: %q, %v", data, err)

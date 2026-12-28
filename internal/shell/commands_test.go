@@ -58,6 +58,25 @@ func TestArgvCommandsPreservesLiteralArguments(t *testing.T) {
 	}
 }
 
+func TestPwshInvocationArgv(t *testing.T) {
+	want := []string{`C:\Program Files\ssh.exe`, "box", "$env:AX_ORIGIN_CLIENT='ssh:peer'; & 'ax'", "'attach'", "'it’s ok'", "", "a' b"}
+	cmd := pwshInvoke(want[0])
+	for _, arg := range want[1:] {
+		cmd += " " + QuotePwsh(arg)
+	}
+	if got, ok := pwshInvocationArgv(cmd); !ok || !slices.Equal(got, want) {
+		t.Fatalf("decoded %q as %q, want %q", cmd, got, want)
+	}
+	for _, bad := range []string{
+		`& 'ssh' $host`, `& 'ssh' "box"`, `& 'ssh' 'box`, `& 'ssh' 'box’`, `& 'ssh' 'box' | other`,
+		cmd + "; other", cmd + "\n& 'other'", `& '' 'box'`,
+	} {
+		if got, ok := pwshInvocationArgv(bad); ok {
+			t.Errorf("accepted %q as %q", bad, got)
+		}
+	}
+}
+
 func TestCommandNestingLimitAppliesToNativeAndShellInputs(t *testing.T) {
 	command := "cli --resume fixture"
 	for range 9 {

@@ -12,26 +12,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/meta"
 )
 
-func cacheEntryFromFile(h config.Harness, f transcriptFile) cacheEntry {
-	return cacheEntry{
-		UsageMTime:   f.usageMTime,
-		UsageSize:    f.usageSize,
-		UpdatesMTime: f.updatesMTime,
-		UpdatesSize:  f.updatesSize,
-		MTime:        f.info.ModTime().UnixNano(),
-		Size:         f.info.Size(),
-		ByteOffset:   f.byteOffset,
-		HeadHash:     f.headHash,
-		HasActivity:  f.hasActivity,
-		UnknownCost:  f.unknownCost,
-		LastMsgID:    f.lastMsgID,
-		LastMsgTok:   f.lastMsgTok,
-		Format:       h.Format,
-		IDRe:         h.IDRe,
-		Sess:         *f.sess,
-	}
-}
-
 func TestIncrementalAppendMatchesColdParse(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 
@@ -121,14 +101,20 @@ func TestIncrementalAppendMatchesColdParse(t *testing.T) {
 			h := config.Harness{Name: tc.name, Format: tc.format, Glob: config.StringList{filepath.Join(dir, "*.jsonl")}}
 			cache := map[string]cacheEntry{}
 
-			first := readTranscript(h, path, cache)
-			if first.sess == nil || first.cached {
-				t.Fatalf("initial parse failed: %+v", first)
+			read := func(entries map[string]cacheEntry) scannedTranscript {
+				t.Helper()
+				var f scannedTranscript
+				scanTranscriptInto(h, path, false, entries, time.Now(), &f)
+				if !f.hasSess || f.miss == nil {
+					t.Fatalf("expected fresh parse: %+v", f)
+				}
+				return f
 			}
-			if first.byteOffset != int64(len(tc.initial)) || first.headHash == 0 {
-				t.Fatalf("initial incremental metadata missing: offset=%d hash=%x", first.byteOffset, first.headHash)
+			first := read(cache)
+			if first.miss.byteOffset != int64(len(tc.initial)) || first.miss.headHash == 0 {
+				t.Fatalf("initial incremental metadata missing: offset=%d hash=%x", first.miss.byteOffset, first.miss.headHash)
 			}
-			cache[path] = cacheEntryFromFile(h, first)
+			cache[path] = first.cacheEntry(h)
 
 			for step, chunk := range tc.appends {
 				f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
@@ -143,18 +129,12 @@ func TestIncrementalAppendMatchesColdParse(t *testing.T) {
 				mt := time.Now().Add(time.Duration(step+1) * time.Second)
 				_ = os.Chtimes(path, mt, mt)
 
-				inc := readTranscript(h, path, cache)
-				if inc.sess == nil {
-					t.Fatalf("step %d: incremental parse returned nil", step)
+				inc := read(cache)
+				cold := read(nil)
+				if !reflect.DeepEqual(inc.sess, cold.sess) {
+					t.Fatalf("step %d: incremental != cold:\ninc:  %+v\ncold: %+v", step, inc.sess, cold.sess)
 				}
-				cold := readTranscript(h, path, map[string]cacheEntry{})
-				if cold.sess == nil {
-					t.Fatalf("step %d: cold parse returned nil", step)
-				}
-				if !reflect.DeepEqual(*inc.sess, *cold.sess) {
-					t.Fatalf("step %d: incremental != cold:\ninc:  %+v\ncold: %+v", step, *inc.sess, *cold.sess)
-				}
-				cache[path] = cacheEntryFromFile(h, inc)
+				cache[path] = inc.cacheEntry(h)
 			}
 
 			// Replacing file with different head bytes (even if larger) must fall back to a full re-parse.
@@ -166,9 +146,9 @@ func TestIncrementalAppendMatchesColdParse(t *testing.T) {
 			mt := time.Now().Add(10 * time.Second)
 			_ = os.Chtimes(path, mt, mt)
 
-			inc := readTranscript(h, path, cache)
-			cold := readTranscript(h, path, map[string]cacheEntry{})
-			if inc.sess == nil || cold.sess == nil || !reflect.DeepEqual(*inc.sess, *cold.sess) {
+			inc := read(cache)
+			cold := read(nil)
+			if !reflect.DeepEqual(inc.sess, cold.sess) {
 				t.Fatalf("head-mismatch fallback != cold:\ninc:  %+v\ncold: %+v", inc.sess, cold.sess)
 			}
 		})

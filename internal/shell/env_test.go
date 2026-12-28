@@ -13,6 +13,9 @@ func makeFakeExec(t *testing.T, dir, name string) string {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
 	p := filepath.Join(dir, name)
 	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -80,7 +83,7 @@ func TestEnvReconciledFailClosedPolicies(t *testing.T) {
 	t.Run("dash-P-honors-env-flavor-and-missing-or-indeterminate-env", func(t *testing.T) {
 		root := t.TempDir()
 		gnuDir := filepath.Join(root, "gnubin")
-		makeFakeExec(t, gnuDir, "env")
+		gnuEnv := makeFakeExec(t, gnuDir, "env")
 		emptyDir := filepath.Join(root, "empty")
 		if err := os.MkdirAll(emptyDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -95,7 +98,7 @@ func TestEnvReconciledFailClosedPolicies(t *testing.T) {
 		}
 
 		// gnubin/env is GNU: -P must fail closed.
-		if res := ParseEnvPrefix([]string{filepath.Join(gnuDir, "env"), "-P", "/usr/bin", "codex"}, root); res.OK {
+		if res := ParseEnvPrefix([]string{gnuEnv, "-P", "/usr/bin", "codex"}, root); res.OK {
 			t.Fatalf("gnubin/env -P must fail closed in discovery: %+v", res)
 		}
 
@@ -125,7 +128,7 @@ func TestEnvReconciledFailClosedPolicies(t *testing.T) {
 	t.Run("dash-S-opaque-in-scrollback-and-gnu-vs-bsd-empty-var-in-discovery", func(t *testing.T) {
 		root := t.TempDir()
 		gnuDir := filepath.Join(root, "gnubin")
-		makeFakeExec(t, gnuDir, "env")
+		gnuEnv := makeFakeExec(t, gnuDir, "env")
 		t.Setenv("AX_EMPTY_TEST_VAR", "")
 
 		// Strict scrollback must mark -S opaque without evaluating live env vars.
@@ -134,7 +137,7 @@ func TestEnvReconciledFailClosedPolicies(t *testing.T) {
 		}
 
 		// GNU env -S preserves defined-empty variable as an explicit empty argument.
-		gnuRes := ParseEnvPrefix([]string{filepath.Join(gnuDir, "env"), "-S", `ssh ${AX_EMPTY_TEST_VAR} host`}, root)
+		gnuRes := ParseEnvPrefix([]string{gnuEnv, "-S", `ssh ${AX_EMPTY_TEST_VAR} host`}, root)
 		if !gnuRes.OK || !gnuRes.UsedDynamicEnv || !slices.Equal(gnuRes.ExecFields, []string{"ssh", "", "host"}) {
 			t.Fatalf("GNU -S empty var: got %+v", gnuRes)
 		}

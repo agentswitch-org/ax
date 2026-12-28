@@ -65,3 +65,31 @@ func TestGrokPermissionJournalPartialAppendAndReplacement(t *testing.T) {
 	}
 	check("stop")
 }
+
+func TestGrokPermissionJournalSameSizeEdit(t *testing.T) {
+	dir := t.TempDir()
+	s := Session{Details: Details{ID: filepath.Base(dir)}, File: filepath.Join(dir, "updates.jsonl")}
+	path := filepath.Join(dir, "events.jsonl")
+	const ask = `{"type":"permission_requested","ts":"2026-12-12T04:00:00Z","tool_name":"Edit"}` + "\n"
+	const answer = `{"type":"permission_resolved","ts":"2026-12-12T04:00:00Z","tool_name":"Edit"} ` + "\n"
+	if err := os.WriteFile(path, []byte(ask), 0600); err != nil {
+		t.Fatal(err)
+	}
+	waitSessionSettle()
+	before, err := os.Stat(path)
+	if err != nil || before.Size() != int64(len(answer)) {
+		t.Fatalf("invalid journal fixture: %v %v", before, err)
+	}
+	if state, _, _ := GrokTurnSignal(s); state != "blocked" {
+		t.Fatalf("initial journal: %q", state)
+	}
+	if err := os.WriteFile(path, []byte(answer), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if state, _, _ := GrokTurnSignal(s); state != "working" {
+		t.Fatalf("stale journal: %q", state)
+	}
+}

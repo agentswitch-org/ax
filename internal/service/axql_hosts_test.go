@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -253,7 +254,11 @@ func TestHostHistoryConcurrentWrites(t *testing.T) {
 	if err != nil || strings.Contains(string(raw), "private-") || strings.Contains(string(raw), "secret-shell") {
 		t.Fatalf("unsafe ledger: %v", err)
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0077 != 0 {
+	wantMode := os.FileMode(0600)
+	if runtime.GOOS == "windows" {
+		wantMode = 0666 // Go reports only the read-only attribute, not ACLs.
+	}
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != wantMode {
 		t.Fatalf("contact permissions: %v %v", info, err)
 	}
 }

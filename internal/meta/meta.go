@@ -82,6 +82,10 @@ func Load(id string) Meta {
 	m, err := readMeta(readPath(id))
 	if err != nil && !os.IsNotExist(err) {
 		axlog.Printf("read metadata %q: %v", id, err)
+		// Preserve the last good decode for malformed JSON, never for lost access.
+		if _, failedRead := errors.AsType[*os.PathError](err); failedRead {
+			return Meta{}
+		}
 		loadAll.Lock()
 		defer loadAll.Unlock()
 		if loadAll.dir == readDir() {
@@ -260,11 +264,6 @@ func LoadAll() map[string]Meta {
 	if err != nil {
 		if !os.IsNotExist(err) {
 			axlog.Printf("read metadata directory: %v", err)
-			loadAll.Lock()
-			defer loadAll.Unlock()
-			if loadAll.dir == d && loadAll.out != nil {
-				return loadAll.out
-			}
 		}
 		return map[string]Meta{}
 	}
@@ -316,7 +315,8 @@ func LoadAll() map[string]Meta {
 			}
 			axlog.Printf("read metadata %q: %v", t.id, rerr)
 			t.evict = true
-			if prev, ok := prevOut[t.id]; ok {
+			_, failedRead := errors.AsType[*os.PathError](rerr)
+			if prev, ok := prevOut[t.id]; ok && !failedRead {
 				t.meta, t.include = prev, true
 			}
 			return

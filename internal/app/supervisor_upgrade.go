@@ -166,16 +166,18 @@ func InspectSupervisors(ctx context.Context, cfg config.Config, targetID string)
 		Installed:   installed,
 		Supervisors: []SupervisorEntry{},
 	}
-	if !broker.Available() {
+	if targetID != "" {
+		if err := ValidateLocalSupervisorSessionID(targetID); err != nil {
+			return report, err
+		}
+	}
+	if !report.Supported {
 		report.Message = "managed supervisors require macOS or Linux"
 		return report, nil
 	}
 
 	var runs []broker.Info
 	if targetID != "" {
-		if err := ValidateLocalSupervisorSessionID(targetID); err != nil {
-			return report, err
-		}
 		info, ok := supervisorLookup(targetID)
 		if !ok {
 			return report, missingLocalSupervisorError(cfg, targetID, "")

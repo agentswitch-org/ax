@@ -361,12 +361,6 @@ func TestSendReadyAllowErrorRecovery(t *testing.T) {
 	id := uuid.NewString()
 	runID := strings.Repeat("a", 32)
 	cmd, master, capPath := startRawBPChild(t, id)
-	if err := unix.SetNonblock(int(master.Fd()), true); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = master.Close()
-		t.Fatal(err)
-	}
 	sup := &supervisor{
 		spec:    Spec{ID: id, Harness: "pi", Format: "pi"},
 		cmd:     cmd,
@@ -467,7 +461,7 @@ func startRawBPChild(t *testing.T, id string) (*exec.Cmd, *os.File, string) {
 	t.Helper()
 	capPath := filepath.Join(t.TempDir(), "pty.hex")
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "ready-harness", "raw-bp", capPath, id)
-	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
+	master, err := startPTY(cmd, 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}

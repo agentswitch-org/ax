@@ -127,7 +127,7 @@ func TestWarmIndexMatchesColdParity(t *testing.T) {
 		}
 	}
 
-	// Simulate fresh process loading index-v25.json from disk.
+	// Simulate a fresh process loading the index from disk.
 	resetIndexCache()
 	for pass := range 2 {
 		reloaded := Index(cfg)
@@ -191,6 +191,17 @@ func TestWarmIndexDetectsAllMutations(t *testing.T) {
 	warm = Index(cfg)
 	if s1 := findByID(warm, "s1"); s1 == nil || s1.Title != "title-ZZZ" {
 		t.Fatalf("same-size same-mtime transcript edit missed: %+v", s1)
+	}
+
+	// A fresh process must compare the original stamp, not today's settled
+	// mtime and size, when it reads an entry written by another process.
+	waitSessionSettle()
+	_ = Index(cfg)
+	writeFile(projA, "s1", "title-YYY", base)
+	waitSessionSettle()
+	resetIndexCache()
+	if s1 := findByID(Index(cfg), "s1"); s1 == nil || s1.Title != "title-YYY" {
+		t.Fatalf("same-size same-mtime edit missed on disk reload: %+v", s1)
 	}
 
 	// 2. Append to transcript (incremental parse).

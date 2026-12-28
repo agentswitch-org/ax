@@ -12,9 +12,7 @@ import (
 )
 
 func TestIndexReflectsChanges(t *testing.T) {
-	loaded.Lock()
-	loaded.entries, loaded.mtime = nil, 0
-	loaded.Unlock()
+	resetIndexCache()
 
 	root := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))

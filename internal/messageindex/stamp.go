@@ -47,7 +47,7 @@ func readFileStampAndHeader(path string, hdr []byte) (st axdir.FileStamp, exists
 		return axdir.FileStamp{}, false, err
 	}
 	defer f.Close()
-	st, err = statOpenFile(f)
+	st, err = axdir.StatOpenFile(f)
 	if err != nil {
 		return axdir.FileStamp{}, true, err
 	}
@@ -67,6 +67,7 @@ func readFileStampAndHeader(path string, hdr []byte) (st axdir.FileStamp, exists
 // cacheable is false when the DB cannot be safely stamped (for example, an
 // active rollback journal, torn SHM header, or platform without ctime).
 func readOpenCodeStamp(dbPath string) (st openCodeStamp, cacheable bool, err error) {
+	start := time.Now()
 	dbSt, exists, err := readFileStampAndHeader(dbPath, st.dbHeader[:])
 	if err != nil {
 		return openCodeStamp{}, false, err
@@ -98,7 +99,7 @@ func readOpenCodeStamp(dbPath string) (st openCodeStamp, cacheable bool, err err
 	} else if !errors.Is(jErr, os.ErrNotExist) {
 		return st, false, nil
 	}
-	return st, true, nil
+	return st, st.settledAt(start), nil
 }
 
 func (s openCodeStamp) settledAt(at time.Time) bool {

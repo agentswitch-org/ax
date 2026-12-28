@@ -117,6 +117,22 @@ func TestGrokIndexTranscriptAndUsage(t *testing.T) {
 	if s.InTok != 28 || s.OutTok != 9 || s.CacheReadT != 20 || s.CacheWriteT != 2 || s.UsageIncomplete || !s.HasCost || s.Cost != 0.125 {
 		t.Fatal(s)
 	}
+	waitSessionSettle()
+	_ = check()
+	usagePath := filepath.Join(dir, "usage.json")
+	usageInfo, err := os.Stat(usagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("usage.json", fmt.Sprintf(`{"sessionId":%q,"session":{"inputTokens":50,"outputTokens":7,"cachedReadTokens":20,"cacheCreationTokens":2,"costUsdTicks":1250000000}}`, id))
+	if err := os.Chtimes(usagePath, usageInfo.ModTime(), usageInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	waitSessionSettle()
+	resetIndexCache()
+	if fresh := check(); fresh.OutTok != 7 {
+		t.Fatal("same-size same-mtime usage edit missed", fresh)
+	}
 	turns, cursor := Turns("grok", s.File, 0)
 	if len(turns) != 2 || cursor != 5 || turns[0].Role != "user" || turns[1].Text != "hello there" || turns[1].Seq != 4 {
 		t.Fatal(turns, cursor)

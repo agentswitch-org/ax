@@ -24,6 +24,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/testcmd"
 	"github.com/creack/pty"
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -178,6 +179,67 @@ func eventually(t *testing.T, f func() bool) {
 			t.Fatal("condition not reached")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSupervisorCloseInherited(t *testing.T) {
+	// Never sweep descriptors in the test runner itself.
+	if len(os.Args) != 3 || os.Args[2] != "check-inherited" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSupervisorCloseInherited$", "check-inherited")
+		cmd.ExtraFiles = []*os.File{os.Stdin, os.Stdin, os.Stdin}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("descriptor cleanup: %v: %s", err, out)
+		}
+		return
+	}
+	unix.CloseOnExec(5)
+	if err := closeInherited(); err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range []uintptr{3, 5} {
+		if _, err := unix.FcntlInt(fd, unix.F_GETFD, 0); err != nil {
+			t.Errorf("lost startup or private descriptor %d: %v", fd, err)
+		}
+	}
+	if _, err := unix.FcntlInt(4, unix.F_GETFD, 0); err != unix.EBADF {
+		t.Errorf("inherited control descriptor: got %v, want EBADF", err)
+	}
+}
+
+func TestSupervisorPollableMaster(t *testing.T) {
+	// os.Pipe gives us a Go-managed pollable descriptor even on Darwin,
+	// where creack/pty normally hands back an unmanaged master.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	master, err := takePTYMaster(r)
+	if err != nil {
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	defer master.Close()
+	s := &supervisor{master: master, display: newDisplay(80, 24), exited: make(chan struct{})}
+	defer s.display.vt.Close()
+	var reader sync.WaitGroup
+	reader.Go(s.readOutput)
+	defer func() {
+		_ = w.Close()
+		reader.Wait()
+	}()
+	if _, err := w.WriteString("\x1b[?2004hREADY"); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the writer open and silent, like a harness awaiting its first key.
+	eventually(t, func() bool {
+		st := s.readyStatus(Info{})
+		return st.HasOutput && st.BracketedPaste && strings.Contains(s.display.text(), "READY")
+	})
+	if flags, err := unix.FcntlInt(master.Fd(), unix.F_GETFL, 0); err != nil || flags&unix.O_NONBLOCK == 0 {
+		t.Fatalf("readiness left a blocking master: flags=%d, err=%v", flags, err)
+	}
+	if flags, err := unix.FcntlInt(master.Fd(), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("master can leak across exec: flags=%d, err=%v", flags, err)
 	}
 }
 

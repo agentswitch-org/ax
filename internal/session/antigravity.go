@@ -106,14 +106,14 @@ func indexAntigravity(path string, transcript func(string) *Session) []Session {
 }
 
 func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(string) *Session) ([]Session, dbCacheEntry, bool) {
-	dbMTime, dbSize, walMTime, walSize, ok := dbFileStamp(path)
-	if !ok {
+	dbStamp := dbFileStamp(path)
+	if !dbStamp.DB.Valid {
 		return nil, dbCacheEntry{}, false
 	}
 	var rawRows []agySummaryRow
 	var subagents map[string]bool
 	updated := false
-	if cached.matches(dbMTime, dbSize, walMTime, walSize) && (len(cached.AgyRows) > 0 || cached.AgySubagents != nil) {
+	if dbStamp.Settled && cached.Stamp == dbStamp && (len(cached.AgyRows) > 0 || cached.AgySubagents != nil) {
 		rawRows, subagents = cached.AgyRows, cached.AgySubagents
 	} else {
 		db, err := openDatabase(path)
@@ -229,7 +229,7 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 			}
 		}
 	}
-	entry := dbCacheEntry{DBMTime: dbMTime, DBSize: dbSize, WALMTime: walMTime, WALSize: walSize, AgyRows: rawRows, AgySubagents: subagents}
+	entry := dbCacheEntry{Stamp: dbStamp, AgyRows: rawRows, AgySubagents: subagents}
 	return out, entry, updated
 }
 

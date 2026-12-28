@@ -72,15 +72,15 @@ func scanOpenCodePart(rows *sql.Rows, v2, withMsgID bool) (mid, pType string, pD
 }
 
 func indexOpencodeCached(dbPath string, cached dbCacheEntry) ([]Session, dbCacheEntry, bool) {
-	dbMTime, dbSize, walMTime, walSize, ok := dbFileStamp(dbPath)
-	if !ok {
+	stamp := dbFileStamp(dbPath)
+	if !stamp.DB.Valid {
 		return nil, dbCacheEntry{}, false
 	}
-	if cached.matches(dbMTime, dbSize, walMTime, walSize) && cached.Sessions != nil && len(cached.OpenCodeUpdated) == len(cached.Sessions) {
+	if stamp.Settled && cached.Stamp == stamp && cached.Sessions != nil && len(cached.OpenCodeUpdated) == len(cached.Sessions) {
 		sidecarsOK := true
 		for _, s := range cached.Sessions {
 			if s.File != "" {
-				if _, err := os.Stat(s.File); err != nil {
+				if st, err := axdir.StatPath(s.File); err != nil || !st.HasCTime || st != cached.OpenCodeSidecars[s.File] {
 					sidecarsOK = false
 					break
 				}
@@ -94,19 +94,36 @@ func indexOpencodeCached(dbPath string, cached dbCacheEntry) ([]Session, dbCache
 			return sessions, cached, false
 		}
 	}
-	sessions := indexOpencode(dbPath)
+	// A rewrite can preserve both the database mtime and the Session clock.
+	// Only reuse previews by logical clock on ordinary database advances.
+	previous := cached.OpenCodeSidecars
+	if stamp.DB.MTimeNano() == cached.Stamp.DB.MTimeNano() && stamp.WAL.MTimeNano() == cached.Stamp.WAL.MTimeNano() &&
+		(stamp.DB != cached.Stamp.DB || stamp.WAL != cached.Stamp.WAL || !stamp.DB.HasCTime) {
+		previous = nil
+	}
+	sessions := readOpencodeIndex(dbPath, previous)
 	if sessions == nil {
 		sessions = []Session{}
 	}
-	entry := dbCacheEntry{DBMTime: dbMTime, DBSize: dbSize, WALMTime: walMTime, WALSize: walSize, Sessions: slices.Clone(sessions)}
+	entry := dbCacheEntry{Stamp: stamp, Sessions: slices.Clone(sessions)}
 	entry.OpenCodeUpdated = make([]int64, len(sessions))
+	entry.OpenCodeSidecars = make(map[string]axdir.FileStamp, len(sessions))
 	for i := range sessions {
 		entry.OpenCodeUpdated[i] = sessions[i].openCodeUpdated
+		if path := sessions[i].File; path != "" {
+			if st, err := axdir.StatPath(path); err == nil {
+				entry.OpenCodeSidecars[path] = st
+			}
+		}
 	}
 	return sessions, entry, true
 }
 
 func indexOpencode(dbPath string) []Session {
+	return readOpencodeIndex(dbPath, nil)
+}
+
+func readOpencodeIndex(dbPath string, previous map[string]axdir.FileStamp) []Session {
 	db, err := openDatabase(dbPath)
 	if err != nil {
 		return nil
@@ -249,7 +266,7 @@ func indexOpencode(dbPath string) []Session {
 			if out[i].TurnState == "stop" && out[i].TurnAt.After(fresh) {
 				fresh = out[i].TurnAt
 			}
-			out[i].File = ensureOpencodeSidecar(db, out[i], fresh)
+			out[i].File = ensureOpencodeSidecar(db, out[i], fresh, previous)
 		}
 	}
 	return out
@@ -314,11 +331,13 @@ func opencodeModel(j string) string {
 	return ""
 }
 
-func ensureOpencodeSidecar(db *sql.DB, s Session, fresh time.Time) string {
+func ensureOpencodeSidecar(db *sql.DB, s Session, fresh time.Time, previous map[string]axdir.FileStamp) string {
 	key := sha256.Sum256([]byte("messages-v3\x00" + s.Database + "\x00" + s.ID))
 	path := filepath.Join(opencodeSidecarDir(), fmt.Sprintf("%x.txt", key))
-	if st, err := os.Stat(path); err == nil && !fresh.IsZero() && fresh.Truncate(time.Millisecond).Equal(st.ModTime().Truncate(time.Millisecond)) {
-		return path
+	if old := previous[path]; old.HasCTime && !fresh.IsZero() && fresh.Truncate(time.Millisecond).Equal(old.MTime().Truncate(time.Millisecond)) {
+		if st, err := axdir.StatPath(path); err == nil && st == old {
+			return path
+		}
 	}
 	var b strings.Builder
 	write := func(text string) {

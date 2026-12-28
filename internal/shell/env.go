@@ -114,6 +114,9 @@ func cloneProcessEnvMap() map[string]string {
 	m := make(map[string]string, len(raw))
 	for _, kv := range raw {
 		if k, v, ok := strings.Cut(kv, "="); ok {
+			if runtime.GOOS == "windows" && strings.EqualFold(k, "PATH") {
+				k = "PATH"
+			}
 			m[k] = v
 		}
 	}
@@ -173,6 +176,13 @@ func searchEnvPathList(tok, pathList, curWD string, unknownWD bool) (string, boo
 			dir = filepath.Join(curWD, dir)
 		}
 		cand := filepath.Join(dir, tok)
+		if runtime.GOOS == "windows" {
+			// Search this directory only, honoring PATHEXT rather than Unix mode bits.
+			if found, err := exec.LookPath(cand); err == nil {
+				return found, false
+			}
+			continue
+		}
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			return filepath.Clean(cand), false
 		}
@@ -187,7 +197,7 @@ func ClassifyEnvBinary(envToken string, st *EnvState) EnvBinaryFlavor {
 	if tok == "" {
 		return EnvFlavorMissing
 	}
-	if strings.TrimSuffix(strings.ToLower(filepath.Base(tok)), ".exe") == "genv" || runtime.GOOS == "linux" || isGNUEnvPath(tok) {
+	if strings.TrimSuffix(strings.ToLower(filepath.Base(tok)), ".exe") == "genv" || isGNUEnvPath(tok) {
 		return EnvFlavorGNU
 	}
 	var cur EnvState
@@ -227,16 +237,15 @@ func ClassifyEnvBinary(envToken string, st *EnvState) EnvBinaryFlavor {
 	if indeterminate {
 		return EnvFlavorIndeterminate
 	}
-	if resolved == "" && runtime.GOOS != "windows" {
+	if resolved == "" {
 		return EnvFlavorMissing
 	}
-	if isGNUEnvPath(resolved) {
+	// Linux defaults to GNU semantics only after PATH resolution succeeds.
+	if runtime.GOOS == "linux" || isGNUEnvPath(resolved) {
 		return EnvFlavorGNU
 	}
-	if resolved != "" {
-		if target, err := filepath.EvalSymlinks(resolved); err == nil && isGNUEnvPath(target) {
-			return EnvFlavorGNU
-		}
+	if target, err := filepath.EvalSymlinks(resolved); err == nil && isGNUEnvPath(target) {
+		return EnvFlavorGNU
 	}
 	return EnvFlavorBSD
 }

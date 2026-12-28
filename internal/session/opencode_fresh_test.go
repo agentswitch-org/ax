@@ -62,4 +62,57 @@ CREATE TABLE part (session_id TEXT, data TEXT, time_created INT);
 	if string(text) != "new words\n\n" {
 		t.Fatalf("sidecar stayed stale: %q", text)
 	}
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitSessionSettle()
+	rows, cached, _ := indexOpencodeCached(dbPath, dbCacheEntry{})
+	if len(rows) != 1 || rows[0].File == "" {
+		t.Fatalf("missing preview: %+v", rows)
+	}
+	preview := rows[0].File
+	fi, err := os.Stat(preview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitSessionSettle()
+	if err := os.WriteFile(preview, []byte("bad words\n\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(preview, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	_, cached, _ = indexOpencodeCached(dbPath, cached)
+	if data, err := os.ReadFile(preview); err != nil || string(data) != "new words\n\n" {
+		t.Fatalf("modified preview reused: %q, %v", data, err)
+	}
+
+	// A same-length edit can also leave both native activity clocks untouched.
+	fi, err = os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE part SET data='{"type":"text","text":"fix words"}' WHERE session_id='chat'`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dbPath, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(dbPath); err != nil || after.Size() != fi.Size() || !after.ModTime().Equal(fi.ModTime()) {
+		t.Fatalf("expected unchanged database size and mtime: %v %v", after, err)
+	}
+	waitSessionSettle()
+	indexOpencodeCached(dbPath, cached)
+	if data, err := os.ReadFile(preview); err != nil || string(data) != "fix words\n\n" {
+		t.Fatalf("database rewrite missed: %q, %v", data, err)
+	}
 }

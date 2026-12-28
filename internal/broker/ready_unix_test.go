@@ -14,13 +14,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/live"
-	"github.com/creack/pty"
-	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -821,18 +820,17 @@ func TestReadinessFeedPhaseBusyBeyond30Seconds(t *testing.T) {
 	id := "b28a1597-12e6-440e-842c-58986c28b27b"
 	runID := strings.Repeat("d", 32)
 	cmd := exec.Command(exe, "ready-harness", "raw-bp", logPath, id)
-	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
+	master, err := startPTY(cmd, 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var reader sync.WaitGroup
 	defer func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		reader.Wait()
 		_ = master.Close()
 	}()
-	if err := unix.SetNonblock(int(master.Fd()), true); err != nil {
-		t.Fatal(err)
-	}
 	if err := live.StartPi(id, cmd.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
@@ -850,8 +848,8 @@ func TestReadinessFeedPhaseBusyBeyond30Seconds(t *testing.T) {
 		claimed: id,
 		info:    Info{ID: id, LaunchID: id, RunID: runID, Harness: "pi", Format: "pi", PID: cmd.Process.Pid},
 	}
-	defer s.display.vt.Close()
-	go s.readOutput()
+	t.Cleanup(func() { _ = s.display.vt.Close() })
+	reader.Go(s.readOutput)
 
 	eventually(t, func() bool {
 		s.control.Lock()

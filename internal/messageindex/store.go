@@ -601,7 +601,7 @@ func (s *store) loadSources(ctx context.Context) (map[string]sourceRecord, error
 		r.Stamp.Ino = uint64(ino)
 		r.Stamp.HasCTime = hasCTime != 0
 		r.Stamp.IsReg = r.Stamp.Valid
-		r.StampSettled = settled != 0
+		r.StampSettled = settled != 0 && (!r.Stamp.Valid || r.Stamp.HasCTime)
 		r.PartialTail = partialTail != 0
 		r.CanAppend = canAppend != 0
 		out[r.SourceKey] = r
@@ -643,7 +643,7 @@ func (s *store) loadSource(ctx context.Context, sourceKey string) (sourceRecord,
 	r.Stamp.Ino = uint64(ino)
 	r.Stamp.HasCTime = hasCTime != 0
 	r.Stamp.IsReg = r.Stamp.Valid
-	r.StampSettled = settled != 0
+	r.StampSettled = settled != 0 && (!r.Stamp.Valid || r.Stamp.HasCTime)
 	r.PartialTail = partialTail != 0
 	r.CanAppend = canAppend != 0
 	return r, true, nil

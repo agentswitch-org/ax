@@ -100,7 +100,7 @@ func TestIndexRefreshesChangedSizeAndStoreConfig(t *testing.T) {
 
 func resetIndexCache() {
 	loaded.Lock()
-	loaded.entries, loaded.mtime = nil, 0
+	loaded.entries = nil
 	loaded.Unlock()
 }
 

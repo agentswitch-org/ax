@@ -3,8 +3,10 @@ package shell
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
@@ -719,8 +721,53 @@ func FinalCommand(source string) ([]string, bool) {
 }
 
 func FinalRawCommand(source string) ([]string, bool) {
+	if runtime.GOOS == "windows" && strings.HasPrefix(source, "&") {
+		return pwshInvocationArgv(source)
+	}
 	argv, ok, err := finalCommand(source, true, 0)
 	return argv, err == nil && ok
+}
+
+// Decode only the literal call form produced by pwshInvoke and QuotePwsh.
+// CommandLineToArgvW does not understand PowerShell's doubled quotes.
+func pwshInvocationArgv(source string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(source, "& '")
+	if !ok || strings.ContainsRune(rest, 0) {
+		return nil, false
+	}
+	var argv []string
+	var word strings.Builder
+	for {
+		i := strings.IndexAny(rest, "'‘’‚‛")
+		if i < 0 {
+			return nil, false
+		}
+		_, size := utf8.DecodeRuneInString(rest[i:])
+		quote := rest[i : i+size]
+		after := rest[i+size:]
+		if tail, doubled := strings.CutPrefix(after, quote); doubled {
+			word.WriteString(rest[:i+size])
+			rest = tail
+			continue
+		}
+		if quote != "'" {
+			return nil, false
+		}
+		arg := rest[:i]
+		if word.Len() != 0 {
+			word.WriteString(arg)
+			arg = word.String()
+			word.Reset()
+		}
+		argv = append(argv, arg)
+		if after == "" {
+			return argv, argv[0] != ""
+		}
+		rest, ok = strings.CutPrefix(after, " '")
+		if !ok {
+			return nil, false
+		}
+	}
 }
 
 func prependAssignArgv(assigns []*syntax.Assign, args []string, requireStatic bool) ([]string, bool) {

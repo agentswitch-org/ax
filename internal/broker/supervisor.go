@@ -87,12 +87,19 @@ func Start(ctx context.Context, s Spec) (Info, error) {
 // Close any non-CLOEXEC control pipes inherited from a host mux. Leave the
 // runtime's own CLOEXEC descriptors alone. fd 3 is the startup reply pipe.
 func closeInherited() error {
-	entries, err := os.ReadDir("/dev/fd")
+	dir, err := os.Open("/dev/fd")
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
+	defer dir.Close()
+	// Darwin can list descriptors that cannot be statted. Only the names
+	// matter; F_GETFD below checks each live descriptor directly.
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		fd, err := strconv.Atoi(name)
 		if err == nil && fd > 3 {
 			flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
 			if err == nil && flags&unix.FD_CLOEXEC == 0 {
@@ -174,6 +181,39 @@ func (spec *Spec) claim(id string) (func(), error) {
 	return live.Claim(id)
 }
 
+func startPTY(cmd *exec.Cmd, cols, rows uint16) (*os.File, error) {
+	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	if err != nil {
+		return nil, err
+	}
+	owned, err := takePTYMaster(master)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, err
+	}
+	return owned, nil
+}
+
+// takePTYMaster consumes master. On Linux creack/pty opens it with os.OpenFile,
+// whose Fd method restores blocking mode on every call, including pty.Setsize.
+// Give the supervisor its own os.NewFile before setting O_NONBLOCK so Go never
+// owns the mode switch. Otherwise the drain loop can block on its second read
+// while the harness waits for input at a prompt we haven't published yet.
+func takePTYMaster(master *os.File) (*os.File, error) {
+	defer master.Close()
+	fd, err := unix.FcntlInt(master.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	owned := os.NewFile(uintptr(fd), master.Name())
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = owned.Close()
+		return nil, err
+	}
+	return owned, nil
+}
+
 func supervise(ctx context.Context, spec Spec, ready *os.File, readExe exeReader) error {
 	if err := axdir.ValidateSessionID(spec.ID); err != nil {
 		return err
@@ -234,16 +274,11 @@ func supervise(ctx context.Context, spec Spec, ready *os.File, readExe exeReader
 	cols, rows := dimensions(spec.Cols, spec.Rows)
 	s.cmd = exec.Command(spec.Argv[0], spec.Argv[1:]...)
 	s.cmd.Dir, s.cmd.Env = spec.Dir, s.feed.prepare(spec, run, path)
-	s.master, err = pty.StartWithSize(s.cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	s.master, err = startPTY(s.cmd, cols, rows)
 	if err != nil {
 		return err
 	}
 	defer s.master.Close()
-	if err := unix.SetNonblock(int(s.master.Fd()), true); err != nil {
-		_ = s.cmd.Process.Kill()
-		_ = s.cmd.Wait()
-		return err
-	}
 	s.info = Info{
 		ID:            spec.ID,
 		LaunchID:      spec.ID,

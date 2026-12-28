@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -206,11 +207,19 @@ func ProcessImage(pid int) (string, []string, error) {
 	return processImage(pid)
 }
 
+func isNodeExecutable(path string) bool {
+	base := filepath.Base(path)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(base, "node") || strings.EqualFold(base, "node.exe")
+	}
+	return base == "node"
+}
+
 // ManagedPermissionArgv recognizes npm bin links executed by Node. Neither
 // the interpreter nor a script basename proves which harness is running.
 // Keep the original argv intact for the final supervisor generation check.
 func ManagedPermissionArgv(h config.Harness, argv []string) []string {
-	if len(argv) == 0 || filepath.Base(argv[0]) != "node" {
+	if len(argv) == 0 || !isNodeExecutable(argv[0]) {
 		return argv
 	}
 	if (h.Format != "claude" && h.Format != "codex" && h.Format != "opencode") || len(argv) < 2 || !filepath.IsAbs(argv[1]) {
@@ -228,7 +237,7 @@ func ManagedPermissionArgv(h config.Harness, argv []string) []string {
 		if err != nil || !filepath.IsAbs(path) {
 			continue
 		}
-		if filepath.Base(path) == "node" {
+		if isNodeExecutable(path) {
 			if len(template) < 2 || !filepath.IsAbs(template[1]) {
 				continue
 			}

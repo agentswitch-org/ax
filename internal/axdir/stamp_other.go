@@ -1,4 +1,4 @@
-//go:build !darwin && !linux
+//go:build !darwin && !linux && !windows
 
 package axdir
 
@@ -10,7 +10,14 @@ import (
 const subsecStampSlack = 50 * time.Millisecond
 
 func StatPath(path string) (FileStamp, error) {
-	info, err := os.Stat(path)
+	return fallbackStamp(os.Stat(path))
+}
+
+func StatOpenFile(f *os.File) (FileStamp, error) {
+	return fallbackStamp(f.Stat())
+}
+
+func fallbackStamp(info os.FileInfo, err error) (FileStamp, error) {
 	if err != nil {
 		return FileStamp{}, err
 	}

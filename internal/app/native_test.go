@@ -272,7 +272,13 @@ func TestNativeWindowCommandForwardsTernOptOuts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(cmd, "AX_TERN_NATIVE_CHAT='0'") || !strings.Contains(cmd, "TERN_TSP='0'") {
-		t.Fatalf("nativeWindowCommand dropped Tern opt-outs: %s", cmd)
+	for _, key := range []string{"AX_TERN_NATIVE_CHAT", "TERN_TSP"} {
+		want := "export " + key + "='0'; "
+		if runtime.GOOS == "windows" {
+			want = "$env:" + key + " = '0'; "
+		}
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("nativeWindowCommand missing %q: %s", want, cmd)
+		}
 	}
 }
